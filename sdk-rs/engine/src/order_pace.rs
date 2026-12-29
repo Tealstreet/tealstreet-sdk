@@ -1,13 +1,14 @@
 //! Spaces a many-order placement inside its exchange's documented order limit (TEAL-1219).
 //! A venue with no batch call sends each order on its own, and past the limit the rest are
 //! refused or left unconfirmed. Single orders, cancels and reads never wait here, but a single
-//! order the venue has to split into many lots does.
+//! order the venue has to split into many lots does. Market orders go ahead of resting ones, so
+//! closing positions never waits behind a scaled order.
 //!
 //! A cancel of everything on a symbol ends such a placement first: its unsent orders are never
 //! sent, the one in flight is answered, and only then does the cancel run, so it covers that one.
 
 use crate::model::{OrderType, PlaceOrderOpts};
-use crate::{Command, CommandId, Outcome, VenueError};
+use crate::{Command, CommandId, Outcome, TimerId, VenueError};
 
 /// Why a stopped placement's remaining orders were not sent, ending "weren’t sent because".
 pub(crate) const CANCELLED: &str = "you cancelled the orders";
@@ -15,10 +16,10 @@ pub(crate) const OUT_OF_TIME: &str = "time ran out";
 
 /// Whether a placement's next order may go.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum OrderTurn {
+pub enum OrderTurn<W = TimerId> {
     Go,
-    /// Ask again after this many ms.
-    Wait(f64),
+    /// Ask again when this timer fires (inside the pace: after this many ms).
+    Wait(W),
     /// None of its remaining orders may be sent, and why.
     Stop(&'static str),
 }
@@ -39,14 +40,18 @@ pub fn stopped_early(placed: usize, orders: usize, unsent: usize, reason: &str) 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OrderLimit {
     free: u32,
+    /// How many more market orders may go at once, past what resting ones leave.
+    market: u32,
     gap_ms: f64,
 }
 impl OrderLimit {
     /// The exchange allows `orders` in any `window_ms`. About 12% of them go at once and the rest
-    /// at 60% of the rate, which leaves the last quarter for cancels, reads and single orders.
+    /// at 60% of the rate, which leaves the last quarter for cancels, reads, single orders and
+    /// closes.
     pub const fn per(orders: u32, window_ms: u32) -> Self {
         Self {
             free: orders * 12 / 100,
+            market: Self::market(orders),
             gap_ms: (window_ms * 10).div_ceil(orders * 6) as f64,
         }
     }
@@ -56,8 +61,13 @@ impl OrderLimit {
     pub const fn counter(limit: u32, per_second: f64) -> Self {
         Self {
             free: limit * 70 / 100,
+            market: Self::market(limit),
             gap_ms: 1_000. / per_second,
         }
+    }
+
+    const fn market(limit: u32) -> u32 {
+        if limit < 17 { 1 } else { limit * 12 / 100 }
     }
 }
 
@@ -81,19 +91,27 @@ struct Placement {
     command: CommandId,
     /// How many more requests it may send without a turn.
     at_once: u32,
-    /// Several orders, at least one of which can rest.
-    ladder: bool,
+    several: bool,
+    /// At least one of its orders can rest, so a cancel covers it.
+    rests: bool,
+    /// An order that took a turn may have been sent.
+    spaced: bool,
     symbols: Vec<String>,
     deadline: Option<f64>,
     stopped: bool,
 }
 impl Placement {
     fn over(&self, now: f64) -> Option<&'static str> {
-        if self.stopped {
-            return Some(CANCELLED);
+        // One order's own stop and target still go out: its entry may have filled.
+        if self.at_once > 0 {
+            None
+        } else if self.stopped {
+            Some(CANCELLED)
+        } else {
+            self.deadline
+                .is_some_and(|at| now >= at)
+                .then_some(OUT_OF_TIME)
         }
-        // One order's own stop and target still go out late: its entry may have filled.
-        (self.at_once == 0 && self.deadline.is_some_and(|at| now >= at)).then_some(OUT_OF_TIME)
     }
 }
 
@@ -106,6 +124,8 @@ pub(crate) struct OrderPace {
     paced_to: f64,
     /// Cancels waiting for the placements they stopped, with the caller-wait receipt each carries.
     held: Vec<(Command, Option<u64>, Vec<CommandId>)>,
+    /// The timer of the venue whose next order waits for its turn (`Cx::order_turn`).
+    pub(crate) turn: Option<TimerId>,
 }
 impl OrderPace {
     /// Notes a placement; `live` says which noted commands still run.
@@ -128,7 +148,9 @@ impl OrderPace {
         self.commands.push(Placement {
             command,
             at_once: if several { 0 } else { ONE_ORDER_REQUESTS },
-            ladder: several && orders.iter().any(|order| order.kind != OrderType::Market),
+            several,
+            rests: orders.iter().any(|order| order.kind != OrderType::Market),
+            spaced: false,
             symbols,
             deadline,
             stopped: false,
@@ -136,7 +158,7 @@ impl OrderPace {
     }
 
     /// Takes `command`'s next turn, or says when to ask again or that it is over.
-    pub(crate) fn take_turn(&mut self, command: CommandId, now: f64) -> OrderTurn {
+    pub(crate) fn take_turn(&mut self, command: CommandId, now: f64) -> OrderTurn<f64> {
         let Some(limit) = self.limit else {
             return OrderTurn::Go;
         };
@@ -146,14 +168,16 @@ impl OrderPace {
         if let Some(reason) = own.over(now) {
             return OrderTurn::Stop(reason);
         }
+        let paced_to = self.paced_to.max(now) + limit.gap_ms;
         if own.at_once > 0 {
             own.at_once -= 1;
-            return OrderTurn::Go;
-        }
-        let paced_to = self.paced_to.max(now) + limit.gap_ms;
-        let turn = paced_to - (f64::from(limit.free) + 1.) * limit.gap_ms;
-        if turn >= now + 1. {
-            return OrderTurn::Wait(turn - now);
+        } else {
+            let free = limit.free + if own.rests { 0 } else { limit.market };
+            let turn = paced_to - (f64::from(free) + 1.) * limit.gap_ms;
+            if turn >= now + 1. {
+                return OrderTurn::Wait(turn - now);
+            }
+            own.spaced = true;
         }
         self.paced_to = paced_to;
         OrderTurn::Go
@@ -162,7 +186,8 @@ impl OrderPace {
     /// Whether `command` is a spaced placement of several orders, which others must not wait for.
     pub(crate) fn is_ladder(&self, command: CommandId) -> bool {
         self.limit.is_some()
-            && (self.commands.iter()).any(|held| held.command == command && held.ladder)
+            && (self.commands.iter())
+                .any(|held| held.command == command && held.several && held.rests)
     }
 
     /// Why `command` may send nothing more, without taking its turn.
@@ -179,8 +204,9 @@ impl OrderPace {
         }
     }
 
-    /// Stops the placements a cancel of `symbol` (empty: every symbol) covers and names the live
-    /// ones. One order with its stop and target runs on: a market close must still go out.
+    /// Stops the placements a cancel of `symbol` (empty: every symbol) covers and names those it
+    /// must wait for: spaced ones with an order that may have been sent. Market orders run on, as
+    /// a close must still go out, and so do one order's stop and target.
     pub(crate) fn stop_covered(
         &mut self,
         symbol: &str,
@@ -190,11 +216,11 @@ impl OrderPace {
             return Vec::new();
         }
         (self.commands.iter_mut())
-            .filter(|held| held.ladder && live(held.command))
+            .filter(|held| held.rests && live(held.command))
             .filter(|held| symbol.is_empty() || held.symbols.iter().any(|own| own == symbol))
-            .map(|held| {
+            .filter_map(|held| {
                 held.stopped = true;
-                held.command
+                held.spaced.then_some(held.command)
             })
             .collect()
     }
@@ -319,13 +345,104 @@ mod tests {
         pace.note(3, &limits(1), None, |_| true);
         let closes = orders(OrderType::Market, &["A", "A"]);
         pace.note(4, &closes, None, |_| true);
-        assert_eq!(pace.stop_covered("A", |_| true), [1]);
+        assert!(
+            pace.stop_covered("A", |_| true).is_empty(),
+            "nothing of it was sent, so there is nothing to wait for"
+        );
         assert_eq!(pace.take_turn(1, 0.), OrderTurn::Stop(CANCELLED));
         assert_eq!(pace.take_turn(2, 0.), OrderTurn::Go);
         assert_eq!(pace.stop_covered("", |id| id != 1), [2]);
-        assert_eq!(pace.take_turn(3, 0.), OrderTurn::Go);
+        assert_eq!(pace.take_turn(4, 0.), OrderTurn::Go, "a close runs on");
+        assert!((0..3).all(|_| pace.take_turn(3, 0.) == OrderTurn::Go));
+        assert_eq!(
+            pace.take_turn(3, 0.),
+            OrderTurn::Stop(CANCELLED),
+            "one order's further lots"
+        );
         pace.limit = None;
         assert!(pace.stop_covered("", |_| true).is_empty());
+    }
+
+    /// Sends `ladder` as fast as it may from 0 and `close` from `at`, both until `until`, and
+    /// returns when each order went and the longest the close waited for one.
+    fn both(
+        limit: OrderLimit,
+        close: Vec<PlaceOrderOpts>,
+        at: f64,
+        until: f64,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let mut pace = paced(limit);
+        pace.note(1, &limits(1_000), None, |_| true);
+        let (mut ladder, mut closes) = (Vec::new(), Vec::new());
+        for now in (0..until as u32).map(f64::from) {
+            while pace.take_turn(1, now) == OrderTurn::Go {
+                ladder.push(now);
+            }
+            if now == at {
+                pace.note(2, &close, None, |_| true);
+            }
+            while now >= at && pace.take_turn(2, now) == OrderTurn::Go {
+                closes.push(now);
+            }
+        }
+        (ladder, closes)
+    }
+
+    #[test]
+    fn a_close_never_waits_behind_a_ladder() {
+        for limit in [
+            OrderLimit::per(5, 5_000),
+            OrderLimit::per(10, 1_000),
+            OrderLimit::per(100, 10_000),
+            OrderLimit::per(300, 10_000),
+            OrderLimit::counter(60, 1.),
+        ] {
+            let at = (limit.gap_ms * 20.).ceil();
+            let until = at + limit.gap_ms * 60.;
+            for (close, at_once) in [
+                (orders(OrderType::Market, &["A", "B"]), limit.market),
+                (orders(OrderType::Market, &["A"]), ONE_ORDER_REQUESTS),
+            ] {
+                let (ladder, closes) = both(limit, close, at, until);
+                let first = closes.iter().take_while(|sent| **sent == at).count();
+                assert!(first >= at_once as usize, "{limit:?}: {closes:?}");
+                let waits = ladder.iter().filter(|sent| **sent > at).count();
+                assert_eq!(waits, 0, "the ladder waits for the close: {limit:?}");
+                for pair in closes[first..].windows(2) {
+                    assert!(pair[1] - pair[0] <= limit.gap_ms + 1., "at the full rate");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_ladder_and_a_close_together_stay_inside_the_limit() {
+        for (orders_in, window) in [(10, 1_000), (100, 10_000), (300, 10_000), (500, 60_000)] {
+            let limit = OrderLimit::per(orders_in, window);
+            for close in [&["A", "B"][..], &["A"]] {
+                let close = orders(OrderType::Market, close);
+                let (mut all, closes) = both(limit, close, 5_000., f64::from(window) * 3.);
+                all.extend(closes);
+                all.sort_by(f64::total_cmp);
+                let most = (all.iter().enumerate())
+                    .map(|(first, start)| {
+                        all[first..].partition_point(|at| *at < start + f64::from(window))
+                    })
+                    .max();
+                assert!(most <= Some(orders_in as usize), "{most:?} of {orders_in}");
+            }
+        }
+        let close = orders(OrderType::Market, &["A"]);
+        let (ladder, closes) = both(OrderLimit::counter(60, 1.), close, 5_000., 120_000.);
+        let mut all = [ladder, closes].concat();
+        all.sort_by(f64::total_cmp);
+        let mut count: f64 = 0.;
+        let mut last = 0.;
+        for at in all {
+            count = (count - (at - last) / 1_000.).max(0.) + 1.;
+            last = at;
+            assert!(count < 60., "{count}");
+        }
     }
 
     #[test]

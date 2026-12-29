@@ -962,19 +962,19 @@ fn a_long_scaled_order_stays_inside_the_order_limit() {
     }
 }
 
-const TURN_MS: f64 = 1_700.;
 /// Nonces are shared by key across this process, so each run signs with its own.
 fn long_ladder(
     key: &str,
     legs: usize,
     commands: Vec<(usize, Command)>,
+    between: bool,
 ) -> safe_cex_engine::test_support::Interrupted {
     let mut h = Harness::seeded(Harness::booted_as(WALLET, signer_from(key)));
     let order = opts(serde_json::json!({
         "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900.5,
     }));
     let orders = vec![order; legs];
-    safe_cex_engine::test_support::interrupted(&mut h.e, NOW, orders, commands, |r, n| {
+    safe_cex_engine::test_support::interrupted(&mut h.e, NOW, orders, commands, between, |r, n| {
         match r.url.rsplit('/').next().unwrap() {
             "order" => Some(PLACED.replace("o-7", &format!("o-{n}"))),
             "replace" => Some(PLACED.replace("o-7", "r-1")),
@@ -988,26 +988,24 @@ use safe_cex_engine::test_support::LADDER;
 
 /// TEAL-1219: a cancel that covers a long scaled order ends it, and does not wait for it.
 #[test]
-fn a_cancel_ends_a_long_scaled_order_within_a_turn() {
-    for (key, cancel) in [
-        (
-            "a1",
-            Command::CancelOrders {
-                command: 2,
-                ids: vec!["o-3".into()],
-            },
-        ),
-        (
-            "a2",
-            Command::CancelSymbolOrders {
-                command: 2,
-                symbol: "ETHUSDC".into(),
-            },
-        ),
+fn a_cancel_ends_a_long_scaled_order_at_once() {
+    let by_id = Command::CancelOrders {
+        command: 2,
+        ids: vec!["o-3".into()],
+    };
+    let symbol = Command::CancelSymbolOrders {
+        command: 2,
+        symbol: "ETHUSDC".into(),
+    };
+    for (key, cancel, between) in [
+        ("a1", by_id.clone(), false),
+        ("a2", symbol.clone(), false),
+        ("a5", by_id, true),
+        ("a6", symbol, true),
     ] {
-        let run = long_ladder(key, 100, vec![(20, cancel)]);
+        let run = long_ladder(key, 100, vec![(20, cancel)], between);
         assert_eq!(run.count("/private/order"), 20, "{:?}", run.ended);
-        assert!(run.at("/private/cancel") - run.sent[19].0 <= TURN_MS);
+        run.follows_at_once(20, "/private/cancel");
         let (placed, words) = run.stopped(LADDER);
         assert_eq!(placed, 20);
         assert!(
@@ -1020,19 +1018,41 @@ fn a_cancel_ends_a_long_scaled_order_within_a_turn() {
     }
 }
 
+/// TEAL-1219: closing positions never waits behind a long scaled order, which goes on after it.
+#[test]
+fn a_close_goes_ahead_of_a_long_scaled_order() {
+    for (key, between) in [("a8", false), ("a9", true)] {
+        let close = Command::PlaceOrders {
+            command: 2,
+            orders: vec![
+                opts(serde_json::json!({
+                    "symbol":"ETHUSDC","type":"market","side":"sell","amount":0.5,
+                }));
+                2
+            ],
+        };
+        let run = long_ladder(key, 100, vec![(20, close)], between);
+        run.close_goes_first(20, "\"order_type\":\"market\"");
+        run.succeeded(2);
+        run.succeeded(LADDER);
+    }
+}
+
 #[test]
 fn an_unrelated_amend_runs_between_two_legs() {
-    let amend = Command::AmendOrder {
-        command: 2,
-        id: "o-1".into(),
-        price: Some(2_901.),
-        amount: None,
-    };
-    let run = long_ladder("a3", 100, vec![(20, amend)]);
-    assert!(run.at("/private/replace") - run.sent[19].0 <= TURN_MS);
-    run.succeeded(2);
-    assert_eq!(run.count("/private/order"), 100);
-    run.succeeded(LADDER);
+    for (key, between) in [("a3", false), ("a7", true)] {
+        let amend = Command::AmendOrder {
+            command: 2,
+            id: "o-1".into(),
+            price: Some(2_901.),
+            amount: None,
+        };
+        let run = long_ladder(key, 100, vec![(20, amend)], between);
+        run.follows_at_once(20, "/private/replace");
+        run.succeeded(2);
+        assert_eq!(run.count("/private/order"), 100);
+        run.succeeded(LADDER);
+    }
 }
 
 #[test]
@@ -1046,7 +1066,7 @@ fn a_placement_queued_past_its_deadline_is_never_sent() {
             2
         ],
     };
-    let run = long_ladder("a4", 100, vec![(1, second)]);
+    let run = long_ladder("a4", 100, vec![(1, second)], false);
     assert!(run.result(LADDER).is_ok());
     assert_eq!(run.count("/private/order"), 100);
     let refused = run.result(2).as_ref().unwrap_err();

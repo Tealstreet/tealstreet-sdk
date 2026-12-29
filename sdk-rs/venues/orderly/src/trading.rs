@@ -145,6 +145,8 @@ pub struct Trading {
     deferred: Option<safe_cex_engine::TimerId>,
     /// The next order of a long placement waits for its turn (`order_limit`).
     turn: Option<safe_cex_engine::TimerId>,
+    /// The placement `turn` belongs to.
+    turn_of: Option<CommandId>,
 }
 fn mode(m: MarginType) -> &'static str {
     if m == MarginType::Isolated {
@@ -1286,8 +1288,9 @@ impl Orderly {
         if !job.steps.is_empty() {
             match cx.order_turn(job.command) {
                 OrderTurn::Go => {}
-                OrderTurn::Wait(ms) => {
-                    self.trading.turn = Some(cx.set_timer(ms));
+                OrderTurn::Wait(timer) => {
+                    self.trading.turn = Some(timer);
+                    self.trading.turn_of = Some(job.command);
                     return;
                 }
                 OrderTurn::Stop(reason) => Self::stop_ladder(job, reason),
@@ -2027,7 +2030,10 @@ impl Orderly {
         if self.trading.turn == Some(timer) {
             self.trading.turn = None;
             // A command running between two orders goes on by its own answer.
-            if self.trading.active.as_ref().is_some_and(|job| job.ladder) {
+            let own = self.trading.turn_of.take();
+            if (self.trading.active.as_ref())
+                .is_some_and(|job| job.ladder || Some(job.command) == own)
+            {
                 self.trade_next(cx);
             }
             return true;

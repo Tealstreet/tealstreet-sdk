@@ -1059,6 +1059,20 @@ impl Interrupted {
         let ended = self.ended.iter().find(|(id, ..)| *id == command);
         &ended.unwrap_or_else(|| panic!("{command} never ended")).2
     }
+    /// Panics unless a request holding `part` followed the first `count` requests within 5 ms.
+    pub fn follows_at_once(&self, count: usize, part: &str) {
+        let waited = self.at(part) - self.sent[count - 1].0;
+        assert!((0. ..=5.).contains(&waited), "{part} waited {waited} ms");
+    }
+    /// Panics unless a close of two positions (requests holding `part`) that came after the first
+    /// `count` requests went at once, and no order of the ladder went between its two.
+    pub fn close_goes_first(&self, count: usize, part: &str) {
+        self.follows_at_once(count, part);
+        let holds = |sent: &(f64, String)| sent.1.contains(part);
+        let first = self.sent.iter().position(holds).unwrap();
+        assert_eq!(self.count(part), 2);
+        assert!(holds(&self.sent[first + 1]), "{:?}", self.sent[first + 1]);
+    }
     /// Panics with the reason unless `command` succeeded.
     pub fn succeeded(&self, command: crate::CommandId) {
         if let Err(error) = self.result(command) {
@@ -1074,13 +1088,15 @@ impl Interrupted {
 }
 
 /// Places `orders` as `LADDER` at `now` and gives the engine each of `commands` while the request
-/// that is its number is unanswered. Answers come 1 ms after a request, as `answer` gives them;
+/// that is its number is unanswered, or, `between` two orders, once it is answered and the next
+/// order waits for its turn. Answers come 1 ms after a request, as `answer` gives them;
 /// a request it gives nothing for is not counted and stays unanswered. Runs until all have ended.
 pub fn interrupted<V: Venue>(
     engine: &mut Engine<V>,
     mut now: f64,
     orders: Vec<crate::model::PlaceOrderOpts>,
     mut commands: Vec<(usize, Command)>,
+    between: bool,
     mut answer: impl FnMut(&HttpRequest, usize) -> Option<String>,
 ) -> Interrupted {
     let mut seen = Interrupted::default();
@@ -1128,9 +1144,10 @@ pub fn interrupted<V: Venue>(
         if open.is_empty() {
             return seen;
         }
-        if commands
-            .first()
-            .is_some_and(|(at, _)| *at <= seen.sent.len())
+        if !(between && !replies.is_empty())
+            && commands
+                .first()
+                .is_some_and(|(at, _)| *at <= seen.sent.len())
         {
             let (_, command) = commands.remove(0);
             engine.handle(now, Event::Command(command));
@@ -1161,7 +1178,7 @@ pub fn ladder<V: Venue>(
     orders: Vec<crate::model::PlaceOrderOpts>,
     answer: impl FnMut(&HttpRequest, usize) -> Option<String>,
 ) -> Ladder {
-    let mut seen = interrupted(engine, now, orders, Vec::new(), answer);
+    let mut seen = interrupted(engine, now, orders, Vec::new(), false, answer);
     assert!(seen.at_once <= 1, "one at a time");
     let (.., result) = seen.ended.pop().expect("the placement ended");
     let count = |ids: String| {

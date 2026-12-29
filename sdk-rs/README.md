@@ -402,16 +402,20 @@ its documented limit as one number and `engine/src/order_pace.rs` does the rest 
 two or more orders (TEAL-1219): `OrderLimit::per(orders, window_ms)` sends 12% at once and the rest at
 60% of the rate, `OrderLimit::counter(limit, per_second)` fits an exchange that counts orders up and
 drains the count. Single orders, amends, cancels and reads never wait, but one order split into more
-than three requests does from the fourth on (TEAL-1227). The wait comes before signing,
+than three requests does from the fourth on (TEAL-1227). A placement of market orders only goes ahead
+of every resting one: it may use 12% more at once, and the resting ones wait until that is paid back,
+so closing positions never waits behind a scaled order. The wait comes before signing,
 so a held order is not signed early. A venue that sends through `Cx::request` asks `Cx::order_turn`
-itself (Orderly, Kraken Spot). Do not add a second pace inside a venue, and do not read the account
+itself (Orderly, Kraken Spot) and gets the timer to wait for. Do not add a second pace inside a venue, and do not read the account
 after each leg: read once, after the last. `test_support::ladder` drives a long placement in tests;
 `prepared_actions` does not space orders. The TS reference's copy is `reference/ladderPace.ts`.
 
-A cancel of a whole symbol or account ends the spaced placements of several orders it covers: the
-engine marks them stopped, holds the cancel until the leg in flight is answered, then runs it, so it
-covers that leg too. Unsent legs are never sent ("Placed N of M orders. K weren’t sent because …").
-A placement of market orders only, or one order with its stop and target, runs on. A placement past
+A cancel of a whole symbol or account ends the spaced placements it covers: the engine marks them
+stopped, holds the cancel until the leg in flight is answered, then runs it, so it covers that leg
+too. With none in flight it runs at once: a leg waiting for its turn is woken to end
+(`wake_order_turns`), and a placement that has sent nothing is not waited for. Unsent legs are never sent ("Placed N of M orders. K weren’t sent because …").
+A placement of market orders only runs on, and so does one order with its stop and target, up to its
+third request. A placement past
 its caller's deadline stops the same way. Managed legs are refused at `prepare_http_signing`; a venue
 that asks `Cx::order_turn` gets `OrderTurn::Stop`. A venue that runs one job at a time (Kraken Spot,
 Orderly, Derive, Bitrue) must also let every other command run between two legs (`Cx::is_ladder`),

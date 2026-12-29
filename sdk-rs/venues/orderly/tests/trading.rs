@@ -2611,15 +2611,17 @@ fn a_long_scaled_order_stays_inside_the_order_limit() {
     }
 }
 
-const TURN_MS: f64 = 200.;
-fn long_ladder(commands: Vec<(usize, Command)>) -> safe_cex_engine::test_support::Interrupted {
+fn long_ladder(
+    commands: Vec<(usize, Command)>,
+    between: bool,
+) -> safe_cex_engine::test_support::Interrupted {
     let (mut e, _) = ready();
     let order: PlaceOrderOpts = serde_json::from_str(
         r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0.01,"price":50000}"#,
     )
     .unwrap();
     let orders = vec![order; 200];
-    safe_cex_engine::test_support::interrupted(&mut e, 2_000., orders, commands, |r, n| {
+    safe_cex_engine::test_support::interrupted(&mut e, 2_000., orders, commands, between, |r, n| {
         use safe_cex_engine::Method;
         let data = match r.method {
             Method::Post => format!(r#"{{"order_id":{}}}"#, n + 1),
@@ -2636,50 +2638,86 @@ const STOPPED: &str = "Placed 50 of 200 orders. 150 weren’t sent because you c
 
 /// TEAL-1219: a cancel that covers a long scaled order ends it, and does not wait for it.
 #[test]
-fn a_cancel_ends_a_long_scaled_order_within_a_turn() {
-    for cancel in [
-        Command::CancelOrders {
-            command: 2,
-            ids: vec!["3".into()],
-        },
-        Command::CancelSymbolOrders {
-            command: 2,
-            symbol: "BTCUSDC".into(),
-        },
-        // The nuke: every symbol.
-        Command::CancelSymbolOrders {
-            command: 2,
-            symbol: String::new(),
-        },
-    ] {
-        let run = long_ladder(vec![(50, cancel)]);
+fn a_cancel_ends_a_long_scaled_order_at_once() {
+    let by_id = Command::CancelOrders {
+        command: 2,
+        ids: vec!["3".into()],
+    };
+    let symbol = |symbol: &str| Command::CancelSymbolOrders {
+        command: 2,
+        symbol: symbol.into(),
+    };
+    // The last is the nuke: every symbol.
+    let cancels = [by_id, symbol("BTCUSDC"), symbol("")];
+    for (cancel, between) in (cancels.into_iter()).flat_map(|c| [(c.clone(), false), (c, true)]) {
+        let run = long_ladder(vec![(50, cancel)], between);
         assert_eq!(run.count("Post"), 50);
-        let sent = run.at("Delete");
-        assert!(sent > run.sent[49].0, "after the leg in flight is answered");
-        assert!(sent - run.sent[49].0 <= TURN_MS);
+        assert!(
+            run.at("Delete") > run.sent[49].0,
+            "after its last order is answered"
+        );
+        run.follows_at_once(50, "Delete");
         assert_eq!(run.stopped(LADDER), (50, STOPPED));
         run.succeeded(2);
     }
 }
 
+/// TEAL-1219: closing positions never waits behind a long scaled order, which goes on after it.
+#[test]
+fn a_close_goes_ahead_of_a_long_scaled_order() {
+    for between in [false, true] {
+        let close = Command::PlaceOrders {
+            command: 2,
+            orders: vec![
+                serde_json::from_str::<PlaceOrderOpts>(
+                    r#"{"symbol":"BTCUSDC","type":"market","side":"sell","amount":0.01}"#,
+                )
+                .unwrap();
+                2
+            ],
+        };
+        let run = long_ladder(vec![(50, close)], between);
+        run.close_goes_first(50, "MARKET");
+        run.succeeded(2);
+        run.succeeded(LADDER);
+    }
+}
+
+/// Twenty closes in one placement are spaced too, and go on by themselves.
+#[test]
+fn a_long_placement_of_market_orders_runs_to_its_end() {
+    let (mut e, _) = ready();
+    let order: PlaceOrderOpts =
+        serde_json::from_str(r#"{"symbol":"BTCUSDC","type":"market","side":"sell","amount":0.01}"#)
+            .unwrap();
+    let ladder = safe_cex_engine::test_support::ladder(&mut e, 2_000., vec![order; 20], |r, n| {
+        (r.url.ends_with("/v1/order"))
+            .then(|| format!(r#"{{"success":true,"data":{{"order_id":{}}}}}"#, n + 1))
+    });
+    assert_eq!(ladder.placed(), 20);
+    assert!(ladder.most_in(1_000.) <= 10, "{}", ladder.most_in(1_000.));
+}
+
 #[test]
 fn an_unrelated_amend_or_cancel_runs_between_two_legs() {
-    let amend = Command::AmendOrder {
-        command: 2,
-        id: "9007199254740993".into(),
-        price: Some(50_001.),
-        amount: None,
-    };
-    let cancel = Command::CancelOrders {
-        command: 3,
-        ids: vec!["9007199254740993".into()],
-    };
-    let run = long_ladder(vec![(50, amend), (60, cancel)]);
-    assert!(run.at("Put") - run.sent[49].0 <= TURN_MS);
-    assert!(run.at("Delete") - run.sent[59].0 <= TURN_MS);
-    assert!(run.result(2).is_ok() && run.result(3).is_ok());
-    assert_eq!(run.count("Post"), 200);
-    assert!(run.result(LADDER).is_ok());
+    for between in [false, true] {
+        let amend = Command::AmendOrder {
+            command: 2,
+            id: "9007199254740993".into(),
+            price: Some(50_001.),
+            amount: None,
+        };
+        let cancel = Command::CancelOrders {
+            command: 3,
+            ids: vec!["9007199254740993".into()],
+        };
+        let run = long_ladder(vec![(50, amend), (60, cancel)], between);
+        run.follows_at_once(50, "Put");
+        run.follows_at_once(60, "Delete");
+        assert!(run.result(2).is_ok() && run.result(3).is_ok());
+        assert_eq!(run.count("Post"), 200);
+        assert!(run.result(LADDER).is_ok());
+    }
 }
 
 /// A position's own stop names its group as parent (TEAL-936), and its edit is still checked: a

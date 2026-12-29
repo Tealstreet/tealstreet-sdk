@@ -3330,7 +3330,15 @@ impl<P> Cx<'_, P> {
     /// For a venue that sends `command`'s orders through `request`, which the engine cannot
     /// hold: whether the next one may go, waits, or is never sent.
     pub fn order_turn(&mut self, command: CommandId) -> crate::OrderTurn {
-        self.io.core.order_pace.take_turn(command, self.now)
+        match self.io.core.order_pace.take_turn(command, self.now) {
+            crate::OrderTurn::Go => crate::OrderTurn::Go,
+            crate::OrderTurn::Stop(reason) => crate::OrderTurn::Stop(reason),
+            crate::OrderTurn::Wait(ms) => {
+                let timer = self.set_timer(ms);
+                self.io.core.order_pace.turn = Some(timer);
+                crate::OrderTurn::Wait(timer)
+            }
+        }
     }
 
     /// Whether `command` is a spaced placement of several orders. A venue that runs one job at a
@@ -3348,6 +3356,7 @@ impl<P> Cx<'_, P> {
     /// The trader cancelled one of `command`'s orders: its unsent ones are never sent.
     pub fn stop_ladder(&mut self, command: CommandId) {
         self.io.core.order_pace.stop(command);
+        self.io.core.wake_order_turns(self.now);
     }
 
     /// When `command`'s caller stops waiting for it.
@@ -7736,7 +7745,7 @@ impl<V: Venue> Engine<V> {
 
     /// Ends the long placements a cancel-all covers and names those it must wait for.
     #[inline(never)]
-    fn stop_covered_ladders(&mut self, command: &Command) -> Option<Vec<CommandId>> {
+    fn stop_covered_ladders(&mut self, now: f64, command: &Command) -> Option<Vec<CommandId>> {
         let symbol = match command {
             Command::CancelSymbolOrders { symbol, .. } => symbol.as_str(),
             Command::Venue {
@@ -7746,6 +7755,8 @@ impl<V: Venue> Engine<V> {
             _ => return None,
         };
         let core = &mut self.io.core;
+        core.order_pace.limit?;
+        core.wake_order_turns(now);
         let waits = &core.command_waits;
         let behind = core
             .order_pace
@@ -7872,7 +7883,7 @@ impl<V: Venue> Engine<V> {
             return;
         }
         if let Event::Command(command) = &event
-            && let Some(behind) = self.stop_covered_ladders(command)
+            && let Some(behind) = self.stop_covered_ladders(now, command)
         {
             let Event::Command(command) = event else {
                 unreachable!()

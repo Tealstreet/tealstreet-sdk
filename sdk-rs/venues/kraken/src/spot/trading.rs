@@ -16,8 +16,6 @@ pub enum Step {
     Place {
         params: Vec<(&'static str, String)>,
         receipt: OrderIdentityReceipt,
-        /// The stop-loss or take-profit of the entry sent before it.
-        leg: bool,
     },
     Amend {
         id: String,
@@ -69,17 +67,11 @@ struct Job {
     telemetry_status: Option<u16>,
 }
 impl Job {
-    /// The unsent stop and target of the last entry sent.
-    fn legs(&self) -> usize {
-        let is_leg = |step: &&Step| matches!(step, Step::Place { leg: true, .. });
-        self.steps.iter().take_while(is_leg).count()
-    }
-    /// Never sends the steps after the next `keep`.
-    fn stop(&mut self, keep: usize, reason: &'static str) {
-        if self.steps.len() > keep {
-            let before = self.unsent.map_or(0, |(unsent, _)| unsent);
-            self.unsent = Some((before + self.steps.len() - keep, reason));
-            self.steps.truncate(keep);
+    /// Never sends the steps left.
+    fn stop(&mut self, reason: &'static str) {
+        if !self.steps.is_empty() {
+            self.unsent = Some((self.steps.len(), reason));
+            self.steps.clear();
         }
     }
 }
@@ -183,7 +175,6 @@ impl KrakenSpot {
                 kind: OrderIdentityKind::ClientOrderId,
                 identity: client_id,
             },
-            leg: false,
         })
     }
     fn prepare_batch(
@@ -347,15 +338,11 @@ impl KrakenSpot {
         if !job.steps.is_empty() {
             match cx.order_turn(job.command) {
                 OrderTurn::Go => {}
-                OrderTurn::Wait(ms) => {
-                    self.trading.turn = Some(cx.set_timer(ms));
+                OrderTurn::Wait(timer) => {
+                    self.trading.turn = Some(timer);
                     return;
                 }
-                OrderTurn::Stop(reason) => {
-                    // Out of time, the last entry's stop and target still go: it may have filled.
-                    let late = job.deadline.is_some_and(|at| cx.now >= at);
-                    job.stop(if late { job.legs() } else { 0 }, reason);
-                }
+                OrderTurn::Stop(reason) => job.stop(reason),
             }
         }
         let Some(mut step) = job.steps.pop_front() else {
@@ -516,8 +503,7 @@ impl KrakenSpot {
         }
         gone
     }
-    /// A cancel of one of a long placement's orders ends it. The stop and target of an entry
-    /// that stays go out first.
+    /// A cancel of one of a long placement's orders ends it.
     fn stop_cancelled_ladder(&mut self, ids: &[&String]) {
         let mut jobs = [&mut self.trading.active, &mut self.trading.paused].into_iter();
         let Some(job) = jobs
@@ -526,10 +512,7 @@ impl KrakenSpot {
         else {
             return;
         };
-        let entry_goes =
-            !self.trading.waiting && job.ids.last().is_some_and(|id| ids.contains(&id));
-        let keep = if entry_goes { 0 } else { job.legs() };
-        job.stop(keep, "you cancelled the orders");
+        job.stop("you cancelled the orders");
     }
     pub(super) fn trade_failed(&mut self, cx: &mut Cx<'_, Pending>, mut error: VenueError) {
         self.trading.waiting = false;

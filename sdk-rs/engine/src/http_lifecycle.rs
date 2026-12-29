@@ -3597,6 +3597,18 @@ impl crate::engine::IoCore {
         Ok(())
     }
 
+    /// Asks at once for every order waiting for its turn, so a stopped placement ends now rather
+    /// than when its next order was due. The others wait again.
+    #[inline(never)]
+    pub(crate) fn wake_order_turns(&mut self, now: f64) {
+        let held = (self.managed_http.values())
+            .filter(|managed| managed.waiting_route.is_some())
+            .map(|managed| managed.timer);
+        for timer in held.chain(self.order_pace.turn.take()) {
+            self.actions.push(Action::SetTimer { timer, at_ms: now });
+        }
+    }
+
     #[inline(never)]
     fn prepare_http_signing(
         &mut self,

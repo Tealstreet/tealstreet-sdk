@@ -2112,7 +2112,8 @@ impl Bitrue {
     ) {
         let ladder = self.is_active_ladder(request.command);
         self.on_lane(ladder, |bitrue| {
-            bitrue.lane_trade_response(cx, request, response)
+            bitrue.lane_trade_response(cx, request, response);
+            bitrue.refuse_stopped(cx);
         })
     }
     fn lane_trade_response(

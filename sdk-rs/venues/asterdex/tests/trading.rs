@@ -2121,46 +2121,81 @@ fn a_long_scaled_order_stays_inside_the_order_limit() {
     }
 }
 
-/// TEAL-1219: a symbol's cancel ends a long scaled order, and only its leg in flight goes first.
-#[test]
-fn a_symbol_cancel_ends_a_long_scaled_order_within_a_turn() {
-    use safe_cex_engine::test_support::{LADDER, interrupted};
+use safe_cex_engine::test_support::{LADDER, interrupted};
+fn interrupted_ladder(
+    command: safe_cex_engine::Command,
+    between: bool,
+) -> safe_cex_engine::test_support::Interrupted {
     let mut h = Harness::new();
     let orders = vec![serde_json::from_value(limit()).unwrap(); 200];
-    let cancel = safe_cex_engine::Command::CancelSymbolOrders {
-        command: 2,
-        symbol: "BTCUSDT".into(),
-    };
     let mut clock = 1_000.;
-    let run = interrupted(&mut h.engine, 1_000., orders, vec![(50, cancel)], |r, n| {
-        if let Some((_, rest)) = r.url.split_once("timestamp=") {
-            clock = rest.split('&').next().unwrap().parse().unwrap();
-        }
-        // The refused leg makes the venue read the clock again before it signs the cancel.
-        if r.url.ends_with("/time") {
-            return Some(format!(r#"{{"serverTime":{clock}}}"#));
-        }
-        if r.method == safe_cex_engine::Method::Delete {
-            return Some(if r.url.contains("allOpenOrders") {
-                r#"{"code":"200","msg":"The operation of cancel all open order is done."}"#.into()
-            } else {
-                r#"{"orderId":1,"status":"CANCELED"}"#.into()
-            });
-        }
-        (r.url.contains("/fapi/v1/order?")).then(|| format!(r#"{{"orderId":{}}}"#, n + 1))
-    });
-    let (placed, words) = run.stopped(LADDER);
-    // One of the first 50 requests is a clock read.
-    assert_eq!(placed, 49, "{words}");
-    assert!(
-        words.contains("weren’t sent because you cancelled the orders"),
-        "{words}"
-    );
-    let outcome = run.result(LADDER).as_ref().unwrap_err().outcome;
-    assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
-    assert_eq!(run.count("Post"), 49);
-    let cancelled = run.at("Delete");
-    let waited = cancelled - run.sent[49].0;
-    assert!(waited > 0. && waited <= 100., "{waited}");
-    run.succeeded(2);
+    interrupted(
+        &mut h.engine,
+        1_000.,
+        orders,
+        vec![(50, command)],
+        between,
+        |r, n| {
+            if let Some((_, rest)) = r.url.split_once("timestamp=") {
+                clock = rest.split('&').next().unwrap().parse().unwrap();
+            }
+            // The refused leg makes the venue read the clock again before it signs the cancel.
+            if r.url.ends_with("/time") {
+                return Some(format!(r#"{{"serverTime":{clock}}}"#));
+            }
+            if r.method == safe_cex_engine::Method::Delete {
+                return Some(if r.url.contains("allOpenOrders") {
+                    r#"{"code":"200","msg":"The operation of cancel all open order is done."}"#
+                        .into()
+                } else {
+                    r#"{"orderId":1,"status":"CANCELED"}"#.into()
+                });
+            }
+            (r.url.contains("/fapi/v1/order?")).then(|| format!(r#"{{"orderId":{}}}"#, n + 1))
+        },
+    )
+}
+
+/// TEAL-1219: a symbol's cancel ends a long scaled order at once; only its leg in flight goes first.
+#[test]
+fn a_symbol_cancel_ends_a_long_scaled_order_at_once() {
+    for between in [false, true] {
+        let cancel = safe_cex_engine::Command::CancelSymbolOrders {
+            command: 2,
+            symbol: "BTCUSDT".into(),
+        };
+        let run = interrupted_ladder(cancel, between);
+        let (placed, words) = run.stopped(LADDER);
+        assert_eq!(placed, 49, "{words}");
+        assert!(
+            words.contains("weren’t sent because you cancelled the orders"),
+            "{words}"
+        );
+        let outcome = run.result(LADDER).as_ref().unwrap_err().outcome;
+        assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
+        assert_eq!(run.count("Post"), 49);
+        run.follows_at_once(50, "Delete");
+        run.succeeded(2);
+    }
+}
+
+/// TEAL-1219: closing positions never waits behind a long scaled order, which goes on after it.
+#[test]
+fn a_close_goes_ahead_of_a_long_scaled_order() {
+    for between in [false, true] {
+        let close = safe_cex_engine::Command::PlaceOrders {
+            command: 2,
+            orders: vec![
+                serde_json::from_value(
+                    json!({"symbol":"BTCUSDT","type":"market","side":"sell","amount":1}),
+                )
+                .unwrap();
+                2
+            ],
+        };
+        let run = interrupted_ladder(close, between);
+        run.close_goes_first(50, "type=MARKET");
+        run.succeeded(2);
+        run.succeeded(LADDER);
+    }
 }
