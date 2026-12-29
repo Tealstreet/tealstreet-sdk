@@ -740,7 +740,11 @@ in tealstreet-next, sections 8 to 10). What is easy to break:
 - **Clients restore from the last `activeGrids` frame**, so it is flushed before the engine ends.
   `Grids::publish` also runs on the recount, since a grid can pause with no feed change.
 - **Each pause has its own notification key.** A grid can pause many times under one id.
-- **DELEGATED sessions refuse every `grid:*` op** until the typed v1 actions exist (step 5).
+- **Grids are closed to clients**: every `grid:*` op but `grid:stop` is refused as it arrives, in
+  both modes (`GRIDS_OPEN` in `algos.rs`), not when it is handled, as the account can go from
+  COSIGNED to DELEGATED while it waits. `TEALSTREET_GRID_STARTS` is the operator's switch for
+  starts and does not cover a restore. DELEGATED sessions keep refusing them until the typed v1
+  actions exist (step 5).
 
 Not modelled: Hyperliquid's margin tiers for very large positions. Maintenance is taken as half the
 initial margin at the market's highest leverage.
