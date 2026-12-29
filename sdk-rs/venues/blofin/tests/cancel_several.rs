@@ -345,7 +345,9 @@ fn a_pause_separates_two_kinds_of_cancel() {
 }
 
 /// BloFin refused to take one leg off its order, so the whole order's cancel went out. Whatever
-/// comes back for that one, or nothing, the leg may be gone and is never told as not sent.
+/// comes back for that one, or nothing, the leg may be gone and is never told as not sent. The
+/// other leg is not placed again, since it may still be there. Beside another order the pair is
+/// cancelled straight away, without trying to take the leg off first.
 #[test]
 fn a_fallback_cancel_without_a_clear_answer_leaves_its_leg_unknown() {
     let pair = json!({"arg": {"channel": "orders-algo"}, "data": [{
@@ -359,7 +361,10 @@ fn a_fallback_cancel_without_a_clear_answer_leaves_its_leg_unknown() {
         (Some(200), r#"{"code":"0","data":[]}"#),
         (None, ""),
     ] {
-        for ids in [&["91__take_profit"][..], &["91__take_profit", "12"]] {
+        for (ids, removals) in [
+            (&["91__take_profit"][..], 1),
+            (&["91__take_profit", "12"], 0),
+        ] {
             let mut h = Harness::new();
             h.open_private();
             h.seed();
@@ -372,24 +377,30 @@ fn a_fallback_cancel_without_a_clear_answer_leaves_its_leg_unknown() {
             .to_string());
             h.pending.clear();
             cancel(&mut h, ids);
-            let mut fallback = 0;
+            let (mut removed, mut fallback) = (0, 0);
             for _ in 0..40 {
                 h.collect();
-                if !h.failures.is_empty() {
-                    break;
-                }
-                let Some(at) = h.pending.iter().position(|r| r.url.contains("/trade/")) else {
+                let Some(at) = h
+                    .pending
+                    .iter()
+                    .position(|r| r.method == Method::Post || r.url.contains("/order-detail"))
+                else {
                     advance(&mut h, 1000.);
                     continue;
                 };
                 let request = h.pending.remove(at);
                 let (status, body) = if request.url.contains("amend-tpsl") {
+                    removed += 1;
                     let refused = r#"{"code":"102014","msg":"amend refused","data":null}"#;
                     (Some(200), refused)
                 } else if request.url.contains("cancel-tpsl") {
                     fallback += 1;
                     (status, body)
+                } else if request.url.contains("/order-detail") {
+                    let ended = r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","orderType":"limit","side":"buy","size":"10","filledSize":"0","price":"60000","state":"canceled"}}"#;
+                    (Some(200), ended)
                 } else {
+                    assert!(request.url.contains("cancel-batch"), "{}", request.url);
                     let done = r#"{"code":"0","data":[{"orderId":"12","code":"0","msg":""}]}"#;
                     (Some(200), done)
                 };
@@ -410,8 +421,14 @@ fn a_fallback_cancel_without_a_clear_answer_leaves_its_leg_unknown() {
                 };
                 h.handle(h.now, event);
             }
-            assert_eq!(fallback, 1, "{status:?} {body}: sent once");
-            let error = h.failures.last().expect("a failure");
+            assert_eq!(
+                (removed, fallback),
+                (removals, 1),
+                "{status:?} {body}: sent once"
+            );
+            let [error] = h.failures.as_slice() else {
+                panic!("one failure: {:?}", h.failures)
+            };
             assert_eq!(error.outcome, Some(Outcome::Unknown), "{status:?} {body}");
             assert_eq!(statuses(error)[0], "unknown", "{status:?} {body}");
         }
