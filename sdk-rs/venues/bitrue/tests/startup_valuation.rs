@@ -156,6 +156,8 @@ fn owned_position_on_uncatalogued_contract_is_skipped_and_the_snapshot_commits()
     h.reply("/account", &body);
     let store = h.engine.store();
     assert!(store.loaded().positions && store.loaded().balance);
+    assert_eq!(store.positions_complete_except().join(","), "E-GONE-USDT");
+    assert!(store.positions_complete_for("E-BTC-USDT") && !store.positions_complete());
     assert_eq!(store.positions().len(), 1);
     assert_eq!(store.positions()[0].symbol, "E-BTC-USDT");
     assert_eq!(store.balance().total, 1000.0);

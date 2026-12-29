@@ -16,6 +16,7 @@ use safe_cex_engine::url::encode;
 use safe_cex_engine::{CommandId, Cx, Method, Query, Response, TimerId, num};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 const PAGE: usize = 100;
@@ -32,6 +33,8 @@ const PAGE_PACING_MS: f64 = 100.0;
 /// fills-history allows 10 requests per 2 s per user; fills allows 60.
 const FILLS_ARCHIVE_PACING_MS: f64 = 250.0;
 const LEG_TIMEOUT_MS: f64 = 20_000.0;
+/// The wait before a page that got no usable answer is asked for once more.
+const RETRY_MS: f64 = 1_000.0;
 
 #[derive(Default)]
 pub struct HistoryState {
@@ -57,6 +60,8 @@ pub struct Request {
     /// A window with no limit: fills page through it by bill id, nothing truncates.
     open_window: bool,
     pages: usize,
+    /// The read's one repeat of an unanswered page is spent.
+    retried: bool,
     rows_seen: usize,
     /// Rows committed before the page in flight; a failed page rolls back to it.
     accepted: usize,
@@ -197,6 +202,7 @@ struct Trade {
 #[serde(rename_all = "camelCase", default)]
 struct FillRow<'a> {
     inst_id: &'a str,
+    inst_type: &'a str,
     trade_id: &'a str,
     bill_id: &'a str,
     ord_id: &'a str,
@@ -225,6 +231,8 @@ struct FillRow<'a> {
 #[serde(rename_all = "camelCase", default)]
 struct OrderRow<'a> {
     inst_id: &'a str,
+    td_mode: &'a str,
+    tgt_ccy: &'a str,
     ord_id: &'a str,
     side: &'a str,
     ord_type: &'a str,
@@ -335,6 +343,16 @@ fn numeric_id(value: &str) -> &str {
 fn id_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let (a, b) = (numeric_id(a), numeric_id(b));
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+/// OKX, or the edge in front of it, gave no answer that can be read.
+pub(crate) fn unusable(status: u16) -> safe_cex_engine::VenueError {
+    safe_cex_engine::VenueError::new(if status >= 500 {
+        format!("OKX is unavailable right now (HTTP {status})")
+    } else {
+        format!("OKX’s reply couldn’t be read (HTTP {status})")
+    })
+    .kind(safe_cex_engine::ErrorKind::VenueUnavailable)
 }
 
 impl Request {
@@ -463,7 +481,9 @@ impl Okx {
         }
         let public = matches!(query, Query::PublicTrades { .. });
         let keyless = self.credentials.is_none() && !public;
-        let empty_fills = matches!(&query, Query::Fills { symbol: None, .. });
+        // Swaps keep the TypeScript reader's symbol-scoped fills. Spot has no income ledger
+        // to name the traded symbols, so its account-wide read must reach the venue.
+        let empty_fills = !self.is_spot() && matches!(&query, Query::Fills { symbol: None, .. });
         let open_window = matches!(
             &query,
             Query::Fills {
@@ -606,7 +626,9 @@ impl Okx {
         }
         let inst_type = instrument
             .as_deref()
-            .map_or("SWAP", |id| self.instrument_type(id));
+            .map_or(self.instrument_types()[0].as_str(), |id| {
+                self.instrument_type(id)
+            });
         let next_type = self.options.eea && instrument.is_none();
         let completion = match ReadCompletion::from_context(cx, command, root.clone()) {
             Ok(completion) => completion,
@@ -640,6 +662,7 @@ impl Okx {
                 open_window: open_window && matches!(rows, Rows::Fills(_)),
                 rows,
                 pages: 0,
+                retried: false,
                 rows_seen: 0,
                 accepted: 0,
                 count: 0,
@@ -754,7 +777,7 @@ impl Okx {
             endpoint: "/api/v5/trade/order",
             symbol: Some(symbol),
             instrument: Some(instrument),
-            inst_type: "SWAP",
+            inst_type: self.instrument_types()[0].as_str(),
             next_type: false,
             archive_orders: false,
             order_id: None,
@@ -763,6 +786,7 @@ impl Okx {
             to: None,
             limit: 1,
             pages: 0,
+            retried: false,
             rows_seen: 0,
             accepted: 0,
             count: 0,
@@ -814,7 +838,8 @@ impl Okx {
             }
             let row: crate::wire::OrderRow<'_> = serde_json::from_str(rows[0].get())
                 .map_err(|e| format!("Malformed OKX lookup row: {e}"))?;
-            if Some(row.inst_id) != r.instrument.as_deref()
+            if !self.cash_order(row.td_mode)
+                || Some(row.inst_id) != r.instrument.as_deref()
                 || Some(row.cl_ord_id) != r.lookup.as_deref()
             {
                 return Err("OKX lookup identity mismatch".into());
@@ -836,7 +861,7 @@ impl Okx {
             if row.ord_id.is_empty()
                 || !matches!(row.side, "buy" | "sell")
                 || amount <= 0.0
-                || filled_native > amount
+                || (filled_native > amount && !(self.is_spot() && row.tgt_ccy == "quote_ccy"))
             {
                 return Err("Invalid OKX lookup order".into());
             }
@@ -867,6 +892,11 @@ impl Okx {
                 0.0
             } else {
                 parse(reference_text)?
+            };
+            let amount = if self.is_spot() {
+                crate::spot::order_size(amount, filled_native, row.tgt_ccy, reference)
+            } else {
+                amount
             };
             let filled = self.contracts_to_base(cx, market, filled_native, reference);
             let remaining_native = (amount - filled_native).max(0.0);
@@ -981,12 +1011,28 @@ impl Okx {
                     return;
                 };
                 r.cursor(row.bill_id);
-                let Some(m) = cx
+                if self.is_spot() && !matches!(row.inst_type, "" | "SPOT") {
+                    return;
+                }
+                let market = cx
                     .store
                     .market_by_id(row.inst_id)
-                    .or_else(|| r.symbol.as_ref().and_then(|symbol| cx.store.market(symbol)))
-                else {
-                    return;
+                    .or_else(|| r.symbol.as_ref().and_then(|symbol| cx.store.market(symbol)));
+                // A delisted Spot pair needs no contract data: its fill sizes are base units.
+                let symbol = match market {
+                    Some(market) => market.symbol.clone(),
+                    None if self.is_spot() && !row.inst_id.is_empty() => {
+                        crate::spot::symbol(row.inst_id)
+                    }
+                    None => {
+                        if self.is_spot() {
+                            r.completion.incomplete(
+                                safe_cex_engine::history::IncompleteReason::CoverageGap,
+                                "OKX fill history has a fill without an instrument",
+                            );
+                        }
+                        return;
+                    }
                 };
                 let order_id = first(&[row.ord_id, row.order_id]);
                 let (Some(price), Some(size), Some(time)) = (
@@ -1001,7 +1047,7 @@ impl Okx {
                 } else {
                     time * 1000.0
                 };
-                if r.symbol.as_deref() != Some(m.symbol.as_str())
+                if r.symbol.as_deref().is_some_and(|wanted| wanted != symbol)
                     || !matches!(row.side, "buy" | "sell")
                     || !r.within(time_ms)
                     || r.order_id
@@ -1010,24 +1056,28 @@ impl Okx {
                 {
                     return;
                 }
-                let qty = self.contracts_to_base(cx, m, size, price);
+                let qty = market.map_or(size, |m| self.contracts_to_base(cx, m, size, price));
                 if !qty.is_finite() || qty <= 0.0 {
                     return;
                 }
                 let id = text(row.trade_id).or_else(|| text(row.bill_id));
                 let timestamp = fill_seconds(time);
-                let key = id.as_ref().map(|id| format!("id:{id}")).unwrap_or_else(|| {
-                    // Keep the existing fallback identity at whole-second precision.
-                    let identity_timestamp = timestamp.floor();
-                    format!(
-                        "{}:{identity_timestamp}:{price}:{qty}:{}",
-                        order_id, row.side
-                    )
-                });
+                // OKX trade IDs are unique per instrument, and a Spot read spans instruments.
+                let key = id
+                    .as_ref()
+                    .map(|id| format!("id:{}:{id}", row.inst_id))
+                    .unwrap_or_else(|| {
+                        // Keep the existing fallback identity at whole-second precision.
+                        let identity_timestamp = timestamp.floor();
+                        format!(
+                            "{}:{}:{identity_timestamp}:{price}:{qty}:{}",
+                            row.inst_id, order_id, row.side
+                        )
+                    });
                 let execution = Execution {
                     id,
                     timestamp,
-                    symbol: m.symbol.clone(),
+                    symbol,
                     order_id: text(order_id),
                     price,
                     qty,
@@ -1052,6 +1102,9 @@ impl Okx {
                     return;
                 };
                 r.cursor(row.ord_id);
+                if !self.cash_order(row.td_mode) {
+                    return;
+                }
                 let Some(time) = positive(row.c_time) else {
                     return;
                 };
@@ -1074,6 +1127,16 @@ impl Okx {
                 // Preserve the reported total in its direction; do not infer gross fee/rebate splits.
                 let fee = row.fee.and_then(parse_decimal);
                 let rebate = fee.filter(|value| *value > 0.0);
+                let reference = positive(row.avg_px)
+                    .or_else(|| positive(row.px))
+                    .unwrap_or(0.0);
+                let amount = num::parse(row.sz);
+                let filled = num::parse(row.acc_fill_sz);
+                let amount = if self.is_spot() {
+                    crate::spot::order_size(amount, filled, row.tgt_ccy, reference)
+                } else {
+                    amount
+                };
                 let order = HistoricalOrder {
                     id: row.ord_id.into(),
                     symbol: m.symbol.clone(),
@@ -1090,22 +1153,8 @@ impl Okx {
                     },
                     price: positive(row.px),
                     average_price: positive(row.avg_px),
-                    amount: self.contracts_to_base(
-                        cx,
-                        m,
-                        num::parse(row.sz),
-                        positive(row.avg_px)
-                            .or_else(|| positive(row.px))
-                            .unwrap_or(0.0),
-                    ),
-                    filled: self.contracts_to_base(
-                        cx,
-                        m,
-                        num::parse(row.acc_fill_sz),
-                        positive(row.avg_px)
-                            .or_else(|| positive(row.px))
-                            .unwrap_or(0.0),
-                    ),
+                    amount: self.contracts_to_base(cx, m, amount, reference),
+                    filled: self.contracts_to_base(cx, m, filled, reference),
                     reduce_only: matches!(
                         row.reduce_only,
                         Some(Bool::Flag(true) | Bool::Text("true"))
@@ -1302,7 +1351,9 @@ impl Okx {
                 r.inst_type = r
                     .instrument
                     .as_deref()
-                    .map_or("SWAP", |id| self.instrument_type(id));
+                    .map_or(self.instrument_types()[0].as_str(), |id| {
+                        self.instrument_type(id)
+                    });
                 r.next_type = self.options.eea && r.instrument.is_none();
                 r.after = None;
                 r.oldest = None;
@@ -1395,6 +1446,66 @@ impl Okx {
         );
         r.finish(cx);
         None
+    }
+
+    /// A page OKX refused, or answered with an error page or anything else that is not its JSON.
+    /// The error never quotes such a body, which can be a whole web page (TEALSTREET-NEXT-E76).
+    pub(crate) fn history_refused(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        r: Request,
+        response: &Response<'_>,
+        error: String,
+    ) {
+        #[derive(Deserialize)]
+        struct Answer<'a> {
+            #[serde(borrow)]
+            code: Cow<'a, str>,
+            #[serde(borrow, default)]
+            msg: Cow<'a, str>,
+        }
+        let status = response.status;
+        let answered = (200..300).contains(&status);
+        let answer = serde_json::from_str::<Answer<'_>>(response.body).ok();
+        let native = answer
+            .as_ref()
+            .filter(|answer| !matches!(&*answer.code, "" | "0"))
+            .map(|answer| format!("OKX {}: {}", answer.code, answer.msg));
+        if status >= 500 || (answered && answer.is_none()) {
+            let mut error = unusable(status);
+            if let Some(native) = native {
+                error.message = native;
+            }
+            self.history_unanswered(cx, r, error);
+            return;
+        }
+        let refusal = native.unwrap_or_else(|| {
+            if answered {
+                error
+            } else {
+                format!("OKX refused the read (HTTP {status})")
+            }
+        });
+        self.history_failed(cx, r, refusal);
+    }
+
+    /// A page with no usable answer is read once more, if its answer can still arrive in time.
+    pub(crate) fn history_unanswered(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        mut r: Request,
+        error: safe_cex_engine::VenueError,
+    ) {
+        if r.retried || r.is_lookup() || cx.now + RETRY_MS + LEG_TIMEOUT_MS >= r.root().deadline() {
+            self.history_failed(cx, r, error);
+            return;
+        }
+        r.retried = true;
+        r.roll_back_page();
+        r.invalid = false;
+        r.pages -= 1;
+        let timer = cx.set_timer(RETRY_MS);
+        self.history.delayed.push((timer, r));
     }
 
     /// A failed page never claims absence. With accepted rows a query returns

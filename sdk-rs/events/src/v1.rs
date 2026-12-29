@@ -109,6 +109,8 @@ pub enum AlgoType {
     Chase,
     Twap,
     Exec,
+    /// The receiver must know this one before a box may run grids.
+    Grid,
 }
 
 /// safe-cex's order types, by their wire spelling (pinned against
@@ -536,6 +538,8 @@ account_catalog! {
     AlgoStarted = "algo.started" { t0: AlgoStartedT0, t1: AlgoStartedT1 },
     AlgoStopped = "algo.stopped" { t0: AlgoStoppedT0, t1: AlgoStoppedT1 },
     RiskAutoStopFailed = "risk.autoStop.failed" { t0: RiskAutoStopFailedT0, t1: RiskAutoStopFailedT1 },
+    RiskAutoStopPaused = "risk.autoStop.paused" { t0: RiskAutoStopPausedT0 },
+    RiskAutoStopResumed = "risk.autoStop.resumed" { t0: RiskAutoStopResumedT0 },
     RiskGateRefused = "risk.gate.refused" { t0: RiskGateRefusedT0, t1: RiskGateRefusedT1 },
     AccountKeyRefused = "account.keyRefused" { t0: KeyRefusedT0 },
     ShutdownWarning = "delegated.shutdownWarning" { t0: ShutdownT0 },
@@ -582,6 +586,8 @@ impl AccountBody {
             Self::Fill { .. }
             | Self::OrderRejected { .. }
             | Self::RiskAutoStopFailed { .. }
+            | Self::RiskAutoStopPaused { .. }
+            | Self::RiskAutoStopResumed { .. }
             | Self::AccountKeyRefused { .. }
             | Self::TriggerExecuted { .. }
             | Self::TriggerRefused { .. } => true,
@@ -629,6 +635,8 @@ impl AccountBody {
             Self::RiskAutoStopFailed { t1, .. } => strip(t1),
             Self::RiskGateRefused { t1, .. } => strip(t1),
             Self::OrderCancelled { .. }
+            | Self::RiskAutoStopPaused { .. }
+            | Self::RiskAutoStopResumed { .. }
             | Self::AccountKeyRefused { .. }
             | Self::ShutdownWarning { .. }
             | Self::Shutdown { .. }
@@ -1015,6 +1023,33 @@ pub const AUTO_STOP_FAILED_REASONS: [&str; 3] = [
 #[serde(rename_all = "camelCase")]
 pub struct RiskAutoStopFailedT1 {
     pub stop_price: Option<f64>,
+}
+
+/// `risk.autoStop.paused`: Auto SL has stopped updating this side's stop for a while, and why.
+/// `risk.autoStop.resumed` for the same side follows once it updates it again (TEAL-935).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RiskAutoStopPausedT0 {
+    pub symbol: String,
+    pub side: PositionSide,
+    /// Closed (`AUTO_STOP_PAUSE_REASONS`, `validate` refuses any other).
+    pub reason: ReasonCode,
+}
+
+/// `risk.autoStop.paused`: the venue's open-order list can't be confirmed current, so a stop
+/// placed or moved now might duplicate or miss one already there.
+pub const AUTO_STOP_ORDERS_UNCONFIRMED: &str = "ordersUnconfirmed";
+/// The closed set of `risk.autoStop.paused` reasons; consumers' copy keys on these.
+pub const AUTO_STOP_PAUSE_REASONS: [&str; 1] = [AUTO_STOP_ORDERS_UNCONFIRMED];
+
+/// `risk.autoStop.resumed`: the side a `risk.autoStop.paused` named is maintained again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RiskAutoStopResumedT0 {
+    pub symbol: String,
+    pub side: PositionSide,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1693,6 +1728,14 @@ impl AccountBody {
                     Invalid::Reason,
                 )
             }
+            Self::RiskAutoStopPaused { t0 } => {
+                symbol(&t0.symbol)?;
+                check(
+                    AUTO_STOP_PAUSE_REASONS.contains(&t0.reason.as_str()),
+                    Invalid::Reason,
+                )
+            }
+            Self::RiskAutoStopResumed { t0 } => symbol(&t0.symbol),
             Self::RiskGateRefused { t0, .. } => reason(&t0.reason),
             Self::AccountKeyRefused { t0 } => check(
                 t0.venue_code
@@ -1842,6 +1885,59 @@ pub enum BoxFrame {
     Gap(LinkGap),
     /// A resident's start, a change of its running jobs, or its end (§7).
     Epoch(LinkEpoch),
+    /// Which accounts' stops this box places now (TEAL-1248), repeated every
+    /// `WRITERS_REPEAT_MS` and never acked. The hub tells the owner's pages, so
+    /// one that cannot see the server leaves those stops to it. An account the
+    /// box stops repeating lapses; one named with nothing covered ends at once.
+    /// The hub answers each writer that `asks` in `pages`.
+    Writers { writers: Vec<StopWriter> },
+}
+
+/// How often a box repeats every account in `writers`. The hub keeps one for 8 s.
+pub const WRITERS_REPEAT_MS: u64 = 2_000;
+/// Accounts one `writers` frame may name.
+pub const MAX_WRITERS: usize = 250;
+
+/// The kinds of stop a server places for an account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StopCover {
+    AutoStop,
+    /// The stop for the filled part of an entry that is still open.
+    FilledPart,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopWriter {
+    pub owner: String,
+    /// The opaque key the account's own pages use for it (`valid_lease_key`).
+    pub lease: String,
+    pub covers: Vec<StopCover>,
+    /// The server cannot place its stops now and keeps trying: tell it which
+    /// ones a page places, so it stops once one does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asks: bool,
+}
+
+/// What the page holding an account's lease says it places. `covers` is empty
+/// when no page holds it or the holder does not say.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopPage {
+    pub owner: String,
+    pub lease: String,
+    pub covers: Vec<StopCover>,
+    /// How long the page holds the lease unless it renews it.
+    pub expires_in_ms: u64,
+}
+
+/// The longest hold a `pages` entry may name.
+pub const MAX_PAGE_HOLD_MS: u64 = 60_000;
+
+/// Printable ASCII, 1 to 128 bytes.
+pub fn valid_lease_key(key: &str) -> bool {
+    (1..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// Jobs one `epoch` frame lists; `jobCount` stays the true count.
@@ -2020,7 +2116,7 @@ impl LinkGap {
 }
 
 /// Hub to box (§7's table). `Unknown` is any frame type this build does not
-/// know (`replay`, §10.4, until Phase 3), which the box ignores.
+/// know, which the box ignores.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum HubFrame {
@@ -2037,8 +2133,37 @@ pub enum HubFrame {
         #[serde(rename = "stateFloorMs")]
         state_floor_ms: u64,
     },
+    /// The answer to every writer of a `writers` frame that `asks` (TEAL-1248).
+    Pages {
+        pages: Vec<StopPage>,
+    },
+    /// Re-read the venue's fills for a window an abnormally ended epoch could
+    /// not report (§10.4).
+    Replay(LinkReplay),
     #[serde(other)]
     Unknown,
+}
+
+/// The widest window one `replay` asks for: the venues' fill history goes back
+/// about this far, and the hub clamps `fromMs` to it.
+pub const MAX_REPLAY_WINDOW_MS: u64 = 7 * 24 * 3_600_000;
+
+/// `replay {owner, account, fromMs, toMs}` (§7, §10.4): the box reads that
+/// account's fills between the two venue times and sends each as a replayed `fill`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkReplay {
+    pub owner: String,
+    /// The account digest; a replay always names one account.
+    pub account: String,
+    pub from_ms: u64,
+    pub to_ms: u64,
+}
+
+/// A replayed fill's `event_id` key (§6.4): its order key and execution id
+/// under a prefix no live key starts with, since a live key starts with a symbol.
+pub fn replayed_fill_key(symbol: &str, order_id: &str, execution_id: &str) -> String {
+    format!("replay\0{symbol}\0{order_id}\0{execution_id}")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2179,6 +2304,10 @@ impl std::fmt::Debug for BoxFrame {
             }
             Self::Gap(gap) => f.debug_tuple("Gap").field(gap).finish(),
             Self::Epoch(epoch) => f.debug_tuple("Epoch").field(epoch).finish(),
+            Self::Writers { writers } => f
+                .debug_struct("Writers")
+                .field("count", &writers.len())
+                .finish(),
         }
     }
 }
@@ -2220,6 +2349,15 @@ impl std::fmt::Debug for HubFrame {
                 .debug_struct("Slow")
                 .field("state_floor_ms", state_floor_ms)
                 .finish(),
+            Self::Pages { pages } => f
+                .debug_struct("Pages")
+                .field("count", &pages.len())
+                .finish(),
+            Self::Replay(replay) => f
+                .debug_struct("Replay")
+                .field("from_ms", &replay.from_ms)
+                .field("to_ms", &replay.to_ms)
+                .finish_non_exhaustive(),
             Self::Unknown => f.write_str("Unknown"),
         }
     }
@@ -2284,6 +2422,14 @@ impl BoxFrame {
                             && stream.owner_epoch.is_some(),
                     Invalid::Stream,
                 )
+            }
+            Self::Writers { writers } => {
+                check((1..=MAX_WRITERS).contains(&writers.len()), Invalid::Bounds)?;
+                for writer in writers {
+                    check(valid_owner(&writer.owner), Invalid::Owner)?;
+                    check(valid_lease_key(&writer.lease), Invalid::Account)?;
+                }
+                Ok(())
             }
             Self::Gap(gap) => {
                 check(hex(&gap.id, 64), Invalid::Id)?;
@@ -2375,6 +2521,24 @@ impl HubFrame {
             }
             Self::Slow { state_floor_ms } => {
                 check(*state_floor_ms <= MAX_STATE_CADENCE_MS, Invalid::Bounds)
+            }
+            Self::Pages { pages } => {
+                check((1..=MAX_WRITERS).contains(&pages.len()), Invalid::Bounds)?;
+                for page in pages {
+                    check(valid_owner(&page.owner), Invalid::Owner)?;
+                    check(valid_lease_key(&page.lease), Invalid::Account)?;
+                    check(page.expires_in_ms <= MAX_PAGE_HOLD_MS, Invalid::Bounds)?;
+                }
+                Ok(())
+            }
+            Self::Replay(replay) => {
+                check(valid_owner(&replay.owner), Invalid::Owner)?;
+                check(valid_digest(&replay.account), Invalid::Account)?;
+                check(
+                    replay.from_ms < replay.to_ms
+                        && replay.to_ms - replay.from_ms <= MAX_REPLAY_WINDOW_MS,
+                    Invalid::Bounds,
+                )
             }
             Self::Unknown => Ok(()),
         }
@@ -2524,7 +2688,7 @@ mod tests {
         for kind in AccountKind::ALL {
             assert_eq!(serde_json::to_value(kind).unwrap(), kind.wire());
         }
-        assert_eq!(AccountKind::ALL.len(), 18);
+        assert_eq!(AccountKind::ALL.len(), 20);
         let body = serde_json::to_value(&fill().body).unwrap();
         assert_eq!(body["kind"], AccountKind::Fill.wire());
         assert_eq!(AccountKind::OrderRejected.id_spelling(), "orderRejected");
@@ -2885,6 +3049,38 @@ mod tests {
         }
     }
 
+    // TEAL-935: an Auto SL pause names a closed reason; its all-clear names the side alone.
+    #[test]
+    fn an_auto_stop_pause_carries_only_a_closed_reason() {
+        let with = |body: AccountBody| {
+            let mut event = fill();
+            event.meta.client_present = None;
+            event.body = body;
+            event.validate()
+        };
+        let paused = |reason: &str| {
+            with(AccountBody::RiskAutoStopPaused {
+                t0: RiskAutoStopPausedT0 {
+                    symbol: "BTCUSDT".into(),
+                    side: PositionSide::Short,
+                    reason: reason.into(),
+                },
+            })
+        };
+        for reason in AUTO_STOP_PAUSE_REASONS {
+            assert_eq!(paused(reason), Ok(()), "{reason}");
+        }
+        assert_eq!(paused("notSent"), Err(Invalid::Reason));
+        let resumed = AccountBody::RiskAutoStopResumed {
+            t0: RiskAutoStopResumedT0 {
+                symbol: "BTCUSDT".into(),
+                side: PositionSide::Short,
+            },
+        };
+        assert!(resumed.is_stored());
+        assert_eq!(with(resumed), Ok(()));
+    }
+
     #[test]
     fn debug_never_prints_an_amount() {
         let amounts: T1<PositionsT1> = T1::Present(PositionsT1 {
@@ -2933,6 +3129,8 @@ mod tests {
             risk,
             [
                 &AccountKind::RiskAutoStopFailed,
+                &AccountKind::RiskAutoStopPaused,
+                &AccountKind::RiskAutoStopResumed,
                 &AccountKind::RiskGateRefused
             ]
         );

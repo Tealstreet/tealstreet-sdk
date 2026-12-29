@@ -418,6 +418,32 @@
     "requiresCors": true,
     "defaultProxyRegion": "SG"
   },
+  "okxspot": {
+    "prettyName": "OKX Spot",
+    "requiresNoSecret": false,
+    "requiresPassphrase": true,
+    "requiresApplicationId": false,
+    "requiresApiKeyIndex": false,
+    "requiresOmniKeySeed": false,
+    "supportsVault": false,
+    "supportsTestnet": false,
+    "enabled": true,
+    "requiresCors": false,
+    "defaultProxyRegion": "SG"
+  },
+  "okxdemospot": {
+    "prettyName": "OKX Demo Spot",
+    "requiresNoSecret": false,
+    "requiresPassphrase": true,
+    "requiresApplicationId": false,
+    "requiresApiKeyIndex": false,
+    "requiresOmniKeySeed": false,
+    "supportsVault": false,
+    "supportsTestnet": false,
+    "enabled": true,
+    "requiresCors": true,
+    "defaultProxyRegion": "SG"
+  },
   "okxeu": {
     "prettyName": "OKX EU",
     "requiresNoSecret": false,

@@ -66,6 +66,10 @@ concurrency:
 # No global RUSTFLAGS: it would replace sdk-rs/.cargo/config.toml's flags,
 # including the wasm stack size. Warnings are denied per command instead.
 env:
+  # A stuck fetch ends after 45 seconds, and actions/checkout then tries again. The limit is in bytes a
+  # second: a stuck GitHub server still sends about 1, so a limit of 1 often never ends it.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 45
   CARGO_INCREMENTAL: 0
   CARGO_BUILD_JOBS: 4
   # libgit2 has dropped git-dependency fetches on transient TLS errors; the git CLI
@@ -88,7 +92,33 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - &git-limit
+        name: Limit each checkout fetch
+        shell: bash
+        working-directory: /
+        # curl has no limit of ours while it connects, so a whole fetch may take 75 seconds; actions/checkout then
+        # tries again. It does not repeat the file step, which can fetch too, so that is repeated here.
+        run: |
+          mkdir "$RUNNER_TEMP/git-limit"
+          printf '#!/bin/bash\ngit=%q\n' "$(command -v git)" > "$RUNNER_TEMP/git-limit/git"
+          cat >> "$RUNNER_TEMP/git-limit/git" <<'EOF'
+          case " $* " in
+            *' fetch --no-tags '*'--no-recurse-submodules '*) tries=1 ;;
+            *' checkout --progress --force '*) tries=3 ;;
+            *) exec "$git" "$@" ;;
+          esac
+          while :; do
+            timeout -k 5 "${GIT_LIMIT_SECONDS:-75}" "$git" "$@" && exit 0 || status=$?
+            [ "$status" = 124 ] || [ "$status" = 137 ] || exit "$status"
+            echo 'Git was stuck, so it was ended' >&2
+            tries=$((tries - 1))
+            [ "$tries" -gt 0 ] || exit "$status"
+          done
+          EOF
+          chmod +x "$RUNNER_TEMP/git-limit/git"
+          echo "$RUNNER_TEMP/git-limit" >> "$GITHUB_PATH"
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
@@ -127,7 +157,9 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -181,7 +213,9 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.wasm-size-source.outputs.merge }}
           fetch-depth: 2
@@ -230,7 +264,9 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22.23.4
@@ -283,7 +319,9 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
@@ -308,7 +346,9 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
@@ -333,7 +373,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
@@ -413,6 +455,11 @@ jobs:
               # num's TS/lodash parity oracles fail, never skip, without this install (TEAL-744).
               SAFE_CEX_TYPESCRIPT_PATH="$GITHUB_WORKSPACE/node_modules/typescript" cargo test --locked --no-fail-fast -p safe-cex-num --test get_key --test get_key_unknown --test lodash_case --test lodash_random --test order_policy --test order_policy_market -- --include-ignored
               python3 scripts/check-serde-json-features.py
+          # Older apps must read the server's account record; the reader comes from released-app.json.
+          - check: released-reader
+            command: |
+              cargo run --locked -p safe-cex-native --example account-records -- harness/out/account-records
+              node ../scripts/node-test.mjs --import tsx harness/released-reader.check.mjs harness/released-server.check.mjs
           - check: mutation-barriers
             command: |
               cargo clippy --locked -p safe-cex-engine --all-targets --no-default-features --features http-mutation-barriers,test-support,order-locks,managed-sockets -- -D warnings
@@ -424,7 +471,9 @@ jobs:
               CARGO_TARGET_DIR=target cargo test --locked --no-fail-fast --manifest-path hosts/native/tests/barrier-feature-unification/Cargo.toml --features host-barriers
               node ../scripts/node-test.mjs hosts/wasm/js/hostmanagedhttp.test.mjs hosts/wasm/js/hostmanagedhttp-group.test.mjs
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       # Workspace test binaries exhausted runner storage; that row caches sources only.
       - uses: actions/cache@v6
         with:
@@ -439,14 +488,14 @@ jobs:
       - uses: ./.github/actions/prefetch-cargo
       # Native store-frame tests run the maintained TS risk and real SCXF receiver oracles.
       - uses: actions/setup-node@v4
-        if: matrix.check == 'test' || matrix.check == 'engine-feature-modes' || matrix.check == 'mutation-barriers' || matrix.check == 'metadata' || matrix.check == 'candle-cache'
+        if: matrix.check == 'test' || matrix.check == 'engine-feature-modes' || matrix.check == 'mutation-barriers' || matrix.check == 'metadata' || matrix.check == 'candle-cache' || matrix.check == 'released-reader'
         with:
           node-version: 22
       - uses: ./.github/actions/prepare-yarn
-        if: matrix.check == 'test' || matrix.check == 'metadata' || matrix.check == 'candle-cache'
+        if: matrix.check == 'test' || matrix.check == 'metadata' || matrix.check == 'candle-cache' || matrix.check == 'released-reader'
         id: yarn
       - uses: ./.github/actions/install-yarn
-        if: matrix.check == 'test' || matrix.check == 'metadata' || matrix.check == 'candle-cache'
+        if: matrix.check == 'test' || matrix.check == 'metadata' || matrix.check == 'candle-cache' || matrix.check == 'released-reader'
         with:
           cache-dir: ${{ steps.yarn.outputs.cache-dir }}
           cache-key: ${{ steps.yarn.outputs.cache-key }}
@@ -482,7 +531,9 @@ jobs:
           --health-timeout 3s
           --health-retries 15
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/cache@v6
         with:
           path: |
@@ -517,7 +568,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/cache@v6
         with:
           path: |
@@ -551,7 +604,9 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -643,7 +698,9 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -749,7 +806,9 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -821,6 +880,7 @@ jobs:
           corepack yarn workspace @tealstreet/safe-cex-server test-wasm
           corepack yarn workspace @tealstreet/exchange-mcp test-wasm
           corepack yarn workspace @tealstreet/cli test-wasm
+          corepack yarn workspace @tealstreet/cli-core test-wasm
           corepack yarn workspace @tealstreet/safe-cex-react-native test-unit
           corepack yarn -s workspace @tealstreet/exchange-mcp build
           corepack yarn -s workspace @tealstreet/exchange-mcp smoke
@@ -862,7 +922,9 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -920,7 +982,9 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -1119,7 +1183,9 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
@@ -1173,7 +1239,9 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
@@ -1237,6 +1305,7 @@ jobs:
           corepack yarn workspace @tealstreet/safe-cex-server test-wasm
           corepack yarn workspace @tealstreet/exchange-mcp test-wasm
           corepack yarn workspace @tealstreet/cli test-wasm
+          corepack yarn workspace @tealstreet/cli-core test-wasm
           corepack yarn workspace @tealstreet/safe-cex-react-native test-unit
           corepack yarn -s workspace @tealstreet/exchange-mcp build
           corepack yarn -s workspace @tealstreet/exchange-mcp smoke
@@ -1376,7 +1445,9 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
@@ -1659,7 +1730,9 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - *git-limit
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22

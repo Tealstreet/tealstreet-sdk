@@ -11,6 +11,7 @@ pub use address_nonce_setup::{AddressSetupSlots, SetupRetirement};
 
 pub use crate::ControlFrame;
 use crate::book::{Book, BookSide};
+use crate::builder_fee::BuilderFee;
 use crate::capabilities::{AccountLookup, Capabilities};
 use crate::error::{ErrorKind, VenueError};
 use crate::json::{ArrayAt, ArraySplitter, ItemCheck};
@@ -755,6 +756,30 @@ pub enum VenueAction {
 
 /// The shared rejection for a venue action the venue does not implement.
 const UNSUPPORTED_VENUE_ACTION: &str = "This action is not supported on this venue";
+/// Unreadable orders told at once; more are still held stale, just not named again.
+const UNREADABLE_ORDERS_TOLD: usize = 32;
+
+/// The `orders.unreadable` event for one working order the venue reports but the SDK can't read.
+/// Auto SL and risk checks wait on the account's order list until it ends or reads.
+fn unreadable_order_event(id: &str, symbol: &str) -> LogEvent {
+    let market = if symbol.is_empty() {
+        "an unknown market"
+    } else {
+        symbol
+    };
+    LogEvent {
+        level: Level::Warn,
+        code: log_code::ORDERS_UNREADABLE,
+        message: format!(
+            "Tealstreet can't read order {id} on {market}, so this account's open orders can't be \
+             confirmed. Check that order on the exchange."
+        ),
+        fields: vec![
+            ("orderId", Value::from(id)),
+            ("symbol", Value::from(symbol)),
+        ],
+    }
+}
 /// A repair on a feed that has carried no data this long reconnects it instead.
 /// Venue data-silence windows that a repair should agree with use this value.
 #[cfg(feature = "managed-sockets")]
@@ -870,9 +895,18 @@ pub enum Command {
     SetTickerSymbols {
         symbols: Vec<String>,
     },
+    /// Counts ticker deliveries for these symbols alone (`section::TICKER_RECEIPTS`).
+    SetTickerReceipts {
+        symbols: Vec<String>,
+    },
     /// Which non-option tickers stream (TEAL-943); reaches `Venue::on_ticker_interest`.
     SetTickerInterest {
         interest: TickerInterest,
+    },
+    /// The account's builder rate, for jobs that have not decided theirs yet
+    /// (TEAL-758); reaches `Venue::on_builder_fee`.
+    SetBuilderFee {
+        fee: BuilderFee,
     },
     SubscribeOrderBook {
         symbol: String,
@@ -896,6 +930,12 @@ pub enum Command {
         orders: Vec<PlaceOrderOpts>,
     },
     CancelOrders {
+        command: CommandId,
+        ids: Vec<String>,
+    },
+    /// The trader's own "cancel anyway" after [`crate::error::CANCEL_HELD`]: no stop is placed
+    /// for what has filled. Any other venue reads it as `CancelOrders` (TEAL-1267).
+    CancelOrdersWithoutStop {
         command: CommandId,
         ids: Vec<String>,
     },
@@ -1001,6 +1041,7 @@ impl Command {
         match self {
             Self::PlaceOrders { .. } => Intent::Place,
             Self::CancelOrders { .. }
+            | Self::CancelOrdersWithoutStop { .. }
             | Self::CancelOrdersWithSymbols { .. }
             | Self::CancelVisibleOrder { .. }
             | Self::CancelSymbolOrders { .. }
@@ -1023,7 +1064,9 @@ impl Command {
             | Self::FetchOptionChains { .. }
             | Self::FetchAccountGreeks { .. }
             | Self::SetTickerSymbols { .. }
+            | Self::SetTickerReceipts { .. }
             | Self::SetTickerInterest { .. }
+            | Self::SetBuilderFee { .. }
             | Self::SubscribeOrderBook { .. }
             | Self::UnsubscribeOrderBook { .. }
             | Self::SubscribeCandles { .. }
@@ -1045,6 +1088,7 @@ impl Command {
             | Self::AmendOrderWithSymbol { command, .. }
             | Self::AmendOrder { command, .. }
             | Self::CancelOrders { command, .. }
+            | Self::CancelOrdersWithoutStop { command, .. }
             | Self::CancelOrdersWithSymbols { command, .. }
             | Self::CancelVisibleOrder { command, .. }
             | Self::CancelSymbolOrders { command, .. }
@@ -1103,6 +1147,7 @@ pub enum Query {
     /// The account's own executions.
     Fills {
         symbol: Option<String>,
+        /// One venue order id. Hyperliquid also takes several joined by commas, one read for all.
         order_id: Option<String>,
         from_ms: Option<f64>,
         to_ms: Option<f64>,
@@ -2352,6 +2397,8 @@ struct IoCore {
     background_writes: std::collections::HashSet<CommandId>,
     #[cfg(feature = "order-locks")]
     active_commands: std::collections::HashSet<CommandId>,
+    #[cfg(feature = "cancel-split")]
+    cancel_splits: crate::cancel_split::Splits,
     #[cfg(feature = "order-locks")]
     /// Each order read's order-lock epoch and its release (row sequence, send).
     order_read_tokens: crate::IdMap<RequestId, (u64, crate::order_read_cover::OrderReadMark)>,
@@ -2450,7 +2497,14 @@ struct IoCore {
     delivered_slot: Option<CredentialSlot>,
     /// Each retried read's latest Error time and digit-normalised text, by call site.
     retried_failures: HashMap<&'static str, (f64, String)>,
+    /// Orders last reported by `Cx::order_accepted`, newest last.
+    accepted_orders: std::collections::VecDeque<String>,
+    /// Working orders reported `orders.unreadable` and not yet cleared: (id, symbol).
+    unreadable_orders: Vec<(String, String)>,
     exchange_cancels: crate::exchange_cancel::Reported,
+    /// Cancels whose success waits for how an already-gone order ended (TEAL-1262).
+    #[cfg(feature = "gone-orders")]
+    gone_orders: crate::gone_order::GoneOrders,
     #[cfg(feature = "managed-sockets")]
     socket_driver: crate::socket_driver::Driver,
     #[cfg(feature = "managed-sockets")]
@@ -2672,6 +2726,8 @@ impl Default for IoCore {
             background_writes: Default::default(),
             #[cfg(feature = "order-locks")]
             active_commands: Default::default(),
+            #[cfg(feature = "cancel-split")]
+            cancel_splits: Default::default(),
             #[cfg(feature = "order-locks")]
             order_read_tokens: Default::default(),
             #[cfg(feature = "order-locks")]
@@ -2739,7 +2795,11 @@ impl Default for IoCore {
             socket_backoffs: Vec::new(),
             delivered_slot: None,
             retried_failures: HashMap::new(),
+            accepted_orders: Default::default(),
+            unreadable_orders: Vec::new(),
             exchange_cancels: Default::default(),
+            #[cfg(feature = "gone-orders")]
+            gone_orders: Default::default(),
             #[cfg(feature = "managed-sockets")]
             socket_driver: Default::default(),
             #[cfg(feature = "managed-sockets")]
@@ -3615,6 +3675,49 @@ impl<P> Cx<'_, P> {
         self.core().notice_error(level, code, error)
     }
 
+    /// The venue took this acknowledged order. A venue that decides after its placement
+    /// answer reports each order's decision here or through [`Self::exchange_cancelled`], so a
+    /// host can wait for it; an undecided row is reported through neither. Call it for every
+    /// decided row: only an order's first one is reported.
+    pub fn order_accepted(&mut self, id: &str) {
+        const KEPT: usize = 64;
+        let accepted = &mut self.io.core.accepted_orders;
+        if accepted.iter().any(|known| known == id) {
+            return;
+        }
+        accepted.push_back(id.into());
+        if accepted.len() > KEPT {
+            accepted.pop_front();
+        }
+        self.event(
+            Level::Info,
+            log_code::ORDER_ACCEPTED,
+            "Order accepted",
+            vec![("orderId", id.into())],
+        );
+    }
+
+    /// The account's order stream is subscribed: decisions on orders sent from here on arrive.
+    pub fn order_stream_live(&mut self) {
+        self.event(
+            Level::Info,
+            log_code::ORDER_STREAM_LIVE,
+            "Order updates connected",
+            Vec::new(),
+        );
+    }
+
+    /// The venue dropped this acknowledged leg because its entry ended. Only a host waiting on
+    /// the placement needs it; the user is told about the entry, so it is `Info`.
+    pub fn leg_dropped(&mut self, leg: &crate::model::Order, error: &VenueError) {
+        let fields = vec![
+            ("orderId", leg.id.as_str().into()),
+            ("orderType", leg.kind.as_str().into()),
+        ];
+        self.core()
+            .notice_error_with(Level::Info, log_code::ORDER_REJECTED, error, fields)
+    }
+
     #[inline]
     fn retried_failure_level(&mut self, site: &'static str, message: &str) -> Level {
         self.core().retried_failure_level(site, message)
@@ -3659,6 +3762,11 @@ impl<P> Cx<'_, P> {
     #[inline]
     pub fn command_progress(&mut self, command: CommandId, receipts: Vec<OrderIdentityReceipt>) {
         self.core().command_progress(command, receipts)
+    }
+
+    #[cfg(feature = "gone-orders")]
+    pub(crate) fn gone_orders(&mut self) -> &mut crate::gone_order::GoneOrders {
+        &mut self.io.core.gone_orders
     }
 
     /// `Notice::PlacementNativeId`; nothing is sent when an identity is empty.
@@ -4115,6 +4223,62 @@ impl<P> Cx<'_, P> {
     pub fn orders_stream_resumed(&mut self) {
         self.io.core.sockets.orders_stale = true;
         self.io.core.sockets.positions_stale |= self.store.loaded().positions_stale;
+        self.store.renew_currency_balances_gap(self.now);
+    }
+
+    /// A working order the venue reported but the SDK cannot read: the account's order list
+    /// stays stale while it rests, so the user is told once, naming it (TEAL-935).
+    pub fn order_unreadable(&mut self, id: &str, symbol: &str) {
+        let known = &mut self.io.core.unreadable_orders;
+        if known.iter().any(|(known, _)| known == id) || known.len() >= UNREADABLE_ORDERS_TOLD {
+            return;
+        }
+        known.push((id.to_owned(), symbol.to_owned()));
+        let event = unreadable_order_event(id, symbol);
+        self.event(event.level, event.code, event.message, event.fields);
+    }
+
+    /// `id` ended or became readable: clears its `orders.unreadable` notice.
+    pub fn order_readable(&mut self, id: &str) {
+        let known = &mut self.io.core.unreadable_orders;
+        if let Some(index) = known.iter().position(|(known, _)| known == id) {
+            let (id, symbol) = known.remove(index);
+            self.orders_readable_notice(&id, &symbol);
+        }
+    }
+
+    /// A complete listing of the account's orders: every told order not in `still` is gone.
+    pub fn unreadable_orders_listed(&mut self, still: &[&str]) {
+        let known = std::mem::take(&mut self.io.core.unreadable_orders);
+        for (id, symbol) in known {
+            if still.contains(&id.as_str()) {
+                self.io.core.unreadable_orders.push((id, symbol));
+            } else {
+                self.orders_readable_notice(&id, &symbol);
+            }
+        }
+    }
+
+    /// Whether an `orders.unreadable` order is still outstanding.
+    pub fn has_unreadable_orders(&self) -> bool {
+        !self.io.core.unreadable_orders.is_empty()
+    }
+
+    fn orders_readable_notice(&mut self, id: &str, symbol: &str) {
+        self.event(
+            Level::Info,
+            log_code::ORDERS_READABLE,
+            format!("Tealstreet can read this account's order {id} again."),
+            vec![
+                ("orderId", Value::from(id)),
+                ("symbol", Value::from(symbol)),
+            ],
+        );
+    }
+
+    /// Retain the order freshness marker after a venue publishes an incomplete list.
+    pub fn hold_order_coverage(&mut self) {
+        self.store.mark_orders_stale(self.now);
     }
 
     /// `commit_orders_read` for rows drawn from several independent reads: the
@@ -4307,6 +4471,49 @@ impl crate::engine::CoreCx<'_> {
         &mut self.io.core.exchange_cancels
     }
 
+    #[cfg(feature = "gone-orders")]
+    pub(crate) fn gone_orders(&mut self) -> &mut crate::gone_order::GoneOrders {
+        &mut self.io.core.gone_orders
+    }
+
+    /// The terminal a held cancel owes. Its physical write ended when it was held.
+    #[cfg(feature = "gone-orders")]
+    pub(crate) fn publish_gone_cancel(
+        &mut self,
+        command: CommandId,
+        result: Result<String, VenueError>,
+    ) {
+        #[cfg(feature = "cancel-split")]
+        let result = match self.io.core.cancel_splits.proven(command, result) {
+            crate::cancel_split::Proven::Whole(result) => result,
+            crate::cancel_split::Proven::Part(crate::cancel_split::Terminal::Held) => return,
+            crate::cancel_split::Proven::Part(crate::cancel_split::Terminal::Ends(result)) => {
+                // Kept while the part waited for its proof.
+                self.io.finish_command_wait(command);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.io.core.request_contexts.clear_authority(command);
+                result
+            }
+        };
+        let unknown =
+            matches!(&result, Err(error) if error.outcome == Some(crate::Outcome::Unknown));
+        self.io.core.actions.push(Action::Notice(match result {
+            Ok(result) => Notice::CommandDone { command, result },
+            Err(error) => Notice::CommandFailed { command, error },
+        }));
+        if unknown {
+            self.event(
+                Level::Warn,
+                unknown_outcome::OUTCOME_UNKNOWN,
+                unknown_outcome::UNKNOWN_OUTCOME_TEXT,
+                vec![
+                    ("command", command.into()),
+                    ("outcome", Value::StaticStr("unknown")),
+                ],
+            );
+        }
+    }
+
     /// [`Self::notice_error`] whose event also carries `fields`, first.
     #[inline(never)]
     pub(crate) fn notice_error_with(
@@ -4478,6 +4685,47 @@ impl crate::engine::CoreCx<'_> {
         }
     }
 
+    /// The terminal the caller gets for `command`; `None` when it was one part of a split
+    /// cancel, whose next part keeps the command, its wait and its send authority.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_part_ended(
+        &mut self,
+        command: CommandId,
+        result: Result<String, VenueError>,
+    ) -> Option<Result<String, VenueError>> {
+        match self.io.core.cancel_splits.terminal(command, result) {
+            crate::cancel_split::Terminal::Ends(result) => Some(result),
+            crate::cancel_split::Terminal::Held => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.io.core.request_contexts.unbind_authority(command);
+                None
+            }
+        }
+    }
+
+    /// Whether this part of a split cancel found an order gone: the part then ends with
+    /// that order's proof in `publish_gone_cancel`, and the next one waits for it.
+    #[cfg(all(feature = "cancel-split", feature = "gone-orders"))]
+    fn cancel_part_proves(
+        &mut self,
+        command: CommandId,
+        result: &Result<String, VenueError>,
+    ) -> bool {
+        let core = &mut *self.io.core;
+        if result.is_err() || !core.gone_orders.found(command) || !core.cancel_splits.prove(command)
+        {
+            return false;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        core.request_contexts.unbind_authority(command);
+        true
+    }
+
+    #[cfg(all(feature = "cancel-split", not(feature = "gone-orders")))]
+    fn cancel_part_proves(&mut self, _: CommandId, _: &Result<String, VenueError>) -> bool {
+        false
+    }
+
     // One non-generic seal/retire/publish path, including success conversion.
     #[inline(never)]
     fn finish_command(
@@ -4532,6 +4780,7 @@ impl crate::engine::CoreCx<'_> {
         seal: request_context_registry::Seal,
     ) -> Result<(), crate::request_context::Error> {
         let mut write_sealed = false;
+        let sealed_failure = matches!(seal, request_context_registry::Seal::Failure(..));
         let mut reports = Vec::new();
         let mut result = match seal {
             request_context_registry::Seal::Stale => {
@@ -4556,13 +4805,27 @@ impl crate::engine::CoreCx<'_> {
                     };
                     reports.push(message);
                 }
-                let mut error = error;
-                if let Some(present) = self.io.core.write_failure_text {
-                    error.message = present(&error);
-                }
                 Err(error)
             }
         };
+        // The caller hears only the last part of a split cancel (TEAL-1306).
+        #[cfg(feature = "cancel-split")]
+        let held = if self.cancel_part_proves(command, &result) {
+            true
+        } else if let Some(joined) = self.cancel_part_ended(command, result.clone()) {
+            result = joined;
+            false
+        } else {
+            true
+        };
+        #[cfg(not(feature = "cancel-split"))]
+        let held = false;
+        if sealed_failure
+            && let Err(error) = &mut result
+            && let Some(present) = self.io.core.write_failure_text
+        {
+            error.message = present(error);
+        }
         // Presentation sees the final journal outcome, including engine-owned
         // failures; it cannot change evidence, partial IDs or reconciliation.
         if let Err(error) = &mut result
@@ -4603,7 +4866,16 @@ impl crate::engine::CoreCx<'_> {
         if let Some(timer) = self.io.core.request_contexts.independent_timer(command) {
             self.io.core.actions.push(Action::ClearTimer { timer });
         }
-        self.io.finish_command_wait(command);
+        #[cfg(feature = "gone-orders")]
+        let gone_deadline = {
+            let bound = self.now + crate::gone_order::GONE_BOUND_MS;
+            // The caller's own wait may end sooner.
+            let wait = self.io.core.command_waits.stamp(command);
+            wait.map_or(bound, |(_, at)| at.min(bound))
+        };
+        if !held {
+            self.io.finish_command_wait(command);
+        }
         self.io.retire_http_command(command);
         if !self.io.core.request_contexts.finish(command) {
             self.io.core.http_owner_poison = true;
@@ -4671,6 +4943,20 @@ impl crate::engine::CoreCx<'_> {
         }
         #[cfg(not(feature = "order-locks"))]
         let _ = write_sealed;
+        #[cfg(feature = "gone-orders")]
+        let result = match result {
+            Ok(result) => match self.gone_orders().hold(command, result, gone_deadline) {
+                // Published by `settle_gone_orders`, inside the bound.
+                Ok(()) => {
+                    self.io.entry_completed(command);
+                    return Ok(());
+                }
+                Err(result) => Ok(result),
+            },
+            Err(error) => Err(error),
+        };
+        #[cfg(feature = "gone-orders")]
+        self.gone_orders().forget(command);
         let notice = match result {
             Ok(result) => Notice::CommandDone { command, result },
             Err(error) => {
@@ -4723,7 +5009,9 @@ impl crate::engine::CoreCx<'_> {
             }
             _ => None,
         };
-        self.io.core.actions.push(Action::Notice(notice));
+        if !held {
+            self.io.core.actions.push(Action::Notice(notice));
+        }
         if let Some(event) = event {
             push_event(
                 &mut self.io.core.actions,
@@ -4774,7 +5062,8 @@ impl<V: Venue> Clone for HttpRelease<V> {
 }
 
 /// One exchange implementation. All methods are synchronous and must not block.
-const PUBLIC_FEED_UNAVAILABLE_TEXT: &str = "Live market data couldn’t connect; charts and order books aren’t updating. Check your network connection.";
+const PUBLIC_FEED_UNAVAILABLE_TEXT: &str = "Live market data couldn’t connect; charts and order books aren’t updating. We’re still trying. If this continues, your network or region may be blocking the exchange.";
+const PUBLIC_FEED_RECOVERED_TEXT: &str = "Live market data reconnected";
 
 /// One notice per outage when no public socket opens. A connect timeout or a backoff
 /// timer always delivers an event while a feed is failing, so `is_due` needs no timer.
@@ -4801,11 +5090,13 @@ impl PublicFeedWatch {
         self.attempts.insert(socket);
         self.serial += 1;
     }
-    fn opened(&mut self, socket: SocketId) {
-        if self.attempts.remove(&socket) {
-            self.deadline = None;
-            self.noticed = false;
+    /// True when this open ends an outage that was noticed.
+    fn opened(&mut self, socket: SocketId) -> bool {
+        if !self.attempts.remove(&socket) {
+            return false;
         }
+        self.deadline = None;
+        std::mem::take(&mut self.noticed)
     }
     fn closed(&mut self, socket: SocketId) {
         self.attempts.remove(&socket);
@@ -4851,7 +5142,7 @@ mod public_feed_watch_tests {
     fn a_connect_that_opened_before_the_first_check_arms_no_deadline() {
         let mut watch = PublicFeedWatch::default();
         watch.attempted(SocketId(1));
-        watch.opened(SocketId(1));
+        assert!(!watch.opened(SocketId(1)), "nothing was noticed");
         assert!(!watch.is_due(300.));
         watch.attempted(SocketId(2));
         assert!(!watch.is_due(19000.));
@@ -4875,7 +5166,7 @@ mod public_feed_watch_tests {
         assert!(watch.is_due(20000.));
         watch.attempted(SocketId(1));
         assert!(!watch.is_due(45000.), "one notice per outage");
-        watch.opened(SocketId(1));
+        assert!(watch.opened(SocketId(1)), "the noticed outage is over");
         watch.attempted(SocketId(1));
         assert!(!watch.is_due(50000.));
         assert!(
@@ -5164,6 +5455,14 @@ pub trait Venue {
         false
     }
 
+    /// Whether placement sends a stop-loss or take-profit whose `price` differs from its
+    /// `triggerPrice` as a native stop-limit (TEAL-1178). The engine refuses that order
+    /// `NotSent` elsewhere; a declaring venue formats `PlaceOrderOpts::stop_limit_price`.
+    #[inline]
+    fn places_stop_limits(&self) -> bool {
+        false
+    }
+
     /// Whether every write a command makes is a managed request owned by that command's entry
     /// (or an execution it joins), so a host send authority reaches it (TEAL-872). A venue with
     /// any unmanaged command write (`Cx::request` plus a legacy signing selection) keeps false,
@@ -5171,6 +5470,18 @@ pub trait Venue {
     /// A venue declaring it cannot mint command repairs or admit native independent writes.
     #[inline]
     fn fences_command_writes() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    /// Whether every working order this venue reports but cannot read reaches the user as
+    /// `orders.unreadable` while it keeps the order list stale (`Cx::order_unreadable`, TEAL-935).
+    /// Only such a venue's stale list holds the hosted resident Auto SL: elsewhere it would wait
+    /// silently, so it keeps reading a loaded list until per-symbol coverage lands (TEAL-992).
+    #[inline]
+    fn reports_unreadable_orders() -> bool
     where
         Self: Sized,
     {
@@ -5299,6 +5610,18 @@ pub trait Venue {
         false
     }
 
+    /// Read one gone order's own final status and answer `Cx::gone_order_read` with the
+    /// read's token, whatever happens to the read. Called outside any command entry, one
+    /// order at a time (`crate::gone_order`).
+    #[cfg(feature = "gone-orders")]
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Self::Pending>,
+        read: crate::gone_order::GoneRead,
+    ) {
+        cx.gone_order_read(read.token, None);
+    }
+
     /// A `RefreshOrders` ask at a source whose reads prove no cover
     /// (`refreshes_orders` false): read soon if it can, bounding its own rate.
     /// It opens no epoch, grants no authority, and the ask is answered at once.
@@ -5384,6 +5707,41 @@ pub trait Venue {
     fn answers_cancel_with_symbols(&self) -> bool {
         self.capabilities().cancel_with_symbols
     }
+    /// The engine gives this venue a cancel of several orders in parts, so a refusal about
+    /// one order never keeps another from its cancel (TEAL-1306). Only for a venue that
+    /// refuses with `NotSent` before anything went out.
+    #[cfg(feature = "cancel-split")]
+    fn splits_cancels() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    /// Which cancels may share one part. The default sends each order on its own.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_group(&self, _order: &crate::model::Order) -> crate::cancel_split::CancelGroup {
+        crate::cancel_split::CancelGroup::ALONE
+    }
+    /// An unclear answer about one order leaves the cancels after it unsent.
+    #[cfg(feature = "cancel-split")]
+    fn unclear_cancel_stops_the_rest() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    /// What an entry shares with the stop-loss and take-profit orders its cancel also ends, for
+    /// a venue that links them by client ID. They then stay in one part, as `parent_id` rows do.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_family(&self, _order: &crate::model::Order) -> Option<String> {
+        None
+    }
+    /// The same for an order whose placement the venue accepted but whose row has not arrived,
+    /// when it can be cancelled by this ID. `None` for any other ID.
+    #[cfg(feature = "cancel-split")]
+    fn acknowledged_cancel_family(&self, _id: &str) -> Option<String> {
+        None
+    }
     /// `guard_order_mutations` for one command, for a venue that serializes only
     /// the mutations whose own steps (such as a cancel-then-replace) must not overlap.
     fn guards_order_mutation(&self, _store: &Store, _command: &Command) -> bool {
@@ -5421,6 +5779,10 @@ pub trait Venue {
     fn restart_link_count(&self) -> Option<u32> {
         None
     }
+    /// How many restart links were dropped for room while maybe still in use.
+    fn restart_links_dropped(&self) -> Option<u32> {
+        None
+    }
     /// Host scheduling reply for an unissued background intent; zero negotiates support.
     fn on_background_read_admission(
         &mut self,
@@ -5438,6 +5800,11 @@ pub trait Venue {
     /// Cancel and amend route only through stored orders: hold one naming an
     /// acknowledged placement until the store has it (`placement_acks`).
     fn cancel_needs_stored_order(&self) -> bool {
+        false
+    }
+    /// A placement may answer with its client id, so a cancel or amend may name one. It is
+    /// swapped for the listed row's id before any check, lock or venue sees it (TEAL-1124).
+    fn orders_named_by_client_id(&self) -> bool {
         false
     }
     /// The venue judges this stop or take profit edit's trigger itself: it may turn
@@ -5537,9 +5904,9 @@ pub trait Venue {
     ) {
         self.on_signing_receipt(target, release.receipt());
     }
-    /// The host proved this released request never left it (`Engine::http_not_sent`).
+    /// The host proved this released request never reached the venue: it never left the host
+    /// (`Engine::http_not_sent`), or our own proxy refused it before forwarding. Its slot is free.
     /// Undo what `on_signing_release` recorded; `on_http_preparation_failed` follows.
-    #[cfg(not(target_arch = "wasm32"))]
     fn on_release_withdrawn(&mut self, _request: RequestId, _pending: &mut Self::Pending) {}
     /// Shared dispatch signing failure, typed before transport. Composite jobs
     /// retain earlier attempt outcomes when projecting this attempted notSent.
@@ -5762,6 +6129,13 @@ pub trait Venue {
     /// The host named the tickers it reads. A venue that streams by interest must add
     /// every symbol the account holds, works or has a feed open on; others ignore it.
     fn on_ticker_interest(&mut self, _cx: &mut Cx<'_, Self::Pending>, _interest: TickerInterest) {}
+    /// The host learned the trader's builder rate. Only venues with per-trader rates act.
+    fn on_builder_fee(&mut self, _fee: BuilderFee) {}
+    /// Whether this symbol's stored `last` is a trade print. A venue that ever fills it
+    /// with a mid or mark must say so; a price trigger never acts on one (TEAL-750).
+    fn last_is_trade(&self, _store: &Store, _symbol: &str) -> bool {
+        true
+    }
     /// Revalue account-derived state after host-owned public prices change.
     fn on_public_feed(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
     fn on_timer(&mut self, cx: &mut Cx<'_, Self::Pending>, timer: TimerId);
@@ -5860,6 +6234,9 @@ pub struct Engine<V: Venue> {
     ack_timer: Option<(TimerId, f64)>,
     #[cfg(feature = "order-locks")]
     reconcile_timer: Option<(TimerId, f64)>,
+    /// The next status read or bound of a held cancel.
+    #[cfg(feature = "gone-orders")]
+    gone_timer: Option<(TimerId, f64)>,
     /// Set while dispatching released commands, which must not be held again.
     releasing: bool,
     /// Frame-fed: the data source's market table, between ingested frames.
@@ -6041,6 +6418,8 @@ impl<V: Venue> Engine<V> {
             ack_timer: None,
             #[cfg(feature = "order-locks")]
             reconcile_timer: None,
+            #[cfg(feature = "gone-orders")]
+            gone_timer: None,
             releasing: false,
             ingest: Default::default(),
             #[cfg(feature = "order-locks")]
@@ -6287,6 +6666,10 @@ impl<V: Venue> Engine<V> {
                 return Err(error);
             }
         };
+        self.ingest.frame_written_at = self.source_clock_offset.and_then(|offset| {
+            let stamp = f64::from_le_bytes(frame[8..16].try_into().expect("parsed header"));
+            stamp.is_finite().then_some(stamp - offset)
+        });
         let expired = self.io.core.setting_holds.expire(now);
         let kept = self.io.core.setting_holds.keep(&self.store);
         let applied =
@@ -6345,6 +6728,7 @@ impl<V: Venue> Engine<V> {
             if read_covers {
                 let read = applied.orders_read.as_ref()?;
                 Some(crate::ingest::ReadCovers {
+                    from_reads: true,
                     account: read.account.map(host_time),
                     symbols: (read.symbols.iter())
                         .map(|(symbol, sent)| (symbol.clone(), host_time(*sent)))
@@ -6353,6 +6737,7 @@ impl<V: Venue> Engine<V> {
             } else {
                 let stamp = f64::from_le_bytes(frame[8..16].try_into().expect("parsed header"));
                 Some(crate::ingest::ReadCovers {
+                    from_reads: false,
                     account: Some(host_time(stamp)),
                     symbols: Vec::new(),
                 })
@@ -6613,6 +6998,17 @@ impl<V: Venue> Engine<V> {
         &self.io.core.health
     }
 
+    /// The `orders.unreadable` notices still outstanding, for a host to replay to a client that
+    /// joins after they were told: the live event is told once, the state outlasts it.
+    pub fn unreadable_order_events(&self) -> Vec<LogEvent> {
+        self.io
+            .core
+            .unreadable_orders
+            .iter()
+            .map(|(id, symbol)| unreadable_order_event(id, symbol))
+            .collect()
+    }
+
     /// Native hosts surface a rejected trusted-provider update as an ordinary notice.
     pub fn report_public_feed_error(&mut self, error: &str) {
         push_event(
@@ -6649,8 +7045,9 @@ impl<V: Venue> Engine<V> {
         crate::restart_state::seal(scope, &payload)
     }
 
-    /// Restore a record [`Engine::export_restart_state`] sealed for this same
-    /// `scope`. A refusal (another scope, version, a malformed record) applies nothing.
+    /// Merge in a record [`Engine::export_restart_state`] sealed for this same
+    /// `scope`, by an earlier engine or another tab's. A refusal (another scope,
+    /// version, a malformed record) applies nothing.
     pub fn restore_restart_state(
         &mut self,
         scope: &str,
@@ -6663,6 +7060,11 @@ impl<V: Venue> Engine<V> {
     /// [`Venue::restart_link_count`].
     pub fn restart_link_count(&self) -> Option<u32> {
         self.venue.restart_link_count()
+    }
+
+    /// [`Venue::restart_links_dropped`].
+    pub fn restart_links_dropped(&self) -> Option<u32> {
+        self.venue.restart_links_dropped()
     }
 
     pub fn store(&self) -> &Store {
@@ -6714,6 +7116,11 @@ impl<V: Venue> Engine<V> {
     #[cfg(feature = "command-tracking")]
     pub fn has_received_commands(&self) -> bool {
         self.commands_received
+    }
+
+    /// `Venue::reports_unreadable_orders` (TEAL-935).
+    pub fn reports_unreadable_orders(&self) -> bool {
+        V::reports_unreadable_orders()
     }
 
     pub fn capabilities(&self) -> Capabilities {
@@ -6793,7 +7200,20 @@ impl<V: Venue> Engine<V> {
             self.io.receive_command_wait(id, deadline, now);
         }
         match &event {
-            Event::WsOpened { socket } => self.io.core.public_feed_watch.opened(*socket),
+            Event::WsOpened { socket } => {
+                if self.io.core.public_feed_watch.opened(*socket) {
+                    // Pushed like the notice it ends, so no log level can hide one of the pair.
+                    self.io
+                        .core
+                        .actions
+                        .push(Action::Notice(Notice::Event(LogEvent {
+                            level: Level::Info,
+                            code: log_code::PUBLIC_FEED_RECOVERED,
+                            message: PUBLIC_FEED_RECOVERED_TEXT.to_owned(),
+                            fields: Vec::new(),
+                        })));
+                }
+            }
             Event::WsClosed { socket, .. } | Event::WsRouteExhausted { socket } => {
                 self.io.core.public_feed_watch.closed(*socket)
             }
@@ -6909,6 +7329,8 @@ impl<V: Venue> Engine<V> {
         // Frame-fed, the source's STATUS says it, whatever this engine's own sockets do.
         if std::mem::take(&mut self.io.core.sockets.positions_stale) && !self.io.core.frame_fed {
             self.store.mark_positions_stale(self.io.core.dispatch_now);
+            self.store
+                .mark_currency_balances_stale(self.io.core.dispatch_now);
         }
     }
 
@@ -7036,6 +7458,18 @@ impl<V: Venue> Engine<V> {
             self.reconcile_timer = None;
             // The full end-of-event path: deferred commands, the reconcile
             // drain itself and shared tickers.
+            self.finish_event_scope(now);
+            if self.venue.cancel_needs_stored_order() {
+                self.release_held(now);
+            }
+            self.flush_preflight_readiness(now);
+            return;
+        }
+        #[cfg(feature = "gone-orders")]
+        if let Event::TimerFired { timer } = &event
+            && self.gone_timer.is_some_and(|(own, _)| own == *timer)
+        {
+            self.gone_timer = None;
             self.finish_event_scope(now);
             if self.venue.cancel_needs_stored_order() {
                 self.release_held(now);
@@ -7267,6 +7701,59 @@ impl<V: Venue> Engine<V> {
         );
     }
 
+    #[cfg(not(feature = "cancel-split"))]
+    fn cancel_split_waits(&self, _: CommandId) -> bool {
+        false
+    }
+
+    #[cfg(feature = "cancel-split")]
+    fn cancel_split_waits(&self, command: CommandId) -> bool {
+        self.io.core.cancel_splits.waits(command)
+    }
+
+    /// Gives a venue the next part of a split cancel: the same command, with the caller
+    /// wait it arrived with. False when none is due.
+    #[cfg(feature = "cancel-split")]
+    fn send_next_cancel_part(&mut self) -> bool {
+        let now = self.io.core.dispatch_now;
+        let Some(command) = self.io.core.cancel_splits.next(&self.store) else {
+            return false;
+        };
+        let id = command.completion_id();
+        // Its host took the command's send authority back between two parts (TEAL-872).
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(id) = id
+            && self.io.core.cancel_splits.fenced(id)
+            && self
+                .io
+                .core
+                .request_contexts
+                .command_authority(id)
+                .is_none()
+        {
+            Cx {
+                now,
+                store: &mut self.store,
+                io: &mut self.io,
+            }
+            .refuse_before_entry(id, crate::cancel_split::withdrawn());
+            self.io.core.cancel_splits.dispatched();
+            return true;
+        }
+        let carried = id.map(|id| {
+            let wait = self.io.core.command_waits.stamp(id);
+            (id, wait.map(|(receipt, _)| receipt))
+        });
+        let outer = self.io.core.command_waits.carry(carried);
+        let was_releasing = std::mem::replace(&mut self.releasing, true);
+        self.handle_received(now, Event::Command(command));
+        self.releasing = was_releasing;
+        self.io.core.command_waits.carry(outer);
+        self.io.core.cancel_splits.dispatched();
+        self.settle_store();
+        true
+    }
+
     fn handle_event_scoped(&mut self, now: f64, mut event: Event<'_>, _physical_timeout: bool) {
         self.store.set_clock(now);
         // A new event cannot borrow an in-flight managed command's generation.
@@ -7275,7 +7762,8 @@ impl<V: Venue> Engine<V> {
         if let Event::Command(command) = &event
             && let Some(id) = command.completion_id()
             && (self.io.core.request_contexts.command_live(id, now)
-                || self.io.core.request_contexts.holds_bound_authority(id))
+                || self.io.core.request_contexts.holds_bound_authority(id)
+                || self.cancel_split_waits(id))
         {
             self.duplicate_command();
             return;
@@ -7285,7 +7773,11 @@ impl<V: Venue> Engine<V> {
                 self.io.core.placement_acks.placing(*command);
             } else if matches!(
                 &event,
-                Event::Command(Command::CancelOrders { .. } | Command::AmendOrder { .. })
+                Event::Command(
+                    Command::CancelOrders { .. }
+                        | Command::CancelOrdersWithoutStop { .. }
+                        | Command::AmendOrder { .. }
+                )
             ) {
                 // Moved, not cloned, into the hold.
                 let Event::Command(command) = event else {
@@ -7305,6 +7797,11 @@ impl<V: Venue> Engine<V> {
                     Err(command) => event = Event::Command(command),
                 }
             }
+        }
+        if self.venue.orders_named_by_client_id()
+            && let Event::Command(command) = &mut event
+        {
+            crate::placement_acks::resolve_client_ids(&self.store, command);
         }
         if self.public_feed_policy() != PublicFeedPolicy::Direct
             && matches!(&event, Event::WsOpened { socket } | Event::WsBinary { socket, .. }
@@ -7343,6 +7840,21 @@ impl<V: Venue> Engine<V> {
                 Event::Command(Command::SetTickerInterest { .. }) if self.io.core.frame_fed => {}
                 Event::Command(Command::UnsubscribeOrderBook { symbol }) => {
                     self.shared_books.remove(symbol);
+                    return;
+                }
+                Event::Command(Command::SetTickerReceipts { symbols }) => {
+                    if !symbols.is_empty() {
+                        let mut cx = Cx {
+                            now,
+                            store: &mut self.store,
+                            io: &mut self.io,
+                        };
+                        cx.notice(
+                            Level::Warn,
+                            log_code::TICKER_RECEIPTS_UNSUPPORTED,
+                            "Ticker receipts are not supported on an account without its own price feed",
+                        );
+                    }
                     return;
                 }
                 Event::Command(
@@ -7390,9 +7902,13 @@ impl<V: Venue> Engine<V> {
             Event::Command(Command::RepairSubscription(topic)) => {
                 self.repair_subscription(now, &topic);
             }
+            Event::Command(Command::SetTickerReceipts { symbols }) => {
+                cx.store.set_ticker_receipts(symbols);
+            }
             Event::Command(Command::SetTickerInterest { interest }) => {
                 self.venue.on_ticker_interest(&mut cx, interest)
             }
+            Event::Command(Command::SetBuilderFee { fee }) => self.venue.on_builder_fee(fee),
             // Before the frame-fed refusal: an unimplemented read is Unsupported there too.
             Event::Command(Command::Venue {
                 command,
@@ -7667,6 +8183,10 @@ impl<V: Venue> Engine<V> {
                     action: action.clone(),
                 }
                 .write_intent();
+                #[cfg(feature = "gone-orders")]
+                if action == VenueAction::CancelAccountOrders {
+                    cx.plain_cancel(command, String::new(), None);
+                }
                 cx.io.core.request_contexts.dispatch = Some((command, intent));
                 cx.io.core.request_contexts.dispatch_class =
                     crate::request_budget::RequestClass::venue_action(&action);
@@ -7771,15 +8291,80 @@ impl<V: Venue> Engine<V> {
                         command,
                         ids: vec![order.id],
                     }
+                } else if let Command::CancelOrdersWithoutStop { command, ids } = command {
+                    match self.venue.capabilities().attached_stop_starts_when_whole {
+                        true => Command::CancelOrdersWithoutStop { command, ids },
+                        false => Command::CancelOrders { command, ids },
+                    }
                 } else {
                     command
                 };
+                // TEAL-1285: a pair the venue can't link must never become two separate orders.
+                if let Command::PlaceOrders { command, orders } = &command
+                    && orders.iter().any(PlaceOrderOpts::linked_exit_pair)
+                    && let Some(refusal) = orders.iter().find_map(|order| {
+                        order.linked_exit_refusal(
+                            self.venue.capabilities().linked_sell_exits,
+                            self.venue.capabilities().links_resting_exits,
+                            self.venue.display_name(),
+                        )
+                    })
+                {
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(refusal).outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
+                #[cfg(feature = "cancel-split")]
+                let command = if V::splits_cancels() {
+                    let venue = &self.venue;
+                    let group = |order: &crate::model::Order| venue.cancel_group(order);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let fenced = command.completion_id().is_some_and(|id| {
+                        let contexts = &cx.io.core.request_contexts;
+                        contexts.command_authority(id).is_some()
+                    });
+                    #[cfg(target_arch = "wasm32")]
+                    let fenced = false;
+                    let splits = &mut cx.io.core.cancel_splits;
+                    let halts = V::unclear_cancel_stops_the_rest();
+                    let family = |id: &str, row: Option<&crate::model::Order>| match row {
+                        Some(order) => venue.cancel_family(order),
+                        None => venue.acknowledged_cancel_family(id),
+                    };
+                    let first = splits.begin(&command, cx.store, fenced, halts, group, family);
+                    first.unwrap_or(command)
+                } else {
+                    command
+                };
+                #[cfg(feature = "gone-orders")]
+                match &command {
+                    Command::CancelOrders { command, ids } => {
+                        let ids = ids.iter().map(|id| (id.clone(), String::new())).collect();
+                        cx.plain_cancel(*command, String::new(), Some(ids));
+                    }
+                    Command::CancelOrdersWithSymbols {
+                        command, orders, ..
+                    } => {
+                        let ids = orders
+                            .iter()
+                            .map(|order| (order.id.clone(), order.symbol.clone()))
+                            .collect();
+                        cx.plain_cancel(*command, String::new(), Some(ids));
+                    }
+                    Command::CancelSymbolOrders { command, symbol } => {
+                        cx.plain_cancel(*command, symbol.clone(), None);
+                    }
+                    _ => {}
+                }
                 // AGT-120: legs on an order that can only reduce would outlive the position,
                 // so the whole command is refused before any lock, fence or venue sees it.
+                // A linked pair has no entry to outlive: its two sides are the order.
                 if let Command::PlaceOrders { command, orders } = &command
-                    && orders
-                        .iter()
-                        .any(crate::model::PlaceOrderOpts::reduce_only_with_attached_legs)
+                    && orders.iter().any(|order| {
+                        order.reduce_only_with_attached_legs() && !order.linked_exit_pair()
+                    })
                 {
                     cx.refuse_before_entry(
                         *command,
@@ -7788,19 +8373,63 @@ impl<V: Venue> Engine<V> {
                     );
                     return;
                 }
-                // TEAL-1181: the entry would fill later with no stop, so nothing is sent.
+                // TEAL-1255: Spot has no short, so such a buy would spend cash; nothing is sent.
                 if let Command::PlaceOrders { command, orders } = &command
-                    && self.venue.capabilities().refuses_resting_entry_legs
-                    && orders
-                        .iter()
-                        .any(crate::model::PlaceOrderOpts::resting_entry_with_attached_legs)
+                    && let Some((index, order, reason)) =
+                        orders.iter().enumerate().find_map(|(index, order)| {
+                            let spot = cx.store.market(&order.symbol)?.is_spot == Some(true);
+                            let reason = order.position_only_buy().filter(|_| spot)?;
+                            Some((index, order, reason))
+                        })
+                {
+                    // The whole batch is refused, so say which order caused it.
+                    let message = if orders.len() == 1 {
+                        reason.to_owned()
+                    } else {
+                        format!(
+                            "Order {} of {} ({} buy): {reason}",
+                            index + 1,
+                            orders.len(),
+                            order.symbol
+                        )
+                    };
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(message)
+                            .kind(ErrorKind::InvalidInput)
+                            .outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
+                // TEAL-1181, TEAL-1285: the legs are not tied to the entry's fill, so nothing is sent.
+                let capabilities = self.venue.capabilities();
+                if let Command::PlaceOrders { command, orders } = &command
+                    && capabilities.refuses_resting_entry_legs
+                    && orders.iter().any(|order| {
+                        order.limit_with_untied_legs(capabilities.enforces_reduce_only)
+                    })
                 {
                     cx.refuse_before_entry(
                         *command,
                         VenueError::new(crate::model::resting_entry_legs_refusal(
                             self.venue.display_name(),
+                            capabilities.enforces_reduce_only,
                         ))
                         .outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
+                if let Command::PlaceOrders { command, orders } = &command
+                    && let Some(reason) = orders.iter().find_map(|order| {
+                        order.stop_limit_refusal(
+                            self.venue.display_name(),
+                            self.venue.places_stop_limits(),
+                        )
+                    })
+                {
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(reason).outcome(crate::Outcome::NotSent),
                     );
                     return;
                 }
@@ -7861,6 +8490,7 @@ impl<V: Venue> Engine<V> {
                         | Command::AmendOrder { command, .. }
                         | Command::AmendOrderWithSymbol { command, .. }
                         | Command::CancelOrders { command, .. }
+                        | Command::CancelOrdersWithoutStop { command, .. }
                         | Command::CancelOrdersWithSymbols { command, .. }
                         | Command::CancelSymbolOrders { command, .. } => Some(*command),
                         _ => None,
@@ -8227,6 +8857,8 @@ impl<V: Venue> Engine<V> {
             }
             self.io.core.command_waits.carry(outer);
         }
+        #[cfg(feature = "gone-orders")]
+        self.read_gone_orders(now);
         self.process_socket_work(now);
         self.io.core.http_delivery = delivery;
         self.io.core.command_entry = entry;
@@ -8241,6 +8873,38 @@ impl<V: Venue> Engine<V> {
         #[cfg(feature = "order-locks")]
         self.reconcile_uncertain(now);
         self.restore_shared_tickers(false, now);
+    }
+
+    /// Publish settled cancels, ask the venue for the next gone order's status and re-arm
+    /// the wake-up. Runs with no delivery, command entry or order-read authority.
+    #[cfg(feature = "gone-orders")]
+    #[inline(never)]
+    fn read_gone_orders(&mut self, now: f64) {
+        use crate::gone_order::Step;
+        let next = loop {
+            let mut cx = Cx {
+                now,
+                store: &mut self.store,
+                io: &mut self.io,
+            };
+            cx.core().settle_gone_orders();
+            match cx.gone_orders().step(now) {
+                Step::Read(read) => self.venue.read_gone_order(&mut cx, read),
+                Step::Wait(at) => break Some(at),
+                Step::Idle => break None,
+            }
+        };
+        if self.gone_timer.map(|(_, at)| at) == next {
+            return;
+        }
+        if let Some((timer, _)) = self.gone_timer.take() {
+            self.io.core.actions.push(Action::ClearTimer { timer });
+        }
+        if let Some(at_ms) = next {
+            let timer = TimerId(self.io.next());
+            self.io.core.actions.push(Action::SetTimer { timer, at_ms });
+            self.gone_timer = Some((timer, at_ms));
+        }
     }
 
     /// Ask the venue once for each due uncertain-write reconcile read, then
@@ -9321,6 +9985,15 @@ impl<V: Venue> Engine<V> {
 
     /// Actions produced since the previous drain, in order.
     pub fn drain_actions(&mut self) -> std::vec::Drain<'_, Action> {
+        self.settle_actions();
+        #[cfg(feature = "cancel-split")]
+        while V::splits_cancels() && self.send_next_cancel_part() {
+            self.settle_actions();
+        }
+        self.io.core.actions.drain(..)
+    }
+
+    fn settle_actions(&mut self) {
         self.assert_live();
         // No clock here: the last observed engine time, never a wall clock.
         self.expire_read_roots(self.io.core.dispatch_now);
@@ -9395,7 +10068,6 @@ impl<V: Venue> Engine<V> {
                 }
             }
         }
-        self.io.core.actions.drain(..)
     }
 
     /// Publish each journal-only Unknown its venue did not report, exactly once.
@@ -9412,6 +10084,10 @@ impl<V: Venue> Engine<V> {
     }
 
     pub fn has_actions(&self) -> bool {
+        #[cfg(feature = "cancel-split")]
+        if self.io.core.cancel_splits.ready() {
+            return true;
+        }
         !self.io.core.actions.is_empty()
             || !self.io.core.signing_admission.is_empty()
             || self.has_socket_work()
@@ -9613,6 +10289,9 @@ impl<V: Venue> Engine<V> {
         }
         if let Some(pending) = &pending {
             self.store.write(pending, &mut w);
+            self.store.write_ticker_receipts(pending, &mut w, |symbol| {
+                self.venue.last_is_trade(&self.store, symbol)
+            });
             if let Some(state) = self.venue.export_venue_state_for(&self.store)
                 && self.venue_state_sent.as_deref() != Some(state.as_slice())
             {

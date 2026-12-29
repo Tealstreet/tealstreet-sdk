@@ -1,6 +1,7 @@
 import { commaNumberHint } from '../../order/orderNumber';
 import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
+import { resolveSharedListSymbol, readsAsOtherMarket } from '../../utils/resolveMarketSymbol';
 
 /**
  * `fatfinger`                 — list all fatfinger limits
@@ -12,7 +13,7 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../Com
  *
  * The limit is checked in `TradingBaseCommand.enforceFatfinger`, called
  * by every sized order command (buy / sell / scale / swarm / twap /
- * chase) before placing each individual order. Per-individual matching
+ * chase, and a stop that buys on Spot) before placing each individual order. Per-individual matching
  * means `buy 1, repeat 11` is allowed even if the running total would
  * exceed the limit — same as ichibot.
  */
@@ -53,7 +54,12 @@ export class FatfingerCommand extends BaseCommand {
       return this.error('Invalid size');
     }
     const symbolArg = this.getArg(ctx, 2);
-    const symbol = (symbolArg ?? ctx.symbol).toUpperCase();
+    // Orders are checked by their market symbol, so `fatfinger 0.5 btc` must store BTCUSDT.
+    const shared = symbolArg ? resolveSharedListSymbol(ctx.exchange, symbolArg) : { symbol: ctx.symbol.toUpperCase() };
+    const symbol = shared.symbol;
+    if (shared.readsAs) {
+      return this.error(readsAsOtherMarket(symbol, ctx.exchange?.name, shared.readsAs, `fatfinger ${a1} ${shared.readsAs}`));
+    }
     if (!symbol) {
       this.printError(ctx, 'No symbol — pass one explicitly or focus a symbol first');
       return this.error('No symbol');
@@ -89,13 +95,16 @@ export class UnfatfingerCommand extends BaseCommand {
       return this.success();
     }
 
-    const symbol = target.toUpperCase();
-    const removed = ctx.preprocessStore.unsetFatfinger(symbol);
+    // Limits are shared by every account, so an entry named exactly is removed before the one the
+    // focused account resolves the text to; an older CLI also stored entries as typed.
+    const { symbol } = resolveSharedListSymbol(ctx.exchange, target);
+    const store = ctx.preprocessStore;
+    const removed = [target.toUpperCase(), symbol].find((s) => store.unsetFatfinger(s));
     if (!removed) {
       this.printWarning(ctx, `${symbol} has no fatfinger limit`);
       return this.success();
     }
-    this.printSuccess(ctx, `Removed fatfinger on ${symbol}`);
+    this.printSuccess(ctx, `Removed fatfinger on ${removed}`);
     return this.success();
   }
 }

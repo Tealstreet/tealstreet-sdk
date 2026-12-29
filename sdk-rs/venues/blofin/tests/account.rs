@@ -557,14 +557,16 @@ fn position_closure_keeps_settings_and_blank_liquidation_preserves_display() {
 fn stale_balance_snapshot_cannot_overwrite_newer_account_push() {
     let mut h = Harness::new();
     h.open_private();
-    h.modes();
+    h.seed();
+    h.handle(POLL_MS, Event::TimerFired { timer: h.tick });
+    h.collect();
     h.reply("account/positions", r#"{"code":"0","data":[]}"#);
     h.ws(r#"{"arg":{"channel":"account"},"data":{"totalEquity":"1234"}}"#);
     h.reply(
         "balances",
         r#"{"code":"0","data":[{"balance":"10","available":"10","frozen":"0"}]}"#,
     );
-    assert_eq!(h.e.store().balance().total, 1234.0);
+    assert_eq!(h.e.store().balance().total, 1233.5);
 }
 
 #[test]
@@ -583,6 +585,40 @@ fn login_waits_for_valid_global_modes_before_initial_snapshot() {
     );
     assert!(!h.e.store().loaded().positions);
     assert!(h.pending.is_empty());
+}
+/// TEAL-1133: a push carries equity or exposure, never both, so neither loads the balance or
+/// makes the first read's answer stale.
+#[test]
+fn a_push_before_the_first_read_loads_no_balance() {
+    let positions = format!(r#"{{"arg":{{"channel":"positions"}},"data":[{POSITION}]}}"#);
+    let account = r#"{"arg":{"channel":"account"},"data":{"totalEquity":"1234"}}"#;
+    for pushes in [
+        vec![positions.as_str()],
+        vec![account],
+        vec![account, &positions],
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.modes();
+        h.reply(
+            "account/positions",
+            &format!(r#"{{"code":"0","data":[{POSITION}]}}"#),
+        );
+        for push in pushes {
+            h.ws(push);
+            let store = h.e.store();
+            assert!(!store.loaded().balance, "{push}: {:?}", store.balance());
+        }
+        h.reply(
+            "balances",
+            r#"{"code":"0","data":[{"currency":"USDT","balance":"1010","available":"1000","frozen":"10"}]}"#,
+        );
+        let b = h.e.store().balance();
+        assert!(h.e.store().loaded().balance);
+        assert_eq!((b.used, b.total, b.upnl), (0.72, 1010.0, 0.5));
+        h.ws(account);
+        assert_eq!(h.e.store().balance().total, 1233.5);
+    }
 }
 // Live body with a position open: available has dropped by its initial margin.
 #[test]
@@ -658,6 +694,62 @@ fn first_terminal_frames_prevent_later_open_rows_for_normal_and_algo_orders() {
     h.ws(&algo("canceled"));
     h.ws(&algo("live"));
     assert!(h.e.store().orders().is_empty());
+}
+
+/// When an entry fills BloFin replaces its attached leg with a TP/SL order under a new id and no
+/// client id, so `sourceOrderId` is all that says whose it was (TEAL-1252). A row without one is
+/// nobody's: it must never be guessed onto an entry.
+#[test]
+fn a_filled_entrys_stop_names_its_entry_and_stands_alone() {
+    use safe_cex_engine::model::StopScope;
+    let row = |tpsl: &str, link: &str| {
+        format!(
+            r#"{{"instId":"BTC-USDT","tpslId":"{tpsl}","clientOrderId":null,"side":"sell","size":"1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","slOrderPrice":"-1"{link},"state":"live"}}"#
+        )
+    };
+    let rows = [
+        (row("900", r#","sourceOrderId":"123""#), Some("123")),
+        (row("901", ""), None),
+        (row("902", r#","sourceOrderId":"""#), None),
+        (row("903", r#","sourceOrderId":null"#), None),
+        (row("904", r#","sourceOrderId":"0""#), None),
+    ];
+    let check = |h: &Harness| {
+        for (id, (_, entry)) in (900..).zip(&rows) {
+            let stop = h.e.store().order(&format!("{id}__stop_loss")).unwrap();
+            assert_eq!(stop.parent_id.as_deref(), *entry, "{id}");
+            assert_eq!(
+                stop.extra.as_ref().and_then(|extra| extra.stop_scope),
+                entry.map(|_| StopScope::Standalone),
+                "{id}"
+            );
+            assert!(stop.reduce_only, "{id}");
+        }
+    };
+    let data = rows.each_ref().map(|(row, _)| row.as_str()).join(",");
+
+    let mut stream = Harness::new();
+    stream.open_private();
+    stream.seed();
+    stream.ws(&format!(
+        r#"{{"arg":{{"channel":"orders-algo"}},"data":[{data}]}}"#
+    ));
+    check(&stream);
+
+    let mut census = Harness::new();
+    census.open_private();
+    census.modes();
+    census.reply("account/positions", r#"{"code":"0","data":[]}"#);
+    census.reply("balances", r#"{"code":"0","data":[]}"#);
+    census.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    census.reply(
+        "orders-tpsl-pending",
+        &format!(r#"{{"code":"0","data":[{data}]}}"#),
+    );
+    for path in ["orders-tpsl-pending", "orders-algo-pending"] {
+        census.reply(path, r#"{"code":"0","data":[]}"#);
+    }
+    check(&census);
 }
 
 #[test]
@@ -2780,6 +2872,8 @@ fn rejections(h: &mut Harness) -> Vec<String> {
             Action::Notice(safe_cex_engine::Notice::Event(event))
                 if event.code == "order.rejected" =>
             {
+                let reason = ("exchangeCancel", "reduceOnly".into());
+                assert!(event.fields.contains(&reason), "{event:?}");
                 Some(event.message)
             }
             _ => None,
@@ -3003,5 +3097,186 @@ fn authoritative_position_size_must_be_readable_before_certifying_flat() {
             size == Some("0"),
             "{size:?}"
         );
+    }
+}
+
+/// Each order decision the engine reported: its code, order id and message.
+fn order_decisions(actions: Vec<Action>) -> Vec<(&'static str, String, String)> {
+    use safe_cex_engine::log::{Value, code};
+    actions
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if matches!(event.code, code::ORDER_ACCEPTED | code::ORDER_REJECTED) =>
+            {
+                let id = event.fields.iter().find_map(|(name, value)| match value {
+                    Value::Str(id) if *name == "orderId" => Some(id.to_string()),
+                    _ => None,
+                });
+                Some((
+                    event.code,
+                    id.unwrap_or_default(),
+                    event.message.to_string(),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn every_order_decision_names_the_placed_order() {
+    let accepted = |id: &str| {
+        (
+            "order.accepted",
+            id.to_string(),
+            "Order accepted".to_string(),
+        )
+    };
+    let post_only = |id: &str, state: &str, source: &str| {
+        reduce_only_event(id, state, 1_000, 1_040)
+            .replace("\"reduceOnly\":\"true\"", "\"reduceOnly\":\"false\"")
+            .replace("\"orderType\":\"limit\"", "\"orderType\":\"post_only\"")
+            .replace(
+                "\"averagePrice\"",
+                &format!("\"cancelSource\":\"{source}\",\"averagePrice\""),
+            )
+    };
+    let mut h = flat_harness();
+    let mut decisions = |text: &str| {
+        h.ws(text);
+        order_decisions(std::mem::take(&mut h.actions))
+    };
+    assert_eq!(
+        decisions(&reduce_only_event("701", "live", 1_000, 1_000)),
+        [accepted("701")]
+    );
+    assert_eq!(
+        decisions(&reduce_only_event("701", "canceled", 1_000, 1_040)),
+        [("order.rejected", "701".to_string(), blofin_cancelled("701"))]
+    );
+    assert_eq!(decisions(&post_only("702", "live", "")), [accepted("702")]);
+    let refused = decisions(&post_only("702", "canceled", "system_canceled"));
+    assert_eq!(
+        (refused[0].0, refused[0].1.as_str()),
+        ("order.rejected", "702")
+    );
+    assert!(
+        refused[0]
+            .2
+            .ends_with(safe_cex_engine::error::POST_ONLY_REFUSED)
+    );
+    assert_eq!(decisions(&post_only("703", "live", "")), [accepted("703")]);
+    assert_eq!(
+        decisions(&post_only("703", "canceled", "user_canceled")),
+        []
+    );
+    // A TP/SL order is stored per leg, and placed under its own id.
+    let tpsl = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"704","orderType":"conditional","side":"sell","size":"-1","tpTriggerPrice":"70000","slTriggerPrice":"50000","reduceOnly":"true","state":"live","createTime":"1000","updateTime":"1000"}]}"#;
+    assert_eq!(decisions(tpsl), [accepted("704")]);
+}
+
+const FLAT: &str = r#"{"code":"0","data":[]}"#;
+
+const LOST: &str = r#"{"arg":{"channel":"positions"},"action":1,"data":[]}"#;
+
+/// Fires the re-read a lost position update arms, `delay` from now.
+fn fire_reread(h: &mut Harness, delay: f64) {
+    let due = h.now + delay;
+    let timer = (h.actions.iter())
+        .find_map(|action| match action {
+            Action::SetTimer { timer, at_ms } if *at_ms == due => Some(*timer),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("read again after {delay}"));
+    h.actions.clear();
+    h.handle(due, Event::TimerFired { timer });
+    h.collect();
+}
+
+/// TEAL-1296: a position message the SDK cannot read whole is an update it lost.
+#[test]
+fn a_position_push_that_cannot_be_read_has_the_list_read_again() {
+    for lost in [
+        r#"{"arg":{"channel":"positions"},"action":1,"data":[]}"#,
+        r#"{"arg":{"channel":"positions"},"data":{}}"#,
+        r#"{"arg":{"channel":"positions"},"data":[{"instId":"BTC-USDT","positions":{}}]}"#,
+        r#"{"arg":{"channel":"positions"},"data":[{"positions":{}}]}"#,
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        assert!(h.e.store().positions_complete());
+        h.actions.clear();
+        h.ws(lost);
+        assert!(!h.e.store().positions_complete(), "{lost}");
+        fire_reread(&mut h, 500.0);
+        h.reply("account/positions", FLAT);
+        h.reply("balances", BALANCES);
+        assert!(h.e.store().positions().is_empty() && h.e.store().positions_complete());
+    }
+}
+
+/// TEAL-1296: the read already out cannot answer for the lost update, so another follows it.
+#[test]
+fn a_position_update_lost_while_a_read_is_out_is_read_after_it() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.actions.clear();
+    h.ws(LOST);
+    fire_reread(&mut h, 500.0);
+    let older = h.take("account/positions");
+    h.ws(LOST);
+    fire_reread(&mut h, 1_000.0);
+    assert!(
+        !h.pending
+            .iter()
+            .any(|r| r.url.contains("account/positions")),
+        "one read at a time"
+    );
+    h.respond(older, FLAT);
+    h.reply("balances", BALANCES);
+    assert!(!h.e.store().positions_complete() && !h.e.store().positions().is_empty());
+    let soon = h.now + 500.0;
+    assert!(
+        !(h.actions.iter()).any(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms == soon)),
+        "only the lost update's own growing wait"
+    );
+    fire_reread(&mut h, 1_000.0);
+    h.reply("account/positions", FLAT);
+    h.reply("balances", BALANCES);
+    assert!(h.e.store().positions().is_empty() && h.e.store().positions_complete());
+    h.actions.clear();
+    h.ws(r#"{"arg":{"channel":"positions"},"data":[]}"#);
+    assert!(
+        !(h.actions.iter()).any(|a| matches!(a, Action::SetTimer { .. })),
+        "a push that was read asks for nothing"
+    );
+}
+
+/// TEAL-1296: accounts share an address and its rate limit, so pushes that keep failing are read
+/// after ever longer, up to the regular 10 s, until one can be read.
+#[test]
+fn position_pushes_that_keep_failing_are_read_after_ever_longer() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    for delays in [
+        &[
+            500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 10_000.0, 10_000.0,
+        ][..],
+        &[500.0, 1_000.0],
+    ] {
+        for delay in delays {
+            h.actions.clear();
+            h.ws(LOST);
+            h.ws(LOST);
+            fire_reread(&mut h, *delay);
+            h.reply("account/positions", FLAT);
+            h.reply("balances", BALANCES);
+            assert!(h.e.store().positions_complete());
+        }
+        h.ws(r#"{"arg":{"channel":"positions"},"data":[]}"#);
     }
 }

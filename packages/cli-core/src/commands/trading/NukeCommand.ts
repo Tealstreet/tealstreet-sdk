@@ -42,7 +42,7 @@ export class NukeCommand extends TradingBaseCommand {
       } catch (e) {
         const message = `${operation} failed: ${(e as Error).message}`;
         this.printError(ctx, message);
-        return this.error(message);
+        return this.failure(e, message);
       }
     };
 
@@ -80,7 +80,7 @@ export class NukeCommand extends TradingBaseCommand {
 
       default:
         this.printError(ctx, 'Malformed command, correct syntax is nuke <positions|pos|orders|ord|all>');
-        return this.error(`Invalid syntax: ${this.unknownOrderArgument(args[1])}`);
+        return this.error(`Invalid syntax: ${this.unknownOrderArgument(ctx, args[1])}`);
     }
   }
 }

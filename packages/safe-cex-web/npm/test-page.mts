@@ -1,6 +1,6 @@
 // The packed client, with its released engine, in a page whose every connection is a stub that
 // gives recorded answers. Nothing leaves this process.
-import type { Market, Order, Ticker } from '@tealstreet/safe-cex/src/types';
+import type { Market, Order, Position, Ticker } from '@tealstreet/safe-cex/src/types';
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -46,6 +46,18 @@ const RESTING = {
 export const hosts = new Set<string>();
 export const actions: any[] = [];
 
+/** Who approved each API wallet, by its lower-case address. */
+export const approvals = new Map<string, string>();
+/** What Hyperliquid answers when asked about an address, unless a test changes that. */
+export const venue = {
+  /** What its answer to an order waits for. */
+  answers: undefined as Promise<void> | undefined,
+  userRole(user: string): object {
+    const owner = approvals.get(user.toLowerCase());
+    return owner ? { role: 'agent', data: { user: owner } } : { role: 'missing' };
+  },
+};
+
 /** The venue's answers: it accepts every order, and its clock is this machine's. */
 function answer(url: URL, body: any): unknown {
   if (url.pathname === '/exchange') {
@@ -56,6 +68,7 @@ function answer(url: URL, body: any): unknown {
     return { status: 'ok', response: { type: 'order', data: { statuses } } };
   }
   if (body.type === 'exchangeStatus') return { time: Date.now(), specialStatuses: null };
+  if (body.type === 'userRole') return venue.userRole(body.user);
   if (body.type === 'maxBuilderFee') return DEFAULT_BUILDER.f;
   if (body.type === 'metaAndAssetCtxs') return [{ universe: [UNIVERSE], marginTables: [] }, [CONTEXT]];
   if (body.type === 'perpDexs') return [null];
@@ -81,7 +94,9 @@ page.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   hosts.add(url.origin);
   assert.equal(url.origin, VENUE, `the page asked ${url.origin}`);
   const body = JSON.parse(request ? await request.text() : String(init?.body));
-  return Response.json(answer(url, body));
+  const answered = answer(url, body);
+  if (url.pathname === '/exchange') await venue.answers;
+  return Response.json(answered);
 };
 page.XMLHttpRequest = class {
   open(_: string, url: string) {
@@ -102,9 +117,11 @@ class Socket extends EventTarget {
         tunnel.failed.push(new URL(url).port);
         return this.close(1006);
       }
+      const toTunnel = new URL(url).hostname === TUNNEL;
       this.readyState = 1;
+      if (toTunnel) tunnel.open.add(this);
       this.dispatchEvent(new Event('open'));
-      if (new URL(url).hostname === TUNNEL) this.receive({ type: 'serverTime', serverTime: Date.now() });
+      if (toTunnel) this.receive({ type: 'serverTime', serverTime: Date.now() });
     });
   }
   receive(message: object) {
@@ -118,6 +135,7 @@ class Socket extends EventTarget {
   close(code = 1000) {
     if (this.readyState === 3) return;
     this.readyState = 3;
+    tunnel.open.delete(this);
     setTimeout(() => this.dispatchEvent(Object.assign(new Event('close'), { code, reason: '', wasClean: true })));
   }
 }
@@ -127,20 +145,46 @@ export const restingOrder = {
   ...{ id: '100', symbol: 'BTC-PERP', side: 'buy', type: 'limit', status: 'open' },
   ...{ price: 50_000, amount: 0.01, filled: 0, remaining: 0.01, reduceOnly: false },
 } as Order;
-const ticker = {
+export const ticker = {
   ...{ id: 'BTC', symbol: 'BTC-PERP', bid: 60_000, ask: 60_001, last: 60_000, mark: 60_000, index: 60_000 },
   ...{ percentage: 0, fundingRate: 0, volume: 0, quoteVolume: 0, openInterest: 0 },
 } as Ticker;
 
-/** The hosted server: one snapshot for each account. */
+export const account = {
+  orders: [restingOrder],
+  positions: [] as Position[],
+  balance: { used: 0, free: 1, total: 1, upnl: 0 },
+};
+const LOADED = { markets: true, tickers: true, balance: true, orders: true, positions: true, positionsComplete: true };
+
+/** The hosted server: every account it was sent, and what it knows of each when asked for a snapshot. */
+export const server = {
+  loaded: LOADED as object,
+  /** Everything the page sent, in order. */
+  frames: [] as { socket: Socket; t: string; d: any }[],
+  inits: [] as { socket: Socket; accountName: string; instanceId: string; seq: number }[],
+  /** Sends the latest registration a frame that says how complete the account's data is. */
+  frame(loaded: object, { snapshot = false, skip = 0 } = {}) {
+    const to = this.inits.at(-1)!;
+    to.seq += 1 + skip;
+    const facts = { ...(snapshot && { markets: [market], tickers: [ticker] }), ...account, loaded };
+    const symbols = [market.symbol];
+    const data = Buffer.from(consumerFrame(facts as never, undefined, false, symbols)).toString('base64');
+    const { accountName, instanceId, seq } = to;
+    to.socket.receive({ t: 'msg', d: { op: 'frame', accountName, instanceId, seq, snapshot, data } });
+  },
+  /** False leaves an account waiting for its snapshot. */
+  answers: true,
+};
+
 function serve(socket: Socket, { t, d }: any) {
   assert.equal(new URL(socket.url).host, 'server.test');
+  server.frames.push({ socket, t, d });
+  if (t === 'ping') socket.receive({ t: 'pong', d });
   if (t !== 'init') return;
   assert.equal(d.hyperliquidBuilder, undefined, 'the page sent the server another builder');
-  const facts = { markets: [market], tickers: [ticker], orders: [restingOrder] };
-  const data = Buffer.from(consumerFrame(facts)).toString('base64');
-  const { accountName, instanceId } = d;
-  socket.receive({ t: 'msg', d: { op: 'frame', accountName, instanceId, seq: 1, snapshot: true, data } });
+  server.inits.push({ socket, accountName: d.accountName, instanceId: d.instanceId, seq: 0 });
+  if (server.answers) server.frame(server.loaded, { snapshot: true });
 }
 
 /** The trade tunnel: it accepts every token and passes orders on, unless a test changes that. */
@@ -148,6 +192,9 @@ export const tunnel = {
   unreachable: false,
   /** The ports of the dials that failed. */
   failed: [] as string[],
+  /** The connections open now, including one that has sent nothing yet. */
+  open: new Set<Socket>(),
+  /** The connection that last sent something, which may have closed since. */
   socket: undefined as Socket | undefined,
   tokens: [] as string[],
   requests: [] as { url: string; action: any }[],
@@ -176,17 +223,23 @@ page.WebSocket = Socket;
 const { createCosignedClient } = await import(pathToFileURL(path.join(PACKAGE, 'index.js')).href);
 const { hyperliquid } = await import(pathToFileURL(path.join(PACKAGE, 'hyperliquid.js')).href);
 
-export const openClient = (getToken: () => string) =>
-  createCosignedClient({ url: 'wss://server.test/account', getToken, venues: [hyperliquid] });
+export const openClient = (getToken: () => string, options = {}) =>
+  createCosignedClient({ url: 'wss://server.test/account', getToken, venues: [hyperliquid], ...options });
+
+/** The options of a made-up account, with an API wallet it has approved. */
+export function approvedAccount() {
+  const agent = ethers.Wallet.createRandom();
+  const applicationId = ethers.Wallet.createRandom().address;
+  approvals.set(agent.address.toLowerCase(), applicationId.toLowerCase());
+  return { key: agent.address, secret: agent.privateKey, applicationId };
+}
 
 /** Adds an account and waits until it can trade. */
 export async function trader(client: ReturnType<typeof openClient>, accountName: string, choice: object = {}) {
-  const agent = ethers.Wallet.createRandom();
-  const options = { key: agent.address, secret: agent.privateKey, applicationId: ethers.Wallet.createRandom().address };
   const { exchange, ready } = await client.addAccount({
     accountName,
     exchangeName: 'hyperliquid',
-    options: { ...options, ...choice },
+    options: { ...approvedAccount(), ...choice },
   });
   await ready;
   return exchange;

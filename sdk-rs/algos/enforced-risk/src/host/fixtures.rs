@@ -11,6 +11,7 @@ use super::maintainer::{
     Action, AmountLimits, Connection, Event, MaintainerState, OrdersRead, PassContext, PassStep,
     Pricing, SendResult, SidePass, StoreView,
 };
+use super::saved_max_loss::SavedMaxLoss;
 use super::state::{AutoStopState, HostPosition};
 use crate::currency::RiskCurrencyContext;
 use crate::settings::{
@@ -19,7 +20,7 @@ use crate::settings::{
 use crate::types::{
     AutoStopAt, AutoStopOpening, AutoStopOpeningAt, AutoStopOpeningOptions, AutoStopOptions,
     AutoStopOrRefused, Book, Budget, Leg, Market, Order, OrderExtra, OrderSide, OrderStatus,
-    OrderStopScope, OrderType, PerSide, Position, PositionSide, Precision, StopState,
+    OrderStopScope, OrderType, PerSide, Position, PositionSide, Precision, StopState, WorkingEntry,
 };
 
 type PricedAnswer = Box<dyn Fn(&Book) -> AutoStopOrRefused>;
@@ -55,6 +56,17 @@ pub fn mode() -> ModeSettings {
     mode.enabled = true;
     mode.auto_stop_loss = true;
     mode
+}
+
+/// The fixtures' account and symbol, with no row to read a liquidation price from.
+pub fn saved_on(pricing: &dyn Pricing) -> SavedMaxLoss<'_> {
+    SavedMaxLoss {
+        pricing,
+        account: ACCOUNT,
+        symbol: SYMBOL,
+        positions: &[],
+        now: T0,
+    }
 }
 
 pub fn state() -> AutoStopState {
@@ -181,6 +193,7 @@ pub fn book(orders: &[Rc<Order>], max_loss: MaxLoss) -> Book {
         farthest_brackets: PerSide::default(),
         reduce_only_market: false,
         attached_stop_on_resting: false,
+        entry_stop_refused: None,
         entry_stop_replacement_of: None,
         bracket_stop_of: None,
         known_stops_of: None,
@@ -279,10 +292,15 @@ pub struct World {
     pub maintainer: MaintainerState,
     pub exchange: String,
     pub orders: Vec<Rc<Order>>,
+    /// Openings the live book holds that no list shows.
+    pub sending: Vec<Rc<WorkingEntry>>,
     /// Venue-native leaves by order id, as the resident's snapshot keeps them.
     pub native: BTreeMap<String, f64>,
     pub positions: Vec<HostPosition>,
     pub positions_complete: bool,
+    pub positions_stale: bool,
+    /// `StoreView::positions_undated`.
+    pub positions_undated: u64,
     pub balance_loaded: bool,
     pub adjusted_balance: f64,
     pub market: Market,
@@ -292,6 +310,7 @@ pub struct World {
     /// `StoreView::orders_stale` and `account_orders_read_at`, as the venue's census sets them.
     pub orders_stale: bool,
     pub orders_read_at: Option<f64>,
+    pub count_may_be_low: bool,
     pub now: f64,
     pub sent: Vec<Action>,
     pub events: Vec<Event>,
@@ -318,9 +337,12 @@ impl World {
             maintainer: MaintainerState::default(),
             exchange: "bybit".into(),
             orders: vec![Rc::new(stop("a", 57_000.0)), Rc::new(stop("b", 57_000.0))],
+            sending: Vec::new(),
             native: BTreeMap::new(),
             positions: vec![long(1.0)],
             positions_complete: true,
+            positions_stale: false,
+            positions_undated: 0,
             balance_loaded: true,
             adjusted_balance: 10_000.0,
             market: market(),
@@ -335,6 +357,7 @@ impl World {
             settings_current: true,
             orders_stale: false,
             orders_read_at: None,
+            count_may_be_low: false,
             now: T0,
             sent: Vec::new(),
             events: Vec::new(),
@@ -367,8 +390,10 @@ impl World {
         run: impl FnOnce(&mut SidePass, &mut PassContext<'_, '_>) -> PassStep,
         pass: &mut SidePass,
     ) -> PassStep {
-        let mut book = book(&self.orders, MaxLoss::Amount { value: 100.0 });
+        let mut book = book(&self.orders, self.state.mode.max_loss.clone());
+        book.extra_entries = (!self.sending.is_empty()).then(|| self.sending.clone());
         book.adjusted_balance = self.adjusted_balance;
+        book.positions = self.positions.iter().map(|p| p.position.clone()).collect();
         let remaining_native = |order: &Order| self.native.get(&order.id).copied();
         let view = StoreView {
             exchange_name: &self.exchange,
@@ -378,17 +403,19 @@ impl World {
             balance_loaded: self.balance_loaded,
             positions_complete: self.positions_complete,
             positions_requested_at: None,
-            positions_undated: 0,
+            positions_undated: self.positions_undated,
             private_live: true,
             orders_loaded: true,
+            orders_list_read: true,
             orders_stale: self.orders_stale,
-            positions_stale: false,
+            positions_stale: self.positions_stale,
             account_orders_read_at: self.orders_read_at,
             orders_read: &|read| (self.orders_read)(read),
             market: Some(&self.market),
             amount_limits: self.amount_limits,
             live_book: Some(&book),
             remaining_native: &remaining_native,
+            count_may_be_low: self.count_may_be_low,
         };
         let mut ctx = PassContext {
             pricing: &self.pricing,

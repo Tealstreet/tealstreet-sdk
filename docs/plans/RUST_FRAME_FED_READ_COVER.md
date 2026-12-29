@@ -351,7 +351,8 @@ Each step is its own PR and carries its acceptance tests. Steps 1 and 2 are
 safe alone, since without asks nothing new lifts. Step 3 is the liveness fix
 Bravulasco needs.
 
-Wasm grows on every frame-fed family. Budget raises go in the overseer's cap PR.
+Wasm grows on every frame-fed family. Raise a cap only when CI says the module
+is over it (rule 17 in `sdk-rs/harness/CLAUDE.md`).
 
 ## 8. Out of scope
 

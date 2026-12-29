@@ -39,7 +39,7 @@ export class LeverageCommand extends TradingBaseCommand {
       return this.printLeverage(ctx, readSymbol, exchange);
     }
     if (args[1] && !/\d/.test(args[1]) && args[1] !== 'show') {
-      return this.error(this.unknownOrderArgument(args[1]));
+      return this.error(this.unknownOrderArgument(ctx, args[1]));
     }
     const invalid = this.refuseUnknownOrderArgs(ctx, args[1] ? [1] : []);
     if (invalid) return invalid;
@@ -80,7 +80,7 @@ export class LeverageCommand extends TradingBaseCommand {
       this.printSuccess(ctx, `${targetSymbol} leverage set to ${leverage}x`);
       return this.success();
     } catch (e) {
-      return this.error(`Failed to set leverage: ${(e as Error).message}`);
+      return this.failure(e, `Failed to set leverage: ${(e as Error).message}`);
     }
   }
 

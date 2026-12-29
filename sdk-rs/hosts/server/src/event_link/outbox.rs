@@ -32,7 +32,10 @@ fn rank(body: &AccountBody) -> u8 {
         | AccountBody::ShutdownWarning { .. }
         | AccountBody::AlgoStopped { .. }
         | AccountBody::AccountKeyRefused { .. }
-        | AccountBody::RiskAutoStopFailed { .. } => true,
+        | AccountBody::RiskAutoStopFailed { .. }
+        // a dropped all-clear would leave the trader believing Auto SL is still paused
+        | AccountBody::RiskAutoStopPaused { .. }
+        | AccountBody::RiskAutoStopResumed { .. } => true,
         AccountBody::PositionChanged { t0, .. } => t0.verb == PositionVerb::Liquidated,
         _ => false,
     };
@@ -68,6 +71,8 @@ fn tier(body: &mut AccountBody, wanted: bool) {
         AccountBody::RiskAutoStopFailed { t1, .. } => set(t1, wanted),
         AccountBody::RiskGateRefused { t1, .. } => set(t1, wanted),
         AccountBody::OrderCancelled { .. }
+        | AccountBody::RiskAutoStopPaused { .. }
+        | AccountBody::RiskAutoStopResumed { .. }
         | AccountBody::AccountKeyRefused { .. }
         | AccountBody::ShutdownWarning { .. }
         | AccountBody::Shutdown { .. }
@@ -233,10 +238,14 @@ impl State {
 pub struct Outbox {
     prefix: String,
     state: Mutex<State>,
+    /// The stops this box's residents place (TEAL-1248).
+    pub(super) writers: super::writers::Writers,
     /// Something new to send.
     pub(crate) wake: tokio::sync::Notify,
     /// Something was retired.
     settled: tokio::sync::Notify,
+    /// §10.4 replay windows the hub asked for, for the router.
+    pub(crate) replays: super::replay::Requests,
 }
 
 impl Outbox {
@@ -244,8 +253,10 @@ impl Outbox {
         Arc::new(Self {
             prefix: format!("{box_id}:{}", crate::state::boot_id()),
             state: Mutex::default(),
+            writers: Default::default(),
             wake: tokio::sync::Notify::new(),
             settled: tokio::sync::Notify::new(),
+            replays: Default::default(),
         })
     }
 
@@ -602,8 +613,30 @@ impl Outbox {
         self.settled.notify_waiters();
     }
 
+    /// The `writers` frames to send now (`writers.rs`).
+    pub(super) fn writers_due(&self, now: Instant) -> Vec<BoxFrame> {
+        self.writers.due(now)
+    }
+
+    pub(crate) fn hear_pages(&self, pages: Vec<tealstreet_events::v1::StopPage>, now: Instant) {
+        self.writers.hear(pages, now);
+    }
+
+    /// The accounts whose stops a resident cannot place now and asks about.
+    #[cfg(test)]
+    pub(crate) fn asked_pages(&self) -> Vec<String> {
+        self.writers.asked()
+    }
+
+    /// The accounts whose stops a resident says it places now, with their kinds.
+    #[cfg(test)]
+    pub(crate) fn said_covers(&self) -> Vec<(String, Vec<tealstreet_events::v1::StopCover>)> {
+        self.writers.said()
+    }
+
     /// A new link resends everything unacked.
     pub fn reconnected(&self) {
+        self.writers.reconnected();
         let mut state = self.state.lock().unwrap();
         for queued in &mut state.queue.items {
             queued.sent = false;

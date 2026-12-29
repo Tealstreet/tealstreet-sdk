@@ -69,6 +69,7 @@ pub fn ready_identity(
         Hip3 {
             meta: HIP3_META,
             hold_orders: None,
+            dexes: &["xyz"],
         },
     );
     (engine, socket)
@@ -87,6 +88,7 @@ pub fn ready_with_policy(
         Hip3 {
             meta: HIP3_META,
             hold_orders: None,
+            dexes: &["xyz"],
         },
     );
     (engine, socket, subscriptions.0)
@@ -102,6 +104,24 @@ pub fn ready_with_hip3_meta(hip_meta: &str) -> (Engine<Hyperliquid>, SocketId) {
         Hip3 {
             meta: hip_meta,
             hold_orders: None,
+            dexes: &["xyz"],
+        },
+    );
+    (engine, socket)
+}
+/// An account on a Hyperliquid with these builder exchanges, each listing `<dex>:FOO`.
+pub fn ready_with_builder_exchanges(dexes: &[&str]) -> (Engine<Hyperliquid>, SocketId) {
+    let (engine, socket, _) = ready_identity_policy(
+        "disabled",
+        true,
+        None,
+        "30",
+        None,
+        safe_cex_engine::PublicFeedPolicy::Direct,
+        Hip3 {
+            meta: HIP3_META,
+            hold_orders: None,
+            dexes,
         },
     );
     (engine, socket)
@@ -118,6 +138,7 @@ pub fn ready_holding_dex_orders(dex: &str) -> (Engine<Hyperliquid>, SocketId, Ve
         Hip3 {
             meta: HIP3_META,
             hold_orders: Some(dex),
+            dexes: &["xyz"],
         },
     );
     (engine, socket, held)
@@ -136,6 +157,7 @@ pub fn ready_with_dex_catalogue_retry() -> (Engine<Hyperliquid>, SocketId, safe_
         Hip3 {
             meta: "{}",
             hold_orders: None,
+            dexes: &["xyz"],
         },
         false,
     );
@@ -147,6 +169,8 @@ pub fn ready_with_dex_catalogue_retry() -> (Engine<Hyperliquid>, SocketId, safe_
 struct Hip3<'a> {
     meta: &'a str,
     hold_orders: Option<&'a str>,
+    /// Every builder exchange; each lists `meta` under its own name.
+    dexes: &'a [&'a str],
 }
 
 fn ready_identity_policy(
@@ -178,6 +202,7 @@ pub fn ready_builder_fee_exempt() -> (Engine<Hyperliquid>, SocketId) {
         Hip3 {
             meta: HIP3_META,
             hold_orders: None,
+            dexes: &["xyz"],
         },
         true,
     );
@@ -203,7 +228,14 @@ fn ready_identity_timers(
     let Hip3 {
         meta: hip_meta,
         hold_orders,
+        dexes,
     } = hip3;
+    let listed = serde_json::to_string(
+        &std::iter::once(serde_json::Value::Null)
+            .chain(dexes.iter().map(|name| serde_json::json!({ "name": name })))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
     let secret = test_agent_secret(TEST_SECRET);
     let (signer, identities) = agent(&secret);
     let mut e = safe_cex_engine::test_support::seeded_engine(Hyperliquid::new(Options {
@@ -225,7 +257,7 @@ fn ready_identity_timers(
     let mut subscriptions = Vec::new();
     let mut held = Vec::new();
     let mut timers = Vec::new();
-    for _ in 0..20 {
+    for _ in 0..20 + 10 * dexes.len() {
         let actions = prepared_now(&mut e).into_iter().collect::<Vec<_>>();
         if actions.is_empty() {
             break;
@@ -248,7 +280,7 @@ fn ready_identity_timers(
                         !(skip_builder_fee && kind(&r) == "maxBuilderFee"),
                         "a builder-fee exempt account read its approval"
                     );
-                    let body=match kind(&r).as_str(){"metaAndAssetCtxs" if dex.is_some()=>hip_meta.into(),"metaAndAssetCtxs"=>META.to_owned(),"perpDexs"=>if hip{r#"[null,{"name":"xyz"}]"#.into()}else{"[null]".into()},"userAbstraction"=>format!("\"{mode}\""),"maxBuilderFee"=>approval.into(),"userFees"=>r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),"clearinghouseState" if dex.is_some()=>r#"{"assetPositions":[],"time":1000}"#.into(),"clearinghouseState"=>STATE.into(),"frontendOpenOrders"=>"[]".into(),"spotClearinghouseState"=>r#"{"balances":[{"coin":"USDC","total":"1100","hold":"0"}],"tokenToAvailableAfterMaintenance":[[0,"1050"]]}"#.into(),"referral"=>r#"{"referredBy":null}"#.into(),other=>panic!("unexpected read {other}")};
+                    let body=match kind(&r).as_str(){"metaAndAssetCtxs" if dex.is_some()=>hip_meta.replace("xyz",dex.as_deref().unwrap()),"metaAndAssetCtxs"=>META.to_owned(),"perpDexs"=>if hip{listed.clone()}else{"[null]".into()},"userAbstraction"=>format!("\"{mode}\""),"maxBuilderFee"=>approval.into(),"userFees"=>r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),"clearinghouseState" if dex.is_some()=>r#"{"assetPositions":[],"time":1000}"#.into(),"clearinghouseState"=>STATE.into(),"frontendOpenOrders"=>"[]".into(),"spotClearinghouseState"=>r#"{"balances":[{"coin":"USDC","total":"1100","hold":"0"}],"tokenToAvailableAfterMaintenance":[[0,"1050"]]}"#.into(),"referral"=>r#"{"referredBy":null}"#.into(),other=>panic!("unexpected read {other}")};
                     reply(&mut e, &r, 200, &body);
                 }
                 Action::WsConnect { socket: s, .. } => {

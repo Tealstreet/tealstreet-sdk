@@ -6,5 +6,11 @@ import type { OrderStopScope } from "./OrderStopScope";
 import type { OrderStopTriggerType } from "./OrderStopTriggerType";
 import type { OrderTimeInForce } from "./OrderTimeInForce";
 import type { OrderType } from "./OrderType";
+import type { PositionSide } from "./PositionSide";
 
-export type Order = { id: string, parentId?: string, status: OrderStatus, symbol: string, type: OrderType, side: OrderSide, price: number, amount: number, filled: number, remaining: number, reduceOnly: boolean, close?: boolean, info?: any, clientOrderId?: string, timeInForce?: OrderTimeInForce, lastUpdate: number, triggerType?: OrderStopTriggerType, tpTriggerType?: OrderStopTriggerType, slTriggerType?: OrderStopTriggerType, takeProfit?: number, stopLoss?: number, extra?: { stopScope?: OrderStopScope, remainingNative?: number, filledInPlacementUnits?: number, remainingNotional?: number, conditionalOrderPrice?: number, rejectReason?: OrderRejectReason, isFromChaser?: boolean, chaserId?: string, chaserAttempts?: number, chaserMaxAttempts?: number, }, };
+export type Order = { id: string, parentId?: string, status: OrderStatus, symbol: string, type: OrderType, side: OrderSide, 
+/**
+ * The hedge leg the order targets, only where the venue's own row names one. Absent on a
+ * one-way row or when the venue does not say.
+ */
+positionSide?: PositionSide, price: number, amount: number, filled: number, remaining: number, reduceOnly: boolean, close?: boolean, info?: any, clientOrderId?: string, timeInForce?: OrderTimeInForce, lastUpdate: number, triggerType?: OrderStopTriggerType, tpTriggerType?: OrderStopTriggerType, slTriggerType?: OrderStopTriggerType, takeProfit?: number, stopLoss?: number, extra?: { stopScope?: OrderStopScope, remainingNative?: number, filledInPlacementUnits?: number, remainingNotional?: number, conditionalOrderPrice?: number, rejectReason?: OrderRejectReason, isFromChaser?: boolean, chaserId?: string, chaserAttempts?: number, chaserMaxAttempts?: number, }, };

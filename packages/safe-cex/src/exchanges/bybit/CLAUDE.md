@@ -1064,11 +1064,13 @@ Two things that must not be re-simplified:
   income is `-fee`; a negative `fee` is a rebate.
 - **`tranId` is suffixed** (`:flow` / `:funding` / `:fee`). Splitting a row without
   distinct ids lets downstream dedupe collapse the terms back into one.
+  The native engine adds `:position`, an `other` row with income 0, when all three terms are
+  zero: it carries only the fill's `positionAfter` evidence. Skip it in sums and counts.
 
 `change` is bybit's own net for the row. It is deliberately NOT used to derive the fee —
 its exact composition is undocumented here — so the emitted incomes sum to
 `cashFlow + funding - fee` rather than to `change`. Category comes from the row `type`
-(`TRADE`/`DELIVERY` → realized PnL, `SETTLEMENT` → funding, `TRANSFER_*` → transfer,
+(`TRADE`/`DELIVERY`/`SETTLEMENT` → realized PnL, `TRANSFER_*` → transfer,
 `LIQUIDATION` → liquidation, `FEE_REFUND` → rebate); `incomeType` keeps the binance-style
 uppercase spellings the journal aggregator recognises.
 
@@ -1140,33 +1142,22 @@ renders the tab permanently empty.
 keeps the Bybit parsers/order lifecycle, but uses explicit URL override hooks
 instead of pretending its exchange name is `bybitdemo`:
 
-- Production/user-pasted challenge accounts use
-  `NEXT_PUBLIC_HYROTRADER_PROD_REST_URL`,
-  `NEXT_PUBLIC_HYROTRADER_PROD_PUBLIC_WS_URL`, and
-  `NEXT_PUBLIC_HYROTRADER_PROD_PRIVATE_WS_URL`. The WebSocket URLs are optional
-  and derive from the REST origin as `/v5/public/linear` and `/v5/private`.
-  The default production/challenge origin is `https://sim-tealstreet.hyro.site`;
-  env vars are now overrides, not required Vercel secrets. Do not use
-  `bybitdemo` for Hyro simulator keys; it talks to Bybit's demo host, not Hyro.
-- Metadata keeps HyroTrader **preview-only** (`enabled: false`,
-  `enabledInDev: true`, `enableInPreview: true`) for beta validation. Hyro now
-  fronts the production simulator with TLS and Tealstreet browser CORS, so
-  preview can run direct without a Tealstreet relay; production remains dark
-  until the beta is explicitly approved.
+- Real (challenge) accounts use `https://sim-bybit.hyro.trade`; the shared demo simulator
+  `https://sim-tealstreet.hyro.site` is only for accounts marked `hyrotraderDemo`. Both are
+  fixed in `hyrotrader-hosts.json` (plain JSON, so the replay harness and the native host tests
+  read the same file) with no env override, so a key cannot go to another host.
+  Do not use `bybitdemo` for Hyro keys; it talks to Bybit's demo host, not Hyro.
+- Metadata enables HyroTrader everywhere (`enabled: true`); no feature flag gates it. Browsers
+  connect directly, without a Tealstreet relay.
 - The shared `/hyrotrader-demo` account is explicitly marked with
   `ExchangeAccountConfig.hyrotraderDemo: true`, which maps to
   `options.extra.hyrotraderMode: 'demo'`, sets `isDemo = true`, and uses the
-  simulator-only `NEXT_PUBLIC_HYROTRADER_SIMULATOR_*` env family, including the
-  bundled shared API key/secret. Production accounts default to
-  `hyrotraderMode: 'production'` and may borrow simulator ORIGINS during v1, but
-  must never read simulator API keys/secrets as a credential fallback.
-- The old separate test simulator used plain HTTP on port `8012`; keep that
-  shape possible for local probes by not forcing HTTPS/WSS in config
-  normalization. The browser rollout path now uses Hyro's TLS hostname
-  `https://sim-tealstreet.hyro.site`, which answers REST preflights for Tealstreet
-  origins. WebSockets do not need CORS and derive to
-  `wss://sim-tealstreet.hyro.site/v5/{public/linear,private}` unless explicitly
-  overridden.
+  demo host with the bundled shared API key/secret. Every other account is
+  `hyrotraderMode: 'production'`, never falls back to the demo host, and must never
+  read the demo API key/secret as a credential fallback. Hosted inits carry only that demo mark
+  (`projectHostedInitField`), and the server chooses the host.
+- Both hosts answer REST preflights for Tealstreet origins and accept their WebSocket
+  Origin (public checks, 2026-12-27), so browsers connect directly.
 - Public market data should use Hyro's own public REST/WS endpoints directly as
   the baseline. Do not proxy public market-data traffic unnecessarily, and do not
   assume direct Bybit L2 is identical to the simulator's served book.
@@ -1283,32 +1274,19 @@ Configure the web build before enabling the connector:
 
 | Setting                                                                                    | Purpose                                                                                               |
 | ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
-| `NEXT_PUBLIC_HYROTRADER_PROD_REST_URL`                                                     | Optional production/challenge REST origin override; defaults to `https://sim-tealstreet.hyro.site`        |
-| `NEXT_PUBLIC_HYROTRADER_PROD_PUBLIC_WS_URL`                                                | Optional production public socket URL; defaults to REST-derived `/v5/public/linear`                   |
-| `NEXT_PUBLIC_HYROTRADER_PROD_PRIVATE_WS_URL`                                               | Optional production private socket URL; defaults to REST-derived `/v5/private`                        |
-| `NEXT_PUBLIC_HYROTRADER_SIMULATOR_REST_URL`                                                | Shared demo/probe simulator REST origin, including plain `http://<host>:8012`; no fallback to Bybit   |
-| `NEXT_PUBLIC_HYROTRADER_SIMULATOR_PUBLIC_WS_URL`                                           | Optional simulator public socket URL; defaults to REST-derived `/v5/public/linear`                    |
-| `NEXT_PUBLIC_HYROTRADER_SIMULATOR_PRIVATE_WS_URL`                                          | Optional simulator private socket URL; defaults to REST-derived `/v5/private`                         |
 | `NEXT_PUBLIC_HYROTRADER_SIMULATOR_API_KEY` / `NEXT_PUBLIC_HYROTRADER_SIMULATOR_API_SECRET` | Existing branded-demo defaults, bundled publicly; only a disposable shared demo account belongs here  |
-| `HYROTRADER_ENABLED`                                                                       | App feature flag controlling connector/demo access; runtime overrides may differ from source defaults |
 
-Rust defaults omitted `extra.hyrotraderMode` to production. Ordinary accounts
-use the production/challenge origin, defaulting to Hyro's hosted simulator.
-Native construction selects only the requested production network and refuses
-missing endpoints with `invalidInput` / `notSent` before I/O; it never falls
-back to Bybit or to the separately configured demo URLs. Only explicit `demo`
-selects those demo URLs, and only the `/hyrotrader-demo` account reads the
-simulator API key/secret envs.
+Rust defaults omitted `extra.hyrotraderMode` to production. A missing endpoint refuses
+with `invalidInput` / `notSent` before I/O; it never falls back to Bybit or to the other
+Hyro host. Only explicit `demo` selects the demo host, and only the `/hyrotrader-demo`
+account reads the simulator API key/secret envs.
 
 Normal connected accounts supply their own credentials through exchange options,
-not environment variables. During v1 they may use the simulator origin with
-user-pasted challenge keys, but only the shared `/hyrotrader-demo` account should
-read the simulator API key/secret envs.
+not environment variables.
 All `NEXT_PUBLIC_*` settings are fixed at build time. Changing deployment settings
 requires a new web build. Keep account credentials out of committed files and logs.
 
-The live acceptance sequence requires the configured simulator origin and a
-simulator account permitted to trade:
+The live acceptance sequence requires a challenge (or demo) account permitted to trade:
 
 1. Fetch server time, instruments, tickers, kline and book; confirm USDT-only markets
    and periodic snapshot semantics without duplicate candle volume.

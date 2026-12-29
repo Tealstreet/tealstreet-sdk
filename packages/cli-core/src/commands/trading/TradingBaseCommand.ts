@@ -1,16 +1,20 @@
 import { BaseCommand } from '../BaseCommand';
 import type { CommandContext, CommandResult } from '../Command';
 import type { ExchangeLike } from '../../types';
-import { OrderSide, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { add, adjust } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestMultiple';
 import { amountPrecisionOf } from '../../utils/marketPrecision';
-import { resolveCompleteMarketSymbol, resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
+import { resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
 import { baseToNativeContracts } from '@tealstreet/safe-cex/src/utils/baseToNativeContracts';
+import { releaseUnsentCliOrders } from '../../order/enforcedRisk/gate';
+import { checkBudget, enforceFatfinger, sizeToNotional } from '../../order/openingGuards';
+import { runOrderLegs, type OrderLeg } from '../../order/orderOutcome';
 import { nativeCloseSize, prepareCliAmendPrice } from '../../order/prepareCliOrder';
-import type { Market } from '@tealstreet/safe-cex/src/types';
+import { requireCliMarket } from '../../order/requireCliMarket';
+import type { Market, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import { nativeAmountRules } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
-import { roundPercentageCloseSize } from '@tealstreet/script-api-core/src/order/orderPricing';
+import { assertSendableOrderSize, roundPercentageCloseSize } from '@tealstreet/script-api-core/src/order/orderPricing';
 import {
   isPriceToken,
   isUsdSizeToken,
@@ -20,16 +24,22 @@ import {
   usdSizeAmount,
 } from '../../order/orderTokens';
 
-// Preserve MEXC's original native intent until shared preparation can validate it.
+// MEXC's published step is in coins. Order preparation rounds an opening size by contracts, but refuses a closing one
+// that isn't whole contracts, so that is rounded down here. It must not reach 0, a stop's whole position (TEAL-1207).
 const roundParsedSize = (
   exchange: ExchangeLike,
-  market: Market | undefined,
+  market: Market,
   raw: number,
   roundDown = false,
+  closing = false,
 ): number => {
-  const rules = market ? nativeAmountRules(market, exchange.name) : undefined;
-  if (roundDown) return roundToNearestMultipleDown(raw, rules?.step ?? amountPrecisionOf(market));
-  return rules?.basePerContract !== undefined ? raw : adjust(raw, amountPrecisionOf(market));
+  const rules = nativeAmountRules(market, exchange.name);
+  if (roundDown) return roundToNearestMultipleDown(raw, rules.step);
+  if (rules.basePerContract === undefined) return adjust(raw, amountPrecisionOf(market));
+  if (!closing) return raw;
+  const size = roundToNearestMultipleDown(raw, rules.step);
+  assertSendableOrderSize(raw, size, { symbol: market.symbol, type: OrderType.Market });
+  return size;
 };
 
 class OrderArgumentError extends Error {
@@ -73,11 +83,11 @@ export abstract class TradingBaseCommand extends BaseCommand {
     operands: Readonly<Record<string, number>> = {},
     symbolAfter = leadingSymbolIndex,
   ): void {
-    if (ctx.exchange === null) return;
+    const exchange = ctx.exchange;
+    if (exchange === null) return;
     const args = ctx.args._;
-    const catalog = ctx.exchange.store?.markets;
     if (args[leadingSymbolIndex] === '%all%') return;
-    if (this.validateSymbols(ctx.exchange, args[leadingSymbolIndex]?.split(',')).length > 0) return;
+    if (this.validateSymbols(exchange, args[leadingSymbolIndex]?.split(',')).length > 0) return;
     const operandSlots = new Set<number>();
     const keywordSlots = new Set<number>();
     for (let index = 1; index < args.length; index++) {
@@ -93,7 +103,11 @@ export abstract class TradingBaseCommand extends BaseCommand {
       if (operandSlots.has(index) || keywordSlots.has(index)) continue;
       const token = args[index];
       if (token === '%all%') return;
-      const listed = token.split(',').every((symbol) => resolveCompleteMarketSymbol(catalog, symbol) !== undefined);
+      const listed = token
+        .split(',')
+        .every(
+          (symbol) => !this.tokenLooksLikeNonSymbol(symbol) && resolveMarketSymbol(exchange, symbol) !== undefined,
+        );
       if (listed === false) continue;
       if (modifiers.includes(token.toLowerCase())) candidates.push(token);
       else return;
@@ -228,7 +242,8 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * @param defaultPercentScope which scope a bare `%` resolves to
    *        when no `%bal`/`%pos` suffix is present. Entry commands
    *        (`buy`, non-reduce `chase`) pass `'balance'`; exit commands
-   *        (`close`, reduce-only `stop`/`chase`) pass `'position'`.
+   *        (`close`, reduce-only `stop`/`chase`) pass `'position'`,
+   *        which also rounds a MEXC size down to whole contracts.
    * @param price resolved order price; omitted for market-price sizing.
    * @param sizeFraction share of the requested size, applied before lot rounding.
    * @param roundDown floor scale shares so lot rounding cannot exceed the allocation.
@@ -244,6 +259,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
     sizeFraction = 1,
     roundDown = false,
   ): number {
+    const closing = defaultPercentScope === 'position';
     const parsed = parseOrderSize(size, { allowPercent: allowPercentage, defaultPercentScope });
     if (!parsed.ok) {
       throw new Error(
@@ -255,10 +271,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
 
     if (parsed.size.kind === 'percent') {
       const { percent: pct, scope } = parsed.size;
-      const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
-      if (!market) {
-        throw new Error(`Market data not found for symbol ${symbol}`);
-      }
+      const market = requireCliMarket(exchange, symbol);
 
       if (scope === 'position') {
         const position = exchange.store?.positions?.find(
@@ -271,7 +284,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
         // `contractSize`, so `close 50%` on an OKX-shaped market asked for a
         // multiple of the position rather than half of it.
         const full = nativeCloseSize(exchange, position);
-        return defaultPercentScope === 'position'
+        return closing
           ? roundPercentageCloseSize(full, Math.min(pct, 100) * sizeFraction, market, exchange.name)
           : roundParsedSize(exchange, market, (full * pct * sizeFraction) / 100, roundDown);
       }
@@ -294,7 +307,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
       // explanation in `notionalToSize`.
       if (market.isInverse) {
         const contractSize = market.contractSize && market.contractSize > 0 ? market.contractSize : 1;
-        return roundParsedSize(exchange, market, notional / contractSize, roundDown);
+        return roundParsedSize(exchange, market, notional / contractSize, roundDown, closing);
       }
       const conversionPrice =
         price === undefined
@@ -304,10 +317,16 @@ export abstract class TradingBaseCommand extends BaseCommand {
         throw new Error(`Price not available for ${symbol}`);
       }
       // See notionalToSize — linear venues can still carry a ctVal (OKX).
-      return roundParsedSize(exchange, market, baseToNativeContracts(market, notional / conversionPrice), roundDown);
+      return roundParsedSize(
+        exchange,
+        market,
+        baseToNativeContracts(market, notional / conversionPrice),
+        roundDown,
+        closing,
+      );
     }
 
-    return this.notionalToSize(exchange, symbol, parsed.size.usd * sizeFraction, price, roundDown);
+    return this.notionalToSize(exchange, symbol, parsed.size.usd * sizeFraction, price, roundDown, closing);
   }
 
   /**
@@ -341,12 +360,14 @@ export abstract class TradingBaseCommand extends BaseCommand {
     notional: number,
     price?: number,
     roundDown = false,
+    closing = false,
   ): number {
-    const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
+    // Without it a contract would be sized as one coin, and a chase would start unchecked by enforced risk mode.
+    const market = requireCliMarket(exchange, symbol);
 
-    if (market?.isInverse) {
+    if (market.isInverse) {
       const contractSize = market.contractSize && market.contractSize > 0 ? market.contractSize : 1;
-      return roundParsedSize(exchange, market, notional / contractSize, roundDown);
+      return roundParsedSize(exchange, market, notional / contractSize, roundDown, closing);
     }
 
     // Use the same validated tick-rounded price that order preparation sends.
@@ -361,12 +382,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
     // on its linear swaps (1000 DOGE, 0.01 BTC), so the base amount has to be
     // divided by it to get the native contract count.
     const baseAmount = notional / conversionPrice;
-    return roundParsedSize(
-      exchange,
-      market,
-      baseToNativeContracts(market ?? { contractSize: 1 }, baseAmount),
-      roundDown,
-    );
+    return roundParsedSize(exchange, market, baseToNativeContracts(market, baseAmount), roundDown, closing);
   }
 
   /**
@@ -377,10 +393,11 @@ export abstract class TradingBaseCommand extends BaseCommand {
   }
 
   /**
-   * Transform a symbol to the exchange's format
+   * The exchange's own symbol for typed input, or the input uppercased when no market matches, so
+   * the caller's `validateSymbol` reports it as unknown.
    */
   protected transformSymbol(exchange: ExchangeLike, symbol: string): string {
-    return resolveMarketSymbol(exchange.store?.markets, symbol);
+    return resolveMarketSymbol(exchange, symbol) ?? symbol.trim().toUpperCase();
   }
 
   /**
@@ -403,8 +420,8 @@ export abstract class TradingBaseCommand extends BaseCommand {
     }
     const resolved = symbols.map((symbol) => {
       if (this.tokenLooksLikeNonSymbol(symbol)) return undefined;
-      const complete = resolveCompleteMarketSymbol(exchange.store?.markets, symbol);
-      return complete !== undefined && this.validateSymbol(exchange, complete) ? complete : undefined;
+      const market = resolveMarketSymbol(exchange, symbol);
+      return market !== undefined && this.validateSymbol(exchange, market) ? market : undefined;
     });
     if (!resolved.every((symbol): symbol is string => symbol !== undefined)) return [];
     this.assertUniqueSymbols(resolved);
@@ -493,14 +510,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * error, NOT a hard exception.
    */
   protected enforceFatfinger(ctx: CommandContext, symbol: string, contracts: number): void {
-    const limit = ctx.preprocessStore?.getFatfinger(symbol);
-    if (limit === undefined || !Number.isFinite(limit) || limit <= 0) return;
-    if (Math.abs(contracts) > limit) {
-      throw new Error(
-        `fatfinger: ${symbol} order size ${Math.abs(contracts)} exceeds limit ${limit}. ` +
-          `Use \`fatfinger ${limit * 2} ${symbol}\` to raise it or \`unfatfinger ${symbol}\` to remove.`,
-      );
-    }
+    enforceFatfinger(ctx.preprocessStore, symbol, contracts);
   }
 
   /**
@@ -512,16 +522,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * rather than mis-counting.
    */
   protected sizeToNotional(exchange: ExchangeLike, symbol: string, amount: number, orderPrice?: number): number {
-    const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
-    if (market?.isInverse) {
-      const contractSize = market.contractSize && market.contractSize > 0 ? market.contractSize : 1;
-      return Math.abs(amount) * contractSize;
-    }
-    const price = orderPrice ?? exchange.store?.tickers?.find((t) => t.symbol === symbol)?.last;
-    if (!price) return 0;
-    // The inverse of `baseToNativeContracts`: a linear contract (OKX, BloFin) is `contractSize` base.
-    const contractSize = market?.contractSize && market.contractSize > 0 ? market.contractSize : 1;
-    return Math.abs(amount) * contractSize * price;
+    return sizeToNotional(exchange, symbol, amount, orderPrice);
   }
 
   /**
@@ -542,18 +543,60 @@ export abstract class TradingBaseCommand extends BaseCommand {
     orderPrice?: number,
     pendingNotional = 0,
   ): number {
-    const store = ctx.preprocessStore;
-    const cap = store?.getBudget();
-    if (!store || !cap || cap <= 0) return 0;
-    const notional = this.sizeToNotional(exchange, symbol, amount, orderPrice);
-    if (notional <= 0) return 0; // can't price → don't gate (fail open)
-    const spent = store.getBudgetSpent() + pendingNotional;
-    if (spent + notional > cap) {
-      throw new Error(
-        `budget: $${spent.toFixed(2)} spent + $${notional.toFixed(2)} this order exceeds the $${cap.toFixed(2)} cap. ` +
-          `Use \`budget reset\` to clear, \`budget <usd>\` to raise it, or \`budget off\` to disable.`,
-      );
+    return checkBudget(ctx.preprocessStore, exchange, symbol, amount, orderPrice, pendingNotional);
+  }
+
+  /**
+   * Send orders `prepareCliOrder(s)` made, in turn. Each one that adds exposure first passes the health, fatfinger and
+   * budget checks, and is charged to the budget once accepted. A refusal releases what the unsent orders reserved.
+   */
+  protected async submitPreparedOrders(ctx: CommandContext, prepared: PlaceOrderOpts[]): Promise<string[]> {
+    const exchange = ctx.exchange;
+    if (!exchange) throw new Error('Not connected to exchange');
+    if (typeof exchange.placeOrder !== 'function') throw new Error('Exchange does not support placing orders');
+    // read after preparing: enforced risk mode wraps the method to settle what its gate admitted
+    const placeOrder = exchange.placeOrder;
+    const notionals = new Map<PlaceOrderOpts, number>();
+    let pendingNotional = 0;
+    try {
+      for (const order of prepared) {
+        if (order.reduceOnly) continue;
+        const blocked = this.healthGate(ctx);
+        if (blocked) throw new Error(blocked);
+        this.enforceFatfinger(ctx, order.symbol, order.amount);
+        const notional = this.checkBudget(ctx, exchange, order.symbol, order.amount, order.price, pendingNotional);
+        notionals.set(order, notional);
+        pendingNotional += notional;
+      }
+    } catch (error) {
+      // nothing was sent: the enforced-risk reservations these orders took hold nothing
+      releaseUnsentCliOrders(prepared);
+      throw error;
     }
-    return notional;
+
+    const legs: OrderLeg[] = [];
+    for (const order of prepared) {
+      legs.push({
+        name: order.symbol,
+        run: async (sending) => {
+          if (!order.reduceOnly) {
+            const blocked = this.healthGate(ctx);
+            if (blocked) throw new Error(blocked);
+          }
+          sending();
+          const ids = await placeOrder.call(exchange, order);
+          const notional = notionals.get(order) ?? 0;
+          if (notional > 0) ctx.preprocessStore?.addBudgetSpent(notional);
+          return ids;
+        },
+      });
+    }
+    const { orderIds, failure, error } = await runOrderLegs('place', legs, { attemptAll: false });
+    if (error) {
+      // the orders after a failed one are never sent; a dispatched order is settled by its own answer
+      releaseUnsentCliOrders(prepared);
+      throw legs.length === 1 ? failure : error;
+    }
+    return orderIds;
   }
 }

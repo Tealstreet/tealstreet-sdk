@@ -2305,8 +2305,7 @@ impl<V: Venue> Engine<V> {
 
     /// Take back a mutation's release so its refusal settles like one before the claim.
     /// `None` changes nothing. Spent pacing, nonces and write revisions stay spent.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn withdraw_release(&mut self, request: RequestId) -> Option<Preparation> {
+    fn withdraw_release(&mut self, request: RequestId) -> Option<Preparation> {
         let managed = self.io.core.managed_http.get_mut(&request)?;
         // A refusal before the claim ends a whole group; its siblings may have been sent.
         #[cfg(feature = "http-mutation-barriers")]
@@ -2330,6 +2329,23 @@ impl<V: Venue> Engine<V> {
             self.venue.on_release_withdrawn(request, &mut pending.value);
         }
         Some(preparation)
+    }
+
+    /// Settle a claimed write as `notSent` on the host's proof that nothing left it. `false`
+    /// changed nothing: a read, a group member or an answered write takes `Event::HttpFailed`.
+    pub fn released_write_not_sent(
+        &mut self,
+        now: f64,
+        request: RequestId,
+        reason: Error,
+        error: VenueError,
+    ) -> bool {
+        self.assert_live();
+        let Some(preparation) = self.withdraw_release(request) else {
+            return false;
+        };
+        self.http_preparation_failed(now, preparation, reason, error);
+        true
     }
 
     /// Fail the attempts a Session retire fenced, each through the common
@@ -7017,7 +7033,18 @@ mod tests {
 
     #[cfg(feature = "order-locks")]
     #[test]
-    fn an_absent_order_cancel_fences_and_reconciles_exactly_once() {
+    // It used to refuse new orders until the read, too. A cancel cannot create an order, so
+    // there is no duplicate to guard against (TEAL-1279); only the one read is left.
+    fn an_absent_order_cancel_reconciles_exactly_once_and_blocks_nothing() {
+        let place = |command| Command::PlaceOrders {
+            command,
+            orders: vec![
+                serde_json::from_str(
+                    r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":1}"#,
+                )
+                .unwrap(),
+            ],
+        };
         use crate::classify::{
             CodeTable, Intent, Key, Native, NativeCode, Row, SatisfiedIntent, Verdict,
         };
@@ -7040,6 +7067,7 @@ mod tests {
                 mutation_intent: Some(intent),
                 ..Probe::default()
             });
+            engine.io.core.order_locks = crate::order_locks::OrderLocks::fencing_placements(true);
             let (context, token, _) = mutation(&mut engine, 7, 0.);
             let permit = bind(&mut engine, token, 1.);
             engine.claim_http(1., permit).unwrap();
@@ -7071,13 +7099,17 @@ mod tests {
             }
             assert_eq!(verdict, Verdict::Satisfied(SatisfiedIntent::Cancel));
             assert_eq!(engine.venue.reconciles, vec![None], "exactly one read");
-            assert!(
-                engine.io.core.order_locks.uncertain("BTCUSDT"),
-                "fenced, not cancelled"
-            );
+            let locks = &mut engine.io.core.order_locks;
+            assert!(!locks.uncertain("BTCUSDT"));
+            assert!(locks.acquire(&place(8), &engine.store, true).is_ok());
+            locks.finish(8, false);
+            assert_eq!(locks.uncertain_epochs().count(), 1, "the read is owed");
             engine.finish_event_scope(3.);
             assert_eq!(engine.venue.reconciles.len(), 1, "never asked twice");
-            // Only a fresh order read clears the fence.
+            // A read that never answers is asked for again, like any other.
+            let (timer, due) = engine.reconcile_timer.expect("a re-ask is armed");
+            engine.handle(due, Event::TimerFired { timer });
+            assert_eq!(engine.venue.reconciles.len(), 2);
             engine.io.core.order_response_token = Some(engine.io.core.order_locks.token());
             Cx {
                 now: 4.,
@@ -7086,7 +7118,36 @@ mod tests {
             }
             .orders_reconciled(None);
             engine.io.core.order_response_token = None;
-            assert!(!engine.io.core.order_locks.uncertain("BTCUSDT"));
+            assert_eq!(engine.io.core.order_locks.uncertain_epochs().count(), 0);
+        }
+    }
+
+    #[cfg(feature = "order-locks")]
+    #[test]
+    fn an_absent_order_never_loosens_an_unconfirmed_one() {
+        let btc = ["BTCUSDT".to_owned()];
+        for absent_first in [true, false] {
+            for all in [true, false] {
+                let mut locks = crate::order_locks::OrderLocks::fencing_placements(true);
+                let absent = (!all).then_some(&btc[..]);
+                if absent_first {
+                    locks.mark_uncertain(absent, false);
+                    assert!(!locks.uncertain("BTCUSDT") && !locks.uncertain(""));
+                }
+                locks.fence(Some(&btc));
+                let before = locks.token();
+                if !absent_first {
+                    locks.mark_uncertain(absent, false);
+                }
+                assert!(locks.uncertain("BTCUSDT") && locks.uncertain(""));
+                assert!(!locks.uncertain("ETHUSDT"), "the other market stays open");
+                // A read from before the write clears nothing it cannot speak for.
+                locks.reconciled(None, before - 1);
+                assert!(locks.uncertain("BTCUSDT"));
+                locks.reconciled(None, locks.token());
+                assert!(!locks.uncertain("BTCUSDT"));
+                assert_eq!(locks.uncertain_epochs().count(), 0);
+            }
         }
     }
 

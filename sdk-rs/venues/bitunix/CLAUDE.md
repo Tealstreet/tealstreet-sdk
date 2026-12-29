@@ -3,7 +3,21 @@
 When Bitunix refuses an attached TP/SL edit ("order does not support this operation"), the entry is cancelled,
 its fill read from `get_order_detail`, and only the unfilled part placed again (TEAL-1166). The cancel's answer
 cannot stand in for that read: it carries no fill, and cancelling a FILLED order also answers success (live
-2026-12-24). A detail read sent right after the cancel's answer already showed the final CANCELED row.
+2026-12-24). A detail read sent right after the cancel's answer already showed the final row: `CANCELED`, or
+`PART_FILLED_CANCELED` once part of it had filled. The rest is rounded down to the size step.
+
+An entry's attached TP/SL is listed for its filled part only once the entry is finished (live 2026-12-24): none
+while it is `PART_FILLED`, then one TP and one SL sized to the fill, also after a cancel. They keep the old
+prices after a refused edit; the rest placed again brings its own pair when it fills, and both pairs stay.
+So a rest placed after a partial fill comes with an `order.partially_filled` warning naming the filled size and its
+old prices, for an edit and for a leg cancel alike. A leg cancel is refused before anything is sent once the
+listed entry has filled in part. A rest under `minTradeVolume` (above the size step on most markets) is not placed.
+A rest Bitunix refuses, or never confirms, ends with a message saying that symbol's order was cancelled.
+
+Only a cancel of the entry itself ends it: an entry that loses its last attached leg is placed again without legs,
+as one that loses one of two is (TEAL-1183). A `setting.caution` warning says so once the order is accepted
+without the stop loss it had. A command that takes legs off several entries finishes each one's cancel, read and
+placement before it cancels the next, so a refused placement leaves the later entries as they were.
 
 Bitunix keeps one position TP/SL order per position, both legs under one id, and
 a placement without a leg replaces it. The REST pending list has no `type`, so

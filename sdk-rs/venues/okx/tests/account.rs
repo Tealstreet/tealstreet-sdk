@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[path = "../../../algos/enforced-risk/tests/support/hedge_closer.rs"]
+mod hedge_closer;
 mod support;
 use crate::support::FixtureOptions as Options;
 use crate::support::*;
@@ -128,22 +130,6 @@ fn startup() -> (
             .filter(|a| matches!(a, Action::Http(_)))
             .collect(),
     )
-}
-
-fn handoff_actions(engine: &mut Engine<Okx>, now: f64) -> Vec<Action> {
-    let mut output = prepared(engine, now);
-    let wakeups: Vec<_> = output
-        .iter()
-        .filter_map(|action| match action {
-            Action::SetTimer { timer, at_ms } if *at_ms == now => Some(*timer),
-            _ => None,
-        })
-        .collect();
-    for timer in wakeups {
-        engine.handle(now, Event::TimerFired { timer });
-        output.extend(prepared(engine, now));
-    }
-    output
 }
 
 fn complete(e: &mut Engine<Okx>, mut requests: Vec<Action>, orders: &str, at: f64) {
@@ -294,6 +280,157 @@ fn position_tombstone_and_new_equity_win_over_inflight_rest() {
     complete_inflight(&mut e, pending, "", 5.0);
     assert!(e.store().positions().is_empty());
     assert_eq!(e.store().balance().total, 6000.0);
+}
+
+/// A BTC-USDT-SWAP row; `pos` "0" is what OKX sends for a position that is flat.
+fn position_row(hedged: bool, mode: &str, pos: &str) -> String {
+    let side = if hedged { "long" } else { "net" };
+    let (margin, lever) = if pos == "0" {
+        ("0", "3")
+    } else {
+        ("200", "10")
+    };
+    format!(
+        r#"{{"instId":"BTC-USDT-SWAP","pos":"{pos}","posSide":"{side}","avgPx":"39000","lever":"{lever}","upl":"50","liqPx":"30000","mgnMode":"{mode}","imr":"{margin}","mmr":"20"}}"#
+    )
+}
+
+fn push_position(
+    e: &mut Engine<Okx>,
+    private: safe_cex_engine::SocketId,
+    hedged: bool,
+    mode: &str,
+    pos: &str,
+) {
+    let row = position_row(hedged, mode, pos);
+    ws(
+        e,
+        private,
+        &format!(r#"{{"arg":{{"channel":"positions"}},"data":[{row}]}}"#),
+    );
+    prepared(e, 6.0);
+}
+
+/// An engine whose only position arrived on the stream, in this mode.
+fn holding(hedged: bool, mode: &str) -> (Engine<Okx>, safe_cex_engine::SocketId) {
+    let (mut e, private, _, pending) = startup();
+    complete(&mut e, pending, "", 5.0);
+    push_position(&mut e, private, false, "cross", "0");
+    assert!(e.store().positions().is_empty());
+    e.store_mut().set_hedged(hedged);
+    push_position(&mut e, private, hedged, mode, "5");
+    assert_eq!(e.store().positions().len(), 1);
+    (e, private)
+}
+
+const MODES: [(&str, &str); 2] = [("isolated", "cross"), ("cross", "isolated")];
+
+/// The position, the margin it uses and its setting: what a flat row for the other mode must leave.
+fn held(e: &Engine<Okx>) -> impl PartialEq + std::fmt::Debug + use<> {
+    let setting = e.store().setting("BTCUSDT").unwrap();
+    let balance = e.store().balance();
+    (
+        e.store().positions().to_vec(),
+        (balance.used, balance.upnl),
+        (setting.margin_type, setting.leverage),
+    )
+}
+
+/// Live OKX, TEAL-1313: a cross entry placed or cancelled beside an isolated position pushes a
+/// size-0 cross row, which must not close the isolated one.
+#[test]
+fn a_flat_row_for_the_other_mode_leaves_the_held_position_and_its_own_closes_it() {
+    for hedged in [false, true] {
+        for (mode, other) in MODES {
+            let (mut e, private) = holding(hedged, mode);
+            let before = held(&e);
+            push_position(&mut e, private, hedged, other, "0");
+            assert_eq!(held(&e), before, "hedged={hedged} {mode}");
+            push_position(&mut e, private, hedged, mode, "0");
+            assert!(e.store().positions().is_empty(), "hedged={hedged} {mode}");
+            assert_eq!(e.store().balance().used, 0.0, "hedged={hedged} {mode}");
+        }
+    }
+}
+
+/// A full list may also name the other mode's flat position, before or after the live one. It must
+/// not replace what is stored for the live one, whose own close right after still lands.
+#[test]
+fn a_flat_row_beside_a_live_one_in_a_full_list_changes_nothing() {
+    for hedged in [false, true] {
+        for (mode, other) in MODES {
+            for flat_first in [false, true] {
+                let case = format!("hedged={hedged} {mode} flat_first={flat_first}");
+                let (mut e, private) = holding(hedged, mode);
+                let before = held(&e);
+                let mut rows = [
+                    position_row(hedged, mode, "5"),
+                    position_row(hedged, other, "0"),
+                ];
+                if flat_first {
+                    rows.reverse();
+                }
+                let private = resweep(
+                    &mut e,
+                    private,
+                    r#"{"balData":[{"ccy":"USDT","eq":"5000"}]}"#,
+                    &rows.join(","),
+                    "",
+                    10.0,
+                );
+                assert_eq!(held(&e), before, "{case}");
+                push_position(&mut e, private, hedged, mode, "0");
+                assert!(e.store().positions().is_empty(), "{case}");
+                assert_eq!(e.store().balance().used, 0.0, "{case}");
+            }
+        }
+    }
+}
+
+/// An unreadable row keeps the stored copy; the other mode's flat row is no proof it closed, its own is.
+#[test]
+fn only_its_own_flat_row_ends_a_position_whose_list_row_is_unreadable() {
+    for (mode, other) in MODES {
+        for (flat_mode, kept) in [(other, true), (mode, false)] {
+            let (mut e, private) = holding(false, mode);
+            let before = held(&e);
+            let rows = [
+                position_row(false, mode, "bad"),
+                position_row(false, flat_mode, "0"),
+            ];
+            resweep(
+                &mut e,
+                private,
+                r#"{"balData":[{"ccy":"USDT","eq":"5000"}]}"#,
+                &rows.join(","),
+                "",
+                10.0,
+            );
+            if kept {
+                assert_eq!(held(&e), before, "{mode}");
+            } else {
+                assert!(e.store().positions().is_empty(), "{mode}");
+            }
+        }
+    }
+}
+
+/// The ignored flat row keeps nothing alive: a full list without the position still ends it.
+#[test]
+fn a_full_list_without_the_position_ends_it_after_an_ignored_flat_row() {
+    let (mut e, private) = holding(false, "isolated");
+    push_position(&mut e, private, false, "cross", "0");
+    assert_eq!(e.store().positions().len(), 1);
+    resweep(
+        &mut e,
+        private,
+        r#"{"balData":[{"ccy":"USDT","eq":"5000"}]}"#,
+        "",
+        "",
+        10.0,
+    );
+    assert!(e.store().positions().is_empty());
+    assert_eq!(e.store().balance().used, 0.0);
 }
 
 #[test]
@@ -1387,21 +1524,38 @@ fn a_resting_triggered_child_links_on_its_fill_and_a_plain_order_never_does() {
 
 #[test]
 fn a_failed_algo_is_reported_once_and_ends() {
-    for state in ["order_failed", "partially_failed"] {
+    let stop = r#"{"instId":"BTC-USDT-SWAP","algoId":"algo5","ordType":"conditional","state":"live","side":"sell","sz":"4","slTriggerPx":"36000","slOrdPx":"-1","reduceOnly":"true"}"#;
+    // A pair fails as one, so its notice names neither leg.
+    let pair = stop.replace("conditional", "oco").replace(
+        r#""reduceOnly""#,
+        r#""tpTriggerPx":"42000","tpOrdPx":"-1","reduceOnly""#,
+    );
+    for (state, row, kind) in [
+        ("order_failed", stop, Some("stop_market")),
+        ("partially_failed", stop, Some("stop_market")),
+        ("order_failed", &pair, None),
+    ] {
         let (mut e, _, business, pending) = startup();
         complete(&mut e, pending, "", 5.0);
-        let row = r#"{"instId":"BTC-USDT-SWAP","algoId":"algo5","ordType":"conditional","state":"live","side":"sell","sz":"4","slTriggerPx":"36000","slOrdPx":"-1","reduceOnly":"true"}"#;
         let frame = |row: &str| format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{row}]}}"#);
         ws(&mut e, business, &frame(row));
         actions(&mut e);
         let failed = row.replace("\"live\"", &format!("\"{state}\""));
         ws(&mut e, business, &frame(&failed));
         ws(&mut e, business, &frame(&failed));
-        let notices = actions(&mut e)
-            .iter()
-            .filter(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.level == Level::Error && event.message.contains("algo5")))
-            .count();
-        assert_eq!(notices, 1, "{state}");
+        let told: Vec<_> = actions(&mut e)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::Event(event)) if event.code == "order.rejected" => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told.len(), 1, "{state} {told:?}");
+        assert!(told[0].message.contains("algo5"));
+        let named = told[0].fields.iter().find(|(name, _)| *name == "orderType");
+        assert_eq!(named.map(|(_, value)| value), kind.map(Into::into).as_ref());
         assert_eq!(
             e.store().order("algo5_sl").unwrap().status,
             safe_cex_engine::model::OrderStatus::Canceled,
@@ -1550,10 +1704,17 @@ fn a_stop_row_carries_its_algo_client_id_from_rest_and_ws() {
 /// TEAL-933: OKX sends stop orders on the Business socket, so losing it hides them too.
 #[test]
 fn losing_the_stop_order_socket_marks_loaded_orders_stale() {
-    let (mut e, _, business, pending) = startup();
+    let (mut e, private, business, mut pending) = startup();
+    for (socket, topic) in [
+        (private, "orders"),
+        (business, "orders-algo"),
+        (business, "algo-advance"),
+    ] {
+        pending.extend(acknowledge_order_topic(&mut e, socket, 4., topic, "SWAP"));
+    }
     for action in pending
         .iter()
-        .filter(|a| !is_get(a, "/api/v5/account/config"))
+        .filter(|a| matches!(a, Action::Http(_)) && !is_get(a, "/api/v5/account/config"))
     {
         reply(&mut e, action, &envelope(""), 5.);
     }
@@ -1611,6 +1772,66 @@ fn losing_the_stop_order_socket_marks_loaded_orders_stale() {
     );
     handoff_actions(&mut e, at);
     assert!(e.store().loaded().orders_stale);
+}
+
+/// TEAL-487: OKX documents `reduceOnly` for net mode only, so in long/short mode a closer reads
+/// false and only the row's `posSide` says which leg it closes.
+#[test]
+fn a_hedge_closer_names_its_leg_and_does_not_block_the_other_legs_stop() {
+    use safe_cex_engine::model::PositionSide;
+    let cases = [
+        ("sell", r#","posSide":"long""#, Some(PositionSide::Long)),
+        ("buy", r#","posSide":"short""#, Some(PositionSide::Short)),
+        ("sell", r#","posSide":"net""#, None),
+        ("sell", r#","posSide":"sideways""#, None),
+        ("sell", "", None),
+    ];
+    let limit = |id: usize, side: &str, leg: &str| {
+        let px = if side == "sell" { "60500" } else { "59500" };
+        format!(
+            r#"{{"instId":"BTC-USDT-SWAP","ordId":"{id}","ordType":"limit","state":"live","side":"{side}","sz":"5","accFillSz":"0","px":"{px}","lever":"10","reduceOnly":"false"{leg}}}"#
+        )
+    };
+    let algo = |id: usize, side: &str, leg: &str| {
+        format!(
+            r#"{{"instId":"BTC-USDT-SWAP","algoId":"{id}","ordType":"oco","state":"live","side":"{side}","sz":"5","slTriggerPx":"58000","slOrdPx":"-1","slTriggerPxType":"last","tpTriggerPx":"62000","tpOrdPx":"-1","tpTriggerPxType":"last","reduceOnly":"false"{leg}}}"#
+        )
+    };
+    let rows = |row: &dyn Fn(usize, &str, &str) -> String, base: usize| {
+        let rows: Vec<_> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (side, leg, _))| row(base + i, side, leg))
+            .collect();
+        rows.join(",")
+    };
+    let (mut e, private, business, pending) = startup();
+    complete(&mut e, pending, &rows(&limit, 700), 5.0);
+    for (socket, channel, data) in [
+        (private, "orders", rows(&limit, 740)),
+        (business, "orders-algo", rows(&algo, 760)),
+    ] {
+        let frame = format!(r#"{{"arg":{{"channel":"{channel}"}},"data":[{data}]}}"#);
+        ws(&mut e, socket, &frame);
+    }
+    for (i, (_, _, expected)) in cases.into_iter().enumerate() {
+        for id in [
+            format!("{}", 700 + i),
+            format!("{}", 740 + i),
+            format!("{}_sl", 760 + i),
+            format!("{}_tp", 760 + i),
+        ] {
+            let order = e.store().order(&id).unwrap_or_else(|| panic!("{id}"));
+            let leg = order.extra.as_ref().and_then(|extra| extra.position_side);
+            assert_eq!(leg, expected, "{id}");
+        }
+    }
+    for id in ["700", "740"] {
+        hedge_closer::assert_leg_unblocks_the_other_stop(e.store(), id, PositionSide::Long);
+    }
+    for id in ["701", "741"] {
+        hedge_closer::assert_leg_unblocks_the_other_stop(e.store(), id, PositionSide::Short);
+    }
 }
 
 /// TEAL-1099: nothing else lists positions, so a read sent before the gap must be followed by one.

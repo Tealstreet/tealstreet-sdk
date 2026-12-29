@@ -1,9 +1,9 @@
 import type { ExchangeLike } from '../types';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { nativeCloseSize, prepareCliAmendPrice, prepareCliOrder } from './prepareCliOrder';
+import { nativeCloseSize, prepareCliAmendPrice, prepareCliOrder, prepareRuleClose } from './prepareCliOrder';
 
 /**
  * These pin what the CLI did NOT do before this file existed. Every one of
@@ -55,15 +55,39 @@ describe('prepareCliOrder', () => {
     ).toThrow(/below the venue lot step/);
   });
 
-  it('keeps a reduce-only market close that rounds to zero, so dust can still close', () => {
-    const out = prepareCliOrder(exchange(), {
+  describe('a reduce-only market size under one lot', () => {
+    const holdingLong = (contracts: number, positionsStale = false) => {
+      const base = exchange();
+      return exchange({
+        store: {
+          ...base.store,
+          positions: [{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts, notional: contracts * 60_000 }],
+          loaded: { positions: true, positionsComplete: true, positionsStale },
+        },
+      } as unknown as Partial<ExchangeLike>);
+    };
+    const close = {
       symbol: 'BTCUSDT',
       side: OrderSide.Sell,
       type: OrderType.Market,
       amount: 0.0004,
       reduceOnly: true,
+    };
+
+    it('goes out as typed when it is the whole position, so dust can still close', () => {
+      expect(prepareCliOrder(holdingLong(0.0004), close).amount).toBe(0.0004);
     });
-    expect(out.amount).toBe(0.0004);
+
+    it('is refused when it is only part of the position', () => {
+      expect(() => prepareCliOrder(holdingLong(0.5), close)).toThrow(/below the venue lot step/);
+    });
+
+    it('is refused on an out-of-date list, even when it matches the listed position', () => {
+      expect(() => prepareCliOrder(holdingLong(0.0004, true), close)).toThrow(
+        'Your BTCUSDT position is out of date, so this close under one lot wasn’t sent. Try again in a moment.',
+      );
+      expect(prepareCliOrder(holdingLong(0.5, true), { ...close, amount: 0.5 }).amount).toBe(0.5);
+    });
   });
 
   it('rounds a standalone stop trigger — `stop` sent it raw', () => {
@@ -114,7 +138,7 @@ describe('prepareCliOrder', () => {
         type: OrderType.Market,
         amount: 1,
       }),
-    ).toThrow(/Market not found/);
+    ).toThrow(/Markets have not loaded yet/);
   });
 
   it('does not throw on an unrecognised venue — the clamp gate must not fail the write', () => {
@@ -178,6 +202,12 @@ describe('prepareCliOrder', () => {
           amount: 1,
         }),
       ).toThrow(/tokenized equity.*may require an agreement you have not signed/);
+    });
+
+    it('lets a rule’s close through, still rounded', () => {
+      const close = { symbol: 'SHOPUSDT', side: OrderSide.Sell, type: OrderType.Limit, amount: 1, reduceOnly: true };
+      const out = prepareRuleClose(bybitEquity(), { ...close, price: 100.004, reduceOnly: true }, vi.fn());
+      expect(out).toMatchObject({ reduceOnly: true, price: 100, amount: 1 });
     });
 
     it('refuses even a reduce-only close — the venue may still reject it on a signed-out account', () => {
@@ -326,7 +356,9 @@ describe('nativeCloseSize', () => {
     // would only make the old bug a tested behaviour and leave a future caller
     // one missed `prepareCliOrder` away from re-opening it.
     const noMarket = { name: 'okx', store: { markets: [] } } as unknown as ExchangeLike;
-    expect(() => nativeCloseSize(noMarket, { symbol: 'DOGEUSDT', contracts: 5000 })).toThrow(/Market not found/);
+    expect(() => nativeCloseSize(noMarket, { symbol: 'DOGEUSDT', contracts: 5000 })).toThrow(
+      /Markets have not loaded yet/,
+    );
   });
 });
 

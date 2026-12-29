@@ -16,8 +16,8 @@ use safe_cex_engine::fresh_positions::FreshPositions;
 use safe_cex_engine::log::code;
 use safe_cex_engine::metadata::{Observation, ObservedSetting};
 use safe_cex_engine::model::{
-    Balance, MarginType, Order, OrderSide, OrderStatus, OrderType, Position, PositionMode,
-    PositionSide, StopTriggerType, TimeInForce,
+    Balance, MarginType, Order, OrderExtra, OrderSide, OrderStatus, OrderType, Position,
+    PositionMode, PositionSide, StopTriggerType, TimeInForce,
 };
 use safe_cex_engine::request_context::{Session, SessionPolicy};
 use safe_cex_engine::selected_read::ReadRole;
@@ -30,7 +30,8 @@ use safe_cex_engine::{
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const LISTEN_KEY: &str = "/openApi/user/auth/userDataStream";
-const POSITION_MODE: &str = "/openApi/swap/v1/positionSide/dual";
+use crate::paths::POSITION_MODE;
+use crate::wire::ModeEnvelope;
 const POSITIONS: &str = "/openApi/swap/v2/user/positions";
 const BALANCE: &str = "/openApi/swap/v3/user/balance";
 const OPEN_ORDERS: &str = "/openApi/swap/v2/trade/openOrders";
@@ -123,6 +124,13 @@ pub struct Account {
     pub(crate) slots: Slots<Identity>,
     started: bool,
     mode_known: bool,
+    /// BingX refused the stored mode, or answered its first read with blank: positions
+    /// keep loading, but no write may choose a side until it is read again.
+    mode_doubted: bool,
+    /// The last answer was blank; a second one settles on the stored mode.
+    mode_blank: bool,
+    /// Blank twice, so the stored mode stands; the engine still has to say so.
+    mode_blank_settled: bool,
     mode_in_flight: bool,
     epoch: u64,
     key_in_flight: bool,
@@ -408,10 +416,14 @@ pub(crate) fn key_refusal(response: &Response<'_>) -> Option<safe_cex_engine::Ve
     crate::trading::KEY_REFUSALS
         .contains(&evidence.code)
         .then(|| {
-            safe_cex_engine::VenueError::new(format!("BingX refused the API key: {}", evidence.msg))
-                .kind(safe_cex_engine::ErrorKind::AuthInvalid)
-                .venue_code(evidence.code.to_string())
-                .venue_message(evidence.msg.to_string())
+            let reason = safe_cex_engine::diagnostic::venue_reason(&evidence.msg);
+            safe_cex_engine::VenueError::new(format!(
+                "BingX refused the API key{}",
+                safe_cex_engine::diagnostic::bracketed(&reason)
+            ))
+            .kind(safe_cex_engine::ErrorKind::AuthInvalid)
+            .venue_code(evidence.code.to_string())
+            .venue_message(reason)
         })
 }
 /// A typed cause for a failing read: a refused key, or a rate limit.
@@ -696,6 +708,18 @@ impl Account {
             None,
         );
     }
+    /// An order that may have filled is no longer open: what it opened or closed shows here.
+    pub(crate) fn order_may_have_filled(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        credentials: &Credentials,
+    ) {
+        // Frame-fed: the data source reads positions.
+        if !cx.frame_fed() {
+            self.bump_positions();
+            self.fetch_positions(cx, credentials);
+        }
+    }
     /// `readPositions`: wait on the next read. One already out may predate the
     /// close, so it is followed by a new read and never answers.
     pub(crate) fn read_positions(&mut self, cx: &mut Cx<'_, Pending>, credentials: &Credentials) {
@@ -924,8 +948,36 @@ impl Account {
         }
     }
 
+    /// Whether a second blank answer settled on the stored mode since last asked.
+    pub(crate) fn take_blank_mode(&mut self) -> bool {
+        std::mem::take(&mut self.mode_blank_settled)
+    }
+
+    /// Whether a write may trust the stored mode.
     pub(crate) fn mode_known(&self) -> bool {
-        self.mode_known
+        self.mode_known && !self.mode_doubted
+    }
+
+    /// A command read or set the mode, or BingX refused the stored one, which is read
+    /// again at once. Positions keep loading meanwhile, so a close can still prove its size.
+    pub(crate) fn mode_changed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        credentials: &Credentials,
+        known: bool,
+    ) {
+        let trusted = self.mode_known();
+        self.mode_blank = false;
+        self.mode_doubted = !known;
+        if !known {
+            self.fetch_mode(cx, credentials);
+            return;
+        }
+        self.mode_known = true;
+        if !trusted {
+            self.bump_positions();
+            self.fetch_positions(cx, credentials);
+        }
     }
 
     pub fn reconcile(&mut self, cx: &mut Cx<'_, Pending>, credentials: &Credentials) {
@@ -1065,7 +1117,7 @@ impl Account {
             self.fetch_positions(cx, credentials);
         } else if self.poll == Some(timer) {
             self.poll = Some(cx.set_poll_timer(POLL_MS));
-            if !self.mode_known {
+            if !self.mode_known() {
                 self.fetch_mode(cx, credentials);
             }
             self.fetch_positions(cx, credentials);
@@ -1140,7 +1192,7 @@ impl Account {
                                 code::ROW_SKIPPED,
                                 format!("Skipping BingX position on uncatalogued market {symbol}"),
                             );
-                            unlisted.push(symbol);
+                            unlisted.push(row.symbol.to_string());
                         }
                     }
                     return;
@@ -1148,7 +1200,8 @@ impl Account {
                 let known = mode(cx);
                 let reported = row_mode(&row.position_side, row.position_amt);
                 // The mode changed outside the app: believe the row and read the mode again.
-                if reported.is_some_and(|reported| reported != known) {
+                // A doubted one is being read already, and positions must keep loading.
+                if self.mode_known() && reported.is_some_and(|reported| reported != known) {
                     self.mode_known = false;
                 }
                 let mode = reported.unwrap_or(known);
@@ -1393,7 +1446,7 @@ impl Account {
                 let current = revision == self.positions_revision;
                 // Only discovery may commit a stale read; a known mode, possibly
                 // just set by a command, waits for a current one.
-                let admit = if self.mode_known {
+                let admit = if self.mode_known() {
                     current
                 } else {
                     self.mode_guard.admit(current, STALE_SNAPSHOT_LIMIT)
@@ -1402,13 +1455,21 @@ impl Account {
                     self.fetch_mode(cx, credentials);
                     return;
                 }
+                let mut again = !current;
                 match serde_json::from_str::<ModeEnvelope>(response.body) {
                     Ok(row) => {
-                        if !self.mode_known || cx.store.hedged() != row.data.dual {
+                        // Blank changes no stored mode; at startup that is one-way.
+                        let blank = row.data.dual.is_none() && !self.mode_known();
+                        self.mode_doubted = blank && !self.mode_blank;
+                        self.mode_blank_settled |= blank && self.mode_blank;
+                        self.mode_blank = self.mode_doubted;
+                        again |= self.mode_blank;
+                        let hedged = row.data.dual.unwrap_or(cx.store.hedged());
+                        if !self.mode_known || cx.store.hedged() != hedged {
                             self.bump_positions();
                         }
                         self.mode_known = true;
-                        cx.store.set_hedged(row.data.dual);
+                        cx.store.set_hedged(hedged);
                         self.fetch_positions(cx, credentials);
                     }
                     Err(_) => cx.notice(
@@ -1417,7 +1478,7 @@ impl Account {
                         "BingX malformed position mode response",
                     ),
                 }
-                if !current {
+                if again {
                     self.fetch_mode(cx, credentials);
                 }
             }
@@ -1487,6 +1548,8 @@ impl Account {
                 if revision == self.positions_revision {
                     let rejected = !skipped.is_empty();
                     let unidentified = skipped.iter().any(String::is_empty);
+                    let native = unlisted;
+                    let unlisted: Vec<_> = native.iter().map(|id| id.replace('-', "")).collect();
                     // A malformed row never closes the known position it names
                     // (by id, or by symbol when its side is unreadable).
                     let kept: Vec<_> = cx
@@ -1508,8 +1571,7 @@ impl Account {
                     });
                     rows.extend(kept);
                     cx.store.set_positions(rows);
-                    cx.store
-                        .reconcile_positions(!rejected && unlisted.is_empty());
+                    cx.store.reconcile_positions_except(!rejected, &native);
                     if !settings.is_empty() {
                         self.settings_changed();
                     }
@@ -2205,7 +2267,7 @@ impl Account {
             return;
         }
         let reported = row_mode(&p.ps, quantity);
-        let current_mode = if self.mode_known {
+        let current_mode = if self.mode_known() {
             if reported.is_some_and(|reported| reported != mode(cx)) {
                 self.mode_known = false;
             }
@@ -2537,6 +2599,16 @@ pub(crate) fn map_order(native: &NativeOrder<'_>, cx: &Cx<'_, Pending>) -> Optio
     } else {
         None
     };
+    // Hedge mode takes no `reduceOnly`, so only the row's own leg says what it closes (TEAL-487).
+    // An order's leg never changes: a stream row that omits it keeps the one already named.
+    let position_side = match native.position_side.as_ref() {
+        "LONG" => Some(PositionSide::Long),
+        "SHORT" => Some(PositionSide::Short),
+        "" => existing
+            .and_then(|o| o.extra.as_ref())
+            .and_then(|extra| extra.position_side),
+        _ => None,
+    };
     Some(Order {
         id: id.to_owned(),
         parent_id: native
@@ -2565,7 +2637,10 @@ pub(crate) fn map_order(native: &NativeOrder<'_>, cx: &Cx<'_, Pending>) -> Optio
         trigger_type,
         take_profit: None,
         stop_loss: None,
-        extra: None,
+        extra: position_side.map(|side| OrderExtra {
+            position_side: Some(side),
+            ..OrderExtra::default()
+        }),
     })
 }
 
@@ -2822,6 +2897,26 @@ mod sign_failure_owners {
 mod tests {
     use super::*;
     use safe_cex_engine::{Action, Command, Event, Venue, book::Book, wire};
+
+    #[test]
+    fn a_key_refusal_shows_the_cleaned_reason() {
+        let error = key_refusal(&Response {
+            status: 200,
+            headers: "",
+            body: r#"{"code":100001,"msg":"sign error\nfor https://example.test/x?made=up"}"#,
+        })
+        .unwrap();
+        let said = "sign error for https://example.test/x?[redacted]";
+        assert_eq!(error.message, format!("BingX refused the API key ({said})"));
+        assert_eq!(error.venue_message.as_deref(), Some(said));
+        let silent = key_refusal(&Response {
+            status: 200,
+            headers: "",
+            body: r#"{"code":100001,"msg":""}"#,
+        })
+        .unwrap();
+        assert_eq!(silent.message, "BingX refused the API key");
+    }
 
     #[derive(Default)]
     struct PlacementVenue {
