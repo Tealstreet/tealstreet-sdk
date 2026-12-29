@@ -719,6 +719,12 @@ The engine keeps each named order's row, or a symbol cancel-all's symbol, from w
 sent, because a fill often takes the row before the cancel is answered; `GoneRead` carries them.
 Without the symbol its read needs, a venue answers `None` at once and sends nothing.
 
+A refusal that only may mean the order is gone is named with `Cx::cancel_doubted` and the error to
+report instead. It is held the same way, and `GoneRead::doubted` tells the venue that the order may
+still be open. Missing from the open orders is no end either, because the order may have filled: only
+its own status is. Without one that error stands. It returns false for an edit or stop move, whose
+venue then reports its own answer. A venue that needs a second request asks `Cx::gone_order_waits` first.
+
 An answer that already proves the end is passed as `end` and costs no read. Otherwise the venue
 answers `Venue::read_gone_order` with `Cx::gone_order_read`: one read at a time per engine, asked
 again after 400 ms, all inside 5 s per command or the caller's own deadline if sooner. A cancel-all
