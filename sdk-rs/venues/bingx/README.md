@@ -549,14 +549,15 @@ order snapshot reconciles them.
 
 BingX also answers `109425` "symbol not exist" to the cancel of a stop or take profit left over from a
 just-closed position, on a live market (TEALSTREET-NEXT-FK9). That proves nothing by itself. For such an
-order cancelled on its own, the engine holds the command (`Cx::cancel_doubted`) while `src/gone_order.rs`
-reads the market's open orders. Only when that whole list does not show the order is its own row read,
-which tells a cancelled stop from a filled one; no record of it counts as cancelled. A list that shows
-it, a failed or unreadable read, or no answer within 5 s keeps today's "couldn't confirm" with `109425`.
-Entries, linked entry/stop cancels, edits and symbol cancels keep `109425` as Unknown at once.
-Edits and protective cancels require their existing cancellation proof; a missing
-order reply never authorizes a replacement. Generic `109400`
-parameter and timestamp refusals keep their existing classifications.
+order cancelled by its own ID, the engine holds the command (`Cx::cancel_doubted`) while `src/gone_order.rs`
+reads the market's open orders. Only when that whole list does not show the order is its own row read, and
+only that row says how it ended: cancelled, or filled. `109425`, `80016` or `109421` to that read says
+neither, so the cancel stays "couldn't confirm" with `109425`, as it does for a list that shows the order,
+a failed or unreadable read, or no answer within 5 s. An order found not open may have filled: the
+positions are read again, and the queued open-orders snapshot takes it off the shown orders. Every
+STOP/TRIGGER order counts, so a conditional entry too, and a leg named in the same cancel as its entry.
+Other entries, the legs an entry's cancel takes with it, edits and symbol cancels keep `109425` as Unknown
+at once.
 
 Invalid-input diagnostics for a sent cancel/amend retain a closed
 `bingxWriteShape`: endpoint family, method, allowlisted parameter names (including

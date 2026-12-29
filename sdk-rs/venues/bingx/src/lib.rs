@@ -32,7 +32,7 @@ use safe_cex_engine::{
 use serde::Deserialize;
 use sign::{Credentials, Params};
 use socket_codec::Connection;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wire::*;
 
 #[derive(Clone, Debug, Default)]
@@ -169,6 +169,8 @@ struct BookState {
 pub struct Bingx {
     config_error: Option<&'static str>,
     account: account::Account,
+    /// Doubted orders found not open, whose positions read is asked for once.
+    unlisted: HashSet<String>,
     trading: trading::Trading,
     history: history::History,
     credentials: Option<Credentials>,
@@ -212,6 +214,7 @@ impl Bingx {
         };
         Self {
             config_error,
+            unlisted: HashSet::new(),
             account: account::Account::with_slots(Slots::new(
                 credentials
                     .as_ref()

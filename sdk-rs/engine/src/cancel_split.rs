@@ -704,9 +704,14 @@ impl Split {
         for (at, row) in part.iter().zip(rows) {
             self.targets[*at].ending = Some(match row.result {
                 ElementResult::NotSent { error: Some(own) }
-                | ElementResult::Unknown { error: own } => {
+                | ElementResult::Unknown { error: own }
+                    if found_gone(&own) || filled_first(&own) =>
+                {
                     Ending::Failed(Why::Gone(own.message.clone()), own)
                 }
+                // Doubted, and no read proved it gone.
+                ElementResult::NotSent { error: Some(own) }
+                | ElementResult::Unknown { error: own } => self.failed(*at, *own),
                 _ => Ending::Cancelled,
             });
         }

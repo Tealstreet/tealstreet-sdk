@@ -28,7 +28,7 @@ mod write_plan;
 /// incorrect key, IP not whitelisted. Reads and writes share this one list.
 pub(crate) const KEY_REFUSALS: [i64; 4] = [100001, 100004, 100413, 100419];
 use crate::sign::{Credentials, Params};
-pub(crate) use cascade::{OPEN_ORDERS, no_record, not_open, order_end};
+pub(crate) use cascade::{OPEN_ORDERS, not_open, order_end};
 use context::{Entry, SERIAL, TABLE};
 use safe_cex_engine::cancel_split::{CancelGroup, HELD_LEG, stops_the_rest};
 use safe_cex_engine::classify::{Intent, Native, NativeCode, Verdict, WriteFact};

@@ -4549,17 +4549,6 @@ fn only_a_whole_open_orders_list_shows_an_order_is_not_open() {
     ] {
         assert_eq!(trading::not_open(status, &body, "7"), gone, "{body}");
     }
-    for (code, none) in [
-        (80016, true),
-        (109421, true),
-        (109425, true),
-        (0, false),
-        (100500, false),
-    ] {
-        let body = format!(r#"{{"code":{code},"msg":"x"}}"#);
-        assert_eq!(trading::no_record(200, &body), none, "{code}");
-        assert!(!trading::no_record(500, &body), "{code}");
-    }
 }
 
 #[test]

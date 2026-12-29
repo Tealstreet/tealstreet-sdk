@@ -2074,19 +2074,6 @@ pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
         _ => row.cancelled().then_some(OrderEnd::Cancelled),
     }
 }
-/// Whether this open-orders reply, read whole, does not list the order.
-pub(crate) fn not_open(status: u16, body: &str, id: &str) -> bool {
-    reply(status, body)
-        .and_then(|reply| match reply.code {
-            0 => open_rows(reply.data),
-            code => Err(format!("BingX {code}")),
-        })
-        .is_ok_and(|rows| rows.iter().all(|row| row.id() != id))
-}
-/// Whether BingX has no record of the one order asked for.
-pub(crate) fn no_record(status: u16, body: &str) -> bool {
-    reply(status, body).is_ok_and(|reply| absent(&reply) || reply.code == context::SYMBOL_NOT_EXIST)
-}
 fn read_step(link: Link, params: Params) -> Step {
     Step {
         receipts: Vec::new(),
@@ -2129,6 +2116,15 @@ fn open_rows(data: Option<&serde_json::value::RawValue>) -> Result<Vec<Row>, Str
                 .ok_or_else(|| "unreadable open order".to_owned())
         })
         .collect()
+}
+/// Whether this open-orders reply, read whole, does not list the order.
+pub(crate) fn not_open(status: u16, body: &str, id: &str) -> bool {
+    reply(status, body)
+        .and_then(|reply| match reply.code {
+            0 => open_rows(reply.data),
+            code => Err(format!("BingX {code}")),
+        })
+        .is_ok_and(|rows| rows.iter().all(|row| row.id() != id))
 }
 
 impl Cascade {

@@ -1,6 +1,6 @@
 //! How an order ended that BingX no longer lists as open (TEAL-1262).
 use crate::{Bingx, Pending, managed, trading};
-use safe_cex_engine::gone_order::{GoneRead, OrderEnd};
+use safe_cex_engine::gone_order::GoneRead;
 use safe_cex_engine::request_context::Scope;
 use safe_cex_engine::selected_read::ReadRole;
 use safe_cex_engine::{Cx, Method, Response};
@@ -16,9 +16,7 @@ pub struct Read {
 enum Step {
     /// The market's open orders, for a cancel whose answer did not say the order is gone.
     OpenOrders,
-    /// The order's own row, once those orders did not show it.
-    Unlisted,
-    /// The order's own row.
+    /// The order's own row, which alone says how it ended.
     Own,
 }
 
@@ -75,18 +73,26 @@ impl Bingx {
     ) {
         let (status, body) = (response.status, response.body);
         if read.step == Step::OpenOrders && trading::not_open(status, body, &read.id) {
-            let step = Step::Unlisted;
+            // An answer past the bound is nobody's.
+            if !cx.gone_order_waits(read.token) {
+                return;
+            }
+            if let Some(credentials) = &self.credentials
+                && self.unlisted.insert(read.id.clone())
+            {
+                self.account.order_may_have_filled(cx, credentials);
+            }
+            let step = Step::Own;
             self.send_gone_read(cx, Read { step, ..read });
             return;
         }
         let end = match read.step {
             Step::OpenOrders => None,
-            // Not open, and BingX keeps no record that it filled.
-            Step::Unlisted if trading::no_record(status, body) => Some(OrderEnd::Cancelled),
-            Step::Unlisted | Step::Own => crate::success(response)
+            Step::Own => crate::success(response)
                 .ok()
                 .and_then(|_| trading::order_end(body, &read.id)),
         };
+        self.unlisted.retain(|id| end.is_none() || *id != read.id);
         cx.gone_order_read(read.token, end);
     }
 

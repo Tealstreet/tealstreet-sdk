@@ -364,6 +364,12 @@ impl<P> Cx<'_, P> {
         (cancel.ids.as_ref()).is_none_or(|ids| ids.iter().any(|named| named.id == id))
     }
 
+    /// Whether the read is still waited for, so a venue that needs a second request sends it.
+    #[inline]
+    pub fn gone_order_waits(&mut self, token: u64) -> bool {
+        (self.gone_orders().reading).is_some_and(|(read, ..)| read == token)
+    }
+
     /// The answer to [`crate::Venue::read_gone_order`]: how the order ended, or `None` when
     /// the read failed or does not say, which is asked again inside the bound.
     #[inline]
