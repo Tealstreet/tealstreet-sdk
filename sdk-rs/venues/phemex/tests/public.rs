@@ -684,8 +684,10 @@ fn live_candle_opens_at_the_previous_close() {
             .find(|(kind, _)| *kind == safe_cex_engine::wire::section::CANDLES)
             .expect("candle section");
         candles[candles.len() - 40..][..32]
-            .chunks_exact(8)
-            .map(|bytes| f64::from_le_bytes(bytes.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|bytes| f64::from_le_bytes(*bytes))
             .collect()
     };
     assert_eq!(
