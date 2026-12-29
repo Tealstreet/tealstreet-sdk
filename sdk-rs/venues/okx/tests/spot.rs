@@ -738,6 +738,25 @@ fn an_id_okx_still_holds_is_replaced_once() {
     }
 }
 
+/// The put-back shares its client ID with the cancelled order, whose row must not hide it.
+#[test]
+fn a_stop_put_back_is_found_by_its_own_id() {
+    let (mut engine, back) = swap_until(2);
+    let mut row = engine.store().order("777_sl").unwrap().clone();
+    failed(answer(
+        &mut engine,
+        &back,
+        200,
+        &ACCEPTED.replace("777", "888"),
+    ));
+    assert!(engine.store().order("777_sl").is_none());
+    row.id = "888_sl".into();
+    row.status = safe_cex_engine::model::OrderStatus::Open;
+    engine.store_mut().upsert_order(row);
+    let found = engine.store().order_by_client_id("spotStop").unwrap();
+    assert_eq!(found.id, "888_sl");
+}
+
 /// A bracket's stop put back under a fresh ID is still its entry's: an entry OKX keeps keeps it.
 #[test]
 fn a_renamed_stop_still_belongs_to_its_entry() {
@@ -758,9 +777,9 @@ fn a_renamed_stop_still_belongs_to_its_entry() {
         let sent = answer(&mut engine, &back, 200, taken);
         let again = only_write(&sent, "/trade/order-algo", &stop_body());
         let fresh = body(&again)["algoClOrdId"].as_str().unwrap().to_owned();
+        let mut row = engine.store().order("777_sl").unwrap().clone();
         answer(&mut engine, &again, 200, &ACCEPTED.replace("777", "888"));
         if listed {
-            let mut row = engine.store().order("777_sl").unwrap().clone();
             row.id = "888_sl".into();
             row.client_order_id = Some(fresh);
             row.status = safe_cex_engine::model::OrderStatus::Open;

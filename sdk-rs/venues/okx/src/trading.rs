@@ -4894,7 +4894,13 @@ impl Okx {
         if !job.ids.is_empty() {
             error = error.partial_ids(&job.ids);
         }
+        let restored = error.protection == Some(safe_cex_engine::error::Protection::Restored);
         for (id, status) in std::mem::take(&mut job.optimistic) {
+            // Its put-back carries the same client ID, which must name one row.
+            if restored && left_behind.is_some() {
+                cx.store.remove_orders(&[&id]);
+                continue;
+            }
             if !uncertain
                 && cx.store.order(&id).is_some_and(|o| {
                     matches!(o.status, OrderStatus::Updating | OrderStatus::Canceling)
