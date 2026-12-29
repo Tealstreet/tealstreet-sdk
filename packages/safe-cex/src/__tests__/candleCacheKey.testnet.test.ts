@@ -18,6 +18,10 @@ describe('getCandleCacheKey testnet namespacing', () => {
     expect(test).toBe('binance-testnet-BTCUSDT-1m');
   });
 
+  it('separates Phemex bars that open at the previous close from the ones stored before', () => {
+    expect(getCandleCacheKey('phemex' as any, 'BTCUSDT', '1m' as any)).toBe('phemex-BTCUSDT-1m-prevclose');
+  });
+
   it('applies to every venue offering the testnet checkbox, not just one', () => {
     for (const ex of ['binance', 'binancepm', 'hyperliquid', 'grvt', 'paradex', 'asterdex']) {
       expect(getCandleCacheKey(ex as any, 'BTCUSDT', '1m' as any, true)).not.toBe(

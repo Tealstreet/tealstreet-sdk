@@ -598,7 +598,7 @@ does not fall back to stale mode metadata.
 **Supported timeframes** (mapped to seconds):
 `1m`, `3m`, `5m`, `15m`, `30m`, `1h`, `2h`, `3h`, `4h`, `6h`, `12h`, `1d`, `1w`, `1M`, `3M`, `1Y`
 
-**REST fetch format**: Array rows `[time, _, _, open, high, low, close, volume]` (indices 1 and 2 are unused)
+**REST fetch format**: Array rows `[time, interval, lastClose, open, high, low, close, volume]`. A candle opens at `lastClose` when it is above 0, not at `open` (the first trade); see `sdk-rs/venues/phemex/CLAUDE.md`.
 
 **WS streaming format**: `[timestamp, interval, lastClose, open, high, low, close, volume, turnover]`
 

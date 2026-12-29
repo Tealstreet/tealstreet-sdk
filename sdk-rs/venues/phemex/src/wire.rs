@@ -199,7 +199,8 @@ pub struct DepthEvent<'a> {
 pub struct CandleRow(
     pub N,
     pub N,
-    serde::de::IgnoredAny,
+    // The previous candle's close, 0 when there is none.
+    pub N,
     pub N,
     pub N,
     pub N,
@@ -210,12 +211,15 @@ pub struct CandleRow(
     #[serde(default)] serde::de::IgnoredAny,
 );
 impl CandleRow {
+    /// Opens at the previous close, as v2 and Bybit do: Phemex's own open is the period's
+    /// first trade, so consecutive 1m candles did not touch (TEAL-1389).
     pub fn candle(&self) -> Candle {
+        let open = if self.2.0 > 0. { self.2.0 } else { self.3.0 };
         Candle {
             timestamp: self.0.0,
-            open: self.3.0,
-            high: self.4.0,
-            low: self.5.0,
+            open,
+            high: self.4.0.max(open),
+            low: self.5.0.min(open),
             close: self.6.0,
             volume: self.7.0,
         }

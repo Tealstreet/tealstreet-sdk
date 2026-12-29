@@ -51,6 +51,7 @@ pub fn clean_candles(candles: Vec<Candle>) -> Vec<Candle> {
 /// Calendar `1w`/`1M` keys retain `-cal` to exclude old boundaries/slot widths
 /// and formerly cached forming candles. Shared rationale: TS `getCandleCacheKey`
 /// in `packages/safe-cex/src/candleCache/CandleCache.ts`.
+/// Phemex carries `-prevclose`: its stored bars opened at the first trade (TEAL-1389).
 pub fn get_candle_cache_key(
     exchange: &ExchangeName,
     symbol: &str,
@@ -64,13 +65,18 @@ pub fn get_candle_cache_key(
         .expect("ExchangeName serializes to its TS wire name");
     let interval_name = name(interval);
     format!(
-        "{exchange}{}-{symbol}-{interval_name}{}",
+        "{exchange}{}-{symbol}-{interval_name}{}{}",
         if testnet == Some(true) {
             "-testnet"
         } else {
             ""
         },
-        if calendar(interval) { "-cal" } else { "" }
+        if calendar(interval) { "-cal" } else { "" },
+        if exchange == "phemex" {
+            "-prevclose"
+        } else {
+            ""
+        }
     )
 }
 // ts-bug: slotSecondsFor("1W") reads a missing duration; the typed union rejects this alias.

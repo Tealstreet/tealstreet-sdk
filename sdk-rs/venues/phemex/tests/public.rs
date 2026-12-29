@@ -656,3 +656,51 @@ fn subscription_receipt_counts_candle_snapshots_alongside_ts_replay() {
     );
     assert_eq!(snapshot_receipt, (3, 1.));
 }
+
+/// Live rows captured 2026-12-29: the minute's first trade was 13.5 below the previous close, so
+/// the chart drew a gap with no bar missing (TEAL-1389).
+#[test]
+fn live_candle_opens_at_the_previous_close() {
+    let (mut e, socket) = started();
+    e.handle(
+        1.,
+        Event::Command(Command::SubscribeCandles {
+            symbol: "BTCUSDT".into(),
+            interval: safe_cex_engine::model::Interval::M1,
+        }),
+    );
+    safe_cex_engine::test_support::prepared_actions(&mut e, 1.);
+    let mut ohlc = |now: f64, row: &str| -> Vec<f64> {
+        let text = format!(r#"{{"symbol":"BTCUSDT","type":"incremental","kline_p":[{row}]}}"#);
+        e.handle(
+            now,
+            Event::WsMessage {
+                socket,
+                text: &text,
+            },
+        );
+        let frame = e.take_frame(now).expect("live candle");
+        let (_, candles) = safe_cex_engine::wire::sections(frame)
+            .find(|(kind, _)| *kind == safe_cex_engine::wire::section::CANDLES)
+            .expect("candle section");
+        candles[candles.len() - 40..][..32]
+            .chunks_exact(8)
+            .map(|bytes| f64::from_le_bytes(bytes.try_into().unwrap()))
+            .collect()
+    };
+    assert_eq!(
+        ohlc(
+            2.,
+            r#"[1798573560,60,"47783.9","47770.4","47774","47766.8","47772.7","0.524","25032.9568"]"#
+        ),
+        [47783.9, 47783.9, 47766.8, 47772.7]
+    );
+    // A new listing's first candle has no previous close.
+    assert_eq!(
+        ohlc(
+            3.,
+            r#"[1798573620,60,"0","47770.4","47774","47766.8","47772.7","0.524","25032.9568"]"#
+        ),
+        [47770.4, 47774., 47766.8, 47772.7]
+    );
+}

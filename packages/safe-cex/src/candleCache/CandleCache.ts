@@ -43,6 +43,9 @@ export const cleanCandles = <TCandle extends { timestamp: number }>(candles: TCa
  * chunk persisted under the old key would be read at the wrong offsets — and
  * it can hold a still-forming week or month that the old epoch-floor
  * "closed" check stored as final.
+ *
+ * Phemex keys carry `-prevclose`: bars stored before TEAL-1389 opened at the
+ * first trade instead of the previous close, and would stay gapped on screen.
  */
 export const getCandleCacheKey = (
   exchangeName: ExchangeName,
@@ -50,7 +53,7 @@ export const getCandleCacheKey = (
   interval: Timeframe,
   testnet?: boolean,
 ): string =>
-  `${exchangeName}${testnet ? '-testnet' : ''}-${symbol}-${interval}${calendarPeriodForInterval(interval) ? '-cal' : ''}`;
+  `${exchangeName}${testnet ? '-testnet' : ''}-${symbol}-${interval}${calendarPeriodForInterval(interval) ? '-cal' : ''}${exchangeName === 'phemex' ? '-prevclose' : ''}`;
 
 /**
  * Width of one cache slot. A slot must be no wider than the shortest candle,

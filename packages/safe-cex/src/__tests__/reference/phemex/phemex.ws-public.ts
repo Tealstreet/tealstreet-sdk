@@ -307,13 +307,14 @@ export class BinancePublicWebsocket extends BaseWebSocket<PhemexExchange> {
       if (allRows?.[0]) rows.push(allRows[0]);
 
       for (const json of rows) {
-        const [timestamp, interval, , open, high, low, close, volume] = json;
+        const [timestamp, interval, lastClose, firstTrade, high, low, close, volume] = json;
+        const open = +lastClose > 0 ? lastClose : firstTrade;
         if (interval === +this.parent.timeframes[opts.interval]) {
           callback({
             timestamp,
             open,
-            high,
-            low,
+            high: +high < +open ? open : high,
+            low: +low > +open ? open : low,
             close,
             volume: volume,
           });
