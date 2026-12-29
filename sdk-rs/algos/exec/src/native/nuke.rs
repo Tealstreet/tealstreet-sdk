@@ -14,7 +14,39 @@ impl Drop for NukeGuard {
         self.0.set(false);
     }
 }
+/// Adds the stopped algos' IDs to a nuke's answer.
+fn name_stopped(answer: &mut Value, stopped: &Value) {
+    for (field, ids) in stopped.as_object().into_iter().flatten() {
+        answer[field] = ids.clone();
+    }
+}
+
 impl Adapter {
+    /// At once, so the grids' cancels do not wait for the chases'.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn stop_chasers_and_grids(
+        &self,
+        cleanup: &Rc<NukeCleanup>,
+    ) -> (Vec<String>, Vec<String>) {
+        use std::{future::Future, pin::Pin};
+        let (mut chasers, mut grids) = (Vec::new(), Vec::new());
+        let mut stopping: Vec<Pin<Box<dyn Future<Output = ()> + '_>>> = Vec::new();
+        if let Some(book) = &self.chasers {
+            let stopped = &mut chasers;
+            stopping.push(Box::pin(async move {
+                *stopped = book.stop_for_hosted_nuke(NUKE_STOP_REASON, cleanup).await;
+            }));
+        }
+        if let Some(stop) = &self.grids {
+            let stopped = &mut grids;
+            stopping.push(Box::pin(
+                async move { *stopped = stop(cleanup.clone()).await },
+            ));
+        }
+        safe_cex_algos::cleanup::run_together(stopping.into_iter()).await;
+        (chasers, grids)
+    }
+
     pub(super) async fn run_nuke(&self, mode: &str) -> Result<Value, Value> {
         let mut failures = Vec::new();
         let mut ids = Vec::new();
@@ -41,27 +73,31 @@ impl Adapter {
                 twap.stop_for_nuke()
             })
             .unwrap_or_default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let (stopped_chasers, stopped_grids) = self.stop_chasers_and_grids(&cleanup).await;
+        #[cfg(target_arch = "wasm32")]
         let stopped_chasers = match &self.chasers {
-            Some(book) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                let stopping = book.stop_for_hosted_nuke(NUKE_STOP_REASON, &cleanup);
-                #[cfg(target_arch = "wasm32")]
-                let stopping = book.stop_for_nuke(NUKE_STOP_REASON);
-                stopping.await
-            }
+            Some(book) => book.stop_for_nuke(NUKE_STOP_REASON).await,
             None => Vec::new(),
         };
         if let Some(twap) = &self.twap {
             twap.placements_settled().await;
         }
-        let stopped = json!({"stoppedChasers": stopped_chasers, "stoppedTwaps": stopped_twaps});
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut stopped = json!({"stoppedChasers": stopped_chasers, "stoppedTwaps": stopped_twaps});
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut stopped_count = stopped_chasers.len() + stopped_twaps.len();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !stopped_grids.is_empty() {
+            stopped_count += stopped_grids.len();
+            stopped["stoppedGrids"] = json!(stopped_grids);
+        }
         // A browser writer runs the legs itself; the host only stops its algos.
         if mode == "algos" {
             let placed = match self.cancel_all.as_ref().map(|scopes| scopes()) {
                 Some(CancelAllScope::Symbols(placed)) => placed,
                 _ => Vec::new(),
             };
-            let mut stopped = stopped;
             stopped["placedSymbols"] = json!(placed);
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(left) = self.algo_orders_left_open(&cleanup, &[]).await {
@@ -343,7 +379,6 @@ impl Adapter {
         {
             failures.insert(0, json!({"message":left,"outcome":"unknown"}));
         }
-        let stopped_count = stopped_chasers.len() + stopped_twaps.len();
         let warning = (!matches!(mode, "positions" | "pos"))
             .then(|| unseen_orders_warning(&self.cx.port.capabilities()))
             .flatten();
@@ -356,8 +391,7 @@ impl Adapter {
             if let Some(warning) = warning {
                 result["warning"] = json!(warning);
             }
-            result["stoppedChasers"] = stopped["stoppedChasers"].clone();
-            result["stoppedTwaps"] = stopped["stoppedTwaps"].clone();
+            name_stopped(&mut result, &stopped);
             Ok(result)
         } else {
             let unknown = failures.iter().any(|e| e["outcome"] == "unknown");
@@ -407,8 +441,7 @@ impl Adapter {
             error["acceptedCloseCount"] = json!(closed);
             error["cancelledSymbolCount"] = json!(cancelled);
             error["cancelledByIdCount"] = json!(cancelled_by_id);
-            error["stoppedChasers"] = stopped["stoppedChasers"].clone();
-            error["stoppedTwaps"] = stopped["stoppedTwaps"].clone();
+            name_stopped(&mut error, &stopped);
             if unknown {
                 error["outcome"] = json!("unknown");
             } else if (completed > 0 || cancelled_by_id > 0)

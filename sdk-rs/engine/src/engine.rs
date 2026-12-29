@@ -5522,6 +5522,12 @@ pub trait Venue {
         false
     }
 
+    /// The fee this account's orders add to the market's maker and taker rates, as a fraction of
+    /// notional: a builder fee. Fixed at construction.
+    fn added_fee_rate(&self) -> f64 {
+        0.0
+    }
+
     /// Whether every working order this venue reports but cannot read reaches the user as
     /// `orders.unreadable` while it keeps the order list stale (`Cx::order_unreadable`, TEAL-935).
     /// Only such a venue's stale list holds the hosted resident Auto SL: elsewhere it would wait
@@ -7204,6 +7210,11 @@ impl<V: Venue> Engine<V> {
     #[cfg(feature = "command-tracking")]
     pub fn has_received_commands(&self) -> bool {
         self.commands_received
+    }
+
+    /// `Venue::added_fee_rate`.
+    pub fn added_fee_rate(&self) -> f64 {
+        self.venue.added_fee_rate()
     }
 
     /// `Venue::reports_unreadable_orders` (TEAL-935).

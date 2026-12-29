@@ -11,13 +11,15 @@ use safe_cex_engine::engine::Fill;
 use safe_cex_engine::model::{
     AttachedStopScope, OrderSide, OrderType, PlaceOrderOpts, TimeInForce,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::answer::{AttachedRow, Found, Placed, Status, StopLeg};
 use crate::ledger::Ledger;
 use crate::outcome::*;
 use crate::plan::{
-    Fees, GridParams, GridPlan, GridSide, MarketRules, PlanContext, Quote, stop_fill_price,
+    Fees, GridParams, GridPlan, GridSide, MAX_GRID_LEVELS, MIN_GRID_LEVELS, MarketRules,
+    PlanContext, Quote, Terms, stop_fill_price,
 };
 use crate::reanchor::{Reanchor, ReanchorInput, reanchor};
 use crate::rounding::{Round, steps, to_step};
@@ -35,7 +37,7 @@ const POST_ONLY_RETRY_MS: f64 = 1_000.0;
 const KEPT_ENDED_ORDERS: usize = 512;
 const KEPT_STRAY_FILLS: usize = 256;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Role {
     Open(usize),
     /// The stop the venue made with the level.
@@ -53,7 +55,7 @@ impl Role {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum State {
     Sending,
     /// May exist. Counted as live, never resent.
@@ -62,7 +64,7 @@ enum State {
     Ended,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Cancel {
     No,
     Sent,
@@ -71,7 +73,7 @@ enum Cancel {
     Lost,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Order {
     role: Role,
     client_id: Option<String>,
@@ -85,16 +87,23 @@ struct Order {
     from_events: f64,
     state: State,
     cancel: Cancel,
+    #[serde(skip)]
     checks: usize,
+    #[serde(skip)]
     check_at: Option<f64>,
+    #[serde(skip)]
     reading: bool,
+    #[serde(skip)]
     /// It left the open orders while a read was out, so that read may be too old.
     read_again: bool,
     /// A stop sent for the whole position, so it can close more than its own size.
     whole_position: bool,
+    /// Sent to replace a stop that would also close part of what the user added. That one
+    /// still covers the fill if this one fails.
+    replaces: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Level {
     open: Option<Key>,
     attached: Option<Key>,
@@ -104,11 +113,13 @@ struct Level {
     filled: f64,
     closed: f64,
     refusals: u32,
+    #[serde(skip)]
     retry_at: f64,
     /// Its opening order must go: the stop is refused, gone or unconfirmed.
     condemned: bool,
     stop_refused: bool,
     stop_retries: u32,
+    #[serde(skip)]
     protect_at: f64,
     /// No separate stop could be placed, and why.
     stop_failed: Option<String>,
@@ -119,9 +130,16 @@ struct Level {
     told_bare: bool,
     /// The client ID its stop was sent with, in case no list ever shows it.
     stop_client_id: Option<String>,
+    /// Its unconfirmed stop was read once more, after the user began to share the position.
+    #[serde(skip)]
+    looked_again: bool,
+    /// No replacement for a stop that is too large could be placed.
+    replace_failed: bool,
+    /// The user knows that a stop can also close part of what they added.
+    told_too_large: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OnDuration {
     Keep,
     Close,
@@ -167,7 +185,7 @@ pub(crate) struct View<'a> {
     pub mint: &'a dyn Fn() -> String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Settings {
     pub reanchor: bool,
     pub on_duration: OnDuration,
@@ -216,6 +234,74 @@ pub(crate) struct GridBook {
     effects: Vec<Effect>,
 }
 
+/// What a client keeps so that another server can take the grid up again (contract,
+/// section 9). It comes back from the client, so [`GridBook::restore`] checks it.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Saved {
+    params: GridParams,
+    settings: Settings,
+    start: GridPlan,
+    plan: GridPlan,
+    moved_at: Option<f64>,
+    levels: Vec<Level>,
+    orders: Vec<(Key, Order)>,
+    /// Size, average, realised and fees.
+    ledger: [f64; 4],
+    running: bool,
+    reason: Option<StopReason>,
+    detail: String,
+    started_at: f64,
+}
+
+impl Saved {
+    fn is_sound(&self, marker: &str) -> bool {
+        let count = self.levels.len();
+        let orders: BTreeMap<Key, &Order> = self
+            .orders
+            .iter()
+            .map(|(key, order)| (*key, order))
+            .collect();
+        let is = |key: &Key, role: Role| orders.get(key).is_some_and(|order| order.role == role);
+        let amounts = |order: &Order| {
+            let filled = [order.filled, order.from_events];
+            order.price > 0.0 && order.amount > 0.0 && filled.iter().all(|filled| *filled >= 0.0)
+        };
+        let named = |order: &Order| {
+            let ours = |id: &String| id.starts_with(marker);
+            order.client_id.as_ref().is_none_or(ours)
+                && (order.client_id.is_some() || matches!(order.role, Role::Attached(_)))
+        };
+        (MIN_GRID_LEVELS as usize..=MAX_GRID_LEVELS as usize).contains(&count)
+            && self.plan.levels.len() == count
+            && self.start.levels.len() == count
+            && self.plan.side == self.params.side
+            && self.plan.stop_price > 0.0
+            && self.params.max_loss > 0.0
+            && self.ledger[..2].iter().all(|value| *value >= 0.0)
+            && orders.len() == self.orders.len()
+            && self.orders.iter().all(|(_, order)| {
+                let index = match order.role {
+                    Role::Open(at) | Role::Attached(at) | Role::Stop(at) | Role::Close(at) => at,
+                    Role::Market(at) => at.unwrap_or(0),
+                };
+                index < count && amounts(order) && named(order)
+            })
+            && self.levels.iter().enumerate().all(|(at, level)| {
+                level.filled >= 0.0
+                    && level.closed >= 0.0
+                    && level.open.iter().all(|key| is(key, Role::Open(at)))
+                    && level.attached.iter().all(|key| is(key, Role::Attached(at)))
+                    && level.stops.iter().all(|key| is(key, Role::Stop(at)))
+                    && level.closes.iter().all(|key| is(key, Role::Close(at)))
+                    && level
+                        .markets
+                        .iter()
+                        .all(|key| is(key, Role::Market(Some(at))))
+            })
+    }
+}
+
 impl Order {
     fn being_read(&self) -> bool {
         self.reading || self.check_at.is_some()
@@ -235,7 +321,7 @@ impl GridBook {
         symbol: String,
         params: GridParams,
         settings: Settings,
-        context: &PlanContext,
+        terms: Terms,
         plan: GridPlan,
         now: f64,
     ) -> Self {
@@ -244,8 +330,8 @@ impl GridBook {
             symbol,
             params,
             settings,
-            market: context.market,
-            fees: context.fees,
+            market: terms.market,
+            fees: terms.fees,
             moving: None,
             moved_at: None,
             move_refused: None,
@@ -254,7 +340,7 @@ impl GridBook {
             ended: VecDeque::new(),
             strays: VecDeque::new(),
             next_key: 1,
-            ledger: Ledger::new(params.side, context.market.contract_size),
+            ledger: Ledger::new(params.side, terms.market.contract_size),
             start: plan.clone(),
             plan,
             mode: Mode::Running,
@@ -285,6 +371,132 @@ impl GridBook {
         self.params.side
     }
 
+    pub(crate) fn saved(&self) -> Value {
+        json!(Saved {
+            params: self.params,
+            settings: self.settings,
+            start: self.start.clone(),
+            plan: self.plan.clone(),
+            moved_at: self.moved_at,
+            levels: self.levels.clone(),
+            orders: self
+                .orders
+                .iter()
+                .map(|(key, order)| (*key, order.clone()))
+                .collect(),
+            ledger: [
+                self.ledger.size,
+                self.ledger.average,
+                self.ledger.realised,
+                self.ledger.fees,
+            ],
+            running: self.mode == Mode::Running,
+            reason: self.reason,
+            detail: self.detail.clone(),
+            started_at: self.started_at,
+        })
+    }
+
+    /// A saved grid, paused, with nothing about its orders or position taken as known. Its
+    /// first step reads them all, cancels what still rests and protects what filled.
+    pub(crate) fn restore(
+        id: String,
+        symbol: String,
+        saved: Value,
+        terms: Terms,
+        marker: &str,
+        now: f64,
+    ) -> Result<Self, String> {
+        let unreadable = || "The saved grid couldn’t be read".to_owned();
+        let saved: Saved = serde_json::from_value(saved).map_err(|_| unreadable())?;
+        if !saved.is_sound(marker) {
+            return Err(unreadable());
+        }
+        let mut grid = Self::new(
+            id,
+            symbol,
+            saved.params,
+            saved.settings,
+            terms,
+            saved.start,
+            saved.started_at,
+        );
+        let [size, average, realised, fees] = saved.ledger;
+        grid.ledger = grid.ledger.restored(size, average, realised, fees);
+        grid.plan = saved.plan;
+        grid.moved_at = saved.moved_at;
+        grid.levels = saved.levels;
+        grid.next_key = saved
+            .orders
+            .iter()
+            .map(|(key, _)| key + 1)
+            .max()
+            .unwrap_or(1);
+        grid.orders = saved.orders.into_iter().collect();
+        for order in grid.orders.values_mut() {
+            order.reading = false;
+            order.check_at = None;
+            order.cancel = Cancel::No;
+            if order.state != State::Ended {
+                order.state = State::Unknown;
+            }
+        }
+        grid.mode = Mode::Paused;
+        if saved.running || saved.reason.is_none() {
+            grid.reason = Some(StopReason::ServerRestart);
+        } else {
+            grid.reason = saved.reason;
+            grid.detail = saved.detail;
+        }
+        grid.reconcile(now);
+        Ok(grid)
+    }
+
+    /// The server is letting the account go: cancels the levels as a pause does. The
+    /// position and its stops stay. A grid that is ending keeps ending.
+    pub(crate) fn suspend(&mut self, reason: StopReason, view: &View<'_>) -> Vec<Effect> {
+        if self.mode == Mode::Running {
+            self.mode = Mode::Paused;
+            self.reason = Some(reason);
+            self.detail.clear();
+            self.moving = None;
+        }
+        self.step(view)
+    }
+
+    /// The server lost the right to trade here: pauses without sending anything, so levels may
+    /// still rest and fill.
+    pub(crate) fn freeze(&mut self, reason: StopReason) {
+        if self.mode == Mode::Running {
+            self.mode = Mode::Paused;
+            self.reason = Some(reason);
+            self.detail.clear();
+        }
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.mode == Mode::Paused
+    }
+
+    /// An order that can still trade, or a stop that is not yet confirmed, and that an answer
+    /// may still settle.
+    pub(crate) fn is_settling(&self) -> bool {
+        self.any(|order| {
+            order.state != State::Ended
+                && !order.is_lost()
+                && (!order.role.is_stop() || order.state != State::Live)
+        })
+    }
+
+    /// The orders that can still trade: `None` for one the exchange never named.
+    pub(crate) fn resting_ids(&self) -> Vec<Option<String>> {
+        self.orders
+            .values()
+            .filter(|order| !order.role.is_stop() && order.state != State::Ended)
+            .map(|order| order.id.clone())
+            .collect()
+    }
+
     // ---- user controls ----
 
     pub(crate) fn pause(&mut self, view: &View<'_>) -> Result<Vec<Effect>, String> {
@@ -311,6 +523,8 @@ impl GridBook {
             level.retry_at = 0.0;
             level.stop_retries = 0;
             level.stop_failed = None;
+            level.looked_again = false;
+            level.replace_failed = false;
             level.close_due = false;
             level.close_retries = 0;
             level.cancel_closes = false;
@@ -470,9 +684,10 @@ impl GridBook {
     }
 
     pub(crate) fn placed(&mut self, key: Key, answer: Placed, now: f64) {
-        let Some(role) = self.orders.get(&key).map(|order| order.role) else {
+        let Some(order) = self.orders.get(&key) else {
             return;
         };
+        let (role, replaces) = (order.role, order.replaces);
         match answer {
             Placed::Accepted { id, stop, reason } => {
                 let order = self.order(key);
@@ -507,6 +722,9 @@ impl GridBook {
                 match role {
                     Role::Open(index) | Role::Close(index) => {
                         self.level_failed(index, role, placement, &reason, now)
+                    }
+                    Role::Stop(index) if replaces => {
+                        self.replacement_failed(index, placement, &reason, now)
                     }
                     Role::Stop(index) => self.stop_failed(index, placement, reason, now),
                     Role::Market(index) => self.market_failed(index, placement, &reason, now),
@@ -552,6 +770,7 @@ impl GridBook {
             reading: false,
             read_again: false,
             whole_position: false,
+            replaces: false,
         });
         self.levels[index].attached = Some(key);
         self.check(key, now, true);
@@ -709,7 +928,9 @@ impl GridBook {
         let closing = self.closing();
         match role {
             Role::Open(index) => {
-                let has_stop = self.attached_live(index);
+                // After a part fill whose separate stop failed, its own stop still does nothing.
+                let has_stop =
+                    self.attached_live(index) && (self.full(index) || !self.stop_given_up(index));
                 match level_cancel(CancelOutcome::Unconfirmed, closing, has_stop) {
                     CancelAction::Pause(why) => {
                         self.halt(why, "We couldn’t confirm that a level was cancelled".into())
@@ -871,6 +1092,10 @@ impl GridBook {
                 {
                     self.order(key).state = State::Unknown;
                     self.levels[index].condemned = true;
+                    if self.levels[index].looked_again {
+                        // The user knows from the first time.
+                        return;
+                    }
                     let open = self.plan.levels[index].open;
                     self.halt(
                         StopReason::StopUnconfirmed,
@@ -1063,8 +1288,13 @@ impl GridBook {
             self.mode = Mode::Paused;
             self.reason = Some(reason);
             self.detail = message.clone();
-        } else if self.mode == Mode::Paused && reason == StopReason::StopUnconfirmed {
-            // The user must see a missing stop before any earlier reason.
+        } else if self.mode == Mode::Paused
+            && (reason == StopReason::StopUnconfirmed
+                || (reason == StopReason::PositionMismatch
+                    && self.reason == Some(StopReason::ServerRestart)))
+        {
+            // The user must see a missing stop before any earlier reason, and what a restore
+            // found before the restart itself.
             self.reason = Some(reason);
             self.detail = message.clone();
         }
@@ -1123,6 +1353,12 @@ impl GridBook {
             Some(key) => self.orders[&key].state == State::Ended,
             None => level.stop_refused,
         }
+    }
+
+    /// A separate stop was refused, or could not be confirmed.
+    fn stop_given_up(&self, index: usize) -> bool {
+        let level = &self.levels[index];
+        level.stop_failed.is_some() || level.stops.iter().any(|key| self.orders[key].is_lost())
     }
 
     /// The level's opening order has traded its whole amount.
@@ -1255,6 +1491,7 @@ impl GridBook {
             // Opening orders go first: only they can add to the position.
             for index in 0..self.levels.len() {
                 self.cancel_closes(index);
+                self.fit_stops(index, view);
                 self.clear(index, view.live);
             }
             if self.closing() {
@@ -1398,6 +1635,7 @@ impl GridBook {
                 self.stop_separately(index, bare, view);
                 self.levels[index].condemned |= self.levels[index].stop_failed.is_some();
             }
+            self.replace_whole(index, bare, view);
             return;
         }
         match stop_gone(self.level_state(index), bare) {
@@ -1432,6 +1670,132 @@ impl GridBook {
                     self.cancel(key);
                 }
             }
+        }
+    }
+
+    /// A full level whose own stop was never confirmed, and that only a stop for the whole
+    /// position covers. That one would also close what the user added, so once a last read
+    /// does not find the level's own, one of the grid's size replaces it. An extra stop is
+    /// better than none (lead, 2026-12-28).
+    fn replace_whole(&mut self, index: usize, bare: Option<f64>, view: &View<'_>) {
+        let (Some(size), Some(attached)) = (bare, self.levels[index].attached) else {
+            return;
+        };
+        let whole = self.levels[index].stops.iter().any(|key| {
+            let stop = &self.orders[key];
+            stop.whole_position && stop.state == State::Live
+        });
+        if !self.shared
+            || self.uncertain
+            || !whole
+            || size == 0.0
+            || !self.full(index)
+            || self.attached_live(index)
+            || self.orders[&attached].being_read()
+        {
+            return;
+        }
+        if self.cannot_stop(bare) {
+            // `drop_shared_stops` removes the one for the whole position.
+            self.tell_bare(index);
+        } else if !std::mem::replace(&mut self.levels[index].looked_again, true) {
+            // One read more, not a new round of them.
+            self.order(attached).check_at = Some(view.now);
+            self.run_checks(view.now);
+        } else {
+            self.replace_stop(index, size, view);
+        }
+    }
+
+    /// While the user shares the position, a stop for more than the level still holds would
+    /// close part of theirs. The smallest that covers it stays. One of the right size goes in
+    /// first, and the larger one goes once that is live (lead, 2026-12-28).
+    fn fit_stops(&mut self, index: usize, view: &View<'_>) {
+        // While fills may be missing, what the level holds is not known.
+        if !self.shared || self.closing() || self.uncertain {
+            return;
+        }
+        let Some(held) = self.held(index).filter(|held| *held > 0.0) else {
+            return;
+        };
+        let level = &self.levels[index];
+        let open = |key: &Key| self.orders[key].state != State::Ended;
+        if level.markets.iter().any(open) {
+            return;
+        }
+        let half = self.market.amount_step / 2.0;
+        let own = level.attached.filter(|_| self.attached_covers(index));
+        // The level's own comes first, so it is the one kept of two that are the same size.
+        let live: Vec<(Key, f64)> = own
+            .iter()
+            .chain(&level.stops)
+            .map(|key| (*key, &self.orders[key]))
+            .filter(|(_, stop)| stop.state == State::Live && stop.cancel == Cancel::No)
+            .filter(|(_, stop)| !stop.whole_position)
+            .map(|(key, stop)| (key, stop.amount - stop.filled))
+            .collect();
+        if live.iter().map(|(_, size)| size).sum::<f64>() < held + half {
+            return;
+        }
+        let kept = live
+            .iter()
+            .filter(|(_, size)| *size > held - half)
+            .min_by(|(_, one), (_, other)| one.total_cmp(other))
+            .copied();
+        if let Some((kept, size)) = kept {
+            for (key, _) in live {
+                if key != kept {
+                    self.cancel(key);
+                }
+            }
+            if size < held + half {
+                return;
+            }
+        }
+        if self.too_small(held) {
+            self.tell_too_large(index, "That is too small for a stop of its own.");
+        } else {
+            self.replace_stop(index, held, view);
+        }
+    }
+
+    fn replace_stop(&mut self, index: usize, size: f64, view: &View<'_>) {
+        // One that has no answer may be live, so no second one is sent.
+        if self.levels[index].replace_failed
+            || view.now < self.levels[index].protect_at
+            || self.protection(index, State::Sending)
+            || self.protection(index, State::Unknown)
+        {
+            return;
+        }
+        let key = self.send(Role::Stop(index), self.plan.stop_price, size, view);
+        self.order(key).replaces = true;
+        self.levels[index].stops.push(key);
+    }
+
+    /// The larger stop stays, so nothing is closed and nothing more is paused.
+    fn replacement_failed(&mut self, index: usize, placement: Placement, reason: &str, now: f64) {
+        let level = &mut self.levels[index];
+        match separate_stop(placement, level.stop_retries, Some(0.0)) {
+            StopAction::Retry => {
+                level.stop_retries += 1;
+                level.protect_at = now + PROTECTION_RETRY_MS;
+            }
+            // Its look-ups say whether it is there.
+            StopAction::PauseUnconfirmed { look_up: true, .. } => {}
+            _ => {
+                level.replace_failed = true;
+                self.tell_too_large(index, &format!("A smaller stop wasn’t placed: {reason}"));
+            }
+        }
+    }
+
+    fn tell_too_large(&mut self, index: usize, why: &str) {
+        if !std::mem::replace(&mut self.levels[index].told_too_large, true) {
+            let held = self.held(index).unwrap_or(self.levels[index].filled);
+            self.tell(format!(
+                "One of the grid’s stops is for more than the {held} it protects, so it can also close part of what you added. {why}"
+            ));
         }
     }
 
@@ -1534,13 +1898,13 @@ impl GridBook {
         }
         // The filled part gets its separate stop first. A loss close does not wait for it, nor
         // does a level whose own stop is gone, since filling on would only add to the risk.
-        if !self.closing() && !self.attached_gone(index) && self.held(index) != Some(0.0) {
+        if !self.closing()
+            && !self.attached_gone(index)
+            && !self.full(index)
+            && self.held(index) != Some(0.0)
+        {
             let bare = self.bare(index);
-            let given_up = self.levels[index].stop_failed.is_some()
-                || self.levels[index]
-                    .stops
-                    .iter()
-                    .any(|key| self.orders[key].is_lost());
+            let given_up = self.stop_given_up(index);
             if self.cannot_stop(bare) {
                 self.tell_bare(index);
             } else if bare != Some(0.0) && !given_up {
@@ -1581,8 +1945,10 @@ impl GridBook {
         }
         let stops: Vec<Key> = level.attached.iter().chain(&level.stops).copied().collect();
         if self.held(index) != Some(0.0) {
-            // The level's own stop survived, so the separate one is one too many.
-            if self.attached_covers(index) && !self.closing() {
+            // The level's own stop survived, so the separate one is one too many, unless
+            // `fit_stops` has just chosen that one.
+            let stays = |key: Key| self.orders[&key].cancel == Cancel::No;
+            if self.attached_covers(index) && level.attached.is_some_and(stays) && !self.closing() {
                 for key in self.levels[index].stops.clone() {
                     self.cancel(key);
                 }
@@ -1815,9 +2181,13 @@ impl GridBook {
             let settling = self.any(|order| {
                 order.state != State::Ended
                     && !lost(order)
-                    && (order.state != State::Live || order.being_read())
+                    && (order.state != State::Live
+                        || order.being_read()
+                        || order.cancel == Cancel::Sent)
             });
-            if !settling {
+            // A stop that is due to be sent again.
+            let retrying = self.levels.iter().any(|level| level.protect_at > view.now);
+            if !settling && !retrying {
                 self.stopped(self.any(lost));
             }
             return;
@@ -1947,6 +2317,7 @@ impl GridBook {
             reading: false,
             read_again: false,
             whole_position: whole,
+            replaces: false,
         });
         self.effects.push(Effect::Place {
             key,

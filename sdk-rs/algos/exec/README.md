@@ -89,6 +89,10 @@ a symbol-wide cancel NotSent while its order list is stale, since an empty list 
 nothing. Before any close, a nuke then cancels by id the open orders the store shows for that
 target. The refusal stays a named failure, so the nuke never reports the symbol cleared.
 
+**A nuke stops grids with the chases.** The host passes how (`ExecFactory::with_grids`), so exec
+does not depend on the grid crate. Both are stopped before any close, and the answer names them in
+`stoppedGrids`, which is left out when there were none.
+
 **Nuke and close-all on options (TEAL-426, Sam 2026-12-09).** An option is a
 symbol in `AlgoStore::option_symbols` (engine derivative products naming a call
 or put), never a guess from its text. Its orders are cancelled first: a nuke

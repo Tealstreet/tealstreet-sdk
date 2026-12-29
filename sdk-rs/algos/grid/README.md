@@ -64,7 +64,8 @@ What the code settles where the contract leaves room:
   (live, 2026-12-28). So each part fill gets a separate stop at once, before any cancel of
   the remainder, and the next level waits for it. Once the level is full and its own stop is
   read as live, the separate ones are cancelled. Until then they can add up to more than the
-  position: such a stop closes the position and opens nothing (live for longs, 2026-12-28).
+  position: such a stop closes the position and opens nothing (live, 2026-12-28, for longs
+  and shorts; two such stops at once only for a short).
 - **A level whose placement answer was lost expects a stop as soon as a look-up finds it**,
   before its fill is booked.
 - **A stop for the whole position comes back with its client ID, not an order ID**
@@ -91,14 +92,15 @@ What the code settles where the contract leaves room:
 
 Known limits, for the build steps that follow:
 
-- A grid lives only in memory. Saving and restoring one, and `grid:plan`, are step 4.
 - `max_loss` can change only while the grid is paused and holds nothing (lead, 2026-12-28).
-- The factory has no shutdown. Step 4 needs one before a host registers it, or a dispose
-  leaves the levels resting.
 - A leftover fill below the venue minimum has no closing order. Its stop stays.
 - One-way positions only, which is all Hyperliquid has.
 - Bare fills are counted per level. Two that are each under the minimum get no stop while the
   trader shares the position, though one stop for both could be large enough.
+- A stop for the whole position stays live until the grid has seen that the trader added, at
+  least 5 s and a fresh read. If it fires before that, it closes what they added too.
+- A grid that has stopped and kept its position changes no stop any more, so one that is too
+  large for a position shared later stays.
 
 A separate stop is sent with its own size (contract, section 12), so it never closes what the
 trader adds. One worth less than the venue minimum at the worst price it can fill at could be
@@ -107,6 +109,33 @@ the position is no larger than what the grid holds. Once it is larger, the grid 
 stop and says how much has none, over all levels. `unprotectedSize` in the state carries the
 same total. A stop for the whole position does not replace another one
 (live, 2026-12-28).
+
+**Stops never move, with one exception** (lead, 2026-12-28). Once the trader shares the
+position, a stop for more than its level still holds would close part of theirs, for example
+after the closing order filled in part. So `fit_stops` places one for what is left, and cancels
+the larger one only when the new one is live. This covers a level's own stop too. When what is
+left is under the minimum, or the new stop is refused or unconfirmed, the larger one stays. The
+trader is told so, except after an unconfirmed one, which pauses the grid with
+`stopUnconfirmed`.
+
+A full level whose own stop was never confirmed can still have a stop for the whole position,
+from when its fill was too small for one of its own. Once the trader shares the position, the
+grid reads the level's own stop once more. If that does not find it, one of the grid's size goes
+in and then the one for the whole position goes. If the level's own turns up later, the extra
+one is cancelled (`replace_whole`).
+
+**Leaving and joining a server.** `GridFactory::shutdown` pauses every grid, which cancels its
+levels and keeps the position and its stops, and waits at most 8 seconds for all of them
+together. A state frame carries `saved`, which the client sends back in `grid:state`. A
+restored grid is always paused and trusts none of it: every order is read again, what still
+rests is cancelled, and a position it cannot account for shows `positionMismatch`. The saved
+copy comes from the client, so a changed one is refused (`Saved::is_sound`), and only client IDs
+with the grid's marker are accepted. `stop_for_nuke` ends the grids and names what may rest.
+`pause_all` is a shutdown that can be resumed, for a drain. `freeze` only marks the grids paused
+and sends nothing, for a server that may no longer trade for the account.
+
+`grid:plan` places nothing. Its answer is a `grid:plan` event with the same `requestId` and
+either `plan` or `error`.
 
 A level's stop is normally named by the open orders. When they never show it, the level's
 look-up gives the client ID the stop was sent with, and the grid reads the stop by that once

@@ -6,7 +6,7 @@ mod corpus;
 
 use safe_cex_engine::store_frame_wire::delta::SectionDeltas;
 use safe_cex_engine::wire::sections;
-use safe_cex_scxf_native::{FIRST_KIND, LAST_KIND, SectionResult, Session, Status};
+use safe_cex_scxf_native::{SectionResult, Session, Status, kinds};
 
 fn json(session: &Session, result: &SectionResult) -> Vec<u8> {
     let arena = session.arena();
@@ -16,7 +16,7 @@ fn json(session: &Session, result: &SectionResult) -> Vec<u8> {
 }
 
 fn native(frame: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
-    sections(frame).filter(|(kind, _)| (FIRST_KIND..=LAST_KIND).contains(kind))
+    sections(frame).filter(|(kind, _)| kinds().any(|known| known == *kind))
 }
 
 #[test]

@@ -120,6 +120,9 @@ export class FrameStore {
   get activeTWAPs(): StoreData['activeTWAPs'] {
     return this.state.activeTWAPs;
   }
+  get activeGrids(): StoreData['activeGrids'] {
+    return this.state.activeGrids;
+  }
   get loaded(): StoreData['loaded'] {
     return this.state.loaded;
   }

@@ -89,6 +89,27 @@ const ALGO_FIELDS: [&str; 13] = [
     "command",
 ];
 
+/// A grid op's and a grid row's own. Never `saved`: it is the whole grid.
+const GRID_FIELDS: [&str; 17] = [
+    "id",
+    "symbol",
+    "side",
+    "status",
+    "size",
+    "lower",
+    "upper",
+    "levels",
+    "spacing",
+    "maxLoss",
+    "reanchor",
+    "onDuration",
+    "durationMs",
+    "close",
+    "inventory",
+    "stopPrice",
+    "realizedPnl",
+];
+
 const ERROR_FIELDS: [&str; 5] = ["name", "kind", "message", "outcome", "venueCode"];
 
 const MAX_TEXT: usize = 160;
@@ -382,7 +403,24 @@ fn algo_fields(value: &Value) -> Map<String, Value> {
 /// `twap:state` restores TWAPs that then place orders, so each entry is listed.
 pub fn algo_op(op: &str, data: &str) -> Map<String, Value> {
     let data: Value = serde_json::from_str(data).unwrap_or(Value::Null);
+    let grid = op.starts_with("grid:");
     let mut fields = match &data {
+        Value::Array(entries) if grid => [(
+            "grids".to_owned(),
+            entries
+                .iter()
+                .map(|entry| Value::Object(pick(entry, &GRID_FIELDS)))
+                .collect(),
+        )]
+        .into_iter()
+        .collect(),
+        Value::Object(_) if grid => {
+            let mut fields = pick(&data, &GRID_FIELDS);
+            for (key, field) in pick(&data["range"], &GRID_FIELDS) {
+                fields.entry(key).or_insert(field);
+            }
+            fields
+        }
         Value::String(_) => [("id".to_owned(), scalar(&data).unwrap_or_default())]
             .into_iter()
             .collect(),
@@ -923,6 +961,34 @@ mod tests {
         assert_eq!(start["clientId"], "c-1");
         assert!(start.get("accountName").is_none());
         assert_eq!(algo_op("chaser:terminate", r#""chase-7""#)["id"], "chase-7");
+    }
+
+    #[test]
+    fn a_grid_op_keeps_its_terms_and_never_its_saved_copy() {
+        let start = algo_op(
+            "grid:start",
+            r#"{"id":"g","symbol":"BTC","side":"long","lower":1,"upper":2,"levels":5,"size":3,"maxLoss":4,"plan":{"stopPrice":0.5}}"#,
+        );
+        assert_eq!(
+            Value::Object(start),
+            json!({"op":"grid:start","id":"g","symbol":"BTC","side":"long","lower":1,"upper":2,"levels":5,"size":3,"maxLoss":4})
+        );
+        let update = algo_op(
+            "grid:update",
+            r#"{"id":"g","range":{"side":"long","lower":6,"maxLoss":7}}"#,
+        );
+        assert_eq!(
+            (&update["lower"], &update["maxLoss"]),
+            (&json!(6), &json!(7))
+        );
+        let restore = algo_op(
+            "grid:state",
+            r#"[{"id":"g","symbol":"BTC","status":"paused","saved":{"levels":["secret"]}}]"#,
+        );
+        assert_eq!(
+            restore["grids"],
+            json!([{"id":"g","symbol":"BTC","status":"paused"}])
+        );
     }
 
     #[test]
