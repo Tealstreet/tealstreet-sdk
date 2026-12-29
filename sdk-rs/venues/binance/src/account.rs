@@ -276,6 +276,9 @@ pub struct AccountState {
     pub(crate) regular_trailing: HashMap<String, crate::trading::NativeTrailing>,
     /// Orders whose native type executes at a limit price once triggered.
     pub(crate) limit_stops: HashSet<String>,
+    /// The client algo ID of USD-M and COIN-M algo orders by algo ID, which their rows lack: it
+    /// ties a stop to its entry. From the last open-algo snapshot and the updates since.
+    pub(crate) algo_clients: HashMap<String, String>,
     /// Spot orders in a Binance order list: cancelling one cancels the whole list.
     pub(crate) linked: HashSet<String>,
     /// The native hedge side of open rows; `reduceOnly` alone does not prove it.
@@ -1662,6 +1665,7 @@ impl BinanceFutures {
                 let mut limit_stops = Vec::new();
                 let mut position_sides = Vec::new();
                 let mut trailing = HashMap::new();
+                let mut algo_clients = HashMap::new();
                 let (parsed, undecodable) = each_decodable::<OpenAlgoOrder>(body, |o| {
                     if &*o.order_type == "TRAILING_STOP_MARKET"
                         && let Some(rate) = o
@@ -1681,6 +1685,9 @@ impl BinanceFutures {
                                     .map(str::to_owned),
                             },
                         );
+                    }
+                    if let Some(client) = &o.client_algo_id {
+                        algo_clients.insert(o.algo_id.to_string(), client.to_string());
                     }
                     let Some(kind) = order_type(&o.order_type) else {
                         let id = o.algo_id.to_string();
@@ -1730,6 +1737,7 @@ impl BinanceFutures {
                 rejected.extend(undecodable);
                 if parsed.is_ok() {
                     self.account.trailing = trailing;
+                    self.account.algo_clients = algo_clients;
                 }
                 let read = cx.order_read_mark();
                 if let Some(join) = &mut self.account.orders
@@ -2906,6 +2914,9 @@ impl BinanceFutures {
     fn on_algo_update(&mut self, cx: &mut Cx<'_, Pending>, o: AlgoUpdate<'_>) {
         let id = o.aid.to_string();
         cx.store.invalidate_order_snapshots();
+        if let Some(client) = &o.caid {
+            (self.account.algo_clients).insert(id.clone(), client.to_string());
+        }
         // A fired trigger's order fills under its own matching-engine id, so
         // its fills name the algo that placed it (AGT-196). Native only.
         #[cfg(not(target_arch = "wasm32"))]

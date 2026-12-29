@@ -198,6 +198,15 @@ If the one allowed signature resend is refused before submission, its in-flight
 leg is named as possibly open alongside queued legs. A successful resend leaves
 no warning about that leg.
 
+**A gone entry whose stop the same command names** (TEAL-1361). `-2011` on an entry
+says it is not open, never that nothing of it filled. Its read-back then goes out
+before any stop is cancelled, and its named legs are cancelled only when the row shows
+it cancelled with `executedQty` 0. With a fill from any source, another status or no
+answer they are kept, and each one's result is "not sent". The entry's own result
+follows its row. A USD-M or COIN-M stop's row lacks its client ID, so `algo_clients`
+keeps it from the open-algo list and `ALGO_UPDATE`; where neither gave one (a frame-fed
+engine), a stop of the same symbol on the opposite side counts as the entry's.
+
 **A possible fill always wins** (TEAL-178). Every source that can report an
 order's fill calls one intake (`report_execution`) before its own acceptance
 checks run: order updates and `TRADE_LITE` trades, open-orders rows, cancel,

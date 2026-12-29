@@ -242,6 +242,11 @@ calls, and its preflight carries a read role. After each linked entry's cancel:
    the legs stay.
 2. An already-gone entry (80016, 109421) or a reply without that row is read back
    (`GET /openApi/swap/v2/trade/order?orderId`) and decided the same way.
+   "Order not exist" says the entry is not open, never that nothing of it filled
+   (TEAL-1361). So a stop-loss or take-profit of that entry named in the same command
+   waits for this read. It is cancelled only when the row shows the entry cancelled
+   with `executedQty` 0. With any fill, another status or no answer it is kept, and its
+   result is "not sent". The entry's own result follows its row.
 3. Each leg the entry names that this client placed is read by the order ID
    BingX gave it (`GET /openApi/swap/v2/trade/order?orderId`). It is cancelled
    only if BingX reports it NEW, PENDING, WORKING or PARTIALLY_FILLED, with that

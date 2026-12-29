@@ -2074,6 +2074,14 @@ pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
         _ => row.cancelled().then_some(OrderEnd::Cancelled),
     }
 }
+/// The order's own row shows it cancelled with a fill of exactly zero.
+pub(super) fn cancelled_unfilled(body: &str, id: &str) -> bool {
+    order_end(body, id) == Some(OrderEnd::Cancelled)
+        && serde_json::from_str::<Reply<'_>>(body)
+            .ok()
+            .and_then(|reply| row(reply.data)?.filled())
+            == Some(0.0)
+}
 fn read_step(link: Link, params: Params) -> Step {
     Step {
         receipts: Vec::new(),
@@ -2184,6 +2192,11 @@ impl Cascade {
     /// Probes a linked entry's cancel queued, to follow every cancel in the command.
     pub(super) fn deferred(&mut self) -> Vec<Step> {
         std::mem::take(&mut self.deferred)
+    }
+
+    /// The entry's own row is asked for, and decides its legs.
+    pub(super) fn reading(&self, index: usize) -> bool {
+        self.entries[index].state == State::Reading
     }
 
     pub(super) fn sent(&mut self, link: Link) {

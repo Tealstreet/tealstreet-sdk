@@ -193,6 +193,18 @@ impl Journals {
         }
     }
 
+    /// `id`, which BingX called gone, ended like this by its own row.
+    pub(super) fn ended(&mut self, id: &str, end: OrderEnd, symbol: &str) {
+        let result = match end {
+            OrderEnd::Cancelled => applied(AppliedEffect::Cancel, Some(id.to_owned()), None),
+            OrderEnd::Filled(amount) => failed(&already_filled(symbol, amount)),
+            OrderEnd::Triggered => return,
+        };
+        if let Some(row) = self.cancels.get(id) {
+            let _ = self.plan.record(*row, result);
+        }
+    }
+
     pub(super) fn settle(
         &mut self,
         request: &Request,

@@ -267,3 +267,184 @@ fn a_portfolio_margin_stop_answers_beside_its_cancelled_entry() {
         );
     }
 }
+
+const GONE: &str = r#"{"code":-2011,"msg":"Unknown order sent."}"#;
+
+/// A linked entry (77) with its stop-loss (201), beside a plain order (81).
+fn linked_with_stop() -> Harness {
+    let plain = entry_row("plain-81", "0").replace(r#""orderId":77"#, r#""orderId":81"#);
+    let linked = entry_row(&format!("{LINK}S"), "0");
+    let stop = algo_row(201, 's', "STOP_MARKET", true, "BOTH");
+    let mut h = ready_with_rows(false, &format!("[{linked},{plain}]"), &format!("[{stop}]"));
+    h.now += SETTLED_MS;
+    h
+}
+
+fn entry_read(status: &str, filled: &str) -> (u16, String) {
+    let row = read_back(status, filled, "BOTH");
+    (200, row.replace(&format!("{LINK}B"), &format!("{LINK}S")))
+}
+
+/// Answers `cancel` for the entry, `read` for its own row and everything else as cancelled.
+/// Gives each request that touched the entry or its stop, in the order they went out.
+fn settle_gone(h: &mut Harness, cancel: (u16, &str), read: &(u16, String)) -> Vec<String> {
+    let mut sent = Vec::new();
+    for _ in 0..400 {
+        if h.result(9).is_some() {
+            break;
+        }
+        let own = |r: &safe_cex_engine::HttpRequest| {
+            r.method == Method::Delete || r.url.contains("/order?") || r.url.contains("algoOrder?")
+        };
+        let Some(at) = h.requests.iter().position(own) else {
+            h.advance(100.0);
+            continue;
+        };
+        let request = h.requests.remove(at);
+        let path = request.url.split('?').next().unwrap();
+        let path = path.rsplit('/').next().unwrap();
+        sent.push(format!("{:?} {path}", request.method));
+        let (status, body) = match (request.method, path) {
+            (Method::Delete, "algoOrder") => {
+                (200, r#"{"algoId":201,"code":"200","msg":"success"}"#.into())
+            }
+            (_, "algoOrder") => (200, algo_row(201, 's', "STOP_MARKET", true, "BOTH")),
+            (Method::Delete, _) => (cancel.0, cancel.1.to_owned()),
+            _ => read.clone(),
+        };
+        h.reply(request.id, status, "", &body);
+    }
+    sent
+}
+
+/// TEAL-1361: "Unknown order" says the entry is not open, never that nothing of it filled.
+#[test]
+fn an_entry_already_gone_keeps_its_stop_unless_it_ended_unfilled() {
+    let batch = format!("[{GONE},{}]", accepted("81"));
+    let cases = [
+        (entry_read("CANCELED", "0"), "applied", true),
+        (entry_read("EXPIRED", "0"), "applied", true),
+        (entry_read("CANCELED", "0.004"), "applied", false),
+        (entry_read("CANCELED", ""), "applied", false),
+        (entry_read("FILLED", "0.010"), "notSent", false),
+        (entry_read("NEW", "0"), "unknown", false),
+        (entry_read("PARTIALLY_FILLED", "0.004"), "unknown", false),
+        (
+            (
+                400,
+                r#"{"code":-2013,"msg":"Order does not exist."}"#.into(),
+            ),
+            "unknown",
+            false,
+        ),
+        ((503, String::new()), "unknown", false),
+    ];
+    for (read, entry, released) in cases {
+        for ids in [vec!["201", "77"], vec!["77", "201", "81"]] {
+            let mut h = linked_with_stop();
+            cancel_all(&mut h, &ids);
+            let cancel = match ids.len() {
+                2 => (400, GONE),
+                _ => (200, batch.as_str()),
+            };
+            let sent = settle_gone(&mut h, cancel, &read);
+            let case = format!("{ids:?} {read:?} {sent:?}");
+            assert_eq!(sent[1], "Get order", "the entry's row comes first: {case}");
+            assert_eq!(
+                sent.contains(&"Delete algoOrder".to_owned()),
+                released,
+                "{case}"
+            );
+            let result = h.result(9).cloned().expect("an end");
+            if released {
+                continue;
+            }
+            assert!(result.is_err(), "{case}");
+            let own = |id: &str| match id {
+                "77" => entry,
+                "201" => "notSent",
+                _ => "applied",
+            };
+            let expected: Vec<_> = ids.iter().map(|id| own(id)).collect();
+            assert_eq!(statuses(failure(&h)), expected, "{case}");
+        }
+    }
+}
+
+/// A stop is tied to its entry by its client ID, or by symbol and side when that never arrived.
+#[test]
+fn only_the_gone_entrys_own_stop_is_kept() {
+    let filled = entry_read("FILLED", "0.010");
+    let own = algo_row(201, 's', "STOP_MARKET", true, "BOTH");
+    let id = format!(r#""clientAlgoId":"{LINK}s","#);
+    for (stop, kept) in [
+        (own.replace(&id, ""), true),
+        (own.replace(&id, r#""clientAlgoId":"plain","#), false),
+    ] {
+        let entry = entry_row(&format!("{LINK}S"), "0");
+        let mut h = ready_with_rows(false, &format!("[{entry}]"), &format!("[{stop}]"));
+        h.now += SETTLED_MS;
+        cancel_all(&mut h, &["77", "201"]);
+        let sent = settle_gone(&mut h, (400, GONE), &filled);
+        let cancelled = sent.contains(&"Delete algoOrder".to_owned());
+        assert_eq!(cancelled, !kept, "{stop} {sent:?}");
+    }
+}
+
+/// A fill Binance streams after its row said none was filled still keeps the stop.
+#[test]
+fn a_fill_streamed_after_the_read_keeps_the_stop() {
+    let mut h = linked_with_stop();
+    cancel_all(&mut h, &["77", "201"]);
+    let cancel = h.take("/fapi/v1/order");
+    h.reply(cancel.id, 400, "", GONE);
+    let read = h.take("/fapi/v1/order");
+    assert_eq!(read.method, Method::Get);
+    h.reply(read.id, 200, "", &entry_read("CANCELED", "0").1);
+    let leg = take_leg_read(&mut h, 's');
+    entry_fill_frame(&mut h, "0.004");
+    let row = algo_row(201, 's', "STOP_MARKET", true, "BOTH");
+    h.reply(leg.id, 200, "", &row);
+    assert!(no_leg_cancel(&h), "{:?}", h.paths());
+    assert_eq!(statuses(failure(&h)), ["applied", "notSent"]);
+}
+
+#[test]
+fn a_portfolio_margin_entry_already_gone_keeps_its_stop_unless_it_ended_unfilled() {
+    for (status, filled, released) in [
+        ("CANCELED", "0", true),
+        ("CANCELED", "0.004", false),
+        ("FILLED", "0.010", false),
+    ] {
+        let algo = algo_row(301, 's', "STOP_MARKET", true, "BOTH").replace(LINK, PM_LINK);
+        let mut h = pm_ready_with_algos(&format!("[{algo}]"));
+        let (entry, stop) = (format!("{PM_LINK}S"), format!("{PM_LINK}s"));
+        cancel_all(&mut h, &[&stop, &entry]);
+        let cancel = h.take("/papi/v1/um/order");
+        assert_eq!(cancel.method, Method::Delete);
+        h.reply(cancel.id, 400, "", GONE);
+        let read = h.take("/papi/v1/um/order");
+        assert_eq!(read.method, Method::Get, "the entry's row comes first");
+        let row = read_back(status, filled, "BOTH").replace(&format!("{LINK}B"), &entry);
+        h.reply(read.id, 200, "", &row);
+        let mut deletes = 0;
+        for _ in 0..50 {
+            while let Some(at) = h.requests.iter().position(|r| r.url.contains("/um/algo")) {
+                let request = h.requests.remove(at);
+                deletes += usize::from(request.method == Method::Delete);
+                h.reply(request.id, 200, "", &algo);
+            }
+            h.advance(100.0);
+        }
+        assert_eq!(deletes, usize::from(released), "{status} {filled}");
+        if !released {
+            let error = failure(&h);
+            let own = if status == "FILLED" {
+                "notSent"
+            } else {
+                "applied"
+            };
+            assert_eq!(statuses(error), ["notSent", own], "{}", error.message);
+        }
+    }
+}

@@ -154,10 +154,15 @@ fn an_unanswered_cancel_stops_the_rest_and_is_not_resent() {
 
 /// The stop 22 of the linked entry 21, and a plain order.
 fn linked(filled: f64) -> Harness {
+    linked_as("eb", filled)
+}
+
+/// `mark` names the legs the entry was placed with.
+fn linked_as(mark: &str, filled: f64) -> Harness {
     let mut h = Harness::new(None);
     let entry = Order {
         id: "21".into(),
-        client_order_id: Some(format!("{STEM}eb")),
+        client_order_id: Some(format!("{STEM}{mark}")),
         filled,
         ..order()
     };
@@ -227,4 +232,120 @@ fn a_rate_limit_or_a_key_problem_on_a_linked_entry_stops_the_rest_unsent() {
             }
         }
     }
+}
+
+/// BingX's two recorded answers to a cancel of an order that is no longer open.
+const GONE: [&str; 2] = [
+    r#"{"code":80016,"msg":"order not exist"}"#,
+    r#"{"code":109421,"msg":"order not exist"}"#,
+];
+
+fn ended(status: &str, filled: &str) -> String {
+    accepted("21").replace("CANCELLED", status).replace(
+        r#""executedQty":"0""#,
+        &format!(r#""executedQty":"{filled}""#),
+    )
+}
+
+/// Answers cancels as `settle` does and each read by `read`; what was cancelled, in order.
+fn settle_reading(h: &mut Harness, gone: &'static str, read: (u16, &str)) -> Vec<String> {
+    let mut sent = Vec::new();
+    while !h.requests.is_empty() {
+        let request = &h.requests[0];
+        if request.method == Method::Get {
+            match request.url.contains("orderId=21") {
+                true => h.reply_status(read.0, read.1),
+                false => h.reply(r#"{"code":0,"data":{"orders":[]}}"#),
+            }
+            continue;
+        }
+        let id = named(&request.url);
+        match &*id {
+            "21" => h.reply(gone),
+            id => h.reply(&accepted(id)),
+        }
+        sent.push(id);
+    }
+    sent
+}
+
+/// TEAL-1361: an entry that filled just before its cancel leaves a position, and its stop with
+/// it. Only a read that shows the entry cancelled with nothing filled lets the stop go.
+#[test]
+fn an_entry_already_gone_keeps_its_stop_unless_it_ended_unfilled() {
+    let cases = [
+        ((200, ended("CANCELLED", "0")), "applied", false),
+        ((200, ended("CANCELLED", "0.4")), "applied", true),
+        ((200, ended("CANCELLED", "")), "applied", true),
+        ((200, ended("FILLED", "1")), "notSent", true),
+        ((200, ended("NEW", "0")), "unknown", true),
+        ((200, ended("PARTIALLY_FILLED", "0.4")), "unknown", true),
+        ((200, GONE[0].to_owned()), "unknown", true),
+        ((503, String::new()), "unknown", true),
+    ];
+    for gone in GONE {
+        for ids in [&["22", "23", "21"][..], &["21", "22"]] {
+            for ((status, body), entry, kept) in &cases {
+                let mut h = linked_as("es", 0.0);
+                cancel(&mut h, ids);
+                let sent = settle_reading(&mut h, gone, (*status, body));
+                let case = format!("{ids:?} {status} {body}");
+                assert_eq!(sent.contains(&"22".to_owned()), !kept, "{case}");
+                assert_eq!(
+                    sent.contains(&"23".to_owned()),
+                    ids.contains(&"23"),
+                    "{case}"
+                );
+                if !kept {
+                    assert!(h.failures.is_empty(), "{case}: {:?}", h.failures);
+                    continue;
+                }
+                let error = failure(&h);
+                let expected: Vec<&str> = (ids.iter())
+                    .map(|id| match *id {
+                        "21" => entry,
+                        "22" => "notSent",
+                        _ => "applied",
+                    })
+                    .collect();
+                assert_eq!(statuses(error), expected, "{case}");
+                assert!(error.message.contains("it was kept"), "{}", error.message);
+                if expected.contains(&"applied") {
+                    let told = error.outcome;
+                    assert!(
+                        told.is_none_or(|own| own == Outcome::Unknown),
+                        "{case}: {told:?}"
+                    );
+                }
+                let stop = h.engine.store().order("22").unwrap();
+                assert_eq!(stop.status, OrderStatus::Open);
+            }
+        }
+    }
+}
+
+/// The same when its fill arrives first and takes its row from the open orders, or when part
+/// of it had already filled.
+#[test]
+fn a_fill_that_arrives_before_the_answer_keeps_the_stop() {
+    for filled in [0.0, 0.4] {
+        let mut h = linked_as("es", filled);
+        cancel(&mut h, &["21", "22"]);
+        h.engine.store_mut().remove_orders(&["21"]);
+        let sent = settle_reading(&mut h, GONE[0], (200, &ended("FILLED", "1")));
+        assert_eq!(sent, ["21"]);
+        assert_eq!(statuses(failure(&h))[1], "notSent");
+    }
+}
+
+/// No answer to that read proves nothing: the stop's cancel is never sent.
+#[test]
+fn an_entry_already_gone_keeps_its_stop_when_its_read_gets_no_answer() {
+    let mut h = linked_as("es", 0.0);
+    cancel(&mut h, &["21", "22"]);
+    h.reply(GONE[0]);
+    assert_eq!(h.requests[0].method, Method::Get);
+    h.failed();
+    assert!(h.requests.is_empty(), "{:?}", h.requests[0].url);
+    assert_eq!(statuses(failure(&h)), ["unknown", "notSent"]);
 }
