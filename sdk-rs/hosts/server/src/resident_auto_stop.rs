@@ -132,7 +132,8 @@ fn both_rest_key(key: &str) -> String {
 
 /// The maintainer's warnings a trader must hear with the app closed, where reduce-only is not enforced: a stop
 /// they speak of can open a position, or part of the position has none.
-const TOLD_WARNINGS: [&str; 6] = [
+const TOLD_WARNINGS: [&str; 7] = [
+    "trade.enforced-risk-runtime-auto-place-refused",
     "trade.enforced-risk-runtime-auto-move-failed",
     "trade.enforced-risk-runtime-auto-part-uncovered",
     "trade.enforced-risk-runtime-auto-stop-too-large",
