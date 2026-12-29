@@ -928,12 +928,7 @@ impl Hyperliquid {
     }
     /// The private stream ended an entry: that row is final.
     pub(crate) fn cover_entry_ended(&mut self, id: &str, filled: f64) {
-        for job in self
-            .trading
-            .active
-            .iter_mut()
-            .chain(self.trading.queue.iter_mut())
-        {
+        for job in self.trading.jobs_mut() {
             if let Some(now) = job.cover.as_mut().and_then(|cover| cover.now.as_mut())
                 && now.entry.id == id
             {
@@ -944,9 +939,7 @@ impl Hyperliquid {
     /// Whether a running cancel is protecting this entry's filled part itself.
     pub(crate) fn covers(&self, id: &str) -> bool {
         self.trading
-            .active
-            .iter()
-            .chain(&self.trading.queue)
+            .jobs()
             .filter_map(|job| job.cover.as_ref())
             .any(|cover| cover.now.as_ref().is_some_and(|now| now.entry.id == id))
     }

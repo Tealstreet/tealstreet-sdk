@@ -2542,3 +2542,20 @@ fn budget_refused_mode_readback_keeps_original_ambiguous_error() {
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert!(error.message.contains("Allowance reached"));
 }
+
+/// TEAL-1370: a close goes out reduce-only, and in hedge mode on the leg it closes.
+#[test]
+fn a_close_order_reduces_the_held_side_in_both_position_modes() {
+    for hedged in [false, true] {
+        let mut e = engine();
+        e.store_mut().set_hedged(hedged);
+        let mut o = opts();
+        o.side = OrderSide::Sell;
+        o.close = Some(true);
+        let a = placed(&mut e, vec![o]);
+        let r = req(&a, Method::Post, "/v1/order");
+        let sent = format!("{}?{}", r.url, r.body.unwrap_or_default());
+        assert!(sent.contains("reduce_only=true"), "{sent}");
+        assert_eq!(sent.contains("position_side=LONG"), hedged, "{sent}");
+    }
+}

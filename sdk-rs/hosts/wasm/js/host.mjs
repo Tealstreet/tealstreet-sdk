@@ -944,6 +944,13 @@ export class EngineHost {
     this.invoke(this.engine.setSourceClockOffset, Number.isFinite(offsetMs) ? offsetMs : undefined);
   }
 
+  /** The symbols a frame-fed engine still holds for an uncertain write, comma-joined as `orders.held`
+   * names them (`''`: the account); `undefined` when none, disposed, or on an older build. */
+  heldOrders() {
+    if (this.disposed || typeof this.engine.heldOrders !== 'function') return undefined;
+    return this.invoke(this.engine.heldOrders) ?? undefined;
+  }
+
   /** Venue state to keep for `scope` (the host's account key) across an engine
    * restart, as bytes; `undefined` when the venue keeps none or the engine is gone. */
   exportRestartState(scope) {

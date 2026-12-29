@@ -49,6 +49,7 @@ impl Hyperliquid {
                 command,
                 steps: VecDeque::from([Step::ScheduleCancel { time_ms }]),
                 ids: vec![],
+                write: None,
                 journal: Default::default(),
                 replacement: None,
                 amend_source: None,

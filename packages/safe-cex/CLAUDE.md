@@ -1072,7 +1072,12 @@ write whose outcome is unknown fences its symbol. From a source advertising
 a symbol not yet named turns uncertain or a partial lift leaves some standing,
 and the page asks the source for `refreshAccountOrders(symbols)` once
 `liftAfterMs + 500 ms` has passed: one timer, the latest names, the earliest due
-time. The source's engine (`refreshOrders`) bounds the reads. A plain Unknown
+time. While the engine still holds a symbol (`EngineHost.heldOrders`), the same
+timer asks again after 5 s, doubling to 60 s, since a question, its answer or its
+orders can be lost (TEAL-1371); an engine build without `heldOrders` is asked for
+once, and one that cannot answer counts as still holding. `holdsUncertainWrites` is true for as long as
+anything is held; `hasUnsettledWrites` counts only the first ask, up to its 30 s deadline, so a long hold
+never puts off a reload that may free it. The source's engine (`refreshOrders`) bounds the reads. A plain Unknown
 cancel has no placement fence: for a source-refreshing venue,
 `orders.refresh { symbols }` asks the source once without disturbing that
 placement-hold timer. It preserves the cancel's Unknown error, never replays,

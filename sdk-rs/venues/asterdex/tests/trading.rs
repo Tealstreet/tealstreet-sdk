@@ -2199,3 +2199,22 @@ fn a_close_goes_ahead_of_a_long_scaled_order() {
         run.succeeded(LADDER);
     }
 }
+
+/// TEAL-1370: one-way mode takes `reduceOnly`; hedge mode refuses it and names the held side.
+#[test]
+fn a_close_order_reduces_in_both_position_modes() {
+    for hedged in [false, true] {
+        for (side, held) in [("sell", "LONG"), ("buy", "SHORT")] {
+            let mut h = Harness::new();
+            h.engine.store_mut().set_hedged(hedged);
+            let mut order = limit();
+            order["side"] = json!(side);
+            order["close"] = json!(true);
+            h.place(order);
+            let url = h.take(Method::Post).url;
+            let wanted = format!("positionSide={held}");
+            assert_eq!(url.contains(&wanted), hedged, "{url}");
+            assert_eq!(url.contains("reduceOnly=true"), !hedged, "{url}");
+        }
+    }
+}

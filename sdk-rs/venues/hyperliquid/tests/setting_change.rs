@@ -285,6 +285,11 @@ fn everything_that_cannot_open_the_coin_passes_an_unanswered_change() {
         run.send(command);
         run.until(3000.);
         assert_eq!(run.sent(), ["leverage 5 cross", sent]);
+        // What passes says so on the wire: Hyperliquid may only reduce with it.
+        let wire: Value = serde_json::from_str(run.writes[1].body.as_deref().unwrap()).unwrap();
+        if sent != "cancel" {
+            assert_eq!(wire["action"]["orders"][0]["r"], true, "{sent}: {wire}");
+        }
         run.until(22_100.);
         assert_eq!(run.outcome(2), Some(Outcome::NotSent));
     }

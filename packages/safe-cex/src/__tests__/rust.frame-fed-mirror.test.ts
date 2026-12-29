@@ -43,6 +43,9 @@ type Fake = {
   hangSymbol?: string;
   /** The next placement leaves an uncertain write, held as its engine names it. */
   holdOrders?: { symbols: string; liftAfterMs: number };
+  /** What the engine answers when asked what it still holds; undefined once lifted. */
+  stillHeld?: string;
+  heldFails?: boolean;
   offsets: Array<number | undefined>;
   /** Whether the page engine's own instrument catalogue has loaded, as its frames report. */
   marketsLoaded: boolean;
@@ -132,6 +135,10 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
       }
       fake.applied.push({ snapshot, bytes: bytes.byteLength });
       return '[]';
+    },
+    heldOrders: () => {
+      if (fake.heldFails) throw new Error('engine busy');
+      return fake.stillHeld;
     },
     setSourceClockOffset: (offset: number | undefined) => {
       fake.offsets.push(offset);
@@ -860,6 +867,134 @@ describe('frame-fed main-thread mirror', () => {
       expect(mirror.orderAsks).toEqual([[['BTCUSDT']]]);
       mirror.exchange.dispose();
       expect(vi.getTimerCount()).toBe(0);
+    });
+
+    // TEAL-1371: one lost question or answer left the coin blocked until a reload.
+    describe('and the answer is lost', () => {
+      const FIRST_ASK = 500;
+      const stillHeld = async (symbols = 'BTCUSDT') => {
+        const { fake, mirror } = await held({ symbols, liftAfterMs: 0 });
+        fake.stillHeld = symbols;
+        mirror.exchange.ingestSourceFrame(consumerFrame({ markets: [] }), true);
+        await mirror.exchange.placeOrder(order);
+        await vi.advanceTimersByTimeAsync(FIRST_ASK);
+        expect(mirror.orderAsks).toHaveLength(1);
+        return { fake, mirror };
+      };
+
+      it('asks again with a growing pause while no list arrives, one question at a time', async () => {
+        const { mirror } = await stillHeld();
+        for (const [index, pause] of [5_000, 10_000, 20_000, 40_000, 60_000, 60_000].entries()) {
+          await vi.advanceTimersByTimeAsync(pause - 1);
+          expect(mirror.orderAsks).toHaveLength(index + 1);
+          await vi.advanceTimersByTimeAsync(1);
+          expect(mirror.orderAsks).toHaveLength(index + 2);
+        }
+        expect(mirror.orderAsks.at(-1)).toEqual([['BTCUSDT']]);
+      });
+
+      // A reload waits for unsettled writes, and may be what brings the list that frees the coin.
+      it('a coin held for minutes counts as unsettled no longer than before, but still as held', async () => {
+        const { fake, mirror } = await stillHeld();
+        expect(mirror.exchange.hasUnsettledWrites).toBe(true);
+        await vi.advanceTimersByTimeAsync(29_999);
+        expect(mirror.exchange.hasUnsettledWrites).toBe(true);
+        await vi.advanceTimersByTimeAsync(1);
+        for (let second = 0; second < 300; second++) {
+          expect(mirror.exchange.hasUnsettledWrites).toBe(false);
+          expect(mirror.exchange.holdsUncertainWrites).toBe(true);
+          await vi.advanceTimersByTimeAsync(1_000);
+        }
+        fake.stillHeld = undefined;
+        expect(mirror.exchange.holdsUncertainWrites).toBe(false);
+      });
+
+      it('an engine that cannot say what it holds is still asked for, and warned about once', async () => {
+        const { fake, mirror } = await held({ symbols: 'BTCUSDT', liftAfterMs: 0 });
+        const warnings: string[] = [];
+        mirror.exchange.on('log', (message: string) => warnings.push(message));
+        fake.heldFails = true;
+        await mirror.exchange.placeOrder(order);
+        for (const pause of [FIRST_ASK, 5_000, 10_000]) await vi.advanceTimersByTimeAsync(pause);
+        expect(mirror.orderAsks).toEqual([[['BTCUSDT']], [['BTCUSDT']], [['BTCUSDT']]]);
+        expect(mirror.exchange.holdsUncertainWrites).toBe(true);
+        expect(warnings.filter((text) => text.includes('engine busy'))).toHaveLength(1);
+        fake.heldFails = false;
+        expect(mirror.exchange.holdsUncertainWrites).toBe(false);
+        await vi.advanceTimersByTimeAsync(300_000);
+        expect(mirror.orderAsks).toHaveLength(3);
+      });
+
+      it('asks again after a refused question', async () => {
+        const { fake, mirror } = await held({ symbols: 'BTCUSDT', liftAfterMs: 0 });
+        fake.stillHeld = 'BTCUSDT';
+        const ask = vi.spyOn(mirror.exchange, 'refreshAccountOrders').mockRejectedValueOnce(new Error('refused'));
+        await mirror.exchange.placeOrder(order);
+        await vi.advanceTimersByTimeAsync(FIRST_ASK);
+        expect(ask).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(ask).toHaveBeenCalledTimes(2);
+        expect(mirror.orderAsks).toEqual([[['BTCUSDT']]]);
+      });
+
+      it('asks no more, and is settled, once an orders frame frees the coin', async () => {
+        const { fake, mirror } = await stillHeld();
+        // A list that frees nothing leaves the question standing.
+        mirror.exchange.ingestSourceFrame(consumerFrame({ orders: [] }), false);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(mirror.orderAsks).toHaveLength(2);
+        fake.stillHeld = undefined;
+        mirror.exchange.ingestSourceFrame(consumerFrame({ orders: [] }), false);
+        expect(mirror.exchange.hasUnsettledWrites).toBe(false);
+        await vi.advanceTimersByTimeAsync(300_000);
+        expect(mirror.orderAsks).toHaveLength(2);
+      });
+
+      it('asks no more when the engine freed the coin without an orders frame', async () => {
+        const { fake, mirror } = await stillHeld();
+        fake.stillHeld = undefined;
+        await vi.advanceTimersByTimeAsync(300_000);
+        expect(mirror.orderAsks).toHaveLength(1);
+        expect(mirror.exchange.hasUnsettledWrites).toBe(false);
+      });
+
+      it('asks for what is held now, account-wide when the engine holds the account', async () => {
+        const { fake, mirror } = await stillHeld('BTCUSDT,ETHUSDT');
+        fake.stillHeld = 'ETHUSDT';
+        await vi.advanceTimersByTimeAsync(5_000);
+        fake.stillHeld = '';
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(mirror.orderAsks).toEqual([[['BTCUSDT', 'ETHUSDT']], [['ETHUSDT']], []]);
+      });
+
+      it('a new hold takes the timer over and is asked for when it can lift', async () => {
+        const { fake, mirror } = await stillHeld();
+        fake.stillHeld = 'BTCUSDT,ETHUSDT';
+        fake.holdOrders = { symbols: 'BTCUSDT,ETHUSDT', liftAfterMs: 6_000 };
+        await mirror.exchange.placeOrder({ ...order, symbol: 'ETHUSDT' });
+        await vi.advanceTimersByTimeAsync(6_499);
+        expect(mirror.orderAsks).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(mirror.orderAsks).toEqual([[['BTCUSDT']], [['BTCUSDT', 'ETHUSDT']]]);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(mirror.orderAsks).toHaveLength(3);
+      });
+
+      it('leaves no timer and asks nothing after disposal', async () => {
+        const { mirror } = await stillHeld();
+        mirror.exchange.dispose();
+        expect(vi.getTimerCount()).toBe(0);
+        await vi.advanceTimersByTimeAsync(300_000);
+        expect(mirror.orderAsks).toHaveLength(1);
+      });
+
+      it('asks nothing after the engine failed', async () => {
+        const { mirror } = await stillHeld();
+        mirror.exchange.on('error', () => {});
+        (mirror.exchange as any).receiveEngineFailure(new Error('engine gone'));
+        await vi.advanceTimersByTimeAsync(300_000);
+        expect(mirror.orderAsks).toHaveLength(1);
+      });
     });
 
     it('asks nothing after disposal', async () => {

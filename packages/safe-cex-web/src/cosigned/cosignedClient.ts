@@ -140,8 +140,16 @@ export interface CosignedAccountOptions {
   onCurrent?: (current: boolean) => void;
 }
 
+export type CosignedExchange = BaseExchange & {
+  /**
+   * Ask the server for a fresh read of the account's orders, for these symbols or all of them.
+   * Resolves once the read is accepted; the orders follow in `store`.
+   */
+  refreshAccountOrders: (symbols?: string[]) => Promise<void>;
+};
+
 export interface CosignedAccount {
-  exchange: BaseExchange;
+  exchange: CosignedExchange;
   /**
    * Resolves with the server's first snapshot; rejects if the server refuses the account, or with a
    * `TokenRefusedError` if the access token is refused first. A later drop never changes it.
@@ -913,12 +921,16 @@ export function createCosignedClient({
       throw new Error('A Hyperliquid account needs the wallet that holds its funds in `applicationId`');
     if (accounts.has(accountName) || adding.has(accountName)) throw new Error(`${accountName} is already added`);
     adding.add(accountName);
-    let exchange: BaseExchange;
+    let exchange: CosignedExchange;
     let keyUnchecked: string | undefined;
     try {
       keyUnchecked = await checkHyperliquidKey(exchangeName, options);
       // `workerMirror`: the server owns the streams, so this engine is fed frames and never `start()`ed.
-      exchange = await createExchange(exchangeName, { ...options, workerMirror: true, transport: orders.transport });
+      exchange = (await createExchange(exchangeName, {
+        ...options,
+        workerMirror: true,
+        transport: orders.transport,
+      })) as CosignedExchange;
       // The page's engine must be able to sign before the server is asked to run the account.
       const canSign = await frameFedReady(exchange);
       if (closing || !canSign) {

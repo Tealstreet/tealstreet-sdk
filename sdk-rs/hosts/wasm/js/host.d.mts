@@ -633,6 +633,8 @@ export interface WasmEngineLike {
   applyFrame?(frame: Uint8Array, snapshot: boolean, now: number): string;
   /** A `frameFed` engine's data-source clock minus the host's, in ms. */
   setSourceClockOffset?(offsetMs: number | undefined): void;
+  /** Symbols a `frameFed` engine still holds for an uncertain write, comma-joined; absent on older builds. */
+  heldOrders?(): string | undefined;
   /** Venue state kept across an engine restart for one account scope. */
   exportRestartState?(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope: 0 applied, a negated refusal applies nothing. */
@@ -728,6 +730,8 @@ export class EngineHost {
   /** A `frameFed` engine's data-source clock minus this host's, in ms. */
   syncHostTime(utc: number, observedNow?: number): void;
   setSourceClockOffset(offsetMs: number | undefined): void;
+  /** Symbols a `frameFed` engine still holds for an uncertain write, comma-joined (`''`: the account); undefined when none. */
+  heldOrders(): string | undefined;
   /** Venue state to keep for `scope` (the account) across an engine restart. */
   exportRestartState(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope; false applies nothing. */

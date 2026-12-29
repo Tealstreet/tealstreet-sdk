@@ -1341,3 +1341,35 @@ fn a_pm_second_whole_stop_names_the_one_still_in_force() {
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
     assert_eq!(error.venue_code.as_deref(), Some("-4130"));
 }
+
+/// TEAL-1370: one-way mode takes `reduceOnly`; hedge mode refuses it and names the held side.
+#[test]
+fn a_close_order_reduces_in_both_position_modes() {
+    for hedged in [false, true] {
+        for (kind, side, held) in [
+            ("limit", "sell", "LONG"),
+            ("limit", "buy", "SHORT"),
+            ("market", "sell", "LONG"),
+            ("market", "buy", "SHORT"),
+        ] {
+            let mut h = ready(Variant::UsdM);
+            h.engine.store_mut().set_hedged(hedged);
+            let order = serde_json::from_value(serde_json::json!({
+                "symbol":"BTCUSDT","type":kind,"side":side,"amount":0.01,"price":50000.0,"close":true
+            }))
+            .unwrap();
+            h.event(Event::Command(Command::PlaceOrders {
+                command: 12,
+                orders: vec![order],
+            }));
+            let url = h.take("/fapi/v1/order").url;
+            let wanted = format!("positionSide={held}");
+            assert_eq!(url.contains(&wanted), hedged, "{kind} {side}: {url}");
+            assert_eq!(
+                url.contains("reduceOnly=true"),
+                !hedged,
+                "{kind} {side}: {url}"
+            );
+        }
+    }
+}

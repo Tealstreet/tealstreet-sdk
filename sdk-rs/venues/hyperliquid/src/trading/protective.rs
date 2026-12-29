@@ -333,20 +333,13 @@ impl Hyperliquid {
                 modify::quote_refusal(
                     &source.symbol,
                     detail,
-                    self.trading
-                        .active
-                        .as_ref()
-                        .is_some_and(|job| job.command == trade.command && job.linked_entry),
+                    self.sent_job(trade).is_some_and(|job| job.linked_entry),
                 )
             })?;
             // HL keeps an admitted entry's children but never resizes them: a fill
             // seen after the sizing read withdraws the admission.
-            let cutting = self.trading.active.as_ref().is_some_and(Job::cutting);
-            let admitted = self
-                .trading
-                .active
-                .as_ref()
-                .is_some_and(|j| j.command == trade.command && j.linked_entry);
+            let cutting = self.sent_job(trade).is_some_and(Job::cutting);
+            let admitted = self.sent_job(trade).is_some_and(|job| job.linked_entry);
             if admitted
                 && store.order(&source.id).is_none_or(|live| {
                     live.filled > 0.
@@ -360,12 +353,7 @@ impl Hyperliquid {
                 )));
             }
         }
-        let Some(job) = self
-            .trading
-            .active
-            .as_ref()
-            .filter(|j| j.command == trade.command)
-        else {
+        let Some(job) = self.sent_job(trade) else {
             return Ok(());
         };
         if !job.effective && !job.cancel_missed && self.linkage_fenced(job) {

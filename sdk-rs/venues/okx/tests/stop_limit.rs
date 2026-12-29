@@ -209,3 +209,35 @@ fn an_entry_with_a_trigger_okx_cannot_hold_is_refused_unsent() {
         );
     }
 }
+
+/// TEAL-1370: a close goes out reduce-only, and in hedge mode on the leg it closes.
+#[test]
+fn a_close_order_reduces_the_held_side_in_both_position_modes() {
+    for hedged in [false, true] {
+        for kind in ["limit", "market"] {
+            for (side, held) in [("sell", "long"), ("buy", "short")] {
+                let mut e = trading_engine();
+                e.store_mut().set_hedged(hedged);
+                let out = place(
+                    &mut e,
+                    &json!({"symbol":"BTCUSDT","type":kind,"side":side,"amount":0.1,"price":40000,"close":true}),
+                );
+                let body = out
+                    .iter()
+                    .find_map(|a| match a {
+                        Action::Http(r) if r.method != Method::Get => r.body.clone(),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("one order: {out:?}"));
+                let sent: Value = serde_json::from_str(&body).unwrap();
+                let sent = sent.get(0).unwrap_or(&sent);
+                assert_eq!(sent["reduceOnly"], true, "{body}");
+                assert_eq!(
+                    sent.get("posSide"),
+                    hedged.then(|| json!(held)).as_ref(),
+                    "{body}"
+                );
+            }
+        }
+    }
+}

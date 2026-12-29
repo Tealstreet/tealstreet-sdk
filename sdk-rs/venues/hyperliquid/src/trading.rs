@@ -1,4 +1,5 @@
 //! Sequenced writes. A lost response reconciles account state; writes never retry.
+mod beside;
 mod cancel_check;
 mod cover;
 mod custody;
@@ -111,6 +112,11 @@ pub struct Trading {
     queue: VecDeque<Job>,
     active: Option<Job>,
     inflight: bool,
+    /// Jobs under way beside the active one.
+    beside: Vec<beside::Beside>,
+    /// When the last write was handed over, and the end of the gap after it.
+    sent_at: f64,
+    beside_timer: Option<TimerId>,
     /// A sent leverage or margin change waiting for its answer.
     setting: Option<setting_slot::SentSetting>,
     /// The market of a change that ended unconfirmed, until the orders held for it are refused.
@@ -160,6 +166,8 @@ struct Job {
     command: CommandId,
     steps: VecDeque<Step>,
     ids: Vec<String>,
+    /// The last write it sent.
+    write: Option<Effect>,
     journal: write_plan::Journal,
     replacement: Option<String>,
     amend_source: Option<String>,
@@ -289,11 +297,12 @@ impl Job {
             .is_some_and(stop_move::StopMove::waiting)
             || self.cover.as_ref().is_some_and(|cover| cover.waiting())
     }
-    fn urgent(&self) -> bool {
+    fn urgent(&self, closes: beside::Closes<'_>) -> bool {
         self.replacing_stop.is_some()
             || self.cover.is_some()
             || self.steps.iter().any(|step| match step {
                 Step::Cancel(_) => self.amend_source.is_none(),
+                Step::Place(_) | Step::Places(_) if self.only_closes(closes) => true,
                 Step::Place(order) => {
                     matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
                 }
@@ -648,13 +657,7 @@ impl Hyperliquid {
                     .iter()
                     .filter_map(|o| o.client_order_id.as_deref())
                     .find(|id| {
-                        self.client_id_held(cx, id)
-                            || self
-                                .trading
-                                .active
-                                .iter()
-                                .chain(&self.trading.queue)
-                                .any(|job| job.places(id))
+                        self.client_id_held(cx, id) || self.trading.jobs().any(|job| job.places(id))
                     })
                 {
                     cx.refuse_command(Operation::Mutation, not_sent(client_id_taken(id)));
@@ -764,12 +767,7 @@ impl Hyperliquid {
                 price,
                 amount,
             } => {
-                if self
-                    .trading
-                    .active
-                    .iter()
-                    .chain(self.trading.queue.iter())
-                    .any(|job| job.amend_source.as_deref() == Some(id.as_str()))
+                if (self.trading.jobs()).any(|job| job.amend_source.as_deref() == Some(id.as_str()))
                 {
                     cx.refuse_command(
                         Operation::Mutation,
@@ -979,6 +977,7 @@ impl Hyperliquid {
                 command,
                 steps,
                 ids: Vec::new(),
+                write: None,
                 journal: Default::default(),
                 replacement,
                 amend_deadline: None,
@@ -1151,11 +1150,7 @@ impl Hyperliquid {
     /// protects (reduce-only, or a position TP/SL), or any spot order, since Hyperliquid
     /// takes the builder fee only on spot sells and selling a holding is closing (TEAL-950).
     fn needs_no_approval(&self, opts: &PlaceOrderOpts) -> bool {
-        self.spot
-            || self
-                .assets
-                .get(&opts.symbol)
-                .is_some_and(|asset| SPOT_ASSETS.contains(asset))
+        self.spot_asset(&opts.symbol)
             || opts.reduce_only == Some(true)
             || (matches!(opts.kind, OrderType::TakeProfit | OrderType::StopLoss)
                 && opts.amount == 0.0)
@@ -1167,6 +1162,16 @@ impl Hyperliquid {
                 .store
                 .market(symbol)
                 .is_some_and(|m| m.is_spot == Some(true))
+    }
+    /// Whether this order leaves as reduce-only. A position TP/SL always closes, so it says so
+    /// (TEAL-486); spot has no flag, and the engine marks a `close` reduce-only (TEAL-1370).
+    fn sent_reduce_only(&self, opts: &PlaceOrderOpts) -> bool {
+        let trigger = matches!(opts.kind, OrderType::TakeProfit | OrderType::StopLoss);
+        !self.spot_asset(&opts.symbol)
+            && ((trigger && opts.amount == 0.0) || opts.reduce_only == Some(true))
+    }
+    fn spot_asset(&self, symbol: &str) -> bool {
+        self.spot || (self.assets.get(symbol)).is_some_and(|asset| SPOT_ASSETS.contains(asset))
     }
     fn base_price(&self, cx: &Cx<'_, Pending>, symbol: &str) -> Result<f64, String> {
         let t = cx.store.ticker(symbol).ok_or("Missing ticker price data")?;
@@ -1250,8 +1255,7 @@ impl Hyperliquid {
             b: opts.side == OrderSide::Buy,
             p: price,
             s: float_wire(if positional { 0.0 } else { size })?,
-            // A position TP/SL always closes, so it says so (TEAL-486); spot has no flag.
-            r: !spot && (positional || opts.reduce_only.unwrap_or(false)),
+            r: self.sent_reduce_only(opts),
             t,
             c: cloid,
         };
@@ -1294,7 +1298,7 @@ impl Hyperliquid {
         };
         Ok((wires, grouping))
     }
-    pub(crate) fn pump_trades(&mut self, cx: &mut Cx<'_, Pending>) {
+    fn pump_active(&mut self, cx: &mut Cx<'_, Pending>) {
         self.clear_retired_intent_timers(cx);
         if self.trading.inflight
             || self.trading.builder_wait.is_some()
@@ -1303,7 +1307,7 @@ impl Hyperliquid {
             return;
         }
         if self.trading.active.is_none() && !self.trading.settling {
-            self.trading.active = self.take_next_trade();
+            self.trading.active = self.next_trade(cx);
         }
         if self.trading.active.is_none() {
             return;
@@ -1473,17 +1477,14 @@ impl Hyperliquid {
     }
     fn take_next_trade(&mut self) -> Option<Job> {
         let queue = &self.trading.queue;
-        let waiting: Vec<bool> = queue
-            .iter()
-            .enumerate()
-            .map(|(index, job)| job.waiting() || self.setting_holds(job, queue.iter().take(index)))
-            .collect();
+        let closes = |order: &PlaceOrderOpts| self.sent_reduce_only(order);
+        let waiting = self.held_jobs();
         let index = queue
             .iter()
             .enumerate()
             .filter(|(index, _)| !waiting[*index])
             .find_map(|(index, job)| {
-                (job.urgent()
+                (job.urgent(&closes)
                     && queue
                         .iter()
                         .zip(&waiting)
@@ -1903,6 +1904,12 @@ impl Hyperliquid {
         }
     }
     pub(crate) fn builder_result(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.builder_answered(cx);
+        while (self.trading).bring_job(|job| job.builder_read == ApprovalRead::Pending) {
+            self.builder_answered(cx);
+        }
+    }
+    fn builder_answered(&mut self, cx: &mut Cx<'_, Pending>) {
         if let Some(job) = self.trading.active.as_mut()
             && job.builder_read == ApprovalRead::Pending
         {
@@ -1923,6 +1930,7 @@ impl Hyperliquid {
             self.settle_setting(cx, |venue, cx| venue.trade_response(cx, request, result));
             return;
         }
+        self.trading.bring_job(|job| job.sent(&request));
         if !self.trade_valid(cx, &request) {
             return;
         }
@@ -2333,12 +2341,7 @@ impl Hyperliquid {
         self.pump_trades(cx);
     }
     pub(crate) fn amend_source_filled(&mut self, id: &str) {
-        for job in self
-            .trading
-            .active
-            .iter_mut()
-            .chain(self.trading.queue.iter_mut())
-        {
+        for job in self.trading.jobs_mut() {
             if job.amend_source.as_deref() == Some(id) {
                 job.amend_filled = true;
             }
@@ -2693,7 +2696,8 @@ impl Hyperliquid {
     pub(crate) fn amend_entry_link(&self) -> Option<bool> {
         self.trading.active.as_ref()?.entry_link
     }
-    pub(crate) fn amend_read_current(&self, id: &str, amend: AmendRead) -> bool {
+    pub(crate) fn amend_read_current(&mut self, id: &str, amend: AmendRead) -> bool {
+        self.trading.bring_amend(amend);
         self.trading.active.as_ref().is_some_and(|job| {
             // A cancel's own reads name no single order.
             (job.amend_source.as_deref() == Some(id)
@@ -2999,6 +3003,10 @@ impl Hyperliquid {
     }
     pub(crate) fn trade_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
         self.clear_retired_intent_timers(cx);
+        if self.beside_timer(cx, timer) {
+            return;
+        }
+        self.trading.bring_timer(timer);
         if self.expire_trade_intent(cx, timer) {
             return;
         }
