@@ -762,6 +762,10 @@ same command ID. The caller still hears one terminal, with every order's result 
   something stops the rest.
 - A named stop-loss or take-profit whose own entry's cancel was refused is not sent (`HELD_LEG`), so a
   live entry keeps it.
+- An unlisted order may be the entry of a stop whose own entry isn't listed (TEAL-1361): always when the
+  stop names it, and by symbol when they share only a link. It then goes before that stop, which is
+  sent only if the venue accepts that cancel. Any other end keeps the stop, a gone order read as
+  cancelled included, since part of it may have filled. The stop can still be cancelled by itself.
 - BloFin also stops after an unclear answer (`Venue::unclear_cancel_stops_the_rest`); the others go on.
 - Entries go before stops and take-profits, so a cancel cut short leaves no live entry without its
   stop. What a venue left open besides the named orders gets a row after theirs, and its text is

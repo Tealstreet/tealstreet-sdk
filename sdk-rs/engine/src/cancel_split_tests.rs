@@ -84,10 +84,13 @@ impl Rig {
 }
 
 fn named(command: &Command) -> Vec<String> {
-    let Command::CancelOrders { ids, .. } = command else {
-        panic!("a cancel by ID")
-    };
-    ids.clone()
+    match command {
+        Command::CancelOrders { ids, .. } => ids.clone(),
+        Command::CancelOrdersWithSymbols { orders, .. } => {
+            orders.iter().map(|order| order.id.clone()).collect()
+        }
+        _ => panic!("a cancel by ID"),
+    }
 }
 
 fn refusal() -> VenueError {
@@ -333,6 +336,105 @@ fn what_failed_beside_the_named_orders_is_still_told() {
             error.message
         );
     }
+}
+
+/// A cancel of `asked` where the store lists only `rows`; `1-…` rows are linked by family.
+fn unlisted(rows: Vec<Order>, asked: &[(&str, &str)]) -> Rig {
+    let mut store = Store::default();
+    store.set_orders(rows);
+    let mut splits = Splits::default();
+    let order = |(id, symbol): &(&str, &str)| CancelOrderRef {
+        id: (*id).into(),
+        symbol: (*symbol).into(),
+    };
+    let first = splits.begin(
+        &Command::CancelOrdersWithSymbols {
+            command: COMMAND,
+            orders: asked.iter().map(order).collect(),
+            own_orders: false,
+        },
+        &store,
+        false,
+        false,
+        |_| CancelGroup {
+            key: 1,
+            max: 20,
+            one_symbol: false,
+        },
+        |id, row| row.and_then(|_| Some(id.split_once('-')?.0.to_owned())),
+    );
+    let part = named(&first.expect("a split cancel"));
+    Rig {
+        splits,
+        store,
+        part,
+    }
+}
+
+/// TEAL-1361: an order that is neither listed nor accepted may be the entry of a stop whose own
+/// entry isn't listed. It goes first, and only its accepted cancel lets the stop go.
+#[test]
+fn a_stop_waits_for_an_unlisted_order_that_may_be_its_entry() {
+    let stop = |id| row(id, "BTCUSDT", OrderType::StopLoss);
+    let attached = |entry: &str| {
+        let mut own = stop("s");
+        own.parent_id = Some(entry.into());
+        own
+    };
+    let limit = |id| row(id, "BTCUSDT", OrderType::Limit);
+    // The rows, the symbol the caller names for the unlisted order 9, and whether it may be the
+    // stop's entry.
+    for (rows, symbol, waits) in [
+        (vec![stop("1-s")], "BTCUSDT", true),
+        (vec![stop("1-s")], "", true),
+        (vec![stop("1-s")], "ETHUSDT", false),
+        (vec![stop("1-s"), limit("1-e")], "BTCUSDT", false),
+        (vec![attached("9")], "BTCUSDT", true),
+        (vec![attached("8")], "BTCUSDT", false),
+        (vec![stop("s")], "BTCUSDT", false),
+        (vec![limit("1-s")], "BTCUSDT", false),
+    ] {
+        let id = rows[0].id.clone();
+        for accepted in [true, false] {
+            let mut own = unlisted(rows.clone(), &[(&id, "BTCUSDT"), ("9", symbol)]);
+            let mut sent = vec![own.part.concat()];
+            let end = loop {
+                let result = match own.part[0] == "9" && !accepted {
+                    true => Err(VenueError::new("unlisted").outcome(Outcome::NotSent)),
+                    false => Ok("[]".into()),
+                };
+                if let Some(end) = own.end(result) {
+                    break end;
+                }
+                sent.push(own.part.concat());
+            };
+            let case = format!("{id} {symbol} {accepted}");
+            match (waits, accepted) {
+                (true, true) => assert_eq!(sent, ["9", &id], "{case}"),
+                (true, false) => {
+                    assert_eq!(sent, ["9"], "{case}");
+                    assert_eq!(ends(&end), "nn", "{case}");
+                    let text = end.unwrap_err().message;
+                    assert!(text.contains(HELD_LEG), "{text}");
+                }
+                (false, _) => assert_eq!(sent, [&id, "9"], "{case}"),
+            }
+        }
+    }
+}
+
+/// Its status read says cancelled, but not that nothing had filled before.
+#[cfg(feature = "gone-orders")]
+#[test]
+fn a_possible_entry_found_gone_keeps_the_stop() {
+    let rows = vec![row("1-s", "BTCUSDT", OrderType::StopLoss)];
+    let mut own = unlisted(rows, &[("9", "BTCUSDT"), ("1-s", "BTCUSDT")]);
+    assert_eq!(own.part, ["9"]);
+    assert!(own.splits.prove(COMMAND));
+    let Proven::Part(Terminal::Ends(end)) = own.splits.proven(COMMAND, Ok("[]".into())) else {
+        panic!("nothing more to send")
+    };
+    assert_eq!(ends(&end), "yn");
 }
 
 /// A leg follows its cancelled entry, never one whose cancel failed: that one keeps its stop.
