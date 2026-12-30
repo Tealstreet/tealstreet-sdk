@@ -1,0 +1,29 @@
+# Temporary (TEAL-1400): records what an exchange server image sends for public books and candles,
+# next to the exchange's own public API, so released clients can be replayed against it. Deleted after use.
+name: Released client recording
+on:
+  push:
+    branches: [test/teal-1400-released-client-recording]
+permissions:
+  contents: read
+  packages: read
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: new, digest: 'sha256:f1df588c9940fa809e984e6b5fc503597ac9646f8658842b3b05aa7e2e564e8a' }
+          - { label: current, digest: 'sha256:c69f888fa8562a024398b1b42266c02d640688ec4a1f501b32d4297501afc0a6' }
+    steps:
+      - uses: actions/checkout@v7
+        with: { sparse-checkout: .github }
+      - uses: actions/setup-node@v6
+        with: { node-version: 22 }
+      - run: docker login ghcr.io -u "${{ github.actor }}" --password-stdin <<<"${{ github.token }}"
+      - run: node .github/released-client-recording/record.mjs "ghcr.io/tealstreet/exchange-server-native@${{ matrix.digest }}" 45
+      - if: always()
+        uses: actions/upload-artifact@v6
+        with: { name: 'recording-${{ matrix.label }}', path: out, retention-days: 3 }
