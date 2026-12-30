@@ -1136,22 +1136,28 @@ fn conditional_amend_keeps_limit_execution_price_and_trigger_source() {
 /// TEAL-1400: the new total in coins, the way the resting order's own amount is changed.
 #[test]
 fn an_amend_with_a_size_sends_the_same_request_as_contracts() {
-    let sent = |json: &str| {
+    let sent = |json: &str, reduce_only: bool| {
         let mut e = trading_engine();
-        let limit = safe_cex_engine::model::OrderType::Limit;
-        e.store_mut().upsert_order(stored("91", limit));
+        let mut resting = stored("91", safe_cex_engine::model::OrderType::Limit);
+        resting.reduce_only = reduce_only;
+        e.store_mut().upsert_order(resting);
         let command = safe_cex_engine::command::decode_command(json).unwrap();
         e.handle(5.0, Event::Command(command));
         prepared(&mut e, 5.0)
     };
-    let old = sent(r#"{"op":"amendOrder","command":2,"id":"91","price":38000,"amount":3.14}"#);
-    let new = sent(
-        r#"{"op":"amendOrderSize","command":2,"id":"91","symbol":"BTCUSDT","price":38000,"size":{"unit":"base","value":0.03145}}"#,
-    );
-    assert_eq!(body(http(&new)), body(http(&old)));
-    assert!(body(http(&new)).contains("\"newSz\":\"3.14\""));
+    let size = r#"{"op":"amendOrderSize","command":2,"id":"91","symbol":"BTCUSDT","price":38000,"size":{"unit":"base","value":0.03145}}"#;
+    // An opening order never grows past what was entered; a closing one takes the nearest step.
+    for (reduce_only, contracts) in [(false, "3.14"), (true, "3.15")] {
+        let amount = format!(
+            r#"{{"op":"amendOrder","command":2,"id":"91","price":38000,"amount":{contracts}}}"#
+        );
+        let (old, new) = (sent(&amount, reduce_only), sent(size, reduce_only));
+        assert_eq!(body(http(&new)), body(http(&old)));
+        assert!(body(http(&new)).contains(&format!("\"newSz\":\"{contracts}\"")));
+    }
     let elsewhere = sent(
         r#"{"op":"amendOrderSize","command":2,"id":"91","symbol":"ETHUSDT","size":{"unit":"base","value":1}}"#,
+        false,
     );
     assert!(!elsewhere.iter().any(|a| matches!(a, Action::Http(_))));
 }

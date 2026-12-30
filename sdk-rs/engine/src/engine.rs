@@ -5965,6 +5965,12 @@ pub trait Venue {
         true
     }
 
+    /// Whether a Spot order that only reduces is rounded down too, for a venue that refuses a
+    /// sell above the balance. `shouldRoundSizeDown` in TypeScript is the same rule.
+    fn rounds_spot_closes_down(&self) -> bool {
+        false
+    }
+
     /// Whether a typed size of 0 on a plain order marked `close` closes the whole position
     /// here. The engine refuses it elsewhere (TEAL-1400).
     fn closes_whole_without_size(&self) -> bool {
@@ -11146,6 +11152,7 @@ fn sized_command<V: Venue>(
     let rules = crate::order_size::Rules {
         minimum: |market: &crate::model::Market, kind| venue.order_minimum(market, kind),
         units_known: venue.rounds_openings_down(),
+        spot_closes_down: venue.rounds_spot_closes_down(),
         quantity_units: capabilities.quantity_units as u32,
         venue: venue.display_name(),
     };

@@ -1,6 +1,8 @@
 //! An order sized in what the trader reads, instead of the venue's own `amount` (TEAL-1400).
 //! `amount` keeps its meaning everywhere; a sized order leaves it out and carries `size`. The
-//! engine turns `size` into the venue's units once, here, rounded down, and says what was sent.
+//! engine turns `size` into the venue's units once, here, and says what was sent. An opening order
+//! is rounded down, never larger than entered; one that only reduces goes to the nearest step, as
+//! `sendableOrderSize` does, so a stop or close is never cut short.
 use crate::error::VenueError;
 use crate::model::{Market, OrderSide, OrderType, PlaceOrderOpts, PositionSide};
 use crate::order_minimum::{OrderMinimum, closing, protective};
@@ -147,6 +149,8 @@ pub struct Rules<'a, M: Fn(&Market, OrderType) -> OrderMinimum> {
     pub minimum: M,
     /// `Venue::rounds_openings_down`: whether the step is known to be in the order's own unit.
     pub units_known: bool,
+    /// `Venue::rounds_spot_closes_down`.
+    pub spot_closes_down: bool,
     /// The venue's `QuantityUnits`, as positions are held in the Store.
     pub quantity_units: u32,
     pub venue: Option<&'a str>,
@@ -172,7 +176,7 @@ impl<M: Fn(&Market, OrderType) -> OrderMinimum> Rules<'_, M> {
                     kind: order.kind,
                     whole,
                     closes,
-                    closing: closes.is_some(),
+                    closing: Some(closes.is_some()),
                 };
                 let (amount, sent) = self.amount(store, row, size).map_err(|reason| {
                     crate::order_minimum::refused(if rows == 1 {
@@ -214,9 +218,8 @@ impl<M: Fn(&Market, OrderType) -> OrderMinimum> Rules<'_, M> {
             kind,
             whole: protective(kind),
             closes: None,
-            closing: stored.is_none_or(|order| {
-                order.reduce_only || order.close == Some(true) || protective(kind)
-            }),
+            closing: stored
+                .map(|order| order.reduce_only || order.close == Some(true) || protective(kind)),
         };
         self.amount(store, row, size)
             .map_err(crate::order_minimum::refused)
@@ -277,11 +280,22 @@ impl<M: Fn(&Market, OrderType) -> OrderMinimum> Rules<'_, M> {
             ));
         }
         let minimum = (self.minimum)(market, row.kind);
-        let amount = crate::num::floor_to_step(
-            crate::order_minimum::per_contract(market, entered),
-            minimum.step,
-        );
-        let least = if !row.closing && minimum.amount.is_finite() {
+        let exact = crate::order_minimum::per_contract(market, entered);
+        let down = crate::num::floor_to_step(exact, minimum.step);
+        let nearest = crate::num::adjust(exact, minimum.step);
+        let spot = market.is_spot == Some(true);
+        let amount = match row.closing {
+            Some(true) if !(spot && self.spot_closes_down) => nearest,
+            // It may be a stop, which must not shrink, or an opening order, which must not grow.
+            None if !spot && nearest != down => {
+                return Err(format!(
+                    "This order isn't loaded yet, so its size can only change in steps of {} {currency}.",
+                    crate::num::format(worth(market, minimum.step))
+                ));
+            }
+            _ => down,
+        };
+        let least = if row.closing == Some(false) && minimum.amount.is_finite() {
             minimum.step.max(minimum.amount)
         } else {
             minimum.step
@@ -328,7 +342,8 @@ struct Row<'a> {
     whole: bool,
     /// The position side this order closes.
     closes: Option<PositionSide>,
-    closing: bool,
+    /// Whether the order can only reduce; `None` when the Store has not seen it.
+    closing: Option<bool>,
 }
 
 fn closed_side(side: OrderSide) -> PositionSide {

@@ -911,8 +911,11 @@ engine reads the command. **Nothing sends it yet.**
 - `size: {"unit": "position"}`: the whole position, on a stop, take profit, trailing stop, reduce-only or `close`
   order. The engine uses the position's exact count and refuses when it does not know it.
 
-The value is rounded down to the venue's step, for closing orders too. Less than the smallest order refuses the whole
-command, `NotSent`, in the unit the trader entered. `size` and `amount` together do not decode.
+An opening order's value is rounded down to the venue's step. An order that only reduces goes to the nearest step, so a
+stop or close is never cut short; Hyperliquid Spot rounds that down too (`Venue::rounds_spot_closes_down`). This is
+the rule of `sendableOrderSize`. Less than the smallest order refuses the whole command, `NotSent`, in the unit the
+trader entered. `size` and `amount` together do not decode. An edit of an order the store has not seen may be of a stop
+or of an opening order, so off Spot it is refused where the two rules give different sizes.
 
 - **An edit is a command of its own**, `amendOrderSize {id, symbol, size, price?}`, with the order's new total. An older
   engine ignores an unknown field on `amendOrder`, so it would change the price and silently leave the size.
