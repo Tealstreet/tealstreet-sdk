@@ -919,6 +919,7 @@ pub enum StopEditRefusal {
     InvalidFeeOrBuffer,
     StopNotFound,
     NotReduceOnly,
+    StopCoversLess,
     PastMarket,
     UnknownBracket,
     RemovesEntryStop,
@@ -1053,6 +1054,7 @@ pub enum OpeningAmendRefusal {
 #[serde(rename_all = "camelCase")]
 pub enum OpeningAmendOrderRefusal {
     OrderNotFound,
+    StopCoversLess,
     NotOpeningOrder,
 }
 

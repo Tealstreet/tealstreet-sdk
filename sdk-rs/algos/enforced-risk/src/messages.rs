@@ -286,6 +286,7 @@ pub enum MessageInfo {
     OpeningAmendOver(EmptyParams),
     OpeningAmendOrderNotFound(EmptyParams),
     OpeningAmendNotOpening(EmptyParams),
+    OpeningAmendStopSize(EmptyParams),
     OpeningRefused(OpeningRefusedParams),
     StopEditRefused(StopEditRefusedParams),
     StopCloseWarning(EntriesParams),

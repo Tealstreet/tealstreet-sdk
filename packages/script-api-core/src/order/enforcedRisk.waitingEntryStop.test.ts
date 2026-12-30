@@ -110,13 +110,91 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
     expect(move(59_550)).toBe('refuse');
   });
 
-  it('is no proof that it follows a bigger size', () => {
-    const rows = [entry({ stopLoss: undefined }), leg({ parentId: undefined })];
-    const amend = (toNativeSize: number, toPrice = at(59_900)) =>
+  describe.each([
+    ['named by its order too', entry()],
+    ['named by its own row alone', entry({ stopLoss: undefined })],
+  ])('keeps its own size (%s)', (_name, waiting) => {
+    const amend = (rows: Order[], toNativeSize: number, toPrice = at(59_900)) =>
       decideOpeningAmend(book(rows, false), { orderId: 'e', toPrice, toNativeSize }, 'refuse');
-    expect(amend(0.004)).toMatchObject({ kind: 'refuse', reason: 'unknownBracket' });
-    expect(amend(0.002).kind).toBe('allow');
-    expect(amend(0.003, at(59_850)).kind).toBe('allow');
+    const bigger = {
+      kind: 'refuse',
+      reason: 'stopCoversLess',
+      message:
+        'Order not changed. We can’t confirm that this order’s stop loss would cover the new size. Cancel it and place a new order instead.',
+    };
+
+    it('when its order is changed', () => {
+      expect(amend([waiting, leg()], 0.004)).toMatchObject(bigger);
+      expect(amend([waiting, leg()], 0.002).kind).toBe('allow');
+      expect(amend([waiting, leg()], 0.003, at(59_850)).kind).toBe('allow');
+      expect(amend([waiting, leg({ amount: 0.004, remaining: 0.004 })], 0.004).kind).toBe('allow');
+      expect(amend([waiting, leg({ amount: 0 })], 0.004).kind).toBe('allow');
+    });
+
+    it('when it is read', () => {
+      const small = leg({ amount: 0.002, remaining: 0.002 });
+      expect(loss([waiting, small], false)).toBe(Infinity);
+      expect(loss([waiting, small, whole])).toBeGreaterThanOrEqual(loss([waiting, leg(), whole]) as number);
+    });
+
+    it('when it is edited', () => {
+      const edit = (rows: Order[], to: number, from: number, size: number) =>
+        decideStopEdit(
+          book(rows, false, undefined, 5),
+          side,
+          {
+            orderId: rows[1].id,
+            fromPrice: at(59_700),
+            toPrice: at(to),
+            fromNativeSize: from,
+            toNativeSize: size,
+            reduceOnly: true,
+          },
+          'refuse',
+        );
+      const rows = [waiting, leg()];
+      const less = {
+        kind: 'refuse',
+        reason: 'stopCoversLess',
+        message: expect.stringContaining('within it is 0.003.'),
+      };
+      for (const to of [59_600, 59_700, 59_750]) expect(edit(rows, to, 0.003, 0.002)).toMatchObject(less);
+      // what it covers of the order stays or grows
+      const small = [waiting, leg({ amount: 0.002, remaining: 0.002 })];
+      const large = [waiting, leg({ amount: 0.005, remaining: 0.005 })];
+      for (const to of [59_700, 59_750]) {
+        expect(edit(rows, to, 0.003, 0.003).kind).toBe('allow');
+        expect(edit(rows, to, 0.003, 0.004).kind).toBe('allow');
+        expect(edit(large, to, 0.005, 0.003).kind).toBe('allow');
+        expect(edit(small, to, 0.002, 0.002).kind).toBe('allow');
+        expect(edit(small, to, 0.002, 0.0025).kind).toBe('allow');
+      }
+      expect(edit(rows, 59_600, 0.003, 0.004).kind).toBe('allow');
+      expect(edit(rows, 57_000, 0.003, 0.004).kind).toBe('refuse');
+    });
+
+    it('once its order is partly filled', () => {
+      const partly = { ...waiting, filled: 0.001, remaining: 0.002 };
+      // listed at what is left, or still at the whole order
+      for (const size of [0.002, 0.003]) {
+        const rows = [partly, leg({ amount: size, remaining: size }), stopOrder(side, at(59_500), 0, { id: 'own' })];
+        const on = (max: number) => ({ ...book(rows, true, undefined, max) });
+        expect(
+          decideOpeningAmend(on(50), { orderId: 'e', toPrice: at(59_900), toNativeSize: 0.0025 }, 'refuse'),
+        ).toMatchObject(bigger);
+        const move = (to: number, max: number) =>
+          decideStopEdit(on(max), side, { orderId: 'e__stop_loss', fromPrice: at(59_700), toPrice: at(to) }, 'refuse')
+            .kind;
+        expect(move(59_750, 0.5)).toBe('allow');
+        expect(move(59_600, 50)).toBe('allow');
+        expect(move(57_000, 3)).toBe('refuse');
+      }
+    });
+
+    it('when an edit changes nothing', () => {
+      const same = { orderId: 'e__stop_loss', fromPrice: at(59_700), toPrice: at(59_700) };
+      expect(decideStopEdit(book([waiting, leg()]), side, same, 'refuse').kind).toBe('allow');
+    });
   });
 
   it('counts a filled entry’s stop, which is the position’s by then', () => {

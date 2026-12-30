@@ -316,9 +316,95 @@ fn it_is_no_proof_that_it_follows_a_bigger_size() {
         assert!(matches!(
             amend(1.5),
             OpeningAmendDecision::Refuse(refuse)
-                if refuse.reason == OpeningAmendRefusal::Risk(Refusal::UnknownBracket)
+                if refuse.reason
+                    == OpeningAmendRefusal::Amend(OpeningAmendOrderRefusal::StopCoversLess)
+                    && refuse.message.contains("would cover the new size")
         ));
         assert_eq!(amend(0.5), OpeningAmendDecision::Allow);
+    }
+}
+
+#[test]
+fn it_keeps_its_own_size() {
+    let sized = |side, size: f64| stop(side, json!({"amount":size,"remaining":size}));
+    for side in [PositionSide::Long, PositionSide::Short] {
+        let mut unread = entry(side, json!({}));
+        unread.as_object_mut().unwrap().remove("stopLoss");
+        for waiting in [entry(side, json!({})), unread] {
+            assert_eq!(
+                loss(side, vec![waiting.clone(), sized(side, 0.5)], false),
+                f64::INFINITY
+            );
+            let grow = |size: f64, waiting: &Value| {
+                let rows = vec![waiting.clone(), sized(side, size)];
+                let amend = OpeningAmend {
+                    order_id: "e".into(),
+                    to_price: at(side, 95.0),
+                    to_native_size: 1.5,
+                    to_limit_price: None,
+                };
+                let book = book(side, rows, false, None, 50.0);
+                decide_opening_amend(&book, &amend, AmendMode::Refuse)
+                    == OpeningAmendDecision::Allow
+            };
+            let partly = row(waiting.clone(), json!({"filled":0.5,"amount":1.5}));
+            assert!(!grow(1.0, &waiting) && grow(1.5, &waiting) && !grow(1.5, &partly));
+            let decide = |listed: f64, to: f64, size: f64| {
+                let edit = StopEdit {
+                    from_native_size: Some(StopSize::Native(listed)),
+                    to_native_size: Some(StopSize::Native(size)),
+                    ..edit(side, &json!("e__stop_loss"), to)
+                };
+                let rows = vec![waiting.clone(), sized(side, listed)];
+                let book = book(side, rows, false, None, 20.0);
+                decide_stop_edit(&book, side, &edit, AmendMode::Refuse)
+            };
+            for to in [85.0, 90.0, 91.0] {
+                assert!(matches!(
+                    decide(1.0, to, 0.5),
+                    StopEditDecision::Refuse(refuse) if refuse.reason == StopEditRefusal::StopCoversLess
+                ));
+            }
+            for (listed, size) in [(1.0, 1.0), (1.0, 1.5), (2.0, 1.0), (0.5, 0.5), (0.5, 0.75)] {
+                for to in [90.0, 91.0] {
+                    assert!(
+                        matches!(decide(listed, to, size), StopEditDecision::Allow(_)),
+                        "{side:?} {listed} to {size} at {to}"
+                    );
+                }
+            }
+            assert!(matches!(
+                decide(1.0, 70.0, 1.5),
+                StopEditDecision::Refuse(_)
+            ));
+        }
+    }
+}
+
+#[test]
+fn it_can_be_moved_once_its_order_is_partly_filled() {
+    for side in [PositionSide::Long, PositionSide::Short] {
+        let partly = entry(side, json!({"amount":1.5,"filled":0.5}));
+        let own = stop(
+            side,
+            json!({"id":"own","price":at(side, 85.0),"amount":0,"remaining":0}),
+        );
+        for size in [1.0, 1.5] {
+            let leg = stop(side, json!({"amount":size,"remaining":size}));
+            let rows = vec![partly.clone(), leg, own.clone()];
+            for (to, max, passes) in [(91.0, 5.0, true), (88.0, 200.0, true), (50.0, 30.0, false)] {
+                let book = book(side, rows.clone(), true, None, max);
+                let edit = edit(side, &json!("e__stop_loss"), to);
+                assert_eq!(
+                    matches!(
+                        decide_stop_edit(&book, side, &edit, AmendMode::Refuse),
+                        StopEditDecision::Allow(_)
+                    ),
+                    passes,
+                    "{side:?} to {to}"
+                );
+            }
+        }
     }
 }
 

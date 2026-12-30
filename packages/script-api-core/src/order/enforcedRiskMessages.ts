@@ -57,6 +57,7 @@ export type EnforcedRiskMessageInfo =
   | { readonly kind: 'openingAmendOver'; readonly params: Record<string, never> }
   | { readonly kind: 'openingAmendOrderNotFound'; readonly params: Record<string, never> }
   | { readonly kind: 'openingAmendNotOpening'; readonly params: Record<string, never> }
+  | { readonly kind: 'openingAmendStopSize'; readonly params: Record<string, never> }
   | {
       readonly kind: 'openingRefused';
       readonly params: {

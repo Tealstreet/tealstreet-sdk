@@ -456,6 +456,9 @@ const validPrice = isPositiveFinite;
 const validSize = isPositiveFinite;
 const validOrUndefined = (value: number | null | undefined) => (validPrice(value) ? value : undefined);
 
+/** The working entry `stop` is attached to. */
+const entryOfStop = (book: EnforcedRiskBook, entrySide: OrderSide, stop: Order): Order | undefined =>
+  book.orders.find((row) => isWorkingOpeningOrder(row, entrySide, book.legOf) && isWaitingEntryLeg(stop, [row]));
 /** The stop rows of entries still waiting on the book (`isWaitingEntryLeg`): each says where its own entry's stop rests. */
 const waitingEntryStops = (book: EnforcedRiskBook): Order[] =>
   book.orders.filter(
@@ -478,28 +481,39 @@ const listedStopOf = (
     const exit = fartherOf(side, stop.price, validOrUndefined(stop.extra?.conditionalOrderPrice));
     return fartherOf(side, far, fartherOf(side, exit, to));
   }, undefined);
+/** The size `entry`'s own `stops` close, each its own (a whole one everything); undefined where none is listed. */
+const listedSizeOf = (
+  book: EnforcedRiskBook,
+  entry: Order,
+  stops: readonly Order[],
+  edited?: { readonly orderId: string; readonly nativeSize?: EnforcedRiskStopSize },
+): number | undefined =>
+  stops.reduce<number | undefined>((total, stop) => {
+    if (!isWaitingEntryLeg(stop, [entry])) return total;
+    const whole = stop.close === true || stop.amount === 0 ? 'whole' : book.nativeRemaining(stop);
+    const size = (edited?.orderId === stop.id ? edited.nativeSize : undefined) ?? whole;
+    return (total ?? 0) + (size === 'whole' ? Infinity : size);
+  }, undefined);
+/** Whether `entry` lists stops of its own that close less than all of `nativeSize`. */
+const isPartlyStopped = (listedSize: number | undefined, nativeSize: number) =>
+  listedSize !== undefined && !(listedSize >= nativeSize - EPSILON);
 /**
  * Whether an edit of `stop`, one of a waiting entry's `stops`, is priced through that entry (`listedStopOf`), so it is
- * counted once, never as a stop of the position's too. Not at a size below its entry's, nor moved farther past its own
- * limit, where it would never fill.
+ * counted once, never as a stop of the position's too. Not moved farther past its own limit, where it would never fill.
  */
 const pricesEntryStop = (
   book: EnforcedRiskBook,
   entrySide: OrderSide,
   stops: readonly Order[],
   stop: Order,
-  to: { readonly price: number; readonly nativeSize?: EnforcedRiskStopSize },
+  to: { readonly price: number },
 ): boolean => {
   if (!stops.includes(stop)) return false;
   const limit = stop.extra?.conditionalOrderPrice;
   const isLong = entrySide === OrderSide.Buy;
   const isFarther = isLong ? to.price < stop.price : to.price > stop.price;
   if (isFarther && validPrice(limit) && (isLong ? limit > to.price : limit < to.price)) return false;
-  const entry = book.orders.find(
-    (row) => isWorkingOpeningOrder(row, entrySide, book.legOf) && isWaitingEntryLeg(stop, [row]),
-  );
-  if (entry === undefined) return false;
-  return typeof to.nativeSize !== 'number' || to.nativeSize >= book.nativeRemaining(entry) - EPSILON;
+  return entryOfStop(book, entrySide, stop) !== undefined;
 };
 /** Quanto PnL divides by the BTC price; without one every loss reads as zero. */
 const conversionReady = ({ market, btcPrice }: RiskCurrencyContext) => !market.info?.isQuanto || validPrice(btcPrice);
@@ -1125,19 +1139,21 @@ const walkTrade = (
       const named = fartherOf(side, rowStop, validOrUndefined(reserved));
       // a stop row of its own says it too, as Bybit's folded one does; a venue may show a move there first
       const shown = fartherOf(side, named, listedStopOf(side, order, entryStops, options.stopOverride));
+      const nativeSize = book.nativeRemaining(order);
+      // its own stop closes only its own size: the rest has none
+      const partly = isPartlyStopped(listedSizeOf(book, order, entryStops, options.stopOverride), nativeSize);
       const knownStops = [
         ...(rowStop === undefined ? [] : [rowStop]),
         ...(book.knownStopsOf?.(order) ?? []),
-        ...(shown === undefined || shown === named ? [] : [shown]),
+        ...(shown === undefined || (shown === named && !partly) ? [] : [shown]),
       ].filter((known) => validPrice(known));
       const stop =
-        reserved === null
+        reserved === null || partly
           ? null
           : shown === undefined
             ? undefined
             : knownStops.reduce((far, known) => fartherOf(side, known, far) as number, shown);
       const worstFill = book.worstFillOf?.(order);
-      const nativeSize = book.nativeRemaining(order);
       const entryBracketsAt = bracketsAt(order);
       const readAt = unreadAt(order);
       restingEntries.push({
@@ -4879,6 +4895,8 @@ export type EnforcedRiskStopEditRefusal =
   | 'stopNotFound'
   /** A larger stop that is neither reduce-only nor a close: its extra size could open a position. */
   | 'notReduceOnly'
+  /** A waiting entry's own stop made smaller, so that it closes less of that entry than before. */
+  | 'stopCoversLess'
   /** A smaller stop moved to the far side of the market: it fires at once, so what it leaves unstopped is not priced. */
   | 'pastMarket'
   /** A resting entry's bracket is unknown with no `farthestBrackets` for its side. */
@@ -6099,6 +6117,7 @@ const exactVenueWorlds = (
       const reserved = book.bracketStopOf?.(order);
       const rowStop = validOrUndefined(order.stopLoss);
       const listed = listedStopOf(side, order, entryStops, override);
+      if (isPartlyStopped(listedSizeOf(book, order, entryStops, override), size)) return undefined;
       // the venue holds one bracket the gate can name, or surely none
       let bracket: number | undefined;
       if (reserved === null) {
@@ -6727,6 +6746,38 @@ const exactSmallestStop = (
 const EXACT_CLEARS = new Set<EnforcedRiskStopEditRefusal>(['beyondLastStop', 'exceedsMaxLoss', 'overRisked']);
 
 /**
+ * An edit of a waiting entry's own stop, which closes what that entry fills and no more: refused where it would close
+ * less of it than before, allowed where price and cover stay, and else judged by its price alone.
+ */
+const entryStopEdit = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  edit: EnforcedRiskStopEdit,
+): EnforcedRiskStopEdit | EnforcedRiskStopEditDecision => {
+  if (book.policy.kind !== 'enforced' || book.ctx.market.isSpot || book.ctx.market.option) return edit;
+  const stop = waitingEntryStops(book).find((row) => row.id === edit.orderId);
+  const entry = stop && entryOfStop(book, entrySideOf(side), stop);
+  if (entry === undefined || !validPrice(edit.toPrice)) return edit;
+  const { fromNativeSize: from, toNativeSize: to } = edit;
+  const change = stopSizeChange(edit);
+  if (change === 'unknown' || (change === 'larger' && to !== 'whole' && edit.reduceOnly !== true)) return edit;
+  if (change === 'smaller') {
+    const covered = Math.min(book.nativeRemaining(entry), typeof from === 'number' ? from : Infinity);
+    if (!((to as number) >= covered - EPSILON)) {
+      return {
+        kind: 'refuse',
+        reason: 'stopCoversLess',
+        maxLossPrice: null,
+        messageInfo: { kind: 'stopSizeExceedsMaxLoss', params: { smallest: covered } },
+        message: `Stop not made smaller: that size risks more than the max loss. The smallest stop within it is ${covered}.`,
+      };
+    }
+  }
+  if (edit.toPrice === edit.fromPrice) return { kind: 'allow' };
+  return change === 'same' ? edit : { ...edit, fromNativeSize: to };
+};
+
+/**
  * R5 for a stop edit (§5.6). Closer at the same size, or larger and not farther, once a larger stop is reduce-only or a
  * close (`notReduceOnly` otherwise: its extra size could open a position), still asks the model (TEAL-485, Luke's
  * review): a stop that now closes the trade before a resting entry fills leaves that entry with nothing to close it, or
@@ -6749,9 +6800,12 @@ const EXACT_CLEARS = new Set<EnforcedRiskStopEditRefusal>(['beyondLastStop', 'ex
 export const decideStopEdit = (
   book: EnforcedRiskBook,
   side: PositionSide,
-  edit: EnforcedRiskStopEdit,
+  asked: EnforcedRiskStopEdit,
   mode: 'snap' | 'refuse',
 ): EnforcedRiskStopEditDecision => {
+  const own = entryStopEdit(book, side, asked);
+  if ('kind' in own) return own;
+  const edit = own;
   const decision = namingStranded(book, side, edit, decideStopEditWithFallback(book, side, edit, mode));
   if (book.policy.kind !== 'enforced' || book.ctx.market.isSpot || book.ctx.market.option) return decision;
   if (
@@ -7206,7 +7260,9 @@ const decideStopEditModelled = (
   const bound = boundBefore(before, Number.isFinite(beforeLoss) ? beforeLoss : -Infinity);
   // a waiting entry's own stop is in no slice of the stopped part, so moved farther there it always adds loss (TEAL-1404)
   const addsUnseen =
-    leftUnbounded && book.orders.some((order) => order.id === edit.orderId && isWaitingEntryLeg(order, book.orders));
+    farther &&
+    leftUnbounded &&
+    book.orders.some((order) => order.id === edit.orderId && isWaitingEntryLeg(order, book.orders));
   if (
     !addsUnseen &&
     keepsBound(after) &&
@@ -7579,6 +7635,8 @@ export interface EnforcedRiskOpeningAmend {
 export type EnforcedRiskOpeningAmendRefusal =
   | EnforcedRiskRefusal
   | 'orderNotFound'
+  /** A bigger order whose own stop keeps its size, so it would close only part of it. */
+  | 'stopCoversLess'
   /** A reduce-only, close or stop row: stop edits go to `decideStopEdit`, never here. */
   | 'notOpeningOrder';
 
@@ -7667,9 +7725,14 @@ const openingAmendRefusal = (
             { kind: 'openingAmendOrderNotFound', params: {} },
             'The order is not in the book. Refresh the orders and retry.',
           )
-        : reason === 'exceedsMaxLoss'
-          ? riskMessage({ kind: 'openingAmendOver', params: {} }, 'It would take the trade past the max loss.')
-          : refusalMessage(reason, entries);
+        : reason === 'stopCoversLess'
+          ? riskMessage(
+              { kind: 'openingAmendStopSize', params: {} },
+              'We can’t confirm that this order’s stop loss would cover the new size. Cancel it and place a new order instead.',
+            )
+          : reason === 'exceedsMaxLoss'
+            ? riskMessage({ kind: 'openingAmendOver', params: {} }, 'It would take the trade past the max loss.')
+            : refusalMessage(reason, entries);
   const fitting = [...(fittingPrice === null ? [] : [`The farthest price that fits is ${sizeText(fittingPrice)}.`])];
   return {
     kind: 'refuse',
@@ -7739,17 +7802,13 @@ export const decideOpeningAmend = (
   const side = sideOfOrder(row.side);
   const position = sidePosition(book, side);
   if (position === null) return openingAmendRefusal('unknownSize');
-  // a stop known only from its own row (KuCoin, Bitunix) is not proven to follow a bigger size (TEAL-1404)
+  // a stop on a row of its own keeps its size, and part of it may belong to what already filled (TEAL-1404)
+  const stopSize = listedSizeOf(book, row, waitingEntryStops(book));
   if (
     toNativeSize > fromSize &&
-    !validPrice(row.stopLoss) &&
-    book.bracketStopOf?.(row) === undefined &&
-    !(book.knownStopsOf?.(row) ?? []).some(validPrice) &&
-    listedStopOf(side, row, waitingEntryStops(book)) !== undefined
+    (isPartlyStopped(stopSize, toNativeSize) || (stopSize !== undefined && stopSize < Infinity && row.filled > 0))
   )
-    return openingAmendRefusal('unknownBracket', {}, [
-      { orderId: row.id, side: row.side, price: row.price, nativeSize: fromSize },
-    ]);
+    return openingAmendRefusal('stopCoversLess');
 
   // inside a cancel-and-replace gap a lot may fill at the old terms: the new ones pay no better than they would
   const fromFill = entryFillOf(row);

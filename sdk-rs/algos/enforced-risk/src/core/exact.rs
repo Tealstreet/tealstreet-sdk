@@ -8,9 +8,9 @@ use std::rc::Rc;
 use safe_cex_num::{math_max, math_min};
 
 use super::exposure::{
-    LOSS_SIDE_STOP, WORKING_STOP, entry_side_of, farther_of, is_working_opening_order,
-    listed_stop_of, prices_entry_stop, resolve_max_loss, taker_fee_of, valid_or_undefined,
-    valid_price, valid_size, waiting_entry_stops,
+    LOSS_SIDE_STOP, WORKING_STOP, entry_side_of, farther_of, is_partly_stopped,
+    is_working_opening_order, listed_size_of, listed_stop_of, prices_entry_stop, resolve_max_loss,
+    taker_fee_of, valid_or_undefined, valid_price, valid_size, waiting_entry_stops,
 };
 use super::{EPSILON, LOSS_EPSILON, SidePosition, StopOverride};
 use crate::attached_legs::is_waiting_entry_leg;
@@ -825,6 +825,10 @@ pub(crate) fn exact_venue_worlds(
             let reserved = book.bracket_stop_of.as_ref().and_then(|of| of(order));
             let row_stop = valid_or_undefined(order.stop_loss);
             let listed = listed_stop_of(side, order, &entry_stops, stop_override);
+            let listed_size = listed_size_of(book, order, &entry_stops, stop_override);
+            if is_partly_stopped(listed_size, size) {
+                return None;
+            }
             // the venue holds one bracket the gate can name, or surely none
             let bracket = match reserved {
                 Some(None) => {

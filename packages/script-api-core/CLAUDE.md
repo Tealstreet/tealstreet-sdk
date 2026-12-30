@@ -638,8 +638,8 @@ entries } }` names every entry the trader can cancel (working rows and
   that stop itself, which is priced once, through its entry (`pricesEntryStop`). A row marked standalone is never one.
   The crate's `is_waiting_entry_leg` is the same rule.
   It says where its entry's stop rests (`listedStopOf`): an entry whose own row and reservation name none is priced at
-  it, and one listed farther than they say counts there. That is no proof the stop follows a
-  new size, so `decideOpeningAmend` refuses a bigger order whose stop only its own row names.
+  it, and one listed farther than they say counts there. `listedSizeOf` is its size;
+  `decideOpeningAmend` and `decideStopEdit` refuse with `stopCoversLess` by it.
 - **Hedge mode: a working row's leg comes from the host's `legOf`** (TEAL-487).
   A Binance hedge closer (a sell on the long leg) is not reduce-only, so
   without it a long's take profit reads as a short entry and over-refuses

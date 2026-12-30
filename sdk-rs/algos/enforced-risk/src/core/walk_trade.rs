@@ -11,9 +11,10 @@ use safe_cex_num::{js_number_string, math_max, math_max_of, math_min, math_min_o
 
 use super::entry_stop::{cancellable_entries, cancelled_with, may_rest, same_entry};
 use super::exposure::{
-    LOSS_SIDE_STOP, WORKING_STOP, entry_side_of, farther_of, is_working_opening_order,
-    listed_stop_of, merge_sorted, orders_at_tie, prices_entry_stop, remembered, resolve_max_loss,
-    taker_fee_of, valid_or_undefined, valid_price, valid_size, waiting_entry_stops, walk_to_flat,
+    LOSS_SIDE_STOP, WORKING_STOP, entry_side_of, farther_of, is_partly_stopped,
+    is_working_opening_order, listed_size_of, listed_stop_of, merge_sorted, orders_at_tie,
+    prices_entry_stop, remembered, resolve_max_loss, taker_fee_of, valid_or_undefined, valid_price,
+    valid_size, waiting_entry_stops, walk_to_flat,
 };
 use super::{
     BeyondCause, EPSILON, EntrySet, EntrySource, Lot, MASS_GRAIN, MAX_FLOOR_BRACKETS,
@@ -1737,6 +1738,12 @@ pub(crate) fn walk_trade(
                 named,
                 listed_stop_of(side, order, &entry_stops, options.stop_override.as_ref()),
             );
+            let native_size = (book.native_remaining)(order);
+            // its own stop closes only its own size: the rest has none
+            let partly = is_partly_stopped(
+                listed_size_of(book, order, &entry_stops, options.stop_override.as_ref()),
+                native_size,
+            );
             let known_stops: Vec<f64> = row_stop
                 .into_iter()
                 .chain(
@@ -1746,10 +1753,10 @@ pub(crate) fn walk_trade(
                         .into_iter()
                         .flatten(),
                 )
-                .chain(shown.filter(|_| shown != named))
+                .chain(shown.filter(|_| shown != named || partly))
                 .filter(|known| valid_price(Some(*known)))
                 .collect();
-            let stop: Option<Option<f64>> = if reserved == Some(None) {
+            let stop: Option<Option<f64>> = if reserved == Some(None) || partly {
                 Some(None)
             } else {
                 shown.map(|shown| {
@@ -1761,7 +1768,6 @@ pub(crate) fn walk_trade(
                 })
             };
             let worst_fill = book.worst_fill_of.as_ref().and_then(|of| of(order));
-            let native_size = (book.native_remaining)(order);
             let source = EntrySource::Order(order.clone());
             let read_at = unread_at(&source);
             let (stop, known_stops, bracket_unread) = if let Some(at) = brackets_at(&source) {
