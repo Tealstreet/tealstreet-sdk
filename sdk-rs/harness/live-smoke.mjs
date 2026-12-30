@@ -193,9 +193,13 @@ export async function runLiveSmoke({ venue, profile, transport, write, symbol, t
       for (let pause = 100; ; pause = Math.min(pause * 2, 2000)) {
         try { await command({ op: 'cancelSymbolOrders', symbol }); break; }
         catch (error) {
-          const unconfirmed = error?.outcome === 'unknown' &&
-            error?.message === 'An earlier order hasn’t been confirmed and may still be open. Check your open orders.';
-          if (!unconfirmed || performance.now() + pause >= end) { failed = true; break; }
+          // Older engines hold cancel-all back unsent instead, under either of two wordings.
+          const message = String(error?.message);
+          const waitingForRead = error?.outcome === 'unknown'
+            ? message === 'An earlier order hasn’t been confirmed and may still be open. Check your open orders.'
+            : error?.outcome === 'notSent' && (message.includes('reconcile before cancel-all') ||
+              message === 'An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders.');
+          if (!waitingForRead || performance.now() + pause >= end) { failed = true; break; }
           // A venue that cannot be asked reads them by itself.
           await command({ op: 'refreshOrders', symbols: [symbol] }).catch(() => {});
           await sleep(pause);
