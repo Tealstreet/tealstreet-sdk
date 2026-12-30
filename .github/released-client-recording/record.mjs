@@ -1,7 +1,7 @@
 // record.mjs <image> <seconds>: public market data only. The server gets a throwaway key made here.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createSign, generateKeyPairSync } from 'node:crypto';
-import { relayed, relayHost, startRelay } from './relay.mjs';
+import { relayed, startRelay } from './relay.mjs';
 import { chmodSync, createWriteStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 
 const [image, seconds] = process.argv.slice(2);
@@ -35,9 +35,7 @@ const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 40
 // The image's own binary, with only its built-in public key replaced by the throwaway one of the same length.
 const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8' }).trim();
 startRelay();
-docker('create', '--name', 'server', '-p', '23456:23456', '--add-host', `${relayHost}:host-gateway`,
-  '-e', `PROXY_PRIVATE_URL=https://${relayHost}:8443/r`, '-e', 'SSL_CERT_FILE=/roots.txt', image);
-docker('cp', 'roots.txt', 'server:/roots.txt');
+docker('create', '--name', 'server', '-p', '23456:23456', image);
 const { Entrypoint, Cmd } = JSON.parse(docker('inspect', 'server'))[0].Config;
 const path = [...(Entrypoint ?? []), ...(Cmd ?? [])].map((word) => word.split(' ').at(-1)).find((word) => word.endsWith('exchange-server'));
 const binaryPath = path?.startsWith('/') ? path : '/usr/local/bin/exchange-server';
@@ -54,6 +52,11 @@ const table = binary.indexOf('"bitrue": {');
 const flag = binary.indexOf('"enforceWsTunnel": true', table);
 if (table < 0 || flag < 0 || flag - table > 600) throw new Error(`bitrue route not found: ${table} ${flag}`);
 binary.write('"enforceWsTunnel":false', flag, 'latin1');
+const ours = 'https://fsjnpy143pbz-tyo.tealstreet.io/api/exchange_proxy';
+let replaced = 0;
+for (let at = binary.indexOf(ours); at >= 0; at = binary.indexOf(ours, at + 1), replaced++)
+  binary.write('http://172.17.0.1:8081/'.padEnd(ours.length, 'r'), at, 'latin1');
+console.log('entry relay address replaced', replaced);
 writeFileSync('server.bin', binary, { mode: 0o755 });
 chmodSync('server.bin', 0o755);
 docker('cp', 'server.bin', `server:${binaryPath}`);
