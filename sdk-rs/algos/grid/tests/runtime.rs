@@ -4,7 +4,9 @@
 
 mod support;
 
-use safe_cex_algo_grid::{GridParams, GridSide, StopReason, UNPACKED_MAX, pack, unpack};
+use safe_cex_algo_grid::{
+    GridParams, GridSide, ORDERS_PER_LEVEL, SHARED_STOPS, StopReason, UNPACKED_MAX, pack, unpack,
+};
 use safe_cex_algos::Change;
 use safe_cex_engine::engine::Fill;
 use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome};
@@ -685,11 +687,18 @@ async fn a_lost_level_that_filled_with_no_stop_says_how_much_is_unprotected() {
             grid.sim.execute(grid.sim.level_at(1_000.0), filled);
             wait(40_000).await;
             status(&grid, "paused", "stopUnconfirmed");
-            assert!(
-                grid.sim
-                    .told(&format!("{filled} of your position may have no stop"))
-            );
+            // A part fill had the shared stop from the start.
+            let told = [
+                "couldn’t find the stop for the level at 1000",
+                "1 of your position may have no stop",
+            ];
+            assert!(grid.sim.told(told[usize::from(filled == 1.0)]));
             assert_eq!(grid.level_prices(), [] as [f64; 0]);
+            assert_eq!(
+                grid.sim.live_stops(),
+                [(filled, false)],
+                "and now it has one"
+            );
         }
     })
     .await;
@@ -885,19 +894,91 @@ async fn two_stops_for_the_same_fill_leave_one_while_the_trader_shares_the_posit
     .await;
 }
 
-/// The venue could refuse a stop under its minimum when it fires.
+/// The venue could refuse a stop under its minimum when it fires. A level's own stop then stays.
+/// The shared one goes, and the trader is told (lead, 2026-12-31).
 #[tokio::test(start_paused = true)]
-async fn a_larger_stop_stays_when_what_is_left_is_under_the_minimum() {
+async fn what_is_left_under_the_minimum_has_no_shared_stop_and_the_trader_is_told() {
     run(async {
         for (filled, closed) in [(1.0, 0.995), (0.4, 0.395)] {
             let grid = shared_after_a_part_close(filled, closed).await;
             wait(20_000).await;
-            assert_eq!(grid.sim.live_stops(), [(filled, false)]);
-            assert_eq!(stop_writes(&grid), [] as [String; 0]);
-            assert!(grid.sim.told(TOO_LARGE));
-            assert!(grid.sim.told("more than the 0.005 it protects"));
-            assert_eq!(grid.state()["unprotectedSize"], 0.0);
+            if filled == 1.0 {
+                assert_eq!(grid.sim.live_stops(), [(filled, false)]);
+                assert_eq!(stop_writes(&grid), [] as [String; 0]);
+                assert!(grid.sim.told(TOO_LARGE));
+                assert!(grid.sim.told("more than the 0.005 it protects"));
+                assert_eq!(grid.state()["unprotectedSize"], 0.0);
+            } else {
+                assert_eq!(grid.sim.live_stops(), []);
+                assert_eq!(stop_writes(&grid), ["cancel Stop"]);
+                assert!(grid.sim.told("0.005 of the grid’s position has no stop"));
+                assert_eq!(grid.state()["unprotectedSize"], 0.005);
+            }
         }
+    })
+    .await;
+}
+
+/// While the position is only the grid's the shared stop is for all of it. Once the trader adds
+/// to it, it is only for the part fills, and the smaller one goes in first (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn the_shared_stop_is_for_everything_until_the_trader_shares_the_position() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 1.0);
+        wait(1_000).await;
+        assert_eq!(grid.sim.live_stops(), [(1.0, false)], "its own");
+        assert_eq!(grid.sim.sent(Kind::Stop), 0);
+        for price in [975.0, 950.0] {
+            grid.sim.execute(grid.sim.level_at(price), 0.1);
+        }
+        wait(3_000).await;
+        assert_eq!(grid.sim.live_stops(), [(1.0, false), (1.2, false)]);
+        let stop = grid.state()["stopPrice"].as_f64();
+        for order in grid.sim.sent.borrow().iter() {
+            match kind(order) {
+                Kind::Level => assert_eq!(order.stop_loss, stop, "one price for all"),
+                Kind::Stop => assert_eq!(order.price, stop, "one price for all"),
+                _ => {}
+            }
+        }
+        grid.sim.writes.borrow_mut().clear();
+        grid.sim.trader_adds(5.0);
+        wait(20_000).await;
+        assert_eq!(grid.sim.live_stops(), [(1.0, false), (0.2, false)]);
+        assert_eq!(stop_writes(&grid), ["Stop", "cancel Stop"]);
+        assert_eq!(grid.state()["unprotectedSize"], 0.0);
+    })
+    .await;
+}
+
+/// Nobody makes it smaller afterwards, so a grid that keeps its position leaves one that would
+/// not close what the trader opens later.
+#[tokio::test(start_paused = true)]
+async fn a_grid_that_keeps_its_position_leaves_stops_of_its_size() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 1.0);
+        grid.sim.execute(grid.sim.level_at(975.0), 0.1);
+        wait(3_000).await;
+        assert_eq!(grid.sim.live_stops(), [(1.0, false), (1.1, false)]);
+        grid.op("grid:stop", json!({"id": "g", "close": false}))
+            .unwrap();
+        wait(20_000).await;
+        status(&grid, "stopped", "user");
+        assert_eq!(grid.sim.live_stops(), [(1.0, false), (0.1, false)]);
+
+        // Its own stops do for full levels.
+        let grid = resting().await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.1);
+        wait(2_000).await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.9);
+        wait(2_000).await;
+        assert_eq!(grid.sim.live_stops().len(), 2);
+        grid.op("grid:stop", json!({"id": "g", "close": false}))
+            .unwrap();
+        wait(20_000).await;
+        assert_eq!(grid.sim.live_stops(), [(1.0, false)]);
     })
     .await;
 }
@@ -1111,8 +1192,8 @@ async fn the_size_without_a_stop_is_the_total_over_all_levels() {
             grid.sim.execute(grid.sim.level_at(price), filled);
         }
         wait(500).await;
-        // Each has one for the whole position, until the trader shares it.
-        assert_eq!(grid.sim.live_stops(), [(0.5, true), (0.5, true)]);
+        // One for the whole position, until the trader shares it.
+        assert_eq!(grid.sim.live_stops(), [(0.5, true)]);
         assert_eq!(grid.state()["unprotectedSize"], 0.0);
         grid.sim.trader_adds(5.0);
         wait(60_000).await;
@@ -1414,11 +1495,8 @@ async fn a_part_fill_has_a_separate_stop_until_the_levels_own_one_works() {
         assert_eq!(grid.sim.live_stops(), [(0.7, false)], "one for all of it");
         grid.sim.execute(level, 0.3);
         wait(2_000).await;
-        assert_eq!(
-            grid.sim.live_stops(),
-            [(1.0, false)],
-            "only its own is left"
-        );
+        // The shared one stays until the grid holds nothing, and does no harm.
+        assert_eq!(grid.sim.live_stops(), [(1.0, false), (0.7, false)]);
         assert_eq!(grid.sim.sent(Kind::Stop), 2);
         status(&grid, "running", "");
     })
@@ -2274,21 +2352,23 @@ async fn a_restored_grid_stops_every_part_fill_before_it_touches_a_level() {
             &[(900.0, 0.4)],
             &[(1_000.0, 1.0), (975.0, 0.4), (900.0, 0.3)],
         ] {
-            let parts = fills.iter().filter(|(_, amount)| *amount < 1.0).count();
+            let held: f64 = fills.iter().map(|(_, amount)| amount).sum();
             let (grid, wrote) = restored_after(fills, vec![], false).await;
             let stops = wrote.iter().take_while(|(_, what)| what == "Stop").count();
-            assert_eq!(stops, parts, "{fills:?}: {wrote:?}");
+            assert_eq!(stops, 1, "{fills:?}: {wrote:?}");
+            assert!(stopped_size(&grid) >= held - 1e-9, "{fills:?}");
+            assert_eq!(grid.state()["unprotectedSize"], 0.0);
             assert_eq!(grid.level_prices(), [] as [f64; 0]);
             assert_eq!(grid.sim.sent(Kind::Market), 0);
 
-            // Resumed at once, it opens nothing before those stops either.
+            // Resumed at once, it sends nothing before that stop either.
             let (_, wrote) = restored_after(fills, vec![], true).await;
             let level = wrote.iter().position(|(_, what)| what.contains("Level"));
             let stops = wrote[..level.unwrap_or(wrote.len())]
                 .iter()
                 .filter(|(_, what)| what == "Stop")
                 .count();
-            assert_eq!(stops, parts, "{fills:?}: {wrote:?}");
+            assert!(stops >= 1 && wrote[0].1 == "Stop", "{fills:?}: {wrote:?}");
         }
     })
     .await;
@@ -3723,9 +3803,11 @@ async fn fifty_levels(parts: &[f64], every: u64) -> (f64, usize) {
         closes.iter().all(sized),
         "each for its whole fill: {closes:?}"
     );
-    let separate = grid.sim.live_stops();
-    assert_eq!(separate.len(), 50, "one stop for each level is left");
-    assert!(separate.iter().all(|stop| !stop.1), "of its own size");
+    let shared = grid.sim.live_stops();
+    assert_eq!(shared.len(), 1, "one for all levels");
+    assert!((shared[0].0 - 50.0 * filled).abs() < 1e-6 && !shared[0].1);
+    let stops = grid.sim.sent(Kind::Stop);
+    assert!(stops <= parts.len() + 2, "{stops} stops sent");
     // The server allows a user 128 writes at once and then 16 a second (`venue_budget.rs`).
     let (mut left, mut last) = (128.0_f64, 0.0);
     for (at, what) in grid.sim.writes.borrow().iter() {
@@ -3742,13 +3824,12 @@ async fn fifty_levels_within(parts: &[f64], every: u64, limit: f64) {
         let (longest, most) = fifty_levels(parts, every).await;
         println!("{parts:?} every {every} ms: {longest} ms without a stop, {most} orders open");
         assert!(longest <= limit, "{longest} ms without a stop");
-        let allowed = 50 * safe_cex_algo_grid::ORDERS_PER_LEVEL as usize;
-        assert!(most <= allowed, "{most} orders");
+        let allowed = 50 * ORDERS_PER_LEVEL + SHARED_STOPS;
+        assert!(most <= allowed as usize, "{most} orders");
     })
     .await;
 }
 
-// Four tests, so they run at the same time.
 #[tokio::test(start_paused = true)]
 async fn fifty_levels_filling_each_second_get_their_stops_within_a_second() {
     let parts = [0.3, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.05];
@@ -3761,15 +3842,10 @@ async fn fifty_levels_filling_at_once_get_their_stops_within_a_second() {
 }
 
 /// The worst case: each part is more than all before it, so what stands never covers the next.
-/// One stop for each command cannot go faster within the server's limit.
 #[tokio::test(start_paused = true)]
-async fn fifty_levels_that_outgrow_their_stops_get_them_within_five_seconds_1() {
-    fifty_levels_within(&[0.1, 0.12, 0.24, 0.48], 1_000, 5_000.0).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn fifty_levels_that_outgrow_their_stops_get_them_within_five_seconds_2() {
-    fifty_levels_within(&[0.1, 0.12, 0.24, 0.48], 1_500, 5_000.0).await;
+async fn fifty_levels_that_outgrow_their_stop_get_a_larger_one_within_a_second() {
+    fifty_levels_within(&[0.1, 0.12, 0.24, 0.48], 250, 1_100.0).await;
+    fifty_levels_within(&[0.1, 0.12, 0.24, 0.48], 1_000, 1_100.0).await;
 }
 
 /// Stops of a level's fill, without its own, which does nothing until the level is full.

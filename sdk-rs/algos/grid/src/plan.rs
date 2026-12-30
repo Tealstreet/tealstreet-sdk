@@ -8,9 +8,10 @@ pub const MIN_GRID_LEVELS: u32 = 2;
 /// Pause, stop and drain cancel at most two orders per level, which fits the box's
 /// 128 write burst.
 pub const MAX_GRID_LEVELS: u32 = 50;
-/// A partly filled level holds its remainder, that order's own stop, a separate stop and one
-/// closing order. While it fills on, up to three more separate stops, until one covers it all.
-pub const ORDERS_PER_LEVEL: u32 = 7;
+/// A partly filled level holds its remainder, that order's own stop and one closing order.
+pub const ORDERS_PER_LEVEL: u32 = 3;
+/// The levels share one stop. While a new one takes over there are two, or for a moment more.
+pub const SHARED_STOPS: u32 = 4;
 /// The least gap between the stop and the estimated liquidation price, as a fraction of the
 /// stop price (lead, 2026-12-28). Funding and fees move the estimate, and the stop fills at
 /// market. To be revisited after real fills.
@@ -325,7 +326,7 @@ pub fn plan(params: &GridParams, context: &PlanContext) -> Result<GridPlan, Star
         return Err(StartRefusal::InvalidMaxLoss);
     }
     let most = context.open_orders_left.map_or(MAX_GRID_LEVELS, |left| {
-        (left / ORDERS_PER_LEVEL).min(MAX_GRID_LEVELS)
+        (left.saturating_sub(SHARED_STOPS) / ORDERS_PER_LEVEL).min(MAX_GRID_LEVELS)
     });
     if !(MIN_GRID_LEVELS..=MAX_GRID_LEVELS).contains(&params.levels) || params.levels > most {
         return Err(StartRefusal::LevelCount { most });

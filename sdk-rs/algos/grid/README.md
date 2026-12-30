@@ -42,7 +42,7 @@ What the code settles where the contract leaves room:
   the level can fill until then. If the cancel is never confirmed, the grid pauses and says
   the level may be unprotected.
 - **A close counts as closed from the moment it is sent** until it is proven refused. While
-  a stop or close of a level is unanswered, that level gets no other.
+  a level's order is unanswered, that level gets no other. The same goes for the shared stop.
 - **A separate stop proven not placed closes the part of the fill nothing else covers** at
   market, then pauses (`separate_stop`; lead, 2026-12-28). It is retried first, up to 3
   times, only where a retry could work. An unknown one is looked up and never leads to a
@@ -61,26 +61,27 @@ What the code settles where the contract leaves room:
   level has ended the stop itself is read too.
 - **A level's own stop counts only once the level has filled completely.** Hyperliquid lists
   it as open before that, but it does nothing, and it goes when the remainder is cancelled
-  (live, 2026-12-28). So the first part fill gets a separate stop at once, and any later one
-  does before a cancel of the remainder. The next level waits for it. Once the level is full and its own stop is
-  read as live, the separate ones are cancelled. Until then they can add up to more than the
-  position: such a stop closes the position and opens nothing (live, 2026-12-28, for longs
-  and shorts; two such stops at once only for a short).
-- **A level that fills on ends up with one separate stop** (`merge_stops`; lead, 2026-12-30). It
-  works the other way round than the closing order: the larger stop is for everything the level
-  holds and goes in first, and the old ones are cancelled only once it is live. If it is refused
-  or not found, the old ones stay. While fills keep coming, no single stop may cover the level, so
-  then a stop goes only if the others still cover it without it. A level seldom has more than
-  three live and one on its way.
-- **A fill without a stop goes first** (lead, 2026-12-30), the most uncovered level before the
-  others. Tidying up old stops and moving closing orders come after, and leave one command free
-  for each level (`may_tidy`). All count against `Allowance`, which the account's grids share and
-  which stays under the server's 128 writes at once and 16 a second: a stop refused over that
-  limit would get its fill closed. A larger stop also waits until the last has stood 1 s
-  (`STOP_RESTS_MS`), and one that only tidies up 250 ms after the one before (`STOP_PACE_MS`).
-  **So a later part fill can be without a stop for up to about 1 s**, and for up to 5 s when 50
-  levels fill at once in parts that each outgrow all before them. `unprotectedSize`
-  shows it. A level's first stop never waits, nor does any stop once the grid pauses.
+  (live, 2026-12-28).
+- **So the levels also share one stop** (`Guard`; lead, 2026-12-31). It goes in at the first part
+  fill, at the same price as every level's own. While the position is only the grid's it is for
+  everything the grid holds (`shared_size`): too large does no harm, a small part fill can't put
+  it under the venue minimum, and it stands in for a level's own stop that fails. Two stops at
+  once close the position and open nothing (live, 2026-12-28, for a short). It stays until the
+  grid holds nothing, also when every level has a working stop of its own. A level cancels its
+  remainder, and the next level opens, only once every fill is covered.
+- **A new shared stop is placed first and the old one cancelled after** (`fit_stops`). It is not
+  modified in place: Hyperliquid makes that a new order with the same client ID, and a look-up can
+  find the old one. If the new one is refused or not found, the old one stays, and only the part
+  it doesn't cover is closed. If fills outran the new one, the old one goes only if the others
+  cover without it.
+- **A larger stop waits until the last has stood 1 s** (`STOP_RESTS_MS`), so a later part fill can
+  be without a stop for that long, plus the time to place it. That holds for 50 levels at once as
+  well. `unprotectedSize` shows it. The first stop never waits, nor does a smaller one, nor any
+  once the grid pauses or a level is about to be cancelled. While one stop has no answer no other is sent.
+- **Commands count against `Allowance`**, which the account's grids share and which stays under
+  the server's 128 writes at once and 16 a second: a stop refused over that limit would get its
+  fills closed. Moving closing orders, and enlarging a stop that already covers, leave one command
+  free for each level (`may_tidy`).
 - **An order whose cancel is never answered is cancelled again only after a look-up finds it
   open.** For a closing order, or a stop another one covers for, the grid pauses and says so after
   three in a row (`LOST_CANCELS`); any other pauses it at the first. It is told once, and later
@@ -134,44 +135,42 @@ What the code settles where the contract leaves room:
 Known limits, for the build steps that follow:
 
 - When more than 512 orders (`KEPT_ENDED_ORDERS`) ended between two copies, the newer one can
-  have forgotten a stop that filled. Taking it over books that close twice, so the level's next
+  have forgotten a stop that filled. Taking it over books that close twice, so the shared
   stop is too small.
-- Taking over from an older copy doesn't book a stop that already filled for a level the newer
-  copy no longer has, nor a market close for a level the two don't share. The grid then counts
+- Taking over from an older copy doesn't book a stop that already filled, nor a market close,
+  when the two share no level or have another stop price. The grid then counts
   more than the account holds, so it protects more than needed, never less.
 - Nothing stops a copy from claiming a higher `revision`. Its plan is still checked and it never
   resumes by itself, so at worst it rolls back settings, which the trader sees at the resume.
 - `max_loss` can change only while the grid is paused and holds nothing (lead, 2026-12-28).
 - A leftover fill below the venue minimum has no closing order. Its stop stays.
 - One-way positions only, which is all Hyperliquid has.
-- Bare fills are counted per level. Two that are each under the minimum get no stop while the
-  trader shares the position, though one stop for both could be large enough.
 - A stop for the whole position stays live until the grid has seen that the trader added, at
   least 5 s and a fresh read. If it fires before that, it closes what they added too.
 - A grid that has stopped and kept its position changes no stop any more, so one that is too
   large for a position shared later stays.
 
-A separate stop is sent with its own size (contract, section 12), so it never closes what the
+The shared stop is sent with a size (contract, section 12), so it never closes what the
 trader adds. One worth less than the venue minimum at the worst price it can fill at could be
 accepted and then refused when it fires, so that one is sent for the whole position (`amount: 0`), and only while
 the position is no larger than what the grid holds. Once it is larger, the grid cancels that
-stop and says how much has none, over all levels. `unprotectedSize` in the state carries the
-same total. A stop for the whole position does not replace another one
+stop and says how much has none. `unprotectedSize` in the state carries the same total.
+A stop for the whole position does not replace another one
 (live, 2026-12-28).
 
-**Stops never move, with one exception** (lead, 2026-12-28). Once the trader shares the
-position, a stop for more than its level still holds would close part of theirs, for example
-after the closing order filled in part. So `fit_stops` places one for what is left, and cancels
-the larger one only when the new one is live. This covers a level's own stop too. When what is
-left is under the minimum, or the new stop is refused or unconfirmed, the larger one stays. The
-trader is told so, except after an unconfirmed one, which pauses the grid with
-`stopUnconfirmed`.
+**Once the trader shares the position, the shared stop is only for the part fills** (lead,
+2026-12-31), as a larger one would close part of theirs. So `fit_exactly` places a smaller one at
+once and cancels the larger one when that is live. The same happens when a closing order has
+filled in part, and when a grid ends and keeps its position, since nobody changes its stops after
+that. It covers a level's own stop too, once part of that level was closed. When what is left is
+under the minimum, the shared stop goes and the trader is told how much has none; a level's own
+stop stays, and the trader is told that. When the smaller one is refused or unconfirmed, the
+larger one stays. The trader is told so, except after an unconfirmed one, which pauses the grid
+with `stopUnconfirmed`.
 
-A full level whose own stop was never confirmed can still have a stop for the whole position,
-from when its fill was too small for one of its own. Once the trader shares the position, the
-grid reads the level's own stop once more. If that does not find it, one of the grid's size goes
-in and then the one for the whole position goes. If the level's own turns up later, the extra
-one is cancelled (`replace_whole`).
+The shared stop also covers a full level whose own stop was never confirmed. Once the trader
+shares the position, the grid reads that one once more (`look_again`), as the two together could
+close part of theirs. If the level's own turns up, now or later, the shared one gets smaller or goes.
 
 **Leaving and joining a server.** `GridFactory::shutdown` pauses every grid, which cancels its
 levels and keeps the position and its stops, and waits at most 8 seconds for all of them
@@ -181,7 +180,7 @@ a busy grid of 50 levels, with every stop and closing order it has replaced, is 
 restored grid is always paused and trusts none of it: every order is read again, what still
 rests is cancelled, and a position it cannot account for shows `positionMismatch`. A part fill
 had no working stop while no server ran, so the grid first reads every level and gets a live
-stop for each part fill, and only then cancels any level (`stops_first`; lead, 2026-12-29). It
+stop for the part fills, and only then cancels any level (`stops_first`; lead, 2026-12-29). It
 does not wait for a stop that was refused or cannot be confirmed, nor in a loss close. After 30
 seconds it cancels the levels anyway, says how much of the position has no stop, and keeps trying
 to get that stop live; a stop the venue refuses closes its part instead. The warning that a part
