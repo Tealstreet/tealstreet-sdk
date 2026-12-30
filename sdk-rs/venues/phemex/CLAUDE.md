@@ -5,6 +5,11 @@ pause retain `rateLimited` and `retryAfterMs`, for credentialed and public-only
 sources. The SDK candle caller logs those refusals as warnings and owns retry
 backoff; it still receives a rejection rather than a successful empty history.
 
+Kline `to` is exclusive: a candle opening exactly at `to` is left out (live 2026-12-29). Callers and the
+candle cache count it as included, so `kline_window` asks for one second more. Without it, each page read
+beside stored candles lost its newest candle, and no reload brought it back (TEAL-1389). Phemex also
+refuses, with code 30000, a `to` past min(resolution, 5 min) ahead of its clock and a `from` below 1.
+
 Phemex moves a plain limit's price with one native `/g-orders/replace`, which keeps the order id;
 the command reports that id, so a DELEGATED receipt settles applied, not Unknown (TEAL-212). Its
 private frame reports the replaced version as `ReplaceToCanceled`/Canceled before the same id
