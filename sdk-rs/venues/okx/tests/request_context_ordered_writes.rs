@@ -1076,7 +1076,12 @@ fn a_lost_create_fences_a_retry_but_not_cancel_all() {
         }),
     );
     let (cancelling, _) = release(&mut engine, 7.);
-    assert!(failed(&cancelling, 50).is_empty(), "cancel-all is admitted");
+    let ended = failed(&cancelling, 50);
+    assert_eq!(ended[0].outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(
+        ended[0].message.contains("may still be open"),
+        "cancel-all is admitted, and not confirmed: {ended:?}"
+    );
     let retry = |engine: &mut Engine<Okx>, command, now| {
         let orders = vec![order(1)];
         engine.handle(
