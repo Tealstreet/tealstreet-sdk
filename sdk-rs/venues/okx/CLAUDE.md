@@ -64,6 +64,11 @@ A refusal of a topic we no longer stream whose instrument or underlying a catalo
 An instrument OKX still lists keeps its other channels: some channels legitimately lack an instId.
 The catalogue refreshes only after such a refusal; nothing polls for delistings.
 
+A derivative ticker's `vol24h` counts contracts and `volCcy24h` coins; Spot's `volCcy24h` is quote currency (TEAL-1397,
+live 2026-12-30). `ContractValue::quote_volume` turns contracts into quote currency for the seed and the stream: contract
+value alone when inverse, at the last price when linear. It never uses `volCcy24h`, which drops fractions of a coin on
+X-Perps (12.79 contracts of one share read as 5). `volume` still shows OKX's own figure.
+
 An edit refused because its target already ended (51503 on amend-order, 51291 "The bot doesn't
 exist or has already stopped" on amend-algos) is `Rejected` with `ErrorCause::OrderGone` when the
 edit changed nothing (`gone_code`). It drops "your stop is unchanged" and schedules the amend census,

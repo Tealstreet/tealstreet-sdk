@@ -367,6 +367,8 @@ const KNOWN_TS_FIXES = {
     // Rust closes/backoffs rejected login and enforces an independent deadline.
     // Native failure tests prove this; no replay liveness output is rewritten.
     // Paired TS/Rust fix: only `books` writes the book, and it keeps levels past the last trade.
+    // Paired TS/Rust fix (TEAL-1397): quoteVolume is coin volume at the last price, not the contract count.
+    // Paired TS/Rust fix (TEAL-1401): the open candle's close stays between a fresh best bid and ask on every message.
     if (ts.account) fixBlofinAccount(ts.account);
     // TS never follows BloFin's separate USDC account (TEAL-1380). Expect exactly one more
     // private subscription beside its own `account` one; the tape declares the two reads.
@@ -406,6 +408,7 @@ const KNOWN_TS_FIXES = {
     'explicit protected-market slippage is rejected before batch I/O rather than silently dropped',
     'Bybit-only BBO and tick-slippage controls are rejected on KuCoin before batch I/O',
     'open orders walk every numbered page; TS reads only its default first page',
+    'paired TS/Rust fix (TEAL-1397): the ticker seed has no 24h volume, so volume starts at zero, not at the size of the last trade',
     // TS cancelNormalOrders throws on a rejected ID before attempting later IDs.
     // Native mixed-batch regressions prove continuation and a visible final error.
     'one rejected cancellation does not prevent later IDs from being attempted',
@@ -548,6 +551,7 @@ const KNOWN_TS_FIXES = {
     'full books retain levels past a stale last trade',
     'collateral uses proven native or public FX, never a one-dollar fallback for missing nonstable prices; retain native currencies and prior USD until valuation is available, and hand inverse margin, PnL and normalized exposure to the same recovered quote',
     'paired TS/Rust fix: untraded X-Perp blank quote fields seed and stream finite zeros and zero-open percentage stays zero; one unpriced ticker cannot abort the whole catalog',
+    'paired TS/Rust fix (TEAL-1397): derivative quoteVolume is the contract count times the contract value, at the last price when linear, not the bare contract count',
     'public trades implement the inherited Not implemented method',
     'candle calendar bounds use UTC independently of host timezone',
     'fill window filtering retains native milliseconds before output seconds are truncated',

@@ -19,6 +19,12 @@ import { applyReferenceFixture } from '../../cutover/referenceFixture';
 const tickerNumber = (value: unknown): number =>
   value === '' || value === undefined || value === null ? 0 : Number.parseFloat(String(value));
 
+/** OKX sends no quote volume for derivatives: `vol24h` counts contracts, worth quote currency when inverse. */
+export const derivativeQuoteVolume = (market: Market | undefined, contracts: number, last: number): number => {
+  const value = contracts * (market?.contractSize || 1);
+  return market?.isInverse ? value : value * last;
+};
+
 type Data = Record<string, any>;
 type MessageHandlers = {
   [channel: string]: Array<(json: Data) => void>;
@@ -238,13 +244,15 @@ export class OKXPublicWebsocket extends BaseWebSocket<OKXExchange> {
 
     (() => {
       const target = { id: update.instId };
+      const market = this.store.marketsById[update.instId];
+      const price = last ?? this.store.tickers.find((row) => row.id === target.id)?.last ?? 0;
       const changes: Partial<StoreData['tickers'][number]> = {
         bid: tickerNumber(update.bidPx),
         ask: tickerNumber(update.askPx),
         ...(last !== undefined && { last }),
         ...(percentage !== undefined && { percentage }),
         volume: tickerNumber(update.volCcy24h),
-        quoteVolume: tickerNumber(update.vol24h),
+        quoteVolume: derivativeQuoteVolume(market, tickerNumber(update.vol24h), price),
       };
       return applyReferenceFixture(
         this.store,

@@ -60,11 +60,16 @@ pub struct Tick<'a> {
     #[serde(default)]
     pub vol_currency24h: Number,
     #[serde(default)]
-    pub vol24h: Number,
-    #[serde(default)]
     pub funding_rate: Number,
     #[serde(default)]
     pub funding_time: Number,
+}
+impl Tick<'_> {
+    /// BloFin sends no quote volume: its `vol24h` counts contracts. Only linear markets are
+    /// listed, so the coin volume at the last price is the quote value.
+    pub fn quote_volume(&self) -> f64 {
+        self.vol_currency24h.0 * self.last.0
+    }
 }
 #[derive(Deserialize, Default)]
 pub struct Arg<'a> {
@@ -208,8 +213,17 @@ pub struct CandleObject {
     pub close: Number,
     #[serde(default, alias = "vol", alias = "v")]
     pub volume: Number,
+    #[serde(default)]
+    pub confirm: Number,
 }
 impl CandleWire {
+    /// BloFin sends each finished bar once more, with `confirm` 1, before the next bar's first message.
+    pub fn closed(&self) -> bool {
+        match self {
+            Self::Row(row) => row.get(8).is_some_and(|confirm| confirm.0 == 1.0),
+            Self::Object(c) => c.confirm.0 == 1.0,
+        }
+    }
     pub fn candle(&self) -> Option<safe_cex_engine::model::Candle> {
         match self {
             Self::Row(row) => super::candle(row),
