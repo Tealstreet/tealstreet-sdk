@@ -18,6 +18,7 @@ use super::{
     BeyondCause, EPSILON, EntrySet, EntrySource, LOSS_EPSILON, ModelOptions, SidePosition,
     StopOverride, TradeModel,
 };
+use crate::attached_legs::is_waiting_entry_leg;
 use crate::messages::*;
 use crate::settings::{AccountPolicy, EnforcedPolicy};
 use crate::types::*;
@@ -1792,7 +1793,14 @@ fn modelled(book: &Book, side: PositionSide, edit: &StopEdit, mode: AmendMode) -
             f64::NEG_INFINITY
         },
     );
-    if (surely_unbounded || after.committed_loss.is_finite())
+    // a waiting entry's own stop is in no slice of the stopped part, so moved farther there it always adds loss (TEAL-1404)
+    let adds_unseen = left_unbounded
+        && book
+            .orders
+            .iter()
+            .any(|order| order.id == edit.order_id && is_waiting_entry_leg(order, &book.orders));
+    if !adds_unseen
+        && (surely_unbounded || after.committed_loss.is_finite())
         && stopped_loss(&after).is_finite()
         && stopped_loss(&after)
             <= (if left_unbounded {

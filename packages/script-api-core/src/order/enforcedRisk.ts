@@ -7204,7 +7204,11 @@ const decideStopEditModelled = (
   const leftUnbounded = surelyUnboundedBefore && !Number.isFinite(after.committedLoss);
   // a stopped part the walk cannot price before (stops set aside past a flat) gives no headroom (round 2 of #4302)
   const bound = boundBefore(before, Number.isFinite(beforeLoss) ? beforeLoss : -Infinity);
+  // a waiting entry's own stop is in no slice of the stopped part, so moved farther there it always adds loss (TEAL-1404)
+  const addsUnseen =
+    leftUnbounded && book.orders.some((order) => order.id === edit.orderId && isWaitingEntryLeg(order, book.orders));
   if (
+    !addsUnseen &&
     keepsBound(after) &&
     Number.isFinite(stoppedLoss(after)) &&
     stoppedLoss(after) <= (leftUnbounded ? bound : Math.max(after.maxLoss, bound)) + LOSS_EPSILON

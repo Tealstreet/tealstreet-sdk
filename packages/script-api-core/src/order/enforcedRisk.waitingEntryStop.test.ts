@@ -79,11 +79,12 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
     const held = stopOrder(side, at(58_000), 0, { id: 'own' });
 
     it('beside the position’s own stop, at the loss both leave', () => {
-      const after = loss([entry({ stopLoss: at(58_500) }), held]) as number;
-      const decide = (max: number) =>
-        decideStopEdit(book([waiting, own, held], true, undefined, max), side, farther, 'refuse').kind;
-      expect(decide(after - 0.1)).toBe('refuse');
-      expect(decide(after + 0.1)).toBe('allow');
+      // 6 for the position and 4.2 for the entry, before fees; counted as the position's too it would be 1.5 less
+      const decide = (max: number, waits = waiting) =>
+        decideStopEdit(book([waits, own, held], true, undefined, max), side, farther, 'refuse').kind;
+      const unread = { ...waiting, stopLoss: undefined };
+      expect([decide(10), decide(10, unread)]).toEqual(['refuse', 'refuse']);
+      expect([decide(13), decide(11, unread)]).toEqual(['allow', 'allow']);
     });
 
     it('and leaves a position without a stop unlimited', () => {

@@ -229,13 +229,19 @@ fn it_counts_once_while_it_is_being_edited() {
             side,
             json!({"id":"own","price":at(side, 60.0),"amount":0,"remaining":0}),
         );
-        let moved = entry(side, json!({"stopLoss":at(side, 70.0)}));
-        let after = loss(side, vec![moved, own.clone()], true);
         for (name, rows) in shapes(side).into_iter().take(5) {
             let farther = edit(side, &rows[1]["id"], 70.0);
             let beside: Vec<_> = rows.iter().cloned().chain([own.clone()]).collect();
-            for (max, passes) in [(after - 0.5, false), (after + 0.5, true)] {
-                let book = book(side, beside.clone(), true, None, max);
+            let mut unread = beside.clone();
+            unread[0].as_object_mut().unwrap().remove("stopLoss");
+            // 40 for the position and 25 for the entry; counted as the position's too it would be 10 less
+            for (rows, max, passes) in [
+                (&beside, 60.0, false),
+                (&beside, 80.0, true),
+                (&unread, 60.0, false),
+                (&unread, 66.0, true),
+            ] {
+                let book = book(side, rows.clone(), true, None, max);
                 let decision = decide_stop_edit(&book, side, &farther, AmendMode::Refuse);
                 assert_eq!(
                     matches!(decision, StopEditDecision::Allow(_)),
