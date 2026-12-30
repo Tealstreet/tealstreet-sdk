@@ -19,6 +19,9 @@ The tickers channel writes `last` as last, mark and index, and records all three
 row (`observe_ticker_fields`). Without that, a flat but live price aged past `FRESH_TICKER_MS` and
 the protective-edit guard refused the edit for want of a fresh price (the #4220 pattern).
 
+BloFin sends no quote volume (TEAL-1397, live 2026-12-30): `vol24h` counts contracts and `volCurrency24h` coins, in REST
+and on the stream alike. `Tick::quote_volume` is coins at the last price, right because only linear markets are listed.
+
 Only `books` writes the order book; `books5` only moves the open candle (TEAL-1384, live 2026-12-29). BloFin can stop
 sending `books5` for minutes while `books` goes on, and a level it left would stay until `books` touched that price.
 Never trim the book by the last trade: in 21 of 33 REST reads the real best bid was above it or the best ask below it,

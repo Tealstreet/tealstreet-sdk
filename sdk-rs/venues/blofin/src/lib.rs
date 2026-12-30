@@ -370,7 +370,7 @@ impl Blofin {
                 t.open_interest = 0.0;
                 t.percentage = round_usd((t.last - row.open24h.0) / row.open24h.0 * 100.0);
                 t.volume = row.vol_currency24h.0;
-                t.quote_volume = row.vol24h.0;
+                t.quote_volume = row.quote_volume();
             }
         });
         if !funding {
@@ -962,7 +962,7 @@ impl Venue for Blofin {
                                 0.0
                             },
                             volume: t.vol_currency24h.0,
-                            quote_volume: t.vol24h.0,
+                            quote_volume: t.quote_volume(),
                             ..Ticker::default()
                         });
                     } else {

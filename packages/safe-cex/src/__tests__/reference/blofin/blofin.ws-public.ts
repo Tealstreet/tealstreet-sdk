@@ -251,7 +251,7 @@ export class BlofinPublicWebsocket extends BaseWebSocket<BlofinExchange> {
         openInterest: 0,
         percentage,
         volume: parseFloat(update.volCurrency24h),
-        quoteVolume: parseFloat(update.vol24h),
+        quoteVolume: parseFloat(update.volCurrency24h) * last,
       };
       return applyReferenceFixture(
         this.store,
