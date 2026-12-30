@@ -249,6 +249,8 @@ pub struct Account {
     /// Live stops and take profits marked `isPositionTpsl`, as those of a filled order are. The
     /// stream owns these rows: an `/v3/open-orders` read never removes one (live 2026-12-30).
     position_legs: HashSet<String>,
+    /// The client ids a live entry's own legs carry once ApeX makes orders of them, stop first.
+    leg_clients: HashMap<String, [Option<String>; 2]>,
     seen: HashSet<String>,
     seen_queue: VecDeque<String>,
     progress: HashMap<String, Progress>,
@@ -290,6 +292,26 @@ impl Account {
         self.progress
             .get(id)
             .is_some_and(|progress| now - progress.at < crate::trading::POSITION_LAG_MS)
+    }
+    pub(crate) fn leg_clients(&self, entry: &str) -> [Option<String>; 2] {
+        self.leg_clients.get(entry).cloned().unwrap_or_default()
+    }
+    fn note_leg_clients(&mut self, raw: &wire::OrderRow<'_>) {
+        if matches!(raw.status.as_ref(), "FILLED" | "EXPIRED" | "CANCELED") {
+            self.leg_clients.remove(&raw.id);
+            return;
+        }
+        let client = |leg: Option<&wire::Leg>| {
+            leg.map(|leg| leg.client_order_id.clone())
+                .filter(|id| !id.is_empty())
+        };
+        let clients = [
+            client(raw.open_sl_params.as_ref().or(raw.open_sl_param.as_ref())),
+            client(raw.open_tp_params.as_ref().or(raw.open_tp_param.as_ref())),
+        ];
+        if clients.iter().any(Option::is_some) {
+            self.leg_clients.insert(raw.id.clone(), clients);
+        }
     }
     fn note_position_leg(&mut self, raw: &wire::OrderRow<'_>) {
         if raw.is_position_tpsl && matches!(raw.status.as_ref(), "PENDING" | "OPEN" | "UNTRIGGERED")
@@ -1017,6 +1039,7 @@ impl ApexOmni {
                             return Err("unknown owned order market".into());
                         }
                         self.account.note_trigger_type(&raw);
+                        self.account.note_leg_clients(&raw);
                         map_order(cx.store, &raw, cx.now)
                     })
                 {
@@ -1931,6 +1954,7 @@ impl ApexOmni {
     ) {
         self.account.note_trigger_type(raw);
         self.account.note_position_leg(raw);
+        self.account.note_leg_clients(raw);
         let rows = match map_order(cx.store, raw, cx.now) {
             Ok(rows) => rows,
             Err(error) => {
@@ -1968,6 +1992,11 @@ impl ApexOmni {
         // `PENDING` is the answer again; the next status is the decision.
         if order.filled > 0.0 || order.status != OrderStatus::Canceled && raw.status != "PENDING" {
             cx.order_accepted(&raw.id);
+        }
+        if raw.status == "FILLED" {
+            for text in self.trading.left_after_fill(&raw.id) {
+                cx.notice(Level::Warn, code::SETTING_CAUTION, text);
+            }
         }
         self.account.record_order(
             &raw.id,

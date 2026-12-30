@@ -208,6 +208,8 @@ pub struct Leg {
     pub trigger_price: Option<f64>,
     #[serde(deserialize_with = "identifier")]
     pub trigger_price_type: String,
+    #[serde(deserialize_with = "identifier")]
+    pub client_order_id: String,
 }
 
 #[derive(Deserialize, Default)]
