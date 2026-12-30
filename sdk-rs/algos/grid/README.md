@@ -42,11 +42,11 @@ What the code settles where the contract leaves room:
   the level can fill until then. If the cancel is never confirmed, the grid pauses and says
   the level may be unprotected.
 - **A close counts as closed from the moment it is sent** until it is proven refused. While
-  a level's order is unanswered, that level gets no other. The same goes for the shared stop.
+  a level's order is unanswered, that level gets no other. The shared stop has its own rule
+  ("A shared stop without an answer" below).
 - **A separate stop proven not placed closes the part of the fill nothing else covers** at
   market, then pauses (`separate_stop`; lead, 2026-12-28). It is retried first, up to 3
-  times, only where a retry could work. An unknown one is looked up and never leads to a
-  close.
+  times, only where a retry could work. An unknown one never leads to a close.
 - **The stop keeps `LIQUIDATION_GAP`** (0.5% of its price) from the liquidation estimate.
 - **A removed stop is a normal cancel only when its level has ended** (`stop_gone`; lead,
   2026-12-22). Flat is not enough, and an unknown level counts as resting.
@@ -75,9 +75,25 @@ What the code settles where the contract leaves room:
   it doesn't cover is closed. If fills outran the new one, the old one goes only if the others
   cover without it.
 - **A larger stop waits until the last has stood 1 s** (`STOP_RESTS_MS`), so a later part fill can
-  be without a stop for that long, plus the time to place it. That holds for 50 levels at once as
-  well. `unprotectedSize` shows it. The first stop never waits, nor does a smaller one, nor any
-  once the grid pauses or a level is about to be cancelled. While one stop has no answer no other is sent.
+  be without a stop for that long, plus the time to place it. `unprotectedSize` shows it. The first
+  stop never waits, nor does a smaller one, nor any once the grid pauses or a level is about to be
+  cancelled.
+- **The longest a part fill is without a stop: 1.3 s, or 3.1 s when the stop's answer is lost.**
+  Measured with this grid on the real Hyperliquid engine, its 334 ms between writes included
+  (`venues/hyperliquid/tests/grid_stops.rs`): 50 levels that all fill in five parts, each larger
+  than all before it, 100 to 2,950 ms apart, with Hyperliquid 50 or 150 ms away. It does not count a
+  trader whose own actions go first, a server restart, or an exchange that is down.
+- **A shared stop without an answer** (`settle_stops`; lead, 2026-12-30):
+  - *While the position is only the grid's*, another one with its own client ID follows after 3 s
+    (`STOP_ANSWER_MS`), with at most three unanswered at once (`UNANSWERED_STOPS`). Two stops at the
+    same price do no harm there. When the first turns up, the smaller of the two is cancelled.
+  - *In a position the trader shares* a second one could close part of theirs, so the first is
+    looked up, and then a fresh list of the open orders decides (`RefreshOrders`): it is there, or it
+    is sent again. A list proves nothing before the command has ended, as the stop could still leave
+    until then. That can take the 20 s an answer may take, the 15 s of look-ups and the list.
+  - Only when no list comes within 8 s (`LIST_MS`) does the grid pause (`stopUnconfirmed`) and say how
+    much of the position may have no stop. It keeps asking, and a list that comes later still leads to
+    a stop.
 - **Commands count against `Allowance`**, which the account's grids share and which stays under
   the server's 128 writes at once and 16 a second: a stop refused over that limit would get its
   fills closed. Moving closing orders, and enlarging a stop that already covers, leave one command
@@ -109,8 +125,8 @@ What the code settles where the contract leaves room:
   client ID, and after a restart a look-up can find the old, cancelled one (Hyperliquid README,
   "Client IDs"), so a second closing order would follow. An older copy can hold several for one
   level; they count together, and all must be gone before another is placed.
-  The whole grid replaces at most one every 500 ms (`CLOSE_PACE_MS`), the longest waiting first,
-  as the server allows a user 16 writes and 8 reads a second. It is never post-only, so one past
+  The whole grid replaces at most one every 700 ms (`CLOSE_PACE_MS`), the longest waiting first:
+  each takes two writes, which leave Hyperliquid's engine 334 ms apart, and any faster they queue up. It is never post-only, so one past
   its price fills at once. If a new one gets no answer it is looked up before the grid pauses. One
   that is never found is not sent again, as it could still arrive: the grid pauses and says so,
   and that the level's stop stays. `grid:stop` then ends the grid once the account's open orders
@@ -164,9 +180,9 @@ once and cancels the larger one when that is live. The same happens when a closi
 filled in part, and when a grid ends and keeps its position, since nobody changes its stops after
 that. It covers a level's own stop too, once part of that level was closed. When what is left is
 under the minimum, the shared stop goes and the trader is told how much has none; a level's own
-stop stays, and the trader is told that. When the smaller one is refused or unconfirmed, the
-larger one stays. The trader is told so, except after an unconfirmed one, which pauses the grid
-with `stopUnconfirmed`.
+stop stays, and the trader is told that. What it covers too much counts for the other levels
+(`own_excess`), so nothing stops the same part twice. When the smaller one is refused, the larger
+one stays and the trader is told so.
 
 The shared stop also covers a full level whose own stop was never confirmed. Once the trader
 shares the position, the grid reads that one once more (`look_again`), as the two together could

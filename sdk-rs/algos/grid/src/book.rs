@@ -41,9 +41,10 @@ const KEPT_STRAY_FILLS: usize = 256;
 /// A closing order rests at least this long before a larger one takes its place, so that a level
 /// filling in many small parts doesn't cancel it for each of them.
 const CLOSE_RESTS_MS: f64 = 2_000.0;
-/// Between two closing orders replaced anywhere in the grid. Each takes a cancel, a read and a
-/// new order, and the server allows a user 16 writes and 8 reads a second.
-const CLOSE_PACE_MS: f64 = 500.0;
+/// Between two closing orders replaced anywhere in the grid. Each takes a cancel and a new order,
+/// and Hyperliquid's writes leave 334 ms apart: any faster and they queue up, with every later
+/// write behind them.
+const CLOSE_PACE_MS: f64 = 700.0;
 /// How long the shared stop stays before a larger one follows. The first one, a smaller one, and
 /// one a cancel waits for never wait.
 const STOP_RESTS_MS: f64 = 1_000.0;

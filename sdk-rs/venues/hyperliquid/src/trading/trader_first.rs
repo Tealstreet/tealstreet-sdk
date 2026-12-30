@@ -25,6 +25,20 @@ impl Job {
                 (order.client_order_id.as_deref()).is_some_and(|id| id.starts_with(GRID_FIRST_STOP))
             })
     }
+    /// A grid's stop, for the first time or a larger one.
+    fn grid_stop(&self) -> bool {
+        self.grid
+            && matches!(self.steps.front(), Some(Step::Place(_) | Step::Places(_)))
+            && self.orders().all(|order| order.kind == OrderType::StopLoss)
+    }
+    /// Whether a grid's stop may leave before this waiting write: a grid's own cancel or resting
+    /// order. Not a market close, which protects more, nor a cancel that is still working out
+    /// what its own stop must cover.
+    fn lets_a_stop_by(&self) -> bool {
+        self.grid
+            && self.cover.is_none()
+            && self.orders().all(|order| order.kind == OrderType::Limit)
+    }
     pub(super) fn stop_due(&self) -> f64 {
         self.asked_at + STOP_WAIT_MS
     }
@@ -55,10 +69,18 @@ pub(super) fn from_grid(store: &Store, command: &Command) -> bool {
 }
 
 impl Hyperliquid {
-    /// Queues a job: the trader's own ahead of every waiting grid write, in the order asked.
+    /// Queues a job: the trader's own ahead of every waiting grid write, in the order asked. A
+    /// grid's stop goes ahead of what that and other grids only tidy up, as each of those writes
+    /// would leave its fills without one for another 334 ms.
     pub(super) fn queue_trade(&mut self, job: Job) {
         let queue = &mut self.trading.queue;
-        let behind = if job.grid {
+        let behind = if job.grid_stop() {
+            queue
+                .iter()
+                .rev()
+                .take_while(|own| own.lets_a_stop_by())
+                .count()
+        } else if job.grid {
             0
         } else {
             queue.iter().rev().take_while(|own| own.grid).count()

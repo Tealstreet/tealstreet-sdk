@@ -93,6 +93,9 @@ can queue dozens at once, and a manual cancel or stop in its coin left only afte
   trader's actions go first for `STOP_WAIT_MS`, so a script that never stops sending cannot hold it up.
   It then takes the next write, even past what the trader asked for in the same coin, and the trader's
   actions take the one after it. Everything else of a grid's keeps waiting.
+- Any stop of a grid's goes ahead of the grid writes that only tidy up (cancels, resting orders), as
+  each of those would leave its fills bare for another 334 ms. It does not pass a market close, nor a
+  cancel that still works out its own stop. `tests/grid_stops.rs` measures it with the grid itself.
 - A trader's cancel of exactly the orders a grid is already cancelling sends nothing: it gets that
   cancel's answer (`Venue::share_cancel`), and if that still waits it now goes as the trader's own.
 - A grid uses at most three of the four places under way, but for such a stop once it is due.

@@ -345,6 +345,40 @@ fn a_grids_second_stop_passes_its_first_without_an_answer() {
     assert_eq!(done, [101], "only the second is answered");
 }
 
+/// Every cancel or closing order before it would leave the grid's fills without a stop for another
+/// 334 ms. A market close protects more, and the trader's own action still goes first.
+#[test]
+fn a_grids_stop_goes_ahead_of_what_the_grid_only_tidies() {
+    let limit = |n: u32| {
+        json!({"symbol":"BTC-PERP","type":"limit","side":"sell","amount":0.1,"price":120 + n,
+            "reduceOnly":true,"clientOrderId":grid_id(60 + n)})
+    };
+    let mut run = Run::new(100.);
+    run.grid_cancels();
+    run.place(160, limit(0));
+    run.send(cancel(TRADER, "9", false));
+    run.grid_stops("BTC", 1);
+    run.later(20_000.);
+    // The first cancel had left already.
+    assert_eq!(run.trader("\"o\":9}"), 1);
+    assert_eq!(run.trader(&grid_id(0)), 2);
+    assert!(run.trader(&grid_id(60)) > 2);
+    run.all_done();
+
+    let mut run = Run::new(100.);
+    run.grid_cancels();
+    let mut close = stop("BTC", 0.5);
+    close["type"] = json!("market");
+    close["price"] = json!(100);
+    close["triggerPrice"] = json!(null);
+    close["clientOrderId"] = json!(grid_id(70));
+    run.place(170, close);
+    run.grid_stops("BTC", 1);
+    run.later(20_000.);
+    assert!(run.trader(&grid_id(70)) < run.trader(&grid_id(0)));
+    run.all_done();
+}
+
 /// With four trades out and none answered nothing more may leave. So a grid stops at three, and
 /// the trader's action takes the fourth place, in a coin nothing under way is about.
 #[test]
