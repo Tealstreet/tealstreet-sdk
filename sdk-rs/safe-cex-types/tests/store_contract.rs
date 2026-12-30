@@ -155,6 +155,18 @@ fn stale_lists_are_optional_and_absent_from_an_older_source() {
 }
 
 #[test]
+fn stale_symbols_are_optional_and_round_trip() {
+    let old = serde_json::to_value(initial_store_data()).unwrap();
+    assert!(old.get("ordersStaleSymbols").is_none());
+    let store: StoreData = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(store.orders_stale_symbols, None, "the whole account");
+    let mut value = old;
+    value["ordersStaleSymbols"] = json!(["BTCUSDT"]);
+    let store: StoreData = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&store).unwrap(), value);
+}
+
+#[test]
 fn the_symbols_a_position_list_misses_are_optional_and_round_trip() {
     let old = serde_json::to_value(initial_store_data()).unwrap();
     assert!(old.get("positionsCompleteExcept").is_none());

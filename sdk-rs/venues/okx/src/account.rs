@@ -312,9 +312,11 @@ pub struct AccountState {
     census_unproven: Vec<String>,
     /// Working orders this census listed but could not read: their notices stay up.
     census_unreadable: Vec<String>,
-    /// Working orders the stream reported unreadable, with their observation number: a census
-    /// started before it cannot prove them gone.
-    stream_unreadable: HashMap<String, u64>,
+    /// The symbol of every row this census could not read. Empty text: it names no market or order.
+    census_held: Vec<String>,
+    /// Working orders the stream reported unreadable, with their observation number and symbol: a
+    /// census started before it cannot prove them gone.
+    stream_unreadable: HashMap<String, (u64, String)>,
     /// Counts stream observations of unreadable orders; a census covers those up to its start.
     unreadable_observations: u64,
     census_observed_through: u64,
@@ -622,6 +624,7 @@ impl Okx {
         self.account.orders_generation += 1;
         self.account.census_unproven.clear();
         self.account.census_unreadable.clear();
+        self.account.census_held.clear();
         self.account.census_observed_through = self.account.unreadable_observations;
         let generation = self.account.orders_generation;
         self.orders_page(
@@ -1063,17 +1066,20 @@ impl Okx {
         algo_id: &str,
         working: bool,
     ) {
+        let id = [algo_id, ord_id].into_iter().find(|id| !id.is_empty());
+        let symbol = cx
+            .store
+            .market_by_id(inst_id)
+            .filter(|_| id.is_some())
+            .map(|m| m.symbol.clone())
+            .unwrap_or_default();
         // A later page may fail before the census can publish its coverage.
-        cx.hold_order_coverage();
-        if working && let Some(id) = [algo_id, ord_id].into_iter().find(|id| !id.is_empty()) {
-            let symbol = cx
-                .store
-                .market_by_id(inst_id)
-                .map(|m| m.symbol.clone())
-                .unwrap_or_default();
+        cx.hold_order_coverage_on(&symbol);
+        if working && let Some(id) = id {
             cx.order_unreadable(id, &symbol);
             self.account.census_unreadable.push(id.to_owned());
         }
+        self.account.census_held.push(symbol);
         let ids: Vec<&str> = [ord_id, algo_id]
             .into_iter()
             .filter(|id| !id.is_empty())
@@ -1470,7 +1476,7 @@ impl Okx {
                 // A committed census lists every working order: an unreadable one it no longer lists is gone.
                 let account = &mut self.account;
                 let through = account.census_observed_through;
-                account.stream_unreadable.retain(|_, seen| *seen > through);
+                account.stream_unreadable.retain(|_, (seen, _)| *seen > through);
                 let still: Vec<&str> = account
                     .census_unreadable
                     .iter()
@@ -1480,8 +1486,17 @@ impl Okx {
                 cx.unreadable_orders_listed(&still);
                 let incomplete_first_list = !cx.store.loaded().orders && !refused.is_empty();
                 cx.store.set_orders_loaded();
-                if !uncovered.is_empty() || incomplete_first_list {
+                // One the stream reported since this census began still rests, whatever it listed.
+                let resting = account.stream_unreadable.values().map(|(_, symbol)| symbol.clone());
+                let mut held = std::mem::take(&mut account.census_held);
+                held.extend(resting);
+                if stream_gap || incomplete_first_list || (!uncovered.is_empty() && held.is_empty()) {
                     cx.hold_order_coverage();
+                } else if !refused.is_empty() {
+                    // It proves no refused symbol's absences, so it frees none already held.
+                    held.iter().for_each(|symbol| cx.hold_order_coverage_on(symbol));
+                } else if !held.is_empty() {
+                    cx.hold_order_coverage_only_on(earliest.sent, &held);
                 }
                 if !stream_gap && !uncovered.is_empty() {
                     let delay = CENSUS_FOLLOW_UP_MS * f64::from(1 << self.account.unproven_census_streak.min(4));
@@ -2556,11 +2571,13 @@ impl Okx {
             .market_by_id(inst_id)
             .map(|m| m.symbol.clone())
             .unwrap_or_default();
-        cx.hold_order_coverage();
-        if !id.is_empty() {
+        if id.is_empty() {
+            cx.hold_order_coverage();
+        } else {
+            cx.hold_order_coverage_on(&symbol);
             cx.order_unreadable(id, &symbol);
             self.account.unreadable_observations += 1;
-            let seen = self.account.unreadable_observations;
+            let seen = (self.account.unreadable_observations, symbol);
             self.account.stream_unreadable.insert(id.to_owned(), seen);
         }
         self.census_follow_up(cx, cx.now + CENSUS_FOLLOW_UP_MS);

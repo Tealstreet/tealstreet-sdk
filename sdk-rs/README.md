@@ -88,6 +88,18 @@ not at all after a failed read. An older source never sends the bit.
 - A list read while the socket is still down clears the flag until the socket
   reopens.
 
+A working order the SDK can't read, on a venue that says so (OKX, Phemex), stales only its own
+symbol (TEAL-992). `loaded.ordersStale` is still set, exactly as for a gap, and
+the store's `ordersStaleSymbols`, beside `loaded` (section 42 `ORDERS_STALE_SYMBOLS`, sent after STATUS) names the only
+symbols it is about. Absent beside a set flag means the whole account: a gap, a failed read, an
+unreadable order on no known market, or an older source.
+
+- Every other symbol's rows are current. A named symbol's rows prove nothing, neither that an
+  order rests nor that it is gone, so keep counting its known risk and place nothing on it.
+- A reader that knows only `ordersStale` keeps pausing the whole account, which is safe.
+- A venue narrows with `Cx::hold_order_coverage_on` / `hold_order_coverage_only_on`; any
+  `hold_order_coverage` or socket gap widens it to the account again.
+
 `loaded.positionsStale` (STATUS loaded bit 7, TEAL-1099) says the same of positions: the
 Private socket closed or reopened, and the account's positions have not been listed since.
 The last rows stay visible, and `positionsComplete` keeps what the last list proved, so

@@ -222,6 +222,7 @@ fn status_unit(kind: u16) -> bool {
     matches!(
         kind,
         section::STATUS
+            | section::ORDERS_STALE_SYMBOLS
             | section::POSITIONS_COMPLETE_EXCEPT
             | section::POSITIONS
             | section::POSITION_GREEKS
