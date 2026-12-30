@@ -363,7 +363,7 @@ export class MexcPublicWebsocket extends BaseWebSocket<MexcExchange> {
       for (const row of rows) {
         if (!Array.isArray(row) || row.length < 2) return undefined;
         const price = depthNumber(row[0]);
-        const amount = depthNumber(row[1]) * (market.contractSize ?? 1);
+        const amount = depthNumber(row[1]);
         if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(amount) || amount < 0) return undefined;
         result.push([price, amount]);
       }

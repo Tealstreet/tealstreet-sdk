@@ -30,16 +30,10 @@ fn error(message: impl Into<String>, kind: ErrorKind) -> VenueError {
         .kind(kind)
         .outcome(Outcome::NotSent)
 }
-fn levels(
-    raw: Vec<wire::Level>,
-    size: f64,
-    limit: usize,
-    bids: bool,
-) -> Result<Vec<Level>, VenueError> {
+fn levels(raw: Vec<wire::Level>, limit: usize, bids: bool) -> Result<Vec<Level>, VenueError> {
     let mut out = Vec::with_capacity(raw.len());
-    for wire::Level(price, volume, _) in raw {
-        let amount = volume * size;
-        if price <= 0.0 || volume < 0.0 || !amount.is_finite() {
+    for wire::Level(price, amount, _) in raw {
+        if price <= 0.0 || amount < 0.0 || !amount.is_finite() {
             return Err(error(
                 "Invalid MEXC depth snapshot level",
                 ErrorKind::Internal,
@@ -72,7 +66,7 @@ fn levels(
     out.truncate(limit);
     Ok(out)
 }
-fn snapshot(body: &str, size: f64, limit: usize) -> Result<String, VenueError> {
+fn snapshot(body: &str, limit: usize) -> Result<String, VenueError> {
     let envelope = wire::Envelope::checked(body).map_err(|e| error(e, ErrorKind::Internal))?;
     let raw: Snapshot<'_> = serde_json::from_str(
         envelope
@@ -91,8 +85,8 @@ fn snapshot(body: &str, size: f64, limit: usize) -> Result<String, VenueError> {
     }
     serde_json::to_string(&Output {
         last_update_id: raw.version.into_owned(),
-        bids: levels(raw.bids, size, limit, true)?,
-        asks: levels(raw.asks, size, limit, false)?,
+        bids: levels(raw.bids, limit, true)?,
+        asks: levels(raw.asks, limit, false)?,
     })
     .map_err(|_| {
         error(
@@ -135,14 +129,6 @@ impl MexcFutures {
             );
             return;
         }
-        let size = market.contract_size.unwrap_or(1.0);
-        if !size.is_finite() || size <= 0.0 {
-            let _ = cx.fail_context(
-                &context,
-                error("Invalid MEXC market contract size", ErrorKind::Internal),
-            );
-            return;
-        }
         if cx.now < self.depth_paused_until {
             let _ = cx.fail_context(
                 &context,
@@ -166,7 +152,6 @@ impl MexcFutures {
             None,
             Pending::BookQuery {
                 context,
-                size,
                 limit: limit as usize,
             },
         ) {
@@ -177,7 +162,6 @@ impl MexcFutures {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         context: Context,
-        size: f64,
         limit: usize,
         response: Response<'_>,
     ) {
@@ -221,7 +205,7 @@ impl MexcFutures {
             let _ = cx.fail_context(&context, failure);
             return;
         }
-        match snapshot(response.body, size, limit) {
+        match snapshot(response.body, limit) {
             Ok(json) => {
                 let _ = cx.done_context(&context, json);
             }

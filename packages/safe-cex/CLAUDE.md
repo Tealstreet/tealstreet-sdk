@@ -1086,8 +1086,8 @@ it in memory for the account's next engine and hand it to the open ones; without
 apart that is every engine of that exchange; for a page load each engine keeps its own localStorage entry (coin, send time, end of
 the write's own wait), written before an order leaves, and nothing is refused when storage fails. An engine
 holds a Web Lock named as its entry, and another removes that entry only once it gets the lock. Entries are named
-by `ExchangeOptions.accountId` (a saved account's `syncId`), else by exchange and public wallet address, never the API key; without
-either nothing is stored. A carried hold lifts on a read sent after the write's own wait, or ends 10 minutes
+by `ExchangeOptions.accountId` (a saved account's `syncId`) and by exchange and public wallet address, never the API key; without
+either nothing is stored. Two ids with one wallet, or in one page with one API key, count as maybe the same account, so the coin stays held (`sameAccount`). A carried hold lifts on a read sent after the write's own wait, or ends 10 minutes
 after the send. The source's engine (`refreshOrders`) bounds the reads. A plain Unknown
 cancel has no placement fence: for a source-refreshing venue,
 `orders.refresh { symbols }` asks the source once without disturbing that

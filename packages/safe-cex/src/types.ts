@@ -33,9 +33,9 @@ import type { OHLCVFrameRejection, OrderBookFrameRejection } from './exchanges/b
 import type { ExchangeErrorKind } from './commandOutcome';
 import type { Candle } from './generated/Candle';
 import type { SavedGrid } from './delegatedGridActions';
-import type { OrderBook } from './generated/OrderBook';
+import type { OrderBook } from './utils/bookSizes';
 export type { Candle, OrderBook };
-export type { OrderBookOrders } from './generated/OrderBookOrders';
+export type { OrderBookOrders, SizedOrderBook, SizedOrderBookOrders } from './utils/bookSizes';
 import type { Market } from './generated/Market';
 import type { OptionRight } from './generated/OptionRight';
 import type { OptionTerms } from './generated/OptionTerms';

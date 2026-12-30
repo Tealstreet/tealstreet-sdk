@@ -1843,7 +1843,11 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   generation), a write is admitted only on that view (`command_from_order_view`, refused `notSent`
   with `RESIDENT_ORDER_VIEW_CHANGED`), and a frame restoring freshness wakes the waiting resident.
   Every other venue keeps the loaded-list gate it had before (`OrderCoverage::Loaded`), since its
-  list can stay stale with nobody told, until per-symbol coverage (TEAL-992). Each wait's start
+  list can stay stale with nobody told. When the list is stale only for `Store::orders_stale_symbols`
+  (TEAL-992) the resident pauses those symbols alone: no plan, write, hold release, flat proof or
+  closed-trade reading on them, their known stops kept, and every other symbol maintained. An
+  unreadable order on no known market, or a gap, pauses the account. The waits, `risk.autoStop.paused`
+  and `risk.autoStop.resumed` below are then per symbol. Each wait's start
   (at most one a minute, or once that minute ends) and its end with the duration are journal lines.
   A wait that lasts `ORDER_WAIT_NOTICE_MS` (a minute) while the resident is the writer sends
   `risk.autoStop.paused` (`ordersUnconfirmed`) once for each open side it maintains (excluded sides
@@ -1900,7 +1904,8 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
 - **Says nothing it cannot do (TEAL-1248).** The resident drops the cover when a placement was refused or failed, and when
   it has waited `COVER_KEPT_MS` (8 s) for current lists, for a placement's answer or for an unknown one's outcome; a
   shorter wait never flips the maintainer. Either list out of date counts on every venue, also where the resident still
-  plans on it: a position opened meanwhile does not show there. A rate-limited placement counts as an unknown one. It keeps trying, and its `writers` entry says `asks`: the hub answers `pages`
+  plans on it: a position opened meanwhile does not show there. So does a list out of date for one symbol only
+  (TEAL-992): the cover speaks for the whole account. A rate-limited placement counts as an unknown one. It keeps trying, and its `writers` entry says `asks`: the hub answers `pages`
   with what the page holding the lease says it places. The resident stops writing only while such a page says `autoStop`
   (`page_places`), so with no page, an older page or an older hub it writes as before. The cover comes back once the lists
   are current and the failed side holds its stop, is flat or is excluded, with the takeover below. The settle is skipped

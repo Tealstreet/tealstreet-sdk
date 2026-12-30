@@ -72,6 +72,98 @@ fn seeded() -> (Engine<Blofin>, SocketId) {
     engine.drain_actions().for_each(drop);
     (engine, socket)
 }
+/// TEAL-1397: `vol24h` counts contracts of 0.001 BTC. The seed and the stream both show the coin
+/// volume at the last price.
+#[test]
+fn quote_volume_is_quote_currency_from_the_seed_and_the_stream() {
+    let volumes = |e: &Engine<Blofin>| {
+        let t = e.store().ticker("BTCUSDT").unwrap();
+        (t.volume, t.quote_volume)
+    };
+    for (last, coins, expected) in [
+        ("100", "42", (42.0, 4_200.0)),
+        ("0", "42", (42.0, 0.0)),
+        ("", "42", (42.0, 0.0)),
+        ("100", "", (0.0, 0.0)),
+    ] {
+        let row = format!(
+            r#"[{{"instId":"BTC-USDT","last":"{last}","open24h":"80","bidPrice":"99","askPrice":"101","volCurrency24h":"{coins}","vol24h":"42000"}}]"#
+        );
+        let mut e = trusted::trusted_engine(Options {
+            public_data_only: true,
+            ..Options::default()
+        });
+        e.start(0.0);
+        let id = request(&mut e);
+        reply(&mut e, id, INSTRUMENT);
+        let id = request(&mut e);
+        reply(&mut e, id, &format!(r#"{{"code":"0","data":{row}}}"#));
+        assert_eq!(volumes(&e), expected, "seed {row}");
+
+        let (mut e, socket) = seeded();
+        let text = format!(r#"{{"arg":{{"channel":"tickers"}},"data":{row}}}"#);
+        e.handle(
+            1.0,
+            Event::WsMessage {
+                socket,
+                text: &text,
+            },
+        );
+        assert_eq!(volumes(&e), expected, "stream {row}");
+    }
+}
+/// A null price marks a corrupt row, which is reported and skipped. The market returns, with its
+/// quote volume, on its next valid live row; a null live row keeps the last good values.
+#[test]
+fn a_null_price_row_keeps_or_later_restores_the_quote_volume() {
+    let mut e = trusted::trusted_engine(Options {
+        public_data_only: true,
+        ..Options::default()
+    });
+    e.start(0.0);
+    let id = request(&mut e);
+    let eth = INSTRUMENT.replace("BTC", "ETH");
+    let eth = &eth[eth.find('[').unwrap() + 1..];
+    let both = format!("{},{eth}", INSTRUMENT.strip_suffix("]}").unwrap());
+    reply(&mut e, id, &both);
+    let actions = safe_cex_engine::test_support::prepared_actions(&mut e, 0.);
+    let socket = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::WsConnect { socket, .. } => Some(*socket),
+            _ => None,
+        })
+        .unwrap();
+    let id = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) => Some(r.id),
+            _ => None,
+        })
+        .unwrap();
+    reply(
+        &mut e,
+        id,
+        r#"{"code":"0","data":[{"instId":"BTC-USDT","last":null,"open24h":"80","volCurrency24h":"42","vol24h":"42000"},{"instId":"ETH-USDT","last":"10","open24h":"8","volCurrency24h":"5","vol24h":"5000"}]}"#,
+    );
+    assert!(e.store().ticker("BTCUSDT").is_none());
+    assert_eq!(e.store().ticker("ETHUSDT").unwrap().quote_volume, 50.0);
+    e.handle(0.0, Event::WsOpened { socket });
+    for last in [r#""100""#, "null"] {
+        let text = format!(
+            r#"{{"arg":{{"channel":"tickers"}},"data":[{{"instId":"BTC-USDT","last":{last},"open24h":"80","volCurrency24h":"42","vol24h":"42000"}}]}}"#
+        );
+        e.handle(
+            1.0,
+            Event::WsMessage {
+                socket,
+                text: &text,
+            },
+        );
+        let t = e.store().ticker("BTCUSDT").unwrap();
+        assert_eq!((t.last, t.quote_volume), (100.0, 4_200.0), "{last}");
+    }
+}
 #[test]
 fn full_depth_snapshot_update_gap_and_recovery() {
     let (mut e, s) = seeded();

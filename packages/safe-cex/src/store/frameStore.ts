@@ -1,12 +1,13 @@
 import type { Frame, OrdersRead } from '@tealstreet/safe-cex-wasm/wire';
 import type { StoreData } from '../generated/StoreData';
 import type { MessageHandlerStatsType, OrderFillEvent, Writable } from '../types';
+import type { BookSizeMarket } from '../utils/bookSizes';
 import type { FrameBook } from './bookFrames';
 import type { FrameCandle } from './candleFrames';
 
 import { dequal } from 'dequal';
 
-import { LOADED_FLAG, NativeSectionState, SECTION, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
+import { LOADED_FLAG, MARKET_FLAG, NativeSectionState, SECTION, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
 import { initialStoreData } from '../generated/StoreData';
 import { readBalanceFrame } from './balanceFrames';
 import { BookFrames } from './bookFrames';
@@ -126,6 +127,9 @@ export class FrameStore {
   get loaded(): StoreData['loaded'] {
     return this.state.loaded;
   }
+  get ordersStaleSymbols(): StoreData['ordersStaleSymbols'] {
+    return this.state.ordersStaleSymbols;
+  }
   get positionsCompleteExcept(): StoreData['positionsCompleteExcept'] {
     return this.state.positionsCompleteExcept;
   }
@@ -215,16 +219,22 @@ export class FrameStore {
 
   private marketSymbols: string[] = [];
   private marketIds: string[] = [];
+  /** What sizes each market's book, by the same index as `marketSymbols`. */
+  private marketSizes: readonly BookSizeMarket[] = [];
   private readonly bookFrames = new BookFrames();
   private bookErrors = new WeakMap<Frame, unknown>();
   private frameBooks = new WeakMap<Frame, FrameBook[]>();
-  private readonly frameMarkets = new WeakMap<Frame, { symbols: string[]; ids: string[] }>();
+  private readonly frameMarkets = new WeakMap<
+    Frame,
+    { symbols: string[]; ids: string[]; sizes: readonly BookSizeMarket[] }
+  >();
   private readonly invalidMarketFrames = new WeakSet<Frame>();
   private marketsNeedSnapshot = false;
   private appliedSections = 0;
   /** The source venue's own VENUE_STATE bytes; undefined until a frame carries them. */
   private venueState?: Uint8Array;
   private statusLoaded = initialStoreData.loaded;
+  private statusStaleSymbols: StoreData['ordersStaleSymbols'];
   private statusPositionsExcept: StoreData['positionsCompleteExcept'];
   private managedOrders: NonNullable<ReturnType<Frame['managedOrders']>> = {};
   /** Decoded order rows kept across frames; unchanged rows keep their identity (TEAL-388). */
@@ -517,10 +527,12 @@ export class FrameStore {
       this.clearBookBaselines();
       this.appliedSections = 0;
       this.statusLoaded = initialStoreData.loaded;
+      this.statusStaleSymbols = undefined;
       this.statusPositionsExcept = undefined;
       this.managedOrders = {};
       this.marketSymbols = [];
       this.marketIds = [];
+      this.marketSizes = [];
       this.marketsNeedSnapshot = false;
       this.recovery.clear();
     }
@@ -540,11 +552,13 @@ export class FrameStore {
     this.needsSnapshot = false;
     this.appliedSections = 0;
     this.statusLoaded = initialStoreData.loaded;
+    this.statusStaleSymbols = undefined;
     this.statusPositionsExcept = undefined;
     this.managedOrders = {};
     this.orderRows.clear();
     this.marketSymbols = [];
     this.marketIds = [];
+    this.marketSizes = [];
     this.marketsNeedSnapshot = false;
     this.nativeStatsGroups.clear();
     this.publicStatsGroups.clear();
@@ -660,6 +674,7 @@ export class FrameStore {
     let tickers: ReturnType<Frame['tickers']>;
     let symbols = this.marketSymbols;
     let ids = this.marketIds;
+    let sizes = this.marketSizes;
     const resolveSymbol = (market: number, fallback?: string) => symbols[market] ?? fallback ?? '';
     attempt(() => {
       markets = frame.markets();
@@ -673,6 +688,7 @@ export class FrameStore {
         accepted |= LOADED_FLAG.MARKETS;
         symbols = nextSymbols;
         ids = rows.map((row) => row.id);
+        sizes = rows;
       }
     }, LOADED_FLAG.MARKETS);
 
@@ -818,6 +834,7 @@ export class FrameStore {
       if (status) {
         const statusUpdate = readStoreStatus(status);
         this.statusLoaded = { ...this.statusLoaded, ...statusUpdate.loaded };
+        this.statusStaleSymbols = frame.ordersStaleSymbols?.();
         this.statusPositionsExcept = frame.positionsCompleteExcept?.();
         update.latency = statusUpdate.latency;
         update.options = { ...this.options, ...statusUpdate.options };
@@ -862,10 +879,10 @@ export class FrameStore {
         errors.push(error);
       },
     );
-    this.frameMarkets.set(frame, { symbols, ids });
+    this.frameMarkets.set(frame, { symbols, ids, sizes });
     if (applyBooks && !marketsFailed) {
       try {
-        this.ingestBooks(frame, symbols, ids);
+        this.ingestBooks(frame, symbols, ids, sizes);
       } catch (error) {
         bookRejected = true;
         // A rejected batch may discard valid deltas too; require fresh baselines.
@@ -880,6 +897,7 @@ export class FrameStore {
 
     this.marketSymbols = symbols;
     this.marketIds = ids;
+    this.marketSizes = sizes;
     this.ordersRead = ordersRead;
     if (errors.length) this.invalidateOrdersReadProof();
     else if (snapshot) this.ordersProofNeedsSnapshot = false;
@@ -906,6 +924,7 @@ export class FrameStore {
         ? { positionsStale: true }
         : {}),
     };
+    update.ordersStaleSymbols = update.loaded.ordersStale ? this.statusStaleSymbols : undefined;
     update.positionsCompleteExcept =
       update.loaded.positions && !update.loaded.positionsComplete ? this.statusPositionsExcept : undefined;
 
@@ -966,13 +985,20 @@ export class FrameStore {
       captured?.symbols ??
         (markets ? Array.from({ length: markets.count }, (_, i) => markets.symbol(i)) : this.marketSymbols),
       captured?.ids ?? (markets ? Array.from({ length: markets.count }, (_, i) => markets.id(i)) : this.marketIds),
+      captured?.sizes ??
+        (markets
+          ? Array.from({ length: markets.count }, (_, i) => ({
+              contractSize: markets.contractSize[i],
+              isInverse: (markets.flags[i] & MARKET_FLAG.INVERSE) !== 0,
+            }))
+          : this.marketSizes),
     );
   }
 
-  private ingestBooks(frame: Frame, symbols: string[], ids: string[]): FrameBook[] {
+  private ingestBooks(frame: Frame, symbols: string[], ids: string[], sizes: readonly BookSizeMarket[]): FrameBook[] {
     const cached = this.frameBooks.get(frame);
     if (cached) return cached;
-    const rows = this.bookFrames.read(frame, symbols, ids);
+    const rows = this.bookFrames.read(frame, symbols, ids, sizes);
     this.frameBooks.set(frame, rows);
     this.recovery.acceptBooks(rows);
     return rows;

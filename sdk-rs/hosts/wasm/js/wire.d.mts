@@ -47,6 +47,7 @@ export const SECTION: {
   POSITIONS_COMPLETE_EXCEPT: 39;
   TICKER_REFERENCES: 40;
   ACTIVE_GRIDS: 41;
+  ORDERS_STALE_SYMBOLS: 42;
 };
 export const NONE: number;
 /** `wire::ticker_receipt_flag`: last is a trade print, and last itself was reported. */
@@ -368,6 +369,8 @@ export class Frame {
   managedOrders(state?: NativeSectionState): Readonly<Record<string, ManagedOrderOwnership>> | undefined;
   requestStats(): StoreData['requestStats'] | undefined;
   status(): Status | undefined;
+  /** The only symbols a STATUS with ORDERS_STALE is stale for; undefined means the whole account. */
+  ordersStaleSymbols(): string[] | undefined;
   /** The venue's names for the only symbols a STATUS without POSITIONS_COMPLETE misses; undefined proves nothing. */
   positionsCompleteExcept(): string[] | undefined;
   capabilities(): EngineCapabilities | undefined;
