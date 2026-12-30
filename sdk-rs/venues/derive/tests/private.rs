@@ -342,7 +342,9 @@ fn a_refused_account_read_says_why() {
     for (code, message, ends) in [
         (14026, "Session key not found", true),
         (16000, "You are in a restricted region", true),
-        (-32602, "Invalid params", false),
+        (-32602, "Invalid params", true),
+        (-32603, "Internal error", false),
+        (9002, "Backend temporarily unavailable, retry", false),
     ] {
         let mut h = Harness::new(None);
         h.seed_public();
@@ -358,6 +360,33 @@ fn a_refused_account_read_says_why() {
                 .any(|a| matches!(a, Action::Notice(Notice::Event(e)) if e.message == expected)),
             "{code}"
         );
+    }
+}
+
+#[test]
+fn a_market_list_refused_for_good_ends_the_account_check_with_the_reason() {
+    for (code, message, ends) in [
+        (16000, "You are in a restricted region", true),
+        (9002, "Backend temporarily unavailable, retry", false),
+    ] {
+        let mut h = Harness::new(None);
+        h.reply(
+            "/public/get_all_instruments",
+            &format!(r#"{{"error":{{"code":{code},"message":"{message}","data":null}}}}"#),
+        );
+        let expected = format!("Derive read refused: {message}");
+        assert_eq!(startup_failure(&h), ends.then_some(expected.as_str()));
+        assert!(
+            h.actions
+                .iter()
+                .any(|a| matches!(a, Action::Notice(Notice::Event(e)) if e.message == expected)),
+            "{code}"
+        );
+        let retries = h
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::Event(e)) if e.message == "Startup read failed; retry scheduled"));
+        assert_eq!(retries, !ends, "{code}");
     }
 }
 
@@ -712,6 +741,27 @@ fn a_failed_trigger_list_keeps_the_stored_orders() {
     h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
     assert!(h.e.store().order("t-1").is_some());
     assert!(h.e.store().order("o-1").is_none());
+}
+#[test]
+fn a_loaded_account_reads_its_positions_past_a_refused_trigger_request() {
+    let mut h = asked();
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    h.e.handle(
+        NOW,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 901,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        }),
+    );
+    h.collect();
+    h.reply(
+        "/private/get_trigger_orders",
+        r#"{"error":{"code":-32602,"message":"Invalid params","data":null}}"#,
+    );
+    assert_eq!(startup_failure(&h), None);
+    h.reply("/private/get_subaccount", &snapshot("", POSITION));
+    assert_eq!(h.e.store().positions().len(), 1);
 }
 #[test]
 fn an_order_placed_after_the_pair_went_out_is_covered_only_by_the_next_pair() {
