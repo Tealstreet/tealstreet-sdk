@@ -762,9 +762,9 @@ fn serial_tail_pins_native_rounding_and_below_minimum_group_wire() {
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: hyperliquid | serial-placement-batch/audit trading.rs:367
     for (amount, expected_size) in [(0.4, "0"), (1., "1"), (6., "6")] {
         let mut tail = order(amount);
-        tail.price = Some(3.);
-        tail.stop_loss = Some(2.);
-        tail.take_profit = Some(4.);
+        tail.price = Some(30.);
+        tail.stop_loss = Some(20.);
+        tail.take_profit = Some(40.);
         let payloads = submit_valid(vec![order(3.), tail]);
         assert_eq!(payloads.len(), 2);
         assert_eq!(payloads[0]["action"]["orders"][0]["s"], "3");
@@ -773,9 +773,9 @@ fn serial_tail_pins_native_rounding_and_below_minimum_group_wire() {
         assert_eq!(action["grouping"], "normalTpsl");
         let rows = action["orders"].as_array().expect("group rows");
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0]["p"], "3");
-        assert_eq!(rows[1]["t"]["trigger"]["triggerPx"], "2");
-        assert_eq!(rows[2]["t"]["trigger"]["triggerPx"], "4");
+        assert_eq!(rows[0]["p"], "30");
+        assert_eq!(rows[1]["t"]["trigger"]["triggerPx"], "20");
+        assert_eq!(rows[2]["t"]["trigger"]["triggerPx"], "40");
         for row in rows {
             assert_eq!(row["s"], expected_size);
         }
@@ -870,5 +870,35 @@ fn a_stop_entry_with_attached_legs_refuses_entire_batch() {
                 "{kind} {legs}: {actions:?}"
             );
         }
+    }
+}
+
+// TEAL-1194: the wire never reads `triggerPrice` on an entry, so it rested as a plain order.
+#[test]
+fn an_entry_with_a_trigger_refuses_entire_batch() {
+    for kind in ["limit", "market"] {
+        let triggered = json!({"symbol": "BTC-PERP", "type": kind, "side": "buy", "amount": 3, "price": 90, "triggerPrice": 110});
+        let mut engine = configured();
+        engine.handle(
+            2000.,
+            Event::Command(Command::PlaceOrders {
+                command: 77,
+                orders: vec![order(3.), serde_json::from_value(triggered).unwrap()],
+            }),
+        );
+        let actions = prepared_now(&mut engine);
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Http(_))),
+            "{kind}"
+        );
+        assert!(
+            actions.iter().any(|action| matches!(action,
+                Action::Notice(Notice::CommandFailed { command: 77, error })
+                if error.outcome == Some(Outcome::NotSent)
+                    && error.message.contains("trigger price aren't supported"))),
+            "{kind}: {actions:?}"
+        );
     }
 }

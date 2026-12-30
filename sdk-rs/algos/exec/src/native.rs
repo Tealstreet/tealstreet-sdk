@@ -1,7 +1,11 @@
 //! Adapter to the one shared account runtime. This module owns no scheduler.
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{future::Future, pin::Pin};
 
+#[cfg(not(target_arch = "wasm32"))]
+use safe_cex_algos::cleanup::NukeCleanup;
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoFactory};
 use safe_cex_engine::command::decode_command;
 use safe_cex_engine::engine::{Command, CommandId};
@@ -12,6 +16,7 @@ use serde_json::{Value, json};
 use crate::{AlgoReply, AlgoRequest, Exec, Host};
 use safe_cex_algo_twap::{TwapOptions, factory::TwapFactory};
 use safe_cex_chaser::{ChaserBook, ChaserOptions};
+mod close;
 mod nuke;
 mod tasks;
 pub use nuke::{FreshRead, OpenRow, parse_fresh_read};
@@ -26,6 +31,8 @@ pub struct ExecFactory {
     chasers: Option<Rc<ChaserBook>>,
     twap: Option<TwapFactory>,
     cancel_all: Option<CancelAllScopes>,
+    #[cfg(not(target_arch = "wasm32"))]
+    grids: Option<StopGrids>,
 }
 
 /// How the venue's cancel-all reaches every order, decided by the host that
@@ -36,8 +43,24 @@ pub enum CancelAllScope {
     /// Each symbol with an open order in the store, plus these (symbols a
     /// placement was attempted on, whose order the store may not show yet).
     Symbols(Vec<String>),
+    /// `Symbols`, where the host knows it does not name every one.
+    SomeSymbols(Vec<String>),
+}
+
+impl CancelAllScope {
+    fn placed(self) -> Vec<String> {
+        match self {
+            Self::Native => Vec::new(),
+            Self::Symbols(placed) | Self::SomeSymbols(placed) => placed,
+        }
+    }
 }
 pub type CancelAllScopes = Rc<dyn Fn() -> CancelAllScope>;
+
+/// Ends the account's grids for a nuke and answers with their IDs. It notes in the cleanup
+/// every order that may still trade.
+#[cfg(not(target_arch = "wasm32"))]
+pub type StopGrids = Rc<dyn Fn(Rc<NukeCleanup>) -> Pin<Box<dyn Future<Output = Vec<String>>>>>;
 
 impl ExecFactory {
     /// Work that can still continue into an algo handoff; hosts must not move it.
@@ -49,6 +72,12 @@ impl ExecFactory {
     /// symbol with an open order in the store.
     pub fn with_cancel_all(mut self, scopes: CancelAllScopes) -> Self {
         self.cancel_all = Some(scopes);
+        self
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_grids(mut self, stop: StopGrids) -> Self {
+        self.grids = Some(stop);
         self
     }
 }
@@ -95,6 +124,8 @@ impl ExecFactory {
             chasers: self.chasers.clone(),
             twap: self.twap.clone(),
             cancel_all: self.cancel_all.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            grids: self.grids.clone(),
         };
         let mode = mode.to_owned();
         Ok(async move {
@@ -165,6 +196,8 @@ impl ExecFactory {
             chasers: self.chasers.clone(),
             twap: self.twap.clone(),
             cancel_all: self.cancel_all.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            grids: self.grids.clone(),
         };
         exec.borrow_mut().handle(&payload, &mut host);
         Ok(())
@@ -207,6 +240,8 @@ impl AlgoFactory for ExecFactory {
             chasers: self.chasers.clone(),
             twap: self.twap.as_ref().map(TwapFactory::capture_owner),
             cancel_all: self.cancel_all.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            grids: self.grids.clone(),
         };
         exec.borrow_mut().handle(&payload, &mut host);
         Ok(())
@@ -227,6 +262,8 @@ struct Adapter {
     chasers: Option<Rc<ChaserBook>>,
     twap: Option<TwapFactory>,
     cancel_all: Option<CancelAllScopes>,
+    #[cfg(not(target_arch = "wasm32"))]
+    grids: Option<StopGrids>,
 }
 struct ParallelReservation(Rc<Cell<usize>>);
 impl Drop for ParallelReservation {
@@ -376,26 +413,31 @@ impl Host for Adapter {
             None
         };
         let move_stop = (method == crate::MOVE_STOP).then(|| args.clone());
+        let close = (method == crate::CLOSE_POSITIONS).then(|| args.clone());
         let read = (crate::READS && method == crate::READ_PRICES).then(|| {
             let symbols = args.as_array().into_iter().flatten();
             symbols
                 .filter_map(|symbol| symbol.as_str().map(str::to_owned))
                 .collect::<Vec<_>>()
         });
-        let command =
-            if wait.is_none() && nuke_mode.is_none() && read.is_none() && move_stop.is_none() {
-                Some(
-                    translate(
-                        method,
-                        &args,
-                        self.cx.port.next_command_id(),
-                        &self.cx.port.capabilities(),
-                    )
-                    .map_err(|error| json!({"message":error,"outcome":"notSent"}))?,
+        let command = if wait.is_none()
+            && nuke_mode.is_none()
+            && read.is_none()
+            && move_stop.is_none()
+            && close.is_none()
+        {
+            Some(
+                translate(
+                    method,
+                    &args,
+                    self.cx.port.next_command_id(),
+                    &self.cx.port.capabilities(),
                 )
-            } else {
-                None
-            };
+                .map_err(|error| json!({"message":error,"outcome":"notSent"}))?,
+            )
+        } else {
+            None
+        };
         let Some(exec) = self.exec.upgrade() else {
             return Err(json!({"message":"EXEC scope is disposed","outcome":"notSent"}));
         };
@@ -446,6 +488,8 @@ impl Host for Adapter {
                 Ok(Value::Null)
             } else if let Some(wait) = wait {
                 crate::waits::run(wait, &adapter.cx, || adapter.snapshot()).await
+            } else if let Some(args) = close {
+                adapter.run_close(&args).await
             } else if let Some(args) = move_stop {
                 let may_send = || {
                     #[cfg(not(target_arch = "wasm32"))]

@@ -26,6 +26,11 @@ that `na` action as row-attributed execution observers; each is sealed with only
 own declared rows, and nothing waits for later arrivals. See
 `sdk-rs/venues/hyperliquid/README.md` "Separate commands in one action" (AGT-145).
 
+**More than one trade can be under way (TEAL-1370, `trading/beside.rs`).** Protection passes a write
+without an answer, so `trading.active` is not the only sent job. A callback brings its own job to the
+active place first; ask `jobs()`, `under_way()` or `sent_job` about the others, never `active` alone.
+What may pass, and the limit of four, is in the README under "A write without an answer".
+
 Native modify also requires a fresh opposing BBO or depth quote (at most five seconds
 old, with at most one second of future skew in calibrated venue time) for the rounded
 wire price. Mid/mark eligibility alone does not establish passivity. Missing/stale
@@ -75,10 +80,23 @@ first places a separate reduce-only stop for the filled part and is sent only on
 stop's accepted answer alone, and never resend an unconfirmed one. `CoverFilledPart` places it while the
 entry rests and never puts one back. README "Cancelling a partly filled entry".
 
+A plain cancel answered "never placed, already canceled, or filled" reads the order's final
+`orderStatus` before it ends (TEAL-1262): cancelled resolves, `filled` rejects `ORDER_GONE`
+with a `notSent` row, `triggered` or unread is Unknown. Never turn that answer back into success.
+README "A plain cancel never reports". In tests answer it with `support::answer_final`.
+
 **Reads an order waits on are critical (TEAL-797).** The client-ID lookup that settles a
 lost placement, and an opening amend's approval read, are critical and slot-free. Under many
 accounts' reconciliation debt a normal or bulk read is never admitted. Do not move them back to
 normal or bulk. See the README beside background issuance.
+A whole-stop move's cancel carries no amend sizing deadline and its listing read is a fence read;
+an unsent cancel says the old stop was not cancelled (keeping "may still be open" for NX). README "A whole-position stop moves by placing
+the new one first".
+
+**A chase's fills read is `Settlement` (TEAL-1311):** ahead of routine re-reads, never ahead of the
+critical ones above, and it fails rather than answer from a cut-off list. A fill re-reads only its
+own exchange's orders and owes a full re-read within 60 s; do not drop that one, nothing else
+re-reads the other builder exchanges' orders on a healthy socket. See the README, same place.
 
 A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
 reduce-only is not requested (TEAL-486). See `sdk-rs/venues/hyperliquid/README.md`.

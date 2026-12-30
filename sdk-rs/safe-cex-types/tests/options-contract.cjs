@@ -93,9 +93,10 @@ type HistoricalExtra<T extends { extra?: unknown }> = {
     ? { [E in keyof NonNullable<T['extra']> as E extends PostCutoverExtra ? never : E]: NonNullable<T['extra']>[E] } | undefined
     : T[K];
 };
-type HistoricalOptions = Must<Equal<LegacyExchangeOptions, HistoricalExtra<Omit<ExchangeOptions, 'coinbaseJwtAlgorithm' | 'signingMode' | 'builderFeeExempt' | 'confirmPlacements'>>>>;
+type HistoricalOptions = Must<Equal<LegacyExchangeOptions, HistoricalExtra<Omit<ExchangeOptions, 'coinbaseJwtAlgorithm' | 'signingMode' | 'builderFeeExempt' | 'confirmPlacements' | 'accountId'>>>>;
 type BuilderFeeExemptOptions = Must<Equal<ExchangeOptions['builderFeeExempt'], boolean | undefined>>;
 type ConfirmPlacementsOptions = Must<Equal<ExchangeOptions['confirmPlacements'], boolean | undefined>>;
+type AccountIdOptions = Must<Equal<ExchangeOptions['accountId'], string | undefined>>;
 type PostCutoverExtraIsNew = Must<Equal<NonNullable<ExchangeOptions['extra']>['okxBrokerId'], string | undefined>>;
 type PostCutoverBlofinExtraIsNew = Must<Equal<NonNullable<ExchangeOptions['extra']>['blofinBrokerId'], string | undefined>>;
 type HistoricalAccount = Must<Equal<LegacyExchangeAccount, ExchangeAccount>>;

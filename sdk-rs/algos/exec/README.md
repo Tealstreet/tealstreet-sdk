@@ -48,6 +48,9 @@ refused before any call, as cli-core does (TEAL-1255).
 Successful capture data contains only the native returned IDs, including [].
 The account budget now counts every dispatched call, not just @ slices.
 
+On a Spot market `stop sell` needs a size: Spot has no position to cover, so an
+unsized one is refused before any call, as cli-core does (TEAL-1290).
+
 Inject `ExecFactory::with_algos(account_name, chasers, twap)` with the same
 ChaserBook and cloned TwapFactory registered for direct ops. The account name
 is trusted server configuration. CLI TWAP starts a real shared schedule, fixing
@@ -85,6 +88,10 @@ sequential callers without reqId receive the TS worker's refusal-log fallback.
 a symbol-wide cancel NotSent while its order list is stale, since an empty list there proves
 nothing. Before any close, a nuke then cancels by id the open orders the store shows for that
 target. The refusal stays a named failure, so the nuke never reports the symbol cleared.
+
+**A nuke stops grids with the chases.** The host passes how (`ExecFactory::with_grids`), so exec
+does not depend on the grid crate. Both are stopped before any close, and the answer names them in
+`stoppedGrids`, which is left out when there were none.
 
 **Nuke and close-all on options (TEAL-426, Sam 2026-12-09).** An option is a
 symbol in `AlgoStore::option_symbols` (engine derivative products naming a call

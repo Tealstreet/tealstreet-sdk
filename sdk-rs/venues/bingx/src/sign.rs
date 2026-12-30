@@ -87,6 +87,12 @@ impl Params {
             _ => None,
         }
     }
+    pub(crate) fn number_value(&self, key: &str) -> Option<f64> {
+        match self.0.get(key) {
+            Some(Param::Number(value)) => Some(*value),
+            _ => None,
+        }
+    }
     pub fn new() -> Self {
         Self::default()
     }

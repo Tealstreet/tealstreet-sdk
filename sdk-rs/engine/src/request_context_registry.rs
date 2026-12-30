@@ -1123,6 +1123,14 @@ impl ContextRegistry {
         }
     }
 
+    /// The command goes on under its next entry: this one's retirement leaves its authority.
+    #[cfg(all(feature = "cancel-split", not(target_arch = "wasm32")))]
+    pub(super) fn unbind_authority(&mut self, command: CommandId) {
+        if let Some(bound) = self.authorities.get_mut(&command) {
+            bound.generation = None;
+        }
+    }
+
     /// The authority a command joining an execution keeps there until it retires.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn command_authority(&self, command: CommandId) -> Option<super::CommandAuthority> {
@@ -1443,7 +1451,6 @@ impl ContextRegistry {
     }
 
     /// Undo a release the host proved never left it. An error leaves the release standing.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn withdraw_release(
         &mut self,
         context: &Context,
@@ -2513,17 +2520,36 @@ impl<P> Cx<'_, P> {
         receipt: crate::request_context::PendingPlacement,
         error: VenueError,
     ) -> Result<(), Error> {
+        self.reject_pending(&receipt.context, receipt.attempt, error)
+    }
+
+    /// `reject_pending_placement` for a cancellation: an authoritative read proves the
+    /// order had already filled, so this cancel took no effect (TEAL-1262).
+    pub fn reject_pending_cancel(
+        &mut self,
+        receipt: crate::request_context::PendingCancel,
+        error: VenueError,
+    ) -> Result<(), Error> {
+        self.reject_pending(&receipt.context, receipt.attempt, error)
+    }
+
+    fn reject_pending(
+        &mut self,
+        context: &Context,
+        attempt: RequestId,
+        error: VenueError,
+    ) -> Result<(), Error> {
         let registry = &mut self.io.core.request_contexts;
-        if registry.latest_write(&receipt.context)? != Some(receipt.attempt) {
+        if registry.latest_write(context)? != Some(attempt) {
             return Err(Error::Revoked);
         }
         registry
-            .owner_entry_mut(receipt.context.owner())
+            .owner_entry_mut(context.owner())
             .ok_or(Error::Revoked)?
             .writes
             .as_mut()
             .ok_or(Error::State)?
-            .reject_placement(receipt.attempt, error)
+            .reject_pending(attempt, error)
     }
 
     /// Check normalized native facts before synchronous codec-selected effects.
@@ -3013,10 +3039,12 @@ impl crate::engine::CoreCx<'_> {
         let resendable = fact.resendable();
         let absent = matches!(&fact, crate::classify::WriteFact::Failed { fact, .. }
             if fact.verdict() == crate::classify::Verdict::Satisfied(crate::classify::SatisfiedIntent::Cancel));
+        let nothing_left = matches!(&fact, crate::classify::WriteFact::NothingLeft);
         let result = match fact.into_result() {
             // A placement acknowledgement must name what it placed.
             WriteResult::Accepted { order_ids }
                 if order_ids.is_empty()
+                    && !nothing_left
                     && self.write_intent(context)? == crate::classify::Intent::Place =>
             {
                 WriteResult::Failed(
@@ -3046,8 +3074,9 @@ impl crate::engine::CoreCx<'_> {
         }
     }
 
-    /// A Satisfied(Cancel) answer is success without a store transition: fence
-    /// the command's symbols and ask the venue for exactly one fresh order read.
+    /// A Satisfied(Cancel) answer is success without a store transition: ask the venue
+    /// for exactly one fresh order read. Only a command that also places or amends stays
+    /// blocked until it: a plain cancel leaves no order to duplicate (TEAL-1279).
     fn fence_absent_orders(&mut self, context: &Context) {
         #[cfg(feature = "order-locks")]
         {
@@ -3055,12 +3084,17 @@ impl crate::engine::CoreCx<'_> {
                 Owner::Command { id, .. } => Some(id),
                 _ => None,
             };
-            let scope =
-                command.and_then(|id| self.io.core.order_locks.reconcile_scope(id).flatten());
-            self.io.core.order_locks.fence(scope.as_deref());
+            let plain = command.is_some_and(|id| {
+                self.io.core.request_contexts.owner_intent(id)
+                    == Some(crate::classify::Intent::Cancel)
+            });
+            let locks = &mut self.io.core.order_locks;
+            let scope = command.and_then(|id| locks.reconcile_scope(id).flatten());
             // A held placing scope would make a read now unable to clear the
-            // fence; finish queues it instead.
-            if !command.is_some_and(|id| self.io.core.order_locks.defer_absent(id)) {
+            // mark; finish queues it instead.
+            let deferred = command.is_some_and(|id| locks.defer_absent(id));
+            locks.mark_uncertain(scope.as_deref(), deferred || !plain);
+            if !deferred {
                 self.io.queue_reconcile(scope, self.now);
             }
         }
@@ -4555,6 +4589,26 @@ mod write_tests {
             panic!("an empty placement ACK cannot seal success");
         };
         assert_eq!(error.outcome, Some(Outcome::Unknown));
+
+        // A close that found nothing left places nothing and still succeeds.
+        let (mut io, context) = released(Some(Intent::Place));
+        let mut store = Store::default();
+        let mut cx = Cx {
+            now: 1.,
+            store: &mut store,
+            io: &mut io,
+        };
+        cx.http_write_fact(&context, WriteFact::NothingLeft, None)
+            .unwrap();
+        assert!(!matches!(
+            cx.io.core.request_contexts.seal(
+                7,
+                Some(&delivery(&context, 11)),
+                Some(&context),
+                None
+            ),
+            Seal::Failure(..)
+        ));
 
         // Owners issued outside command dispatch have no trusted intent.
         let (mut io, context) = released(None);

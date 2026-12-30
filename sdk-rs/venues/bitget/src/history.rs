@@ -903,7 +903,7 @@ impl BitgetFutures {
             return;
         }
         let valid = envelope
-            .map_err(|e| e.to_string())
+            .map_err(|_| crate::wire::unreadable(response.status))
             .and_then(Envelope::checked)
             .map(drop)
             .or_else(|error| {

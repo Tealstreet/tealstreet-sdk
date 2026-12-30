@@ -1,5 +1,8 @@
 //! Server-side algos (chaser, TWAP, exec) for one private account: an
 //! `AccountPort` over `AccountHandle`, run on an engine thread's `LocalSet`.
+use safe_cex_algo_grid::StopReason;
+use safe_cex_algo_grid::factory::GridJob;
+use safe_cex_algos::decisions::{Legs, decides_after_answer};
 use safe_cex_algos::projection::{self, Snapshot};
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoStore, Change, CommandFuture, Registry, Scope};
 use safe_cex_chaser::ActiveChaser;
@@ -28,6 +31,8 @@ pub enum AlgoInput {
         /// The socket that sent it, for the order audit line.
         origin: String,
         twap_owner: safe_cex_algo_twap::TwapOwner,
+        /// The account's signing generation as a client's op arrived (`Account::signing_generation`).
+        signing: Option<u64>,
         action: Option<Box<crate::order_actions::NukeReceipt>>,
     },
     /// A hosted `nuke`/`nukePositions`/`nukeOrders` call: exec's nuke, answered
@@ -54,8 +59,15 @@ pub enum AlgoInput {
     /// A router-signed automation dispatch (TEAL-656): placements on this port, or a chase
     /// start reported with its job.
     Automation(Box<crate::automation::Run>),
+    /// One fresh read of the account's positions; the reply says why it failed. A fence drops it.
+    ReadPositions {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// Revoke local scheduling without canceling exchange orders or replaying work.
     RouterFence { stopped: StopNotice },
+    /// The hub's `replay` (§10.4): re-read the venue's fills for a window an
+    /// abnormal end lost, venue time in ms, and send each as a replayed fill.
+    ReplayFills { from_ms: u64, to_ms: u64 },
     /// A client delivered the account's risk policy (TEAL-835, §14), for the resident's Auto SL.
     RiskPolicy(Box<crate::resident_auto_stop::Delivery>),
     /// A registration was held (TEAL-838): the resident re-reads its writer and re-advertises it.
@@ -107,7 +119,7 @@ pub type Broadcast = Box<dyn Fn(Option<String>) -> Holding + Send>;
 /// `activeTWAPs` row names it, so the page can dedupe the notice exactly.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AlgoRef {
-    /// `"chase"` or `"twap"`.
+    /// `"chase"`, `"twap"` or `"grid"`.
     pub kind: &'static str,
     pub id: String,
 }
@@ -180,12 +192,15 @@ pub struct Running {
     pub(crate) algo_snapshots: Mutex<crate::live_algo::Activities>,
     chases: AtomicUsize,
     twaps: AtomicUsize,
+    grids: Mutex<Vec<GridJob>>,
+    /// Why the account is going, for the grids it pauses.
+    grid_stop: OnceLock<crate::accounts::Disposal>,
     /// Bumped whenever an account's count falls, so drained sockets recheck.
     ended: Arc<tokio::sync::watch::Sender<u64>>,
     user: OnceLock<Arc<crate::user_drain::User>>,
     work: Mutex<(Vec<crate::user_drain::Job>, usize)>,
-    /// Automations with an order handed off and no answer to their route yet (`AutomationSent`).
-    automations: AtomicUsize,
+    /// Server-run orders, edits and cancels handed off and not yet answered (`OrderSent`).
+    orders_sent: AtomicUsize,
     lease: OnceLock<crate::router_lease::Permit>,
     lease_parked: AtomicBool,
     restores: OnceLock<crate::interruption::RestoreGuard>,
@@ -206,6 +221,8 @@ pub struct Running {
     resident_signer: OnceLock<ResidentSigner>,
     /// The resident's send authority (TEAL-872) for that write, ended by a change of signer.
     resident_authority: OnceLock<ResidentAuthority>,
+    /// `Account::signing_generation`, for the ops that must not outlive a change of signer.
+    signing_generation: OnceLock<SigningGeneration>,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
 }
@@ -218,16 +235,21 @@ pub(crate) type ResidentSigner =
 pub(crate) type ResidentAuthority =
     Arc<dyn Fn() -> Option<safe_cex_engine::CommandAuthority> + Send + Sync>;
 
+/// `Account::signing_generation` for one account, without keeping its signer alive.
+pub(crate) type SigningGeneration = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
 impl Running {
     pub fn new(ended: Arc<tokio::sync::watch::Sender<u64>>) -> Self {
         Self {
             algo_snapshots: Mutex::default(),
             chases: AtomicUsize::new(0),
             twaps: AtomicUsize::new(0),
+            grids: Mutex::default(),
+            grid_stop: OnceLock::new(),
             ended,
             user: OnceLock::new(),
             work: Mutex::default(),
-            automations: AtomicUsize::new(0),
+            orders_sent: AtomicUsize::new(0),
             lease: OnceLock::new(),
             lease_parked: AtomicBool::new(false),
             restores: OnceLock::new(),
@@ -240,6 +262,7 @@ impl Running {
             risk_transit: Arc::new(()),
             resident_signer: OnceLock::new(),
             resident_authority: OnceLock::new(),
+            signing_generation: OnceLock::new(),
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
         }
@@ -267,6 +290,18 @@ impl Running {
     /// Whether a delivery waits for the resident, which writes nothing until it has applied it.
     pub(crate) fn risk_policy_in_transit(&self) -> bool {
         Arc::strong_count(&self.risk_transit) > 1
+    }
+
+    pub(crate) fn set_signing_generation(&self, generation: SigningGeneration) {
+        let _ = self.signing_generation.set(generation);
+    }
+
+    /// Why a grid op that waited is refused: it was meant for the account as it signed when it
+    /// arrived. A stop only ever ends a grid, so it still counts.
+    fn outlived(&self, op: &str, signing: Option<u64>) -> Option<&'static str> {
+        let now = self.signing_generation.get().and_then(|now| now());
+        (op.starts_with("grid:") && op != "grid:stop" && signing.is_some() && now != signing)
+            .then_some("Your account changed how it signs while this waited, so nothing was done. Send it again.")
     }
 
     pub(crate) fn set_resident_signer(&self, hold: ResidentSigner, authority: ResidentAuthority) {
@@ -401,7 +436,62 @@ impl Running {
     }
 
     pub fn any(&self) -> bool {
-        self.counts() != (0, 0)
+        self.counts() != (0, 0) || self.busy_grids() > 0
+    }
+
+    /// Grids still trading or waiting for an order. A paused one waits for its user.
+    fn busy_grids(&self) -> usize {
+        busy(&self.grids.lock().unwrap())
+    }
+
+    pub(crate) fn refresh_grids(&self, jobs: Vec<GridJob>) {
+        let now = busy(&jobs);
+        let before = std::mem::replace(&mut *self.grids.lock().unwrap(), jobs);
+        if now < busy(&before) {
+            self.ended
+                .send_modify(|ended| *ended = ended.wrapping_add(1));
+        }
+    }
+
+    pub(crate) fn mark_disposal(&self, disposal: crate::accounts::Disposal) {
+        let _ = self.grid_stop.set(disposal);
+    }
+
+    /// Why a stop of this account pauses its grids. The operator's and the user's own changes
+    /// (settings, removal, leaving DELEGATED) all count as a restart (contract, section 9).
+    fn grid_stop_reason(&self) -> StopReason {
+        use crate::accounts::Disposal;
+        match self.grid_stop.get() {
+            Some(Disposal::NoClient48h) => StopReason::NoClient48h,
+            Some(Disposal::ProxyTokenExpired) => StopReason::ProxyTokenExpired,
+            Some(Disposal::Moving) => StopReason::OwnerMoved,
+            _ => StopReason::ServerRestart,
+        }
+    }
+
+    /// Whether the server signs for this account now. The account can change that in place, so
+    /// how it was built (`page_signs`) counts only where no signer was attached.
+    fn server_signs(&self, page_signs: bool) -> bool {
+        match self.resident_authority.get() {
+            Some(authority) => authority().is_some(),
+            None => !page_signs,
+        }
+    }
+
+    /// Set while every grid must be paused: this user or the box drains, or the account went
+    /// back to its browser's signature (contract, section 9).
+    fn grid_drain(&self, page_signs: bool) -> Option<StopReason> {
+        if !self.server_signs(page_signs) {
+            return Some(StopReason::ServerRestart);
+        }
+        let user = self.user.get()?;
+        user.admit().is_err().then(|| {
+            if user.box_draining() {
+                StopReason::ServerRestart
+            } else {
+                StopReason::OwnerMoved
+            }
+        })
     }
 
     pub(crate) fn attach(&self, user: Arc<crate::user_drain::User>) {
@@ -409,8 +499,16 @@ impl Running {
     }
 
     pub(crate) fn jobs(&self) -> (Vec<crate::user_drain::Job>, usize) {
-        let (jobs, pending) = self.work.lock().unwrap().clone();
-        (jobs, pending + self.automations.load(Ordering::Acquire))
+        let (mut jobs, mut pending) = self.work.lock().unwrap().clone();
+        for grid in &*self.grids.lock().unwrap() {
+            pending += usize::from(grid.paused && grid.settling);
+            jobs.push(crate::user_drain::Job {
+                kind: "grid",
+                id: grid.id.clone(),
+                parked: grid.paused,
+            });
+        }
+        (jobs, pending + self.orders_sent.load(Ordering::Acquire))
     }
 
     /// Whether this user or the box is draining, so no new order or job may start.
@@ -418,10 +516,22 @@ impl Running {
         self.user.get().is_some_and(|user| user.admit().is_err())
     }
 
-    /// Waits until every automation order already handed off is answered.
-    async fn automations_settled(&self) {
+    /// Whether a server-run order, edit or cancel is out and not yet answered.
+    pub(crate) fn has_sent_orders(&self) -> bool {
+        self.orders_sent.load(Ordering::Acquire) > 0
+    }
+
+    #[cfg(all(test, feature = "delegated-order-frames"))]
+    pub(crate) fn hold_jobs_for_test(
+        &self,
+    ) -> std::sync::MutexGuard<'_, (Vec<crate::user_drain::Job>, usize)> {
+        self.work.lock().unwrap()
+    }
+
+    /// Waits until every server-run order already handed off is answered.
+    async fn sent_orders_settled(&self) {
         let mut ended = self.ended.subscribe();
-        while self.automations.load(Ordering::Acquire) > 0 {
+        while self.has_sent_orders() {
             if ended.changed().await.is_err() {
                 return;
             }
@@ -461,6 +571,11 @@ impl Running {
                 .send_modify(|ended| *ended = ended.wrapping_add(1));
         }
     }
+}
+
+fn busy(grids: &[GridJob]) -> usize {
+    let busy = |grid: &&GridJob| !grid.paused || grid.settling;
+    grids.iter().filter(busy).count()
 }
 
 impl Default for Running {
@@ -969,7 +1084,7 @@ const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 const _: () =
     assert!((safe_cex_algo_twap::CANCEL_BOUND_MS as u128) < SHUTDOWN_DEADLINE.as_millis());
 
-pub const OPS: [&str; 12] = [
+pub const OPS: [&str; 19] = [
     "chaser:start",
     "chaser:amend",
     "chaser:terminate",
@@ -982,7 +1097,25 @@ pub const OPS: [&str; 12] = [
     "twap:stop",
     "twap:state",
     "exec",
+    "grid:plan",
+    "grid:state",
+    "grid:start",
+    "grid:update",
+    "grid:pause",
+    "grid:resume",
+    "grid:stop",
 ];
+
+/// Whether clients may use grids. Off until the typed actions and the app are out: turning it on
+/// is the step that opens grids to users.
+const GRIDS_OPEN: bool = false;
+
+/// Why a grid op from a client is refused on arrival. It is asked before the op is queued, as an
+/// account can change its signing mode while one waits. A stop only ever ends a grid.
+pub(crate) fn grids_closed(op: &str) -> Option<&'static str> {
+    (!GRIDS_OPEN && op.starts_with("grid:") && op != "grid:stop")
+        .then_some("Grids aren’t available yet")
+}
 
 pub(crate) struct Port {
     handle: AccountHandle,
@@ -997,6 +1130,8 @@ pub(crate) struct Port {
     /// Commands whose pre-dispatch refusal settles them `NotSent`: Resident Auto SL writes (which
     /// also retain native write evidence) and the host's own venue reads (`venue_answer`).
     resident_commands: RefCell<std::collections::HashSet<CommandId>>,
+    /// The history reads awaiting an answer, each with the gap its answer has, if any.
+    history_gaps: RefCell<HashMap<CommandId, Option<crate::event_link::replay::Gap>>>,
     /// The resident Auto SL's inputs, where the account runs one.
     resident: std::cell::OnceCell<mpsc::UnboundedSender<crate::resident_auto_stop::Input>>,
     name: String,
@@ -1019,8 +1154,13 @@ pub(crate) struct Port {
     dispatched_authorities: RefCell<Vec<safe_cex_engine::CommandAuthority>>,
     /// The algos' own orders a stop has yet to see cancelled.
     own_orders: stop::OwnOrders,
+    grid_log: grids::GridLog,
+    /// What the venue has decided on recent orders, for a placement that waits for it.
+    decisions: Rc<safe_cex_algos::decisions::Decisions>,
 }
 
+#[path = "algo_grids.rs"]
+mod grids;
 #[path = "algo_stop.rs"]
 mod stop;
 pub(crate) use stop::LeavingPage;
@@ -1164,6 +1304,9 @@ impl AccountPort for Port {
         if let Some(tap) = &self.tap {
             tap.observe(op, &data);
         }
+        if op.starts_with("grid:") {
+            self.grid_log.observe(&self.who, op, &data);
+        }
         drop_superseded(&mut self.unheard.borrow_mut(), op, &data);
         if op == "error" {
             self.errors.set(self.errors.get() + 1);
@@ -1189,20 +1332,20 @@ impl AccountPort for Port {
     }
 }
 
-/// Counts an automation as pending work from its first order's hand-off until its route is
-/// answered, so a drain waits for it.
-struct AutomationSent(Arc<Running>);
+/// Counts a server-run order, edit or cancel as pending work from its hand-off until its caller
+/// is answered, so a drain waits for it.
+pub(crate) struct OrderSent(Arc<Running>);
 
-impl AutomationSent {
-    fn new(running: &Arc<Running>) -> Self {
-        running.automations.fetch_add(1, Ordering::AcqRel);
+impl OrderSent {
+    pub(crate) fn new(running: &Arc<Running>) -> Self {
+        running.orders_sent.fetch_add(1, Ordering::AcqRel);
         Self(running.clone())
     }
 }
 
-impl Drop for AutomationSent {
+impl Drop for OrderSent {
     fn drop(&mut self) {
-        self.0.automations.fetch_sub(1, Ordering::AcqRel);
+        self.0.orders_sent.fetch_sub(1, Ordering::AcqRel);
         self.0
             .ended
             .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -1221,7 +1364,7 @@ fn not_started(deadline_ms: u64) -> crate::automation::Reason {
 /// `automation::Run`'s send gates, carried to its order legs.
 struct AutomationGates {
     deadline_ms: u64,
-    may_start: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    may_start: crate::automation::MayStart,
     authority: Option<safe_cex_engine::CommandAuthority>,
     started: Arc<AtomicBool>,
     running: Arc<Running>,
@@ -1232,6 +1375,10 @@ struct AutomationGates {
 /// An automation's placements (TEAL-656), each through the socket's own translator, typed
 /// command and receipt builder. A `close longs` runs every leg under the one intent, so only a
 /// single order carries the intent as its caller ID.
+///
+/// The orders do not depend on each other (a bracket's legs travel inside its one order), so each
+/// goes out after the last one's answer and all wait for the venue's decisions together. An order
+/// that needs an earlier one accepted must wait for that one's decision first; none does today.
 async fn run_automation_orders(
     port: Rc<Port>,
     venue: String,
@@ -1252,17 +1399,19 @@ async fn run_automation_orders(
     let mut pending = None;
     let single = orders.len() == 1;
     let intent = Value::String(intent_id.clone());
-    let mut receipts = Vec::with_capacity(orders.len());
+    // One per order: what was handed off, or the receipt of an order that was not.
+    let mut outcomes: Vec<Result<SentOrder, Value>> = Vec::with_capacity(orders.len());
+    let mut answers = Vec::with_capacity(orders.len());
     for mut order in orders {
         let not_sent =
             |message: &str| Err(serde_json::json!({"message": message, "outcome": "notSent"}));
         let Some(params) = order.as_object_mut() else {
-            receipts.push(crate::session::delegated_intent_receipt(
+            outcomes.push(Err(crate::session::delegated_intent_receipt(
                 &intent,
                 None,
                 0,
                 not_sent("not sent: invalid order"),
-            ));
+            )));
             continue;
         };
         let client_id = (single
@@ -1299,12 +1448,12 @@ async fn run_automation_orders(
         let mut command = match command {
             Ok(command) => command,
             Err(message) => {
-                receipts.push(crate::session::delegated_intent_receipt(
+                outcomes.push(Err(crate::session::delegated_intent_receipt(
                     &intent,
                     None,
                     0,
                     not_sent(&message),
-                ));
+                )));
                 continue;
             }
         };
@@ -1315,44 +1464,46 @@ async fn run_automation_orders(
         port.resident_commands.borrow_mut().insert(id);
         let _unmark = Unmark(Rc::downgrade(&port), id);
         let Ok(typed) = safe_cex_engine::command::decode_command(&command.to_string()) else {
-            receipts.push(crate::session::delegated_intent_receipt(
+            outcomes.push(Err(crate::session::delegated_intent_receipt(
                 &intent,
                 None,
                 0,
                 not_sent("not sent: invalid order"),
-            ));
+            )));
             continue;
         };
+        let placed = Legs::of(&typed);
         // Every check and the hand-off run under one admission.
         // A leg starting past the envelope's life, or once the resident key stopped signing,
-        // is not sent; earlier legs keep their outcome.
+        // is not sent; earlier legs keep their outcome. The key is held until the answer.
         let sent = {
             let admission = running.user.get().map(|user| user.admit());
             if matches!(admission, Some(Err(_))) {
                 Err(crate::automation::Reason::Draining)
-            } else if !may_start() {
-                Err(not_started(deadline_ms))
-            } else {
+            } else if let Some(key) = may_start() {
                 started.store(true, Ordering::Release);
-                pending.get_or_insert_with(|| AutomationSent::new(&running));
-                Ok(port.dispatch(
+                pending.get_or_insert_with(|| OrderSent::new(&running));
+                let sent = port.hand_off(
                     typed,
                     false,
                     authority.clone(),
                     None,
                     AUTOMATION_ORIGIN,
                     audit.clone(),
-                ))
+                );
+                Ok((sent, key))
+            } else {
+                Err(not_started(deadline_ms))
             }
         };
-        let sent = match sent {
+        let ((sent, audit), key) = match sent {
             Ok(sent) => sent,
             Err(reason) => {
-                if receipts.is_empty() {
+                if outcomes.is_empty() {
                     let _ = reply.send(crate::automation::RunResult::Refused(reason));
                     return;
                 }
-                receipts.push(crate::session::delegated_intent_receipt(
+                outcomes.push(Err(crate::session::delegated_intent_receipt(
                     &intent,
                     None,
                     0,
@@ -1363,11 +1514,33 @@ async fn run_automation_orders(
                         crate::automation::Reason::Expired => "not sent: the automation expired",
                         _ => "not sent: the account is no longer Delegated",
                     }),
-                ));
+                )));
                 continue;
             }
         };
-        let answer = match sent.await {
+        answers.push((sent.await, placed));
+        drop(key);
+        outcomes.push(Ok(SentOrder {
+            client_id,
+            legs,
+            audit,
+        }));
+    }
+    let mut answers = port.all_decided(answers).await.into_iter();
+    let mut receipts = Vec::with_capacity(outcomes.len());
+    for outcome in outcomes {
+        let order = match outcome {
+            Ok(order) => order,
+            Err(receipt) => {
+                receipts.push(receipt);
+                continue;
+            }
+        };
+        let result = answers.next().expect("one answer for each order sent");
+        if let Some(audit) = order.audit {
+            audit.settled(crate::audit::venue_result(&result));
+        }
+        let answer = match result {
             Ok(text) => serde_json::from_str(&text).map_err(|_| {
                 serde_json::json!({"message": "We couldn’t confirm this order. It may still be open. Check your open orders before trying again.", "outcome": "unknown"})
             }),
@@ -1376,12 +1549,19 @@ async fn run_automation_orders(
         };
         receipts.push(crate::session::delegated_intent_receipt(
             &intent,
-            client_id.as_deref(),
-            legs,
+            order.client_id.as_deref(),
+            order.legs,
             answer,
         ));
     }
     let _ = reply.send(crate::automation::RunResult::Orders(receipts));
+}
+
+/// An automation's order handed to the account, for its receipt and audit line.
+struct SentOrder {
+    client_id: Option<String>,
+    legs: usize,
+    audit: Option<AuditLine>,
 }
 
 #[cfg(test)]
@@ -1397,6 +1577,7 @@ impl Port {
             next: Cell::new(0),
             pending: RefCell::default(),
             resident_commands: RefCell::default(),
+            history_gaps: RefCell::default(),
             resident: Default::default(),
             name: "main".into(),
             who: crate::audit::Who {
@@ -1415,6 +1596,8 @@ impl Port {
             tap: None,
             dispatched_authorities: RefCell::default(),
             own_orders: stop::OwnOrders::default(),
+            grid_log: grids::GridLog::default(),
+            decisions: Default::default(),
         }
     }
 
@@ -1451,19 +1634,21 @@ impl Port {
         fence: Option<safe_cex_native::CommandFence>,
     ) -> CommandFuture {
         let extra = serde_json::Map::new();
-        self.dispatch(
+        let (answer, audit) = self.hand_off(
             command,
             keep_partial_effects,
             authority,
             fence,
             ALGO_ORIGIN,
             extra,
-        )
+        );
+        audited(answer, audit)
     }
 
-    /// `dispatch_command` whose audit line names `origin` and carries `extra` beside the
-    /// command's own fields (an automation's trigger, input and market, TEAL-656).
-    fn dispatch(
+    /// Hands `command` to the account. Its audit line names `origin` and carries `extra` beside
+    /// the command's own fields (an automation's trigger, input and market, TEAL-656); the caller
+    /// writes it with the final result, which on some venues comes after the answer.
+    fn hand_off(
         &self,
         command: Command,
         keep_partial_effects: bool,
@@ -1471,15 +1656,16 @@ impl Port {
         fence: Option<safe_cex_native::CommandFence>,
         origin: &'static str,
         extra: serde_json::Map<String, Value>,
-    ) -> CommandFuture {
+    ) -> (CommandFuture, Option<AuditLine>) {
         if !self.running.io_allowed() {
-            return Box::pin(async {
+            let refused: CommandFuture = Box::pin(async {
                 Err(
                     VenueError::new("The server connection expired; no new orders were sent")
                         .kind(ErrorKind::VenueUnavailable)
                         .outcome(Outcome::NotSent),
                 )
             });
+            return (refused, None);
         }
         if let Command::PlaceOrders { orders, .. } = &command {
             self.placed
@@ -1491,7 +1677,7 @@ impl Port {
                 who: self.who.clone(),
                 origin,
                 fields,
-                write: |line| println!("{line}"),
+                write: crate::audit::write,
             }
         });
         // the resident's own writes carry an authority and are its own; an automation's are not
@@ -1546,7 +1732,7 @@ impl Port {
         if !sent && let Some(id) = id {
             self.pending.borrow_mut().remove(&id);
         }
-        Box::pin(async move {
+        let answer: CommandFuture = Box::pin(async move {
             let result = if !sent {
                 let mut error = VenueError::new("account is busy; command not sent");
                 error.outcome = Some(Outcome::NotSent);
@@ -1569,12 +1755,21 @@ impl Port {
                     Err(_) => {}
                 }
             }
-            if let Some(audit) = audit {
-                audit.settled(crate::audit::venue_result(&result));
-            }
             result
-        })
+        });
+        (answer, audit)
     }
+}
+
+/// `sent`, whose audit line records what it came to.
+fn audited(sent: CommandFuture, audit: Option<AuditLine>) -> CommandFuture {
+    Box::pin(async move {
+        let result = sent.await;
+        if let Some(audit) = audit {
+            audit.settled(crate::audit::venue_result(&result));
+        }
+        result
+    })
 }
 
 /// Removes restore rows the release stopped; returns their ids.
@@ -1911,7 +2106,59 @@ impl Port {
         change
     }
 
+    /// `sent`, a placement, once this venue has taken or refused its orders (TEAL-1287).
+    fn once_decided(&self, sent: CommandFuture, legs: Legs) -> CommandFuture {
+        if !decides_after_answer(&self.who.venue) {
+            return sent;
+        }
+        let decisions = self.decisions.clone();
+        Box::pin(async move { decisions.decided(sent, legs).await })
+    }
+
+    /// `answers` in order, once this venue has decided the orders of each. They share one wait.
+    async fn all_decided(
+        &self,
+        answers: Vec<(Result<String, VenueError>, Legs)>,
+    ) -> Vec<Result<String, VenueError>> {
+        if !decides_after_answer(&self.who.venue) {
+            return answers.into_iter().map(|(answer, _)| answer).collect();
+        }
+        let waits = answers
+            .into_iter()
+            .map(|(answer, legs)| self.decisions.confirm(answer, legs));
+        futures_util::future::join_all(waits).await
+    }
+
+    /// Notes a batch's fills before its notices, so a refusal in it knows that part had filled.
+    fn hear_fills(&self, fills: &[Fill]) {
+        if decides_after_answer(&self.who.venue) {
+            self.decisions
+                .note_fills(fills.iter().map(|fill| fill.order_id.as_str()));
+        }
+    }
+
     fn settle(&self, notice: &Value) {
+        // The engine tells a partial history read's gap just before the `done` with its rows.
+        if notice["type"] == "event" && notice["code"] == "history.incomplete" {
+            let owner =
+                crate::session::history_completeness::command_owner(&notice["fields"]["command"]);
+            if let Some(id) = owner
+                && let Some(gap) = self.history_gaps.borrow_mut().get_mut(&id)
+            {
+                *gap = Some(crate::event_link::replay::Gap::from_fields(
+                    &notice["fields"],
+                ));
+            }
+            return;
+        }
+        if notice["type"] == "event" && decides_after_answer(&self.who.venue) {
+            self.decisions.note(
+                notice["code"].as_str().unwrap_or(""),
+                notice["message"].as_str().unwrap_or(""),
+                |field| event_field(notice, field),
+            );
+            return;
+        }
         let Some(id) = notice["command"]
             .as_u64()
             .and_then(|id| u32::try_from(id).ok())
@@ -1940,6 +2187,15 @@ impl Port {
         };
         self.resident_commands.borrow_mut().remove(&id);
         let _ = waiter.sender.send(settled);
+    }
+}
+
+/// An engine event's field as text.
+pub(crate) fn event_field(notice: &Value, field: &str) -> Option<String> {
+    match notice["fields"].get(field)? {
+        Value::Null => None,
+        Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
     }
 }
 
@@ -2174,20 +2430,32 @@ async fn venue_read(port: &Port, action: VenueAction) -> Option<Value> {
     venue_answer(port, action, None).await.ok().flatten()
 }
 
-/// Marked so a refusal before dispatch settles it `NotSent` at once, and bounded past the
-/// engine's own command wait, so a lost answer cannot hold the caller (or its signer hold) forever.
 async fn venue_answer(
     port: &Port,
     action: VenueAction,
     authority: Option<safe_cex_engine::CommandAuthority>,
 ) -> Result<Option<Value>, VenueError> {
     let id = port.next_command_id();
-    port.resident_commands.borrow_mut().insert(id);
-    let _mark = ReadMark(port, id);
     let command = Command::Venue {
         command: id,
         action,
     };
+    let reply = bounded_read(port, id, command, authority).await?;
+    Ok(serde_json::from_str::<Value>(&reply)
+        .ok()
+        .filter(|value| !value.is_null()))
+}
+
+/// Marked so a refusal before dispatch settles it `NotSent` at once, and bounded past the
+/// engine's own command wait, so a lost answer cannot hold the caller (or its signer hold) forever.
+async fn bounded_read(
+    port: &Port,
+    id: CommandId,
+    command: Command,
+    authority: Option<safe_cex_engine::CommandAuthority>,
+) -> Result<String, VenueError> {
+    port.resident_commands.borrow_mut().insert(id);
+    let _mark = ReadMark(port, id);
     let command = match authority {
         Some(authority) => port.command_with_authority(command, authority),
         None => port.command(command),
@@ -2197,16 +2465,14 @@ async fn venue_answer(
         port.pending.borrow_mut().remove(&id);
         return Err(VenueError::new("the venue read was not answered").outcome(Outcome::Unknown));
     };
-    Ok(serde_json::from_str::<Value>(&reply?)
-        .ok()
-        .filter(|value| !value.is_null()))
+    reply
 }
 
 /// The engine answers every command it accepted within its own wait; this is only the backstop.
 const VENUE_READ_LIMIT: Duration =
     Duration::from_millis(safe_cex_engine::DEFAULT_COMMAND_WAIT_MS as u64 + 10_000);
 
-/// Unmarks a venue read once it is over, so its id never stays marked for a later command.
+/// Unmarks a read once it is over, so its id never stays marked for a later command.
 struct ReadMark<'a>(&'a Port, CommandId);
 
 impl Drop for ReadMark<'_> {
@@ -2279,6 +2545,85 @@ async fn ensure_referrer(port: Rc<Port>) {
 /// Logged once when every ask answered `pending`; names no account, address or key.
 const REFERRER_GAVE_UP: &str =
     "Hyperliquid referral code not set: the account was never quiet long enough to send it";
+
+/// How long after a partial read its gap is read again, once.
+const REPLAY_AGAIN_AFTER: Duration = Duration::from_secs(60);
+
+/// §10.4: the window's fills, through the same typed read as `fetchHistoricalFills` and under
+/// the account's venue budget. A gap a later read may fill is read once more; what a read
+/// could not cover is always logged, never replayed as if it were the whole window.
+async fn replay_fills(port: Rc<Port>, tap: Rc<crate::algo_notify::Tap>, from_ms: u64, to_ms: u64) {
+    use crate::event_link::replay::{MAX_REPLAYED_FILLS, Sent};
+    let mut sent = Sent::default();
+    let Some(gap) = replay_window(&port, &tap, &mut sent, from_ms, to_ms).await else {
+        return;
+    };
+    if !gap.may_fill || sent.len() >= MAX_REPLAYED_FILLS {
+        return;
+    }
+    tokio::time::sleep(REPLAY_AGAIN_AFTER).await;
+    replay_window(&port, &tap, &mut sent, from_ms, to_ms).await;
+}
+
+/// One read of the window: sends the fills not in `sent` yet and returns the gap it left.
+async fn replay_window(
+    port: &Port,
+    tap: &crate::algo_notify::Tap,
+    sent: &mut crate::event_link::replay::Sent,
+    from_ms: u64,
+    to_ms: u64,
+) -> Option<crate::event_link::replay::Gap> {
+    use crate::event_link::replay;
+    let (result, gap) = match history_answer(port, |id| replay::query(id, from_ms, to_ms)).await {
+        Ok(answer) => answer,
+        Err(error) => {
+            crate::state::Log::warn(&format!("fill replay read failed: {}", error.message));
+            return None;
+        }
+    };
+    let Ok(fills) = replay::parse(&result, from_ms, to_ms) else {
+        crate::state::Log::warn("fill replay: unreadable fills result");
+        return None;
+    };
+    if let Some(gap) = &gap {
+        crate::state::Log::warn(&format!(
+            "fill replay read only part of its window ({}): {} fills read",
+            gap.reason,
+            fills.len()
+        ));
+    }
+    let (fills, dropped) = sent.admit(fills);
+    if dropped > 0 {
+        crate::state::Log::warn(&format!(
+            "fill replay kept the first {} fills, dropped {dropped}",
+            sent.len()
+        ));
+    }
+    tap.replay_fills(fills);
+    gap
+}
+
+/// A history read's rows and, where they are not the whole range, the gap the engine told.
+async fn history_answer(
+    port: &Port,
+    query: impl FnOnce(CommandId) -> Command,
+) -> Result<(String, Option<crate::event_link::replay::Gap>), VenueError> {
+    let id = port.next_command_id();
+    port.history_gaps.borrow_mut().insert(id, None);
+    let _watch = GapWatch(port, id);
+    let result = bounded_read(port, id, query(id), None).await?;
+    let gap = port.history_gaps.borrow_mut().remove(&id).flatten();
+    Ok((result, gap))
+}
+
+/// Stops recording a history read's gap once the read is over, however it ended.
+struct GapWatch<'a>(&'a Port, CommandId);
+
+impl Drop for GapWatch<'_> {
+    fn drop(&mut self) {
+        self.0.history_gaps.borrow_mut().remove(&self.1);
+    }
+}
 
 /// Engine cache reads (Bybit's last wallet poll, Lighter's last limits read): no
 /// venue request, so no egress weight. Still skipped while no live socket holds
@@ -2401,6 +2746,7 @@ pub(crate) async fn run_with_identity(
         next: Cell::new(0),
         pending: RefCell::default(),
         resident_commands: RefCell::default(),
+        history_gaps: RefCell::default(),
         resident: Default::default(),
         name: name.clone(),
         who: who.clone(),
@@ -2416,6 +2762,8 @@ pub(crate) async fn run_with_identity(
         #[cfg(test)]
         dispatched_authorities: RefCell::default(),
         own_orders: stop::OwnOrders::default(),
+        grid_log: grids::GridLog::default(),
+        decisions: Default::default(),
     });
     let scope = Scope::new();
     let cx = AlgoCx::new(port.clone(), scope.clone());
@@ -2476,7 +2824,15 @@ pub(crate) async fn run_with_identity(
     // Exec's chase/TWAP handoff shares this account's book and TWAP schedule,
     // under the server's trusted account name, never one from the payload.
     // A nuke ends with the venue's cancel-all, scoped as hosted `cancelAllOrders`.
-    let sweep_handle = handle.clone();
+    let grids = grids::Grids::new(
+        port.clone(),
+        tapped(tealstreet_events::v1::AlgoType::Grid),
+        book.clone(),
+        twap.clone(),
+        // Checked at startup; a value that cannot be read never lets a grid start.
+        crate::config::grid_starts_from_env().unwrap_or(false),
+    );
+    let (sweep_handle, nuked_grids) = (handle.clone(), grids.clone());
     let exec = Rc::new(
         safe_cex_exec::native::ExecFactory::with_algos(name.clone(), book.clone(), (*twap).clone())
             .with_cancel_all(Rc::new(move || {
@@ -2484,22 +2840,41 @@ pub(crate) async fn run_with_identity(
                 use safe_cex_exec::native::CancelAllScope;
                 match sweep_handle.capabilities().cancel_all {
                     CancelAll::Native => CancelAllScope::Native,
+                    CancelAll::EachOpenSymbol | CancelAll::EachPlacedSymbol
+                        if placed.incomplete() =>
+                    {
+                        CancelAllScope::SomeSymbols(placed.symbols())
+                    }
                     CancelAll::EachOpenSymbol | CancelAll::EachPlacedSymbol => {
                         CancelAllScope::Symbols(placed.symbols())
                     }
                 }
+            }))
+            .with_grids(Rc::new(move |cleanup| {
+                let grids = nuked_grids.clone();
+                Box::pin(async move { grids.stop_for_nuke(&cleanup).await })
             })),
     );
     let registry = Registry::new(vec![
         Box::new(chasers),
         Box::new(twap.clone()),
         Box::new(exec.clone()),
+        Box::new(grids.factory.clone()),
     ]);
+    let refresh_running = || {
+        running.refresh(
+            &book.active_chasers(),
+            &twap.active_twaps(&name),
+            exec.pending_operations() + twap.pending_placements(),
+        );
+        running.refresh_grids(grids.factory.jobs());
+    };
     // On its own task, since `feed.next()` must not be cancelled by a timer. Stopped
     // chases count until their cleanup ends: it may still need a signature.
     {
         let (book, twap, exec, name) = (book.clone(), twap.clone(), exec.clone(), name.clone());
-        let (running, tap) = (running.clone(), tap.clone());
+        let (running, tap, grids) = (running.clone(), tap.clone(), grids.clone());
+        let page_signs = port.page_signs;
         cx.spawn(async move {
             let mut every = tokio::time::interval(RECOUNT_EVERY);
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2511,9 +2886,15 @@ pub(crate) async fn run_with_identity(
                     &twaps,
                     exec.pending_operations() + twap.pending_placements(),
                 );
+                grids.follow_drain(running.grid_drain(page_signs));
+                // A grid can pause or end by its own clock, with no feed change to carry it.
+                grids.publish();
+                running.refresh_grids(grids.factory.jobs());
                 // Starts the resident's epoch, and lists its jobs on every change (§7).
                 if let Some(tap) = &tap {
-                    tap.list(crate::algo_notify::epoch_jobs(&chasers, &twaps));
+                    let mut jobs = crate::algo_notify::epoch_jobs(&chasers, &twaps);
+                    jobs.extend(crate::algo_notify::grid_jobs(&grids.factory.jobs()));
+                    tap.list(jobs);
                 }
             }
         });
@@ -2525,6 +2906,9 @@ pub(crate) async fn run_with_identity(
         let (tx, rx) = mpsc::unbounded_channel();
         let (held, reach, last_word) = (port.clone(), port.clone(), port.clone());
         let sockets = handle.clone();
+        let cover = risk_events
+            .as_ref()
+            .map(|notify| notify.cover_teller(&who.user));
         let resident = crate::resident_auto_stop::Resident::new(
             port.clone(),
             &name,
@@ -2568,7 +2952,8 @@ pub(crate) async fn run_with_identity(
                     }
                 })
             },
-        );
+        )
+        .telling(cover);
         let _ = port.resident.set(tx.clone());
         let account = name.clone();
         cx.spawn(async move {
@@ -2637,6 +3022,7 @@ pub(crate) async fn run_with_identity(
             }
         }
         handle.store_algos(&book.active_chasers(), &twap.active_twaps(&name));
+        grids.publish();
     };
     let capabilities = handle.capabilities();
     if capabilities.balance_info || capabilities.account_tier {
@@ -2657,6 +3043,7 @@ pub(crate) async fn run_with_identity(
         tokio::select! {
             batch = feed.next() => {
                 let Some(batch) = batch else { break None };
+                port.hear_fills(&batch.fills);
                 for notice in &batch.notices {
                     port.settle(notice);
                 }
@@ -2692,9 +3079,23 @@ pub(crate) async fn run_with_identity(
                     } else { None };
                     let _ = reply.send(answer);
                 }
+                Some(AlgoInput::ReplayFills { from_ms, to_ms }) => {
+                    let readable = crate::event_link::replay::replays(&who.venue)
+                        && port.capabilities().fill_history;
+                    match &tap {
+                        // A draining account still reads: a replay starts no order or job.
+                        Some(tap) if readable && running.io_allowed() => {
+                            cx.spawn(replay_fills(port.clone(), tap.clone(), from_ms, to_ms));
+                        }
+                        _ => crate::state::Log::info(&format!("{name}: fill replay skipped: venue history unreadable or account stopping")),
+                    }
+                }
                 Some(AlgoInput::RouterFence { stopped }) => {
                     // What the fence stops or pauses, read before it acts (§7).
-                    let listed = crate::algo_notify::epoch_jobs(&book.active_chasers(), &twap.active_twaps(&name));
+                    let mut listed = crate::algo_notify::epoch_jobs(&book.active_chasers(), &twap.active_twaps(&name));
+                    let running_grids = crate::algo_notify::grid_jobs(&grids.factory.jobs());
+                    let had_grids = !running_grids.is_empty();
+                    listed.extend(running_grids);
                     if let Some(tap) = &tap { tap.end(); tap.flush_fills(&port.store(), true); }
                     // The fence settles nothing: every live row's outcome is unknown from here.
                     running.algo_snapshots.lock().unwrap().invalidate();
@@ -2705,14 +3106,23 @@ pub(crate) async fn run_with_identity(
                             let _ = registry.dispatch("twap:pause", &serde_json::to_string(id).unwrap(), &cx);
                         }
                     }
+                    // Its new owner may be trading already, so nothing is sent.
+                    grids.factory.freeze(StopReason::OwnerMoved);
                     let paused = twap.active_twaps(&name);
                     running.record_released_twaps(&paused);
                     // No cancellation cleanup: already-dispatched orders may still rest or fill.
                     scope.dispose();
                     let mut kept = Kept::default();
-                    if had_algos {
+                    if had_algos || had_grids {
                         kept.notices.push(Notice {
-                            text: "The server connection expired: chases stopped and TWAPs paused without cancelling existing orders. Check your open orders before restarting them.".into(),
+                            text: format!(
+                                "The server connection expired: {} without cancelling existing orders. Check your open orders before restarting them.",
+                                match (had_algos, had_grids) {
+                                    (true, true) => "chases stopped, and TWAPs and grids paused",
+                                    (false, _) => "grids paused",
+                                    _ => "chases stopped and TWAPs paused",
+                                }
+                            ),
                             algo: None,
                             code: Some(crate::envelope::NoticeCode::ServerFenceAlgosStopped),
                         });
@@ -2723,9 +3133,11 @@ pub(crate) async fn run_with_identity(
                     kept.notices.extend(errors);
                     kept.ends = ends;
                     handle.store_algos(&Vec::<safe_cex_chaser::ActiveChaser>::new(), &paused);
+                    grids.publish();
                     handle.flush_store_frames().await;
                     stopped(kept);
                     running.refresh(&[], &paused, 0);
+                    running.refresh_grids(Vec::new());
                     if let Some(tap) = &tap {
                         tap.epoch_end(tealstreet_events::v1::EpochEnd::Fence, listed);
                     }
@@ -2733,9 +3145,9 @@ pub(crate) async fn run_with_identity(
                     if let Some(signer) = &link_signer { signer.mark_unavailable(); }
                     return;
                 }
-                Some(AlgoInput::Op { op, mut data, origin, twap_owner: captured_owner, action }) => {
+                Some(AlgoInput::Op { op, mut data, origin, twap_owner: captured_owner, signing, action }) => {
                     let audit_refusal = |reason: &str| crate::audit::pre_dispatch_refused(Some(&who.venue), "algo", reason);
-                    if (op.starts_with("twap:") || op == "exec") && captured_owner != twap_owner.snapshot() {
+                    if owner_bound(&op) && captured_owner != twap_owner.snapshot() {
                         let message = "The automated-order request stopped because its account connection changed";
                         if action.is_some() { audit_refusal(message); }
                         port.emit("error", serde_json::json!(message).to_string());
@@ -2758,12 +3170,15 @@ pub(crate) async fn run_with_identity(
                         let change = port.apply(snapshot, Vec::new(), false);
                         port.subscribers.borrow_mut().retain(|tx| tx.send(change.clone()).is_ok());
                     }
+                    if op.starts_with("grid:") {
+                        grids.refresh(&data).await;
+                    }
                     if !running.io_allowed() {
                         if action.is_some() { audit_refusal("io_fenced"); }
                         port.emit("error", crate::user_drain::refusal().to_string());
                         continue;
                     }
-                    if (op.starts_with("twap:") || op == "exec") && captured_owner != twap_owner.snapshot() {
+                    if owner_bound(&op) && captured_owner != twap_owner.snapshot() {
                         let message = "The automated-order request stopped because its account connection changed";
                         if action.is_some() { audit_refusal(message); }
                         port.emit("error", serde_json::json!(message).to_string());
@@ -2793,7 +3208,8 @@ pub(crate) async fn run_with_identity(
                         data = serde_json::to_string(&rows).unwrap();
                     }
                     let resume = (op == "twap:resume").then(|| serde_json::from_str::<String>(&data).ok()).flatten()
-                        .filter(|id| twap.active_twaps(&name).iter().any(|row| row["id"] == id.as_str() && row["status"] == "paused"));
+                        .filter(|id| twap.active_twaps(&name).iter().any(|row| row["id"] == id.as_str() && row["status"] == "paused"))
+                        .or_else(|| (op == "grid:resume").then(|| paused_grid(&grids.factory.jobs(), &data)).flatten());
                     if let Some(id) = &resume && let Some(guard) = running.restores.get()
                         && let Err(error) = guard.reserve_resume(id, epoch) {
                         if action.is_some() { audit_refusal("restore_refused"); }
@@ -2809,8 +3225,15 @@ pub(crate) async fn run_with_identity(
                             let command_port = Rc::new(GuardedActionPort { port: port.clone(), guard: guard.clone(), keep_partial_effects: true });
                             Some(exec.handle_guarded(&data, &cx, command_port,
                                 Rc::new(move || guard.exec_fence())))
+                        } else if let Some(refused) = running.outlived(&op, signing).or_else(|| op.starts_with("grid:").then(|| grids.refusal(&op)).flatten()) {
+                            Some(Err(refused.to_owned()))
+                        } else if op == "grid:plan" {
+                            Some(grids.plan(&data))
                         } else { registry.dispatch(&op, &data, &cx) };
-                        running.refresh(&book.active_chasers(), &twap.active_twaps(&name), exec.pending_operations() + twap.pending_placements());
+                        if matches!(op.as_str(), "grid:state" | "grid:resume") {
+                            grids.check_restored();
+                        }
+                        refresh_running();
                         result
                     };
                     let client_stop = tap.as_ref().filter(|_| matches!(op.as_str(), "twap:stop" | "twap:cleanup"))
@@ -2822,7 +3245,7 @@ pub(crate) async fn run_with_identity(
                         if let Some(user) = running.user.get() {
                             match user.admit() {
                                 // Admission can wait: re-check the owner after it, right before dispatch.
-                                Ok(_admission) if (op.starts_with("twap:") || op == "exec") && captured_owner != twap_owner.snapshot() => {
+                                Ok(_admission) if owner_bound(&op) && captured_owner != twap_owner.snapshot() => {
                                     let message = "The automated-order request stopped because its account connection changed";
                                     if action.is_some() { audit_refusal(message); }
                                     port.emit("error", serde_json::json!(message).to_string());
@@ -2844,7 +3267,8 @@ pub(crate) async fn run_with_identity(
                     } else { dispatch() };
                     if matches!(dispatched, Some(Ok(()))) && running.restore_epoch() == epoch
                         && let Some(id) = &resume && let Some(guard) = running.restores.get()
-                        && twap.active_twaps(&name).iter().any(|row| row["id"] == id.as_str() && row["status"] == "running") {
+                        && (twap.active_twaps(&name).iter().any(|row| row["id"] == id.as_str() && row["status"] == "running")
+                            || grids.factory.jobs().iter().any(|job| job.id == *id && !job.paused)) {
                         guard.acknowledge_resume(id, epoch);
                     }
                     if let Some((tap, id)) = &client_stop && !matches!(dispatched, Some(Ok(()))) {
@@ -2860,6 +3284,9 @@ pub(crate) async fn run_with_identity(
                     // An option refusal at start (TEAL-426) also started nothing.
                     let amend_refusal = match &dispatched {
                         Some(Err(error)) if matches!(op.as_str(), "chaser:amend" | "twap:amend")
+                            // A grid op checks everything before it sends anything; only a
+                            // restore can refuse one row and take another.
+                            || op.starts_with("grid:") && op != "grid:state"
                             || is_option_start_refusal(&op, &data, error) => Some(error.clone()),
                         _ => None,
                     };
@@ -2884,6 +3311,15 @@ pub(crate) async fn run_with_identity(
                         receipt.finish(Err(reply));
                     }
                 }
+                Some(AlgoInput::ReadPositions { reply }) => {
+                    if running.io_allowed() {
+                        let port = port.clone();
+                        cx.spawn(async move {
+                            let read = venue_answer(&port, VenueAction::ReadPositions, None).await;
+                            let _ = reply.send(read.map(drop).map_err(|error| error.message.to_string()));
+                        });
+                    }
+                }
                 Some(AlgoInput::Automation(run)) => {
                     use crate::automation::{Reason, RunResult, Work};
                     let crate::automation::Run { work, intent_id, deadline_ms, may_start, authority, started, audit, owner, turn, reply } = *run;
@@ -2906,7 +3342,8 @@ pub(crate) async fn run_with_identity(
                             };
                             // Admission can wait: re-check the resident and its owner after it.
                             let changed = owner != twap_owner.snapshot();
-                            if changed || !may_start() {
+                            let key = may_start();
+                            if changed || key.is_none() {
                                 let reason = if changed { Reason::NoSession } else { not_started(deadline_ms) };
                                 let _ = reply.send(RunResult::Refused(reason));
                                 continue;
@@ -2915,8 +3352,9 @@ pub(crate) async fn run_with_identity(
                             let started = serde_json::from_value::<safe_cex_chaser::ChaserOptions>(options)
                                 .map_err(|_| "The chase wasn't started".to_owned())
                                 .and_then(|options| book.start(options));
-                            drop(admission);
-                            running.refresh(&book.active_chasers(), &twap.active_twaps(&name), exec.pending_operations() + twap.pending_placements());
+                            // Listed as running under the same admission.
+                            refresh_running();
+                            drop((key, admission));
                             let mut fields = audit;
                             fields.insert("op".into(), "chaser:start".into());
                             let result = match &started {
@@ -3022,7 +3460,7 @@ pub(crate) async fn run_with_identity(
                         }
                         },
                     };
-                    running.refresh(&book.active_chasers(), &twap.active_twaps(&name), exec.pending_operations() + twap.pending_placements());
+                    refresh_running();
                     drop(admission);
                     let (port, name, who) = (port.clone(), name.clone(), who.clone());
                     let action_started = action.is_some();
@@ -3041,7 +3479,7 @@ pub(crate) async fn run_with_identity(
                             // Every leg was accepted; the result names the algos stopped first.
                             Ok(done) => {
                                 let mut result = serde_json::json!({"stoppedChasers": done["stoppedChasers"], "stoppedTwaps": done["stoppedTwaps"]});
-                                for field in ["placedSymbols", "warning"] {
+                                for field in ["stoppedGrids", "placedSymbols", "warning"] {
                                     if let Some(value) = done.get(field) {
                                         result[field] = value.clone();
                                     }
@@ -3118,6 +3556,9 @@ pub(crate) async fn run_with_identity(
     };
     let reason = reason.as_str();
     let (chasers, twaps) = (book.active_chasers(), twap.active_twaps(&name));
+    let (grid_jobs, grid_reason) = (grids.factory.jobs(), running.grid_stop_reason());
+    let mut listed = crate::algo_notify::epoch_jobs(&chasers, &twaps);
+    listed.extend(crate::algo_notify::grid_jobs(&grid_jobs));
     // The epoch's end lists what was running where the host took the stop (§7).
     let epoch_end = (
         if server_stopped.is_some() {
@@ -3127,12 +3568,26 @@ pub(crate) async fn run_with_identity(
         } else {
             tealstreet_events::v1::EpochEnd::Stop
         },
-        crate::algo_notify::epoch_jobs(&chasers, &twaps),
+        listed,
     );
     running.record_released_twaps(&twaps);
     let leaving = disposing.then(|| running.take_leaving()).flatten();
     if leaving.is_some() {
         port.own_orders.begin_stop(&chasers, &twaps, &port.store());
+        let sides: HashMap<_, _> = grid_jobs
+            .iter()
+            .map(|job| (job.symbol.as_str(), grids::opening_side(job.side)))
+            .collect();
+        for (symbol, id) in grids.factory.resting() {
+            // One the venue never named is owed by its placement.
+            if let Some(id) = id {
+                let side = sides[symbol.as_str()];
+                port.own_orders.owe_grid(&symbol, side, &id, &port.store());
+            }
+        }
+    }
+    if let Some(tap) = &tap {
+        tap.grids_stopped(&grid_jobs, if disposing { Some(grid_reason) } else { None });
     }
     if let Some(queued) = server_stopped {
         if let Some(tap) = &tap {
@@ -3143,7 +3598,11 @@ pub(crate) async fn run_with_identity(
     if !disposing && let Some(tap) = &tap {
         tap.feed_failed(&chasers, &twaps);
     }
-    let stop_notices = |may_rest| stop_notices(&chasers, &twaps, &port.store(), reason, may_rest);
+    let stop_notices = |may_rest| {
+        let mut notices = stop_notices(&chasers, &twaps, &port.store(), reason, may_rest);
+        notices.extend(grids::notices(&grid_jobs, reason, may_rest));
+        notices
+    };
     let (stopped_notices, unsettled_notices) = (stop_notices(false), stop_notices(true));
     // Kept for the next init only when no browser is there to be sent them.
     let unheard_notices = || port.take_unheard_for_dispose();
@@ -3166,11 +3625,18 @@ pub(crate) async fn run_with_identity(
     }
     twap.terminate_all();
     let errors_before = port.errors.get();
+    let grids_settled = Cell::new(true);
     let settling = async {
-        twap.placements_settled().await;
-        book.shutdown(reason).await;
+        // One window for the whole account: the grids' cancels go out beside the chases'.
+        tokio::join!(
+            async {
+                twap.placements_settled().await;
+                book.shutdown(reason).await;
+            },
+            async { grids_settled.set(grids.factory.shutdown(grid_reason).await) },
+        );
         if running.draining() {
-            running.automations_settled().await;
+            running.sent_orders_settled().await;
         }
         if leaving.is_some() {
             port.own_orders.cancels_answered().await;
@@ -3190,6 +3656,7 @@ pub(crate) async fn run_with_identity(
                         feed_open = false;
                         continue;
                     };
+                    port.hear_fills(&batch.fills);
                     for notice in &batch.notices {
                         port.settle(notice);
                     }
@@ -3246,11 +3713,24 @@ pub(crate) async fn run_with_identity(
             }
         }
     }
+    if !deadline_passed && !grids_settled.get() && stopped.is_none() {
+        for notice in grids::notices(&grid_jobs, reason, true) {
+            (port.broadcast)(Some(notice.frame(&name)));
+        }
+    }
+    // The client restores from this, so it goes out before the engine ends.
+    if !grid_jobs.is_empty() {
+        grids.publish();
+        handle.flush_store_frames().await;
+    }
     crate::audit::log(
         &who,
         reason,
         &crate::audit::algo_op("terminateAll", "{}"),
-        shutdown_result(deadline_passed, port.errors.get() != errors_before),
+        shutdown_result(
+            deadline_passed,
+            !grids_settled.get() || port.errors.get() != errors_before,
+        ),
     );
     // Its cancels can fail too, with no browser to tell: a fuller notice replaces the first.
     if let Some(stopped) = &stopped {
@@ -3265,6 +3745,7 @@ pub(crate) async fn run_with_identity(
     handle.leave(feed.client());
     *running.work.lock().unwrap() = (Vec::new(), 0);
     running.set(0, 0);
+    running.refresh_grids(Vec::new());
     if !disposing {
         crate::state::Log::warn(&format!(
             "{name}: algo feed ended; algos stopped, the account keeps running"
@@ -3305,7 +3786,7 @@ impl Drop for NukeReply {
 
 /// A command's completion as the chaser sees it. The Phemex capacity cause
 /// distinguishes local saturation from venue throttling for retry decisions.
-fn completion(notice: &Value) -> Result<String, VenueError> {
+pub(crate) fn completion(notice: &Value) -> Result<String, VenueError> {
     match (notice["result"].as_str(), notice["error"].as_str()) {
         (Some(result), _) => Ok(result.to_owned()),
         (None, Some(message)) => {
@@ -3402,9 +3883,26 @@ fn nuke_audit(mode: &str, outcome: &Result<Value, Value>) -> Value {
     }
 }
 
-/// A chase's or TWAP's own end: without it a page reads the vanished row as lost.
+/// A chase's, TWAP's or grid's own end: without it a page reads the vanished row as lost.
 fn is_algo_end(op: &str) -> bool {
-    matches!(op, "chaser:complete" | "twap:complete")
+    matches!(op, "chaser:complete" | "twap:complete" | "grid:complete")
+}
+
+/// An op that acts for the user who sent it, and is dropped once the account is another's.
+fn owner_bound(op: &str) -> bool {
+    op.starts_with("twap:") || op.starts_with("grid:") || op == "exec"
+}
+
+/// The paused grid a `grid:resume` names.
+fn paused_grid(jobs: &[GridJob], data: &str) -> Option<String> {
+    let data: Value = serde_json::from_str(data).ok()?;
+    let id = data["id"].as_str()?;
+    let paused = jobs.iter().any(|job| job.id == id && job.paused);
+    paused.then(|| id.to_owned())
+}
+
+fn order_ended(order: &safe_cex_engine::model::Order) -> bool {
+    matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
 }
 
 fn error_kind(kind: &str) -> Option<ErrorKind> {
@@ -3455,6 +3953,177 @@ mod tests {
     /// The algo host's port on `account`, as `run` builds it, with no tab attached.
     fn test_port(account: &crate::accounts::Account) -> Port {
         Port::on(account)
+    }
+
+    /// TEAL-1287: a placement waits for Paradex's decision, heard on the algo feed before or after
+    /// its answer; another venue's answer stands at once.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_placement_waits_for_the_venues_decision_heard_on_the_feed() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = test_account();
+                let answered =
+                    || -> CommandFuture { Box::pin(async { Ok(r#"["o1"]"#.to_owned()) }) };
+                let refusal = json!({"type": "event", "level": "error", "code": "order.rejected",
+            "message": "Paradex order rejected: X",
+            "fields": {"orderId": "o1", "orderType": "limit"}});
+                for (venue, refused_first) in
+                    [("paradex", true), ("paradex", false), ("bybit", true)]
+                {
+                    let mut port = test_port(&account);
+                    port.who.venue = venue.into();
+                    if refused_first {
+                        port.settle(&refusal);
+                    }
+                    let placed = port.once_decided(answered(), Legs::default());
+                    tokio::pin!(placed);
+                    if !refused_first {
+                        let early = tokio::time::timeout(Duration::from_secs(1), &mut placed).await;
+                        assert!(early.is_err(), "no decision yet");
+                        port.settle(&refusal);
+                    }
+                    let result = placed.await;
+                    if venue == "bybit" {
+                        assert_eq!(result.unwrap(), r#"["o1"]"#);
+                    } else {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.message, "Paradex order rejected: X");
+                        assert_eq!(error.outcome, Some(Outcome::Rejected));
+                    }
+                }
+            })
+            .await;
+    }
+
+    /// The account stays with the port: dropping it would stop the port's commands.
+    fn paradex_port() -> (Rc<Port>, Arc<crate::accounts::Account>) {
+        crate::audit::CAPTURED.with(|lines| *lines.borrow_mut() = Some(Vec::new()));
+        let (account, _inbox) = test_account();
+        let mut port = test_port(&account);
+        port.who.venue = "paradex".into();
+        (Rc::new(port), account)
+    }
+
+    /// Answers command `id` as placed with one order, once it was handed to the account.
+    async fn answer_placed(port: &Port, id: CommandId, order: &str) {
+        for _ in 0..10_000 {
+            if port.pending.borrow().contains_key(&id) {
+                let result = json!([order]).to_string();
+                return port.settle(&json!({"type": "done", "command": id, "result": result}));
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("command {id} was never sent");
+    }
+
+    fn decide(port: &Port, code: &str, order: &str, message: &str) {
+        port.settle(
+            &json!({"type": "event", "level": "info", "code": code, "message": message,
+            "fields": {"orderId": order, "orderType": "market"}}),
+        );
+    }
+
+    /// The results of the placement audit lines since `paradex_port`, with their origin.
+    fn audited_placements() -> Vec<(String, Value)> {
+        let lines = crate::audit::CAPTURED.with(|lines| lines.borrow_mut().take().unwrap());
+        lines
+            .iter()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|line| line["op"] == "placeOrders")
+            .map(|line| {
+                let origin = line["origin"].as_str().unwrap().to_owned();
+                (origin, line["result"].clone())
+            })
+            .collect()
+    }
+
+    /// TEAL-1287: an automation's orders go out one after another's answer without waiting for a
+    /// decision, share one wait at the end, and each receipt and audit line tells its own result.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn independent_orders_are_all_sent_before_one_shared_wait_for_their_decisions() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (port, _account) = paradex_port();
+                let close = json!({"symbol": "BTCUSDT", "type": "market", "side": "sell",
+                    "amount": 0.001, "reduceOnly": true});
+                let gates = AutomationGates {
+                    deadline_ms: crate::accounts::now_ms() + 1_000,
+                    may_start: Arc::new(|| Some(Box::new(()))),
+                    authority: None,
+                    started: Arc::default(),
+                    running: port.running.clone(),
+                    _turn: crate::automation_lanes::Turn::unshared(),
+                };
+                let (reply, answer) = oneshot::channel();
+                tokio::task::spawn_local(run_automation_orders(
+                    port.clone(),
+                    "bybit".into(),
+                    vec![close; 3],
+                    "intent".into(),
+                    gates,
+                    serde_json::Map::new(),
+                    reply,
+                ));
+                let start = tokio::time::Instant::now();
+                for (id, order) in [(1, "o1"), (2, "o2"), (3, "o3")] {
+                    answer_placed(&port, id, order).await;
+                }
+                assert_eq!(start.elapsed(), Duration::ZERO, "no order waited");
+                decide(&port, "order.accepted", "o1", "Order accepted");
+                decide(&port, "order.rejected", "o2", "Paradex order rejected: X");
+
+                let Ok(crate::automation::RunResult::Orders(receipts)) = answer.await else {
+                    panic!("every order is reported");
+                };
+                let waited = start.elapsed();
+                assert!(
+                    (Duration::from_secs(5)..Duration::from_secs(6)).contains(&waited),
+                    "one wait for all: {waited:?}"
+                );
+                let outcomes: Vec<_> = receipts.iter().map(|leg| &leg["outcome"]).collect();
+                assert_eq!(outcomes, ["placed", "refused", "unknown"], "{receipts:?}");
+                assert_eq!(receipts[1]["error"]["message"], "Paradex order rejected: X");
+
+                let audited = audited_placements();
+                assert!(
+                    audited
+                        .iter()
+                        .all(|(origin, _)| origin == AUTOMATION_ORIGIN)
+                );
+                assert_eq!(audited.len(), 3);
+                assert_eq!(audited[0].1, "ok");
+                assert_eq!(audited[1].1["outcome"], "rejected");
+                assert_eq!(audited[2].1["outcome"], "unknown");
+            })
+            .await;
+    }
+
+    /// TEAL-1287: a TWAP's or chase's audit line records a refusal that came after the answer.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_algo_placement_is_audited_with_its_late_refusal() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (port, _account) = paradex_port();
+                let order = json!({"symbol": "BTCUSDT", "type": "market", "side": "buy",
+                    "amount": 0.001});
+                let placed = stop::OwnOrdersPort(port.clone()).place(Command::PlaceOrders {
+                    command: 1,
+                    orders: vec![serde_json::from_value(order).unwrap()],
+                });
+                let placed = tokio::task::spawn_local(placed);
+                answer_placed(&port, 1, "o1").await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(!placed.is_finished(), "not decided yet");
+                decide(&port, "order.rejected", "o1", "Paradex order rejected: X");
+                let error = placed.await.unwrap().unwrap_err();
+                assert_eq!(error.message, "Paradex order rejected: X");
+
+                let audited = audited_placements();
+                assert_eq!(audited.len(), 1, "{audited:?}");
+                assert_eq!(audited[0].0, ALGO_ORIGIN);
+                assert_eq!(audited[0].1["outcome"], "rejected", "{audited:?}");
+            })
+            .await;
     }
 
     /// Codex r5 5, Claude r5 (#4417): a resident write goes through the marker the algo host
@@ -3999,6 +4668,7 @@ mod tests {
                     next: Cell::new(0),
                     pending: RefCell::default(),
                     resident_commands: RefCell::default(),
+                    history_gaps: RefCell::default(),
                     order_view: Cell::default(),
                     resident: Default::default(),
                     name: "main".into(),
@@ -4018,6 +4688,8 @@ mod tests {
                     tap: None,
                     dispatched_authorities: RefCell::default(),
                     own_orders: stop::OwnOrders::default(),
+                    grid_log: grids::GridLog::default(),
+                    decisions: Default::default(),
                 };
                 let place = |command| Command::PlaceOrders {
                     command,

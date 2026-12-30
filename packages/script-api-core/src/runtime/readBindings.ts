@@ -345,7 +345,8 @@ export const CORE_READ_BINDINGS: Readonly<Record<ReadMethodName, ReadBinding>> =
   getOrderbook: {
     method: 'getOrderbook',
     path: 'api.getOrderbook',
-    summary: 'Current bid and ask ladders for one symbol.',
+    summary:
+      "Current bid and ask ladders for one symbol. To show or compare sizes, use amountBase (coins) or amountQuote (quote currency), and only for that. amount and total are in the exchange's own unit, which is contracts on some markets, and an order's amount uses that same unit.",
     params: objectSchema({
       symbol: text('Market symbol.'),
       account: ACCOUNT,

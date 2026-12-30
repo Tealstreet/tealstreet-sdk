@@ -1,3 +1,4 @@
+use crate::account::RpcError;
 use crate::public_data::{CandleRow, Instrument, SigningIdentity, SlimTicker, period};
 use safe_cex_engine::book::{Book, BookSide};
 use safe_cex_engine::de::Number;
@@ -123,12 +124,6 @@ pub enum Pending {
 pub(crate) struct Envelope<T> {
     pub(crate) result: Option<T>,
     pub(crate) error: Option<RpcError>,
-}
-#[derive(Deserialize)]
-pub(crate) struct RpcError {
-    pub(crate) message: String,
-    #[serde(default)]
-    pub(crate) code: i64,
 }
 #[derive(Deserialize)]
 struct PaginationResult {
@@ -581,6 +576,31 @@ impl Derive {
             Some(generation),
         );
     }
+    /// The market list came back as an error. An account's first list refused for good ends its
+    /// startup, since the account is read only after it; any other answer is read again.
+    fn markets_refused(&mut self, cx: &mut Cx<'_, Pending>, response: Response<'_>) {
+        let error = serde_json::from_str::<Envelope<serde::de::IgnoredAny>>(response.body)
+            .ok()
+            .and_then(|envelope| envelope.error)
+            .map_or_else(
+                || {
+                    safe_cex_engine::VenueError::new(format!(
+                        "Derive read refused: HTTP {}",
+                        response.status
+                    ))
+                },
+                |error| crate::account::rpc_error(&error, "read"),
+            );
+        cx.notice(Level::Warn, code::REQUEST_FAILED, &error.message);
+        if self.private()
+            && !cx.store.loaded().markets
+            && crate::account::refuses_account(&error, true)
+        {
+            cx.startup_failed(error);
+            return;
+        }
+        self.retry.failed(cx, true);
+    }
     fn failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
         cx.notice(
             Level::Warn,
@@ -626,6 +646,11 @@ impl Derive {
     }
 }
 impl Venue for Derive {
+    /// 5 matching requests in each 5 s per wallet, cancels included:
+    /// https://docs.derive.xyz/rate-limits
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        Some(safe_cex_engine::OrderLimit::per(5, 5_000))
+    }
     /// Every command write is a managed request its command owns (TEAL-872).
     fn fences_command_writes() -> bool {
         true
@@ -656,6 +681,10 @@ impl Venue for Derive {
         } else {
             safe_cex_engine::AddressSetupSlots::Primary
         }
+    }
+    /// One request cancels one order, so the engine sends each as its own part.
+    fn splits_cancels() -> bool {
+        true
     }
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
@@ -724,6 +753,10 @@ impl Venue for Derive {
     }
     /// `get_order_history` has no order id or status filter, so the engine refuses both
     /// rather than ignore them.
+    /// The ticker carries no trade price: `last` is always the mark.
+    fn last_is_trade(&self, _: &safe_cex_engine::Store, _: &str) -> bool {
+        false
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             reduce_only_market: true,
@@ -1307,6 +1340,13 @@ impl Venue for Derive {
     ) {
         match pending {
             Pending::History(request) => self.history_stream_error(cx, *request, response),
+            Pending::Markets { context, .. } => {
+                let live = cx.validate_http_context(&context).is_ok();
+                let _ = cx.finish_http_context(&context);
+                if live {
+                    self.markets_refused(cx, response);
+                }
+            }
             pending => self.failed(
                 cx,
                 pending,
@@ -1472,3 +1512,7 @@ impl Venue for Derive {
         Box::new(self.books.iter().map(|b| (b.symbol.as_str(), &b.book)))
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/late_market_refusal.rs"]
+mod late_market_refusal;

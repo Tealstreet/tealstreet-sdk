@@ -1,6 +1,7 @@
 //! Hyperliquid perpetuals: typed, deterministic state machines without I/O.
 mod account;
 mod candle_read;
+mod exchange_cancel;
 mod history;
 pub mod sign;
 mod socket_codec;
@@ -199,6 +200,12 @@ struct Ladder {
     bbo: Option<(f64, [Option<Level>; 2])>,
     book: Book,
 }
+/// The newest print behind a watched symbol's `last`.
+struct TradeLast {
+    at: f64,
+    /// It came after the subscription's replay of old prints.
+    live: bool,
+}
 pub struct Hyperliquid {
     repair_boot_sequence: u64,
     options: Options,
@@ -230,7 +237,7 @@ pub struct Hyperliquid {
     candle_excluded: HashSet<String>,
     /// Newest trade time per watched symbol whose `last` is now its trade price;
     /// until its first trade, and for every other symbol, `last` is the mid.
-    trade_last: HashMap<String, f64>,
+    trade_last: HashMap<String, TradeLast>,
     /// Marks this socket's `fastAssetCtxs` diffs sent, per symbol. A later row for
     /// the symbol omitting `markPx` confirms a stored mark still equal to it.
     mark_lineage: Option<(SocketId, HashMap<String, f64>)>,
@@ -881,6 +888,11 @@ impl Hyperliquid {
             }
             "trades" => {
                 if let Ok(rows) = serde_json::from_str::<Vec<TradeRow>>(raw) {
+                    // A subscription's first message replays old prints: shown, never a new trade.
+                    let live = rows
+                        .first()
+                        .and_then(|row| self.symbol(&row.coin))
+                        .is_some_and(|symbol| self.trade_last.contains_key(symbol));
                     for row in rows {
                         cx.record_socket_topic(&["@trades|", &row.coin, "||||||"]);
                         let Some(symbol) = self.symbol(&row.coin).map(str::to_owned) else {
@@ -893,11 +905,12 @@ impl Hyperliquid {
                             || self
                                 .trade_last
                                 .get(&symbol)
-                                .is_some_and(|at| row.time < *at)
+                                .is_some_and(|known| row.time < known.at)
                         {
                             continue;
                         }
-                        self.trade_last.insert(symbol.clone(), row.time);
+                        let print = TradeLast { at: row.time, live };
+                        self.trade_last.insert(symbol.clone(), print);
                         cx.store.update_ticker(&symbol, |t| t.last = row.px);
                         cx.store.observe_ticker_fields(&symbol, 1 << 2);
                     }
@@ -1422,8 +1435,30 @@ pub(crate) const BUILDER_HOLD: safe_cex_engine::setting_holds::SettingKey =
 
 impl Venue for Hyperliquid {
     /// Every command write is a managed request its command owns (TEAL-872).
+    fn added_fee_rate(&self) -> f64 {
+        if self.options.skip_builder_fee {
+            return 0.0;
+        }
+        // In tenths of a basis point.
+        f64::from(self.builder().f) / 100_000.0
+    }
     fn fences_command_writes() -> bool {
         true
+    }
+
+    fn splits_cancels() -> bool {
+        true
+    }
+    /// One signed action cancels any number of orders and answers for each.
+    fn cancel_group(
+        &self,
+        _order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        safe_cex_engine::cancel_split::CancelGroup {
+            key: 1,
+            max: usize::MAX,
+            one_symbol: false,
+        }
     }
 
     /// Hyperliquid's flat minimum order value; metadata does not publish it.
@@ -1479,12 +1514,28 @@ impl Venue for Hyperliquid {
         true
     }
 
+    /// A full-position trigger is answered with no oid, so its caller holds only its cloid.
+    fn orders_named_by_client_id(&self) -> bool {
+        true
+    }
+
     fn guard_order_mutations(&self) -> bool {
         true
     }
 
     fn fence_uncertain_placements(&self) -> bool {
         true
+    }
+
+    /// A whole-position stop: the new one is listed before the old one goes
+    /// (`trading/stop_move.rs`). Sized stops and take profits cancel first.
+    fn moves_stop_in_place(
+        &self,
+        _store: &safe_cex_engine::store::Store,
+        order: &safe_cex_engine::model::Order,
+        amount: Option<f64>,
+    ) -> bool {
+        trading::moves_whole_stop(order, order.kind, amount)
     }
 
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, symbols: Option<&[String]>) {
@@ -1508,6 +1559,10 @@ impl Venue for Hyperliquid {
         }
     }
 
+    /// `last` is the mid until a watched book or chart prints a trade; a replayed one is old.
+    fn last_is_trade(&self, _: &safe_cex_engine::Store, symbol: &str) -> bool {
+        self.trade_last.get(symbol).is_some_and(|print| print.live)
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         // Every cancel names an order id; there is no immediate cancel-all.
         if self.spot {
@@ -1604,7 +1659,10 @@ impl Venue for Hyperliquid {
             Pending::ManagedInfo(read) => return self.http_budget_write_owned(&read.pending),
             Pending::Account(request) => {
                 request.amend_read().is_some()
-                    || matches!(request, account::Request::Builder { .. })
+                    || matches!(
+                        request,
+                        account::Request::Builder { .. } | account::Request::CancelCheck { .. }
+                    )
             }
             Pending::Trade(_) => true,
             _ => false,
@@ -1615,6 +1673,10 @@ impl Venue for Hyperliquid {
             Pending::ManagedInfo(read) => read.read_class,
             // The client-ID lookup settles a lost placement: order work (TEAL-797).
             Pending::History(read) if !read.streamed() => safe_cex_engine::HttpReadClass::Critical,
+            // Ahead of routine history, behind the lookups and checks above (TEAL-1311).
+            Pending::History(read) if read.settles_orders() => {
+                safe_cex_engine::HttpReadClass::Reconciliation
+            }
             Pending::ManagedCandles(_) | Pending::History(_) => {
                 safe_cex_engine::HttpReadClass::Bulk
             }
@@ -1752,7 +1814,7 @@ impl Venue for Hyperliquid {
         }
         self.account.builder_approved = source;
         // A source confirming the approval answers an amend waiting on its own read.
-        if source == Some(true) && self.trading.builder_wait.is_some() {
+        if source == Some(true) && self.trading.builder_waits() {
             self.builder_result(cx);
         }
     }
@@ -2302,6 +2364,8 @@ impl Venue for Hyperliquid {
         self.account.fresh_positions.retired(owner);
     }
     fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.settle_retired_setting(cx);
+        self.resume_after_retirement(cx);
         self.referrer_sealed(cx);
         self.resume_candle_reads(cx);
     }

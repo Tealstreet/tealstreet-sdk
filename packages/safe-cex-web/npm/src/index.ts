@@ -1,6 +1,5 @@
 /** The published entry: `../../src/cosigned` as it is, plus the venues this app ships. */
 import type { ClientOrderIdPlaceOrderOpts, PlacedOrderRef } from '@tealstreet/safe-cex/src/exchanges/clientOrderId';
-import type { BaseExchange as EngineExchange } from '@tealstreet/safe-cex/src/exchanges/base';
 import type { PlaceOrderOpts as EngineOrder } from '@tealstreet/safe-cex/src/types';
 import type { CosignedVenue } from './engine';
 import type { ExchangeOptions } from './ownBuilder';
@@ -13,6 +12,7 @@ import {
   type CosignedAccount as ClientAccount,
   type CosignedAccountOptions as ClientAccountOptions,
   type CosignedClientOptions as ClientOptions,
+  type CosignedExchange,
   type RemovedAlgosReport,
 } from '../../src/cosigned/cosignedClient';
 import { requireVenue, useVenues } from './engine';
@@ -39,7 +39,7 @@ type WithStrings<T> = { [K in keyof T]: T[K] extends string | undefined ? T[K] |
 
 export type PlaceOrderOpts = WithStrings<EngineOrder>;
 
-export type BaseExchange = EngineExchange & {
+export type BaseExchange = CosignedExchange & {
   placeOrder(opts: PlaceOrderOpts): Promise<string[]>;
   placeOrders(orders: PlaceOrderOpts[]): Promise<string[]>;
   placeOrderWithClientOrderId(opts: WithStrings<ClientOrderIdPlaceOrderOpts>): Promise<PlacedOrderRef>;

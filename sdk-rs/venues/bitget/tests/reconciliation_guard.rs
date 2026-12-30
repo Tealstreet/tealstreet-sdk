@@ -32,15 +32,8 @@ fn stale_join_cannot_unfence_lost_placement_but_fresh_complete_read_can() {
             .iter()
             .any(|(id, result)| *id == 31 && result.is_err())
     );
-    h.command(Command::CancelSymbolOrders {
-        command: 32,
-        symbol: "BTCUSDT".into(),
-    });
-    assert!(
-        h.done
-            .iter()
-            .any(|(id, result)| *id == 32 && result.is_err())
-    );
+    place(&mut h, 32);
+    assert!(fenced(&h, 32));
     // Even though the last page would be dispatched after failure, this whole join is stale.
     h.reply(
         held_protection.id,
@@ -51,15 +44,8 @@ fn stale_join_cannot_unfence_lost_placement_but_fresh_complete_read_can() {
         h.requests.iter().any(|r| r.url.contains("/orders-pending")),
         "stale join must restart from its normal source"
     );
-    h.command(Command::CancelSymbolOrders {
-        command: 33,
-        symbol: "BTCUSDT".into(),
-    });
-    assert!(
-        h.done
-            .iter()
-            .any(|(id, result)| *id == 33 && result.is_err())
-    );
+    place(&mut h, 33);
+    assert!(fenced(&h, 33));
     h.orders(r#"{"code":"00000","data":{"entrustedList":[]}}"#);
     h.command(Command::CancelSymbolOrders {
         command: 34,
@@ -73,6 +59,7 @@ fn stale_join_cannot_unfence_lost_placement_but_fresh_complete_read_can() {
         200,
         r#"{"code":"00000","data":{"successList":[],"failureList":[{"orderId":"1","errorCode":"40768","errorMsg":"Order does not exist"}]}}"#,
     );
+    h.answer_gone("1", "canceled", "0");
     assert!(h.engine.store().lost_order("1").is_none());
     assert!(
         h.done

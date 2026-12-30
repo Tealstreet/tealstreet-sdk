@@ -343,6 +343,7 @@ const ERROR_CAUSES: readonly string[] = [
   'ORDER_GONE',
   'STALE_NONCE',
   'ORDER_FENCED',
+  'PROXY_AUTHORIZATION',
   'PROTECTIVE_AMEND_REFUSED',
   'REDUCE_ONLY_NO_POSITION',
   'POST_ONLY_WOULD_TAKE',
@@ -358,6 +359,8 @@ const ERROR_CAUSES: readonly string[] = [
   'HISTORY_WINDOW_MISMATCH',
   'HISTORY_NETWORK',
   'HISTORY_TIMEOUT',
+  'DEVICE_CLOCK',
+  'SIGNING_KEY_UNREADABLE',
 ];
 
 /** Detached, closed cause and history evidence for diagnostics; never copies a row or request. */

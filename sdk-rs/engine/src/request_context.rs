@@ -1204,7 +1204,6 @@ impl Lifecycle {
 
     /// The host proved the released request never reached its transport: forget the release,
     /// leaving the attempt as if its claim had been refused. The pacing gap stays spent.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn withdraw_release(&mut self) {
         debug_assert!(self.accepts_response());
         self.state = State::Settled(None);
@@ -1677,6 +1676,38 @@ impl CommandWrites {
             stream: None,
         })
     }
+    /// Whether every write so far is certain, so none needs independent siblings any more. A
+    /// streamed journal then moves the rows it kept for them into its history.
+    pub(crate) fn settle_independent(&mut self) -> bool {
+        if self.sealed || self.serial_uncertain() {
+            return false;
+        }
+        #[cfg(feature = "serial-plans")]
+        if self.stream.is_some() {
+            let mut legs: Vec<u64> = self.attempts.iter().map(|attempt| attempt.leg).collect();
+            legs.dedup();
+            for leg in legs {
+                if self.validate_serial_continuation(Some(leg)).is_ok() {
+                    self.compact_serial(leg);
+                }
+            }
+        }
+        true
+    }
+
+    fn serial_uncertain(&self) -> bool {
+        self.inherited_uncertain
+            || self.attempts.iter().any(|attempt| {
+                attempt.id_overflow
+                    || attempt.pending_identity
+                    || (attempt.released
+                        && matches!(
+                            attempt.result,
+                            None | Some(WriteResult::Failed(_) | WriteResult::PartialUnknown(_))
+                        ))
+            })
+    }
+
     pub(crate) fn validate_independent_origin(&self, id: RequestId) -> Result<(), Error> {
         let attempt = self.validate_recorded_attempt(id)?;
         if !matches!(attempt.result, Some(WriteResult::Accepted { .. })) {
@@ -2002,7 +2033,6 @@ impl CommandWrites {
 
     /// Undo one release whose request provably never left the host. Refused once the
     /// journal is sealed or holds any result for it: those facts are already in use.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn withdraw_release(&mut self, id: RequestId) -> Result<(), Error> {
         if self.sealed {
             return Err(Error::State);
@@ -2079,13 +2109,9 @@ impl CommandWrites {
         }
         Ok(())
     }
-    /// A pending placement the venue's authoritative order state proves never
-    /// rested or filled: a definite, effects-free refusal of that attempt.
-    pub(super) fn reject_placement(
-        &mut self,
-        id: RequestId,
-        error: VenueError,
-    ) -> Result<(), Error> {
+    /// A pending write the venue's authoritative order state proves took no effect: a
+    /// placement that never rested or filled, or a cancel of an order already filled.
+    pub(super) fn reject_pending(&mut self, id: RequestId, error: VenueError) -> Result<(), Error> {
         if self.sealed || error.outcome != Some(Outcome::Rejected) || !effects_free(&error) {
             return Err(Error::Invalid);
         }
@@ -2656,13 +2682,7 @@ impl CommandWrites {
         {
             error.cause_code = fallback_cause;
         }
-        if error
-            .cause_code
-            .is_some_and(crate::ErrorCause::expected_refusal)
-            && error.outcome != Some(Outcome::Rejected)
-        {
-            error.cause_code = None;
-        }
+        error.clear_unsafe_expected_refusal();
         // Earlier refusal text/evidence must not erase a later cooldown. Any
         // unresolved rate limit still constrains reconciliation; keep the
         // longest terminal pause, including the default for a missing header.
@@ -2900,19 +2920,6 @@ impl CommandWrites {
         self.streamed()
             .map_or(&[][..], |stream| stream.retained.as_slice())
             .iter()
-    }
-
-    fn serial_uncertain(&self) -> bool {
-        self.inherited_uncertain
-            || self.attempts.iter().any(|attempt| {
-                attempt.id_overflow
-                    || attempt.pending_identity
-                    || (attempt.released
-                        && matches!(
-                            attempt.result,
-                            None | Some(WriteResult::Failed(_) | WriteResult::PartialUnknown(_))
-                        ))
-            })
     }
 
     fn validate_streamed_success(&self, stream: &StreamedWrites) -> Result<(), Error> {

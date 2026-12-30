@@ -1122,7 +1122,7 @@ fn positional_engine() -> TestEngine {
     e
 }
 #[test]
-fn full_position_stop_replacement_retains_sibling_and_its_independent_trigger_source() {
+fn full_position_stop_replacement_edits_its_leg_and_leaves_the_sibling_alone() {
     let mut e = positional_engine();
     let mut o = opts();
     o.kind = OrderType::StopLoss;
@@ -1130,14 +1130,13 @@ fn full_position_stop_replacement_retains_sibling_and_its_independent_trigger_so
     o.amount = 0.0;
     o.price = Some(58500.0);
     let a = placed(&mut e, vec![o]);
-    let r = req(&a, Method::Delete, "/v3/algo/order/100");
-    let a = reply(&mut e, &r, 1010.0, r#"{"success":true}"#);
-    let a = tick(&mut e, &a);
-    let r = req(&a, Method::Post, "/v3/algo/order");
-    let body = r.body.as_ref().unwrap();
-    assert!(body.contains(r#""triggerPrice":"58500""#));
-    assert!(body.contains(r#""triggerPrice":"65000""#));
-    assert!(body.contains(r#""triggerPriceType":"MARKET_PRICE""#));
+    let r = req(&a, Method::Put, "/v3/algo/order/100");
+    assert_eq!(
+        r.body.as_deref(),
+        Some(
+            r#"{"childOrders":[{"algoOrderId":"101","triggerPrice":"58500","triggerPriceType":"MARK_PRICE"}]}"#
+        )
+    );
 }
 #[test]
 fn positional_amend_targets_child_under_parent_and_sized_algo_amount_is_native_quantity() {
@@ -2237,79 +2236,6 @@ fn assert_split_unknown_contract(sized_stop: bool) {
     }
 }
 
-#[test]
-fn confirmed_parent_cancel_is_applied_before_unknown_replacement() {
-    let mut e = positional_engine();
-    let mut o = opts();
-    o.kind = OrderType::StopLoss;
-    o.side = OrderSide::Sell;
-    o.amount = 0.0;
-    o.price = Some(58500.0);
-    let actions = placed(&mut e, vec![o]);
-    let cancel = req(&actions, Method::Delete, "/v3/algo/order/100");
-    let actions = reply(&mut e, &cancel, 1010., r#"{"success":true}"#);
-    let actions = tick(&mut e, &actions);
-    let replacement = req(&actions, Method::Post, "/v3/algo/order");
-    let actions = reply(
-        &mut e,
-        &replacement,
-        1020.,
-        r#"{"success":false,"code":-1000,"message":"ambiguous"}"#,
-    );
-    let error = failure(&actions);
-    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-    let rows = error.elements.as_ref().unwrap();
-    assert_eq!(rows.len(), 2);
-    assert!(matches!(
-        &rows[1].result,
-        safe_cex_engine::write_plan::ElementResult::Unknown { .. }
-    ));
-    assert!(
-        matches!(&rows[0].result,
-        safe_cex_engine::write_plan::ElementResult::Applied {
-            effect: safe_cex_engine::write_plan::AppliedEffect::Cancel,
-            target_order_id: Some(target), ..
-        } if target == "100"),
-        "accepted DELETE /v3/algo/order/100 was misreported: {rows:?}"
-    );
-}
-
-#[test]
-fn parent_cancel_unknown_stops_before_replacement() {
-    let mut e = positional_engine();
-    let mut o = opts();
-    o.kind = OrderType::StopLoss;
-    o.side = OrderSide::Sell;
-    o.amount = 0.0;
-    o.price = Some(58500.0);
-    let actions = placed(&mut e, vec![o]);
-    let cancel = req(&actions, Method::Delete, "/v3/algo/order/100");
-    let actions = reply(
-        &mut e,
-        &cancel,
-        1010.,
-        r#"{"success":false,"code":-1000,"message":"ambiguous"}"#,
-    );
-    let error = failure(&actions);
-    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-    let rows = error.elements.as_ref().unwrap();
-    assert_eq!(rows.len(), 2);
-    assert!(matches!(
-        rows[0].result,
-        safe_cex_engine::write_plan::ElementResult::Unknown { .. }
-    ));
-    assert!(matches!(
-        rows[1].result,
-        safe_cex_engine::write_plan::ElementResult::NotSent { error: None }
-    ));
-    assert!(
-        !actions
-            .iter()
-            .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.method == Method::Post))
-    );
-    assert_eq!(actions.iter().filter(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown")).count(), 1);
-}
-
 // AGT-115: legs are placed only after a limit/market entry; sized and whole-position
 // stops and trailing algos dropped them. Each now refuses the whole command before any
 // request, a plain limit beside it too.
@@ -2353,6 +2279,34 @@ fn a_stop_or_trailing_entry_with_attached_legs_is_refused_before_any_request() {
                 );
                 assert_eq!(result(&a).unwrap_err(), refusal, "{kind:?} {amount}");
                 assert_eq!(failure(&a).outcome, Some(safe_cex_engine::Outcome::NotSent));
+            }
+        }
+    }
+}
+
+/// TEAL-1178: an adapter that knows one stop price never sees a stop with two; the engine
+/// refuses the whole command first, and a stop whose prices agree still goes out.
+#[test]
+fn a_limit_stop_is_refused_before_any_request_where_the_venue_cannot_place_one() {
+    for kind in [OrderType::StopLoss, OrderType::TakeProfit] {
+        for (trigger, refused) in [(58100.0, true), (58000.0, false)] {
+            let mut e = engine();
+            e.store_mut().set_positions(vec![position()]);
+            let mut stop = opts();
+            stop.kind = kind;
+            stop.side = OrderSide::Sell;
+            stop.price = Some(58000.0);
+            stop.trigger_price = Some(trigger);
+            stop.reduce_only = Some(true);
+            let a = placed(&mut e, vec![stop]);
+            let sent = a
+                .iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }));
+            assert_eq!(sent, !refused, "{kind:?}");
+            if refused {
+                let error = failure(&a);
+                assert!(error.message.contains("limit price aren't supported"));
+                assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
             }
         }
     }
@@ -2587,4 +2541,21 @@ fn budget_refused_mode_readback_keeps_original_ambiguous_error() {
     assert_eq!(error.kind, None);
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert!(error.message.contains("Allowance reached"));
+}
+
+/// TEAL-1370: a close goes out reduce-only, and in hedge mode on the leg it closes.
+#[test]
+fn a_close_order_reduces_the_held_side_in_both_position_modes() {
+    for hedged in [false, true] {
+        let mut e = engine();
+        e.store_mut().set_hedged(hedged);
+        let mut o = opts();
+        o.side = OrderSide::Sell;
+        o.close = Some(true);
+        let a = placed(&mut e, vec![o]);
+        let r = req(&a, Method::Post, "/v1/order");
+        let sent = format!("{}?{}", r.url, r.body.unwrap_or_default());
+        assert!(sent.contains("reduce_only=true"), "{sent}");
+        assert_eq!(sent.contains("position_side=LONG"), hedged, "{sent}");
+    }
 }

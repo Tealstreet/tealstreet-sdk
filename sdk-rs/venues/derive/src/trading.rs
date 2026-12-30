@@ -1,6 +1,7 @@
 //! Derive writes run one at a time through an engine serial plan. An order reply
 //! carries the venue order id; a reply that is not a definite result is Unknown
 //! and never resent. Spec: docs/plans/DERIVE_RUST_PORT.md "Trading".
+use crate::account::{CLOSING_MARK, read_label};
 use crate::order_sign::{self, OrderParams, Terms};
 use crate::venue::{Derive, Pending};
 use safe_cex_engine::credential_selection::{CredentialRole, Slots};
@@ -23,11 +24,26 @@ const IMMEDIATE_LIFETIME_SEC: u64 = 300;
 const TRIGGER_LIFETIME_SEC: u64 = 60 * 86_400;
 const MAX_LABEL_BYTES: usize = 64;
 
+/// Jobs that run one at a time.
 #[derive(Default)]
-pub struct Trading {
+struct Lane {
     queue: VecDeque<Job>,
     active: Option<Job>,
     inflight: bool,
+}
+impl Lane {
+    fn holds(&self, command: CommandId) -> bool {
+        let mut jobs = self.active.iter().chain(&self.queue);
+        jobs.any(|job| job.command == command)
+    }
+}
+
+#[derive(Default)]
+pub struct Trading {
+    /// The lane the current callback works on.
+    lane: Lane,
+    /// Long placements, so that nothing else waits minutes for one (TEAL-1219).
+    ladders: Lane,
 }
 
 struct Job {
@@ -37,6 +53,7 @@ struct Job {
     ids: Vec<String>,
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
+    deadline: Option<f64>,
 }
 
 struct Custody {
@@ -105,6 +122,34 @@ fn call() -> SerialCall {
 }
 
 impl Derive {
+    /// Runs `work` on the long placements' lane when it holds `command`, else on the other.
+    fn on_lane_of<R>(&mut self, command: CommandId, work: impl FnOnce(&mut Self) -> R) -> R {
+        let ladder = self.trading.ladders.holds(command);
+        self.on_lane(ladder, work)
+    }
+
+    fn on_lane<R>(&mut self, ladder: bool, work: impl FnOnce(&mut Self) -> R) -> R {
+        let trading = &mut self.trading;
+        if ladder {
+            std::mem::swap(&mut trading.lane, &mut trading.ladders);
+        }
+        let result = work(self);
+        let trading = &mut self.trading;
+        if ladder {
+            std::mem::swap(&mut trading.lane, &mut trading.ladders);
+        }
+        result
+    }
+
+    /// A cancel of one of a long placement's orders ends it.
+    fn stop_cancelled_ladder(&self, cx: &mut Cx<'_, Pending>, cancelled: &[String]) {
+        if let Some(job) = &self.trading.ladders.active
+            && job.ids.iter().any(|id| cancelled.contains(id))
+        {
+            cx.stop_ladder(job.command);
+        }
+    }
+
     fn trade_slots(cx: &Cx<'_, Pending>) -> Slots<safe_cex_engine::signing::Identity> {
         Slots::new(
             cx.address_nonce_identities().primary.clone(),
@@ -120,8 +165,9 @@ impl Derive {
                 let refs = ids
                     .into_iter()
                     .map(|id| {
+                        // A row an out-of-date list dropped may still rest.
                         cx.store
-                            .order(&id)
+                            .last_known_order(&id)
                             .map(|o| CancelOrderRef {
                                 id: id.clone(),
                                 symbol: o.symbol.clone(),
@@ -139,7 +185,7 @@ impl Derive {
             } => {
                 let refs = orders
                     .into_iter()
-                    .map(|named| match cx.store.order(&named.id) {
+                    .map(|named| match cx.store.last_known_order(&named.id) {
                         Some(order) => Ok(CancelOrderRef {
                             id: named.id,
                             symbol: order.symbol.clone(),
@@ -196,17 +242,28 @@ impl Derive {
         match built {
             Err(error) => cx.refuse_command(Operation::Mutation, not_sent(error)),
             Ok(steps) => {
-                let Some(custody) = self.admit_trade(cx) else {
-                    return;
-                };
-                self.trading.queue.push_back(Job {
-                    command: id,
-                    custody,
-                    steps,
-                    ids: vec![],
-                    effective: false,
+                let cancelled: Vec<_> = (steps.iter())
+                    .filter_map(|step| match &step.effect {
+                        Effect::Cancel(id) => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                self.stop_cancelled_ladder(cx, &cancelled);
+                let ladder = cx.is_ladder(id);
+                self.on_lane(ladder, |derive| {
+                    let Some(custody) = derive.admit_trade(cx) else {
+                        return;
+                    };
+                    derive.trading.lane.queue.push_back(Job {
+                        command: id,
+                        custody,
+                        steps,
+                        ids: vec![],
+                        effective: false,
+                        deadline: cx.command_deadline(id),
+                    });
+                    derive.pump_trades(cx);
                 });
-                self.pump_trades(cx);
             }
         }
     }
@@ -336,9 +393,21 @@ impl Derive {
             {
                 return Err("Derive order size is outside the market's limits".into());
             }
+            let marks = trigger && reduce_only;
             if let Some(label) = &opts.client_order_id {
                 if label.is_empty() || label.len() > MAX_LABEL_BYTES {
                     return Err("Derive clientOrderId must be 1 to 64 bytes".into());
+                }
+                if label.starts_with(CLOSING_MARK) {
+                    return Err(format!(
+                        "Derive clientOrderId can’t start with {CLOSING_MARK}: it marks a stop that only closes"
+                    ));
+                }
+                if marks && CLOSING_MARK.len() + label.len() > MAX_LABEL_BYTES {
+                    return Err(format!(
+                        "Derive clientOrderId on a reduce-only stop or target can be at most {} bytes",
+                        MAX_LABEL_BYTES - CLOSING_MARK.len()
+                    ));
                 }
                 if !labels.insert(label.clone())
                     || cx
@@ -350,6 +419,12 @@ impl Derive {
                     return Err(format!("Derive clientOrderId {label} is already in use"));
                 }
             }
+            let label = if marks {
+                let own = opts.client_order_id.as_deref().unwrap_or_default();
+                Some(format!("{CLOSING_MARK}{own}"))
+            } else {
+                opts.client_order_id.clone()
+            };
             let index = cx.store.ticker(&opts.symbol).map_or(0., |t| t.index);
             let max_fee = max_fee(identity, limit, index, amount)?;
             steps.push_back(Step {
@@ -368,7 +443,7 @@ impl Derive {
                         limit_price: decimal(limit)?,
                         max_fee,
                         reduce_only: reduce_only.then_some(true),
-                        label: opts.client_order_id.clone(),
+                        label,
                         referral_code: crate::REFERRAL_CODE,
                         trigger_type: trigger.then_some(if opts.kind == OrderType::StopLoss {
                             "stoploss"
@@ -572,7 +647,8 @@ impl Derive {
                 if market.is_read_only == Some(true) {
                     return Err("Derive option markets are read-only".into());
                 }
-                let call = if cx.store.order(&r.id).is_some_and(|o| is_trigger(o.kind)) {
+                let row = cx.store.last_known_order(&r.id);
+                let call = if row.is_some_and(|o| is_trigger(o.kind)) {
                     Call::CancelTrigger {
                         order_id: r.id.clone(),
                     }
@@ -598,7 +674,7 @@ impl Derive {
     }
 
     fn admit_trade(&self, cx: &mut Cx<'_, Pending>) -> Option<Custody> {
-        if self.trading.queue.len() >= 256 {
+        if self.trading.lane.queue.len() >= 256 {
             cx.refuse_command(
                 Operation::Mutation,
                 not_sent("Derive command queue is full"),
@@ -626,7 +702,7 @@ impl Derive {
                 write_credential: Some(authority),
             })
             .ok()?;
-        let ready = self.trading.active.is_none() && self.trading.queue.is_empty();
+        let ready = self.trading.lane.active.is_none() && self.trading.lane.queue.is_empty();
         if !ready && let Err(reason) = cx.park_preflight_for(&preflight, None) {
             let _ = cx.fail_preflight(&preflight, not_sent(reason.venue_error().message));
             return None;
@@ -640,14 +716,32 @@ impl Derive {
         })
     }
 
+    /// Refuses the queued jobs whose caller stopped waiting, and the long placements a cancel
+    /// covers.
+    fn refuse_overdue(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.trading.lane.queue.retain(|job| {
+            let error = if job.deadline.is_some_and(|at| cx.now >= at) {
+                not_sent("This wasn’t sent because time ran out.").kind(ErrorKind::Timeout)
+            } else if let Some(reason) = cx.placement_over(job.command) {
+                let orders = job.steps.len();
+                safe_cex_engine::stopped_early(0, orders, orders, reason)
+            } else {
+                return true;
+            };
+            let _ = cx.fail_preflight(&job.custody.preflight, error);
+            false
+        });
+    }
+
     fn pump_trades(&mut self, cx: &mut Cx<'_, Pending>) {
-        if self.trading.inflight {
+        if self.trading.lane.inflight {
             return;
         }
-        if self.trading.active.is_none() {
-            self.trading.active = self.trading.queue.pop_front();
+        self.refuse_overdue(cx);
+        if self.trading.lane.active.is_none() {
+            self.trading.lane.active = self.trading.lane.queue.pop_front();
         }
-        let Some(job) = self.trading.active.as_mut() else {
+        let Some(job) = self.trading.lane.active.as_mut() else {
             return;
         };
         let custody = &mut job.custody;
@@ -659,7 +753,7 @@ impl Derive {
             self.finish_trade(cx, Ok(()));
             return;
         };
-        self.trading.inflight = true;
+        self.trading.lane.inflight = true;
         if let Err(error) = self.submit_trade(cx, step) {
             self.finish_trade(cx, Err(error));
         }
@@ -697,20 +791,21 @@ impl Derive {
                     "order"
                 };
                 let url = format!("{rest}/private/{method}");
-                if let Some(job) = &self.trading.active {
+                if let Some(job) = &self.trading.lane.active {
                     cx.command_progress(
                         job.command,
                         params
                             .label
                             .iter()
-                            .map(|label| OrderIdentityReceipt {
+                            .filter_map(|label| read_label(label, params.trigger_type.is_some()).1)
+                            .map(|own_id| OrderIdentityReceipt {
                                 symbol: cx
                                     .store
                                     .market_by_id(&params.instrument_name)
                                     .map(|m| m.symbol.clone())
                                     .unwrap_or_default(),
                                 kind: OrderIdentityKind::ClientOrderId,
-                                identity: label.clone(),
+                                identity: own_id.to_owned(),
                             })
                             .collect(),
                     );
@@ -792,6 +887,7 @@ impl Derive {
         let authority = selection.authority(identity);
         let job = self
             .trading
+            .lane
             .active
             .as_mut()
             .ok_or_else(|| not_sent("Derive active trade is missing"))?;
@@ -891,8 +987,20 @@ impl Derive {
         request: Request,
         response: Result<Response<'_>, &str>,
     ) {
+        self.on_lane_of(request.command, |derive| {
+            derive.lane_response(cx, request, response)
+        })
+    }
+
+    fn lane_response(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        response: Result<Response<'_>, &str>,
+    ) {
         if self
             .trading
+            .lane
             .active
             .as_ref()
             .is_none_or(|job| job.command != request.command)
@@ -902,21 +1010,27 @@ impl Derive {
         {
             return;
         }
-        self.trading.inflight = false;
+        self.trading.lane.inflight = false;
         let reply = response
             .map_err(|error| Box::new((unknown(error).kind(ErrorKind::Network), None)))
             .and_then(parse_reply);
         let result = match reply {
             Ok(result) => result,
             Err(refusal) => {
-                let (error, native) = *refusal;
+                let (mut error, native) = *refusal;
+                if matches!(request.effect, Effect::Cancel(_) | Effect::CancelSymbol(_))
+                    && let Some(kind) = native.and_then(refused_for_all)
+                {
+                    error.kind = Some(kind);
+                }
                 if error.outcome == Some(Outcome::Rejected) {
                     let table = safe_cex_engine::classify::CodeTable {
-                        rows: &[],
+                        rows: &RATE_LIMIT_ROWS,
                         success: &[],
-                        unlisted: safe_cex_engine::classify::Verdict::Refused(
-                            ErrorKind::InvalidInput,
-                        ),
+                        unlisted: safe_cex_engine::classify::Verdict::Refused(match error.kind {
+                            None | Some(ErrorKind::Rejected) => ErrorKind::InvalidInput,
+                            Some(kind) => kind,
+                        }),
                         status: &[],
                     };
                     let native = native.map(|code| safe_cex_engine::classify::Native {
@@ -1033,7 +1147,7 @@ impl Derive {
             return;
         }
         self.request_snapshot(cx);
-        let Some(job) = self.trading.active.as_mut() else {
+        let Some(job) = self.trading.lane.active.as_mut() else {
             return;
         };
         job.effective = true;
@@ -1064,21 +1178,34 @@ impl Derive {
         &mut self,
         retired: &safe_cex_engine::request_context::HttpOwnerRetirement,
     ) -> Option<Preflight> {
+        let ladders = &self.trading.ladders;
+        let mut jobs = ladders.active.iter().chain(&ladders.queue);
+        let ladder = jobs.any(|job| retired.matches_preflight(&job.custody.preflight));
+        self.on_lane(ladder, |derive| derive.lane_owner_retired(retired))
+    }
+
+    fn lane_owner_retired(
+        &mut self,
+        retired: &safe_cex_engine::request_context::HttpOwnerRetirement,
+    ) -> Option<Preflight> {
         self.trading
+            .lane
             .queue
             .retain(|job| !retired.matches_preflight(&job.custody.preflight));
         if self
             .trading
+            .lane
             .active
             .as_ref()
             .is_some_and(|job| retired.matches_preflight(&job.custody.preflight))
         {
-            self.trading.active = self.trading.queue.pop_front();
+            self.trading.lane.active = self.trading.lane.queue.pop_front();
             // The engine settles a lost or HTTP 5xx reply itself; that write may have filled.
-            self.account.positions_moved |= self.trading.inflight;
-            self.trading.inflight = false;
+            self.account.positions_moved |= self.trading.lane.inflight;
+            self.trading.lane.inflight = false;
         }
         self.trading
+            .lane
             .active
             .as_ref()
             .filter(|job| job.custody.plan.is_none())
@@ -1086,7 +1213,13 @@ impl Derive {
     }
 
     pub(crate) fn trade_preflight_ready(&mut self, cx: &mut Cx<'_, Pending>, owner: &Preflight) {
-        if let Some(job) = &mut self.trading.active
+        let ladder = (self.trading.ladders.active.as_ref())
+            .is_some_and(|job| job.custody.preflight.owner() == owner.owner());
+        self.on_lane(ladder, |derive| derive.lane_preflight_ready(cx, owner))
+    }
+
+    fn lane_preflight_ready(&mut self, cx: &mut Cx<'_, Pending>, owner: &Preflight) {
+        if let Some(job) = &mut self.trading.lane.active
             && job.custody.preflight.owner() == owner.owner()
         {
             job.custody.ready = true;
@@ -1095,7 +1228,14 @@ impl Derive {
     }
 
     pub(crate) fn trade_plan_ready(&mut self, cx: &mut Cx<'_, Pending>, owner: &Plan) {
-        let Some(job) = &mut self.trading.active else {
+        let ladder = (self.trading.ladders.active.as_ref())
+            .and_then(|job| job.custody.plan.as_ref())
+            .is_some_and(|plan| plan.owner() == owner.owner());
+        self.on_lane(ladder, |derive| derive.lane_plan_ready(cx, owner))
+    }
+
+    fn lane_plan_ready(&mut self, cx: &mut Cx<'_, Pending>, owner: &Plan) {
+        let Some(job) = &mut self.trading.lane.active else {
             return;
         };
         if job
@@ -1131,8 +1271,8 @@ impl Derive {
     }
 
     fn finish_trade(&mut self, cx: &mut Cx<'_, Pending>, result: Result<(), VenueError>) {
-        self.trading.inflight = false;
-        if let Some(job) = self.trading.active.take() {
+        self.trading.lane.inflight = false;
+        if let Some(job) = self.trading.lane.active.take() {
             let result = match result {
                 Err(mut error) => {
                     // Once one leg took effect, a later refusal is not "nothing happened".
@@ -1270,6 +1410,28 @@ enum Detail {
 /// Derive's order and engine confirmation timeouts (9000, 9001), whose docs say the
 /// order was accepted and its state must be queried before resubmitting.
 const MAY_HAVE_ACTED: [i64; 3] = [-32603, 9000, 9001];
+
+/// Derive's own "Rate limit exceeded" answer: refused before it ran.
+const RATE_LIMITED: i64 = -32_000;
+const RATE_LIMIT_ROWS: [safe_cex_engine::classify::Row; 1] = [safe_cex_engine::classify::Row {
+    key: safe_cex_engine::classify::Key::Int(RATE_LIMITED),
+    verdict: safe_cex_engine::classify::Verdict::RateLimitRefused,
+    only: None,
+}];
+
+/// The refusals that say nothing about one order, so the next cancel would get the same:
+/// a rate limit, the account, key or permission, or a paused exchange.
+/// https://docs.derive.xyz/error-codes
+fn refused_for_all(code: i64) -> Option<ErrorKind> {
+    Some(match code {
+        RATE_LIMITED => ErrorKind::RateLimited,
+        401 | 14_000 | 14_001 | 14_014 | 14_020 | 14_023 | 14_026 => ErrorKind::AuthInvalid,
+        14_030 => ErrorKind::AuthExpired,
+        403 | 14_021 | 14_031 | 16_000..=16_002 => ErrorKind::AuthPermission,
+        9002 | 9003 => ErrorKind::VenueUnavailable,
+        _ => return None,
+    })
+}
 
 /// The JSON-RPC result, or why there is none. A well-formed error envelope below
 /// HTTP 500 is a refusal; anything else may have executed.

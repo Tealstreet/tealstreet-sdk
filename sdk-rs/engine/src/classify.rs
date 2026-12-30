@@ -477,6 +477,9 @@ pub enum WriteFact {
         fact: Fact,
         known_effects: bool,
     },
+    /// A placement that only reduces, refused because the command's earlier orders left
+    /// nothing to close: it placed no order, and nothing failed.
+    NothingLeft,
 }
 
 impl WriteFact {
@@ -484,6 +487,9 @@ impl WriteFact {
         use crate::request_context::WriteResult;
         match self {
             Self::Accepted { order_ids } => WriteResult::Accepted { order_ids },
+            Self::NothingLeft => WriteResult::Accepted {
+                order_ids: Vec::new(),
+            },
             Self::Failed {
                 fact,
                 known_effects,
@@ -503,7 +509,7 @@ impl WriteFact {
     /// attempt-free fact can only be an unproven (Unknown) answer.
     pub(crate) fn belongs_to(&self, attempt: crate::RequestId) -> bool {
         match self {
-            Self::Accepted { .. } => true,
+            Self::Accepted { .. } | Self::NothingLeft => true,
             Self::Failed { fact, .. } => match fact.attempt {
                 Some(own) => own == attempt,
                 None => matches!(fact.verdict, Verdict::Unknown(_)),

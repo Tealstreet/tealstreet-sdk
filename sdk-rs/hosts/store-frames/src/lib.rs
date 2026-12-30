@@ -22,6 +22,8 @@ pub struct Inputs {
     realtime_last_price_tuning: bool,
     pub active_chasers: Vec<ActiveChaser>,
     active_twaps: Value,
+    /// `None` until the account has had a grid.
+    active_grids: Option<Value>,
     pub balance_info: Value,
     pub socket_health: Value,
 }
@@ -34,6 +36,7 @@ impl Default for Inputs {
             realtime_last_price_tuning: false,
             active_chasers: Vec::new(),
             active_twaps: Value::Array(Vec::new()),
+            active_grids: None,
             balance_info: Value::Null,
             socket_health: serde_json::json!({"publicHealthy":false,"privateHealthy":false,"publicInitialized":false,"privateInitialized":false}),
         }
@@ -57,6 +60,12 @@ impl Inputs {
     pub fn algos<T: Serialize + ?Sized>(&mut self, chasers: &[ActiveChaser], twaps: &T) {
         self.active_chasers = chasers.to_vec();
         self.active_twaps = serde_json::to_value(twaps).expect("native TWAP options");
+    }
+    /// The grids' state rows. An account that never had one gets no section.
+    pub fn grids(&mut self, grids: Vec<Value>) {
+        if self.active_grids.is_some() || !grids.is_empty() {
+            self.active_grids = Some(Value::Array(grids));
+        }
     }
     pub fn balance_info(&mut self, info: &serde_json::Value) {
         self.balance_info = info.clone();
@@ -112,6 +121,7 @@ impl Emitter {
                 || old.calculate_upnl_from_last != input.calculate_upnl_from_last
                 || old.active_chasers != input.active_chasers
                 || old.active_twaps != input.active_twaps
+                || old.active_grids != input.active_grids
                 || old.balance_info != input.balance_info
         });
         let refresh = inputs_changed || [2, 3, 4, 7, 8, 9, 10].iter().any(|&kind| has(kind));
@@ -220,6 +230,10 @@ impl Emitter {
             Section::ActiveTwaps,
             encoded(&self.data.as_ref().expect("native data").active_twaps),
         );
+        if let Some(grids) = &input.active_grids {
+            self.current
+                .insert(Section::ActiveGrids, wire::encode(grids));
+        }
         self.current.insert(
             Section::BalanceInfo,
             match self

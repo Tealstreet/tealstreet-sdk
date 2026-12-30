@@ -354,6 +354,40 @@ fn trailing_rejects_missing_last_or_zero_distance() {
         assert!(requests(&mut e).is_empty());
     }
 }
+/// TEAL-1409: a stop moves with one `editorder` while another order is unconfirmed.
+#[test]
+fn a_stop_moves_beside_an_unconfirmed_order() {
+    let (mut e, _) = ready();
+    inject(&mut e, "old", OrderType::StopLoss, None);
+    place(&mut e, vec![limit()]);
+    let lost = http(&mut e, "sendorder");
+    e.handle(
+        NOW,
+        Event::HttpFailed {
+            request: lost.id,
+            error: "response lost",
+        },
+    );
+    e.drain_plain().for_each(drop);
+    let amend = |command, id: &str| Command::AmendOrder {
+        command,
+        id: id.into(),
+        price: Some(91.0),
+        amount: None,
+    };
+    command(&mut e, amend(8, "old"));
+    let edit = http(&mut e, "editorder");
+    assert_eq!(param(&edit, "orderId").unwrap(), "old");
+    assert_eq!(param(&edit, "stopPrice").unwrap(), "91");
+    // A stop listed only since then may be the unconfirmed order.
+    inject(&mut e, "late", OrderType::StopLoss, None);
+    command(&mut e, amend(9, "late"));
+    let refused = e.drain_plain().any(|a| {
+        matches!(a, Action::Notice(Notice::CommandFailed { command: 9, error })
+            if error.outcome == Some(safe_cex_engine::Outcome::NotSent))
+    });
+    assert!(refused);
+}
 #[test]
 fn ambiguous_write_is_not_retried_and_queued_command_is_not_sent() {
     let (mut e, _) = ready();
@@ -1382,35 +1416,17 @@ fn beta_an_old_inflight_read_cannot_clear_a_new_uncertain_write() {
     reply(&mut e, &old, 200, OPEN);
     let fresh = http(&mut e, "openorders");
     assert_ne!(old.id, fresh.id);
-    command(
-        &mut e,
-        Command::CancelSymbolOrders {
-            command: 81,
-            symbol: "PF_XBTUSD".into(),
-        },
-    );
+    let retry = |command| Command::PlaceOrders {
+        command,
+        orders: vec![limit()],
+    };
+    command(&mut e, retry(81));
     let actions = e.drain_plain().collect::<Vec<_>>();
     assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed {command:81, error}) if error.message.contains("confirm") && error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
     reply(&mut e, &fresh, 200, OPEN);
-    command(
-        &mut e,
-        Command::CancelSymbolOrders {
-            command: 82,
-            symbol: "PF_XBTUSD".into(),
-        },
-    );
-    let cancel = http(&mut e, "cancelallorders");
-    reply(
-        &mut e,
-        &cancel,
-        200,
-        r#"{"result":"success","cancelStatus":{"status":"noOrdersToCancel"}}"#,
-    );
-    assert!(
-        e.drain_plain()
-            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 82, .. })))
-    );
+    command(&mut e, retry(82));
+    http(&mut e, "sendorder");
 }
 
 #[test]
@@ -1936,28 +1952,6 @@ fn a_market_order_placed_with_executions_does_not_rest() {
 }
 
 #[test]
-fn cancelling_a_gone_order_is_done() {
-    let (mut e, _) = ready();
-    inject(&mut e, "a", OrderType::Limit, None);
-    command(
-        &mut e,
-        Command::CancelOrders {
-            command: 8,
-            ids: vec!["a".into()],
-        },
-    );
-    let r = http(&mut e, "cancelorder");
-    reply(
-        &mut e,
-        &r,
-        200,
-        r#"{"result":"success","cancelStatus":{"status":"notFound","order_id":"a"}}"#,
-    );
-    assert!(done(&mut e).is_ok());
-    assert!(e.store().order("a").is_none());
-}
-
-#[test]
 fn order_events_of_any_shape_never_make_a_placed_order_invalid() {
     for events in [
         r#"null"#,
@@ -2120,11 +2114,44 @@ fn an_amended_size_is_rounded_to_the_step() {
 }
 
 /// An order already filled or gone cannot be cancelled, and that is not a failure.
+/// `filled` says how the order ended; `notFound` does not, so its own status is read. Kraken
+/// drops an ended order after 5 s, and an answer without it proves nothing.
 #[test]
-fn a_cancel_of_an_order_already_gone_is_done() {
-    for body in [
-        json!({"result":"success","cancelStatus":{"status":"notFound"}}),
-        json!({"result":"success","cancelStatus":{"status":"filled","order_id":"a"}}),
+fn a_cancel_of_an_order_already_gone_ends_as_kraken_says() {
+    use safe_cex_engine::{ErrorCause, Outcome};
+    let status = |status: &str, filled: f64| {
+        json!({"result":"success","orders":[{"order":{"type":"ORDER","orderId":"a","symbol":"PF_XBTUSD",
+            "quantity":0.123,"filled":filled},"status":status}]})
+        .to_string()
+    };
+    let not_found = json!({"status":"notFound"});
+    for (cancel, read, ended) in [
+        (
+            json!({"status":"filled","order_id":"a"}),
+            None,
+            Some("filled"),
+        ),
+        (
+            not_found.clone(),
+            Some(status("FULLY_EXECUTED", 0.123)),
+            Some("filled"),
+        ),
+        (
+            not_found.clone(),
+            Some(status("CANCELLED", 0.)),
+            Some("cancelled"),
+        ),
+        (
+            json!({"status":"notFound","order_id":"a"}),
+            Some(status("CANCELLED", 0.)),
+            Some("cancelled"),
+        ),
+        (not_found.clone(), Some(status("ENTERED_BOOK", 0.)), None),
+        (
+            not_found,
+            Some(json!({"result":"success","orders":[]}).to_string()),
+            None,
+        ),
     ] {
         let (mut e, _) = ready();
         inject(&mut e, "a", OrderType::Limit, None);
@@ -2136,8 +2163,32 @@ fn a_cancel_of_an_order_already_gone_is_done() {
             },
         );
         let r = http(&mut e, "cancelorder");
-        reply(&mut e, &r, 200, &body.to_string());
-        assert!(done(&mut e).is_ok(), "{body}");
+        let body = json!({"result":"success","cancelStatus":cancel}).to_string();
+        reply(&mut e, &r, 200, &body);
+        assert!(e.store().order("a").is_none());
+        if let Some(read) = &read {
+            let r = http(&mut e, "/api/v3/orders/status");
+            assert_eq!(
+                (r.method, param(&r, "orderIds").as_deref()),
+                (Method::Post, Some("a"))
+            );
+            reply(&mut e, &r, 200, read);
+        }
+        let actions: Vec<_> = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        let end = actions.iter().find_map(|action| match action {
+            Action::Notice(Notice::CommandDone { .. }) => Some(Ok(())),
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(Err(error.clone())),
+            _ => None,
+        });
+        match ended {
+            Some("filled") => {
+                let error = end.expect("settled").unwrap_err();
+                assert_eq!(error.outcome, Some(Outcome::Rejected));
+                assert_eq!(error.cause_code, Some(ErrorCause::OrderGone));
+            }
+            Some(_) => assert!(matches!(end, Some(Ok(()))), "{body}"),
+            None => assert!(end.is_none(), "asked again inside the bound: {end:?}"),
+        }
     }
 }
 

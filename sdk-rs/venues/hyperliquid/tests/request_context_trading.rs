@@ -92,9 +92,6 @@ impl Venue for Probe {
     fn guard_order_mutations(&self) -> bool {
         self.inner.guard_order_mutations()
     }
-    fn fence_uncertain_cancel_all(&self) -> bool {
-        self.inner.fence_uncertain_cancel_all()
-    }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
         self.inner.start(cx);
     }
@@ -1486,7 +1483,9 @@ fn deferred_child_terminal(status: &str, expire_record: bool, failed_leg: bool) 
                 .collect();
             assert_eq!(
                 terminal.len(),
-                usize::from(failed_leg && !materialized && delivery == 0)
+                usize::from(
+                    failed_leg && delivery == 0 && (!materialized || status.ends_with("Rejected"))
+                )
             );
             if let Some(event) = terminal.first() {
                 for (field, value) in [
@@ -1911,8 +1910,13 @@ fn native_terminal_perp_cancel_completes_or_replaces_once() {
                 assert_eq!(e.store().order("900").unwrap().price, 85.);
                 no_trade(&done);
             } else {
-                assert_eq!(result, vec![Ok("[]".into())]);
+                // The order's own final status proves the cancel (TEAL-1262).
+                assert!(result.is_empty());
                 assert!(e.store().order("9").is_none());
+                no_trade(&a);
+                let a =
+                    answer_amend_read_at(&mut e, NOW + 1., &a, &status_body("1", "1", "canceled"));
+                assert_eq!(results(&a, OWNER), vec![Ok("[]".into())]);
                 no_trade(&a);
             }
         }

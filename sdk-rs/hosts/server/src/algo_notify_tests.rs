@@ -343,6 +343,76 @@ fn a_box_stop_reports_each_running_chase_and_twap_as_a_server_restart() {
     assert!(sent(&cosigned_notifier).is_empty());
 }
 
+fn grid(id: &str, side: GridSide, paused: bool) -> GridJob {
+    GridJob {
+        id: id.into(),
+        symbol: "BTC".into(),
+        side,
+        paused,
+        settling: false,
+    }
+}
+
+fn grid_state(id: &str, status: &str, reason: &str) -> String {
+    json!({"grids": [{"id": id, "symbol": "BTC", "side": "short", "status": status, "reason": reason}]})
+        .to_string()
+}
+
+#[test]
+fn a_grid_reports_every_pause_and_end_the_user_did_not_ask_for() {
+    let (tap, notifier) = tap(true, false);
+    // Restored paused, resumed and paused by the user: all of it known to them.
+    tap.observe("grid:stateUpdate", &grid_state("g", "paused", "ownerMoved"));
+    tap.observe("grid:stateUpdate", &grid_state("g", "running", ""));
+    tap.observe("grid:stateUpdate", &grid_state("g", "paused", "user"));
+    tap.observe("grid:stateUpdate", &grid_state("g", "running", ""));
+    assert!(sent(&notifier).is_empty());
+    tap.observe(
+        "grid:stateUpdate",
+        &grid_state("g", "paused", "positionMismatch"),
+    );
+    tap.observe(
+        "grid:stateUpdate",
+        &grid_state("g", "paused", "positionMismatch"),
+    );
+    assert_eq!(sent(&notifier).len(), 1, "one per pause");
+    let end = |reason: &str| {
+        json!({"id": "g", "symbol": "BTC", "side": "short", "reason": reason}).to_string()
+    };
+    tap.observe("grid:complete", &end("user"));
+    tap.observe("grid:complete", &end("duration"));
+    let queued = sent(&notifier);
+    assert_eq!(queued.len(), 2);
+    let shown = |n: usize| (&queued[n]["t0"]["algo"], &queued[n]["t0"]["side"]);
+    assert_eq!(shown(0), (&json!("grid"), &json!("sell")));
+    assert_ne!(queued[0]["t0"]["cause"], queued[1]["t0"]["cause"]);
+}
+
+#[test]
+fn an_account_stop_reports_only_the_grids_still_trading() {
+    let grids = [
+        grid("g", GridSide::Long, false),
+        grid("p", GridSide::Short, true),
+    ];
+    let (tap, notifier) = tap(true, false);
+    tap.end();
+    tap.grids_stopped(&grids, Some(StopReason::NoClient48h));
+    tap.grids_stopped(&grids, None);
+    let queued = sent(&notifier);
+    assert_eq!(queued.len(), 2, "{queued:?}");
+    assert_eq!(queued[0]["t0"]["side"], "buy");
+    let jobs = grid_jobs(&grids);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(
+        (jobs[0].job_id.as_str(), jobs[0].side),
+        ("g", Some(Side::Buy))
+    );
+
+    let (cosigned, notifier) = self::tap(false, false);
+    cosigned.grids_stopped(&grids, Some(StopReason::ServerRestart));
+    assert!(sent(&notifier).is_empty());
+}
+
 /// A tap whose account names its resident's epochs in `outbox`.
 fn tap_with_epochs(delegated: bool) -> (Rc<Tap>, Arc<Outbox>) {
     let (tap, outbox) = tap(delegated, false);
@@ -510,7 +580,7 @@ fn twap_ends_are_seen_when_they_leave_the_state_map() {
 struct Venue {
     store: RefCell<AlgoStore>,
     outcome: Cell<Option<Outcome>>,
-    /// Commands that arrived carrying a host authority.
+    /// Commands that arrived carrying a host authority, or as an algo's own placement.
     authorized: Cell<usize>,
 }
 
@@ -531,6 +601,11 @@ impl AccountPort for Venue {
             error.outcome = outcome;
             Err(error)
         })
+    }
+    /// As a venue that answers first and refuses afterwards (TEAL-1287).
+    fn place(&self, command: Command) -> CommandFuture {
+        self.authorized.set(self.authorized.get() + 1);
+        self.command(command)
     }
     fn command_with_authority(
         &self,
@@ -1301,14 +1376,89 @@ async fn a_burst_past_the_token_cap_carries_none() {
 #[test]
 fn other_kinds_carry_no_push_tokens() {
     let scope = Scope::new("auth0|u1", "bybit", "synthetic-main", "venue-account");
-    let notification =
-        crate::host_notify::shutdown_warning(false, 1_795_103_600_000).build(&scope, false, 1);
+    let notification = crate::host_notify::shutdown_warning(
+        false,
+        1_795_103_600_000,
+        crate::host_notify::WARNING_LEADS[0],
+    )
+    .build(&scope, false, 1);
     assert!(
         serde_json::to_value(&notification)
             .unwrap()
             .get("push")
             .is_none()
     );
+}
+
+fn replayed(
+    order_id: &str,
+    execution_id: &str,
+    at: u64,
+) -> crate::event_link::replay::ReplayedFill {
+    crate::event_link::replay::ReplayedFill {
+        symbol: "BTCUSDT".into(),
+        order_id: order_id.into(),
+        execution_id: execution_id.into(),
+        occurred_at: at,
+        side: tealstreet_events::v1::OrderSide::Sell,
+        qty: 0.5,
+        price: 64_000.0,
+        fee: Some(0.2),
+        realized_pnl: Some(3.0),
+    }
+}
+
+#[test]
+fn replayed_fills_go_once_each_marked_replayed_with_the_live_claim() {
+    let (tap, outbox) = tap_with_epochs(true);
+    tap.replay_fills(vec![
+        replayed("order-2", "e1", 1_700_000_000_000),
+        replayed("order-2", "e2", 1_700_000_001_000),
+        replayed("foreign", "e3", 1_700_000_002_000),
+    ]);
+    let events = outbox.queued();
+    assert_eq!(events.len(), 3, "one fill per execution");
+    let scope = Scope::new("auth0|u1", "bybit", "synthetic-main", "venue-account");
+    for (event, (order, execution, at, placed)) in events.iter().zip([
+        ("order-2", "e1", 1_700_000_000_000, true),
+        ("order-2", "e2", 1_700_000_001_000, true),
+        ("foreign", "e3", 1_700_000_002_000, false),
+    ]) {
+        event.validate().unwrap();
+        assert!(event.meta.replayed);
+        assert_eq!(event.meta.client_present, None, "a replay was never shown");
+        assert_eq!(event.meta.occurred_at, Some(at));
+        assert!(event.push.is_none(), "a replayed fill is never pushed");
+        assert_eq!(
+            event.meta.id,
+            tealstreet_events::v1::event_id(
+                "auth0|u1",
+                &scope.account_digest,
+                tealstreet_events::v1::AccountKind::Fill,
+                &tealstreet_events::v1::replayed_fill_key("BTCUSDT", order, execution),
+            )
+        );
+        let AccountBody::Fill { t0, .. } = &event.body else {
+            panic!("a fill");
+        };
+        assert_eq!(
+            t0.fill_key,
+            crate::host_notify::fill_key(&scope, "BTCUSDT", order)
+        );
+        assert_eq!(t0.placed_here, placed);
+        assert_eq!(t0.verb, FillVerb::PartiallyFilled);
+        assert!(
+            event.meta.stream.as_ref().and_then(|s| s.seq).is_some(),
+            "on the epoch's stream"
+        );
+    }
+}
+
+#[test]
+fn a_non_delegated_account_replays_nothing() {
+    let (tap, outbox) = tap(false, false);
+    tap.replay_fills(vec![replayed("order-2", "e1", 1_700_000_000_000)]);
+    assert!(outbox.queued().is_empty());
 }
 
 fn auto_stop_failed() -> AccountBody {
@@ -1406,4 +1556,24 @@ fn a_risk_event_outlives_a_full_queue_of_fills() {
         queued[0].body,
         AccountBody::RiskAutoStopFailed { .. }
     ));
+}
+
+/// TEAL-1287: an algo's placement goes through the port that waits for the venue's decision, and
+/// its late refusal is reported like any other.
+#[tokio::test(start_paused = true)]
+async fn a_late_refusal_of_an_algos_placement_is_reported() {
+    let (tap, notifier) = tap(true, false);
+    let venue = Rc::new(Venue {
+        store: RefCell::new(store(Vec::new())),
+        outcome: Cell::new(Some(Outcome::Rejected)),
+        authorized: Cell::new(0),
+    });
+    let port = RejectTap {
+        port: venue.clone(),
+        tap,
+        algo: AlgoType::Twap,
+    };
+    assert!(port.place(place()).await.is_err());
+    assert_eq!(venue.authorized.get(), 1, "through the port's own place");
+    assert_eq!(sent(&notifier).len(), 1);
 }

@@ -32,6 +32,8 @@ const OTHER = 'OTHER';
 /** Venues whose fill events count, so a send is never stuck uncountable. */
 const COUNTED_VENUES = ['binance', 'bybit', 'okx', 'hyperliquid'];
 const VENUES = ['binance', 'bybit', 'bybitinverse', 'okx', 'mexc', 'hyperliquid', 'phemex', 'bitget', 'blofin'];
+/** Venues whose engine refuses an entry carrying a stop: every one, a market one, or one past its largest order. */
+const STOP_REFUSING_VENUES = ['cryptocom', 'coinbase', 'kraken', 'apexomni'];
 
 interface ChaseSpec {
   readonly id: string;
@@ -54,13 +56,22 @@ interface TwapSpec {
 }
 
 interface StoreSpec {
-  readonly markets: Market[];
+  readonly markets: ListedMarket[];
   readonly tickers: { symbol: string; last: number; bid: number; ask: number }[];
   readonly positions: Position[];
   readonly orders: Order[];
   readonly balance?: Record<string, unknown>;
-  readonly loaded: { readonly positions: boolean; readonly positionsComplete: boolean };
+  readonly loaded: {
+    readonly positions: boolean;
+    readonly positionsComplete: boolean;
+    readonly positionsStale: boolean;
+  };
+  /** The account's reported mode; the algo family leaves it out (its answer shows no leg). */
+  readonly options?: { readonly isHedged: boolean };
 }
+
+/** A market with the smallest order its venue's engine states, in order units. */
+type ListedMarket = Market & { readonly orderMinimum: number };
 
 interface AlgoStartCase {
   readonly exchange: { readonly name: string; readonly store: StoreSpec; readonly freshPositionsRead: boolean };
@@ -121,9 +132,14 @@ const genStore = (rng: Rng, kept: boolean) => {
   // the Rust engine lists no quanto market, so a quanto scene is listed without its `info`
   const market = {
     ...listed,
-    limits: { ...listed.limits, amount: { ...listed.limits.amount, min: rng.pick([lot, lot, lot * 5, lot * 40, 0]) } },
+    limits: {
+      ...listed.limits,
+      amount: { ...listed.limits.amount, max: rng.pick([1e7, lot * 10, lot * 40]) },
+    },
+    // what the venue publishes, beside what its engine says an order must be (in contracts on OKX, BloFin and MEXC)
+    orderMinimum: rng.pick([lot, lot, lot * 5, lot * 40, 0]),
     ...(rng.chance(0.03) ? { option: { strike: center } } : {}),
-  } as Market;
+  } as ListedMarket;
   const orders = spec.orders.map((order) => {
     const conditional = order.type !== OrderType.Limit && order.type !== OrderType.Market;
     const extra = {
@@ -200,7 +216,11 @@ const genStore = (rng: Rng, kept: boolean) => {
     positions,
     orders,
     ...(balance ? { balance } : {}),
-    loaded: { positions: kept || !rng.chance(0.05), positionsComplete: rng.chance(0.8) },
+    loaded: {
+      positions: kept || !rng.chance(0.05),
+      positionsComplete: rng.chance(0.8),
+      positionsStale: rng.chance(0.15),
+    },
   };
   return { store, market, center, lot };
 };
@@ -235,6 +255,9 @@ const fakeExchange = (c: Pick<AlgoStartCase, 'exchange' | 'chases' | 'twaps'>) =
     name: c.exchange.name,
     store: c.exchange.store,
     placeOrder: async () => [],
+    sliceMinimum: (symbol: string) => ({
+      minimum: c.exchange.store.markets.find((market) => market.symbol === symbol)?.orderMinimum ?? 0,
+    }),
     ...(c.exchange.freshPositionsRead
       ? { readPositions: async () => undefined, capabilities: { freshPositions: true } }
       : {}),
@@ -339,9 +362,7 @@ const genOrder = (rng: Rng, symbol: string, side: OrderSide, center: number, lot
     type,
     amount: rng.int(1, kept && rng.chance(0.5) ? 2_000 : 80) * lot,
     ...(type === OrderType.Limit || rng.chance(0.2) ? { price: rest } : {}),
-    ...(type === OrderType.Conditional || (type === OrderType.Limit && rng.chance(0.15))
-      ? { triggerPrice: trigger }
-      : {}),
+    ...(type === OrderType.Conditional || rng.chance(0.15) ? { triggerPrice: trigger } : {}),
     ...(rng.chance(0.4) ? { stopLoss: rng.pick([stop, stop, stop, 0, center * (1 - (sign * 2) / 100)]) } : {}),
     ...(!kept && rng.chance(0.05) ? { reduceOnly: true } : {}),
     ...(!kept && rng.chance(0.03) ? { close: true } : {}),
@@ -433,15 +454,18 @@ export const CLI_FAMILIES: Record<string, Family> = {
     cases: 2500,
     input: (rng): OrderCase => {
       const kept = rng.chance(0.4);
-      const name = rng.pick(kept ? COUNTED_VENUES : VENUES);
+      const name = rng.pick(rng.chance(0.2) ? STOP_REFUSING_VENUES : kept ? COUNTED_VENUES : VENUES);
       const { store, market, center, lot } = genStore(rng, kept);
       const held = store.positions.find((p) => p.symbol === market.symbol);
       const adds = held && (kept || rng.chance(0.6));
       const side = adds ? (held.side === PositionSide.Long ? OrderSide.Buy : OrderSide.Sell) : sideOf(rng);
-      const hedged = store.positions.some((p) => p.symbol === market.symbol && p.positionMode === 'hedged');
+      const rows = store.positions.filter((p) => p.symbol === market.symbol);
+      // sent while flat, an order may be held on the leg of the reported mode, whatever the row shows since (TEAL-1266)
+      const hedged = rows.length > 0 && rng.chance(0.85) ? rows[0].positionMode === 'hedged' : rng.chance(0.5);
+      const options = { isHedged: rng.chance(0.5) };
       const bracket = (sign: number) => center * (1 + (sign * rng.range(0.3, 6)) / 100);
       return {
-        exchange: { name, store, freshPositionsRead: rng.chance(0.5) },
+        exchange: { name, store: { ...store, options }, freshPositionsRead: rng.chance(0.5) },
         chases: genChases(rng, market.symbol, lot),
         twaps: genTwaps(rng, market.symbol, lot),
         host:

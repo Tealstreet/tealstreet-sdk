@@ -98,6 +98,14 @@ impl StopMove {
             Stage::Clearing if unsent && self.listed(store).is_none() => {
                 return Some(format!("The old {symbol} stop at {from} was kept."));
             }
+            // The cancel never left: say so plainly. "may still be open" keeps NX's order-risk toast
+            // up, and stays true if the old stop fired meanwhile.
+            Stage::Clearing if unsent => {
+                let to = self.to;
+                return Some(format!(
+                    "The new {symbol} stop at {to} is open, and the old one at {from} was not cancelled, so it may still be open too. Cancel it from your open orders."
+                ));
+            }
             _ => {}
         }
         error.message = self.unconfirmed();
@@ -132,17 +140,34 @@ fn told(message: String) -> VenueError {
     }
 }
 
+/// The one rule for which edit places the new stop before the old one goes: a whole-position stop
+/// that stays one. Take profits were not proven to rest side by side.
+pub(crate) fn moves_whole_stop(order: &Order, target: OrderType, amount: Option<f64>) -> bool {
+    order.kind == OrderType::StopLoss
+        && target == OrderType::StopLoss
+        && order.amount == 0.
+        && amount.is_none_or(|amount| amount == 0.)
+}
+
 impl Hyperliquid {
+    /// The refusal for a stop edit that is not made in place, while another order is unconfirmed.
+    pub(super) fn cancels_stop_while_held(&self, cx: &Cx<'_, Pending>) -> Option<VenueError> {
+        let job = self.trading.active.as_ref()?;
+        let Some(Step::Cancel(orders)) = job.steps.front() else {
+            return None;
+        };
+        let old = orders
+            .first()
+            .filter(|_| job.protection.is_some() && !job.effective)?;
+        cx.stop_edit_held(&old.symbol, old.kind, true)
+    }
     /// Turns a proven whole stop's cancel-then-place into place-then-cancel, before either is sent.
     pub(super) fn place_stop_first(&mut self) {
         let Some(job) = self.trading.active.as_mut() else {
             return;
         };
-        let whole = job.amend_total.is_none_or(|total| total == 0.)
-            && job
-                .protection
-                .as_ref()
-                .is_some_and(|p| p.moves_whole_stop());
+        let whole =
+            (job.protection.as_ref()).is_some_and(|amend| amend.moves_whole_stop(job.amend_total));
         if !whole || job.effective || job.stop_move.is_some() {
             return;
         }
@@ -186,7 +211,7 @@ impl Hyperliquid {
             flat_read: None,
         });
         self.trading.queue.push_front(job);
-        self.schedule_orders(cx);
+        self.read_orders_for_write(cx);
         true
     }
     pub(super) fn look_for_new_stop(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
@@ -242,7 +267,7 @@ impl Hyperliquid {
         if cx.now < wait.until {
             wait.timer = cx.set_timer(LOOK_MS);
             if wait.looks.is_multiple_of(READ_EVERY) {
-                self.schedule_orders(cx);
+                self.read_orders_for_write(cx);
             }
             moving.wait = Some(wait);
             self.trading.queue.insert(index, job);

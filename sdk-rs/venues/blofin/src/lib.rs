@@ -1,9 +1,11 @@
 //! BloFin linear perpetuals on the sans-I/O engine.
 use safe_cex_engine::ControlFrame;
 mod account;
+mod candles;
 mod closed;
 #[path = "sign/dispatch.rs"]
 pub mod dispatch_signing;
+mod gone_order;
 mod history;
 mod socket_codec;
 mod trading;
@@ -74,12 +76,11 @@ struct DepthState {
     sequence: Option<u64>,
     subscribers: u32,
     resync: bool,
+    /// When a new snapshot was last asked for.
+    asked: Option<f64>,
 }
-#[derive(Default)]
-struct CandleState {
-    subscribers: u32,
-    last: Option<Candle>,
-}
+/// A book that stays broken asks for a new snapshot at most this often.
+const BOOK_RESYNC_MS: f64 = 5_000.;
 pub struct Blofin {
     options: Options,
     account: account::Account,
@@ -91,7 +92,7 @@ pub struct Blofin {
     reread_stalls: u8,
     live_tickers: safe_cex_engine::startup::LiveTickers,
     books: HashMap<String, DepthState>,
-    candles: HashMap<(String, Interval), CandleState>,
+    candles: candles::Candles,
 }
 #[derive(Serialize)]
 struct Topic<'a> {
@@ -168,7 +169,7 @@ impl Blofin {
             reread_stalls: 0,
             live_tickers: Default::default(),
             books: HashMap::new(),
-            candles: HashMap::new(),
+            candles: candles::Candles::default(),
         }
     }
     fn host(&self) -> &'static str {
@@ -365,7 +366,7 @@ impl Blofin {
                 t.open_interest = 0.0;
                 t.percentage = round_usd((t.last - row.open24h.0) / row.open24h.0 * 100.0);
                 t.volume = row.vol_currency24h.0;
-                t.quote_volume = row.vol24h.0;
+                t.quote_volume = row.quote_volume();
             }
         });
         if !funding {
@@ -383,111 +384,63 @@ impl Blofin {
     }
     fn depth(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str, message: &Message<'_>, d: &Depth) {
         if message.arg.channel == "books5" {
-            for ((s, i), state) in &mut self.candles {
-                if s != symbol {
-                    continue;
-                }
-                if let (Some(last), Some(bid), Some(ask)) =
-                    (state.last.as_mut(), d.bids.first(), d.asks.first())
-                {
-                    if bid.is_empty() || ask.is_empty() {
-                        continue;
-                    }
-                    let step = i.ms() / 1000.0;
-                    let time = (d.ts.0 / 1000.0 / step).floor() * step;
-                    if last.timestamp == time {
-                        let mut prices = [bid[0].0, last.close, ask[0].0];
-                        prices.sort_by(f64::total_cmp);
-                        if last.close == prices[1] {
-                            continue;
-                        }
-                        last.close = prices[1];
-                        last.high = last.high.max(last.close);
-                        last.low = last.low.min(last.close);
-                        cx.candle(s, *i, *last);
-                    }
-                }
+            if let (Some(bid), Some(ask)) = (
+                d.bids.first().and_then(|row| row.first()),
+                d.asks.first().and_then(|row| row.first()),
+            ) {
+                self.candles.quote(cx, symbol, bid.0, ask.0, d.ts.0);
             }
+            // It can stop for minutes while `books` goes on: a level left here would stay.
+            return;
         }
         let Some(state) = self.books.get_mut(symbol) else {
             return;
         };
-        let secondary = message.arg.channel == "books5";
-        if !secondary
-            && message.action == "update"
+        if message.action == "update"
             && (state.sequence.is_none()
                 || d.prev_seq_id.map(|n| n.0) != state.sequence
                 || d.seq_id.is_none())
         {
-            state.book.clear();
-            state.sequence = None;
-            let request = !state.resync;
-            state.resync = true;
-            if request {
-                self.repair_book_interest(cx, symbol);
-            }
+            self.resync_book(cx, symbol);
             return;
         }
-        if !secondary && message.action == "snapshot" {
+        if message.action == "snapshot" {
             state.book.clear();
             state.resync = false;
         }
-        if !secondary {
-            state.sequence = d.seq_id.map(|n| n.0);
-        }
+        state.sequence = d.seq_id.map(|n| n.0);
         for (side, rows) in [(BookSide::Bids, &d.bids), (BookSide::Asks, &d.asks)] {
-            if secondary {
-                let old = if side == BookSide::Bids {
-                    state.book.bids()
-                } else {
-                    state.book.asks()
-                };
-                let mut levels: Vec<_> = rows
-                    .iter()
-                    .filter(|r| r.len() >= 2 && r[1].0 != 0.0)
-                    .map(|r| (r[0].0, r[1].0))
-                    .collect();
-                if levels.len() >= 5
-                    && let Some(boundary) = levels.last().map(|(price, _)| *price)
-                {
-                    levels.extend(old.iter().copied().filter(|(price, _)| {
-                        if side == BookSide::Bids {
-                            *price < boundary
-                        } else {
-                            *price > boundary
-                        }
-                    }));
-                }
-                state.book.load_sorted(side, levels);
-            } else {
-                for row in rows {
-                    if row.len() >= 2 {
-                        state.book.apply(side, row[0].0, row[1].0);
-                    }
+            for row in rows {
+                if row.len() >= 2 {
+                    state.book.apply(side, row[0].0, row[1].0);
                 }
             }
         }
-        if !secondary
-            && let Some(last) = cx.store.ticker(symbol).map(|t| t.last).filter(|v| *v > 0.0)
-        {
-            let bids = state
-                .book
-                .bids()
-                .iter()
-                .copied()
-                .filter(|(p, _)| *p <= last)
-                .collect::<Vec<_>>();
-            let asks = state
-                .book
-                .asks()
-                .iter()
-                .copied()
-                .filter(|(p, _)| *p >= last)
-                .collect::<Vec<_>>();
-            state.book.load_sorted(BookSide::Bids, bids);
-            state.book.load_sorted(BookSide::Asks, asks);
+        let top = state.book.best_bid().zip(state.book.best_ask());
+        if top.is_some_and(|(bid, ask)| bid >= ask) {
+            self.resync_book(cx, symbol);
+            return;
         }
         cx.book_changed(symbol);
+        if let Some((bid, ask)) = top {
+            self.candles.quote(cx, symbol, bid, ask, d.ts.0);
+        }
+    }
+    /// Publishes the book empty and asks for a new snapshot. Asked too recently, it leaves the
+    /// asking to the next update, which finds no sequence.
+    fn resync_book(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
+        let Some(state) = self.books.get_mut(symbol) else {
+            return;
+        };
+        state.book.clear();
+        state.sequence = None;
+        cx.book_changed(symbol);
+        if state.resync || state.asked.is_some_and(|at| cx.now - at < BOOK_RESYNC_MS) {
+            return;
+        }
+        state.resync = true;
+        state.asked = Some(cx.now);
+        self.repair_book_interest(cx, symbol);
     }
 }
 impl Blofin {
@@ -530,10 +483,38 @@ impl Venue for Blofin {
         true
     }
 
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        self.shared_cancel(order)
+    }
+    // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS goes on.
+    fn unclear_cancel_stops_the_rest() -> bool {
+        true
+    }
+
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        self.gone_order_get(cx, read);
+    }
+
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(unknown_telemetry::project)
     }
 
+    fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
+        safe_cex_engine::model::TriggerEntries::Conditional {
+            reduce_only: true,
+            time_in_force: false,
+        }
+    }
     fn display_name(&self) -> Option<&str> {
         Some("BloFin")
     }
@@ -826,19 +807,15 @@ impl Venue for Blofin {
             }
             channel if channel.starts_with("candle") => {
                 if let Ok(rows) = serde_json::from_str::<Data<OneOrMany<CandleWire>>>(text)
-                    && let Some(c) = rows.data.first().and_then(CandleWire::candle)
+                    && let Some(row) = rows.data.first()
+                    && let Some(c) = row.candle()
+                    && let Some(i) = Interval::ALL
+                        .into_iter()
+                        .find(|i| socket_codec::candle_channel(*i).as_deref() == Some(channel))
                     && let Some(market) = cx.store.market_by_id(&m.arg.inst_id)
                 {
                     let symbol = market.symbol.clone();
-                    for ((s, i), state) in &mut self.candles {
-                        if *s == symbol
-                            && interval(*i).is_some_and(|bar| format!("candle{bar}") == channel)
-                            && state.last != Some(c)
-                        {
-                            state.last = Some(c);
-                            cx.candle(s, *i, c);
-                        }
-                    }
+                    self.candles.native(cx, &symbol, i, c, row.closed());
                 }
             }
             _ => {}
@@ -961,7 +938,7 @@ impl Venue for Blofin {
                                 0.0
                             },
                             volume: t.vol_currency24h.0,
-                            quote_volume: t.vol24h.0,
+                            quote_volume: t.quote_volume(),
                             ..Ticker::default()
                         });
                     } else {

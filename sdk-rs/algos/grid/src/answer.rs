@@ -1,0 +1,310 @@
+//! Reads engine answers into the closed outcomes in `outcome.rs`. Anything that does not say
+//! what happened is unknown.
+
+use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
+use safe_cex_engine::write_plan::{ElementResult, LegRole};
+use serde::Deserialize;
+
+use crate::outcome::{CancelOutcome, Placement};
+
+/// What the venue said about the stop attached to an accepted level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopLeg {
+    /// Accepted with the level or not mentioned. Neither proves that it exists.
+    Unconfirmed,
+    Refused,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Placed {
+    /// `id` is `None` when the venue accepted the order without naming it.
+    Accepted {
+        id: Option<String>,
+        stop: StopLeg,
+        reason: String,
+    },
+    Failed {
+        placement: Placement,
+        reason: String,
+    },
+}
+
+/// A refusal that says nothing about the order itself, so the same order can be sent again.
+fn transient(error: &VenueError) -> bool {
+    matches!(
+        error.kind,
+        Some(
+            ErrorKind::RateLimited
+                | ErrorKind::Network
+                | ErrorKind::Timeout
+                | ErrorKind::VenueUnavailable
+        )
+    ) || matches!(
+        error.cause_code,
+        Some(ErrorCause::OrderFenced | ErrorCause::StaleNonce)
+    )
+}
+
+pub fn placement(error: &VenueError) -> Placement {
+    let retryable = transient(error);
+    match error.outcome {
+        None | Some(Outcome::Unknown) => Placement::Unknown,
+        Some(Outcome::NotSent) => Placement::NotSent { retryable },
+        Some(Outcome::Rejected) if error.cause_code == Some(ErrorCause::PostOnlyWouldTake) => {
+            Placement::PostOnlyCross
+        }
+        Some(Outcome::Rejected) if retryable => Placement::NotSent { retryable: true },
+        Some(Outcome::Rejected) => Placement::Rejected,
+    }
+}
+
+/// The answer to one order sent alone, with or without an attached stop.
+pub fn placed(result: Result<String, VenueError>) -> Placed {
+    let error = match result {
+        Ok(text) => {
+            let ids = serde_json::from_str::<Vec<String>>(&text).unwrap_or_default();
+            return Placed::Accepted {
+                id: ids.into_iter().next(),
+                stop: StopLeg::Unconfirmed,
+                reason: String::new(),
+            };
+        }
+        Err(error) => error,
+    };
+    let reason = error.message.clone();
+    let rows = error.elements.as_deref().map_or(&[][..], |rows| rows);
+    let entry = rows
+        .iter()
+        .find(|row| row.element.role == Some(LegRole::Entry));
+    if let Some(ElementResult::Placed { order_ids }) = entry.map(|row| &row.result) {
+        let refused = rows.iter().any(|row| {
+            row.element.role == Some(LegRole::StopLoss)
+                && matches!(&row.result, ElementResult::NotSent { error: Some(_) })
+        });
+        return Placed::Accepted {
+            id: order_ids.first().cloned(),
+            stop: if refused {
+                StopLeg::Refused
+            } else {
+                StopLeg::Unconfirmed
+            },
+            reason,
+        };
+    }
+    let placement = match entry.map(|row| &row.result) {
+        Some(ElementResult::NotSent { error: Some(row) }) if row.outcome.is_some() => {
+            placement(row)
+        }
+        // The rows never make an unknown command known by staying silent.
+        _ => placement(&error),
+    };
+    // An order named by a failed command may rest.
+    let named = error
+        .partial
+        .as_ref()
+        .is_some_and(|partial| !partial.order_ids.is_empty());
+    Placed::Failed {
+        placement: if named { Placement::Unknown } else { placement },
+        reason,
+    }
+}
+
+/// An accepted cancel does not say whether the order filled first: engines answer an order
+/// that has already ended as a cancel that succeeded. So it is read either way.
+pub fn cancelled(result: Result<String, VenueError>) -> CancelOutcome {
+    match result {
+        Ok(_) => CancelOutcome::AlreadyEnded,
+        Err(error) if error.cause_code == Some(ErrorCause::OrderGone) => {
+            CancelOutcome::AlreadyEnded
+        }
+        Err(_) => CancelOutcome::Unconfirmed,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Open,
+    Ended,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AttachedRow {
+    pub id: String,
+    pub client_order_id: Option<String>,
+    pub price: f64,
+    pub amount: f64,
+}
+
+/// An order the venue found by our client ID.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub id: String,
+    pub status: Status,
+    pub filled: f64,
+    /// The orders the venue lists as this one's own.
+    pub attached: Vec<AttachedRow>,
+    /// The client ID its stop was sent with, while no list has shown it. The stop may not exist.
+    pub stop_client_id: Option<String>,
+}
+
+/// `None` when the read failed or found nothing. Neither proves the order never existed.
+pub fn looked_up(result: Result<String, VenueError>) -> Option<Found> {
+    #[derive(Deserialize)]
+    struct Order {
+        id: String,
+        status: String,
+        filled: f64,
+    }
+    #[derive(Deserialize)]
+    struct Answer {
+        found: bool,
+        #[serde(default)]
+        order: Option<Order>,
+        #[serde(default)]
+        attached: Vec<AttachedRow>,
+        #[serde(default, rename = "attachedStopClientId")]
+        stop_client_id: Option<String>,
+    }
+    let answer: Answer = serde_json::from_str(&result.ok()?).ok()?;
+    let order = answer.order.filter(|_| answer.found)?;
+    let status = match order.status.as_str() {
+        "open" => Status::Open,
+        "closed" | "canceled" => Status::Ended,
+        _ => return None,
+    };
+    Some(Found {
+        id: order.id,
+        status,
+        filled: order.filled,
+        attached: answer.attached,
+        stop_client_id: answer.stop_client_id,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use safe_cex_engine::write_plan::{Element, ElementOutcome, ElementOutcomes};
+
+    fn error(outcome: Option<Outcome>, kind: Option<ErrorKind>) -> VenueError {
+        VenueError {
+            message: "no".into(),
+            outcome,
+            kind,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_busy_venue_is_a_retry_and_never_a_rejection() {
+        for kind in [
+            ErrorKind::RateLimited,
+            ErrorKind::VenueUnavailable,
+            ErrorKind::Network,
+            ErrorKind::Timeout,
+        ] {
+            for outcome in [Outcome::NotSent, Outcome::Rejected] {
+                assert_eq!(
+                    placement(&error(Some(outcome), Some(kind))),
+                    Placement::NotSent { retryable: true },
+                    "{kind:?} {outcome:?}"
+                );
+            }
+        }
+        for cause in [ErrorCause::StaleNonce, ErrorCause::OrderFenced] {
+            let error = error(Some(Outcome::NotSent), None).cause_code(cause);
+            assert_eq!(placement(&error), Placement::NotSent { retryable: true });
+        }
+    }
+
+    #[test]
+    fn only_a_stated_outcome_is_known() {
+        use Placement as P;
+        let timeout = Some(ErrorKind::Timeout);
+        assert_eq!(placement(&error(None, timeout)), P::Unknown);
+        assert_eq!(
+            placement(&error(Some(Outcome::Unknown), timeout)),
+            P::Unknown
+        );
+        assert_eq!(
+            placement(&error(Some(Outcome::NotSent), None)),
+            P::NotSent { retryable: false }
+        );
+        assert_eq!(
+            placement(&error(Some(Outcome::Rejected), Some(ErrorKind::Rejected))),
+            P::Rejected
+        );
+        let cross = error(Some(Outcome::Rejected), None).cause_code(ErrorCause::PostOnlyWouldTake);
+        assert_eq!(placement(&cross), P::PostOnlyCross);
+    }
+
+    fn rows(entry: ElementResult, stop: ElementResult) -> VenueError {
+        let row = |index, role, result| ElementOutcome {
+            element: Element {
+                index,
+                client_order_id: None,
+                role: Some(role),
+            },
+            result,
+        };
+        VenueError {
+            elements: Some(Box::new(ElementOutcomes(vec![
+                row(0, LegRole::Entry, entry),
+                row(1, LegRole::StopLoss, stop),
+            ]))),
+            ..error(Some(Outcome::Rejected), None)
+        }
+    }
+
+    #[test]
+    fn a_level_and_its_stop_are_read_separately() {
+        let refused = || ElementResult::NotSent {
+            error: Some(Box::new(error(Some(Outcome::Rejected), None))),
+        };
+        let accepted = || ElementResult::Placed {
+            order_ids: vec!["7".into()],
+        };
+        let Placed::Accepted { id, stop, .. } = placed(Err(rows(accepted(), refused()))) else {
+            panic!("the level was accepted");
+        };
+        assert_eq!((id.as_deref(), stop), (Some("7"), StopLeg::Refused));
+
+        let unknown = ElementResult::Unknown {
+            error: Box::new(error(Some(Outcome::Unknown), None)),
+        };
+        let Placed::Accepted { stop, .. } = placed(Err(rows(accepted(), unknown))) else {
+            panic!("the level was accepted");
+        };
+        assert_eq!(stop, StopLeg::Unconfirmed);
+
+        assert!(matches!(
+            placed(Err(rows(refused(), refused()))),
+            Placed::Failed {
+                placement: Placement::Rejected,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_read_that_finds_nothing_proves_nothing() {
+        for text in [
+            r#"{"found":false,"definitive":false}"#,
+            r#"{"found":false,"definitive":true}"#,
+            r#"{"found":true}"#,
+            "null",
+        ] {
+            assert_eq!(looked_up(Ok(text.into())), None, "{text}");
+        }
+        assert_eq!(looked_up(Err(VenueError::new("x"))), None);
+        let found = looked_up(Ok(
+            r#"{"found":true,"order":{"id":"7","status":"open","filled":0.5},
+                "attached":[{"id":"8","clientOrderId":"0x1","price":90,"amount":1}]}"#
+                .into(),
+        ))
+        .unwrap();
+        assert_eq!((found.status, found.filled), (Status::Open, 0.5));
+        assert_eq!(found.attached[0].id, "8");
+    }
+}

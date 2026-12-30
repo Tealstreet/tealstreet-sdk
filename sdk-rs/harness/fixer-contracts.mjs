@@ -91,7 +91,9 @@ export const FIXER_CONTRACTS = deepFreeze({
   mexc: contract([], [{ path: 'subscriptions', add: true, reorder: true, retainAll: true }]),
   // Exact private fixture only: legacy cumulative-delta fills become native l/L executions.
   bitrue: contract(fills, fillArrays),
-  blofin: contract(['account.positions[].marginSize', 'account.balance.used', 'account.balance.upnl']),
+  // Expect BloFin's separate USDC account channel beside `account` (TEAL-1380).
+  blofin: contract(['account.positions[].marginSize', 'account.balance.used', 'account.balance.upnl'],
+    ['subscriptions', 'wsRequests'].map((path) => ({ path, add: true, reorder: true, retainAll: true }))),
   weex: contract(['account.orders[].type', 'account.orders[].price']),
   phemex: contract([
     'tickers[].percentage', 'account.orders[].filled', 'account.orders[].remaining',
