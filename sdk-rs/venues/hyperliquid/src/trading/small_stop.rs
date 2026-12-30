@@ -24,12 +24,12 @@ fn needed_worth(kind: OrderType, side: OrderSide) -> f64 {
 
 /// A sized stop worth less than a partial one needs, whether or not it is partial.
 pub(super) struct Shortfall {
-    worth: f64,
+    pub(super) worth: f64,
     needed: f64,
-    smallest: f64,
+    pub(super) smallest: f64,
     /// What `smallest` is worth.
-    smallest_worth: f64,
-    base: String,
+    pub(super) smallest_worth: f64,
+    pub(super) base: String,
 }
 
 impl Shortfall {
@@ -62,7 +62,24 @@ impl Shortfall {
         format!("${:.2}", (self.worth * 100. + 1e-6).floor() / 100.)
     }
 
-    pub(super) fn what_works(&self) -> String {
+    /// Whether a size below the `held` position would do. If none would, only closing all of it does.
+    pub(super) fn fits_in(&self, held: f64) -> bool {
+        self.smallest < held * (1. - 1e-9)
+    }
+
+    /// What to do about a stop that closes part of `held`.
+    pub(super) fn advice(&self, held: f64) -> String {
+        if self.fits_in(held) {
+            format!(
+                "{} Make it larger, or have it close the whole position.",
+                self.what_works()
+            )
+        } else {
+            "Have it close the whole position.".to_owned()
+        }
+    }
+
+    fn what_works(&self) -> String {
         format!(
             "The smallest size that works here is {} {} (${:.2}).",
             num::format(self.smallest),
@@ -75,8 +92,8 @@ impl Shortfall {
 pub(super) struct SmallStop {
     kind: OrderType,
     short: Shortfall,
-    /// False when the position list is unknown or out of date.
-    is_part: bool,
+    /// What it closes part of; `None` when the position list is unknown or out of date.
+    held: Option<f64>,
 }
 
 impl SmallStop {
@@ -86,14 +103,15 @@ impl SmallStop {
             self.short.worth(),
             format!("${:.2}", self.short.needed),
         );
-        let what_works = self.short.what_works();
-        if !self.is_part {
+        let Some(held) = self.held else {
+            let what_works = self.short.what_works();
             return format!(
                 "Your position list is out of date, and this {word} is worth {worth}. Hyperliquid refuses one under {needed} unless it closes the whole position, so {after}. {what_works} Try again in a moment."
             );
-        }
+        };
+        let advice = self.short.advice(held);
         format!(
-            "Hyperliquid needs a {word} that closes part of a position to be worth at least {needed} at its trigger price. This one is worth {worth}, so {after}. {what_works} Make it larger, or have it close the whole position."
+            "Hyperliquid needs a {word} that closes part of a position to be worth at least {needed} at its trigger price. This one is worth {worth}, so {after}. {advice}"
         )
     }
 }
@@ -242,7 +260,7 @@ pub(super) fn small_move(
     shortfall(store, order, order.kind, order.side, order.price).map(|short| SmallStop {
         kind: order.kind,
         short,
-        is_part: false,
+        held: None,
     })
 }
 
@@ -296,7 +314,7 @@ pub(super) fn small_stop(store: &Store, orders: &[PlaceOrderOpts]) -> Option<Sma
             is_part.then_some(SmallStop {
                 kind,
                 short,
-                is_part,
+                held: Some(whole),
             })
         };
         match order.kind {

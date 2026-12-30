@@ -51,9 +51,10 @@ impl Hyperliquid {
         }
         let mut found = Vec::new();
         for order in cx.store.orders() {
-            if position_it_splits(cx.store, order).is_none()
-                || self.waits_for_entry(cx.store, order)
-            {
+            let Some(held) = position_it_splits(cx.store, order) else {
+                continue;
+            };
+            if self.waits_for_entry(cx.store, order) {
                 continue;
             }
             let short = Shortfall::of(
@@ -65,16 +66,16 @@ impl Hyperliquid {
                 order.price,
             );
             if let Some(short) = short {
-                found.push((order.clone(), short));
+                found.push((order.clone(), short, held));
             }
         }
         let watch = &mut self.account.small_stops;
         watch
             .own_since
-            .retain(|id, _| found.iter().any(|(order, _)| order.id == *id));
+            .retain(|id, _| found.iter().any(|(order, ..)| order.id == *id));
         watch.told.retain(|id| cx.store.order(id).is_some());
         let mut next: Option<f64> = None;
-        for (order, short) in found {
+        for (order, short, held) in found {
             if watch.told.contains(&order.id) {
                 continue;
             }
@@ -88,20 +89,26 @@ impl Hyperliquid {
             }
             watch.told.insert(order.id.clone());
             let message = format!(
-                "Your {} {} at {} closes only part of your position and is worth {}. Hyperliquid can refuse it when it fires. {} Make it larger, or have it close the whole position.",
+                "Your {} {} at {} closes only part of your position and is worth {}. Hyperliquid can refuse it when it fires. {}",
                 order.symbol,
                 stop_word(order.kind),
                 num::format(order.price),
                 short.worth(),
-                short.what_works()
+                short.advice(held)
             );
-            let fields = vec![
+            let mut fields = vec![
                 ("symbol", order.symbol.into()),
                 ("orderId", order.id.into()),
                 ("orderType", order.kind.as_str().into()),
-                ("tooSmallToFire", true.into()),
+                ("price", order.price.into()),
+                ("worth", short.worth.into()),
             ];
-            cx.event(Level::Warn, code::ORDER_PARTIALLY_FILLED, message, fields);
+            if short.fits_in(held) {
+                fields.push(("smallestSize", short.smallest.into()));
+                fields.push(("smallestWorth", short.smallest_worth.into()));
+                fields.push(("base", short.base.into()));
+            }
+            cx.event(Level::Warn, code::STOP_TOO_SMALL, message, fields);
         }
         if let Some(left) = next
             && watch.timer.is_none()

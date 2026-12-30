@@ -4401,6 +4401,10 @@ fn notice_to_msg(
                     json!([notice["message"]])
                 };
                 let _ = out.send(envelope::msg(name, "warning", data));
+            } else if notice["code"] == "order.stop_too_small" {
+                // Text alone: older apps read the code as nothing and still show this.
+                let data = json!([notice["message"]]);
+                let _ = out.send(envelope::msg(name, "warning", data));
             }
         }
         ("deactivate", _) => {
@@ -8179,6 +8183,16 @@ mod tests {
             json!({"type":"event","level":"warn","code":"order.partially_filled","message":"m"});
         notice_to_msg(&out, "acct", &partial, &pending);
         sent.try_recv().unwrap();
+        let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(warning["d"]["op"], "warning");
+        assert_eq!(warning["d"]["data"], json!(["m"]));
+
+        // So is a resting stop too small to be carried out, as text alone (TEAL-1424).
+        let small = json!({"type":"event","level":"warn","code":"order.stop_too_small","message":"m",
+            "fields":{"orderId":"1","worth":3.2}});
+        notice_to_msg(&out, "acct", &small, &pending);
+        let event: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(event["d"]["data"]["fields"]["worth"], 3.2);
         let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert_eq!(warning["d"]["op"], "warning");
         assert_eq!(warning["d"]["data"], json!(["m"]));

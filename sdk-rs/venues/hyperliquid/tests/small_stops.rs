@@ -3,7 +3,7 @@
 mod support;
 
 use safe_cex_engine::error::ErrorKind;
-use safe_cex_engine::log::code::{CHILD_LEG_FAILED, ORDER_PARTIALLY_FILLED};
+use safe_cex_engine::log::code::{CHILD_LEG_FAILED, STOP_TOO_SMALL};
 use safe_cex_engine::model::PositionSide;
 use safe_cex_engine::{Action, Command, Engine, Event, LogEvent, Notice, Outcome, VenueError};
 use safe_cex_venue_hyperliquid::Hyperliquid;
@@ -110,7 +110,7 @@ fn a_partial_stop_under_ten_dollars_is_refused_before_sending() {
             "stop loss",
             "$3.20",
             "$11.12",
-            "0.139 BTC ($11.12)",
+            "",
         ),
         (
             "all but a limit that closes the rest and may rest",
@@ -149,10 +149,18 @@ fn a_partial_stop_under_ten_dollars_is_refused_before_sending() {
         let refusal = sent.refusal.expect(name);
         assert_eq!(refusal.outcome, Some(Outcome::NotSent), "{name}");
         assert_eq!(refusal.kind, Some(ErrorKind::InvalidInput), "{name}");
+        // no size below the position would do where `works` is empty
+        let advice = if works.is_empty() {
+            "Have it close the whole position.".to_owned()
+        } else {
+            format!(
+                "The smallest size that works here is {works}. Make it larger, or have it close the whole position."
+            )
+        };
         assert_eq!(
             refusal.message,
             format!(
-                "Hyperliquid needs a {leg} that closes part of a position to be worth at least {needed} at its trigger price. This one is worth {worth}, so nothing was sent. The smallest size that works here is {works}. Make it larger, or have it close the whole position."
+                "Hyperliquid needs a {leg} that closes part of a position to be worth at least {needed} at its trigger price. This one is worth {worth}, so nothing was sent. {advice}"
             ),
             "{name}"
         );
@@ -569,31 +577,46 @@ fn told(engine: &mut Engine<Hyperliquid>) -> Vec<LogEvent> {
     engine
         .drain_actions()
         .filter_map(|a| match a {
-            Action::Notice(Notice::Event(event)) if event.code == ORDER_PARTIALLY_FILLED => {
-                Some(event)
-            }
+            Action::Notice(Notice::Event(event)) if event.code == STOP_TOO_SMALL => Some(event),
             _ => None,
         })
         .collect()
 }
 
-#[test]
-fn a_stop_the_position_outgrew_is_told_once_and_left_alone() {
+fn told_once_grown_to(size: &str) -> LogEvent {
     let (mut engine, socket) = ready("disabled");
     hold(&mut engine, socket, "0.04", 2000);
     let row = resting("0x11111111111111111111111111111111");
     stream(&mut engine, socket, json!([{"order":row,"status":"open"}]));
     assert!(told(&mut engine).is_empty(), "it covers everything");
-    hold(&mut engine, socket, "0.08", 3000);
+    hold(&mut engine, socket, size, 3000);
     let events = told(&mut engine);
     assert_eq!(events.len(), 1);
-    assert_eq!(
-        events[0].message,
-        "Your BTC-PERP stop loss at 80 closes only part of your position and is worth $3.20. Hyperliquid can refuse it when it fires. The smallest size that works here is 0.139 BTC ($11.12). Make it larger, or have it close the whole position."
-    );
-    hold(&mut engine, socket, "0.12", 4000);
+    hold(&mut engine, socket, "3", 4000);
     assert!(told(&mut engine).is_empty(), "once");
     assert_eq!(engine.store().order("9").unwrap().remaining, 0.04);
+    events.into_iter().next().unwrap()
+}
+
+#[test]
+fn a_stop_the_position_outgrew_is_told_once_and_left_alone() {
+    const TEXT: &str = "Your BTC-PERP stop loss at 80 closes only part of your position and is worth $3.20. Hyperliquid can refuse it when it fires.";
+    let event = told_once_grown_to("2");
+    assert_eq!(
+        event.message,
+        format!(
+            "{TEXT} The smallest size that works here is 0.139 BTC ($11.12). Make it larger, or have it close the whole position."
+        )
+    );
+    assert!(event.fields.contains(&("smallestSize", 0.139.into())));
+    assert!(event.fields.contains(&("base", "BTC".into())));
+    // no size below 0.08 would do
+    let event = told_once_grown_to("0.08");
+    assert_eq!(
+        event.message,
+        format!("{TEXT} Have it close the whole position.")
+    );
+    assert!(!event.fields.iter().any(|(name, _)| *name == "smallestSize"));
 }
 
 /// Sent unchecked while the list was out of date: judged when it is current again.
@@ -616,9 +639,11 @@ fn auto_stop_losss_own_small_stop_is_told_only_when_it_stays() {
     let row = resting(AUTO_STOP_ID);
     stream(&mut engine, socket, json!([{"order":row,"status":"open"}]));
     let actions: Vec<Action> = engine.drain_actions().collect();
-    assert!(!actions.iter().any(
-        |a| matches!(a, Action::Notice(Notice::Event(e)) if e.code == ORDER_PARTIALLY_FILLED)
-    ));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::Event(e)) if e.code == STOP_TOO_SMALL))
+    );
     let timer = actions.iter().find_map(|a| match a {
         Action::SetTimer { timer, at_ms } if *at_ms == 31_500. => Some(*timer),
         _ => None,

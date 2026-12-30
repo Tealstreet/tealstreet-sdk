@@ -3823,6 +3823,11 @@ export class RustEngineExchange extends BaseExchange {
       this.emitter.emit('warning', event.message, ...(partialFill ? [partialFill] : []));
       return;
     }
+    // The amounts are on the `engine-event` above; this is its text, for a host that does not read the code.
+    if (event.code === 'order.stop_too_small' && this.emitter.hasListeners('warning')) {
+      this.emitter.emit('warning', event.message);
+      return;
+    }
     if (event.level === 'error')
       this.emitAndLogError(
         event.code === 'ws.public_unavailable'

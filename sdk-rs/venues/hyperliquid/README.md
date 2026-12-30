@@ -774,7 +774,7 @@ the 10% and the margin are read from `safe_cex_engine::order_minimum::HYPERLIQUI
 
 - `trading/small_stop.rs` refuses it `notSent`, for the whole command, when it is worth less than that at its
   trigger price and closes only part of the position. The refusal names the smallest size that works, in the coin
-  and in dollars. Every host, algo and script places through this one check. The position counts together with the market orders
+  and in dollars, or only says to close the whole position when no smaller size would do. Every host, algo and script places through this one check. The position counts together with the market orders
   and the adding limits in the same command. A move that would land there is refused before the cancel, so the old stop stays.
 - `mark_whole` decides once, when the command arrives, whether a reduce-only stop closes the whole
   position, and takes its size away if so. The check and the wire (`s: "0"`, `positionTpsl`) both read
@@ -790,7 +790,7 @@ the 10% and the margin are read from `safe_cex_engine::order_minimum::HYPERLIQUI
   under the minimum is sent as a whole-position stop. The entry's take profit is still checked.
 - `trading/small_stop_watch.rs` looks at the resting stops again after every private frame and read. One the position
   has outgrown, one sent while the list was out of date and one placed elsewhere are each told once
-  (`order.partially_filled`, `tooSmallToFire: true`), with the size that works. It never changes an order, and judges
+  (`order.stop_too_small`, with the amounts as fields), with the size that works. It never changes an order, and judges
   nothing until the position list is current. Auto SL's own is told only if it is still there after 30 s, since Auto SL
   puts a whole-position stop in its place. So an entry's stop is fine while that entry is the whole position, and an
   add that makes it a small part is told.
