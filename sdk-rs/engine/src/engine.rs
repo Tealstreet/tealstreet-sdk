@@ -7929,29 +7929,6 @@ impl<V: Venue> Engine<V> {
         );
     }
 
-    #[inline(never)]
-    fn tell_sent_size(&mut self, command: CommandId, size: crate::order_size::SentSize) {
-        let mut fields: Vec<(&'static str, Value)> = vec![
-            ("command", command.into()),
-            ("index", (size.index as u32).into()),
-            ("symbol", size.symbol.into()),
-            ("unit", size.unit.into()),
-            ("sent", size.sent.into()),
-        ];
-        fields.extend(size.entered.map(|entered| ("entered", entered.into())));
-        push_event(
-            &mut self.io.core.actions,
-            &mut self.io.core.health,
-            self.io.core.min_level,
-            LogEvent {
-                level: Level::Info,
-                code: log_code::ORDER_SIZE_SENT,
-                message: "Order size in coins or dollars, as sent".into(),
-                fields,
-            },
-        );
-    }
-
     /// Ends the long placements a cancel-all covers and names those it must wait for.
     #[inline(never)]
     fn stop_covered_ladders(&mut self, now: f64, command: &Command) -> Option<Vec<CommandId>> {
@@ -8043,9 +8020,13 @@ impl<V: Venue> Engine<V> {
         if let Event::Command(command) = &mut event
             && let Some(Ok((plain, told))) = sized_command(&self.venue, &self.store, command)
         {
-            for size in told {
-                self.tell_sent_size(command.completion_id().unwrap_or_default(), size);
-            }
+            tell_sent_sizes(
+                &mut self.io.core.actions,
+                &mut self.io.core.health,
+                self.io.core.min_level,
+                command.completion_id().unwrap_or_default(),
+                told,
+            );
             *command = plain;
         }
         if self.venue.cancel_needs_stored_order() && !self.releasing {
@@ -11136,7 +11117,8 @@ fn auth_kind(kind: &str) -> Option<ErrorKind> {
 }
 
 /// The plain command a sized one becomes, with what each size goes out as; `None` for any
-/// other command.
+/// other command. Everything but this call is shared by the venues, to keep each build small.
+#[inline(never)]
 fn sized_command<V: Venue>(
     venue: &V,
     store: &Store,
@@ -11150,50 +11132,41 @@ fn sized_command<V: Venue>(
     }
     let capabilities = venue.capabilities();
     let rules = crate::order_size::Rules {
-        minimum: |market: &crate::model::Market, kind| venue.order_minimum(market, kind),
+        minimum: &|market, kind| venue.order_minimum(market, kind),
         units_known: venue.rounds_openings_down(),
         spot_closes_down: venue.rounds_spot_closes_down(),
         quantity_units: capabilities.quantity_units as u32,
         venue: venue.display_name(),
     };
-    Some(match command {
-        Command::PlaceSizedOrders { command, orders } => {
-            rules.resolve(store, orders.clone()).map(|(orders, told)| {
-                let command = *command;
-                (Command::PlaceOrders { command, orders }, told)
-            })
-        }
-        Command::AmendOrderSize {
-            command,
-            id,
-            symbol,
-            size,
-            price,
-        } => rules
-            .resolve_amend(store, id, symbol, *size)
-            .map(|(amount, told)| {
-                let (command, id, price, amount) = (*command, id.clone(), *price, Some(amount));
-                let plain = if capabilities.amend_with_symbol {
-                    let symbol = symbol.clone();
-                    Command::AmendOrderWithSymbol {
-                        command,
-                        id,
-                        symbol,
-                        price,
-                        amount,
-                    }
-                } else {
-                    Command::AmendOrder {
-                        command,
-                        id,
-                        price,
-                        amount,
-                    }
-                };
-                (plain, told.into_iter().collect())
-            }),
-        _ => return None,
-    })
+    rules.plain(store, command, capabilities.amend_with_symbol)
+}
+
+/// Tells what each sized order of a command goes out as.
+#[inline(never)]
+fn tell_sent_sizes(
+    actions: &mut Vec<Action>,
+    health: &mut Health,
+    min_level: Level,
+    command: CommandId,
+    told: Vec<crate::order_size::SentSize>,
+) {
+    for size in told {
+        let mut fields: Vec<(&'static str, Value)> = vec![
+            ("command", command.into()),
+            ("index", (size.index as u32).into()),
+            ("symbol", size.symbol.into()),
+            ("unit", size.unit.into()),
+            ("sent", size.sent.into()),
+        ];
+        fields.extend(size.entered.map(|entered| ("entered", entered.into())));
+        let event = LogEvent {
+            level: Level::Info,
+            code: log_code::ORDER_SIZE_SENT,
+            message: "Order size in coins or dollars, as sent".into(),
+            fields,
+        };
+        push_event(actions, health, min_level, event);
+    }
 }
 
 fn push_event(

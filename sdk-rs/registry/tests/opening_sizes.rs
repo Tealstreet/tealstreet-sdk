@@ -269,7 +269,7 @@ impl Visit for Sized<'_> {
     fn visit<V: Venue + 'static>(self, engine: Engine<V>) -> usize {
         let (name, venue) = (self.0, engine.venue());
         let rules = safe_cex_engine::order_size::Rules {
-            minimum: |market: &Market, kind: OrderType| venue.order_minimum(market, kind),
+            minimum: &|market: &Market, kind: OrderType| venue.order_minimum(market, kind),
             units_known: venue.rounds_openings_down(),
             spot_closes_down: venue.rounds_spot_closes_down(),
             quantity_units: venue.capabilities().quantity_units as u32,

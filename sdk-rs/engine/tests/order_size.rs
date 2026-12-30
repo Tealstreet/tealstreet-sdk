@@ -41,7 +41,7 @@ fn resolve_as(store: &Store, units: QuantityUnits, rows: &str) -> Resolved {
         panic!("not sized: {rows}")
     };
     let rules = Rules {
-        minimum: |market: &Market, _: OrderType| OrderMinimum::of_market(market),
+        minimum: &|market: &Market, _: OrderType| OrderMinimum::of_market(market),
         units_known: true,
         spot_closes_down: false,
         quantity_units: units as u32,
@@ -227,7 +227,7 @@ fn an_opening_order_rounds_down_and_a_closing_one_to_the_nearest_step() {
 
     // An order the Store has not seen may be either, so only a size both rules agree on is taken.
     let rules = |spot_closes_down| Rules {
-        minimum: |market: &Market, _: OrderType| OrderMinimum::of_market(market),
+        minimum: &|market: &Market, _: OrderType| OrderMinimum::of_market(market),
         units_known: true,
         spot_closes_down,
         quantity_units: QuantityUnits::ContractCount as u32,

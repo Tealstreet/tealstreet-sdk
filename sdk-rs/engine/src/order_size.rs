@@ -3,6 +3,7 @@
 //! engine turns `size` into the venue's units once, here, and says what was sent. An opening order
 //! is rounded down, never larger than entered; one that only reduces goes to the nearest step, as
 //! `sendableOrderSize` does, so a stop or close is never cut short.
+use crate::Command;
 use crate::error::VenueError;
 use crate::model::{Market, OrderSide, OrderType, PlaceOrderOpts, PositionSide};
 use crate::order_minimum::{OrderMinimum, closing, protective};
@@ -145,8 +146,8 @@ pub struct SentSize {
 }
 
 /// What a venue says about its sizes.
-pub struct Rules<'a, M: Fn(&Market, OrderType) -> OrderMinimum> {
-    pub minimum: M,
+pub struct Rules<'a> {
+    pub minimum: &'a dyn Fn(&Market, OrderType) -> OrderMinimum,
     /// `Venue::rounds_openings_down`: whether the step is known to be in the order's own unit.
     pub units_known: bool,
     /// `Venue::rounds_spot_closes_down`.
@@ -156,7 +157,56 @@ pub struct Rules<'a, M: Fn(&Market, OrderType) -> OrderMinimum> {
     pub venue: Option<&'a str>,
 }
 
-impl<M: Fn(&Market, OrderType) -> OrderMinimum> Rules<'_, M> {
+impl Rules<'_> {
+    /// The plain command a sized one becomes, with what each size goes out as; `None` for any
+    /// other command. `by_symbol`: the venue's amend names the market.
+    #[inline(never)]
+    pub fn plain(
+        &self,
+        store: &Store,
+        command: &Command,
+        by_symbol: bool,
+    ) -> Option<Result<(Command, Vec<SentSize>), VenueError>> {
+        Some(match command {
+            Command::PlaceSizedOrders { command, orders } => {
+                self.resolve(store, orders.clone()).map(|(orders, told)| {
+                    let command = *command;
+                    (Command::PlaceOrders { command, orders }, told)
+                })
+            }
+            Command::AmendOrderSize {
+                command,
+                id,
+                symbol,
+                size,
+                price,
+            } => self
+                .resolve_amend(store, id, symbol, *size)
+                .map(|(amount, told)| {
+                    let (command, id, price, amount) = (*command, id.clone(), *price, Some(amount));
+                    let plain = if by_symbol {
+                        let symbol = symbol.clone();
+                        Command::AmendOrderWithSymbol {
+                            command,
+                            id,
+                            symbol,
+                            price,
+                            amount,
+                        }
+                    } else {
+                        Command::AmendOrder {
+                            command,
+                            id,
+                            price,
+                            amount,
+                        }
+                    };
+                    (plain, told.into_iter().collect())
+                }),
+            _ => return None,
+        })
+    }
+
     /// Gives every sized order its `amount`. One that cannot be sent as entered refuses the
     /// whole command, so nothing is sent.
     pub fn resolve(
