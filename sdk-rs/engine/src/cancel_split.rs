@@ -197,9 +197,11 @@ struct Sweep {
     /// The orders it cancels, under the IDs they have now: open when it began, or opening ones
     /// placed by `beside` or since.
     covers: Vec<String>,
-    /// Those only an answer has named so far: without a row they may still have to be listed,
-    /// where any other one without a row has ended.
-    named: Vec<String>,
+    /// Those only an answer has named, also of `kept`, until the venue lists them: any other one
+    /// without a row has ended.
+    unlisted: Vec<String>,
+    /// The new IDs edits gave.
+    renamed: Vec<String>,
     /// The IDs some of those had before an edit.
     were: Vec<String>,
     /// Stops, take-profits and closing orders placed by `beside` or since. They stay.
@@ -211,6 +213,8 @@ struct Sweep {
     /// One was accepted without a readable ID: only the symbol's own cancel-all is sure to
     /// reach it.
     unnamed: bool,
+    /// The same for a stop or closing order, which stays: its row says so once it is listed.
+    unnamed_stop: bool,
     /// Some order was cancelled ahead of the last request.
     begun: bool,
     locked: bool,
@@ -364,12 +368,14 @@ impl Splits {
             fenced,
             beside,
             covers,
-            named: Vec::new(),
+            unlisted: Vec::new(),
+            renamed: Vec::new(),
             were: Vec::new(),
             kept: Vec::new(),
             placed_since: false,
             unanswered: false,
             unnamed: false,
+            unnamed_stop: false,
             begun: false,
             locked,
             misses,
@@ -579,6 +585,7 @@ impl Splits {
         let at = self.sweeps.iter().position(|own| own.due(locks))?;
         let own = &mut self.sweeps[at];
         let command = own.command;
+        own.look(store);
         own.stage = Stage::Last;
         let last = own.last(store, locks);
         self.dispatching = Some(command);
@@ -620,6 +627,7 @@ impl Splits {
         }
         for own in &mut self.sweeps {
             own.beside.retain(|id| *id != command);
+            own.look(store);
         }
         let mut finished = Vec::new();
         for at in (0..self.active.len()).rev() {
@@ -667,6 +675,7 @@ impl Splits {
             return Terminal::Ends(result);
         };
         let own = &mut self.sweeps[at];
+        own.look(store);
         if own.stage == Stage::First {
             own.begun |= match &result {
                 Ok(_) => true,
@@ -695,7 +704,10 @@ impl Splits {
             || VenueError::new(crate::error::UNCERTAIN_AFTER_CANCEL_ALL).outcome(Outcome::Unknown);
         let is_open = |id: &String| {
             use crate::model::OrderStatus::{Canceled, Closed};
-            (store.order(id)).is_none_or(|row| !matches!(row.status, Canceled | Closed))
+            store.order(id).map_or_else(
+                || own.unlisted.contains(id),
+                |row| !matches!(row.status, Canceled | Closed),
+            )
         };
         Terminal::Ends(match result {
             Ok(_) if unanswered => Err(unconfirmed()),
@@ -866,7 +878,8 @@ impl Sweep {
             match (own, answer.renames()) {
                 (Some(at), Some(id)) if id != edited => {
                     self.covers[at].clone_from(id);
-                    self.named.push(id.clone());
+                    self.renamed.push(id.clone());
+                    self.unlisted.push(id.clone());
                     self.were.push(edited.clone());
                 }
                 (Some(_), Some(_)) => {}
@@ -884,7 +897,11 @@ impl Sweep {
                 self.unnamed = true;
                 return;
             }
-            Answer::Unnamed | Answer::Lost => {
+            Answer::Unnamed => {
+                self.unnamed_stop = true;
+                return;
+            }
+            Answer::Lost => {
                 self.unanswered = true;
                 return;
             }
@@ -895,14 +912,18 @@ impl Sweep {
                 Closes::All => true,
                 Closes::Mixed => store.order(id).is_none_or(closing_row),
             };
+            self.unlisted.push(id.clone());
             match closes {
                 true => self.kept.push(id.clone()),
-                false => {
-                    self.covers.push(id.clone());
-                    self.named.push(id.clone());
-                }
+                false => self.covers.push(id.clone()),
             }
         }
+        self.look(store);
+    }
+
+    /// Notes which of the named orders the venue lists by now.
+    fn look(&mut self, store: &Store) {
+        self.unlisted.retain(|id| store.order(id).is_none());
     }
 
     /// The last request, or `None` when nothing is left to cancel.
@@ -919,11 +940,12 @@ impl Sweep {
                 .filter(|row| !own(&row.id) && !row.attached_to().is_some_and(own))
                 .filter(|row| !self.kept.contains(&row.id))
                 .collect();
-            let unlisted = |id: &String| store.order(id).is_none();
+            let unlisted = |id: &String| self.unlisted.contains(id);
             if new.is_empty()
                 && self.kept.is_empty()
+                && !self.unnamed_stop
                 && !self.placed_since
-                && !(self.misses && self.named.iter().any(unlisted))
+                && !(self.misses && self.renamed.iter().any(unlisted))
                 && locks.clear_of(&self.symbol)
             {
                 self.unanswered |= self.misses && self.unnamed;
@@ -937,13 +959,13 @@ impl Sweep {
                 }
             }
         }
-        self.unanswered |= self.unnamed;
+        self.unanswered |= self.unnamed || self.unnamed_stop && self.kept.is_empty();
         let listed = |id: &str| store.order(id).is_some();
         let mut ids: Vec<String> = Vec::new();
         for id in &self.covers {
             use crate::model::OrderStatus::{Canceled, Closed};
             let is_left = store.order(id).map_or_else(
-                || self.named.contains(id),
+                || self.unlisted.contains(id),
                 |row| {
                     !matches!(row.status, Canceled | Closed)
                         && !row.attached_to().is_some_and(listed)

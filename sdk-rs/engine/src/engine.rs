@@ -8131,8 +8131,10 @@ impl<V: Venue> Engine<V> {
         }
         if let Event::Command(command) = &event
             && let Some(behind) = self.stop_covered_ladders(now, command)
-            // `cancel_split` waits for the ladder itself, and lets the other orders go first.
+            // Where orders are locked, `cancel_split` waits for the ladder itself, and lets the
+            // other orders go first.
             && !(cfg!(feature = "cancel-split")
+                && self.venue.guard_order_mutations()
                 && matches!(command, Command::CancelSymbolOrders { .. }))
         {
             let Event::Command(command) = event else {

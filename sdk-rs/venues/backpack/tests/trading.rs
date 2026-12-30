@@ -906,7 +906,7 @@ fn rest_and_stream_post_only_orders_remain_post_only_when_amended() {
 }
 
 #[test]
-fn concurrent_cancel_is_rejected_until_the_first_command_completes() {
+fn a_concurrent_cancel_shares_the_answer_of_the_first() {
     for status in [200, 503] {
         let (mut e, _) = ready_orders(&format!("[{ORDER}]"));
         e.drain_actions().for_each(drop);
@@ -928,10 +928,23 @@ fn concurrent_cancel_is_rejected_until_the_first_command_completes() {
         let out: Vec<_> = e.drain_actions().collect();
         assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
         assert!(
-            out.iter()
+            !out.iter()
                 .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, .. })))
         );
         reply(&mut e, &one, status, "{}");
+        let out: Vec<_> = e.drain_actions().collect();
+        for own in [1, 2] {
+            assert!(
+                out.iter().any(|a| match a {
+                    Action::Notice(Notice::CommandDone { command, .. }) =>
+                        *command == own && status == 200,
+                    Action::Notice(Notice::CommandFailed { command, .. }) =>
+                        *command == own && status != 200,
+                    _ => false,
+                }),
+                "{own}, {status}"
+            );
+        }
         assert_eq!(
             e.store().order("123").unwrap().status,
             if status == 200 {
