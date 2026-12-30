@@ -783,7 +783,7 @@ export class MexcExchange extends BaseExchange {
     if (!/^\d+$/.test(version) || !validSide(payload?.bids) || !validSide(payload?.asks)) {
       throw new Error('Invalid MEXC depth snapshot');
     }
-    return { ...normalizeOrderBook(data, market), lastUpdateId: version };
+    return { ...normalizeOrderBook(data), lastUpdateId: version };
   };
 
   placeOrder = async (opts: PlaceOrderOpts): Promise<string[]> => {

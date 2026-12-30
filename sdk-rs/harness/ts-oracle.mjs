@@ -207,6 +207,7 @@ const KNOWN_TS_FIXES = {
     output: fixKrakenOutput,
     fixes: [
       'Retain full depth, reject sequence gaps/stale snapshots, unsubscribe unused books.',
+      'Paired TS/Rust fix (TEAL-1400): book sizes are plain contracts, never multiplied by contractSize.',
       'Validate Kraken Spot top-ten CRC32 using original decimal tokens; TS ignores checksum.',
       'Full native ticker statistics stay live; omitted relative funding resets zero instead of retaining a stale rate.',
       'Negative instrument quantity precision is a positive power-of-ten step; TS clamps it to 0.1.',
@@ -326,6 +327,7 @@ const KNOWN_TS_FIXES = {
     // blocks fresh-account orders. Native regression tests cover this
     // correction; no account values or command results are normalized here.
     // Flat rows may omit leverage until explicitly set; balance still commits.
+    // Paired TS/Rust fix (TEAL-1400): book sizes are plain contracts.
     // Cancellation continues after failures, including child fallbacks after a
     // failed parent, and reports each failed ID. TS stops subsequent chunks.
     // TS assigns a cumulative gap to the last native L and drops an older l/L
@@ -387,6 +389,7 @@ const KNOWN_TS_FIXES = {
     // TS only logs rejected rs.login; Rust closes/backoffs and bounds auth
     // independently of rs.ping. Native regressions cover the failure path.
     // Full incremental depth, rather than replacing a 20-level snapshot.
+    // Paired TS/Rust fix (TEAL-1400): book sizes are plain contracts.
     // Sized stops choose the closing leverage rail even without reduceOnly.
     // Bracket prices reach the native entry; unsupported opening triggers reject.
     // Cancel-all reaches regular, plan and position-stop endpoints.
@@ -552,6 +555,7 @@ const KNOWN_TS_FIXES = {
     'collateral uses proven native or public FX, never a one-dollar fallback for missing nonstable prices; retain native currencies and prior USD until valuation is available, and hand inverse margin, PnL and normalized exposure to the same recovered quote',
     'paired TS/Rust fix: untraded X-Perp blank quote fields seed and stream finite zeros and zero-open percentage stays zero; one unpriced ticker cannot abort the whole catalog',
     'paired TS/Rust fix (TEAL-1397): derivative quoteVolume is the contract count times the contract value, at the last price when linear, not the bare contract count',
+    'paired TS/Rust fix (TEAL-1400): book sizes are plain contracts, never multiplied by lotSz',
     'public trades implement the inherited Not implemented method',
     'candle calendar bounds use UTC independently of host timezone',
     'fill window filtering retains native milliseconds before output seconds are truncated',

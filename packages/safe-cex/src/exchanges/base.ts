@@ -80,6 +80,7 @@ import {
   ValidateAccountResult,
 } from '../types';
 import { formatErrorForSentry } from '../utils/axiosErrorEnhancer';
+import { withBookSizes } from '../utils/bookSizes';
 import { diagnosticConsole } from '../utils/diagnosticRedaction';
 import { readHttpFailureContext, recordHttpFailure } from '../utils/httpFailureContext';
 import { adjust } from '../utils/safe-math';
@@ -2105,7 +2106,8 @@ export class BaseExchange implements Exchange {
     let active = true;
     const handler = (event: { symbol: string; orderbook: OrderBook }) => {
       if (event.symbol === s) {
-        c(event.orderbook);
+        // A server that sends JSON books, or changed levels only, leaves the coin and dollar sizes out.
+        c(withBookSizes(event.orderbook, this.store.marketsBySymbol?.[s]));
       }
     };
     const stopRejections = this.observeOrderBookFrameRejections(s, onRejection);

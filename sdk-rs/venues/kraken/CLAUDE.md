@@ -39,3 +39,6 @@ the resting order (`postWouldExecute`, `iocWouldNotExecute`) or another order's 
 
 Kraken names the index trigger differently by direction: `sendorder` takes `index`, order rows answer
 `spot`. Both are `IndexPrice`; `mark` and `last` are the same each way.
+
+Futures book sizes are Kraken's plain contracts, never multiplied by `contractSize` (TEAL-1400). Every contract
+listed on 2026-12-30 had size 1, so the old scaling changed nothing then.

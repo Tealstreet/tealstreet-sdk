@@ -69,6 +69,9 @@ live 2026-12-30). `ContractValue::quote_volume` turns contracts into quote curre
 value alone when inverse, at the last price when linear. It never uses `volCcy24h`, which drops fractions of a coin on
 X-Perps (12.79 contracts of one share read as 5). `volume` still shows OKX's own figure.
 
+Book sizes are OKX's `sz` untouched: contracts on derivatives, linear and inverse, and coins on Spot
+(TEAL-1400). They used to be multiplied by `lotSz`, which is the order step and not a contract's value.
+
 An edit refused because its target already ended (51503 on amend-order, 51291 "The bot doesn't
 exist or has already stopped" on amend-algos) is `Rejected` with `ErrorCause::OrderGone` when the
 edit changed nothing (`gone_code`). It drops "your stop is unchanged" and schedules the amend census,

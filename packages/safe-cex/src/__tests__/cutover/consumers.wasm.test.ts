@@ -397,9 +397,17 @@ describe.each(venues)('%s consumer conformance', (name) => {
       amount: 0.3,
     });
     expect(workerFills).toHaveBeenCalledOnce();
+    const { contractSize = 1, isInverse } = state(name).markets![0];
+    const level = (price: number, amount: number) => {
+      const size = amount * contractSize;
+      const sizes = isInverse
+        ? { amountBase: size / price, amountQuote: size }
+        : { amountBase: size, amountQuote: size * price };
+      return { price, amount, total: amount, ...sizes };
+    };
     expect(books).toHaveBeenCalledExactlyOnceWith({
       symbol: 'BTCUSDT',
-      orderbook: { bids: [{ price: 99, amount: 2, total: 2 }], asks: [{ price: 101, amount: 3, total: 3 }] },
+      orderbook: { bids: [level(99, 2)], asks: [level(101, 3)] },
     });
     expect(candles).toHaveBeenCalledExactlyOnceWith({
       symbol: 'BTCUSDT',
