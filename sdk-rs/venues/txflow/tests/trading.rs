@@ -1489,7 +1489,9 @@ fn a_waiting_cancel_all_names_the_order_placed_ahead_of_it() {
         .expect("reconciliation read");
     let order = |oid: u64, cloid: &str| json!({"asset":1,"oid":oid,"side":"B","orderType":"Limit","limitPx":"50000","origSz":"0.01","sz":"0.01","timestamp":NOW,"cloid":cloid,"state":"Open","tif":"GTC","children":null});
     let body = json!({"success":true,"code":0,"data":[order(99,"original"),order(11,"first")],"hasMore":false}).to_string();
-    ack(&mut e, &read, 200, &body);
+    // Past the gap TxFlow's writes keep, which the immediate fixture cannot wait out.
+    let now = NOW + 1_000.;
+    account_support::reply_at(&mut e, &read, now, 200, &body);
     let out: Vec<_> = e.drain_plain().collect();
     assert!(
         out.iter()
@@ -1508,11 +1510,12 @@ fn a_waiting_cancel_all_names_the_order_placed_ahead_of_it() {
         .collect();
     named.sort_unstable();
     assert_eq!(named, [11, 99]);
-    ack(
+    account_support::reply_at(
         &mut e,
         &cancel,
+        now,
         200,
-        r#"{"status":"ok","confirm":"executed","code":0,"data":{"type":"CancelOrder","data":{"statuses":["success","success"]}}}"#,
+        r#"{"status":"ok","confirm":"executed","code":0,"data":{"type":"CancelOrder","data":{"statuses":["success"]}}}"#,
     );
     let out: Vec<_> = e.drain_plain().collect();
     assert!(
