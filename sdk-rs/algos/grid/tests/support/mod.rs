@@ -46,7 +46,7 @@ pub fn kind(order: &PlaceOrderOpts) -> Kind {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum Fault {
     /// Proven not placed.
     Refuse(Outcome, Option<ErrorKind>, Option<ErrorCause>),
@@ -60,6 +60,8 @@ pub enum Fault {
     MissStop,
     /// The order lands and the port never answers.
     Hang,
+    /// It never lands and the port never answers.
+    Vanish,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -102,6 +104,9 @@ pub struct Sim {
     /// How long a cancel waits behind other writes before it leaves.
     pub cancels_wait: Cell<u64>,
     pub lookups_fail: Cell<bool>,
+    /// No list of the open orders ever comes.
+    pub lists_fail: Cell<bool>,
+    pub lists: Cell<u32>,
     /// Only a stop for the whole position is never found.
     pub whole_stops_hidden: Cell<bool>,
     /// The open orders never list a level's stop.
@@ -235,6 +240,7 @@ impl Sim {
             Some(Fault::LoseBare) => (with_stop, answer) = (false, Some(unknown())),
             Some(Fault::RefuseStop) => (with_stop, answer) = (false, Some(VenueError::default())),
             Some(Fault::MissStop) => with_stop = false,
+            Some(Fault::Vanish) => return None,
             Some(Fault::Hang) => {
                 self.add(order, true);
                 self.note_peak();
@@ -689,6 +695,22 @@ impl AccountPort for Sim {
                 action: VenueAction::ReadPositions,
                 ..
             } => Some(Ok("null".into())),
+            Command::Venue {
+                action: VenueAction::RefreshOrders { symbols: None },
+                ..
+            } => {
+                self.lists.set(self.lists.get() + 1);
+                if !self.lists_fail.get() {
+                    let asked = executor::now_ms() + 0.5;
+                    self.store.borrow_mut().account_orders_read_at = Some(asked);
+                    self.publish(Change {
+                        orders: true,
+                        orders_read: true,
+                        ..Change::default()
+                    });
+                }
+                Some(Ok("null".into()))
+            }
             other => panic!("the grid must not send {other:?}"),
         };
         let mut ms = 10;

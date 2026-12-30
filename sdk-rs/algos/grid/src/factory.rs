@@ -914,6 +914,7 @@ impl Inner {
                 let ours = |order: &Order| order.client_order_id.as_deref() == Some(id);
                 Some(store.orders.iter().any(ours))
             },
+            orders_read_at: self.cx.port.store().account_orders_read_at,
             writes: &self.writes,
         };
         Some(act(grid, &view))
@@ -1155,6 +1156,14 @@ impl Inner {
                     self.send(id, epoch, command, |grid, result, now| {
                         grid.positions_read(result.is_ok(), now)
                     });
+                }
+                Effect::ReadOrders => {
+                    let command = Command::Venue {
+                        command: self.cx.port.next_command_id(),
+                        action: VenueAction::RefreshOrders { symbols: None },
+                    };
+                    // The store says when the list is there, and what it was asked after.
+                    self.send(id, epoch, command, |_, _, _| {});
                 }
                 Effect::Tell { message } => self.warn(id, &message),
             }
