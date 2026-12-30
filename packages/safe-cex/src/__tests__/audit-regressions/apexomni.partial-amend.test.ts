@@ -57,13 +57,15 @@ const fixtureForTest = () => {
   const legs: any[] = [];
   const venue = new Map<string, any>();
   const lost = new Set<string>();
-  for (const id of ['own-sl', 'own-tp']) venue.set(id, { id, status: 'UNTRIGGERED', size: '10' });
+  venue.set('own-sl', { id: 'own-sl', status: 'UNTRIGGERED', size: '10', triggerPrice: '50000' });
+  venue.set('own-tp', { id: 'own-tp', status: 'UNTRIGGERED', size: '10', triggerPrice: '65000' });
+  venue.set('positions', [{ symbol: 'BTC-USDT', side: 'LONG', size: '10' }]);
   const place = vi.fn(async (_order: any) => ['replacement']);
-  vi.spyOn(exchange, 'placeOrder').mockImplementation(async (order: any, separate?: any) => {
-    if (!separate) return place(order);
+  vi.spyOn(exchange, 'placeOrder').mockImplementation(async (order: any, entry?: string, sent?: any) => {
+    if (!entry) return place(order);
     const id = `leg-${legs.length + 1}`;
-    separate(`client-${id}`, order.amount);
-    legs.push({ ...order, id, cancelled: post.mock.calls.length > 0 });
+    sent(`client-${id}`, order.amount);
+    legs.push({ ...order, id, entry, cancelled: post.mock.calls.length > 0 });
     const declined = venue.get(`decline ${order.type}`);
     if (declined) throw new Error(declined);
     const leg = { id, clientOrderId: `client-${id}`, status: 'UNTRIGGERED', size: `${order.amount}` };
@@ -72,6 +74,7 @@ const fixtureForTest = () => {
     return [id];
   });
   const look = vi.fn(async (url: string, config: any): Promise<any> => {
+    if (url === '/v3/account') return { data: { data: { positions: venue.get('positions') } } };
     if (url === '/v3/open-orders') return { data: { data: [...venue.values()].filter((leg) => leg.clientOrderId) } };
     return { data: { data: venue.get(config.params.id) ?? { id: '', status: '' } } };
   });
@@ -93,6 +96,8 @@ const fixtureForTest = () => {
       }),
   );
   exchange.unlimitedXHR = { post } as any;
+  const warned = vi.fn();
+  exchange.on('warning', warned);
   const start = async (id = 'parent', amount?: number) => {
     const order = store.orders.find((stored) => stored.id === id)!;
     const pending = exchange.updateOrder({
@@ -131,6 +136,7 @@ const fixtureForTest = () => {
     venue,
     lost,
     removed,
+    warned,
   };
 };
 
@@ -282,7 +288,12 @@ describe('ApeX Omni partial-fill cancellation and replacement', () => {
     vi.useFakeTimers();
     try {
       const fixture = fixtureForTest();
-      fixture.look.mockImplementation(async (_url, config) => ({ data: { data: { id: config.params.id, status } } }));
+      fixture.look.mockImplementation(async (url, config) => ({
+        data: {
+          data:
+            url === '/v3/account' ? { positions: fixture.venue.get('positions') } : { id: config.params.id, status },
+        },
+      }));
       const failed = expect(edit(fixture)).rejects.toThrow(text);
       await vi.runAllTimersAsync();
       await failed;
@@ -314,11 +325,10 @@ describe('ApeX Omni partial-fill cancellation and replacement', () => {
   it('removes a separate stop at the old price once the new one is proven', async () => {
     const fixture = fixtureForTest();
     fixture.venue.set('decline take_profit_market', '[10002] refused');
-    const log = vi.spyOn(fixture.exchange, 'log').mockImplementation(() => undefined);
     await expect(edit(fixture)).rejects.toThrow(
       /^Your BTCUSDT order was not changed: ApeX declined a separate take profit /,
     );
-    expect(log.mock.calls.map(([text]) => text)).toEqual([
+    expect(fixture.warned.mock.calls.map(([text]) => text)).toEqual([
       'Your BTCUSDT order was not changed. A separate stop for the 6 BTC already filled was placed and stays.',
     ]);
     fixture.venue.delete('decline take_profit_market');
@@ -350,7 +360,6 @@ describe('ApeX Omni partial-fill cancellation and replacement', () => {
     vi.useFakeTimers();
     try {
       const fixture = fixtureForTest();
-      const log = vi.spyOn(fixture.exchange, 'log').mockImplementation(() => undefined);
       fixture.venue.delete('own-sl');
       fixture.venue.delete('own-tp');
       const { pending } = await fixture.start();
@@ -365,7 +374,7 @@ describe('ApeX Omni partial-fill cancellation and replacement', () => {
         ['stop_market', 4],
         ['take_profit_market', 4],
       ]);
-      expect(log.mock.calls.map(([text]) => text)).toEqual([
+      expect(fixture.warned.mock.calls.map(([text]) => text)).toEqual([
         expect.stringContaining('A separate stop at 50000 for 10 BTC is still open'),
         expect.stringContaining('A separate take profit at 65000 for 10 BTC is still open'),
       ]);
@@ -378,45 +387,92 @@ describe('ApeX Omni partial-fill cancellation and replacement', () => {
     const fixture = fixtureForTest();
     const { pending } = await fixture.start();
     fixture.venue.set('parent', { id: 'parent', status: 'OPEN', size: '10' });
-    const failed = expect(pending).rejects.toThrow(
-      'Your BTCUSDT order was not changed. A separate stop for the 6 BTC already filled was placed and stays.',
-    );
+    const failed = expect(pending).rejects.toThrow('[10002] refused');
     fixture.fail('[10002] refused');
     await failed;
+    const stays = (what: string) =>
+      `Your BTCUSDT order was not changed. A separate ${what} for the 6 BTC already filled was placed and stays.`;
+    expect(fixture.warned.mock.calls).toEqual([[stays('stop')], [stays('take profit')]]);
+    fixture.warned.mockClear();
     // It fills later: only a command may cancel, so the user is told, once.
-    const log = vi.spyOn(fixture.exchange, 'log').mockImplementation(() => undefined);
     (fixture.websocket as any).terminalOrderIds.delete('parent');
     fixture.exchange.recentlyCancelledOrders.clear();
     fixture.websocket.handleOrderTopic([row(10, 'FILLED')] as any);
-    expect(log.mock.calls.map(([text]) => text)).toEqual([
+    expect(fixture.warned.mock.calls.map(([text]) => text)).toEqual([
       expect.stringContaining('A separate stop at 50000 for 6 BTC is still open'),
       expect.stringContaining('A separate take profit at 65000 for 6 BTC is still open'),
     ]);
   });
 
-  it('refuses the edit when the filled part is too small or no position is showing', async () => {
+  it('refuses the edit when the filled part is too small for its own stop', async () => {
     const fixture = fixtureForTest();
     fixture.websocket.handleOrderTopic([{ ...row(6), cumSuccessFillSize: '0.0005' }] as any);
     await expect(edit(fixture)).rejects.toThrow('the 0.0005 BTC already filled is too small for its own stop.');
     fixture.websocket.handleOrderTopic([row(6)] as any);
-    vi.mocked(virtualClock.getCurrentTimeMs).mockReturnValue(NOW + 6000);
-    await expect(edit(fixture)).rejects.toThrow('no position is showing for the 6 BTC already filled');
     expect(fixture.legs).toHaveLength(0);
     expect(fixture.post).not.toHaveBeenCalled();
   });
 
+  it.each([[[]], [[{ symbol: 'BTC-USDT', side: 'SHORT', size: '4' }]]])(
+    'edits without separate legs once the filled part was closed: %j',
+    async (positions) => {
+      const fixture = fixtureForTest();
+      holdPosition(fixture, 0);
+      vi.mocked(virtualClock.getCurrentTimeMs).mockReturnValue(NOW + 6000);
+      fixture.venue.set('positions', positions);
+      const { pending } = await fixture.start();
+      fixture.finish();
+      await expect(pending).resolves.toEqual(['replacement']);
+      expect(fixture.legs).toHaveLength(0);
+    },
+  );
+
+  it('never places a separate leg larger than the position, and names its order', async () => {
+    const fixture = fixtureForTest();
+    vi.mocked(virtualClock.getCurrentTimeMs).mockReturnValue(NOW + 6000);
+    fixture.venue.set('positions', [{ symbol: 'BTC-USDT', side: 'LONG', size: '2' }]);
+    const { pending } = await fixture.start();
+    fixture.finish();
+    await pending;
+    expect(fixture.legs.map((leg) => [leg.amount, leg.entry])).toEqual([
+      [2, 'parent'],
+      [2, 'parent'],
+    ]);
+  });
+
+  it('refuses the edit when the positions cannot be read', async () => {
+    const fixture = fixtureForTest();
+    fixture.venue.set('positions', [{ symbol: 'BTC-USDT', side: 'LONG' }]);
+    await expect(edit(fixture)).rejects.toThrow(
+      'Your BTCUSDT order was not changed because your positions couldn’t be read. Try again.',
+    );
+    expect(fixture.legs).toHaveLength(0);
+    expect(fixture.post).not.toHaveBeenCalled();
+  });
+
+  it('is no success when the order filled before its stop could move, and names both stops', async () => {
+    const fixture = fixtureForTest();
+    const order = fixture.store.orders.find((stored) => stored.id === 'parent__stop_loss')!;
+    const pending = fixture.exchange.updateOrder({ order, update: { price: 51000 } });
+    await vi.waitFor(() => expect(fixture.post).toHaveBeenCalledTimes(1));
+    const failed = expect(pending).rejects.toThrow(
+      'Your BTCUSDT order filled completely before the change. ApeX’s stop at 50000 is still there, and a separate stop at 51000 for 6 BTC is there too.',
+    );
+    fixture.websocket.handleOrderTopic([row(10, 'FILLED')] as any);
+    fixture.finish();
+    await failed;
+    // The take profits agree, so only ours goes.
+    expect(fixture.removed).toEqual(['leg-2']);
+  });
+
   it('places the rest when a late fill is too small for its own stop', async () => {
     const fixture = fixtureForTest();
-    const log = vi.spyOn(fixture.exchange, 'log').mockImplementation(() => undefined);
     const { pending } = await fixture.start();
     fixture.websocket.handleOrderTopic([{ ...row(6, 'CANCELED'), cumSuccessFillSize: '6.0005' }] as any);
     fixture.finish();
     await expect(pending).resolves.toEqual(['replacement']);
     expect(fixture.legs).toHaveLength(2);
-    expect(log).toHaveBeenCalledWith(
-      expect.stringContaining('0.0005 BTC of your BTCUSDT order filled'),
-      expect.anything(),
-    );
+    expect(fixture.warned).toHaveBeenCalledWith(expect.stringContaining('0.0005 BTC of your BTCUSDT order filled'));
   });
 
   it('gives a fill during the cancel its own legs before the replacement', async () => {

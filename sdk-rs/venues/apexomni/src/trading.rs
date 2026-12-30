@@ -17,7 +17,7 @@ use safe_cex_engine::{
     VenueError, num, too_many_orders,
 };
 use safe_cex_engine::{Level, log::code};
-use separate::{Edit, Kept, Separate};
+use separate::{Edit, Kept, Removing, Separate};
 use serde::Deserialize;
 
 const APEX: CodeTable = CodeTable {
@@ -94,6 +94,8 @@ enum Accepted {
     LookAll(String),
     /// A read of the leg ApeX makes of a whole fill.
     Own(OrderType),
+    /// A read of the positions, for how much of the filled part is held.
+    Held,
     /// A separate leg's cancel, and the read that proves it.
     Drop(String),
     ConfirmDrop(String),
@@ -319,6 +321,7 @@ pub struct Trading {
     restored: VecDeque<(String, Vec<String>)>,
     /// Separate legs of partly filled orders, from before they are sent.
     separate: VecDeque<Kept>,
+    removal: Option<Removing>,
 }
 
 /// An amend's write: its one native resend of a proven refusal stays.
@@ -1160,6 +1163,7 @@ impl ApexOmni {
                         entry: parent.id.clone(),
                         order: Some(order.clone()),
                         total: parent.amount,
+                        filled: parent.filled,
                         own: self.account.leg_clients(&parent.id),
                         ..Default::default()
                     };
@@ -1233,7 +1237,7 @@ impl ApexOmni {
         // and a refused stop replacement may be followed by one put-back.
         if self.trading.amendment.is_some() {
             job.steps = prepared;
-            self.expand(cx, job).map_err(not_sent)?;
+            self.expand(cx, job).map_err(presented)?;
             let (plan, _) = cx
                 .admit_serial_plan(
                     &job.preflight,
@@ -1350,6 +1354,7 @@ impl ApexOmni {
             | Accepted::Look(_)
             | Accepted::LookAll(_)
             | Accepted::Own(..)
+            | Accepted::Held
             | Accepted::ConfirmDrop(_) => None,
             Accepted::Leverage(..) => Some(Intent::Setting),
         };
@@ -1405,6 +1410,10 @@ impl ApexOmni {
         // The same for a separate leg, and for the calls after one, whose words it replaced.
         let words = match &accepted {
             Accepted::Cover(cover) => Some(cover.unconfirmed_text()),
+            Accepted::Drop(client) => {
+                let mark = self.account.mark_orders();
+                self.trading.removing(client, job.filled_whole, mark)
+            }
             Accepted::AmendCancel if job.edit.covered => Some(unproven_text(job.replaces.as_ref())),
             Accepted::Place if job.edit.covered => {
                 job.replaces.as_ref().map(|r| gone_text(r, true))
@@ -1416,7 +1425,9 @@ impl ApexOmni {
         }
         if let Accepted::Cover(leg) = &accepted {
             job.edit.covered = true;
-            self.trading.record(leg, cx.now);
+            if let Some(lost) = self.trading.record(leg, cx.now) {
+                cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, lost);
+            }
         }
         cx.command_progress(job.command, receipts);
         let delivery = Request {
@@ -1516,6 +1527,7 @@ impl ApexOmni {
             | Accepted::Look(_)
             | Accepted::LookAll(_)
             | Accepted::Own(..)
+            | Accepted::Held
             | Accepted::ConfirmDrop(_) => return self.separate_response(cx, delivery, None),
             _ => {}
         }
@@ -1536,20 +1548,18 @@ impl ApexOmni {
             let leg = leg.clone();
             return self.cover_failed(cx, delivery, &leg, error, unknown);
         }
+        if unknown && let Accepted::Drop(client) = &delivery.accepted {
+            let client = client.clone();
+            return self.drop_unknown(cx, delivery, &client, error.into());
+        }
         // The order stands, and so do the legs its filled part got.
         if let Some(job) = &self.trading.active
             && matches!(delivery.accepted, Accepted::AmendCancel)
             && !unknown
-            && let Some((first, others)) = (self.trading.stays_texts(&job.edit.entry).split_first())
-                .map(|(first, others)| (first.clone(), others.to_vec()))
         {
-            for stays in others {
+            for stays in self.trading.stays_texts(&job.edit.entry) {
                 cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, stays);
             }
-            let mut error: VenueError = error.into();
-            error.message = first;
-            error.presents = true;
-            return cx.fail_plan(&delivery.plan, error);
         }
         let job = self
             .trading
@@ -1782,6 +1792,7 @@ impl ApexOmni {
         if let Some(job) = self.trading.active.as_mut() {
             job.filled_whole = filled_whole;
             job.edit.rest = additional;
+            job.edit.filled = amendment.filled;
             if filled_whole && separate::has_legs(&amendment.order) {
                 late.push(Step::Settle);
             }
@@ -1961,6 +1972,7 @@ impl ApexOmni {
     /// An amend's accepted call: the next one, or its terminal.
     fn continue_amend(&mut self, cx: &mut Cx<'_, Pending>, delivery: &Request) {
         self.trading.waiting = false;
+        self.trading.removal = None;
         let mut job = self.trading.active.take().expect("an active amend");
         let expanded = self.expand(cx, &mut job);
         let next = job.next_call();
@@ -1983,7 +1995,12 @@ impl ApexOmni {
             return;
         }
         let _ = cx.finish_plan_call(&delivery.plan, &delivery.slot, &delivery.context);
-        self.tell_left(cx);
+        if let Some(text) = self.tell_left(cx) {
+            let mut error = VenueError::new(text).kind(ErrorKind::Rejected);
+            error.presents = true;
+            let _ = cx.fail_plan(&delivery.plan, error);
+            return;
+        }
         let job = self.trading.active.as_ref().expect("an active amend");
         if let (Some(error), Some(replaced)) = (&job.unbuilt, &job.replaces) {
             let gone = gone_text(replaced, false);
@@ -2138,6 +2155,7 @@ impl ApexOmni {
             | Accepted::Look(_)
             | Accepted::LookAll(_)
             | Accepted::Own(..)
+            | Accepted::Held
             | Accepted::ConfirmDrop(_) => {
                 return self.separate_response(cx, delivery, Some(response));
             }
@@ -2306,6 +2324,7 @@ impl ApexOmni {
             | Accepted::Look(_)
             | Accepted::LookAll(_)
             | Accepted::Own(..)
+            | Accepted::Held
             | Accepted::ConfirmDrop(_) => {
                 unreachable!("proofs are read apart")
             }

@@ -1400,7 +1400,7 @@ export class ApexOmniExchange extends BaseExchange {
     return orderIds.flat();
   };
 
-  placeOrder = async (opts: PlaceOrderOpts, separate?: (clientOrderId: string, size: number) => void) => {
+  placeOrder = async (opts: PlaceOrderOpts, entry?: string, sent?: (clientOrderId: string, size: number) => void) => {
     // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
     if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     // Resolved before SDK init and signing: the ID is hashed into the signed nonce.
@@ -1488,7 +1488,7 @@ export class ApexOmniExchange extends BaseExchange {
       executionPrice = `${pPrice}`;
     }
 
-    const mappedOrderType = separate
+    const mappedOrderType = entry
       ? type === OrderType.StopLoss
         ? 'STOP_MARKET'
         : 'TAKE_PROFIT_MARKET'
@@ -1539,7 +1539,8 @@ export class ApexOmniExchange extends BaseExchange {
     const contracts: readonly unknown[] = contractConfig.perpetualContract;
 
     const responses = await mapSeries(payloads, async (p, index) => {
-      const clientOrderId = callerClientOrderId ?? generateApeXRandomClientId(String(this.store.zkLinkConfig?.id));
+      const clientOrderId =
+        callerClientOrderId ?? generateApeXRandomClientId(entry ?? String(this.store.zkLinkConfig?.id));
       const expirationIsoTimestamp = (virtualClock.getCurrentTimeMs() + 30 * 24 * 60 * 60 * 1000) as any;
 
       // if (!this.store.starkConfig) {
@@ -1707,7 +1708,7 @@ export class ApexOmniExchange extends BaseExchange {
         },
       });
 
-      separate?.(clientOrderId, Number(p.size));
+      sent?.(clientOrderId, Number(p.size));
       const { data } = await this.unlimitedXHR.post(ENDPOINTS.CREATE_ORDER, stringifiedParams, {
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
@@ -1857,12 +1858,11 @@ export class ApexOmniExchange extends BaseExchange {
       } catch (error) {
         // ApeX refused: the order had filled, or it stands and so do its separate legs.
         const reason = provenRefusal(error);
-        const [first, ...others] = this.separateLegs.stays(baseOrderId);
-        if (reason === undefined || !first) throw error;
+        if (reason === undefined) throw error;
         filledWhole = await this.separateLegs.hadFilled(baseOrderId);
         if (!filledWhole) {
-          others.forEach((text) => this.log(text, LogSeverity.Warning));
-          throw new Error(first);
+          this.separateLegs.tellStays(baseOrderId);
+          throw error;
         }
       }
       const latest = this.store.orders.find((stored) => stored.id === baseOrderId);
@@ -1877,7 +1877,7 @@ export class ApexOmniExchange extends BaseExchange {
         await this.separateLegs.settle(baseOrder, newOrder, own, rest);
         return [];
       }
-      if (late > 0) await this.separateLegs.late(baseOrder, newOrder, late);
+      if (late > 0) await this.separateLegs.late(baseOrder, newOrder, late, filled);
       if (terminal || filled >= totalAmount) return [];
       if (explicitAmount === undefined) newOrder.amount = Math.max(0, baselineRemaining - (filled - baselineFilled));
       if (newOrder.amount <= 0) return [];

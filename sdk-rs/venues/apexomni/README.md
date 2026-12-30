@@ -119,7 +119,10 @@ reference's `apexomni.separateLegs.ts` runs the same ones):
    never placed. Anything else refuses the edit.
 2. **Cover** the filled part: a reduce-only `STOP_MARKET`, then a `TAKE_PROFIT_MARKET`, each only
    where the order has that leg, at the edited price and the leg's own trigger source, less what
-   stands already. Each is read until it is `UNTRIGGERED`, `OPEN` or `FILLED`. A failed read is
+   stands already and never more than the position. The positions are read for this (`/v3/account`),
+   and again while they lag a fill the stream told in the last 5 s. Nothing held on the order's side
+   means nothing to cover, so the edit goes on without separate legs: the trader closed that part, or
+   the order only reduced the other side. Positions that can't be read refuse the edit. Each is read until it is `UNTRIGGERED`, `OPEN` or `FILLED`. A failed read is
    retried once. A refused or unproven leg ends the edit with the order untouched, and an
    unanswered one is never resent. The message names any separate leg that stays.
 3. **Remove** a separate leg an earlier edit placed at another price, now that its successor rests.
@@ -144,11 +147,26 @@ Rules around them:
   the trader's stop price was reached, and the fill is reported like any other.
 - A filled part under the market minimum cannot have a stop. Before the cancel the edit is refused;
   after it, the rest is still replaced and `order.partially_filled` names the size without one.
-- ApeX takes a reduce-only order with no position, so the engine judges that: with no position
-  showing, and the order's stream row at least five seconds old, the edit is refused.
-- An order that fills after its edit ended leaves its separate legs beside ApeX's own. Only a
-  command may write here (`fences_command_writes`), so `order.partially_filled` names them, once. The
-  record is in memory: after a reload they are ordinary orders.
+- If the order filled completely before its stop or take profit could move, ApeX's own leg has the
+  old price. Both legs stay, and the edit fails with both prices named.
+- A removal without an answer ends the edit as unknown. The next whole list of orders, asked for
+  after it, settles the leg, and what stays is told then.
+- The record holds 64 legs. A full one drops a leg whose state is known first; one never confirmed
+  goes only when there is no other, with a warning.
+
+Known limits:
+
+- An order that fills after its edit failed leaves its separate legs beside ApeX's own. Only a
+  command may write here (`fences_command_writes`), so they are named once, and the trader can
+  cancel them by hand. TEAL-1292 is to remove them.
+- The record is in memory. After a reload the legs are ordinary orders, and an edit tried again can
+  place a second one. A separate leg's client ID carries the ID of the order it belongs to where
+  other IDs carry the account's (`apexomni-<order>-<time>-<number>`, unless the size had to be split),
+  and `/v3/open-orders` returns it, so TEAL-1292 can recognise them.
+
+`/v3/open-orders` answers every order at once, untriggered separate legs included (110 of 110 live,
+2026-12-30; `limit` and `page` are ignored). ApeX cancels a separate leg when its position is closed
+or turned over, so it never acts on a later one.
 
 The command's result names the replacement alone.
 
@@ -163,8 +181,8 @@ new socket's first frame, every row of it read, ends one it does not list.
 
 When part of an order with an attached stop or take profit has filled and the rest keeps resting,
 the trader is told once per order (`order.part_unprotected`, `src/part_fill.rs`), with the size no
-separate order covers. It is judged 5 s after each new part fill: by then the rest may have filled,
-or Auto SL may have placed its stop. An order being edited waits, since the edit covers the part.
+separate order covers. It is judged 5 s after the newest part fill, and at most 15 s after the first:
+by then the rest may have filled, or Auto SL may have placed its stop. An order being edited waits, since the edit covers the part.
 The record is in memory, so a new engine tells it again.
 
 ## Socket supervision

@@ -7,6 +7,8 @@ use std::collections::HashMap;
 
 /// Time for the rest to fill too, or for Auto SL to place its stop.
 const SETTLE_MS: f64 = 5000.0;
+/// Steady small fills restart `SETTLE_MS`, but never past this from the first of them.
+const LONGEST_MS: f64 = 15000.0;
 
 /// What was judged of one resting order: its fill then, and whether the trader was told.
 #[derive(Clone, Copy)]
@@ -17,7 +19,12 @@ struct Judged {
 #[derive(Default)]
 pub(crate) struct PartFills {
     judged: HashMap<String, Judged>,
-    due: HashMap<TimerId, String>,
+    due: HashMap<TimerId, Due>,
+}
+struct Due {
+    order: String,
+    /// The first fill this timer waits for.
+    first: f64,
 }
 
 /// A resting order that filled in part, and the attached leg that matters most.
@@ -81,19 +88,33 @@ impl ApexOmni {
                 told: false,
             };
             self.parts.judged.insert(id.clone(), judged);
-            if !self.parts.due.values().any(|due| *due == id) {
-                self.parts.due.insert(cx.set_timer(SETTLE_MS), id);
-            }
+            let waiting = self.parts.due.iter().find(|(_, due)| due.order == id);
+            let first = match waiting.map(|(timer, due)| (*timer, due.first)) {
+                Some((timer, first)) => {
+                    cx.clear_timer(timer);
+                    self.parts.due.remove(&timer);
+                    first
+                }
+                None => cx.now,
+            };
+            let wait = SETTLE_MS.min(first + LONGEST_MS - cx.now).max(0.0);
+            let due = Due { order: id, first };
+            self.parts.due.insert(cx.set_timer(wait), due);
         }
     }
 
     pub(crate) fn part_fill_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
-        let Some(id) = self.parts.due.remove(&timer) else {
+        let Some(due) = self.parts.due.remove(&timer) else {
             return false;
         };
+        let id = due.order;
         // An edit gives the part a stop of its own.
         if self.trading.is_editing(&id) {
-            self.parts.due.insert(cx.set_timer(SETTLE_MS), id);
+            let due = Due {
+                order: id,
+                first: cx.now,
+            };
+            self.parts.due.insert(cx.set_timer(SETTLE_MS), due);
             return true;
         }
         let Some((order, kind)) = resting_part(cx.store, &id) else {
@@ -112,7 +133,7 @@ impl ApexOmni {
             format!("{} {}", num::format(part), market.base),
         );
         let message = format!(
-            "{part} of your {symbol} order has filled, but ApeX only activates its {what} when the whole order has filled. Place a {what} for {part} now."
+            "{part} of your {symbol} order has filled, but ApeX only activates its {what} when the whole order has filled. Place a {what} for {part} now. If the rest fills too, ApeX’s own {what} covers the whole order and you can cancel this one."
         );
         if let Some(judged) = self.parts.judged.get_mut(&id) {
             judged.told = true;
