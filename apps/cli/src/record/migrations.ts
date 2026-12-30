@@ -66,13 +66,22 @@ export const migrations: Migration[] = [
       INSERT INTO schema_version (version) VALUES (1);
     `,
   },
+  {
+    version: 2,
+    name: 'orderbook_size_unit',
+    // Left null on existing rows: their unit differs by exchange and was never stored (TEAL-1400).
+    up: `
+      ALTER TABLE orderbook_snapshots ADD COLUMN size_unit TEXT;
+      UPDATE schema_version SET version = 2;
+    `,
+  },
   // Future migrations will be added here:
   // {
-  //   version: 2,
+  //   version: 3,
   //   name: 'add_trades_table',
   //   up: `
   //     CREATE TABLE IF NOT EXISTS trades_snapshots (...);
-  //     UPDATE schema_version SET version = 2;
+  //     UPDATE schema_version SET version = 3;
   //   `,
   // },
 ];
@@ -82,9 +91,7 @@ export const migrations: Migration[] = [
  */
 export function getCurrentVersion(db: Database): number {
   try {
-    const result = db.query('SELECT version FROM schema_version LIMIT 1').get() as
-      | { version: number }
-      | null;
+    const result = db.query('SELECT version FROM schema_version LIMIT 1').get() as { version: number } | null;
     return result?.version ?? 0;
   } catch {
     // Table doesn't exist yet

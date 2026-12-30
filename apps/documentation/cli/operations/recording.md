@@ -83,7 +83,7 @@ sqlite> .tables
 sqlite> SELECT exchange, symbol, COUNT(*) FROM orderbook_snapshots GROUP BY 1,2;
 ```
 
-### Schema (v1)
+### Schema (v2)
 
 ```sql
 CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
@@ -108,7 +108,8 @@ CREATE TABLE orderbook_snapshots (
   timestamp INTEGER NOT NULL,
   bids TEXT NOT NULL,
   asks TEXT NOT NULL,
-  created_at INTEGER DEFAULT (strftime('%s','now')*1000)
+  created_at INTEGER DEFAULT (strftime('%s','now')*1000),
+  size_unit TEXT
 );
 
 CREATE INDEX idx_orderbook_lookup ON orderbook_snapshots(exchange, symbol, timestamp);
@@ -117,7 +118,17 @@ CREATE INDEX idx_orderbook_timestamp ON orderbook_snapshots(timestamp);
 
 `bids` and `asks` are JSON arrays of `[price, size]` pairs, depth-bounded
 by `--levels` at write time. `timestamp` is milliseconds since epoch.
-Schema version `1` is the only version that exists today.
+
+`size_unit` says what the sizes in that row mean:
+
+| `size_unit` | Meaning                                                                                                                                                                   |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `coins`     | Coins. Every new row for OKX, MEXC and Bitrue.                                                                                                                            |
+| `exchange`  | The size as the exchange sends it: coins on most exchanges, contracts on some.                                                                                            |
+| `NULL`      | Recorded before this column existed. MEXC and Bitrue rows are in coins. OKX rows can be off by a fixed factor on many markets, so don't combine them with newer OKX rows. |
+
+The CLI adds the column to an existing database the first time it opens it.
+Rows that are already there stay as they are.
 
 ---
 
