@@ -260,7 +260,7 @@ pub fn decide_opening_amend(
     let Some(position) = side_position(book, side) else {
         return refuse(Refusal::UnknownSize);
     };
-    // a stop on a row of its own keeps its size, and part of it may belong to what already filled (TEAL-1404)
+    // a stop that is an order of its own keeps its size, and part of it may belong to what already filled (TEAL-1404)
     let stop_size = listed_size_of(book, row, &waiting_entry_stops(book), None);
     if to_native_size > from_size
         && (is_partly_stopped(stop_size, to_native_size)

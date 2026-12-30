@@ -10,7 +10,7 @@ import { roundUpToMultiple } from '@tealstreet/math/src/roundUpToMultiple';
 import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { nativePositionSize } from '@tealstreet/safe-cex/src/utils/nativePositionSize';
 import { walkLossDirection } from '@tealstreet/safe-cex/src/utils/risk';
-import { isAttachedOrder, isWaitingEntryLeg } from './attachedLegs';
+import { followsItsEntry, isAttachedOrder, isWaitingEntryLeg } from './attachedLegs';
 import { riskMessage } from './enforcedRiskMessages';
 import { DEFAULT_MIN_STOP_DISTANCE_PCT, isValidMinStopDistancePct } from './enforcedRiskSettings';
 import { pnlInRiskCurrency, positionValueInRiskCurrency, quoteToRiskCurrency } from './riskCurrency';
@@ -481,7 +481,10 @@ const listedStopOf = (
     const exit = fartherOf(side, stop.price, validOrUndefined(stop.extra?.conditionalOrderPrice));
     return fartherOf(side, far, fartherOf(side, exit, to));
   }, undefined);
-/** The size `entry`'s own `stops` close, each its own (a whole one everything); undefined where none is listed. */
+/**
+ * The size `entry`'s own `stops` close, each its own; everything for a whole one and for one that is part of the entry
+ * (`followsItsEntry`). Undefined where none is listed.
+ */
 const listedSizeOf = (
   book: EnforcedRiskBook,
   entry: Order,
@@ -490,6 +493,7 @@ const listedSizeOf = (
 ): number | undefined =>
   stops.reduce<number | undefined>((total, stop) => {
     if (!isWaitingEntryLeg(stop, [entry])) return total;
+    if (followsItsEntry(stop, entry)) return Infinity;
     const whole = stop.close === true || stop.amount === 0 ? 'whole' : book.nativeRemaining(stop);
     const size = (edited?.orderId === stop.id ? edited.nativeSize : undefined) ?? whole;
     return (total ?? 0) + (size === 'whole' ? Infinity : size);
@@ -6768,8 +6772,8 @@ const entryStopEdit = (
         kind: 'refuse',
         reason: 'stopCoversLess',
         maxLossPrice: null,
-        messageInfo: { kind: 'stopSizeExceedsMaxLoss', params: { smallest: covered } },
-        message: `Stop not made smaller: that size risks more than the max loss. The smallest stop within it is ${covered}.`,
+        messageInfo: { kind: 'stopCoversLess', params: { smallest: covered } },
+        message: `Stop not made smaller: it would cover less of its order than it does now. The smallest size that works is ${covered}.`,
       };
     }
   }
@@ -7802,7 +7806,7 @@ export const decideOpeningAmend = (
   const side = sideOfOrder(row.side);
   const position = sidePosition(book, side);
   if (position === null) return openingAmendRefusal('unknownSize');
-  // a stop on a row of its own keeps its size, and part of it may belong to what already filled (TEAL-1404)
+  // a stop that is an order of its own keeps its size, and part of it may belong to what already filled (TEAL-1404)
   const stopSize = listedSizeOf(book, row, waitingEntryStops(book));
   if (
     toNativeSize > fromSize &&

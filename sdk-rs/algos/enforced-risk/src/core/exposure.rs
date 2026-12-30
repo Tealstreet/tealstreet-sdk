@@ -12,7 +12,7 @@ use super::{
     BeyondCause, EPSILON, Lot, MAX_TIE_GROUP, ModelOptions, SidePosition, StopOverride, TradeModel,
     WalkItem, WalkRole, js_comparator_order,
 };
-use crate::attached_legs::is_waiting_entry_leg;
+use crate::attached_legs::{follows_its_entry, is_waiting_entry_leg};
 use crate::currency::{
     RiskCurrencyContext, is_quanto, native_position_size, quote_to_risk_currency,
 };
@@ -198,8 +198,8 @@ pub(crate) fn entry_of_stop<'a>(
     })
 }
 
-/// TS: listedSizeOf. The size `entry`'s own `stops` close, each its own (a whole one everything); `None` where none is
-/// listed.
+/// TS: listedSizeOf. The size `entry`'s own `stops` close, each its own; everything for a whole one and for one that is
+/// part of the entry. `None` where none is listed.
 pub(crate) fn listed_size_of(
     book: &Book,
     entry: &Rc<Order>,
@@ -214,6 +214,7 @@ pub(crate) fn listed_size_of(
                 .filter(|edited| edited.order_id == stop.id)
                 .and_then(|edited| edited.native_size);
             let size = match to {
+                _ if follows_its_entry(stop, entry) => f64::INFINITY,
                 Some(StopSize::Whole) => f64::INFINITY,
                 Some(StopSize::Native(size)) => size,
                 None if stop.close == Some(true) || stop.amount == 0.0 => f64::INFINITY,

@@ -2063,11 +2063,9 @@ fn entry_stop_edit(
             return Err(Box::new(refusal(
                 StopEditRefusal::StopCoversLess,
                 None,
-                MessageInfo::StopSizeExceedsMaxLoss(SmallestParams {
-                    smallest: Some(covered),
-                }),
+                MessageInfo::StopCoversLess(StopCoversLessParams { smallest: covered }),
                 format!(
-                    "Stop not made smaller: that size risks more than the max loss. The smallest stop within it is {}.",
+                    "Stop not made smaller: it would cover less of its order than it does now. The smallest size that works is {}.",
                     js_number_string(covered)
                 ),
                 None,

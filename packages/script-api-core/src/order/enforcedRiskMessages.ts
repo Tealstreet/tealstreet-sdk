@@ -57,6 +57,7 @@ export type EnforcedRiskMessageInfo =
   | { readonly kind: 'openingAmendOver'; readonly params: Record<string, never> }
   | { readonly kind: 'openingAmendOrderNotFound'; readonly params: Record<string, never> }
   | { readonly kind: 'openingAmendNotOpening'; readonly params: Record<string, never> }
+  /** The web already has it as `trade.enforced-risk-runtime-amend-stop-size`, a whole message with its own "Not changed." */
   | { readonly kind: 'openingAmendStopSize'; readonly params: Record<string, never> }
   | {
       readonly kind: 'openingRefused';
@@ -112,6 +113,7 @@ export type EnforcedRiskMessageInfo =
     }
   | { readonly kind: 'stopPriceExceedsMaxLoss'; readonly params: { readonly farthest: number | null } }
   | { readonly kind: 'stopSizeExceedsMaxLoss'; readonly params: { readonly smallest: number | null } }
+  | { readonly kind: 'stopCoversLess'; readonly params: { readonly smallest: number } }
   | { readonly kind: 'stopNewPriceUnreadable'; readonly params: Record<string, never> }
   | { readonly kind: 'stopCurrentPriceUnreadable'; readonly params: Record<string, never> }
   | { readonly kind: 'stopSizeUnreadable'; readonly params: Record<string, never> }

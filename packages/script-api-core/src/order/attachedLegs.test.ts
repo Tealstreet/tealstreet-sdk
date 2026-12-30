@@ -6,6 +6,7 @@ import { OrderSide, OrderStatus, OrderStopScope, OrderType } from '@tealstreet/s
 import {
   attachedLegEntry,
   attachedStopLegOf,
+  followsItsEntry,
   isAttachedOrder,
   isRestingEntryLeg,
   isWaitingEntryLeg,
@@ -98,6 +99,19 @@ describe('isRestingEntryLeg', () => {
     expect(isWaitingEntryLeg(leg, [{ ...entry, status: OrderStatus.Closed }, leg])).toBe(false);
     const standalone = { ...leg, extra: { stopScope: OrderStopScope.Standalone } };
     expect(isWaitingEntryLeg(standalone, [entry, standalone])).toBe(false);
+  });
+
+  it('follows its entry only as the row the SDK builds from it', () => {
+    const own = { ...leg, id: `${entry.id}__stop_loss`, parentId: entry.id, reduceOnly: false };
+    const partly = { ...entry, filled: 0.0005 };
+    for (const row of [own, { ...own, id: `${entry.id}__sl` }]) {
+      expect([followsItsEntry(row, entry), followsItsEntry(row, partly)]).toEqual([true, true]);
+      const closing = { ...row, reduceOnly: true };
+      expect([followsItsEntry(closing, entry), followsItsEntry(closing, partly)]).toEqual([true, false]);
+      expect(followsItsEntry({ ...row, parentId: undefined }, entry)).toBe(false);
+    }
+    expect(followsItsEntry({ ...own, id: 'child' }, entry)).toBe(false);
+    expect(followsItsEntry({ ...own, id: 'tpsl__stop_loss' }, entry)).toBe(false);
   });
 
   it('is false for a standalone stop and for a child order that could open a position', () => {
