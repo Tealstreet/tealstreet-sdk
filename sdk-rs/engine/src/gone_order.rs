@@ -142,7 +142,7 @@ impl GoneOrders {
     }
 
     /// Whether the command named a gone order and is still at the venue.
-    #[cfg(feature = "cancel-split")]
+    #[cfg(feature = "order-locks")]
     pub(crate) fn found(&self, command: CommandId) -> bool {
         let mut open = self.holds.iter().filter(|hold| hold.result.is_none());
         open.any(|hold| hold.command == command)
