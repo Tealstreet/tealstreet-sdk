@@ -29,9 +29,8 @@ describe('roundCloseSize', () => {
 });
 
 describe('roundMarketOrderSize', () => {
-  it('rounds an opening order down and a close to the nearest step', () => {
-    expect(roundMarketOrderSize(1.2349, 0.001)).toBe(1.234);
-    expect(roundMarketOrderSize(1.2349, 0.001, { reduceOnly: true })).toBe(1.235);
+  it('rounds to the lot step', () => {
+    expect(roundMarketOrderSize(1.2349, 0.001)).toBe(1.235);
   });
 
   it('keeps the raw size on a REDUCE-ONLY order that collapses to zero', () => {

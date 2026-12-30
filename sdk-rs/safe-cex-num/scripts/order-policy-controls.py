@@ -7,7 +7,7 @@ root = Path(__file__).resolve().parents[3]
 source = root / 'sdk-rs/safe-cex-num/src/order.rs'
 base = ['cargo', 'test', '--manifest-path', str(root / 'sdk-rs/Cargo.toml'), '-p', 'safe-cex-num', '--test', 'order_policy', '--jobs', '2']
 controls = [
-    ('reduce-only-fallback', 'if !reduce_only', 'if reduce_only', 'ORDER native roundMarketOrderSize bits'),
+    ('reduce-only-fallback', 'rounded > 0.0 || !reduce_only', 'rounded > 0.0 || reduce_only', 'ORDER native roundMarketOrderSize bits'),
     ('breakeven-side', 'side == PositionSide::Long', 'side == PositionSide::Short', 'ORDER native breakevenPrice bits'),
     ('inverse-notional', 'market.is_inverse == Some(true)', 'market.is_inverse == Some(false)', 'ORDER native notionalToNativeSize'),
     ('spot-venue', 'Some("hyperliquid" | "hyperliquidspot")', 'Some("bybit" | "hyperliquidspot")', 'ORDER native shouldRoundSizeDown'),

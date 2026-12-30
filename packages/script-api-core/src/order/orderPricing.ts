@@ -38,8 +38,9 @@ export { venueUsesBaseAmountRails } from '@tealstreet/safe-cex/src/utils/nativeA
  * | Order                                  | Rule                                          |
  * | -------------------------------------- | --------------------------------------------- |
  * | any, when the order itself is at hand  | `sendableOrderSize` — picks between the rows below |
- * | opening limit, market or trigger order | `roundOrderSize` — down                       |
- * | market order                           | `roundMarketOrderSize` — down unless reduce-only |
+ * | opening limit, market or trigger order | `roundOpeningSizeDown` — down                 |
+ * | market order, direction unknown        | `roundMarketOrderSize` — nearest, a reduce-only one never to zero |
+ * | any other, direction unknown           | `roundOrderSize` — nearest, down on Hyperliquid Spot |
  * | reduce-only or protective              | `roundOrderSizeToNearest`                     |
  * | reduce-only market close               | `roundMarketCloseSize` — nearest, never to zero |
  *
@@ -58,11 +59,23 @@ export const assertMinimumPrice = (price: number, market: Market): void => {
   }
 };
 
-/** The size of an opening order: down to the venue's step, never above `rawSize`. */
+/**
+ * Sizes an order whose direction the caller does not know, so it never means "down": a stop or a close rounded down
+ * can leave part of a position unprotected. An opening size takes `roundOpeningSizeDown`.
+ */
 export const roundOrderSize = (rawSize: number, market: Market, exchangeName?: string): number =>
+  shouldRoundSizeDown(market, exchangeName)
+    ? roundToNearestMultipleDown(rawSize, nativeAmountRules(market, exchangeName).step)
+    : roundToNearestMultiple(rawSize, nativeAmountRules(market, exchangeName).step);
+
+/**
+ * Only for a size that opens or grows a position: down to the step, never above `rawSize` (TEAL-1400). Never for a
+ * stop, a take-profit or a close, which could then cover less than the position; those take `roundOrderSizeToNearest`.
+ */
+export const roundOpeningSizeDown = (rawSize: number, market: Market, exchangeName?: string): number =>
   floorToStep(rawSize, nativeAmountRules(market, exchangeName).step);
 
-/** The size of an order that can only reduce: the nearest step. An opening order takes `roundOrderSize`. */
+/** The size of an order that can only reduce: the nearest step. An opening one takes `roundOpeningSizeDown`. */
 export const roundOrderSizeToNearest = (rawSize: number, market: Market, exchangeName?: string): number =>
   roundToNearestMultiple(rawSize, nativeAmountRules(market, exchangeName).step);
 
@@ -103,7 +116,7 @@ export const roundPercentageCloseSize = (
 
 /**
  * Sizing for a market order — `createMarketOrder` and the script adapter's
- * reduce-only branch: down for an opening order, to the nearest step for a close.
+ * reduce-only branch: the nearest step. An opening order takes `sendableOrderSize`, which rounds down.
  */
 export const roundMarketOrderSize = (
   rawSize: number,
@@ -127,9 +140,7 @@ export const sendableOrderSize = (
   exchangeName?: string,
 ): number => {
   const reduces = order.reduceOnly || order.close || isStopLikeOrderType(order.type);
-  return reduces && !shouldRoundSizeDown(market, exchangeName)
-    ? roundOrderSizeToNearest(rawSize, market, exchangeName)
-    : roundOrderSize(rawSize, market, exchangeName);
+  return (reduces ? roundOrderSize : roundOpeningSizeDown)(rawSize, market, exchangeName);
 };
 
 /** A store's positions, with whether the list is current. */
