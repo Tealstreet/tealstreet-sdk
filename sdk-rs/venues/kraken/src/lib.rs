@@ -692,7 +692,6 @@ impl Venue for Kraken {
     }
 
     type Pending = Pending;
-    #[cfg(not(target_arch = "wasm32"))]
     fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
         match pending {
             Pending::Signing(pending, _) => self.http_write_command(pending),

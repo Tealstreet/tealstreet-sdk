@@ -789,9 +789,6 @@ pub const REPAIR_SILENCE_MS: f64 = 30_000.0;
 const REPEAT_REPAIR_WINDOW_MS: f64 = 10.0 * 60_000.0;
 #[cfg(feature = "order-locks")]
 const UNCERTAIN_PLACEMENT: &str = "An earlier order hasn’t been confirmed. Check your open orders before placing or editing orders.";
-/// How a cancel-all ends beside an unconfirmed order, which it cannot reach before it arrives.
-pub const UNCERTAIN_AFTER_CANCEL_ALL: &str =
-    "An earlier order hasn’t been confirmed and may still be open. Check your open orders.";
 #[cfg(feature = "order-locks")]
 fn fence_refusal(message: &str, hold: Option<&str>) -> VenueError {
     match hold {
@@ -5065,8 +5062,8 @@ impl crate::engine::CoreCx<'_> {
         let beside = (self.io.core.order_locks).ended_beside_uncertain(command, self.store);
         #[cfg(feature = "order-locks")]
         if beside && result.is_ok() {
-            result =
-                Err(VenueError::new(UNCERTAIN_AFTER_CANCEL_ALL).outcome(crate::Outcome::Unknown));
+            result = Err(VenueError::new(crate::error::UNCERTAIN_AFTER_CANCEL_ALL)
+                .outcome(crate::Outcome::Unknown));
         }
         #[cfg(feature = "gone-orders")]
         let result = match result {
@@ -6028,7 +6025,6 @@ pub trait Venue {
     }
     /// The command whose venue change an unmanaged request carries, so a host can keep
     /// that command's send authority. `None` for reads and shared prerequisites.
-    #[cfg(not(target_arch = "wasm32"))]
     fn http_write_command(&self, _pending: &Self::Pending) -> Option<CommandId> {
         None
     }
@@ -7591,9 +7587,26 @@ impl<V: Venue> Engine<V> {
 
     /// What an entry point owes the store once its event is handled.
     fn settle_store(&mut self) {
+        #[cfg(feature = "order-locks")]
+        self.note_sent_cancel_alls();
         self.store
             .retain_visible_cancels(&self.io.core.visible_cancel_commands);
         self.settle_stream_gap();
+    }
+
+    /// A venue may keep a cancel-all queued behind earlier orders: what those answered before its
+    /// first request left is covered by it.
+    #[cfg(feature = "order-locks")]
+    fn note_sent_cancel_alls(&mut self) {
+        for id in self.io.core.order_locks.unsent_cancel_alls() {
+            let managed = (self.io.core.managed_http.values()).any(|own| own.is_for(id));
+            let sent = managed
+                || (self.io.pending.values())
+                    .any(|own| self.venue.http_write_command(&own.value) == Some(id));
+            if sent {
+                self.io.core.order_locks.cancel_all_sent(id);
+            }
+        }
     }
 
     fn settle_stream_gap(&mut self) {
@@ -8500,7 +8513,11 @@ impl<V: Venue> Engine<V> {
                 }
                 #[cfg(feature = "order-locks")]
                 if action == VenueAction::CancelAccountOrders {
-                    cx.io.core.order_locks.note_cancel_all(command, "");
+                    cx.io.core.order_locks.note_cancel_all(
+                        command,
+                        "",
+                        self.venue.capabilities().symbol_cancel_misses_unseen,
+                    );
                 }
                 cx.io.core.request_contexts.dispatch = Some((command, intent));
                 cx.io.core.request_contexts.dispatch_class =
@@ -8912,7 +8929,11 @@ impl<V: Venue> Engine<V> {
                 }
                 #[cfg(feature = "order-locks")]
                 if let Command::CancelSymbolOrders { command, symbol } = &command {
-                    cx.io.core.order_locks.note_cancel_all(*command, symbol);
+                    cx.io.core.order_locks.note_cancel_all(
+                        *command,
+                        symbol,
+                        self.venue.capabilities().symbol_cancel_misses_unseen,
+                    );
                 }
                 let options = self.venue.capabilities().options;
                 if options.is_none() {
@@ -12164,7 +12185,7 @@ mod streaming_tests {
             for action in engine.drain_actions() {
                 match action {
                     Action::Notice(Notice::CommandFailed { command, error })
-                        if error.message == UNCERTAIN_AFTER_CANCEL_ALL =>
+                        if error.message == crate::error::UNCERTAIN_AFTER_CANCEL_ALL =>
                     {
                         assert_eq!(error.outcome, Some(crate::Outcome::Unknown));
                         unconfirmed.push(command);
@@ -12485,7 +12506,7 @@ mod streaming_tests {
                 let ended = engine.drain_actions().find_map(|action| match action {
                     Action::Notice(Notice::CommandDone { command: 3, .. }) => Some(true),
                     Action::Notice(Notice::CommandFailed { command: 3, error }) => {
-                        assert_eq!(error.message, UNCERTAIN_AFTER_CANCEL_ALL);
+                        assert_eq!(error.message, crate::error::UNCERTAIN_AFTER_CANCEL_ALL);
                         assert_eq!(error.outcome, Some(crate::Outcome::Unknown));
                         Some(false)
                     }

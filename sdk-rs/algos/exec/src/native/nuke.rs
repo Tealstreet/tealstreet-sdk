@@ -639,7 +639,7 @@ impl Adapter {
     }
 }
 
-use safe_cex_engine::engine::UNCERTAIN_AFTER_CANCEL_ALL;
+use safe_cex_engine::error::UNCERTAIN_AFTER_CANCEL_ALL;
 /// The target a venue-wide symbol cancel is named by.
 const ALL_SYMBOLS: &str = "all symbols";
 /// The orders a nuke's own answer names; each algo's notice names its own as well.

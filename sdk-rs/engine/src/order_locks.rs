@@ -271,6 +271,11 @@ struct CancelAll {
     in_flight: Vec<CommandId>,
     /// The orders those have placed since: the exchange may have taken them after it.
     placed: Vec<String>,
+    /// The orders they placed before its first request was seen to leave.
+    before: Vec<String>,
+    sent: bool,
+    /// It reaches only orders the venue has listed (`symbol_cancel_misses_unseen`).
+    misses: bool,
 }
 
 /// The orders a placement or amend that ended with `result` has at the exchange; `None`: unknown.
@@ -581,7 +586,7 @@ impl OrderLocks {
 
     /// A cancel-all on `symbol` is about to run. It cannot reach an order that has not arrived
     /// yet, and a read that lifts the fence meanwhile may show that order open.
-    pub fn note_cancel_all(&mut self, command: CommandId, symbol: &str) {
+    pub fn note_cancel_all(&mut self, command: CommandId, symbol: &str, misses: bool) {
         let in_flight = (self.writes.iter())
             .filter(|(_, symbols)| {
                 symbol.is_empty()
@@ -596,7 +601,24 @@ impl OrderLocks {
             beside_uncertain: self.uncertain(symbol),
             in_flight,
             placed: Vec::new(),
+            before: Vec::new(),
+            sent: false,
+            misses,
         });
+    }
+
+    /// The cancel-alls whose first request has not been seen to leave.
+    pub fn unsent_cancel_alls(&self) -> Vec<CommandId> {
+        (self.cancel_alls.iter())
+            .filter(|noted| !noted.sent)
+            .map(|noted| noted.command)
+            .collect()
+    }
+
+    pub fn cancel_all_sent(&mut self, command: CommandId) {
+        for noted in &mut self.cancel_alls {
+            noted.sent |= noted.command == command;
+        }
     }
 
     /// `command` ended with `result`: what that leaves open beside each cancel-all under way.
@@ -607,7 +629,8 @@ impl OrderLocks {
             noted.in_flight.retain(|id| *id != command);
             if noted.in_flight.len() < before {
                 match placed_by(result) {
-                    Some(ids) => noted.placed.extend(ids),
+                    Some(ids) if noted.sent => noted.placed.extend(ids),
+                    Some(ids) => noted.before.extend(ids),
                     None => noted.beside_uncertain = true,
                 }
             }
@@ -626,7 +649,10 @@ impl OrderLocks {
             use OrderStatus::{Canceled, Closed};
             (store.order(id)).is_some_and(|order| matches!(order.status, Canceled | Closed))
         };
+        // One whose request was never seen may have left at any time.
+        let covered = noted.sent && !noted.misses || noted.before.iter().all(over);
         noted.beside_uncertain
+            || !covered
             || !noted.in_flight.is_empty()
             || self.uncertain(&noted.symbol)
             || !noted.placed.iter().all(over)
@@ -943,6 +969,37 @@ mod command_proof_tests {
                 Admission::default(),
             )
             .unwrap();
+    }
+
+    /// A venue may queue a cancel-all behind a placement. What that placed before the cancel-all
+    /// left is covered; what it placed later, or an order the venue has not listed, is not.
+    #[test]
+    fn a_cancel_all_covers_what_was_placed_before_it_left() {
+        let store = Store::default();
+        let placed = Ok(r#"["9"]"#.to_owned());
+        for (left, answered_first, misses, uncertain) in [
+            (true, true, false, false),
+            (true, false, false, true),
+            (true, true, true, true),
+            (false, true, false, true),
+        ] {
+            let mut locks = OrderLocks::default();
+            locks.writes.push((1, Some(vec!["A".into()])));
+            locks.note_cancel_all(2, "A", misses);
+            assert_eq!(locks.unsent_cancel_alls(), [2]);
+            if answered_first {
+                locks.write_ended(1, &placed);
+            }
+            if left {
+                locks.cancel_all_sent(2);
+            }
+            locks.write_ended(1, &placed);
+            assert_eq!(
+                locks.ended_beside_uncertain(2, &store),
+                uncertain,
+                "left {left}, answered first {answered_first}, misses {misses}"
+            );
+        }
     }
 
     #[test]
