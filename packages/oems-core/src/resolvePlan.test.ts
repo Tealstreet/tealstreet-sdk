@@ -589,6 +589,21 @@ describe('amend_order', () => {
     expect(Object.keys(requireRecord(requireRecord(result.commands[0].args[1]).update))).toEqual(['price']);
   });
 
+  it('rounds a new size down on an opening order, and to the nearest step on a stop or a reducing one', () => {
+    const size = (over: object) => {
+      const [market] = context().markets.filter((row) => row.symbol === context().orders[0].symbol);
+      const amount = market.amountStep * 5.9;
+      const result = resolve(plan({ kind: 'amend_order', account: 'binance-main', orderId: 'o1', amount }), {
+        orders: [{ ...context().orders[0], filled: 0, reduceOnly: false, ...over }],
+      });
+      const { update } = result.commands[0].args[1] as { update: { amount: number } };
+      return update.amount / market.amountStep;
+    };
+    expect(size({ type: 'limit' })).toBeCloseTo(5, 8);
+    expect(size({ type: 'limit', reduceOnly: true })).toBeCloseTo(6, 8);
+    expect(size({ type: 'stop_market' })).toBeCloseTo(6, 8);
+  });
+
   it('sends the engine a total, so the size asked for is what stays open after a part fill', () => {
     const partFilled = { ...context().orders[0], amount: 10, filled: 4, remaining: 6, nativeRemaining: 6 };
     const result = resolve(plan({ kind: 'amend_order', account: 'binance-main', orderId: 'o1', amount: 5 }), {

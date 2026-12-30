@@ -161,6 +161,7 @@ export {
   roundMarketCloseSize,
   roundPercentageCloseSize,
   roundMarketOrderSize,
+  roundOpeningSizeDown,
   roundOrderPrice,
   roundOrderSize,
   roundOrderSizeToNearest,

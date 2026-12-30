@@ -1,7 +1,7 @@
 //! Market-shaped order policy; arithmetic stays in `order`.
 use crate::{
     NativeSizeInputs, NativeSizeMarket, js_number_string, math_min, native_position_size, order,
-    round_to_nearest_multiple as nearest,
+    round_to_nearest_multiple as nearest, round_to_nearest_multiple_down as nearest_down,
 };
 use safe_cex_types::{
     Market, Order, OrderSide, OrderStatus, OrderType, PlaceOrderOpts, Position, PositionMode,
@@ -52,8 +52,18 @@ pub fn round_order_price(raw: f64, market: &Market) -> f64 {
         },
     )
 }
-/// The size of an opening order: down to the venue's step (TEAL-1400).
-pub fn round_order_size(raw: f64, market: &Market) -> f64 {
+/// Sizes an order whose direction the caller does not know, so it never means "down": a stop or
+/// a close rounded down can leave part of a position unprotected.
+pub fn round_order_size(raw: f64, market: &Market, exchange_name: Option<&str>) -> f64 {
+    if order::should_round_size_down(market, exchange_name) {
+        nearest_down(raw, amount_step(market))
+    } else {
+        nearest(raw, amount_step(market))
+    }
+}
+/// Only for a size that opens or grows a position: never above `raw` (TEAL-1400). Never for a
+/// stop, a take-profit or a close.
+pub fn round_opening_size_down(raw: f64, market: &Market) -> f64 {
     order::floor_to_step(raw, amount_step(market))
 }
 /// The size of an order that can only reduce.
@@ -77,10 +87,10 @@ pub fn sendable_order_size(
     let reduces = order.reduce_only == Some(true)
         || order.close == Some(true)
         || is_stop_like_order_type(order.r#type);
-    if reduces && !order::should_round_size_down(market, exchange_name) {
-        round_order_size_to_nearest(raw, market)
+    if reduces {
+        round_order_size(raw, market, exchange_name)
     } else {
-        round_order_size(raw, market)
+        round_opening_size_down(raw, market)
     }
 }
 

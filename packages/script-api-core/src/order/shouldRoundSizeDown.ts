@@ -1,8 +1,8 @@
 import { ExchangeName, Market } from '@tealstreet/safe-cex/src/types';
 
 /**
- * Whether even an order that reduces is rounded DOWN to the lot step. Opening
- * orders are rounded down on every venue (TEAL-1400, `sendableOrderSize`).
+ * Whether `roundOrderSize` rounds DOWN to the lot step rather than to the nearest.
+ * Opening orders are rounded down on every venue (TEAL-1400, `roundOpeningSizeDown`).
  *
  * Rounding down on spot avoids asking for slightly more base than the wallet
  * actually holds, which Hyperliquid rejects. It is deliberately scoped to
@@ -19,4 +19,7 @@ import { ExchangeName, Market } from '@tealstreet/safe-cex/src/types';
 const ROUND_DOWN_SPOT_VENUES: ReadonlySet<string> = new Set<ExchangeName>(['hyperliquid', 'hyperliquidspot']);
 
 export const shouldRoundSizeDown = (market: Pick<Market, 'isSpot'>, exchangeName?: string): boolean =>
-  Boolean(market?.isSpot) && typeof exchangeName === 'string' && exchangeName !== '' && ROUND_DOWN_SPOT_VENUES.has(exchangeName);
+  Boolean(market?.isSpot) &&
+  typeof exchangeName === 'string' &&
+  exchangeName !== '' &&
+  ROUND_DOWN_SPOT_VENUES.has(exchangeName);

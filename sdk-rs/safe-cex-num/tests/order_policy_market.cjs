@@ -20,6 +20,10 @@ for(const raw of nums)for(const step of steps)for(const isSpot of [false,true])f
  const market={...base,isSpot,precision:{amount:step,price:step}};
  capture(op,{raw,market,exchangeName,reduceOnly},()=>op==='roundMarketOrderSize'?pricing[op](raw,market,{reduceOnly}):pricing[op](raw,market,exchangeName));
 }
+for(const raw of nums)for(const step of steps){
+ const market={...base,precision:{amount:step,price:step}};
+ capture('roundOpeningSizeDown',{raw,market},()=>pricing.roundOpeningSizeDown(raw,market));
+}
 for(const name of [...Object.keys(metadata.exchangeMetadata),'','unknown','constructor','__proto__','toString','hasOwnProperty','__defineGetter__','__defineSetter__','__lookupGetter__','__lookupSetter__','isPrototypeOf','propertyIsEnumerable','toLocaleString','valueOf'])for(const op of ['venueSupportsInfinityStops','venueAutoDownsizesReduceOrders'])capture(op,{name},()=>pricing[op](name));
 for(const type of ['market','limit','conditional','stop_market','take_profit_market','trailing_stop_market'])capture('isStopLikeOrderType',{type},()=>pricing.isStopLikeOrderType(type));
 for(const type of ['market','limit','conditional','stop_market','take_profit_market','trailing_stop_market'])for(const amount of [0,-0,0.03,0.35,-1,NaN,Infinity])for(const exchangeName of [undefined,'','unknown','bybit','binancespot','hyperliquid','constructor'])for(const reduceOnly of [false,true]){
