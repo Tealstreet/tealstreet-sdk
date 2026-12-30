@@ -447,7 +447,7 @@ trade never touch it: `sdk-rs/venues/blofin/CLAUDE.md` (TEAL-1384).
 
 ### Order Book Amount Conversion
 
-Order book amounts from WS are contract counts. Keep them in native contracts in `blofin.ws-public.ts`; web orderbook/DOM grouping utilities convert to base or quote exactly once using `contractSize`.
+Order book amounts from WS are contract counts. Keep them in native contracts in `blofin.ws-public.ts`; safe-cex attaches the coin and dollar sizes (`amountBase`, `amountQuote`) once, and screens use those.
 
 ## Rate Limiting
 

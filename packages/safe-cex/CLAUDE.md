@@ -535,8 +535,8 @@ sliced install with **no dependency hoisting and no leaked DOM lib** (see
    - Order placing, edits and closes still take the exchange's own unit, so the order forms and other callers still
      convert. Until safe-cex takes a coin size, convert with the shared helpers in `src/utils/sizing.ts`, never by
      hand.
-   - The coin and dollar sizes on order book levels (`amountBase`, `amountQuote`) come with their own change. A level
-     without them has only `amount`, in the exchange's unit.
+   - A book from an older server or package has only `amount`, in the exchange's unit. Fill in `amountBase` and
+     `amountQuote` once with `withBookSizes` (`src/utils/bookSizes.ts`), then use those.
    - Some callers still multiply by `contractSize`. They are being removed; add no new ones.
 
 **An order's `amount` means two things today.** The `amount` you place or change an order with is in the exchange's
