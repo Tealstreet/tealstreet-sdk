@@ -173,11 +173,16 @@ export const sameAccount = (a: HeldOrdersAccount, b: HeldOrdersAccount): boolean
   return a.unsure || b.unsure ? undefined : false;
 };
 
-/** They share an id, wallet or key, so what a read says of one it says of the other. */
+/**
+ * They share an id, wallet or key, so what a read says of one it says of the other. An API wallet saved
+ * as the account is no such wallet: a read of it does not show its owner's orders.
+ */
 const surelySame = (a: HeldOrdersAccount, b: HeldOrdersAccount): boolean => {
-  const same = sameAccount(a, b);
-  const shared = (a.wallet && a.wallet === b.wallet) || (a.signer && a.signer === b.signer);
-  return same === true || (same === undefined && Boolean(shared));
+  if (sameAccount(a, b) === false) return false;
+  const named = a.unsure !== 'apiWallet' && b.unsure !== 'apiWallet';
+  return Boolean(
+    (a.id && a.id === b.id) || (named && a.wallet && a.wallet === b.wallet) || (a.signer && a.signer === b.signer),
+  );
 };
 
 const locks = (): LockManager | undefined => (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;

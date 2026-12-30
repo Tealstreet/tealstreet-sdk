@@ -2532,6 +2532,17 @@ describe('unanswered orders kept for the next page engine', () => {
     expect(other.fake.taken).toEqual(['BTCUSDT']);
   });
 
+  it('an API wallet saved as the account names no owner, so its reads free no other account', async () => {
+    const lost = await openOn('hyperliquid', { applicationId: '0x1', key: '0x1', accountId: 'first' });
+    await sendWithoutAnswer(lost.fake, lost.exchange);
+    lost.exchange.dispose();
+    const beside = await openOn('hyperliquid', { applicationId: '0x1', key: '0x2', accountId: 'second' });
+    expect(beside.fake.taken).toEqual(['BTCUSDT']);
+    listArrives(beside.fake, beside.exchange);
+    const corrected = await openOn('hyperliquid', { applicationId: '0xAa', key: '0x1', accountId: 'third' });
+    expect(corrected.fake.taken).toEqual(['BTCUSDT']);
+  });
+
   it('saved accounts known to differ never count as the same, whatever else is unsure', () => {
     const wallet = (digit: string) => `0x${digit.repeat(40)}`;
     const secrets = [`0x${'1'.repeat(64)}`, `0x${'2'.repeat(64)}`];
