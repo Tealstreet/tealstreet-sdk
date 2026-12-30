@@ -22,6 +22,14 @@ the protective-edit guard refused the edit for want of a fresh price (the #4220 
 BloFin sends no quote volume (TEAL-1397, live 2026-12-30): `vol24h` counts contracts and `volCurrency24h` coins, in REST
 and on the stream alike. `Tick::quote_volume` is coins at the last price, right because only linear markets are listed.
 
+The open candle's close is held between the best bid and ask on every candle and quote message (TEAL-1401,
+`src/candles.rs`, live 2026-12-30). BloFin's own close lags the market, so holding it on quotes alone made the price jump
+back once a second. Always clamp from BloFin's own candle, never the shown one, and widen its high and low only by the
+close shown now. The quote is the newest by BloFin's `ts` of `books5` and `books` (`books5` arrives about 60 ms later),
+and counts for 1 s: neither stream paused longer than 690 ms. A finished bar comes as its own message with `confirm`
+`"1"`, before the next bar's first one and up to 9 s late (18 of 18), and is shown as sent. Weekly bars start on Monday,
+so test whether a time is inside the bar, never round it down. Pinned by `tests/candle_close.rs`.
+
 Only `books` writes the order book; `books5` only moves the open candle (TEAL-1384, live 2026-12-29). BloFin can stop
 sending `books5` for minutes while `books` goes on, and a level it left would stay until `books` touched that price.
 Never trim the book by the last trade: in 21 of 33 REST reads the real best bid was above it or the best ask below it,

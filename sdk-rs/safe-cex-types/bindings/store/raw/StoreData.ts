@@ -16,6 +16,11 @@ export type StoreData = { latency: number | null, balance: Balance, markets: Arr
  */
 activeGrids?: ActiveGrid[], loaded: StoreDataLoaded,
 /**
+ * The only symbols `loaded.ordersStale` is true for, each with a working order the SDK can't
+ * read. Absent while the list is stale means the whole account (TEAL-992).
+ */
+ordersStaleSymbols?: Array<string>,
+/**
  * The only symbols, or market ids, whose positions the list can't show: markets the
  * SDK doesn't list. Present only while `loaded.positionsComplete` is absent and every other
  * listed symbol is proven (TEAL-1258).
