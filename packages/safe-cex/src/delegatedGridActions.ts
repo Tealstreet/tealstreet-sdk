@@ -30,8 +30,7 @@ export type GridPlan = {
 
 /** The `grid:plan` event. `requestId` is the one that was asked with. */
 export type GridPlanAnswer = { requestId: string } & (
-  | { plan: GridPlan; error?: undefined }
-  | { error: string; plan?: undefined }
+  { plan: GridPlan; error?: undefined } | { error: string; plan?: undefined }
 );
 
 /**

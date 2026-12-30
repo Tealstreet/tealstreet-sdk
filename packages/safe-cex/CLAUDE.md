@@ -478,6 +478,9 @@ Accepted long-lived jobs keep their account scope; queued admission and EXEC
 continuations keep their captured registration/deadline fences. The complete
 closed payload/outcome contract is in `docs/plans/callers/delegated-action-frames.md`.
 LOCAL and COSIGNED method forwarding is unchanged.
+Typed `grid:*` ops (`delegatedGridActions.ts`) also need `delegatedGridV1` (box) and
+`delegatedGridLedgerV1` (router). A device keeps the saved copy with the higher `revision`
+of each grid ID; an older one from another device must never overwrite it.
 
 AGT-97 uses shared Rust `chaser:amend`/`twap:amend` with typed v1 `{id,update}`.
 Chaser permits limitPrice/offset/maxAttempts; TWAP permits intervalMs/remainingSlices.

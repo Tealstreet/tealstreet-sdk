@@ -134,7 +134,9 @@ one is cancelled (`replace_whole`).
 
 **Leaving and joining a server.** `GridFactory::shutdown` pauses every grid, which cancels its
 levels and keeps the position and its stops, and waits at most 8 seconds for all of them
-together. A state frame carries `saved`, which the client sends back in `grid:state`. A
+together. A state frame carries `saved`, which the client sends back in `grid:state`. It is
+`{revision, packed}`: the copy itself is compressed (`pack.rs`), because a message holds 64 KB and
+a grid of 50 levels has a closing order for every part fill, so a busy one is far larger. A
 restored grid is always paused and trusts none of it: every order is read again, what still
 rests is cancelled, and a position it cannot account for shows `positionMismatch`. A part fill
 had no working stop while no server ran, so the grid first reads every level and gets a live

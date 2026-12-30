@@ -19,7 +19,7 @@ use crate::ledger::Ledger;
 use crate::outcome::*;
 use crate::plan::{
     Fees, GridParams, GridPlan, GridSide, MAX_GRID_LEVELS, MIN_GRID_LEVELS, Margin, MarketRules,
-    PlanContext, Quote, StartRefusal, Terms, plan, stop_fill_price,
+    PlanContext, Quote, Spacing, StartRefusal, Terms, plan, stop_fill_price,
 };
 use crate::reanchor::{Reanchor, ReanchorInput, moved, reanchor};
 use crate::rounding::{Round, steps, to_step};
@@ -2806,8 +2806,11 @@ impl GridBook {
             "detail": self.detail,
             "lower": self.params.lower,
             "upper": self.params.upper,
+            "spacing": match self.params.spacing { Spacing::Arithmetic => "arithmetic", Spacing::Geometric => "geometric" },
             "size": self.params.size,
+            "levelSize": self.plan.level_size,
             "maxLoss": self.params.max_loss,
+            "startedAt": self.started_at,
             "reanchor": self.settings.reanchor,
             "onDuration": match self.settings.on_duration { OnDuration::Keep => "keep", OnDuration::Close => "close" },
             "durationMs": self.settings.duration_ms,

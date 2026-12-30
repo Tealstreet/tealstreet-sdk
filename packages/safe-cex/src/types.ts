@@ -352,9 +352,38 @@ export type ActiveGrid = {
   readonly status: 'running' | 'paused' | 'stopping' | 'stopped';
   readonly reason: GridStopReason | null;
   readonly detail: string;
+  readonly lower: number;
+  readonly upper: number;
+  readonly spacing: 'arithmetic' | 'geometric';
+  readonly size: number;
+  readonly levelSize: number;
+  readonly maxLoss: number;
+  readonly stopPrice: number;
+  readonly reanchor: boolean;
+  readonly onDuration: 'keep' | 'close';
+  readonly durationMs: number | null;
+  readonly startedAt: number;
+  readonly levels: ActiveGridLevel[];
+  /** What the grid itself holds, in base units. */
+  readonly inventory: number;
+  /** The part of it that has no stop. */
+  readonly unprotectedSize: number;
+  readonly averageEntry: number | null;
+  /** After fees. */
+  readonly realizedPnl: number;
+  readonly unrealizedPnl: number | null;
   readonly [field: string]: unknown;
   /** What `grid:state` needs to restore it. Not for display. */
   readonly saved?: SavedGrid;
+};
+
+export type ActiveGridLevel = {
+  readonly open: number;
+  readonly close: number;
+  readonly state: 'unknown' | 'resting' | 'holding' | 'waiting';
+  readonly filled: number;
+  readonly closed: number;
+  readonly unprotected: boolean;
 };
 
 export type GridStopReason =
