@@ -1460,3 +1460,64 @@ fn a_refused_write_signature_is_not_sent_and_reports_no_unknown() {
     );
     assert!(unknown_support::unknown_events(&out).is_empty());
 }
+
+/// Cancel all waits its turn behind a placement: it names what rests when it starts, so the
+/// order that placement added is cancelled too, and its answer is then done.
+#[test]
+fn a_waiting_cancel_all_names_the_order_placed_ahead_of_it() {
+    let mut e = engine();
+    resting_order(&mut e);
+    place(&mut e, 7, vec![limit("first")]);
+    let r = write(&mut e);
+    let symbol = "BTC-USDC".into();
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelSymbolOrders { command: 8, symbol }),
+    );
+    ack(
+        &mut e,
+        &r,
+        200,
+        r#"{"status":"ok","confirm":"executed","code":0,"data":{"type":"PlaceOrder","data":{"statuses":["success"]}}}"#,
+    );
+    let is_read = |b: &String| b.contains("frontendOpenOrders");
+    let read = (e.drain_plain())
+        .find_map(|a| match a {
+            Action::Http(r) if r.body.as_ref().is_some_and(is_read) => Some(r),
+            _ => None,
+        })
+        .expect("reconciliation read");
+    let order = |oid: u64, cloid: &str| json!({"asset":1,"oid":oid,"side":"B","orderType":"Limit","limitPx":"50000","origSz":"0.01","sz":"0.01","timestamp":NOW,"cloid":cloid,"state":"Open","tif":"GTC","children":null});
+    let body = json!({"success":true,"code":0,"data":[order(99,"original"),order(11,"first")],"hasMore":false}).to_string();
+    ack(&mut e, &read, 200, &body);
+    let out: Vec<_> = e.drain_plain().collect();
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. }))),
+        "{out:?}"
+    );
+    let cancel = (out.into_iter())
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+            _ => None,
+        })
+        .expect("the cancel");
+    let body: Value = serde_json::from_str(cancel.body.as_ref().unwrap()).unwrap();
+    let mut named: Vec<_> = (body["action"]["cancels"].as_array().unwrap().iter())
+        .map(|own| own["o"].as_u64().unwrap())
+        .collect();
+    named.sort_unstable();
+    assert_eq!(named, [11, 99]);
+    ack(
+        &mut e,
+        &cancel,
+        200,
+        r#"{"status":"ok","confirm":"executed","code":0,"data":{"type":"CancelOrder","data":{"statuses":["success","success"]}}}"#,
+    );
+    let out: Vec<_> = e.drain_plain().collect();
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 8, .. }))),
+        "{out:?}"
+    );
+}
