@@ -111,14 +111,32 @@ pub fn placed(result: Result<String, VenueError>) -> Placed {
 
 /// An accepted cancel does not say whether the order filled first: engines answer an order
 /// that has already ended as a cancel that succeeded. So it is read either way.
-pub fn cancelled(result: Result<String, VenueError>) -> CancelOutcome {
-    match result {
-        Ok(_) => CancelOutcome::AlreadyEnded,
-        Err(error) if error.cause_code == Some(ErrorCause::OrderGone) => {
-            CancelOutcome::AlreadyEnded
+/// What one cancel of `orders` orders says about each, in the order they were named.
+pub fn cancelled(result: Result<String, VenueError>, orders: usize) -> Vec<CancelOutcome> {
+    let Err(error) = result else {
+        return vec![CancelOutcome::AlreadyEnded; orders];
+    };
+    let gone = |error: &VenueError| error.cause_code == Some(ErrorCause::OrderGone);
+    let ended = |index| {
+        let rows = error.elements.iter().flat_map(|rows| rows.iter());
+        match rows
+            .map(|row| (row.element.index, &row.result))
+            .find(|row| row.0 == index)
+        {
+            Some((_, ElementResult::Applied { .. })) => true,
+            Some((_, ElementResult::NotSent { error: Some(own) })) => gone(own),
+            Some(_) => false,
+            None => orders == 1 && gone(&error),
         }
-        Err(_) => CancelOutcome::Unconfirmed,
-    }
+    };
+    let outcome = |index| {
+        if ended(index) {
+            CancelOutcome::AlreadyEnded
+        } else {
+            CancelOutcome::Unconfirmed
+        }
+    };
+    (0..orders).map(outcome).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -19,7 +19,7 @@ use safe_cex_engine::engine::{Command, CommandId, Fill, Query, VenueAction};
 use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
 use safe_cex_engine::model::*;
 use safe_cex_engine::write_plan::{
-    Element, ElementOutcome, ElementOutcomes, ElementResult, LegRole,
+    AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult, LegRole,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -101,6 +101,10 @@ pub struct Sim {
     pub emits: RefCell<Vec<(String, Value)>>,
     pub faults: RefCell<Vec<(Kind, VecDeque<Fault>)>>,
     pub cancel_faults: RefCell<Vec<(Kind, VecDeque<CancelFault>)>>,
+    /// How many orders each cancel command named.
+    pub cancels: RefCell<Vec<usize>>,
+    /// Every order a cancel named, in that order.
+    pub cancelled: RefCell<Vec<u64>>,
     /// How long a cancel waits behind other writes before it leaves.
     pub cancels_wait: Cell<u64>,
     pub lookups_fail: Cell<bool>,
@@ -295,10 +299,52 @@ impl Sim {
         self.writes.borrow_mut().push((executor::now_ms(), what));
     }
 
+    /// One command, answered as the engine does: with each order's own result if one failed.
+    fn cancel_all(&self, ids: impl Iterator<Item = u64>) -> Option<Result<String, VenueError>> {
+        let answers: Vec<_> = ids.map(|id| self.cancel(id)).collect();
+        let mut answers: Vec<_> = answers.into_iter().collect::<Option<_>>()?;
+        if answers.len() == 1 {
+            return answers.pop();
+        }
+        let Some(first) = answers.iter().find_map(|answer| answer.as_ref().err()) else {
+            return answers.pop();
+        };
+        let mut failed = first.clone();
+        failed.cause_code = None;
+        let rows = answers
+            .into_iter()
+            .enumerate()
+            .map(|(index, answer)| ElementOutcome {
+                element: Element {
+                    index,
+                    client_order_id: None,
+                    role: None,
+                },
+                result: match answer {
+                    Ok(_) => ElementResult::Applied {
+                        effect: AppliedEffect::Cancel,
+                        target_order_id: None,
+                        position_key: None,
+                    },
+                    Err(error) if error.outcome == Some(Outcome::Unknown) => {
+                        ElementResult::Unknown {
+                            error: Box::new(error),
+                        }
+                    }
+                    Err(error) => ElementResult::NotSent {
+                        error: Some(Box::new(error)),
+                    },
+                },
+            });
+        failed.elements = Some(Box::new(ElementOutcomes(rows.collect())));
+        Some(Err(failed))
+    }
+
     /// `None` never answers.
     fn cancel(&self, id: u64) -> Option<Result<String, VenueError>> {
         let of = self.rows.borrow()[&id].kind;
         self.wrote(format!("cancel {of:?}"));
+        self.cancelled.borrow_mut().push(id);
         match Self::take(&self.cancel_faults, of) {
             Some(CancelFault::Hang) => return None,
             Some(CancelFault::Lose) => return Some(Err(unknown())),
@@ -681,8 +727,9 @@ impl AccountPort for Sim {
                 own_orders: true,
                 ..
             } => {
-                assert_eq!(orders[0].symbol, SYMBOL);
-                self.cancel(orders[0].id.parse().unwrap())
+                assert!(orders.iter().all(|order| order.symbol == SYMBOL));
+                self.cancels.borrow_mut().push(orders.len());
+                self.cancel_all(orders.iter().map(|order| order.id.parse().unwrap()))
             }
             Command::Query {
                 query:

@@ -58,6 +58,8 @@ const UNANSWERED_STOPS: usize = 3;
 /// How long a fresh list of the open orders may take to say whether a stop is there. The grid then
 /// pauses, and keeps asking.
 const LIST_MS: f64 = 8_000.0;
+/// How long a stop may stay unconfirmed before the trader is told (lead, 2026-12-31).
+const STOP_NOTICE_MS: f64 = 5_000.0;
 /// What the grids of one account may send at once and then each second, below the 128 and 16
 /// that the server allows a user (`venue_budget.rs`), so that a cancel by hand still gets through.
 const WRITE_BURST: f64 = 112.0;
@@ -200,6 +202,9 @@ struct Guard {
     replace_failed: bool,
     /// The user knows that the stop can also close part of what they added.
     told_too_large: bool,
+    /// The size whose stop the user knows is not confirmed yet.
+    #[serde(skip)]
+    told_waiting: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,6 +333,8 @@ pub(crate) struct GridBook {
     positions_fresh: bool,
     /// Something filled while the position was being read, so that read proves nothing.
     read_outdated: bool,
+    /// The server is stopping, so only the levels are cancelled.
+    leaving: bool,
     close_retries: u32,
     close_retry_at: f64,
     close_after_closes: bool,
@@ -528,6 +535,7 @@ impl GridBook {
             read_positions_at: 0.0,
             positions_fresh: false,
             read_outdated: false,
+            leaving: false,
             close_retries: 0,
             close_retry_at: 0.0,
             close_after_closes: false,
@@ -870,6 +878,13 @@ impl GridBook {
         self.step(view)
     }
 
+    /// [`Self::suspend`] for a server that is stopping. Closing orders stay too: they can only
+    /// reduce the position, and their cancels would take the time the levels need.
+    pub(crate) fn leave(&mut self, reason: StopReason, view: &View<'_>) -> Vec<Effect> {
+        self.leaving = true;
+        self.suspend(reason, view)
+    }
+
     /// The server lost the right to trade here: pauses without sending anything, so levels may
     /// still rest and fill.
     pub(crate) fn freeze(&mut self, reason: StopReason) {
@@ -889,16 +904,23 @@ impl GridBook {
     pub(crate) fn is_settling(&self) -> bool {
         self.any(|order| {
             order.state != State::Ended
+                && !self.stays(order)
                 && !order.is_lost()
                 && (!order.role.is_stop() || order.state != State::Live)
         })
     }
 
-    /// The orders that can still trade: `None` for one the exchange never named.
+    /// A closing order, once the server is stopping.
+    fn stays(&self, order: &Order) -> bool {
+        self.leaving && matches!(order.role, Role::Close(_))
+    }
+
+    /// The orders that can still trade and should not: `None` for one the exchange never named.
     pub(crate) fn resting_ids(&self) -> Vec<Option<String>> {
         self.orders
             .values()
             .filter(|order| !order.role.is_stop() && order.state != State::Ended)
+            .filter(|order| !self.stays(order))
             .map(|order| order.id.clone())
             .collect()
     }
@@ -1074,7 +1096,8 @@ impl GridBook {
     }
 
     /// Orders the venue no longer lists. A waiting stop is not always listed, so absence
-    /// only asks for a read.
+    /// only asks for a read. One whose cancel is not answered yet is read a second later: many
+    /// orders share that answer, and if it is lost, it must not leave them all in doubt.
     pub(crate) fn unlisted(&mut self, ids: &[String], now: f64) {
         let keys: Vec<Key> = self
             .orders
@@ -1083,13 +1106,14 @@ impl GridBook {
                 order.state == State::Live
                     && order.check_at.is_none()
                     && !order.reading
-                    && order.cancel == Cancel::No
+                    && matches!(order.cancel, Cancel::No | Cancel::Sent)
                     && order.id.as_ref().is_some_and(|id| ids.contains(id))
             })
             .map(|(key, _)| *key)
             .collect();
         for key in keys {
-            self.check(key, now, true);
+            let at_once = self.order(key).cancel == Cancel::No;
+            self.check(key, now, at_once);
         }
         for order in self.orders.values_mut() {
             order.read_again |=
@@ -1334,6 +1358,38 @@ impl GridBook {
                 self.close_after_closes = action == CloseAction::CancelClosingLevelsThenRetry;
             }
         }
+    }
+
+    /// The answer to one cancel of many orders. If it is lost, the trader gets one message, not one
+    /// for every level.
+    pub(crate) fn cancels_answered(
+        &mut self,
+        answers: impl Iterator<Item = (Key, CancelOutcome)>,
+        now: f64,
+    ) {
+        let before = self.effects.len();
+        for (key, outcome) in answers {
+            self.cancelled(key, outcome, now);
+        }
+        let (told, other): (Vec<_>, Vec<_>) = self
+            .effects
+            .drain(before..)
+            .partition(|effect| matches!(effect, Effect::Tell { .. }));
+        self.effects.extend(other);
+        if told.len() < 2 {
+            self.effects.extend(told);
+            return;
+        }
+        let message = format!(
+            "We couldn’t confirm that {} levels were cancelled",
+            told.len()
+        );
+        let said =
+            |effect: &Effect| matches!(effect, Effect::Tell { message } if *message == self.detail);
+        if told.iter().any(said) {
+            self.detail = message.clone();
+        }
+        self.tell(message);
     }
 
     pub(crate) fn cancelled(&mut self, key: Key, outcome: CancelOutcome, now: f64) {
@@ -1663,7 +1719,39 @@ impl GridBook {
         }
     }
 
+    /// Says once that a stop is taking long, and once how that ended. A stop that is given up or
+    /// refused has its own message.
+    fn tell_waiting(&mut self, view: &View<'_>) {
+        let bare = self.unprotected();
+        let base = self.symbol.split('-').next().unwrap_or_default().to_owned();
+        if let Some(size) = self.guard.told_waiting {
+            let open = |key: &Key| self.orders[key].state != State::Ended;
+            if self.guard.stop_failed.is_some() || self.guard.markets.iter().any(open) {
+                self.guard.told_waiting = None;
+            } else if bare == 0.0 {
+                self.guard.told_waiting = None;
+                self.tell(if self.flat() {
+                    format!("The grid no longer holds the {size} {base} that waited for a stop")
+                } else {
+                    format!("The stop for {size} {base} is confirmed")
+                });
+            }
+            return;
+        }
+        let late = |key: &Key| {
+            let stop = &self.orders[key];
+            stop.unanswered() && !stop.unproven && view.now >= stop.asked_at + STOP_NOTICE_MS
+        };
+        if bare > 0.0 && self.guard.stops.iter().any(late) {
+            self.guard.told_waiting = Some(bare);
+            self.tell(format!(
+                "The stop for {bare} {base} isn’t confirmed yet. We’re checking"
+            ));
+        }
+    }
+
     fn stop_unproven(&mut self) {
+        self.guard.told_waiting = None;
         let bare = self.unprotected();
         if bare > 0.0 {
             self.halt(
@@ -2208,6 +2296,7 @@ impl GridBook {
                 self.move_range(view);
                 self.place_open(view);
             }
+            self.tell_waiting(view);
             self.finish(view);
         }
         view.writes.spend(self.unsent(), view.now);
@@ -2232,8 +2321,17 @@ impl GridBook {
                 && !self.cannot_stop(self.shared_size()))
     }
 
+    /// The nearest to the market first, as those fill first.
     fn cancel_levels(&mut self, view: &View<'_>) {
-        for index in 0..self.levels.len() {
+        let mut nearest: Vec<usize> = (0..self.levels.len()).collect();
+        nearest.sort_by(|a, b| {
+            let open = |index: &usize| self.plan.levels[*index].open;
+            match self.params.side {
+                GridSide::Long => open(b).total_cmp(&open(a)),
+                GridSide::Short => open(a).total_cmp(&open(b)),
+            }
+        });
+        for index in nearest {
             self.cancel_level(index, view);
         }
     }
@@ -2727,6 +2825,9 @@ impl GridBook {
     }
 
     fn cancel_closes(&mut self, index: usize) {
+        if self.leaving {
+            return;
+        }
         let level = &self.levels[index];
         if self.mode != Mode::Running || self.guard.cancel_closes {
             for key in level.closes.clone() {
@@ -3299,7 +3400,11 @@ impl GridBook {
         let stops = self.guard.stops.iter().map(|key| &self.orders[key]);
         let stops = stops.filter(|stop| stop.unanswered()).flat_map(|stop| {
             let listed = stop.list_after.map(|_| stop.listed_at + LIST_MS);
-            [Some(stop.asked_at + STOP_ANSWER_MS), listed]
+            [
+                Some(stop.asked_at + STOP_ANSWER_MS),
+                Some(stop.asked_at + STOP_NOTICE_MS),
+                listed,
+            ]
         });
         let duration = self
             .settings
