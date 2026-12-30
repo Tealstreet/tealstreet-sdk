@@ -113,7 +113,7 @@ import { withRequestsLog } from '../../transport/requestsLog';
 import { tunnelProxyFallbackReport } from '../../transport/tunnelProxyFallbackTelemetry';
 import { LogSeverity, OrderSide, OrderStatus, OrderType, PositionSide } from '../../types';
 import { algoActionLabel } from '../../utils/algoActionLabel';
-import { diagnosticConsole } from '../../utils/diagnosticRedaction';
+import { diagnosticConsole, diagnosticText } from '../../utils/diagnosticRedaction';
 import { nativePositionSize } from '../../utils/nativePositionSize';
 import { subscribeTickIntervalMultipliers } from '../../utils/tickIntervalOverride';
 import { uuid } from '../../utils/uuid';
@@ -792,6 +792,23 @@ const SOCKET_HEALTH_SYNC_MS = 5_000;
  * reads the same store it always has. Trading methods are engine commands.
  */
 const VALIDATE_ACCOUNT_TIMEOUT_MS = 45_000;
+const VALIDATE_ACCOUNT_TIMEOUT =
+  'The exchange did not finish loading in time, so the key was not checked. Please try again.';
+
+/** Engine events that say why an account is not loading. */
+const LOAD_FAILURE_CODES = new Set([
+  'request.failed',
+  'auth.rejected',
+  'rate_limited',
+  'request.paused',
+  'stream.unavailable',
+]);
+
+/** The failure's own words; the engine's retry line has none unless it carries a `reason`. */
+const loadFailureReason = ({ message, fields }: EngineEvent): string | undefined => {
+  if (fields?.retryScheduled !== true) return message || undefined;
+  return typeof fields.reason === 'string' && fields.reason ? fields.reason : undefined;
+};
 
 export class RustEngineExchange extends BaseExchange {
   private readonly sourceWorkerCall: typeof this.callMethodInWorker;
@@ -829,6 +846,9 @@ export class RustEngineExchange extends BaseExchange {
   private publicFeedDisabled = false;
   /** Why a start that never finishes has not: a venue answer is not a slow connection. */
   lastReadFailure?: string;
+  /** The last reason the venue or the connection gave for not loading, reads that ran out of time included. */
+  private lastLoadFailure?: string;
+  private lastHttpFailure?: string;
   /** When startup last finished a read it had not finished before, on `performance.now()`. */
   lastNewReadAt?: number;
   private startupLoaded = false;
@@ -3707,6 +3727,13 @@ export class RustEngineExchange extends BaseExchange {
   private refusalNotices?: RefusalNotices;
   private isOrderStreamLive = false;
 
+  private noteLoadFailure = (event: EngineEvent) => {
+    if (event.code === 'http.request_failed')
+      this.lastHttpFailure = event.fields?.kind === 'timeout' ? 'HTTP request timed out' : 'HTTP request failed';
+    else if (LOAD_FAILURE_CODES.has(event.code) && event.fields?.readKind !== 'referral')
+      this.lastLoadFailure = loadFailureReason(event) ?? this.lastLoadFailure;
+  };
+
   private receiveEvent = (event: EngineEvent) => {
     if (event.code === 'http.request_failed') event = { ...event, fields: { ...event.fields, venue: this.name } };
 
@@ -3728,7 +3755,8 @@ export class RustEngineExchange extends BaseExchange {
       (event.code === 'request.failed' && event.fields?.readKind !== 'referral' && event.fields?.kind !== 'timeout') ||
       event.code === 'auth.rejected'
     )
-      this.lastReadFailure = event.message;
+      this.lastReadFailure = loadFailureReason(event) ?? this.lastReadFailure ?? event.message;
+    this.noteLoadFailure(event);
     if (event.code === 'auth.rejected') this.noteAuthFailure();
     if (event.code === 'settings.held' && this.frameFed) this.refreshSourceSettings(event.fields?.symbol);
     if (event.code === 'orders.held' && this.frameFed) {
@@ -3945,14 +3973,13 @@ export class RustEngineExchange extends BaseExchange {
       this.emitter.on('error', onError);
       const unsubscribe = this.store.subscribe(loaded);
       // This covers the engine's load and a full startup, so it says nothing about the key.
-      const timeout = setTimeout(
-        () =>
-          finish({
-            error: 'The exchange did not finish loading in time, so the key was not checked. Please try again.',
-            kind: 'timeout',
-          }),
-        VALIDATE_ACCOUNT_TIMEOUT_MS,
-      );
+      const timeout = setTimeout(() => {
+        const reason = this.lastLoadFailure ?? this.lastHttpFailure;
+        finish({
+          error: reason ? `${VALIDATE_ACCOUNT_TIMEOUT} ${diagnosticText(reason)}` : VALIDATE_ACCOUNT_TIMEOUT,
+          kind: 'timeout',
+        });
+      }, VALIDATE_ACCOUNT_TIMEOUT_MS);
       loaded();
       if (!settled)
         this.start().then(

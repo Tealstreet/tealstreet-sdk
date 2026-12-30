@@ -121,6 +121,7 @@ struct Envelope<T> {
 }
 #[derive(Deserialize)]
 pub(crate) struct RpcError {
+    #[serde(default)]
     pub(crate) code: i64,
     pub(crate) message: String,
 }
@@ -285,11 +286,15 @@ pub(crate) fn rpc_error(error: &RpcError, what: &str) -> VenueError {
         .venue_message(error.message.clone())
 }
 
-/// The key or the account itself was refused, so reading again cannot succeed.
-fn refuses_account(error: &VenueError) -> bool {
+/// The key, the account or the request itself was refused, so the same read cannot succeed.
+/// -32700 and -32600 to -32602 are JSON-RPC's verdicts on the request as sent.
+pub(crate) fn refuses_account(error: &VenueError) -> bool {
     matches!(
         error.kind,
         Some(ErrorKind::AuthInvalid | ErrorKind::Rejected)
+    ) || matches!(
+        error.venue_code.as_deref(),
+        Some("-32700" | "-32600" | "-32601" | "-32602")
     )
 }
 

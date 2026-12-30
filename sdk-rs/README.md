@@ -924,3 +924,9 @@ scrubs native error text without mutating engine errors or live signing/transpor
 Browser error text continues through the caller's TypeScript diagnostic redactor;
 the native text inspector is not linked into WASM.
 The hosted server reports panic locations without forwarding panic payloads.
+
+## Why an account check ran out of time
+
+`validateAccount` adds the last reason the venue or the connection gave to its timeout message.
+`startup::Backoff` reports each scheduled retry as `request.failed` with `retryScheduled`, and
+`PublicRetries` adds the failure as `reason`. A host must not let that retry line replace a venue's own reason.

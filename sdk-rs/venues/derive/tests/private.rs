@@ -342,7 +342,9 @@ fn a_refused_account_read_says_why() {
     for (code, message, ends) in [
         (14026, "Session key not found", true),
         (16000, "You are in a restricted region", true),
-        (-32602, "Invalid params", false),
+        (-32602, "Invalid params", true),
+        (-32603, "Internal error", false),
+        (9002, "Backend temporarily unavailable, retry", false),
     ] {
         let mut h = Harness::new(None);
         h.seed_public();
@@ -358,6 +360,33 @@ fn a_refused_account_read_says_why() {
                 .any(|a| matches!(a, Action::Notice(Notice::Event(e)) if e.message == expected)),
             "{code}"
         );
+    }
+}
+
+#[test]
+fn a_market_list_refused_for_good_ends_the_account_check_with_the_reason() {
+    for (code, message, ends) in [
+        (16000, "You are in a restricted region", true),
+        (9002, "Backend temporarily unavailable, retry", false),
+    ] {
+        let mut h = Harness::new(None);
+        h.reply(
+            "/public/get_all_instruments",
+            &format!(r#"{{"error":{{"code":{code},"message":"{message}","data":null}}}}"#),
+        );
+        let expected = format!("Derive read refused: {message}");
+        assert_eq!(startup_failure(&h), ends.then_some(expected.as_str()));
+        assert!(
+            h.actions
+                .iter()
+                .any(|a| matches!(a, Action::Notice(Notice::Event(e)) if e.message == expected)),
+            "{code}"
+        );
+        let retries = h
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::Event(e)) if e.message == "Startup read failed; retry scheduled"));
+        assert_eq!(retries, !ends, "{code}");
     }
 }
 

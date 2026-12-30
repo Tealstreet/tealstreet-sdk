@@ -1,3 +1,4 @@
+use crate::account::RpcError;
 use crate::public_data::{CandleRow, Instrument, SigningIdentity, SlimTicker, period};
 use safe_cex_engine::book::{Book, BookSide};
 use safe_cex_engine::de::Number;
@@ -123,12 +124,6 @@ pub enum Pending {
 pub(crate) struct Envelope<T> {
     pub(crate) result: Option<T>,
     pub(crate) error: Option<RpcError>,
-}
-#[derive(Deserialize)]
-pub(crate) struct RpcError {
-    pub(crate) message: String,
-    #[serde(default)]
-    pub(crate) code: i64,
 }
 #[derive(Deserialize)]
 struct PaginationResult {
@@ -580,6 +575,28 @@ impl Derive {
             None,
             Some(generation),
         );
+    }
+    /// The market list came back as an error. An account's first list refused for good ends its
+    /// startup, since the account is read only after it; any other answer is read again.
+    fn markets_refused(&mut self, cx: &mut Cx<'_, Pending>, response: Response<'_>) {
+        let error = serde_json::from_str::<Envelope<serde::de::IgnoredAny>>(response.body)
+            .ok()
+            .and_then(|envelope| envelope.error)
+            .map_or_else(
+                || {
+                    safe_cex_engine::VenueError::new(format!(
+                        "Derive read refused: HTTP {}",
+                        response.status
+                    ))
+                },
+                |error| crate::account::rpc_error(&error, "read"),
+            );
+        cx.notice(Level::Warn, code::REQUEST_FAILED, &error.message);
+        if self.private() && !cx.store.loaded().markets && crate::account::refuses_account(&error) {
+            cx.startup_failed(error);
+            return;
+        }
+        self.retry.failed(cx, true);
     }
     fn failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
         cx.notice(
@@ -1320,6 +1337,10 @@ impl Venue for Derive {
     ) {
         match pending {
             Pending::History(request) => self.history_stream_error(cx, *request, response),
+            Pending::Markets { context, .. } => {
+                let _ = cx.finish_http_context(&context);
+                self.markets_refused(cx, response);
+            }
             pending => self.failed(
                 cx,
                 pending,
