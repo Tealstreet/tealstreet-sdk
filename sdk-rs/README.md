@@ -866,6 +866,23 @@ Only a venue that refuses with `notSent` before anything went out may turn it on
 that way is tried again order by order. Binance, BingX, Bitget, BloFin, Bybit, Derive, Hyperliquid
 and OKX have it.
 
+## A cancel beside other commands on the same orders (TEAL-1426)
+
+With `cancel-split`, a cancel is never refused because another command has one of its orders. This
+holds whether or not the venue `splits_cancels`; where it doesn't, the free orders stay one request.
+
+- **An order that is already being cancelled** isn't sent again: the new cancel gets that result.
+  `Venue::cancel_asked_again` lets a venue move a cancel that still waits in its own queue to where
+  the new one would stand.
+- **An order that is being changed** is cancelled once that change is answered, under the ID it has
+  then. If the change gets no answer, or put an order in its place without saying its ID, the cancel
+  ends `unknown`, never done.
+- **`CancelSymbolOrders`** cancels every other open order on the symbol by ID at once, also beside a
+  placement or a ladder. The symbol-wide request follows under the same command ID when the commands
+  beside it have ended, so it never runs beside them. A venue whose symbol cancel misses orders it
+  has not seen (`symbol_cancel_misses_unseen`) gets an edited order's new ID by itself first.
+- The whole is done only when all of it is. Two changes to one order still exclude each other.
+
 ## Stop sizes that round to zero (TEAL-1165)
 
 Many venues read a stop or take profit of size 0 as the whole position. The engine

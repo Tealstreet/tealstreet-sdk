@@ -117,8 +117,11 @@ struct Target {
     gone: bool,
     /// Another command has the order: its cancel ends this one too, an edit goes first.
     busy: Option<Busy>,
-    /// That edit never had an answer, so a cancel accepted after it proves nothing.
+    /// That edit never had an answer, or put an order without a known ID in its place, so a
+    /// cancel accepted after it proves nothing.
     edit_unanswered: bool,
+    /// That edit was accepted and named no new ID.
+    edited: bool,
     ending: Option<Ending>,
 }
 
@@ -167,6 +170,8 @@ struct Sweep {
     /// The IDs edits gave their orders meanwhile, and whether the venue has the cancel of those.
     renamed: Vec<String>,
     renaming: bool,
+    /// The orders of accepted edits that named no new ID.
+    edited: Vec<String>,
     stage: Stage,
 }
 
@@ -295,6 +300,7 @@ impl Splits {
             misses,
             renamed: Vec::new(),
             renaming: false,
+            edited: Vec::new(),
             stage: if waits { Stage::Waiting } else { Stage::Free },
         });
         if waits {
@@ -368,6 +374,7 @@ impl Splits {
                     gone: false,
                     busy: busy(id, symbol),
                     edit_unanswered: false,
+                    edited: false,
                     ending: None,
                 }
             })
@@ -497,6 +504,9 @@ impl Splits {
         }
         let own = self.sweeps.iter_mut().find(|own| own.due(locks))?;
         self.dispatching = Some(own.command);
+        let mut edited = own.edited.drain(..);
+        own.unanswered |= own.misses && edited.any(|id| replaced(&id, store));
+        drop(edited);
         let mut ids = std::mem::take(&mut own.renamed);
         ids.retain(|id| own.misses && store.last_known_order(id).is_none());
         if !ids.is_empty() {
@@ -530,6 +540,9 @@ impl Splits {
             own.unanswered |= unanswered;
             if !busy.cancels && !busy.places {
                 own.renamed.extend(renamed.clone());
+                if result.is_ok() && renamed.is_none() {
+                    own.edited.extend_from_slice(named);
+                }
                 self.renamed.extend(renamed.clone());
             }
         }
@@ -668,6 +681,11 @@ impl Splits {
         }
         Terminal::Ends(self.active.swap_remove(at).join())
     }
+}
+
+/// Whether an accepted edit of `id` cancelled it, so another order stands in its place.
+fn replaced(id: &str, store: &Store) -> bool {
+    (store.order(id)).is_none_or(|row| row.status == crate::model::OrderStatus::Canceled)
 }
 
 /// The open orders on `symbol` (empty: every symbol) that no command has.
@@ -950,6 +968,7 @@ impl Split {
             let unanswered =
                 matches!(result, Err(error) if error.outcome == Some(Outcome::Unknown));
             self.targets[at].edit_unanswered = unanswered;
+            self.targets[at].edited = result.is_ok() && successor(result).is_none();
             if let Some(id) = successor(result) {
                 let old = std::mem::replace(&mut self.targets[at].id, id.clone());
                 for own in self.targets.iter_mut().filter(|own| own.id == old) {
@@ -992,6 +1011,7 @@ impl Split {
             let target = &mut self.targets[*at];
             target.known = target.acknowledged || store.last_known_order(&target.id).is_some();
             target.shared = shared(store, &target.id);
+            target.edit_unanswered |= target.edited && replaced(&target.id, store);
         }
         let part = self.running.iter().map(|at| &self.targets[*at]);
         Some(match self.named {
