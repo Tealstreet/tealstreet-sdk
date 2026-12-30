@@ -70,10 +70,16 @@ What the code settles where the contract leaves room:
   works the other way round than the closing order: the larger stop is for everything the level
   holds and goes in first, and the old ones are cancelled only once it is live. If it is refused
   or not found, the old ones stay. While fills keep coming, no single stop may cover the level, so
-  then a stop goes only if the others still cover it without it: at most two live and one on its
-  way. A larger one waits until the last has stood 1 s (`STOP_RESTS_MS`), and the whole grid sends
-  at most one every 250 ms (`STOP_PACE_MS`), the longest waiting first. **So a later part fill can
-  be without a stop for that long**, or longer when many levels fill at once; `unprotectedSize`
+  then a stop goes only if the others still cover it without it. A level seldom has more than
+  three live and one on its way.
+- **A fill without a stop goes first** (lead, 2026-12-30), the most uncovered level before the
+  others. Tidying up old stops and moving closing orders come after, and leave one command free
+  for each level (`may_tidy`). All count against `Allowance`, which the account's grids share and
+  which stays under the server's 128 writes at once and 16 a second: a stop refused over that
+  limit would get its fill closed. A larger stop also waits until the last has stood 1 s
+  (`STOP_RESTS_MS`), and one that only tidies up 250 ms after the one before (`STOP_PACE_MS`).
+  **So a later part fill can be without a stop for up to about 1 s**, and for up to 5 s when 50
+  levels fill at once in parts that each outgrow all before them. `unprotectedSize`
   shows it. A level's first stop never waits, nor does any stop once the grid pauses.
 - **An order whose cancel is never answered is cancelled again only after a look-up finds it
   open.** For a closing order, or a stop another one covers for, the grid pauses and says so after
@@ -107,7 +113,8 @@ What the code settles where the contract leaves room:
   its price fills at once. If a new one gets no answer it is looked up before the grid pauses. One
   that is never found is not sent again, as it could still arrive: the grid pauses and says so,
   and that the level's stop stays. `grid:stop` then ends the grid once the account's open orders
-  are loaded and do not hold its client ID (`give_up_closes`).
+  are loaded and do not hold its client ID (`give_up_closes`). A list from before the stream last
+  dropped does not count.
   A fill of an older closing order that is reported late can leave the new one too large, and it
   could then close another level's part. It is cancelled at once and a smaller one follows.
 - **The saved copy leaves before the order it names** (`run` publishes first). It is not

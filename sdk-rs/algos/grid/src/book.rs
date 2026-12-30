@@ -44,11 +44,17 @@ const CLOSE_RESTS_MS: f64 = 2_000.0;
 /// Between two closing orders replaced anywhere in the grid. Each takes a cancel, a read and a
 /// new order, and the server allows a user 16 writes and 8 reads a second.
 const CLOSE_PACE_MS: f64 = 500.0;
-/// How long a level's separate stop stays before a larger one takes over, and the time between
-/// two such changes anywhere in the grid. A level's first stop, and one a cancel waits for,
+/// How long a level's separate stop stays before a larger one follows, and the time between two
+/// that only tidy up, anywhere in the grid. A level's first stop, and one a cancel waits for,
 /// never wait.
 const STOP_RESTS_MS: f64 = 1_000.0;
 const STOP_PACE_MS: f64 = 250.0;
+/// A level with more separate stops than this drops the surplus without leaving room for others.
+const MOST_STOPS: usize = 3;
+/// What the grids of one account may send at once and then each second, below the 128 and 16
+/// that the server allows a user (`venue_budget.rs`), so that a cancel by hand still gets through.
+const WRITE_BURST: f64 = 112.0;
+const WRITES_PER_MS: f64 = 14.0 / 1_000.0;
 /// Cancels of one order in a row without an answer before the grid pauses and says so.
 const LOST_CANCELS: u32 = 3;
 
@@ -201,6 +207,31 @@ pub(crate) enum Effect {
     },
 }
 
+/// Counts what the account's grids send, so that stops for bare fills never run into the
+/// server's own limit: a refused stop closes its fill.
+#[derive(Default)]
+pub(crate) struct Allowance {
+    /// Spent and not yet earned back, and when that was counted.
+    spent: std::cell::Cell<(f64, f64)>,
+}
+
+impl Allowance {
+    fn spent(&self, now: f64) -> f64 {
+        let (spent, at) = self.spent.get();
+        (spent - (now - at).max(0.0) * WRITES_PER_MS).max(0.0)
+    }
+
+    fn spend(&self, writes: usize, now: f64) {
+        let spent = (self.spent(now) + writes as f64).min(WRITE_BURST);
+        self.spent.set((spent, now));
+    }
+
+    /// When this many are left, if nothing else is sent.
+    fn ready_at(&self, writes: usize, now: f64) -> f64 {
+        now + (self.spent(now) + writes as f64 - WRITE_BURST).max(0.0) / WRITES_PER_MS
+    }
+}
+
 /// What the grid sees when it decides.
 pub(crate) struct View<'a> {
     pub now: f64,
@@ -211,6 +242,7 @@ pub(crate) struct View<'a> {
     pub mint: &'a dyn Fn() -> String,
     /// Whether the account's open orders hold one with this client ID, if they are known.
     pub listed: &'a dyn Fn(&str) -> Option<bool>,
+    pub writes: &'a Allowance,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -250,6 +282,8 @@ pub(crate) struct GridBook {
     paced_until: f64,
     closes_paced_until: f64,
     stops_paced_until: f64,
+    /// When what waits for the write allowance can go.
+    writes_at: f64,
     /// Fills may have been missed: place only protection until the venue is read again.
     uncertain: bool,
     mismatch_since: Option<f64>,
@@ -448,6 +482,7 @@ impl GridBook {
             paced_until: 0.0,
             closes_paced_until: 0.0,
             stops_paced_until: 0.0,
+            writes_at: 0.0,
             uncertain: false,
             mismatch_since: None,
             shared: false,
@@ -1890,15 +1925,17 @@ impl GridBook {
     // ---- decisions ----
 
     pub(crate) fn step(&mut self, view: &View<'_>) -> Vec<Effect> {
+        self.writes_at = 0.0;
         if self.mode != Mode::Stopped {
             self.run_checks(view.now);
             self.check_limits(view);
             self.check_position(view);
-            // The level whose stop has waited longest goes first, so that none is left behind.
-            let mut waiting: Vec<usize> = (0..self.levels.len()).collect();
-            let since = |index: &usize| self.levels[*index].stop_rests_until;
-            waiting.sort_by(|a, b| since(a).total_cmp(&since(b)));
-            for index in waiting {
+            // The most without a stop goes first (lead, 2026-12-30).
+            let mut waiting: Vec<(usize, f64)> = (0..self.levels.len())
+                .map(|index| (index, self.uncovered_part(index)))
+                .collect();
+            waiting.sort_by(|(_, one), (_, other)| other.total_cmp(one));
+            for (index, _) in waiting {
                 self.protect(index, view);
                 self.drop_shared_stops(index);
                 if self.stops_first_until.is_none() {
@@ -1928,7 +1965,11 @@ impl GridBook {
                 }
             }
             // Opening orders go first: only they can add to the position.
-            for index in 0..self.levels.len() {
+            // The stop that has stood longest is tidied up first, so that none is left behind.
+            let mut standing: Vec<usize> = (0..self.levels.len()).collect();
+            let since = |index: &usize| self.levels[*index].stop_rests_until;
+            standing.sort_by(|a, b| since(a).total_cmp(&since(b)));
+            for index in standing {
                 if self.stops_first_until.is_none() {
                     self.cancel_closes(index);
                 }
@@ -1952,6 +1993,7 @@ impl GridBook {
             }
             self.finish(view);
         }
+        view.writes.spend(self.unsent(), view.now);
         std::mem::take(&mut self.effects)
     }
 
@@ -2246,19 +2288,53 @@ impl GridBook {
         bare.and(self.held(index))
     }
 
+    /// The commands this step has decided on so far.
+    fn unsent(&self) -> usize {
+        let writes =
+            |effect: &&Effect| matches!(effect, Effect::Place { .. } | Effect::Cancel { .. });
+        self.effects.iter().filter(writes).count()
+    }
+
+    /// Whether one more command may go while `kept` stay for others, or it waits its turn.
+    fn may_send(&mut self, kept: usize, view: &View<'_>) -> bool {
+        let at = view.writes.ready_at(self.unsent() + 1 + kept, view.now);
+        if at <= view.now {
+            return true;
+        }
+        if self.writes_at == 0.0 || at < self.writes_at {
+            self.writes_at = at;
+        }
+        false
+    }
+
+    /// Tidying up stops and moving closing orders leave one command for each level, so a fill
+    /// without a stop never waits behind them.
+    fn may_tidy(&mut self, view: &View<'_>) -> bool {
+        self.may_send(self.levels.len(), view)
+    }
+
+    /// What of the level has no working stop.
+    fn uncovered_part(&self, index: usize) -> f64 {
+        if self.attached_covers(index) {
+            return 0.0;
+        }
+        let level = &self.levels[index];
+        self.bare(index).unwrap_or(level.filled - level.closed)
+    }
+
     /// Whether a larger stop must wait, as the level has one for part of its fill. It does not
     /// wait once anything of the level is about to be cancelled, or its own stop is gone.
-    fn stop_paced(&self, index: usize, now: f64) -> bool {
+    fn stop_paced(&mut self, index: usize, view: &View<'_>) -> bool {
         let level = &self.levels[index];
         let live = |key: &Key| {
             let stop = &self.orders[key];
             stop.state == State::Live && stop.cancel == Cancel::No
         };
-        self.mode == Mode::Running
+        let may_wait = self.mode == Mode::Running
             && !level.condemned
             && !self.attached_gone(index)
-            && level.stops.iter().any(live)
-            && now < level.stop_rests_until.max(self.stops_paced_until)
+            && level.stops.iter().any(live);
+        may_wait && (view.now < level.stop_rests_until || !self.may_send(0, view))
     }
 
     /// Leaves the level with one separate stop. The old ones go only once one that covers all
@@ -2283,27 +2359,39 @@ impl GridBook {
         }
         let half = self.market.amount_step / 2.0;
         live.sort_by(|(_, one), (_, other)| one.total_cmp(other));
-        if let Some(kept) = live.iter().position(|(_, size)| *size > held - half) {
-            live.remove(kept);
-            for (key, _) in live {
-                self.cancel(key);
-            }
-            return;
-        }
-        // The level filled on while the last one was sent, so it takes more than one to cover
-        // it. The smallest go as long as the others still do.
+        // The smallest that covers it all stays. If the level filled on while the last one was
+        // sent it takes more than one, and a stop goes only if the others cover it without it.
+        let covers = |size: f64| size > held - half;
+        let kept = live.iter().position(|(_, size)| covers(*size));
         let mut rest: f64 = live.iter().map(|(_, size)| size).sum();
-        for (key, size) in live {
-            if rest - size > held - half {
-                rest -= size;
-                self.cancel(key);
+        let mut left = live.len();
+        for (at, (key, size)) in live.into_iter().enumerate() {
+            if kept.map_or(!covers(rest - size), |kept| kept == at) {
+                continue;
             }
+            let may = if left > MOST_STOPS {
+                self.may_send(0, view)
+            } else {
+                self.may_tidy(view)
+            };
+            if !may {
+                return;
+            }
+            self.cancel(key);
+            rest -= size;
+            left -= 1;
+        }
+        if kept.is_some() {
+            return;
         }
         if self.bare(index) == Some(0.0)
             && self.mode == Mode::Running
-            && !self.stop_paced(index, view.now)
+            && view.now >= self.stops_paced_until
+            && self.may_tidy(view)
+            && !self.stop_paced(index, view)
             && !self.too_small(held)
         {
+            self.stops_paced_until = view.now + STOP_PACE_MS;
             self.replace_stop(index, held, view);
         }
     }
@@ -2324,9 +2412,6 @@ impl GridBook {
 
     fn stop_sent(&mut self, index: usize, key: Key, now: f64) {
         let level = &mut self.levels[index];
-        if !level.stops.is_empty() {
-            self.stops_paced_until = now + STOP_PACE_MS;
-        }
         level.stops.push(key);
         level.stop_rests_until = now + STOP_RESTS_MS;
     }
@@ -2370,11 +2455,7 @@ impl GridBook {
     /// What the grid holds that no stop or close covers, over all its levels.
     fn unprotected(&self) -> f64 {
         let bare = (0..self.levels.len())
-            .filter(|index| !self.attached_covers(*index))
-            .map(|index| {
-                let level = &self.levels[index];
-                self.bare(index).unwrap_or(level.filled - level.closed)
-            })
+            .map(|index| self.uncovered_part(index))
             .sum();
         to_step(bare, self.market.amount_step, Round::Nearest)
     }
@@ -2396,7 +2477,7 @@ impl GridBook {
             self.close_bare(index, view);
             return;
         }
-        if self.stop_paced(index, view.now) {
+        if self.stop_paced(index, view) {
             return;
         }
         let size = self.stop_size(index, bare);
@@ -2648,12 +2729,16 @@ impl GridBook {
                 order.state == State::Live && order.cancel == Cancel::No
             };
             let due = view.now >= level.close_rests_until.max(self.closes_paced_until);
-            if due && open.iter().any(cancels) {
+            if due && open.iter().any(cancels) && self.may_tidy(view) {
                 self.closes_paced_until = view.now + CLOSE_PACE_MS;
                 for key in open {
                     self.cancel(key);
                 }
             }
+            return;
+        }
+        // The one that takes over from another does not wait again.
+        if self.levels[index].closes.is_empty() && !self.may_tidy(view) {
             return;
         }
         let key = self.send(Role::Close(index), price, size, view);
@@ -3000,6 +3085,7 @@ impl GridBook {
                 self.paced_until,
                 self.closes_paced_until,
                 self.stops_paced_until,
+                self.writes_at,
                 self.close_retry_at,
                 self.read_positions_at,
             ])

@@ -427,6 +427,16 @@ impl Sim {
         self.store.borrow_mut().loaded.as_mut().unwrap().orders = loaded;
     }
 
+    /// The stream had a gap, and the account was not listed again yet.
+    pub fn orders_stale(&self, stale: bool) {
+        self.store
+            .borrow_mut()
+            .loaded
+            .as_mut()
+            .unwrap()
+            .orders_stale = stale;
+    }
+
     pub fn reconnect(&self) {
         self.silent.set(false);
         self.publish(Change {

@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::answer;
-use crate::book::{Effect, GridBook, Key, OnDuration, RESTORE_STOPS_MS, Saved, Settings, View};
+use crate::book::{
+    Allowance, Effect, GridBook, Key, OnDuration, RESTORE_STOPS_MS, Saved, Settings, View,
+};
 use crate::outcome::{CancelOutcome, StopReason};
 use crate::pack::{UNPACKED_MAX, pack, unpack};
 use crate::plan::{GridParams, GridPlan, GridSide, PlanContext, Quote, Spacing, Terms, plan};
@@ -81,6 +83,8 @@ struct Inner {
     started: Cell<bool>,
     seed: RandomState,
     minted: Cell<u64>,
+    /// Shared by the account's grids, as the server's limit is.
+    writes: Allowance,
     /// The server is letting the account go: nothing new may start.
     closing: Cell<bool>,
     /// Newer copies of grids that run here, until those know what became of their levels.
@@ -256,6 +260,7 @@ impl GridFactory {
             started: Cell::new(false),
             seed: RandomState::new(),
             minted: Cell::new(0),
+            writes: Allowance::default(),
             closing: Cell::new(false),
             newer: RefCell::default(),
             ended: RefCell::default(),
@@ -885,6 +890,7 @@ impl Inner {
                 let ours = |order: &Order| order.client_order_id.as_deref() == Some(id);
                 Some(store.orders.iter().any(ours))
             },
+            writes: &self.writes,
         };
         Some(act(grid, &view))
     }

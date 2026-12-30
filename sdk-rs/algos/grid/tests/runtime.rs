@@ -3666,64 +3666,110 @@ async fn a_close_is_kept_when_what_is_left_is_too_small_for_a_new_one() {
     .await;
 }
 
-/// The server allows a user 16 writes a second after a burst of 128, and other work needs some.
-#[tokio::test(start_paused = true)]
-async fn fifty_busy_levels_stay_within_the_request_limits() {
-    run(async {
-        let grid = Grid::at(1_010.0);
-        grid.op(
-            "grid:start",
-            grid.start_json(GridParams {
-                levels: 50,
-                size: 50.0,
-                max_loss: 40_000.0,
-                ..params()
-            }),
-        )
-        .unwrap();
-        wait(30_000).await;
-        let levels: Vec<u64> = grid
-            .sim
-            .open(Kind::Level)
-            .iter()
-            .map(|(id, _)| *id)
-            .collect();
-        assert_eq!(levels.len(), 50);
-        // Every level fills in a part each second.
-        for part in [0.3, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1] {
-            for level in &levels {
-                grid.sim.execute(*level, part);
+/// Fifty levels that all fill in parts, `every` so many ms: the longest that part of one was
+/// without a stop, and the most orders open at once.
+async fn fifty_levels(parts: &[f64], every: u64) -> (f64, usize) {
+    let grid = Grid::at(1_010.0);
+    grid.op(
+        "grid:start",
+        grid.start_json(GridParams {
+            levels: 50,
+            size: 50.0,
+            max_loss: 40_000.0,
+            ..params()
+        }),
+    )
+    .unwrap();
+    wait(30_000).await;
+    let levels = grid.sim.open(Kind::Level);
+    assert_eq!(levels.len(), 50);
+    let (mut bare_since, mut longest, mut most) = ([None; 50], 0.0_f64, 0);
+    let mut look = |grid: &Grid| {
+        let state = grid.state();
+        for (since, level) in bare_since
+            .iter_mut()
+            .zip(state["levels"].as_array().unwrap())
+        {
+            if level["unprotected"] == true {
+                longest = longest.max(now_ms() - *since.get_or_insert(now_ms()));
+            } else {
+                *since = None;
             }
-            wait(1_000).await;
         }
-        let from = now_ms();
-        let closes = |grid: &Grid| {
-            let writes = grid.sim.writes.borrow();
-            let of = |what: &str| what.contains("Close");
-            writes
-                .iter()
-                .filter(|(at, what)| *at >= from && of(what))
-                .count()
-        };
-        wait(10_000).await;
-        let busy = closes(&grid);
-        println!("{busy} closing writes in 10 s");
-        let all = |from: f64, to: f64| {
-            let writes = grid.sim.writes.borrow();
-            writes
-                .iter()
-                .filter(|(at, _)| (from..to).contains(at))
-                .count()
-        };
-        let most = all(from - 8_000.0, from);
-        println!("{most} writes of any kind in the 8 busy seconds");
-        assert!(most <= 128 + 8 * 16, "{most} writes");
-        assert!(busy <= 45, "{busy} writes in 10 seconds");
-        wait(60_000).await;
-        assert_eq!(close_sizes(&grid), [1.0; 50], "each ends at its full size");
-        assert_eq!(grid.state()["status"], "running");
+        let open = [Kind::Level, Kind::Stop, Kind::Close];
+        most = most.max(open.iter().map(|kind| grid.sim.open(*kind).len()).sum());
+    };
+    for part in parts {
+        for (level, _) in &levels {
+            grid.sim.execute(*level, *part);
+        }
+        for _ in 0..every / 50 {
+            look(&grid);
+            wait(50).await;
+        }
+    }
+    for _ in 0..200 {
+        look(&grid);
+        wait(50).await;
+    }
+    wait(60_000).await;
+    assert_eq!(grid.state()["status"], "running");
+    assert_eq!(grid.state()["unprotectedSize"], 0.0);
+    let filled: f64 = parts.iter().sum();
+    let closes = close_sizes(&grid);
+    assert_eq!(closes.len(), 50);
+    let sized = |size: &f64| (size - filled).abs() < 1e-9;
+    assert!(
+        closes.iter().all(sized),
+        "each for its whole fill: {closes:?}"
+    );
+    let separate = grid.sim.live_stops();
+    assert_eq!(separate.len(), 50, "one stop for each level is left");
+    assert!(separate.iter().all(|stop| !stop.1), "of its own size");
+    // The server allows a user 128 writes at once and then 16 a second (`venue_budget.rs`).
+    let (mut left, mut last) = (128.0_f64, 0.0);
+    for (at, what) in grid.sim.writes.borrow().iter() {
+        left = (left + (at - last) * 16.0 / 1_000.0).min(128.0) - 1.0;
+        last = *at;
+        assert!(left >= 0.0, "{what} would be refused at {at}");
+    }
+    (longest, most)
+}
+
+/// Runs [`fifty_levels`] and holds it to `limit` ms without a stop.
+async fn fifty_levels_within(parts: &[f64], every: u64, limit: f64) {
+    run(async {
+        let (longest, most) = fifty_levels(parts, every).await;
+        println!("{parts:?} every {every} ms: {longest} ms without a stop, {most} orders open");
+        assert!(longest <= limit, "{longest} ms without a stop");
+        let allowed = 50 * safe_cex_algo_grid::ORDERS_PER_LEVEL as usize;
+        assert!(most <= allowed, "{most} orders");
     })
     .await;
+}
+
+// Four tests, so they run at the same time.
+#[tokio::test(start_paused = true)]
+async fn fifty_levels_filling_each_second_get_their_stops_within_a_second() {
+    let parts = [0.3, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.05];
+    fifty_levels_within(&parts, 1_000, 1_000.0).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fifty_levels_filling_at_once_get_their_stops_within_a_second() {
+    fifty_levels_within(&[0.3, 0.2, 0.2], 250, 1_000.0).await;
+}
+
+/// The worst case: each part is more than all before it, so what stands never covers the next.
+/// One stop for each command cannot go faster within the server's limit.
+#[tokio::test(start_paused = true)]
+async fn fifty_levels_that_outgrow_their_stops_get_them_within_five_seconds_1() {
+    fifty_levels_within(&[0.1, 0.12, 0.24, 0.48], 1_000, 5_000.0).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fifty_levels_that_outgrow_their_stops_get_them_within_five_seconds_2() {
+    fifty_levels_within(&[0.1, 0.12, 0.24, 0.48], 1_500, 5_000.0).await;
 }
 
 /// Stops of a level's fill, without its own, which does nothing until the level is full.
@@ -4003,6 +4049,27 @@ async fn a_copy_from_before_a_close_that_filled_does_not_close_it_again() {
         assert_eq!(grid.sim.position.get(), 0.0);
         assert_eq!(grid.state()["inventory"], 0.0);
         status(&grid, "running", "");
+    })
+    .await;
+}
+
+/// A list from before the stream dropped does not say that the order isn't there.
+#[tokio::test(start_paused = true)]
+async fn an_open_order_list_from_before_a_reconnect_does_not_end_the_grid() {
+    run(async {
+        let grid = never_found().await;
+        wait(30_000).await;
+        grid.sim.orders_stale(true);
+        grid.op("grid:stop", json!({"id": "g", "close": false}))
+            .unwrap();
+        grid.sim.reconnect();
+        wait(60_000).await;
+        assert_eq!(grid.state()["status"], "stopping");
+        grid.sim.orders_stale(false);
+        grid.sim.reconnect();
+        wait(30_000).await;
+        let ended = |(op, _): &(String, serde_json::Value)| op == "grid:complete";
+        assert!(grid.sim.emits.borrow().iter().any(ended));
     })
     .await;
 }
