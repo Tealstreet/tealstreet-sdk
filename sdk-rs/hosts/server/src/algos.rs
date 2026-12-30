@@ -1106,15 +1106,12 @@ pub const OPS: [&str; 19] = [
     "grid:stop",
 ];
 
-/// Whether clients may use grids. Off until the typed actions and the app are out: turning it on
-/// is the step that opens grids to users.
-const GRIDS_OPEN: bool = false;
-
-/// Why a grid op from a client is refused on arrival. It is asked before the op is queued, as an
-/// account can change its signing mode while one waits. A stop only ever ends a grid.
-pub(crate) fn grids_closed(op: &str) -> Option<&'static str> {
-    (!GRIDS_OPEN && op.starts_with("grid:") && op != "grid:stop")
-        .then_some("Grids aren’t available yet")
+/// Why a grid op in a plain `msg` frame is refused as it arrives, before it is queued: an account
+/// can go from Cosigned to Delegated while one waits. Grids opened with the typed v1 actions
+/// (`full_writes::grid`), which only a Delegated session takes, so this door stays shut
+/// (`GRIDS_OPEN` was here until then). A stop only ever ends a grid.
+pub(crate) fn untyped_grid_refusal(op: &str) -> Option<&'static str> {
+    (op.starts_with("grid:") && op != "grid:stop").then_some(GRIDS_NEED_DELEGATED)
 }
 
 pub(crate) struct Port {
@@ -1163,6 +1160,7 @@ pub(crate) struct Port {
 mod grids;
 #[path = "algo_stop.rs"]
 mod stop;
+use grids::GRIDS_NEED_DELEGATED;
 pub(crate) use stop::LeavingPage;
 
 struct PendingAlgoCommand {

@@ -15,6 +15,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+pub(crate) const GRIDS_NEED_DELEGATED: &str =
+    "Grids need Delegated mode, so they can trade while your browser is closed";
 /// Hyperliquid's limit on one account's open orders before volume raises it.
 const OPEN_ORDERS: usize = 1_000;
 /// Hyperliquid refuses a price with more significant digits, whole numbers apart.
@@ -84,7 +86,7 @@ impl Grids {
     pub(super) fn refusal(&self, op: &str) -> Option<&'static str> {
         let port = &self.host.port;
         (!port.running.server_signs(port.page_signs) && op != "grid:stop")
-            .then_some("Grids need Delegated mode, so they can trade while your browser is closed")
+            .then_some(GRIDS_NEED_DELEGATED)
     }
 
     /// Reads the market's leverage from the venue, then answers with a `grid:plan` event.

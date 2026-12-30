@@ -1007,6 +1007,8 @@ pub fn capabilities_json_for(venue: Option<&str>) -> serde_json::Value {
             "delegatedOrderFramesV1": crate::order_contract::runtime_enabled(),
             "delegatedOrderActionsV1": crate::order_contract::runtime_enabled(),
             "delegatedFullWriteActionsV1": crate::order_contract::runtime_enabled(),
+            // The typed `grid:*` ops, not whether one may start: that is asked when it does.
+            "delegatedGridV1": crate::order_contract::runtime_enabled(),
             "delegatedActivationScopeV1": crate::order_contract::action_capabilities(venue),
             "delegatedVenueV1": venue,
         }},

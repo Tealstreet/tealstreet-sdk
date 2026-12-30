@@ -674,7 +674,7 @@ async fn a_restored_grid_is_held_to_the_account_at_once() {
     .await;
 }
 
-/// Grids are closed to clients. An op sent just before the account goes from Cosigned to
+/// Plain messages never reach a grid. An op sent just before the account goes from Cosigned to
 /// Delegated must not wait in the queue and act after it (lead, 2026-12-29).
 #[tokio::test]
 async fn a_grid_op_sent_before_a_switch_to_delegated_does_nothing_after_it() {
@@ -750,7 +750,7 @@ async fn a_grid_op_sent_before_a_switch_to_delegated_does_nothing_after_it() {
                 answers += &text;
             }
             assert!(
-                answers.contains("Grids aren’t available yet"),
+                answers.contains("Grids need Delegated mode"),
                 "{op}: {answers}"
             );
         }

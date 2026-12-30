@@ -32,6 +32,7 @@ export type { DisplayedMargin } from './generated/DisplayedMargin';
 import type { OHLCVFrameRejection, OrderBookFrameRejection } from './exchanges/base';
 import type { ExchangeErrorKind } from './commandOutcome';
 import type { Candle } from './generated/Candle';
+import type { SavedGrid } from './delegatedGridActions';
 import type { OrderBook } from './generated/OrderBook';
 export type { Candle, OrderBook };
 export type { OrderBookOrders } from './generated/OrderBookOrders';
@@ -353,7 +354,7 @@ export type ActiveGrid = {
   readonly detail: string;
   readonly [field: string]: unknown;
   /** What `grid:state` needs to restore it. Not for display. */
-  readonly saved?: unknown;
+  readonly saved?: SavedGrid;
 };
 
 export type GridStopReason =
@@ -370,7 +371,9 @@ export type GridStopReason =
   | 'serverRestart'
   | 'ownerMoved'
   | 'noClient48h'
-  | 'proxyTokenExpired';
+  | 'proxyTokenExpired'
+  /** A saved copy can't be trusted, or the account no longer allows it. */
+  | 'restoreRefused';
 
 export type ActiveTWAP = TwapOptions & TwapState & Pick<TwapInstance, 'id'> & { symbol: string };
 

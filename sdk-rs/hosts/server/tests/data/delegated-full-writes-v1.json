@@ -365,5 +365,159 @@
     "method": "delegatedCancelAccountOrders",
     "refused": true,
     "fingerprint": "9ba9e705ea4e685eaac3a3382e3f034f53d6717ee375f205e5ebb982328198e9"
+  },
+  {
+    "action": {
+      "kind": "algo",
+      "op": "grid:plan",
+      "data": {
+        "requestId": "synthetic-plan",
+        "symbol": "BTCUSDT",
+        "side": "long",
+        "lower": 800,
+        "upper": 980,
+        "levels": 2,
+        "spacing": "arithmetic",
+        "size": 1,
+        "maxLoss": 200
+      }
+    },
+    "method": "delegatedAlgo",
+    "fingerprint": "b12481f66b1a1abbd68f212f81a14645dea9b4f53244e07b5aec163abf6a6fcc"
+  },
+  {
+    "action": {
+      "kind": "algo",
+      "op": "grid:start",
+      "data": {
+        "id": "synthetic-grid",
+        "symbol": "BTCUSDT",
+        "side": "long",
+        "lower": 800,
+        "upper": 980,
+        "levels": 2,
+        "spacing": "arithmetic",
+        "size": 1,
+        "maxLoss": 200,
+        "reanchor": true,
+        "onDuration": "close",
+        "durationMs": 86400000,
+        "plan": {
+          "levels": [
+            {
+              "open": 800,
+              "close": 980
+            },
+            {
+              "open": 980,
+              "close": 1160
+            }
+          ],
+          "levelSize": 0.5,
+          "notional": 890,
+          "stopPrice": 691.4,
+          "liquidationPrice": null
+        }
+      }
+    },
+    "method": "delegatedAlgo",
+    "fingerprint": "748feb06c300d5e89be2eed2b3b2ae434cc4b92c3eb19e2771d9486c8a2a4cdc",
+    "refused": true
+  },
+  {
+    "action": {
+      "kind": "algo",
+      "op": "grid:update",
+      "data": {
+        "id": "synthetic-grid",
+        "reanchor": false,
+        "onDuration": "keep",
+        "durationMs": 3600000,
+        "range": {
+          "side": "long",
+          "lower": 800,
+          "upper": 980,
+          "levels": 2,
+          "spacing": "arithmetic",
+          "size": 1,
+          "maxLoss": 200
+        },
+        "plan": {
+          "levels": [
+            {
+              "open": 800,
+              "close": 980
+            },
+            {
+              "open": 980,
+              "close": 1160
+            }
+          ],
+          "levelSize": 0.5,
+          "notional": 890,
+          "stopPrice": 691.4,
+          "liquidationPrice": 512.25
+        }
+      }
+    },
+    "method": "delegatedAlgo",
+    "fingerprint": "4a9ab28283908d94e6c2684d7a4e0274cfa9b309a8e5e18872b89df6b12fa05f",
+    "refused": true
+  },
+  {
+    "action": {
+      "kind": "algo",
+      "op": "grid:pause",
+      "data": {
+        "id": "synthetic-grid"
+      }
+    },
+    "method": "delegatedAlgo",
+    "fingerprint": "59b5c8b69fea8c85d9e8eabcc566a3d04c76215e540328165668cd0ee4470ab5",
+    "refused": true
+  },
+  {
+    "action": {
+      "kind": "algo",
+      "op": "grid:resume",
+      "data": {
+        "id": "synthetic-grid"
+      }
+    },
+    "method": "delegatedAlgo",
+    "fingerprint": "2cfa8c77bd8e88167624b16df863dfb7131a750cae8abfc0d09889304e6a5c80",
+    "refused": true
+  },
+  {
+    "action": {
+      "kind": "algo",
+      "op": "grid:stop",
+      "data": {
+        "id": "synthetic-grid",
+        "close": false
+      }
+    },
+    "method": "delegatedAlgo",
+    "fingerprint": "19c529a7ed4bcb8faab7623e2ca71fcf9a7c937f79467e47c710f27cae675c4b",
+    "refused": true
+  },
+  {
+    "action": {
+      "kind": "algo",
+      "op": "grid:state",
+      "data": [
+        {
+          "id": "synthetic-grid",
+          "symbol": "BTCUSDT",
+          "status": "running",
+          "saved": {
+            "revision": 3,
+            "packed": "c3ludGhldGlj"
+          }
+        }
+      ]
+    },
+    "method": "delegatedAlgo",
+    "fingerprint": "8dfddf9e1378c11a4926a8f4b9e2da9a072cb962c0eb7025e04869aa239866df"
   }
 ]
