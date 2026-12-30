@@ -60,7 +60,6 @@ pub(crate) struct Busy {
     pub command: CommandId,
     /// It cancels that same order, so its result is the new cancel's too.
     pub cancels: bool,
-    pub places: bool,
 }
 
 fn seal(marks: &mut HashMap<String, Mark>, symbol: &str, epoch: u64, blocks: bool) {
@@ -494,40 +493,32 @@ impl OrderLocks {
             (covered || held.ids.iter().any(|own| own == root)).then(|| Busy {
                 command: *command,
                 cancels: held.cancel_only && (covered || held.named.iter().any(named)),
-                places: held.placing,
             })
         })
     }
 
-    /// The commands under way on what a cancel-all on `symbol` reaches.
+    /// The cancels under way on what a cancel-all on `symbol` reaches.
     #[cfg(feature = "cancel-split")]
-    pub fn beside(&self, symbol: &str) -> Vec<Busy> {
-        self.active
-            .iter()
-            .filter(|(_, held)| covers(symbol, held))
-            .map(|(command, held)| Busy {
-                command: *command,
-                cancels: held.cancel_only,
-                places: held.placing,
-            })
+    pub fn cancels_on(&self, symbol: &str) -> Vec<CommandId> {
+        (self.active.iter())
+            .filter(|(_, held)| held.cancel_only && covers(symbol, held))
+            .map(|(command, _)| *command)
             .collect()
     }
 
-    /// Whether a cancel-all on `symbol` can go out as far as edits, cancels and repairs go.
-    /// Placements are `defer`'s.
+    /// Whether a repair has something a cancel-all on `symbol` reaches.
     #[cfg(feature = "cancel-split")]
-    pub fn clear_of(&self, symbol: &str) -> bool {
+    pub fn repairs_on(&self, _symbol: &str) -> bool {
         #[cfg(feature = "repair-mutations")]
-        if (self.repairs.iter()).any(|(_, held)| !held.placing && covers(symbol, held)) {
-            return false;
-        }
-        !(self.active.iter()).any(|(_, held)| !held.placing && covers(symbol, held))
+        return (self.repairs.iter()).any(|(_, held)| covers(_symbol, held));
+        #[cfg(not(feature = "repair-mutations"))]
+        false
     }
 
-    /// Whether a cancel-all on `symbol` waits for a placement (`defer`).
+    /// Whether no command holds anything a cancel-all on `symbol` reaches.
     #[cfg(feature = "cancel-split")]
-    pub fn placing(&self, symbol: &str) -> bool {
-        self.placed_on(symbol) || self.repair_placing_cfg(symbol)
+    pub fn clear_of(&self, symbol: &str) -> bool {
+        !self.repairs_on(symbol) && !(self.active.iter()).any(|(_, held)| covers(symbol, held))
     }
 
     fn placed_on(&self, symbol: &str) -> bool {

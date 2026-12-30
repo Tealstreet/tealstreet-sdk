@@ -207,7 +207,7 @@ fn refusal(
 }
 
 /// Kinds a venue reads as covering the whole position when their size is 0.
-fn protective(kind: OrderType) -> bool {
+pub(crate) fn protective(kind: OrderType) -> bool {
     matches!(
         kind,
         OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
@@ -215,7 +215,7 @@ fn protective(kind: OrderType) -> bool {
 }
 
 /// An order that can only reduce: reduce-only, close, or a protective stop.
-fn closing(order: &PlaceOrderOpts) -> bool {
+pub(crate) fn closing(order: &PlaceOrderOpts) -> bool {
     order.reduce_only == Some(true) || order.close == Some(true) || protective(order.kind)
 }
 

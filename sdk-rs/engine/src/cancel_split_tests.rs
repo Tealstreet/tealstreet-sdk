@@ -93,13 +93,13 @@ impl Rig {
 
     /// The venue ends the part it has; the next one, or the caller's own terminal.
     fn end(&mut self, result: Result<String, VenueError>) -> Option<Result<String, VenueError>> {
-        match self.splits.terminal(COMMAND, result) {
+        match self.splits.terminal(COMMAND, result, &self.store) {
             Terminal::Ends(result) => Some(result),
             Terminal::Held => {
-                let next = self
-                    .splits
-                    .next(&self.store, &OrderLocks::default())
-                    .expect("a further part");
+                let next = self.splits.next(&self.store, &OrderLocks::default());
+                let Some(Next::Send(next)) = next else {
+                    panic!("a further part")
+                };
                 self.splits.dispatched();
                 self.part = named(&next);
                 None
@@ -457,7 +457,8 @@ fn a_possible_entry_found_gone_keeps_the_stop() {
     let mut own = unlisted(rows, &[("9", "BTCUSDT"), ("1-s", "BTCUSDT")]);
     assert_eq!(own.part, ["9"]);
     assert!(own.splits.prove(COMMAND));
-    let Proven::Part(Terminal::Ends(end)) = own.splits.proven(COMMAND, Ok("[]".into())) else {
+    let Proven::Part(Terminal::Ends(end)) = own.splits.proven(COMMAND, Ok("[]".into()), &own.store)
+    else {
         panic!("nothing more to send")
     };
     assert_eq!(ends(&end), "yn");
@@ -629,9 +630,12 @@ fn cancel_anyway_stays_so_in_every_part() {
     );
     let anyway = |part: Option<Command>, id: &str| matches!(part, Some(Command::CancelOrdersWithoutStop { ids, .. }) if ids == [id]);
     assert!(anyway(first, "1"));
-    let end = splits.terminal(COMMAND, Ok("[]".into()));
+    let end = splits.terminal(COMMAND, Ok("[]".into()), &store);
     assert!(matches!(end, Terminal::Held));
-    assert!(anyway(splits.next(&store, &OrderLocks::default()), "2"));
+    let Some(Next::Send(next)) = splits.next(&store, &OrderLocks::default()) else {
+        panic!("the second one")
+    };
+    assert!(anyway(Some(next), "2"));
 }
 
 /// Two open orders with one client ID: that is why nothing was sent, not a missing order.

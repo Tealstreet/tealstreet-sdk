@@ -25,6 +25,15 @@ pub const POST_ONLY_REFUSED: &str = "the post-only order would have taken liquid
 /// to offer the cancel without a stop.
 pub const CANCEL_HELD: &str = "cancelling now would leave the filled part without a stop";
 
+/// How a cancel-all ends beside an unconfirmed order, which it cannot reach before it arrives.
+pub const UNCERTAIN_AFTER_CANCEL_ALL: &str =
+    "An earlier order hasn’t been confirmed and may still be open. Check your open orders.";
+
+/// How a cancel-all ends when a stop, take-profit or closing order was placed while it ran: that
+/// one protects a position, so it stays.
+pub const KEPT_AFTER_CANCEL_ALL: &str =
+    "Your other orders were cancelled. A stop or closing order placed meanwhile is still open.";
+
 /// What an order with no confirmed outcome tells the user, bracket-cancel notes included. NX
 /// keeps this exact text on screen (`UNKNOWN_ORDER_OUTCOME_MESSAGE`), as it does "may still be open".
 pub const UNCONFIRMED_ORDER: &str =
