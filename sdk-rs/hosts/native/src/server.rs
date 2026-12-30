@@ -5485,8 +5485,10 @@ mod tests {
         let long = "long text ".repeat(200);
         let secret = "Bearer abcdefghijklmnopqrstuvwxyz0123456789";
         for (message, limit) in [(format!("too small {secret}"), 65_536), (long, 512)] {
-            let mut config = ServerConfig::default();
-            config.max_frame_bytes = 65_536;
+            let config = ServerConfig {
+                max_frame_bytes: 65_536,
+                ..ServerConfig::default()
+            };
             let venue = TellsSmallStop {
                 message: message.clone(),
                 ..TellsSmallStop::default()
