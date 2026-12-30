@@ -28,6 +28,8 @@ struct Run {
     /// This write's one row is refused.
     refuse: Option<usize>,
     timers: Vec<(TimerId, f64)>,
+    /// Reads of an order that is about to move, answered at the next step.
+    reads: Vec<HttpRequest>,
     writes: Vec<(f64, HttpRequest)>,
     answered: Vec<bool>,
     results: Vec<(u32, Result<String, VenueError>)>,
@@ -42,6 +44,7 @@ impl Run {
             lost: None,
             refuse: None,
             timers: vec![],
+            reads: vec![],
             writes: vec![],
             answered: vec![],
             results: vec![],
@@ -68,8 +71,17 @@ impl Run {
                 Action::SetTimer { timer, at_ms } => self.timers.push((timer, at_ms)),
                 Action::ClearTimer { timer } => self.timers.retain(|(id, _)| *id != timer),
                 Action::Http(r) if r.url.ends_with("/exchange") => {
+                    if let Some((last, _)) = self.writes.last() {
+                        assert!(self.now - last >= 333., "{} after {last}", self.now);
+                    }
                     self.writes.push((self.now, r));
                     self.answered.push(false);
+                }
+                Action::Http(r)
+                    if (r.body.as_deref())
+                        .is_some_and(|b| b.contains("orderStatus") || b.contains("l2Book")) =>
+                {
+                    self.reads.push(r);
                 }
                 Action::Notice(Notice::CommandDone { command, result }) => {
                     self.results.push((command, Ok(result)));
@@ -86,6 +98,21 @@ impl Run {
         let until = self.now + ms;
         self.collect();
         loop {
+            while let Some(read) = self.reads.pop() {
+                let asked: Value = serde_json::from_str(read.body.as_deref().unwrap()).unwrap();
+                if asked["type"] == "l2Book" {
+                    let depth = json!({"coin":asked["coin"],"time":self.now,
+                        "levels":[[{"px":"99","sz":"1"}],[{"px":"101","sz":"1"}]]});
+                    reply(&mut self.e, &read, 200, &depth.to_string());
+                    self.collect();
+                    continue;
+                }
+                if self.e.store().order(&asked["oid"].to_string()).is_none() {
+                    continue;
+                }
+                answer_order_status(&mut self.e, &read);
+                self.collect();
+            }
             let timer = (self.timers.iter().map(|(_, at)| *at)).fold(f64::MAX, f64::min);
             let write = (0..self.writes.len())
                 .find(|write| !self.answered[*write] && self.lost != Some(*write));
@@ -112,7 +139,8 @@ impl Run {
         let statuses: Vec<Value> = if kind == "cancel" {
             vec![json!("success"); action["cancels"].as_array().unwrap().len()]
         } else {
-            (0..action["orders"].as_array().unwrap().len())
+            let rows = action.get("orders").unwrap_or(&action["modifies"]);
+            (0..rows.as_array().unwrap().len())
                 .map(|row| json!({"resting":{"oid":1000 * (write + 1) + row}}))
                 .collect()
         };
@@ -120,6 +148,11 @@ impl Run {
             vec![json!({"error":"Order was never placed, already canceled, or filled. asset=0"})]
         } else {
             statuses
+        };
+        let kind = if kind == "batchModify" {
+            json!("order")
+        } else {
+            kind
         };
         let body = json!({"status":"ok","response":{"type":kind,"data":{"statuses":statuses}}});
         let response = Response {
@@ -293,14 +326,11 @@ fn a_lost_answer_does_not_hold_up_a_grids_stops() {
     assert_eq!(run.writes[1].0, 3000.);
 }
 
-/// With four trades out and none answered nothing more may leave, so a grid stops at three.
+/// With four trades out and none answered nothing more may leave. So a grid stops at three, and
+/// the trader's action takes the fourth place, in a coin nothing under way is about.
 #[test]
 fn a_grid_leaves_the_last_free_place_to_the_trader() {
     let mut run = Run::new(1e9);
-    run.place(
-        50,
-        json!({"symbol":"ETH-PERP","type":"limit","side":"buy","amount":1,"price":94}),
-    );
     run.grid_stops("BTC", 1);
     for (n, kind) in ["take_profit_market", "market"].into_iter().enumerate() {
         let mut order = stop("BTC", 0.2);
@@ -310,15 +340,63 @@ fn a_grid_leaves_the_last_free_place_to_the_trader() {
         order["clientOrderId"] = json!(grid_id(50 + n as u32));
         run.place(150 + n as u32, order);
     }
+    // One more of the grid's that nothing but the last place holds back.
+    let mut target = stop("ETH", 0.2);
+    target["type"] = json!("take_profit_market");
+    target["price"] = json!(130);
+    target["triggerPrice"] = json!(130);
+    target["clientOrderId"] = json!(grid_id(60));
+    run.place(160, target);
     run.later(3_000.);
     assert_eq!(run.writes.len(), 3);
-    run.send(cancel(TRADER, "9", false));
+    run.send(Command::CancelOrders {
+        command: TRADER,
+        ids: vec!["8".into()],
+    });
     run.later(1_000.);
-    assert_eq!(
-        run.writes.len(),
-        3,
-        "a cancel waits for the writes under way in its coin"
-    );
+    assert_eq!(run.writes.len(), 4);
+    assert_eq!(run.trader("\"o\":8}"), 3);
+}
+
+/// The trader's action jumps in between, the grid's own writes keep their order, and every
+/// command gets the answer to its own order.
+#[test]
+fn the_grids_own_order_holds_and_each_command_gets_its_own_answer() {
+    for asked in [0., 50., 400., 1_000.] {
+        let mut run = Run::new(100.);
+        run.grid_stops("BTC", 50);
+        run.grid_cancels();
+        run.later(asked);
+        let mut own = stop("ETH", 1.);
+        own["clientOrderId"] = json!(format!("0x{:032x}", 7));
+        run.place(TRADER, own);
+        run.later(20_000.);
+        run.all_done();
+        let (mut stops, mut cancels) = (vec![], vec![]);
+        for write in 0..run.writes.len() {
+            let action = run.action(write);
+            for cancel in action["cancels"].as_array().into_iter().flatten() {
+                cancels.push(cancel["o"].as_u64().unwrap());
+            }
+            for (row, order) in action["orders"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let id = order["c"].as_str().unwrap();
+                let n = u32::from_str_radix(&id[id.len() - 8..], 16).unwrap();
+                let grid = id.starts_with(GRID_MARKER);
+                let command = if grid { 100 + n } else { TRADER };
+                stops.extend(grid.then_some(n));
+                let answered = run.results.iter().find(|own| own.0 == command).unwrap();
+                let expected = format!("[\"{}\"]", 1000 * (write + 1) + row);
+                assert_eq!(answered.1.as_deref().ok(), Some(expected.as_str()));
+            }
+        }
+        assert_eq!(stops, (0..50).collect::<Vec<_>>(), "asked after {asked} ms");
+        assert_eq!(cancels, [500, 501, 502, 503, 504]);
+    }
 }
 
 /// The trader cancels an order whose cancel by the grid still waits or is under way: one write,
@@ -440,6 +518,56 @@ fn a_script_holds_up_a_first_stop_for_a_second_at_most() {
             assert!((0..run.writes.len()).all(|write| {
                 run.writes[write].0 >= ended || run.action(write)["type"] != "cancel"
             }));
+        }
+    }
+}
+
+/// A chase that moves its order again as soon as the last move is answered, for 20 s.
+#[test]
+fn a_chase_holds_up_a_first_stop_for_a_second_at_most() {
+    for (coin, first, above) in [("BTC", "9", 110.), ("ETH", "8", 210.)] {
+        for answers in [20., 100., 400.] {
+            let mut run = Run::new(answers);
+            let mut order = first.to_owned();
+            let (mut asked, mut moves, mut moving) = (vec![], 0, None);
+            for tick in 0..2_000 {
+                let done = moving.is_none_or(|command| run.results.iter().any(|r| r.0 == command));
+                if done {
+                    if let Some(command) = moving {
+                        let (_, result) = run.results.iter().find(|r| r.0 == command).unwrap();
+                        let result = (result.as_ref()).unwrap_or_else(|error| {
+                            panic!(
+                                "{coin}, answers {answers} ms, move {moves}: {}",
+                                error.message
+                            )
+                        });
+                        let ids: Vec<String> = serde_json::from_str(result).unwrap();
+                        order = ids[0].clone();
+                    }
+                    moves += 1;
+                    run.send(Command::AmendOrder {
+                        command: 1_000 + moves,
+                        id: order.clone(),
+                        price: Some(above + f64::from(moves % 5 + 1)),
+                        amount: None,
+                    });
+                    moving = Some(1_000 + moves);
+                }
+                if tick % 500 == 50 {
+                    let id = first_stop_id(&grid_id(tick));
+                    let mut order = stop("BTC", 0.2);
+                    order["clientOrderId"] = json!(id);
+                    run.place(100 + tick, order);
+                    asked.push((run.now, id));
+                }
+                run.later(10.);
+            }
+            assert!(moves > 20, "{coin}, answers {answers} ms: {moves} moves");
+            for (at, id) in &asked {
+                let waited = run.writes[run.trader(id)].0 - at;
+                let case = format!("{coin}, answers {answers} ms: {waited}");
+                assert!(waited <= 1_000. + 2. * GAP + answers, "{case}");
+            }
         }
     }
 }

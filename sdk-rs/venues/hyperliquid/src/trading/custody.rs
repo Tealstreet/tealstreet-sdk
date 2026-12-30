@@ -188,7 +188,8 @@ impl Hyperliquid {
             (job.custody.as_ref()).is_some_and(|c| c.preflight.owner() == owner.owner())
         });
         if self.trading.active.is_none() && self.trading.beside.is_empty() {
-            self.trading.active = self.take_next_trade();
+            // Not `take_next_trade`: a grid's write must not leave the queue before its gap is over.
+            self.trading.active = self.next_trade(cx);
         }
         let Some(custody) = self
             .trading

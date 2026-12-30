@@ -213,7 +213,10 @@ rows, so its outcome comes from those rows alone; nothing infers attribution
   then never joins either, since that ID refuses the whole action (TEAL-48); it
   goes alone and only it is refused. The first job that does not qualify ends the
   batch, so queue order holds. Stops are the exception: they already leave before an order in
-  another coin, so they join past one too.
+  another coin, so they join past one too. **Since 2026-12-30 that also holds while another write has
+  no answer yet, for every account, with or without a grid:** a stop then joins past queued orders that
+  must wait for that answer. Before, the first of those ended the batch, and the stops behind it left
+  one at a time. A stop still never joins past a job about its own coin that could go now.
 - A follower's caller deadline must not be earlier than the founder's, because the
   founder's deadline gates the shared release. Once adopted, the engine completes
   it, and the venue clears its own intent timer.
@@ -229,7 +232,7 @@ rows, so its outcome comes from those rows alone; nothing infers attribution
 change, and take 2 writes and +0.8 s after it. The first command still lands at
 +0.4 s.
 
-Stops share since 2026-12-31 because like stops of one coin never pass each other
+Stops share since 2026-12-30 because like stops of one coin never pass each other
 (`trading/beside.rs`): the 50 stops of a grid whose levels all fill at once took 50 writes,
 and the last left after 16 s. It now leaves in the third write, after 0.7 s. That Hyperliquid
 takes several stops in one action is proven live (2026-12-30): each gets an answer of its own, in the

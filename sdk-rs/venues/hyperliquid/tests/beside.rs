@@ -560,7 +560,7 @@ fn at_most_four_trades_are_out_at_once() {
     run.place(2, stop("BTC"));
     run.place(3, trigger("BTC", "take_profit_market", 130.));
     run.place(4, close("BTC", 1.));
-    // A target since 2026-12-31: a stop now shares the action of the stop before it, past the
+    // A target since 2026-12-30: a stop now shares the action of the stop before it, past the
     // trades between them (`batch_queued_placements`), so it would not be a fifth one.
     run.place(5, trigger("ETH", "take_profit_market", 230.));
     run.later(5000.);
@@ -570,6 +570,29 @@ fn at_most_four_trades_are_out_at_once() {
     assert_eq!(run.sent().len(), 5);
     assert_eq!(run.sent()[4], "tp ETH 230");
     run.nonces_differ();
+}
+
+/// No grid here. While a write has no answer, stops share an action past an order that must wait
+/// for it, and that order still leaves (README, "Separate commands in one action").
+#[test]
+fn stops_share_past_a_waiting_order_on_an_account_without_a_grid() {
+    let mut run = Run::new();
+    run.place(1, entry("BTC"));
+    run.place(2, stop("BTC"));
+    run.place(3, entry("ETH"));
+    run.place(4, stop("BTC"));
+    run.later(GAP);
+    assert_eq!(run.sent().len(), 2);
+    assert_eq!(run.action(1)["orders"].as_array().unwrap().len(), 2);
+    run.answer(
+        1,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":31}},{"resting":{"oid":32}}]}}}"#,
+    );
+    assert_eq!((run.ok(2), run.ok(4)), (r#"["31"]"#, r#"["32"]"#));
+    run.answer(0, &resting(30));
+    run.later(GAP);
+    assert_eq!(run.sent().len(), 3);
+    assert_eq!(run.sent()[2], "order ETH 95");
 }
 
 /// Closes asked for together still share one action, as they do behind an answered write.
