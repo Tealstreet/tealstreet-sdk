@@ -1041,7 +1041,8 @@ pub struct OpeningAmend {
     pub to_native_size: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_limit_price: Option<f64>,
-    /// The host knows that here a stop that is part of the order follows a new size after a part fill too.
+    /// The host knows that here a stop that is part of the order, or that is listed at size 0, covers a new size after a
+    /// part fill too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_follows_part_fill: bool,
 }

@@ -350,7 +350,9 @@ fn it_keeps_its_own_size() {
                     == OpeningAmendDecision::Allow
             };
             let partly = row(waiting.clone(), json!({"filled":0.5,"amount":1.5}));
-            assert!(!grow(1.0, &waiting) && grow(1.5, &waiting) && !grow(1.5, &partly));
+            // its row alone does not say what the bigger order's stop is
+            let named = waiting.get("stopLoss").is_some();
+            assert!(!grow(1.0, &waiting) && grow(1.5, &waiting) == named && !grow(1.5, &partly));
             let decide = |listed: f64, to: f64, size: f64| {
                 let edit = StopEdit {
                     from_native_size: Some(StopSize::Native(listed)),
@@ -405,8 +407,9 @@ fn one_that_is_part_of_its_order_follows_its_size() {
         );
         let mut unread = entry(side, json!({}));
         unread.as_object_mut().unwrap().remove("stopLoss");
-        for waiting in [entry(side, json!({})), unread] {
+        for (waiting, named) in [(entry(side, json!({})), true), (unread, false)] {
             for (shape, follows) in &rows {
+                let follows = &(*follows && named);
                 let allowed =
                     |waiting: Value, more: Option<Value>, size: f64, unread: bool, proven: bool| {
                         let open = more.is_some() && !unread;
@@ -427,12 +430,10 @@ fn one_that_is_part_of_its_order_follows_its_size() {
                         match decide_opening_amend(&book, &amend, AmendMode::Refuse) {
                             OpeningAmendDecision::Allow => true,
                             OpeningAmendDecision::Refuse(refuse) => {
-                                assert_eq!(
-                                    refuse.reason,
-                                    OpeningAmendRefusal::Amend(
-                                        OpeningAmendOrderRefusal::StopCoversLess
-                                    )
+                                let less = OpeningAmendRefusal::Amend(
+                                    OpeningAmendOrderRefusal::StopCoversLess,
                                 );
+                                assert!(!named || refuse.reason == less, "{refuse:?}");
                                 false
                             }
                             cap => panic!("{cap:?}"),
@@ -463,6 +464,100 @@ fn one_that_is_part_of_its_order_follows_its_size() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn a_bigger_order_needs_its_own_word_its_reservation_or_the_saved_record_too() {
+    // [the order names its stop, its reservation, the saved record, allowed with a row that covers the size, with one that
+    // is part of the order, with BloFin's]
+    let cases = [
+        (false, None, None, [false, false, false]),
+        (false, None, Some(92.0), [true, false, false]),
+        (false, None, Some(80.0), [false, false, false]),
+        (false, Some(None), None, [false, false, false]),
+        (false, Some(None), Some(92.0), [false, false, false]),
+        (false, Some(None), Some(80.0), [false, false, false]),
+        (false, Some(Some(90.0)), None, [true, true, true]),
+        (false, Some(Some(90.0)), Some(92.0), [true, true, true]),
+        (false, Some(Some(90.0)), Some(80.0), [true, true, true]),
+        (true, None, None, [true, true, true]),
+        (true, None, Some(80.0), [true, true, true]),
+        (true, Some(None), None, [false, false, false]),
+        (true, Some(Some(90.0)), Some(80.0), [true, true, true]),
+    ];
+    let covers = json!({"id":"child","parentId":"e","amount":1.5,"remaining":1.5});
+    let shapes = [
+        covers.clone(),
+        json!({"parentId":"e","reduceOnly":false}),
+        json!({"parentId":"e"}),
+    ];
+    for side in [PositionSide::Long, PositionSide::Short] {
+        let allowed =
+            |named: bool, reserved: Option<Option<f64>>, record: Option<f64>, over: &Value| {
+                let mut waiting = entry(side, json!({}));
+                if !named {
+                    waiting.as_object_mut().unwrap().remove("stopLoss");
+                }
+                let rows = vec![waiting, stop(side, over.clone())];
+                let mut book = book(side, rows, false, record.map(|price| at(side, price)), 20.0);
+                if let Some(reserved) = reserved {
+                    let level = reserved.map(|price| at(side, price));
+                    book.bracket_stop_of = Some(Rc::new(move |_: &Rc<Order>| Some(level)));
+                }
+                let amend = OpeningAmend {
+                    order_id: "e".into(),
+                    to_price: at(side, 95.0),
+                    to_native_size: 1.5,
+                    to_limit_price: None,
+                    stop_follows_part_fill: false,
+                };
+                decide_opening_amend(&book, &amend, AmendMode::Refuse)
+                    == OpeningAmendDecision::Allow
+            };
+        for (named, reserved, record, expected) in cases {
+            let decided = shapes
+                .each_ref()
+                .map(|over| allowed(named, reserved, record, over));
+            assert_eq!(
+                decided, expected,
+                "{side:?} {named} {reserved:?} {record:?}"
+            );
+        }
+        // the farther of the record and the stop row counts
+        let far = row(covers.clone(), json!({"price":at(side, 80.0)}));
+        assert!(!allowed(false, None, Some(92.0), &far));
+    }
+}
+
+#[test]
+fn one_listed_at_size_0_covers_a_partly_filled_order_only_where_that_is_known() {
+    for side in [PositionSide::Long, PositionSide::Short] {
+        let own = stop(
+            side,
+            json!({"id":"own","price":at(side, 85.0),"amount":0,"remaining":0}),
+        );
+        let allowed = |over: Value, filled: f64, proven: bool| {
+            let waiting = entry(side, json!({"amount":1.0 + filled,"filled":filled}));
+            let mut rows = vec![waiting, stop(side, over)];
+            if filled > 0.0 {
+                rows.push(own.clone());
+            }
+            let amend = OpeningAmend {
+                order_id: "e".into(),
+                to_price: at(side, 95.0),
+                to_native_size: 1.25,
+                to_limit_price: None,
+                stop_follows_part_fill: proven,
+            };
+            let book = book(side, rows, filled > 0.0, None, 100.0);
+            decide_opening_amend(&book, &amend, AmendMode::Refuse) == OpeningAmendDecision::Allow
+        };
+        let zero = json!({"parentId":"e","reduceOnly":false,"amount":0});
+        assert!(allowed(zero.clone(), 0.0, false));
+        assert!(!allowed(zero.clone(), 0.5, false));
+        assert!(allowed(zero, 0.5, true));
+        assert!(allowed(json!({"parentId":"e","close":true}), 0.5, false));
     }
 }
 

@@ -7636,8 +7636,8 @@ export interface EnforcedRiskOpeningAmend {
   readonly toNativeSize: number;
   readonly toLimitPrice?: number;
   /**
-   * The host knows that on this exchange and account mode a stop that is part of the order (`followsItsEntry`) follows
-   * a new size after a part fill too. Absent, it follows only while nothing has filled.
+   * The host knows that on this exchange and account mode a stop that is part of the order (`followsItsEntry`), or that
+   * is listed at size 0, covers a new size after a part fill too. Absent, it does only while nothing has filled.
    */
   readonly stopFollowsPartFill?: true;
 }
@@ -7774,7 +7774,7 @@ const openingAmendRefusal = (
  * cancel-and-replace gap a lot fills at the old or the new terms, never both, so the new terms pay no better than the
  * old (fail closed: every lot, not only what the old order held). Only a working opening row is judged here.
  */
-export const decideOpeningAmend = (
+const decideOpeningAmendModelled = (
   book: EnforcedRiskBook,
   amend: EnforcedRiskOpeningAmend,
   mode: 'snap' | 'refuse',
@@ -7816,10 +7816,14 @@ export const decideOpeningAmend = (
   // a stop that is an order of its own keeps its size, and part of it may belong to what already filled (TEAL-1404)
   // where its own stop follows it after a part fill too, that stop is read as if nothing had filled
   const filled = amend.stopFollowsPartFill ? 0 : row.filled;
-  const stopSize = listedSizeOf(book, { ...row, filled }, waitingEntryStops(book));
+  const stops = waitingEntryStops(book).filter((stop) => isWaitingEntryLeg(stop, [row]));
+  const stopSize = listedSizeOf(book, { ...row, filled }, stops);
+  // once part has filled, size 0 is the whole position's only where the exchange marks it so or the host knows it
+  const isWhole =
+    stopSize === Infinity && (amend.stopFollowsPartFill === true || stops.every((stop) => stop.close === true));
   if (
     toNativeSize > fromSize &&
-    (isPartlyStopped(stopSize, toNativeSize) || (stopSize !== undefined && stopSize < Infinity && row.filled > 0))
+    (isPartlyStopped(stopSize, toNativeSize) || (stopSize !== undefined && row.filled > 0 && !isWhole))
   )
     return openingAmendRefusal('stopCoversLess');
 
@@ -7942,4 +7946,49 @@ export const decideOpeningAmend = (
     };
   }
   return openingAmendRefusal(reason, { fittingPrice });
+};
+
+/** `book` with the stops of waiting entries read as any other stop; undefined where it lists none. */
+const withEntryStopsUnattached = (book: EnforcedRiskBook): EnforcedRiskBook | undefined => {
+  const rows = new Map<Order, Order>();
+  const orders = book.orders.map((order, i) => {
+    if (!isWaitingEntryLeg(order, book.orders)) return order;
+    const row: Order = { ...order, id: `unattached:${i}`, parentId: undefined };
+    rows.set(row, order);
+    return row;
+  });
+  if (rows.size === 0) return undefined;
+  const { legOf } = book;
+  const of = (order: Order) => rows.get(order) ?? order;
+  return {
+    ...book,
+    orders,
+    nativeRemaining: (order) => book.nativeRemaining(of(order)),
+    ...(legOf && { legOf: (order: Order) => legOf(of(order)) }),
+  };
+};
+
+/**
+ * `decideOpeningAmendModelled`, and for a larger order also with its stop row read as any other stop: it passes only
+ * where both allow it, at the terms both do (TEAL-1404).
+ */
+export const decideOpeningAmend = (
+  book: EnforcedRiskBook,
+  amend: EnforcedRiskOpeningAmend,
+  mode: 'snap' | 'refuse',
+): EnforcedRiskOpeningAmendDecision => {
+  const decision = decideOpeningAmendModelled(book, amend, mode);
+  const row = book.orders.find((order) => order.id === amend.orderId);
+  if (decision.kind === 'refuse' || !row || !(amend.toNativeSize > book.nativeRemaining(row))) return decision;
+  const unattached = withEntryStopsUnattached(book);
+  if (!unattached) return decision;
+  const strict = decideOpeningAmendModelled(unattached, amend, mode);
+  if (strict.kind === 'refuse' || decision.kind === 'allow') return strict;
+  if (strict.kind === 'allow') return decision;
+  if (strict.adjusted !== decision.adjusted) return openingAmendRefusal('exceedsMaxLoss');
+  const isTighter =
+    strict.adjusted === 'size'
+      ? strict.nativeSize < decision.nativeSize
+      : Math.abs(strict.price - row.price) < Math.abs(decision.price - row.price);
+  return isTighter ? strict : decision;
 };

@@ -129,8 +129,10 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
       expect(amend([waiting, child()], 0.004)).toMatchObject(bigger);
       expect(amend([waiting, child()], 0.002).kind).toBe('allow');
       expect(amend([waiting, child()], 0.003, at(59_850)).kind).toBe('allow');
-      expect(amend([waiting, child({ amount: 0.004, remaining: 0.004 })], 0.004).kind).toBe('allow');
-      expect(amend([waiting, child({ amount: 0 })], 0.004).kind).toBe('allow');
+      // its row alone does not say what the bigger order's stop is
+      const covered = waiting.stopLoss === undefined ? 'refuse' : 'allow';
+      expect(amend([waiting, child({ amount: 0.004, remaining: 0.004 })], 0.004).kind).toBe(covered);
+      expect(amend([waiting, child({ amount: 0 })], 0.004).kind).toBe(covered);
     });
 
     it('when it is read', () => {
@@ -202,10 +204,10 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
     const unnamed = entry({ stopLoss: undefined });
     const position = OrderStopScope.Position;
     const rows: [string, Order, Order][] = [
-      ['Bybit', unnamed, leg({ reduceOnly: false, extra: { stopScope: position } })],
+      ['Bybit', entry(), leg({ reduceOnly: false, extra: { stopScope: position } })],
       ['Bitget', entry(), leg({ reduceOnly: false, extra: { remainingNative: 0.003 } })],
-      ['ApeX', unnamed, leg({ reduceOnly: false })],
-      ['BloFin', unnamed, leg()],
+      ['ApeX', entry(), leg({ reduceOnly: false })],
+      ['BloFin', entry(), leg()],
     ];
     const amend = (orders: Order[], toNativeSize: number, open = false, proven?: true) =>
       decideOpeningAmend(
@@ -218,6 +220,7 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
       expect(amend([waiting, own], 0.004).kind).toBe('allow');
       // the max loss still decides
       expect(amend([waiting, own], 0.1)).toMatchObject({ kind: 'cap', adjusted: 'size' });
+      expect(amend([unnamed, own], 0.004).kind).toBe('refuse');
       // its row still at the old size once the order is bigger
       expect(loss([{ ...waiting, amount: 0.004, remaining: 0.004 }, own], false)).toBeLessThan(2);
       const partly = { ...waiting, filled: 0.001, remaining: 0.002 };
@@ -234,6 +237,15 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
         expect(amend([waiting, ...stops], 0.004)).toMatchObject({ kind: 'refuse', reason: 'stopCoversLess' });
     });
 
+    it('and listed at size 0 covers it too, once partly filled only where the host or the exchange says so', () => {
+      const partly = entry({ filled: 0.001, remaining: 0.002 });
+      const zero = leg({ reduceOnly: false, amount: 0 });
+      expect(amend([entry(), zero], 0.004).kind).toBe('allow');
+      expect(amend([partly, zero, whole], 0.0025, true)).toMatchObject({ kind: 'refuse', reason: 'stopCoversLess' });
+      expect(amend([partly, zero, whole], 0.0025, true, true).kind).toBe('allow');
+      expect(amend([partly, leg({ close: true }), whole], 0.0025, true).kind).toBe('allow');
+    });
+
     it('but not where it is an order of its own', () => {
       const separate = [
         leg({ id: 'child' }),
@@ -248,6 +260,53 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
             kind: 'refuse',
             reason: 'stopCoversLess',
           });
+    });
+  });
+
+  describe('needs the order, its reservation or the saved record too when the order is made bigger', () => {
+    const covers = leg({ id: 'child', amount: 0.004, remaining: 0.004 });
+    const part = leg({ reduceOnly: false });
+    const [silent, names] = [entry({ stopLoss: undefined }), entry()];
+    const [nearer, farther] = [at(59_800), at(59_000)];
+    const amend = (rows: Order[], reserved: number | null | undefined, record?: number, toPrice = at(59_900)) =>
+      decideOpeningAmend(
+        {
+          ...book(rows, false, record, 2),
+          ...(reserved !== undefined && { bracketStopOf: () => reserved }),
+        },
+        { orderId: 'e', toPrice, toNativeSize: 0.0035 },
+        'refuse',
+      ).kind;
+
+    // [the order's own stop, its reservation, the saved record, a stop row that covers the size, one that is part of the order, BloFin's]
+    it.each([
+      ['silent', undefined, undefined, 'refuse', 'refuse', 'refuse'],
+      ['silent', undefined, nearer, 'allow', 'refuse', 'refuse'],
+      ['silent', undefined, farther, 'refuse', 'refuse', 'refuse'],
+      ['silent', null, undefined, 'refuse', 'refuse', 'refuse'],
+      ['silent', null, nearer, 'refuse', 'refuse', 'refuse'],
+      ['silent', null, farther, 'refuse', 'refuse', 'refuse'],
+      ['silent', at(59_700), undefined, 'allow', 'allow', 'allow'],
+      ['silent', at(59_700), nearer, 'allow', 'allow', 'allow'],
+      ['silent', at(59_700), farther, 'allow', 'allow', 'allow'],
+      ['names', undefined, undefined, 'allow', 'allow', 'allow'],
+      ['names', undefined, farther, 'allow', 'allow', 'allow'],
+      ['names', null, undefined, 'refuse', 'refuse', 'refuse'],
+      ['names', at(59_700), farther, 'allow', 'allow', 'allow'],
+    ] as const)('order %s, reservation %s, record %s', (own, reserved, record, whole, following, blofin) => {
+      const waiting = own === 'names' ? names : silent;
+      const decided = [covers, part, leg()].map((row) => amend([waiting, row], reserved, record));
+      expect(decided).toEqual([whole, following, blofin]);
+    });
+
+    it('and counts the farther of the record and the stop row', () => {
+      const allowed = (row: Order, record: number) => amend([silent, row], undefined, record) === 'allow';
+      const farRow = leg({ id: 'child', amount: 0.004, remaining: 0.004, price: farther });
+      expect([allowed(covers, nearer), allowed(covers, farther), allowed(farRow, nearer)]).toEqual([
+        true,
+        false,
+        false,
+      ]);
     });
   });
 

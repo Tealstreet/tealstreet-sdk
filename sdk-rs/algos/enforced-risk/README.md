@@ -62,7 +62,10 @@ part of the order itself (`follows_its_entry`), and then only while nothing of t
 | Bitget Unified | follows, checked on the exchange | follows too, checked on the exchange: allowed with `stopFollowsPartFill` |
 | Bitget Classic | allowed, not checked on the exchange: its stop is on the order itself, as on Unified | not allowed |
 | ApeX, BloFin | follows, checked on the exchange | not allowed |
+| Phemex | its stop, listed at size 0, is the whole position's, checked on the exchange | the same: allowed with `stopFollowsPartFill` |
 | Weex | not allowed, not checked on the exchange | not allowed |
+
+A bigger order also has to pass with its stop row read as any other stop.
 
 The rows alone do not tell these exchanges apart, so a partly filled order takes the strictest answer unless the host,
 which knows the exchange and account mode, sets `stopFollowsPartFill` on the edit.

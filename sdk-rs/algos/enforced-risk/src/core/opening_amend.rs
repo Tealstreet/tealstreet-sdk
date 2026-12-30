@@ -7,6 +7,7 @@ use super::exposure::{
     model_trade, side_of_order, side_position, valid_price, valid_size, waiting_entry_stops,
 };
 use super::{EPSILON, LOSS_EPSILON, ModelOptions};
+use crate::attached_legs::is_waiting_entry_leg;
 use crate::messages::{
     AmendAdjusted, EmptyParams, MessageInfo, OpeningAmendCappedParams, OpeningAmendRefusedParams,
     risk_message,
@@ -184,8 +185,90 @@ fn refusal(
     })
 }
 
-/// Enforced risk for a resting opening row's price or remaining-size amend.
+/// `book` with the stops of waiting entries read as any other stop; `None` where it lists none.
+fn with_entry_stops_unattached(book: &Book) -> Option<Book> {
+    let mut rows: Vec<(Rc<Order>, Rc<Order>)> = Vec::new();
+    let orders: Vec<Rc<Order>> = book
+        .orders
+        .iter()
+        .enumerate()
+        .map(|(i, order)| {
+            if !is_waiting_entry_leg(order, &book.orders) {
+                return order.clone();
+            }
+            let row = Rc::new(Order {
+                id: format!("unattached:{i}"),
+                parent_id: None,
+                ..Order::clone(order)
+            });
+            rows.push((row.clone(), order.clone()));
+            row
+        })
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let of = Rc::new(move |order: &Rc<Order>| {
+        rows.iter()
+            .find(|(row, _)| Rc::ptr_eq(row, order))
+            .map_or_else(|| order.clone(), |(_, original)| original.clone())
+    });
+    let leg_of = book.leg_of.as_ref().map(|leg_of| {
+        let (leg_of, of) = (leg_of.clone(), of.clone());
+        Rc::new(move |order: &Rc<Order>| leg_of(&of(order))) as OrderHook<_>
+    });
+    let remaining = book.native_remaining.clone();
+    Some(Book {
+        orders,
+        native_remaining: Rc::new(move |order: &Rc<Order>| remaining(&of(order))),
+        leg_of,
+        ..book.clone()
+    })
+}
+
+/// Enforced risk for a resting opening row's price or remaining-size amend, and for a larger order also with its stop
+/// row read as any other stop: it passes only where both allow it, at the terms both do (TEAL-1404).
 pub fn decide_opening_amend(
+    book: &Book,
+    amend: &OpeningAmend,
+    mode: AmendMode,
+) -> OpeningAmendDecision {
+    let decision = decide_opening_amend_modelled(book, amend, mode);
+    let row = book.orders.iter().find(|row| row.id == amend.order_id);
+    let Some(row) = row.filter(|&row| amend.to_native_size > (book.native_remaining)(row)) else {
+        return decision;
+    };
+    if matches!(decision, OpeningAmendDecision::Refuse(_)) {
+        return decision;
+    }
+    let Some(unattached) = with_entry_stops_unattached(book) else {
+        return decision;
+    };
+    let strict = decide_opening_amend_modelled(&unattached, amend, mode);
+    match (decision, strict) {
+        (OpeningAmendDecision::Allow, strict) | (_, strict @ OpeningAmendDecision::Refuse(_)) => {
+            strict
+        }
+        (decision, OpeningAmendDecision::Allow) => decision,
+        (OpeningAmendDecision::Cap(decision), OpeningAmendDecision::Cap(strict))
+            if strict.adjusted == decision.adjusted =>
+        {
+            let moved = |cap: &OpeningAmendCap| (cap.price - row.price).abs();
+            let is_tighter = match strict.adjusted {
+                AmendAdjusted::Size => strict.native_size < decision.native_size,
+                AmendAdjusted::Price => moved(&strict) < moved(&decision),
+            };
+            OpeningAmendDecision::Cap(if is_tighter { strict } else { decision })
+        }
+        _ => refusal(
+            OpeningAmendRefusal::Risk(Refusal::ExceedsMaxLoss),
+            None,
+            None,
+        ),
+    }
+}
+
+fn decide_opening_amend_modelled(
     book: &Book,
     amend: &OpeningAmend,
     mode: AmendMode,
@@ -273,10 +356,17 @@ pub fn decide_opening_amend(
         filled,
         ..Order::clone(row)
     });
-    let stop_size = listed_size_of(book, &judged, &waiting_entry_stops(book), None);
+    let stops: Vec<_> = waiting_entry_stops(book)
+        .into_iter()
+        .filter(|stop| is_waiting_entry_leg(stop, std::slice::from_ref(row)))
+        .collect();
+    let stop_size = listed_size_of(book, &judged, &stops, None);
+    // once part has filled, size 0 is the whole position's only where the exchange marks it so or the host knows it
+    let is_whole = stop_size == Some(f64::INFINITY)
+        && (amend.stop_follows_part_fill || stops.iter().all(|stop| stop.close == Some(true)));
     if to_native_size > from_size
         && (is_partly_stopped(stop_size, to_native_size)
-            || (stop_size.is_some_and(|size| size < f64::INFINITY) && row.filled > 0.0))
+            || (stop_size.is_some() && row.filled > 0.0 && !is_whole))
     {
         return refusal(
             OpeningAmendRefusal::Amend(OpeningAmendOrderRefusal::StopCoversLess),
