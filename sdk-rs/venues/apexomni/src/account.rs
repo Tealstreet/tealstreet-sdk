@@ -293,6 +293,11 @@ impl Account {
             .get(id)
             .is_some_and(|progress| now - progress.at < crate::trading::POSITION_LAG_MS)
     }
+    /// An orders read asked for from now on shows what was sent before.
+    pub(crate) fn mark_orders(&mut self) -> u64 {
+        self.revision += 1;
+        self.revision
+    }
     pub(crate) fn leg_clients(&self, entry: &str) -> [Option<String>; 2] {
         self.leg_clients.get(entry).cloned().unwrap_or_default()
     }
@@ -1214,7 +1219,7 @@ impl ApexOmni {
                     unproven.extend(refused);
                     cx.orders_reconciled_except(&unproven, read_epoch);
                 }
-                if self.account.reconcile_owed {
+                if self.account.reconcile_owed || self.trading.outruns(revision) {
                     self.heal_orders(cx);
                 }
             }
@@ -1498,6 +1503,11 @@ impl ApexOmni {
         revision: u64,
         mut read: OrdersRead,
     ) -> Option<Vec<String>> {
+        if read.unproven.is_empty() {
+            for text in self.trading.settle_removal(revision, &rows) {
+                cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
+            }
+        }
         let versions = &self.account.order_versions;
         let newer = |id: &str| versions.get(base_id(id)).is_some_and(|v| *v > revision);
         // ApeX still lists an order this client holds as ended or changed since, so the list

@@ -61,12 +61,25 @@ pub(super) struct Edit {
     pub(super) covered: bool,
     /// What filled during the edit, when that filled the order whole.
     pub(super) rest: f64,
+    /// All that is known to have filled, and what the last positions read shows for its side.
+    pub(super) filled: f64,
+    pub(super) held: Option<f64>,
+    /// ApeX's own legs that still have the price from before the edit.
+    pub(super) differs: Vec<(OrderType, f64)>,
     pub(super) looks: u32,
     pub(super) retried: bool,
     /// When the reads of the present step began.
     pub(super) since: Option<f64>,
     /// ApeX refused the cancel: the order is read once before this is told.
     pub(super) refused: Option<VenueError>,
+}
+
+/// An order whose separate leg is being removed: an orders read asked for later than `mark`
+/// settles it when the removal's own answer never came.
+pub(super) struct Removing {
+    entry: String,
+    whole: bool,
+    mark: u64,
 }
 
 impl Separate {
@@ -103,7 +116,21 @@ impl Separate {
     }
     fn left_text(&self) -> String {
         format!(
-            "Your {} order has filled. A separate {} at {} for {} is still open. Check whether you still need it.",
+            "Your {} order has filled. A separate {} at {} for {} is still open. You can cancel it if you don’t need it.",
+            self.symbol,
+            what(self.kind),
+            num::format(self.trigger),
+            self.part()
+        )
+    }
+    pub(super) fn removal_text(&self, whole: bool) -> String {
+        let ended = if whole {
+            "has filled"
+        } else {
+            "was not changed"
+        };
+        format!(
+            "Your {} order {ended}. Removing the separate {} at {} for {} wasn’t confirmed, so it may still be open. Check your open orders.",
             self.symbol,
             what(self.kind),
             num::format(self.trigger),
@@ -118,6 +145,15 @@ pub(super) fn too_small_text(market: &Market, part: f64) -> String {
         num::format(part),
         market.base,
         market.symbol
+    )
+}
+
+/// Nothing could be sent for what filled after the cancel.
+fn unplaced_text(edit: &Edit, part: f64, reason: &str) -> String {
+    let symbol = edit.order.as_ref().map_or("", |order| &order.symbol);
+    format!(
+        "Your {symbol} order was cancelled and not replaced: {} filled in the meantime and has no stop or take profit ({reason})",
+        num::format(part)
     )
 }
 
@@ -146,19 +182,75 @@ impl Trading {
     pub(super) fn forget(&mut self, client: &str) {
         self.separate.retain(|k| k.leg.client != client);
     }
-    /// Recorded before it is sent: an answer may be lost.
-    pub(super) fn record(&mut self, leg: &Separate, now: f64) {
-        if self.kept_mut(&leg.client).is_none() {
-            if self.separate.len() >= KEPT {
-                self.separate.pop_front();
-            }
-            self.separate.push_back(Kept {
-                leg: leg.clone(),
-                id: None,
-                known: Known::Maybe,
-                sent_at: now,
+    /// Recorded before it is sent: an answer may be lost. A full list drops a leg whose state is
+    /// known first; one never confirmed goes only when there is no other, and its text is returned.
+    pub(super) fn record(&mut self, leg: &Separate, now: f64) -> Option<String> {
+        if self.kept_mut(&leg.client).is_some() {
+            return None;
+        }
+        let mut lost = None;
+        if self.separate.len() >= KEPT {
+            let find = |known| self.separate.iter().position(|k| k.known == known);
+            let at = find(Known::Fired).or_else(|| find(Known::Resting));
+            let gone = self.separate.remove(at.unwrap_or(0));
+            lost = gone.filter(|k| k.known == Known::Maybe).map(|k| {
+                format!(
+                    "A separate {} for {} of your {} order was never confirmed and may still be open. Check your open orders.",
+                    what(k.leg.kind),
+                    k.leg.part(),
+                    k.leg.symbol
+                )
             });
         }
+        self.separate.push_back(Kept {
+            leg: leg.clone(),
+            id: None,
+            known: Known::Maybe,
+            sent_at: now,
+        });
+        lost
+    }
+    /// Before a leg's removal is sent.
+    pub(super) fn removing(&mut self, client: &str, whole: bool, mark: u64) -> Option<String> {
+        let leg = self.kept_mut(client)?.leg.clone();
+        let text = leg.removal_text(whole);
+        self.removal = Some(Removing {
+            entry: leg.entry,
+            whole,
+            mark,
+        });
+        Some(text)
+    }
+    /// Whether a removal without an answer was sent after this orders read was asked for.
+    pub(crate) fn outruns(&self, revision: u64) -> bool {
+        self.removal.as_ref().is_some_and(|r| revision < r.mark)
+    }
+    /// A clean list of every order, asked for after a removal whose answer never came: a leg it
+    /// lacks is gone. Returns what stays beside a whole fill.
+    pub(crate) fn settle_removal(&mut self, revision: u64, listed: &[Order]) -> Vec<String> {
+        let due = |r: &Removing| revision >= r.mark && !self.is_editing(&r.entry);
+        if !self.removal.as_ref().is_some_and(due) {
+            return vec![];
+        }
+        let Some(Removing { entry, whole, .. }) = self.removal.take() else {
+            return vec![];
+        };
+        self.separate.retain_mut(|k| {
+            let Some(id) = k.id.as_ref().filter(|_| k.leg.entry == entry) else {
+                return true;
+            };
+            k.known = Known::Resting;
+            listed.iter().any(|row| row.id == *id)
+        });
+        if whole {
+            self.left_after_fill(&entry)
+        } else {
+            vec![]
+        }
+    }
+    fn is_editing(&self, entry: &str) -> bool {
+        let mut active = self.active.iter();
+        active.any(|job| job.edit.entry == entry)
     }
     pub(super) fn native_id(&self, client: &str) -> Option<String> {
         let mut kept = self.separate.iter();
@@ -174,13 +266,13 @@ impl Trading {
             .iter()
             .filter(move |k| k.leg.entry == entry && k.known == Known::Resting)
     }
-    /// What an edit that changed nothing leaves, stop first: one sentence for each kind.
+    /// What an edit that changed nothing leaves, stop first: one sentence for each kind, over all
+    /// its legs.
     pub(super) fn stays_texts(&self, entry: &str) -> Vec<String> {
         [OrderType::StopLoss, OrderType::TakeProfit]
             .into_iter()
             .filter_map(|kind| {
-                let mut rests = self.resting(entry).map(|k| &k.leg);
-                let leg = rests.find(|leg| leg.kind == kind)?;
+                let leg = self.sum_of(entry, |leg| leg.kind == kind)?;
                 Some(format!(
                     "Your {} order was not changed. A separate {} for the {} already filled was placed and stays.",
                     leg.symbol,
@@ -189,6 +281,14 @@ impl Trading {
                 ))
             })
             .collect()
+    }
+    /// The entry's resting legs that `of` accepts, as one.
+    fn sum_of(&self, entry: &str, of: impl Fn(&Separate) -> bool) -> Option<Separate> {
+        let legs = self.resting(entry).map(|k| &k.leg).filter(|leg| of(leg));
+        legs.cloned().reduce(|mut sum, leg| {
+            sum.amount = crate::account::subtract(sum.amount, -leg.amount);
+            sum
+        })
     }
     /// One sentence for each kind and price that still rests.
     fn left_texts(&self, entry: &str) -> Vec<String> {
@@ -204,8 +304,7 @@ impl Trading {
     }
     /// Told once, when an order fills whole outside an edit: only a command may cancel here.
     pub(crate) fn left_after_fill(&mut self, entry: &str) -> Vec<String> {
-        let editing = |job: &Job| job.edit.entry == entry;
-        if self.active.as_ref().is_some_and(editing) {
+        if self.is_editing(entry) {
             return vec![];
         }
         let texts = self.left_texts(entry);
@@ -231,21 +330,6 @@ impl ApexOmni {
         if parent.filled < market.limits.amount.min {
             return Err(format!(
                 "Your {symbol} order was not changed: the {part} already filled is too small for its own stop."
-            ));
-        }
-        let opens = if parent.side == OrderSide::Buy {
-            PositionSide::Long
-        } else {
-            PositionSide::Short
-        };
-        let mut positions = cx.store.positions().iter();
-        let held =
-            positions.any(|p| p.symbol == parent.symbol && p.side == opens && p.contracts > 0.0);
-        // A position row can arrive after the fill's. ApeX takes a reduce-only stop with no
-        // position, so it would not say that the part is gone.
-        if !held && !self.account.changed_lately(&parent.id, cx.now) {
-            return Err(format!(
-                "Your {symbol} order was not changed: no position is showing for the {part} already filled. Check your positions before trying again."
             ));
         }
         for opts in self.separate_opts(market, order, parent.filled) {
@@ -297,20 +381,28 @@ impl ApexOmni {
         {
             let steps = match job.steps.pop_front() {
                 Some(Step::Look(client)) => self.look_step(&client).into_iter().collect(),
+                Some(step @ (Step::Cover(..) | Step::CoverRest(_))) if job.edit.held.is_none() => {
+                    if matches!(step, Step::CoverRest(_)) && job.edit.rest <= 0.0 {
+                        vec![]
+                    } else {
+                        let request = sign::Request::get("/v3/account", vec![]);
+                        let read = Step::Write(request, Accepted::Held, vec![], vec![]);
+                        vec![read, step]
+                    }
+                }
                 Some(Step::Cover(part, phase)) => {
                     let steps = self.cover_steps(cx, &job.edit, part, phase, None);
-                    steps.map_err(|reason| match (&job.edit.order, phase) {
-                        (Some(order), Phase::Late) => format!(
-                            "Your {} order was cancelled and not replaced: {} filled in the meantime and has no stop or take profit ({reason})",
-                            order.symbol,
-                            num::format(part)
-                        ),
+                    job.edit.held = None;
+                    steps.map_err(|reason| match phase {
+                        Phase::Late => unplaced_text(&job.edit, part, &reason),
                         _ => reason,
                     })?
                 }
                 Some(Step::CoverRest(kind)) => {
                     let (rest, phase) = (job.edit.rest, Phase::Whole);
-                    self.cover_steps(cx, &job.edit, rest, phase, Some(kind))?
+                    let steps = self.cover_steps(cx, &job.edit, rest, phase, Some(kind));
+                    job.edit.held = None;
+                    steps?
                 }
                 Some(Step::DropOld) => self.drop_steps(&job.edit, |leg, price| {
                     price.is_some_and(|(trigger, reference)| {
@@ -417,21 +509,28 @@ impl ApexOmni {
                 .find(|(kind, ..)| *kind == opts.kind)
                 .and_then(|(_, _, reference)| reference);
             let stands = self.trading.separate.iter().filter(|kept| {
-                phase == Phase::BeforeCancel
-                    && kept.leg.entry == edit.entry
+                kept.leg.entry == edit.entry
                     && kept.leg.kind == opts.kind
                     && kept.leg.trigger == trigger
                     && kept.leg.reference == reference
             });
             let standing = stands.fold(0.0, |sum, kept| sum + kept.leg.amount);
-            opts.amount = num::adjust(
-                crate::account::subtract(part, standing),
-                market.precision.amount,
-            );
+            // Never more than the position holds: the trader may have closed some of the part.
+            let left = crate::account::subtract(edit.held.unwrap_or(0.0), standing);
+            let missing = match phase {
+                Phase::BeforeCancel => crate::account::subtract(part, standing),
+                _ => part,
+            };
+            opts.amount = num::adjust(missing.min(left), market.precision.amount);
             if opts.amount <= 0.0 {
                 continue;
             }
             validate(std::slice::from_ref(&opts), cx)?;
+            // Its client id names the order it belongs to, where ApeX's own ids name the account.
+            if lots(&opts, market)?.len() == 1 {
+                let id = generated_id(cx, &edit.entry, cx.now, &mut issued)?;
+                opts.client_order_id = Some(id);
+            }
             // The market type, as the legs ApeX makes of a whole fill: it fills through a gap.
             let writes = self.prepare_order(cx, &opts, &mut issued, true)?;
             for (step, amount) in writes.into_iter().zip(lots(&opts, market)?) {
@@ -533,6 +632,9 @@ impl ApexOmni {
             .filter(|response| (200..300).contains(&response.status))
             .map(|response| response.body);
         let data = response.is_some();
+        if matches!(delivery.accepted, Accepted::Held) {
+            return self.held_response(cx, delivery, body, data);
+        }
         if let Accepted::LookAll(client) = &delivery.accepted {
             let client = client.clone();
             return self.look_all_response(cx, delivery, &client, body, data);
@@ -588,11 +690,20 @@ impl ApexOmni {
             }
             (Accepted::Own(kind), Some("rests" | "fired")) => {
                 let job = self.trading.active.as_ref().expect("an active amend");
-                let whole = row.is_some_and(|row| row.size == Some(job.edit.total));
-                let steps = if whole {
-                    self.drop_steps(&job.edit, |leg, _| leg.kind == kind)
-                } else {
-                    vec![Step::CoverRest(kind)]
+                let row = row.filter(|row| row.size == Some(job.edit.total));
+                let own = row.and_then(|row| row.trigger_price);
+                let edited = self.edited_price(cx, &job.edit, kind);
+                let steps = match own {
+                    Some(own) if edited == Some(own) => {
+                        self.drop_steps(&job.edit, |leg, _| leg.kind == kind)
+                    }
+                    // ApeX's own leg has the price from before the edit: both stay.
+                    Some(own) => {
+                        let job = self.trading.active.as_mut().expect("an active amend");
+                        job.edit.differs.push((kind, own));
+                        vec![]
+                    }
+                    None => vec![Step::CoverRest(kind)],
                 };
                 let job = self.trading.active.as_mut().expect("an active amend");
                 steps
@@ -610,6 +721,98 @@ impl ApexOmni {
                 None => self.separate_unproven(cx, &delivery, data),
             },
         }
+    }
+
+    fn edited_price(&self, cx: &Cx<'_, Pending>, edit: &Edit, kind: OrderType) -> Option<f64> {
+        let order = edit.order.as_ref()?;
+        let tick = cx.store.market(&order.symbol)?.precision.price;
+        let mut legs = legs(order).into_iter();
+        let (_, price, _) = legs.find(|(other, ..)| *other == kind)?;
+        Some(num::adjust(price?, tick))
+    }
+
+    /// The positions, asked for by this edit: how much of the filled part is still held.
+    fn held_response(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        delivery: Request,
+        body: Option<&str>,
+        data: bool,
+    ) {
+        let edit = &self.trading.active.as_ref().expect("an active amend").edit;
+        let (entry, filled) = (edit.entry.clone(), edit.filled);
+        let Some(order) = edit.order.clone() else {
+            return;
+        };
+        let side = if order.side == OrderSide::Buy {
+            "LONG"
+        } else {
+            "SHORT"
+        };
+        let market = cx.store.market(&order.symbol).map(|m| m.id.clone());
+        let held = body.and_then(|body| held_of(body, &market?, side));
+        // A list may lag a fill the stream has just told.
+        let behind =
+            held.is_some_and(|held| held < filled) && self.account.changed_lately(&entry, cx.now);
+        if held.is_none() || behind {
+            if let Some(step) = self.again(cx.now, &delivery, held.is_none()) {
+                return self.read_next(cx, &delivery, step, false);
+            }
+            return self.held_unread(cx, &delivery, &order, data);
+        }
+        if let Some(job) = self.trading.active.as_mut() {
+            job.edit.held = held;
+        }
+        self.continue_amend(cx, &delivery);
+    }
+
+    /// Before the cancel nothing was sent. After it, the stream's position is the next best.
+    fn held_unread(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        delivery: &Request,
+        order: &PlaceOrderOpts,
+        data: bool,
+    ) {
+        let opens = if order.side == OrderSide::Buy {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        let shown = cx.store.positions().iter();
+        let shown = shown
+            .filter(|p| p.symbol == order.symbol && p.side == opens)
+            .fold(0.0, |sum, p| sum + p.contracts);
+        let cancelled = self.trading.amendment.is_none();
+        let job = self.trading.active.as_mut().expect("an active amend");
+        if cancelled && data && shown > 0.0 {
+            job.edit.held = Some(shown);
+            return self.continue_amend(cx, delivery);
+        }
+        let symbol = &order.symbol;
+        let text = if !cancelled {
+            format!(
+                "Your {symbol} order was not changed because your positions couldn’t be read. Try again."
+            )
+        } else if job.filled_whole {
+            format!(
+                "Your {symbol} order has filled, but its stop and take profit weren’t confirmed. Check your open orders."
+            )
+        } else {
+            let part = match job.steps.front() {
+                Some(Step::Cover(part, _)) => *part,
+                _ => job.edit.rest,
+            };
+            unplaced_text(&job.edit, part, "your positions couldn’t be read")
+        };
+        self.trading.waiting = false;
+        self.trading.amendment = None;
+        if data {
+            let _ = cx.finish_plan_call(&delivery.plan, &delivery.slot, &delivery.context);
+        }
+        let mut error = VenueError::new(text);
+        error.presents = true;
+        let _ = cx.fail_plan(&delivery.plan, error);
     }
 
     fn know(&mut self, client: &str, id: &str, fired: bool) {
@@ -677,6 +880,9 @@ impl ApexOmni {
         let entry = job.replaces.as_ref();
         let symbol = entry.map_or(String::new(), |(symbol, ..)| symbol.clone());
         let text = match self.trading.kept_mut(&client) {
+            Some(kept) if matches!(delivery.accepted, Accepted::ConfirmDrop(_)) => {
+                kept.leg.removal_text(settling)
+            }
             Some(kept) => kept.leg.unconfirmed_text(),
             None => format!(
                 "Your {symbol} order has filled, but its stop and take profit weren’t confirmed. Check your open orders."
@@ -701,22 +907,57 @@ impl ApexOmni {
         let _ = cx.fail_plan(&delivery.plan, error);
     }
 
-    /// The order filled whole during its edit: what still stands beside ApeX's own legs.
-    pub(super) fn tell_left(&mut self, cx: &mut Cx<'_, Pending>) {
-        let Some(job) = self.trading.active.as_ref() else {
-            return;
-        };
-        let (texts, entry) = (
-            self.trading.left_texts(&job.edit.entry),
-            job.edit.entry.clone(),
-        );
-        if !job.ids.is_empty() || texts.is_empty() || !job.filled_whole {
-            return;
+    /// The order filled whole during its edit: what still stands beside ApeX's own legs is told.
+    /// Returns the words of an edit that came too late to move ApeX's own.
+    pub(super) fn tell_left(&mut self, cx: &mut Cx<'_, Pending>) -> Option<String> {
+        let job = self.trading.active.as_ref()?;
+        if !job.ids.is_empty() || !job.filled_whole {
+            return None;
         }
+        let entry = job.edit.entry.clone();
+        let symbol = job.replaces.as_ref()?.0.clone();
+        let mut late = Vec::new();
+        for (kind, own) in &job.edit.differs {
+            let (what, own) = (what(*kind), num::format(*own));
+            let ours = self.trading.sum_of(&entry, |leg| leg.kind == *kind);
+            let too = ours.map_or(".".to_owned(), |leg| {
+                let (at, part) = (num::format(leg.trigger), leg.part());
+                format!(", and a separate {what} at {at} for {part} is there too.")
+            });
+            late.push(format!(
+                "Your {symbol} order filled completely before the change. ApeX’s {what} at {own} is still there{too}"
+            ));
+        }
+        let differs: Vec<_> = job.edit.differs.iter().map(|(kind, _)| *kind).collect();
+        let kept = &mut self.trading.separate;
+        kept.retain(|k| k.leg.entry != entry || !differs.contains(&k.leg.kind));
+        let mut texts = self.trading.left_texts(&entry);
+        self.trading.separate.retain(|k| k.leg.entry != entry);
+        let error = (!late.is_empty()).then(|| late.remove(0));
+        texts.extend(late);
         for text in texts {
             cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
         }
-        self.trading.separate.retain(|k| k.leg.entry != entry);
+        error
+    }
+
+    /// No answer came to a removal: the next list of every order settles it.
+    pub(super) fn drop_unknown(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        delivery: &Request,
+        client: &str,
+        mut error: VenueError,
+    ) -> Result<(), safe_cex_engine::request_context::Error> {
+        let whole = self.trading.active.as_ref().is_some_and(|j| j.filled_whole);
+        if let Some(kept) = self.trading.kept_mut(client) {
+            kept.known = Known::Maybe;
+            error.message = kept.leg.removal_text(whole);
+        }
+        error.presents = true;
+        self.emit_native_unknown(cx, delivery, &error, false);
+        self.heal_orders(cx);
+        cx.fail_plan(&delivery.plan, error)
     }
 
     /// A separate leg's placement failed: nothing is sent after it.
@@ -748,5 +989,65 @@ impl ApexOmni {
             self.emit_native_unknown(cx, delivery, &error, false);
         }
         cx.fail_plan(&delivery.plan, error)
+    }
+}
+
+/// What `/v3/account` holds on one side of a market. `None` unless every row can be read.
+fn held_of(body: &str, market: &str, side: &str) -> Option<f64> {
+    use crate::private_wire::{Envelope, Metadata, PositionRow};
+    let envelope = serde_json::from_str::<Envelope<'_>>(body).ok()?;
+    let account = serde_json::from_str::<Metadata<'_>>(envelope.data.get()).ok()?;
+    let rows = serde_json::from_str::<Vec<PositionRow<'_>>>(account.positions.get()).ok()?;
+    let mut held = 0.0;
+    for row in rows {
+        let size = row
+            .size
+            .filter(|size| *size >= 0.0 && !row.symbol.is_empty())?;
+        if !matches!(row.side.as_ref(), "LONG" | "SHORT") {
+            return None;
+        }
+        if row.symbol == market && row.side == side {
+            held += size;
+        }
+    }
+    Some(held)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leg(client: usize) -> Separate {
+        Separate {
+            entry: "entry".into(),
+            symbol: "BTCUSDT".into(),
+            base: "BTC".into(),
+            kind: OrderType::StopLoss,
+            trigger: 50000.0,
+            reference: None,
+            amount: 1.0,
+            phase: Phase::BeforeCancel,
+            client: client.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_full_record_drops_a_known_leg_first_and_warns_when_none_is() {
+        let mut trading = Trading::default();
+        for client in 0..KEPT {
+            assert!(trading.record(&leg(client), 0.0).is_none());
+        }
+        trading.kept_mut("5").unwrap().known = Known::Resting;
+        trading.kept_mut("9").unwrap().known = Known::Fired;
+        assert!(trading.record(&leg(100), 0.0).is_none());
+        assert!(trading.kept_mut("9").is_none());
+        assert!(trading.record(&leg(101), 0.0).is_none());
+        assert!(trading.kept_mut("5").is_none());
+        let lost = trading.record(&leg(102), 0.0).expect("a warning");
+        assert!(
+            lost.starts_with("A separate stop for 1 BTC of your BTCUSDT order was never confirmed")
+        );
+        assert!(trading.kept_mut("0").is_none());
+        assert_eq!(trading.separate.len(), KEPT);
     }
 }
