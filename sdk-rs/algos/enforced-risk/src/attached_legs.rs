@@ -46,6 +46,52 @@ pub fn attached_leg_entry(order: &Order, orders: &[Rc<Order>]) -> Option<Rc<Orde
     same_size.then(|| Rc::clone(entry))
 }
 
+/// TS: isWaitingEntryLeg. The stop or take profit of an entry still waiting in `orders`, or whose cancel is unanswered:
+/// it closes only what that entry fills, so it is never the open position's own. KuCoin and Bitunix name the entry only
+/// in the leg's id. A child row that is not reduce-only may guard a partly filled entry, unless it is the SDK's copy of
+/// the entry's own fields.
+pub fn is_waiting_entry_leg(order: &Order, orders: &[Rc<Order>]) -> bool {
+    if !LEG_TYPES.contains(&order.order_type) {
+        return false;
+    }
+    let entry_id = if is_child_row(order) {
+        order.parent_id.as_deref()
+    } else {
+        order
+            .id
+            .rsplit_once("__")
+            .map(|(id, _)| id)
+            .filter(|id| !id.is_empty())
+    };
+    let Some(entry_id) = entry_id else {
+        return false;
+    };
+    let entry_copy = matches!(
+        order.id.strip_prefix(entry_id),
+        Some("__stop_loss" | "__take_profit")
+    );
+    if !order.reduce_only && !entry_copy {
+        return false;
+    }
+    orders
+        .iter()
+        .find(|row| row.id == entry_id)
+        .is_some_and(|entry| {
+            !is_child_row(entry)
+                && matches!(
+                    entry.status,
+                    OrderStatus::Open
+                        | OrderStatus::Creating
+                        | OrderStatus::Updating
+                        | OrderStatus::Canceling
+                )
+                && entry.symbol == order.symbol
+                && entry.side != order.side
+                && !entry.reduce_only
+                && entry.close != Some(true)
+        })
+}
+
 /// TS: isWorkingOpeningRow. The core's working opening order, never an entry's attached leg.
 /// `leg_of` is the book's hedge-leg reader, for a host walking the book as the core does.
 pub fn is_working_opening_row(

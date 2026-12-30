@@ -633,6 +633,9 @@ entries } }` names every entry the trader can cancel (working rows and
   (`noPrice`); the reducing part itself still always goes through in cap mode
   (R3). Accepted limitation: one-way: resting entries never earn closing
   credit, so an entry that would in fact close can cap or refuse an opening.
+- **A waiting entry's own stop is never the position's** (`isWaitingEntryLeg`, TEAL-1404). BloFin, Bitrue, KuCoin,
+  Bitunix and Phemex list it as a stop row of its own. The walk and `exactVenueWorlds` skip it, except in an edit of
+  that stop itself, which could not be judged without it. The crate's `is_waiting_entry_leg` is the same rule.
 - **Hedge mode: a working row's leg comes from the host's `legOf`** (TEAL-487).
   A Binance hedge closer (a sell on the long leg) is not reduce-only, so
   without it a long's take profit reads as a short entry and over-refuses

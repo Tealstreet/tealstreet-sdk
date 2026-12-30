@@ -44,6 +44,7 @@ export const attachedStopLegOf = <T extends Order>(entry: Order, orders: readonl
   orders.find((row) => row.type === OrderType.StopLoss && attachedLegEntry(row, orders)?.id === entry.id);
 
 const RESTING_ENTRY_STATUSES = new Set<string>([OrderStatus.Open, OrderStatus.Creating, OrderStatus.Updating]);
+const WAITING_ENTRY_STATUSES = new Set<string>([...RESTING_ENTRY_STATUSES, OrderStatus.Canceling]);
 
 /** Bitunix (`<entry>__sl`) and KuCoin (`<entry>__stop_loss`) name a leg's entry only in the leg's id. */
 const entryIdOf = (order: Order): string | undefined => {
@@ -52,13 +53,7 @@ const entryIdOf = (order: Order): string | undefined => {
   return end > 0 ? order.id.slice(0, end) : undefined;
 };
 
-/**
- * The stop or take profit of an entry still waiting in `orders`: it protects that entry, not the open position, so
- * replacing the position's stop must leave it (TEAL-1183). A venue's own child order that is not reduce-only may
- * already guard a partly filled entry, so only the SDK's copy of the entry's fields stays without that flag. The Rust
- * exec's `resting_entry_leg` follows this same rule.
- */
-export const isRestingEntryLeg = (order: Order, orders: readonly Order[]): boolean => {
+const isLegOfEntry = (order: Order, orders: readonly Order[], statuses: ReadonlySet<string>): boolean => {
   if (!LEG_TYPES.has(order.type)) return false;
   const entryId = entryIdOf(order);
   if (entryId === undefined) return false;
@@ -68,13 +63,26 @@ export const isRestingEntryLeg = (order: Order, orders: readonly Order[]): boole
   return (
     entry !== undefined &&
     !isChildRow(entry) &&
-    RESTING_ENTRY_STATUSES.has(entry.status) &&
+    statuses.has(entry.status) &&
     entry.symbol === order.symbol &&
     entry.side !== order.side &&
     !entry.reduceOnly &&
     entry.close !== true
   );
 };
+
+/**
+ * The stop or take profit of an entry still waiting in `orders`: it protects that entry, not the open position, so
+ * replacing the position's stop must leave it (TEAL-1183). A venue's own child order that is not reduce-only may
+ * already guard a partly filled entry, so only the SDK's copy of the entry's fields stays without that flag. The Rust
+ * exec's `resting_entry_leg` follows this same rule.
+ */
+export const isRestingEntryLeg = (order: Order, orders: readonly Order[]): boolean =>
+  isLegOfEntry(order, orders, RESTING_ENTRY_STATUSES);
+
+/** The same, and of an entry whose cancel is unanswered too: it may still fill. Never the open position's own stop. */
+export const isWaitingEntryLeg = (order: Order, orders: readonly Order[]): boolean =>
+  isLegOfEntry(order, orders, WAITING_ENTRY_STATUSES);
 
 /** The position an order of `closeSide` closes: its own field names it, and a reduce-only or close order has no other. */
 const closesThatSide = (order: Order, closeSide: `${OrderSide}`): boolean | undefined => {

@@ -12,6 +12,7 @@ use super::exposure::{
     taker_fee_of, valid_or_undefined, valid_price, valid_size,
 };
 use super::{EPSILON, LOSS_EPSILON, SidePosition, StopOverride};
+use crate::attached_legs::is_waiting_entry_leg;
 use crate::currency::{pnl_in_risk_currency, position_value_in_risk_currency};
 use crate::settings::EnforcedPolicy;
 use crate::types::{Book, Leg, OrderStopScope, OrderType, PositionSide, StopSize};
@@ -868,6 +869,10 @@ pub(crate) fn exact_venue_worlds(
             continue;
         }
         let own = stop_override.filter(|own| own.order_id == order.id);
+        // as in the walk (TEAL-1404)
+        if own.is_none() && is_waiting_entry_leg(order, &book.orders) {
+            continue;
+        }
         let full = match own.and_then(|own| own.native_size) {
             None => order.close == Some(true) || order.amount == 0.0,
             Some(size) => size == StopSize::Whole,

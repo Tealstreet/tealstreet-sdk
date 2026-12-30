@@ -21,6 +21,7 @@ use super::{
     SidePosition, TradeModel, WalkEntry, WalkItem, WalkRole, WalkStop, WalkedLeg,
     js_comparator_order,
 };
+use crate::attached_legs::is_waiting_entry_leg;
 use crate::currency::{RiskCurrencyContext, pnl_in_risk_currency, position_value_in_risk_currency};
 use crate::settings::EnforcedPolicy;
 use crate::types::{
@@ -1820,6 +1821,10 @@ pub(crate) fn walk_trade(
             .stop_override
             .as_ref()
             .filter(|stop_override| stop_override.order_id == order.id);
+        // it closes only what its entry fills, so it is that entry's, not the position's (TEAL-1404)
+        if stop_override.is_none() && is_waiting_entry_leg(order, &book.orders) {
+            continue;
+        }
         let overridden_size = stop_override.and_then(|stop_override| stop_override.native_size);
         let full = match overridden_size {
             None => order.close == Some(true) || order.amount == 0.0,

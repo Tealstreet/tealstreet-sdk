@@ -3,7 +3,7 @@ import type { Order } from '@tealstreet/safe-cex/src/types';
 import { describe, expect, it } from 'vitest';
 
 import { OrderSide, OrderStatus, OrderStopScope, OrderType } from '@tealstreet/safe-cex/src/types';
-import { attachedLegEntry, attachedStopLegOf, isAttachedOrder, isRestingEntryLeg } from './attachedLegs';
+import { attachedLegEntry, attachedStopLegOf, isAttachedOrder, isRestingEntryLeg, isWaitingEntryLeg } from './attachedLegs';
 
 const order = (overrides: Partial<Order>): Order =>
   ({
@@ -83,6 +83,13 @@ describe('isRestingEntryLeg', () => {
     ['the parent is itself a child', { parentId: 'group' }],
   ])('is false when %s', (_name, change) => {
     expect(isRestingEntryLeg(leg, [{ ...entry, ...change }, leg])).toBe(false);
+  });
+
+  it('of an entry whose cancel is unanswered is told apart: it may still fill', () => {
+    const cancelling = { ...entry, status: OrderStatus.Canceling };
+    expect(isRestingEntryLeg(leg, [cancelling, leg])).toBe(false);
+    expect(isWaitingEntryLeg(leg, [cancelling, leg])).toBe(true);
+    expect(isWaitingEntryLeg(leg, [{ ...entry, status: OrderStatus.Closed }, leg])).toBe(false);
   });
 
   it('is false for a standalone stop and for a child order that could open a position', () => {

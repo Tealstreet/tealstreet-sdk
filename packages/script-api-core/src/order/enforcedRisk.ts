@@ -10,7 +10,7 @@ import { roundUpToMultiple } from '@tealstreet/math/src/roundUpToMultiple';
 import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { nativePositionSize } from '@tealstreet/safe-cex/src/utils/nativePositionSize';
 import { walkLossDirection } from '@tealstreet/safe-cex/src/utils/risk';
-import { isAttachedOrder } from './attachedLegs';
+import { isAttachedOrder, isWaitingEntryLeg } from './attachedLegs';
 import { riskMessage } from './enforcedRiskMessages';
 import { DEFAULT_MIN_STOP_DISTANCE_PCT, isValidMinStopDistancePct } from './enforcedRiskSettings';
 import { pnlInRiskCurrency, positionValueInRiskCurrency, quoteToRiskCurrency } from './riskCurrency';
@@ -1113,6 +1113,8 @@ const walkTrade = (
     // A trailing stop is full only by the same evidence as any stop: a sized one (Binance COIN-M
     // reports them with `close: false`) protects only its native size. The chart's walk still ends at it.
     const override = options.stopOverride?.orderId === order.id ? options.stopOverride : undefined;
+    // it closes only what its entry fills, so it is that entry's, not the position's (TEAL-1404)
+    if (override === undefined && isWaitingEntryLeg(order, book.orders)) continue;
     const overriddenSize = override?.nativeSize;
     const full = overriddenSize === undefined ? order.close === true || order.amount === 0 : overriddenSize === 'whole';
     if (!(order.reduceOnly || full) || !WORKING_STOP.has(order.status)) continue;
@@ -6066,6 +6068,7 @@ const exactVenueWorlds = (
     }
     if (order.type === OrderType.Limit || order.type === OrderType.Market) continue;
     const own = override?.orderId === order.id ? override : undefined;
+    if (own === undefined && isWaitingEntryLeg(order, book.orders)) continue; // as in the walk (TEAL-1404)
     const full =
       own?.nativeSize === undefined ? order.close === true || order.amount === 0 : own.nativeSize === 'whole';
     if (!(order.reduceOnly || full) || !WORKING_STOP.has(order.status)) continue;
