@@ -213,6 +213,56 @@ fn index_underlying_updates_every_matching_swap_and_xperp() {
     assert_eq!(e.store().ticker("BTCUSD").unwrap().index, 41000.0);
     assert_eq!(e.store().ticker("BTCUSD261225").unwrap().index, 41000.0);
 }
+/// TEAL-1400: a book size is OKX's own contract count on linear and inverse markets alike.
+#[test]
+fn book_sizes_are_plain_contracts_on_linear_and_inverse_markets() {
+    let (mut e, out) = catalog(Options {
+        eea: true,
+        ..Options::default()
+    });
+    let public = out
+        .iter()
+        .find_map(|a| match a {
+            Action::WsConnect { socket, url, .. } if url.ends_with("/public") => Some(*socket),
+            _ => None,
+        })
+        .unwrap();
+    e.handle(5.0, Event::WsOpened { socket: public });
+    prepared(&mut e, 5.0);
+    for (id, symbol) in [
+        ("BTC-USDT-SWAP", "BTCUSDT"),
+        ("BTC-USDT-261225", "BTCUSDT261225"),
+        ("BTC-USD-SWAP", "BTCUSD"),
+        ("BTC-USD-261225", "BTCUSD261225"),
+    ] {
+        e.handle(
+            5.0,
+            Event::Command(Command::SubscribeOrderBook {
+                symbol: symbol.into(),
+            }),
+        );
+        prepared(&mut e, 5.0);
+        let frame = |action: &str, sequence: &str, bids: &str| {
+            format!(
+                r#"{{"arg":{{"channel":"books","instId":"{id}"}},"action":"{action}","data":[{{{sequence},"bids":[["39999","{bids}","0","1"]],"asks":[["40001","7","0","1"]]}}]}}"#
+            )
+        };
+        ws(
+            &mut e,
+            public,
+            &frame("snapshot", r#""seqId":1,"prevSeqId":-1"#, "542.05"),
+        );
+        let book = e.book(symbol).unwrap();
+        assert_eq!(book.bids(), [(39999.0, 542.05)], "{symbol}");
+        assert_eq!(book.asks(), [(40001.0, 7.0)], "{symbol}");
+        ws(
+            &mut e,
+            public,
+            &frame("update", r#""seqId":2,"prevSeqId":1"#, "3.1"),
+        );
+        assert_eq!(e.book(symbol).unwrap().bids(), [(39999.0, 3.1)], "{symbol}");
+    }
+}
 /// TEAL-1397: OKX counts derivative volume in contracts. The seed and the stream both turn it
 /// into quote currency: linear at the last price, inverse at the contract value alone.
 #[test]

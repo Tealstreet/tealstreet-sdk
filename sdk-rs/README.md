@@ -342,6 +342,15 @@ positions and balances are still read whole. So is the list of symbols whose pri
 old (`Venue::stale_tickers`, TEAL-943): a price grows old without a write, so an unchanged
 row is never proof of a fresh one. `cargo run --release -p safe-cex-algos --example projection_profile` times it.
 
+## Order book sizes (TEAL-1400)
+
+A book level's `amount`, live or from `fetchOrderBook`, is the size the venue sent. It is in contracts
+wherever `Market.contractSize` is not 1, on linear and inverse markets alike, in dollars on Bybit inverse, which
+has no contract size, and in coins elsewhere and on Spot. An adapter must not multiply it by the contract size or
+the lot step. A reader that wants coins multiplies by `contractSize`, and on an inverse market also divides by the
+price. OKX, MEXC, Bitrue and Kraken futures used to scale first, so readers scaled twice. Tickers, candles, fills
+and positions keep their own units.
+
 ## Ticker reference seen-times across table replacement
 
 `Store::reference_seen_at` dates a symbol's last, mark and index price on the

@@ -1096,16 +1096,13 @@ impl Venue for Bitrue {
                 {
                     return;
                 }
-                let multiplier = cx.store.market(symbol).map_or(1.0, |m| m.precision.amount);
                 if let Some(state) = self.books.get_mut(symbol) {
-                    state.book.load_sorted(
-                        BookSide::Bids,
-                        buys.iter().map(|r| (r[0].0, r[1].0 * multiplier)),
-                    );
-                    state.book.load_sorted(
-                        BookSide::Asks,
-                        asks.iter().map(|r| (r[0].0, r[1].0 * multiplier)),
-                    );
+                    state
+                        .book
+                        .load_sorted(BookSide::Bids, buys.iter().map(|r| (r[0].0, r[1].0)));
+                    state
+                        .book
+                        .load_sorted(BookSide::Asks, asks.iter().map(|r| (r[0].0, r[1].0)));
                     state.received = true;
                     if let Some(timer) = state.fallback.take() {
                         cx.clear_timer(timer);

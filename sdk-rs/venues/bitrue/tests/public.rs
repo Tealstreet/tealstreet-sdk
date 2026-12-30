@@ -143,14 +143,14 @@ fn snapshots_replace_and_clear_old_levels_without_truncation() {
         r#"{"channel":"market_e_btcusdt_simple_depth_step0","tick":{"buys":[[60000,1000],[59999,2000]],"asks":[[60001,3000]]}}"#,
     );
     let b = e.venue().book("E-BTC-USDT").unwrap();
-    assert_eq!(b.bids(), &[(60000.0, 1.0), (59999.0, 2.0)]);
+    assert_eq!(b.bids(), &[(60000.0, 1000.0), (59999.0, 2000.0)]);
     message(
         &mut e,
         socket,
         r#"{"channel":"market_e_btcusdt_simple_depth_step0","tick":{"buys":[[59998,500]],"asks":[]}}"#,
     );
     let b = e.venue().book("E-BTC-USDT").unwrap();
-    assert_eq!(b.bids(), &[(59998.0, 0.5)]);
+    assert_eq!(b.bids(), &[(59998.0, 500.0)]);
     assert!(b.asks().is_empty());
     assert_eq!(e.store().ticker("E-BTC-USDT").unwrap().ask, 0.0);
 }
@@ -175,7 +175,7 @@ fn invalid_snapshot_does_not_clear_last_good_book() {
     );
     assert_eq!(
         e.venue().book("E-BTC-USDT").unwrap().bids(),
-        &[(60000.0, 1.0)]
+        &[(60000.0, 1000.0)]
     );
 }
 #[test]
