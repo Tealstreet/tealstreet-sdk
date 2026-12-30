@@ -1083,7 +1083,6 @@ impl Venue for KucoinSpot {
         false
     }
     type Pending = Pending;
-    #[cfg(not(target_arch = "wasm32"))]
     fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
         match pending {
             Pending::Write(job) => Some(job.command),

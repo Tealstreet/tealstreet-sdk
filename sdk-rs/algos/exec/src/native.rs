@@ -43,6 +43,17 @@ pub enum CancelAllScope {
     /// Each symbol with an open order in the store, plus these (symbols a
     /// placement was attempted on, whose order the store may not show yet).
     Symbols(Vec<String>),
+    /// `Symbols`, where the host knows it does not name every one.
+    SomeSymbols(Vec<String>),
+}
+
+impl CancelAllScope {
+    fn placed(self) -> Vec<String> {
+        match self {
+            Self::Native => Vec::new(),
+            Self::Symbols(placed) | Self::SomeSymbols(placed) => placed,
+        }
+    }
 }
 pub type CancelAllScopes = Rc<dyn Fn() -> CancelAllScope>;
 

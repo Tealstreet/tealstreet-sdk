@@ -194,7 +194,8 @@ pub const MAX_PLACED_SYMBOLS: usize = 256;
 struct Placed {
     symbols: std::collections::BTreeSet<String>,
     markets: std::collections::HashSet<String>,
-    warned: bool,
+    /// `symbols` is full, and more were placed on.
+    overflowed: bool,
 }
 
 impl PlacedSymbols {
@@ -226,8 +227,8 @@ impl PlacedSymbols {
                 continue;
             }
             if placed.symbols.len() >= MAX_PLACED_SYMBOLS {
-                if !placed.warned {
-                    placed.warned = true;
+                if !placed.overflowed {
+                    placed.overflowed = true;
                     Log::warn("placed-symbol scopes full; later placements are not recorded");
                 }
                 continue;
@@ -247,6 +248,11 @@ impl PlacedSymbols {
 
     pub fn symbols(&self) -> Vec<String> {
         self.lock().symbols.iter().cloned().collect()
+    }
+
+    /// Whether more symbols were placed on than `symbols` names.
+    pub fn incomplete(&self) -> bool {
+        self.lock().overflowed
     }
 }
 
@@ -9163,7 +9169,9 @@ pub(crate) mod tests {
         ]}));
         placed.record_command(&json!({"op":"cancelSymbolOrders","symbol":"M1"}));
         assert_eq!(placed.symbols(), ["BTC-USDT-SWAP", "ETH-USDT-SWAP"]);
+        assert!(!placed.incomplete());
         placed.record(markets.iter().map(String::as_str));
+        assert!(placed.incomplete());
         assert_eq!(placed.symbols().len(), MAX_PLACED_SYMBOLS);
         placed.sync_markets(markets[..3].iter());
         assert!(

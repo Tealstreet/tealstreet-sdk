@@ -140,17 +140,34 @@ fn told(message: String) -> VenueError {
     }
 }
 
+/// The one rule for which edit places the new stop before the old one goes: a whole-position stop
+/// that stays one. Take profits were not proven to rest side by side.
+pub(crate) fn moves_whole_stop(order: &Order, target: OrderType, amount: Option<f64>) -> bool {
+    order.kind == OrderType::StopLoss
+        && target == OrderType::StopLoss
+        && order.amount == 0.
+        && amount.is_none_or(|amount| amount == 0.)
+}
+
 impl Hyperliquid {
+    /// The refusal for a stop edit that is not made in place, while another order is unconfirmed.
+    pub(super) fn cancels_stop_while_held(&self, cx: &Cx<'_, Pending>) -> Option<VenueError> {
+        let job = self.trading.active.as_ref()?;
+        let Some(Step::Cancel(orders)) = job.steps.front() else {
+            return None;
+        };
+        let old = orders
+            .first()
+            .filter(|_| job.protection.is_some() && !job.effective)?;
+        cx.stop_edit_held(&old.symbol, old.kind, true)
+    }
     /// Turns a proven whole stop's cancel-then-place into place-then-cancel, before either is sent.
     pub(super) fn place_stop_first(&mut self) {
         let Some(job) = self.trading.active.as_mut() else {
             return;
         };
-        let whole = job.amend_total.is_none_or(|total| total == 0.)
-            && job
-                .protection
-                .as_ref()
-                .is_some_and(|p| p.moves_whole_stop());
+        let whole =
+            (job.protection.as_ref()).is_some_and(|amend| amend.moves_whole_stop(job.amend_total));
         if !whole || job.effective || job.stop_move.is_some() {
             return;
         }

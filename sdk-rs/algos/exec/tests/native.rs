@@ -2285,3 +2285,46 @@ async fn a_full_close_from_any_surface_is_whole_only_where_the_account_allows_it
         })
         .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_nuke_reports_when_an_order_is_still_being_confirmed() {
+    use safe_cex_exec::native::CancelAllScope;
+    LocalSet::new()
+        .run_until(async {
+            for mode in ["orders", "algos"] {
+                let port = Rc::new(Port::default());
+                wait_market(&port);
+                let cx = AlgoCx::new(port.clone(), Scope::new());
+                let factory = ExecFactory::default().with_cancel_all(Rc::new(|| {
+                    CancelAllScope::SomeSymbols(vec!["ETHUSDT".into()])
+                }));
+                let nuke = factory.nuke(mode, &cx).unwrap();
+                let answers = port.clone();
+                let driver = async move {
+                    loop {
+                        settle_exec().await;
+                        for reply in answers.replies.borrow_mut().drain(..) {
+                            reply.send(Ok("null".into())).unwrap();
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                };
+                let result =
+                    tokio::select! { result = nuke => result, _ = driver => unreachable!() };
+                let said = match (mode, result) {
+                    ("orders", Err(error)) => {
+                        assert_eq!(error["outcome"], "unknown");
+                        error["message"].to_string()
+                    }
+                    ("algos", Ok(stopped)) => {
+                        assert_eq!(stopped["placedSymbols"], json!(["ETHUSDT"]));
+                        stopped["warning"].to_string()
+                    }
+                    (_, result) => panic!("{mode}: {result:?}"),
+                };
+                assert!(said.contains("may still be open"), "{said}");
+                cx.scope.dispose();
+            }
+        })
+        .await;
+}

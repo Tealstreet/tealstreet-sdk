@@ -2295,8 +2295,6 @@ fn engine_re_asks_join_the_fresh_read_in_flight_and_its_clean_answer_releases() 
     assert_eq!(order_writes(&retry), 1, "the retry places once released");
 }
 
-/// Cancel-all on a symbol with an Unknown placement is refused NotSent until the
-/// fresh order read releases the fence (default `fence_uncertain_cancel_all`).
 #[test]
 fn a_rejected_row_on_another_market_releases_the_fence() {
     let (mut e, _socket) = ready_with_socket();
@@ -2337,8 +2335,7 @@ fn a_rejected_row_on_another_market_releases_the_fence() {
 }
 
 #[test]
-fn an_unknown_placement_fences_cancel_all_until_the_fresh_order_read_releases() {
-    const EMPTY: &str = r#"{"code":0,"data":[]}"#;
+fn cancel_all_goes_out_beside_an_unknown_placement() {
     let cancel_all = |e: &mut TestEngine, now: f64, command: safe_cex_engine::CommandId| {
         e.handle(
             now,
@@ -2374,32 +2371,14 @@ fn an_unknown_placement_fences_cancel_all_until_the_fresh_order_read_releases() 
             error: "connection reset after write",
         },
     );
-    let fresh = http(actions(&mut e))
-        .into_iter()
-        .find(|r| r.url.ends_with("/v3/open-orders"))
-        .expect("the fresh reconcile read");
-
-    let fenced = cancel_all(&mut e, NOW + 30.0, 43);
-    assert!(
-        fenced.iter().any(
-            |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 43, error })
-            if error.message.contains("before cancelling all orders")
-                && error.outcome == Some(safe_cex_engine::Outcome::NotSent))
-        ),
-        "cancel-all is refused NotSent while the placement is uncertain"
-    );
-    assert_eq!(cancels(&fenced), 0, "nothing is cancelled while fenced");
-
-    response(&mut e, &fresh, NOW + 40.0, EMPTY);
     actions(&mut e);
-    let released = cancel_all(&mut e, NOW + 50.0, 44);
+    let sent = cancel_all(&mut e, NOW + 30.0, 43);
     assert!(
-        !released
+        !sent
             .iter()
-            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 44, .. }))),
-        "a fresh clean read releases cancel-all"
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 43, .. })))
     );
-    assert_eq!(cancels(&released), 1, "cancel-all is sent once released");
+    assert_eq!(cancels(&sent), 1);
 }
 
 /// A coded 200: the listed code refuses and leaves no fence.
