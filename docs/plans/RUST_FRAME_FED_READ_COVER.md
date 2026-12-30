@@ -239,7 +239,9 @@ wait, or the moment its answer was given up on.
   Where that cannot say, every engine of that exchange that may be the account's takes the coin,
   and it stays there for later ones until its 10 minutes are over. That is so:
   - without an id and a wallet, or when an account gets its first id;
-  - when two ids name one wallet, as after an account is removed and added again;
+  - when two ids name one wallet, or one API key where there is no wallet, as after an account is
+    removed and added again. Keys are compared in the page only, as salted marks, and are never
+    stored, so an account without a wallet that gets another id is not remembered after a reload;
   - on Hyperliquid, for two accounts without a vault that share an API wallet, since it has one
     owner, and when `applicationId` is the API wallet itself. A vault or sub-account is never taken
     for its leader or master;

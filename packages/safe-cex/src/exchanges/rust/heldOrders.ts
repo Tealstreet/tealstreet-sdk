@@ -1,3 +1,6 @@
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
+
 import { diagnosticConsole } from '../../utils/diagnosticRedaction';
 import { uuid } from '../../utils/uuid';
 import { browserStorage } from './restartState';
@@ -55,7 +58,7 @@ export type HeldOrdersAccount = {
   wallet?: string;
   /** `wallet` may be another name of an account that is also known by a different one. */
   unsure?: boolean;
-  /** The API wallet, where it alone decides whose orders these are. Compared in this page, never stored. */
+  /** `pageMark` of the API key or API wallet, where nothing public names the account for sure. Never stored. */
   signer?: string;
   /** On Hyperliquid, whether orders act for a vault or sub-account, which is never the API wallet's owner. */
   forVault?: boolean;
@@ -65,11 +68,16 @@ type Named = Pick<HeldOrdersAccount, 'wallet' | 'unsure' | 'signer' | 'forVault'
 
 const plain = (value?: string): string => value?.trim().toLowerCase() ?? '';
 
+const PAGE_SALT = uuid();
+/** Equal for equal keys in this page only, so what a removed account leaves in memory holds no key. */
+const pageMark = (key: string): string | undefined =>
+  key ? bytesToHex(sha256(utf8ToBytes(`${PAGE_SALT}\0${key}`))) : undefined;
+
 /** An order without a vault acts for the owner of the API wallet, whatever `applicationId` says. */
 const hyperliquidNames = ({ key, vault, applicationId }: AccountOptions): Named => {
   if (plain(vault)) return { wallet: plain(vault), forVault: true };
   const [wallet, signer] = [plain(applicationId), plain(key)];
-  return { wallet, signer, unsure: wallet === signer, forVault: false };
+  return { wallet, signer: pageMark(signer), unsure: wallet === signer, forVault: false };
 };
 
 /** The largest account number the engine takes; it looks a larger one up by wallet. */
@@ -82,14 +90,21 @@ const lighterNames = ({ key, applicationId }: AccountOptions): Named => {
   return { wallet: `${number} ${plain(key)}`.match(/0x[0-9a-f]{40}(?![0-9a-f])/)?.[0], unsure: true };
 };
 
+/** One API key trades one account, or the sub-account named beside it. Only asked for where there is no wallet. */
+const otherNames = ({ key, vault, paradexAddress, auth, subaccount }: AccountOptions): Named => {
+  const wallet = plain(vault) || plain(paradexAddress) || plain(auth?.userAddress);
+  if (wallet) return { wallet };
+  return { signer: key?.trim() && pageMark(`${key.trim()}\0${subaccount ?? ''}`) };
+};
+
 /**
  * Never named by the API key: where it is an address (Hyperliquid, AsterDEX) it is the signer's, not the
  * account's. On Lighter an address there is the account's own wallet.
  */
 export const heldOrdersAccount = (venue: string, options: AccountOptions): HeldOrdersAccount => {
-  const { accountId, vault, paradexAddress, auth, subaccount } = options;
+  const { accountId, subaccount } = options;
   const id = accountId?.trim();
-  let named: Named = { wallet: plain(vault) || plain(paradexAddress) || plain(auth?.userAddress) };
+  let named = otherNames(options);
   if (/^hyperliquid(spot)?$/.test(venue)) named = hyperliquidNames(options);
   if (/^lighter(-robinhood)?$/.test(venue)) named = lighterNames(options);
   return {
@@ -111,7 +126,7 @@ export const entryNames = ({ venue, testnet, id, wallet }: HeldOrdersAccount): s
 
 /**
  * Undefined when they may be the same: nothing tells them apart, as when an account gets its first id,
- * or their ids differ but the wallet does not, as when it is removed and added again.
+ * or their ids differ but the wallet or API key does not, as when it is removed and added again.
  */
 export const sameAccount = (a: HeldOrdersAccount, b: HeldOrdersAccount): boolean | undefined => {
   if (a.venue !== b.venue) return false;

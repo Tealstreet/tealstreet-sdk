@@ -2372,6 +2372,54 @@ describe('unanswered orders kept for the next page engine', () => {
     }
   });
 
+  const keyVenues = ['binance', 'bybit', 'okx', 'bitget', 'blofin', 'bingx', 'phemex'];
+
+  it.each(keyVenues)('two saved %s accounts with one API key may be the same', (venue) => {
+    const saved = (accountId: string | undefined, key: string, more = {}, on = venue) =>
+      heldOrdersAccount(on, { accountId, key, ...more });
+    expect(sameAccount(saved('a', 'Key'), saved('b', ' Key '))).toBeUndefined();
+    expect(sameAccount(saved('a', 'Key'), saved('b', 'other-key'))).toBe(false);
+    expect(sameAccount(saved('a', ''), saved('b', ''))).toBe(false);
+    // Another market, network or sub-account is never the same one.
+    expect(sameAccount(saved('a', 'Key'), saved('b', 'Key', {}, `${venue}spot`))).toBe(false);
+    expect(sameAccount(saved('a', 'Key'), saved('b', 'Key', { testnet: true }))).toBe(false);
+    expect(sameAccount(saved('a', 'Key', { subaccount: '1' }), saved('b', 'Key', { subaccount: '2' }))).toBe(false);
+    // Without ids, two keys may still belong to one account.
+    expect(sameAccount(saved(undefined, 'Key'), saved(undefined, 'other-key'))).toBeUndefined();
+  });
+
+  it('keeps no key in what it knows of an account', () => {
+    for (const venue of [...keyVenues, 'hyperliquid', 'paradex', 'asterdex'])
+      expect(JSON.stringify(heldOrdersAccount(venue, { key: 'visible-key', accountId: 'a' }))).not.toMatch(/visible/);
+  });
+
+  it.each(keyVenues)('a %s account added again holds its coin, but nothing is stored for its key', async (venue) => {
+    const passphrase = 'visible-passphrase';
+    const beside = await openOn(venue, { accountId: 'beside', key: 'other-key', passphrase });
+    const { fake, exchange } = await openOn(venue, { accountId: 'first', key: 'visible-key', passphrase });
+    await sendWithoutAnswer(fake, exchange);
+    exchange.dispose();
+    const again = await openOn(venue, { accountId: 'second', key: 'visible-key', passphrase });
+    expect(again.fake.taken).toEqual(['BTCUSDT']);
+    expect(beside.fake.taken).toEqual([]);
+    expect(entries().length).toBeGreaterThan(0);
+    for (const [name] of entries()) expect(name.split('\n')).toHaveLength(3);
+    expect(JSON.stringify([...tab.rows])).not.toMatch(/visible/);
+  });
+
+  it('one API key saved for two markets of an exchange holds only the market it was sent on', async () => {
+    const key = 'one-key';
+    const others = await Promise.all(
+      ['bybitinverse', 'bybitspot'].map((venue) => openOn(venue, { accountId: venue, key })),
+    );
+    const { fake, exchange } = await openOn('bybit', { accountId: 'linear', key });
+    await sendWithoutAnswer(fake, exchange);
+    exchange.dispose();
+    for (const venue of ['bybitinverse', 'bybitspot'])
+      others.push(await openOn(venue, { accountId: `${venue} again`, key }));
+    for (const other of others) expect(other.fake.taken).toEqual([]);
+  });
+
   it('leaves the application id of any other exchange alone', () => {
     for (const venue of ['bybit', 'okx', 'asterdex', 'paradex'])
       expect(entryNames(heldOrdersAccount(venue, { applicationId: '12' }))).toEqual([]);
@@ -2502,7 +2550,7 @@ describe('unanswered orders kept for the next page engine', () => {
   });
 
   it.each([
-    ['its id', { accountId: 'acct-2' }, { accountId: 'acct-3' }],
+    ['its id', { accountId: 'acct-2', key: 'own-key' }, { accountId: 'acct-3', key: 'other-key' }],
     ['its wallet', wallet, { accountId: undefined, vault: '0xBb' }],
   ])('an account told apart by %s holds nothing, open or opened later', async (_what, own, others) => {
     const beside = fakeEngine();
