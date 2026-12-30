@@ -1429,4 +1429,27 @@ mod tests {
             .collect();
         assert_eq!(reasons, [Some("why"), None]);
     }
+
+    /// The first part had a stop only as the whole position, which it no longer is.
+    #[test]
+    fn a_small_whole_position_that_grows_during_the_cancel_is_told() {
+        let store = Store::default();
+        let targets = vec![("9".to_owned(), None)];
+        let mut cover = Cover::new("Hyperliquid", 10., vec![], targets);
+        cover.judge(entry(), (0.1, 3.), attached(), []);
+        let part = cover.judged.pop().unwrap();
+        cover.measure(part, 0.1, &store, 0.1);
+        let placed = cover.next(&store, |_| Ok("id".into()));
+        assert!(matches!(placed, Next::Place(_)));
+        assert!(cover.shown(&store).is_some());
+        let closed = cover.closed(0.2, 0.1, |_| Ok("other".into()));
+        assert!(matches!(closed, Closed::Next));
+        let said: String = cover
+            .take_said()
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        assert!(said.contains("does not run stops this small"), "{said}");
+        assert!(!said.contains("covers"), "{said}");
+    }
 }

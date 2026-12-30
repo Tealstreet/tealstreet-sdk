@@ -674,6 +674,7 @@
     "cancel-held-entry-part-filled": "Order {{id}} was not cancelled: part of its entry had already filled, so it was kept.",
     "stop-waits-for-fill": "Waiting for full fill",
     "stop-waits-for-fill-hint": "This stop starts only once its order has filled completely. If you cancel before that, the filled part first gets a stop of its own.",
+    "stop-keep-open-hint": "Keep Tealstreet open until the order has filled completely: anything that fills while it is closed has no stop.",
     "cancel-unconfirmed-buy": "Buy {{type}} {{symbol}}",
     "cancel-unconfirmed-sell": "Sell {{type}} {{symbol}}",
     "cancel-unconfirmed-more": "+{{count}} more",

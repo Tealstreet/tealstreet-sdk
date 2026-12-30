@@ -1037,25 +1037,6 @@ fn a_standing_stop_too_small_to_fire_does_not_count() {
     run.separate(&actions, "1");
 }
 
-/// The first part had a stop only as the whole position, which it no longer is.
-#[test]
-fn a_small_whole_position_that_grows_during_the_cancel_is_told() {
-    let mut run = started();
-    let actions = run.cancel(&["9"]);
-    let rows = [entry(9, "2.9", &legs()), legs()[0].clone()];
-    let actions = run.judge(&actions, &rows, "0.1");
-    let (place, cloid) = run.separate(&actions, "0.1");
-    run.answer(&place, RESTING);
-    let shown = run.show(&stop(50, "80", "0.1", &cloid));
-    let actions = run.answer(&writes(&shown)[0], CANCELLED);
-    let last = read(&actions, "orderStatus").unwrap();
-    let actions = run.answer(&last, &ended("canceled", "2.8"));
-    assert!(done(&actions) && writes(&actions).is_empty(), "{actions:?}");
-    let told = said(&actions);
-    assert!(told.contains("does not run stops this small"), "{told}");
-    assert!(!told.contains("covers"), "{told}");
-}
-
 /// The other order's cancel goes first, so by place its result would be the entry's.
 #[test]
 fn a_cancel_never_sent_keeps_each_orders_own_result() {

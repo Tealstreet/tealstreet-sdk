@@ -362,7 +362,11 @@ fn an_entry_that_fills_whole_meanwhile_keeps_only_its_own_stop() {
         ];
         run.read("orders-tpsl-pending?", &list(&both));
         run.cancelled(&["50"]);
-        assert!(run.done(), "gone {gone}: {:?}", run.failure());
+        // One that had filled before its cancel arrived is not reported cancelled (TEAL-1262).
+        let filled = run.failure().map(|error| error.message);
+        assert_eq!(run.done(), !gone, "{filled:?}");
+        let text = "had already filled (0.01 of 0.01) before the cancel";
+        assert_eq!(filled.is_some_and(|told| told.contains(text)), gone);
         assert_eq!(run.said(), "");
     }
 }

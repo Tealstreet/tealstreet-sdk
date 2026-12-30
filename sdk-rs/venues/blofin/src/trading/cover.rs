@@ -175,6 +175,14 @@ fn rows<'a, T: Deserialize<'a>>(response: &Response<'a>) -> Option<Vec<T>> {
     })
 }
 
+/// Whether the read shows this TP/SL order with its stop.
+fn lists_stop(response: &Response<'_>, id: &str) -> bool {
+    rows::<OrderRow<'_>>(response).is_some_and(|rows| {
+        let mut rows = rows.iter();
+        rows.any(|row| row.tpsl_id == id && row.sl_trigger_price.0 > 0.)
+    })
+}
+
 impl Blofin {
     /// Whether an entry's cancel could take a stop from a filled part, as far as this client knows.
     /// A trader who names the attached stop gave it up.
@@ -562,9 +570,7 @@ impl Blofin {
             CoverRead::Stops(inst) => self.cover_stops(cx, job, inst, response),
             CoverRead::History(_) => self.cover_history(cx, job, response),
             CoverRead::Position(inst) => self.cover_position(cx, job, inst, response),
-            CoverRead::Placed(_, id) => {
-                tpsl_keeps_leg(response, id, OrderType::StopLoss) && self.clear_entry(cx, job)
-            }
+            CoverRead::Placed(_, id) => lists_stop(response, id) && self.clear_entry(cx, job),
             CoverRead::Final(inst, id) => self.cover_final(cx, job, (inst, id), response),
             CoverRead::Own(_) => self.cover_own(job, response),
         });
