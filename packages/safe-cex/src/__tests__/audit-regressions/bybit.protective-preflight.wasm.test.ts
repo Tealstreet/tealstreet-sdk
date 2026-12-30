@@ -309,9 +309,9 @@ async function account(
   const page = new RustEngineExchange(
     'bybit',
     {
-      key: 'fixture-key',
-      // Its own account: without an id, the next one in this page would still hold an order this one left unanswered.
+      // Its own account, id and key: the same account's next engine still holds an order this one left unanswered.
       accountId: `fixture-${(accountsBuilt += 1)}`,
+      key: `fixture-key-${accountsBuilt}`,
       ...(localPage ? { secret: 'fixture-secret' } : { secret: '', remoteSigner: pageSigner }),
       workerMirror: true,
       publicDataOnly: false,

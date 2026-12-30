@@ -47,6 +47,10 @@ pub struct AlgoStore {
     pub currency_balances: Option<Vec<safe_cex_engine::model::CurrencyBalance>>,
     /// The frame status section's loaded flags; `None` until one arrives.
     pub loaded: Option<Loaded>,
+    /// The engine's `Store::orders_stale_symbols`: empty while `loaded.orders_stale` means the
+    /// whole account. Only the native server's Auto SL resident reads it (TEAL-992).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub orders_stale_symbols: Vec<Box<str>>,
     /// Account-wide order read coverage, on the engine's wall clock.
     pub account_orders_read_at: Option<f64>,
     /// The causal order reads `orders` hold the cover of (`Store::orders_read_covers`).
@@ -96,6 +100,24 @@ pub struct PrivateSocketHealth {
 impl AlgoStore {
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
+    }
+
+    /// The order list is stale for the whole account, not only for `orders_stale_symbols`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn orders_stale_everywhere(&self) -> bool {
+        self.loaded.is_some_and(|loaded| loaded.orders_stale)
+            && self.orders_stale_symbols.is_empty()
+    }
+
+    /// Whether the order list may miss an order on `symbol`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn orders_stale_for(&self, symbol: &str) -> bool {
+        self.loaded.is_some_and(|loaded| loaded.orders_stale)
+            && (self.orders_stale_symbols.is_empty()
+                || self
+                    .orders_stale_symbols
+                    .iter()
+                    .any(|stale| **stale == *symbol))
     }
 
     /// The engine's `Store::positions_complete_except`; the wasm hosts' store carries none.

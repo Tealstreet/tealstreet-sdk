@@ -92,7 +92,7 @@ const pageEngine = ({ losePlacement = false, pendingPlacement = false, loseCance
     clearTimeout: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
   };
   setRustEngineTransport(() => transport);
-  const options = { key: 'page-key', secret: 'page-mac-key', accountId: `acct-${account}`, workerMirror: true, ...changed } as ExchangeOptions;
+  const options = { key: `page-key-${account}`, secret: 'page-mac-key', accountId: `acct-${account}`, workerMirror: true, ...changed } as ExchangeOptions;
   const exchange = new RustEngineExchange('bybit', options, new FrameStore());
   live.push(exchange);
   // The hosted bridge: what the controller wires to the exchange-server facade.
@@ -308,7 +308,7 @@ describe('a page engine that replaces one with an unanswered order', () => {
     },
     'changed credentials': (old) => {
       old.exchange.dispose();
-      return pageEngine({ key: 'new-page-key' });
+      return pageEngine({ key: `new-page-key-${account}` });
     },
     'changed account settings, the old engine closed last': (old) => {
       const page = pageEngine({ builderFeeExempt: true });
@@ -326,6 +326,41 @@ describe('a page engine that replaces one with an unanswered order', () => {
     await take(page, source === sources[0] ? server : await serverEngine());
     await expect(page.exchange.placeOrder(order)).rejects.toMatchObject({ outcome: 'notSent' });
     expect(placed(page)).toBe(0);
+  }, 30_000);
+
+  it('an account added again can still close and cancel on the coin, and a read frees the rest', async () => {
+    const server = await serverEngine();
+    const old = await pageWithLostOrder(server);
+    old.exchange.dispose();
+    const addAgain = () => pageEngine({ accountId: `acct-${account}-again` });
+    const page = addAgain();
+    page.exchange.on('error', () => {});
+    await take(page, server);
+    const resting = page.exchange.store.orders.find((row) => row.symbol === BTC)!;
+    /** Where a write went; the fixture venue's answer to it does not matter here. */
+    const sentBy = async (write: Promise<unknown>) => {
+      const before = page.sent.length;
+      await write.catch(() => {});
+      return page.sent.slice(before).map((r) => new URL(r.url).pathname);
+    };
+    const { exchange } = page;
+    const reduce = { symbol: BTC, side: OrderSide.Sell, amount: 0.01, reduceOnly: true };
+    expect(await sentBy(exchange.placeOrder(order))).toEqual([]);
+    expect(await sentBy(exchange.placeOrder({ ...reduce, type: OrderType.Market }))).toEqual(['/v5/order/create-batch']);
+    const stop = exchange.placeOrder({ ...reduce, type: OrderType.StopLoss, price: 80_000 });
+    expect(await sentBy(stop)).toEqual(['/v5/position/trading-stop']);
+    expect(await sentBy(exchange.cancelOrders([resting]))).toEqual(['/v5/order/cancel-batch']);
+
+    await new Promise((resolve) => setTimeout(resolve, 4_000));
+    await server.refreshAccountOrders([BTC]);
+    await settled();
+    await take(page, server);
+    expect(exchange.holdsUncertainWrites).toBe(false);
+    exchange.dispose();
+    const rebuilt = addAgain();
+    await take(rebuilt, server);
+    expect(rebuilt.exchange.holdsUncertainWrites).toBe(false);
+    await expect(rebuilt.exchange.placeOrder(order)).resolves.toEqual(['page-1']);
   }, 30_000);
 
   it.each(sources)('with %s, a list read after the load frees the coin, for later pages too', async (source) => {
