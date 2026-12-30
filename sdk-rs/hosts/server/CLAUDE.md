@@ -4,7 +4,9 @@ Resident Auto SL waits for a loaded, current order list before planning, writing
 releasing an unresolved stop hold based on order evidence, but only on a venue that declares
 `Venue::reports_unreadable_orders` (OKX, Phemex): every order keeping its list stale is told
 there. Elsewhere the resident keeps its pre-TEAL-935 gate (a loaded list), since a stale list
-could hold it silently, until per-symbol coverage (TEAL-992). A wait's start and end (with
+could hold it silently. A list stale only for named symbols (`orders_stale_symbols`, TEAL-992) pauses
+those symbols alone; ask `OrderCoverage::covers_symbol` for one symbol and `covers` for the account.
+A wait's start and end (with
 its duration) are journal lines, at most one start a minute; a wait begun within that minute is
 logged once it is over. A wait lasting a minute while the resident writes sends `risk.autoStop.paused`
 (`ordersUnconfirmed`) once per maintained side, marked on that side's held-record entry, and the
@@ -66,7 +68,7 @@ ownership, retry or resend authority; it is not forwarded to Sentry.
 ## Order audit stage timings
 
 Session command audit lines carry `stages_us` (µs offsets for received, admitted,
-queued, sent, responded, replied); `/health` `typedOutcomes` counts settled and
+queued, sent, responded, decided, replied); `/health` `typedOutcomes` counts settled and
 unknown typed receipts, and algo dispatches apart from unknown (TEAL-1265). Contract and the `scripts/audit-latency.sh` report are in
 `DESIGN.md` under "Order audit stage timings". The audit line is written after the
 reply is handed to the socket, so `replied` is real; keep that order. Add only
@@ -108,6 +110,10 @@ The optional `activeTickerSymbols` init field and `set-active-ticker-symbols` op
 (AGT-107) select this connection's ticker rows the same way; see DESIGN.md under
 Connection-local ticker selection. A selected table renumbers rows, so every
 selection change must re-send a full `TICKERS`, never deltas against old rows.
+
+`builderFeeBps` and `set-builder-fee` (TEAL-758) are account-wide, not connection-local: keep
+them out of `engine_options`, or two devices that read the rate at different times would
+rebuild each other's account. See DESIGN.md under The trader's own builder rate.
 
 Selections also retain every non-flat position and nonterminal order on the
 server, independently of the client's list. A changed live financial reference set
@@ -505,7 +511,6 @@ and registration binding remain compatible with older clients. After attach,
 both modes use the native `auth.rejected` engine event with its kind, venue code
 and scrubbed message. The private diagnostic excludes the venue message.
 
-
 ## TWAP restore binding
 
 Native TWAP restore authority carries both the verified owner and generation.
@@ -611,7 +616,6 @@ successful same-resident re-verification follows the same replacement lifecycle.
 Existing method/signing envelopes retain their lifecycle. Sequence exhaustion
 signals reconnect without wrapping the counter.
 
-
 ## DELEGATED action frames v1
 
 The additive `order.action` family dispatches amend, venue cancel, cancel-all and
@@ -694,13 +698,19 @@ Access is not enough: verify the Ed25519 envelope first. The envelope and the ac
 carry `venue`; an account on another exchange is `accountNotFound` before anything runs. Markets
 come from `named_account_market` with the store's instrument labels (they tell a stock from the coin with
 its ticker), which refuses a tie, another contract multiple or a near miss with the `choices` it names; never `resolve_account_market`, which picks one by volume. Market,
-allowlist, size, cap, then the enforced-risk interim, in that order; placements use the socket's translator and its receipt
+allowlist, size, cap, then the enforced-risk interim, in that order. Only what the venue holds to reducing, a close
+from a current position list and a spot sell of held coins may exceed the cap (`Sizing::capped`, `check_close`);
+never let a plain opposite order, a stale list or a stale coin balance through. A spot venue calls
+`Store::currency_balances_read` where a whole REST balance lands, never where it revalues old rows, or its
+account stays `balancesStale` after a gap. Every exemption is in the audit (`capExempt`, `capped`). Placements use the socket's translator and its receipt
 builder (`intent_receipt`). Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
 One dispatch runs at a time per account, in arrival order (`src/automation_lanes.rs`). Keep the
 `Turn` with the work in `automation::Run`, not only with the route: the work outlives the route.
 Match repeats before checking expiry, by intent and never by `triggerId`: "expired" is proof of
 not sent to the router. No other order path may take a turn.
-Check and hand off each leg under one `User::admit`, which a drain waits for. `AutomationSent` counts a sent leg as pending until it is answered.
+Check and hand off each leg under one `User::admit`, which a drain waits for. `OrderSent` counts a sent leg, and every hand-placed
+write on a server-run account, as pending until it is answered. A leg holds the resident key
+(`AccountSigner::hold_resident`) from its hand-off until its answer.
 The route skips the shared `/proof/*` limiter: each signed owner has its own rate there, and a refusal
 is a remembered `busy` receipt, never a 429. `Action` and its nested types are closed; write a kind
 without fields as `{}`, since serde lets a unit variant carry unknown fields.
@@ -713,9 +723,38 @@ a governed chase start is refused; expiry, intent age, drain, mode and fence are
 once TEAL-835 sizes them instead. Contract:
 `docs/plans/callers/teal-837-farthest-bracket-fold.md`.
 
+## Grids
+
+`src/algo_grids.rs` hosts `safe-cex-algo-grid` (contract: `STRATEGY_BOTS_PHASE0_CONTRACT_v1.md`
+in tealstreet-next, sections 8 to 10). What is easy to break:
+
+- **A grid never ends by itself, so nothing may wait for one.** A drain pauses every grid within
+  `RECOUNT_EVERY`, and a paused one with no order out is not a running job. Only the user resumes.
+- **Grids run only while the server signs.** An account can go back to its browser's signature in
+  place, so `Running::server_signs` is asked each time and `page_signs` is not enough.
+- **The store's leverage is a guess until the venue is asked**: Hyperliquid seeds one. `grid:plan`
+  reads it first, and a start without that read is refused. A restored grid's market
+  is read as soon as it is taken up (`Grids::check_restored`), because it is then held to the account
+  as it is now, and a resume waits for that. What fails is tried again each minute.
+- **A fence sends nothing**, not even cancels: the next owner may be trading already. Every other
+  stop cancels the levels in the same 8 s window as the chases and TWAPs.
+- **Clients restore from the last `activeGrids` frame**, so it is flushed before the engine ends.
+  `Grids::publish` also runs on the recount, since a grid can pause with no feed change.
+- **Each pause has its own notification key.** A grid can pause many times under one id.
+- **Grids are closed to clients**: every `grid:*` op but `grid:stop` is refused as it arrives, in
+  both modes (`GRIDS_OPEN` in `algos.rs`), not when it is handled, as the account can go from
+  COSIGNED to DELEGATED while it waits. `TEALSTREET_GRID_STARTS` is the operator's switch for
+  starts and does not cover a restore. DELEGATED sessions keep refusing them until the typed v1
+  actions exist (step 5).
+- **An op that waited through a change of signer is refused** and the trader is asked to send it
+  again (`Running::outlived`, by `Account::signing_generation`). This stays once grids are open.
+
+Not modelled: Hyperliquid's margin tiers for very large positions. Maintenance is taken as half the
+initial margin at the market's highest leverage.
+
 ## Algo outcome notices
 
-`warning`, `chaser:complete` and `twap:complete` reach every live tab/device
+`warning`, `chaser:complete`, `twap:complete` and `grid:complete` reach every live tab/device
 holding the account, as algo errors do, not only the signing socket: a
 non-signing tab that missed an algo's end reported it as lost. Both ends are
 kept as unheard, replayed with `replayed: true`, and survive a dispose like
@@ -867,7 +906,6 @@ resident-level shutdown to cover them. Build transitions only through
 field, and never log the token. Contract, env vars and delivery semantics:
 `DELEGATED_RETENTION.md` "Host notification lane".
 
-
 ## Reconnect resume needs the in-band proof
 
 TEAL-376: the resume id is not a secret, so `resume=<id>` alone never resumes
@@ -947,6 +985,20 @@ off, and no host notify means no link.
   whose algo host is gone sends an empty end itself; `return_delegated` sends its own
   `Returned`, empty. A failed algo feed sends `algo.stopped {error}` per listed job
   (`Tap::feed_failed`) and then the emptied list; the epoch runs on.
+- **Fill replay (§10.4).** The hub's `replay {owner, account, fromMs, toMs}` is queued
+  on the outbox (`replay::Requests`, deduped, at most 256) and routed to the algo host of
+  the DELEGATED resident it names under the owner's current lease (`AlgoInput::ReplayFills`),
+  else dropped. The host reads the window once through the typed fills read
+  `fetchHistoricalFills` uses (`Query::Fills`, no symbol, ms bounds, the account's venue
+  budget), only on `replay::REPLAY_VENUES`, whose no-symbol read covers the whole account.
+  The Tap sends each execution as a `fill` with `replayed: true`, no `clientPresent` and
+  no push section, `occurredAt` the venue time, keyed `replayed_fill_key` (order and
+  execution), with the live fill's AGT-196 `fillKey` and `placedHere`; `partiallyFilled`,
+  since one execution never proves the order done. A window sends at most 100 fills, the
+  oldest of each read. A read that covers only part of the window (`history.incomplete`,
+  which `Port::settle` keeps for the replay's own command) sends what it read and warns with
+  the reason and row count; a failed page or a budget refusal is read once more after 60 s,
+  sending only the fills still missing.
 
 ## DELEGATED reconnect resume
 
@@ -982,6 +1034,7 @@ Order/action receipt messages and algo interruption notices use plain wording
 and at most one action; typed outcomes and receipt fields remain unchanged.
 Proof-check details stay in `partial.proof_failed` diagnostics rather than the
 Bybit action message. Cancel-warning cleanup still recognizes retained old text.
+
 ## Venue rejections in typed action outcomes
 
 `order_actions::settle` treats an engine `rejected` error with no partial
@@ -1035,7 +1088,6 @@ idle lease reclamation, and sticky memory-lock health detail. Keep final quota
 checks atomic with publication and mode upgrade; never select a live account
 for capacity replacement. Socket-local topic/registration bounds remain separate.
 
-
 ## Per-user venue budgets and notification fairness
 
 `venue_budget` owns host-only request allowances, separately from admission
@@ -1045,6 +1097,16 @@ probes force startup, and write-owned read prerequisites use the write reserve.
 Preserve typed rateLimited/notSent refusals before handoff and existing partial
 outcome rules. Fill eviction and retry trimming stay within their owner;
 lifecycle notices retain priority over fills at total capacity within the user cap.
+
+## Box lease (shadow)
+
+`src/box_lease.rs` records what one lease for the whole box would have done; per-user
+leases decide. Never read its state from admission, sending, signing, events or the
+per-user lease: that would give a shadow authority. Count a lapse's effect outside its
+lock, since that takes the account locks. Contract: `DESIGN.md` "Box lease (shadow)".
+
+`return-home` asks have their own request budget; keep every proof a connect waits for off it.
+Set the released-idle mark only inside `idle_release_guarded`'s latch section, never after it.
 
 ## Resident movement guards (TEAL-659 prerequisite)
 
@@ -1079,3 +1141,17 @@ Its decisions are the crate's; change policy in the crate (TS
 parity), never here. A client starts it by reporting its whole risk policy (`risk.policy`, DESIGN
 "Hosted risk policy delivery"): a report without the exclusion, ownership, frozen and planned
 records never does. The settings route raises no revision for those records, so never drop an equal one.
+
+## Sizes on the phone's Lock Screen card and widget (TEAL-1388)
+
+Both show coins. `Position::contracts` is in the coin on every venue, inverse included (converted
+at the mark), so `event_link/positions.rs` always names the market's base; `contractSize` says
+nothing about it. A chase's or TWAP's `size` and `filled` are in ORDER units: contracts on OKX,
+BloFin, MEXC, KuCoin Futures, Coinbase dated futures and every inverse market, the coin elsewhere.
+`live_algos::rows` converts target, filled and `sizeDecimals` together, and only there. Ask
+`OrderMinimum::contracts` for the unit, never `contractSize != 1` (Bitrue orders are in the coin).
+An inverse size needs a real price (`coin_size`: mark, last, the job's average, index, bid/ask, its
+own live order); without any the answer is `unavailable`, never contracts. Convert only after the
+cut to the shown rows, so a job past them cannot blank the card. The `algo:activity` event and
+the older single-job read (`Activities::read`) stay in order units: the older card takes its
+decimals from the phone.

@@ -46,7 +46,13 @@ pub struct Harness {
     /// The construction time `respond` answers at, so managed contexts never
     /// see the clock run backwards behind it.
     pub start: f64,
+    /// Leaves the account level and USDC account reads to the test. Otherwise the
+    /// account is a normal one whose USDC account is empty.
+    pub scripts_usdc: bool,
 }
+/// The `url` parts of the reads `scripts_usdc` is about.
+pub const LEVEL: &str = "account/config";
+pub const USDC: &str = "accountType=usdc_contract";
 impl Harness {
     pub fn new() -> Self {
         Self::new_at(0.0)
@@ -183,6 +189,7 @@ impl Harness {
             tick: TimerId(0),
             now,
             start: now,
+            scripts_usdc: false,
         };
         h.collect_at(now);
         let instrument_request = h.take("instruments");
@@ -227,6 +234,20 @@ impl Harness {
         self.now = now;
         let actions = safe_cex_engine::test_support::prepared_actions(&mut self.e, now);
         self.collect_actions(actions);
+        while !self.scripts_usdc
+            && let Some(i) = self
+                .pending
+                .iter()
+                .position(|r| r.url.contains(LEVEL) || r.url.contains(USDC))
+        {
+            let request = self.pending.remove(i);
+            let body = if request.url.contains(LEVEL) {
+                r#"{"code":"0","data":{"accountLevel":"0"}}"#
+            } else {
+                r#"{"code":"0","data":[]}"#
+            };
+            self.respond_at(request, body, now);
+        }
     }
     /// Records actions a caller already released (e.g. with routing intents).
     pub fn collect_actions(&mut self, actions: Vec<Action>) {

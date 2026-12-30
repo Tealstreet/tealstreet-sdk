@@ -148,14 +148,14 @@ export const normalizeTicker = (raw: Record<string, any>, market: Market): Ticke
   };
 };
 
-const normalizeOrderbookSide = (rows: unknown, market: Market): OrderBook['bids'] => {
+const normalizeOrderbookSide = (rows: unknown): OrderBook['bids'] => {
   if (!Array.isArray(rows)) return [];
 
   return rows.reduce<OrderBook['bids']>((acc, row) => {
     const price = Array.isArray(row) ? row[0] : (row?.p ?? row?.price);
     const amount = Array.isArray(row) ? row[1] : (row?.v ?? row?.vol ?? row?.amount);
     const parsedPrice = toNumber(price);
-    const parsedAmount = nativeVolumeToAmount(amount, market);
+    const parsedAmount = toNumber(amount);
     if (parsedPrice > 0 && parsedAmount >= 0) {
       acc.push({ price: parsedPrice, amount: parsedAmount, total: 0 });
     }
@@ -163,11 +163,11 @@ const normalizeOrderbookSide = (rows: unknown, market: Market): OrderBook['bids'
   }, []);
 };
 
-export const normalizeOrderBook = (raw: Record<string, any>, market: Market): OrderBook => {
+export const normalizeOrderBook = (raw: Record<string, any>): OrderBook => {
   const data = raw.data || raw;
   const orderbook = {
-    bids: normalizeOrderbookSide(data.bids ?? data.bid, market).sort((a, b) => b.price - a.price),
-    asks: normalizeOrderbookSide(data.asks ?? data.ask, market).sort((a, b) => a.price - b.price),
+    bids: normalizeOrderbookSide(data.bids ?? data.bid).sort((a, b) => b.price - a.price),
+    asks: normalizeOrderbookSide(data.asks ?? data.ask).sort((a, b) => a.price - b.price),
   };
   calcOrderBookTotal(orderbook);
   return orderbook;

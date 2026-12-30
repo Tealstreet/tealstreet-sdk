@@ -288,6 +288,23 @@ describe('HOWWebSocket reconnect recovery (real socket stack, fake tunnel)', () 
     expect(FakeTunnelSocket.latest()).not.toBe(slept);
   });
 
+  it('reads an answer that was waiting when the silence limit ran out, then still reconnects', async () => {
+    FakeTunnelSocket.nextModes = [{ holdHttp: true }];
+    const post = { ...instrumentsInfo(60_000), method: 'POST', data: '{}' };
+    const inFlight = track(adapter(post));
+    await advance(3_000);
+    const silent = FakeTunnelSocket.latest();
+    // No pong for 25 s after opening, as when the page sleeps: the timer runs before the answer is read.
+    silent.mode.silent = true;
+    await advance(23_000);
+    expect(inFlight.state()).toBe('pending');
+    const { nonce } = silent.sent.find((frame) => frame.type === 'rpc.http')!;
+    silent.serverSend({ type: 'rpc.http', nonce, data: { status: 200, headers: {}, data_raw: '{}' } });
+    await advance(2_000);
+    expect(inFlight.state()).toBe('resolved');
+    expect(FakeTunnelSocket.latest()).not.toBe(silent);
+  });
+
   it('stale native state waits under the original deadline and never sends expired work', async () => {
     const current = captureHOW();
     await expectOk(track(adapter(instrumentsInfo())));
@@ -699,6 +716,51 @@ describe('HOWWebSocket reconnect recovery (real socket stack, fake tunnel)', () 
     ).toBe('new');
     expect(framesOf('rpc.auth')).toHaveLength(authenticated + authFrames + 1);
     expect(FakeTunnelSocket.instances).toHaveLength(1);
+  });
+
+  it.each([
+    ['after the failed renewal', 'old', 1_000],
+    ['while that renewal still waits for its token', undefined, 1_000],
+  ])('renews before the end when told of a newer token %s', async (_, answer, wait) => {
+    let fetchToken: () => Promise<string> = async () => 'old';
+    configureHOW({ getProxyToken: () => fetchToken(), isTokenExpired: () => false });
+    // Nothing to renew before the tunnel asks.
+    await expectOk(track(adapter(instrumentsInfo())));
+    adapter.renew(true);
+    await advance(100);
+    expect(framesOf('rpc.auth')).toHaveLength(1);
+
+    fetchToken = () => (answer ? Promise.resolve(answer) : new Promise(() => {}));
+    FakeTunnelSocket.latest().serverSend(prompt);
+    await advance(wait);
+    fetchToken = async () => 'new';
+    adapter.renew(true);
+    await advance(6_000);
+    expect(framesOf('rpc.auth').map((frame) => frame.token)).toEqual(['old', 'new']);
+    adapter.renew(true);
+    await advance(6_000);
+    expect(framesOf('rpc.auth')).toHaveLength(2);
+    expect(FakeTunnelSocket.instances).toHaveLength(1);
+  });
+
+  it('renews with each token at most once on a connection', async () => {
+    let fetchToken: () => Promise<string> = async () => 'old';
+    configureHOW({ getProxyToken: () => fetchToken(), isTokenExpired: () => false });
+    await expectOk(track(adapter(instrumentsInfo())));
+    FakeTunnelSocket.latest().mode = { refusedTokens: ['refused'] };
+    fetchToken = async () => 'refused';
+    FakeTunnelSocket.latest().serverSend(prompt);
+    adapter.renew(true);
+    await advance(6_000);
+    for (const isNewTokenKnown of [false, true]) {
+      adapter.renew(isNewTokenKnown);
+      await advance(6_000);
+    }
+    expect(framesOf('rpc.auth').map((frame) => frame.token)).toEqual(['old', 'refused', 'old']);
+    fetchToken = async () => 'new';
+    adapter.renew(false);
+    await advance(1_000);
+    expect(framesOf('rpc.auth').at(-1)?.token).toBe('new');
   });
 
   it('an expired session renews once on the same socket, and a request it refused is never resent', async () => {

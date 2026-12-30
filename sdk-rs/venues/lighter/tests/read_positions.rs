@@ -188,6 +188,7 @@ fn a_malformed_reply_or_an_unmappable_row_fails_the_command() {
         "{:?}",
         h.done
     );
+    assert_eq!(h.e.store().positions_complete_except().join(","), "77");
     assert_eq!(h.failure(46).outcome, Some(Outcome::NotSent));
 }
 

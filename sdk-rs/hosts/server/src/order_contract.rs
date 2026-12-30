@@ -6,6 +6,7 @@ pub const SUBMIT_MAX: usize = 64 * 1024;
 pub const ACK_MAX: usize = 4 * 1024;
 pub const OUTCOME_MAX: usize = 8 * 1024;
 pub const KEY_MAX: usize = 128;
+const VENUE_CODE_MAX: usize = 32;
 
 /// Only the router's closed diagnostic vocabulary travels in receipts.
 pub(crate) fn unknown_cause(error: &Value) -> Option<&str> {
@@ -36,6 +37,30 @@ pub(crate) fn copy_error_classification(error: &Value, receipt_error: &mut Value
         && let Some(code) = unknown_cause(error)
     {
         receipt_error["causeCode"] = code.into();
+    }
+}
+
+/// Names the exchange's own code on a refused receipt, for grouping only: it never decides the
+/// outcome. Beside `error`, not in it: routers and pages from before TEAL-1273 read an unknown
+/// `error` key as a malformed action receipt, and ignore one here.
+pub(crate) fn copy_refusal_code(error: &Value, receipt: &mut Value) {
+    if receipt["outcome"] != "refused" {
+        return;
+    }
+    let code = error["venueCode"].as_str().or_else(|| {
+        // A refused batch may name the code on its rows alone.
+        error["elements"]
+            .as_array()?
+            .iter()
+            .find_map(|row| row["error"]["venueCode"].as_str())
+    });
+    if let Some(code) = code.filter(|code| {
+        (1..=VENUE_CODE_MAX).contains(&code.len())
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_:-.".contains(&b))
+    }) {
+        receipt["venueCode"] = code.into();
     }
 }
 

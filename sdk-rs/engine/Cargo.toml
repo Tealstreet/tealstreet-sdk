@@ -26,6 +26,8 @@ plan-element-reports = ["http-plans"]
 http-mutation-barriers = ["http-plans"]
 # Streamed serial Plans are linked only by adopting families.
 serial-plans = ["http-plans"]
+# Hold a cancel's success until an already-gone order's status is read (TEAL-1262); adopters only.
+gone-orders = []
 # Venue-condition waits for Preflights and serial Plans, linked only by adopters.
 condition-waits = ["serial-plans"]
 # One venue-declared FIFO, release-paced REST domain (Hyperliquid, Coinbase); adopters only.
@@ -42,6 +44,8 @@ socket-topic-aliases = ["managed-sockets"]
 # Opt-in native receive, initial-payload and stability timing.
 socket-native-timing = ["managed-sockets"]
 order-locks = []
+# A cancel of several orders goes to its venue in parts (TEAL-1306); adopters only.
+cancel-split = ["order-locks"]
 # Single-order proof attribution is linked only by adopting venue families.
 order-command-proofs = ["order-locks"]
 # Frame-fed ingest applies the source's MARKETS leverage limits; only venues
@@ -82,6 +86,8 @@ any-field-envelope = []
 command-options = []
 # Bybit opts in the same way; other venues narrow tickers by `setTickerSymbols` alone.
 command-ticker-interest = []
+# Venues with a per-trader builder rate (Lighter, AsterDEX) opt in the same way.
+command-builder-fee = []
 option-ticker-stream = ["command-options"]
 product-semantics = []
 # Hyperliquid opts in: the token behind a wrapped spot pair (UBTC behind BTC/USDC).

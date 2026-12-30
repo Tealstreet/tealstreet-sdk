@@ -581,6 +581,20 @@ impl Activities {
         )
     }
 
+    /// The price of an order this job has live on `symbol`.
+    pub(crate) fn resting_price(&self, id: &str, symbol: &str, orders: &[Order]) -> Option<f64> {
+        let job = self.orders.get(id)?;
+        orders
+            .iter()
+            .filter(|order| {
+                order.symbol == symbol
+                    && !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+                    && (job.held.contains_key(&order.id) || job.awaited.contains(&order.id))
+            })
+            .map(|order| order.price)
+            .find(|price| price.is_finite() && *price > 0.0)
+    }
+
     pub fn read(&self, id: &str, symbol: &str, kind: &str) -> Value {
         self.rows
             .get(id)

@@ -1,4 +1,5 @@
 import { StoreWorkerPayload } from '../StoreWorkerPayload';
+import { isBuilderFeeBps } from '../../exchanges/builderFeeRate';
 import { BaseHandler } from './BaseHandler';
 
 type TickerInterestState = { tickerInterest?: unknown; visibleTickers?: unknown };
@@ -14,6 +15,19 @@ export function tickerInterestOf(
   return Array.isArray(data?.visibleTickers) ? [interest, symbols(data.visibleTickers)] : [interest];
 }
 
+/** The builder rate a `ui:state` payload carries; undefined when it says nothing about one. */
+export function builderFeeBpsOf(data: { builderFeeBps?: unknown } | undefined): number | null | undefined {
+  const bps = data?.builderFeeBps;
+  return bps === null || isBuilderFeeBps(bps) ? bps : undefined;
+}
+
+/** The tickers a `ui:state` payload wants every delivery of, if it says. */
+export function tickerReceiptsOf(data: { tickerReceipts?: unknown } | undefined): string[] | undefined {
+  const symbols = data?.tickerReceipts;
+  if (!Array.isArray(symbols)) return undefined;
+  return symbols.filter((symbol): symbol is string => typeof symbol === 'string');
+}
+
 export class UiStateHandler extends BaseHandler {
   handle(payload: StoreWorkerPayload): void {
     switch (payload.op) {
@@ -22,6 +36,8 @@ export class UiStateHandler extends BaseHandler {
         this.handleActiveMarginSymbolChange(payload.data);
         this.handleOptionInterest(payload.data);
         this.handleTickerInterest(payload.data);
+        this.handleBuilderFee(payload.data);
+        this.handleTickerReceipts(payload.data);
         break;
     }
   }
@@ -44,6 +60,17 @@ export class UiStateHandler extends BaseHandler {
   private handleTickerInterest(data: TickerInterestState) {
     const interest = tickerInterestOf(data);
     if (interest) this._exchange.setTickerInterest?.(...interest);
+  }
+
+  private handleBuilderFee(data: { builderFeeBps?: unknown }) {
+    const bps = builderFeeBpsOf(data);
+    if (bps !== undefined) this._exchange.setBuilderFeeBps?.(bps);
+  }
+
+  /** `{ tickerReceipts }`: every symbol whose deliveries the page counts. */
+  private handleTickerReceipts(data: { tickerReceipts?: unknown }) {
+    const symbols = tickerReceiptsOf(data);
+    if (symbols) this._exchange.setTickerReceipts?.(symbols);
   }
 
   /** `{ optionInterest: { viewId, symbols } }`: one chain view's rows; `symbols: []` closes it. */

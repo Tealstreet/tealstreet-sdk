@@ -501,7 +501,8 @@ describe('ChaserOrderManager', () => {
     vi.mocked(exchange.placeOrder).mockReset().mockResolvedValueOnce(['order-1']).mockRejectedValueOnce(capacity);
     vi.mocked(exchange.cancelOrders)
       .mockImplementationOnce(async () => {
-        (order as any).status = OrderStatus.Canceled;
+        // Native terminal limits carry their cumulative fill, which sizes the replacement.
+        Object.assign(order, { status: OrderStatus.Canceled, extra: { filledInPlacementUnits: 0 } });
       })
       .mockRejectedValueOnce(capacity);
     const manager = new ChaserOrderManager();

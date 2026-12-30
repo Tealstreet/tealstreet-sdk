@@ -9,12 +9,12 @@ use support::{advance_packet_timers, prepared_now, ready, reply};
 
 fn limit(symbol: &str, side: &str, price: f64) -> PlaceOrderOpts {
     serde_json::from_value(json!({
-        "symbol": symbol, "type": "limit", "side": side, "amount": 0.001, "price": price
+        "symbol": symbol, "type": "limit", "side": side, "amount": 1, "price": price
     }))
     .expect("fixture order")
 }
 
-/// Far-from-market tiny limits, alternating markets and sides, each priced distinctly.
+/// Far-from-market limits, alternating markets and sides, each priced distinctly.
 fn burst(count: usize) -> Vec<PlaceOrderOpts> {
     (0..count)
         .map(|index| {
@@ -156,7 +156,7 @@ fn one_refused_row_fails_only_itself() {
         statuses(vec![
             json!({"resting":{"oid":11}}),
             json!({"error":"Insufficient margin to place order. asset=1"}),
-            json!({"filled":{"totalSz":"0.001","avgPx":"52","oid":13}}),
+            json!({"filled":{"totalSz":"1","avgPx":"52","oid":13}}),
         ])
     });
     assert_eq!(trace.writes.len(), 1, "no resend of any row");
@@ -329,13 +329,15 @@ fn a_refused_chunk_stops_later_chunks_unsent() {
     assert_eq!(elements[41]["status"], "notSent");
 }
 
+/// A stop shares only with other stops (`cross_command_batch.rs`), never with plain orders.
 #[test]
 fn grouped_brackets_and_triggers_never_join_a_batch() {
     let mut bracketed = limit("BTC-PERP", "buy", 60.);
+    bracketed.amount = 1.;
     bracketed.stop_loss = Some(40.);
     bracketed.take_profit = Some(90.);
     let mut stop: PlaceOrderOpts = serde_json::from_value(json!({
-        "symbol":"BTC-PERP","type":"stop_market","side":"sell","amount":0.001,"price":40,
+        "symbol":"BTC-PERP","type":"stop_market","side":"sell","amount":1,"price":40,
         "reduceOnly":true
     }))
     .unwrap();
@@ -445,8 +447,7 @@ fn an_unproven_row_is_unknown_and_keeps_its_siblings_acknowledged() {
 }
 
 /// A size that rounds below one szDecimals step (0.00001 BTC) is refused before
-/// signing; Hyperliquid's $10 minimum value is not in the Market and stays with
-/// the venue.
+/// signing; one that rounds up to a step is sent when that is worth $10.
 #[test]
 fn a_size_rounding_below_one_step_is_refused_before_any_write() {
     let mut order = limit("BTC-PERP", "buy", 50.);
@@ -461,7 +462,7 @@ fn a_size_rounding_below_one_step_is_refused_before_any_write() {
     assert_eq!(error["kind"], "invalidInput");
     assert_eq!(error["outcome"], "notSent");
 
-    let mut order = limit("BTC-PERP", "buy", 50.);
+    let mut order = limit("BTC-PERP", "buy", 2_000_000.);
     order.amount = 0.000006;
     let trace = drive(vec![order], |_, action| resting_all(action, 1001));
     assert_eq!(trace.writes.len(), 1, "rounds up to one step and is sent");

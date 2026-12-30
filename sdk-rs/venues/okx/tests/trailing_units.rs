@@ -207,6 +207,8 @@ fn a_trailing_placement_sends_the_distance_from_last_to_its_level() {
         let b = body(&post(&out, "/order-algo"));
         assert_eq!(b["ordType"], "move_order_stop");
         assert_eq!(b["callbackSpread"], spread, "{side} {level}");
+        // TEAL-1232: without it a one-way trailing stop opens a position once its own is closed.
+        assert_eq!(b["reduceOnly"], true, "{side} {level}");
         // Master's empty ratio and activation fields are kept as they were.
         assert_eq!(b["callbackRatio"], "", "{b}");
         assert_eq!(b["activePx"], "", "{b}");

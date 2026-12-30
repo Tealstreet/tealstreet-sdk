@@ -61,8 +61,33 @@ commands, nuke) as well as the hosted server, and reads the mode from `Store::un
 which the Bitget venue sets whenever its detected mode changes (unknown reads false).
 **In TypeScript no cut is silent**: `onLocked` fires for held size and for orders ahead
 alike, `cutText` words it, and `placeOrder`/`placeOrders` results carry it as `cut`/`cuts`.
-The Rust `clamp` (`sdk-rs/algos/exec/src/placement.rs`) still cuts without saying so, and
-its `close` still reports success on acceptance (TEAL-1180).
+The Rust `close` shows its cuts in the same words (TEAL-1180); a reduce-only `buy`/`sell`
+there is still cut without saying so (`clamp` in `sdk-rs/algos/exec/src/placement.rs`).
+
+**Spike triggers' host side is `src/order/spikeTriggers/`** (TEAL-1316). The rules run only in the Rust engine
+(`SpikeEngineHost`); this folder feeds it one account's prices, orders and settings and carries out its steps.
+A host supplies `SpikeOrders` (its own gated order path), a `SpikeElection`, the claim and firing calls and a
+translator. Never decide here whether a rule fires: `execute.ts` only reports what the venue proved, and an order
+with an unknown answer is reported `unknown`, never sent again. A host that watches a chase's start or must not reload
+between a stop and its confirmation supplies `releaseChase` / `trackWrites`; `noteOutcome` tells it how far a firing got.
+A close's leftover stops go only once `sideOpen` (`order/positionSideOpen.ts`) proves the side flat: **a missing position
+row proves nothing** unless the list is current and covers that market. Unproven within 10 s, they stay.
+**A missing order row proves nothing either**: only a current list, or the exchange's answer, says a stop is gone. A failed
+cancel is sent once more only after `readOrdersAgain` still lists the stop and the side is still flat, never without that
+read. Whatever stays is told with its cause (`stopsLeft.ts`): a lasting notice, and the firing's line beside its steps.
+**In hedge mode only orders proven that position's go** (`closeOrdersBySide`, TEAL-1359): the row's `positionSide`, else
+reduce-only or close. A plain stop without either may open the other position, so it stays and the trader is told.
+**An unknown mode counts as hedge mode**: only the position row's own `positionMode` proves one-way, since the account's
+flag reads false until the venue's mode is read. A later host words the saved notice from what it sees (`leftBehind.ts`).
+The wait is in `saveUnfinished` from the fill on, so a host that ends meanwhile leaves the next one to tell.
+`refusingUnproven` in `host.ts` is the one gate on what `engine.configure` gets: where the exchange can't
+report fills, a rule with several actions never reaches the engine, however it was stored, and while the exchange is still
+loading it waits. Ask `exchangeProvesFills`: `capabilities.fillHistory` reads `true` until the engine's record arrives.
+`priceAge.ts` repeats the engine's stall limit, by the window of the rule that fired, for prices read outside it;
+`apps/cli`'s `session.wasm.test.ts` holds the two together.
+Past fills are counted in contracts through `nativeFillQty`: on inverse markets only OKX reports coins, so never
+multiply another exchange's fill by its price. It answers NaN for an inverse fill without a usable price: treat the
+whole count as unknown.
 
 **Enforced risk mode's policy is here** (TEAL-452,
 `docs/plans/ENFORCED_RISK_MODE_v1.md` in tealstreet-next):
@@ -571,16 +596,25 @@ entries } }` names every entry the trader can cancel (working rows and
   protection. The gate walks without it, so what it would have closed prices as
   unstopped (a whole one leaves the trade `none`, a sized one is as if absent),
   rather than refusing it as a bracket: dropping it can only add loss, so it
-  fails closed, and reduce-only stops never reach the gate to be refused. An
-  edit that leaves a stop-limit there is not priced (`stopNotFound` for farther
-  or smaller; moved farther past its own limit, the refusal says so and names
-  the farthest price that passes where there is one, review A N3 of round 6).
+  fails closed, and reduce-only stops never reach the gate to be refused. A
+  closer (or larger and not farther) edit that leaves a stop-limit there
+  passes outright (TEAL-493, #4290's residual): it was there before too, so it
+  protects nothing on either side of the edit, in every venue world as in the
+  walk. A farther or smaller edit that leaves it there is not priced
+  (`stopNotFound`; moved farther past its own limit, the refusal says so and
+  names the farthest price that passes where there is one, review A N3 of
+  round 6).
   Host contract: an edit moves the trigger and keeps the limit (OKX's amend
   resends the stored limit; `UpdateOrderOpts` carries no limit). Moved closer
   across its limit (TEAL-493), it is judged like any closer edit, against the
   trade without it: its floor before is the venue's own world, since the stop
   protected nothing there. Judged against the max loss alone, safe edits of an
-  over-risked trade were refused. A smaller edit keeps the max loss alone as
+  over-risked trade were refused. Beside an entry the old stop already left
+  beyond, some safe crossings stay refused (stop-edit property run 70): the
+  strict count over-reads there, and the listing cannot prove them where an
+  entry may fill in part. Never judge one on the book without that entry: a
+  sized stop-limit across its limit can flatten the trade and take the bracket
+  that would have closed it. A smaller edit keeps the max loss alone as
   its bound: its branch walks no stranding views, and made smaller across its
   limit such a stop can flatten the trade before an entry fills, a
   position-scoped stop going with it (reviews A and B of #4290). Within the max
@@ -804,6 +838,23 @@ entries } }` names every entry the trader can cancel (working rows and
   resting rider reserved with `bracketStop: null` before round 16 is still
   read as having no stop: flat, every opening on its side refuses
   (`beyondLastStop`) until it leaves.
+- **A send in flight may land late** (TEAL-801). Every walk fills a send at
+  its own level before price passes it; it may instead land after price
+  crossed that level and stops past it fired, then fill at its terms or
+  better. Rows cannot: the matching engine fills a resting order before price
+  passes it. A send with its own stop is bounded wherever it lands: the
+  bracket attaches at the fill, fires at once where price already passed it,
+  and the lot loses no more than in time. Every resting send carries one
+  (above), so TEAL-695's independent single-term reservations need no late
+  listing. The TEAL-801 properties land each send at its level, after any
+  later stop or bracket, or past them all, beside closer edits, riders and
+  openings: admitted edits and openings stay within the larger of the max
+  loss and the worst before (`TEAL_801_EDIT_RUNS`, `TEAL_801_OPEN_RUNS`).
+  A stopless at-once rider (`bracketStop: null`) rests on the at-once
+  premise: landing after the stop it rides fired, nothing closes it. Listing
+  that world would refuse every stopless market add, so the premise stays,
+  pinned long and short; such a book is already unbounded late, and an edit
+  beside it raises no late worst case.
 - **The venue's listed worlds may clear what the strict walk refuses**
   (TEAL-491). The strict walk is an upper bound: the whole-position view
   prices every lot at the farthest stop or bracket and lets sized stops
@@ -934,6 +985,11 @@ entries } }` names every entry the trader can cancel (working rows and
   wholly or in part in either order, is bounded within the max loss;
   otherwise it caps by bisection, each size it admits walked (the worst need
   not grow with size, so the cap may stop short of the most that fits).
+  A limit resting on the loss side with a stop of its own is judged the same
+  way, filling at its price on the walk or never: refused, an add beside a
+  whole stop and a sized stop left farther out read 0.4991 of 0.5 once it
+  rested. Under auto stop loss it must fit without its stop too (TEAL-1181);
+  a trigger leg is never listed.
   Soundness: the listed worlds include every world the gate's premises name
   (and every world of the properties' oracle, `walkVenue`), so a
   world-by-world bound holds in whichever world is real; nothing is inferred
@@ -1011,7 +1067,14 @@ entries } }` names every entry the trader can cancel (working rows and
   together) and scopes it to the order. Where the venue sends the bracket as
   separate orders after the fill, or where atomicity or scope is not known,
   the host passes no `attachedStop`, and a flat order with no planned stop
-  refuses `noStop`. TEAL-478 measured each venue on mainnet: the per-venue
+  refuses `noStop`. An `attachedStop` at or past the reference price on the
+  wrong side refuses `ownStopWrongSide` (TEAL-1281), where a planned stop
+  there refuses `noStop`; a
+  trigger ahead of the market is judged where its order fills, so a stop
+  between the market and a stop entry stays valid, attached or planned
+  (`plannedAtFill`). An order that fills only at or past its own stop refuses
+  `ownStopWrongSide` too, with or without an open position. That reason has no
+  auto stop loss wording: waiting for auto stop loss's stop never clears it. TEAL-478 measured each venue on mainnet: the per-venue
   matrix (atomic and order-scoped) is
   `docs/plans/callers/teal-478-attached-stop-scope.md`. Only Hyperliquid was
   measured through a partial fill and a position flatten; the resting remainder
@@ -1021,12 +1084,17 @@ entries } }` names every entry the trader can cancel (working rows and
   one Full stop covered the position); Phemex and HyroTrader stay
   position-scoped. The admitted venues and resting kinds are
   `attachesStopOnResting` in `enforcedRiskPlannedStopVenues.ts` (TEAL-465),
-  which hosts pass as the book's `attachedStopOnResting`; resting limits only:
-  no venue is measured with a stop on a stop entry. `attachedStopHeldBy` beside
+  which hosts pass as the book's `attachedStopOnResting`; resting limits,
+  and a trigger (stop) entry on Bybit linear only (TEAL-1286: a venue needs the
+  stop order-scoped and covering a part fill). `attachedStopHeldBy` beside
   it says where auto stop loss cannot move such a stop afterwards, and why
   (TEAL-1004): a host whose stop follows the order refuses an add that needs one
   moved there. A venue admitted to the first list goes on the second until its
-  rows are proven to move; the test beside them enforces it. Its
+  rows are proven to move; the test beside them enforces it.
+  `entryStopRefusedOn` (TEAL-1038) says which entries the engine refuses when
+  they carry a stop: hosts pass it as the book's `entryStopRefused`, and a
+  resting one refuses `restingNeedsStop` even with its own `attachedStop`.
+  `marketEntryStopLimit` bounds a market entry's; the host refuses past it. Its
   `placesRealStopWhileFlat` (design Q8) is false everywhere: no venue was
   shown to keep a real full-position stop while flat, so a stop placed while
   flat stays a planned stop. Each entry cites its mainnet evidence; an unknown
@@ -1899,7 +1967,8 @@ metadata map used to fail the write rather than skip an optimisation.
 
 **A size that rounds to 0 is never sent (TEAL-1165).** Venues read 0 on a stop or take
 profit as the whole position, so `assertSendableOrderSize` judges the size as asked beside the
-rounded one: only an explicit 0 on a stop-like order passes. `prepareOrder`, the adapter's amend
+rounded one: only an explicit 0 on a stop-like order passes. Negative and non-finite sizes get their own
+text ("is not a valid size"). `prepareOrder`, the adapter's amend
 and the MCP server's `amend_order` all call it; do not add another copy. It cannot see a 0 the
 caller already rounded, so a caller must pass the raw size.
 
@@ -2127,7 +2196,7 @@ amounts and amendments keep preserve-or-refuse; unknown native sizes refuse.
 `assertWholeSubLotClose` refuses any other as too small. On a store marked `positionsStale` nothing proves
 the whole position, so it is refused as out of date until the list is current: read first, or say it was not
 sent. Pass a store's `positions` and `loaded` together. The Rust `prepare_order_and_cut`
-(`sdk-rs/algos/exec/src/placement.rs`, hosted and web terminal closes) does not have this rule yet.
+(`sdk-rs/algos/exec/src/placement.rs`, hosted and web terminal closes) has the same rule and words.
 
 ## Combined exposure requires complete valuation
 

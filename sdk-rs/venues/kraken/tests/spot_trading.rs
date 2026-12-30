@@ -25,16 +25,17 @@ fn done(
         .unwrap()
 }
 #[test]
-fn every_spot_bracket_leg_receipts_its_exact_native_cl_ord_id_before_dispatch() {
+fn every_order_of_a_batch_receipts_its_exact_native_cl_ord_id_before_dispatch() {
     let (mut e, _, _) = ready(false);
-    let mut order = opts("limit", 99.);
-    order.stop_loss = Some(95.);
-    order.take_profit = Some(105.);
     e.handle(
         NOW,
         Event::Command(Command::PlaceOrders {
             command: 91,
-            orders: vec![order],
+            orders: vec![
+                opts("limit", 99.),
+                opts("stop_market", 95.),
+                opts("take_profit_market", 105.),
+            ],
         }),
     );
     let mut identities = std::collections::HashSet::new();
@@ -279,16 +280,17 @@ fn trigger_amend_uses_trigger_price_and_unsafe_types_reject_without_cancel() {
     }
 }
 #[test]
-fn queues_serialize_brackets_and_independent_commands() {
+fn queues_serialize_batches_and_independent_commands() {
     let (mut e, _, _) = ready(false);
-    let mut o = opts("limit", 99.);
-    o.stop_loss = Some(95.);
-    o.take_profit = Some(105.);
     e.handle(
         NOW,
         Event::Command(Command::PlaceOrders {
             command: 6,
-            orders: vec![o],
+            orders: vec![
+                opts("limit", 99.),
+                opts("stop_market", 95.),
+                opts("take_profit_market", 105.),
+            ],
         }),
     );
     let first = requests(&mut e).pop().unwrap();
@@ -604,6 +606,47 @@ fn trailing_quantizes_the_distance_from_unrounded_chart_price() {
     assert!(r.body.unwrap().contains("price=%2B0.1"));
 }
 
+/// TEAL-1285: the legs are orders of their own, so they could fill although the entry never did.
+#[test]
+fn a_limit_entry_with_a_stop_or_take_profit_is_refused_whole_and_unsent() {
+    use safe_cex_engine::model::TimeInForce;
+    for time_in_force in [
+        None,
+        Some(TimeInForce::GoodTillCancel),
+        Some(TimeInForce::PostOnly),
+        Some(TimeInForce::ImmediateOrCancel),
+        Some(TimeInForce::FillOrKill),
+    ] {
+        for (stop_loss, take_profit) in [
+            (Some(95.), None),
+            (None, Some(105.)),
+            (Some(95.), Some(105.)),
+        ] {
+            let (mut e, _, _) = ready(false);
+            // A scaled order: one rung with a leg refuses the whole ladder.
+            let mut orders = vec![opts("limit", 99.), opts("limit", 98.), opts("limit", 97.)];
+            orders[1].time_in_force = time_in_force;
+            orders[1].stop_loss = stop_loss;
+            orders[1].take_profit = take_profit;
+            e.handle(
+                NOW,
+                Event::Command(Command::PlaceOrders {
+                    command: 47,
+                    orders,
+                }),
+            );
+            let actions = e.drain_plain().collect::<Vec<_>>();
+            assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+            assert!(
+                actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 47, error })
+                    if error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+                        && error.legacy_text() == "Kraken can't attach a stop-loss or take-profit to this limit order. Place it after the order fills.")),
+                "{time_in_force:?} {stop_loss:?} {take_profit:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn zero_disabled_brackets_match_ts_without_a_protective_write() {
     let (mut e, _, _) = ready(false);
@@ -690,7 +733,10 @@ fn market_entry_with_zero_brackets_places_only_the_entry() {
 
 #[test]
 fn trigger_price_is_refused_unless_it_repeats_the_stop_price() {
-    for (kind, trigger) in [("stop_market", 98.), ("limit", 99.)] {
+    for (kind, trigger, says) in [
+        ("stop_market", 98., "Stops with a limit price"),
+        ("limit", 99., "trigger price"),
+    ] {
         let (mut e, _, _) = ready(false);
         let mut o = opts(kind, 99.);
         o.trigger_price = Some(trigger);
@@ -703,7 +749,7 @@ fn trigger_price_is_refused_unless_it_repeats_the_stop_price() {
         );
         let actions = e.drain_plain().collect::<Vec<_>>();
         assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 46, error: m }) if m.legacy_text().contains("triggerPrice"))));
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 46, error: m }) if m.legacy_text().contains(says))));
     }
     let (mut e, _, _) = ready(false);
     let mut o = opts("stop_market", 99.);
@@ -1112,29 +1158,20 @@ fn beta_an_old_inflight_read_cannot_clear_a_new_uncertain_write() {
         .unwrap();
     assert_ne!(old.id, fresh.id);
     reply(&mut e, &old, r#"{"error":[],"result":{"open":{}}}"#);
-    e.handle(
-        NOW,
-        Event::Command(Command::CancelSymbolOrders {
-            command: 83,
-            symbol: "XBT/USD".into(),
-        }),
-    );
+    let retry = |command| {
+        let mut order = opts("limit", 49.);
+        order.symbol = "XBT/USD".into();
+        let orders = vec![order];
+        Event::Command(Command::PlaceOrders { command, orders })
+    };
+    e.handle(NOW, retry(83));
     let actions = e.drain_plain().collect::<Vec<_>>();
     assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed {command:83, error}) if error.message.contains("confirm") && error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
     reply(&mut e, &fresh, r#"{"error":[],"result":{"open":{}}}"#);
     reply(&mut e, &old, r#"{"error":[],"result":{"open":{}}}"#);
-    e.handle(
-        NOW,
-        Event::Command(Command::CancelSymbolOrders {
-            command: 84,
-            symbol: "XBT/USD".into(),
-        }),
-    );
-    assert!(
-        e.drain_plain()
-            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 84, .. })))
-    );
+    e.handle(NOW, retry(84));
+    assert!(requests(&mut e).iter().any(|r| r.url.ends_with("AddOrder")));
 }
 
 #[test]
@@ -2148,4 +2185,174 @@ fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_se
     assert!(out.iter().any(|a| matches!(a,
         Action::Notice(Notice::CommandFailed { command: 61, error })
             if error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
+}
+
+/// TEAL-1219: Kraken counts each order on a pair (1) and drains the count by 1/s; 60 blocks.
+#[test]
+fn a_long_scaled_order_stays_inside_the_order_counter() {
+    for legs in [100, 340] {
+        let (mut e, _, _) = ready(false);
+        let orders = (0..legs).map(|_| opts("limit", 99.)).collect();
+        let ladder = safe_cex_engine::test_support::ladder(&mut e, NOW, orders, |r, n| {
+            (r.url.ends_with("AddOrder"))
+                .then(|| format!(r#"{{"error":[],"result":{{"txid":["O-{n}"]}}}}"#))
+        });
+        assert_eq!(ladder.placed(), legs);
+        let (mut counter, mut last) = (0_f64, NOW);
+        for at in ladder.sent {
+            counter = (counter - (at - last) / 1_000.).max(0.) + 1.;
+            last = at;
+            assert!(counter <= 60., "{counter}");
+        }
+    }
+}
+
+fn long_ladder(
+    legs: usize,
+    order: PlaceOrderOpts,
+    commands: Vec<(usize, Command)>,
+    between: bool,
+) -> safe_cex_engine::test_support::Interrupted {
+    let (mut e, _, _) = ready(false);
+    let orders = vec![order; legs];
+    safe_cex_engine::test_support::interrupted(&mut e, NOW, orders, commands, between, |r, n| {
+        let result = match r.url.rsplit('/').next().unwrap() {
+            "AddOrder" => format!(r#"{{"txid":["O-{n}"]}}"#),
+            "AmendOrder" => r#"{"amend_id":"A-1"}"#.into(),
+            "CancelOrder" if r.body.as_deref().unwrap().contains("txid=O-5&") => {
+                return Some(r#"{"error":["EOrder:Unknown order"]}"#.into());
+            }
+            "CancelOrder" | "CancelAll" => r#"{"count":1}"#.into(),
+            _ => return None,
+        };
+        Some(format!(r#"{{"error":[],"result":{result}}}"#))
+    })
+}
+use safe_cex_engine::test_support::LADDER;
+const STOPPED: &str = "Placed 50 of 200 orders. 150 weren’t sent because you cancelled the orders.";
+
+/// TEAL-1219: cancelling one of a long scaled order's orders ends it, and does not wait for it.
+#[test]
+fn a_cancel_of_one_leg_ends_a_long_scaled_order_at_once() {
+    for between in [false, true] {
+        let cancel = Command::CancelOrders {
+            command: 2,
+            ids: vec!["O-3".into()],
+        };
+        let run = long_ladder(200, opts("limit", 99.), vec![(50, cancel)], between);
+        assert_eq!(run.count("AddOrder"), 50);
+        run.follows_at_once(50, "CancelOrder");
+        assert_eq!(run.stopped(LADDER), (50, STOPPED));
+        assert!(run.result(2).is_ok());
+    }
+}
+
+/// The symbol's cancel also covers the leg in flight when it came, whose row has not streamed,
+/// and goes on past an order that is already gone.
+#[test]
+fn a_symbol_cancel_ends_a_long_scaled_order_and_covers_the_leg_in_flight() {
+    for between in [false, true] {
+        let cancel = Command::CancelSymbolOrders {
+            command: 2,
+            symbol: "XBT/USD".into(),
+        };
+        let run = long_ladder(200, opts("limit", 99.), vec![(50, cancel)], between);
+        assert_eq!(run.count("AddOrder"), 50);
+        run.follows_at_once(50, "CancelOrder");
+        assert_eq!(run.stopped(LADDER), (50, STOPPED));
+        let covered = |id: &str| {
+            (run.sent.iter())
+                .any(|(_, r)| r.contains("CancelOrder") && r.contains(&format!("txid={id}")))
+        };
+        assert!(covered("O-100"), "the order that already rested");
+        assert!((0..50).all(|leg| covered(&format!("O-{leg}"))));
+        run.succeeded(2);
+    }
+}
+
+#[test]
+fn a_nuke_ends_a_long_scaled_order_and_nothing_follows_it() {
+    for between in [false, true] {
+        let nuke = Command::Venue {
+            command: 2,
+            action: safe_cex_engine::VenueAction::CancelAccountOrders,
+        };
+        let queued = Command::PlaceOrders {
+            command: 3,
+            orders: vec![opts("limit", 98.); 2],
+        };
+        let run = long_ladder(
+            200,
+            opts("limit", 99.),
+            vec![(50, queued), (50, nuke)],
+            between,
+        );
+        assert_eq!(run.stopped(LADDER), (50, STOPPED));
+        assert_eq!(
+            run.count("AddOrder"),
+            50,
+            "the queued placement never starts"
+        );
+        assert!(run.stopped(3).1.starts_with("Placed 0 of 2 orders."));
+        run.follows_at_once(50, "CancelAll");
+        assert!(run.sent.last().unwrap().1.contains("CancelAll"));
+        assert!(run.result(2).is_ok());
+    }
+}
+
+/// TEAL-1219: closing positions never waits behind a long scaled order, which goes on after it.
+#[test]
+fn a_close_goes_ahead_of_a_long_scaled_order() {
+    for between in [false, true] {
+        let close = Command::PlaceOrders {
+            command: 2,
+            orders: vec![opts("market", 0.); 2],
+        };
+        let run = long_ladder(200, opts("limit", 99.), vec![(50, close)], between);
+        run.close_goes_first(50, "ordertype=market");
+        run.succeeded(2);
+        run.succeeded(LADDER);
+    }
+}
+
+#[test]
+fn an_unrelated_amend_or_cancel_runs_between_two_legs() {
+    for between in [false, true] {
+        let amend = Command::AmendOrder {
+            command: 2,
+            id: "O-100".into(),
+            price: Some(98.),
+            amount: None,
+        };
+        let cancel = Command::CancelOrders {
+            command: 3,
+            ids: vec!["O-100".into()],
+        };
+        let run = long_ladder(
+            200,
+            opts("limit", 99.),
+            vec![(50, amend), (60, cancel)],
+            between,
+        );
+        run.follows_at_once(50, "AmendOrder");
+        run.follows_at_once(60, "CancelOrder");
+        assert!(run.result(2).is_ok() && run.result(3).is_ok());
+        let ids = run.result(LADDER).as_ref().unwrap();
+        assert_eq!(ids.matches("O-").count(), 200);
+    }
+}
+
+/// Three minutes of the first are left when the second's caller gives up.
+#[test]
+fn a_placement_queued_past_its_deadline_is_never_sent() {
+    let second = Command::PlaceOrders {
+        command: 2,
+        orders: vec![opts("limit", 98.); 2],
+    };
+    let run = long_ladder(340, opts("limit", 99.), vec![(1, second)], false);
+    assert!(run.result(LADDER).is_ok());
+    assert_eq!(run.count("AddOrder"), 340);
+    let refused = run.result(2).as_ref().unwrap_err();
+    assert_eq!(refused.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(refused.message, "This wasn’t sent because time ran out.");
 }

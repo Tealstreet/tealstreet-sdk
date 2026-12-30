@@ -168,6 +168,7 @@ fn ready(variant: Variant) -> Harness {
     } else {
         futures_ready(variant)
     };
+    h.answer_open_reads();
     h.requests.clear();
     h
 }
@@ -379,9 +380,7 @@ fn cancel_by_id_stays_admitted_while_fenced() {
 }
 
 #[test]
-fn cancel_all_stays_refused_while_fenced() {
-    // Default fence_uncertain_cancel_all: opting out would oblige the venue to
-    // cancel a late-landing order itself once its fresh read proves it.
+fn cancel_all_goes_out_while_fenced_and_keeps_the_fence() {
     for variant in ALL {
         let mut h = ready(variant);
         unknown_placement(&mut h, variant, 70);
@@ -391,16 +390,12 @@ fn cancel_all_stays_refused_while_fenced() {
             symbol: symbol(variant).into(),
         }));
         assert!(
-            !h.requests.iter().any(|r| r.method == Method::Delete),
-            "{variant:?} cancel-all sends nothing while fenced"
+            h.requests.iter().any(|r| r.method == Method::Delete),
+            "{variant:?} cancel-all is sent"
         );
-        assert!(
-            refused_uncertain(&h, 81)
-                || h.failures
-                    .iter()
-                    .any(|(c, e)| *c == 81 && e.message.contains("confirm")),
-            "{variant:?}"
-        );
+        assert!(!refused_uncertain(&h, 81), "{variant:?}");
+        place(&mut h, variant, 82);
+        assert!(refused_uncertain(&h, 82), "{variant:?} stays fenced");
     }
 }
 
@@ -502,6 +497,7 @@ fn a_two_read_census_begun_before_the_unknown_write_does_not_release_it() {
 fn a_census_whose_halves_release_either_side_of_the_unknown_write_does_not_release_it() {
     let variant = Variant::UsdM;
     let mut h = futures_loaded(variant, Harness::started_deferred(keyed(variant)));
+    h.answer_open_reads();
     h.requests.clear();
     h.hold_signatures(true);
     h.message("/private/ws", r#"{"e":"ORDER_TRADE_UPDATE","o":{"i":99,"c":"other","s":"BTCUSDT","S":"BUY","o":"LIMIT","X":"NEW","p":"99","q":"0.01","z":"0"}}"#);

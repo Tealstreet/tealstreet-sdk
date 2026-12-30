@@ -705,6 +705,9 @@ impl KucoinSpot {
             sum.total += r.balance.total * p;
         }
         cx.store.set_currency_balances(currencies);
+        if !partial {
+            cx.store.currency_balances_read();
+        }
         let newly_unpriced = unpriced && !self.wallet_valuation_pending;
         self.wallet_valuation_pending = unpriced;
         if unpriced {
@@ -1080,7 +1083,6 @@ impl Venue for KucoinSpot {
         false
     }
     type Pending = Pending;
-    #[cfg(not(target_arch = "wasm32"))]
     fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
         match pending {
             Pending::Write(job) => Some(job.command),

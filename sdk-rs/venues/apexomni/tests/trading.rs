@@ -8,8 +8,8 @@ use safe_cex_crypto::signer::{
 use safe_cex_engine::model::PlaceOrderOpts;
 use safe_cex_engine::signing::{
     Algorithm, Capability, CredentialSetupPolicy, ExtraFieldPolicy, ExtraKey, ExtraKeyPolicy,
-    Identities, IdentitySetupPolicy, KeyEncoding, KeyRef, SignError, SignFuture, SignRequest,
-    SignResult, Signer,
+    Identities, IdentitySetupPolicy, KeyEncoding, KeyRef, Operation, SignError, SignFuture,
+    SignRequest, SignResult, Signer,
 };
 use safe_cex_engine::{
     Action, Command, Event, HttpRequest, Notice, Response, SocketChannel, SocketId,
@@ -337,7 +337,7 @@ fn split_bracket_and_unsupported_shapes_fail_before_writes() {
 #[test]
 fn standalone_trigger_rounds_before_slippage() {
     let mut e = ready();
-    let r=http(place(&mut e,vec![order(serde_json::json!({"type":"stop_market","triggerPrice":100.0498,"slTriggerType":"last_price"}))])).remove(0);
+    let r=http(place(&mut e,vec![order(serde_json::json!({"type":"stop_market","price":100.0498,"triggerPrice":100.0498,"slTriggerType":"last_price"}))])).remove(0);
     let p = form(&r);
     assert_eq!(p["triggerPrice"], "100");
     assert_eq!(p["price"], "100.5");
@@ -2295,8 +2295,6 @@ fn engine_re_asks_join_the_fresh_read_in_flight_and_its_clean_answer_releases() 
     assert_eq!(order_writes(&retry), 1, "the retry places once released");
 }
 
-/// Cancel-all on a symbol with an Unknown placement is refused NotSent until the
-/// fresh order read releases the fence (default `fence_uncertain_cancel_all`).
 #[test]
 fn a_rejected_row_on_another_market_releases_the_fence() {
     let (mut e, _socket) = ready_with_socket();
@@ -2337,8 +2335,7 @@ fn a_rejected_row_on_another_market_releases_the_fence() {
 }
 
 #[test]
-fn an_unknown_placement_fences_cancel_all_until_the_fresh_order_read_releases() {
-    const EMPTY: &str = r#"{"code":0,"data":[]}"#;
+fn cancel_all_goes_out_beside_an_unknown_placement() {
     let cancel_all = |e: &mut TestEngine, now: f64, command: safe_cex_engine::CommandId| {
         e.handle(
             now,
@@ -2374,32 +2371,14 @@ fn an_unknown_placement_fences_cancel_all_until_the_fresh_order_read_releases() 
             error: "connection reset after write",
         },
     );
-    let fresh = http(actions(&mut e))
-        .into_iter()
-        .find(|r| r.url.ends_with("/v3/open-orders"))
-        .expect("the fresh reconcile read");
-
-    let fenced = cancel_all(&mut e, NOW + 30.0, 43);
-    assert!(
-        fenced.iter().any(
-            |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 43, error })
-            if error.message.contains("before cancelling all orders")
-                && error.outcome == Some(safe_cex_engine::Outcome::NotSent))
-        ),
-        "cancel-all is refused NotSent while the placement is uncertain"
-    );
-    assert_eq!(cancels(&fenced), 0, "nothing is cancelled while fenced");
-
-    response(&mut e, &fresh, NOW + 40.0, EMPTY);
     actions(&mut e);
-    let released = cancel_all(&mut e, NOW + 50.0, 44);
+    let sent = cancel_all(&mut e, NOW + 30.0, 43);
     assert!(
-        !released
+        !sent
             .iter()
-            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 44, .. }))),
-        "a fresh clean read releases cancel-all"
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 43, .. })))
     );
-    assert_eq!(cancels(&released), 1, "cancel-all is sent once released");
+    assert_eq!(cancels(&sent), 1);
 }
 
 /// A coded 200: the listed code refuses and leaves no fence.
@@ -3295,4 +3274,63 @@ fn a_placement_acked_while_an_orders_read_is_out_leaves_that_read_without_a_cove
     );
     response(&mut e, &read, NOW + 30.0, EMPTY);
     assert!(!covered(&mut e));
+}
+
+/// Reuses the first order signature: 340 real ones take minutes, and no test reads them.
+struct FirstSignature(Arc<dyn Signer>, std::sync::Mutex<Option<Vec<Vec<u8>>>>);
+impl Signer for FirstSignature {
+    fn sign(&self, work: SignRequest) -> SignFuture {
+        self.0.sign(work)
+    }
+    fn immediate(&self) -> bool {
+        self.0.immediate()
+    }
+    fn sign_ready(&self, work: &SignRequest) -> Option<Result<SignResult, SignError>> {
+        if !(work.operations.iter())
+            .any(|o| matches!(o, Operation::Sign { algorithm, .. } if *algorithm != Algorithm::HmacSha256)) {
+            return self.0.sign_ready(work);
+        }
+        let mut first = self.1.lock().unwrap();
+        if let Some(values) = first.clone() {
+            return Some(Ok(SignResult::new(values, work.receipt)));
+        }
+        let signed = self.0.sign_ready(work)?;
+        *first = signed.as_ref().ok().map(|signed| signed.values.clone());
+        Some(signed)
+    }
+    fn can_sign(&self, key: &KeyRef, algorithm: Algorithm) -> Capability {
+        self.0.can_sign(key, algorithm)
+    }
+}
+/// TEAL-1219: what one command holds stays inside 300 orders a minute without spacing them.
+#[test]
+fn a_long_scaled_order_is_placed_whole_or_refused_with_the_reason() {
+    for legs in [100, 127, 340] {
+        let (mut e, _) =
+            ready_with_signer(false, |s| Arc::new(FirstSignature(s, Default::default())));
+        let orders = (0..legs).map(|_| order(serde_json::json!({}))).collect();
+        let ladder = safe_cex_engine::test_support::ladder(&mut e.inner, NOW, orders, |r, n| {
+            r.url
+                .contains("/order")
+                .then(|| REAL_PLACE.replace("904952998325649712", &format!("90495299832564{n:04}")))
+        });
+
+        if legs > 127 {
+            let refused = ladder.result.unwrap_err();
+            assert_eq!(refused.outcome, Some(safe_cex_engine::Outcome::NotSent));
+            assert_eq!(
+                refused.message,
+                "Up to 127 ApeX orders can go at once and this needs 340. Use fewer orders."
+            );
+            assert!(ladder.sent.is_empty());
+            continue;
+        }
+        assert_eq!(ladder.placed(), legs);
+        assert_eq!(ladder.sent.len(), legs);
+        assert!(
+            ladder.most_in(60_000.) <= 300,
+            "{}",
+            ladder.most_in(60_000.)
+        );
+    }
 }

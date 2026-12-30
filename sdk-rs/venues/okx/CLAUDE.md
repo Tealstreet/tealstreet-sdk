@@ -13,6 +13,9 @@ decodes row by row, holds coverage and asks for a census, as it does for a worki
 through `orders.unreadable`; a readable row or a committed census without it sends `orders.readable`.
 Iceberg, TWAP and chase algo rows (`unmodelled_algo`) are out of scope: skipped, never
 unreadable, and no census lists them; any other unknown type still holds coverage.
+An unreadable working order holds only the symbol it names (TEAL-992): a census with no other gap makes
+the list current for the rest. A row with no id or `instId`, an unreadable page or a stream gap
+holds the account.
 A symbol-wide cancel on a stale list first reads that symbol's pending orders and algos from OKX,
 then cancels what the read lists (known rows by store id, so legs and brackets follow; others by
 native id). A refused, unreadable or timed-out read cancels nothing and fails `NotSent`, saying the
@@ -35,6 +38,12 @@ cancelling one leg of a two-leg algo deletes only that leg. Like an edit's, thos
 acks move no row and ask for the census (TEAL-231). See
 `sdk-rs/venues/okx/README.md` "Entire-position TP/SL" (AGT-68, AGT-98).
 
+A closing order takes `tdMode` from the open position it closes, never a fixed `cross`: OKX refuses
+the wrong mode with 51023, which left isolated positions with no stop (TEAL-1313). Entries and their own
+legs stay cross. After repeated 51023 refusals only a TP/SL may try the other mode; never let a trailing
+stop or a close do so, and keep `reduceOnly` on every trailing stop, or it can open a position. See README
+"Margin mode of a closing order".
+
 OKX ordinary historical orders retain native gross close PnL and signed aggregate
 fee/credit totals with their currencies. Unknown money remains absent; this does
 not promote the orders axis grade. The projection and limits are documented in
@@ -55,8 +64,29 @@ A refusal of a topic we no longer stream whose instrument or underlying a catalo
 An instrument OKX still lists keeps its other channels: some channels legitimately lack an instId.
 The catalogue refreshes only after such a refusal; nothing polls for delistings.
 
+A derivative ticker's `vol24h` counts contracts and `volCcy24h` coins; Spot's `volCcy24h` is quote currency (TEAL-1397,
+live 2026-12-30). `ContractValue::quote_volume` turns contracts into quote currency for the seed and the stream: contract
+value alone when inverse, at the last price when linear. It never uses `volCcy24h`, which drops fractions of a coin on
+X-Perps (12.79 contracts of one share read as 5). `volume` still shows OKX's own figure.
+
+Book sizes are OKX's `sz` untouched: contracts on derivatives, linear and inverse, and coins on Spot
+(TEAL-1400). They used to be multiplied by `lotSz`, which is the order step and not a contract's value.
+
 An edit refused because its target already ended (51503 on amend-order, 51291 "The bot doesn't
 exist or has already stopped" on amend-algos) is `Rejected` with `ErrorCause::OrderGone` when the
 edit changed nothing (`gone_code`). It drops "your stop is unchanged" and schedules the amend census,
 whose read takes the ended row out of the book (TEALSTREET-NEXT-ENQ, F9N). A join or leg deletion's
 51291 is not an edit and keeps its own handling.
+
+`positions_complete` (TEAL-1252): only a full, clean read (risk and every instrument type's `account/positions`) turns it
+on. Web takes a missing row on a complete list as a flat side and may treat its trade as closed, so nothing else may.
+OKX's `positions` channel sends two kinds of push: `event_update` holds only what changed (a close is `pos` 0), and
+`snapshot`, first and then about every 5 s while anything is open, lists everything, in pages (docs, and recorded live
+2026-12-27). Clean pushes change rows in place and leave the mark alone. An unreadable push, a lost or renewed private
+stream, or a snapshot without a held position ends it, and a read follows within 500 ms (`reread_positions`, TEAL-1258).
+A list that misses only named markets (`positions_complete_except`) counts as proven here: a push of such a position keeps
+it while the position is open, and its end asks for a new read.
+Reads are ordered against position pushes by `positions_heard`, never `revision`, which every order event moves too; a
+clean push during a read keeps a list that was already proven. Clearing the mark on every push left it off for up to the
+30 s config poll, so a flat account's first entry counted twice in the web app. Spot is left out of the stream-gap rule:
+its empty table is proven once and never read again. Pinned by `tests/positions_complete.rs`.

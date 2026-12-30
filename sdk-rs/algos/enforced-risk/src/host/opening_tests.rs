@@ -134,6 +134,7 @@ fn market_buy(price: f64, native_size: f64) -> Candidate {
             market_filled: true,
             trigger: None,
         }],
+        own_stop: false,
         reduce_only: None,
         closes_position: None,
         position_side: None,
@@ -293,7 +294,7 @@ fn an_unreadable_book_is_not_past() {
 // TS (enforcedRiskGate.autoStopOwnStop): "is refused in auto stop loss wording, as an add without its own stop is"
 #[test]
 fn words_a_no_stop_refusal_as_auto_stop_loss_not_there_yet() {
-    let worded = |reason| auto_stop_worded(refused(reason, None));
+    let worded = |reason| auto_stop_worded(refused(reason, None), &linear());
     assert_eq!(
         message_of(&worded(Refusal::NoStop)),
         Some(messages::auto_no_stop_yet().text.as_str())
@@ -334,11 +335,11 @@ fn words_a_no_stop_refusal_as_auto_stop_loss_not_there_yet() {
         message_info: None,
         entries,
     };
-    let outcome = auto_stop_worded(refused(Refusal::UnknownBracket, Some(warning)));
+    let outcome = auto_stop_worded(refused(Refusal::UnknownBracket, Some(warning)), &linear());
     assert_eq!(
         message_of(&outcome),
         Some(
-            messages::auto_unstopped_entries("buy 0.1 at 60000, sell 0.25 at 61000.5")
+            messages::auto_unstopped_entries("buy 0.1 BTC at 60000, sell 0.25 BTC at 61000.5")
                 .text
                 .as_str()
         )
@@ -371,7 +372,7 @@ fn maps_every_auto_stop_refusal_to_its_text() {
     ];
     for (reason, text) in cases {
         assert_eq!(
-            auto_stop_refusal(reason, "BTCUSDT", PositionSide::Short, None),
+            auto_stop_refusal(reason, "BTCUSDT", PositionSide::Short, None, true),
             text
         );
     }
@@ -474,7 +475,10 @@ fn admits_at_the_core_price(book: Book) {
             );
             assert_eq!(
                 outcome,
-                auto_stop_worded(enforce_opening_risk(&book, &admitted, GateMode::Cap))
+                auto_stop_worded(
+                    enforce_opening_risk(&book, &admitted, GateMode::Cap),
+                    &book.ctx.market
+                )
             );
         }
         (
@@ -498,7 +502,10 @@ fn admits_at_the_core_price(book: Book) {
             );
             assert_eq!(
                 outcome,
-                auto_stop_worded(enforce_opening_risk(&tightened, &admitted, GateMode::Cap))
+                auto_stop_worded(
+                    enforce_opening_risk(&tightened, &admitted, GateMode::Cap),
+                    &tightened.ctx.market
+                )
             );
         }
         (OpeningDecision::Refuse { reason, .. }, AutoStopOpening::None(none)) => {
@@ -999,7 +1006,7 @@ fn the_venue_is_not_named_where_the_order_is_refused_with_the_stops_moved_too() 
 fn names_what_keeps_the_stop_from_sitting_nearer() {
     let at = |kind, price| AutoStopBlock { kind, price };
     let refusal = |reason, block: &AutoStopBlock| {
-        auto_stop_refusal(reason, "BTCUSDT", PositionSide::Long, Some(block))
+        auto_stop_refusal(reason, "BTCUSDT", PositionSide::Long, Some(block), true)
     };
     assert_eq!(
         refusal(
@@ -1030,6 +1037,26 @@ fn names_what_keeps_the_stop_from_sitting_nearer() {
         ),
         messages::auto_past_max_loss()
     );
+}
+
+// TS (enforcedRiskPastMaxLoss.test.ts): reduce or close is offered only with a position to reduce (TEAL-626)
+#[test]
+fn past_max_loss_offers_no_reduce_without_a_position() {
+    let refusal = |block: Option<&AutoStopBlock>| {
+        let reason = AutoStopRefusalReason::PastMaxLoss;
+        auto_stop_refusal(reason, "BTCUSDT", PositionSide::Long, block, false)
+    };
+    let entry = AutoStopBlock {
+        kind: AutoStopBlockKind::Entry,
+        price: 49_000.0,
+    };
+    let (alone, past_entry) = (refusal(None), refusal(Some(&entry)));
+    assert_eq!(alone, messages::auto_past_max_loss_no_position());
+    assert_eq!(
+        past_entry,
+        messages::auto_past_max_loss_past_entry_no_position(49_000.0)
+    );
+    assert!(!alone.text.contains("closing") && !past_entry.text.contains("closing"));
 }
 fn add_book(side: PositionSide) -> Book {
     core_book(
@@ -1244,29 +1271,36 @@ fn a_floor_refusal_is_worded_as_the_floors_only_where_the_gate_refuses() {
         message: "core".into(),
         message_info: None,
     });
-    assert_eq!(refused_wording(&cap, Some(0.5)), None);
+    assert_eq!(refused_wording(&cap, Some(0.5), &linear()), None);
     assert_eq!(
-        refused_wording(&refused(Refusal::NoStop, None), Some(0.5)),
-        auto_stop_wording(&refused(Refusal::NoStop, None))
+        refused_wording(&refused(Refusal::NoStop, None), Some(0.5), &linear()),
+        auto_stop_wording(&refused(Refusal::NoStop, None), &linear())
     );
-    assert!(auto_stop_wording(&refused(Refusal::NoStop, None)).is_some());
+    assert!(auto_stop_wording(&refused(Refusal::NoStop, None), &linear()).is_some());
     assert_eq!(
-        refused_wording(&refused(Refusal::ExceedsMaxLoss, None), Some(0.5)),
+        refused_wording(
+            &refused(Refusal::ExceedsMaxLoss, None),
+            Some(0.5),
+            &linear()
+        ),
         Some(messages::auto_no_fit_distance(0.5))
     );
     assert_eq!(
-        refused_wording(&refused(Refusal::ExceedsMaxLoss, None), None),
+        refused_wording(&refused(Refusal::ExceedsMaxLoss, None), None, &linear()),
         None
     );
     assert_eq!(
-        refused_wording(&refused(Refusal::OverRisked, None), Some(0.5)),
+        refused_wording(&refused(Refusal::OverRisked, None), Some(0.5), &linear()),
         Some(messages::auto_no_fit_distance(0.5))
     );
     // auto stop loss's own reasons keep their words
     for reason in [Refusal::NotFullyStopped, Refusal::RestingNeedsStop] {
-        let worded = auto_stop_wording(&refused(reason, None));
+        let worded = auto_stop_wording(&refused(reason, None), &linear());
         assert!(worded.is_some(), "{reason:?}");
-        assert_eq!(refused_wording(&refused(reason, None), Some(0.5)), worded);
+        assert_eq!(
+            refused_wording(&refused(reason, None), Some(0.5), &linear()),
+            worded
+        );
     }
     // review A of #4414: the gate's other refusals on the real book are not the floor's
     for reason in [
@@ -1277,7 +1311,7 @@ fn a_floor_refusal_is_worded_as_the_floors_only_where_the_gate_refuses() {
         Refusal::NoPrice,
     ] {
         assert_eq!(
-            refused_wording(&refused(reason, None), Some(0.5)),
+            refused_wording(&refused(reason, None), Some(0.5), &linear()),
             None,
             "{reason:?}"
         );
@@ -1767,5 +1801,63 @@ fn a_book_that_cannot_say_gives_no_verdict() {
         let book = positioned(unknown);
         assert_eq!(judge(&book), None);
         assert!(!past_max_loss_alone(&book, PositionSide::Long), "as TS");
+    }
+}
+
+/// TS: `enforcedRisk.ownStopBesideEntries.test.ts`. A sized stop covers the position, and an entry with its own stop
+/// rests: a second add with the trader's own stop is priced, and an unmarked one (Auto SL's) is answered as before.
+#[test]
+fn an_add_with_the_traders_own_stop_is_priced_beside_a_resting_entry_with_one() {
+    let resting = Order {
+        stop_loss: Some(59_500.0),
+        ..limit_entry("first", PositionSide::Long, 59_900.0, 0.01)
+    };
+    let book = core_book(
+        vec![open_position(PositionSide::Long, 0.03, 60_000.0)],
+        vec![
+            stop_order("sized", PositionSide::Long, 59_500.0, 0.03),
+            resting,
+        ],
+    );
+    let add = |market_filled: bool, native_size: f64, stop: f64, own_stop: bool| {
+        let price = if market_filled { 60_000.0 } else { 59_900.0 };
+        let mut candidate = market_buy(price, native_size);
+        candidate.legs[0].market_filled = market_filled;
+        candidate.attached_stop = Some(stop);
+        candidate.own_stop = own_stop;
+        enforce_opening_risk(&book, &candidate, GateMode::Cap)
+    };
+    let sent = |outcome: Outcome| match outcome {
+        Outcome::Sent(sent) => (sent.native_size, sent.capped, sent.sends[0].bracket_stop),
+        Outcome::NotSent(refused) => panic!("{}", refused.message),
+    };
+    for market_filled in [false, true] {
+        for stop in [59_600.0, 59_500.0, 59_400.0] {
+            assert_eq!(
+                sent(add(market_filled, 0.01, stop, true)),
+                (0.01, false, Some(Some(stop)))
+            );
+        }
+        let (size, capped, _) = sent(add(market_filled, 1.0, 59_500.0, true));
+        assert!(capped && size < 0.5, "{size}");
+    }
+    let reason = |outcome: Outcome| match outcome {
+        Outcome::NotSent(refused) => match refused.decision {
+            Decision::Refuse(refuse) => refuse.reason,
+            other => panic!("{other:?}"),
+        },
+        Outcome::Sent(sent) => panic!("{sent:?}"),
+    };
+    // not marked the trader's own: Auto SL's opening
+    assert_eq!(
+        reason(add(false, 0.01, 59_500.0, false)),
+        Refusal::NeedsAttachedStop
+    );
+    // a stop that would trigger at once
+    for stop in [60_000.0, 60_010.0] {
+        assert_eq!(
+            reason(add(true, 0.01, stop, true)),
+            Refusal::OwnStopWrongSide
+        );
     }
 }

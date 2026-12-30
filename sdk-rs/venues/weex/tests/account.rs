@@ -1,6 +1,6 @@
 //! Contract V3 official Account_API and private channel payloads; numeric IDs
 //! deliberately exceed JavaScript's exact integer range.
-use safe_cex_engine::model::{OrderStatus, OrderType};
+use safe_cex_engine::model::{OrderStatus, OrderType, PositionMode};
 use safe_cex_engine::{
     Action, Engine, Event, HttpRequest, Level, Notice, RequestId, Response, SocketId, TimerId,
 };
@@ -1302,6 +1302,29 @@ fn algo_row_with_only_plan_type_is_imported() {
     assert_eq!(order.kind, OrderType::StopLoss);
     assert_eq!(order.price, 68000.0);
 }
+/// A row names itself a position TP/SL by plan, category or flag. Without the closing mark a
+/// long's own stop would count as a short entry (TEAL-1145).
+#[test]
+fn a_position_stop_without_a_reduce_only_mark_is_listed_as_closing() {
+    let row = |named: &str| {
+        format!(
+            r#"[{{"algoId":812345678901234501,"symbol":"BTCUSDT","side":"SELL","positionSide":"LONG","orderType":"STOP_MARKET",{named}"algoStatus":"UNTRIGGERED","quantity":"0.01","triggerPrice":"68000","updateTime":1773295700000}}]"#
+        )
+    };
+    for (named, closes) in [
+        (r#""planType":"STOP_LOSS","#, true),
+        (r#""algoType":"TPSL","#, true),
+        (r#""positionTpsl":true,"#, true),
+        (r#""algoType":"CONDITIONAL","reduceOnly":true,"#, true),
+        // An opening stop stays an entry.
+        (r#""algoType":"CONDITIONAL","reduceOnly":false,"#, false),
+    ] {
+        let (mut e, actions) = started(false);
+        complete(&mut e, &actions, "[]", &row(named));
+        let order = e.store().order("812345678901234501").unwrap();
+        assert_eq!(order.reduce_only, closes, "{named}");
+    }
+}
 #[test]
 fn malformed_position_row_keeps_the_known_position() {
     let (mut e, actions) = started(false);
@@ -1335,6 +1358,29 @@ fn complete_except_positions(e: &mut Engine<WeexFutures>, actions: &[Action]) {
     );
     response(e, request(actions, "/openOrders"), 200, NORMAL);
     response(e, request(actions, "/openAlgoOrders"), 200, ALGO);
+}
+#[test]
+fn position_mode_is_unknown_until_a_setting_or_the_row_names_it() {
+    let read = |account: (u16, &str), positions: &str| {
+        let (mut e, actions) = started(false);
+        for (path, status, body) in [
+            ("accountConfig", account.0, account.1),
+            ("symbolConfig", 503, "unavailable"),
+            ("/balance", 200, "[]"),
+            ("allPosition", 200, positions),
+            ("/openOrders", 200, "[]"),
+            ("/openAlgoOrders", 200, "[]"),
+        ] {
+            response(&mut e, request(&actions, path), status, body);
+        }
+        e.store().positions()[0].position_mode
+    };
+    let unnamed = POSITIONS.replace("\"separatedMode\":\"COMBINED\",", "");
+    let one_way = (200, r#"{"dualSidePosition":false,"canTrade":true}"#);
+    let failed = (503, "unavailable");
+    assert_eq!(read(failed, &unnamed), None);
+    assert_eq!(read(one_way, &unnamed), Some(PositionMode::Oneway));
+    assert_eq!(read(failed, POSITIONS), Some(PositionMode::Oneway));
 }
 #[test]
 fn failed_settings_read_backs_off_only_settings() {
@@ -1898,4 +1944,23 @@ fn an_account_with_120_orders_keeps_them_all_and_can_still_cancel_all() {
     let frame = source.snapshot_frame(NOW + 60_000.0).to_vec();
     page.apply_frame(NOW + 60_000.0, &frame, false).unwrap();
     assert_eq!(page.store().orders().len(), 120);
+}
+
+/// TEAL-1258: the list says which symbol it misses, and that nothing else is missing.
+#[test]
+fn an_unreadable_position_row_is_named_only_on_an_unlisted_market() {
+    let row = POSITIONS.trim_matches(['[', ']']);
+    let broken = row.replace(r#""size":"0.02""#, r#""size":{}"#);
+    let gone = broken.replace("BTCUSDT", "GONEUSDT");
+    for (rows, missing) in [
+        (format!("[{row},{gone}]"), "GONEUSDT"),
+        (format!("[{gone},{broken}]"), ""),
+        (format!(r#"[{gone},{{"side":"LONG","size":"7"}}]"#), ""),
+    ] {
+        let (mut e, actions) = started(false);
+        response(&mut e, request(&actions, "allPosition"), 200, &rows);
+        complete_except_positions(&mut e, &actions);
+        assert!(e.store().loaded().positions && !e.store().positions_complete());
+        assert_eq!(e.store().positions_complete_except().join(","), missing);
+    }
 }

@@ -645,14 +645,15 @@ automatically split by `formatCreateOrder`:
 
 - **SL/TP with zero amount**: Uses `closeFraction: '1'` instead of `sz` (close entire position)
 - **SL/TP execution**: Always uses market price (`slOrdPx: '-1'` or `tpOrdPx: '-1'`)
-- **SL/TP are always `reduceOnly: true`**
+- **SL/TP and trailing stops are always `reduceOnly: true`**
+- **Reduce-only triggers**: hedge mode only, on the `posSide` they close; one-way mode refuses them before sending because OKX answers `51205` (TEAL-1232, `sdk-rs/venues/okx/README.md`)
 - **Trailing stop loss**: Uses `callbackSpread` for distance, `closeFraction: '1'`, empty `activePx` and `callbackRatio`
 
 ### Position Side Logic (`getPositionSide`)
 
 - In **one-way mode** (`PositionMode.OneWay`): Returns `undefined` (omitted from payload)
 - In **hedged mode**: Buy = `'long'`, Sell = `'short'`
-- **Inverted for close orders**: SL, TP, trailing, and reduce-only orders flip the side (Buy becomes `'short'`, Sell becomes `'long'`)
+- **Inverted for close orders**: SL, TP, trailing, and reduce-only orders (triggers included) flip the side (Buy becomes `'short'`, Sell becomes `'long'`)
 
 ## Symbol Format
 
@@ -675,7 +676,7 @@ automatically split by `formatCreateOrder`:
 
 - **Contract size** (`contractSize`): `ctVal` from instrument data (e.g., `0.01` BTC per contract)
 - **Order amounts**: Specified in **contracts** (native units), not base currency
-- **Display conversion**: `contracts * contractSize` converts to base currency amount
+- **Coins**: the adapter converts with `contracts * contractSize`. Screens and scripts must not; some still do ("Not there yet" in `packages/safe-cex/CLAUDE.md`)
 - **Order fills**: Public `Order.filled` is base-sized for display/position math, while `Order.extra.filledInPlacementUnits` keeps cumulative `accFillSz` in native contracts for chaser replacement arithmetic.
 - **Minimum amount**: `BigNumber(minSz).multipliedBy(ctVal)`
 - **Position notional**: Linear contracts use `contractsNative * markPrice * contractSize`; inverse contracts use their quote-denominated contract value
@@ -825,7 +826,7 @@ Fetched from `/api/v5/account/config` (`posMode` field):
 
 ### Margin Type
 
-OKX in this implementation **only supports cross margin** (`marginTypes: [MarginType.Cross]`). Calling `changeMarginType()` emits the error: `"Only cross mode is supported"`. All order and leverage payloads hardcode `mgnMode: 'cross'` or `tdMode: 'cross'`.
+OKX in this implementation **only supports cross margin** (`marginTypes: [MarginType.Cross]`). Calling `changeMarginType()` emits the error: `"Only cross mode is supported"`. Leverage payloads and opening orders hardcode `mgnMode: 'cross'` or `tdMode: 'cross'`. A closing order (stop loss, take profit, trailing stop, or a reduce-only order other than a trigger order) takes `tdMode` from the position it closes, because one opened in OKX's own app can be isolated (TEAL-1313, `sdk-rs/venues/okx/README.md`).
 
 ### Leverage
 
@@ -854,6 +855,7 @@ OKX in this implementation **only supports cross margin** (`marginTypes: [Margin
 - **Leverage**: From position `lever` field, falls back to existing stored position's leverage
 - **Liquidation price**: `liqPx` field (defaults to 0 if missing)
 - **Margin type**: From `mgnMode` field (`cross` or `isolated`)
+- **Size-0 pushes**: OKX also sends one for the flat cross position when a cross entry is placed or cancelled beside an isolated one. The Rust crate closes the held position only when `mgnMode` matches (TEAL-1313)
 - **Position mode**: Derived from `posSide` (`net` = OneWay, otherwise Hedged)
 - **Position ID**: Created via `createPositionId(symbol, side, positionMode)`
 
@@ -898,7 +900,7 @@ OKX in this implementation **only supports cross margin** (`marginTypes: [Margin
 - **Order book filtering**: Bids above last price and asks below last price are filtered out after each update.
 - **Recursive order fetching**: Both regular and algo order fetches use recursive pagination (when exactly 100 results are returned, fetch next page using `after` cursor).
 - **Business WebSocket inheritance**: `OKXBusinessWebsocket` extends `OKXPrivateWebsocket` to reuse `auth()` and `handleOrderTopic()` methods. However, it overrides `connectAndSubscribe`, `onOpen`, `onMessage`, `ping`, `auth`, and `subscribe` -- meaning most of the parent's methods are replaced.
-- **Contract sizes**: Order amounts are in contracts (native size), which are multiplied by `contractSize` (`ctVal`) for display. The `precision.amount` is `lotSz` and `precision.price` is `tickSz`.
+- **Contract sizes**: Order amounts are in contracts (native size), which must be converted to coins with `contractSize` (`ctVal`) only inside the adapter. The order forms still convert today ("Not there yet" in `packages/safe-cex/CLAUDE.md`). The `precision.amount` is `lotSz` and `precision.price` is `tickSz`.
 - **Position mode in one-way mode**: `fetchPositionMetadata` creates two virtual positions (Long + Short) for each symbol in one-way mode so that both sides are represented in the store.
 - **Balance info passthrough**: `formatBalanceUsedAvail` stores the raw `bal` array in `balance.info` so it can be reused in the tick loop without re-fetching.
 - **Partner check**: The `PARTNER` endpoint (`/api/v5/users/partner/if-rebate`) is defined but not called in any code path within this directory.
@@ -1159,7 +1161,7 @@ Signed EEA discovery uses account-scoped instruments for both product types.
 Catalogs, tickers, positions, and regular/algo orders stage complete product
 unions before committing. X-Perp dated IDs stay distinct from matching SWAPs.
 Sizes sent to OKX remain contracts; fills and remaining quantities use ctVal,
-while the existing book contract uses lotSz. Inverse base quantities divide
+while book sizes stay contracts (TEAL-1400). Inverse base quantities divide
 quote contract value by the native reference price; position notional remains
 quote value. Position PnL and margin are USD-normalized, while raw coin collateral
 and ledger units remain distinct. Exact native filled/leaves and position counts

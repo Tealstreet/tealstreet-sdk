@@ -4552,6 +4552,7 @@ fn a_stop_entry_with_attached_legs_is_refused_before_any_write() {
                 let mut stop = order();
                 stop.kind = kind;
                 stop.amount = amount;
+                stop.price = Some(61000.0);
                 stop.trigger_price = Some(61000.0);
                 stop.stop_loss = stop_loss;
                 stop.take_profit = take_profit;
@@ -4716,4 +4717,25 @@ fn http_write_refusal_keeps_the_venue_code_and_request_class() {
         };
         assert_eq!((error.kind, error.outcome), by_status, "{status} {body}");
     }
+}
+
+/// TEAL-1370: a sized close names the native close side, never the one that opens.
+#[test]
+fn a_sized_close_order_closes_the_held_side() {
+    let mut e = with_long_position();
+    let opts: PlaceOrderOpts = serde_json::from_str(
+        r#"{"symbol":"BTCUSDT","type":"limit","side":"sell","amount":60,"price":60000,"close":true}"#,
+    )
+    .unwrap();
+    e.handle(
+        400.0,
+        Event::Command(Command::PlaceOrders {
+            command: 9,
+            orders: vec![opts],
+        }),
+    );
+    let sent = requests(&mut e);
+    let body = sent[0].body.clone().unwrap();
+    assert!(body.contains("\"side\":4"), "{body}");
+    assert!(body.contains("\"reduceOnly\":true"), "{body}");
 }

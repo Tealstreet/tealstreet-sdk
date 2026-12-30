@@ -157,7 +157,7 @@ impl PhemexPerpetuals {
             return;
         }
         while let Some(step) = self.trading.late.pop_front() {
-            let Call::Cancel { before, ids } = &step.call else {
+            let Call::Cancel { before, ids, .. } = &step.call else {
                 unreachable!("late queue contains only native cancels")
             };
             let side = step
@@ -299,7 +299,7 @@ impl PhemexPerpetuals {
         if cx.validate_http_context(&pending.context).is_err() {
             return;
         }
-        let Call::Cancel { before, ids } = &active.native.call else {
+        let Call::Cancel { before, ids, .. } = &active.native.call else {
             unreachable!()
         };
         let mut envelope_refusal = None;
@@ -535,6 +535,8 @@ mod tests {
             query: format!("symbol=BTCUSDT&posSide=Merged&orderID={}", order.id),
             call: Call::Cancel {
                 ids: vec![order.id.clone()],
+                named: vec![],
+                symbol: order.symbol.clone(),
                 before: vec![order],
             },
             replacement: None,

@@ -220,6 +220,54 @@ the existing worker-method bridge. The hosted server maps it to
 `liftAfterMs` is timed for the oldest standing mark, re-announced after a
 partial lift (from #2990, gap 2), and reset on a full lift (gap 3).
 
+A question, its answer or the orders after it can be lost (TEAL-1371). So while
+`Engine::held_orders` still names a symbol, the wrapper asks again for what is
+held then: 5 s after the first ask, doubling to 60 s, on the same single timer.
+An orders frame that lifts the last fence, disposal or an engine failure ends it.
+
+A page engine that replaces another one takes its fences over (TEAL-1371): the coins of
+`Engine::unanswered_orders`, those with an order in flight or Unknown. Each comes with the
+time its order left and the time until which it could still land: the send plus the write's own
+wait, or the moment its answer was given up on.
+
+- **In one page** (a rebuild, a dead engine, changed settings) the closing
+  engine leaves them for the account's next one, and hands them to the open ones too. This
+  needs no storage. Accounts are told apart by exchange, the host's account id, network and
+  public wallet: the vault or `applicationId` on Hyperliquid, the Paradex address, and on Lighter
+  the account number, up to 2^63 - 1 as in the engine. An exchange with API keys alone has none:
+  two keys may belong to one account.
+  Where that cannot say, every engine of that exchange that may be the account's takes the coin,
+  and it stays there for later ones until its 10 minutes are over. That is so:
+  - without an id and a wallet, or when an account gets its first id;
+  - when two ids name one wallet, or one API key where there is no wallet, as after an account is
+    removed and added again. Keys are compared in the page only, as salted marks, and are never
+    stored, so an account without a wallet that gets another id is not remembered after a reload;
+  - on Hyperliquid, for two accounts without a vault that share an API wallet, since it has one
+    owner, and when `applicationId` is the API wallet itself, with or without ids. The API wallet is
+    the one the secret signs for. A vault or sub-account is never taken for its leader or master;
+  - on Lighter, when one account is saved by wallet address and the other by number, with or without
+    ids. Two different addresses with ids are two accounts.
+- **For a page load** each engine keeps one localStorage entry, written before an order leaves
+  and after every answer or lift. It is named by the host's account id and by exchange and
+  public wallet address (never the API key); without either nothing is stored. An engine reads
+  the entries that carry its id or its wallet. The engine holds a Web Lock of the
+  entry's name while it lives. A new engine copies every entry of its account and removes one
+  only once it gets that lock.
+- **Each coin carries the stops that are not the unanswered order** (`Engine::stops_apart`,
+  TEAL-1409), as an optional fourth part of its stored row. Only those may move while the coin is
+  held. It is left out while a write is still out and once the engine can no longer answer; a coin
+  without it, as an older release stores, lets no stop move.
+
+The new engine passes each coin to `Engine::hold_orders`, marked at that moment or at the time
+its order could still land, whichever is later, so only a read sent a grace after that lifts it;
+the source's older list never does. A fence is never marked earlier than the one before it, so
+sealing the coin again does not shorten that. This holds for the stamp rule of a source without
+read covers too, which the wrapper asks for later snapshots.
+
+A coin may be one no read ever covers, such as a delisted one. So a carried hold ends 10
+minutes after its order left, counted through every reload. An older entry, or one that cannot
+be read, holds nothing and is removed. An engine's own fences have no such end.
+
 ### 5.2 Source
 
 Per account: at most **one refresh read in flight** plus **one pending
@@ -351,7 +399,8 @@ Each step is its own PR and carries its acceptance tests. Steps 1 and 2 are
 safe alone, since without asks nothing new lifts. Step 3 is the liveness fix
 Bravulasco needs.
 
-Wasm grows on every frame-fed family. Budget raises go in the overseer's cap PR.
+Wasm grows on every frame-fed family. Raise a cap only when CI says the module
+is over it (rule 17 in `sdk-rs/harness/CLAUDE.md`).
 
 ## 8. Out of scope
 

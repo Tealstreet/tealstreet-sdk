@@ -83,6 +83,10 @@ const num = (value: DeriveDecimal) => deriveNumber(value) ?? 0;
 const side = (direction: string) =>
   direction === 'buy' ? OrderSide.Buy : direction === 'sell' ? OrderSide.Sell : undefined;
 
+/** Begins the label of every reduce-only trigger the SDK sends. Derive's order rows never say
+ * reduce-only but return the label, so any session can tell that stop closes (TEAL-1145). */
+export const DERIVE_CLOSING_MARK = 'tsro:';
+
 export const mapDeriveOrder = (row: DeriveWireOrder, market: Market): Order | undefined => {
   const orderSide = side(row.direction);
   if (!orderSide) return undefined;
@@ -115,6 +119,9 @@ export const mapDeriveOrder = (row: DeriveWireOrder, market: Market): Order | un
   }[row.time_in_force];
   const amount = num(row.amount);
   const filled = num(row.filled_amount);
+  // Only triggers are sent marked: on any other order the prefix is someone's own id.
+  const closes = Boolean(row.trigger_type) && row.label?.startsWith(DERIVE_CLOSING_MARK) === true;
+  const ownId = closes ? row.label!.slice(DERIVE_CLOSING_MARK.length) : row.label;
   return {
     id: row.order_id,
     status,
@@ -125,8 +132,8 @@ export const mapDeriveOrder = (row: DeriveWireOrder, market: Market): Order | un
     amount,
     filled,
     remaining: Math.max(amount - filled, 0),
-    reduceOnly: false,
-    ...(row.label ? { clientOrderId: row.label } : {}),
+    reduceOnly: closes,
+    ...(ownId ? { clientOrderId: ownId } : {}),
     ...(timeInForce ? { timeInForce } : {}),
     lastUpdate: row.last_update_timestamp,
   } as Order;
@@ -177,13 +184,31 @@ export class DeriveAccount {
       });
       if (result.subaccount_ids.length === 0)
         throw new Error('Derive wallet has no subaccount; deposit on Derive first');
-      if (result.subaccount_ids.length > 1)
-        throw new Error('Derive wallet has several subaccounts; choose one in the account settings');
-      id = result.subaccount_ids[0];
+      const ids =
+        result.subaccount_ids.length > 1
+          ? await this.tradableSubaccounts(result.subaccount_ids)
+          : result.subaccount_ids;
+      if (ids.length > 1)
+        throw new Error(
+          `Derive wallet has several subaccounts (${ids.join(', ')}); enter one in the account's Subaccount field`,
+        );
+      id = ids[0];
     }
     this.subaccountId = id;
     void this.snapshot();
     this.schedule();
+  };
+
+  /** Without the fallback subaccount (risk universe 0) every wallet has, which cannot trade. */
+  private tradableSubaccounts = async (ids: number[]): Promise<number[]> => {
+    const rows = await deriveCall<{ subaccount_id: number; risk_universe_id: number; failed_to_fetch?: boolean }[]>(
+      this.cx.xhr,
+      'private/get_all_portfolios',
+      { wallet: this.cx.wallet },
+    ).catch(() => []);
+    return ids.filter(
+      (id) => !rows.some((row) => row.subaccount_id === id && row.risk_universe_id === 0 && !row.failed_to_fetch),
+    );
   };
 
   private schedule() {

@@ -1343,6 +1343,7 @@ fn one_unmappable_position_row_neither_freezes_nor_drops_the_rest() {
             if message.contains("WOO positions: skipped 2")
     )));
     assert!(!e.store().positions_complete());
+    assert_eq!(e.store().positions_complete_except().join(","), "");
 }
 #[test]
 fn unidentified_position_row_keeps_every_stored_position() {
@@ -1904,6 +1905,7 @@ fn an_anonymous_catalogue_row_never_holds_exposure_on_other_unlisted_markets() {
     assert!(loaded.balance && loaded.positions && loaded.orders);
     assert_eq!(e.store().positions().len(), 1);
     assert_eq!(e.store().positions()[0].symbol, "BTCUSDT");
+    assert_eq!(e.store().positions_complete_except().join(","), "ETHUSDT");
     assert!(e.store().order("9007199254740993").is_none());
     assert!(e.store().orders().iter().all(|o| o.symbol == "BTCUSDT"));
     assert!(!e.store().orders().is_empty());
@@ -1920,6 +1922,44 @@ fn a_position_on_a_named_malformed_catalogue_row_holds_the_snapshot() {
     response(&mut e, &pos, 40.0, &positions_with_eth());
     assert!(!e.store().loaded().positions);
     assert!(e.store().positions().is_empty());
+}
+
+/// TEAL-1258: the row was unlisted when read and its market is listed before the read settles.
+#[test]
+fn a_market_listed_while_the_positions_read_is_out_is_not_proven_flat() {
+    let catalogue = MARKETS.replace("]}", r#",{"symbol":"PERP_SOL_USDT"}]}"#);
+    let (mut e, _, mut reads, poll, retry) = start_with_retry(&catalogue);
+    let info = take(&mut reads, "accountinfo");
+    response(&mut e, &info, 30.0, INFO);
+    reads.extend(requests(&mut e));
+    let request = take(&mut reads, "/v3/positions").id;
+    e.handle(
+        40.0,
+        Event::HttpStart {
+            request,
+            status: 200,
+            headers: "",
+        },
+    );
+    let body = positions_with_eth();
+    let data = body.as_bytes();
+    e.handle(40.0, Event::HttpChunk { request, data });
+    let retry = retry.expect("partial catalogue schedules a re-read");
+    e.handle(1010.0, Event::TimerFired { timer: retry });
+    let catalogue = prepared_seed_requests(&mut e, 1010.).remove(0);
+    let listed = MARKETS.replace("]}", &format!(",{ETH_MARKET}]}}"));
+    response(&mut e, &catalogue, 1020.0, &listed);
+    e.handle(1025.0, Event::HttpEnd { request });
+    assert_eq!(e.store().positions().len(), 1, "the read settled");
+    assert!(e.store().positions_complete_except().is_empty());
+    for symbol in ["ETHUSDT", "BTCUSDT"] {
+        assert!(!e.store().positions_complete_for(symbol), "{symbol}");
+    }
+    e.handle(2010.0, Event::TimerFired { timer: poll });
+    let read = take(&mut requests(&mut e), "/v3/positions");
+    response(&mut e, &read, 2020.0, &positions_with_eth());
+    assert!(e.store().positions_complete());
+    assert_eq!(e.store().positions().len(), 2);
 }
 
 #[test]
@@ -2459,5 +2499,72 @@ fn a_cancel_reads_back_only_an_entry_never_seen_with_its_client_id() {
             probed,
             "{row}"
         );
+    }
+}
+
+/// TEAL-1219: reading the account after every leg spent WOO's request limit mid-ladder.
+#[test]
+fn a_scaled_order_reads_the_account_once_after_its_last_leg() {
+    let order: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_str(
+        r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.01,"price":59000}"#,
+    )
+    .unwrap();
+    // The leg WOO refuses, if any; one order alone is still read at once.
+    for (legs, refused) in [(1, None), (5, None), (5, Some(3)), (100, None)] {
+        let (mut e, _, mut reads, _) = established_stream();
+        load(&mut e, &mut reads);
+        requests(&mut e);
+        e.handle(
+            1_000.,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![order.clone(); legs],
+            }),
+        );
+        let (mut now, mut sent, mut read_after) = (1_000., 0, vec![]);
+        let mut finished = false;
+        while !finished {
+            let mut leg = None;
+            let mut turn = None;
+            for action in e.drain_actions().collect::<Vec<_>>() {
+                match action {
+                    Action::Http(r) | Action::BoundedHttp { request: r, .. } => {
+                        if r.url.ends_with("/v1/order") {
+                            leg = Some(r);
+                        } else if r.url.contains("/v3/accountinfo") {
+                            read_after.push(sent);
+                        }
+                    }
+                    Action::SetTimer { timer, at_ms } if at_ms <= now + 100. => {
+                        turn = Some((timer, at_ms));
+                    }
+                    Action::Notice(Notice::CommandDone { command: 1, .. }) => {
+                        assert_eq!(refused, None);
+                        finished = true;
+                    }
+                    Action::Notice(Notice::CommandFailed { command: 1, .. }) => {
+                        assert!(refused.is_some());
+                        finished = true;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(leg) = leg {
+                sent += 1;
+                let body = if refused == Some(sent) {
+                    r#"{"success":false,"code":-1005,"message":"Order price is out of range."}"#
+                        .into()
+                } else {
+                    format!(r#"{{"success":true,"order_id":{sent}}}"#)
+                };
+                response(&mut e, &leg, now, &body);
+            } else if let Some((timer, at)) = turn {
+                now = at;
+                e.handle(now, Event::TimerFired { timer });
+            } else {
+                assert!(finished, "stalled after {sent}");
+            }
+        }
+        assert_eq!(read_after, [refused.unwrap_or(legs)], "{legs} {refused:?}");
     }
 }

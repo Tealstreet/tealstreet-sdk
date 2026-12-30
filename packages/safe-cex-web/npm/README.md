@@ -28,7 +28,7 @@ import { hyperliquid } from '@tealstreet/cosigned-client/hyperliquid';
 
 export async function connect(server: {
   url: string; // wss://host/account
-  getToken: () => Promise<string>; // asked for on every connection attempt
+  getToken: () => Promise<string>; // asked for on every connection attempt and before a token runs out
   wallet: string; // the 0x address that holds the funds
   apiWallet: string; // the address of an API wallet approved for it
   apiWalletKey: string; // that API wallet's private key; it stays in the page
@@ -80,8 +80,26 @@ export async function buyLimit(exchange: BaseExchange, symbol: string, amount: n
   tunnel; reads go direct. If the tunnel can't be reached, the order fails after 20 seconds with
   `outcome: 'notSent'`. An order interrupted after it was sent fails with `outcome: 'unknown'` and is
   never sent again: check the open orders first.
+- After an `unknown` order, new orders and edits on that coin fail at once with `outcome: 'notSent'` and
+  `causeCode: 'ORDER_FENCED'` until the account's orders have been read again. This also holds after a
+  page reload, or when the account is removed and added again.
+- Pass `accountId` in an account's `options`: your own id for it, different for every account and the same
+  each time. It stays in the page. It tells the client which account an `unknown` order belongs to.
+  Without it, a Hyperliquid account is known by its `vault`, or else by its `applicationId`.
 - `getToken` is asked for each connection and renewal, of the server and of the tunnel. Always return
   a current token.
+- From 2 minutes before a token runs out, the client asks for the next one and changes to a new
+  connection without a gap: `onConnection` and `current` stay true, and chasers and TWAPs keep running.
+  It asks again every 5 to 20 seconds until `getToken` returns a token that ends later, so return a new
+  one while the old one still has a minute left. A token that isn't a JWT with an `exp` is used until
+  the server closes the connection; the client then reconnects.
+- A call that asks the exchange server, such as `findOrderByClientOrderId` or a history read, fails with
+  `code: 'CONNECTION_LOST'` as soon as its connection is replaced: ask again once connected. A lookup also
+  fails after about 30 seconds without an answer, with `code: 'COMMAND_TIMEOUT'`. Neither means that the
+  order was not found: only a lookup that returns says anything about the order. `nuke`, `nukePositions`
+  and `nukeOrders` are the exception: they keep waiting when the client renews its connection, and nearly
+  always return their real result. If that result is lost, they fail with `outcome: 'unknown'` after about
+  10 minutes: check positions and orders before you try again.
 - One client per page. Add every account to it; `close()` ends their sessions on the server.
 - A dropped connection resumes the same session if it returns within 60 seconds of the server
   noticing the drop, which can itself take about 30 seconds. After that the server disposes of the
@@ -157,6 +175,11 @@ Until the server has sent the account's prices, positions and orders again:
 - An order already sent is never sent again. An answer that comes back after the sleep still counts, and
   the order ends as the exchange said. With no answer within the order's time limit it fails with
   `outcome: 'unknown'`: check the open orders. Some devices count the sleep toward that limit.
+- Chasers and TWAPs run on the server, but the browser signs their orders. A TWAP part that falls due while
+  the browser sleeps is skipped and not made up later; the TWAP goes on with its next part.
+- A chaser that needs a new price while the browser sleeps is ended by the server. Its last order may still
+  be open and can fill: the server keeps trying to cancel it for a while, but the browser must be awake to
+  sign that. Check the open orders after a sleep.
 - A clock set forward by more than 10 seconds looks the same and costs one reconnect.
 
 ## When the data is current

@@ -6,9 +6,11 @@ use crate::wire::OrderRow;
 use safe_cex_engine::cover::{
     self as engine_cover, Attached, Closed, Failed, Guard, Next, Proof, Purpose, Rules, Stops,
 };
+use safe_cex_engine::error::CANCEL_HELD;
 use safe_cex_engine::stop_move::SHOWN_WAIT_MS;
+use safe_cex_engine::write_plan::{ElementOutcome, ElementResult};
 
-pub(super) use safe_cex_engine::cover::{NOT_REACHED, Stage};
+pub(super) use safe_cex_engine::cover::{CANCEL_UNCONFIRMED, Stage};
 
 const LOOK_MS: f64 = 250.0;
 /// Looks between two order reads.
@@ -18,11 +20,10 @@ const FINAL_RETRY_MS: f64 = 200.0;
 /// Auto stop loss's own client ID namespace.
 const AUTO_STOP_TAG: &str = "0x74736173";
 /// Hyperliquid lists a stop under $10 and rejects it when it fires (`minTradeNtlRejected`, live
-/// 2026-12-27) unless it closes the whole position. The margin allows for a price past the trigger.
-const LEAST_STOP: f64 = MIN_ORDER_VALUE * 1.1;
+/// 2026-12-27) unless it closes the whole position.
 const RULES: Rules = Rules {
     venue: "Hyperliquid",
-    least: LEAST_STOP,
+    least: MIN_ORDER_VALUE,
     keep: 10,
 };
 const TOO_SMALL: &str = "Order must have minimum value of $10.";
@@ -53,8 +54,8 @@ pub(super) struct Cover {
     dexes: VecDeque<String>,
     /// An entry no list shows any more while its separate stops still rest, and what rests.
     gone: Option<(Order, Vec<Guard>)>,
-    /// The entry's end as its stream told it: what filled.
-    ended: Option<f64>,
+    /// The entry's end as its own stream row told it: its ID and what filled.
+    ended: Option<(String, f64)>,
     wait: Option<Wait>,
     reading: Option<CoverRead>,
 }
@@ -87,6 +88,27 @@ impl Cover {
     }
     pub(super) fn note_cancelled(&mut self, order: &Order) {
         self.plan.note_cancelled(order);
+    }
+    pub(super) fn note_gone(&mut self) {
+        self.plan.note_gone();
+    }
+    pub(super) fn ended_first(&mut self, error: VenueError) {
+        self.plan.ended_first(error);
+    }
+    pub(super) fn ends_entry(&self) -> bool {
+        self.plan.ends_entry()
+    }
+    pub(super) fn finishing(&self) -> bool {
+        self.plan.finishing()
+    }
+    /// One result for each order the command names, in its order, then what is unproven besides.
+    pub(super) fn outcomes(&self, journal: &write_plan::Journal) -> Vec<ElementOutcome> {
+        // Only a cancel names orders; a resting entry's stop is the journal's own.
+        if !self.plan.cancels() {
+            return journal.outcomes();
+        }
+        let stop_unproven = journal.sending_stop(|id| self.names(id));
+        self.plan.outcomes(&journal.cancelled(), stop_unproven)
     }
     fn reading_whole(&self) -> bool {
         self.plan.stage == Stage::Closing && matches!(self.reading, Some(CoverRead::Orders(_)))
@@ -123,6 +145,9 @@ impl Hyperliquid {
         orders: Vec<Order>,
     ) -> (VecDeque<Step>, Option<Box<Cover>>) {
         let named: HashSet<String> = orders.iter().map(|order| order.id.clone()).collect();
+        let targets = (orders.iter())
+            .map(|order| (order.id.clone(), order.client_order_id.clone()))
+            .collect();
         let known = cx.store.loaded().orders && !cx.store.loaded().orders_stale;
         let (entries, plain): (Vec<_>, Vec<_>) = orders.into_iter().partition(|order| {
             order.kind == OrderType::Limit
@@ -152,7 +177,7 @@ impl Hyperliquid {
         }
         let cover = (!entries.is_empty()).then(|| {
             Box::new(Cover {
-                plan: engine_cover::Cover::new(RULES, Purpose::Cancel, entries, named),
+                plan: engine_cover::Cover::new(RULES, Purpose::Cancel, entries, targets),
                 dexes,
                 gone: None,
                 ended: None,
@@ -185,7 +210,7 @@ impl Hyperliquid {
         }?;
         Some(Box::new(Cover {
             dexes: VecDeque::from([self.dex_of(cx, &entry.symbol).to_owned()]),
-            plan: engine_cover::Cover::new(RULES, Purpose::Keep, vec![entry], HashSet::new()),
+            plan: engine_cover::Cover::new(RULES, Purpose::Keep, vec![entry], Vec::new()),
             gone: None,
             ended: None,
             wait: None,
@@ -244,9 +269,15 @@ impl Hyperliquid {
             }
             // The stop for the late fills was accepted.
             _ => {
+                let gone = job.gone.as_mut();
+                if let Some(error) = gone.and_then(cancel_check::GoneCheck::take_error) {
+                    cover.plan.ended_first(error);
+                }
                 let symbol = cover.plan.symbols().next().map(str::to_owned);
                 let stops = &mut self.trading.separate_stops;
-                match cover.plan.next(stops, |tag| mint(cx, tag)) {
+                let next = cover.plan.next(cx.store, stops, |tag| mint(cx, tag));
+                tell(cx, &mut cover.plan);
+                match next {
                     // Only a venue that re-places an edited entry moves its stops first.
                     Next::Done | Next::Move(..) => false,
                     Next::Drop(ids) => {
@@ -257,6 +288,10 @@ impl Hyperliquid {
                         };
                         let orders = ids.into_iter().map(order).collect();
                         job.steps.push_back(Step::Cancel(orders));
+                        false
+                    }
+                    Next::Clear(entry) => {
+                        job.steps.push_back(Step::Cancel(vec![*entry]));
                         false
                     }
                     Next::Place(stop) => {
@@ -397,7 +432,7 @@ impl Hyperliquid {
             return;
         }
         let whole = cover.reading_whole();
-        cover.plan.end_unread(whole);
+        cover.plan.end_unread(whole, cancel_check::SAID);
         tell(cx, &mut cover.plan);
         self.release_trade_builder(cx);
     }
@@ -663,30 +698,26 @@ impl Hyperliquid {
     }
     /// The private stream ended an entry: that row is final.
     pub(crate) fn cover_entry_ended(&mut self, id: &str, filled: f64) {
-        for job in self
-            .trading
-            .active
-            .iter_mut()
-            .chain(self.trading.queue.iter_mut())
-        {
+        for job in self.trading.jobs_mut() {
             if let Some(cover) = job.cover.as_mut()
                 && cover.covers(id)
             {
-                cover.ended = Some(filled);
+                cover.ended = Some((id.to_owned(), filled));
             }
         }
     }
     /// Whether a running cancel is protecting this entry's filled part itself.
     pub(crate) fn covers(&self, id: &str) -> bool {
         self.trading
-            .active
-            .iter()
-            .chain(&self.trading.queue)
+            .jobs()
             .filter_map(|job| job.cover.as_ref())
             .any(|cover| cover.covers(id))
     }
     fn settle_streamed_end(&mut self, cx: &mut Cx<'_, Pending>) -> bool {
-        let Some(filled) = self.cover().and_then(|cover| cover.ended.take()) else {
+        let ended = self.cover().and_then(|cover| cover.ended.take());
+        // An end that arrived late belongs to an entry dealt with before.
+        let own = ended.filter(|(id, _)| self.cover().is_some_and(|cover| cover.covers(id)));
+        let Some((_, filled)) = own else {
             return false;
         };
         self.cover_closed(cx, filled);
@@ -774,6 +805,10 @@ impl Hyperliquid {
         let Some(cover) = job.cover.as_mut() else {
             return Some(error);
         };
+        // Already told in full.
+        if error.presents && error.message.ends_with(CANCEL_HELD) {
+            return Some(error);
+        }
         let words = &error.message;
         let proof = Proof {
             definite: error.kind != Some(ErrorKind::RateLimited)
@@ -786,12 +821,11 @@ impl Hyperliquid {
                     _ => false,
                 },
             too_small: custody::table_message(words) == TOO_SMALL,
-            unconfirmed: job.journal.row_outcomes().iter().any(|row| {
-                matches!(
-                    row.result,
-                    safe_cex_engine::write_plan::ElementResult::Unknown { .. }
-                )
-            }),
+            unconfirmed: job
+                .journal
+                .row_outcomes()
+                .iter()
+                .any(|row| matches!(row.result, ElementResult::Unknown { .. })),
         };
         let failed = cover.plan.failed(
             error,

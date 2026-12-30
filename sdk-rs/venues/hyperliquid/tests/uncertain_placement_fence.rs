@@ -82,7 +82,7 @@ fn boot(spot: bool) -> (Engine<Hyperliquid>, HttpRequest, SocketId) {
 fn place(engine: &mut Engine<Hyperliquid>, now: f64, command: u32, spot: bool) -> Vec<Action> {
     let symbol = if spot { "HFUN/USDC" } else { "BTC-PERP" };
     let order: PlaceOrderOpts = serde_json::from_str(&format!(
-        r#"{{"symbol":"{symbol}","type":"limit","side":"buy","price":1,"amount":1}}"#
+        r#"{{"symbol":"{symbol}","type":"limit","side":"buy","price":1,"amount":10}}"#
     ))
     .unwrap();
     engine.handle(
@@ -186,9 +186,14 @@ fn unknown_then_stale_then_fresh(spot: bool, reply: ReconcileReply) {
             symbol: symbol.into(),
         }),
     );
-    refused(
-        &prepared_now(&mut engine).into_iter().collect::<Vec<_>>(),
-        106,
+    // Cancel-all has nothing known to cancel, says what it cannot reach, and lifts nothing.
+    let cancelled = prepared_now(&mut engine);
+    assert!(
+        cancelled
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 106, error })
+            if error.outcome == Some(Outcome::Unknown) && error.message.contains("may still be open"))),
+        "{cancelled:?}"
     );
     let initial_orders = if matches!(reply, ReconcileReply::TrailingUpdate) {
         json!([trailing_row("95")]).to_string()

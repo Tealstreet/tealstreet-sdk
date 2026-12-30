@@ -371,9 +371,9 @@ reconciliation; a final Filled update may upgrade Canceled.
 ### Price Rounding
 
 Uses `adjust()` utility from `../../utils/safe-math` for rounding prices and amounts to market precision.
-Public depth quantities, ticker `vol` and quote `amount`, and candle `vol` are
-native contract quantities; multiply by the contract multiplier before publishing
-base volume or quote turnover. Historical WebSocket candles use the same symbol
+Ticker `vol` and quote `amount`, and candle `vol`, are native contract quantities;
+multiply by the contract multiplier before publishing base volume or quote turnover.
+Public depth quantities are contracts too and are published as they come (TEAL-1400). Historical WebSocket candles use the same symbol
 multiplier as live candles.
 
 ### Kline Timezone Conversion (`mapKline`, `bitrue.ws-public.ts:80-105`)

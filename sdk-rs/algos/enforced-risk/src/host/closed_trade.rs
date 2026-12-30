@@ -34,8 +34,12 @@ pub(super) struct Watch {
     read: bool,
     /// The trade's row was in this engine's list.
     seen: bool,
-    /// The side showed no row here and nothing proved the trade closed: a row that shows now may be another's.
+    /// The last loaded list shows no row for the side.
+    missing: bool,
+    /// A current list showed no row here and nothing proved the trade closed: a row that shows now may be another's.
     unproven: bool,
+    /// The list was out of date at the last look.
+    out_of_date: bool,
     absent: Option<Absent>,
     /// The last look found no row at all, so the exchange may be asked.
     askable: bool,
@@ -59,7 +63,9 @@ pub(super) type WatchKey = (String, String, &'static str);
 pub struct TradesView<'a> {
     pub positions: &'a [HostPosition],
     pub positions_loaded: bool,
-    pub positions_complete: bool,
+    /// [`StoreView::positions_cover`].
+    pub positions_cover: &'a dyn Fn(&str) -> bool,
+    pub positions_stale: bool,
     pub balance_loaded: bool,
     /// [`lists_live`].
     pub live: bool,
@@ -121,7 +127,9 @@ impl Watch {
             closed: false,
             read: false,
             seen: false,
+            missing: false,
             unproven: false,
+            out_of_date: false,
             absent: None,
             askable: false,
             ask_at: 0.0,
@@ -143,6 +151,12 @@ impl Watch {
         if self.closed {
             return true;
         }
+        let stale = view.positions_stale;
+        // current again: the wait between reads that failed during the gap ends with it
+        if self.out_of_date && !stale {
+            (self.ask_at, self.ask_delay) = (0.0, ASK_AGAIN_MS);
+        }
+        self.out_of_date = stale;
         let rows = || {
             view.positions
                 .iter()
@@ -151,32 +165,40 @@ impl Watch {
         };
         if rows().any(|p| p.contracts.is_finite() && p.contracts != 0.0) {
             self.seen = true;
+            self.missing = false;
             self.held_since = now;
             self.at_start = false;
             self.absent = None;
+            // the exchange is asked at once when the row leaves
+            (self.ask_at, self.ask_delay) = (0.0, ASK_AGAIN_MS);
             return false;
         }
+        self.missing = true;
         // a row that cannot be read is not a missing one
         if rows().any(|p| p.contracts != 0.0 || p.notional != Some(0.0)) {
             return false;
         }
-        if self.seen {
+        let covered = (view.positions_cover)(symbol);
+        // TS sideOpen's `false`: a list that covers the market, or a row at zero, on a current one
+        let flat = !stale && (covered || rows().next().is_some());
+        if self.seen && flat {
             return true;
         }
         // a list on its way before the record was held here may be older than the trade
         let asked_since = view.positions_requested_at.map(|at| at > self.held_since);
         self.at_start &= asked_since != Some(false);
-        let landed = self.list_landed(view, now);
+        let landed = self.list_landed(view, covered, now);
         let first = self.at_start && asked_since == Some(true);
-        let proven = view.live && view.positions_complete && (first || landed);
+        let proven = view.live && covered && (first || landed);
         self.askable = !proven;
-        self.unproven = !proven;
+        // an out-of-date list may only lack the row: the side is held until it is current
+        self.unproven |= !stale && !proven;
         proven
     }
 
-    /// Whether a complete list landed 2 s or more after the side was first seen empty. One with a date must have been
+    /// Whether a list that covers the market landed 2 s or more after the side was first seen empty. One with a date must have been
     /// asked for since the record was held.
-    fn list_landed(&mut self, view: &TradesView<'_>, now: f64) -> bool {
+    fn list_landed(&mut self, view: &TradesView<'_>, covered: bool, now: f64) -> bool {
         let seen = Absent {
             since: now,
             undated: view.positions_undated,
@@ -184,7 +206,7 @@ impl Watch {
         };
         match &mut self.absent {
             Some(absent) if view.live => {
-                if view.positions_complete && now - absent.since >= LIST_SETTLE_MS {
+                if covered && now - absent.since >= LIST_SETTLE_MS {
                     return absent.undated != seen.undated
                         || (absent.requested_at != seen.requested_at
                             && seen.requested_at.is_some_and(|at| at > self.held_since));
@@ -303,6 +325,7 @@ impl AutoStopState {
             if !list_read || !(view.has_market)(&symbol) {
                 watch.read = false;
                 watch.seen = false;
+                watch.missing = false;
                 watch.absent = None;
                 watch.askable = false;
                 self.closed_trades.insert(key, watch);
@@ -329,7 +352,8 @@ impl AutoStopState {
         let trades = TradesView {
             positions: view.positions,
             positions_loaded: view.positions_loaded,
-            positions_complete: view.positions_complete,
+            positions_cover: view.positions_cover,
+            positions_stale: view.positions_stale,
             balance_loaded: view.balance_loaded,
             live: lists_live(view.private_live, view.orders_stale, view.positions_stale),
             positions_requested_at: view.positions_requested_at,
@@ -399,7 +423,7 @@ impl AutoStopState {
     pub fn closed_trade_unsettled(&self, account: &str, symbol: &str, side: PositionSide) -> bool {
         self.closed_trades
             .get(&key_of(account, symbol, side))
-            .is_some_and(|watch| watch.read && !watch.seen)
+            .is_some_and(|watch| watch.read && watch.missing)
     }
 
     /// TS: mayBeNextTrade. The side's record may be a closed trade's, whatever row shows by now: its stops may move
@@ -407,6 +431,6 @@ impl AutoStopState {
     pub fn may_be_next_trade(&self, account: &str, symbol: &str, side: PositionSide) -> bool {
         self.closed_trades
             .get(&key_of(account, symbol, side))
-            .is_some_and(|watch| !watch.closed && (watch.unproven || (watch.read && !watch.seen)))
+            .is_some_and(|watch| !watch.closed && (watch.unproven || (watch.read && watch.missing)))
     }
 }

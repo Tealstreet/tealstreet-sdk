@@ -119,7 +119,7 @@ fn ready_reads(
     );
     let private = h.socket(socket(variant)).unwrap();
     h.event(Event::WsOpened { socket: private });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h
 }
 fn amend(h: &mut Harness, variant: Variant, command: u32, amount: Option<f64>) {
@@ -408,6 +408,17 @@ fn pm_reused_client_id_is_not_changed_by_an_old_incarnations_cancel_ack() {
             };
             h.reply(cancel.id, if unknown { 400 } else { 200 }, "", &reply);
             assert_eq!(h.engine.store().order("maker"), Some(&before));
+            if unknown && !amend_order {
+                h.answer_gone(
+                    "/papi/v1/um/order?",
+                    "orderId=12&",
+                    "BTCUSDT",
+                    ("12", "maker"),
+                    "CANCELED",
+                );
+                assert!(h.result(91).unwrap().is_ok(), "{:?}", h.result(91));
+                assert_eq!(h.engine.store().order("maker"), Some(&before));
+            }
             assert!(h.only_reconcile_reads());
             if amend_order || !unknown {
                 assert!(h.result(91).unwrap().is_err());
@@ -580,6 +591,15 @@ fn pm_cross_symbol_client_reuse_fences_the_captured_native_after_row_removal() {
             if let Some(cancel) = conditional {
                 h.reply(cancel.id, 400, "", unknown);
             }
+            if !bulk {
+                h.answer_gone(
+                    "/papi/v1/um/order?",
+                    &format!("orderId={native}&"),
+                    symbol,
+                    (&native.to_string(), "maker"),
+                    "CANCELED",
+                );
+            }
             assert!(h.result(command).unwrap().is_ok());
             h.message("/pm/ws", &new(symbol, "refresh", 102 + u64::from(round)));
             h.advance(10_000.0);
@@ -677,8 +697,11 @@ fn pm_old_symbol_strategy_ack_and_stream_cannot_retire_the_new_symbol_row() {
         assert_eq!(h.engine.store().order("stop"), Some(&before));
         h.message("/pm/ws", &update("ETHUSDT", 43, "NEW"));
         h.advance(10_000.0);
-        h.respond("/papi/v1/um/openOrders", 200, "[]");
-        h.respond("/papi/v1/um/algo/openAlgoOrders", 200, r#"[{"symbol":"ETHUSDT","algoId":43,"clientAlgoId":"stop","algoStatus":"NEW","orderType":"STOP_MARKET","quantity":"9","price":"0","side":"SELL","triggerPrice":"89"}]"#);
+        // The list already out when that event's read fell due predates it, so one more follows.
+        for _ in 0..2 {
+            h.respond("/papi/v1/um/openOrders", 200, "[]");
+            h.respond("/papi/v1/um/algo/openAlgoOrders", 200, r#"[{"symbol":"ETHUSDT","algoId":43,"clientAlgoId":"stop","algoStatus":"NEW","orderType":"STOP_MARKET","quantity":"9","price":"0","side":"SELL","triggerPrice":"89"}]"#);
+        }
         assert_eq!(h.engine.store().orders().len(), 1);
         let current = h.engine.store().order("stop").unwrap();
         assert_eq!(
@@ -1163,7 +1186,7 @@ fn cancel_named(h: &mut Harness, command: u32, id: &str, own_orders: bool) {
 
 /// An algo's own order the store holds no row of is cancelled by its named symbol
 /// (AGT-394): by Binance's order id on USD-M, by our client id on PM. Its ack proves
-/// the cancel, -2011 says it is no longer open, and no row is invented either way.
+/// the cancel, -2011 needs the order's own row (TEAL-1262), and no row is invented either way.
 #[test]
 fn an_own_order_never_listed_is_cancelled_by_its_named_symbol() {
     for (variant, id, named) in [
@@ -1193,6 +1216,14 @@ fn an_own_order_never_listed_is_cancelled_by_its_named_symbol() {
                 let read = h.take("/fapi/v1/order");
                 assert_eq!(read.method, Method::Get, "{}", read.url);
                 h.reply(read.id, 200, "", r#"{"orderId":31,"symbol":"BTCUSDT","status":"CANCELED","clientOrderId":"chaser-31","executedQty":"0","side":"BUY","positionSide":"BOTH","time":1}"#);
+            } else if unknown {
+                h.answer_gone(
+                    "/papi/v1/um/order?",
+                    named,
+                    "BTCUSDT",
+                    ("31", id),
+                    "CANCELED",
+                );
             }
             assert!(
                 h.result(120).unwrap().is_ok(),
@@ -1233,5 +1264,112 @@ fn another_callers_named_cancel_needs_the_row() {
             "{variant:?}: {:?}",
             h.result(122)
         );
+    }
+}
+
+/// TEAL-1165: both sizes round to 0, which Binance's plan reads as `closePosition=true`.
+#[test]
+fn a_tiny_or_negative_stop_is_refused_and_never_covers_the_position() {
+    for variant in [Variant::UsdM, Variant::PortfolioMargin] {
+        let stop = |amount: f64| {
+            format!(
+                r#"{{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":{amount},"price":80,"reduceOnly":true}}"#
+            )
+        };
+        let limit = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.2,"price":90}"#;
+        let place = |orders: &str| {
+            let mut h = ready(variant);
+            h.requests.clear();
+            h.event(Event::Command(Command::PlaceOrders {
+                command: 77,
+                orders: serde_json::from_str(orders).unwrap(),
+            }));
+            h
+        };
+        for (orders, reason) in [
+            (
+                format!("[{limit},{}]", stop(0.0001)),
+                "Order size 0.0001 BTC is below Binance's smallest order step of 0.001 BTC.",
+            ),
+            (
+                format!("[{}]", stop(-0.0001)),
+                "Order size -0.0001 for BTCUSDT is not a valid size.",
+            ),
+        ] {
+            let h = place(&orders);
+            assert!(h.requests.is_empty(), "{variant:?}: {:?}", h.requests);
+            let error = h.result(77).expect("refused").clone().unwrap_err();
+            assert!(error.contains(reason), "{variant:?}: {error}");
+        }
+        let mut h = place(&format!("[{}]", stop(0.0)));
+        let whole = h.take(conditional_path(variant));
+        assert!(whole.url.contains("closePosition=true"), "{}", whole.url);
+    }
+}
+
+/// PM is never cancelled first: Binance refuses the second whole-position stop and keeps the old one.
+#[test]
+fn a_pm_second_whole_stop_names_the_one_still_in_force() {
+    let variant = Variant::PortfolioMargin;
+    let mut h = ready_orders(variant, Some(true));
+    let mut order: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_value(
+        serde_json::json!({"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.0,"price":95.0}),
+    )
+    .unwrap();
+    order.kind = safe_cex_engine::model::OrderType::StopLoss;
+    order.side = safe_cex_engine::model::OrderSide::Sell;
+    order.close = Some(true);
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 12,
+        orders: vec![order],
+    }));
+    let placed = h.take("/papi/v1/um/algo/order");
+    assert_eq!(placed.method, Method::Post);
+    h.reply(
+        placed.id,
+        400,
+        "",
+        r#"{"code":-4130,"msg":"An open stop or take profit order with GTE and closePosition in the direction is existing."}"#,
+    );
+    let [(12, error)] = h.failures.as_slice() else {
+        panic!("{:?}", h.failures);
+    };
+    assert_eq!(
+        error.message,
+        "Your old BTCUSDT stop at 90 is still there: Binance allows one stop for the whole position. Move the old one, or cancel it first."
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("-4130"));
+}
+
+/// TEAL-1370: one-way mode takes `reduceOnly`; hedge mode refuses it and names the held side.
+#[test]
+fn a_close_order_reduces_in_both_position_modes() {
+    for hedged in [false, true] {
+        for (kind, side, held) in [
+            ("limit", "sell", "LONG"),
+            ("limit", "buy", "SHORT"),
+            ("market", "sell", "LONG"),
+            ("market", "buy", "SHORT"),
+        ] {
+            let mut h = ready(Variant::UsdM);
+            h.engine.store_mut().set_hedged(hedged);
+            let order = serde_json::from_value(serde_json::json!({
+                "symbol":"BTCUSDT","type":kind,"side":side,"amount":0.01,"price":50000.0,"close":true
+            }))
+            .unwrap();
+            h.event(Event::Command(Command::PlaceOrders {
+                command: 12,
+                orders: vec![order],
+            }));
+            let url = h.take("/fapi/v1/order").url;
+            let wanted = format!("positionSide={held}");
+            assert_eq!(url.contains(&wanted), hedged, "{kind} {side}: {url}");
+            assert_eq!(
+                url.contains("reduceOnly=true"),
+                !hedged,
+                "{kind} {side}: {url}"
+            );
+        }
     }
 }

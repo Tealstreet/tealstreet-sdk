@@ -25,6 +25,8 @@ const ORDER_ID: &str = "fd4300ae-7847-404e-b947-b46980a4d140";
 mod balance_followups;
 #[path = "account/batch_create_peers.rs"]
 mod batch_create_peers;
+#[path = "account/close_lots.rs"]
+mod close_lots;
 #[path = "account/lost_row_cancel.rs"]
 mod lost_row_cancel;
 const OK_EMPTY: &str =
@@ -347,6 +349,85 @@ fn order_frame(status: &str, cum: &str, leaves: &str, reject: &str) -> String {
     )
 }
 
+/// Rows read live 2026-12-27 (TEAL-1286, TEAL-1292), as one private `order` frame.
+fn entry_stop_frame(rows: &[usize]) -> String {
+    let live: Vec<&str> = include_str!("../src/wire_rows/live-entry-stops.jsonl")
+        .lines()
+        .collect();
+    let data: Vec<String> = rows
+        .iter()
+        .map(|&row| live[row].replacen('{', r#"{"category":"linear","#, 1))
+        .collect();
+    format!(r#"{{"topic":"order","data":[{}]}}"#, data.join(","))
+}
+
+/// The position's own `stopLoss` stays empty, so the stop is only ever on the entry's row, then on its own.
+#[test]
+fn a_trigger_entrys_stop_moves_from_its_row_to_its_own_when_it_fills() {
+    let mut h = ready();
+    h.message("/v5/private", &entry_stop_frame(&[0]));
+    let order = |h: &Harness, id: &str| h.engine.store().order(id).unwrap().clone();
+    let entry = order(&h, "trigger-entry");
+    assert_eq!(
+        (entry.kind, entry.status, entry.reduce_only),
+        (OrderType::Conditional, OrderStatus::Open, false)
+    );
+    let leg = order(&h, "trigger-entry__stop_loss");
+    assert_eq!(
+        (leg.kind, leg.status, leg.price),
+        (OrderType::StopLoss, OrderStatus::Open, 104.0)
+    );
+    assert_eq!(leg.parent_id.as_deref(), Some("trigger-entry"));
+
+    h.message("/v5/private", &entry_stop_frame(&[1, 2]));
+    let open = |h: &Harness, id: &str| {
+        h.engine
+            .store()
+            .order(id)
+            .is_some_and(|order| order.status == OrderStatus::Open)
+    };
+    assert!(!open(&h, "trigger-entry"));
+    assert!(!open(&h, "trigger-entry__stop_loss"));
+    let stop = order(&h, "trigger-entry-stop");
+    assert_eq!(
+        (stop.kind, stop.side, stop.status),
+        (OrderType::StopLoss, OrderSide::Sell, OrderStatus::Open)
+    );
+    assert_eq!((stop.price, stop.amount), (93.0, 1.0));
+    assert!(stop.reduce_only, "it protects the filled size only");
+    assert_eq!(stop.close, Some(false));
+}
+
+/// Half of 2 filled: Bybit lists a working stop for that half, while the rest still carries its own.
+/// The next fill enlarges that same stop.
+#[test]
+fn a_part_filled_limit_entry_has_a_stop_for_the_filled_part() {
+    let mut h = ready();
+    h.message("/v5/private", &entry_stop_frame(&[3, 4]));
+    let order = |id: &str| h.engine.store().order(id).unwrap();
+    let entry = order("limit-entry");
+    assert_eq!(
+        (entry.kind, entry.filled, entry.remaining),
+        (OrderType::Limit, 1.0, 1.0)
+    );
+    assert_eq!(
+        order("limit-entry__stop_loss").parent_id.as_deref(),
+        Some("limit-entry")
+    );
+    let stop = order("limit-entry-stop");
+    assert_eq!(
+        (stop.kind, stop.amount, stop.price),
+        (OrderType::StopLoss, 1.0, 93.0)
+    );
+    assert!(stop.reduce_only);
+    let grown = entry_stop_frame(&[3])
+        .replace(r#""qty":"1""#, r#""qty":"2""#)
+        .replace(r#""leavesQty":"1""#, r#""leavesQty":"2""#);
+    h.message("/v5/private", &grown);
+    let stop = h.engine.store().order("limit-entry-stop").unwrap();
+    assert_eq!((stop.amount, stop.remaining), (2.0, 2.0));
+}
+
 /// "Execution", the documented frame, as one fill of that order.
 fn execution_frame(qty: &str, price: &str) -> String {
     format!(
@@ -439,7 +520,9 @@ fn order_and_execution_frames_drive_the_lifecycle_and_report_each_execution() {
 
     assert!(h.notices.iter().any(|notice| matches!(notice,
         safe_cex_engine::Notice::Event(event) if event.code == "order.rejected"
-            && event.fields.contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into())))));
+            && event.fields.contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into()))
+            && event.fields.contains(&("exchangeCancel", "postOnly".into()))
+            && event.fields.contains(&("orderId", "maker-1".into())))));
 
     // The shared private socket carries other categories; this connection ignores them.
     h.message(
@@ -865,6 +948,12 @@ fn cancels_in_batches_and_treats_an_order_already_gone_as_canceled() {
     // D2: an absent-order row is no local Cancelled transition; the one
     // reconcile order read decides.
     assert_eq!(store.order(other).unwrap().status, OrderStatus::Open);
+    assert!(h.result(14).is_none(), "held until the order's status");
+    h.respond(
+        &format!("orderId={other}"),
+        200,
+        &format!(r#"{{"retCode":0,"result":{{"list":[{{"category":"linear","symbol":"BTCUSDT","orderId":"{other}","orderStatus":"Cancelled","orderType":"Limit","side":"Buy","price":"100","qty":"1","cumExecQty":"0","leavesQty":"0"}}]}}}}"#),
+    );
     assert_eq!(h.result(14), Some(&Ok("[]".to_owned())));
     assert!(h.has_request("/v5/order/realtime"), "one reconcile read");
     while h.has_request("/v5/order/realtime") {
@@ -1431,59 +1520,53 @@ fn normal_business_rejections_remain_actionable_after_a_signature_retry() {
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
+fn cancellation_missing_from_store_errors_before_any_write() {
     use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
     use safe_cex_engine::{Action, Notice};
-    for mixed in [false, true] {
-        let mut h = ready();
-        h.engine.store_mut().set_orders(vec![Order {
-            id: "123".into(),
-            parent_id: None,
-            status: OrderStatus::Open,
-            symbol: "BTCUSDT".into(),
-            kind: OrderType::Limit,
-            side: OrderSide::Buy,
-            price: 90.0,
-            amount: 1.0,
-            filled: 0.0,
-            remaining: 1.0,
-            reduce_only: false,
-            close: None,
-            client_order_id: None,
-            time_in_force: None,
-            last_update: 0.0,
-            trigger_type: None,
-            take_profit: None,
-            stop_loss: None,
-            extra: None,
-        }]);
-        h.engine.drain_actions().for_each(drop);
-        h.engine.handle(
-            2000.0,
-            Event::Command(Command::CancelOrders {
-                command: 991,
-                ids: if mixed {
-                    vec!["123".into(), "456".into()]
-                } else {
-                    vec!["456".into()]
-                },
-            }),
-        );
-        let actions = h.engine.drain_actions().collect::<Vec<_>>();
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(
-            actions.iter().any(|a| matches!(
-                a,
-                Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.message.contains("456") && error.message.contains("isn’t among your open orders")
-            )),
-            "missing cancellation error: {actions:?}"
-        );
-        assert_eq!(
-            h.engine.store().order("123").unwrap().status,
-            OrderStatus::Open
-        );
-    }
+    let mut h = ready();
+    h.engine.store_mut().set_orders(vec![Order {
+        id: "123".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTCUSDT".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 90.0,
+        amount: 1.0,
+        filled: 0.0,
+        remaining: 1.0,
+        reduce_only: false,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.0,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }]);
+    h.engine.drain_actions().for_each(drop);
+    h.engine.handle(
+        2000.0,
+        Event::Command(Command::CancelOrders {
+            command: 991,
+            ids: vec!["456".into()],
+        }),
+    );
+    let actions = h.engine.drain_actions().collect::<Vec<_>>();
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Notice(Notice::CommandFailed { command: 991, error })
+                if error.message.contains("456") && error.message.contains("isn’t among your open orders")
+        )),
+        "missing cancellation error: {actions:?}"
+    );
+    assert_eq!(
+        h.engine.store().order("123").unwrap().status,
+        OrderStatus::Open
+    );
 }
 
 // Drive the actual account loop through slow/fast updates, a parked stale callback,
@@ -3686,12 +3769,10 @@ fn engine_re_asks_join_a_slow_reconcile_read_that_still_releases() {
     );
 }
 
-/// Cancel-all after an Unknown placement keeps the engine default
-/// (`fence_uncertain_cancel_all`): Bybit's native cancel-all cannot cancel an
-/// order that lands after it, so it is refused NotSent until the fresh read.
-/// Cancel by id stays admitted throughout.
+/// Cancel-all goes out after an Unknown placement, though Bybit's cannot cancel an order
+/// that lands after it (TEAL-1409). Another placement still waits for the fresh read.
 #[test]
-fn cancel_all_after_an_unknown_placement_waits_for_the_fresh_read() {
+fn cancel_all_after_an_unknown_placement_goes_out_and_keeps_the_fence() {
     let mut h = ready();
     place(
         &mut h,
@@ -3713,26 +3794,26 @@ fn cancel_all_after_an_unknown_placement_waits_for_the_fresh_read() {
         command: 62,
         symbol: "BTCUSDT".into(),
     });
+    h.await_request("/v5/order/cancel-all");
+    assert!(h.has_request("/v5/order/cancel-all"), "{:?}", h.result(62));
+    let buy = || vec![limit("BTCUSDT", OrderSide::Buy, 0.01, 90000.0)];
+    place(&mut h, 63, buy());
     assert!(
-        h.result(62)
+        h.result(63)
             .is_some_and(|r| r.as_ref().is_err_and(|e| e.contains("confirm"))),
-        "cancel-all is refused while BTC is uncertain: {:?}",
-        h.result(62)
+        "BTC stays fenced: {:?}",
+        h.result(63)
     );
-    assert!(!h.has_request("/v5/order/cancel-all"));
     const EMPTY: &str = r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[],"nextPageCursor":""}}"#;
     for id in pages {
         h.reply(id, 200, EMPTY);
     }
-    h.command(Command::CancelSymbolOrders {
-        command: 63,
-        symbol: "BTCUSDT".into(),
-    });
-    h.await_request("/v5/order/cancel-all");
+    place(&mut h, 64, buy());
+    h.await_request("/v5/order/create-batch");
     assert!(
-        h.has_request("/v5/order/cancel-all"),
-        "the fresh read admits cancel-all: {:?}",
-        h.result(63)
+        h.has_request("/v5/order/create-batch"),
+        "the fresh read admits it: {:?}",
+        h.result(64)
     );
 }
 
@@ -5823,4 +5904,31 @@ fn a_position_list_that_fails_after_a_reopen_is_asked_for_again() {
         answer(&mut h);
     }
     assert!(!h.engine.store().loaded().positions_stale);
+}
+
+/// TEAL-1370: a close goes out reduce-only, and in hedge mode on the leg it closes.
+#[test]
+fn a_close_order_reduces_the_held_side_in_both_position_modes() {
+    for (hedged, side, index) in [
+        (false, OrderSide::Sell, 0),
+        (false, OrderSide::Buy, 0),
+        (true, OrderSide::Sell, 1),
+        (true, OrderSide::Buy, 2),
+    ] {
+        let mut h = ready();
+        if hedged {
+            h.message(
+                "/v5/private",
+                &position_frame("0").replace(r#""positionIdx":0"#, r#""positionIdx":1"#),
+            );
+        }
+        let mut order = limit("BTCUSDT", side, 0.001, 90_000.0);
+        order.close = Some(true);
+        place(&mut h, 71, vec![order]);
+        let request = h.take("/v5/order/create-batch");
+        let body = body(&request);
+        assert!(body.contains(r#""reduceOnly":true"#), "{body}");
+        let index = format!(r#""positionIdx":{index}"#);
+        assert!(body.contains(&index), "{body}");
+    }
 }
