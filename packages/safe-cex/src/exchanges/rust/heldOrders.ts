@@ -1,3 +1,7 @@
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
+import { computeAddress } from 'ethers/transaction';
+
 import { diagnosticConsole } from '../../utils/diagnosticRedaction';
 import { uuid } from '../../utils/uuid';
 import { browserStorage } from './restartState';
@@ -21,7 +25,13 @@ type HeldOrders = Map<string, HeldTimes>;
 /** One coin of a write, `open` until its answer. */
 export type HeldWrite = HeldTimes & { coin: string; open: boolean };
 /** What an earlier engine left, its storage entry, if it has one, and its account if this page closed it. */
-type Handover = { held: HeldOrders; entry?: string; from?: HeldOrdersAccount };
+type Handover = {
+  held: HeldOrders;
+  entry?: string;
+  from?: HeldOrdersAccount;
+  /** Accounts that took it over and whose orders were read since: it is over for them. */
+  freedFor?: HeldOrdersAccount[];
+};
 
 type PageEngine = {
   /** Coins with an order in flight or without an answer, comma-joined. Throws when it cannot say. */
@@ -35,6 +45,8 @@ type PageEngine = {
 };
 
 type AccountOptions = {
+  key?: string;
+  secret?: string;
   testnet?: boolean;
   accountId?: string;
   vault?: string;
@@ -44,31 +56,88 @@ type AccountOptions = {
   auth?: { userAddress?: string };
 };
 
-/** Whose orders they are, as far as the host says: the saved account's id and its public wallet or number. */
-export type HeldOrdersAccount = { venue: string; testnet: boolean; id?: string; wallet?: string };
-
-/**
- * `applicationId` where it alone names the account orders act for. On Lighter only its account number
- * does: an account saved by its wallet address may be the same one as another saved by its number.
- */
-const namedByApplicationId = (venue: string, applicationId = ''): string | undefined => {
-  if (/^hyperliquid(spot)?$/.test(venue)) return applicationId;
-  if (/^lighter(-robinhood)?$/.test(venue) && /^\d+$/.test(applicationId.trim())) return `${BigInt(applicationId)}`;
-  return undefined;
+/** Whose orders they are, as far as the host says. */
+export type HeldOrdersAccount = {
+  venue: string;
+  testnet: boolean;
+  /** The saved account's id. */
+  id?: string;
+  /** Its public wallet or number. */
+  wallet?: string;
+  /**
+   * What `wallet` is when the account may also be saved under another name: a Lighter `address`, whose
+   * account also has a number, or the Hyperliquid `apiWallet` itself, which says nothing about its owner.
+   */
+  unsure?: 'address' | 'apiWallet';
+  /** `pageMark` of the API key or API wallet, where nothing public names the account for sure. Never stored. */
+  signer?: string;
+  /** On Hyperliquid, whether orders act for a vault or sub-account, which is never the API wallet's owner. */
+  forVault?: boolean;
 };
 
-/** Never the API key: where it is an address (Hyperliquid, AsterDEX) it is the signer's, not the account's. */
+type Named = Pick<HeldOrdersAccount, 'wallet' | 'unsure' | 'signer' | 'forVault'>;
+
+const plain = (value?: string): string => value?.trim().toLowerCase() ?? '';
+
+const PAGE_SALT = uuid();
+/** Equal for equal keys in this page only, so what a removed account leaves in memory holds no key. */
+const pageMark = (key: string): string | undefined =>
+  key ? bytesToHex(sha256(utf8ToBytes(`${PAGE_SALT}\0${key}`))) : undefined;
+
+/** The wallet that signs. `key` may instead be the account's own, so it only stands in for a secret that is no key. */
+const signingWallet = ({ key, secret }: AccountOptions): string => {
+  const hex = plain(secret).replace(/^0x/, '');
+  try {
+    if (/^[0-9a-f]{64}$/.test(hex)) return plain(computeAddress(`0x${hex}`));
+  } catch {
+    /* Not a usable key. */
+  }
+  return plain(key);
+};
+
+/** An order without a vault acts for the owner of the API wallet, whatever `applicationId` says. */
+const hyperliquidNames = (options: AccountOptions): Named => {
+  const vault = plain(options.vault);
+  if (vault) return { wallet: vault, forVault: true };
+  const [wallet, signer] = [plain(options.applicationId), signingWallet(options)];
+  return { wallet, signer: pageMark(signer), unsure: wallet === signer ? 'apiWallet' : undefined, forVault: false };
+};
+
+/** The largest account number the engine takes; it looks a larger one up by wallet. */
+const LIGHTER_LARGEST_NUMBER = BigInt('9223372036854775807');
+
+/** The number decides, as in the engine. A wallet address may stand for an account also saved by number. */
+const lighterNames = ({ key, applicationId }: AccountOptions): Named => {
+  const number = plain(applicationId);
+  if (/^\d+$/.test(number) && BigInt(number) <= LIGHTER_LARGEST_NUMBER) return { wallet: `${BigInt(number)}` };
+  return { wallet: `${number} ${plain(key)}`.match(/0x[0-9a-f]{40}(?![0-9a-f])/)?.[0], unsure: 'address' };
+};
+
+/** One API key trades one account, or the sub-account named beside it. Only asked for where there is no wallet. */
+const otherNames = ({ key, vault, paradexAddress, auth, subaccount }: AccountOptions): Named => {
+  const wallet = plain(vault) || plain(paradexAddress) || plain(auth?.userAddress);
+  if (wallet) return { wallet };
+  return { signer: key?.trim() && pageMark(`${key.trim()}\0${subaccount ?? ''}`) };
+};
+
+/**
+ * Never named by the API key: where it is an address (Hyperliquid, AsterDEX) it is the signer's, not the
+ * account's. On Lighter an address there is the account's own wallet.
+ */
 export const heldOrdersAccount = (venue: string, options: AccountOptions): HeldOrdersAccount => {
-  const { accountId, vault, applicationId, paradexAddress, auth, subaccount } = options;
+  const { accountId, subaccount } = options;
   const id = accountId?.trim();
-  const address = [vault, namedByApplicationId(venue, applicationId), paradexAddress, auth?.userAddress]
-    .map((value) => value?.trim().toLowerCase())
-    .find(Boolean);
+  let named = otherNames(options);
+  if (/^hyperliquid(spot)?$/.test(venue)) named = hyperliquidNames(options);
+  if (/^lighter(-robinhood)?$/.test(venue)) named = lighterNames(options);
   return {
     venue,
     testnet: options.testnet === true,
     ...(id ? { id } : {}),
-    ...(address ? { wallet: `${address}:${subaccount ?? ''}` } : {}),
+    ...(named.wallet ? { wallet: `${named.wallet}:${subaccount ?? ''}` } : {}),
+    ...(named.unsure ? { unsure: named.unsure } : {}),
+    ...(named.signer ? { signer: named.signer } : {}),
+    ...(named.forVault === undefined ? {} : { forVault: named.forVault }),
   };
 };
 
@@ -78,12 +147,30 @@ export const entryNames = ({ venue, testnet, id, wallet }: HeldOrdersAccount): s
   ...(wallet ? [`${venue}:${testnet ? 'testnet' : 'live'}:${wallet}`] : []),
 ];
 
-/** Undefined when nothing tells them apart, as when an account gets its first id. */
+/**
+ * Undefined when they may be the same: nothing tells them apart, as when an account gets its first id,
+ * or their ids differ but the wallet or API key does not, or a wallet is unsure, as when it is removed and
+ * added again.
+ */
 export const sameAccount = (a: HeldOrdersAccount, b: HeldOrdersAccount): boolean | undefined => {
   if (a.venue !== b.venue) return false;
-  if (a.id && b.id) return a.id === b.id;
+  if (a.id && a.id === b.id) return true;
   if (a.testnet !== b.testnet) return false;
-  return a.wallet && b.wallet ? a.wallet === b.wallet : undefined;
+  const differentIds = Boolean(a.id && b.id);
+  if (a.wallet && a.wallet === b.wallet) return differentIds ? undefined : true;
+  if (a.signer && a.signer === b.signer) return undefined;
+  if (a.forVault !== b.forVault) return false;
+  if (!a.wallet || !b.wallet) return differentIds ? false : undefined;
+  // Two different Lighter addresses are two accounts to anyone who gives accounts ids.
+  if (a.unsure === 'address' && b.unsure === 'address') return differentIds ? false : undefined;
+  return a.unsure || b.unsure ? undefined : false;
+};
+
+/** They share an id, wallet or key, so what a read says of one it says of the other. */
+const surelySame = (a: HeldOrdersAccount, b: HeldOrdersAccount): boolean => {
+  const same = sameAccount(a, b);
+  const shared = (a.wallet && a.wallet === b.wallet) || (a.signer && a.signer === b.signer);
+  return same === true || (same === undefined && Boolean(shared));
 };
 
 const locks = (): LockManager | undefined => (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
@@ -121,6 +208,8 @@ export class HeldOrdersKeeper {
   private held: HeldOrders = new Map();
   /** Taken over while the engine was busy. */
   private waiting: Handover[] = [];
+  /** Taken over from this page's closed engines, and not yet freed by a read. */
+  private takenOver: Handover[] = [];
   private releaseLock?: () => void;
   private closed = false;
   private saveError?: string;
@@ -131,8 +220,10 @@ export class HeldOrdersKeeper {
     private readonly account: HeldOrdersAccount,
     private readonly engine: PageEngine,
   ) {
-    const [ownName] = entryNames(account);
-    if (ownName && browserStorage('localStorage')) this.entry = `${STORAGE_PREFIX}${ownName}\n${uuid()}`;
+    // Its own name comes first; its wallet, if that is another one, ends the entry's name.
+    const [ownName, ...others] = entryNames(account);
+    if (ownName && browserStorage('localStorage'))
+      this.entry = `${STORAGE_PREFIX}${[ownName, uuid(), ...others].join('\n')}`;
   }
 
   /** Join the account's engines and take over what earlier ones left. */
@@ -143,7 +234,8 @@ export class HeldOrdersKeeper {
     for (const handover of [...leftBehind]) {
       const same = sameAccount(handover.from!, this.account);
       const recent = [...handover.held.values()].some(isRecent);
-      if (recent && same !== false) left.push(handover);
+      const freed = handover.freedFor?.some((account) => surelySame(account, this.account));
+      if (recent && same !== false && !freed) left.push(handover);
       // One that may be another account's stays for that account's next engine.
       if (same || !recent) leftBehind.delete(handover);
     }
@@ -200,7 +292,22 @@ export class HeldOrdersKeeper {
       return false;
     } finally {
       this.held = held;
+      this.noteFreed();
     }
+  }
+
+  /** What this engine no longer holds must not come back with its next one. */
+  private noteFreed() {
+    if (this.held.has(WHOLE_ACCOUNT)) return;
+    this.takenOver = this.takenOver.filter((handover) => {
+      if ([...handover.held.keys()].some((coin) => this.held.has(coin))) return true;
+      (handover.freedFor ??= []).push(this.account);
+      if (surelySame(handover.from!, this.account)) {
+        leftBehind.delete(handover);
+        if (handover.entry !== undefined) this.remove(handover.entry);
+      }
+      return false;
+    });
   }
 
   /**
@@ -266,6 +373,7 @@ export class HeldOrdersKeeper {
       }
     }
     for (const [coin, times] of held) this.writes.push({ coin, ...times, open: false });
+    this.takenOver.push(...left.filter(({ from }) => from));
     if (this.save()) {
       for (const { entry, from } of left) {
         if (entry === undefined) continue;
@@ -301,7 +409,9 @@ export class HeldOrdersKeeper {
     const left: Handover[] = [];
     try {
       const store = browserStorage('localStorage')!;
-      const own = entryNames(this.account).map((name) => `${STORAGE_PREFIX}${name}\n`);
+      const own = entryNames(this.account);
+      const isOwn = (entry: string) =>
+        own.some((name) => entry.startsWith(`${STORAGE_PREFIX}${name}\n`) || entry.endsWith(`\n${name}`));
       const keys = Array.from({ length: store.length }, (_, index) => store.key(index));
       for (const entry of keys) {
         if (!entry?.startsWith(STORAGE_PREFIX) || entry === this.entry) continue;
@@ -310,7 +420,7 @@ export class HeldOrdersKeeper {
         if (!live) {
           diagnosticConsole.warn(`${this.name} ignored a held orders entry: ${held ? 'too old' : 'unreadable'}`);
           this.removeWhenOwnerGone(entry, true);
-        } else if (own.some((prefix) => entry.startsWith(prefix))) left.push({ held, entry });
+        } else if (isOwn(entry)) left.push({ held, entry });
       }
     } catch (error) {
       diagnosticConsole.warn(`${this.name} could not read held orders`, error);
