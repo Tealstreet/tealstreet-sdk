@@ -347,8 +347,10 @@ row is never proof of a fresh one. `cargo run --release -p safe-cex-algos --exam
 A book level's `amount`, live or from `fetchOrderBook`, is the size the venue sent. It is in contracts
 wherever `Market.contractSize` is not 1, on linear and inverse markets alike, in dollars on Bybit inverse, which
 has no contract size, and in coins elsewhere and on Spot. An adapter must not multiply it by the contract size or
-the lot step. A reader that wants coins multiplies by `contractSize`, and on an inverse market also divides by the
-price. OKX, MEXC, Bitrue and Kraken futures used to scale first, so readers scaled twice. Tickers, candles, fills
+the lot step. The frame carries that size alone. The TypeScript frame reader (`packages/safe-cex/src/store/bookFrames.ts`)
+adds the coin size as `amountBase` and the quote-currency size as `amountQuote` to every level; read those instead of
+converting `amount` again. A Rust reader that wants coins multiplies by `contractSize`, and on an inverse market also
+divides by the price. OKX, MEXC, Bitrue and Kraken futures used to scale first, so readers scaled twice. Tickers, candles, fills
 and positions keep their own units.
 
 ## Ticker reference seen-times across table replacement
