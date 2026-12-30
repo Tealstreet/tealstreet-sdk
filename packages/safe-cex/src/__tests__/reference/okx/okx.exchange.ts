@@ -87,7 +87,7 @@ import { mapOkxBillToIncomeRecords, OKX_BILL_TYPE_BY_INCOME_TYPE } from './okx.i
 import { mapOkxHistoricalOrder } from './okx.order-history';
 import { OKXBusinessWebsocket } from './okx.ws-business';
 import { OKXPrivateWebsocket } from './okx.ws-private';
-import { OKXPublicWebsocket } from './okx.ws-public';
+import { derivativeQuoteVolume, OKXPublicWebsocket } from './okx.ws-public';
 
 const OKX_ORDER_DOES_NOT_EXIST = '51603';
 const OKX_LOOKUP_STATUS: Record<string, OrderStatus> = {
@@ -516,7 +516,7 @@ export class OKXExchange extends BaseExchange {
           fundingRate: 0,
           fundingTime: 0,
           volume: tickerNumber(t.volCcy24h),
-          quoteVolume: tickerNumber(t.vol24h),
+          quoteVolume: derivativeQuoteVolume(market, tickerNumber(t.vol24h), last),
           openInterest: 0,
         };
 
