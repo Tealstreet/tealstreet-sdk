@@ -235,6 +235,53 @@ describe('a market order', () => {
     }
   });
 
+  describe.each([
+    ['okx', 100, 10, 0.02],
+    ['bybitinverse', undefined, 1_000, 1_000],
+  ])('an inverse fill without a usable price on %s', (name, contractSize, sent, qty) => {
+    const contract = { ...market, precision: { amount: 1, price: 0.5 }, contractSize, isInverse: true };
+    const priced = (orderId: string, size: number, price: unknown) => ({ ...fill(orderId, size), price });
+    const run = async (price: unknown, ids: string[], action: SpikeAction, status = 'open') => {
+      const rows = ids.map((id) => ({ id, symbol: 'BTCUSDT', status }));
+      const h = setup(
+        {
+          market: vi.fn(async () => ({ ids, sent })),
+          limit: vi.fn(async () => ({ ids, sent })),
+          // only the last order's fill has the bad price
+          readOrderFills: vi.fn(async (_: unknown, { id }: { id: string }) => [
+            priced(id, qty / ids.length, id === ids.at(-1) ? price : 50_000),
+          ]),
+        },
+        { marketsBySymbol: { BTCUSDT: contract }, orders: rows },
+      );
+      h.exchange.name = name;
+      void h.send(action);
+      return h;
+    };
+
+    it.each([[0], [undefined], [NaN], [Infinity]])('is unknown, whole or in one of two orders: %s', async (price) => {
+      const whole = await run(price, ['o1'], open({ size: sent }), 'closed');
+      await pass(29_000);
+      expect(whole.answers).toEqual([{ kind: 'placed', orderIds: ['o1'], sent }]);
+
+      for (const ids of [['o1'], ['o1', 'o2']]) {
+        const h = await run(price, ids, open({ size: sent, execution: limit }));
+        await pass(1_000);
+        void h.cancel({ kind: 'placement', action: 1, clientOrderIds: [], orderIds: ids });
+        await pass(5_000);
+        expect(h.answers.at(-1)).toEqual({ kind: 'unknown' });
+      }
+    });
+
+    it('is counted once each order has a price', async () => {
+      const h = await run(50_000, ['o1', 'o2'], open({ size: sent, execution: limit }));
+      await pass(1_000);
+      void h.cancel({ kind: 'placement', action: 1, clientOrderIds: [], orderIds: ['o1', 'o2'] });
+      await pass(5_000);
+      expect(h.answers.at(-1)).toEqual({ kind: 'ended', filled: sent });
+    });
+  });
+
   it('tells a refusal from an outcome nobody confirmed', async () => {
     for (const [error, kind] of [
       [refused(), 'refused'],
