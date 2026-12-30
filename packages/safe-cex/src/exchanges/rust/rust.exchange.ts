@@ -113,6 +113,7 @@ import { withRequestsLog } from '../../transport/requestsLog';
 import { tunnelProxyFallbackReport } from '../../transport/tunnelProxyFallbackTelemetry';
 import { LogSeverity, OrderSide, OrderStatus, OrderType, PositionSide } from '../../types';
 import { algoActionLabel } from '../../utils/algoActionLabel';
+import { withBookSizes } from '../../utils/bookSizes';
 import { diagnosticConsole } from '../../utils/diagnosticRedaction';
 import { nativePositionSize } from '../../utils/nativePositionSize';
 import { subscribeTickIntervalMultipliers } from '../../utils/tickIntervalOverride';
@@ -5202,7 +5203,8 @@ export class RustEngineExchange extends BaseExchange {
     const ready = this.capabilitiesFor('fetchOrderBook');
     const capabilities = ready instanceof Promise ? await ready : ready;
     if (!capabilities.orderBookQuery) throw new Error('Orderbook snapshot queries are unavailable for this venue');
-    return this.command<OrderBook>({ op: 'fetchOrderBook', symbol, limit });
+    const book = await this.command<OrderBook>({ op: 'fetchOrderBook', symbol, limit });
+    return withBookSizes(book, this.store.marketsBySymbol[symbol]);
   };
 
   private candleSourceLease?: PageCandleLease<RustEngineExchange>;

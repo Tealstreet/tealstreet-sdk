@@ -194,18 +194,10 @@ pub struct TickerRow<'a> {
     pub volume: Option<Number>,
     #[serde(default)]
     pub turnover: Option<Number>,
-    #[serde(default, rename = "volumeOf24h")]
-    pub volume_of_24h: Option<Number>,
-    #[serde(default, rename = "volume24h")]
-    pub volume_24h: Option<Number>,
-    #[serde(default, rename = "turnoverOf24h")]
-    pub turnover_of_24h: Option<Number>,
-    #[serde(default, rename = "turnover24h")]
-    pub turnover_24h: Option<Number>,
-    #[serde(default)]
-    pub size: Number,
 }
 impl TickerRow<'_> {
+    /// An `allTickers` row. It has no 24h volume or turnover (`size` is the last trade alone), so
+    /// both stay 0 until the snapshot channel, which opens after this read, sends them.
     pub fn ticker(&self, symbol: String) -> Ticker {
         Ticker {
             id: self.symbol.into(),
@@ -215,16 +207,6 @@ impl TickerRow<'_> {
             last: self.price.0,
             mark: self.mark_price.unwrap_or(self.price).0,
             index: self.index_price.unwrap_or(self.price).0,
-            volume: self
-                .volume_of_24h
-                .or(self.volume_24h)
-                .unwrap_or(self.size)
-                .0,
-            quote_volume: self
-                .turnover_of_24h
-                .or(self.turnover_24h)
-                .unwrap_or_default()
-                .0,
             ..Default::default()
         }
     }

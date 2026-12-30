@@ -366,6 +366,15 @@ pub struct StoreData {
     #[ts(type = "ActiveGrid[]", optional)]
     pub active_grids: Option<Value>,
     pub loaded: StoreDataLoaded,
+    /// The only symbols `loaded.ordersStale` is true for, each with a working order the SDK can't
+    /// read. Absent while the list is stale means the whole account (TEAL-992).
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[serde(rename = "ordersStaleSymbols")]
+    pub orders_stale_symbols: Option<Vec<String>>,
     /// The only symbols, or market ids, whose positions the list can't show: markets the
     /// SDK doesn't list. Present only while `loaded.positionsComplete` is absent and every other
     /// listed symbol is proven (TEAL-1258).
@@ -454,6 +463,7 @@ pub fn initial_store_data() -> StoreData {
             orders_stale: None,
             positions_stale: None,
         },
+        orders_stale_symbols: None,
         positions_complete_except: None,
         options: StoreOptions { is_hedged: false },
         update_ids: StoreUpdateIds {
@@ -1227,6 +1237,13 @@ mod strict_codecs {
         #[serde(rename = "activeGrids")]
         active_grids: Option<Value>,
         loaded: StoreDataLoaded,
+        #[serde(
+            default,
+            deserialize_with = "crate::deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[serde(rename = "ordersStaleSymbols")]
+        orders_stale_symbols: Option<Vec<String>>,
         #[serde(
             default,
             deserialize_with = "crate::deserialize_present",

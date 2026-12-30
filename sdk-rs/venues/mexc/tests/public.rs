@@ -38,20 +38,20 @@ fn buffers_depth_discards_old_versions_and_invalidates_gaps() {
     );
     assert_eq!(
         e.book("BTCUSDT").unwrap().bids(),
-        [(60000.0, 0.003), (59999.0, 0.002)]
+        [(60000.0, 30.0), (59999.0, 20.0)]
     );
     ws(
         &mut e,
         socket,
         r#"{"channel":"push.depth","symbol":"BTC_USDT","data":{"version":10,"bids":[[60000,99,1]],"asks":[]}}"#,
     );
-    assert_eq!(e.book("BTCUSDT").unwrap().bids()[0].1, 0.003);
+    assert_eq!(e.book("BTCUSDT").unwrap().bids()[0].1, 30.0);
     ws(
         &mut e,
         socket,
         r#"{"channel":"push.depth","symbol":"BTC_USDT","data":{"version":12,"bids":[[60000,0,0]],"asks":[]}}"#,
     );
-    assert_eq!(e.book("BTCUSDT").unwrap().bids(), [(59999.0, 0.002)]);
+    assert_eq!(e.book("BTCUSDT").unwrap().bids(), [(59999.0, 20.0)]);
     ws(
         &mut e,
         socket,

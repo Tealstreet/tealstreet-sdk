@@ -4,7 +4,9 @@ Resident Auto SL waits for a loaded, current order list before planning, writing
 releasing an unresolved stop hold based on order evidence, but only on a venue that declares
 `Venue::reports_unreadable_orders` (OKX, Phemex): every order keeping its list stale is told
 there. Elsewhere the resident keeps its pre-TEAL-935 gate (a loaded list), since a stale list
-could hold it silently, until per-symbol coverage (TEAL-992). A wait's start and end (with
+could hold it silently. A list stale only for named symbols (`orders_stale_symbols`, TEAL-992) pauses
+those symbols alone; ask `OrderCoverage::covers_symbol` for one symbol and `covers` for the account.
+A wait's start and end (with
 its duration) are journal lines, at most one start a minute; a wait begun within that minute is
 logged once it is over. A wait lasting a minute while the resident writes sends `risk.autoStop.paused`
 (`ordersUnconfirmed`) once per maintained side, marked on that side's held-record entry, and the

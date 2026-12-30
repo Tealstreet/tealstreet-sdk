@@ -147,6 +147,14 @@ later row for the same price in one section wins, as with the Map it replaced.
 Reset discards cached frame ingestion as well as numeric baselines, allowing a
 snapshot to be reused.
 
+**Every level carries its size three ways (TEAL-1400).** `amount` (and its running `total`) is what the exchange sent,
+contracts on many markets, and stays that: baselines, the shared public feed and saved scripts depend on it.
+`amountBase` (coins) and `amountQuote` (quote currency) are for showing and comparing; never multiply by
+`contractSize` again. Code that copies or rebuilds levels keeps all three. They are unrounded, and they come from the
+market row of the same frame, or of the last one that had markets. A book that did not come through a frame (a
+queried one, a server's JSON one) is sized by `withBookSizes` in `utils/bookSizes.ts`. This runs on every book update:
+measure a change to it with `yarn bench:books`, also under `NODE_OPTIONS=--jitless`.
+
 Apply errors request bounded native snapshots. Snapshots contain no executions,
 so valid original FILLS must be delivered once. FrameStore exposes book,
 candle and fill readers; BaseExchange owns worker subscription dispatch and

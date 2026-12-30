@@ -1161,7 +1161,7 @@ Signed EEA discovery uses account-scoped instruments for both product types.
 Catalogs, tickers, positions, and regular/algo orders stage complete product
 unions before committing. X-Perp dated IDs stay distinct from matching SWAPs.
 Sizes sent to OKX remain contracts; fills and remaining quantities use ctVal,
-while the existing book contract uses lotSz. Inverse base quantities divide
+while book sizes stay contracts (TEAL-1400). Inverse base quantities divide
 quote contract value by the native reference price; position notional remains
 quote value. Position PnL and margin are USD-normalized, while raw coin collateral
 and ledger units remain distinct. Exact native filled/leaves and position counts

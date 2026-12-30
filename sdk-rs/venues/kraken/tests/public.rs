@@ -522,3 +522,27 @@ fn a_print_is_receipted_as_a_trade_and_a_last_equal_to_the_seeded_mark_is_not() 
         "the print is from before the reconnect"
     );
 }
+
+/// TEAL-1400: the reader multiplies by the contract size, so the book must not.
+#[test]
+fn book_sizes_are_plain_contracts_whatever_the_contract_size() {
+    let (mut e, s) = public();
+    e.store_mut()
+        .update_markets(|m| m.contract_size = Some(100.0));
+    sub(&mut e);
+    message(
+        &mut e,
+        s,
+        NOW,
+        r#"{"feed":"book_snapshot","product_id":"PF_XBTUSD","seq":1,"bids":[{"price":99,"qty":2}],"asks":[{"price":101,"qty":3}]}"#,
+    );
+    message(
+        &mut e,
+        s,
+        NOW,
+        r#"{"feed":"book","product_id":"PF_XBTUSD","seq":2,"side":"buy","price":98,"qty":5}"#,
+    );
+    let book = e.book("PF_XBTUSD").unwrap();
+    assert_eq!(book.bids(), [(99.0, 2.0), (98.0, 5.0)]);
+    assert_eq!(book.asks(), [(101.0, 3.0)]);
+}

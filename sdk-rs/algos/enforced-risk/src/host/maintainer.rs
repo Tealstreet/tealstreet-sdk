@@ -806,6 +806,8 @@ pub struct MaintainerState {
     last_sent_price: BTreeMap<String, f64>,
     /// Since when each account's order list has been seen out of date (TS `staleOrders`).
     stale_orders: BTreeMap<String, StaleOrders>,
+    /// Per account, the symbols [`Self::set_unread_symbols`] was last told of.
+    unread_symbols: BTreeMap<String, Vec<String>>,
     events: Vec<Event>,
     /// TEAL-631: what has been recorded of each side.
     telemetry: AutoStopTelemetry,
@@ -3235,6 +3237,7 @@ impl MaintainerState {
 
     /// TS: the account round `scheduleAutoStopMaintenance` runs before its passes: the symbols to
     /// visit (both sides each, in order), and the memory of sides no symbol holds any more forgotten.
+    /// Symbols of [`Self::set_unread_symbols`] count as holding an order, so nothing of theirs is forgotten.
     /// Keys must be TS-shaped: `k` is `owner\0account\0symbol\0side`, `m` is `lifetime\0k`.
     /// `orders_loaded` is `store.loaded.orders === true`; `on_its_way` is [`opening_on_its_way`] on a
     /// symbol's live book.
@@ -3268,6 +3271,9 @@ impl MaintainerState {
         }
         for symbol in state.auto_stop_excluded_symbols(account) {
             add(&symbol);
+        }
+        for symbol in self.unread_symbols.get(account).into_iter().flatten() {
+            add(symbol);
         }
         let held = |symbol: &str| symbols.iter().any(|held| held == symbol);
         let parts = |key: &str| key.split('\u{0}').map(str::to_owned).collect::<Vec<_>>();
@@ -3492,6 +3498,12 @@ impl MaintainerState {
     fn stale_orders_settled(&mut self, account: &str, stale: bool, now: f64) -> bool {
         self.stale_orders_waited(account, stale, now)
             .is_none_or(|waited| waited >= ORDERS_WAIT_MS)
+    }
+
+    /// The symbols whose own orders cannot be read while the rest of `account`'s list is current
+    /// (TEAL-992). An empty list ends them. A host whose whole list is out of date passes none.
+    pub fn set_unread_symbols(&mut self, account: &str, symbols: Vec<String>) {
+        self.unread_symbols.insert(account.to_owned(), symbols);
     }
 
     /// When the wait on `account`'s out-of-date order list ends, while it still runs. The web runs a
