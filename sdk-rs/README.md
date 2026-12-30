@@ -355,8 +355,8 @@ and positions keep their own units.
 
 The `amount` you place or change an order with uses that same unit. The `amount` of an order you read back is in
 coins on OKX, MEXC, KuCoin futures, BloFin and Coinbase US futures. That a Rust reader still converts a book itself is
-a gap to close, not an exception to copy. No contract count may reach a person or a script:
-see "RULE — sizes are coins or dollars, never contracts" in `packages/safe-cex/CLAUDE.md` for the rule and what
+a gap to close, not an exception to copy. No contract count may reach a person or a script,
+though some still do: see "RULE — sizes are coins or dollars, never contracts" in `packages/safe-cex/CLAUDE.md` for the rule and what
 every new venue must prove.
 
 ## Ticker reference seen-times across table replacement

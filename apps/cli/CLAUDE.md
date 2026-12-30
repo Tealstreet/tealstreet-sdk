@@ -1088,8 +1088,8 @@ name}` footer segment auto-runs the named script ~1×/sec
   rebuilds if reconnect swaps the account exchange object. Its sizes, and
   those `record` stores, are the exchange's own: contracts wherever
   `market.contractSize` is not 1 (TEAL-1400). Snapshots recorded before that
-  change hold scaled sizes on OKX, MEXC and Bitrue. A script that shows a size uses
-  `amountBase` / `amountQuote`. Keep
+  change hold scaled sizes on OKX, MEXC and Bitrue. A script that shows a size must
+  use `amountBase` / `amountQuote`. Keep
   `api.getHistoricalPosition` out of the CLI target descriptor: web/mobile
   read an app position-history store, while CLI has no equivalent store.
   An on-demand `fetchHistoricalFills` call would be a thinner,

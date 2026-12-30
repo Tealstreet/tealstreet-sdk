@@ -490,7 +490,7 @@ The `fetchOHLCV` method constructs the full URL directly, bypassing the base URL
 ### Contract Size
 
 - `contractSize` from instrument data, defaults to `1`
-- Orderbook quantities are plain contracts (`kraken.ws-public.ts`, TEAL-1400); readers use `amountBase` / `amountQuote`
+- Orderbook quantities are plain contracts (`kraken.ws-public.ts`, TEAL-1400); readers must use `amountBase` / `amountQuote`, which some do not yet ("Not there yet" in `packages/safe-cex/CLAUDE.md`)
 
 ### Max Leverage
 
@@ -579,7 +579,7 @@ The `fetchOHLCV` method constructs the full URL directly, bypassing the base URL
 
 1. **OHLCV via polling only**: Kraken Futures does NOT support OHLCV via WebSocket. Candles are fetched via REST polling with recursive `setTimeout` at 5-second intervals (`kraken.exchange.ts`). The `listenOHLCV` method in the public WS returns a no-op.
 
-2. **Orderbook quantities in contracts**: Raw WebSocket orderbook quantities are in contracts, NOT notional, and are published as they come (TEAL-1400). Readers use `amountBase` / `amountQuote` and never multiply.
+2. **Orderbook quantities in contracts**: Raw WebSocket orderbook quantities are in contracts, NOT notional, and are published as they come (TEAL-1400). Readers must use `amountBase` / `amountQuote` and must not multiply; some still do ("Not there yet" in `packages/safe-cex/CLAUDE.md`).
 
 3. **Field name differences from other exchanges**:
    - `limitPrice` instead of `price` for limit orders

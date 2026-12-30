@@ -676,7 +676,7 @@ automatically split by `formatCreateOrder`:
 
 - **Contract size** (`contractSize`): `ctVal` from instrument data (e.g., `0.01` BTC per contract)
 - **Order amounts**: Specified in **contracts** (native units), not base currency
-- **Coins**: the adapter converts with `contracts * contractSize`; screens and scripts never do
+- **Coins**: the adapter converts with `contracts * contractSize`. Screens and scripts must not; some still do ("Not there yet" in `packages/safe-cex/CLAUDE.md`)
 - **Order fills**: Public `Order.filled` is base-sized for display/position math, while `Order.extra.filledInPlacementUnits` keeps cumulative `accFillSz` in native contracts for chaser replacement arithmetic.
 - **Minimum amount**: `BigNumber(minSz).multipliedBy(ctVal)`
 - **Position notional**: Linear contracts use `contractsNative * markPrice * contractSize`; inverse contracts use their quote-denominated contract value
@@ -900,7 +900,7 @@ OKX in this implementation **only supports cross margin** (`marginTypes: [Margin
 - **Order book filtering**: Bids above last price and asks below last price are filtered out after each update.
 - **Recursive order fetching**: Both regular and algo order fetches use recursive pagination (when exactly 100 results are returned, fetch next page using `after` cursor).
 - **Business WebSocket inheritance**: `OKXBusinessWebsocket` extends `OKXPrivateWebsocket` to reuse `auth()` and `handleOrderTopic()` methods. However, it overrides `connectAndSubscribe`, `onOpen`, `onMessage`, `ping`, `auth`, and `subscribe` -- meaning most of the parent's methods are replaced.
-- **Contract sizes**: Order amounts are in contracts (native size), converted to coins with `contractSize` (`ctVal`) inside the adapter only. The `precision.amount` is `lotSz` and `precision.price` is `tickSz`.
+- **Contract sizes**: Order amounts are in contracts (native size), which must be converted to coins with `contractSize` (`ctVal`) only inside the adapter. The order forms still convert today ("Not there yet" in `packages/safe-cex/CLAUDE.md`). The `precision.amount` is `lotSz` and `precision.price` is `tickSz`.
 - **Position mode in one-way mode**: `fetchPositionMetadata` creates two virtual positions (Long + Short) for each symbol in one-way mode so that both sides are represented in the store.
 - **Balance info passthrough**: `formatBalanceUsedAvail` stores the raw `bal` array in `balance.info` so it can be reused in the tick loop without re-fetching.
 - **Partner check**: The `PARTNER` endpoint (`/api/v5/users/partner/if-rebate`) is defined but not called in any code path within this directory.

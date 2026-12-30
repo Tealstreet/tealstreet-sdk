@@ -150,9 +150,9 @@ and its approval reads (TEAL-571); contract in `sdk-rs/README.md` "Builder-fee e
 
 ## RULE — sizes are coins or dollars, never contracts
 
-Every size a person or a script sees or types is in the coin or in dollars. Contracts exist only inside the
-exchange's own adapter, and no screen, form, script or CLI multiplies by `contractSize`. The full rule, what an
-integration must prove before it is finished, and what does not follow it yet:
+Every size a person or a script sees or types must be in the coin or in dollars. Contracts must stay inside the
+exchange's own adapter, and no screen, form, script or CLI may multiply by `contractSize`. Several still do. The full
+rule, what an integration must prove before it is finished, and what does not follow it yet:
 [`packages/safe-cex/CLAUDE.md`](packages/safe-cex/CLAUDE.md#rule--sizes-are-coins-or-dollars-never-contracts).
 
 ## Shared artifact census

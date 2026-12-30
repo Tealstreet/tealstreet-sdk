@@ -522,22 +522,24 @@ sliced install with **no dependency hoisting and no leaked DOM lib** (see
 
 ## RULE — sizes are coins or dollars, never contracts
 
-1. **Every size a person or a script sees or types is in the coin or in dollars, never in contracts.**
-2. **Contracts exist only inside the exchange's adapter.** safe-cex attaches the converted sizes once. No screen,
-   form, script or CLI multiplies by `contractSize`. A second conversion shows a size that is wrong by the contract
+1. **Every size a person or a script sees or types must be in the coin or in dollars, never in contracts.**
+2. **Contracts must stay inside the exchange's adapter.** safe-cex attaches the converted sizes once. No screen,
+   form, script or CLI may multiply by `contractSize`. A second conversion shows a size that is wrong by the contract
    size, often 10 to 1,000 times. The converted sizes are for showing and comparing only, until order placing takes
    coins (below).
 3. **An integration is not finished until tests prove these six in coins and in dollars, against recorded exchange
    data:** the order book, positions, open orders, fills, 24h volume and order placing. The markets tested must
    include one where a contract is not one coin, and an inverse market, where the exchange lists them. For order
    placing, compare the request sent with the size asked for.
-4. **Not there yet:**
+4. **Not there yet** (the change that fixes one of these updates this list):
+   - The web order book, DOM, depth chart and chart heatmaps, and the phone's DOM, still convert book sizes
+     themselves.
    - Order placing, edits and closes still take the exchange's own unit, so the order forms and other callers still
      convert. Until safe-cex takes a coin size, convert with the shared helpers in `src/utils/sizing.ts`, never by
      hand.
    - A book from an older server or package has only `amount`, in the exchange's unit. Fill in `amountBase` and
      `amountQuote` once with `withBookSizes` (`src/utils/bookSizes.ts`), then use those.
-   - Some callers still multiply by `contractSize`. They are being removed; add no new ones.
+   - Other callers still multiply by `contractSize` too. They are being removed; add no new ones.
 
 **An order's `amount` means two things today.** The `amount` you place or change an order with is in the exchange's
 own unit, the same as an order book level's `amount`. The `amount` of an order you read back is in coins on OKX,
