@@ -41,10 +41,10 @@ list on with its hold ([`RUST_FRAME_FED_READ_COVER.md`](../RUST_FRAME_FED_READ_C
 | Bybit | all but a Partial position stop, which may fall back to cancel-then-place |
 | OKX, Kraken Futures, Crypto.com | stops and take profits |
 | Bitunix | an order of its TP/SL lists that names the position it closes |
-| Phemex | the trigger, not the size |
+| Phemex | the trigger, not the size, in one-way mode. Its hedge-mode rows do not say reduce-only, so those stops stay held |
 | Paradex | `STOP_LOSS_MARKET`, `TAKE_PROFIT_MARKET` |
 | Lighter | while the stop waits on the mark price |
-| Hyperliquid | a whole-position stop, whose new one is listed before the old one goes |
+| Hyperliquid | a whole-position stop, whose new one is listed before the old one goes. One check decides whether it can move in place |
 | Binance, AsterDEX, ApeX, BingX | none: they cancel first |
 | BloFin, Bitget | none: their rows call every stop reduce-only without the exchange's word |
 | Kraken Spot | none: a spot stop carries no reduce-only flag |
