@@ -1,4 +1,5 @@
 import type { EngineEvent } from '@tealstreet/safe-cex-wasm/host';
+import type { UnconfirmedOrders } from '../unconfirmedOrders';
 import type { EngineCapabilities } from '@tealstreet/safe-cex-wasm/wire';
 import type { Axios, AxiosInstance } from 'axios';
 import type { TinyEmitter } from 'tiny-emitter';
@@ -434,6 +435,8 @@ export const WORKER_OPTIONAL_METHODS = [
   'refreshAccountSettings',
   // ...and, while it holds an uncertain write, for orders from a fresh read.
   'refreshAccountOrders',
+  // Which coins have an order the exchange has not confirmed; an older worker or server refuses it.
+  'fetchUnconfirmedOrders',
   // Account shutdown closes order admission on the engine that sends the writes.
   'stopAcceptingNewOrders',
 ] as const;
@@ -443,6 +446,7 @@ const WORKER_READ_METHODS: ReadonlySet<string> = new Set([
   // Refresh RPCs re-read venue state; reconciliation does not authorize a venue write.
   'refreshAccountSettings',
   'refreshAccountOrders',
+  'fetchUnconfirmedOrders',
   'fetchPositions',
   'readPositions',
   'fetchBalance',
@@ -586,6 +590,8 @@ export interface Exchange {
   cancelOrders: (orders: Order[], telemetry?: CancelTelemetry | null, options?: CancelOrdersOptions) => Promise<void>;
   cancelSymbolOrders: (symbol: string) => Promise<void>;
   cancelAllOrders: () => Promise<void>;
+  /** Rust engines only. Asks after a cancel; it cancels nothing and never rejects. */
+  fetchUnconfirmedOrders?: () => Promise<UnconfirmedOrders>;
   scheduleCancel: (time?: number | null) => Promise<void>;
   fetchOHLCV: (opts: OHLCVOptions) => Promise<Candle[]>;
   fetchHistoricalFills: (opts: ExecutionsOptions) => Promise<Execution[]>;

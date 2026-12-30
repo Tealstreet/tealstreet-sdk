@@ -2196,7 +2196,8 @@ really dropped.
 `cause_code: ORDER_FENCED`** (engine `ErrorCause::OrderFenced`, TEAL-929). Cancel-all is never refused: it
 goes out, then rejects with outcome `unknown` because the unconfirmed order may still be open, and a stop that only closes may
 move where the exchange edits it in place (TEAL-1409,
-`docs/plans/callers/writes-beside-an-unconfirmed-order.md`). A fenced refusal is
+`docs/plans/callers/writes-beside-an-unconfirmed-order.md`). A cancel by id says nothing about such an order: ask
+`fetchUnconfirmedOrders` after it (it cancels nothing, never rejects, and `cannotTell` proves nothing). A fenced refusal is
 always `notSent`, and the same order may be sent again once orders are re-read.
 Match the code, not the message. Only break-even's replacement stop retries on it.
 A plain cancel that finds its order already gone never fences; it only asks for the read (TEAL-1279).

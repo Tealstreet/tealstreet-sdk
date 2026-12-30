@@ -7197,6 +7197,16 @@ impl<V: Venue> Engine<V> {
         None
     }
 
+    /// The coins (`""`: the account) with a placement or amend that has no answer yet, or whose
+    /// answer was lost and no fresh order read has settled it, each with the side of those orders
+    /// where all of them are known to share one. `None` where this venue's engine cannot tell.
+    pub fn unconfirmed_orders(&self) -> Option<Vec<(String, Option<crate::model::OrderSide>)>> {
+        #[cfg(feature = "order-locks")]
+        return self.io.core.order_locks.unconfirmed();
+        #[cfg(not(feature = "order-locks"))]
+        None
+    }
+
     /// Stops and take profits on `symbol` that are none of its unanswered orders, comma-joined:
     /// the engine replacing this frame-fed one lets only these move (TEAL-1409).
     pub fn stops_apart(&self, symbol: &str) -> String {

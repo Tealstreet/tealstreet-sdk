@@ -18,6 +18,22 @@ and `cancelAllOrders` add every coin they placed on, and a page adds the coins i
 holds the whole account, that order's coin is unknown: the coins it does know are cancelled, and
 `cancelAllOrders` still fails with the same words and outcome.
 
+### A cancel by id asks instead
+
+Cancelling listed orders by id cannot say anything about an order in no list. Such a caller cancels first,
+then asks `fetchUnconfirmedOrders`, which cancels nothing:
+
+- `{ kind: 'coins', coins: [{ symbol, side? }] }`: every coin with a placement or edit that is still without
+  an answer, or whose answer was lost and that no fresh order read has settled. `side` is there only where
+  all of the coin's unconfirmed orders are known to have it; an entry with its own stop or take profit names none.
+- `{ kind: 'account' }`: there is one, on a coin nobody knows.
+- `{ kind: 'cannotTell' }`: proves nothing. An engine, worker or server from before this answers so (a server
+  refuses the method by name), and so does every venue that does not track lost answers
+  (`fence_uncertain_placements` is false).
+
+It is a new method and adds no field to a frame or to the capability record, so a released client never sees it.
+`mayHoldUnconfirmedOrder` in `packages/safe-cex/src/unconfirmedOrders.ts` compares an answer with a cancel's coins and side.
+
 ## A stop that only closes may move
 
 The engine lets an edit through when all of this holds:

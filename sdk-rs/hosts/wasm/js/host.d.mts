@@ -1,3 +1,13 @@
+/**
+ * Which coins have an order the exchange has not confirmed: placed or edited and still without an answer, or
+ * whose answer was lost and no fresh order read has settled it. `account`: there is one, on a coin nobody
+ * knows. `side` only where every such order on the coin is known to have it. `cannotTell` proves nothing.
+ */
+export type UnconfirmedOrders =
+  | { readonly kind: 'cannotTell' }
+  | { readonly kind: 'account' }
+  | { readonly kind: 'coins'; readonly coins: readonly { readonly symbol: string; readonly side?: 'buy' | 'sell' }[] };
+
 export type HistoryFailureDetail = {
   readonly operation: 'bybitClosedPnl' | 'bybitOrders' | 'bybitFills' | 'bybitIncome' | 'bybitTrades' | 'requestBudget';
   readonly kind: 'rejected' | 'invalidInput' | 'insufficientBalance' | 'authInvalid' | 'authExpired' |
@@ -637,6 +647,8 @@ export interface WasmEngineLike {
   heldOrders?(): string | undefined;
   /** Symbols the engine replacing this one must hold, comma-joined; absent on older builds. */
   unansweredOrders?(): string | undefined;
+  /** Symbols with an unconfirmed order, each after its side mark; absent on older builds. */
+  unconfirmedOrders?(): string | undefined;
   /** Stops on one of those symbols that are none of its unanswered orders, comma-joined; absent on older builds. */
   stopsApart?(symbol: string): string;
   /** Hold one symbol; the times are on the host clock. An older build ignores `apart`. */
@@ -740,6 +752,8 @@ export class EngineHost {
   heldOrders(): string | undefined;
   /** Symbols the engine replacing a `frameFed` one must hold: orders in flight or without an answer (`''`: the account). */
   unansweredOrders(): string | undefined;
+  /** Which coins have an order that is not confirmed, in flight included, or that this engine cannot tell. */
+  unconfirmedOrders(): UnconfirmedOrders;
   /** Whether a group of requests is being handed off: until that returns, most calls throw. */
   readonly handingOffHttp: boolean;
   /** Hold one of those symbols until the data source sends orders read after its order can no longer

@@ -205,6 +205,10 @@ trait AnyEngine {
     fn unanswered_orders(&self) -> Option<String> {
         None
     }
+    /// `Engine::unconfirmed_orders`, as `unconfirmedOrders` names them.
+    fn unconfirmed_orders(&self) -> Option<String> {
+        None
+    }
     /// `Engine::stops_apart`: the stops on `symbol` that are none of those orders.
     fn stops_apart(&self, _symbol: &str) -> String {
         String::new()
@@ -452,6 +456,21 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn unanswered_orders(&self) -> Option<String> {
         Engine::unanswered_orders(self)
+    }
+    fn unconfirmed_orders(&self) -> Option<String> {
+        let mut named = String::new();
+        for (symbol, side) in Engine::unconfirmed_orders(self)? {
+            if !named.is_empty() {
+                named.push(',');
+            }
+            named.push(match side {
+                Some(safe_cex_engine::model::OrderSide::Buy) => '+',
+                Some(safe_cex_engine::model::OrderSide::Sell) => '-',
+                None => '=',
+            });
+            named.push_str(&symbol);
+        }
+        Some(named)
     }
     fn stops_apart(&self, symbol: &str) -> String {
         Engine::stops_apart(self, symbol)
@@ -1619,6 +1638,13 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = unansweredOrders)]
     pub fn unanswered_orders(&self) -> Option<String> {
         self.inner.unanswered_orders()
+    }
+
+    /// Symbols (`""`: the account) with an order that has no answer yet or lost it, comma-joined,
+    /// each after its side: `+` buy, `-` sell, `=` not known. `undefined` when this cannot tell.
+    #[wasm_bindgen(js_name = unconfirmedOrders)]
+    pub fn unconfirmed_orders(&self) -> Option<String> {
+        self.inner.unconfirmed_orders()
     }
 
     /// Hold one symbol an earlier engine's `unansweredOrders` named (`""`: the account) until

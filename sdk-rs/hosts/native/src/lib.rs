@@ -30,6 +30,7 @@ pub use routing::{
     HttpRoute, HttpRouteMode, ProxyTokenFuture, ProxyTokenProvider, RoutingPlan, SocketChannel,
     SocketChannelRule, WsRoute, WsRoutes,
 };
+pub use server::UnconfirmedCoins;
 #[cfg(feature = "venues")]
 pub use server::spawn_venue_account;
 pub use server::{

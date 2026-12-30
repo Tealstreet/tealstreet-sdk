@@ -203,6 +203,7 @@ import {
   rustPublicFeedIdentity,
   serveInProcessPublicData,
 } from './publicFeed';
+import { readUnconfirmedOrders, UNCONFIRMED_AFTER_CANCEL_ALL, type UnconfirmedOrders } from '../../unconfirmedOrders';
 import { HeldOrdersKeeper, heldOrdersAccount, WHOLE_ACCOUNT, type HeldWrite } from './heldOrders';
 import { restartStateScope, restoreRestartState, saveRestartState } from './restartState';
 import { RUST_SOCKET_STALE_MS, RustSocketHandle } from './rustSockets';
@@ -483,9 +484,6 @@ const isFreshPositionsRead = (body: unknown): body is FreshPositionsRead => {
     )
   );
 };
-/** The engine's own words (`UNCERTAIN_AFTER_CANCEL_ALL`), for a cancel-all that had no coin to ask it about. */
-const UNCONFIRMED_AFTER_CANCEL_ALL =
-  'An earlier order hasn’t been confirmed and may still be open. Check your open orders.';
 const NUKE_ORDERS_MAY_REMAIN =
   'Not all orders were confirmed cancelled, including triggers and TP/SL. Check your open orders.';
 const NUKE_UNSEEN_ORDERS =
@@ -4886,6 +4884,22 @@ export class RustEngineExchange extends BaseExchange {
       return this.host?.unansweredOrders?.()?.split(',') ?? [];
     } catch {
       return [WHOLE_ACCOUNT];
+    }
+  };
+
+  /**
+   * Coins with an order the exchange has not confirmed, asked of the engine that sends this account's writes.
+   * It never rejects: an older server or worker, or an exchange whose orders are not tracked, `cannotTell`.
+   */
+  fetchUnconfirmedOrders = async (): Promise<UnconfirmedOrders> => {
+    try {
+      const asked =
+        this.routesToWorker && !this.frameFed
+          ? await this.callWorker('fetchUnconfirmedOrders')
+          : this.host?.unconfirmedOrders?.();
+      return readUnconfirmedOrders(asked);
+    } catch {
+      return { kind: 'cannotTell' };
     }
   };
 

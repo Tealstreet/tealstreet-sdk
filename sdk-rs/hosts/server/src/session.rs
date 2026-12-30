@@ -3415,6 +3415,18 @@ impl Session {
                         out.send(envelope::msg(&name, "callMethod:done", data));
                     });
                 }
+                Plan::Unconfirmed => {
+                    let (handle, out) = (account.handle.clone(), self.account_out(name));
+                    let (name, request_id) = (name.to_owned(), request_id.clone());
+                    tokio::spawn(async move {
+                        let result = methods::unconfirmed_orders(handle.unconfirmed_orders().await);
+                        out.send(envelope::msg(
+                            &name,
+                            "callMethod:done",
+                            json!({"requestId": request_id, "success": true, "result": result}),
+                        ));
+                    });
+                }
                 Plan::AfterLoad { command, reply } => self.send_command(
                     name,
                     &request_id,
@@ -5382,6 +5394,36 @@ mod tests {
                     "A output survived replacement: {queued:?}"
                 );
                 assert!(queued.contains(&new_update), "B output must still reach B");
+            })
+            .await;
+    }
+
+    /// Asked over the socket, a server answers from the account's own engine.
+    #[tokio::test(start_paused = true)]
+    async fn unconfirmed_orders_answer_over_the_socket() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let init = acct_init();
+                crate::accounts::testing::trading_account(&registry, "u", &init);
+                let (mut session, mut sent) = user_session(registry, "u");
+                session.init(init).await.unwrap();
+                let ask =
+                    json!({"requestId": "ask", "method": "fetchUnconfirmedOrders", "args": []});
+                session.call("acct", ask).await;
+                let reply = async {
+                    loop {
+                        let text = sent.recv().await.unwrap();
+                        if text.contains("callMethod:done") {
+                            return text;
+                        }
+                    }
+                };
+                let reply = tokio::time::timeout(std::time::Duration::from_secs(5), reply)
+                    .await
+                    .unwrap();
+                assert!(reply.contains("\"success\":true"), "{reply}");
+                assert!(reply.contains("\"kind\":"), "{reply}");
             })
             .await;
     }

@@ -51,6 +51,8 @@ type Fake = {
   heldFails?: boolean;
   /** Coins with an order in flight or without an answer, as the engine names them. */
   unanswered?: string;
+  /** `unconfirmedOrders` as the build answers it; absent on an older one. */
+  unconfirmed?: () => unknown;
   /** The coins each new engine was told to hold; undefined on a build that cannot. */
   taken?: string[];
   /** For each: how long its order may still land, and when its hold ends without a read. */
@@ -161,6 +163,9 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
     unansweredOrders: () => {
       if (fake.unanswered === 'throws') throw new Error('engine busy');
       return fake.unanswered;
+    },
+    get unconfirmedOrders() {
+      return fake.unconfirmed;
     },
     get stopsApart() {
       return fake.apart === undefined ? undefined : () => fake.apart;
@@ -1045,6 +1050,32 @@ describe('frame-fed main-thread mirror', () => {
       await vi.advanceTimersByTimeAsync(60_000);
       expect(mirror.calls).not.toContain('refreshAccountOrders');
     });
+  });
+
+  it('asks the engine that sends the writes which orders are not confirmed', async () => {
+    const held = { kind: 'coins', coins: [{ symbol: 'BTCUSDT', side: 'buy' }] };
+    const fake = fakeEngine();
+    const page = mirrorWith(fake);
+    exchange = page.exchange;
+    await exchange.frameFedReady;
+    expect(await exchange.fetchUnconfirmedOrders()).toEqual({ kind: 'cannotTell' });
+    fake.unconfirmed = () => '+BTCUSDT';
+    expect(await exchange.fetchUnconfirmedOrders()).toEqual(held);
+    fake.unconfirmed = () => {
+      throw new Error('engine busy');
+    };
+    expect(await exchange.fetchUnconfirmedOrders()).toEqual({ kind: 'cannotTell' });
+    expect(page.calls).not.toContain('fetchUnconfirmedOrders');
+    exchange.dispose();
+
+    // Where the worker or the server sends them, it is asked; an older one refuses the method.
+    const delegated = { signingMode: 'delegated' };
+    exchange = mirrorWith(fakeEngine(), undefined, { fetchUnconfirmedOrders: held }, delegated).exchange;
+    expect(await exchange.fetchUnconfirmedOrders()).toEqual(held);
+    exchange.dispose();
+    const refusal = { name: 'UnsupportedMethod', message: 'fetchUnconfirmedOrders is not supported' };
+    exchange = mirrorWith(fakeEngine(), refusal, {}, delegated).exchange;
+    expect(await exchange.fetchUnconfirmedOrders()).toEqual({ kind: 'cannotTell' });
   });
 
   it('relays an unknown-cancel refresh immediately without replacing a placement hold', async () => {

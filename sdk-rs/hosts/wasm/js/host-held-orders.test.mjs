@@ -43,6 +43,21 @@ test('what is unanswered passes on, and a hold runs its actions on the host cloc
   assert.equal(host.holdOrders('BTCUSDT', 0, 0), false);
 });
 
+test('unconfirmed orders are told apart by coin and side, from the whole account and from no answer', () => {
+  const ask = (named) => rig({ unconfirmedOrders: () => named }).unconfirmedOrders();
+  assert.deepEqual(ask('+BTCUSDT,-ETH-PERP,=SOLUSDT'), {
+    kind: 'coins',
+    coins: [{ symbol: 'BTCUSDT', side: 'buy' }, { symbol: 'ETH-PERP', side: 'sell' }, { symbol: 'SOLUSDT' }],
+  });
+  assert.deepEqual(ask(''), { kind: 'coins', coins: [] });
+  assert.deepEqual(ask('=,+BTCUSDT'), { kind: 'account' });
+  assert.deepEqual(ask(undefined), { kind: 'cannotTell' });
+  assert.deepEqual(rig({}).unconfirmedOrders(), { kind: 'cannotTell' });
+  const disposed = rig({ unconfirmedOrders: () => '+BTCUSDT' });
+  disposed.dispose();
+  assert.deepEqual(disposed.unconfirmedOrders(), { kind: 'cannotTell' });
+});
+
 test('a hold is refused while a group of requests is handed off, and the host says so', () => {
   const host = rig({ holdOrders: () => '[]' });
   assert.equal(host.handingOffHttp, false);

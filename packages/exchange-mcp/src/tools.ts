@@ -13,6 +13,7 @@ import { z } from 'zod';
 
 import { prepareCliAmendPrice, prepareCliOrder } from '@tealstreet/cli-core/src/order/prepareCliOrder';
 import { copyHistoryCompleteness } from '@tealstreet/safe-cex/src/historyCompleteness';
+import { mayHoldUnconfirmedOrder, UNCONFIRMED_AFTER_CANCEL_ALL } from '@tealstreet/safe-cex/src/unconfirmedOrders';
 import { CAPABILITY_METHODS } from '@tealstreet/safe-cex/src/exchanges/base';
 import { createCoreAdapter } from '@tealstreet/script-api-core/src/adapter/createCoreAdapter';
 import {
@@ -401,14 +402,22 @@ export const tools: Tool[] = [
   }),
   tool({
     name: 'cancel_all_orders',
-    description: 'Cancel every open order, or every open order on one market.',
+    description:
+      'Cancel every open order, or every open order on one market. `unconfirmed` in the result means an earlier order is still being confirmed and may be open: check the open orders again.',
     method: 'cancelOrders',
     input: { symbol: symbol.optional() },
     run: async (exchange, { symbol: market }) => {
       const wanted = market ? [market] : undefined;
       const orders = inMarkets(await exchange.fetchOrders(wanted?.length ? wanted : undefined), wanted);
       if (orders.length) await exchange.cancelOrders(orders);
-      return { cancelled: orders.map((o) => o.id) };
+      // Asked after the cancel, never instead of it: an order without an answer is in no list.
+      const unconfirmed = await exchange.fetchUnconfirmedOrders?.();
+      return {
+        cancelled: orders.map((o) => o.id),
+        ...(unconfirmed && mayHoldUnconfirmedOrder(unconfirmed, { symbols: wanted })
+          ? { unconfirmed: UNCONFIRMED_AFTER_CANCEL_ALL }
+          : {}),
+      };
     },
   }),
   tool({
