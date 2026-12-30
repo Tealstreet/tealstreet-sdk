@@ -1,6 +1,7 @@
 // record.mjs <image> <seconds>: public market data only. The server gets a throwaway key made here.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createSign, generateKeyPairSync } from 'node:crypto';
+import { relayed, relayHost, startRelay } from './relay.mjs';
 import { chmodSync, createWriteStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 
 const [image, seconds] = process.argv.slice(2);
@@ -33,7 +34,10 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 4096 });
 // The image's own binary, with only its built-in public key replaced by the throwaway one of the same length.
 const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8' }).trim();
-docker('create', '--name', 'server', '-p', '23456:23456', image);
+startRelay();
+docker('create', '--name', 'server', '-p', '23456:23456', '--add-host', `${relayHost}:host-gateway`,
+  '-e', `PROXY_PRIVATE_URL=https://${relayHost}:8443/r`, '-e', 'SSL_CERT_FILE=/roots.txt', image);
+docker('cp', 'roots.txt', 'server:/roots.txt');
 const { Entrypoint, Cmd } = JSON.parse(docker('inspect', 'server'))[0].Config;
 const path = [...(Entrypoint ?? []), ...(Cmd ?? [])].map((word) => word.split(' ').at(-1)).find((word) => word.endsWith('exchange-server'));
 const binaryPath = path?.startsWith('/') ? path : '/usr/local/bin/exchange-server';
@@ -45,6 +49,11 @@ const end = binary.indexOf('-----END PUBLIC KEY-----', begin) + 24;
 const pem = Buffer.from(publicKey.export({ format: 'pem', type: 'spki' }).trim());
 if (begin < 0 || pem.length !== end - begin) throw new Error(`public key not replaceable: ${begin} ${end - begin} ${pem.length}`);
 pem.copy(binary, begin);
+// Bitrue's REST uses our WebSocket tunnel; this copy sends it to the relay like the others.
+const table = binary.indexOf('"bitrue": {');
+const flag = binary.indexOf('"enforceWsTunnel": true', table);
+if (table < 0 || flag < 0 || flag - table > 600) throw new Error(`bitrue route not found: ${table} ${flag}`);
+binary.write('"enforceWsTunnel":false', flag, 'latin1');
 writeFileSync('server.bin', binary, { mode: 0o755 });
 chmodSync('server.bin', 0o755);
 docker('cp', 'server.bin', `server:${binaryPath}`);
@@ -98,5 +107,6 @@ const run = async (venue) => {
   await new Promise((resolve) => file.end(resolve));
 };
 await Promise.all(Object.keys(markets).map((venue) => run(venue).catch((error) => console.log(venue, error))));
+console.log('relayed', JSON.stringify(relayed));
 console.log(spawnSync('docker', ['logs', '--tail', '40', 'server'], { encoding: 'utf8' }).stdout?.slice(-6000));
 process.exit(0);

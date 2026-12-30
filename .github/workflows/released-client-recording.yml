@@ -23,7 +23,7 @@ jobs:
       - uses: actions/setup-node@v6
         with: { node-version: 22 }
       - run: docker login ghcr.io -u "${{ github.actor }}" --password-stdin <<<"${{ github.token }}"
-      - run: node .github/released-client-recording/record.mjs "ghcr.io/tealstreet/exchange-server-native@${{ matrix.digest }}" 45
+      - run: node .github/released-client-recording/record.mjs "ghcr.io/tealstreet/exchange-server-native@${{ matrix.digest }}" 24
       - if: always()
         uses: actions/upload-artifact@v6
         with: { name: 'recording-${{ matrix.label }}', path: out, retention-days: 3 }
