@@ -80,6 +80,12 @@ export async function buyLimit(exchange: BaseExchange, symbol: string, amount: n
   tunnel; reads go direct. If the tunnel can't be reached, the order fails after 20 seconds with
   `outcome: 'notSent'`. An order interrupted after it was sent fails with `outcome: 'unknown'` and is
   never sent again: check the open orders first.
+- After an `unknown` order, new orders and edits on that coin fail at once with `outcome: 'notSent'` and
+  `causeCode: 'ORDER_FENCED'` until the account's orders have been read again. This also holds after a
+  page reload, or when the account is removed and added again.
+- Pass `accountId` in an account's `options`: your own id for it, different for every account and the same
+  each time. It stays in the page. It tells the client which account an `unknown` order belongs to.
+  Without it, a Hyperliquid account is known by its `vault`, or else by its `applicationId`.
 - `getToken` is asked for each connection and renewal, of the server and of the tunnel. Always return
   a current token.
 - From 2 minutes before a token runs out, the client asks for the next one and changes to a new
