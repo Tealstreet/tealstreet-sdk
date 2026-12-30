@@ -207,6 +207,7 @@ const KNOWN_TS_FIXES = {
     output: fixKrakenOutput,
     fixes: [
       'Retain full depth, reject sequence gaps/stale snapshots, unsubscribe unused books.',
+      'Paired TS/Rust fix (TEAL-1400): book sizes are plain contracts, never multiplied by contractSize.',
       'Validate Kraken Spot top-ten CRC32 using original decimal tokens; TS ignores checksum.',
       'Full native ticker statistics stay live; omitted relative funding resets zero instead of retaining a stale rate.',
       'Negative instrument quantity precision is a positive power-of-ten step; TS clamps it to 0.1.',

@@ -264,7 +264,7 @@ export function fixKrakenOutput(ts,records){
    const side=m.side==='buy'?book.bids:book.asks,price=Number(m.price),qty=Number(m.qty);if(qty===0)side.delete(price);else side.set(price,qty);book.seq=m.seq;
   }
  }
- for(const[s,b]of books){if(b.seq===undefined)continue;const scale=markets.get(s)?.contractSize??1;ts.books[s]={bids:[...b.bids].filter(([,q])=>q>0).sort(([a],[b])=>b-a).map(([p,q])=>[p,q*scale]),asks:[...b.asks].filter(([,q])=>q>0).sort(([a],[b])=>a-b).map(([p,q])=>[p,q*scale])};}
+ for(const[s,b]of books){if(b.seq===undefined)continue;ts.books[s]={bids:[...b.bids].filter(([,q])=>q>0).sort(([a],[b])=>b-a).map(([p,q])=>[p,q]),asks:[...b.asks].filter(([,q])=>q>0).sort(([a],[b])=>a-b).map(([p,q])=>[p,q])};}
  if(ts.account){
   ts.account.fills=fills;if(coins!==undefined)ts.account.balance.coins=coins;
   // Kraken publishes no position margin allocation; TS's base store invents 0.

@@ -335,9 +335,9 @@ row is never proof of a fresh one. `cargo run --release -p safe-cex-algos --exam
 A book level's `amount`, live or from `fetchOrderBook`, is the size the venue sent. It is in contracts
 wherever `Market.contractSize` is not 1, on linear and inverse markets alike, in dollars on Bybit inverse, which
 has no contract size, and in coins elsewhere and on Spot. An adapter must not multiply it by the contract size or
-the lot step. Kraken futures still does, without effect: every contract it lists has size 1. A reader that wants
-coins multiplies by `contractSize` (linear) or multiplies and divides by the price (inverse). OKX, MEXC and
-Bitrue used to scale first, so readers scaled twice. Tickers, candles, fills and positions keep their own units.
+the lot step. A reader that wants coins multiplies by `contractSize`, and on an inverse market also divides by the
+price. OKX, MEXC, Bitrue and Kraken futures used to scale first, so readers scaled twice. Tickers, candles, fills
+and positions keep their own units.
 
 ## Ticker reference seen-times across table replacement
 
