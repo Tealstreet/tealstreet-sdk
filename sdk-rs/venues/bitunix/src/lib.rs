@@ -536,15 +536,17 @@ impl Venue for BitunixFutures {
         true
     }
     /// The TP/SL endpoints edit in place. Bitunix gives these rows no reduce-only flag: each
-    /// names the position it closes instead.
+    /// names the position it closes instead. A plain order may name one too, but has no trigger
+    /// source: only rows of the TP/SL lists get one.
     fn moves_stop_in_place(
         &self,
         _store: &safe_cex_engine::Store,
         order: &safe_cex_engine::model::Order,
         _amount: Option<f64>,
     ) -> bool {
-        (self.account.native.get(&order.id))
-            .is_some_and(|native| !native.attached && !native.position_id.is_empty())
+        order.trigger_type.is_some()
+            && (self.account.native.get(&order.id))
+                .is_some_and(|native| !native.attached && !native.position_id.is_empty())
     }
     /// One mutation per order for its whole job, continuations included.
     fn guard_order_mutations(&self) -> bool {
