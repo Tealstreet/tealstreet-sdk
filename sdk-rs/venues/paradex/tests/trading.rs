@@ -2200,12 +2200,26 @@ fn cancelled_in_flight(put_back: bool, by_id: bool, answer: (u16, &str)) -> Harn
         let user = h.pending.remove(index);
         h.respond(user, 204, "");
     }
-    assert!(h.result(14).is_ok());
+    // Cancel all also waits for what the change it met leaves.
+    let ended = |h: &Harness| {
+        h.actions.iter().any(|a| {
+            matches!(
+                a,
+                safe_cex_engine::Action::Notice(
+                    safe_cex_engine::Notice::CommandDone { command: 14, .. }
+                        | safe_cex_engine::Notice::CommandFailed { command: 14, .. }
+                )
+            )
+        })
+    };
+    assert_eq!(ended(&h), by_id);
     let payload: Payload = serde_json::from_str(sent.body.as_deref().unwrap()).unwrap();
     let body = serde_json::json!({"id":"124","client_id":payload.client_id}).to_string();
     h.respond(sent, 201, &body);
     let follow = take_method(&mut h, Method::Delete, "/orders/124");
     h.respond(follow, answer.0, answer.1);
+    let unanswered = answer.0 == 503;
+    assert_eq!(h.result(14).is_ok(), by_id || !unanswered);
     assert_eq!(order_posts(&h), 0);
     assert!(!h.pending.iter().any(|r| r.method == Method::Delete));
     h
@@ -3733,16 +3747,16 @@ fn expire_cancel_proof(h: &mut Harness) {
     h.e.handle(h.now, Event::TimerFired { timer });
     h.collect();
     assert_eq!(order_posts(h), 0);
-    assert_eq!(
-        h.failures.last().unwrap().outcome,
-        Some(safe_cex_engine::Outcome::Unknown)
-    );
-    assert_eq!(h.failures.last().unwrap().protection, None);
+    // The change's own failure; a cancel all that waited for it ends after it.
+    let own = h
+        .failures
+        .iter()
+        .rfind(|error| error.message != safe_cex_engine::error::UNCERTAIN_AFTER_CANCEL_ALL);
+    let own = own.unwrap();
+    assert_eq!(own.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(own.protection, None);
     assert!(
-        h.failures
-            .last()
-            .unwrap()
-            .message
+        own.message
             .contains("Check your open orders and position before adding protection")
     );
 }
@@ -4539,7 +4553,6 @@ fn a_terminal_proof_cannot_override_an_observed_fill_or_a_new_cancel() {
                 h.respond(stop_cancel, 204, "");
                 let user_cancel = take_method(&mut h, Method::Delete, "/orders?market=");
                 h.respond(user_cancel, 200, r#"{"message":"cancel requests queued"}"#);
-                assert_eq!(h.result(14), Ok("[]"));
             }
             _ => unreachable!(),
         }
@@ -4550,6 +4563,10 @@ fn a_terminal_proof_cannot_override_an_observed_fill_or_a_new_cancel() {
         );
         assert_eq!(order_posts(&h), 0, "{observed}");
         expire_cancel_proof(&mut h);
+        if observed == "symbol-cancel" {
+            // It waited for a change that nobody could confirm.
+            assert!(h.result(14).unwrap_err().contains("may still be open"));
+        }
     }
 }
 

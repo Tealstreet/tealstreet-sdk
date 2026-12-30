@@ -197,12 +197,20 @@ struct Sweep {
     /// The orders it cancels, under the IDs they have now: open when it began, or opening ones
     /// placed by `beside` or since.
     covers: Vec<String>,
+    /// Those only an answer has named so far: without a row they may still have to be listed,
+    /// where any other one without a row has ended.
+    named: Vec<String>,
+    /// The IDs some of those had before an edit.
+    were: Vec<String>,
     /// Stops, take-profits and closing orders placed by `beside` or since. They stay.
     kept: Vec<String>,
     /// Something was placed after it began, so a symbol-wide request could reach that too.
     placed_since: bool,
     /// An order of `beside` or since has no answer, or none that names its order.
     unanswered: bool,
+    /// One was accepted without a readable ID: only the symbol's own cancel-all is sure to
+    /// reach it.
+    unnamed: bool,
     /// Some order was cancelled ahead of the last request.
     begun: bool,
     locked: bool,
@@ -301,8 +309,8 @@ impl Splits {
             Command::AmendOrder { command, id, .. }
             | Command::AmendOrderWithSymbol { command, id, .. } => Write {
                 command: *command,
-                symbols: store
-                    .last_known_order(id)
+                symbols: (store.last_known_order(id))
+                    .or_else(|| store.last_known_order(crate::order_locks::native(id)))
                     .map(|row| vec![row.symbol.clone()]),
                 edits: Some(id.clone()),
                 closes: Closes::No,
@@ -334,12 +342,14 @@ impl Splits {
         }
         let writes = self.writes.iter().filter(|own| own.on(symbol));
         let mut beside: Vec<CommandId> = writes.clone().map(|own| own.command).collect();
-        let covers = if locked {
+        // An order that is being changed counts whatever its row says meanwhile.
+        let mut covers: Vec<String> = writes.filter_map(|own| own.edits.clone()).collect();
+        if locked {
             beside.extend(locks.cancels_on(symbol));
-            open_on(symbol, store).map(|own| own.id.clone()).collect()
-        } else {
-            writes.filter_map(|own| own.edits.clone()).collect()
-        };
+            covers.extend(open_on(symbol, store).map(|own| own.id.clone()));
+            covers.sort_unstable();
+            covers.dedup();
+        }
         if beside.is_empty() && !(locked && locks.repairs_on(symbol)) {
             return Begun::Whole;
         }
@@ -354,9 +364,12 @@ impl Splits {
             fenced,
             beside,
             covers,
+            named: Vec::new(),
+            were: Vec::new(),
             kept: Vec::new(),
             placed_since: false,
             unanswered: false,
+            unnamed: false,
             begun: false,
             locked,
             misses,
@@ -671,7 +684,13 @@ impl Splits {
         let own = self.sweeps.swap_remove(at);
         // One that began meanwhile and has no answer yet may still open an order.
         let since = |write: &Write| write.edits.is_none() && write.on(&own.symbol);
-        let unanswered = own.unanswered || own.placed_since && self.writes.iter().any(since);
+        let is_listed = |id: &String| {
+            (store.order(id)).is_some_and(|row| row.status == crate::model::OrderStatus::Open)
+        };
+        let unanswered = own.unanswered
+            || own.placed_since && self.writes.iter().any(since)
+            // The order an edit replaced is still there.
+            || own.were.iter().any(is_listed);
         let unconfirmed =
             || VenueError::new(crate::error::UNCERTAIN_AFTER_CANCEL_ALL).outcome(Outcome::Unknown);
         let is_open = |id: &String| {
@@ -759,8 +778,10 @@ impl Splits {
 
 /// What a placement or edit says about its orders.
 enum Answer {
-    /// It never had one, or none that can be read.
-    Unclear,
+    /// It never had one, or one that proves nothing.
+    Lost,
+    /// It was accepted without a readable ID.
+    Unnamed,
     /// The venue has none of what it asked for: an edited order is as it was.
     Refused,
     /// The orders it has now.
@@ -771,7 +792,7 @@ impl Answer {
     fn of(result: &Result<String, VenueError>) -> Self {
         let ids = match result {
             Ok(data) => crate::exchange_cancel::venue_ids(data),
-            Err(error) if error.outcome == Some(Outcome::Unknown) => return Self::Unclear,
+            Err(error) if error.outcome == Some(Outcome::Unknown) => return Self::Lost,
             Err(error) => {
                 (error.partial.as_ref()).map_or_else(Vec::new, |own| own.order_ids.clone())
             }
@@ -779,7 +800,12 @@ impl Answer {
         match result {
             _ if !ids.is_empty() => Self::Orders(ids),
             Err(error) if error.outcome.is_some() => Self::Refused,
-            _ => Self::Unclear,
+            // Its old order is gone and nothing stands in its place.
+            Err(error) if error.protection == Some(crate::error::Protection::Unprotected) => {
+                Self::Refused
+            }
+            Err(_) => Self::Lost,
+            Ok(_) => Self::Unnamed,
         }
     }
 
@@ -831,17 +857,34 @@ impl Sweep {
     /// `write` ended with `answer`.
     fn note(&mut self, write: &Write, answer: &Answer, store: &Store) {
         if let Some(edited) = &write.edits {
+            if let Some(id) = answer.renames() {
+                for own in self.kept.iter_mut().filter(|own| *own == edited) {
+                    own.clone_from(id);
+                }
+            }
             let own = self.covers.iter().position(|id| id == edited);
             match (own, answer.renames()) {
-                (Some(at), Some(id)) => self.covers[at].clone_from(id),
-                _ => self.unanswered |= answer.hides(),
+                (Some(at), Some(id)) if id != edited => {
+                    self.covers[at].clone_from(id);
+                    self.named.push(id.clone());
+                    self.were.push(edited.clone());
+                }
+                (Some(_), Some(_)) => {}
+                _ => {
+                    self.unanswered |= matches!(answer, Answer::Lost);
+                    self.unnamed |= answer.hides();
+                }
             }
             return;
         }
         let ids = match answer {
             Answer::Orders(ids) => ids,
             Answer::Refused => return,
-            Answer::Unclear => {
+            Answer::Unnamed if write.closes == Closes::No => {
+                self.unnamed = true;
+                return;
+            }
+            Answer::Unnamed | Answer::Lost => {
                 self.unanswered = true;
                 return;
             }
@@ -854,7 +897,10 @@ impl Sweep {
             };
             match closes {
                 true => self.kept.push(id.clone()),
-                false => self.covers.push(id.clone()),
+                false => {
+                    self.covers.push(id.clone());
+                    self.named.push(id.clone());
+                }
             }
         }
     }
@@ -865,20 +911,22 @@ impl Sweep {
         if self.locked {
             let own = |id: &str| {
                 let id = crate::order_locks::native(id);
-                (self.covers.iter()).any(|own| crate::order_locks::native(own) == id)
+                (self.covers.iter().chain(&self.were))
+                    .any(|own| crate::order_locks::native(own) == id)
             };
             // Placed by someone else meanwhile, or an edit's order whose ID it did not say.
             let new: Vec<&Order> = open_on(&self.symbol, store)
                 .filter(|row| !own(&row.id) && !row.attached_to().is_some_and(own))
                 .filter(|row| !self.kept.contains(&row.id))
                 .collect();
-            let unlisted = |id: &String| store.last_known_order(id).is_none();
+            let unlisted = |id: &String| store.order(id).is_none();
             if new.is_empty()
                 && self.kept.is_empty()
                 && !self.placed_since
-                && !(self.misses && self.covers.iter().any(unlisted))
+                && !(self.misses && self.named.iter().any(unlisted))
                 && locks.clear_of(&self.symbol)
             {
+                self.unanswered |= self.misses && self.unnamed;
                 let symbol = self.symbol.clone();
                 return Some(Command::CancelSymbolOrders { command, symbol });
             }
@@ -889,13 +937,13 @@ impl Sweep {
                 }
             }
         }
+        self.unanswered |= self.unnamed;
         let listed = |id: &str| store.order(id).is_some();
         let mut ids: Vec<String> = Vec::new();
         for id in &self.covers {
             use crate::model::OrderStatus::{Canceled, Closed};
             let is_left = store.order(id).map_or_else(
-                // A listed order that is no longer there has ended.
-                || store.last_known_order(id).is_none(),
+                || self.named.contains(id),
                 |row| {
                     !matches!(row.status, Canceled | Closed)
                         && !row.attached_to().is_some_and(listed)

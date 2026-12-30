@@ -12043,6 +12043,14 @@ mod streaming_tests {
         engine.handle(0., Event::Command(Command::PlaceOrders { command, orders }));
     }
 
+    /// The venue lists this order as cancelled.
+    #[cfg(feature = "cancel-split")]
+    fn end_row(engine: &mut Engine<StreamVenue>, id: &str) {
+        engine.store.update_order(id, |row| {
+            row.status = crate::model::OrderStatus::Canceled;
+        });
+    }
+
     /// The venue lists an order like `place`'s.
     #[cfg(feature = "cancel-split")]
     fn list(engine: &mut Engine<StreamVenue>, id: &str, fields: &str) {
@@ -12089,6 +12097,9 @@ mod streaming_tests {
             answer(&mut engine, 2, "ok");
             assert!(ended(&mut engine).is_empty(), "{case}: it still waits");
             assert!(sent(&mut engine).is_empty(), "{case}");
+            if how == "now 4" {
+                end_row(&mut engine, "1");
+            }
             answer(&mut engine, 1, how);
             assert_eq!(ended(&mut engine)[0].0, 1, "{case}");
             // The venue's cancel-all would miss an order whose new ID is not listed yet.
@@ -12110,7 +12121,7 @@ mod streaming_tests {
         for before in ["edit", "cancel", "place"] {
             for (new, end, last) in [
                 (
-                    r#""type":"stop_loss","side":"sell","reduceOnly":true"#,
+                    r#""type":"stop_market","side":"sell","reduceOnly":true"#,
                     "partial",
                     "c2:1,2",
                 ),
@@ -12148,12 +12159,37 @@ mod streaming_tests {
         }
     }
 
+    /// What the first request cancelled has left the list by the time the rest goes.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_does_not_ask_again_for_what_it_cancelled() {
+        let mut engine = with_orders(&["1", "2"]);
+        amend(&mut engine, 1, "1");
+        cancel_all(&mut engine, 2);
+        let row = engine.store.order("1").unwrap().clone();
+        engine.store.set_orders(vec![row]);
+        answer(&mut engine, 2, "ok");
+        // Something new, so the rest goes by ID.
+        place(&mut engine, 3, r#""type":"limit","side":"buy""#);
+        answer(&mut engine, 3, "now 9");
+        sent(&mut engine);
+        answer(&mut engine, 1, "now 1");
+        ended(&mut engine);
+        assert_eq!(
+            sent(&mut engine),
+            ["c2:1,9"],
+            "9 may still have to be listed"
+        );
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "done".into())]);
+    }
+
     /// The same for what a placement under way at the start turns out to be, and for a row
     /// somebody else placed.
     #[cfg(feature = "cancel-split")]
     #[test]
     fn a_cancel_all_tells_an_opening_order_from_a_stop_that_arrives() {
-        let stop = r#""type":"stop_loss","side":"sell","reduceOnly":true"#;
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
         let entry = r#""type":"limit","side":"buy""#;
         for own in [true, false] {
             for (new, end) in [(stop, "partial"), (entry, "done")] {
@@ -12164,7 +12200,10 @@ mod streaming_tests {
                     amend(&mut engine, 1, "1");
                 }
                 cancel_all(&mut engine, 2);
-                answer(&mut engine, 2, "ok");
+                if own {
+                    // Order 1 was free.
+                    answer(&mut engine, 2, "ok");
+                }
                 list(&mut engine, "9", new);
                 answer(&mut engine, 1, if own { "now 9" } else { "now 1" });
                 ended(&mut engine);
@@ -12233,6 +12272,7 @@ mod streaming_tests {
             sent(&mut engine);
             cancel_all(&mut engine, 5);
             assert_eq!(sent(&mut engine), ["c5:4"]);
+            end_row(&mut engine, "2");
             for (command, how) in [(5, "ok"), (1, "ok"), (2, "now 8"), (3, lost)] {
                 answer(&mut engine, command, how);
                 ended(&mut engine);
@@ -12252,7 +12292,7 @@ mod streaming_tests {
     #[test]
     fn an_unlocked_cancel_all_goes_first_and_then_cancels_what_arrived() {
         let entry = r#""type":"limit","side":"buy""#;
-        let stop = r#""type":"stop_loss","side":"sell","reduceOnly":true"#;
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
         for (new, how, then, end) in [
             (entry, "now 9", Some("c2:9"), "done"),
             (stop, "now 9", None, "partial"),
@@ -12283,7 +12323,7 @@ mod streaming_tests {
     #[test]
     fn a_cancel_all_beside_a_placement_cancels_the_resting_orders_at_once() {
         for (how, fence, end) in [
-            ("refused", true, "done"),
+            ("refused", false, "done"),
             ("now 9", false, "done"),
             ("error", false, "Unknown"),
             ("unknown", false, "Unknown"),
@@ -12436,9 +12476,7 @@ mod streaming_tests {
         answer(&mut engine, 3, "ok");
         answer(&mut engine, 1, "ok");
         assert_eq!(ended(&mut engine), [(1, "done".into())]);
-        engine.store.update_order("2", |row| {
-            row.status = crate::model::OrderStatus::Canceled;
-        });
+        end_row(&mut engine, "2");
         answer(&mut engine, 2, "now 5");
         assert_eq!(ended(&mut engine), [(2, "done".into())]);
         assert_eq!(sent(&mut engine), ["c3:5"], "under its new ID");
@@ -12468,9 +12506,7 @@ mod streaming_tests {
             assert_eq!(ended(&mut engine).len(), 1, "{case}");
             assert_eq!(sent(&mut engine), [sends], "{case}");
             if old_gone {
-                engine.store.update_order("1", |row| {
-                    row.status = crate::model::OrderStatus::Canceled;
-                });
+                end_row(&mut engine, "1");
             }
             answer(&mut engine, 2, "ok");
             assert_eq!(ended(&mut engine), [(2, end.to_owned())], "{case}");
@@ -12802,6 +12838,7 @@ mod streaming_tests {
             "unrelated market may place while cancellation waits"
         );
         complete_held(&mut engine, 1, false);
+        engine.drain_actions().for_each(drop);
         assert_eq!(
             engine.venue.commands.len(),
             3,
@@ -12848,9 +12885,14 @@ mod streaming_tests {
             "neither cancellation may report false success"
         );
         let actions: Vec<_> = engine.drain_actions().collect();
-        for command in [2, 3] {
-            assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: id, error }) if *id == command && error.legacy_text() == "An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders." && error.outcome == Some(crate::Outcome::NotSent))));
-        }
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 3, error }) if error.legacy_text() == "An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders." && error.outcome == Some(crate::Outcome::NotSent))));
+        // One that waited for that order says what is left of it.
+        let waited = |error: &VenueError| {
+            cfg!(not(feature = "cancel-split"))
+                || error.outcome == Some(crate::Outcome::Unknown)
+                    && error.message == crate::error::UNCERTAIN_AFTER_CANCEL_ALL
+        };
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, error }) if waited(error))));
         engine
             .io
             .core
@@ -12902,6 +12944,7 @@ mod streaming_tests {
         );
         complete_held(&mut engine, 1, true);
         assert!(engine.io.core.order_locks.uncertain("A"));
+        engine.drain_actions().for_each(drop);
         assert_eq!(
             engine.venue.commands.len(),
             2,
@@ -12921,7 +12964,8 @@ mod streaming_tests {
             "later cancel-all is dispatched"
         );
         let actions: Vec<_> = engine.drain_actions().collect();
-        assert!(!actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.legacy_text().contains("An earlier order hasn’t been confirmed"))));
+        // The one that waited for that order went out too, but can't say it is gone.
+        assert!(!actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command, error }) if (*command == 3 || cfg!(not(feature = "cancel-split"))) && error.legacy_text().contains("An earlier order hasn’t been confirmed"))));
     }
 
     #[cfg(feature = "order-locks")]
@@ -13186,6 +13230,8 @@ mod streaming_tests {
         );
         complete_held(&mut engine, 1, false);
         complete_held(&mut engine, 3, false);
+        engine.drain_actions().for_each(drop);
+        engine.venue.commands.truncate(2);
         engine.handle(
             0.,
             Event::Command(Command::CancelOrders {

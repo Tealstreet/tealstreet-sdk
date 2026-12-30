@@ -875,13 +875,25 @@ holds whether or not the venue `splits_cancels`; where it doesn't, the free orde
   `Venue::cancel_asked_again` lets a venue move a cancel that still waits in its own queue to where
   the new one would stand.
 - **An order that is being changed** is cancelled once that change is answered, under the ID it has
-  then. If the change gets no answer, or put an order in its place without saying its ID, the cancel
-  ends `unknown`, never done.
-- **`CancelSymbolOrders`** cancels every other open order on the symbol by ID at once, also beside a
-  placement or a ladder. The symbol-wide request follows under the same command ID when the commands
-  beside it have ended, so it never runs beside them. A venue whose symbol cancel misses orders it
-  has not seen (`symbol_cancel_misses_unseen`) gets an edited order's new ID by itself first.
-- The whole is done only when all of it is. Two changes to one order still exclude each other.
+  then. A cancel follows its own order only: an edit of another order of its bracket never renames
+  it. It is done only when the edit named the order it left and the one it replaced is gone; else it
+  ends `unknown`.
+- **`CancelSymbolOrders`** remembers the orders open when it began and the commands under way then
+  (`cancel_split::Sweep`). Where the venue locks its orders, the free ones are cancelled by ID at once
+  and the rest once those commands have answered. The symbol-wide request is used for that only when
+  nothing was placed on the symbol meanwhile and nothing is unlisted that it would miss; else the
+  rest goes by ID.
+- An opening order that arrives meanwhile is cancelled too. **A stop, take-profit or closing order
+  that arrives meanwhile stays**, whoever placed it, and the cancel-all says so
+  (`KEPT_AFTER_CANCEL_ALL`, no outcome: the others are cancelled).
+- A command without an answer, one of those or one that began since, ends the cancel-all `unknown`
+  (`UNCERTAIN_AFTER_CANCEL_ALL`).
+- Where the venue doesn't lock its orders, the symbol-wide request goes first, and by ID what the
+  commands under way leave after it.
+- A cancel that waits asks for its host's send authority again when its turn comes.
+- Two changes to one order still exclude each other.
+
+Orderly, GRVT and Polymarket have neither feature: their cancel-all goes straight out.
 
 ## Stop sizes that round to zero (TEAL-1165)
 
