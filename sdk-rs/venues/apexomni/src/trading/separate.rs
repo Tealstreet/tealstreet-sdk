@@ -7,6 +7,8 @@ use super::*;
 
 /// Separate legs kept, over all orders.
 const KEPT: usize = 64;
+/// ApeX's own legs showed within 1.5 s of a whole fill (live 2026-12-30).
+const OWN_MS: f64 = 3000.0;
 /// A leg sent this recently may still arrive, so not finding it proves nothing.
 const ARRIVAL_MS: f64 = 5000.0;
 
@@ -61,6 +63,8 @@ pub(super) struct Edit {
     pub(super) rest: f64,
     pub(super) looks: u32,
     pub(super) retried: bool,
+    /// When the reads of the present step began.
+    pub(super) since: Option<f64>,
     /// ApeX refused the cancel: the order is read once before this is told.
     pub(super) refused: Option<VenueError>,
 }
@@ -170,20 +174,21 @@ impl Trading {
             .iter()
             .filter(move |k| k.leg.entry == entry && k.known == Known::Resting)
     }
-    /// "A separate stop and take profit for the 6 BTC already filled was placed and stays."
-    pub(super) fn stays_text(&self, entry: &str) -> Option<String> {
-        let rests: Vec<_> = self.resting(entry).map(|k| &k.leg).collect();
-        let first = rests.first()?;
-        let both = rests.iter().any(|leg| leg.kind != first.kind);
-        let what = if both {
-            "stop and take profit"
-        } else {
-            what(first.kind)
-        };
-        Some(format!(
-            "A separate {what} for the {} already filled was placed and stays.",
-            first.part()
-        ))
+    /// What an edit that changed nothing leaves, stop first: one sentence for each kind.
+    pub(super) fn stays_texts(&self, entry: &str) -> Vec<String> {
+        [OrderType::StopLoss, OrderType::TakeProfit]
+            .into_iter()
+            .filter_map(|kind| {
+                let mut rests = self.resting(entry).map(|k| &k.leg);
+                let leg = rests.find(|leg| leg.kind == kind)?;
+                Some(format!(
+                    "Your {} order was not changed. A separate {} for the {} already filled was placed and stays.",
+                    leg.symbol,
+                    what(kind),
+                    leg.part()
+                ))
+            })
+            .collect()
     }
     /// One sentence for each kind and price that still rests.
     fn left_texts(&self, entry: &str) -> Vec<String> {
@@ -293,7 +298,15 @@ impl ApexOmni {
             let steps = match job.steps.pop_front() {
                 Some(Step::Look(client)) => self.look_step(&client).into_iter().collect(),
                 Some(Step::Cover(part, phase)) => {
-                    self.cover_steps(cx, &job.edit, part, phase, None)?
+                    let steps = self.cover_steps(cx, &job.edit, part, phase, None);
+                    steps.map_err(|reason| match (&job.edit.order, phase) {
+                        (Some(order), Phase::Late) => format!(
+                            "Your {} order was cancelled and not replaced: {} filled in the meantime and has no stop or take profit ({reason})",
+                            order.symbol,
+                            num::format(part)
+                        ),
+                        _ => reason,
+                    })?
                 }
                 Some(Step::CoverRest(kind)) => {
                     let (rest, phase) = (job.edit.rest, Phase::Whole);
@@ -321,7 +334,7 @@ impl ApexOmni {
                 }
                 _ => vec![],
             };
-            (job.edit.looks, job.edit.retried) = (0, false);
+            (job.edit.looks, job.edit.retried, job.edit.since) = (0, false, None);
             steps
                 .into_iter()
                 .rev()
@@ -466,9 +479,14 @@ impl ApexOmni {
     }
 
     /// The same read again, or `None` once its tries are used up.
-    fn again(&mut self, delivery: &Request, failed: bool) -> Option<Step> {
+    fn again(&mut self, now: f64, delivery: &Request, failed: bool) -> Option<Step> {
         let edit = &mut self.trading.active.as_mut()?.edit;
-        if failed && std::mem::replace(&mut edit.retried, true) || edit.looks >= CONFIRM_POLLS {
+        let since = *edit.since.get_or_insert(now);
+        let own = matches!(delivery.accepted, Accepted::Own(_)) && now - since >= OWN_MS;
+        if own
+            || failed && std::mem::replace(&mut edit.retried, true)
+            || edit.looks >= CONFIRM_POLLS
+        {
             return None;
         }
         edit.looks += u32::from(!failed);
@@ -587,7 +605,7 @@ impl ApexOmni {
                 self.trading.forget(&client);
                 self.continue_amend(cx, &delivery);
             }
-            (_, _) => match self.again(&delivery, row.is_none()) {
+            (_, _) => match self.again(cx.now, &delivery, row.is_none()) {
                 Some(step) => self.read_next(cx, &delivery, step, false),
                 None => self.separate_unproven(cx, &delivery, data),
             },
@@ -619,7 +637,7 @@ impl ApexOmni {
             .and_then(|body| serde_json::from_str::<Listed<'_>>(body).ok())
             .filter(|list| list.data.iter().all(|row| !row.id.is_empty()));
         let Some(list) = list else {
-            return match self.again(&delivery, true) {
+            return match self.again(cx.now, &delivery, true) {
                 Some(step) => self.read_next(cx, &delivery, step, false),
                 None => self.separate_unproven(cx, &delivery, data),
             };
@@ -717,11 +735,10 @@ impl ApexOmni {
             self.trading.forget(&leg.client);
             leg.declined_text(&error.message)
         };
-        if leg.phase == Phase::BeforeCancel
-            && let Some(stays) = self.trading.stays_text(&leg.entry)
-        {
-            let stop = if unknown { "" } else { "." };
-            error.message = format!("{}{stop} {stays}", error.message);
+        if leg.phase == Phase::BeforeCancel {
+            for stays in self.trading.stays_texts(&leg.entry) {
+                cx.notice(Level::Warn, code::SETTING_CAUTION, stays);
+            }
         }
         error.presents = true;
         if leg.phase != Phase::BeforeCancel && !unknown && leg.kind == OrderType::StopLoss {

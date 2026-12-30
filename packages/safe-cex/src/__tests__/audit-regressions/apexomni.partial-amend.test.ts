@@ -314,9 +314,13 @@ describe('ApeX Omni partial-fill cancellation and replacement', () => {
   it('removes a separate stop at the old price once the new one is proven', async () => {
     const fixture = fixtureForTest();
     fixture.venue.set('decline take_profit_market', '[10002] refused');
+    const log = vi.spyOn(fixture.exchange, 'log').mockImplementation(() => undefined);
     await expect(edit(fixture)).rejects.toThrow(
-      /declined a separate take profit .*\. A separate stop for the 6 BTC already filled was placed and stays\.$/,
+      /^Your BTCUSDT order was not changed: ApeX declined a separate take profit /,
     );
+    expect(log.mock.calls.map(([text]) => text)).toEqual([
+      'Your BTCUSDT order was not changed. A separate stop for the 6 BTC already filled was placed and stays.',
+    ]);
     fixture.venue.delete('decline take_profit_market');
     const order = fixture.store.orders.find((stored) => stored.id === 'parent__stop_loss')!;
     const pending = fixture.exchange.updateOrder({ order, update: { price: 51000 } });
@@ -375,7 +379,7 @@ describe('ApeX Omni partial-fill cancellation and replacement', () => {
     const { pending } = await fixture.start();
     fixture.venue.set('parent', { id: 'parent', status: 'OPEN', size: '10' });
     const failed = expect(pending).rejects.toThrow(
-      'Your BTCUSDT order was not changed. A separate stop and take profit for the 6 BTC already filled was placed and stays. ([10002] refused)',
+      'Your BTCUSDT order was not changed. A separate stop for the 6 BTC already filled was placed and stays.',
     );
     fixture.fail('[10002] refused');
     await failed;

@@ -1857,10 +1857,13 @@ export class ApexOmniExchange extends BaseExchange {
       } catch (error) {
         // ApeX refused: the order had filled, or it stands and so do its separate legs.
         const reason = provenRefusal(error);
-        const stays = this.separateLegs.stays(baseOrderId);
-        if (reason === undefined || !stays) throw error;
+        const [first, ...others] = this.separateLegs.stays(baseOrderId);
+        if (reason === undefined || !first) throw error;
         filledWhole = await this.separateLegs.hadFilled(baseOrderId);
-        if (!filledWhole) throw new Error(`Your ${baseOrder.symbol} order was not changed. ${stays} (${reason})`);
+        if (!filledWhole) {
+          others.forEach((text) => this.log(text, LogSeverity.Warning));
+          throw new Error(first);
+        }
       }
       const latest = this.store.orders.find((stored) => stored.id === baseOrderId);
       if (latest) {

@@ -3881,14 +3881,20 @@ fn a_refused_edit_names_the_separate_legs_that_stay() {
     answer_leg(&mut e, &leg, "own-stop", "UNTRIGGERED");
     let profit = next_write(&mut e);
     response(&mut e, &profit, NOW + 12.0, REFUSED);
-    let error = failure_of(&actions(&mut e));
+    let out = actions(&mut e);
+    let message = failure_of(&out).message;
     assert!(
-        error
-            .message
-            .ends_with("A separate stop for the 6 BTC already filled was placed and stays."),
-        "{}",
-        error.message
+        message.starts_with(
+            "Your BTCUSDT order was not changed: ApeX declined a separate take profit for the 6 BTC already filled ("
+        ),
+        "{message}"
     );
+    let stays = |what: &str| {
+        format!(
+            "Your BTCUSDT order was not changed. A separate {what} for the 6 BTC already filled was placed and stays."
+        )
+    };
+    assert_eq!(warnings(&out), [stays("stop")]);
     // The order fills later: only a command may cancel, so the user is told, once.
     for _ in 0..2 {
         parent_update(&mut e, socket, NOW + 20.0, 10.0, "FILLED", false);
@@ -3901,12 +3907,8 @@ fn a_refused_edit_names_the_separate_legs_that_stay() {
     response(&mut e, &cancel, NOW + 15.0, REFUSED);
     prove_cancel_as(&mut e, "OPEN");
     let out = actions(&mut e);
-    let error = failure_of(&out);
-    assert!(
-        error.message.starts_with("Your BTCUSDT order was not changed. A separate stop and take profit for the 6 BTC already filled was placed and stays."),
-        "{}",
-        error.message
-    );
+    assert_eq!(failure_of(&out).message, stays("stop"));
+    assert_eq!(warnings(&out), [stays("take profit")]);
     assert!(placements(&http(out)).is_empty());
 }
 

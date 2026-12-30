@@ -1540,17 +1540,14 @@ impl ApexOmni {
         if let Some(job) = &self.trading.active
             && matches!(delivery.accepted, Accepted::AmendCancel)
             && !unknown
-            && let Some(stays) = self.trading.stays_text(&job.edit.entry)
+            && let Some((first, others)) = (self.trading.stays_texts(&job.edit.entry).split_first())
+                .map(|(first, others)| (first.clone(), others.to_vec()))
         {
-            let (symbol, reason) = (
-                job.replaces.as_ref().map_or("", |(symbol, ..)| symbol),
-                error.into(),
-            );
-            let mut error: VenueError = reason;
-            error.message = format!(
-                "Your {symbol} order was not changed. {stays} ({})",
-                error.message
-            );
+            for stays in others {
+                cx.notice(Level::Warn, code::SETTING_CAUTION, stays);
+            }
+            let mut error: VenueError = error.into();
+            error.message = first;
             error.presents = true;
             return cx.fail_plan(&delivery.plan, error);
         }

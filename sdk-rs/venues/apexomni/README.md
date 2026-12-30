@@ -131,7 +131,7 @@ reference's `apexomni.separateLegs.ts` runs the same ones):
 6. **Replace** the order for what is left; or, if it filled completely, **settle**. ApeX makes a
    leg of its own for the whole size, and it is read back by its client ID. Once it is, the
    separate one of that kind is cancelled and read until it is gone. A whole fill alone is no
-   proof: while ApeX's own leg is not seen, the separate ones stay, what filled during the edit
+   proof: if ApeX's own leg is not seen within 3 s, the separate ones stay, what filled during the edit
    gets one too, and `setting.caution` names what is open.
 
 Rules around them:

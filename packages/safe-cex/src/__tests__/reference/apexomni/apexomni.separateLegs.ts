@@ -36,6 +36,7 @@ type Seen = { state: 'absent' | 'ended' | 'fired' | 'resting'; id: string; size:
 const KEPT = 64;
 const LOOKS = 30;
 const LOOK_MS = 100;
+const OWN_MS = 3000;
 const ARRIVAL_MS = 5000;
 const POSITION_LAG_MS = 5000;
 const what = (kind: Kind) => (kind === OrderType.StopLoss ? 'stop' : 'take profit');
@@ -87,18 +88,23 @@ export class SeparateLegs {
   private tooSmall = (symbol: string, part: number) =>
     `${part} ${this.base(symbol)} of your ${symbol} order filled while it was being edited. That is too small for its own stop, so it has no stop.`;
 
-  stays = (entry: string): string | undefined => {
-    const legs = this.resting(entry);
-    if (!legs[0]) return undefined;
-    const both = legs.some((leg) => leg.kind !== legs[0]!.kind);
-    return `A separate ${both ? 'stop and take profit' : what(legs[0].kind)} for the ${this.part(legs[0])} already filled was placed and stays.`;
-  };
+  /** What an edit that changed nothing leaves, stop first: one sentence for each kind. */
+  stays = (entry: string): string[] =>
+    [OrderType.StopLoss, OrderType.TakeProfit].flatMap((kind) => {
+      const leg = this.resting(entry).find((other) => other.kind === kind);
+      return leg
+        ? [
+            `Your ${leg.symbol} order was not changed. A separate ${what(leg.kind)} for the ${this.part(leg)} already filled was placed and stays.`,
+          ]
+        : [];
+    });
 
   private failed = (leg: Leg, reason?: string) => {
     if (reason !== undefined) this.forget(leg);
-    const text = reason === undefined ? this.unconfirmed(leg) : this.declined(leg, reason);
-    const stays = leg.phase === 'before' ? this.stays(leg.entry) : undefined;
-    return new Error(stays ? `${text}${reason === undefined ? '' : '.'} ${stays}` : text);
+    if (leg.phase === 'before') {
+      this.stays(leg.entry).forEach((text) => this.exchange.log(text, LogSeverity.Warning));
+    }
+    return new Error(reason === undefined ? this.unconfirmed(leg) : this.declined(leg, reason));
   };
 
   private legsOf = (order: PlaceOrderOpts) =>
@@ -120,9 +126,16 @@ export class SeparateLegs {
     );
 
   /** One read until `done` accepts it. A failed read is retried once; `undefined` when unproven. */
-  private look = async (url: string, id: string, done: Array<Seen['state']>): Promise<Seen | undefined> => {
+  private look = async (
+    url: string,
+    id: string,
+    done: Array<Seen['state']>,
+    limit = Infinity,
+  ): Promise<Seen | undefined> => {
     let retried = false;
+    const since = Date.now();
     for (let looks = 0; looks <= LOOKS; looks++) {
+      if (Date.now() - since >= limit) return undefined;
       if (looks > 0) await sleep(LOOK_MS);
       try {
         const { data } = await this.exchange.xhr.get(url, { params: { id } });
@@ -234,7 +247,13 @@ export class SeparateLegs {
         });
       } catch (error) {
         const last = sent.at(-1);
-        if (!last) throw error;
+        if (!last) {
+          if (phase !== 'late') throw error;
+          const reason = error instanceof Error ? error.message : String(error);
+          throw new Error(
+            `Your ${order.symbol} order was cancelled and not replaced: ${part} filled in the meantime and has no stop or take profit (${reason})`,
+          );
+        }
         throw this.failed(last, provenRefusal(error));
       }
       for (const leg of sent) {
@@ -311,7 +330,7 @@ export class SeparateLegs {
     const market = this.exchange.store.marketsBySymbol[entry.symbol]!;
     for (const { kind } of this.legsOf(order)) {
       const seen = own[kind]
-        ? await this.look(ENDPOINTS.ORDER_BY_CLIENT_ID, own[kind]!, ['resting', 'fired'])
+        ? await this.look(ENDPOINTS.ORDER_BY_CLIENT_ID, own[kind]!, ['resting', 'fired'], OWN_MS)
         : undefined;
       if (seen?.size === entry.amount) {
         for (const leg of this.resting(entry.id).filter((other) => other.kind === kind)) await this.remove(leg);
