@@ -3708,6 +3708,15 @@ impl Venue for BybitLinear {
         !self.variant.is_hyro()
     }
 
+    /// Partial legs, the default, cover their own entry (`format_lots`).
+    fn entry_stop_covers_position(
+        &self,
+        _store: &safe_cex_engine::store::Store,
+        order: &safe_cex_engine::model::PlaceOrderOpts,
+    ) -> bool {
+        order.attached_stop_scope == Some(safe_cex_engine::model::AttachedStopScope::Position)
+    }
+
     /// A Partial position stop falls back to cancel-then-place when its in-place edit is refused.
     fn moves_stop_in_place(
         &self,

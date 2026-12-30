@@ -94,11 +94,13 @@ impl Adapter {
         }
         // A browser writer runs the legs itself; the host only stops its algos.
         if mode == "algos" {
-            let placed = match self.cancel_all.as_ref().map(|scopes| scopes()) {
-                Some(CancelAllScope::Symbols(placed)) => placed,
-                _ => Vec::new(),
-            };
+            let unlisted = self.unlisted_symbols();
+            let placed =
+                (self.cancel_all.as_ref()).map_or_else(Vec::new, |scopes| scopes().placed());
             stopped["placedSymbols"] = json!(placed);
+            if unlisted {
+                stopped["warning"] = json!(UNCERTAIN_AFTER_CANCEL_ALL);
+            }
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(left) = self.algo_orders_left_open(&cleanup, &[]).await {
                 stopped["warning"] = json!(left);
@@ -371,6 +373,9 @@ impl Adapter {
                 }
             }
         }
+        if !matches!(mode, "positions" | "pos") && self.unlisted_symbols() {
+            failures.push(json!({"message":UNCERTAIN_AFTER_CANCEL_ALL,"outcome":"unknown"}));
+        }
         // First, so a shortened message still names them.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(left) = self
@@ -518,6 +523,12 @@ impl Adapter {
         let open = self.without_options(open);
         open
     }
+    /// Whether this nuke's cancels do not name every symbol placed on.
+    fn unlisted_symbols(&self) -> bool {
+        !self.cx.port.capabilities().nuke_account_cancel
+            && (self.cancel_all.as_ref())
+                .is_some_and(|scopes| matches!(scopes(), CancelAllScope::SomeSymbols(_)))
+    }
     /// The traded symbols, each with its cancel: open orders, open positions and
     /// the host's attempted placements; on a venue-wide cancel, that cancel alone.
     fn traded_symbol_cancels(&self) -> Vec<(String, safe_cex_engine::engine::Command)> {
@@ -545,7 +556,8 @@ impl Adapter {
             .map_or(CancelAllScope::Symbols(Vec::new()), |scopes| scopes());
         let symbols = match scope {
             CancelAllScope::Native => vec![String::new()],
-            CancelAllScope::Symbols(placed) => {
+            scope => {
+                let placed = scope.placed();
                 let store = self.snapshot();
                 let mut symbols: Vec<String> = rows(&store, "orders")
                     .iter()
@@ -627,6 +639,7 @@ impl Adapter {
     }
 }
 
+use safe_cex_engine::engine::UNCERTAIN_AFTER_CANCEL_ALL;
 /// The target a venue-wide symbol cancel is named by.
 const ALL_SYMBOLS: &str = "all symbols";
 /// The orders a nuke's own answer names; each algo's notice names its own as well.

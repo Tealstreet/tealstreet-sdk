@@ -790,8 +790,7 @@ const REPEAT_REPAIR_WINDOW_MS: f64 = 10.0 * 60_000.0;
 #[cfg(feature = "order-locks")]
 const UNCERTAIN_PLACEMENT: &str = "An earlier order hasn’t been confirmed. Check your open orders before placing or editing orders.";
 /// How a cancel-all ends beside an unconfirmed order, which it cannot reach before it arrives.
-#[cfg(feature = "order-locks")]
-const UNCERTAIN_AFTER_CANCEL_ALL: &str =
+pub const UNCERTAIN_AFTER_CANCEL_ALL: &str =
     "An earlier order hasn’t been confirmed and may still be open. Check your open orders.";
 #[cfg(feature = "order-locks")]
 fn fence_refusal(message: &str, hold: Option<&str>) -> VenueError {
@@ -867,12 +866,18 @@ fn uncertain_placement<V: Venue>(
     let Some(order) = locks.stop_apart(command, store) else {
         return UNCERTAIN_PLACEMENT.into();
     };
-    let what = match order.kind {
+    let adds = venue.capabilities().enforces_reduce_only
+        && (store.market(&order.symbol)).is_some_and(|market| market.is_spot != Some(true));
+    kept_stop(order.kind, adds)
+}
+
+/// `adds`: a new one can be placed meanwhile.
+#[cfg(feature = "order-locks")]
+fn kept_stop(kind: crate::model::OrderType, adds: bool) -> String {
+    let what = match kind {
         crate::model::OrderType::TakeProfit => "take profit",
         _ => "stop",
     };
-    let adds = venue.capabilities().enforces_reduce_only
-        && (store.market(&order.symbol)).is_some_and(|market| market.is_spot != Some(true));
     let add = if adds {
         format!(" You can add a new {what}, then cancel the old one.")
     } else {
@@ -2969,6 +2974,22 @@ impl<P> Cx<'_, P> {
         algorithm: crate::signing::Algorithm,
     ) -> Result<[u8; 32], crate::signing::SignError> {
         self.io.core.verified_public_key(slot, algorithm)
+    }
+}
+
+#[cfg(feature = "order-locks")]
+impl<P> Cx<'_, P> {
+    /// The refusal for an edit of a stop or take profit that is not made in place, while another
+    /// order on `symbol` is unconfirmed; `adds`: a new one can be placed meanwhile.
+    pub fn stop_edit_held(
+        &self,
+        symbol: &str,
+        kind: crate::model::OrderType,
+        adds: bool,
+    ) -> Option<VenueError> {
+        let locks = &self.io.core.order_locks;
+        (locks.holds(symbol))
+            .then(|| fence_refusal(&kept_stop(kind, adds), self.io.core.fence_hold.as_deref()))
     }
 }
 
@@ -5940,6 +5961,16 @@ pub trait Venue {
         false
     }
 
+    /// Whether the stop or take profit attached to entry `order` covers the whole position. No
+    /// stop is known to be another order than such an entry while it is unconfirmed.
+    fn entry_stop_covers_position(
+        &self,
+        _store: &Store,
+        _order: &crate::model::PlaceOrderOpts,
+    ) -> bool {
+        false
+    }
+
     /// Refuse a placement or amend on a symbol whose earlier placement is
     /// Unknown until a fresh order read resolves it. Opt in only when
     /// `reconcile_uncertain` starts that read at once, so the fence is short-lived.
@@ -8774,8 +8805,20 @@ impl<V: Venue> Engine<V> {
                     return;
                 }
                 #[cfg(feature = "order-locks")]
-                let only_closes = enforced_close(&self.venue, cx.store, &command)
-                    || closing_stop_move(&self.venue, cx.store, &cx.io.core.order_locks, &command);
+                let admission = crate::order_locks::Admission {
+                    only_closes: enforced_close(&self.venue, cx.store, &command)
+                        || closing_stop_move(
+                            &self.venue,
+                            cx.store,
+                            &cx.io.core.order_locks,
+                            &command,
+                        ),
+                    covers_position: matches!(&command, Command::PlaceOrders { orders, .. }
+                    if orders.iter().any(|order| {
+                        order.has_attached_legs()
+                            && self.venue.entry_stop_covers_position(cx.store, order)
+                    })),
+                };
                 #[cfg(feature = "order-locks")]
                 let guarded = self.venue.guard_order_mutations()
                     || self.venue.guards_order_mutation(cx.store, &command);
@@ -8809,11 +8852,11 @@ impl<V: Venue> Engine<V> {
                     }
                     if (!matches!(command, Command::PlaceOrders { .. })
                         || self.venue.guard_pending_placements())
-                        && let Err(refusal) = cx.io.core.order_locks.acquire_admitting(
-                            &command,
-                            cx.store,
-                            only_closes,
-                        )
+                        && let Err(refusal) = cx
+                            .io
+                            .core
+                            .order_locks
+                            .acquire_admitting(&command, cx.store, admission)
                     {
                         let error = match refusal {
                             crate::order_locks::Refusal::Capacity(_) => {
@@ -8850,7 +8893,7 @@ impl<V: Venue> Engine<V> {
                     && (!matches!(command, Command::PlaceOrders { .. })
                         || self.venue.guard_pending_placements()))
                     && let Err(id) =
-                        (cx.io.core.order_locks).admit_unscoped(&command, cx.store, only_closes)
+                        (cx.io.core.order_locks).admit_unscoped(&command, cx.store, admission)
                 {
                     let message = uncertain_placement(
                         &self.venue,
@@ -11563,6 +11606,7 @@ mod streaming_tests {
         book_subscribers: u32,
         symbol_amend: bool,
         moves_in_place: bool,
+        entry_stop_covers: bool,
         enforces_reduce_only: bool,
         /// Placements and amends hold lock scopes (both guard flags).
         scoped: bool,
@@ -11575,6 +11619,13 @@ mod streaming_tests {
         }
         fn guard_pending_placements(&self) -> bool {
             self.scoped
+        }
+        fn entry_stop_covers_position(
+            &self,
+            _store: &Store,
+            _order: &crate::model::PlaceOrderOpts,
+        ) -> bool {
+            self.entry_stop_covers
         }
         fn guard_order_mutations(&self) -> bool {
             self.scoped
@@ -12166,28 +12217,33 @@ mod streaming_tests {
 
     /// An engine with a reduce-only sell stop `one` of size 2 on perp `A`, `change`d first.
     #[cfg(feature = "order-locks")]
-    fn engine_with_stop(change: serde_json::Value) -> Engine<StreamVenue> {
+    fn engine_with_stop(change: impl Fn(&mut crate::model::Order)) -> Engine<StreamVenue> {
+        engine_with_stop_on(false, change)
+    }
+
+    #[cfg(feature = "order-locks")]
+    fn engine_with_stop_on(
+        spot: bool,
+        change: impl Fn(&mut crate::model::Order),
+    ) -> Engine<StreamVenue> {
         let mut engine = frame_engine();
         engine.store.set_markets(vec![
             serde_json::from_value(serde_json::json!({
                 "id": "A", "symbol": "A", "base": "A", "quote": "USD", "active": true,
-                "isSpot": change["isSpot"].as_bool().unwrap_or(false),
+                "isSpot": spot,
                 "precision": {"amount": 1, "price": 1},
                 "limits": {"amount": {"min": 1, "max": 100}, "leverage": {"min": 1, "max": 10}}
             }))
             .unwrap(),
         ]);
-        let mut stop = serde_json::json!({
+        let mut stop = serde_json::from_value(serde_json::json!({
             "id": "one", "status": "open", "symbol": "A", "type": "stop_market", "side": "sell",
             "price": 90, "amount": 2, "filled": 0, "remaining": 2, "reduceOnly": true,
             "lastUpdate": 0
-        });
-        for (field, value) in change.as_object().unwrap() {
-            stop[field] = value.clone();
-        }
-        engine
-            .store
-            .set_orders(vec![serde_json::from_value(stop).expect("stop fixture")]);
+        }))
+        .expect("stop fixture");
+        change(&mut stop);
+        engine.store.set_orders(vec![stop]);
         engine
     }
 
@@ -12241,60 +12297,57 @@ mod streaming_tests {
     #[cfg(feature = "order-locks")]
     #[test]
     fn a_closing_stop_moves_while_another_order_is_unconfirmed() {
-        use serde_json::json;
-        let cases = [
-            (json!({}), None, true, "a price move"),
+        use crate::model::{Order, OrderType};
+        type Change = fn(&mut Order);
+        let same: Change = |_| {};
+        let whole: Change = |stop| (stop.amount, stop.remaining) = (0., 0.);
+        let part_filled: Change = |stop| (stop.filled, stop.remaining) = (1., 1.);
+        let cases: [(Change, Option<f64>, bool, &str); 11] = [
+            (same, None, true, "a price move"),
             (
-                json!({"type": "take_profit_market"}),
+                |stop| stop.kind = OrderType::TakeProfit,
                 None,
                 true,
                 "a take profit",
             ),
+            (whole, None, true, "a whole-position stop"),
+            (same, Some(1.), true, "a smaller size"),
+            (same, Some(3.), false, "a larger size"),
+            (whole, Some(1.), false, "a size for a whole stop"),
             (
-                json!({"amount": 0, "remaining": 0}),
-                None,
-                true,
-                "a whole-position stop",
-            ),
-            (json!({}), Some(1.), true, "a smaller size"),
-            (json!({}), Some(3.), false, "a larger size"),
-            (
-                json!({"amount": 0, "remaining": 0}),
-                Some(1.),
-                false,
-                "a size for a whole stop",
-            ),
-            (
-                json!({"reduceOnly": false}),
+                |stop| stop.reduce_only = false,
                 None,
                 false,
                 "a stop not proven to close",
             ),
-            (json!({"isSpot": true}), None, false, "a spot stop"),
+            (part_filled, None, false, "a stop that has begun filling"),
+            (|stop| stop.kind = OrderType::Limit, None, false, "a limit"),
             (
-                json!({"filled": 1, "remaining": 1}),
-                None,
-                false,
-                "a stop that has begun filling",
-            ),
-            (json!({"type": "limit"}), None, false, "a limit"),
-            (
-                json!({"type": "trailing_stop_market"}),
+                |stop| stop.kind = OrderType::TrailingStopLoss,
                 None,
                 false,
                 "a trailing stop",
             ),
-            (json!({"parentId": "entry"}), None, false, "an attached leg"),
+            (
+                |stop| stop.parent_id = Some("entry".into()),
+                None,
+                false,
+                "an attached leg",
+            ),
         ];
         for scoped in [false, true] {
             for (change, amount, moves, what) in &cases {
-                let mut engine = engine_with_stop(change.clone());
+                let mut engine = engine_with_stop(change);
                 engine.venue.scoped = scoped;
                 lose(&mut engine, held_place(1, "A"));
                 let refusal = move_stop(&mut engine, "one", *amount);
                 assert_eq!(refusal.is_none(), *moves, "{what}, {scoped}: {refusal:?}");
             }
-            let mut engine = engine_with_stop(json!({}));
+            let mut engine = engine_with_stop_on(true, same);
+            engine.venue.scoped = scoped;
+            lose(&mut engine, held_place(1, "A"));
+            assert!(move_stop(&mut engine, "one", None).is_some(), "a spot stop");
+            let mut engine = engine_with_stop(same);
             engine.venue.scoped = scoped;
             engine.venue.moves_in_place = false;
             lose(&mut engine, held_place(1, "A"));
@@ -12315,7 +12368,7 @@ mod streaming_tests {
             stop.id = id.into();
             stop
         };
-        let mut engine = engine_with_stop(serde_json::json!({}));
+        let mut engine = engine_with_stop(|_| {});
         let other = stop("other", &engine);
         engine.store.set_orders(vec![stop("one", &engine), other]);
         let edit = Command::AmendOrder {
@@ -12340,7 +12393,7 @@ mod streaming_tests {
             assert!(refusal.starts_with("An earlier order"), "{id}: {refusal}");
         }
         // A whole-position stop may replace the one already there.
-        let mut engine = engine_with_stop(serde_json::json!({"amount": 0, "remaining": 0}));
+        let mut engine = engine_with_stop(|stop| (stop.amount, stop.remaining) = (0., 0.));
         let whole = serde_json::from_value(serde_json::json!({
             "symbol": "A", "type": "stop_market", "side": "sell", "amount": 0, "price": 80,
             "reduceOnly": true
@@ -12351,6 +12404,69 @@ mod streaming_tests {
         };
         lose(&mut engine, place);
         assert!(move_stop(&mut engine, "one", None).is_some());
+        // Nor beside an entry whose own stop covers the position.
+        for (stop_loss, covers, moves) in [
+            (Some(80.), true, false),
+            (Some(80.), false, true),
+            (None, true, true),
+        ] {
+            let mut engine = engine_with_stop(|_| {});
+            engine.venue.entry_stop_covers = covers;
+            let mut place = held_place(1, "A");
+            let Command::PlaceOrders { orders, .. } = &mut place else {
+                unreachable!()
+            };
+            orders[0].stop_loss = stop_loss;
+            lose(&mut engine, place);
+            let refusal = move_stop(&mut engine, "one", None);
+            assert_eq!(
+                refusal.is_none(),
+                moves,
+                "{stop_loss:?} {covers}: {refusal:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "order-locks")]
+    #[test]
+    fn cancel_all_reports_when_an_order_is_still_being_confirmed() {
+        for symbol in ["A", ""] {
+            // `answer`: what the placement hears before the cancel-all ends.
+            for (answer, confirmed) in [(None, false), (Some("unknown"), false), (Some("ok"), true)]
+            {
+                let mut engine = frame_engine();
+                engine.venue.scoped = false;
+                engine.handle(0., Event::Command(held_place(1, "A")));
+                engine.handle(0., Event::Command(held_place(2, "B")));
+                complete_held(&mut engine, 2, false);
+                let cancel = Command::CancelSymbolOrders {
+                    command: 3,
+                    symbol: symbol.into(),
+                };
+                engine.handle(0., Event::Command(cancel));
+                if let Some(answer) = answer {
+                    engine.handle(
+                        1.,
+                        Event::WsMessage {
+                            socket: SocketId(1),
+                            text: &format!("complete:1:{answer}"),
+                        },
+                    );
+                }
+                engine.drain_actions().for_each(drop);
+                complete_held(&mut engine, 3, false);
+                let ended = engine.drain_actions().find_map(|action| match action {
+                    Action::Notice(Notice::CommandDone { command: 3, .. }) => Some(true),
+                    Action::Notice(Notice::CommandFailed { command: 3, error }) => {
+                        assert_eq!(error.message, UNCERTAIN_AFTER_CANCEL_ALL);
+                        assert_eq!(error.outcome, Some(crate::Outcome::Unknown));
+                        Some(false)
+                    }
+                    _ => None,
+                });
+                assert_eq!(ended, Some(confirmed), "{symbol:?}, {answer:?}");
+            }
+        }
     }
 
     #[cfg(feature = "order-locks")]
@@ -12370,11 +12486,11 @@ mod streaming_tests {
     #[test]
     fn a_refused_stop_move_says_what_the_trader_still_has() {
         for (kind, what) in [
-            ("stop_market", "stop"),
-            ("take_profit_market", "take profit"),
+            (crate::model::OrderType::StopLoss, "stop"),
+            (crate::model::OrderType::TakeProfit, "take profit"),
         ] {
             for enforces in [false, true] {
-                let mut engine = engine_with_stop(serde_json::json!({ "type": kind }));
+                let mut engine = engine_with_stop(|stop| stop.kind = kind);
                 engine.venue.moves_in_place = false;
                 engine.venue.enforces_reduce_only = enforces;
                 lose(&mut engine, held_place(1, "A"));
@@ -12715,6 +12831,7 @@ mod streaming_tests {
             book_subscribers: 0,
             symbol_amend: false,
             moves_in_place: true,
+            entry_stop_covers: false,
             enforces_reduce_only: false,
             scoped: true,
             commands: Vec::new(),
@@ -12753,6 +12870,7 @@ mod streaming_tests {
             book_subscribers: 0,
             symbol_amend: false,
             moves_in_place: true,
+            entry_stop_covers: false,
             enforces_reduce_only: false,
             scoped: true,
             commands: Vec::new(),
@@ -12778,7 +12896,7 @@ mod streaming_tests {
                         amount: None,
                     },
                     &engine.store,
-                    false,
+                    crate::order_locks::Admission::default(),
                 )
                 .unwrap();
             locks.settle_mark(7, true);

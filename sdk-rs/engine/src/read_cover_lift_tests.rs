@@ -666,7 +666,11 @@ fn a_hold_taken_over_and_sealed_again_still_waits_for_the_writes_own_wait() {
             command: 7,
             orders: vec![order],
         };
-        locks.admit_unscoped(&place, store, true).unwrap();
+        let admission = crate::order_locks::Admission {
+            only_closes: true,
+            ..Default::default()
+        };
+        locks.admit_unscoped(&place, store, admission).unwrap();
         assert!(locks.settle_mark(7, true).is_some());
     };
     let account = |locks: &mut OrderLocks, _: &Store| locks.fence(None);

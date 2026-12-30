@@ -2200,7 +2200,8 @@ fn cancelled_in_flight(put_back: bool, by_id: bool, answer: (u16, &str)) -> Harn
         let user = h.pending.remove(index);
         h.respond(user, 204, "");
     }
-    assert!(h.result(14).is_ok());
+    // A cancel-all beside an edit still without an answer is not confirmed.
+    assert_eq!(h.result(14).is_ok(), by_id);
     let payload: Payload = serde_json::from_str(sent.body.as_deref().unwrap()).unwrap();
     let body = serde_json::json!({"id":"124","client_id":payload.client_id}).to_string();
     h.respond(sent, 201, &body);
@@ -4523,7 +4524,7 @@ fn a_terminal_proof_cannot_override_an_observed_fill_or_a_new_cancel() {
                 h.respond(stop_cancel, 204, "");
                 let user_cancel = take_method(&mut h, Method::Delete, "/orders?market=");
                 h.respond(user_cancel, 200, r#"{"message":"cancel requests queued"}"#);
-                assert_eq!(h.result(14), Ok("[]"));
+                assert!(h.result(14).unwrap_err().contains("may still be open"));
             }
             _ => unreachable!(),
         }

@@ -529,6 +529,15 @@ impl Venue for PhemexPerpetuals {
         true
     }
 
+    /// An attached stop is position-scoped (TEAL-478).
+    fn entry_stop_covers_position(
+        &self,
+        _store: &safe_cex_engine::Store,
+        _order: &safe_cex_engine::model::PlaceOrderOpts,
+    ) -> bool {
+        true
+    }
+
     /// `/g-orders/replace` moves a trigger alone; a resize or a stop with legs cancels first.
     fn moves_stop_in_place(
         &self,
