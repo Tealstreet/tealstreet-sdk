@@ -376,6 +376,8 @@ export class ApexOmniPrivateWebsocket extends BaseWebSocket<ApexOmniExchange> {
 
   handleOrderTopic = (data: WsZkAccountsV3Message['contents']['orders'], snapshot = false) => {
     if (!data.some((order) => order.status === 'CANCELED')) this.throttleFetchOrders();
+    // A new socket's first frame lists every live order, so a leg it lacks has ended.
+    if (snapshot) this.parent.positionLegs.clear();
     data.forEach((order) => {
       let orders;
       try {
@@ -385,6 +387,9 @@ export class ApexOmniPrivateWebsocket extends BaseWebSocket<ApexOmniExchange> {
         return;
       }
       if (orders.length === 0) return;
+      const live = ['PENDING', 'OPEN', 'UNTRIGGERED'].includes(order.status);
+      if (live && v(order, 'isPositionTpsl')) this.parent.positionLegs.add(String(order.id));
+      else if (!live) this.parent.positionLegs.delete(String(order.id));
       const price = parseFloat(v(order, 'price'));
       const amount = parseFloat(v(order, 'size'));
       if (order.status === 'FILLED' && price <= 0 && amount <= 0) return;

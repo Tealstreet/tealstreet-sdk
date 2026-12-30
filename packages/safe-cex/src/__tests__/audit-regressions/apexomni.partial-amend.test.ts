@@ -53,7 +53,18 @@ const fixtureForTest = () => {
   const websocket = exchange.privateWebsocket;
   vi.spyOn(websocket, 'throttleFetchOrders').mockImplementation(() => undefined);
   websocket.handleOrderTopic([row()] as any, true);
-  const place = vi.spyOn(exchange, 'placeOrder').mockResolvedValue(['replacement']);
+  // Separate legs of a filled part are placed as market triggers; the replacement is not.
+  const legs: any[] = [];
+  const place = vi.fn(async (_order: any) => ['replacement']);
+  vi.spyOn(exchange, 'placeOrder').mockImplementation(async (order: any, marketTrigger?: boolean) => {
+    if (!marketTrigger) return place(order);
+    legs.push({ ...order, cancelled: post.mock.calls.length > 0 });
+    return [`leg-${legs.length}`];
+  });
+  const look = vi.fn(async (_url: string, config: any) => ({
+    data: { data: { id: config.params.id, status: 'UNTRIGGERED' } },
+  }));
+  exchange.xhr = { get: look } as any;
   let finish!: () => void;
   let fail!: () => void;
   const post = vi.fn(
@@ -87,7 +98,19 @@ const fixtureForTest = () => {
         createdAt,
       },
     ] as any);
-  return { exchange, store, websocket, place, post, start, fill, finish: () => finish(), fail: () => fail() };
+  return {
+    exchange,
+    store,
+    websocket,
+    place,
+    legs,
+    look,
+    post,
+    start,
+    fill,
+    finish: () => finish(),
+    fail: () => fail(),
+  };
 };
 
 describe('ApeX Omni partial-fill cancellation and replacement', () => {
@@ -201,5 +224,70 @@ describe('ApeX Omni partial-fill cancellation and replacement', () => {
     fixture.fail();
     await rejected;
     expect(fixture.place).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['parent', undefined, 50000],
+    ['parent', 12, 50000],
+    ['parent__stop_loss', undefined, 59000],
+  ])('editing an ApeX order keeps the stop for the part that already filled: %s %s', async (id, amount, stop) => {
+    const fixture = fixtureForTest();
+    const { pending } = await fixture.start(id, amount);
+    expect(fixture.legs).toEqual([
+      expect.objectContaining({ type: 'stop_market', side: 'sell', amount: 6, price: stop, triggerPrice: stop }),
+      expect.objectContaining({ type: 'take_profit_market', side: 'sell', amount: 6, price: 65000 }),
+    ]);
+    expect(fixture.legs.every((leg) => leg.reduceOnly && !leg.cancelled)).toBe(true);
+    fixture.finish();
+    await expect(pending).resolves.toEqual(['replacement']);
+  });
+
+  it.each([
+    ['CANCELED', /declined a separate stop for the 6 BTC already filled/],
+    ['PENDING', /wasn’t confirmed and may still be open/],
+  ])('waits until the separate stop is proven: %s', async (status, text) => {
+    vi.useFakeTimers();
+    try {
+      const fixture = fixtureForTest();
+      fixture.look.mockImplementation(async (_url, config) => ({ data: { data: { id: config.params.id, status } } }));
+      const order = fixture.store.orders.find((stored) => stored.id === 'parent')!;
+      const failed = expect(fixture.exchange.updateOrder({ order, update: { price: 59000 } })).rejects.toThrow(text);
+      await vi.runAllTimersAsync();
+      await failed;
+      expect(fixture.post).not.toHaveBeenCalled();
+      expect(fixture.place).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gives a fill during the cancel its own legs before the replacement', async () => {
+    const fixture = fixtureForTest();
+    const { pending } = await fixture.start();
+    fixture.websocket.handleOrderTopic([row(8, 'CANCELED')] as any);
+    fixture.finish();
+    await pending;
+    expect(fixture.legs.slice(2).map((leg) => leg.amount)).toEqual([2, 2]);
+  });
+
+  it('keeps the stop of a filled order listed', async () => {
+    const fixture = fixtureForTest();
+    const leg = (isPositionTpsl: boolean, status = 'UNTRIGGERED') =>
+      ({
+        ...row(0, status),
+        id: 'leg',
+        side: 'SELL',
+        type: 'STOP_MARKET',
+        triggerPrice: '50000',
+        isPositionTpsl,
+      }) as any;
+    fixture.exchange.xhr = { get: vi.fn(async () => ({ data: { data: [] } })) } as any;
+    const listed = async () => (await fixture.exchange.fetchOrders()).some((order: any) => order.id === 'leg');
+    fixture.websocket.handleOrderTopic([leg(false)]);
+    await expect(listed()).resolves.toBe(false);
+    fixture.websocket.handleOrderTopic([leg(true)]);
+    await expect(listed()).resolves.toBe(true);
+    fixture.websocket.handleOrderTopic([leg(true, 'CANCELED')]);
+    await expect(listed()).resolves.toBe(false);
   });
 });

@@ -106,6 +106,29 @@ keys are refusals: that margin key (`InsufficientBalance`) and the reduce-only k
 reports "Your … order was cancelled and its replacement was declined", with no
 `order.outcome_unknown` and no reconciliation read. Any other code 3 key stays Unknown.
 
+## Editing a partly filled order (TEAL-1431)
+
+Editing an ApeX order keeps the stop for the part that already filled (live 2026-12-30). ApeX has
+no edit call, so before the cancel above the engine places a separate reduce-only `STOP_MARKET`
+for the filled part, then a `TAKE_PROFIT_MARKET`, each only where the order has that leg, at the
+edited price and with the leg's own trigger source (`trading::Cover`):
+
+1. Each leg is read with `/v3/order?id=` until it is `UNTRIGGERED`, `OPEN` or `FILLED`. A refused
+   or unproven leg ends the edit with the order untouched, and an unanswered one is never resent.
+   An edit tried again counts the legs it already placed.
+2. The order is cancelled and that is proven, as for any amend.
+3. What filled in the meantime gets legs of its own before the replacement is placed. If one of
+   those is refused or unproven, nothing replaces the order and the message names the size.
+
+The command's result names the replacement alone; the separate legs are ordinary orders. They keep
+their price when the replacement is edited later. ApeX cancels every reduce-only order once the
+position is flat (`REDUCE_ONLY_CANCELED`). A side with no position needs no legs, unless the
+order's stream row is under five seconds old, when the position row may still be on its way.
+
+`isPositionTpsl` marks the stop and take profit of a filled order. The stream owns those rows: an
+`/v3/open-orders` read never removes one, their own end does, and so does a new socket's first
+frame without them.
+
 ## Socket supervision
 
 Private sockets use `safe_cex_engine::socket::Supervisor` with a ten-second

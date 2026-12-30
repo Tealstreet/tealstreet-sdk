@@ -246,6 +246,9 @@ pub struct Account {
     /// Resting STOP_MARKET and TAKE_PROFIT_MARKET orders: an edit or put-back
     /// keeps the market type, which fills through a gap where a limit may not.
     market_triggers: HashSet<String>,
+    /// Live stops and take profits marked `isPositionTpsl`, as those of a filled order are. The
+    /// stream owns these rows: an `/v3/open-orders` read never removes one (live 2026-12-30).
+    position_legs: HashSet<String>,
     seen: HashSet<String>,
     seen_queue: VecDeque<String>,
     progress: HashMap<String, Progress>,
@@ -281,6 +284,20 @@ impl Account {
     }
     pub(crate) fn market_trigger(&self, id: &str) -> bool {
         self.market_triggers.contains(id)
+    }
+    /// Whether ApeX sent this order's row within the time a position row can lag a fill.
+    pub(crate) fn changed_lately(&self, id: &str, now: f64) -> bool {
+        self.progress
+            .get(id)
+            .is_some_and(|progress| now - progress.at < crate::trading::POSITION_LAG_MS)
+    }
+    fn note_position_leg(&mut self, raw: &wire::OrderRow<'_>) {
+        if raw.is_position_tpsl && matches!(raw.status.as_ref(), "PENDING" | "OPEN" | "UNTRIGGERED")
+        {
+            self.position_legs.insert(raw.id.clone());
+        } else if raw.status != "CANCELING" {
+            self.position_legs.remove(&raw.id);
+        }
     }
     pub(crate) fn note_cancel(&mut self, id: &str, now: f64) {
         self.record_order(id, None);
@@ -1475,7 +1492,9 @@ impl ApexOmni {
         // Rows read before a later local change never win, even if the store dropped the id.
         rows.retain(|row| !newer(&row.id));
         for current in cx.store.orders() {
-            if newer(&current.id) && current.status != OrderStatus::Canceled {
+            let unlisted = self.account.position_legs.contains(&current.id)
+                && !rows.iter().any(|row| row.id == current.id);
+            if (newer(&current.id) || unlisted) && current.status != OrderStatus::Canceled {
                 rows.push(current.clone());
             }
         }
@@ -1659,6 +1678,10 @@ impl ApexOmni {
             }
         }
         if let Some(orders) = contents.orders {
+            // A new socket's first frame lists every live order, so a leg it lacks has ended.
+            if snapshot && orders.skipped.is_empty() {
+                self.account.position_legs.clear();
+            }
             let canceled = orders.iter().any(|o| o.status == "CANCELED");
             for raw in orders.rows {
                 self.note_unlisted(cx, &raw.symbol, "order");
@@ -1907,6 +1930,7 @@ impl ApexOmni {
         snapshot: bool,
     ) {
         self.account.note_trigger_type(raw);
+        self.account.note_position_leg(raw);
         let rows = match map_order(cx.store, raw, cx.now) {
             Ok(rows) => rows,
             Err(error) => {

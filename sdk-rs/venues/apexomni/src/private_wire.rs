@@ -266,6 +266,8 @@ pub struct OrderRow<'a> {
     pub reduce_only: bool,
     #[serde(deserialize_with = "flag")]
     pub post_only: bool,
+    #[serde(deserialize_with = "flag")]
+    pub is_position_tpsl: bool,
     pub open_sl_params: Option<Leg>,
     pub open_sl_param: Option<Leg>,
     pub open_tp_params: Option<Leg>,
