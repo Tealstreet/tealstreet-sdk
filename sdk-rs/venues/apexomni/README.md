@@ -132,7 +132,7 @@ reference's `apexomni.separateLegs.ts` runs the same ones):
    leg of its own for the whole size, and it is read back by its client ID. Once it is, the
    separate one of that kind is cancelled and read until it is gone. A whole fill alone is no
    proof: if ApeX's own leg is not seen within 3 s, the separate ones stay, what filled during the edit
-   gets one too, and `setting.caution` names what is open.
+   gets one too, and `order.partially_filled` names what is open.
 
 Rules around them:
 
@@ -143,14 +143,17 @@ Rules around them:
 - A trigger the price has already passed fires at once and closes the filled part. That is right:
   the trader's stop price was reached, and the fill is reported like any other.
 - A filled part under the market minimum cannot have a stop. Before the cancel the edit is refused;
-  after it, the rest is still replaced and `setting.caution` names the size without one.
+  after it, the rest is still replaced and `order.partially_filled` names the size without one.
 - ApeX takes a reduce-only order with no position, so the engine judges that: with no position
   showing, and the order's stream row at least five seconds old, the edit is refused.
 - An order that fills after its edit ended leaves its separate legs beside ApeX's own. Only a
-  command may write here (`fences_command_writes`), so `setting.caution` names them, once. The
+  command may write here (`fences_command_writes`), so `order.partially_filled` names them, once. The
   record is in memory: after a reload they are ordinary orders.
 
 The command's result names the replacement alone.
+
+What an edit has to tell beside its result goes out as `order.partially_filled`, the warning code
+every host shows to the user. `setting.caution` reaches only the log.
 
 `isPositionTpsl` marks the stop and take profit of a filled order. The stream owns those rows: an
 `/v3/open-orders` read never removes one. A row being cancelled stays until it is gone, and only a

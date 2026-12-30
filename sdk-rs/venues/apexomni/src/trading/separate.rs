@@ -714,7 +714,7 @@ impl ApexOmni {
             return;
         }
         for text in texts {
-            cx.notice(Level::Warn, code::SETTING_CAUTION, text);
+            cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
         }
         self.trading.separate.retain(|k| k.leg.entry != entry);
     }
@@ -737,7 +737,7 @@ impl ApexOmni {
         };
         if leg.phase == Phase::BeforeCancel {
             for stays in self.trading.stays_texts(&leg.entry) {
-                cx.notice(Level::Warn, code::SETTING_CAUTION, stays);
+                cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, stays);
             }
         }
         error.presents = true;

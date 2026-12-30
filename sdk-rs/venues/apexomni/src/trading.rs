@@ -1544,7 +1544,7 @@ impl ApexOmni {
                 .map(|(first, others)| (first.clone(), others.to_vec()))
         {
             for stays in others {
-                cx.notice(Level::Warn, code::SETTING_CAUTION, stays);
+                cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, stays);
             }
             let mut error: VenueError = error.into();
             error.message = first;
@@ -1774,7 +1774,7 @@ impl ApexOmni {
             let market = cx.store.market(&amendment.order.symbol);
             let small = market.filter(|m| additional < m.limits.amount.min);
             if let Some(text) = small.map(|m| separate::too_small_text(m, additional)) {
-                cx.notice(Level::Warn, code::SETTING_CAUTION, text);
+                cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
             } else {
                 late.push(Step::Cover(additional, separate::Phase::Late));
             }

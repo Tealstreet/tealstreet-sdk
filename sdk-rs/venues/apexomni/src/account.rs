@@ -1995,7 +1995,7 @@ impl ApexOmni {
         }
         if raw.status == "FILLED" {
             for text in self.trading.left_after_fill(&raw.id) {
-                cx.notice(Level::Warn, code::SETTING_CAUTION, text);
+                cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
             }
         }
         self.account.record_order(

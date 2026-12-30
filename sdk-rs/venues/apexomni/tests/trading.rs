@@ -3641,7 +3641,7 @@ fn covered(filled: f64) -> (TestEngine, SocketId, HttpRequest) {
 fn warnings(out: &[Action]) -> Vec<String> {
     out.iter()
         .filter_map(|a| match a {
-            Action::Notice(Notice::Event(event)) if event.code == "setting.caution" => {
+            Action::Notice(Notice::Event(event)) if event.code == "order.partially_filled" => {
                 Some(event.message.clone())
             }
             _ => None,
