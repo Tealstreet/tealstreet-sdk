@@ -745,12 +745,13 @@ closes the whole position has no minimum, sized (larger than the position too) o
 | Stop               | Side | Fires when price | Worth when it fires | Needed at the trigger |
 | ------------------ | ---- | ---------------- | ------------------- | --------------------- |
 | stop loss, long    | sell | falls to it      | the trigger or less | $11.12 (10 / 0.9)     |
-| take profit, long  | sell | rises to it      | the trigger or more | $10                   |
-| stop loss, short   | buy  | rises to it      | the trigger or more | $10                   |
+| take profit, long  | sell | rises to it      | the trigger or more | $10.10                |
+| stop loss, short   | buy  | rises to it      | the trigger or more | $10.10                |
 | take profit, short | buy  | falls to it      | the trigger or less | $11.12                |
 
 A buy can fill any distance below its trigger, so for a short's take profit $11.12 is the same allowance, not a
-bound. The $10 and the 10% are read from `safe_cex_engine::order_minimum::HYPERLIQUID_PARTIAL_STOP` alone.
+bound. The $10.10 is $10 and a small margin, because the exchange values the order at the market price. The $10,
+the 10% and the margin are read from `safe_cex_engine::order_minimum::HYPERLIQUID_PARTIAL_STOP` alone.
 
 - `trading/small_stop.rs` refuses it `notSent`, for the whole command, when it is worth less than that at its
   trigger price and closes only part of the position. The refusal names the smallest size that works, in the coin

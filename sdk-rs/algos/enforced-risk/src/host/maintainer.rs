@@ -30,7 +30,7 @@ use super::telemetry::{
 };
 use crate::attached_legs::is_working_opening_row;
 use crate::core::small_stop::is_small;
-use crate::currency::{RiskCurrencyContext, native_position_size, risk_currency_of};
+use crate::currency::{native_position_size, risk_currency_of};
 use crate::settings::{AccountPolicy, MaxLoss, resolve_enforced_risk_account};
 use crate::types::{
     AutoStopAt, AutoStopNone, AutoStopNoneReason, AutoStopOpening, AutoStopOpeningOptions,
@@ -1158,13 +1158,8 @@ fn fires_too_small(view: &StoreView<'_>, order: &Order) -> bool {
         .find(|p| p.symbol == order.symbol && p.side == side)
         .and_then(|position| native_position_size(position, market));
     let size = view.remaining_of(order);
-    let ctx = RiskCurrencyContext {
-        market: market.clone(),
-        balance_in_quote: false,
-        btc_price: None,
-    };
     held.is_some_and(|held| size < held * (1.0 - 1e-9))
-        && stop_trigger_of(order).is_some_and(|at| is_small(&ctx, minimum, size, at))
+        && stop_trigger_of(order).is_some_and(|at| is_small(market, minimum, size, at))
 }
 
 /// A standalone loss stop works on the side now: one on an entry that still rests protects no position.
@@ -4423,11 +4418,16 @@ impl SidePass {
             );
         }
         // a stop on the side ends its emptiness, even one the core then refuses to price; one the side
-        // does not need is none, as in `final_step`, or its wait would start over each pass
+        // does not need is none, as in `final_step`, or its wait would start over each pass; nor are parts too small to
+        // fire, which a whole stop is placed beside
+        let is_part_too_small = plan
+            .as_ref()
+            .is_some_and(|plan| self.small_parts_leave_some(ctx, plan));
         if plan.as_ref().is_some_and(|plan| {
             plan.whole.as_ref().is_some_and(|whole| {
                 !ctx.maintainer.is_unneeded(&side_entry(&k, &whole.id))
-                    && (is_full_stop(whole) || !replaces_sized_stop(view.exchange_name))
+                    && (is_full_stop(whole)
+                        || (!is_part_too_small && !replaces_sized_stop(view.exchange_name)))
             })
         }) {
             ctx.maintainer.first_stop_reads.remove(&m);
@@ -7085,6 +7085,17 @@ impl SidePass {
             .collect()
     }
 
+    /// Whether some of the side's own stops are parts too small to fire, and the others do not close the whole position.
+    fn small_parts_leave_some(&self, ctx: &PassContext<'_, '_>, plan: &SidePlan) -> bool {
+        let (small, others): (Vec<_>, Vec<_>) = self
+            .own_stops_now(ctx, plan)
+            .into_iter()
+            .partition(|o| fires_too_small(&ctx.view, o));
+        let held = self.position_size(&ctx.view, &plan.market);
+        !small.is_empty()
+            && held.is_some_and(|held| size_of(&ctx.view, &others) < held * (1.0 - 1e-9))
+    }
+
     /// TS: othersStandInFor. Whether the side's other stops stand in for `stop`: what replaced it does for its size,
     /// any other only where they cover the position without it, at `near` or nearer, since another part of a split
     /// stop covers its own.
@@ -7509,10 +7520,7 @@ impl SidePass {
         });
         // a whole stop has no minimum: it is placed first, and only then are the small parts cancelled
         let is_part_too_small = kept.as_ref().is_some_and(|kept| !is_full_stop(kept))
-            && self
-                .own_stops_now(ctx, &plan)
-                .iter()
-                .any(|o| fires_too_small(&view, o));
+            && self.small_parts_leave_some(ctx, &plan);
         if is_part_too_small
             && (self.pending_before_pass
                 || ctx.maintainer.is_replacing(&k)

@@ -3,8 +3,7 @@
 
 use super::EPSILON;
 use super::exposure::{valid_price, valid_size};
-use crate::currency::{RiskCurrencyContext, position_value_in_risk_currency};
-use crate::types::{Book, PositionSide};
+use crate::types::{Book, Market, PositionSide};
 
 /// A size that may fill: an entry, or a leg of the order being judged.
 pub(crate) struct Part {
@@ -16,7 +15,7 @@ pub(crate) struct Part {
 }
 
 pub(crate) struct SmallStops<'a> {
-    ctx: &'a RiskCurrencyContext,
+    market: &'a Market,
     is_long: bool,
     minimum: f64,
     held: f64,
@@ -35,9 +34,15 @@ pub(crate) fn minimum_of(book: &Book, side: PositionSide) -> Option<f64> {
     .filter(|minimum| valid_price(Some(*minimum)))
 }
 
-pub(crate) fn is_small(ctx: &RiskCurrencyContext, minimum: f64, size: f64, price: f64) -> bool {
-    valid_size(Some(size))
-        && position_value_in_risk_currency(ctx, size, price).abs() < minimum * (1.0 - EPSILON)
+/// TS: isSmallStop. A native size worth less than `minimum` at `price`, in the market's quote currency.
+pub(crate) fn is_small(market: &Market, minimum: f64, size: f64, price: f64) -> bool {
+    let contract = market.contract_size.unwrap_or(1.0);
+    let worth = if market.is_inverse == Some(true) {
+        size * contract
+    } else {
+        size * contract * price
+    };
+    valid_size(Some(size)) && worth < minimum * (1.0 - EPSILON)
 }
 
 impl<'a> SmallStops<'a> {
@@ -48,7 +53,7 @@ impl<'a> SmallStops<'a> {
         parts: Vec<Part>,
     ) -> Option<Self> {
         Some(Self {
-            ctx: &book.ctx,
+            market: &book.ctx.market,
             is_long: side == PositionSide::Long,
             minimum: minimum_of(book, side)?,
             held,
@@ -113,7 +118,7 @@ impl<'a> SmallStops<'a> {
                 if size == 0.0 {
                     closes = open;
                 } else if size < open * (1.0 - EPSILON)
-                    && is_small(self.ctx, self.minimum, size, at)
+                    && is_small(self.market, self.minimum, size, at)
                 {
                     dropped[*index] = true;
                 } else {
@@ -129,7 +134,7 @@ impl<'a> SmallStops<'a> {
     /// Whether the stop entry `index` brings is under it: small, and beside something else still open.
     pub(crate) fn drops_bracket(&self, index: usize, stop: f64) -> bool {
         let size = self.parts[index].size;
-        is_small(self.ctx, self.minimum, size, stop)
+        is_small(self.market, self.minimum, size, stop)
             && self.open_at(stop, Some(index)) > size * EPSILON
     }
 }

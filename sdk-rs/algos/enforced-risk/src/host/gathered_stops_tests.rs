@@ -4,7 +4,10 @@
 use std::rc::Rc;
 
 use super::fixtures::*;
-use super::maintainer::{Action, MaintainerState, SendResult, WHOLE_PENDING_MS};
+use super::maintainer::{
+    Action, Event, FIRST_STOP_READ_WAIT_MS, MaintainerState, OrdersRead, SendResult,
+    WHOLE_PENDING_MS,
+};
 use super::messages;
 use crate::types::{Order, OrderSide, PositionSide, WorkingEntry};
 
@@ -315,8 +318,8 @@ fn a_small_part_gives_way_to_a_whole_stop_placed_first() {
 
 #[test]
 fn a_part_worth_enough_at_the_end_of_its_range_stays() {
-    // $11.60 and, for a stop as large as the position, no minimum
-    for sizes in [[0.9998, 0.0002], [1.0, 0.0002]] {
+    // $11.60, and small beside a stop that closes the whole position by itself
+    for sizes in [[0.9998, 0.0002], [1.0, 0.0002], [1.0, 0.0001]] {
         for mut world in worlds() {
             world.set_orders(vec![
                 sized("a", sizes[0], 58_000.0),
@@ -328,6 +331,49 @@ fn a_part_worth_enough_at_the_end_of_its_range_stays() {
                 "{sizes:?}: {:?}",
                 wrote(&world)
             );
+        }
+    }
+}
+
+/// A host that reads the orders before a first stop waits once: its read covers, or 3 s pass. A small part resting
+/// on the side must not start that wait over at each pass.
+#[test]
+fn a_small_part_never_holds_the_whole_stop_back_on_a_host_that_reads_orders_first() {
+    for covers in [true, false] {
+        for maintainer in [
+            MaintainerState::default(),
+            MaintainerState::arriving_by_id(),
+        ] {
+            let [mut world, _] = worlds();
+            world.maintainer = maintainer.reading_before_first_stop();
+            world.set_orders(vec![
+                sized("a", 0.9999, 58_000.0),
+                sized("b", 0.0001, 58_000.0),
+            ]);
+            world.pass();
+            assert!(wrote(&world).is_empty(), "the orders are read first");
+            let asked = |world: &World| -> Vec<u64> {
+                let reads = world.events.iter().filter_map(|event| match event {
+                    Event::ReadOrders { read, .. } => Some(*read),
+                    _ => None,
+                });
+                reads.collect()
+            };
+            let first = asked(&world)[0];
+            if covers {
+                world.orders_read = Box::new(move |read| {
+                    if read == first {
+                        OrdersRead::Covers
+                    } else {
+                        OrdersRead::Pending
+                    }
+                });
+                run(&mut world, 500.0);
+            } else {
+                run(&mut world, FIRST_STOP_READ_WAIT_MS + 1_000.0);
+            }
+            assert_eq!(wrote(&world), [PLACED], "covers: {covers}");
+            assert!(asked(&world).iter().all(|read| *read == first), "one wait");
         }
     }
 }

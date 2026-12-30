@@ -1,12 +1,13 @@
 //! TEAL-1298, TEAL-1424: a partial stop must still be worth $10 when it fires. Hyperliquid accepts a
 //! smaller one and refuses it only then, at the market price of that moment, whatever its trigger
-//! (live 2026-12-31). One that closes the whole position has no minimum.
+//! (live 2026-12-31). One that closes the whole position has no minimum. The $10.10 is $10 and a small
+//! margin, because the exchange values the order at the market price.
 //!
 //! | Stop                  | Side | Fires when price | Worth when it fires | Needed at the trigger |
 //! | --------------------- | ---- | ---------------- | ------------------- | --------------------- |
 //! | stop loss, long       | sell | falls to it      | the trigger or less | $11.12                |
-//! | take profit, long     | sell | rises to it      | the trigger or more | $10                   |
-//! | stop loss, short      | buy  | rises to it      | the trigger or more | $10                   |
+//! | take profit, long     | sell | rises to it      | the trigger or more | $10.10                |
+//! | stop loss, short      | buy  | rises to it      | the trigger or more | $10.10                |
 //! | take profit, short    | buy  | falls to it      | the trigger or less | $11.12                |
 use super::*;
 use safe_cex_engine::Store;
@@ -19,15 +20,6 @@ const AUTO_STOP_PREFIX: &str = "0x74736173";
 fn needed_worth(kind: OrderType, side: OrderSide) -> f64 {
     let fires_on_a_fall = (kind == OrderType::TakeProfit) == (side == OrderSide::Buy);
     HYPERLIQUID_PARTIAL_STOP.at_trigger(fires_on_a_fall)
-}
-
-/// $10, or $11.12.
-fn dollars(value: f64) -> String {
-    if value.fract() == 0. {
-        format!("${value}")
-    } else {
-        format!("${value:.2}")
-    }
 }
 
 /// A sized stop worth less than a partial one needs, whether or not it is partial.
@@ -92,7 +84,7 @@ impl SmallStop {
         let (word, worth, needed) = (
             stop_word(self.kind),
             self.short.worth(),
-            dollars(self.short.needed),
+            format!("${:.2}", self.short.needed),
         );
         let what_works = self.short.what_works();
         if !self.is_part {

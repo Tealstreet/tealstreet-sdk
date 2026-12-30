@@ -114,6 +114,10 @@ export const isCoinbaseDrbPerp = (market: Pick<Market, 'id' | 'symbol'>): boolea
 /** Hyperliquid tests its $10 minimum again as a stop fires, at the market price then, and closes at up to 10% past it. */
 const HYPERLIQUID_MINIMUM = 10;
 const HYPERLIQUID_FIRED_LIMIT_DISTANCE = 0.1;
+/** A small margin, because the exchange values the order at the market price. */
+const HYPERLIQUID_MARGIN = 0.01;
+/** In whole cents, less float noise, which would cost a whole one. */
+const upToCents = (value: number) => Math.ceil(value * 100 - 1e-6) / 100;
 
 /**
  * Per position side, what a stop loss closing only part of the position must be worth at its trigger price for the venue
@@ -126,8 +130,8 @@ export const partialStopMinimum = (
 ): { readonly long: number; readonly short: number } | undefined =>
   exchangeName === 'hyperliquid'
     ? {
-        long: Math.ceil((HYPERLIQUID_MINIMUM / (1 - HYPERLIQUID_FIRED_LIMIT_DISTANCE)) * 100) / 100,
-        short: HYPERLIQUID_MINIMUM,
+        long: upToCents(HYPERLIQUID_MINIMUM / (1 - HYPERLIQUID_FIRED_LIMIT_DISTANCE)),
+        short: upToCents(HYPERLIQUID_MINIMUM * (1 + HYPERLIQUID_MARGIN)),
       }
     : undefined;
 

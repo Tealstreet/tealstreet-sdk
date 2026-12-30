@@ -139,7 +139,7 @@ describe('entries the engine refuses when they carry a stop (TEAL-1038)', () => 
 describe('what a partial stop loss must be worth at its trigger (TEAL-1424)', () => {
   it('is known for Hyperliquid alone, and higher where price falls to the trigger', () => {
     expect(VENUES.filter((venue) => partialStopMinimum(venue) !== undefined)).toEqual(['hyperliquid']);
-    expect(partialStopMinimum('hyperliquid')).toEqual({ long: 11.12, short: 10 });
+    expect(partialStopMinimum('hyperliquid')).toEqual({ long: 11.12, short: 10.1 });
     expect(partialStopMinimum(undefined)).toBeUndefined();
   });
 });

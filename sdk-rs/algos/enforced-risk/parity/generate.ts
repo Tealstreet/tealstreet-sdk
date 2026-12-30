@@ -8,7 +8,6 @@ import type { EnforcedRiskAccountPolicy } from '../../../../packages/script-api-
 import type { BookSpec } from './book';
 
 import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { positionValueInRiskCurrency } from '../../../../packages/script-api-core/src/order/riskCurrency';
 
 /** mulberry32: small, seedable, and identical on every Node. */
 export const rngOf = (seed: number) => {
@@ -257,9 +256,7 @@ const partialMinimum = (scene: Scene, orders: readonly Order[]): Pick<BookSpec, 
   const row = orders.find((order) => order.reduceOnly && order.remaining > 0) ?? orders[0];
   if (!row || orders.length % 3 === 0) return {};
   const { market, center } = scene;
-  const value = Math.abs(
-    positionValueInRiskCurrency({ market, balanceInQuote: false, btcPrice: 60_000 }, row.remaining, center),
-  );
+  const value = row.remaining * (market.contractSize ?? 1) * (market.isInverse ? 1 : center);
   return { partialStopMinimum: { long: value * 1.2, short: value * 0.9 } };
 };
 

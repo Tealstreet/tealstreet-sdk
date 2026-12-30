@@ -781,7 +781,7 @@ pub(crate) fn exact_venue_worlds(
     let small = |size: f64, price: Option<f64>| {
         minimum_of(book, side)
             .zip(valid_or_undefined(price))
-            .is_some_and(|(minimum, price)| is_small(ctx, minimum, size, price))
+            .is_some_and(|(minimum, price)| is_small(&ctx.market, minimum, size, price))
     };
     let small_row = |order: &Rc<Order>| {
         let own = stop_override.filter(|own| own.order_id == order.id);

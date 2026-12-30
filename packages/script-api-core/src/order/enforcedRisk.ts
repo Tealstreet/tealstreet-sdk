@@ -1,4 +1,4 @@
-import type { Order, Position } from '@tealstreet/safe-cex/src/types';
+import type { Market, Order, Position } from '@tealstreet/safe-cex/src/types';
 import type { LossWalkOrder, LossWalkStep } from '@tealstreet/safe-cex/src/utils/risk';
 import type { EnforcedRiskMessage, EnforcedRiskMessageInfo } from './enforcedRiskMessages';
 import type { EnforcedRiskAccountPolicy, EnforcedRiskMaxLoss } from './enforcedRiskSettings';
@@ -855,8 +855,17 @@ const partialMinimumOf = (book: EnforcedRiskBook, side: PositionSide): number | 
   return validPrice(minimum) ? minimum : undefined;
 };
 
-const isSmallStop = (ctx: RiskCurrencyContext, minimum: number, size: number, price: number): boolean =>
-  validSize(size) && Math.abs(positionValueInRiskCurrency(ctx, size, price)) < minimum * (1 - EPSILON);
+/** A native size worth less than `minimum` at `price`, in the market's quote currency. */
+export const isSmallStop = (
+  market: Pick<Market, 'contractSize' | 'isInverse'>,
+  minimum: number,
+  size: number,
+  price: number,
+): boolean => {
+  const contract = market.contractSize ?? 1;
+  const worth = market.isInverse ? size * contract : size * contract * price;
+  return validSize(size) && worth < minimum * (1 - EPSILON);
+};
 
 /**
  * A partial stop must still be worth the venue's minimum when it fires (TEAL-1424).
@@ -897,7 +906,7 @@ const smallStops = (book: EnforcedRiskBook, side: PositionSide, held: number, pa
         for (const stop of stops) {
           if (stop.price !== at) continue;
           if (stop.remaining === 0) size = open;
-          else if (stop.remaining < open * (1 - EPSILON) && isSmallStop(book.ctx, minimum, stop.remaining, at))
+          else if (stop.remaining < open * (1 - EPSILON) && isSmallStop(book.ctx.market, minimum, stop.remaining, at))
             dropped.add(stop);
           else size += stop.remaining;
         }
@@ -908,7 +917,7 @@ const smallStops = (book: EnforcedRiskBook, side: PositionSide, held: number, pa
     /** Whether the stop entry `index` brings is under it: small, and beside something else still open. */
     dropsBracket: (index: number, stop: number) => {
       const { size } = parts[index];
-      return isSmallStop(book.ctx, minimum, size, stop) && openAt(stop, index) > size * EPSILON;
+      return isSmallStop(book.ctx.market, minimum, size, stop) && openAt(stop, index) > size * EPSILON;
     },
   };
 };
@@ -6128,7 +6137,7 @@ const exactVenueWorlds = (
   if (minimum !== undefined) {
     // these worlds take every stop as carried out: one that may be too small leaves it to the walk
     const small = (size: number, price: number | null | undefined) =>
-      validPrice(price) && isSmallStop(ctx, minimum, size, price);
+      validPrice(price) && isSmallStop(ctx.market, minimum, size, price);
     const smallRow = (order: Order) => {
       const own = override?.orderId === order.id ? override : undefined;
       const size = own?.nativeSize === undefined ? book.nativeRemaining(order) : own.nativeSize;

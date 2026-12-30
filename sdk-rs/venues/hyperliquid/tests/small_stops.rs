@@ -91,8 +91,8 @@ fn a_partial_stop_under_ten_dollars_is_refused_before_sending() {
             json!([target]),
             "take profit",
             "$4.80",
-            "$10",
-            "0.08334 BTC ($10.00)",
+            "$10.10",
+            "0.08417 BTC ($10.10)",
         ),
         (
             "entry's own stop",
@@ -140,8 +140,8 @@ fn a_partial_stop_under_ten_dollars_is_refused_before_sending() {
             json!([auto_entry(json!(85))]),
             "take profit",
             "$9.35",
-            "$10",
-            "0.11765 BTC ($10.00)",
+            "$10.10",
+            "0.11883 BTC ($10.10)",
         ),
     ] {
         let sent = place(&mut holding(held), orders);
@@ -513,8 +513,8 @@ fn an_ordinary_end_of_a_resting_stop_is_not_reported() {
 fn each_kind_of_partial_stop_has_its_own_minimum() {
     for (kind, side, short, enough) in [
         ("stop_market", "sell", 0.11119, 0.1112),
-        ("take_profit_market", "sell", 0.09999, 0.1),
-        ("stop_market", "buy", 0.09999, 0.1),
+        ("take_profit_market", "sell", 0.10099, 0.101),
+        ("stop_market", "buy", 0.10099, 0.101),
         ("take_profit_market", "buy", 0.11119, 0.1112),
     ] {
         for (amount, is_sent) in [(short, false), (enough, true)] {
