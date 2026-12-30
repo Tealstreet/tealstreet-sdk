@@ -311,8 +311,8 @@ Hyperliquid perps only. A `grid:*` action needs the box's `delegatedGridV1` and 
 router's `delegatedGridLedgerV1` on top of every full-write flag; the box never
 advertises the router's. Without them an action stays queued, as any other does, so
 a screen checks both flags before it offers a start. The flag says that the ops are
-understood. Whether a grid may start is answered when it is asked
-(`TEALSTREET_GRID_STARTS`).
+understood. Whether a grid may start, resume or be restored is answered
+when it is asked (`TEALSTREET_GRID_STARTS`). `grid:stop` always works.
 
 The payload types are in `packages/safe-cex/src/delegatedGridActions.ts`, and
 `full_writes/grid.rs` holds the server's copy to the same shared cases.
@@ -328,6 +328,10 @@ The payload types are in `packages/safe-cex/src/delegatedGridActions.ts`, and
   `id`, `symbol`, `status` and `saved` of its last `activeGrids` row. `saved` is
   `{revision, packed}`, and only the server reads `packed`. **A device keeps the copy
   with the higher `revision` of each grid ID and never lets a lower one overwrite it.**
+  All the copies of one action may unpack to 1 MB together; more refuses the whole action.
+  Send a row with `status: "stopped"` for a grid that ended on this device: the server then
+  refuses an older copy of it, as it does for one that ended there. It forgets both when it
+  restarts.
 - A refusal known at once settles `refused/notSent`, except for `grid:state`. All else
   is `unknown`, and `activeGrids` and the `grid:complete` event say what happened.
 

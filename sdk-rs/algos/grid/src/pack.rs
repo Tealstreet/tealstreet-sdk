@@ -4,10 +4,12 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_with_limit};
 use serde_json::{Value, json};
 
-/// The most a copy may unpack to, so that a client can't have the server fill its memory.
-const UNPACKED_MAX: usize = 2 * 1024 * 1024;
+/// The most that all the copies of one message may unpack to, so that a client can't have the
+/// server fill its memory. The busiest grid the tests build takes about a quarter of it.
+pub const UNPACKED_MAX: usize = 1024 * 1024;
 /// Low: this runs for every change that is published.
 const LEVEL: u8 = 1;
 
@@ -17,13 +19,26 @@ pub fn pack(saved: &Value) -> Value {
     json!({"revision": saved["revision"], "packed": STANDARD.encode(bytes)})
 }
 
-/// `None` for anything [`pack`] did not write.
-pub fn unpack(saved: &Value) -> Option<Value> {
-    let bytes = STANDARD.decode(saved["packed"].as_str()?).ok()?;
-    let text = miniz_oxide::inflate::decompress_to_vec_with_limit(&bytes, UNPACKED_MAX).ok()?;
-    let copy: Value = serde_json::from_slice(&text).ok()?;
+/// The copy is larger than what was left for it.
+#[derive(Debug, PartialEq)]
+pub struct TooLarge;
+
+/// `Ok(None)` for anything [`pack`] did not write. `left` is what the message may still unpack
+/// to, and is lowered by what this copy took.
+pub fn unpack(saved: &Value, left: &mut usize) -> Result<Option<Value>, TooLarge> {
+    let packed = saved["packed"].as_str();
+    let Some(bytes) = packed.and_then(|packed| STANDARD.decode(packed).ok()) else {
+        return Ok(None);
+    };
+    let text = match decompress_to_vec_with_limit(&bytes, *left) {
+        Ok(text) => text,
+        Err(error) if error.status == TINFLStatus::HasMoreOutput => return Err(TooLarge),
+        Err(_) => return Ok(None),
+    };
+    *left -= text.len();
+    let copy = serde_json::from_slice(&text).ok();
     // The device chose this copy by the revision it could read.
-    (copy["revision"] == saved["revision"]).then_some(copy)
+    Ok(copy.filter(|copy: &Value| copy["revision"] == saved["revision"]))
 }
 
 #[cfg(test)]
@@ -35,7 +50,8 @@ mod tests {
         let copy = json!({"revision": 3, "orders": [[1, {"price": 0.1, "filled": 1.0}]]});
         let packed = pack(&copy);
         assert_eq!(packed["revision"], 3);
-        assert_eq!(unpack(&packed), Some(copy.clone()));
+        let read = |saved: &Value| unpack(saved, &mut UNPACKED_MAX.clone());
+        assert_eq!(read(&packed), Ok(Some(copy.clone())));
         for (field, value) in [
             ("revision", json!(4)),
             ("packed", json!("not a copy")),
@@ -43,16 +59,17 @@ mod tests {
         ] {
             let mut changed = packed.clone();
             changed[field] = value;
-            assert_eq!(unpack(&changed), None, "{field}");
+            assert_eq!(read(&changed), Ok(None), "{field}");
         }
-        assert_eq!(unpack(&copy), None);
+        assert_eq!(read(&copy), Ok(None));
     }
 
     #[test]
-    fn a_copy_that_unpacks_to_too_much_is_not_read() {
-        let huge = json!({"revision": 1, "detail": "a".repeat(UNPACKED_MAX)});
-        let packed = pack(&huge);
+    fn copies_share_what_a_message_may_unpack_to() {
+        let packed = pack(&json!({"revision": 1, "detail": "a".repeat(UNPACKED_MAX / 2)}));
         assert!(packed.to_string().len() < 64 * 1024);
-        assert_eq!(unpack(&packed), None);
+        let mut left = UNPACKED_MAX;
+        assert!(unpack(&packed, &mut left).unwrap().is_some());
+        assert_eq!(unpack(&packed, &mut left), Err(TooLarge));
     }
 }

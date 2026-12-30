@@ -5,6 +5,75 @@ fn action_key() -> String {
     format!("{}-{}-7101-8101-010101010101", &hex[..8], &hex[8..])
 }
 
+/// Every typed grid op, as the shared cases have it.
+fn grid_actions() -> Vec<Value> {
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("../tests/data/delegated-full-writes-v1.json")).unwrap();
+    let actions: Vec<Value> = cases
+        .into_iter()
+        .map(|case| case["action"].clone())
+        .filter(|action| {
+            action["op"]
+                .as_str()
+                .is_some_and(|op| op.starts_with("grid:"))
+        })
+        .collect();
+    assert_eq!(actions.len(), safe_cex_algo_grid::factory::GRID_OPS.len());
+    actions
+}
+
+#[tokio::test]
+async fn a_cosigned_session_refuses_every_typed_grid_action() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let account = testing::trading_account(&registry, "A", &init("bybitspot"));
+            let (mut session, mut sent) = joined(registry.clone(), "A", account.clone()).await;
+            assert_eq!(
+                session.order_admission_refusal("synthetic-main", None),
+                Some("wrong_signing_mode")
+            );
+            for grid in grid_actions() {
+                action(&mut session, grid.clone(), 1, false).await;
+                let refused = action_frame(&mut sent, "order.actionOutcome").await;
+                assert_eq!(refused["d"]["outcome"], "refused", "{grid}: {refused}");
+                assert_eq!(refused["d"]["error"]["outcome"], "notSent", "{refused}");
+            }
+            assert!(account.running.jobs().0.is_empty());
+            session.close();
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_delegated_session_hands_every_typed_grid_action_to_the_algos() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let (account, mut inbox) =
+                delegated_account_with_algo_inbox(&registry, "A", "bybit", Tape::default());
+            let (mut session, _sent) = joined(registry.clone(), "A", account.clone()).await;
+            while inbox.try_recv().is_ok() {}
+            for grid in grid_actions() {
+                action(&mut session, grid.clone(), 1, false).await;
+                let Ok(crate::algos::AlgoInput::Op {
+                    op, data, action, ..
+                }) = inbox.try_recv()
+                else {
+                    panic!("{grid} was not handed on");
+                };
+                assert_eq!(op, grid["op"].as_str().unwrap());
+                assert_eq!(serde_json::from_str::<Value>(&data).unwrap(), grid["data"]);
+                assert!(action.is_some(), "{op} went without its receipt");
+            }
+            session.close();
+            drop(inbox);
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn typed_algo_amend_updates_the_existing_job_without_a_new_order() {
     tokio::task::LocalSet::new().run_until(async {

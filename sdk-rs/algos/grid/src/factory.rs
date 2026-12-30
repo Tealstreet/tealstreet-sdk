@@ -2,7 +2,7 @@
 //! [`AlgoFactory`], and the book's effects become engine commands and wire replies.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::rc::Rc;
 
@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 use crate::answer;
 use crate::book::{Effect, GridBook, Key, OnDuration, RESTORE_STOPS_MS, Settings, View, revision};
 use crate::outcome::{CancelOutcome, StopReason};
-use crate::pack::{pack, unpack};
+use crate::pack::{UNPACKED_MAX, pack, unpack};
 use crate::plan::{GridParams, GridPlan, GridSide, PlanContext, Quote, Spacing, Terms, plan};
 
 /// The first eight hex digits of every grid order's client ID ("tsgd"), which an attached
@@ -31,6 +31,8 @@ pub const CANCEL_ANSWER_MS: u64 = 8_000;
 pub const ANSWER_MS: u64 = safe_cex_engine::DEFAULT_COMMAND_WAIT_MS as u64 + 10_000;
 /// How often a shutdown looks whether its cancels are answered.
 const SETTLE_POLL_MS: u64 = 25;
+/// How many ended grids are remembered. A client can name any ID, so there is a limit.
+const ENDED_KEPT: usize = 1_000;
 /// The only venue whose attached stops are proven (contract, section 12).
 const VENUE: &str = "hyperliquid";
 
@@ -79,6 +81,9 @@ struct Inner {
     closing: Cell<bool>,
     /// Newer copies of grids that run here, until those know what became of their levels.
     newer: RefCell<Vec<Newer>>,
+    /// The IDs of grids that ended, here or on another device, so that an older copy can't bring
+    /// one back. The oldest go first. Lost when the server restarts.
+    ended: RefCell<VecDeque<String>>,
     epochs: Cell<u64>,
 }
 
@@ -211,12 +216,27 @@ pub fn plan_json(plan: &GridPlan) -> Value {
     })
 }
 
-/// [`GridPlan::same_orders`] for a plan that came back over the wire.
+/// [`GridPlan::same_orders`] for a plan that came back over the wire. It is read into numbers
+/// first: JavaScript sends our `800.0` back as `800`, and as JSON values those differ.
 fn confirmed(ours: &GridPlan, theirs: &Value) -> bool {
-    let ours = plan_json(ours);
-    ["levels", "levelSize", "stopPrice"]
-        .iter()
-        .all(|field| ours[*field] == theirs[*field])
+    #[derive(Deserialize)]
+    struct Level {
+        open: f64,
+        close: f64,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Theirs {
+        levels: Vec<Level>,
+        level_size: f64,
+        stop_price: f64,
+    }
+    Theirs::deserialize(theirs).is_ok_and(|theirs| {
+        let levels = theirs.levels.iter().map(|level| (level.open, level.close));
+        levels.eq(ours.levels.iter().map(|level| (level.open, level.close)))
+            && theirs.level_size == ours.level_size
+            && theirs.stop_price == ours.stop_price
+    })
 }
 
 impl GridFactory {
@@ -233,6 +253,7 @@ impl GridFactory {
             minted: Cell::new(0),
             closing: Cell::new(false),
             newer: RefCell::default(),
+            ended: RefCell::default(),
             epochs: Cell::new(0),
         }))
     }
@@ -379,9 +400,12 @@ impl AlgoFactory for GridFactory {
             "grid:plan" => inner.ask(parse(op, data)?),
             "grid:state" => {
                 let mut rows: Vec<Restore> = parse(op, data)?;
+                let mut left = UNPACKED_MAX;
                 for row in &mut rows {
                     // One that can't be read is refused by itself, as [`GridBook::restore`] says.
-                    row.saved = unpack(&row.saved).unwrap_or_default();
+                    row.saved = unpack(&row.saved, &mut left)
+                        .map_err(|_| "Your saved grids are too large to restore together. Restore them one at a time")?
+                        .unwrap_or_default();
                 }
                 inner.restore(rows)
             }
@@ -491,10 +515,18 @@ impl Inner {
                 }
                 continue;
             }
-            if row.status == "stopped" || self.find(&row.id).is_ok() {
+            if row.status == "stopped" {
+                self.remember_ended(&row.id);
+                continue;
+            }
+            if self.find(&row.id).is_ok() {
                 continue;
             }
             let symbol = row.symbol.clone();
+            if self.ended.borrow().contains(&row.id) {
+                refused.push(format!("{symbol}: This grid has already ended"));
+                continue;
+            }
             if let Err(error) = self.restore_one(row) {
                 refused.push(format!("{symbol}: {error}"));
             }
@@ -510,6 +542,16 @@ impl Inner {
             "Some grids couldn’t be restored, and their orders may still be open. Check your open orders. {}",
             refused.join(". ")
         ))
+    }
+
+    fn remember_ended(&self, id: &str) {
+        let mut ended = self.ended.borrow_mut();
+        if !ended.iter().any(|it| it == id) {
+            ended.push_back(id.to_owned());
+        }
+        if ended.len() > ENDED_KEPT {
+            ended.pop_front();
+        }
     }
 
     /// Puts each newer copy in the place of the grid taken up from an older one, so that what
@@ -683,6 +725,9 @@ impl Inner {
             if grid.symbol == symbol {
                 return Err(format!("A grid is already running on {symbol}"));
             }
+        }
+        if self.ended.borrow().contains(&start.id) {
+            return Err("This grid has already ended. Start a new one".into());
         }
         self.orders_known()?;
         if let Some(orders) = self.unknown_orders(&symbol, None) {
@@ -913,6 +958,7 @@ impl Inner {
         }
         self.grids.borrow_mut().retain(|grid| !grid.is_stopped());
         for state in stopped {
+            self.remember_ended(state["id"].as_str().unwrap_or_default());
             self.cx.port.emit("grid:complete", state.to_string());
         }
     }

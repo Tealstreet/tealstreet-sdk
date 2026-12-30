@@ -798,6 +798,22 @@ fn the_operator_switch_refuses_a_start_before_anything_else() {
     );
 }
 
+#[test]
+fn the_operator_switch_refuses_a_restore_and_never_a_stop() {
+    for op in safe_cex_algo_grid::factory::GRID_OPS {
+        assert_eq!(op_refusal(op, true, true), None, "{op}");
+        assert_eq!(
+            op_refusal(op, true, false).is_some(),
+            *op == "grid:state",
+            "{op}"
+        );
+        for starts in [false, true] {
+            let refused = op_refusal(op, false, starts);
+            assert_eq!(refused.is_none(), *op == "grid:stop", "{op}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_disposal_cancels_the_levels_and_leaves_a_paused_grid_to_restore() {
     run(async {

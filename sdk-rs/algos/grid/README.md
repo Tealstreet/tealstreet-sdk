@@ -179,6 +179,11 @@ them, or if the grid ends first, the trader is told.
 with a lower one overwrite it.** While an older copy waits or is refused, its frames go to every
 device, the one with the newer copy too. No client saves copies yet; the one that will must do this.
 
+**An ended grid does not come back** (`Inner::ended`). The factory remembers the last 1,000 grids
+that ended here or that a device says were stopped, and refuses a copy or a start with that ID. A
+server restart, or a move to another server, forgets them: until something durable remembers them,
+an older copy can still bring back a grid that was stopped before that.
+
 A stop or a shutdown in the first 30 seconds of a restore also waits for the stops of part fills
 before it cancels a level, so a shutdown can end with levels still resting.
 
