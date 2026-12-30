@@ -96,6 +96,7 @@ fn router_with_access(app: Arc<App>, access: Arc<crate::access::Verifier>) -> Ro
         limiter: crate::access::Limiter::default(),
         idle_release_ttl: app.config.idle_release_ttl,
         heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
+        idle_limiter: crate::access::Limiter::idle_asks(),
     });
     let weak = Arc::downgrade(&app.registry);
     tokio::spawn(async move {
@@ -109,7 +110,20 @@ fn router_with_access(app: Arc<App>, access: Arc<crate::access::Verifier>) -> Ro
             registry.router_lease_counts();
         }
     });
-    routes(app, proof)
+    let box_lease = (app.config.box_lease == crate::box_lease::Mode::Shadow).then(|| {
+        crate::box_lease::routes(
+            Arc::new(crate::box_lease::BoxLease::new(
+                app.registry.router_leases.box_id().map(str::to_owned),
+            )),
+            &app.registry,
+            proof.verifier.clone(),
+        )
+    });
+    let served = routes(app, proof);
+    match box_lease {
+        Some(box_lease) => served.merge(box_lease),
+        None => served,
+    }
 }
 
 fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
@@ -326,12 +340,24 @@ struct Proof {
     verifier: Arc<crate::access::Verifier>,
     limiter: crate::access::Limiter,
     heartbeat_limiter: crate::access::Limiter,
+    /// `return-home` asks: the router sends one for each idle user, so they must not use up
+    /// the budget of proofs a connecting user waits for.
+    idle_limiter: crate::access::Limiter,
     idle_release_ttl: Duration,
 }
 
 impl Proof {
     async fn authorize(&self, headers: &HeaderMap, peer: SocketAddr) -> Result<(), StatusCode> {
-        if !self.limiter.allow(peer.ip()) {
+        self.authorize_within(&self.limiter, headers, peer).await
+    }
+
+    async fn authorize_within(
+        &self,
+        limiter: &crate::access::Limiter,
+        headers: &HeaderMap,
+        peer: SocketAddr,
+    ) -> Result<(), StatusCode> {
+        if !limiter.allow(peer.ip()) {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
         self.access(headers).await
@@ -386,10 +412,16 @@ async fn user_idle_release(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(status) = proof.authorize(&headers, peer).await {
+    // Read first only to pick the budget; nothing is answered from it before the identity check.
+    let request = idle_request(&body);
+    let limiter = match &request {
+        Ok(request) if request.purpose == IdleReleasePurpose::ReturnHome => &proof.idle_limiter,
+        _ => &proof.limiter,
+    };
+    if let Err(status) = proof.authorize_within(limiter, &headers, peer).await {
         return status.into_response();
     }
-    let request = match idle_request(&body) {
+    let request = match request {
         Ok(request) => request,
         Err(status) => return status.into_response(),
     };
@@ -1462,6 +1494,7 @@ mod tests {
                 account_flush: Duration::from_millis(60),
                 access: None,
                 router_lease: Default::default(),
+                box_lease: Default::default(),
                 idle_release_ttl: Duration::from_millis(
                     crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
                 ),
@@ -1782,6 +1815,7 @@ mod tests {
                         account_flush: Duration::from_millis(60),
                         access: None,
                         router_lease: Default::default(),
+                        box_lease: Default::default(),
                         idle_release_ttl: Duration::from_millis(
                             crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
                         ),
@@ -1905,6 +1939,7 @@ mod tests {
                     verifier: Arc::new(crate::access::tests::verifier().await),
                     limiter: crate::access::Limiter::default(),
                     heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
+                    idle_limiter: crate::access::Limiter::idle_asks(),
                     idle_release_ttl: Duration::from_millis(
                         crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
                     ),
@@ -2117,6 +2152,7 @@ mod tests {
             verifier: Arc::new(crate::access::tests::verifier().await),
             limiter: crate::access::Limiter::default(),
             heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
+            idle_limiter: crate::access::Limiter::idle_asks(),
             idle_release_ttl: Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS),
         })
     }
@@ -2322,6 +2358,7 @@ mod tests {
             verifier: Arc::new(crate::access::tests::verifier().await),
             limiter: crate::access::Limiter::default(),
             heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
+            idle_limiter: crate::access::Limiter::idle_asks(),
             idle_release_ttl: Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS),
         });
         let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
@@ -2420,6 +2457,7 @@ mod tests {
                 access: None,
                 idle_release_ttl: ttl,
                 router_lease: Default::default(),
+                box_lease: Default::default(),
             },
             started: Instant::now(),
             public_per_ip: Mutex::default(),
@@ -2431,6 +2469,7 @@ mod tests {
             limiter: crate::access::Limiter::default(),
             idle_release_ttl: ttl,
             heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
+            idle_limiter: crate::access::Limiter::idle_asks(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -2529,6 +2568,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_asks_and_connect_proofs_never_use_each_others_budget() {
+        let token = crate::access::tests::token(json!({}), "test");
+        let ask = json!({"userId":"u","requestId":"12345678-1234-4234-8234-123456789abc",
+            "purpose":"return-home"});
+        let recovery = json!({"userId":"r","requestId":"12345678-1234-4234-8234-123456789abd"});
+        let paths = [
+            ("/proof/user-idle-release", ask),
+            ("/proof/user-idle-release", recovery),
+        ];
+        for used_up in [0, 1] {
+            let registry = crate::accounts::tests::registry();
+            let (_app, address, server) = serve_fixture(registry).await;
+            let client = reqwest::Client::new();
+            let call = |index: usize| {
+                let (path, body) = &paths[index];
+                client
+                    .post(format!("http://{address}{path}"))
+                    .header("Cf-Access-Jwt-Assertion", &token)
+                    .body(body.to_string())
+                    .send()
+            };
+            let mut limited = false;
+            for _ in 0..2_000 {
+                limited = call(used_up).await.unwrap().status() == StatusCode::TOO_MANY_REQUESTS;
+                if limited {
+                    break;
+                }
+            }
+            assert!(limited);
+            assert_eq!(call(1 - used_up).await.unwrap().status(), StatusCode::OK);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn without_the_shadow_there_are_no_box_lease_routes() {
+        let (app, _, server) = serve_fixture(crate::accounts::tests::registry()).await;
+        server.abort();
+        let access = Arc::new(crate::access::tests::verifier().await);
+        let router = router_with_access(app, access);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        for path in [
+            "/lease/box-renewal",
+            "/lease/user-placement",
+            "/admin/box-lease/summary",
+        ] {
+            let response = reqwest::Client::new()
+                .post(format!("http://{address}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn idle_release_uses_real_access_proofs_and_socket_admission_and_admin_cancel() {
         let registry = crate::accounts::tests::registry();
         let ttl = Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS);
@@ -2562,8 +2667,9 @@ mod tests {
         );
         let original: serde_json::Value =
             serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
-        assert_eq!(original.as_object().unwrap().len(), 5);
+        assert_eq!(original.as_object().unwrap().len(), 6);
         assert_eq!(original["released"], true);
+        assert_eq!(original["bootId"], registry.router_leases.boot_id());
         assert_eq!(
             original["expiresAt"].as_u64().unwrap() - original["checkedAt"].as_u64().unwrap(),
             20_000
@@ -2706,6 +2812,7 @@ mod tests {
             verifier: Arc::new(crate::access::tests::verifier().await),
             limiter: crate::access::Limiter::default(),
             heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
+            idle_limiter: crate::access::Limiter::idle_asks(),
             idle_release_ttl: Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS),
         });
         let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
@@ -2836,7 +2943,7 @@ mod tests {
                     resume_grace: Duration::from_secs(60),
                     account_flush: Duration::from_millis(60),
                     access: None,
-        router_lease: Default::default(),
+        router_lease: Default::default(), box_lease: Default::default(),
                     idle_release_ttl: Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS),
                 };
                 let app = Arc::new(App {

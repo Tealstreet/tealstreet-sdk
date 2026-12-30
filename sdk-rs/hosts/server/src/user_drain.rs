@@ -709,7 +709,8 @@ impl Users {
 
 fn idle_proof(user: &str, drain: &Drain, idle: &IdleRelease) -> Value {
     json!({"userTag":crate::accounts::user_tag(user),"drainId":drain.id,
-        "released":true,"checkedAt":idle.checked_at,"expiresAt":idle.expires_at})
+        "released":true,"checkedAt":idle.checked_at,"expiresAt":idle.expires_at,
+        "bootId":crate::state::boot_id()})
 }
 
 fn idle_refusal(state: &Activity) -> Option<&'static str> {
@@ -802,7 +803,9 @@ mod tests {
         let users = Users::default();
         let before = crate::accounts::now_ms();
         let proof = users.idle_release("u", REQUEST, TTL).unwrap();
-        assert_eq!(proof.as_object().unwrap().len(), 5);
+        // Six since `bootId` joined the proof, so the router can tell which process gave it.
+        assert_eq!(proof.as_object().unwrap().len(), 6);
+        assert_eq!(proof["bootId"], crate::state::boot_id());
         assert_eq!(proof["userTag"], crate::accounts::user_tag("u"));
         assert_eq!(proof["released"], true);
         assert!(proof["checkedAt"].as_u64().unwrap() >= before);
@@ -915,6 +918,7 @@ mod tests {
                 account_flush: Duration::from_millis(60),
                 access: None,
                 router_lease: Default::default(),
+                box_lease: Default::default(),
                 idle_release_ttl: TTL,
             },
             started: std::time::Instant::now(),
