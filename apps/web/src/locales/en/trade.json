@@ -671,6 +671,7 @@
     "cancel-held-anyway": "Cancel anyway",
     "cancel-held-anyway-hint": "The filled part will have no stop.",
     "cancel-held-anyway-done": "Order cancelled. The filled part has no stop.",
+    "earlier-order-unconfirmed-after-reload": "An earlier order from before the page reloaded isn't confirmed yet. New orders on this coin may have to wait up to {{minutes}} minutes. Check your open orders before trying again.",
     "cancel-held-entry-part-filled": "Order {{id}} was not cancelled: part of its entry had already filled, so it was kept.",
     "stop-waits-for-fill": "Waiting for full fill",
     "stop-waits-for-fill-hint": "This stop starts only once its order has filled completely. If you cancel before that, the filled part first gets a stop of its own.",

@@ -751,3 +751,62 @@ fn a_symbol_taken_over_twice_ends_with_the_later_order() {
     engine.apply_frame(ENDS, &frame, false).unwrap();
     assert!(!fenced(&engine, "BTCUSDT"));
 }
+
+/// A saved time past the hold's own end is wrong: nothing waits for it, a later fence neither.
+#[test]
+fn a_hold_taken_over_waits_no_longer_than_its_own_limit() {
+    for symbol in ["", "BTCUSDT"] {
+        let mut engine = page();
+        take_over(&mut engine, symbol, ENDS + 3_600_000.);
+        fence(&mut engine, Some(&["ETHUSDT"]));
+        let read = source(ENDS, Some(true), &[Read::Account(MARKED)]);
+        engine.apply_frame(ENDS, &read, true).unwrap();
+        assert!(!fenced(&engine, "BTCUSDT"));
+        assert!(fenced(&engine, "ETHUSDT"));
+        let at = ENDS + crate::frame_fed::FENCE_GRACE_MS;
+        let later = source(at, None, &[Read::Account(at)]);
+        engine.apply_frame(at, &later, false).unwrap();
+        assert!(!fenced(&engine, "ETHUSDT"));
+    }
+}
+
+/// The app matches this sentence whole to translate it.
+#[test]
+fn an_order_refused_for_one_from_before_a_reload_says_how_long_it_can_wait() {
+    let told = |engine: &mut Engine<Page>, at: f64| {
+        engine.drain_actions().for_each(drop);
+        let order = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":1}"#;
+        let place = Command::PlaceOrders {
+            command: 7,
+            orders: vec![serde_json::from_str(order).unwrap()],
+        };
+        engine.handle_command(at, place, None).unwrap();
+        let mut errors = engine.drain_actions().filter_map(|action| match action {
+            crate::Action::Notice(crate::Notice::CommandFailed { error, .. }) => Some(error),
+            _ => None,
+        });
+        let error = errors.next().expect("refused");
+        assert_eq!(error.outcome, Some(crate::Outcome::NotSent));
+        assert_eq!(error.cause_code, Some(crate::ErrorCause::OrderFenced));
+        error.message
+    };
+    let waits = |time: &str| {
+        format!(
+            "An earlier order from before the page reloaded isn't confirmed yet. New orders on this coin may have to wait up to {time}. Check your open orders before trying again."
+        )
+    };
+    let own = "An earlier order hasn’t been confirmed. Check your open orders before placing or editing orders.";
+    for symbol in ["", "BTCUSDT"] {
+        let mut engine = page();
+        engine.store.set_loaded(|loaded| loaded.markets = true);
+        engine.io.core.order_locks = crate::order_locks::OrderLocks::fencing_placements(true);
+        take_over(&mut engine, symbol, MARKED);
+        assert_eq!(told(&mut engine, MARKED), waits("10 minutes"));
+        assert_eq!(told(&mut engine, ENDS - 60_001.), waits("2 minutes"));
+        assert_eq!(told(&mut engine, ENDS - 60_000.), waits("1 minute"));
+        assert_eq!(told(&mut engine, ENDS - 1.), waits("1 minute"));
+        // This engine's own unanswered order has no such limit.
+        fence(&mut engine, Some(&["BTCUSDT"]));
+        assert_eq!(told(&mut engine, ENDS - 1.), own);
+    }
+}

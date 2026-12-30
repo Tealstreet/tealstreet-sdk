@@ -258,6 +258,21 @@ impl OrderLocks {
                 || scope.symbols.iter().any(|symbol| self.uncertain(symbol)))
     }
 
+    /// Each fence, with its epoch, that a placement or amend waits for.
+    pub fn refusing<'a>(
+        &'a self,
+        command: &Command,
+        store: &Store,
+    ) -> impl Iterator<Item = (&'a str, u64)> {
+        let scope = scope_of(command, store).map(|(_, scope)| scope);
+        self.uncertain.iter().filter_map(move |(symbol, mark)| {
+            let named = scope.as_ref().is_some_and(|scope| {
+                scope.unknown_symbol || symbol.is_empty() || scope.symbols.contains(symbol)
+            });
+            (mark.blocks && named).then_some((symbol.as_str(), mark.epoch))
+        })
+    }
+
     fn mark(&mut self, command: CommandId, scope: &Scope) {
         if self.fence_placements && mutates(scope) {
             let symbols = (!scope.unknown_symbol).then(|| scope.symbols.clone());

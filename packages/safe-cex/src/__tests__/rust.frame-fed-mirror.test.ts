@@ -2367,7 +2367,7 @@ describe('unanswered orders kept for the next page engine', () => {
   const wallet = { accountId: undefined, vault: '0xAa' };
 
   it.each([
-    ['without an id, after a reload', { accountId: undefined }, { accountId: undefined }],
+    ['without an id, replaced in the same page', { accountId: undefined }, { accountId: undefined }],
     ['without an id, with a new key', { accountId: undefined }, { accountId: undefined, key: 'new-key' }],
     ['known by its wallet, with a new key', wallet, { ...wallet, key: 'new-key' }],
     ['that got its id', { accountId: undefined }, { accountId: 'acct-1' }],
@@ -2412,6 +2412,15 @@ describe('unanswered orders kept for the next page engine', () => {
     await open(next, { ...wallet, accountId: 'acct-1' });
     expect(next.taken).toEqual(['BTCUSDT']);
     expect(entries().map(([key]) => key.split('\n')[1])).toEqual(['bybit:id:acct-1']);
+  });
+
+  it('an account without an id or wallet stores nothing, so a page reload starts without a hold', async () => {
+    await openWithLostOrder('BTCUSDT', { accountId: undefined });
+    expect(entries()).toEqual([]);
+    tab.endPages();
+    const next = fakeEngine();
+    await open(next, { accountId: undefined });
+    expect(next.taken).toEqual([]);
   });
 
   it('another account holds nothing', async () => {

@@ -145,6 +145,7 @@ describe('CrossTradeManager._safePlaceOrder', () => {
   it.each([
     'Placement outcome is uncertain; reconcile before placing or amending',
     'An earlier order hasn’t been confirmed. Check your open orders before placing or editing orders.',
+    "An earlier order from before the page reloaded isn't confirmed yet. New orders on this coin may have to wait up to 9 minutes. Check your open orders before trying again.",
   ])('holds a symbol for 15 s, doubling to 5 min, until a placement lands: %s', async (message) => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));

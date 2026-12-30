@@ -1085,7 +1085,8 @@ the write's own wait), written before an order leaves, and nothing is refused wh
 holds a Web Lock named as its entry, and another removes that entry only once it gets the lock. Entries are named
 by `ExchangeOptions.accountId` (a saved account's `syncId`), else by exchange and public wallet address, never the API key; without
 either nothing is stored. A carried hold lifts on a read sent after the write's own wait, or ends 10 minutes
-after the send. The source's engine (`refreshOrders`) bounds the reads. A plain Unknown
+after the send. An order such a hold refuses gets a sentence of its own with the minutes left until then, which the web app
+matches whole and translates (`reloadHeldOrderNotice.ts` there): change both together. The source's engine (`refreshOrders`) bounds the reads. A plain Unknown
 cancel has no placement fence: for a source-refreshing venue,
 `orders.refresh { symbols }` asks the source once without disturbing that
 placement-hold timer. It preserves the cancel's Unknown error, never replays,
