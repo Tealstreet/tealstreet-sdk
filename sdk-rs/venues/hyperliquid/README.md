@@ -64,7 +64,8 @@ of such a stop, and cancels. Before, every coin waited up to 20 s for one lost a
 - In the same coin only a new stop, target or close passes, and only for a position the store shows;
   a close no larger than that position. More could only come from the unanswered write.
 - It waits behind an order of the same kind on the same side, whose unknown outcome could make it a
-  second copy, and behind a cancel that is placing a separate stop. A cancel, an amend or a stop move
+  second copy, and behind a cancel that is placing a separate stop. A grid's stop does not wait for a
+  like one: the grid sends a second only on purpose, once the first has gone unanswered too long. A cancel, an amend or a stop move
   never passes in its own coin, so a new stop still goes before the old one's cancel.
 - An order that could open waits until nothing is unanswered. What counts is the reduce-only flag that
   is sent (`sent_reduce_only`, the function `wires()` uses), so a stop without it waits. An order with

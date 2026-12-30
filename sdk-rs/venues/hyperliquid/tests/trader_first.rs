@@ -326,6 +326,25 @@ fn a_lost_answer_does_not_hold_up_a_grids_stops() {
     assert_eq!(run.writes[1].0, 3000.);
 }
 
+/// A grid sends a second stop only on purpose, once the first has gone unanswered too long. It then
+/// leaves at once, while the trader's own like stop still waits: that one could be a second copy.
+#[test]
+fn a_grids_second_stop_passes_its_first_without_an_answer() {
+    let mut run = Run::new(100.);
+    run.lost = Some(0);
+    run.grid_stops_from("BTC", 0, 1);
+    run.later(3_000.);
+    run.place(TRADER, stop("BTC", 1.));
+    run.grid_stops_from("BTC", 1, 1);
+    run.later(1_100.);
+    assert_eq!(run.writes.len(), 2);
+    let second = run.action(1);
+    assert_eq!(second["orders"].as_array().unwrap().len(), 1);
+    assert_eq!(second["orders"][0]["c"], grid_id(1));
+    let done: Vec<u32> = run.results.iter().map(|(command, _)| *command).collect();
+    assert_eq!(done, [101], "only the second is answered");
+}
+
 /// With four trades out and none answered nothing more may leave. So a grid stops at three, and
 /// the trader's action takes the fourth place, in a coin nothing under way is about.
 #[test]

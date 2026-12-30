@@ -3,6 +3,7 @@
 //! goes out beside it. Whatever arrives for a job first brings that job back to the active place.
 use super::*;
 use safe_cex_engine::Store;
+use safe_cex_engine::client_order_id::GRID_MARKER;
 
 /// Jobs under way at once: one ordinary and three that passed it. With the setting slot that is
 /// five writes, one short of the six connections a browser opens to one host.
@@ -174,8 +175,16 @@ impl Job {
                 .chain(cancelled)
                 .any(|order| order.id == id || order.client_order_id.as_deref() == Some(id))
     }
-    /// Whether it placed, or still will, an order of this kind on this side of the market.
+    /// Whether it placed, or still will, an order this could be a second copy of: one of this kind
+    /// on this side of the market. A grid's stop is never such a copy. The grid sends a second one
+    /// only on purpose, when the first has no answer and one too many does less harm than none
+    /// (lead, 2026-12-30).
     fn places_like(&self, order: &PlaceOrderOpts) -> bool {
+        let marked = |id: &str| id.starts_with(GRID_MARKER);
+        if order.kind == OrderType::StopLoss && order.client_order_id.as_deref().is_some_and(marked)
+        {
+            return false;
+        }
         let (placed, _) = self.written();
         self.orders().any(|own| {
             own.symbol == order.symbol && own.side == order.side && own.kind == order.kind
