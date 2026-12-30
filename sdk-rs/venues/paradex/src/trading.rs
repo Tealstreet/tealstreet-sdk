@@ -714,7 +714,6 @@ fn local_refusal(cx: &mut Cx<'_, Pending>, operation: HttpOperation, error: Venu
 }
 
 impl Trading {
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn request_command(&self, request: &Request) -> Option<CommandId> {
         self.jobs.get(&request.job).map(|job| job.command)
     }
