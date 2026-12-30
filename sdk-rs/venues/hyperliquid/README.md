@@ -76,6 +76,28 @@ of such a stop, and cancels. Before, every coin waited up to 20 s for one lost a
 - Hyperliquid's 334 ms gap between writes still holds. One that would only wait for that gap stays
   queued until it is over, so closes asked for together still share one action.
 
+**The trader's own actions go ahead of a grid's waiting writes** (`trading/trader_first.rs`). A grid
+can queue dozens at once, and a manual cancel or stop in its coin left only after all of them.
+- A grid's write is a placement whose client IDs all carry `GRID_MARKER`, or a cancel sent with
+  `own_orders` that names only such orders. Everything else counts as the trader's: the app, scripts,
+  the other algos, and the trader's own cancel of a grid's order.
+- A trader's action is queued ahead of every grid write that has not left. That equals having asked a
+  moment earlier. The trader's own actions keep their order.
+- A grid's write stays queued until the 334 ms gap is over, so what is asked for in between still goes
+  first. An action therefore takes the next write; if it may not pass one under way in its coin, it
+  waits for that answer too, but not for another grid write.
+- To keep it so, a grid's writes also hold back while a trader's action only waits for an answer, up
+  to `TURN_MS` after the last write. After that the answer is taken as lost and a grid's stops go on.
+- A grid's stop for something no stop covers yet (its client ID starts with `GRID_FIRST_STOP`) lets the
+  trader's actions go first for `STOP_WAIT_MS`, so a script that never stops sending cannot hold it up.
+  It then takes the next write, even past what the trader asked for in the same coin, and the trader's
+  actions take the one after it. Everything else of a grid's keeps waiting.
+- A trader's cancel of exactly the orders a grid is already cancelling sends nothing: it gets that
+  cancel's answer (`Venue::share_cancel`), and if that still waits it now goes as the trader's own.
+- A grid uses at most three of the four places under way, but for such a stop once it is due.
+- A cancel that first gives a filled part its own stop still reads before it cancels, and the grid's
+  writes in that coin wait for it.
+
 One job is active; the others wait in `Trading::beside` with their own timers and reads. Every
 callback (answer, failure, read, timer, ready, retirement) first brings its own job back to the active
 place (`bring_job`, `bring_amend`, `bring_timer`). A new callback that uses the active job must too.
@@ -160,8 +182,10 @@ Hosts add the venue and account identifiers.
 TS placed a PlaceOrders command's rows one signed `order` action at a time, so a
 burst of N orders took N paced round trips. Now consecutive plain limit/market rows
 on one DEX (core perps, spot, or one HIP-3 DEX) share one `na` action of at most 40
-rows, the most that still costs one request of weight. Any row with an attached leg
-or a trigger keeps an action of its own, as before, so `normalTpsl` and
+rows (up to 39 cost one request of weight, 40 cost two). Reduce-only stops of their own
+size share one the same way, with each other only. Any row with an attached leg, and any
+other trigger (a target, a stop for the whole position, a stop without the reduce-only flag),
+keeps an action of its own, as before, so `normalTpsl` and
 `positionTpsl` grouping never contains another command's or row's order.
 
 Each status row settles its own order, in caller order: a refused row is NotSent
@@ -182,12 +206,17 @@ rows, so its outcome comes from those rows alone; nothing infers attribution
 
 - Nothing waits for later arrivals. A lone order, or one whose queue is empty, goes
   exactly as before. Only commands already parked behind the write join it.
-- A command joins only if its whole job is plain orders on the founder's DEX, each
+- A command joins only if its whole job is of the founder's class (`batch_class`): plain
+  orders, or reduce-only stops of their own size, on the founder's DEX, each
   building one `na` row, and the action stays within 40 rows. Amends, protective
-  edits, brackets and triggers never join. A job with a client ID that is held by
+  edits, brackets and other triggers never join. A job with a client ID that is held by
   then never joins either, since that ID refuses the whole action (TEAL-48); it
   goes alone and only it is refused. The first job that does not qualify ends the
-  batch, so queue order holds.
+  batch, so queue order holds. Stops are the exception: they already leave before an order in
+  another coin, so they join past one too. **Since 2026-12-30 that also holds while another write has
+  no answer yet, for every account, with or without a grid:** a stop then joins past queued orders that
+  must wait for that answer. Before, the first of those ended the batch, and the stops behind it left
+  one at a time. A stop still never joins past a job about its own coin that could go now.
 - A follower's caller deadline must not be earlier than the founder's, because the
   founder's deadline gates the shared release. Once adopted, the engine completes
   it, and the venue clears its own intent timer.
@@ -202,6 +231,21 @@ rows, so its outcome comes from those rows alone; nothing infers attribution
 25 single-order commands took 25 writes and +10.0 s to the last result before this
 change, and take 2 writes and +0.8 s after it. The first command still lands at
 +0.4 s.
+
+Stops share since 2026-12-30 because like stops of one coin never pass each other
+(`trading/beside.rs`): the 50 stops of a grid whose levels all fill at once took 50 writes,
+and the last left after 16 s. It now leaves in the third write, after 0.7 s. That Hyperliquid
+takes several stops in one action is proven live (2026-12-30): each gets an answer of its own, in the
+order sent, and a refused one leaves the others standing.
+
+A request Hyperliquid cannot read (HTTP 422) is refused whole, and so is every row in it.
+
+A row's answer names its client ID. When one names another order than the one sent in its place,
+nothing says which answer belongs to which order, so every row is Unknown (`answers_match`).
+
+**A stop or take profit whose size rounds to 0 is refused** (`small_stop::no_size`), when the command
+arrives and again as its row is built. Hyperliquid takes a size of 0 as the whole position. Only an
+order that asks for no size at all is sent that way.
 
 ## Order stream protection evidence
 

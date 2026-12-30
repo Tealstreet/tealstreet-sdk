@@ -3036,10 +3036,14 @@ impl GridBook {
     }
 
     fn send(&mut self, role: Role, price: f64, amount: f64, view: &View<'_>) -> Key {
-        let client_id = (view.mint)();
         let (opening, reducing) = self.sides();
         let open = matches!(role, Role::Open(_));
         let stop = role == Role::Stop;
+        let mut client_id = (view.mint)();
+        if stop && self.bare_of(false) != Some(0.0) {
+            // What it is for has no stop yet, so the venue lets it wait for less long.
+            client_id = safe_cex_engine::client_order_id::first_stop_id(&client_id);
+        }
         // A stop worth less than the minimum can be accepted and then refused when it fires,
         // so only one for the whole position is sure to work (contract, section 12).
         let whole = stop && self.too_small(amount);

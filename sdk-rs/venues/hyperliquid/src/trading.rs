@@ -12,6 +12,7 @@ mod setting_slot;
 mod small_order;
 pub(crate) mod small_stop;
 mod stop_move;
+mod trader_first;
 mod unknown_telemetry;
 mod write_plan;
 
@@ -116,7 +117,12 @@ pub struct Trading {
     beside: Vec<beside::Beside>,
     /// When the last write was handed over, and the end of the gap after it.
     sent_at: f64,
-    beside_timer: Option<TimerId>,
+    /// When the queue is looked at again, and the time that is due.
+    beside_timer: Option<(TimerId, f64)>,
+    /// The time at the last look at the queue, for where a job ends without one.
+    looked_at: f64,
+    /// A grid's stop went ahead of the trader's waiting actions, and none of those left since.
+    stop_had_turn: bool,
     /// A sent leverage or margin change waiting for its answer.
     setting: Option<setting_slot::SentSetting>,
     /// The market of a change that ended unconfirmed, until the orders held for it are refused.
@@ -215,8 +221,14 @@ struct Job {
     cover: Option<Box<cover::Cover>>,
     /// A plain limit amend's fill evidence (TEAL-1185); triggers and placements have none.
     fills: Option<Box<partial_fill::Fills>>,
-    /// Queued plain placements sharing this job's one order action.
+    /// Queued placements sharing this job's one order action.
     batch: Option<custody::Batch>,
+    /// A grid's own write: the trader's own go first (`trading/trader_first.rs`).
+    grid: bool,
+    /// When it was asked for.
+    asked_at: f64,
+    /// A grid's cancel that the trader asked for as well, so its answer is for both.
+    shared_cancel: bool,
     /// The command's success answer when it is not the placed order IDs. Only the
     /// background referral write sets it, and its failure reports no Unknown outcome.
     result: Option<&'static str>,
@@ -413,9 +425,11 @@ const BUILDER_UNCONFIRMED: &str =
     "the builder fee approval is not confirmed; approve the builder fee, then retry";
 /// Hyperliquid refuses an order worth less than this.
 pub(crate) const MIN_ORDER_VALUE: f64 = 10.0;
-/// Batched order actions weigh `1 + floor(n / 40)`, so 40 orders still cost one request.
+/// Batched order actions weigh `1 + floor(n / 40)`: up to 39 orders cost one request, 40 cost two.
 /// https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits
 const MAX_BATCH: usize = 40;
+/// Set in the class of orders that share an action (`batch_class`) when they are stops.
+const STOPS: u32 = 2;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OrderReply {
     Rows,
@@ -600,6 +614,9 @@ enum Status {
 #[derive(Deserialize)]
 struct Oid {
     oid: u64,
+    /// The order's client ID, on every row that has one (live 2026-12-30).
+    #[serde(default)]
+    cloid: Option<String>,
     /// The filled size, on a `filled` row only.
     #[serde(default, rename = "totalSz")]
     total_size: Option<String>,
@@ -646,6 +663,7 @@ impl Hyperliquid {
         let mut replacing_order = None;
         let mut amend_size = None;
         let mut cover = None;
+        let grid = trader_first::from_grid(cx.store, &command);
         let (command, steps) = match command {
             Command::PlaceOrders {
                 command,
@@ -683,6 +701,11 @@ impl Hyperliquid {
                 {
                     let refusal = not_sent(small.refusal("nothing was sent"));
                     cx.refuse_command(Operation::Mutation, refusal.kind(ErrorKind::InvalidInput));
+                    return;
+                }
+                if let Some(reason) = orders.iter().find_map(|o| small_stop::no_size(cx.store, o)) {
+                    let refusal = not_sent(reason).kind(ErrorKind::InvalidInput);
+                    cx.refuse_command(Operation::Mutation, refusal);
                     return;
                 }
                 (command, self.place_steps(orders))
@@ -1004,6 +1027,9 @@ impl Hyperliquid {
                 cover,
                 fills,
                 batch: None,
+                grid,
+                asked_at: cx.now,
+                shared_cancel: false,
                 result: None,
             },
         );
@@ -1099,8 +1125,8 @@ impl Hyperliquid {
         }
         Ok(())
     }
-    /// Consecutive plain orders on one DEX share an `na` order action, in caller order.
-    /// Grouped brackets and triggers keep an action of their own.
+    /// Consecutive orders of one class (`batch_class`) share an `na` order action, in caller
+    /// order. Brackets, targets and stops for the whole position keep an action of their own.
     fn place_steps(&self, orders: Vec<PlaceOrderOpts>) -> VecDeque<Step> {
         fn flush(steps: &mut VecDeque<Step>, batch: &mut Vec<PlaceOrderOpts>) {
             match batch.len() {
@@ -1126,7 +1152,8 @@ impl Hyperliquid {
         flush(&mut steps, &mut batch);
         steps
     }
-    /// The DEX a plain order trades on: core perps, spot, or one HIP-3 DEX. Without a confirmed
+    /// The orders that may share an action: plain ones, or reduce-only stops of their own size,
+    /// never both, on one DEX: core perps, spot, or one HIP-3 DEX. Without a confirmed
     /// approval a reducing order carries no builder where an opening one must, so the two
     /// never share an action then (the builder is per action).
     fn batch_class(&self, order: &PlaceOrderOpts) -> Option<u32> {
@@ -1135,6 +1162,11 @@ impl Hyperliquid {
                 .into_iter()
                 .flatten()
                 .all(|price| price == 0.0);
+        // A stop of its own size that only reduces is one `na` row too. One for the whole
+        // position has a grouping of its own, and one without the flag could open.
+        let stop = order.kind == OrderType::StopLoss
+            && order.amount != 0.0
+            && self.sent_reduce_only(order);
         let asset = *self.assets.get(&order.symbol)?;
         let dex = match asset {
             0..10_000 => 0,
@@ -1144,7 +1176,8 @@ impl Hyperliquid {
         let split = self.opening_builder().is_some()
             && self.reducing_builder().is_none()
             && self.needs_no_approval(order);
-        plain.then_some(dex << 1 | u32::from(split))
+        let stops = if stop { STOPS } else { 0 };
+        (plain || stop).then_some((dex << 2) | stops | u32::from(split))
     }
     /// An order that never needs the builder approval: a perp order that only reduces or
     /// protects (reduce-only, or a position TP/SL), or any spot order, since Hyperliquid
@@ -1208,6 +1241,9 @@ impl Hyperliquid {
         let trigger = matches!(opts.kind, OrderType::TakeProfit | OrderType::StopLoss);
         // `small_stop::mark_whole` decided this when the command arrived.
         let positional = trigger && opts.amount == 0.0;
+        if let Some(reason) = small_stop::no_size(cx.store, opts) {
+            return Err(reason);
+        }
         let p = if opts.kind == OrderType::Limit {
             opts.price.unwrap_or(0.0)
         } else {
@@ -1476,13 +1512,20 @@ impl Hyperliquid {
         }
     }
     fn take_next_trade(&mut self) -> Option<Job> {
+        let index = self.next_in_queue()?;
+        self.take_queued(index)
+    }
+    fn next_in_queue(&self) -> Option<usize> {
         let queue = &self.trading.queue;
         let closes = |order: &PlaceOrderOpts| self.sent_reduce_only(order);
         let waiting = self.held_jobs();
-        let index = queue
+        if let Some(index) = (0..queue.len()).find(|index| self.stop_is_due(&waiting, *index)) {
+            return Some(index);
+        }
+        queue
             .iter()
             .enumerate()
-            .filter(|(index, _)| !waiting[*index])
+            .filter(|(index, _)| !waiting[*index] && !self.trader_waits(&waiting, *index))
             .find_map(|(index, job)| {
                 (job.urgent(&closes)
                     && queue
@@ -1492,8 +1535,7 @@ impl Hyperliquid {
                         .all(|(older, waits)| *waits || job.independent(older)))
                 .then_some(index)
             })
-            .or_else(|| waiting.iter().position(|waits| !waits))?;
-        self.trading.queue.remove(index)
+            .or_else(|| waiting.iter().position(|waits| !waits))
     }
     fn remember_trade_effect(
         &mut self,
@@ -2039,6 +2081,8 @@ impl Hyperliquid {
             Effect::Place(records) => {
                 // A refused parent answers one error row for all its legs.
                 kind == "order"
+                    && (request.order_reply != OrderReply::Independent
+                        || answers_match(&statuses, records))
                     && (statuses.len() == records.len()
                         || (request.order_reply != OrderReply::Independent
                             && matches!(statuses.as_slice(), [Status::Error { .. }])))
@@ -3282,6 +3326,19 @@ fn notice_partial_fill(cx: &mut Cx<'_, Pending>, order: &Order, row: &Oid) {
 }
 
 /// The pending store rows for one order's wires, in wire order.
+/// Whether every row that names a client ID names the one sent in its place. If not, the rows
+/// are not in the order sent, and none of them says which order it is about.
+fn answers_match(statuses: &[Status], sent: &[Placement]) -> bool {
+    statuses.iter().zip(sent).all(|(status, placement)| {
+        let (Status::Resting { resting: row } | Status::Filled { filled: row }) = status else {
+            return true;
+        };
+        match (&row.cloid, &placement.order.client_order_id) {
+            (Some(answered), Some(sent)) => answered.eq_ignore_ascii_case(sent),
+            _ => true,
+        }
+    })
+}
 fn placement_records(cx: &Cx<'_, Pending>, symbol: &str, wires: &[OrderWire]) -> Vec<Placement> {
     wires
         .iter()

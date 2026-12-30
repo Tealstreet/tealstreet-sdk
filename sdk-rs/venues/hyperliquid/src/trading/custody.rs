@@ -99,6 +99,7 @@ impl Hyperliquid {
     }
     pub(super) fn enqueue_trade(&mut self, cx: &mut Cx<'_, Pending>, mut job: Job) {
         self.trading.last_write = cx.now;
+        self.trading.looked_at = cx.now;
         if self.trading.queue.len() >= 256 {
             cx.refuse_command(
                 Operation::Mutation,
@@ -159,7 +160,8 @@ impl Hyperliquid {
         let ready = self.trading.active.is_none()
             && self.trading.beside.is_empty()
             && self.trading.queue.is_empty()
-            && !self.setting_holds(&job, std::iter::empty());
+            && !self.setting_holds(&job, std::iter::empty())
+            && !(job.grid && self.gap_left(cx.now) > 0.);
         let intent_timer = cx.set_timer(f64::from(remaining));
         if !ready && let Err(error) = cx.park_preflight_for(&preflight, None) {
             cx.clear_timer(intent_timer);
@@ -178,7 +180,7 @@ impl Hyperliquid {
             wait: None,
             settled: false,
         });
-        self.trading.queue.push_back(job);
+        self.queue_trade(job);
         self.pump_trades(cx);
     }
     pub(crate) fn trade_preflight_ready(&mut self, cx: &mut Cx<'_, Pending>, owner: &Preflight) {
@@ -186,7 +188,8 @@ impl Hyperliquid {
             (job.custody.as_ref()).is_some_and(|c| c.preflight.owner() == owner.owner())
         });
         if self.trading.active.is_none() && self.trading.beside.is_empty() {
-            self.trading.active = self.take_next_trade();
+            // Not `take_next_trade`: a grid's write must not leave the queue before its gap is over.
+            self.trading.active = self.next_trade(cx);
         }
         let Some(custody) = self
             .trading
@@ -369,10 +372,19 @@ impl Hyperliquid {
         // must not have an earlier one.
         let deadline = custody.intent_deadline;
         let mut total = founder_rows;
-        let mut candidates = 0;
-        for queued in &self.trading.queue {
+        let mut candidates = Vec::new();
+        // A stop that may leave before an order queued ahead of it may join past it as well, or
+        // the stops behind that order would still leave one at a time (`take_next_trade`).
+        let stops = class & STOPS != 0;
+        let held = self.held_jobs();
+        let mut passed: Vec<usize> = Vec::new();
+        for (index, queued) in self.trading.queue.iter().enumerate() {
             // Beside a write without an answer, only what may pass it joins.
             if !self.may_join_beside(cx.store, queued) {
+                if stops {
+                    passed.push(index);
+                    continue;
+                }
                 break;
             }
             // Taken in queue order, so everything before this one is already in the batch.
@@ -387,13 +399,20 @@ impl Hyperliquid {
             });
             match self.batchable(cx, queued) {
                 Some((other, rows)) if parked && other == class && total + rows <= MAX_BATCH => {
-                    total += rows;
-                    candidates += 1;
+                    let mut ahead = passed.iter();
+                    if ahead.all(|at| held[*at] || queued.independent(&self.trading.queue[*at])) {
+                        total += rows;
+                        candidates.push(index);
+                    } else {
+                        passed.push(index);
+                    }
                 }
+                Some((other, _)) if other == class => break,
+                _ if stops => passed.push(index),
                 _ => break,
             }
         }
-        if candidates == 0 {
+        if candidates.is_empty() {
             return;
         }
         let Ok(authority) = self
@@ -424,8 +443,10 @@ impl Hyperliquid {
         custody.slot = Some(slot);
         let mut orders = batch_orders(job.steps.pop_front());
         let mut members = vec![(founder, 0..founder_rows)];
-        for _ in 0..candidates {
-            let follower = self.trading.queue.front().unwrap();
+        for (adopted, index) in candidates.into_iter().enumerate() {
+            // Each one taken moves those behind it up.
+            let index = index - adopted;
+            let follower = &self.trading.queue[index];
             let rows = orders.len()..orders.len() + batch_rows(follower);
             if cx
                 .adopt_planned_observer(
@@ -438,7 +459,7 @@ impl Hyperliquid {
             {
                 break;
             }
-            let mut follower = self.trading.queue.pop_front().unwrap();
+            let mut follower = self.trading.queue.remove(index).unwrap();
             // The engine now completes it; its own wait no longer applies.
             if let Some(timer) = follower
                 .custody
@@ -877,7 +898,8 @@ impl Hyperliquid {
             }
         }
         // With others still under way, `resume_after_retirement` looks on in the next turn.
-        if self.trading.active.is_none() && self.trading.beside.is_empty() {
+        // So it does with a grid's write, which stays queued until it can leave.
+        if self.trading.active.is_none() && self.trading.beside.is_empty() && !self.grid_next() {
             self.trading.active = self.take_next_trade();
         }
         // An amend waiting on its own read is woken by that read, not by another command's end.
@@ -915,7 +937,11 @@ const NATIVE_ERROR: safe_cex_engine::classify::CodeTable = safe_cex_engine::clas
     ],
     success: &[],
     unlisted: safe_cex_engine::classify::Verdict::Unknown(None),
-    status: &[],
+    // The request could not be read, so nothing in it was carried out (live 2026-12-30).
+    status: &[(
+        422,
+        safe_cex_engine::classify::Verdict::Refused(ErrorKind::Rejected),
+    )],
 };
 pub(super) const WALLET_MISSING: &str = "User or API Wallet does not exist.";
 const SCHEDULE_VOLUME: &str = "Cannot set scheduled cancel time until enough volume traded";
