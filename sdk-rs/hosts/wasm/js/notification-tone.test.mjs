@@ -68,6 +68,7 @@ test('the real Cross Trade refusal predicate keeps old and new holds, and reject
   const isUncertainRefusal = new Function(`${stripTypeScriptTypes(declaration)}; return isUncertainRefusal;`)();
   assert.equal(isUncertainRefusal(new Error('Placement outcome is uncertain; reconcile before placing or amending')), true);
   assert.equal(isUncertainRefusal(new Error('An earlier order hasn’t been confirmed. Check your open orders before placing or editing orders.')), true);
+  assert.equal(isUncertainRefusal(new Error("An earlier order from before the page reloaded isn't confirmed yet. New orders on this coin may have to wait up to 9 minutes. Check your open orders before trying again.")), true);
   assert.equal(isUncertainRefusal(new Error('The exchange declined this order')), false);
   assert.equal(isUncertainRefusal('An earlier order hasn’t been confirmed'), false);
 });

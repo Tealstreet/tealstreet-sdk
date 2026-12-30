@@ -792,6 +792,39 @@ const UNCERTAIN_PLACEMENT: &str = "An earlier order hasn’t been confirmed. Che
 #[cfg(feature = "order-locks")]
 const UNCERTAIN_CANCEL_ALL: &str =
     "An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders.";
+/// Why `command` was refused. When all that refuses it is orders an earlier engine left, it
+/// also says how long that can last; the app knows the sentence and translates it.
+#[cfg(feature = "order-locks")]
+fn uncertain_placement(
+    core: &IoCore,
+    carried: &[(String, u64, f64)],
+    command: &Command,
+    store: &Store,
+    now: f64,
+) -> VenueError {
+    let ends_at = core
+        .order_locks
+        .refusing(command, store)
+        .map(|fence| {
+            (carried.iter())
+                .find(|(symbol, epoch, _)| (symbol.as_str(), *epoch) == fence)
+                .map(|(.., ends_at)| *ends_at)
+        })
+        .try_fold(0., |latest: f64, ends_at| Some(latest.max(ends_at?)));
+    match ends_at {
+        Some(ends_at) if ends_at > now && core.fence_hold.is_none() => {
+            let minutes = ((ends_at - now) / 60_000.).ceil() as u32;
+            let plural = if minutes == 1 { "" } else { "s" };
+            fence_refusal(
+                &format!(
+                    "An earlier order from before the page reloaded isn't confirmed yet. New orders on this coin may have to wait up to {minutes} minute{plural}. Check your open orders before trying again."
+                ),
+                None,
+            )
+        }
+        _ => fence_refusal(UNCERTAIN_PLACEMENT, core.fence_hold.as_deref()),
+    }
+}
 #[cfg(feature = "order-locks")]
 fn fence_refusal(message: &str, hold: Option<&str>) -> VenueError {
     match hold {
@@ -7138,10 +7171,12 @@ impl<V: Venue> Engine<V> {
 
     /// Hold `symbol` (`""`: the account) for an order an earlier engine left without an
     /// answer. It may still land until `lands_by`, so only a read sent after both that
-    /// and this call lifts it. At `ends_at` it ends unread: no read may ever cover it.
+    /// and this call lifts it. At `ends_at` it ends unread: no read may ever cover it, and
+    /// no later `lands_by` counts.
     pub fn hold_orders(&mut self, now: f64, symbol: &str, lands_by: f64, ends_at: f64) {
         #[cfg(feature = "order-locks")]
         if self.io.core.frame_fed {
+            let lands_by = lands_by.min(ends_at);
             let locks = &mut self.io.core.order_locks;
             let standing = (locks.uncertain_epochs())
                 .find(|(name, _)| *name == symbol)
@@ -8725,9 +8760,13 @@ impl<V: Venue> Engine<V> {
                                     .kind(ErrorKind::Internal)
                                     .outcome(crate::Outcome::NotSent)
                             }
-                            (crate::order_locks::Refusal::Uncertain(_), _) => {
-                                fence_refusal(UNCERTAIN_PLACEMENT, cx.io.core.fence_hold.as_deref())
-                            }
+                            (crate::order_locks::Refusal::Uncertain(_), _) => uncertain_placement(
+                                &cx.io.core,
+                                &self.carried_holds,
+                                &command,
+                                cx.store,
+                                now,
+                            ),
                             (_, Command::CancelSymbolOrders { symbol, .. })
                                 if self.venue.fence_uncertain_cancel_all()
                                     && cx.io.core.order_locks.uncertain(symbol) =>
@@ -8764,15 +8803,18 @@ impl<V: Venue> Engine<V> {
                         enforced_close(&self.venue, cx.store, &command),
                     )
                 {
-                    let message = if matches!(command, Command::CancelSymbolOrders { .. }) {
-                        UNCERTAIN_CANCEL_ALL
+                    let error = if matches!(command, Command::CancelSymbolOrders { .. }) {
+                        fence_refusal(UNCERTAIN_CANCEL_ALL, cx.io.core.fence_hold.as_deref())
                     } else {
-                        UNCERTAIN_PLACEMENT
+                        uncertain_placement(
+                            &cx.io.core,
+                            &self.carried_holds,
+                            &command,
+                            cx.store,
+                            now,
+                        )
                     };
-                    cx.refuse_before_entry(
-                        id,
-                        fence_refusal(message, cx.io.core.fence_hold.as_deref()),
-                    );
+                    cx.refuse_before_entry(id, error);
                     return;
                 }
                 let options = self.venue.capabilities().options;

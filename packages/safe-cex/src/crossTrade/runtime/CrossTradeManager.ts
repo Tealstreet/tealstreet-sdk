@@ -33,7 +33,8 @@ const isUncertainRefusal = (error: unknown) =>
   error instanceof Error &&
   // Older server/WASM messages must keep the same hold during the wording rollout.
   (error.message.includes('Placement outcome is uncertain') ||
-    error.message.includes('An earlier order hasn’t been confirmed'));
+    error.message.includes('An earlier order hasn’t been confirmed') ||
+    error.message.includes('An earlier order from before the page reloaded'));
 
 export type CrossTradePlaceOrderFn = (
   copier: CrossTradeCopier,
