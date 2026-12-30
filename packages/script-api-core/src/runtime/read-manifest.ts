@@ -272,7 +272,7 @@ export const CORE_READ_MANIFEST: readonly ReadManifestEntry[] = [
   {
     "method": "getOrderbook",
     "path": "api.getOrderbook",
-    "summary": "Current bid and ask ladders for one symbol.",
+    "summary": "Current bid and ask ladders for one symbol. For sizes use amountBase (coins) or amountQuote (quote currency); amount and total are in the exchange's own unit, which is contracts on some markets.",
     "params": {
       "type": "object",
       "properties": {
