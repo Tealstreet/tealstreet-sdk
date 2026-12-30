@@ -62,7 +62,7 @@ What the code settles where the contract leaves room:
 - **A level's own stop counts only once the level has filled completely.** Hyperliquid lists
   it as open before that, but it does nothing, and it goes when the remainder is cancelled
   (live, 2026-12-28).
-- **So the levels also share one stop** (`Guard`; lead, 2026-12-31). It goes in at the first part
+- **So the levels also share one stop** (`Guard`; lead, 2026-12-30). It goes in at the first part
   fill, at the same price as every level's own. While the position is only the grid's it is for
   everything the grid holds (`shared_size`): too large does no harm, a small part fill can't put
   it under the venue minimum, and it stands in for a level's own stop that fails. Two stops at
@@ -159,7 +159,7 @@ A stop for the whole position does not replace another one
 (live, 2026-12-28).
 
 **Once the trader shares the position, the shared stop is only for the part fills** (lead,
-2026-12-31), as a larger one would close part of theirs. So `fit_exactly` places a smaller one at
+2026-12-30), as a larger one would close part of theirs. So `fit_exactly` places a smaller one at
 once and cancels the larger one when that is live. The same happens when a closing order has
 filled in part, and when a grid ends and keeps its position, since nobody changes its stops after
 that. It covers a level's own stop too, once part of that level was closed. When what is left is

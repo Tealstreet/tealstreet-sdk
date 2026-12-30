@@ -895,7 +895,7 @@ async fn two_stops_for_the_same_fill_leave_one_while_the_trader_shares_the_posit
 }
 
 /// The venue could refuse a stop under its minimum when it fires. A level's own stop then stays.
-/// The shared one goes, and the trader is told (lead, 2026-12-31).
+/// The shared one goes, and the trader is told (lead, 2026-12-30).
 #[tokio::test(start_paused = true)]
 async fn what_is_left_under_the_minimum_has_no_shared_stop_and_the_trader_is_told() {
     run(async {
@@ -920,7 +920,7 @@ async fn what_is_left_under_the_minimum_has_no_shared_stop_and_the_trader_is_tol
 }
 
 /// While the position is only the grid's the shared stop is for all of it. Once the trader adds
-/// to it, it is only for the part fills, and the smaller one goes in first (lead, 2026-12-31).
+/// to it, it is only for the part fills, and the smaller one goes in first (lead, 2026-12-30).
 #[tokio::test(start_paused = true)]
 async fn the_shared_stop_is_for_everything_until_the_trader_shares_the_position() {
     run(async {

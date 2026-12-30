@@ -157,7 +157,7 @@ struct Level {
 }
 
 /// What protects the fills whose level has no working stop of its own: one stop for all of them
-/// (lead, 2026-12-31), or a market close if that is refused.
+/// (lead, 2026-12-30), or a market close if that is refused.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Guard {
     /// One, and for a moment also the one it replaces.
@@ -1900,7 +1900,7 @@ impl GridBook {
     /// only the grid's it is for all the grid holds: every stop has the same price, so too large
     /// does no harm, it is never too small because of a small part fill, and it also stands in
     /// for a level's own stop that fails. Once the user shares the position, or the grid lets it
-    /// go, it is only for what no level's own stop covers (lead, 2026-12-31).
+    /// go, it is only for what no level's own stop covers (lead, 2026-12-30).
     fn shared_size(&self) -> Option<f64> {
         let all = 0..self.levels.len();
         let loose = |index: &usize| !self.attached_covers(*index) && !self.attached_unread(*index);
