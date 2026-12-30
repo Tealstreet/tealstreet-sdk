@@ -201,6 +201,45 @@ impl Request {
         {
             return Ok(None);
         }
+        // What the query did not ask for is left out before its values can count as unreadable.
+        let order_id = first(&[
+            &raw.order_id,
+            &raw.order_i_d,
+            &raw.id,
+            &raw.i,
+            &raw.client_order_id,
+            &raw.client_id,
+        ])
+        .map(str::to_owned);
+        if self
+            .order_id
+            .as_ref()
+            .is_some_and(|id| order_id.as_ref().is_some_and(|raw| raw != id))
+        {
+            return Ok(None);
+        }
+        let source_time = first(&[
+            &raw.created_at,
+            &raw.fill_time,
+            &raw.created_time,
+            &raw.timestamp,
+            &raw.ts,
+            &raw.time_stamp,
+            &raw.time,
+            &raw.updated_at,
+            &raw.updated_time,
+            &raw.trade_time,
+            &raw.transact_time,
+            &raw.e,
+            &raw.t,
+            &raw.t_upper,
+        ])
+        .ok_or(Unreadable)?;
+        let timestamp_ms = milliseconds(source_time).ok_or(Unreadable)?;
+        if self.from.is_some_and(|n| timestamp_ms < n) || self.to.is_some_and(|n| timestamp_ms > n)
+        {
+            return Ok(None);
+        }
         let side = match first(&[&raw.side, &raw.side_compact])
             .ok_or(Unreadable)?
             .trim()
@@ -237,12 +276,10 @@ impl Request {
             derived
         }
         .ok_or(Unreadable)?;
+        // An order's own size is never what filled.
         let qty = if self.fallback {
             numeric(raw.cum_success_fill_size.as_deref())
         } else {
-            None
-        }
-        .or_else(|| {
             numeric(first(&[
                 &raw.fill_size,
                 &raw.exec_qty,
@@ -256,48 +293,10 @@ impl Request {
                 &raw.cum_success_fill_size,
                 &raw.cum_match_fill_size,
             ]))
-        })
+        }
         .ok_or(Unreadable)?;
         if price <= 0.0 || qty <= 0.0 {
             return Err(Unreadable);
-        }
-        let source_time = first(&[
-            &raw.created_at,
-            &raw.fill_time,
-            &raw.created_time,
-            &raw.timestamp,
-            &raw.ts,
-            &raw.time_stamp,
-            &raw.time,
-            &raw.updated_at,
-            &raw.updated_time,
-            &raw.trade_time,
-            &raw.transact_time,
-            &raw.e,
-            &raw.t,
-            &raw.t_upper,
-        ])
-        .ok_or(Unreadable)?;
-        let timestamp_ms = milliseconds(source_time).ok_or(Unreadable)?;
-        if self.from.is_some_and(|n| timestamp_ms < n) || self.to.is_some_and(|n| timestamp_ms > n)
-        {
-            return Ok(None);
-        }
-        let order_id = first(&[
-            &raw.order_id,
-            &raw.order_i_d,
-            &raw.id,
-            &raw.i,
-            &raw.client_order_id,
-            &raw.client_id,
-        ])
-        .map(str::to_owned);
-        if self
-            .order_id
-            .as_ref()
-            .is_some_and(|id| order_id.as_ref().is_some_and(|raw| raw != id))
-        {
-            return Ok(None);
         }
         let fee = first(&[
             &raw.fee,

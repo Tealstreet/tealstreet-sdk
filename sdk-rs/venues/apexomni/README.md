@@ -67,6 +67,13 @@ an empty list never stand in for it. A failed display-name read alone does not c
 native symbol's answer covers the same market. A row that is a fill but cannot be read fails the
 read, or marks it incomplete beside readable fills.
 
+Known limits:
+
+- A `/v3/history-orders` page is counted by its filled orders. A full page of mostly cancelled orders
+  therefore reads as complete, though older filled orders may follow it.
+- A read with its own limit, or without a start time, never marks a full page. An order's fills are
+  picked from the symbol's newest page (at most 100 rows), so they can be missing without a mark.
+
 ## Order status mapping
 
 The [official open-order and history status catalogue](https://api-docs.omni.apex.exchange/#get-open-orders)

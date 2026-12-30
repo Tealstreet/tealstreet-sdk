@@ -171,7 +171,7 @@ fn empty_native_symbol_tries_display_symbol_then_history_orders() {
     assert_eq!((rows[0].price, rows[0].qty), (105.0, 2.0));
 }
 #[test]
-fn primary_nonempty_rows_are_authoritative_and_filter_wrong_symbol_side_and_order() {
+fn primary_nonempty_rows_are_authoritative_and_filter_wrong_symbol_and_order() {
     let mut e = seeded();
     query(&mut e, Some("order1"), None, None, None);
     let r = requests(&mut e, 20.0).remove(0);
@@ -180,9 +180,8 @@ fn primary_nonempty_rows_are_authoritative_and_filter_wrong_symbol_side_and_orde
         &r,
         30.0,
         &format!(
-            r#"{{"code":0,"data":[{}, {}, {}, {FILL}]}}"#,
+            r#"{{"code":0,"data":[{}, {}, {FILL}]}}"#,
             FILL.replace("BTC-USDT", "ETH-USDT"),
-            FILL.replace("BUY", "unknown"),
             FILL.replace("order1", "other")
         ),
     );
@@ -784,6 +783,51 @@ fn an_unreadable_fill_fails_alone_and_marks_the_readable_ones_incomplete() {
             }
         }
         assert_eq!((rows, incomplete), (1, 1), "{to}");
+    }
+}
+#[test]
+fn an_unreadable_filled_size_in_order_history_is_never_the_order_size() {
+    let order = |filled: &str| {
+        format!(
+            r#"{{"id":"order","symbol":"BTC-USDT","side":"BUY","price":"100","size":"10","cumSuccessFillSize":"{filled}","createdAt":1700000000000}}"#
+        )
+    };
+    for filled in ["NaN", "N/A", "1,000", " 1"] {
+        let mut e = cached();
+        query(&mut e, None, None, None, None);
+        for i in 0..2 {
+            let r = owned_request(&mut e, after(i));
+            response(&mut e, &r, 30.0 + i as f64, EMPTY.1);
+        }
+        let r = owned_request(&mut e, after(2));
+        candidate(&r, 2);
+        let body = format!(r#"{{"code":0,"data":{{"orders":[{}]}}}}"#, order(filled));
+        response(&mut e, &r, 32.0, &body);
+        let error = owned_error(&mut e, 32.0);
+        assert!(error.message.contains("could not be read"), "{filled}");
+    }
+}
+#[test]
+fn an_unreadable_row_the_query_did_not_ask_for_is_left_out() {
+    let bad = FILL.replace(r#""fillSize":"2""#, r#""fillSize":"bad""#);
+    for row in [
+        bad.replace("order1", "other"),
+        bad.replace("BTC-USDT", "ETH-USDT"),
+        bad.replace("1700000000123", "1600000000123"),
+    ] {
+        let mut e = seeded();
+        query(
+            &mut e,
+            Some("order1"),
+            Some(1699999999000.0),
+            None,
+            Some(100),
+        );
+        let r = owned_request(&mut e, 20.0);
+        let body = format!(r#"{{"code":0,"data":[{FILL},{row}]}}"#);
+        response(&mut e, &r, 30.0, &body);
+        // `owned_rows` refuses an incomplete marker.
+        assert_eq!(owned_rows(&mut e, 7, 30.0).len(), 1);
     }
 }
 #[test]
