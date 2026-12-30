@@ -278,9 +278,11 @@ fn with_a_limit_of_its_own_it_is_priced_there_and_can_still_move_nearer() {
         );
         let limited = json!({"extra":{"conditionalOrderPrice":at(side, 80.0)}});
         let rows = vec![entry(side, json!({})), stop(side, limited), own.clone()];
+        let mut unread = rows.clone();
+        unread[0].as_object_mut().unwrap().remove("stopLoss");
         let priced = entry(side, json!({"stopLoss":at(side, 80.0)}));
         assert_eq!(
-            loss(side, rows.clone(), true),
+            loss(side, unread, true),
             loss(side, vec![priced, own], true)
         );
         let book = book(side, rows, true, None, 1000.0);
