@@ -1,22 +1,33 @@
 //! Portable order arithmetic from script-api-core/src/order.
-use crate::{add, handle_rounding_error, math_round, sizing::base_to_native_contracts, subtract};
+use crate::{
+    add, round_to_nearest_multiple, round_to_nearest_multiple_down,
+    sizing::base_to_native_contracts, subtract,
+};
 use safe_cex_types::{Market, PositionSide};
 
 pub fn round_to_step(value: f64, step: f64) -> f64 {
     if step > 0.0 {
-        handle_rounding_error(math_round(value / step) * step)
+        round_to_nearest_multiple(value, step)
+    } else {
+        value
+    }
+}
+
+/// Down to a multiple of `step`: the size of an order that can open or grow a position (TEAL-1400).
+pub fn floor_to_step(value: f64, step: f64) -> f64 {
+    if step > 0.0 {
+        round_to_nearest_multiple_down(value, step)
     } else {
         value
     }
 }
 
 pub fn round_market_order_size(value: f64, step: f64, reduce_only: bool) -> f64 {
-    let rounded = round_to_step(value, step);
-    if rounded > 0.0 || !reduce_only {
-        rounded
-    } else {
-        value
+    if !reduce_only {
+        return floor_to_step(value, step);
     }
+    let rounded = round_to_step(value, step);
+    if rounded > 0.0 { rounded } else { value }
 }
 
 pub fn round_close_size(value: f64, step: f64) -> f64 {
@@ -78,6 +89,7 @@ pub fn notional_to_native_size(notional: f64, market: &Market, price: f64) -> f6
     }
 }
 
+/// Whether even an order that reduces is rounded down. Opening orders are on every venue.
 pub fn should_round_size_down(market: &Market, exchange_name: Option<&str>) -> bool {
     market.is_spot == Some(true) && matches!(exchange_name, Some("hyperliquid" | "hyperliquidspot"))
 }

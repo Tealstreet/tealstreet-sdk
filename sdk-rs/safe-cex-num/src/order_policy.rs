@@ -1,7 +1,7 @@
 //! Market-shaped order policy; arithmetic stays in `order`.
 use crate::{
-    NativeSizeInputs, NativeSizeMarket, handle_rounding_error, js_number_string, math_min,
-    math_round, native_position_size, order,
+    NativeSizeInputs, NativeSizeMarket, js_number_string, math_min, native_position_size, order,
+    round_to_nearest_multiple as nearest,
 };
 use safe_cex_types::{
     Market, Order, OrderSide, OrderStatus, OrderType, PlaceOrderOpts, Position, PositionMode,
@@ -35,15 +35,6 @@ impl std::error::Error for ScriptValidationError {}
 fn truthy(value: f64) -> bool {
     value != 0.0 && !value.is_nan()
 }
-fn nearest(value: f64, step: f64) -> f64 {
-    handle_rounding_error(math_round(value / step) * step)
-}
-fn nearest_down(value: f64, step: f64) -> f64 {
-    let quotient = value / step;
-    let rounded = math_round(quotient);
-    let exact = (quotient - rounded).abs() <= crate::math_max(1.0, quotient.abs()) * 1e-12;
-    handle_rounding_error(if exact { rounded } else { quotient.floor() } * step)
-}
 fn amount_step(market: &Market) -> f64 {
     if truthy(market.precision.amount) {
         market.precision.amount
@@ -61,13 +52,11 @@ pub fn round_order_price(raw: f64, market: &Market) -> f64 {
         },
     )
 }
-pub fn round_order_size(raw: f64, market: &Market, exchange_name: Option<&str>) -> f64 {
-    if order::should_round_size_down(market, exchange_name) {
-        nearest_down(raw, amount_step(market))
-    } else {
-        nearest(raw, amount_step(market))
-    }
+/// The size of an opening order: down to the venue's step (TEAL-1400).
+pub fn round_order_size(raw: f64, market: &Market) -> f64 {
+    order::floor_to_step(raw, amount_step(market))
 }
+/// The size of an order that can only reduce.
 pub fn round_order_size_to_nearest(raw: f64, market: &Market) -> f64 {
     nearest(raw, amount_step(market))
 }
@@ -76,6 +65,23 @@ pub fn round_market_close_size(raw: f64, market: &Market) -> f64 {
 }
 pub fn round_market_order_size(raw: f64, market: &Market, reduce_only: bool) -> f64 {
     order::round_market_order_size(raw, amount_step(market), reduce_only)
+}
+
+/// The size that is sent for `order` when `raw` is entered.
+pub fn sendable_order_size(
+    raw: f64,
+    order: &PlaceOrderOpts,
+    market: &Market,
+    exchange_name: Option<&str>,
+) -> f64 {
+    let reduces = order.reduce_only == Some(true)
+        || order.close == Some(true)
+        || is_stop_like_order_type(order.r#type);
+    if reduces && !order::should_round_size_down(market, exchange_name) {
+        round_order_size_to_nearest(raw, market)
+    } else {
+        round_order_size(raw, market)
+    }
 }
 
 /// A store's positions, with whether the list is out of date.
@@ -281,7 +287,7 @@ pub fn prepare_order<T: Borrow<PlaceOrderOpts> + BorrowMut<PlaceOrderOpts> + Clo
     let amount = if opts.reduce_only == Some(true) && opts.r#type == OrderType::Market {
         round_market_order_size(opts.amount, context.market, true)
     } else {
-        round_order_size(opts.amount, context.market, context.exchange_name)
+        sendable_order_size(opts.amount, opts, context.market, context.exchange_name)
     };
     let infinity_stop = opts.amount == 0.0 && is_stop_like_order_type(opts.r#type);
     if infinity_stop {

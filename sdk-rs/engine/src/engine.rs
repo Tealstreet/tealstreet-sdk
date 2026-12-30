@@ -8740,16 +8740,24 @@ impl<V: Venue> Engine<V> {
                             crate::order_minimum::round_openings_down(cx.store, orders, minimum)
                         }
                         Command::AmendOrder { id, amount, .. } => {
-                            crate::order_minimum::round_amend_down(cx.store, id, amount, minimum)
-                                .into_iter()
-                                .collect()
+                            crate::order_minimum::round_amend_down(
+                                cx.store, id, None, amount, minimum,
+                            )
+                            .into_iter()
+                            .collect()
                         }
                         #[cfg(feature = "command-kucoinspot")]
-                        Command::AmendOrderWithSymbol { id, amount, .. } => {
-                            crate::order_minimum::round_amend_down(cx.store, id, amount, minimum)
-                                .into_iter()
-                                .collect()
-                        }
+                        Command::AmendOrderWithSymbol {
+                            id, symbol, amount, ..
+                        } => crate::order_minimum::round_amend_down(
+                            cx.store,
+                            id,
+                            Some(symbol),
+                            amount,
+                            minimum,
+                        )
+                        .into_iter()
+                        .collect(),
                         _ => Vec::new(),
                     };
                     let id = command.completion_id();

@@ -299,23 +299,30 @@ pub fn round_openings_down(
 }
 
 /// The same for an amend's new size. An order the Store has not seen may be a stop or a
-/// reduce-only order, so its size is left alone, and so is one that is not being changed.
+/// reduce-only order, so its size is left alone, except on a Spot market named by `symbol`,
+/// which holds no position. So is a size that is not being changed.
 pub fn round_amend_down(
     store: &Store,
     id: &str,
+    symbol: Option<&str>,
     amount: &mut Option<f64>,
     minimum: impl Fn(&Market, OrderType) -> OrderMinimum,
 ) -> Option<RoundedSize> {
-    let order = store.order(id)?;
-    if order.reduce_only || order.close == Some(true) || protective(order.kind) {
-        return None;
-    }
-    let market = store.market(&order.symbol)?;
     let entered = (*amount)?;
-    if entered == order.amount {
-        return None;
-    }
-    let size = cut(0, &order.symbol, entered, minimum(market, order.kind).step)?;
+    let (market, kind) = match store.order(id) {
+        Some(order) => {
+            let reduces = order.reduce_only || order.close == Some(true) || protective(order.kind);
+            if reduces || entered == order.amount {
+                return None;
+            }
+            (store.market(&order.symbol)?, order.kind)
+        }
+        None => {
+            let spot = |market: &&Market| market.is_spot == Some(true);
+            (store.market(symbol?).filter(spot)?, OrderType::Limit)
+        }
+    };
+    let size = cut(0, &market.symbol, entered, minimum(market, kind).step)?;
     *amount = Some(size.rounded);
     Some(size)
 }
@@ -722,7 +729,7 @@ mod tests {
         let step = store().market("BTCUSDT").unwrap().precision.amount;
         let amend = |store: &Store, amount: Option<f64>| {
             let mut sent = amount;
-            let told = round_amend_down(store, "1", &mut sent, |market, _| {
+            let told = round_amend_down(store, "1", None, &mut sent, |market, _| {
                 OrderMinimum::of_market(market)
             });
             assert_eq!(told.is_some(), sent != amount);
@@ -739,6 +746,19 @@ mod tests {
             entered,
             "an unseen order may be a stop"
         );
+        // Spot holds no position, so an unseen order there is rounded down like any other.
+        for (is_spot, sent) in [(Some(true), down), (None, entered)] {
+            let mut spot = market(step, step);
+            spot.is_spot = is_spot;
+            let mut store = Store::default();
+            store.set_markets(vec![spot]);
+            let mut amount = entered;
+            let symbol = Some("BTCUSDT");
+            round_amend_down(&store, "1", symbol, &mut amount, |market, _| {
+                OrderMinimum::of_market(market)
+            });
+            assert_eq!(amount, sent, "{is_spot:?}");
+        }
         // A price-only amend, with or without the size named, keeps the exact size.
         assert_eq!(amend(&stored(OrderType::Limit, false), None), None);
         let mut odd = stored(OrderType::Limit, false);
@@ -788,6 +808,9 @@ mod tests {
                         "{of}"
                     );
                 }
+                // A negative zero is the same size as 0.
+                let negative = placement(&[order(-0.0)]);
+                assert_eq!(negative.is_some(), typed.is_some(), "{of}");
             }
         }
     }
