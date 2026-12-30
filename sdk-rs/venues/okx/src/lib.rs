@@ -751,7 +751,8 @@ impl Okx {
         if spot {
             parsed.swap(4, 5);
         }
-        let [last, open24h, bid, ask, volume, quote_volume] = parsed;
+        // The last field is Spot's quote volume, and a derivative's contract count.
+        let [last, open24h, bid, ask, volume, traded] = parsed;
         let mut update = |id: &str| {
             let Some(index) = self.price_tickers.get(id).copied() else {
                 return;
@@ -779,6 +780,9 @@ impl Okx {
                 PriceChannel::Index if num::parse(p.idx_px) > 0.0 => 1 << 4,
                 _ => 0,
             };
+            let contract = (channel == PriceChannel::Tickers && !spot)
+                .then(|| cx.store.market_by_id(id).map(ContractValue::of))
+                .flatten();
             cx.store
                 .update_ticker_at_observed(index, seen, |t| match channel {
                     PriceChannel::Tickers => {
@@ -795,7 +799,10 @@ impl Okx {
                             t.percentage = change(last, open24h);
                         }
                         t.volume = volume;
-                        t.quote_volume = quote_volume;
+                        t.quote_volume = match contract {
+                            Some(contract) => contract.quote_volume(traded, t.last),
+                            None => traded,
+                        };
                     }
                     // A blank or null live value keeps the last good one.
                     PriceChannel::Mark if !p.mark_px.is_empty() => t.mark = num::parse(p.mark_px),
@@ -1694,11 +1701,11 @@ impl Venue for Okx {
                             } else {
                                 p.vol_ccy24h
                             }),
-                            quote_volume: num::parse(if self.is_spot() {
-                                p.vol_ccy24h
+                            quote_volume: if self.is_spot() {
+                                num::parse(p.vol_ccy24h)
                             } else {
-                                p.vol24h
-                            }),
+                                ContractValue::of(m).quote_volume(num::parse(p.vol24h), last)
+                            },
                             ..Ticker::default()
                         });
                     } else if p.inst_id.is_empty() {
@@ -2646,6 +2653,26 @@ fn change(last: f64, open: f64) -> f64 {
         usd((last - open) / open * 100.0)
     } else {
         0.0
+    }
+}
+/// What one derivative contract is worth: coins when linear, quote currency when inverse.
+#[derive(Clone, Copy)]
+struct ContractValue {
+    size: f64,
+    inverse: bool,
+}
+impl ContractValue {
+    fn of(market: &Market) -> Self {
+        Self {
+            size: market.contract_size.unwrap_or(1.0),
+            inverse: market.is_inverse == Some(true),
+        }
+    }
+    /// OKX sends no quote volume for derivatives. Its coin volume (`volCcy24h`) loses the
+    /// fractions of a coin on X-Perps, so the value comes from the contract count.
+    fn quote_volume(self, contracts: f64, last: f64) -> f64 {
+        let value = contracts * self.size;
+        if self.inverse { value } else { value * last }
     }
 }
 /// What `str::parse::<f64>` accepts as finite, valued exactly as `num::parse`.
