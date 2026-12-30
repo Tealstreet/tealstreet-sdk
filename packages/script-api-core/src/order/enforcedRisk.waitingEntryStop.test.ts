@@ -276,7 +276,7 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
         },
         { orderId: 'e', toPrice, toNativeSize: 0.0035 },
         'refuse',
-      ).kind;
+      );
 
     // [the order's own stop, its reservation, the saved record, a stop row that covers the size, one that is part of the order, BloFin's]
     it.each([
@@ -295,12 +295,31 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
       ['names', at(59_700), farther, 'allow', 'allow', 'allow'],
     ] as const)('order %s, reservation %s, record %s', (own, reserved, record, whole, following, blofin) => {
       const waiting = own === 'names' ? names : silent;
-      const decided = [covers, part, leg()].map((row) => amend([waiting, row], reserved, record));
+      const decided = [covers, part, leg()].map((row) => amend([waiting, row], reserved, record).kind);
       expect(decided).toEqual([whole, following, blofin]);
     });
 
+    const unconfirmed = {
+      kind: 'refuse',
+      reason: 'stopCoversLess',
+      messageInfo: { params: { why: { kind: 'openingAmendStopSize' } } },
+    };
+
+    it.each([undefined, farther])('and says that its stop is not confirmed (record %s)', (record) => {
+      for (const row of [covers, part, leg()])
+        expect(amend([silent, row], undefined, record)).toMatchObject(unconfirmed);
+    });
+
+    it('but names another order whose stop is the one not known', () => {
+      const other = entry({ id: 'o', stopLoss: undefined });
+      const its = leg({ id: 'other', parentId: 'o', amount: 0.004, remaining: 0.004 });
+      const refused = amend([names, covers, other, its], undefined);
+      expect(refused).toMatchObject({ kind: 'refuse', reason: 'unknownBracket' });
+      expect(refused).toMatchObject({ unknownBracketEntries: [{ orderId: 'o' }] });
+    });
+
     it('and counts the farther of the record and the stop row', () => {
-      const allowed = (row: Order, record: number) => amend([silent, row], undefined, record) === 'allow';
+      const allowed = (row: Order, record: number) => amend([silent, row], undefined, record).kind === 'allow';
       const farRow = leg({ id: 'child', amount: 0.004, remaining: 0.004, price: farther });
       expect([allowed(covers, nearer), allowed(covers, farther), allowed(farRow, nearer)]).toEqual([
         true,

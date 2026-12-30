@@ -185,15 +185,17 @@ fn refusal(
     })
 }
 
-/// `book` with the stops of waiting entries read as any other stop; `None` where it lists none.
-fn with_entry_stops_unattached(book: &Book) -> Option<Book> {
+/// `book` with the stops of waiting entries, but for `kept`'s, read as any other stop; `None` where it lists none.
+fn with_entry_stops_unattached(book: &Book, kept: Option<&Rc<Order>>) -> Option<Book> {
     let mut rows: Vec<(Rc<Order>, Rc<Order>)> = Vec::new();
     let orders: Vec<Rc<Order>> = book
         .orders
         .iter()
         .enumerate()
         .map(|(i, order)| {
-            if !is_waiting_entry_leg(order, &book.orders) {
+            let is_kept =
+                kept.is_some_and(|entry| is_waiting_entry_leg(order, std::slice::from_ref(entry)));
+            if is_kept || !is_waiting_entry_leg(order, &book.orders) {
                 return order.clone();
             }
             let row = Rc::new(Order {
@@ -241,14 +243,30 @@ pub fn decide_opening_amend(
     if matches!(decision, OpeningAmendDecision::Refuse(_)) {
         return decision;
     }
-    let Some(unattached) = with_entry_stops_unattached(book) else {
+    let Some(unattached) = with_entry_stops_unattached(book, None) else {
         return decision;
     };
     let strict = decide_opening_amend_modelled(&unattached, amend, mode);
-    match (decision, strict) {
-        (OpeningAmendDecision::Allow, strict) | (_, strict @ OpeningAmendDecision::Refuse(_)) => {
+    if matches!(strict, OpeningAmendDecision::Refuse(_)) {
+        // where it passes with only its own stop row believed, that stop is what is not confirmed: say so
+        let is_own_stop = with_entry_stops_unattached(book, Some(row)).is_none_or(|others| {
+            !matches!(
+                decide_opening_amend_modelled(&others, amend, mode),
+                OpeningAmendDecision::Refuse(_)
+            )
+        });
+        return if is_own_stop {
+            refusal(
+                OpeningAmendRefusal::Amend(OpeningAmendOrderRefusal::StopCoversLess),
+                None,
+                None,
+            )
+        } else {
             strict
-        }
+        };
+    }
+    match (decision, strict) {
+        (OpeningAmendDecision::Allow, strict) => strict,
         (decision, OpeningAmendDecision::Allow) => decision,
         (OpeningAmendDecision::Cap(decision), OpeningAmendDecision::Cap(strict))
             if strict.adjusted == decision.adjusted =>

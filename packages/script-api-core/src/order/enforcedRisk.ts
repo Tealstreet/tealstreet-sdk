@@ -7948,11 +7948,11 @@ const decideOpeningAmendModelled = (
   return openingAmendRefusal(reason, { fittingPrice });
 };
 
-/** `book` with the stops of waiting entries read as any other stop; undefined where it lists none. */
-const withEntryStopsUnattached = (book: EnforcedRiskBook): EnforcedRiskBook | undefined => {
+/** `book` with the stops of waiting entries, but for `kept`'s, read as any other stop; undefined where it lists none. */
+const withEntryStopsUnattached = (book: EnforcedRiskBook, kept?: Order): EnforcedRiskBook | undefined => {
   const rows = new Map<Order, Order>();
   const orders = book.orders.map((order, i) => {
-    if (!isWaitingEntryLeg(order, book.orders)) return order;
+    if (!isWaitingEntryLeg(order, book.orders) || (kept && isWaitingEntryLeg(order, [kept]))) return order;
     const row: Order = { ...order, id: `unattached:${i}`, parentId: undefined };
     rows.set(row, order);
     return row;
@@ -7983,7 +7983,13 @@ export const decideOpeningAmend = (
   const unattached = withEntryStopsUnattached(book);
   if (!unattached) return decision;
   const strict = decideOpeningAmendModelled(unattached, amend, mode);
-  if (strict.kind === 'refuse' || decision.kind === 'allow') return strict;
+  if (strict.kind === 'refuse') {
+    // where it passes with only its own stop row believed, that stop is what is not confirmed: say so
+    const others = withEntryStopsUnattached(book, row);
+    const isOwnStop = !others || decideOpeningAmendModelled(others, amend, mode).kind !== 'refuse';
+    return isOwnStop ? openingAmendRefusal('stopCoversLess') : strict;
+  }
+  if (decision.kind === 'allow') return strict;
   if (strict.kind === 'allow') return decision;
   if (strict.adjusted !== decision.adjusted) return openingAmendRefusal('exceedsMaxLoss');
   const isTighter =
