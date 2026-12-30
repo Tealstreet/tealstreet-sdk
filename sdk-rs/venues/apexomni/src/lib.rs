@@ -2,6 +2,7 @@
 mod account;
 mod history;
 mod history_wire;
+mod part_fill;
 mod private_wire;
 mod public;
 mod public_wire;
@@ -48,6 +49,7 @@ pub struct ApexOmni {
     public: public::Public,
     account: account::Account,
     trading: trading::Trading,
+    parts: part_fill::PartFills,
     proof: std::cell::RefCell<Option<(SocketId, String)>>,
     /// Successor reads a completing Background read queues after it retires.
     follow_ups: Vec<read::FollowUp>,
@@ -186,6 +188,7 @@ impl ApexOmni {
             public: public::Public::default(),
             account: account::Account::new(),
             trading: trading::Trading::default(),
+            parts: part_fill::PartFills::default(),
             proof: std::cell::RefCell::new(None),
             follow_ups: Vec::new(),
         }

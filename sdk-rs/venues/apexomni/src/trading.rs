@@ -167,7 +167,7 @@ impl Job {
 /// The order an amend asked for: a virtual leg's own kind and closing side, not its parent's.
 type Replaced = (String, OrderSide, OrderType);
 /// How a message names an amended order of `kind`.
-fn what(kind: OrderType) -> &'static str {
+pub(crate) fn what(kind: OrderType) -> &'static str {
     match kind {
         OrderType::StopLoss => "stop",
         OrderType::TakeProfit => "take profit",

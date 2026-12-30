@@ -190,6 +190,11 @@ impl Trading {
             })
             .collect()
     }
+    pub(crate) fn is_editing(&self, entry: &str) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|job| job.edit.entry == entry)
+    }
     /// One sentence for each kind and price that still rests.
     fn left_texts(&self, entry: &str) -> Vec<String> {
         let mut left: Vec<Separate> = Vec::new();
@@ -204,8 +209,7 @@ impl Trading {
     }
     /// Told once, when an order fills whole outside an edit: only a command may cancel here.
     pub(crate) fn left_after_fill(&mut self, entry: &str) -> Vec<String> {
-        let editing = |job: &Job| job.edit.entry == entry;
-        if self.active.as_ref().is_some_and(editing) {
+        if self.is_editing(entry) {
             return vec![];
         }
         let texts = self.left_texts(entry);

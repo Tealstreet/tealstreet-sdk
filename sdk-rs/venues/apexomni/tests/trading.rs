@@ -4050,3 +4050,119 @@ fn a_fill_while_a_separate_stop_is_confirmed_gets_its_own_after_the_cancel() {
     answer_leg(&mut e, &late, "late-stop", "UNTRIGGERED");
     assert_eq!(form(&past_separate_legs(&mut e).remove(0))["size"], "2");
 }
+
+/// The warnings about a filled part, once every pause up to `until` has ended.
+fn part_warnings(e: &mut TestEngine, until: f64) -> Vec<String> {
+    let (mut told, mut timers) = (Vec::new(), Vec::new());
+    loop {
+        for action in actions(e) {
+            match action {
+                Action::SetTimer { timer, at_ms } if at_ms <= until => timers.push((at_ms, timer)),
+                Action::Notice(Notice::Event(event)) if event.code == "order.part_unprotected" => {
+                    told.push(event.message);
+                }
+                _ => {}
+            }
+        }
+        timers.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let Some((at, timer)) = timers.pop() else {
+            return told;
+        };
+        let now = at.max(e.now);
+        e.handle(now, Event::TimerFired { timer });
+    }
+}
+const COVER_ROW: &str = r#"{"id":"auto","symbol":"BTC-USDT","side":"SELL","type":"STOP_MARKET","status":"UNTRIGGERED","size":"6","price":"49750","triggerPrice":"50000","triggerPriceType":"INDEX","reduceOnly":true,"cumSuccessFillSize":"0"}"#;
+fn orders_frame(rows: &str) -> String {
+    format!(r#"{{"topic":"ws_zk_accounts_v3","type":"delta","contents":{{"orders":[{rows}]}}}}"#)
+}
+fn position_of(contracts: f64) -> safe_cex_engine::model::Position {
+    let mut position = long_position();
+    position.contracts = contracts;
+    position
+}
+
+#[test]
+fn a_part_fill_of_a_resting_order_is_told_once() {
+    let (mut e, socket) = ready_with_socket();
+    e.store_mut().set_positions(vec![position_of(6.0)]);
+    parent_update(&mut e, socket, NOW + 5.0, 6.0, "OPEN", false);
+    // Not before it has settled: the rest may fill, or Auto SL may cover it.
+    assert!(part_warnings(&mut e, NOW + 900.0).is_empty());
+    let (mut e, socket) = ready_with_socket();
+    e.store_mut().set_positions(vec![position_of(6.0)]);
+    parent_update(&mut e, socket, NOW + 5.0, 6.0, "OPEN", false);
+    assert_eq!(
+        part_warnings(&mut e, NOW + 5500.0),
+        [
+            "6 BTC of your BTCUSDT order has filled, but ApeX only activates its stop when the whole order has filled. Place a stop for 6 BTC now."
+        ]
+    );
+    e.store_mut().set_positions(vec![position_of(8.0)]);
+    parent_update(&mut e, socket, NOW + 6000.0, 8.0, "OPEN", false);
+    assert!(part_warnings(&mut e, NOW + 12000.0).is_empty(), "once");
+}
+
+#[test]
+fn a_part_fill_names_the_take_profit_when_the_order_has_only_that() {
+    let (mut e, socket) = ready_with_socket();
+    e.store_mut().set_positions(vec![position_of(6.0)]);
+    ws(
+        &mut e,
+        socket,
+        NOW + 5.0,
+        &orders_frame(
+            r#"{"id":"parent","symbol":"BTC-USDT","side":"BUY","type":"LIMIT","status":"OPEN","size":"10","price":"60000","cumSuccessFillSize":"6","openTpParams":{"triggerPrice":"65000","triggerPriceType":"MARKET"}}"#,
+        ),
+    );
+    assert_eq!(
+        part_warnings(&mut e, NOW + 5500.0),
+        [
+            "6 BTC of your BTCUSDT order has filled, but ApeX only activates its take profit when the whole order has filled. Place a take profit for 6 BTC now."
+        ]
+    );
+}
+
+#[test]
+fn a_part_fill_that_is_covered_whole_or_closed_is_not_told() {
+    for case in ["covered", "whole", "closed", "no legs"] {
+        let (mut e, socket) = ready_with_socket();
+        let held = if case == "closed" { 0.0 } else { 6.0 };
+        e.store_mut().set_positions(vec![position_of(held)]);
+        if case == "no legs" {
+            ws(
+                &mut e,
+                socket,
+                NOW + 5.0,
+                &orders_frame(
+                    r#"{"id":"parent","symbol":"BTC-USDT","side":"BUY","type":"LIMIT","status":"OPEN","size":"10","price":"60000","cumSuccessFillSize":"6"}"#,
+                ),
+            );
+        } else {
+            parent_update(&mut e, socket, NOW + 5.0, 6.0, "OPEN", false);
+        }
+        match case {
+            "covered" => ws(&mut e, socket, NOW + 6.0, &orders_frame(COVER_ROW)),
+            "whole" => parent_update(&mut e, socket, NOW + 6.0, 10.0, "FILLED", false),
+            _ => {}
+        }
+        assert!(part_warnings(&mut e, NOW + 5500.0).is_empty(), "{case}");
+    }
+}
+
+#[test]
+fn a_later_fill_beyond_the_covered_part_is_told_for_what_is_left() {
+    let (mut e, socket) = ready_with_socket();
+    e.store_mut().set_positions(vec![position_of(6.0)]);
+    parent_update(&mut e, socket, NOW + 5.0, 6.0, "OPEN", false);
+    ws(&mut e, socket, NOW + 6.0, &orders_frame(COVER_ROW));
+    assert!(part_warnings(&mut e, NOW + 5500.0).is_empty());
+    e.store_mut().set_positions(vec![position_of(8.0)]);
+    parent_update(&mut e, socket, NOW + 6000.0, 8.0, "OPEN", false);
+    let told = part_warnings(&mut e, NOW + 11500.0);
+    assert_eq!(told.len(), 1);
+    assert!(
+        told[0].starts_with("2 BTC of your BTCUSDT order has filled"),
+        "{told:?}"
+    );
+}

@@ -834,7 +834,7 @@ impl ApexOmni {
             self.refresh_positions(cx);
             return true;
         }
-        false
+        self.part_fill_timer(cx, timer)
     }
 
     pub(crate) fn refresh_account(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -1548,6 +1548,7 @@ impl ApexOmni {
         let refused =
             cx.commit_orders_read_from(read.mark, ORDERS_READ, |_| true, rows, &read.unproven);
         cx.store.set_orders_loaded();
+        self.watch_part_fills(cx);
         refused
     }
 
@@ -1710,6 +1711,7 @@ impl ApexOmni {
                 self.note_unlisted(cx, &raw.symbol, "order");
                 self.account_order(cx, &raw, snapshot);
             }
+            self.watch_part_fills(cx);
             if !canceled {
                 if let Some(timer) = self.account.orders_heal.take() {
                     cx.clear_timer(timer);

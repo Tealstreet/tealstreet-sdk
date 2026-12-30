@@ -159,6 +159,14 @@ every host shows to the user. `setting.caution` reaches only the log.
 `/v3/open-orders` read never removes one. A row being cancelled stays until it is gone, and only a
 new socket's first frame, every row of it read, ends one it does not list.
 
+## Part fill warning (TEAL-1431)
+
+When part of an order with an attached stop or take profit has filled and the rest keeps resting,
+the trader is told once per order (`order.part_unprotected`, `src/part_fill.rs`), with the size no
+separate order covers. It is judged 5 s after each new part fill: by then the rest may have filled,
+or Auto SL may have placed its stop. An order being edited waits, since the edit covers the part.
+The record is in memory, so a new engine tells it again.
+
 ## Socket supervision
 
 Private sockets use `safe_cex_engine::socket::Supervisor` with a ten-second

@@ -3823,6 +3823,11 @@ export class RustEngineExchange extends BaseExchange {
       this.emitter.emit('warning', event.message, ...(partialFill ? [partialFill] : []));
       return;
     }
+    // Its order is on the `engine-event` above; this is the text every host shows.
+    if (event.code === 'order.part_unprotected' && this.emitter.hasListeners('warning')) {
+      this.emitter.emit('warning', event.message);
+      return;
+    }
     if (event.level === 'error')
       this.emitAndLogError(
         event.code === 'ws.public_unavailable'

@@ -4401,6 +4401,10 @@ fn notice_to_msg(
                     json!([notice["message"]])
                 };
                 let _ = out.send(envelope::msg(name, "warning", data));
+            } else if notice["code"] == safe_cex_engine::log::code::ORDER_PART_UNPROTECTED {
+                // Text alone: an app that does not know the code still shows this.
+                let data = json!([notice["message"]]);
+                let _ = out.send(envelope::msg(name, "warning", data));
             }
         }
         ("deactivate", _) => {
@@ -8192,6 +8196,16 @@ mod tests {
         sent.try_recv().unwrap();
         let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert_eq!(warning["d"]["data"], json!(["m", fill]));
+
+        // A part nothing covers yet is shown as text alone; its order is on `engine-event`.
+        let part = json!({"type":"event","level":"warn","code":"order.part_unprotected","message":"m",
+            "fields":{"orderId":"1","symbol":"APEXUSDT"}});
+        notice_to_msg(&out, "acct", &part, &pending);
+        let event: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(event["d"]["data"]["fields"]["orderId"], "1");
+        let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(warning["d"]["op"], "warning");
+        assert_eq!(warning["d"]["data"], json!(["m"]));
 
         // Any other warning or code stays on `engine-event` only.
         for event in [

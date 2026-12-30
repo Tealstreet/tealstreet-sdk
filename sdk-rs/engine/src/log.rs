@@ -233,6 +233,9 @@ pub mod code {
     /// An order was carried out only in part: a market order's rest was cancelled, or a stop does
     /// not cover its whole size. Hosts show it to the user.
     pub const ORDER_PARTIALLY_FILLED: &str = "order.partially_filled";
+    /// Part of an order filled while the rest keeps resting, and nothing covers that part yet.
+    /// Hosts show it to the user. Once per order, with `orderId` and `symbol`.
+    pub const ORDER_PART_UNPROTECTED: &str = "order.part_unprotected";
     /// One leg of a multi-order command (bracket, close, replace) failed.
     pub const CHILD_LEG_FAILED: &str = "child_leg.failed";
     /// Existing orders were cancelled or replaced as part of a command.
