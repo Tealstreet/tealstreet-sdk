@@ -122,8 +122,11 @@ reference's `apexomni.separateLegs.ts` runs the same ones):
    stands already and never more than the position. The positions are read for this (`/v3/account`),
    and again while they lag a fill the stream told in the last 5 s. Nothing held on the order's side
    means nothing to cover, so the edit goes on without separate legs: the trader closed that part, or
-   the order only reduced the other side. Positions that can't be read refuse the edit. Each is read until it is `UNTRIGGERED`, `OPEN` or `FILLED`. A failed read is
-   retried once. A refused or unproven leg ends the edit with the order untouched, and an
+   the order only reduced the other side. Positions that can't be read, or still lag, refuse the
+   edit. A leg that fired closed its part, so it counts as covered, but not against the position,
+   which lacks that part already. A position smaller than expected has the resting legs read again
+   first: one may have fired. Each new leg is read until it is `UNTRIGGERED`, `OPEN` or `FILLED`. A
+   failed read is retried once. A refused or unproven leg ends the edit with the order untouched, and an
    unanswered one is never resent. The message names any separate leg that stays.
 3. **Remove** a separate leg an earlier edit placed at another price, now that its successor rests.
 4. **Cancel** the order and prove it. If ApeX refuses the cancel, the order is read once: filled, it
@@ -148,7 +151,10 @@ Rules around them:
 - A filled part under the market minimum cannot have a stop. Before the cancel the edit is refused;
   after it, the rest is still replaced and `order.partially_filled` names the size without one.
 - If the order filled completely before its stop or take profit could move, ApeX's own leg has the
-  old price. Both legs stay, and the edit fails with both prices named.
+  old price or trigger source. Both legs stay, and the edit fails with both prices named.
+- As a safety net, `order.partially_filled` names any filled part that is still held once its legs
+  are proven and that no resting stop covers (no take profit, if the order has no stop). Stops the
+  trader placed count. What else the trader holds without a stop is not told.
 - A removal without an answer ends the edit as unknown. The next whole list of orders, asked for
   after it, settles the leg, and what stays is told then.
 - The record holds 64 legs. A full one drops a leg whose state is known first; one never confirmed
@@ -164,9 +170,13 @@ Known limits:
   other IDs carry the account's (`apexomni-<order>-<time>-<number>`, unless the size had to be split),
   and `/v3/open-orders` returns it, so TEAL-1292 can recognise them.
 
+- A moved stop whose price was passed already fires at once, and the take profit is then placed with
+  nothing held. It covers later fills of the order, and stays if there are none.
+
 `/v3/open-orders` answers every order at once, untriggered separate legs included (110 of 110 live,
-2026-12-30; `limit` and `page` are ignored). ApeX cancels a separate leg when its position is closed
-or turned over, so it never acts on a later one.
+2026-12-30; `limit` and `page` are ignored). ApeX cancels a separate leg when the position it
+would reduce is closed or turned over, so it never acts on a later one. One placed with nothing held
+stays, also while a position on the other side opens and closes.
 
 The command's result names the replacement alone.
 

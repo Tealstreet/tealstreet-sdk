@@ -64,7 +64,15 @@ pub(super) struct Edit {
     /// All that is known to have filled, and what the last positions read shows for its side.
     pub(super) filled: f64,
     pub(super) held: Option<f64>,
-    /// ApeX's own legs that still have the price from before the edit.
+    /// The resting legs were looked up again, since the position was smaller than they told.
+    pub(super) rechecked: bool,
+    /// What of the last positions read is still held: less the legs that fired after it.
+    pub(super) left: Option<f64>,
+    /// The kinds ApeX's own leg was seen for, so it covers the whole order.
+    pub(super) proven: Vec<OrderType>,
+    /// A filled part no stop covers, to be told.
+    pub(super) uncovered: Option<String>,
+    /// ApeX's own legs that still have the price or trigger source from before the edit.
     pub(super) differs: Vec<(OrderType, f64)>,
     pub(super) looks: u32,
     pub(super) retried: bool,
@@ -123,6 +131,14 @@ impl Separate {
             self.part()
         )
     }
+    fn never_confirmed_text(&self) -> String {
+        format!(
+            "A separate {} for {} of your {} order was never confirmed and may still be open. Check your open orders.",
+            what(self.kind),
+            self.part(),
+            self.symbol
+        )
+    }
     pub(super) fn removal_text(&self, whole: bool) -> String {
         let ended = if whole {
             "has filled"
@@ -170,6 +186,20 @@ fn legs(order: &PlaceOrderOpts) -> [(OrderType, Option<f64>, Option<StopTriggerT
 pub(super) fn has_legs(order: &PlaceOrderOpts) -> bool {
     order.stop_loss.is_some() || order.take_profit.is_some()
 }
+/// What no stop covers of the part an order filled and has not closed again. The position bounds
+/// it, so what else the trader holds without a stop is not told at every edit.
+fn uncovered(held: f64, open: f64, resting: f64) -> f64 {
+    crate::account::subtract(held.min(open), resting).max(0.0)
+}
+
+/// The trigger source ApeX is sent, and answers with, for a leg.
+fn source(kind: OrderType, reference: Option<StopTriggerType>) -> &'static str {
+    match (kind, reference) {
+        (OrderType::StopLoss, Some(StopTriggerType::LastPrice)) => "MARKET",
+        (OrderType::StopLoss, _) | (_, Some(StopTriggerType::IndexPrice)) => "INDEX",
+        _ => "MARKET",
+    }
+}
 fn read(path: &'static str, key: &str, value: &str, accepted: Accepted) -> Step {
     let request = sign::Request::get(path, vec![pair(key, value)]);
     Step::Write(request, accepted, vec![], vec![])
@@ -193,14 +223,8 @@ impl Trading {
             let find = |known| self.separate.iter().position(|k| k.known == known);
             let at = find(Known::Fired).or_else(|| find(Known::Resting));
             let gone = self.separate.remove(at.unwrap_or(0));
-            lost = gone.filter(|k| k.known == Known::Maybe).map(|k| {
-                format!(
-                    "A separate {} for {} of your {} order was never confirmed and may still be open. Check your open orders.",
-                    what(k.leg.kind),
-                    k.leg.part(),
-                    k.leg.symbol
-                )
-            });
+            let maybe = gone.filter(|k| k.known == Known::Maybe);
+            lost = maybe.map(|k| k.leg.never_confirmed_text());
         }
         self.separate.push_back(Kept {
             leg: leg.clone(),
@@ -265,6 +289,13 @@ impl Trading {
         self.separate
             .iter()
             .filter(move |k| k.leg.entry == entry && k.known == Known::Resting)
+    }
+    /// What of the entry its fired legs closed again.
+    fn closed(&self, entry: &str) -> f64 {
+        let fired = self.separate.iter().filter(|k| k.known == Known::Fired);
+        fired
+            .filter(|k| k.leg.entry == entry)
+            .fold(0.0, |sum, k| sum + k.leg.amount)
     }
     /// What an edit that changed nothing leaves, stop first: one sentence for each kind, over all
     /// its legs.
@@ -342,6 +373,7 @@ impl ApexOmni {
             .collect();
         steps.push(Step::Cover(parent.filled, Phase::BeforeCancel));
         steps.push(Step::DropOld);
+        steps.push(Step::Check);
         Ok(steps)
     }
 
@@ -392,7 +424,8 @@ impl ApexOmni {
                 }
                 Some(Step::Cover(part, phase)) => {
                     let steps = self.cover_steps(cx, &job.edit, part, phase, None);
-                    job.edit.held = None;
+                    job.edit.left = job.edit.held.take();
+                    job.edit.rechecked = false;
                     steps.map_err(|reason| match phase {
                         Phase::Late => unplaced_text(&job.edit, part, &reason),
                         _ => reason,
@@ -401,7 +434,8 @@ impl ApexOmni {
                 Some(Step::CoverRest(kind)) => {
                     let (rest, phase) = (job.edit.rest, Phase::Whole);
                     let steps = self.cover_steps(cx, &job.edit, rest, phase, Some(kind));
-                    job.edit.held = None;
+                    job.edit.left = job.edit.held.take();
+                    job.edit.rechecked = false;
                     steps?
                 }
                 Some(Step::DropOld) => self.drop_steps(&job.edit, |leg, price| {
@@ -409,6 +443,10 @@ impl ApexOmni {
                         trigger != leg.trigger || reference != leg.reference
                     })
                 }),
+                Some(Step::Check) => {
+                    job.edit.uncovered = self.uncovered_text(cx, &job.edit);
+                    vec![]
+                }
                 // A whole fill alone does not prove that ApeX made its own legs.
                 Some(Step::Settle) => {
                     let wanted = job.edit.order.as_ref().map(legs).into_iter().flatten();
@@ -508,15 +546,21 @@ impl ApexOmni {
                 .into_iter()
                 .find(|(kind, ..)| *kind == opts.kind)
                 .and_then(|(_, _, reference)| reference);
-            let stands = self.trading.separate.iter().filter(|kept| {
+            let (mut standing, mut resting) = (0.0, 0.0);
+            for kept in self.trading.separate.iter().filter(|kept| {
                 kept.leg.entry == edit.entry
                     && kept.leg.kind == opts.kind
                     && kept.leg.trigger == trigger
                     && kept.leg.reference == reference
-            });
-            let standing = stands.fold(0.0, |sum, kept| sum + kept.leg.amount);
-            // Never more than the position holds: the trader may have closed some of the part.
-            let left = crate::account::subtract(edit.held.unwrap_or(0.0), standing);
+            }) {
+                standing += kept.leg.amount;
+                if kept.known == Known::Resting {
+                    resting += kept.leg.amount;
+                }
+            }
+            // Never more than the position holds: the trader may have closed some of the part. A
+            // fired leg closed its own, so the position lacks that already.
+            let left = crate::account::subtract(edit.held.unwrap_or(0.0), resting);
             let missing = match phase {
                 Phase::BeforeCancel => crate::account::subtract(part, standing),
                 _ => part,
@@ -553,6 +597,48 @@ impl ApexOmni {
             }
         }
         Ok(steps)
+    }
+
+    /// The safety net: a filled part that is still held must have a resting stop, or a take profit
+    /// where the order has no stop. Stops the trader placed count too.
+    fn uncovered_text(&self, cx: &Cx<'_, Pending>, edit: &Edit) -> Option<String> {
+        let (held, order) = (edit.left?, edit.order.as_ref()?);
+        let (kind, ..) = legs(order)
+            .into_iter()
+            .find(|(_, trigger, _)| trigger.is_some())?;
+        if edit.proven.contains(&kind) {
+            return None;
+        }
+        let market = cx.store.market(&order.symbol)?;
+        let of_kind = self.trading.separate.iter().filter(|k| k.leg.kind == kind);
+        let ids: Vec<_> = of_kind.filter_map(|k| k.id.as_deref()).collect();
+        let others = cx.store.orders().iter().filter(|other| {
+            other.symbol == order.symbol
+                && other.kind == kind
+                && other.side != order.side
+                && other.reduce_only
+                && other.parent_id.is_none()
+                && other.status == OrderStatus::Open
+                && !ids.contains(&other.id.as_str())
+        });
+        let others = others.fold(0.0, |sum, other| sum + other.remaining);
+        let resting = self.trading.resting(&edit.entry);
+        let resting = resting
+            .filter(|k| k.leg.kind == kind)
+            .fold(0.0, |sum, k| sum + k.leg.amount);
+        let closed = self.trading.closed(&edit.entry);
+        let minus = crate::account::subtract;
+        let part = uncovered(minus(held, others), minus(edit.filled, closed), resting);
+        let part = num::adjust(part, market.precision.amount);
+        // A part under the minimum is told where it is found.
+        if part <= 0.0 || part < market.limits.amount.min {
+            return None;
+        }
+        let (what, part) = (what(kind), format!("{} {}", num::format(part), market.base));
+        Some(format!(
+            "{part} of your {} order has filled and has no {what}. Place a {what} for {part}.",
+            order.symbol
+        ))
     }
 
     /// A read about a separate leg, sent at once or after a pause.
@@ -691,14 +777,14 @@ impl ApexOmni {
             (Accepted::Own(kind), Some("rests" | "fired")) => {
                 let job = self.trading.active.as_ref().expect("an active amend");
                 let row = row.filter(|row| row.size == Some(job.edit.total));
-                let own = row.and_then(|row| row.trigger_price);
-                let edited = self.edited_price(cx, &job.edit, kind);
+                let own = row.and_then(|row| Some((row.trigger_price?, row.trigger_price_type)));
+                let edited = self.edited_trigger(cx, &job.edit, kind);
                 let steps = match own {
-                    Some(own) if edited == Some(own) => {
+                    Some((price, source)) if edited == Some((price, source.as_ref())) => {
                         self.drop_steps(&job.edit, |leg, _| leg.kind == kind)
                     }
-                    // ApeX's own leg has the price from before the edit: both stay.
-                    Some(own) => {
+                    // ApeX's own leg has the price or source from before the edit: both stay.
+                    Some((own, _)) => {
                         let job = self.trading.active.as_mut().expect("an active amend");
                         job.edit.differs.push((kind, own));
                         vec![]
@@ -706,6 +792,9 @@ impl ApexOmni {
                     None => vec![Step::CoverRest(kind)],
                 };
                 let job = self.trading.active.as_mut().expect("an active amend");
+                if !matches!(steps.first(), Some(Step::CoverRest(_))) {
+                    job.edit.proven.push(kind);
+                }
                 steps
                     .into_iter()
                     .rev()
@@ -723,12 +812,17 @@ impl ApexOmni {
         }
     }
 
-    fn edited_price(&self, cx: &Cx<'_, Pending>, edit: &Edit, kind: OrderType) -> Option<f64> {
+    fn edited_trigger(
+        &self,
+        cx: &Cx<'_, Pending>,
+        edit: &Edit,
+        kind: OrderType,
+    ) -> Option<(f64, &'static str)> {
         let order = edit.order.as_ref()?;
         let tick = cx.store.market(&order.symbol)?.precision.price;
         let mut legs = legs(order).into_iter();
-        let (_, price, _) = legs.find(|(other, ..)| *other == kind)?;
-        Some(num::adjust(price?, tick))
+        let (_, price, reference) = legs.find(|(other, ..)| *other == kind)?;
+        Some((num::adjust(price?, tick), source(kind, reference)))
     }
 
     /// The positions, asked for by this edit: how much of the filled part is still held.
@@ -751,14 +845,26 @@ impl ApexOmni {
         };
         let market = cx.store.market(&order.symbol).map(|m| m.id.clone());
         let held = body.and_then(|body| held_of(body, &market?, side));
+        let open = crate::account::subtract(filled, self.trading.closed(&entry));
+        let short = held.is_some_and(|held| held < open);
+        // A leg that fired since it was last read explains a smaller position.
+        let rests = self.trading.resting(&entry);
+        let looks: Vec<_> = rests.map(|k| Step::Look(k.leg.client.clone())).collect();
+        if let Some(job) = self.trading.active.as_mut()
+            && short
+            && !looks.is_empty()
+            && !std::mem::replace(&mut job.edit.rechecked, true)
+        {
+            looks.into_iter().for_each(|s| job.steps.push_front(s));
+            return self.continue_amend(cx, &delivery);
+        }
         // A list may lag a fill the stream has just told.
-        let behind =
-            held.is_some_and(|held| held < filled) && self.account.changed_lately(&entry, cx.now);
+        let behind = short && self.account.changed_lately(&entry, cx.now);
         if held.is_none() || behind {
             if let Some(step) = self.again(cx.now, &delivery, held.is_none()) {
                 return self.read_next(cx, &delivery, step, false);
             }
-            return self.held_unread(cx, &delivery, &order, data);
+            return self.held_unread(cx, &delivery, &order, data, behind);
         }
         if let Some(job) = self.trading.active.as_mut() {
             job.edit.held = held;
@@ -773,6 +879,7 @@ impl ApexOmni {
         delivery: &Request,
         order: &PlaceOrderOpts,
         data: bool,
+        behind: bool,
     ) {
         let opens = if order.side == OrderSide::Buy {
             PositionSide::Long
@@ -790,7 +897,11 @@ impl ApexOmni {
             return self.continue_amend(cx, delivery);
         }
         let symbol = &order.symbol;
-        let text = if !cancelled {
+        let text = if !cancelled && behind {
+            format!(
+                "Your {symbol} order was not changed because your positions are still updating. Try again in a few seconds."
+            )
+        } else if !cancelled {
             format!(
                 "Your {symbol} order was not changed because your positions couldn’t be read. Try again."
             )
@@ -803,7 +914,12 @@ impl ApexOmni {
                 Some(Step::Cover(part, _)) => *part,
                 _ => job.edit.rest,
             };
-            unplaced_text(&job.edit, part, "your positions couldn’t be read")
+            let reason = if behind {
+                "your positions are still updating"
+            } else {
+                "your positions couldn’t be read"
+            };
+            unplaced_text(&job.edit, part, reason)
         };
         self.trading.waiting = false;
         self.trading.amendment = None;
@@ -816,9 +932,20 @@ impl ApexOmni {
     }
 
     fn know(&mut self, client: &str, id: &str, fired: bool) {
-        if let Some(kept) = self.trading.kept_mut(client) {
-            kept.id = Some(id.to_owned());
-            kept.known = if fired { Known::Fired } else { Known::Resting };
+        let Some(kept) = self.trading.kept_mut(client) else {
+            return;
+        };
+        kept.id = Some(id.to_owned());
+        let fires = fired && kept.known != Known::Fired;
+        kept.known = if fired { Known::Fired } else { Known::Resting };
+        let closed = if fires { kept.leg.amount } else { 0.0 };
+        if let Some(left) = self
+            .trading
+            .active
+            .as_mut()
+            .and_then(|job| job.edit.left.as_mut())
+        {
+            *left = crate::account::subtract(*left, closed).max(0.0);
         }
     }
 
@@ -873,18 +1000,31 @@ impl ApexOmni {
             {
                 job.steps.push_front(Step::CoverRest(kind));
             }
+            // Whether it still rests is open, so it covers nothing.
+            if matches!(delivery.accepted, Accepted::Look(_) | Accepted::LookAll(_))
+                && let Some(kept) = self.trading.kept_mut(&client)
+            {
+                kept.known = Known::Maybe;
+                let text = kept.leg.never_confirmed_text();
+                cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
+            }
             return self.continue_amend(cx, delivery);
         }
         self.trading.waiting = false;
         let job = self.trading.active.as_ref().expect("an active amend");
         let entry = job.replaces.as_ref();
         let symbol = entry.map_or(String::new(), |(symbol, ..)| symbol.clone());
-        let text = match self.trading.kept_mut(&client) {
+        let mut kept = self.trading.separate.iter();
+        let text = match kept.find(|kept| kept.leg.client == client) {
             Some(kept) if matches!(delivery.accepted, Accepted::ConfirmDrop(_)) => {
                 kept.leg.removal_text(settling)
             }
-            Some(kept) => kept.leg.unconfirmed_text(),
-            None => format!(
+            Some(kept) if placing || !settling => kept.leg.unconfirmed_text(),
+            _ if !job.filled_whole => {
+                let part = job.edit.rest;
+                unplaced_text(&job.edit, part, "your positions couldn’t be read")
+            }
+            _ => format!(
                 "Your {symbol} order has filled, but its stop and take profit weren’t confirmed. Check your open orders."
             ),
         };
@@ -1028,6 +1168,22 @@ mod tests {
             amount: 1.0,
             phase: Phase::BeforeCancel,
             client: client.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_filled_part_is_uncovered_only_where_it_is_held_and_nothing_of_its_own_rests() {
+        for (held, filled, fired, resting, left) in [
+            // A leg for 6 fired, then 2 more filled.
+            (2.0, 8.0, 6.0, 0.0, 2.0),
+            (3.0, 9.0, 6.0, 0.0, 3.0),
+            (2.0, 8.0, 6.0, 2.0, 0.0),
+            (5.0, 6.0, 0.0, 4.0, 1.0),
+            // Closed by hand, and a position of the trader's own beside the order's.
+            (0.0, 6.0, 0.0, 0.0, 0.0),
+            (16.0, 6.0, 0.0, 6.0, 0.0),
+        ] {
+            assert_eq!(uncovered(held, filled - fired, resting), left);
         }
     }
 
