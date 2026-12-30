@@ -2490,6 +2490,36 @@ describe('unanswered orders kept for the next page engine', () => {
     expect(again.fake.taken).toEqual(['BTCUSDT']);
   });
 
+  it.each([
+    ['bybit', { key: 'one-key' }, { key: 'one-key' }],
+    ['hyperliquid', { applicationId: '0xAa', key: '0x1' }, { applicationId: '0xAa', key: '0x2' }],
+    ['hyperliquid', { applicationId: '0x1', key: '0x1' }, { applicationId: '0xAa', key: '0x2' }],
+    ['lighter', { applicationId: address, apiKeyIndex: '2' }, { applicationId: '12', apiKeyIndex: '2' }],
+  ])('a %s account added again %o is free for good once its orders were read', async (venue, before, after) => {
+    const lost = await openOn(venue, { ...before, accountId: 'first' });
+    await sendWithoutAnswer(lost.fake, lost.exchange);
+    lost.exchange.dispose();
+    // Rebuilt before the read it still holds the coin.
+    (await openOn(venue, { ...after, accountId: 'second' })).exchange.dispose();
+    const again = await openOn(venue, { ...after, accountId: 'second' });
+    expect(again.fake.taken).toEqual(['BTCUSDT']);
+    listArrives(again.fake, again.exchange);
+    expect(again.exchange.holdsUncertainWrites).toBe(false);
+    again.exchange.dispose();
+    const rebuilt = await openOn(venue, { ...after, accountId: 'second' });
+    expect(rebuilt.fake.taken).toEqual([]);
+  });
+
+  it('a read of one account frees nothing for another that may be the one that sent the order', async () => {
+    const lost = await openOn('hyperliquid', { applicationId: '0x1', key: '0x1', accountId: 'first' });
+    await sendWithoutAnswer(lost.fake, lost.exchange);
+    lost.exchange.dispose();
+    const one = await openOn('hyperliquid', { applicationId: '0xAa', key: '0x2', accountId: 'second' });
+    listArrives(one.fake, one.exchange);
+    const other = await openOn('hyperliquid', { applicationId: '0xBb', key: '0x3', accountId: 'third' });
+    expect(other.fake.taken).toEqual(['BTCUSDT']);
+  });
+
   it('saved accounts known to differ never count as the same, whatever else is unsure', () => {
     const wallet = (digit: string) => `0x${digit.repeat(40)}`;
     const secrets = [`0x${'1'.repeat(64)}`, `0x${'2'.repeat(64)}`];

@@ -25,7 +25,13 @@ type HeldOrders = Map<string, HeldTimes>;
 /** One coin of a write, `open` until its answer. */
 export type HeldWrite = HeldTimes & { coin: string; open: boolean };
 /** What an earlier engine left, its storage entry, if it has one, and its account if this page closed it. */
-type Handover = { held: HeldOrders; entry?: string; from?: HeldOrdersAccount };
+type Handover = {
+  held: HeldOrders;
+  entry?: string;
+  from?: HeldOrdersAccount;
+  /** Accounts that took it over and whose orders were read since: it is over for them. */
+  freedFor?: HeldOrdersAccount[];
+};
 
 type PageEngine = {
   /** Coins with an order in flight or without an answer, comma-joined. Throws when it cannot say. */
@@ -160,6 +166,13 @@ export const sameAccount = (a: HeldOrdersAccount, b: HeldOrdersAccount): boolean
   return a.unsure || b.unsure ? undefined : false;
 };
 
+/** They share an id, wallet or key, so what a read says of one it says of the other. */
+const surelySame = (a: HeldOrdersAccount, b: HeldOrdersAccount): boolean => {
+  const same = sameAccount(a, b);
+  const shared = (a.wallet && a.wallet === b.wallet) || (a.signer && a.signer === b.signer);
+  return same === true || (same === undefined && Boolean(shared));
+};
+
 const locks = (): LockManager | undefined => (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
 
 const merge = (into: HeldOrders, coin: string, { sent, lands }: HeldTimes) => {
@@ -195,6 +208,8 @@ export class HeldOrdersKeeper {
   private held: HeldOrders = new Map();
   /** Taken over while the engine was busy. */
   private waiting: Handover[] = [];
+  /** Taken over from this page's closed engines, and not yet freed by a read. */
+  private takenOver: Handover[] = [];
   private releaseLock?: () => void;
   private closed = false;
   private saveError?: string;
@@ -219,7 +234,8 @@ export class HeldOrdersKeeper {
     for (const handover of [...leftBehind]) {
       const same = sameAccount(handover.from!, this.account);
       const recent = [...handover.held.values()].some(isRecent);
-      if (recent && same !== false) left.push(handover);
+      const freed = handover.freedFor?.some((account) => surelySame(account, this.account));
+      if (recent && same !== false && !freed) left.push(handover);
       // One that may be another account's stays for that account's next engine.
       if (same || !recent) leftBehind.delete(handover);
     }
@@ -276,7 +292,22 @@ export class HeldOrdersKeeper {
       return false;
     } finally {
       this.held = held;
+      this.noteFreed();
     }
+  }
+
+  /** What this engine no longer holds must not come back with its next one. */
+  private noteFreed() {
+    if (this.held.has(WHOLE_ACCOUNT)) return;
+    this.takenOver = this.takenOver.filter((handover) => {
+      if ([...handover.held.keys()].some((coin) => this.held.has(coin))) return true;
+      (handover.freedFor ??= []).push(this.account);
+      if (surelySame(handover.from!, this.account)) {
+        leftBehind.delete(handover);
+        if (handover.entry !== undefined) this.remove(handover.entry);
+      }
+      return false;
+    });
   }
 
   /**
@@ -342,6 +373,7 @@ export class HeldOrdersKeeper {
       }
     }
     for (const [coin, times] of held) this.writes.push({ coin, ...times, open: false });
+    this.takenOver.push(...left.filter(({ from }) => from));
     if (this.save()) {
       for (const { entry, from } of left) {
         if (entry === undefined) continue;
