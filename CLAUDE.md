@@ -86,9 +86,9 @@ before any venue sees it. Binance Spot and Kraken Spot report it too (TEAL-1285)
 both flags. Unknown or older records read `false`.
 A host that adds its own stop to entries must read it and place that stop after the fill.
 
-The capability `attachedStopStartsWhenWhole` (TEAL-1267, TEAL-1292, extension word bit 2; Hyperliquid perps, BloFin) says an
+The capability `attachedStopStartsWhenWhole` (TEAL-1267, TEAL-1292, extension word bit 2; Hyperliquid perps, BloFin, Bitunix) says an
 entry's attached stop works only once the entry has filled whole and is cancelled with a partly filled one.
-There a cancel first gives the filled part its own stop (one implementation, `sdk-rs/engine/src/cover.rs`). When it cannot, that order is kept and the error
+There a cancel first gives the filled part its own stop (not on Bitunix, which lists one itself once the entry has ended; one implementation, `sdk-rs/engine/src/cover.rs`). When it cannot, that order is kept and the error
 contains `CANCEL_HELD` (`isCancelHeld` in safe-cex); the other orders still go. Only a trader's own
 "cancel anyway" sends `withoutStop`; scripts, algos and hosted code report the kept order instead.
 The command `coverFilledPart {id}` places the same stop while the entry rests, and takes it back once the entry's

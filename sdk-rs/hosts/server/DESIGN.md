@@ -2003,7 +2003,7 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   admission, makes admission refuse it (the count rose past the one it carries), and the settle
   starts again from the refusal, with a recheck when it ends (#4464 review J2).
 - **Stops for filled parts (TEAL-1292).** Where `attachedStopStartsWhenWhole` is set (Hyperliquid
-  perps, BloFin), each round ends by asking the engine which partly filled entries are due a stop of
+  perps, BloFin, Bitunix), each round ends by asking the engine which partly filled entries are due a stop of
   their own (`VenueAction::FilledPartsDue`, `sdk-rs/engine/src/cover_due.rs`) and sends one
   `CoverFilledPart` at a time, Auto SL on or off. It needs a delivered policy and goes out under the
   same checks, admission and authority as an Auto SL write (`may_send`), so a client that writes the
