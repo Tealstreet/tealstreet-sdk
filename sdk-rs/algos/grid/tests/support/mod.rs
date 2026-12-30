@@ -13,7 +13,7 @@ use std::time::Duration;
 use safe_cex_algo_grid::factory::{GridFactory, GridHost, plan_json};
 use safe_cex_algo_grid::*;
 use safe_cex_algos::{
-    AccountPort, AlgoCx, AlgoFactory, AlgoStore, Change, CommandFuture, Scope, executor,
+    AccountPort, AlgoCx, AlgoFactory, AlgoStore, Change, CommandFuture, Scope, Sent, executor,
 };
 use safe_cex_engine::engine::{Command, CommandId, Fill, Query, VenueAction};
 use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
@@ -62,7 +62,7 @@ pub enum Fault {
     Hang,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CancelFault {
     Hang,
     /// The answer is lost and the order stays.
@@ -99,6 +99,8 @@ pub struct Sim {
     pub emits: RefCell<Vec<(String, Value)>>,
     pub faults: RefCell<Vec<(Kind, VecDeque<Fault>)>>,
     pub cancel_faults: RefCell<Vec<(Kind, VecDeque<CancelFault>)>>,
+    /// How long a cancel waits behind other writes before it leaves.
+    pub cancels_wait: Cell<u64>,
     pub lookups_fail: Cell<bool>,
     /// Only a stop for the whole position is never found.
     pub whole_stops_hidden: Cell<bool>,
@@ -716,6 +718,21 @@ impl AccountPort for Sim {
                 Some(answer) => answer,
                 None => std::future::pending().await,
             }
+        })
+    }
+    fn cancel_own_orders(
+        &self,
+        command: Command,
+        _: Option<&str>,
+        sent: Option<Sent>,
+    ) -> CommandFuture {
+        let (waits, answer) = (self.cancels_wait.get(), self.command(command));
+        Box::pin(async move {
+            if waits > 0 {
+                tokio::time::sleep(Duration::from_millis(waits)).await;
+            }
+            sent.expect("the grid asks when it leaves")();
+            answer.await
         })
     }
     fn emit(&self, op: &str, data: String) {

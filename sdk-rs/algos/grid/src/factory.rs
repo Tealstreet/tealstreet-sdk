@@ -5,7 +5,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::rc::Rc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+use std::task::Poll;
 
+#[cfg(not(target_arch = "wasm32"))]
+use safe_cex_algos::Sent;
 use safe_cex_algos::{AlgoCx, AlgoFactory, Change, executor};
 use safe_cex_engine::engine::{Command, Query, VenueAction};
 use safe_cex_engine::error::{Outcome, VenueError};
@@ -25,7 +30,8 @@ use crate::plan::{GridParams, GridPlan, GridSide, PlanContext, Quote, Spacing, T
 /// The first eight hex digits of every grid order's client ID ("tsgd"), which an attached
 /// stop inherits.
 pub const CLIENT_ID_MARKER: &str = "0x74736764";
-/// How long a cancel has to answer (contract, section 5).
+/// How long a cancel has to answer once it has left the server (contract, section 5). It can wait
+/// behind other writes first: on Hyperliquid the cancels of 50 levels take about 17 s to leave.
 pub const CANCEL_ANSWER_MS: u64 = 8_000;
 /// How long anything else has to answer before it counts as unknown. The engine's own wait
 /// only refuses a command that starts late: nothing ends one that is already on its way.
@@ -469,6 +475,26 @@ fn is_newer(row: &Restore, grid: &GridBook) -> bool {
 fn is_newer_row(row: &Restore, other: &Restore) -> bool {
     let revision = |row: &Restore| row.saved.as_ref().map(|saved| saved.revision);
     revision(row) > revision(other)
+}
+
+/// What `answer` says within [`CANCEL_ANSWER_MS`] of the write leaving. One that never leaves is
+/// refused by the engine itself, or given up after [`ANSWER_MS`].
+async fn answered_once_sent<T>(
+    answer: impl Future<Output = T>,
+    left: &Notify,
+) -> Result<T, executor::Elapsed> {
+    let mut answer = std::pin::pin!(answer);
+    let mut leaving = std::pin::pin!(left.notified());
+    let waiting = std::future::poll_fn(|cx| {
+        if let Poll::Ready(result) = answer.as_mut().poll(cx) {
+            return Poll::Ready(Some(result));
+        }
+        leaving.as_mut().poll(cx).map(|()| None)
+    });
+    match executor::timeout(ANSWER_MS, waiting).await? {
+        Some(result) => Ok(result),
+        None => executor::timeout(CANCEL_ANSWER_MS, answer).await,
+    }
 }
 
 impl Inner {
@@ -1170,18 +1196,24 @@ impl Inner {
             own_orders: true,
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let answer = self
-            .cx
-            .port
-            .cancel_own_orders(command, reduces.then_some(symbol.as_str()));
+        let (answer, left) = {
+            let left = Arc::new(Notify::new());
+            let tell = left.clone();
+            let sent: Sent = Arc::new(move || tell.notify_one());
+            let reduces = reduces.then_some(symbol.as_str());
+            let port = &self.cx.port;
+            (port.cancel_own_orders(command, reduces, Some(sent)), left)
+        };
         #[cfg(target_arch = "wasm32")]
-        let answer = {
+        let (answer, left) = {
             let _ = reduces;
-            self.cx.port.command(command)
+            let left = Rc::new(Notify::new());
+            left.notify_one();
+            (self.cx.port.command(command), left)
         };
         let (inner, epoch, id) = (self.clone(), self.epoch(id), id.to_owned());
         self.cx.spawn(async move {
-            let outcome = executor::timeout(CANCEL_ANSWER_MS, answer)
+            let outcome = answered_once_sent(answer, &left)
                 .await
                 .map_or(CancelOutcome::Unconfirmed, answer::cancelled);
             inner.settle(&id, epoch, |grid, now| grid.cancelled(key, outcome, now));

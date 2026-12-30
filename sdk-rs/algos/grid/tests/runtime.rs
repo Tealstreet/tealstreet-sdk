@@ -2209,6 +2209,41 @@ async fn a_shutdown_cancels_the_levels_and_keeps_the_position_and_its_stops() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_cancel_has_its_eight_seconds_once_it_left() {
+    for (waits, fault) in [
+        (17_000, None),
+        (17_000, Some(CancelFault::Hang)),
+        (0, Some(CancelFault::Hang)),
+    ] {
+        run(async move {
+            let grid = resting().await;
+            let levels = grid.level_prices().len();
+            grid.sim.cancels_wait.set(waits);
+            grid.sim.fail_cancel(Kind::Level, fault);
+            grid.factory.pause_all(StopReason::OwnerMoved);
+            wait(waits + 7_900).await;
+            // Still in time: nothing is asked again and no cancel is given up.
+            let cancels = |grid: &Grid| {
+                let writes = grid.sim.writes.borrow();
+                writes
+                    .iter()
+                    .filter(|(_, what)| what == "cancel Level")
+                    .count()
+            };
+
+            assert_eq!(cancels(&grid), levels, "{waits} {fault:?}");
+            wait(waits + 10_000).await;
+            assert_eq!(
+                cancels(&grid) > levels,
+                fault.is_some(),
+                "{waits} {fault:?}"
+            );
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_shutdown_ends_in_one_window_when_a_cancel_is_not_answered() {
     run(async {
         let grid = resting().await;

@@ -72,7 +72,7 @@ impl AccountPort for OwnOrdersPort {
         self.0.next_command_id()
     }
     fn command(&self, command: Command) -> CommandFuture {
-        let (answer, audit) = self.hand_off(command);
+        let (answer, audit) = self.hand_off(command, None);
         audited(answer, audit)
     }
     fn command_with_authority(
@@ -82,9 +82,18 @@ impl AccountPort for OwnOrdersPort {
     ) -> CommandFuture {
         self.0.command_with_authority(command, authority)
     }
+    fn cancel_own_orders(
+        &self,
+        command: Command,
+        _: Option<&str>,
+        sent: Option<safe_cex_algos::Sent>,
+    ) -> CommandFuture {
+        let (answer, audit) = self.hand_off(command, telling(sent, None));
+        audited(answer, audit)
+    }
     fn place(&self, command: Command) -> CommandFuture {
         let legs = Legs::of(&command);
-        let (answer, audit) = self.hand_off(command);
+        let (answer, audit) = self.hand_off(command, None);
         audited(self.0.once_decided(answer, legs), audit)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
@@ -96,7 +105,11 @@ impl AccountPort for OwnOrdersPort {
 }
 
 impl OwnOrdersPort {
-    fn hand_off(&self, command: Command) -> (CommandFuture, Option<AuditLine>) {
+    fn hand_off(
+        &self,
+        command: Command,
+        fence: Option<safe_cex_native::CommandFence>,
+    ) -> (CommandFuture, Option<AuditLine>) {
         if matches!(command, Command::PlaceOrders { .. }) {
             self.0.own_orders.drop_settled(&self.0.store());
         }
@@ -105,7 +118,7 @@ impl OwnOrdersPort {
         let extra = serde_json::Map::new();
         let (sent, audit) = self
             .0
-            .hand_off(command, false, authority, None, ALGO_ORIGIN, extra);
+            .hand_off(command, false, authority, fence, ALGO_ORIGIN, extra);
         let answer: CommandFuture = Box::pin(async move {
             let result = sent.await;
             settle.settled(&result);

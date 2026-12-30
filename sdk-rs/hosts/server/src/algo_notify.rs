@@ -1053,6 +1053,14 @@ impl<P: AccountPort + 'static> AccountPort for RejectTap<P> {
         let target = placement_target(&command);
         self.tap_rejection(target, self.port.command_with_authority(command, authority))
     }
+    fn cancel_own_orders(
+        &self,
+        command: Command,
+        reduces: Option<&str>,
+        sent: Option<safe_cex_algos::Sent>,
+    ) -> CommandFuture {
+        self.port.cancel_own_orders(command, reduces, sent)
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         self.port.capabilities()
     }

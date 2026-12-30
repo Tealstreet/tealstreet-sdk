@@ -174,7 +174,9 @@ close part of theirs. If the level's own turns up, now or later, the shared one 
 
 **Leaving and joining a server.** `GridFactory::shutdown` pauses every grid, which cancels its
 levels and keeps the position and its stops, and waits at most 8 seconds for all of them
-together. A state frame carries `saved`, which the client sends back in `grid:state`. It is
+together. That limit is for the whole shutdown. Otherwise each cancel has 8 seconds to answer from the
+moment it leaves the server (`AccountPort::cancel_own_orders`, `sent`), because it can wait behind
+others: on Hyperliquid the cancels of 50 levels take about 17 seconds to leave. A state frame carries `saved`, which the client sends back in `grid:state`. It is
 `{revision, packed}`: the copy itself is compressed (`pack.rs`), because a message holds 64 KB and
 a busy grid of 50 levels, with every stop and closing order it has replaced, is far larger. A
 restored grid is always paused and trusts none of it: every order is read again, what still
