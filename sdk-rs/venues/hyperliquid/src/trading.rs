@@ -413,7 +413,7 @@ const BUILDER_UNCONFIRMED: &str =
     "the builder fee approval is not confirmed; approve the builder fee, then retry";
 /// Hyperliquid refuses an order worth less than this.
 pub(crate) const MIN_ORDER_VALUE: f64 = 10.0;
-/// Batched order actions weigh `1 + floor(n / 40)`, so 40 orders still cost one request.
+/// Batched order actions weigh `1 + floor(n / 40)`: up to 39 orders cost one request, 40 cost two.
 /// https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits
 const MAX_BATCH: usize = 40;
 /// Set in the class of orders that share an action (`batch_class`) when they are stops.
@@ -602,6 +602,9 @@ enum Status {
 #[derive(Deserialize)]
 struct Oid {
     oid: u64,
+    /// The order's client ID, on every row that has one (live 2026-12-30).
+    #[serde(default)]
+    cloid: Option<String>,
     /// The filled size, on a `filled` row only.
     #[serde(default, rename = "totalSz")]
     total_size: Option<String>,
@@ -685,6 +688,11 @@ impl Hyperliquid {
                 {
                     let refusal = not_sent(small.refusal("nothing was sent"));
                     cx.refuse_command(Operation::Mutation, refusal.kind(ErrorKind::InvalidInput));
+                    return;
+                }
+                if let Some(reason) = orders.iter().find_map(|o| small_stop::no_size(cx.store, o)) {
+                    let refusal = not_sent(reason).kind(ErrorKind::InvalidInput);
+                    cx.refuse_command(Operation::Mutation, refusal);
                     return;
                 }
                 (command, self.place_steps(orders))
@@ -1217,6 +1225,9 @@ impl Hyperliquid {
         let trigger = matches!(opts.kind, OrderType::TakeProfit | OrderType::StopLoss);
         // `small_stop::mark_whole` decided this when the command arrived.
         let positional = trigger && opts.amount == 0.0;
+        if let Some(reason) = small_stop::no_size(cx.store, opts) {
+            return Err(reason);
+        }
         let p = if opts.kind == OrderType::Limit {
             opts.price.unwrap_or(0.0)
         } else {
@@ -2048,6 +2059,8 @@ impl Hyperliquid {
             Effect::Place(records) => {
                 // A refused parent answers one error row for all its legs.
                 kind == "order"
+                    && (request.order_reply != OrderReply::Independent
+                        || answers_match(&statuses, records))
                     && (statuses.len() == records.len()
                         || (request.order_reply != OrderReply::Independent
                             && matches!(statuses.as_slice(), [Status::Error { .. }])))
@@ -3291,6 +3304,19 @@ fn notice_partial_fill(cx: &mut Cx<'_, Pending>, order: &Order, row: &Oid) {
 }
 
 /// The pending store rows for one order's wires, in wire order.
+/// Whether every row that names a client ID names the one sent in its place. If not, the rows
+/// are not in the order sent, and none of them says which order it is about.
+fn answers_match(statuses: &[Status], sent: &[Placement]) -> bool {
+    statuses.iter().zip(sent).all(|(status, placement)| {
+        let (Status::Resting { resting: row } | Status::Filled { filled: row }) = status else {
+            return true;
+        };
+        match (&row.cloid, &placement.order.client_order_id) {
+            (Some(answered), Some(sent)) => answered.eq_ignore_ascii_case(sent),
+            _ => true,
+        }
+    })
+}
 fn placement_records(cx: &Cx<'_, Pending>, symbol: &str, wires: &[OrderWire]) -> Vec<Placement> {
     wires
         .iter()

@@ -160,7 +160,7 @@ Hosts add the venue and account identifiers.
 TS placed a PlaceOrders command's rows one signed `order` action at a time, so a
 burst of N orders took N paced round trips. Now consecutive plain limit/market rows
 on one DEX (core perps, spot, or one HIP-3 DEX) share one `na` action of at most 40
-rows, the most that still costs one request of weight. Reduce-only stops of their own
+rows (up to 39 cost one request of weight, 40 cost two). Reduce-only stops of their own
 size share one the same way, with each other only. Any row with an attached leg, and any
 other trigger (a target, a stop for the whole position, a stop without the reduce-only flag),
 keeps an action of its own, as before, so `normalTpsl` and
@@ -210,7 +210,17 @@ change, and take 2 writes and +0.8 s after it. The first command still lands at
 Stops share since 2026-12-31 because like stops of one coin never pass each other
 (`trading/beside.rs`): the 50 stops of a grid whose levels all fill at once took 50 writes,
 and the last left after 16 s. It now leaves in the third write, after 0.7 s. That Hyperliquid
-takes several stops in one action is taken from its API, not yet from a live answer.
+takes several stops in one action is proven live (2026-12-30): each gets an answer of its own, in the
+order sent, and a refused one leaves the others standing.
+
+A request Hyperliquid cannot read (HTTP 422) is refused whole, and so is every row in it.
+
+A row's answer names its client ID. When one names another order than the one sent in its place,
+nothing says which answer belongs to which order, so every row is Unknown (`answers_match`).
+
+**A stop or take profit whose size rounds to 0 is refused** (`small_stop::no_size`), when the command
+arrives and again as its row is built. Hyperliquid takes a size of 0 as the whole position. Only an
+order that asks for no size at all is sent that way.
 
 ## Order stream protection evidence
 
