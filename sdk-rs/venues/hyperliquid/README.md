@@ -160,8 +160,10 @@ Hosts add the venue and account identifiers.
 TS placed a PlaceOrders command's rows one signed `order` action at a time, so a
 burst of N orders took N paced round trips. Now consecutive plain limit/market rows
 on one DEX (core perps, spot, or one HIP-3 DEX) share one `na` action of at most 40
-rows, the most that still costs one request of weight. Any row with an attached leg
-or a trigger keeps an action of its own, as before, so `normalTpsl` and
+rows (up to 39 cost one request of weight, 40 cost two). Reduce-only stops of their own
+size share one the same way, with each other only. Any row with an attached leg, and any
+other trigger (a target, a stop for the whole position, a stop without the reduce-only flag),
+keeps an action of its own, as before, so `normalTpsl` and
 `positionTpsl` grouping never contains another command's or row's order.
 
 Each status row settles its own order, in caller order: a refused row is NotSent
@@ -182,12 +184,14 @@ rows, so its outcome comes from those rows alone; nothing infers attribution
 
 - Nothing waits for later arrivals. A lone order, or one whose queue is empty, goes
   exactly as before. Only commands already parked behind the write join it.
-- A command joins only if its whole job is plain orders on the founder's DEX, each
+- A command joins only if its whole job is of the founder's class (`batch_class`): plain
+  orders, or reduce-only stops of their own size, on the founder's DEX, each
   building one `na` row, and the action stays within 40 rows. Amends, protective
-  edits, brackets and triggers never join. A job with a client ID that is held by
+  edits, brackets and other triggers never join. A job with a client ID that is held by
   then never joins either, since that ID refuses the whole action (TEAL-48); it
   goes alone and only it is refused. The first job that does not qualify ends the
-  batch, so queue order holds.
+  batch, so queue order holds. Stops are the exception: they already leave before an order in
+  another coin, so they join past one too.
 - A follower's caller deadline must not be earlier than the founder's, because the
   founder's deadline gates the shared release. Once adopted, the engine completes
   it, and the venue clears its own intent timer.
@@ -202,6 +206,21 @@ rows, so its outcome comes from those rows alone; nothing infers attribution
 25 single-order commands took 25 writes and +10.0 s to the last result before this
 change, and take 2 writes and +0.8 s after it. The first command still lands at
 +0.4 s.
+
+Stops share since 2026-12-31 because like stops of one coin never pass each other
+(`trading/beside.rs`): the 50 stops of a grid whose levels all fill at once took 50 writes,
+and the last left after 16 s. It now leaves in the third write, after 0.7 s. That Hyperliquid
+takes several stops in one action is proven live (2026-12-30): each gets an answer of its own, in the
+order sent, and a refused one leaves the others standing.
+
+A request Hyperliquid cannot read (HTTP 422) is refused whole, and so is every row in it.
+
+A row's answer names its client ID. When one names another order than the one sent in its place,
+nothing says which answer belongs to which order, so every row is Unknown (`answers_match`).
+
+**A stop or take profit whose size rounds to 0 is refused** (`small_stop::no_size`), when the command
+arrives and again as its row is built. Hyperliquid takes a size of 0 as the whole position. Only an
+order that asks for no size at all is sent that way.
 
 ## Order stream protection evidence
 

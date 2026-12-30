@@ -16,6 +16,7 @@ import { RustEngineExchange } from '../exchanges/rust/rust.exchange';
 import { FrameStore } from '../store/frameStore';
 import { unsupportedVenueError } from '../unsupportedVenue';
 import { diagnosticConsole, diagnosticText } from '../utils/diagnosticRedaction';
+import { shownReason } from '../utils/shownReason';
 import { virtualClock } from '../utils/virtualClock';
 import { workerErrorProtectionTags } from '../utils/workerErrorProtectionTags';
 import { AppSettingsWorkerType } from './AppSettingsWorkerType';
@@ -457,9 +458,9 @@ export class ExchangeWorker {
           const waitedMs = Math.max(0, now - startedAt);
           this._startTimedOut = isRust;
           const answered = (this._exchange as { lastReadFailure?: string } | undefined)?.lastReadFailure;
-          this._startAnswer = answered === undefined ? undefined : diagnosticText(answered);
+          this._startAnswer = answered === undefined ? undefined : shownReason(answered);
           const error = new Error(
-            `Exchange start timed out after ${Math.round(waitedMs / 1000)}s${answered ? `; ${answered}` : ''}`,
+            `Exchange start timed out after ${Math.round(waitedMs / 1000)}s${this._startAnswer ? `; ${this._startAnswer}` : ''}`,
           );
           Object.assign(error, {
             safeCexSentryTags: {
