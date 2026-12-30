@@ -2462,14 +2462,63 @@ describe('unanswered orders kept for the next page engine', () => {
     });
   });
 
+  describe.each([
+    ['without ids', undefined, undefined],
+    ['with a new id', 'first', 'second'],
+  ])('%s', (_ids, first, second) => {
+    it.each([
+      ['its API wallet as the account', { applicationId: '0x1', key: '0x1' }, { applicationId: '0xAa', key: '0x2' }],
+      ['another wallet as the account', { applicationId: '0xV1', key: '0x1' }, { applicationId: '0xAa', key: '0x1' }],
+    ])('an account saved with %s still holds its coin once that is corrected', async (_what, before, after) => {
+      const { fake, exchange } = await openOn('hyperliquid', { ...before, accountId: first });
+      await sendWithoutAnswer(fake, exchange);
+      exchange.dispose();
+      const corrected = await openOn('hyperliquid', { ...after, accountId: second });
+      expect(corrected.fake.taken).toEqual(['BTCUSDT']);
+    });
+  });
+
+  const address = `0x${'ab'.repeat(20)}`;
   it.each([
-    ['its API wallet as the account', { applicationId: '0x1', key: '0x1' }, { applicationId: '0xAa', key: '0x2' }],
-    ['another wallet as the account', { applicationId: '0xV1', key: '0x1' }, { applicationId: '0xAa', key: '0x1' }],
-  ])('an account saved with %s still holds its coin once that is corrected', async (_what, before, after) => {
-    const { fake, exchange } = await openOn('hyperliquid', before);
+    ['its number', { applicationId: address }, { applicationId: '12' }],
+    ['its address', { applicationId: '12' }, { applicationId: address }],
+  ])('a saved Lighter account added again by %s still holds its coin', async (_what, before, after) => {
+    const { fake, exchange } = await openOn('lighter', { ...before, apiKeyIndex: '2', accountId: 'first' });
     await sendWithoutAnswer(fake, exchange);
     exchange.dispose();
-    expect((await openOn('hyperliquid', after)).fake.taken).toEqual(['BTCUSDT']);
+    const again = await openOn('lighter', { ...after, apiKeyIndex: '2', accountId: 'second' });
+    expect(again.fake.taken).toEqual(['BTCUSDT']);
+  });
+
+  it('saved accounts known to differ never count as the same, whatever else is unsure', () => {
+    const wallet = (digit: string) => `0x${digit.repeat(40)}`;
+    const secrets = [`0x${'1'.repeat(64)}`, `0x${'2'.repeat(64)}`];
+    const saved = (venue: string, one: object, two: object) =>
+      sameAccount(
+        heldOrdersAccount(venue, { ...one, accountId: 'a' }),
+        heldOrdersAccount(venue, { ...two, accountId: 'b' }),
+      );
+    // A vault and its master, with one API wallet, also when the master is saved by it.
+    const key = wallet('c');
+    for (const applicationId of [wallet('a'), key])
+      expect(saved('hyperliquid', { key, applicationId: wallet('a'), vault: wallet('d') }, { key, applicationId })).toBe(
+        false,
+      );
+    // Two Lighter numbers of one wallet, and two Lighter addresses.
+    expect(saved('lighter', { key, applicationId: '12' }, { key, applicationId: '13' })).toBe(false);
+    expect(saved('lighter', { applicationId: wallet('a') }, { applicationId: wallet('b') })).toBe(false);
+    // The account's own wallet as `key` is not the wallet that signs.
+    const own = (digit: string, secret: string) => ({ key: wallet(digit), applicationId: wallet(digit), secret });
+    expect(saved('hyperliquid', own('a', secrets[0]), own('b', secrets[1]))).toBe(false);
+    expect(saved('hyperliquid', own('a', secrets[0]), own('b', secrets[0]))).toBeUndefined();
+  });
+
+  it('takes the signing wallet from the secret, not from the key', () => {
+    const secret = `0x${'1'.repeat(64)}`;
+    const signer = '0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a';
+    const named = heldOrdersAccount('hyperliquid', { key: '0xAa', applicationId: signer, secret });
+    expect(named.unsure).toBe('apiWallet');
+    expect(JSON.stringify(named)).not.toContain('1111');
   });
 
   it('after a page load the new engine holds the coin and the old entry goes', async () => {

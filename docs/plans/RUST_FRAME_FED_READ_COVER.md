@@ -243,9 +243,10 @@ wait, or the moment its answer was given up on.
     removed and added again. Keys are compared in the page only, as salted marks, and are never
     stored, so an account without a wallet that gets another id is not remembered after a reload;
   - on Hyperliquid, for two accounts without a vault that share an API wallet, since it has one
-    owner, and when `applicationId` is the API wallet itself. A vault or sub-account is never taken
-    for its leader or master;
-  - on Lighter, when a wallet address stands in for the number of either account.
+    owner, and when `applicationId` is the API wallet itself, with or without ids. The API wallet is
+    the one the secret signs for. A vault or sub-account is never taken for its leader or master;
+  - on Lighter, when one account is saved by wallet address and the other by number, with or without
+    ids. Two different addresses with ids are two accounts.
 - **For a page load** each engine keeps one localStorage entry, written before an order leaves
   and after every answer or lift. It is named by the host's account id and by exchange and
   public wallet address (never the API key); without either nothing is stored. An engine reads

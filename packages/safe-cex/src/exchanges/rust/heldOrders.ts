@@ -1,5 +1,6 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
+import { computeAddress } from 'ethers/transaction';
 
 import { diagnosticConsole } from '../../utils/diagnosticRedaction';
 import { uuid } from '../../utils/uuid';
@@ -39,6 +40,7 @@ type PageEngine = {
 
 type AccountOptions = {
   key?: string;
+  secret?: string;
   testnet?: boolean;
   accountId?: string;
   vault?: string;
@@ -56,8 +58,11 @@ export type HeldOrdersAccount = {
   id?: string;
   /** Its public wallet or number. */
   wallet?: string;
-  /** `wallet` may be another name of an account that is also known by a different one. */
-  unsure?: boolean;
+  /**
+   * What `wallet` is when the account may also be saved under another name: a Lighter `address`, whose
+   * account also has a number, or the Hyperliquid `apiWallet` itself, which says nothing about its owner.
+   */
+  unsure?: 'address' | 'apiWallet';
   /** `pageMark` of the API key or API wallet, where nothing public names the account for sure. Never stored. */
   signer?: string;
   /** On Hyperliquid, whether orders act for a vault or sub-account, which is never the API wallet's owner. */
@@ -73,11 +78,23 @@ const PAGE_SALT = uuid();
 const pageMark = (key: string): string | undefined =>
   key ? bytesToHex(sha256(utf8ToBytes(`${PAGE_SALT}\0${key}`))) : undefined;
 
+/** The wallet that signs. `key` may instead be the account's own, so it only stands in for a secret that is no key. */
+const signingWallet = ({ key, secret }: AccountOptions): string => {
+  const hex = plain(secret).replace(/^0x/, '');
+  try {
+    if (/^[0-9a-f]{64}$/.test(hex)) return plain(computeAddress(`0x${hex}`));
+  } catch {
+    /* Not a usable key. */
+  }
+  return plain(key);
+};
+
 /** An order without a vault acts for the owner of the API wallet, whatever `applicationId` says. */
-const hyperliquidNames = ({ key, vault, applicationId }: AccountOptions): Named => {
-  if (plain(vault)) return { wallet: plain(vault), forVault: true };
-  const [wallet, signer] = [plain(applicationId), plain(key)];
-  return { wallet, signer: pageMark(signer), unsure: wallet === signer, forVault: false };
+const hyperliquidNames = (options: AccountOptions): Named => {
+  const vault = plain(options.vault);
+  if (vault) return { wallet: vault, forVault: true };
+  const [wallet, signer] = [plain(options.applicationId), signingWallet(options)];
+  return { wallet, signer: pageMark(signer), unsure: wallet === signer ? 'apiWallet' : undefined, forVault: false };
 };
 
 /** The largest account number the engine takes; it looks a larger one up by wallet. */
@@ -87,7 +104,7 @@ const LIGHTER_LARGEST_NUMBER = BigInt('9223372036854775807');
 const lighterNames = ({ key, applicationId }: AccountOptions): Named => {
   const number = plain(applicationId);
   if (/^\d+$/.test(number) && BigInt(number) <= LIGHTER_LARGEST_NUMBER) return { wallet: `${BigInt(number)}` };
-  return { wallet: `${number} ${plain(key)}`.match(/0x[0-9a-f]{40}(?![0-9a-f])/)?.[0], unsure: true };
+  return { wallet: `${number} ${plain(key)}`.match(/0x[0-9a-f]{40}(?![0-9a-f])/)?.[0], unsure: 'address' };
 };
 
 /** One API key trades one account, or the sub-account named beside it. Only asked for where there is no wallet. */
@@ -112,7 +129,7 @@ export const heldOrdersAccount = (venue: string, options: AccountOptions): HeldO
     testnet: options.testnet === true,
     ...(id ? { id } : {}),
     ...(named.wallet ? { wallet: `${named.wallet}:${subaccount ?? ''}` } : {}),
-    ...(named.unsure ? { unsure: true } : {}),
+    ...(named.unsure ? { unsure: named.unsure } : {}),
     ...(named.signer ? { signer: named.signer } : {}),
     ...(named.forVault === undefined ? {} : { forVault: named.forVault }),
   };
@@ -126,7 +143,8 @@ export const entryNames = ({ venue, testnet, id, wallet }: HeldOrdersAccount): s
 
 /**
  * Undefined when they may be the same: nothing tells them apart, as when an account gets its first id,
- * or their ids differ but the wallet or API key does not, as when it is removed and added again.
+ * or their ids differ but the wallet or API key does not, or a wallet is unsure, as when it is removed and
+ * added again.
  */
 export const sameAccount = (a: HeldOrdersAccount, b: HeldOrdersAccount): boolean | undefined => {
   if (a.venue !== b.venue) return false;
@@ -135,8 +153,11 @@ export const sameAccount = (a: HeldOrdersAccount, b: HeldOrdersAccount): boolean
   const differentIds = Boolean(a.id && b.id);
   if (a.wallet && a.wallet === b.wallet) return differentIds ? undefined : true;
   if (a.signer && a.signer === b.signer) return undefined;
-  if (differentIds || a.forVault !== b.forVault) return false;
-  return a.wallet && b.wallet && !a.unsure && !b.unsure ? false : undefined;
+  if (a.forVault !== b.forVault) return false;
+  if (!a.wallet || !b.wallet) return differentIds ? false : undefined;
+  // Two different Lighter addresses are two accounts to anyone who gives accounts ids.
+  if (a.unsure === 'address' && b.unsure === 'address') return differentIds ? false : undefined;
+  return a.unsure || b.unsure ? undefined : false;
 };
 
 const locks = (): LockManager | undefined => (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
