@@ -17,6 +17,6 @@ it('keeps valid book levels when the last trade lags the bid', () => {
   let received: OrderBook | undefined;
   const stop = socket.listenOrderBook('BTCUSDT', (book) => { received = book; });
   socket.messageHandlers['books.BTC-USDT-SWAP'][0]({ action: 'snapshot', data: [{ bids: [['40002', '5']], asks: [['40003', '7']] }] });
-  expect(received?.bids[0]).toMatchObject({ price: 40002, amount: 0.05 });
+  expect(received?.bids[0]).toMatchObject({ price: 40002, amount: 5 });
   stop();
 });

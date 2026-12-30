@@ -44,6 +44,10 @@ engine or local signing, and every write is a typed v1 action over the existing
 hosted WebSocket. Current contract: `docs/plans/callers/delegated-action-frames.md`;
 older mode/transport discussions are explicitly superseded where they disagree.
 
+Order book sizes are the venue's own order unit, unscaled: plain contracts wherever `Market.contractSize`
+is not 1, coins elsewhere and on Spot (TEAL-1400). The reader multiplies by `contractSize`; an adapter that
+does it too shows sizes scaled twice. Rule: [`sdk-rs/README.md`](sdk-rs/README.md#order-book-sizes-teal-1400).
+
 Closed join-proof v1 payloads and canonical public identity facts are documented
 in `docs/plans/callers/public-key-admission.md`. The pure crypto helpers do not
 enable Session admission or venue readiness. The separate SDK/WASM device dispatch

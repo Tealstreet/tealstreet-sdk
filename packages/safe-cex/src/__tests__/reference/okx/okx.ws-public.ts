@@ -11,7 +11,6 @@ import { BASE_WS_URLS } from '../../../exchanges/okx/okx.types';
 import { resolveTransportRouting } from '../../../transport/registry';
 import { calcOrderBookTotal } from '../../../utils/orderbook';
 import { roundUSD } from '../../../utils/roundUSD';
-import { multiply } from '../../../utils/safe-math';
 import { updateOrderBook } from '../../../utils/updateOrderBook';
 import { WsDirectFallback } from '../../../utils/wsDirectFallback';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
@@ -354,7 +353,7 @@ export class OKXPublicWebsocket extends BaseWebSocket<OKXExchange> {
               ...acc,
               {
                 price: parseFloat(price),
-                amount: multiply(parseFloat(amount), market.precision.amount),
+                amount: parseFloat(amount),
               },
             ];
           }, []);
@@ -372,7 +371,7 @@ export class OKXPublicWebsocket extends BaseWebSocket<OKXExchange> {
             const amount = parseFloat(rAmount);
             const update = {
               price,
-              amount: multiply(amount, market.precision.amount),
+              amount,
               total: 0,
             };
             updateOrderBook(orderBook, side, update);
