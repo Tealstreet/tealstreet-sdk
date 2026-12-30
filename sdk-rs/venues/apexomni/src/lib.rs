@@ -408,6 +408,7 @@ impl Venue for ApexOmni {
     }
     fn on_open(&mut self, _: &mut Cx<'_, Pending>, _: SocketId) {}
     fn on_message(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId, text: &str) {
+        self.tell_ended(cx);
         if !self.public_message(cx, socket, text) {
             self.account_message(cx, socket, text);
         }
@@ -415,6 +416,7 @@ impl Venue for ApexOmni {
     fn on_close(&mut self, _: &mut Cx<'_, Pending>, _: SocketId, _: u16) {}
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
         self.response(cx, pending, response);
+        self.tell_ended(cx);
     }
     fn on_item(&mut self, cx: &mut Cx<'_, Pending>, pending: &mut Pending, item: &str) {
         self.read_item(cx, pending, item);
@@ -470,6 +472,7 @@ impl Venue for ApexOmni {
         });
     }
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
+        self.tell_ended(cx);
         if !self.public_timer(cx, timer) && !self.account_timer(cx, timer) {
             self.history_timer(cx, timer);
         }

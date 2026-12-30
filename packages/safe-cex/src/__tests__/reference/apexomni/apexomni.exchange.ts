@@ -1826,6 +1826,7 @@ export class ApexOmniExchange extends BaseExchange {
     let reportedAt = started;
     let overflow = false;
     let terminal = false;
+    let cancelling = false;
     const observe = (quantity: number, closed: boolean, execution: boolean, timestamp?: number) => {
       if (execution && (timestamp === undefined || timestamp < started)) return;
       if (execution) {
@@ -1853,17 +1854,18 @@ export class ApexOmniExchange extends BaseExchange {
       const own = this.legClients.get(baseOrderId) ?? {};
       await this.separateLegs.beforeCancel(baseOrder, newOrder);
       let filledWhole = false;
+      cancelling = true;
       try {
         await this.cancelOrders([baseOrder]);
       } catch (error) {
         // ApeX refused: the order had filled, or it stands and so do its separate legs.
         const reason = provenRefusal(error);
         if (reason === undefined) throw error;
-        filledWhole = await this.separateLegs.hadFilled(baseOrderId);
-        if (!filledWhole) {
-          this.separateLegs.tellStays(baseOrderId);
-          throw error;
-        }
+        const state = await this.separateLegs.stateOf(baseOrderId);
+        if (state === 'resting') this.separateLegs.tellStays(baseOrderId);
+        if (state === 'resting' || state === undefined) throw error;
+        filledWhole = state === 'fired';
+        if (filledWhole) filled = totalAmount;
       }
       const latest = this.store.orders.find((stored) => stored.id === baseOrderId);
       if (latest) {
@@ -1872,8 +1874,8 @@ export class ApexOmniExchange extends BaseExchange {
       }
       if (overflow) throw new Error('ApeX Omni amendment exceeded the observed fill limit');
       const late = subtract(filled, baselineFilled);
-      if (filledWhole || filled >= totalAmount) {
-        const rest = subtract(filledWhole ? totalAmount : filled, baselineFilled);
+      if (filled >= totalAmount) {
+        const rest = subtract(filled, baselineFilled);
         await this.separateLegs.settle(baseOrder, newOrder, own, rest);
         return [];
       }
@@ -1883,6 +1885,8 @@ export class ApexOmniExchange extends BaseExchange {
       if (newOrder.amount <= 0) return [];
       return await replacing(this, () => this.placeOrder(newOrder));
     } finally {
+      // However it ends: what filled has its stop, or a message names it.
+      if (cancelling) this.separateLegs.tellUncovered(baseOrderId, newOrder, filled);
       this.separateLegs.done(baseOrderId);
       observers.delete(observe);
       if (observers.size === 0) this.amendmentObservers.delete(baseOrderId);

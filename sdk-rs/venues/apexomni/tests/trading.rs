@@ -4143,8 +4143,11 @@ fn a_fill_after_the_moved_stop_fired_gets_its_own_whole_stop() {
         let leg = edit(&mut e, "parent__stop_loss", Some(51000.0), None);
         let first = if at_once { "FILLED" } else { "UNTRIGGERED" };
         answer_leg(&mut e, &leg, "own-stop", first);
-        let leg = next_write(&mut e);
-        answer_leg(&mut e, &leg, "own-profit", "UNTRIGGERED");
+        // The part a fired stop closed needs no take profit.
+        if !at_once {
+            let leg = next_write(&mut e);
+            answer_leg(&mut e, &leg, "own-profit", "UNTRIGGERED");
+        }
         let cancel = next_write(&mut e);
         parent_update(&mut e, socket, NOW + 12.0, 8.0, "OPEN", false);
         e.drain_actions().for_each(drop);
@@ -4169,13 +4172,252 @@ fn a_fill_after_the_moved_stop_fired_gets_its_own_whole_stop() {
         assert_eq!(form(&leg)["triggerPrice"], "51000");
         assert_eq!(form(&leg)["size"], "2");
         answer_leg(&mut e, &leg, "late-stop", "UNTRIGGERED");
-        // The take profit for 6 still rests and covers the 2 held.
+        // A take profit for 6 that still rests covers the 2 held.
+        if at_once {
+            let leg = without_reconcile_read(requests(&mut e)).remove(0);
+            assert_eq!(form(&leg)["type"], "TAKE_PROFIT_MARKET");
+            assert_eq!(form(&leg)["size"], "2");
+            answer_leg(&mut e, &leg, "late-profit", "UNTRIGGERED");
+        }
         let out = actions(&mut e);
         assert!(warnings(&out).is_empty());
         let replacement = without_reconcile_read(http(out)).remove(0);
         assert_eq!(form(&replacement)["type"], "LIMIT");
         assert_eq!(form(&replacement)["size"], "2");
     }
+}
+
+/// What an edit sent, and all its warnings with the words it ended with.
+struct Ended {
+    legs: Vec<(String, String)>,
+    replaced: Option<String>,
+    texts: Vec<String>,
+    done: bool,
+}
+/// Answers every request as `answer` says, or loses it, and runs every pause until the edit ends.
+fn run_edit(
+    e: &mut TestEngine,
+    first: Vec<HttpRequest>,
+    mut answer: impl FnMut(&HttpRequest) -> Option<String>,
+) -> Ended {
+    let mut ended = Ended {
+        legs: vec![],
+        replaced: None,
+        texts: vec![],
+        done: false,
+    };
+    let (mut queue, mut timers) = (first, Vec::new());
+    let (mut over, mut after) = (false, 0);
+    for _ in 0..2000 {
+        for action in actions(e) {
+            match action {
+                Action::Http(request) => queue.push(request),
+                Action::SetTimer { timer, at_ms } => timers.push((at_ms, timer)),
+                Action::Notice(Notice::Event(event)) if event.code == "order.partially_filled" => {
+                    ended.texts.push(event.message);
+                }
+                Action::Notice(Notice::CommandFailed { error, .. }) => {
+                    ended.texts.push(error.message);
+                    over = true;
+                }
+                Action::Notice(Notice::CommandDone { .. }) => (ended.done, over) = (true, true),
+                _ => {}
+            }
+        }
+        if queue.is_empty() {
+            timers.sort_by(|a, b| b.0.total_cmp(&a.0));
+            // A few events after the end: what the engine ended by itself is judged there.
+            let Some((at, timer)) = timers.pop() else {
+                return ended;
+            };
+            let now = at.max(e.now);
+            e.handle(now, Event::TimerFired { timer });
+            after += u32::from(over);
+            if after == 4 {
+                ended.texts.extend(warnings(&actions(e)));
+                return ended;
+            }
+            continue;
+        }
+        let request = queue.remove(0);
+        if request.url.ends_with("/v3/order") {
+            let fields = form(&request);
+            if is_separate_leg(&request) {
+                let leg = (fields["type"].clone(), fields["size"].clone());
+                ended.legs.push(leg);
+            } else {
+                ended.replaced = Some(fields["size"].clone());
+            }
+        }
+        let now = e.now;
+        match answer(&request) {
+            Some(body) if body == "500" => response_status(e, &request, now, 500),
+            Some(body) => response(e, &request, now, &body),
+            None => e.handle(
+                now,
+                Event::HttpFailed {
+                    request: request.id,
+                    error: "lost",
+                },
+            ),
+        }
+    }
+    panic!("the edit never ended");
+}
+/// ApeX as it answers after the cancel, with the order's end and what is held.
+fn apex(request: &HttpRequest, status: &str, held: f64) -> String {
+    let url = &request.url;
+    if url.ends_with("/v3/account") {
+        holding("LONG", held)
+    } else if url.ends_with("/v3/open-orders") {
+        r#"{"data":[]}"#.into()
+    } else if url.ends_with("id=parent") {
+        order_answer("parent", status)
+    } else if url.contains("/v3/order-by-client-order-id") {
+        order_answer("", "")
+    } else if let Some((_, id)) = url.split_once("/v3/order?id=") {
+        order_answer(id, "UNTRIGGERED")
+    } else if url.ends_with("/v3/delete-order") {
+        REAL_CANCEL.into()
+    } else if is_separate_leg(request) {
+        format!(r#"{{"data":{{"id":"late-{}"}}}}"#, form(request)["type"])
+    } else {
+        r#"{"data":{"id":"replacement"}}"#.into()
+    }
+}
+const UNPROVEN: &str = "A separate stop for 6 BTC of your BTCUSDT order was never confirmed and may still be open. Check your open orders.";
+
+#[test]
+fn a_stop_that_cannot_be_read_again_after_the_cancel_covers_nothing_and_the_edit_goes_on() {
+    for whole in [false, true] {
+        let (mut e, socket, cancel) = covered(6.0);
+        let (filled, status, held) = if whole {
+            (10.0, "FILLED", 7.0)
+        } else {
+            (8.0, "CANCELED", 5.0)
+        };
+        let update = if whole { 6.0 } else { filled };
+        parent_update(&mut e, socket, NOW + 12.0, update, "OPEN", false);
+        // The trader closed some by hand, so the legs are read again.
+        e.store_mut().set_positions(vec![holds(held)]);
+        let ended = run_edit(&mut e, vec![cancel], |request| {
+            let lost = request.url.ends_with("/v3/order?id=own-stop");
+            (!lost).then(|| apex(request, status, held))
+        });
+        assert!(ended.done, "{:?}", ended.texts);
+        assert!(
+            ended.texts.contains(&UNPROVEN.to_owned()),
+            "{:?}",
+            ended.texts
+        );
+        let stop = ("STOP_MARKET".to_owned(), num_text(held));
+        assert_eq!(ended.legs[0], stop, "{whole}");
+        assert_eq!(ended.replaced.as_deref(), (!whole).then_some("2"));
+        assert!(!ended.texts.iter().any(|t| t.contains("has no stop")));
+    }
+}
+
+/// However an edit ends once its cancel was sent: what filled late has its stop, or a message names
+/// it.
+#[test]
+fn no_end_after_the_cancel_leaves_a_late_fill_without_a_stop_or_a_word() {
+    ends_after_the_cancel(&[
+        ("nothing", 0.0, 2),
+        ("every read", 8.0, 2),
+        ("/v3/account", 0.0, 2),
+        ("/v3/account", 8.0, 2),
+        ("id=parent", 0.0, 2),
+        ("/v3/delete-order", 0.0, 2),
+        ("500 to the cancel", 0.0, 2),
+        ("refused cancel", 0.0, 2),
+        ("placement", 0.0, 2),
+        ("declined stop", 0.0, 2),
+        ("id=late-STOP_MARKET", 0.0, 2),
+        ("replacement", 0.0, 2),
+    ]);
+}
+#[test]
+fn no_end_after_a_whole_fill_leaves_its_late_part_without_a_stop_or_a_word() {
+    ends_after_the_cancel(&[
+        ("nothing", 0.0, 4),
+        ("/v3/account", 0.0, 4),
+        ("/v3/account", 10.0, 4),
+        ("reads after the cancel", 10.0, 4),
+        ("placement", 0.0, 4),
+        ("declined stop", 0.0, 4),
+        ("id=late-STOP_MARKET", 0.0, 4),
+    ]);
+}
+/// What is lost, the position the stream shows, and what filled late: 2, or the last 4.
+fn ends_after_the_cancel(cases: &[(&str, f64, i32)]) {
+    for &(lost, shown, late) in cases {
+        let (mut e, socket, cancel) = covered(6.0);
+        let whole = late == 4;
+        let (filled, status) = if whole {
+            (6.0, "FILLED")
+        } else {
+            (8.0, "CANCELED")
+        };
+        parent_update(&mut e, socket, NOW + 12.0, filled, "OPEN", false);
+        let positions = if shown > 0.0 {
+            vec![holds(shown)]
+        } else {
+            vec![]
+        };
+        e.store_mut().set_positions(positions);
+        let refused = || Some(r#"{"code":10002,"msg":"refused"}"#.to_owned());
+        let ended = run_edit(&mut e, vec![cancel], |request| {
+            let read = request.method == safe_cex_engine::Method::Get;
+            let leg = is_separate_leg(request);
+            let places = request.url.ends_with("/v3/order");
+            let cancels = request.url.ends_with("/v3/delete-order");
+            let proof = request.url.ends_with("id=parent");
+            match lost {
+                "every read" if read => None,
+                "reads after the cancel" if read && !proof => None,
+                "placement" if leg => None,
+                "replacement" if places && !leg => None,
+                "declined stop" if leg => refused(),
+                "refused cancel" if cancels => refused(),
+                "refused cancel" if proof => Some(order_answer("parent", "OPEN")),
+                "500 to the cancel" if cancels => Some("500".into()),
+                lost if request.url.ends_with(lost) => None,
+                _ => Some(apex(
+                    request,
+                    status,
+                    filled + if whole { 4.0 } else { 0.0 },
+                )),
+            }
+        });
+        let case = format!("{lost} {shown} {late}: {:?}", ended.texts);
+        let unproven = [
+            "reads after the cancel",
+            "placement",
+            "declined stop",
+            "id=late-STOP_MARKET",
+        ]
+        .contains(&lost);
+        let stop = ("STOP_MARKET".to_owned(), late.to_string());
+        let covered = ended.legs.contains(&stop) && !unproven;
+        let named = |text: &String| {
+            let sized = [format!("{late} BTC"), format!("{late} filled")];
+            sized.iter().any(|size| text.contains(size))
+        };
+        assert_ne!(covered, ended.texts.iter().any(named), "{case}");
+        let done = lost == "nothing" || lost == "/v3/account" && shown > 0.0;
+        assert_eq!(ended.done, done, "{case}");
+        if ended.done {
+            assert_eq!(ended.replaced.as_deref(), (!whole).then_some("2"), "{case}");
+        }
+    }
+}
+fn num_text(value: f64) -> String {
+    format!("{value}")
+}
+fn holds(contracts: f64) -> safe_cex_engine::model::Position {
+    let mut position = long_position();
+    position.contracts = contracts;
+    position
 }
 
 #[test]
