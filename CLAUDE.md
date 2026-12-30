@@ -148,6 +148,13 @@ independent writes.
 `builderFeeExempt` is the one engine switch that drops every venue's builder/integrator fee
 and its approval reads (TEAL-571); contract in `sdk-rs/README.md` "Builder-fee exemption".
 
+## RULE — sizes are coins or dollars, never contracts
+
+Every size a person or a script sees or types is in the coin or in dollars. Contracts exist only inside the
+exchange's own adapter, and no screen, form, script or CLI multiplies by `contractSize`. The full rule, what an
+integration must prove before it is finished, and what does not follow it yet:
+[`packages/safe-cex/CLAUDE.md`](packages/safe-cex/CLAUDE.md#rule--sizes-are-coins-or-dollars-never-contracts).
+
 ## Shared artifact census
 
 Shared WASM budget and construction-policy memberships are checked against

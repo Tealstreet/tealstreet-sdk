@@ -351,6 +351,11 @@ the lot step. A reader that wants coins multiplies by `contractSize`, and on an 
 price. OKX, MEXC, Bitrue and Kraken futures used to scale first, so readers scaled twice. Tickers, candles, fills
 and positions keep their own units.
 
+The `amount` you place or change an order with uses that same unit. The `amount` of an order you read back is in
+coins on OKX, MEXC, KuCoin futures, BloFin and Coinbase US futures. No contract count may reach a person or a script:
+see "RULE — sizes are coins or dollars, never contracts" in `packages/safe-cex/CLAUDE.md` for the rule and what
+every new venue must prove.
+
 ## Ticker reference seen-times across table replacement
 
 `Store::reference_seen_at` dates a symbol's last, mark and index price on the
