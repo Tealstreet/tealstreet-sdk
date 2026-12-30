@@ -17,6 +17,7 @@ use tokio::sync::Notify;
 use crate::answer;
 use crate::book::{Effect, GridBook, Key, OnDuration, RESTORE_STOPS_MS, Settings, View, revision};
 use crate::outcome::{CancelOutcome, StopReason};
+use crate::pack::{pack, unpack};
 use crate::plan::{GridParams, GridPlan, GridSide, PlanContext, Quote, Spacing, Terms, plan};
 
 /// The first eight hex digits of every grid order's client ID ("tsgd"), which an attached
@@ -241,7 +242,7 @@ impl GridFactory {
         let grids = self.0.grids.borrow();
         let frame = |grid: &GridBook| {
             let mut state = self.0.state(grid);
-            state["saved"] = grid.saved();
+            state["saved"] = pack(&grid.saved());
             state
         };
         grids.iter().map(frame).collect()
@@ -376,7 +377,14 @@ impl AlgoFactory for GridFactory {
         }
         match op {
             "grid:plan" => inner.ask(parse(op, data)?),
-            "grid:state" => inner.restore(parse(op, data)?),
+            "grid:state" => {
+                let mut rows: Vec<Restore> = parse(op, data)?;
+                for row in &mut rows {
+                    // One that can't be read is refused by itself, as [`GridBook::restore`] says.
+                    row.saved = unpack(&row.saved).unwrap_or_default();
+                }
+                inner.restore(rows)
+            }
             "grid:start" => inner.start(parse(op, data)?),
             "grid:update" => inner.update(parse(op, data)?),
             "grid:pause" => inner.control(&parse::<Target>(op, data)?.id, GridBook::pause),
@@ -446,7 +454,7 @@ impl Inner {
     fn ask(&self, ask: Ask) -> Result<(), String> {
         let planned = ask.range.params().and_then(|params| {
             let context = self.host.context(&ask.symbol)?;
-            plan(&params, &context).map_err(|refusal| format!("{refusal:?}"))
+            plan(&params, &context).map_err(|refusal| refusal.to_string())
         });
         let answer = match planned {
             Ok(plan) => json!({"requestId": ask.request_id, "plan": plan_json(&plan)}),
@@ -686,7 +694,7 @@ impl Inner {
             return Err(reason);
         }
         let context = self.host.context(&symbol)?;
-        let plan = plan(&params, &context).map_err(|refusal| format!("{refusal:?}"))?;
+        let plan = plan(&params, &context).map_err(|refusal| refusal.to_string())?;
         if !confirmed(&plan, &start.plan) {
             return Err("The grid’s plan changed. Review it and start again.".into());
         }
@@ -737,7 +745,7 @@ impl Inner {
                     return Err("A grid can’t change side. Start a new one.".into());
                 }
                 let context = self.host.context(&symbol)?;
-                let plan = plan(&params, &context).map_err(|refusal| format!("{refusal:?}"))?;
+                let plan = plan(&params, &context).map_err(|refusal| refusal.to_string())?;
                 if !update.plan.is_some_and(|theirs| confirmed(&plan, &theirs)) {
                     return Err("The grid’s plan changed. Review it and try again.".into());
                 }
@@ -891,7 +899,7 @@ impl Inner {
         self.published.replace(settled);
         // Built only for a frame that goes out: this runs on every price.
         for (state, grid) in states.iter_mut().zip(self.grids.borrow().iter()) {
-            state["saved"] = grid.saved();
+            state["saved"] = pack(&grid.saved());
         }
         self.cx
             .port

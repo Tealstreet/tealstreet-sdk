@@ -748,7 +748,7 @@ impl GridBook {
         });
         fits.map_err(|refusal: StartRefusal| {
             let message = format!(
-                "Your account no longer allows this grid ({refusal:?}), so it can’t resume. Its stops stay and its open levels are cancelled"
+                "Your account no longer allows this grid, so it can’t resume. {refusal} Its stops stay and its open levels are cancelled"
             );
             if self.mode == Mode::Paused && self.detail != message {
                 self.halt(StopReason::RestoreRefused, message.clone());
@@ -2528,7 +2528,7 @@ impl GridBook {
                 "At this price a level would be smaller than the exchange accepts".into(),
             ),
             Reanchor::Stay(crate::StayReason::Refused(refusal)) => {
-                let refusal = format!("{refusal:?}");
+                let refusal = refusal.to_string();
                 if self.move_refused.as_ref() != Some(&refusal) {
                     self.tell(format!("The grid kept its range: {refusal}"));
                     self.move_refused = Some(refusal);

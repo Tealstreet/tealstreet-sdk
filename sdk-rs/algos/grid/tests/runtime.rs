@@ -4,7 +4,7 @@
 
 mod support;
 
-use safe_cex_algo_grid::{GridParams, GridSide, StopReason};
+use safe_cex_algo_grid::{GridParams, GridSide, StopReason, unpack};
 use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome};
 use safe_cex_engine::model::{OrderSide, OrderType, TimeInForce};
 use serde_json::json;
@@ -1907,17 +1907,17 @@ async fn starts_are_refused_before_anything_is_sent() {
             max_loss: 10.0,
             ..params()
         };
-        refused(&with(small), "BelowMinimum");
+        refused(&with(small), "below the exchange’s minimum order");
         let tight = GridParams {
             max_loss: 100.0,
             ..params()
         };
-        refused(&with(tight), "StopInsideRange");
+        refused(&with(tight), "inside the range");
         let narrow = GridParams {
             lower: 999.0,
             ..params()
         };
-        refused(&with(narrow), "SpacingBelowFees");
+        refused(&with(narrow), "doesn’t cover the fees");
         let changed = |grid: &Grid| {
             let mut start = grid.start_json(params());
             start["plan"]["stopPrice"] = json!(700.0);
@@ -1998,10 +1998,12 @@ async fn the_range_changes_only_while_paused_and_empty() {
 
 // ---- leaving and joining a server ----
 
-/// Everything the client keeps, as it would send it back.
+/// Everything the client keeps, with the grid's copy unpacked so that a test can change it.
 fn saved(grid: &Grid) -> serde_json::Value {
     let text = json!([grid.state()]).to_string();
-    serde_json::from_str(&text).unwrap()
+    let mut kept: serde_json::Value = serde_json::from_str(&text).unwrap();
+    kept[0]["saved"] = unpack(&kept[0]["saved"]).unwrap();
+    kept
 }
 
 #[tokio::test(start_paused = true)]
@@ -3070,7 +3072,7 @@ async fn a_grid_the_account_no_longer_allows_only_protects_until_it_does() {
             assert_eq!(grid.level_prices(), [] as [f64; 0]);
             assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
             let refused = grid.op("grid:resume", json!({"id": "g"})).unwrap_err();
-            assert!(refused.contains("StopTooCloseToLiquidation"), "{refused}");
+            assert!(refused.contains("estimated liquidation price"), "{refused}");
             status(&grid, "paused", "restoreRefused");
 
             grid.host.equity.set(100_000.0);
@@ -3107,7 +3109,8 @@ async fn a_copy_from_before_a_fee_change_or_after_a_move_is_taken_up() {
             let other =
                 safe_cex_algo_grid::factory::GridFactory::new(cx.clone(), grid.host.clone());
             use safe_cex_algos::AlgoFactory;
-            other.handle("grid:state", &kept.to_string(), &cx).unwrap();
+            let kept = json!([grid.state()]).to_string();
+            other.handle("grid:state", &kept, &cx).unwrap();
             assert_eq!(other.active_grids()[0]["reason"], "serverRestart");
             let resume = json!({"id": "g"}).to_string();
             other.handle("grid:resume", &resume, &cx).unwrap();
@@ -3240,6 +3243,42 @@ async fn a_plan_is_answered_to_the_request_that_asked() {
         assert_eq!(emits[1].1["requestId"], "r2");
         assert!(emits[1].1["error"].is_string());
         assert_eq!(grid.sim.sent.borrow().len(), 0);
+    })
+    .await;
+}
+
+/// A client's message to the server may be 64 KB at most, the rest of its frame included.
+#[tokio::test(start_paused = true)]
+async fn the_busiest_grid_still_fits_the_message_that_restores_it() {
+    run(async {
+        let grid = Grid::at(1_010.123_456_7);
+        let largest = GridParams {
+            lower: 701.123,
+            levels: 50,
+            size: 50.0,
+            max_loss: 40_000.0,
+            ..params()
+        };
+        grid.op("grid:start", grid.start_json(largest)).unwrap();
+        wait(20_000).await;
+        // Every level fills in eight parts, each with a closing order of its own.
+        for part in [0.125; 8] {
+            for price in grid.level_prices() {
+                grid.sim.execute(grid.sim.level_at(price), part);
+            }
+            wait(30_000).await;
+        }
+        let kept = saved(&grid);
+        assert!(kept[0]["saved"].to_string().len() > 64 * 1024);
+        let sent = grid.state()["saved"].to_string().len();
+        // Real order IDs are longer and more varied than the simulated ones.
+        assert!(sent < 32 * 1024, "{sent} bytes");
+        let held = grid.state()["inventory"].clone();
+        let grid = grid.moved();
+        grid.op("grid:state", kept).unwrap();
+        wait(60_000).await;
+        assert_eq!(grid.state()["status"], "paused");
+        assert_eq!(grid.state()["inventory"], held);
     })
     .await;
 }
