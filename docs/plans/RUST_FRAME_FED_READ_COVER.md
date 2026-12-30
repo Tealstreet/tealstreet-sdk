@@ -233,7 +233,10 @@ wait, or the moment its answer was given up on.
 - **In one page** (a rebuild, a dead engine, changed settings) the closing
   engine leaves them for the account's next one, and hands them to the open ones too. This
   needs no storage. Accounts are told apart by exchange, the host's account id, network and
-  public wallet. Where that cannot say, as without an id and a wallet or when an account gets
+  public wallet: the vault or `applicationId` on Hyperliquid, the Paradex address, and on Lighter
+  the account number (a wallet address there may be the same account as a number, so it does not
+  count). An exchange with API keys alone has none: two keys may belong to one account.
+  Where that cannot say, as without an id and a wallet or when an account gets
   its first id, every engine of that exchange that may be the account's takes the coin, and it
   stays there for later ones until its 10 minutes are over.
 - **For a page load** each engine keeps one localStorage entry, written before an order leaves
