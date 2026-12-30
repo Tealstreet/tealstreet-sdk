@@ -369,8 +369,13 @@ impl Hyperliquid {
         // must not have an earlier one.
         let deadline = custody.intent_deadline;
         let mut total = founder_rows;
-        let mut candidates = 0;
-        for queued in &self.trading.queue {
+        let mut candidates = Vec::new();
+        // A stop that may leave before an order queued ahead of it may join past it as well, or
+        // the stops behind that order would still leave one at a time (`take_next_trade`).
+        let stops = class & STOPS != 0 && self.trading.beside.is_empty();
+        let held = self.held_jobs();
+        let mut passed: Vec<usize> = Vec::new();
+        for (index, queued) in self.trading.queue.iter().enumerate() {
             // Beside a write without an answer, only what may pass it joins.
             if !self.may_join_beside(cx.store, queued) {
                 break;
@@ -387,13 +392,20 @@ impl Hyperliquid {
             });
             match self.batchable(cx, queued) {
                 Some((other, rows)) if parked && other == class && total + rows <= MAX_BATCH => {
-                    total += rows;
-                    candidates += 1;
+                    let mut ahead = passed.iter();
+                    if ahead.all(|at| held[*at] || queued.independent(&self.trading.queue[*at])) {
+                        total += rows;
+                        candidates.push(index);
+                    } else {
+                        passed.push(index);
+                    }
                 }
+                Some((other, _)) if other == class => break,
+                _ if stops => passed.push(index),
                 _ => break,
             }
         }
-        if candidates == 0 {
+        if candidates.is_empty() {
             return;
         }
         let Ok(authority) = self
@@ -424,8 +436,10 @@ impl Hyperliquid {
         custody.slot = Some(slot);
         let mut orders = batch_orders(job.steps.pop_front());
         let mut members = vec![(founder, 0..founder_rows)];
-        for _ in 0..candidates {
-            let follower = self.trading.queue.front().unwrap();
+        for (adopted, index) in candidates.into_iter().enumerate() {
+            // Each one taken moves those behind it up.
+            let index = index - adopted;
+            let follower = &self.trading.queue[index];
             let rows = orders.len()..orders.len() + batch_rows(follower);
             if cx
                 .adopt_planned_observer(
@@ -438,7 +452,7 @@ impl Hyperliquid {
             {
                 break;
             }
-            let mut follower = self.trading.queue.pop_front().unwrap();
+            let mut follower = self.trading.queue.remove(index).unwrap();
             // The engine now completes it; its own wait no longer applies.
             if let Some(timer) = follower
                 .custody

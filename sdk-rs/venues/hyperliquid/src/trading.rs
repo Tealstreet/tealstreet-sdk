@@ -416,6 +416,8 @@ pub(crate) const MIN_ORDER_VALUE: f64 = 10.0;
 /// Batched order actions weigh `1 + floor(n / 40)`, so 40 orders still cost one request.
 /// https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits
 const MAX_BATCH: usize = 40;
+/// Set in the class of orders that share an action (`batch_class`) when they are stops.
+const STOPS: u32 = 2;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OrderReply {
     Rows,
@@ -1099,8 +1101,8 @@ impl Hyperliquid {
         }
         Ok(())
     }
-    /// Consecutive plain orders on one DEX share an `na` order action, in caller order.
-    /// Grouped brackets and triggers keep an action of their own.
+    /// Consecutive orders of one class (`batch_class`) share an `na` order action, in caller
+    /// order. Brackets, targets and stops for the whole position keep an action of their own.
     fn place_steps(&self, orders: Vec<PlaceOrderOpts>) -> VecDeque<Step> {
         fn flush(steps: &mut VecDeque<Step>, batch: &mut Vec<PlaceOrderOpts>) {
             match batch.len() {
@@ -1126,7 +1128,8 @@ impl Hyperliquid {
         flush(&mut steps, &mut batch);
         steps
     }
-    /// The DEX a plain order trades on: core perps, spot, or one HIP-3 DEX. Without a confirmed
+    /// The orders that may share an action: plain ones, or reduce-only stops of their own size,
+    /// never both, on one DEX: core perps, spot, or one HIP-3 DEX. Without a confirmed
     /// approval a reducing order carries no builder where an opening one must, so the two
     /// never share an action then (the builder is per action).
     fn batch_class(&self, order: &PlaceOrderOpts) -> Option<u32> {
@@ -1135,6 +1138,11 @@ impl Hyperliquid {
                 .into_iter()
                 .flatten()
                 .all(|price| price == 0.0);
+        // A stop of its own size that only reduces is one `na` row too. One for the whole
+        // position has a grouping of its own, and one without the flag could open.
+        let stop = order.kind == OrderType::StopLoss
+            && order.amount != 0.0
+            && self.sent_reduce_only(order);
         let asset = *self.assets.get(&order.symbol)?;
         let dex = match asset {
             0..10_000 => 0,
@@ -1144,7 +1152,8 @@ impl Hyperliquid {
         let split = self.opening_builder().is_some()
             && self.reducing_builder().is_none()
             && self.needs_no_approval(order);
-        plain.then_some(dex << 1 | u32::from(split))
+        let stops = if stop { STOPS } else { 0 };
+        (plain || stop).then_some((dex << 2) | stops | u32::from(split))
     }
     /// An order that never needs the builder approval: a perp order that only reduces or
     /// protects (reduce-only, or a position TP/SL), or any spot order, since Hyperliquid
