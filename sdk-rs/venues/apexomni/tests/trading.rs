@@ -2841,13 +2841,18 @@ fn cancels_of_the_original_during_and_after_its_put_back() {
     );
     let out = actions(&mut e);
     assert!(
-        out.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error }) if error.message.contains("already in flight"))),
-        "a cancel during the amend is refused visibly"
+        http(out).is_empty(),
+        "a cancel during the amend waits for its answer"
     );
     response(&mut e, &replacement, NOW + 200.0, REFUSED);
     let restore = requests(&mut e).remove(0);
     response(&mut e, &restore, NOW + 201.0, REAL_PLACE);
-    e.drain_actions().for_each(drop);
+    assert!(
+        (requests(&mut e).iter()).any(|r| {
+            r.url.ends_with("/v3/delete-order") && form(r)["id"] == "904952998325649712"
+        }),
+        "then it cancels the put-back"
+    );
     // A screen still showing the original cancels it by its old id.
     e.handle(
         NOW + 300.0,
@@ -2856,17 +2861,12 @@ fn cancels_of_the_original_during_and_after_its_put_back() {
             ids: vec!["stop".into()],
         }),
     );
-    let cancels = requests(&mut e);
+    let out = actions(&mut e);
     assert!(
-        cancels
-            .iter()
-            .any(|r| r.url.ends_with("/v3/delete-order") && form(r)["id"] == "904952998325649712"),
-        "the put-back is cancelled: {:?}",
-        cancels
-            .iter()
-            .map(|r| (&r.url, &r.body))
-            .collect::<Vec<_>>()
+        !out.iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { .. })))
     );
+    assert!(http(out).is_empty(), "the put-back's cancel is running");
 }
 
 /// The put-back is one attempt: a refusal the engine would otherwise resend

@@ -151,8 +151,8 @@ struct Split {
     done: Option<String>,
 }
 
-/// A cancel-all beside commands that have some of its orders. The free ones are cancelled by ID
-/// at once; the cancel-all itself follows when the others have answered.
+/// A cancel-all beside commands that have some of its orders, or place new ones. The free ones
+/// are cancelled by ID at once; the cancel-all itself follows when the others have answered.
 struct Sweep {
     command: CommandId,
     symbol: String,
@@ -196,6 +196,8 @@ pub(crate) struct Shape {
 pub(crate) struct Splits {
     active: Vec<Split>,
     sweeps: Vec<Sweep>,
+    /// The entering cancel-all stopped a ladder whose last order has no answer yet.
+    ladder: bool,
     dispatching: Option<CommandId>,
     /// Orders of cancels that ended at their venue and wait for a gone order's proof.
     #[cfg(feature = "gone-orders")]
@@ -231,6 +233,25 @@ pub(crate) fn withdrawn() -> VenueError {
 }
 
 impl Splits {
+    /// Whether this cancel-all, which waits for a ladder it stopped, has orders to cancel first.
+    pub(crate) fn before_ladder(
+        &mut self,
+        command: &Command,
+        store: &Store,
+        locks: &OrderLocks,
+    ) -> bool {
+        let Command::CancelSymbolOrders { command, symbol } = command else {
+            return false;
+        };
+        self.ladder = !self.sweeps.iter().any(|own| own.command == *command)
+            && free(symbol, store, locks).next().is_some();
+        self.ladder
+    }
+
+    pub(crate) fn ladder(&self) -> bool {
+        self.ladder
+    }
+
     /// Takes a cancel-all over when other commands have some of its orders.
     pub(crate) fn begin_all(
         &mut self,
@@ -242,24 +263,20 @@ impl Splits {
         let Command::CancelSymbolOrders { command, symbol } = command else {
             return Begun::Whole;
         };
+        let placing = std::mem::take(&mut self.ladder) || locks.placing(symbol);
         let clear = locks.clear_of(symbol);
         if let Some(own) = self.sweeps.iter_mut().find(|own| own.command == *command) {
             own.stage = if clear { Stage::All } else { Stage::Waiting };
             return if clear { Begun::Whole } else { Begun::Waits };
         }
-        if clear {
+        let free: Vec<String> = match clear && !placing {
+            true => Vec::new(),
+            false => free(symbol, store, locks).collect(),
+        };
+        let waits = free.is_empty();
+        if clear && waits {
             return Begun::Whole;
         }
-        let listed = |id: &str| store.order(id).is_some();
-        let free: Vec<String> = (store.orders().iter())
-            .filter(|order| symbol.is_empty() || order.symbol == *symbol)
-            .filter(|order| order.status == crate::model::OrderStatus::Open)
-            // Its entry's cancel ends an attached leg.
-            .filter(|order| !order.attached_to().is_some_and(listed))
-            .filter(|order| locks.busy(&order.id, store).is_none())
-            .map(|order| order.id.clone())
-            .collect();
-        let waits = free.is_empty();
         self.sweeps.push(Sweep {
             command: *command,
             symbol: symbol.clone(),
@@ -285,7 +302,7 @@ impl Splits {
         command: &Command,
         store: &Store,
         shape: Shape,
-        busy: impl Fn(&str) -> Option<Busy>,
+        busy: impl Fn(&str, &str) -> Option<Busy>,
         group: impl Fn(&Order) -> CancelGroup,
         family: impl Fn(&str, Option<&Order>) -> Option<String>,
     ) -> Begun {
@@ -298,7 +315,7 @@ impl Splits {
         command: &Command,
         store: &Store,
         shape: Shape,
-        busy: impl Fn(&str) -> Option<Busy>,
+        busy: impl Fn(&str, &str) -> Option<Busy>,
         group: impl Fn(&Order) -> CancelGroup,
         family: impl Fn(&str, Option<&Order>) -> Option<String>,
     ) -> Option<Begun> {
@@ -318,7 +335,7 @@ impl Splits {
             ),
             _ => return None,
         };
-        let any_busy = asked.iter().any(|(id, _)| busy(id).is_some());
+        let any_busy = asked.iter().any(|(id, symbol)| busy(id, symbol).is_some());
         if !any_busy && (asked.len() < 2 || !shape.parts) {
             return None;
         }
@@ -338,7 +355,7 @@ impl Splits {
                     shared: shared(store, id),
                     behind: Vec::new(),
                     gone: false,
-                    busy: busy(id),
+                    busy: busy(id, symbol),
                     edit_unanswered: false,
                     ending: None,
                 }
@@ -460,14 +477,16 @@ impl Splits {
 
     /// The next part to dispatch. `dispatched` ends the dispatch it opens.
     pub(crate) fn next(&mut self, store: &Store, locks: &OrderLocks) -> Option<Command> {
-        let busy = |id: &str| locks.busy(id, store);
+        let busy = |id: &str, symbol: &str| locks.busy(id, symbol, store);
         for split in self.active.iter_mut().filter(|split| split.due()) {
             if let Some(part) = split.next(store, &busy) {
                 self.dispatching = Some(split.command);
                 return Some(part);
             }
         }
-        let own = self.sweeps.iter().find(|own| own.due(locks))?;
+        let own = self.sweeps.iter_mut().find(|own| own.due(locks))?;
+        // It may still wait for a placement, outside this.
+        own.stage = Stage::All;
         self.dispatching = Some(own.command);
         Some(Command::CancelSymbolOrders {
             command: own.command,
@@ -610,6 +629,22 @@ impl Splits {
         }
         Terminal::Ends(self.active.swap_remove(at).join())
     }
+}
+
+/// The open orders on `symbol` (empty: every symbol) that no command has.
+fn free<'a>(
+    symbol: &'a str,
+    store: &'a Store,
+    locks: &'a OrderLocks,
+) -> impl Iterator<Item = String> + 'a {
+    let listed = |id: &str| store.order(id).is_some();
+    (store.orders().iter())
+        .filter(move |order| symbol.is_empty() || order.symbol == *symbol)
+        .filter(|order| order.status == crate::model::OrderStatus::Open)
+        // Its entry's cancel ends an attached leg.
+        .filter(move |order| !order.attached_to().is_some_and(listed))
+        .filter(|order| locks.busy(&order.id, &order.symbol, store).is_none())
+        .map(|order| order.id.clone())
 }
 
 impl Sweep {
@@ -892,11 +927,16 @@ impl Split {
         }
     }
 
-    fn next(&mut self, store: &Store, busy: &impl Fn(&str) -> Option<Busy>) -> Option<Command> {
+    fn next(
+        &mut self,
+        store: &Store,
+        busy: &impl Fn(&str, &str) -> Option<Busy>,
+    ) -> Option<Command> {
         while self.running.is_empty() {
             let part = self.queue.pop_front()?;
             for at in part {
-                self.targets[at].busy = busy(&self.targets[at].id);
+                let target = &self.targets[at];
+                self.targets[at].busy = busy(&target.id, &target.symbol);
                 if self.targets[at].busy.is_none() {
                     self.running.push(at);
                 }

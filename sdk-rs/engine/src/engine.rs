@@ -7974,6 +7974,16 @@ impl<V: Venue> Engine<V> {
         (!behind.is_empty()).then_some(behind)
     }
 
+    fn cancels_before_ladder(&mut self, _command: &Command) -> bool {
+        #[cfg(feature = "cancel-split")]
+        {
+            let core = &mut self.io.core;
+            (core.cancel_splits).before_ladder(_command, &self.store, &core.order_locks)
+        }
+        #[cfg(not(feature = "cancel-split"))]
+        false
+    }
+
     #[cfg(not(feature = "cancel-split"))]
     fn cancel_split_waits(&self, _: CommandId) -> bool {
         false
@@ -8098,6 +8108,7 @@ impl<V: Venue> Engine<V> {
         }
         if let Event::Command(command) = &event
             && let Some(behind) = self.stop_covered_ladders(now, command)
+            && !self.cancels_before_ladder(command)
         {
             let Event::Command(command) = event else {
                 unreachable!()
@@ -8627,7 +8638,7 @@ impl<V: Venue> Engine<V> {
                         venue.guard_order_mutations()
                             || venue.guards_order_mutation(cx.store, command)
                     };
-                    let all = if locked(&command) {
+                    let all = if splits.ladder() || locked(&command) {
                         splits.begin_all(&command, cx.store, locks, fenced)
                     } else {
                         Begun::Whole
@@ -8638,7 +8649,9 @@ impl<V: Venue> Engine<V> {
                         _ => asked.clone(),
                     };
                     let locked = locked(&command);
-                    let busy = |id: &str| locks.busy(id, cx.store).filter(|_| locked);
+                    let busy = |id: &str, symbol: &str| {
+                        locks.busy(id, symbol, cx.store).filter(|_| locked)
+                    };
                     let shape = crate::cancel_split::Shape {
                         fenced,
                         halts_unclear: V::unclear_cancel_stops_the_rest(),
@@ -12005,6 +12018,7 @@ mod streaming_tests {
         ] {
             let case = format!("edit {edit}, {how}");
             let mut engine = with_orders(&["1", "2", "3"]);
+            engine.venue.fence_uncertain = false;
             if edit {
                 amend(&mut engine, 1, "1");
             } else {
@@ -12025,6 +12039,62 @@ mod streaming_tests {
             cancel(&mut engine, 3, &["2"]);
             assert_eq!(sent(&mut engine), ["c3:2"], "{case}");
         }
+    }
+
+    /// The resting orders do not wait for a placement under way; the cancel-all that follows
+    /// covers what it placed.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_beside_a_placement_cancels_the_resting_orders_at_once() {
+        for (how, fence, end) in [
+            ("ok", true, "done"),
+            ("error", false, "done"),
+            ("unknown", false, "Unknown"),
+            ("unknown", true, "Unknown"),
+        ] {
+            let case = format!("{how}, fence {fence}");
+            let mut engine = with_orders(&["1", "2"]);
+            engine.venue.fence_uncertain = fence;
+            engine.handle(0., Event::Command(held_place(1, "A")));
+            engine.io.core.order_locks.note_write();
+            sent(&mut engine);
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine), ["c2:1,2"], "{case}");
+            answer(&mut engine, 2, "ok");
+            assert!(
+                sent(&mut engine).is_empty(),
+                "{case}: the order is not there"
+            );
+            assert!(ended(&mut engine).is_empty(), "{case}");
+            answer(&mut engine, 1, how);
+            let refused = how == "unknown" && fence;
+            let last = sent(&mut engine);
+            assert_eq!(last.is_empty(), refused, "{case}: {last:?}");
+            if !refused {
+                answer(&mut engine, 2, "ok");
+            }
+            let ended = ended(&mut engine);
+            assert_eq!(ended.len(), 2, "{case}: {ended:?}");
+            assert_eq!(ended[1], (2, end.to_owned()), "{case}");
+            cancel(&mut engine, 3, &["2"]);
+            assert_eq!(sent(&mut engine), ["c3:2"], "{case}");
+        }
+    }
+
+    /// Where the venue refuses a cancel-all beside an unanswered edit, the free orders are gone
+    /// by then, so it is no "not sent".
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_a_venue_then_refuses_is_not_told_as_unsent() {
+        let mut engine = with_orders(&["1", "2"]);
+        assert!(engine.venue.fence_uncertain);
+        amend(&mut engine, 1, "1");
+        cancel_all(&mut engine, 2);
+        answer(&mut engine, 2, "ok");
+        answer(&mut engine, 1, "unknown");
+        let all = ended(&mut engine);
+        assert_eq!(all, [(1, "Unknown".into()), (2, "Unknown".into())]);
+        assert_eq!(sent(&mut engine), ["a1:1", "c2:2"]);
     }
 
     /// The other command may answer first, and may have every order.
@@ -14036,11 +14106,12 @@ mod signing_tests {
                 ids: vec!["native".into()],
             }),
         );
-        assert!(
-            engine
-                .drain_actions()
-                .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, .. })))
-        );
+        // The edit still has the order: its cancel waits, or is refused without splitting.
+        let refused = engine
+            .drain_actions()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, .. })));
+        assert_eq!(refused, cfg!(not(feature = "cancel-split")));
+        assert!(engine.io.core.order_locks.contains(1));
         assert!(engine.io.core.order_locks.contains(1));
         engine.handle(
             3.,

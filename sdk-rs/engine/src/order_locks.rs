@@ -475,16 +475,18 @@ impl OrderLocks {
         marked
     }
 
-    /// The command that has order `id` now, so a cancel of it cannot go out beside.
+    /// The command that has order `id` now, so a cancel of it cannot go out beside. `symbol` is
+    /// the caller's word for an order the store does not list; empty: unknown.
     #[cfg(feature = "cancel-split")]
-    pub fn busy(&self, id: &str, store: &Store) -> Option<Busy> {
+    pub fn busy(&self, id: &str, symbol: &str, store: &Store) -> Option<Busy> {
         let row = store.order(id).or_else(|| store.order(native(id)));
         let root = row.map_or(native(id), |row| {
             native(row.parent_id.as_deref().unwrap_or(&row.id))
         });
+        let symbol = row.map_or(symbol, |row| &row.symbol);
         self.active.iter().find_map(|(command, held)| {
             let covered = (held.all_symbol.as_ref())
-                .is_some_and(|all| all.is_empty() || row.is_none_or(|row| row.symbol == *all));
+                .is_some_and(|all| all.is_empty() || symbol.is_empty() || symbol == all);
             // Its entry's cancel ends a leg too, never the other way round.
             let named =
                 |own: &String| own == id || own == root && row.is_some_and(|r| r.id != *own);
@@ -495,13 +497,12 @@ impl OrderLocks {
         })
     }
 
-    /// The edits and cancels a cancel-all on `symbol` cannot go out beside. Placements are
-    /// `defer`'s.
+    /// The commands under way on what a cancel-all on `symbol` reaches.
     #[cfg(feature = "cancel-split")]
     pub fn beside(&self, symbol: &str) -> Vec<Busy> {
         self.active
             .iter()
-            .filter(|(_, held)| !held.placing && covers(symbol, held))
+            .filter(|(_, held)| covers(symbol, held))
             .map(|(command, held)| Busy {
                 command: *command,
                 cancels: held.cancel_only,
@@ -510,13 +511,26 @@ impl OrderLocks {
     }
 
     /// Whether a cancel-all on `symbol` can go out as far as edits, cancels and repairs go.
+    /// Placements are `defer`'s.
     #[cfg(feature = "cancel-split")]
     pub fn clear_of(&self, symbol: &str) -> bool {
         #[cfg(feature = "repair-mutations")]
         if (self.repairs.iter()).any(|(_, held)| !held.placing && covers(symbol, held)) {
             return false;
         }
-        self.beside(symbol).is_empty()
+        !(self.active.iter()).any(|(_, held)| !held.placing && covers(symbol, held))
+    }
+
+    /// Whether a cancel-all on `symbol` waits for a placement (`defer`).
+    #[cfg(feature = "cancel-split")]
+    pub fn placing(&self, symbol: &str) -> bool {
+        self.placed_on(symbol) || self.repair_placing_cfg(symbol)
+    }
+
+    fn placed_on(&self, symbol: &str) -> bool {
+        (self.active.iter()).any(|(_, held)| {
+            held.placing && (symbol.is_empty() || held.symbols.iter().any(|own| own == symbol))
+        })
     }
 
     /// The orders `command` named, in its order.
@@ -528,9 +542,7 @@ impl OrderLocks {
 
     pub fn defer(&mut self, command: &Command, receipt: Option<u64>) -> bool {
         if let Command::CancelSymbolOrders { command, symbol } = command
-            && (self.active.iter().any(|(_, held)| {
-                held.placing && (symbol.is_empty() || held.symbols.contains(symbol))
-            }) || self.repair_placing_cfg(symbol))
+            && (self.placed_on(symbol) || self.repair_placing_cfg(symbol))
         {
             if self.waiting.len() >= 64 {
                 return false;

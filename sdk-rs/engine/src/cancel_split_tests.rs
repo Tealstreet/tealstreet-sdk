@@ -44,7 +44,7 @@ fn begin(
         halts_unclear,
         parts: true,
     };
-    match splits.begin(command, store, shape, |_| None, group, family) {
+    match splits.begin(command, store, shape, |_, _| None, group, family) {
         Begun::Part(first) => Some(first),
         _ => None,
     }
