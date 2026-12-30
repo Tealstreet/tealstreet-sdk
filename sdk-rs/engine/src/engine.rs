@@ -4565,17 +4565,63 @@ impl crate::engine::CoreCx<'_> {
         result: Result<String, VenueError>,
     ) {
         #[cfg(feature = "cancel-split")]
+        {
+            let named = self.io.core.cancel_splits.named_gone(command);
+            self.publish_joined_cancels(command, &named, &result);
+        }
+        #[cfg(feature = "cancel-split")]
         let result = match self.io.core.cancel_splits.proven(command, result) {
             crate::cancel_split::Proven::Whole(result) => result,
             crate::cancel_split::Proven::Part(crate::cancel_split::Terminal::Held) => return,
             crate::cancel_split::Proven::Part(crate::cancel_split::Terminal::Ends(result)) => {
-                // Kept while the part waited for its proof.
-                self.io.finish_command_wait(command);
-                #[cfg(not(target_arch = "wasm32"))]
-                self.io.core.request_contexts.clear_authority(command);
-                result
+                return self.publish_kept_cancel(command, result);
             }
         };
+        self.publish_cancel(command, result);
+    }
+
+    /// The terminal of a cancel that kept its wait and send authority until now.
+    #[cfg(feature = "cancel-split")]
+    fn publish_kept_cancel(&mut self, command: CommandId, result: Result<String, VenueError>) {
+        self.io.finish_command_wait(command);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.io.core.request_contexts.clear_authority(command);
+        self.io.core.active_commands.remove(&command);
+        self.publish_cancel(command, result);
+    }
+
+    /// Ends the cancels that waited only for `command`, which had `named` orders.
+    #[cfg(feature = "cancel-split")]
+    fn publish_joined_cancels(
+        &mut self,
+        command: CommandId,
+        named: &[String],
+        result: &Result<String, VenueError>,
+    ) {
+        for (command, result) in self.io.core.cancel_splits.ended(command, named, result) {
+            self.publish_kept_cancel(command, result);
+        }
+    }
+
+    /// `command` gives up its orders with `result`, its own part's where it goes out in parts.
+    #[cfg(feature = "cancel-split")]
+    pub(crate) fn cancel_names_ended(
+        &mut self,
+        command: CommandId,
+        result: &Result<String, VenueError>,
+    ) {
+        let core = &mut *self.io.core;
+        let named = core.order_locks.named_by(command);
+        #[cfg(feature = "gone-orders")]
+        if result.is_ok() && core.gone_orders.found(command) {
+            // `publish_gone_cancel` says how its orders ended.
+            return core.cancel_splits.keep_named(command, named);
+        }
+        self.publish_joined_cancels(command, &named, result);
+    }
+
+    #[cfg(any(feature = "gone-orders", feature = "cancel-split"))]
+    fn publish_cancel(&mut self, command: CommandId, result: Result<String, VenueError>) {
         let unknown =
             matches!(&result, Err(error) if error.outcome == Some(crate::Outcome::Unknown));
         self.io.core.actions.push(Action::Notice(match result {
@@ -4889,6 +4935,8 @@ impl crate::engine::CoreCx<'_> {
                 Err(error)
             }
         };
+        #[cfg(feature = "cancel-split")]
+        let part = (self.io.core.cancel_splits.has(command)).then(|| result.clone());
         // The caller hears only the last part of a split cancel (TEAL-1306).
         #[cfg(feature = "cancel-split")]
         let held = if self.cancel_part_proves(command, &result) {
@@ -4982,6 +5030,8 @@ impl crate::engine::CoreCx<'_> {
                 .err()
                 .is_some_and(|error| error.outcome == Some(crate::Outcome::Unknown));
             let unscoped = self.io.core.order_locks.settle_mark(command, unknown);
+            #[cfg(feature = "cancel-split")]
+            self.cancel_names_ended(command, part.as_ref().unwrap_or(&result));
             let marked = self.io.core.order_locks.finish(command, result.is_err());
             // Every uncertain seal asks again, even for an already-uncertain
             // symbol: an earlier in-flight read may predate this write.
@@ -5834,6 +5884,17 @@ pub trait Venue {
     #[cfg(feature = "cancel-split")]
     fn acknowledged_cancel_family(&self, _id: &str) -> Option<String> {
         None
+    }
+    /// `asked` cancels an order that the cancel `running` already has, and gets its answer. If
+    /// `running` still waits in the venue's own queue, it belongs where `asked` would now stand.
+    fn cancel_asked_again(
+        &mut self,
+        _cx: &mut Cx<'_, Self::Pending>,
+        _running: CommandId,
+        _asked: &Command,
+    ) where
+        Self: Sized,
+    {
     }
     /// `guard_order_mutations` for one command, for a venue that serializes only
     /// the mutations whose own steps (such as a cancel-then-replace) must not overlap.
@@ -7928,10 +7989,14 @@ impl<V: Venue> Engine<V> {
     #[cfg(feature = "cancel-split")]
     fn send_next_cancel_part(&mut self) -> bool {
         let now = self.io.core.dispatch_now;
-        let Some(command) = self.io.core.cancel_splits.next(&self.store) else {
+        let core = &mut self.io.core;
+        let Some(command) = core.cancel_splits.next(&self.store, &core.order_locks) else {
             return false;
         };
         let id = command.completion_id();
+        if let Some(id) = id {
+            core.active_commands.remove(&id);
+        }
         // Its host took the command's send authority back between two parts (TEAL-872).
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(id) = id
@@ -8545,7 +8610,7 @@ impl<V: Venue> Engine<V> {
                     return;
                 }
                 #[cfg(feature = "cancel-split")]
-                let command = if V::splits_cancels() {
+                let command = {
                     let venue = &self.venue;
                     let group = |order: &crate::model::Order| venue.cancel_group(order);
                     #[cfg(not(target_arch = "wasm32"))]
@@ -8555,16 +8620,48 @@ impl<V: Venue> Engine<V> {
                     });
                     #[cfg(target_arch = "wasm32")]
                     let fenced = false;
+                    use crate::cancel_split::Begun;
+                    let locks = &cx.io.core.order_locks;
                     let splits = &mut cx.io.core.cancel_splits;
-                    let halts = V::unclear_cancel_stops_the_rest();
+                    let locked = |command: &Command| {
+                        venue.guard_order_mutations()
+                            || venue.guards_order_mutation(cx.store, command)
+                    };
+                    let all = if locked(&command) {
+                        splits.begin_all(&command, cx.store, locks, fenced)
+                    } else {
+                        Begun::Whole
+                    };
+                    let asked = command;
+                    let command = match &all {
+                        Begun::Part(free) => free.clone(),
+                        _ => asked.clone(),
+                    };
+                    let locked = locked(&command);
+                    let busy = |id: &str| locks.busy(id, cx.store).filter(|_| locked);
+                    let shape = crate::cancel_split::Shape {
+                        fenced,
+                        halts_unclear: V::unclear_cancel_stops_the_rest(),
+                        parts: V::splits_cancels(),
+                    };
                     let family = |id: &str, row: Option<&crate::model::Order>| match row {
                         Some(order) => venue.cancel_family(order),
                         None => venue.acknowledged_cancel_family(id),
                     };
-                    let first = splits.begin(&command, cx.store, fenced, halts, group, family);
-                    first.unwrap_or(command)
-                } else {
-                    command
+                    let begun = match all {
+                        Begun::Waits => Begun::Waits,
+                        _ => splits.begin(&command, cx.store, shape, busy, group, family),
+                    };
+                    let shared = command.completion_id().map(|id| splits.shared(id));
+                    // Known to wait for them first: the venue may end one at once.
+                    for running in shared.unwrap_or_default() {
+                        self.venue.cancel_asked_again(&mut cx, running, &asked);
+                    }
+                    match begun {
+                        Begun::Whole => command,
+                        Begun::Part(first) => first,
+                        Begun::Waits => return,
+                    }
                 };
                 #[cfg(feature = "gone-orders")]
                 match &command {
@@ -10249,7 +10346,7 @@ impl<V: Venue> Engine<V> {
     pub fn drain_actions(&mut self) -> std::vec::Drain<'_, Action> {
         self.settle_actions();
         #[cfg(feature = "cancel-split")]
-        while V::splits_cancels() && self.send_next_cancel_part() {
+        while self.send_next_cancel_part() {
             self.settle_actions();
         }
         self.io.core.actions.drain(..)
@@ -10347,7 +10444,7 @@ impl<V: Venue> Engine<V> {
 
     pub fn has_actions(&self) -> bool {
         #[cfg(feature = "cancel-split")]
-        if self.io.core.cancel_splits.ready() {
+        if (self.io.core.cancel_splits).ready(&self.io.core.order_locks) {
             return true;
         }
         !self.io.core.actions.is_empty()
@@ -11566,6 +11663,8 @@ mod streaming_tests {
                 let id = id.parse().unwrap();
                 if status == "ok" {
                     cx.done(id, "[]".into());
+                } else if let Some(now) = status.strip_prefix("now ") {
+                    cx.done(id, format!("[\"{now}\"]"));
                 } else if status == "unknown" {
                     cx.fail(
                         id,
@@ -11797,6 +11896,226 @@ mod streaming_tests {
                 text: &format!("complete:{command}:{}", if failed { "error" } else { "ok" }),
             },
         );
+    }
+
+    /// What reached the venue since the last look: `c3:1,2` cancels by ID, `a4:9` edits and
+    /// `s5:A` cancels a whole symbol.
+    #[cfg(feature = "cancel-split")]
+    fn sent(engine: &mut Engine<StreamVenue>) -> Vec<String> {
+        let _ = engine.has_actions();
+        let sent = std::mem::take(&mut engine.venue.commands);
+        (sent.into_iter())
+            .map(|command| match command {
+                Command::CancelOrders { command, ids } => format!("c{command}:{}", ids.join(",")),
+                Command::AmendOrder { command, id, .. } => format!("a{command}:{id}"),
+                Command::CancelSymbolOrders { command, symbol } => format!("s{command}:{symbol}"),
+                command => format!("{command:?}"),
+            })
+            .collect()
+    }
+
+    /// The commands that ended since the last look, with their outcome.
+    #[cfg(feature = "cancel-split")]
+    fn ended(engine: &mut Engine<StreamVenue>) -> Vec<(CommandId, String)> {
+        let actions: Vec<_> = engine.drain_actions().collect();
+        (actions.into_iter())
+            .filter_map(|action| match action {
+                Action::Notice(Notice::CommandDone { command, .. }) => {
+                    Some((command, "done".into()))
+                }
+                Action::Notice(Notice::CommandFailed { command, error }) => {
+                    let outcome = error
+                        .outcome
+                        .map_or("partial".into(), |own| format!("{own:?}"));
+                    Some((command, outcome))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "cancel-split")]
+    fn answer(engine: &mut Engine<StreamVenue>, command: CommandId, how: &str) {
+        let text = format!("complete:{command}:{how}");
+        let socket = SocketId(1);
+        engine.handle(
+            1.,
+            Event::WsMessage {
+                socket,
+                text: &text,
+            },
+        );
+    }
+
+    #[cfg(feature = "cancel-split")]
+    fn with_orders(ids: &[&str]) -> Engine<StreamVenue> {
+        let mut engine = frame_engine();
+        let row = |id: &&str| {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "status": "open", "symbol": "A", "type": "limit", "side": "buy",
+                "price": 90, "amount": 1, "filled": 0, "remaining": 1, "reduceOnly": false,
+                "lastUpdate": 0
+            }))
+            .unwrap()
+        };
+        engine.store.set_orders(ids.iter().map(row).collect());
+        engine
+    }
+
+    #[cfg(feature = "cancel-split")]
+    fn cancel(engine: &mut Engine<StreamVenue>, command: CommandId, ids: &[&str]) {
+        let ids = ids.iter().map(|id| (*id).to_owned()).collect();
+        engine.handle(0., Event::Command(Command::CancelOrders { command, ids }));
+    }
+
+    #[cfg(feature = "cancel-split")]
+    fn cancel_all(engine: &mut Engine<StreamVenue>, command: CommandId) {
+        let symbol = "A".into();
+        engine.handle(
+            0.,
+            Event::Command(Command::CancelSymbolOrders { command, symbol }),
+        );
+    }
+
+    #[cfg(feature = "cancel-split")]
+    fn amend(engine: &mut Engine<StreamVenue>, command: CommandId, id: &str) {
+        let amend = Command::AmendOrder {
+            command,
+            id: id.into(),
+            price: Some(91.),
+            amount: None,
+        };
+        engine.handle(0., Event::Command(amend));
+    }
+
+    /// TEAL-1426: the free orders go out at once, the coin-wide cancel once the busy one has
+    /// answered, and the caller hears one end.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_goes_out_beside_a_cancel_or_an_edit() {
+        // How the other command ends, and then the cancel-all.
+        for (edit, how, end) in [
+            (false, "ok", "done"),
+            (false, "error", "done"),
+            (false, "unknown", "Unknown"),
+            (true, "ok", "done"),
+            (true, "now 4", "done"),
+            (true, "error", "done"),
+            (true, "unknown", "Unknown"),
+        ] {
+            let case = format!("edit {edit}, {how}");
+            let mut engine = with_orders(&["1", "2", "3"]);
+            if edit {
+                amend(&mut engine, 1, "1");
+            } else {
+                cancel(&mut engine, 1, &["1"]);
+            }
+            sent(&mut engine);
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine), ["c2:2,3"], "{case}");
+            answer(&mut engine, 2, "ok");
+            assert!(ended(&mut engine).is_empty(), "{case}: it still waits");
+            assert!(sent(&mut engine).is_empty(), "{case}");
+            answer(&mut engine, 1, how);
+            assert_eq!(ended(&mut engine)[0].0, 1, "{case}");
+            assert_eq!(sent(&mut engine), ["s2:A"], "{case}");
+            answer(&mut engine, 2, "ok");
+            assert_eq!(ended(&mut engine), [(2, end.to_owned())], "{case}");
+            // Nothing is left behind: the next one goes straight out.
+            cancel(&mut engine, 3, &["2"]);
+            assert_eq!(sent(&mut engine), ["c3:2"], "{case}");
+        }
+    }
+
+    /// The other command may answer first, and may have every order.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_waits_for_no_answer_it_does_not_need() {
+        let mut engine = with_orders(&["1", "2"]);
+        cancel(&mut engine, 1, &["1"]);
+        cancel_all(&mut engine, 2);
+        answer(&mut engine, 1, "ok");
+        assert_eq!(ended(&mut engine), [(1, "done".into())]);
+        assert_eq!(sent(&mut engine), ["c1:1", "c2:2"]);
+        answer(&mut engine, 2, "error");
+        assert!(ended(&mut engine).is_empty());
+        assert_eq!(
+            sent(&mut engine),
+            ["s2:A"],
+            "it covers the refused one again"
+        );
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "done".into())]);
+
+        let mut engine = with_orders(&["1"]);
+        cancel_all(&mut engine, 1);
+        cancel_all(&mut engine, 2);
+        assert_eq!(sent(&mut engine), ["s1:A"]);
+        answer(&mut engine, 1, "ok");
+        assert_eq!(ended(&mut engine), [(1, "done".into())]);
+        assert_eq!(sent(&mut engine), ["s2:A"]);
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "done".into())]);
+    }
+
+    /// One order cancelled twice is one request, and both hear how it ended.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_repeated_cancel_ends_as_the_first() {
+        for (how, end) in [("ok", "done"), ("error", "partial"), ("unknown", "Unknown")] {
+            let mut engine = with_orders(&["1", "2"]);
+            cancel(&mut engine, 1, &["1"]);
+            cancel(&mut engine, 2, &["1"]);
+            cancel(&mut engine, 3, &["1"]);
+            assert_eq!(sent(&mut engine), ["c1:1"], "{how}");
+            assert!(ended(&mut engine).is_empty(), "{how}");
+            answer(&mut engine, 1, how);
+            let mut all = ended(&mut engine);
+            all.sort();
+            let same = [1, 2, 3].map(|command| (command, end.to_owned()));
+            assert_eq!(all, same, "{how}");
+            assert!(sent(&mut engine).is_empty(), "{how}");
+            cancel(&mut engine, 2, &["1"]);
+            assert_eq!(sent(&mut engine), ["c2:1"], "{how}: its ID is free again");
+        }
+    }
+
+    /// Only the busy order is taken out of a cancel of several.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_of_several_sends_the_free_ones_in_one_request() {
+        let mut engine = with_orders(&["1", "2", "3", "4"]);
+        cancel(&mut engine, 1, &["1"]);
+        amend(&mut engine, 2, "2");
+        cancel(&mut engine, 3, &["1", "2", "3", "4"]);
+        assert_eq!(sent(&mut engine), ["c1:1", "a2:2", "c3:3,4"]);
+        answer(&mut engine, 3, "ok");
+        answer(&mut engine, 1, "ok");
+        assert_eq!(ended(&mut engine), [(1, "done".into())]);
+        answer(&mut engine, 2, "now 5");
+        assert_eq!(ended(&mut engine), [(2, "done".into())]);
+        assert_eq!(sent(&mut engine), ["c3:5"], "under its new ID");
+        answer(&mut engine, 3, "ok");
+        assert_eq!(ended(&mut engine), [(3, "done".into())]);
+    }
+
+    /// A cancel accepted after an edit without an answer may have reached the old order only.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_after_an_unanswered_edit_is_not_confirmed() {
+        let mut engine = with_orders(&["1"]);
+        amend(&mut engine, 1, "1");
+        cancel(&mut engine, 2, &["1"]);
+        assert_eq!(sent(&mut engine), ["a1:1"]);
+        answer(&mut engine, 1, "unknown");
+        assert_eq!(ended(&mut engine), [(1, "Unknown".into())]);
+        assert_eq!(sent(&mut engine), ["c2:1"]);
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "Unknown".into())]);
+        // Edits keep their lock.
+        amend(&mut engine, 3, "1");
+        amend(&mut engine, 4, "1");
+        assert_eq!(ended(&mut engine).last().unwrap().0, 4);
     }
 
     /// TEAL-488: a reduce-only order passes the uncertain-placement fence exactly

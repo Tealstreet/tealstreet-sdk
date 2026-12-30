@@ -29,6 +29,27 @@ fn row(id: &str, symbol: &str, kind: OrderType) -> Order {
     }
 }
 
+/// `Splits::begin` with no other command in the way.
+fn begin(
+    splits: &mut Splits,
+    command: &Command,
+    store: &Store,
+    fenced: bool,
+    halts_unclear: bool,
+    group: impl Fn(&Order) -> CancelGroup,
+    family: impl Fn(&str, Option<&Order>) -> Option<String>,
+) -> Option<Command> {
+    let shape = Shape {
+        fenced,
+        halts_unclear,
+        parts: true,
+    };
+    match splits.begin(command, store, shape, |_| None, group, family) {
+        Begun::Part(first) => Some(first),
+        _ => None,
+    }
+}
+
 struct Rig {
     splits: Splits,
     store: Store,
@@ -46,7 +67,8 @@ impl Rig {
         let asked: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
         store.set_orders(rows);
         let mut splits = Splits::default();
-        let first = splits.begin(
+        let first = begin(
+            &mut splits,
             &Command::CancelOrders {
                 command: COMMAND,
                 ids: asked,
@@ -74,7 +96,10 @@ impl Rig {
         match self.splits.terminal(COMMAND, result) {
             Terminal::Ends(result) => Some(result),
             Terminal::Held => {
-                let next = self.splits.next(&self.store).expect("a further part");
+                let next = self
+                    .splits
+                    .next(&self.store, &OrderLocks::default())
+                    .expect("a further part");
                 self.splits.dispatched();
                 self.part = named(&next);
                 None
@@ -347,7 +372,8 @@ fn unlisted(rows: Vec<Order>, asked: &[(&str, &str)]) -> Rig {
         id: (*id).into(),
         symbol: (*symbol).into(),
     };
-    let first = splits.begin(
+    let first = begin(
+        &mut splits,
         &Command::CancelOrdersWithSymbols {
             command: COMMAND,
             orders: asked.iter().map(order).collect(),
@@ -592,12 +618,20 @@ fn cancel_anyway_stays_so_in_every_part() {
     };
     let mut splits = Splits::default();
     let own = |_: &str, row: Option<&Order>| row.map(|order| order.id.clone());
-    let first = splits.begin(&command, &store, false, false, |_| CancelGroup::ALONE, own);
+    let first = begin(
+        &mut splits,
+        &command,
+        &store,
+        false,
+        false,
+        |_| CancelGroup::ALONE,
+        own,
+    );
     let anyway = |part: Option<Command>, id: &str| matches!(part, Some(Command::CancelOrdersWithoutStop { ids, .. }) if ids == [id]);
     assert!(anyway(first, "1"));
     let end = splits.terminal(COMMAND, Ok("[]".into()));
     assert!(matches!(end, Terminal::Held));
-    assert!(anyway(splits.next(&store), "2"));
+    assert!(anyway(splits.next(&store, &OrderLocks::default()), "2"));
 }
 
 /// Two open orders with one client ID: that is why nothing was sent, not a missing order.
@@ -614,7 +648,8 @@ fn a_client_id_two_orders_share_is_not_told_as_missing() {
     };
     let mut splits = Splits::default();
     let family = |_: &str, row: Option<&Order>| row.map(|order| order.id.clone());
-    let first = splits.begin(
+    let first = begin(
+        &mut splits,
         &command,
         &store,
         false,

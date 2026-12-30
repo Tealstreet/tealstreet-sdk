@@ -539,12 +539,16 @@ impl crate::engine::CoreCx<'_> {
             reason.venue_error()
         };
         #[cfg(feature = "cancel-split")]
+        let part = Err(error.clone());
+        #[cfg(feature = "cancel-split")]
         let (held, error) = match self.cancel_part_ended(command, Err(error)) {
             Some(Err(error)) => (false, error),
             _ => (true, VenueError::new(String::new())),
         };
         #[cfg(not(feature = "cancel-split"))]
         let held = false;
+        #[cfg(feature = "cancel-split")]
+        self.cancel_names_ended(command, &part);
         #[cfg(feature = "order-locks")]
         {
             self.io.core.order_locks.finish(command, true);

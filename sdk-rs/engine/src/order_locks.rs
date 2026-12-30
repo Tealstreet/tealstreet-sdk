@@ -46,8 +46,20 @@ struct Scope {
     // Cancels only: two cancel scopes can race only on the same order.
     cancel_only: bool,
     ids: Vec<String>,
+    /// The orders the command names, as it names them.
+    #[cfg(feature = "cancel-split")]
+    named: Vec<String>,
     symbols: Vec<String>,
     all_symbol: Option<String>,
+}
+
+/// The command that has an order a new cancel names.
+#[cfg(feature = "cancel-split")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Busy {
+    pub command: CommandId,
+    /// It cancels that same order, so its result is the new cancel's too.
+    pub cancels: bool,
 }
 
 fn seal(marks: &mut HashMap<String, Mark>, symbol: &str, epoch: u64, blocks: bool) {
@@ -76,6 +88,14 @@ pub(crate) fn native(id: &str) -> &str {
     .unwrap_or(id)
 }
 
+/// Whether a cancel-all on `symbol` (empty: every symbol) reaches what `held` holds.
+fn covers(symbol: &str, held: &Scope) -> bool {
+    symbol.is_empty()
+        || held.unknown_symbol
+        || held.symbols.iter().any(|own| own == symbol)
+        || (held.all_symbol.as_ref()).is_some_and(|own| own.is_empty() || own == symbol)
+}
+
 fn mutates(scope: &Scope) -> bool {
     scope.placing || !scope.cancel_only && !scope.ids.is_empty()
 }
@@ -84,6 +104,8 @@ fn mutates(scope: &Scope) -> bool {
 fn scope_of(command: &Command, store: &Store) -> Option<(CommandId, Scope)> {
     let mut scope = Scope {
         ids: Vec::new(),
+        #[cfg(feature = "cancel-split")]
+        named: Vec::new(),
         symbols: Vec::new(),
         all_symbol: None,
         placing: false,
@@ -139,6 +161,8 @@ fn scope_of(command: &Command, store: &Store) -> Option<(CommandId, Scope)> {
         }
         _ => return None,
     };
+    #[cfg(feature = "cancel-split")]
+    scope.named.clone_from(&scope.ids);
     for id in &mut scope.ids {
         let normalized = native(id);
         let order = store.order(id).or_else(|| store.order(normalized));
@@ -322,15 +346,6 @@ impl OrderLocks {
         let Some((command, scope)) = scope_of(command, store) else {
             return Ok(());
         };
-        let overlaps_symbol = |all: &str, other: &Scope| {
-            all.is_empty()
-                || other.unknown_symbol
-                || other.symbols.iter().any(|s| s == all)
-                || other
-                    .all_symbol
-                    .as_ref()
-                    .is_some_and(|s| s.is_empty() || s == all)
-        };
         if !enforced_close && self.fenced(&scope) {
             return Err(Refusal::Uncertain(command));
         }
@@ -341,14 +356,8 @@ impl OrderLocks {
                 .is_some_and(|symbol| self.uncertain(symbol))
             || self.active.iter().any(|(_, held)| {
                 scope.ids.iter().any(|id| held.ids.contains(id))
-                    || scope
-                        .all_symbol
-                        .as_ref()
-                        .is_some_and(|s| overlaps_symbol(s, held))
-                    || held
-                        .all_symbol
-                        .as_ref()
-                        .is_some_and(|s| overlaps_symbol(s, &scope))
+                    || (scope.all_symbol.as_ref()).is_some_and(|s| covers(s, held))
+                    || (held.all_symbol.as_ref()).is_some_and(|s| covers(s, &scope))
             })
         {
             return Err(Refusal::Conflict(command));
@@ -410,6 +419,8 @@ impl OrderLocks {
             unknown_symbol: false,
             absent: false,
             ids,
+            #[cfg(feature = "cancel-split")]
+            named: Vec::new(),
             symbols,
             all_symbol: None,
         };
@@ -462,6 +473,57 @@ impl OrderLocks {
         }
         self.repairs.retain(|(id, _)| *id != root);
         marked
+    }
+
+    /// The command that has order `id` now, so a cancel of it cannot go out beside.
+    #[cfg(feature = "cancel-split")]
+    pub fn busy(&self, id: &str, store: &Store) -> Option<Busy> {
+        let row = store.order(id).or_else(|| store.order(native(id)));
+        let root = row.map_or(native(id), |row| {
+            native(row.parent_id.as_deref().unwrap_or(&row.id))
+        });
+        self.active.iter().find_map(|(command, held)| {
+            let covered = (held.all_symbol.as_ref())
+                .is_some_and(|all| all.is_empty() || row.is_none_or(|row| row.symbol == *all));
+            // Its entry's cancel ends a leg too, never the other way round.
+            let named =
+                |own: &String| own == id || own == root && row.is_some_and(|r| r.id != *own);
+            (covered || held.ids.iter().any(|own| own == root)).then(|| Busy {
+                command: *command,
+                cancels: held.cancel_only && (covered || held.named.iter().any(named)),
+            })
+        })
+    }
+
+    /// The edits and cancels a cancel-all on `symbol` cannot go out beside. Placements are
+    /// `defer`'s.
+    #[cfg(feature = "cancel-split")]
+    pub fn beside(&self, symbol: &str) -> Vec<Busy> {
+        self.active
+            .iter()
+            .filter(|(_, held)| !held.placing && covers(symbol, held))
+            .map(|(command, held)| Busy {
+                command: *command,
+                cancels: held.cancel_only,
+            })
+            .collect()
+    }
+
+    /// Whether a cancel-all on `symbol` can go out as far as edits, cancels and repairs go.
+    #[cfg(feature = "cancel-split")]
+    pub fn clear_of(&self, symbol: &str) -> bool {
+        #[cfg(feature = "repair-mutations")]
+        if (self.repairs.iter()).any(|(_, held)| !held.placing && covers(symbol, held)) {
+            return false;
+        }
+        self.beside(symbol).is_empty()
+    }
+
+    /// The orders `command` named, in its order.
+    #[cfg(feature = "cancel-split")]
+    pub fn named_by(&self, command: CommandId) -> Vec<String> {
+        let own = self.active.iter().find(|(id, _)| *id == command);
+        own.map_or_else(Vec::new, |(_, scope)| scope.named.clone())
     }
 
     pub fn defer(&mut self, command: &Command, receipt: Option<u64>) -> bool {
