@@ -9,6 +9,7 @@ pub mod audit;
 pub mod auth;
 pub mod automation;
 mod automation_lanes;
+pub mod box_lease;
 pub mod config;
 pub mod delegated;
 #[cfg(test)]
