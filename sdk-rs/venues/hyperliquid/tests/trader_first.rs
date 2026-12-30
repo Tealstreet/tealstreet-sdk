@@ -72,7 +72,7 @@ impl Run {
                 Action::ClearTimer { timer } => self.timers.retain(|(id, _)| *id != timer),
                 Action::Http(r) if r.url.ends_with("/exchange") => {
                     if let Some((last, _)) = self.writes.last() {
-                        assert!(self.now - last >= 333., "{} after {last}", self.now);
+                        assert!(self.now - last >= 334., "{} after {last}", self.now);
                     }
                     self.writes.push((self.now, r));
                     self.answered.push(false);
