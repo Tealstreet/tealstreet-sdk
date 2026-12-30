@@ -695,6 +695,20 @@ impl OrderLocks {
             .map(|(symbol, mark)| (symbol.as_str(), mark.epoch))
     }
 
+    /// Every symbol (`""`: every symbol) whose placement or amend has no answer
+    /// yet, or an Unknown one that still refuses others. May repeat a symbol.
+    pub fn unanswered(&self) -> Vec<String> {
+        let blocking = self.uncertain.iter().filter(|(_, mark)| mark.blocks);
+        let in_flight = self.marks.iter().flat_map(|(_, symbols)| match symbols {
+            Some(symbols) => symbols.clone(),
+            None => vec![String::new()],
+        });
+        blocking
+            .map(|(symbol, _)| symbol.clone())
+            .chain(in_flight)
+            .collect()
+    }
+
     /// A whole-account read cleared every fence up to `token` but `unproven`
     /// symbols; an empty symbol there means any fence may be its row's.
     pub fn reconciled_except(&mut self, unproven: &[String], token: u64) {
@@ -898,6 +912,34 @@ mod managed_tests {
             locks.acquire(&cancel(4, "one_"), &Store::default(), false),
             Ok(())
         );
+    }
+
+    #[test]
+    fn an_order_write_is_unanswered_from_admission_until_a_read_settles_it() {
+        let amend = |command, symbol: &str| Command::AmendOrderWithSymbol {
+            command,
+            id: "one".into(),
+            symbol: symbol.into(),
+            price: Some(1.),
+            amount: None,
+        };
+        let store = Store::default();
+        let mut locks = OrderLocks::fencing_placements(true);
+        for (command, symbol) in [(1, "BTCUSDT"), (2, "ETHUSDT")] {
+            locks
+                .admit_unscoped(&amend(command, symbol), &store, false, false)
+                .unwrap();
+        }
+        assert_eq!(locks.unanswered(), ["BTCUSDT", "ETHUSDT"]);
+        locks.settle_mark(1, false);
+        assert_eq!(locks.unanswered(), ["ETHUSDT"]);
+        locks.settle_mark(2, true);
+        assert_eq!(locks.unanswered(), ["ETHUSDT"]);
+        // A cancel that found its order gone refuses nothing, so nothing is handed on.
+        locks.mark_uncertain(Some(&["SOLUSDT".into()]), false);
+        assert_eq!(locks.unanswered(), ["ETHUSDT"]);
+        locks.reconciled(None, locks.token());
+        assert!(locks.unanswered().is_empty());
     }
 
     #[test]
