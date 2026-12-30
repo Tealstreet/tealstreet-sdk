@@ -3,7 +3,13 @@ import type { Order } from '@tealstreet/safe-cex/src/types';
 import { describe, expect, it } from 'vitest';
 
 import { OrderSide, OrderStatus, OrderStopScope, OrderType } from '@tealstreet/safe-cex/src/types';
-import { attachedLegEntry, attachedStopLegOf, isAttachedOrder, isRestingEntryLeg, isWaitingEntryLeg } from './attachedLegs';
+import {
+  attachedLegEntry,
+  attachedStopLegOf,
+  isAttachedOrder,
+  isRestingEntryLeg,
+  isWaitingEntryLeg,
+} from './attachedLegs';
 
 const order = (overrides: Partial<Order>): Order =>
   ({
