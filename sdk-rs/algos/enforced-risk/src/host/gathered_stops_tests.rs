@@ -294,3 +294,40 @@ fn no_other_venue_gathers() {
     world.pass();
     assert!(world.placed().iter().all(|(_, amount)| *amount > 0.0));
 }
+
+/// A partial stop must still be worth $10 when it fires (TEAL-1424). Both rest at the right price, so nothing moves them.
+#[test]
+fn a_small_part_gives_way_to_a_whole_stop_placed_first() {
+    for mut world in worlds() {
+        world.set_orders(vec![
+            sized("a", 0.9999, 58_000.0),
+            sized("b", 0.0001, 58_000.0),
+        ]);
+        run(&mut world, 3_000.0);
+        assert_eq!(wrote(&world), [PLACED], "the parts stay until it is listed");
+        list_whole(&mut world);
+        world.advance(WHOLE_PENDING_MS);
+        run(&mut world, 60_000.0);
+        assert_eq!(wrote(&world), [PLACED, "cancel a b"]);
+        assert!(world.warnings().is_empty());
+    }
+}
+
+#[test]
+fn a_part_worth_enough_at_the_end_of_its_range_stays() {
+    // $11.60 and, for a stop as large as the position, no minimum
+    for sizes in [[0.9998, 0.0002], [1.0, 0.0002]] {
+        for mut world in worlds() {
+            world.set_orders(vec![
+                sized("a", sizes[0], 58_000.0),
+                sized("b", sizes[1], 58_000.0),
+            ]);
+            run(&mut world, 30_000.0);
+            assert!(
+                !wrote(&world).iter().any(|write| write == PLACED),
+                "{sizes:?}: {:?}",
+                wrote(&world)
+            );
+        }
+    }
+}

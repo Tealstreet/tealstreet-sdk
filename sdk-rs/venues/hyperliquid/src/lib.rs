@@ -1896,6 +1896,7 @@ impl Venue for Hyperliquid {
         self.live_balance(cx);
         if !socket_codec::public_market_frame(text) {
             self.refresh_asset_scope(cx);
+            self.check_resting_stops(cx);
         }
     }
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
@@ -2046,10 +2047,12 @@ impl Venue for Hyperliquid {
                     self.builder_result(cx);
                 }
                 self.refresh_asset_scope(cx);
+                self.check_resting_stops(cx);
             }
             Pending::Trade(request) => {
                 self.trade_response(cx, request, Ok(response));
                 self.refresh_asset_scope(cx);
+                self.check_resting_stops(cx);
             }
             Pending::History(request) => self.history_response(cx, *request, response),
             Pending::Meta {
@@ -2393,6 +2396,7 @@ impl Venue for Hyperliquid {
         self.private_snapshot_timer(cx, timer);
         self.account_timer(cx, timer);
         self.trade_timer(cx, timer);
+        self.small_stop_timer(cx, timer);
         if let Some((dex, offset)) = self.startup.on_timer(timer) {
             if self.spot || dex == SPOT_SCOPE {
                 self.spot_meta(cx);

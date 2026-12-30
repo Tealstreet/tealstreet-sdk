@@ -29,7 +29,8 @@ use super::telemetry::{
     WriteDetails, WriteError,
 };
 use crate::attached_legs::is_working_opening_row;
-use crate::currency::{native_position_size, risk_currency_of};
+use crate::core::small_stop::is_small;
+use crate::currency::{RiskCurrencyContext, native_position_size, risk_currency_of};
 use crate::settings::{AccountPolicy, MaxLoss, resolve_enforced_risk_account};
 use crate::types::{
     AutoStopAt, AutoStopNone, AutoStopNoneReason, AutoStopOpening, AutoStopOpeningOptions,
@@ -39,7 +40,7 @@ use crate::types::{
 use crate::venues::{
     AutoStopKind, AutoStopRefusalInput, AutoStopVenueSupport, auto_stop_move_after_refusal,
     auto_stop_places_before_cancel, auto_stop_refused_for_distance, auto_stop_venue_support,
-    cannot_amend_stops, is_coinbase_drb_perp, leaves_entry_stops,
+    cannot_amend_stops, is_coinbase_drb_perp, leaves_entry_stops, partial_stop_minimum,
 };
 use crate::{auto_stop_opening, auto_stop_price, read_enforced_risk_budget};
 
@@ -1136,6 +1137,36 @@ pub fn side_shown(view: &StoreView<'_>, symbol: &str, side: PositionSide) -> boo
         })
 }
 
+/// A partial stop must still be worth the venue's minimum when it fires (TEAL-1424): whether `order` closes only part
+/// of the position and is worth less.
+fn fires_too_small(view: &StoreView<'_>, order: &Order) -> bool {
+    let side = stop_guards_side(order);
+    let minimum = partial_stop_minimum(view.exchange_name).and_then(|minimum| match side {
+        PositionSide::Long => minimum.long,
+        PositionSide::Short => minimum.short,
+    });
+    let (Some(minimum), Some(market)) = (minimum, view.market) else {
+        return false;
+    };
+    if is_full_stop(order) || order.symbol != market.symbol {
+        return false;
+    }
+    let held = view
+        .positions
+        .iter()
+        .map(|row| &row.position)
+        .find(|p| p.symbol == order.symbol && p.side == side)
+        .and_then(|position| native_position_size(position, market));
+    let size = view.remaining_of(order);
+    let ctx = RiskCurrencyContext {
+        market: market.clone(),
+        balance_in_quote: false,
+        btc_price: None,
+    };
+    held.is_some_and(|held| size < held * (1.0 - 1e-9))
+        && stop_trigger_of(order).is_some_and(|at| is_small(&ctx, minimum, size, at))
+}
+
 /// A standalone loss stop works on the side now: one on an entry that still rests protects no position.
 fn has_live_stop(
     state: &AutoStopState,
@@ -1148,6 +1179,7 @@ fn has_live_stop(
         !state.is_resting_entry_stop(o, view.orders, account)
             && is_working(o)
             && is_loss_stop_for(o, symbol, side)
+            && !fires_too_small(view, o)
     })
 }
 
@@ -7024,6 +7056,7 @@ impl SidePass {
                     && !o.is_attached()
                     && !going(&side_entry(&self.k, &o.id))
                     && self.near_enough(o, stop, price, &plan.market)
+                    && !fires_too_small(&ctx.view, o)
             })
             .cloned()
             .collect();
@@ -7107,6 +7140,7 @@ impl SidePass {
         let size_of = |rows: &[Rc<Order>]| {
             rows.iter()
                 .filter(|o| o.id != stop.id && self.near_enough(o, stop, price, &plan.market))
+                .filter(|o| !fires_too_small(view, o))
                 .fold(0.0, |sum, o| sum + view.remaining_of(o))
         };
         let tolerance = 1.0 - 1e-9;
@@ -7473,7 +7507,20 @@ impl SidePass {
         let kept = plan.whole.clone().filter(|whole| {
             is_full_stop(whole) || !replaces_sized_stop(view.exchange_name) || keeps_sized
         });
-        let Some(kept) = kept else {
+        // a whole stop has no minimum: it is placed first, and only then are the small parts cancelled
+        let is_part_too_small = kept.as_ref().is_some_and(|kept| !is_full_stop(kept))
+            && self
+                .own_stops_now(ctx, &plan)
+                .iter()
+                .any(|o| fires_too_small(&view, o));
+        if is_part_too_small
+            && (self.pending_before_pass
+                || ctx.maintainer.is_replacing(&k)
+                || ctx.maintainer.stop_awaiting_frame.contains_key(&k))
+        {
+            return self.done(ctx);
+        }
+        let Some(kept) = kept.filter(|_| !is_part_too_small) else {
             // the market passed the last stop: only one farther could rest, and none goes there (TEAL-1162)
             let passed = |last: f64| !loosens(side, plan.reference, last);
             if plan.current_refusal.is_some() && passed(price) {

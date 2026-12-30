@@ -1094,6 +1094,10 @@ entries } }` names every entry the trader can cancel (working rows and
   `entryStopRefusedOn` (TEAL-1038) says which entries the engine refuses when
   they carry a stop: hosts pass it as the book's `entryStopRefused`, and a
   resting one refuses `restingNeedsStop` even with its own `attachedStop`.
+  `partialStopMinimum` (TEAL-1424) is what a stop loss closing only part of a
+  position must be worth at its trigger price: hosts pass it as the book's
+  `partialStopMinimum` on a side Auto SL does not manage, and leave it off where
+  it does, as Auto SL keeps a stop for the whole position there.
   `marketEntryStopLimit` bounds a market entry's; the host refuses past it. Its
   `placesRealStopWhileFlat` (design Q8) is false everywhere: no venue was
   shown to keep a real full-position stop while flat, so a stop placed while

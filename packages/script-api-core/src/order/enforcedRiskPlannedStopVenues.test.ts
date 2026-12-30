@@ -10,6 +10,7 @@ import {
   entryStopRefusedOn,
   isCoinbaseDrbPerp,
   marketEntryStopLimit,
+  partialStopMinimum,
   placesRealStopWhileFlat,
 } from './enforcedRiskPlannedStopVenues';
 
@@ -132,5 +133,13 @@ describe('entries the engine refuses when they carry a stop (TEAL-1038)', () => 
   it.each([undefined, '', 'notavenue', '__proto__', 'constructor'])('an unknown name (%j) refuses none', (venue) => {
     expect(entryStopRefusedOn(venue, BTC)).toEqual({ resting: false, market: false });
     expect(marketEntryStopLimit(venue, BTC)).toBe(Infinity);
+  });
+});
+
+describe('what a partial stop loss must be worth at its trigger (TEAL-1424)', () => {
+  it('is known for Hyperliquid alone, and higher where price falls to the trigger', () => {
+    expect(VENUES.filter((venue) => partialStopMinimum(venue) !== undefined)).toEqual(['hyperliquid']);
+    expect(partialStopMinimum('hyperliquid')).toEqual({ long: 11.12, short: 10 });
+    expect(partialStopMinimum(undefined)).toBeUndefined();
   });
 });
