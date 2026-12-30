@@ -10,6 +10,44 @@ use support::*;
 
 const ACCOUNT: &str = "0x14791697260e4c9a71f18484c9f997b308e59325";
 
+/// TEAL-1409: with another order unconfirmed, a whole-position stop still moves, since its new
+/// one is listed before the old one goes. A sized stop would cancel first, so it stays.
+#[test]
+fn a_held_symbol_moves_only_a_whole_position_stop() {
+    for (size, moves) in [("0", true), ("1", false)] {
+        let (mut source, socket) = ready("disabled");
+        let row = serde_json::json!({"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,
+            "side":"A","limitPx":"70","triggerPx":"80","origSz":size,"sz":size,"reduceOnly":true,
+            "orderType":"Stop Market","isTrigger":true,"isPositionTpsl":size=="0","children":[]},
+            "status":"open"}]});
+        message(&mut source, socket, 1500., &row.to_string());
+        let frame = source.snapshot_frame(1500.).to_vec();
+        let (mut page, _) = page_engine();
+        page.apply_frame(1500., &frame, true).unwrap();
+        page.hold_orders(1500., "BTC-PERP", 1500., 600_000., "9");
+        prepared_now(&mut page);
+        page.handle(
+            2000.,
+            Event::Command(Command::AmendOrder {
+                command: 90,
+                id: "9".into(),
+                price: Some(75.),
+                amount: None,
+            }),
+        );
+        let actions = prepared_now(&mut page);
+        let read = actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if kind(r) == "orderStatus"));
+        assert_eq!(read, moves, "size {size}: {actions:?}");
+        let refused = actions.iter().any(|a| {
+            matches!(a, Action::Notice(Notice::CommandFailed { command: 90, error })
+                if error.message.contains("You can add a new stop"))
+        });
+        assert_eq!(refused, !moves, "size {size}: {actions:?}");
+    }
+}
+
 #[test]
 fn a_frame_fed_limit_amend_gets_a_quote_without_a_ui_book() {
     let (mut source, socket) = ready("disabled");
@@ -1315,11 +1353,19 @@ fn frame_fed_cancel_and_settings_use_the_engine_reporter_once() {
                 "{operation} {status:?}: {actions:?}"
             );
             assert!(actions.iter().any(|action| matches!(action, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 7, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))));
-            assert!(
-                !actions
-                    .iter()
-                    .any(|action| matches!(action, Action::Http(_)))
-            );
+            // Nothing is sent again; only the unknown setting is read back.
+            let next: Vec<_> = actions
+                .iter()
+                .filter_map(|action| match action {
+                    Action::Http(request) => Some(kind(request)),
+                    _ => None,
+                })
+                .collect();
+            let reads: &[&str] = match operation {
+                "leverage" => &["activeAssetData"],
+                _ => &[],
+            };
+            assert_eq!(next, reads, "{operation} {status:?}");
         }
     }
 }
@@ -1608,5 +1654,52 @@ fn a_page_engine_prices_the_minimum_order_value_from_the_source_ticker() {
     assert_eq!(
         minimum.required(market, price, false, 2),
         (10.0 / price).max(minimum.step)
+    );
+}
+
+/// TEAL-1129: a page's engine keeps no account reads, but this amend's open-orders read is its own.
+#[test]
+fn a_frame_fed_amend_reads_the_open_orders_when_the_lookup_does_not_know_its_order() {
+    let row = serde_json::json!({"coin":"BTC","oid":9,"side":"A","limitPx":"120",
+        "triggerPx":"120","origSz":"0","sz":"0","reduceOnly":true,"children":[],
+        "orderType":"Take Profit Market","isTrigger":true,"isPositionTpsl":true});
+    let (mut source, socket) = ready_custom("disabled", false, None, "30");
+    let frame =
+        serde_json::json!({"channel":"orderUpdates","data":[{"order":row,"status":"open"}]});
+    message(&mut source, socket, 1200., &frame.to_string());
+    let frame = source.snapshot_frame(1500.).to_vec();
+    let (mut e, _) = page_engine_for(None);
+    e.apply_frame(1500., &frame, true).unwrap();
+    let command = Command::AmendOrder {
+        command: 90,
+        id: "9".into(),
+        price: Some(125.),
+        amount: None,
+    };
+    e.handle(2000., Event::Command(command));
+    let role = format!(r#"{{"role":"agent","data":{{"user":"{ACCOUNT}"}}}}"#);
+    let list = serde_json::Value::from(vec![row]).to_string();
+    for (wanted, answer) in [
+        ("userRole", role.as_str()),
+        ("orderStatus", r#"{"status":"unknownOid"}"#),
+        ("frontendOpenOrders", list.as_str()),
+    ] {
+        let actions = prepared_now(&mut e);
+        let read = actions.iter().find_map(|a| match a {
+            Action::Http(r) if kind(r) == wanted => Some(r.clone()),
+            _ => None,
+        });
+        reply(&mut e, &read.expect(wanted), 200, answer);
+    }
+    let actions = prepared_now(&mut e);
+    let cancel = actions.iter().find_map(|a| match a {
+        Action::Http(r) if r.url.ends_with("/exchange") => r.body.clone(),
+        // No fresh mark on a page: the amend reads one before it cancels.
+        Action::Http(r) if kind(r) == "activeAssetData" => r.body.clone(),
+        _ => None,
+    });
+    assert!(
+        cancel.is_some(),
+        "the listed row sized the amend: {actions:?}"
     );
 }

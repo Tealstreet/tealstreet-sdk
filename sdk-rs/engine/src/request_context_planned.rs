@@ -408,6 +408,15 @@ impl ContextRegistry {
         Ok(body)
     }
 
+    #[cfg(feature = "serial-plans")]
+    pub(in crate::engine) fn validate_plan_owner(
+        &self,
+        handle: &Plan,
+        now: f64,
+    ) -> Result<(), Error> {
+        self.validate_plan(handle, now).map(drop)
+    }
+
     /// A row-attributed adoption target's policy, only while none of its
     /// calls has been issued: adopted rows must all be in its first write.
     #[cfg(feature = "serial-plans")]
@@ -1307,6 +1316,11 @@ impl crate::engine::CoreCx<'_> {
         if body.serial.as_ref().is_some_and(|serial| serial.settled) {
             return Err(Error::Invalid);
         }
+        // Refused here, the adapter still holds the Plan and can answer for every order.
+        self.io
+            .core
+            .request_contexts
+            .independent_credit_left(plan.owner())?;
         let index = body.schedule.ordinal(slot)?;
         let entry = &body.entries[index];
         if entry.credit != Credit::Unissued

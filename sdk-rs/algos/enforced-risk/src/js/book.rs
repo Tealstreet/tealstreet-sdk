@@ -133,6 +133,7 @@ pub fn build(spec: &Wire) -> Res<Book> {
             .unwrap_or_default(),
         reduce_only_market: spec.get("reduceOnlyMarket").is_true(),
         attached_stop_on_resting: spec.get("attachedStopOnResting").is_true(),
+        entry_stop_refused: spec.maybe("entryStopRefused")?,
         entry_stop_replacement_of,
         bracket_stop_of,
         known_stops_of,
@@ -266,6 +267,10 @@ pub fn out(book: &Book) -> Wire {
     put(
         "attachedStopOnResting",
         Some(Wire::Bool(book.attached_stop_on_resting)),
+    );
+    put(
+        "entryStopRefused",
+        book.entry_stop_refused.as_ref().map(Wire::of),
     );
     put(
         "extraEntries",

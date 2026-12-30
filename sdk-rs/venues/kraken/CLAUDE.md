@@ -27,9 +27,18 @@ A write refused for cancel-only mode (native `cancelOnly` error, or a `marketIsC
 send/edit status) is a definite `Rejected` refusal reading "Kraken is in cancel-only mode;
 new orders are paused", never Unknown. Only these two documented refusals are mapped.
 
+Kraken Spot counts orders per pair and drains the count: 60 at 1/s (Starter), 125 at 2.34/s, 180 at
+3.75/s. The API does not say which tier an account has, so `order_limit` uses the lowest (TEAL-1219).
+Spot runs one job at a time, so a long placement steps aside (`paused`) between two orders for any
+other job. A symbol cancel also names the last long placement's ids, whose rows may not have streamed,
+and goes on past `EOrder:Unknown order`.
+
 `editStatus.orderId` is nullable in Kraken's docs. An edit answered with a documented refusal status
 and no order id is `Rejected` with that status; success, an undocumented status, a status that cancels
 the resting order (`postWouldExecute`, `iocWouldNotExecute`) or another order's id stays Unknown (TEAL-1062).
 
 Kraken names the index trigger differently by direction: `sendorder` takes `index`, order rows answer
 `spot`. Both are `IndexPrice`; `mark` and `last` are the same each way.
+
+Futures book sizes are Kraken's plain contracts, never multiplied by `contractSize` (TEAL-1400). Every contract
+listed on 2026-12-30 had size 1, so the old scaling changed nothing then.

@@ -242,3 +242,110 @@ fn suppressed_public_feed_is_not_supervised() {
         }
     }
 }
+
+/// BTC and 1,023 more markets: the last one sits alone on a second ticker connection.
+fn two_ticker_shards() -> Harness {
+    let market = |symbol: &str| {
+        format!(
+            r#"{{"symbol":"{symbol}","status":"TRADING","baseAsset":"{}","quoteAsset":"USDT","baseAssetPrecision":8,"quoteAssetPrecision":8}}"#,
+            symbol.trim_end_matches("USDT")
+        )
+    };
+    let markets = std::iter::once(market("BTCUSDT"))
+        .chain((1..1_023).map(|i| market(&format!("COIN{i}USDT"))))
+        .chain([market("QUIETUSDT")])
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut h = Harness::started(Options {
+        variant: Variant::Spot,
+        public_data_only: true,
+        ..Options::default()
+    });
+    h.respond(
+        "/api/v3/exchangeInfo",
+        200,
+        &format!(r#"{{"symbols":[{markets}]}}"#),
+    );
+    h.respond("/api/v3/ticker/24hr", 200, SPOT_DAILY);
+    assert_eq!(h.sockets.len(), 3, "books and two ticker connections");
+    for socket in h.sockets.iter().map(|(s, _)| *s).collect::<Vec<_>>() {
+        h.event(Event::WsOpened { socket });
+    }
+    h.advance(4_000.0);
+    h
+}
+
+fn btc(last: &str) -> String {
+    format!(r#"{{"e":"24hrTicker","E":1,"s":"BTCUSDT","c":"{last}","P":"1","v":"1","q":"1"}}"#)
+}
+
+/// `seconds` in which every connection answers its probes and only `priced` carry BTC.
+fn run(h: &mut Harness, seconds: usize, priced: &[SocketId], answering: &[SocketId], last: &str) {
+    for second in 0..seconds {
+        h.advance(1_000.0);
+        for &socket in priced {
+            h.event(Event::WsMessage {
+                socket,
+                text: &btc(last),
+            });
+        }
+        if second % 5 == 0 {
+            for &socket in answering {
+                h.event(Event::WsMessage {
+                    socket,
+                    text: r#"{"result":["quietusdt@ticker"],"id":0}"#,
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn a_spot_price_connection_that_only_answers_probes_is_replaced_while_another_delivers() {
+    let mut h = two_ticker_shards();
+    let (books, busy, silent) = (h.sockets[0].0, h.sockets[1].0, h.sockets[2].0);
+    let all = [books, busy, silent];
+    run(&mut h, 50, &[busy], &all, "101");
+    assert!(h.closed.is_empty(), "within the limit: {:?}", h.closed);
+    run(&mut h, 15, &[busy], &all, "101");
+    assert_eq!(h.closed, [silent], "only the silent connection");
+    assert_eq!(h.sockets.len(), 4, "redialled");
+    let replacement = h.sockets[3].0;
+    h.event(Event::WsOpened {
+        socket: replacement,
+    });
+    let sent = sent_on(&h, replacement).join("");
+    assert!(sent.contains("quietusdt@ticker"), "{sent}");
+}
+
+#[test]
+fn a_spot_price_connection_with_only_quiet_markets_is_never_replaced() {
+    let mut h = two_ticker_shards();
+    let (books, busy, quiet) = (h.sockets[0].0, h.sockets[1].0, h.sockets[2].0);
+    let sent = sent_on(&h, quiet).join("");
+    assert!(sent.contains("quietusdt@ticker") && sent.contains("btcusdt@ticker"));
+    assert_eq!(
+        sent_on(&h, busy).join("").matches("btcusdt@ticker").count(),
+        1,
+        "BTC's own connection subscribes it once"
+    );
+    run(&mut h, 1_800, &[busy, quiet], &[books, busy, quiet], "101");
+    assert!(h.closed.is_empty(), "{:?}", h.closed);
+    assert_eq!(h.sockets.len(), 3);
+}
+
+#[test]
+fn the_borrowed_btc_stream_never_writes_btcs_price() {
+    let mut h = two_ticker_shards();
+    let (busy, quiet) = (h.sockets[1].0, h.sockets[2].0);
+    let last = |h: &Harness| h.engine.store().ticker("BTCUSDT").unwrap().last;
+    h.event(Event::WsMessage {
+        socket: busy,
+        text: &btc("101"),
+    });
+    h.event(Event::WsMessage {
+        socket: quiet,
+        text: &btc("99"),
+    });
+    assert_eq!(last(&h), 101.0);
+}

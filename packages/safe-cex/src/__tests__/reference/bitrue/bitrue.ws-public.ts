@@ -290,16 +290,15 @@ export class BitruePublicWebsocket extends BaseWebSocket<BitrueExchange> {
       const data = _data as ORDER_BOOK_WS_UPDATE;
       const buys = (data.buys || (data as any).bids || []) as Array<[number, number]>;
       const asks = (data.asks || []) as Array<[number, number]>;
-      const multiplier = Number(this.parent.store.marketsBySymbol[resolvedSymbol]?.info?.multiplier || 1);
       orderBook.bids = buys.map(([price, amount]) => ({
         price: price,
-        amount: amount * multiplier,
+        amount,
         total: 0,
       }));
 
       orderBook.asks = asks.map(([price, amount]) => ({
         price: price,
-        amount: amount * multiplier,
+        amount,
         total: 0,
       }));
 

@@ -5,7 +5,7 @@ export type QuantityUnits = 'base' | 'nativePlacement' | 'inverseNative' | 'cont
 export interface OptionCapabilities {
   /** `fetchOptionChains` and `fetchOptionChain` answer. */
   chain: boolean;
-  /** `derived`: the venue reports position greeks only, for hosts to sum. */
+  /** `derived`: the venue reports position greeks only, for hosts to sum. A newer engine's value reads `none`. */
   accountGreeks: 'none' | 'venue' | 'derived';
   /** Limit orders priced by `impliedVolatility`. */
   ivOrders: boolean;
@@ -18,6 +18,7 @@ export interface OptionCapabilities {
   nativeAmend: boolean;
   /** The time-in-force values a limit option order may carry. */
   timeInForce: Array<'GoodTillCancel' | 'ImmediateOrCancel' | 'FillOrKill' | 'PostOnly'>;
+  /** A newer engine's value reads `none` from a frame and arrives as it is in JSON, so test for `taker`. */
   rfq: 'none' | 'taker';
 }
 
@@ -49,7 +50,8 @@ export interface EngineCapabilities {
   positionHistory:
     'unsupported' | 'fillsAccount' | 'fillsSymbol' | 'bybit' | 'okx' | 'blofin' | 'wooOrders' | 'bitunix' | 'bybitLifecycles';
   closedPositionFormat: 'unsupported' | 'bybit' | 'okx' | 'blofin' | 'bitunix';
-  fillHistoryTime: 'asProvided' | 'secondsOrMilliseconds' | 'nonnegativeSecondsOrMilliseconds';
+  /** `unknown`: the engine is newer than this reader, so its fills window cannot be built. Never sent by an engine. */
+  fillHistoryTime: 'asProvided' | 'secondsOrMilliseconds' | 'nonnegativeSecondsOrMilliseconds' | 'unknown';
   stpControls: boolean;
   bybitExecutionControls: boolean;
   rejectClientSlippage: boolean;
@@ -87,6 +89,18 @@ export interface EngineCapabilities {
    * entry that is cancelled (TEAL-1267). A cancel therefore first gives the filled part its own stop.
    */
   attachedStopStartsWhenWhole: boolean;
+  /**
+   * One `conditional` sell with a `stopLoss` and a `takeProfit`, and no `price` or `triggerPrice`, is
+   * placed as one linked pair: the venue cancels one side when the other triggers (TEAL-1285).
+   * Elsewhere the engine refuses it unsent, never as two orders.
+   */
+  linkedSellExits: boolean;
+  /**
+   * That pair may name a resting stop-loss or take-profit in `replacesOrderId`: the resting order
+   * becomes one side of the pair (TEAL-1285). A venue that must cancel it first puts it back if the
+   * pair is refused, and sends nothing more once an answer is unknown.
+   */
+  linksRestingExits: boolean;
   /**
    * The `ensureReferrer` op (Hyperliquid perps): sets Tealstreet's referral code on an account
    * with none. Only the engine that reads and signs for the account asks, again while it answers `pending`.

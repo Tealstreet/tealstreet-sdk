@@ -45,6 +45,7 @@ fn ready(variant: Variant) -> Harness {
         200,
         "[]",
     );
+    h.answer_open_reads();
     h
 }
 

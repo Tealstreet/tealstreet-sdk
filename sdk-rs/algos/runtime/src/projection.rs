@@ -27,6 +27,8 @@ pub struct Snapshot {
     pub positions_requested_at: Option<f64>,
     #[cfg(not(target_arch = "wasm32"))]
     pub positions_undated: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub positions_except: Vec<Box<str>>,
     /// The rows changed or added since the last read; the others stand, unless
     /// `all_tickers` says these are the whole table.
     pub tickers: Vec<Ticker>,
@@ -35,6 +37,8 @@ pub struct Snapshot {
     pub catalogue: Option<Catalogue>,
     pub balance: Balance,
     pub loaded: Loaded,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub orders_stale_symbols: Vec<Box<str>>,
     pub account_orders_read_at: Option<f64>,
     #[cfg(not(target_arch = "wasm32"))]
     pub orders_read_covers: Vec<safe_cex_engine::model::OrdersReadCover>,
@@ -86,6 +90,8 @@ pub fn project(
         positions_requested_at: store.positions_requested_at(),
         #[cfg(not(target_arch = "wasm32"))]
         positions_undated: store.positions_undated(),
+        #[cfg(not(target_arch = "wasm32"))]
+        positions_except: store.positions_complete_except().to_vec(),
         tickers,
         all_tickers,
         catalogue: since
@@ -102,6 +108,13 @@ pub fn project(
             }),
         balance: store.balance().clone(),
         loaded: store.loaded(),
+        #[cfg(not(target_arch = "wasm32"))]
+        orders_stale_symbols: store.orders_stale_symbols().to_vec(),
+        #[cfg(not(target_arch = "wasm32"))]
+        account_orders_read_at: store
+            .account_read_cover()
+            .or_else(|| store.account_orders_listed_at()),
+        #[cfg(target_arch = "wasm32")]
         account_orders_read_at: store.account_read_cover(),
         #[cfg(not(target_arch = "wasm32"))]
         orders_read_covers: store.orders_read_covers(),
@@ -166,6 +179,7 @@ pub fn apply(
         store.filled_stop_groups = snapshot.filled_stop_groups;
         store.positions_requested_at = snapshot.positions_requested_at;
         store.positions_undated = snapshot.positions_undated;
+        store.positions_except = snapshot.positions_except;
         store.currency_balances = snapshot.currency_balances;
     }
     store.account_orders_read_at = snapshot.account_orders_read_at;
@@ -191,6 +205,10 @@ pub fn apply(
         unequal_tickers,
     });
     store.loaded = Some(snapshot.loaded);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        store.orders_stale_symbols = snapshot.orders_stale_symbols;
+    }
     if snapshot.loaded.balance {
         store.balance = Some(snapshot.balance);
     }
@@ -452,6 +470,8 @@ mod tests {
             positions_requested_at: None,
             #[cfg(not(target_arch = "wasm32"))]
             positions_undated: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            positions_except: Vec::new(),
             tickers: Vec::new(),
             all_tickers: true,
             balance: Balance::default(),
@@ -465,6 +485,8 @@ mod tests {
                 orders_stale: false,
                 positions_stale: false,
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            orders_stale_symbols: Vec::new(),
             coins: None,
             #[cfg(not(target_arch = "wasm32"))]
             currency_balances: None,
@@ -540,6 +562,28 @@ mod tests {
         );
         assert!(!change.orders && !change.positions && !change.tickers);
         assert_eq!(store.update_ids.orders, 0);
+    }
+
+    /// TEAL-1258: a list that names what it misses covers every other listed market.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_list_that_names_what_it_misses_covers_the_other_listed_markets() {
+        let covers = |complete, loaded, names: &[&str]| {
+            let mut read = Snapshot {
+                positions_except: names.iter().map(|name| (*name).into()).collect(),
+                ..snapshot(false, false)
+            };
+            (read.loaded.positions, read.loaded.positions_complete) = (loaded, complete);
+            let mut store = AlgoStore::default();
+            assert!(!store.positions_complete_for("BTCUSDT"), "nothing read");
+            apply(&mut store, read, Vec::new(), false);
+            ["BTCUSDT", "ETHUSDT", "NEWUSDT"].map(|symbol| store.positions_complete_for(symbol))
+        };
+        assert_eq!(covers(true, true, &[]), [true, true, true]);
+        assert_eq!(covers(false, true, &["NEWUSDT"]), [true, true, false]);
+        assert_eq!(covers(false, true, &["ETHUSDT"]), [true, false, false]);
+        assert_eq!(covers(false, true, &[]), [false; 3], "misses it can't name");
+        assert_eq!(covers(true, false, &[]), [false; 3], "not loaded");
     }
 
     /// TEAL-1002: a first stop waits on this change, and most reads bring in no new row.

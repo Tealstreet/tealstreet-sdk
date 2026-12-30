@@ -875,6 +875,10 @@ impl Bitrue {
     }
 }
 impl Venue for Bitrue {
+    /// Spot `exchangeInfo` `orders_user_seconds`: 200 in 10 s per user. Futures publish no number.
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        Some(safe_cex_engine::OrderLimit::per(200, 10_000))
+    }
     /// Every command write is a managed request its command owns (TEAL-872).
     fn fences_command_writes() -> bool {
         true
@@ -1092,16 +1096,13 @@ impl Venue for Bitrue {
                 {
                     return;
                 }
-                let multiplier = cx.store.market(symbol).map_or(1.0, |m| m.precision.amount);
                 if let Some(state) = self.books.get_mut(symbol) {
-                    state.book.load_sorted(
-                        BookSide::Bids,
-                        buys.iter().map(|r| (r[0].0, r[1].0 * multiplier)),
-                    );
-                    state.book.load_sorted(
-                        BookSide::Asks,
-                        asks.iter().map(|r| (r[0].0, r[1].0 * multiplier)),
-                    );
+                    state
+                        .book
+                        .load_sorted(BookSide::Bids, buys.iter().map(|r| (r[0].0, r[1].0)));
+                    state
+                        .book
+                        .load_sorted(BookSide::Asks, asks.iter().map(|r| (r[0].0, r[1].0)));
                     state.received = true;
                     if let Some(timer) = state.fallback.take() {
                         cx.clear_timer(timer);

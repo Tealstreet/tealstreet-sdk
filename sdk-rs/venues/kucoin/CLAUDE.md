@@ -9,3 +9,7 @@ KuCoin accepts a reduce-only market order larger than the position, then cancels
 no reason; so do a reduce-only limit and a crossing post-only order. An order's first private event
 decides it, matched by client order ID (TEAL-1092, TEAL-1184). See the README's "Orders KuCoin
 cancels instead of refusing".
+
+Futures 24h volume comes only from the snapshot channel: `volume` in coins, `turnover` in USDT (TEAL-1397, live
+2026-12-30). `allTickers` has none, and its `size` is one trade, so both start at 0. Never seed them from
+`contracts/active`: its `volumeOf24h` and `turnoverOf24h` are twice what the stream and the candles show.

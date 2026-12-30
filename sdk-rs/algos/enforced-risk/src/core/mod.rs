@@ -269,6 +269,8 @@ pub(crate) struct StopOverride {
 pub(crate) struct ModelOptions {
     pub(crate) candidate_legs: Option<Vec<Leg>>,
     pub(crate) attached_stop: Option<f64>,
+    /// `attached_stop` is the trader's own (`Candidate::own_stop`).
+    pub(crate) own_stop: bool,
     /// With no `attached_stop`, the candidate carries `ridingBracket` as its own bracket (a resting rider).
     pub(crate) carry_bracket: bool,
     pub(crate) without_working_entries: bool,

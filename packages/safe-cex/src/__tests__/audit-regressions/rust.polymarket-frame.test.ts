@@ -189,8 +189,8 @@ describe('Rust prediction market frame metadata', () => {
       {
         symbol: tokenId,
         orderbook: {
-          bids: [{ price: 0.48, amount: 4, total: 4 }],
-          asks: [{ price: 0.51, amount: 5, total: 5 }],
+          bids: [{ price: 0.48, amount: 4, total: 4, amountBase: 4, amountQuote: 4 * 0.48 }],
+          asks: [{ price: 0.51, amount: 5, total: 5, amountBase: 5, amountQuote: 5 * 0.51 }],
         },
       },
     ]);

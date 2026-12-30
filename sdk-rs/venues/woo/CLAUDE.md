@@ -113,8 +113,20 @@ Every `POSITIONAL_TP_SL` leg keeps its pair's root as `parent_id` and carries `S
 without that scope as an entry's leg, so dropping it hides the trader's stop from Auto SL. A sparse update
 must keep both the scope and the stored trigger type.
 
+# Changing one leg of a whole-position pair
+
+A missing leg is added by editing the inactive child WOO already lists, always with `triggerPriceType`, and is
+confirmed by a read: never cancel for that. Never cancel a `POSITIONAL_TP_SL` root to change one leg outside
+`src/trading/swap.rs`: WOO cancels both, so the other must be proven cancelled, placed again, and put back or reported gone.
+Rules and evidence: `sdk-rs/venues/woo/README.md` "Changing one leg of a whole-position pair".
+
 # Entry-cancel TP/SL cascade
 
 Cancelling an unfilled single-lot WOO bracket entry also cancels its linked positional
 TP/SL (TEAL-182), unless a position on that side is open; a partly filled entry keeps it.
 Link and failure rules: `sdk-rs/venues/woo/README.md` "Entry-cancel TP/SL cascade".
+
+# Account reads during a scaled order
+
+The account is read once, after a job's last write or when a later one ends it (`Job::unread`), never
+after each leg: three reads a leg spent WOO's request limit mid-ladder (TEAL-1219).

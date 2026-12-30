@@ -72,6 +72,98 @@ fn seeded() -> (Engine<Blofin>, SocketId) {
     engine.drain_actions().for_each(drop);
     (engine, socket)
 }
+/// TEAL-1397: `vol24h` counts contracts of 0.001 BTC. The seed and the stream both show the coin
+/// volume at the last price.
+#[test]
+fn quote_volume_is_quote_currency_from_the_seed_and_the_stream() {
+    let volumes = |e: &Engine<Blofin>| {
+        let t = e.store().ticker("BTCUSDT").unwrap();
+        (t.volume, t.quote_volume)
+    };
+    for (last, coins, expected) in [
+        ("100", "42", (42.0, 4_200.0)),
+        ("0", "42", (42.0, 0.0)),
+        ("", "42", (42.0, 0.0)),
+        ("100", "", (0.0, 0.0)),
+    ] {
+        let row = format!(
+            r#"[{{"instId":"BTC-USDT","last":"{last}","open24h":"80","bidPrice":"99","askPrice":"101","volCurrency24h":"{coins}","vol24h":"42000"}}]"#
+        );
+        let mut e = trusted::trusted_engine(Options {
+            public_data_only: true,
+            ..Options::default()
+        });
+        e.start(0.0);
+        let id = request(&mut e);
+        reply(&mut e, id, INSTRUMENT);
+        let id = request(&mut e);
+        reply(&mut e, id, &format!(r#"{{"code":"0","data":{row}}}"#));
+        assert_eq!(volumes(&e), expected, "seed {row}");
+
+        let (mut e, socket) = seeded();
+        let text = format!(r#"{{"arg":{{"channel":"tickers"}},"data":{row}}}"#);
+        e.handle(
+            1.0,
+            Event::WsMessage {
+                socket,
+                text: &text,
+            },
+        );
+        assert_eq!(volumes(&e), expected, "stream {row}");
+    }
+}
+/// A null price marks a corrupt row, which is reported and skipped. The market returns, with its
+/// quote volume, on its next valid live row; a null live row keeps the last good values.
+#[test]
+fn a_null_price_row_keeps_or_later_restores_the_quote_volume() {
+    let mut e = trusted::trusted_engine(Options {
+        public_data_only: true,
+        ..Options::default()
+    });
+    e.start(0.0);
+    let id = request(&mut e);
+    let eth = INSTRUMENT.replace("BTC", "ETH");
+    let eth = &eth[eth.find('[').unwrap() + 1..];
+    let both = format!("{},{eth}", INSTRUMENT.strip_suffix("]}").unwrap());
+    reply(&mut e, id, &both);
+    let actions = safe_cex_engine::test_support::prepared_actions(&mut e, 0.);
+    let socket = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::WsConnect { socket, .. } => Some(*socket),
+            _ => None,
+        })
+        .unwrap();
+    let id = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) => Some(r.id),
+            _ => None,
+        })
+        .unwrap();
+    reply(
+        &mut e,
+        id,
+        r#"{"code":"0","data":[{"instId":"BTC-USDT","last":null,"open24h":"80","volCurrency24h":"42","vol24h":"42000"},{"instId":"ETH-USDT","last":"10","open24h":"8","volCurrency24h":"5","vol24h":"5000"}]}"#,
+    );
+    assert!(e.store().ticker("BTCUSDT").is_none());
+    assert_eq!(e.store().ticker("ETHUSDT").unwrap().quote_volume, 50.0);
+    e.handle(0.0, Event::WsOpened { socket });
+    for last in [r#""100""#, "null"] {
+        let text = format!(
+            r#"{{"arg":{{"channel":"tickers"}},"data":[{{"instId":"BTC-USDT","last":{last},"open24h":"80","volCurrency24h":"42","vol24h":"42000"}}]}}"#
+        );
+        e.handle(
+            1.0,
+            Event::WsMessage {
+                socket,
+                text: &text,
+            },
+        );
+        let t = e.store().ticker("BTCUSDT").unwrap();
+        assert_eq!((t.last, t.quote_volume), (100.0, 4_200.0), "{last}");
+    }
+}
 #[test]
 fn full_depth_snapshot_update_gap_and_recovery() {
     let (mut e, s) = seeded();
@@ -149,22 +241,159 @@ fn watchdog_closes_silent_socket_but_accepts_inbound_traffic() {
     );
 }
 
+/// BloFin can stop sending `books5` for minutes while `books` keeps going, so nothing from it may
+/// stay in the book (TEAL-1384).
 #[test]
-fn top_five_snapshot_replaces_price_range_without_duplicate_or_unsorted_levels() {
+fn only_the_books_channel_writes_the_book() {
     let (mut e, s) = seeded();
-    e.handle(100.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":{"seqId":"1","bids":[["99","1"],["98","2"],["97","3"],["96","4"]],"asks":[["101","1"],["102","2"],["103","3"],["104","4"]]}}"#});
-    e.handle(101.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books5","instId":"BTC-USDT"},"data":{"bids":[["98","5"],["97","6"]],"asks":[["102","5"],["103","6"]]}}"#});
+    e.handle(100.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":{"seqId":"1","bids":[["99","1"],["98","2"]],"asks":[["101","1"],["102","2"]]}}"#});
+    e.handle(101.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"1","seqId":"2","bids":[["99","0"]],"asks":[["101","0"]]}}"#});
+    // Late: it still holds the two levels `books` has removed, and `books` will not remove them again.
+    e.handle(102.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books5","instId":"BTC-USDT"},"data":{"bids":[["99","1"],["98","2"]],"asks":[["101","1"],["102","2"]]}}"#});
+    e.handle(103.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"2","seqId":"3","bids":[["97","4"]],"asks":[]}}"#});
     assert_eq!(
         e.book("BTCUSDT").unwrap().bids(),
-        [(98.0, 5.0), (97.0, 6.0)]
+        [(98.0, 2.0), (97.0, 4.0)]
     );
+    assert_eq!(e.book("BTCUSDT").unwrap().asks(), [(102.0, 2.0)]);
+}
+
+/// Best bid and ask of the one BOOK section `frame` publishes; `None` when a side is empty.
+fn published_book(frame: &[u8]) -> Option<(f64, f64)> {
+    use safe_cex_engine::wire::{book_top, section, sections};
+    let mut books = sections(frame).filter(|(kind, _)| *kind == section::BOOK);
+    let (_, payload) = books.next().expect("the frame publishes the book");
+    assert!(books.next().is_none());
+    book_top(payload).map(|(_, bid, ask)| (bid, ask))
+}
+
+/// An account engine on the shared public feed, with its market loaded.
+fn shared_account() -> Engine<Blofin> {
+    let mut account = trusted::trusted_engine(Options {
+        public_data_only: true,
+        ..Options::default()
+    });
+    account
+        .set_public_feed_policy(safe_cex_engine::PublicFeedPolicy::Shared)
+        .unwrap();
+    account.start(0.0);
+    let id = request(&mut account);
+    reply(&mut account, id, INSTRUMENT);
+    account
+}
+
+/// Hands the source engine's book to the shared feed, as its provider does for each published book.
+fn share_book(source: &Engine<Blofin>, account: &mut Engine<Blofin>, now: f64) {
+    let book = source.book("BTCUSDT").unwrap();
+    let update = serde_json::from_value(serde_json::json!({
+        "books": [{"symbol": "BTCUSDT", "bids": book.bids(), "asks": book.asks()}]
+    }))
+    .unwrap();
+    account.apply_public_feed(now, update).unwrap();
+}
+
+#[test]
+fn after_a_gap_the_published_book_is_empty_until_the_new_snapshot() {
+    let (mut e, s) = seeded();
+    let mut account = shared_account();
+    e.handle(100.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":{"seqId":"1","bids":[["99","1"]],"asks":[["101","1"]]}}"#});
+    assert_eq!(
+        published_book(e.take_frame(100.0).unwrap()),
+        Some((99.0, 101.0))
+    );
+    share_book(&e, &mut account, 100.0);
+    assert_eq!(
+        published_book(account.take_frame(100.0).unwrap()),
+        Some((99.0, 101.0))
+    );
+
+    e.handle(200.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"5","seqId":"6","bids":[["98","1"]],"asks":[]}}"#});
+    assert_eq!(published_book(e.take_frame(200.0).unwrap()), None);
+    share_book(&e, &mut account, 200.0);
+    assert!(account.book("BTCUSDT").unwrap().is_empty());
+    assert_eq!(published_book(account.take_frame(200.0).unwrap()), None);
+
+    // An update before the snapshot cannot bring anything back.
+    e.handle(300.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"6","seqId":"7","bids":[["97","1"]],"asks":[["103","1"]]}}"#});
+    assert!(e.book("BTCUSDT").unwrap().is_empty());
+
+    e.handle(400.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":{"seqId":"20","bids":[["98","1"]],"asks":[["102","1"]]}}"#});
+    assert_eq!(
+        published_book(e.take_frame(400.0).unwrap()),
+        Some((98.0, 102.0))
+    );
+    share_book(&e, &mut account, 400.0);
+    assert_eq!(
+        published_book(account.take_frame(400.0).unwrap()),
+        Some((98.0, 102.0))
+    );
+}
+
+/// How many new `books` snapshots the engine asked for since the last call.
+fn book_asks(e: &mut Engine<Blofin>) -> usize {
+    e.drain_actions()
+        .filter(|a| {
+            matches!(a, Action::WsSend { text, .. }
+                if text.contains(r#""op":"subscribe""#) && text.contains(r#""channel":"books""#))
+        })
+        .count()
+}
+
+#[test]
+fn a_crossed_book_is_emptied_and_asks_for_a_snapshot_at_most_every_five_seconds() {
+    let snapshot = |bid: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"books","instId":"BTC-USDT"}},"action":"snapshot","data":{{"seqId":"1","bids":[["{bid}","1"]],"asks":[["101","1"]]}}}}"#
+        )
+    };
+    let update = |bid: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"books","instId":"BTC-USDT"}},"action":"update","data":{{"prevSeqId":"1","seqId":"2","bids":[["{bid}","1"]],"asks":[]}}}}"#
+        )
+    };
+    for crossed in ["101", "102"] {
+        let (mut e, s) = seeded();
+        let send = |e: &mut Engine<Blofin>, now, text: &str| {
+            e.handle(now, Event::WsMessage { socket: s, text });
+        };
+        send(&mut e, 100.0, &snapshot("99"));
+        assert!(e.take_frame(100.0).is_some());
+        assert_eq!(book_asks(&mut e), 0);
+        send(&mut e, 200.0, &update(crossed));
+        assert_eq!(published_book(e.take_frame(200.0).unwrap()), None);
+        assert_eq!(book_asks(&mut e), 1);
+
+        // A snapshot that is crossed itself waits; later updates ask once it is due.
+        send(&mut e, 300.0, &snapshot(crossed));
+        assert!(e.book("BTCUSDT").unwrap().is_empty());
+        send(&mut e, 5_199.0, &update("99"));
+        assert_eq!(book_asks(&mut e), 0);
+        send(&mut e, 5_200.0, &update("99"));
+        send(&mut e, 5_201.0, &update("99"));
+        assert_eq!(book_asks(&mut e), 1);
+        assert!(e.book("BTCUSDT").unwrap().is_empty());
+
+        send(&mut e, 5_300.0, &snapshot("99"));
+        assert_eq!(
+            published_book(e.take_frame(5_300.0).unwrap()),
+            Some((99.0, 101.0))
+        );
+    }
+}
+
+/// The last trade is no bound on the book: bids above it and asks below it are real, and `books`
+/// sends a level again only when it changes (TEAL-1384).
+#[test]
+fn the_book_keeps_levels_past_the_last_trade() {
+    let (mut e, s) = seeded();
+    assert_eq!(e.store().ticker("BTCUSDT").unwrap().last, 100.0);
+    e.handle(100.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":{"seqId":"1","bids":[["102","1"],["101","2"],["99","3"]],"asks":[["103","1"]]}}"#});
+    assert_eq!(e.book("BTCUSDT").unwrap().best_bid(), Some(102.0));
+    e.handle(101.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"1","seqId":"2","bids":[["102","0"],["101","0"],["99","0"],["98","3"]],"asks":[["98.5","1"],["99.5","2"]]}}"#});
     assert_eq!(
         e.book("BTCUSDT").unwrap().asks(),
-        [(102.0, 5.0), (103.0, 6.0)]
+        [(98.5, 1.0), (99.5, 2.0), (103.0, 1.0)]
     );
-    e.handle(102.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"1","seqId":"2","bids":[["97","0"]],"asks":[["103","8"]]}}"#});
-    assert_eq!(e.book("BTCUSDT").unwrap().bids(), [(98.0, 5.0)]);
-    assert_eq!(e.book("BTCUSDT").unwrap().asks()[1], (103.0, 8.0));
 }
 
 #[test]
@@ -191,15 +420,8 @@ fn candles_use_documented_volume_and_request_window() {
     e.handle(60_000.0,Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"candle1m","instId":"BTC-USDT"},"data":[["60000","99","102","98","100","9","10","42"]]}"#});
     assert!(e.take_frame(60_000.0).is_some());
     e.handle(60_001.0,Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books5","instId":"BTC-USDT"},"data":{"ts":"60001","bids":[["99","1"]],"asks":[["101","1"]]}}"#});
-    // books5 changed the book, but its median did not change the candle.
-    let frame = e.take_frame(60_001.0).unwrap();
-    let mut offset = 16;
-    while offset < frame.len() {
-        let kind = u16::from_le_bytes(frame[offset..offset + 2].try_into().unwrap());
-        assert_ne!(kind, 6);
-        let len = u32::from_le_bytes(frame[offset + 4..offset + 8].try_into().unwrap()) as usize;
-        offset += 8 + len;
-    }
+    // Its median did not change the candle, and it never writes the book.
+    assert!(e.take_frame(60_001.0).is_none());
     e.handle(
         120_000.0,
         Event::Command(Command::FetchCandles {
@@ -370,7 +592,7 @@ fn all_market_subscriptions_fit_4096_bytes() {
 }
 
 #[test]
-fn full_top_five_preserves_deeper_prices_and_thin_or_empty_sides_clear_them() {
+fn a_gap_between_sequences_past_js_integers_clears_the_book() {
     let (mut e, s) = seeded();
     let bids = (90..100).rev().map(|p| vec![p, 1]).collect::<Vec<_>>();
     let text=serde_json::json!({"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":{"seqId":"9007199254740993","bids":bids,"asks":[[101,1]]}}).to_string();
@@ -381,18 +603,7 @@ fn full_top_five_preserves_deeper_prices_and_thin_or_empty_sides_clear_them() {
             text: &text,
         },
     );
-    let bids = (94..99).rev().map(|p| vec![p, 2]).collect::<Vec<_>>();
-    let text=serde_json::json!({"arg":{"channel":"books5","instId":"BTC-USDT"},"data":{"bids":bids,"asks":[]}}).to_string();
-    e.handle(
-        2.0,
-        Event::WsMessage {
-            socket: s,
-            text: &text,
-        },
-    );
-    assert_eq!(e.book("BTCUSDT").unwrap().bids().len(), 9);
-    assert_eq!(e.book("BTCUSDT").unwrap().bids()[5], (93.0, 1.0));
-    assert!(e.book("BTCUSDT").unwrap().asks().is_empty());
+    assert_eq!(e.book("BTCUSDT").unwrap().bids().len(), 10);
     e.handle(3.0,Event::WsMessage{socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"9007199254740992","seqId":"9007199254740994","bids":[],"asks":[]}}"#});
     assert!(e.book("BTCUSDT").unwrap().is_empty());
 }

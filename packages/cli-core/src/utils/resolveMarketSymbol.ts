@@ -72,6 +72,11 @@ export function marketRefusal(
   return reading && 'refusal' in reading ? reading.refusal : undefined;
 }
 
+/** The refusal `symbol` prints for typed text that names no market here. */
+export const symbolRefusal = (exchange: Pick<ExchangeLike, 'name' | 'store'> | null | undefined, input: string) =>
+  marketRefusal(exchange, input) ??
+  `Unknown symbol "${input.trim().toUpperCase()}" on ${exchange?.name ?? 'this exchange'}.`;
+
 /**
  * For `symbol`, which runs before the exchange has markets: the
  * resolved market once markets are listed, `undefined` when they are and none matches, and the

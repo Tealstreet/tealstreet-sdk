@@ -143,6 +143,9 @@ export function accountToExchangeOptions(
     tealstreetWsRoute: account.tealstreetWsRoute,
     ...(proxyRegion ? { proxyRegion } : {}),
 
+    // The saved row's own id
+    ...(account.syncId ? { accountId: account.syncId } : {}),
+
     // Testnet
     ...(account.testnet ? { testnet: account.testnet } : {}),
     ...(bybitSiteId ? { bybitSiteId } : {}),

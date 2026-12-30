@@ -32,9 +32,9 @@ export type { DisplayedMargin } from './generated/DisplayedMargin';
 import type { OHLCVFrameRejection, OrderBookFrameRejection } from './exchanges/base';
 import type { ExchangeErrorKind } from './commandOutcome';
 import type { Candle } from './generated/Candle';
-import type { OrderBook } from './generated/OrderBook';
+import type { OrderBook } from './utils/bookSizes';
 export type { Candle, OrderBook };
-export type { OrderBookOrders } from './generated/OrderBookOrders';
+export type { OrderBookOrders, SizedOrderBook, SizedOrderBookOrders } from './utils/bookSizes';
 import type { Market } from './generated/Market';
 import type { OptionRight } from './generated/OptionRight';
 import type { OptionTerms } from './generated/OptionTerms';
@@ -343,6 +343,35 @@ export type OrderRiskProfile = {
   fee?: number;
 };
 
+/** A grid as its host reports it. `reason` and `detail` say why it paused or stopped. */
+export type ActiveGrid = {
+  readonly id: string;
+  readonly symbol: string;
+  readonly side: 'long' | 'short';
+  readonly status: 'running' | 'paused' | 'stopping' | 'stopped';
+  readonly reason: GridStopReason | null;
+  readonly detail: string;
+  readonly [field: string]: unknown;
+  /** What `grid:state` needs to restore it. Not for display. */
+  readonly saved?: unknown;
+};
+
+export type GridStopReason =
+  | 'user'
+  | 'maxLoss'
+  | 'duration'
+  | 'unknownOutcome'
+  | 'venueRejected'
+  | 'notSent'
+  | 'refusedRepeatedly'
+  | 'belowMinimum'
+  | 'positionMismatch'
+  | 'stopUnconfirmed'
+  | 'serverRestart'
+  | 'ownerMoved'
+  | 'noClient48h'
+  | 'proxyTokenExpired';
+
 export type ActiveTWAP = TwapOptions & TwapState & Pick<TwapInstance, 'id'> & { symbol: string };
 
 /**
@@ -487,6 +516,11 @@ export interface RemoteSignerRequest {
       // the digest from; `hyperliquid-address` binds the agent address.
       | 'grvt-order'
       | 'grvt-address'
+      // Derive: `toSign` is a `derive-login/1` or `derive-order/1` statement the
+      // device rebuilds the digests from; `derive-address` binds the session key.
+      | 'derive-address'
+      | 'derive-login'
+      | 'derive-order'
       | 'hyperliquid-l1'
       | 'hyperliquid-address'
       | 'txflow-agent'

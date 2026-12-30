@@ -7,6 +7,7 @@ use safe_cex_engine::model::{
     UpdateIds,
 };
 use safe_cex_engine::order_minimum::OrderMinimums;
+use safe_cex_engine::store::positions_cover;
 
 use crate::projection::EngineRead;
 
@@ -29,6 +30,9 @@ pub struct AlgoStore {
     /// The engine's `Store::positions_undated`.
     #[cfg(not(target_arch = "wasm32"))]
     pub positions_undated: u64,
+    /// The engine's `Store::positions_complete_except`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub positions_except: Vec<Box<str>>,
     pub tickers: HashMap<String, Ticker>,
     pub markets: HashMap<String, Market>,
     pub update_ids: UpdateIds,
@@ -43,6 +47,10 @@ pub struct AlgoStore {
     pub currency_balances: Option<Vec<safe_cex_engine::model::CurrencyBalance>>,
     /// The frame status section's loaded flags; `None` until one arrives.
     pub loaded: Option<Loaded>,
+    /// The engine's `Store::orders_stale_symbols`: empty while `loaded.orders_stale` means the
+    /// whole account. Only the native server's Auto SL resident reads it (TEAL-992).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub orders_stale_symbols: Vec<Box<str>>,
     /// Account-wide order read coverage, on the engine's wall clock.
     pub account_orders_read_at: Option<f64>,
     /// The causal order reads `orders` hold the cover of (`Store::orders_read_covers`).
@@ -92,6 +100,41 @@ pub struct PrivateSocketHealth {
 impl AlgoStore {
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
+    }
+
+    /// The order list is stale for the whole account, not only for `orders_stale_symbols`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn orders_stale_everywhere(&self) -> bool {
+        self.loaded.is_some_and(|loaded| loaded.orders_stale)
+            && self.orders_stale_symbols.is_empty()
+    }
+
+    /// Whether the order list may miss an order on `symbol`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn orders_stale_for(&self, symbol: &str) -> bool {
+        self.loaded.is_some_and(|loaded| loaded.orders_stale)
+            && (self.orders_stale_symbols.is_empty()
+                || self
+                    .orders_stale_symbols
+                    .iter()
+                    .any(|stale| **stale == *symbol))
+    }
+
+    /// The engine's `Store::positions_complete_except`; the wasm hosts' store carries none.
+    pub fn positions_except(&self) -> &[Box<str>] {
+        #[cfg(not(target_arch = "wasm32"))]
+        return &self.positions_except;
+        #[cfg(target_arch = "wasm32")]
+        &[]
+    }
+
+    /// The engine's `Store::positions_complete_for`: whether `symbol` with no row holds no position.
+    /// `loaded.positions_stale` still says whether the list is current.
+    pub fn positions_complete_for(&self, symbol: &str) -> bool {
+        self.loaded.is_some_and(|loaded| {
+            let (complete, except) = (loaded.positions_complete, self.positions_except());
+            loaded.positions && positions_cover(complete, except, self.markets.get(symbol))
+        })
     }
 
     /// The stored price may be old: read it again (`AlgoCx::fresh_price`) before trading on it.

@@ -62,9 +62,7 @@ impl SectionDeltas {
     pub fn rewrite(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
         let sections = crate::wire::sections(frame).collect::<Vec<_>>();
         let native = |kind: u16, at: usize| {
-            (super::Section::SocketHealth as u16..=super::Section::ManagedOrders as u16)
-                .contains(&kind)
-                && revision_at(frame, at) == Some(1)
+            super::Section::is_native(kind) && revision_at(frame, at) == Some(1)
         };
         let mut offset = 16;
         let mut any = false;

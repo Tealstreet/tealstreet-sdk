@@ -332,11 +332,18 @@ describe('KucoinExchange current futures docs compatibility', () => {
           code: '200000',
           data: [
             {
+              // Every field of a live row (2026-12-30): no 24h volume or turnover.
+              sequence: 1707992727046,
               symbol: 'XBTUSDTM',
+              side: 'sell',
+              size: 21,
+              tradeId: '1784299761369',
               price: '67153',
               bestBidPrice: '67152.9',
+              bestBidSize: 2767,
               bestAskPrice: '67153.1',
-              size: 21,
+              bestAskSize: 5368,
+              ts: 1729163466659000000,
             },
           ],
         },
@@ -354,9 +361,22 @@ describe('KucoinExchange current futures docs compatibility', () => {
         last: 67153,
         mark: 67153,
         index: 67153,
-        volume: 21,
+        // `size: 21` is one trade, not a day's volume.
+        volume: 0,
+        quoteVolume: 0,
       }),
     ]);
+
+    // The snapshot channel is where the day's volume comes from.
+    applyReferenceFixture(
+      store,
+      { tickers },
+      store.markets.map((row) => row.symbol),
+    );
+    exchange.publicWebsocket.handleSnapshot({
+      data: { symbol: 'XBTUSDTM', lastPrice: 67154, volume: 2317.604, turnover: 111757472.1473 },
+    });
+    expect(store.tickers[0]).toMatchObject({ last: 67154, volume: 2317.604, quoteVolume: 111757472.1473 });
   });
 
   it('uses millisecond kline query bounds and parses millisecond candle timestamps', async () => {

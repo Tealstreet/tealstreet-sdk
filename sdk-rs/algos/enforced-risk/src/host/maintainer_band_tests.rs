@@ -331,7 +331,7 @@ fn account_round(world: &mut World) {
         &orders,
         &world.positions,
         true,
-        world.positions_complete,
+        &|_| world.positions_complete,
         true,
         world.orders_stale,
         world.positions_stale,

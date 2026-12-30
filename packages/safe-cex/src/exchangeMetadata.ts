@@ -1,10 +1,15 @@
-import calculateUpnlFromLast from './exchange-display-policy.json';
 import type { AnyTimeframe } from './types';
 
 import { privateProxyIpsVultrTokyo } from '@tealstreet/proxy-ips-lists/src';
 import {
-  ExchangeName, MarginType, OrderStopTriggerType, OrderTimeInForce, OrderType, PositionMode,
+  ExchangeName,
+  MarginType,
+  OrderStopTriggerType,
+  OrderTimeInForce,
+  OrderType,
+  PositionMode,
 } from '@tealstreet/safe-cex/src/types';
+import calculateUpnlFromLast from './exchange-display-policy.json';
 
 /** Features supported by an exchange - used to skip health checks for unsupported features */
 export type ExchangeFeatures = {
@@ -448,7 +453,7 @@ const HyrotraderMetadata: ExchangeMetadata = {
   supportsTunnel: false,
   privateProxyIps: [],
   privateProxyRegions: {},
-  latencyDomain: 'sim-tealstreet.hyro.site',
+  latencyDomain: 'sim-bybit.hyro.trade',
 };
 
 // Tealstreet's own paper venue (TEAL-553): a Bybit V5 linear subset served by
@@ -502,6 +507,9 @@ const BybitSpotMetadata: ExchangeMetadata = {
   // Closed Positions tab, not a generic capability advertisement.
   supportsClosedPnLEndpoint: false,
   supportsOpeningTriggerOrders: false,
+  // Bybit's whole-position and trailing stops belong to a position, and Spot has none.
+  supportsInfinityStops: false,
+  supportsTrailingStopLoss: false,
   forbidCors: true,
   enabled: true,
   enabledInDev: true,
@@ -1583,7 +1591,20 @@ const WhatMetadata: ExchangeMetadata = {
 };
 
 const hyperliquidCandleIntervals: readonly AnyTimeframe[] = [
-  '1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '8h', '12h', '1d', '3d', '1w', '1M',
+  '1m',
+  '3m',
+  '5m',
+  '15m',
+  '30m',
+  '1h',
+  '2h',
+  '4h',
+  '8h',
+  '12h',
+  '1d',
+  '3d',
+  '1w',
+  '1M',
 ];
 
 const HyperliquidMetadata: ExchangeMetadata = {
@@ -1646,6 +1667,8 @@ const HyperliquidSpotMetadata: ExchangeMetadata = {
   supportedCandleIntervals: hyperliquidCandleIntervals,
   supportsPublicOnly: true,
   exchangeName: 'hyperliquidspot' as ExchangeName,
+  // A size-0 stop is sent as `positionTpsl`, which Hyperliquid documents only for positions.
+  supportsInfinityStops: false,
   // Superseded by the `hyperliquid` connection's spot toggle. Kept enabled so
   // existing saved accounts keep loading; hidden from the picker so nobody
   // creates a new split account.
@@ -2003,6 +2026,8 @@ const KucoinSpotMetadata: ExchangeMetadata = {
   enabledInDev: true,
   enableInPreview: true,
   supportsTestnet: false,
+  // `closeOrder` closes a futures position; a Spot stop needs a size.
+  supportsInfinityStops: false,
   supportsTrailingStopLoss: false,
   supportedTPSLTriggerTypes: [OrderStopTriggerType.LastPrice],
   defaultTPTriggerType: OrderStopTriggerType.LastPrice,
@@ -2453,6 +2478,15 @@ export const getExchangeMetadata = (exchange: ExchangeName, opts: Record<string,
   const metadata = exchangeMetadata[exchange];
   if (!metadata) {
     throw unknownExchangeMetadata(exchange);
+  }
+  // Coinbase's USDC perpetuals take a trigger source; its US futures and spot trigger on last only and refuse one.
+  if (exchange === 'coinbase' && /(_USDC-PERPETUAL|-PERP-INTX)$/.test(opts.symbol ?? '')) {
+    return {
+      ...metadata,
+      supportedTPSLTriggerTypes: [OrderStopTriggerType.LastPrice, OrderStopTriggerType.MarkPrice],
+      defaultTPTriggerType: OrderStopTriggerType.LastPrice,
+      defaultSLTriggerType: OrderStopTriggerType.LastPrice,
+    };
   }
   if (['bitget', 'bitgetusdc', 'bitgetinverse'].includes(exchange)) {
     // The native inverse engine has no UTA route.

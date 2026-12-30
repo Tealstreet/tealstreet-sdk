@@ -45,7 +45,9 @@ const WAITING_REDIAL_INTERVAL_MS = 5_000;
 const RENEWAL_LEAD_MS = 30_000;
 const CONNECT_TIMEOUT_MS = 4_000;
 /** How long a slept socket is kept for the answers to requests it already took. */
-const ANSWER_GRACE_MS = 2_000;
+// Shorter than the grace in `answerWait.ts`: new orders and cancels wait for the new socket meanwhile.
+const OLD_SOCKET_GRACE_MS = 2_000;
+const SILENCE_LIMIT_MS = 25_000;
 const CONNECT_AUDIT_MARGIN_MS = 2_000;
 const CONNECT_CHECK_TICK_MS = 1_000;
 
@@ -77,10 +79,12 @@ export class HOWWebSocket {
   /** The token this session was accepted with; empty when the tunnel admitted it without one. */
   acceptedToken = '';
   private sentToken = '';
+  /** What the tunnel turned down on this connection: a renewal never sends it again. */
+  refusedToken = '';
   /** The tunnel asked for a new token before the accepted one ends: not tried yet, or tried and failed. */
   renewal?: 'due' | 'failed';
   /** Renews with the token lookup that signed this session in. */
-  renew?: () => void;
+  renew?: () => Promise<unknown>;
   private lastPromptedRenewalAt = 0;
   onState?: (state: HOWConnectionState) => void;
   private reportedState: HOWConnectionState = 'closed';
@@ -241,6 +245,7 @@ export class HOWWebSocket {
   private clearAcceptedToken() {
     this.acceptedToken = '';
     this.sentToken = '';
+    this.refusedToken = '';
     this.renewal = undefined;
     this.renew = undefined;
   }
@@ -344,7 +349,7 @@ export class HOWWebSocket {
       if (!this.isDisposed) socket?.reconnect();
       return;
     }
-    const until = Date.now() + ANSWER_GRACE_MS;
+    const until = Date.now() + OLD_SOCKET_GRACE_MS;
     this.epoch++;
     this.isOpen = false;
     this.reportState();
@@ -466,10 +471,12 @@ export class HOWWebSocket {
   private armSilenceReconnect = () => {
     clearTimeout(this.lastMessageTimeout);
     this.lastMessageTimeout = this.observedTimeout(() => {
-      if (!this.isDisposed) {
-        this.ws?.retryConnection();
-      }
-    }, 25_000);
+      if (this.isDisposed) return;
+      // After a sleep this runs before an answer that already arrived is read, so requests still waiting
+      // get a moment. It reconnects either way.
+      if (this._activeEventHandlers.size && this.ws?.loopState.phase === 'connected') this.replaceSocket();
+      else this.ws?.retryConnection();
+    }, SILENCE_LIMIT_MS);
   };
 
   ping = () => {
@@ -507,7 +514,7 @@ export class HOWWebSocket {
             // Tokens too short-lived to stop the asking are not chased: the next request renews instead.
             if (Date.now() - this.lastPromptedRenewalAt >= RENEWAL_LEAD_MS) {
               this.lastPromptedRenewalAt = Date.now();
-              this.renew?.();
+              void this.renew?.();
             }
           } else if (Boolean(json?.error)) {
             this.reportAuthFailure(String(json.error));

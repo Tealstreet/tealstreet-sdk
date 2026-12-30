@@ -79,6 +79,7 @@ import {
   ValidateAccountResult,
 } from '../types';
 import { formatErrorForSentry } from '../utils/axiosErrorEnhancer';
+import { withBookSizes } from '../utils/bookSizes';
 import { diagnosticConsole } from '../utils/diagnosticRedaction';
 import { readHttpFailureContext, recordHttpFailure } from '../utils/httpFailureContext';
 import { adjust } from '../utils/safe-math';
@@ -331,7 +332,8 @@ export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | u
 
 /**
  * Whether a limit order that may rest is refused, unsent, when it carries a stop-loss or take-profit
- * (TEAL-1181). Send it without one and place the stop after the fill. Unknown and older engines read false.
+ * (TEAL-1181). Without `enforcesReduceOnly` an IOC or FOK limit is refused too, so read both (TEAL-1285).
+ * Send it without one and place the stop after the fill. Unknown and older engines read false.
  */
 export const refusesRestingEntryLegs = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.refusesRestingEntryLegs === true;
@@ -342,6 +344,23 @@ export const refusesRestingEntryLegs = (capabilities: Partial<EngineCapabilities
  */
 export const attachedStopStartsWhenWhole = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.attachedStopStartsWhenWhole === true;
+
+/**
+ * Whether one `conditional` sell with a `stopLoss` and a `takeProfit`, and no `price` or `triggerPrice`,
+ * is placed as one linked pair: the venue cancels one side when the other triggers (TEAL-1285). Unknown
+ * and older engines read false. The engine refuses the pair unsent there, so never send two orders instead.
+ */
+export const linkedSellExits = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.linkedSellExits === true;
+
+/**
+ * Whether that linked pair may name a resting stop-loss or take-profit in `replacesOrderId`, which then
+ * becomes one side of the pair (TEAL-1285). The pair repeats its price and size. The engine may have to cancel the
+ * resting order first: it puts it back if the pair is refused, and sends nothing more if an answer is unknown.
+ * Unknown and older engines read false, and an older one would leave the resting order beside the pair: never send it there.
+ */
+export const linksRestingExits = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.linksRestingExits === true;
 
 /** Unknown and older market metadata never grants closing credit. */
 export const reduceOnlyMarket = (market: Partial<Market> | undefined): boolean => market?.reduceOnlyMarket === true;
@@ -596,6 +615,10 @@ export interface Exchange {
    * before, whatever is named.
    */
   setTickerInterest?: (interest: readonly string[] | 'all', visible?: readonly string[]) => boolean;
+  /** Rust engines only: the trader's own builder rate, null while unknown (TEAL-758). */
+  setBuilderFeeBps?: (bps: number | null) => void;
+  /** Rust engines only: report every delivery of these tickers to `store.subscribeTickerReceipts` (TEAL-750). */
+  setTickerReceipts?: (symbols: readonly string[]) => void;
   listenOHLCV: (
     o: OHLCVOptions,
     c: (c: Candle) => void,
@@ -1798,7 +1821,10 @@ export class BaseExchange implements Exchange {
   }
 
   /** Engine-backed venues take the record a snapshot frame carries; others have none. */
-  protected adoptEngineCapabilities(_capabilities: EngineCapabilities): void {}
+  protected adoptEngineCapabilities(
+    _capabilities: EngineCapabilities,
+    _unknown?: ReadonlyArray<{ field: string; value: number }>,
+  ): void {}
   private workerFrameRecoveryPending = false;
   private workerFrameRecoveryQueued = false;
   private workerFrameRecoveryTimer?: ReturnType<typeof setTimeout>;
@@ -1926,7 +1952,7 @@ export class BaseExchange implements Exchange {
       const decoded = (frame = new Frame(buffer));
       this.noteWorkerFrameTime(decoded.time);
       const capabilities = this.validateSourceFrameMetadata(decoded);
-      if (display && capabilities) this.adoptEngineCapabilities(capabilities);
+      if (display && capabilities) this.adoptEngineCapabilities(capabilities, decoded.unknownCapabilities());
       sourceAccepted = true;
     } catch (error) {
       this.invalidateFrameMarketIdentity();
@@ -2079,7 +2105,8 @@ export class BaseExchange implements Exchange {
     let active = true;
     const handler = (event: { symbol: string; orderbook: OrderBook }) => {
       if (event.symbol === s) {
-        c(event.orderbook);
+        // A server that sends JSON books, or changed levels only, leaves the coin and dollar sizes out.
+        c(withBookSizes(event.orderbook, this.store.marketsBySymbol?.[s]));
       }
     };
     const stopRejections = this.observeOrderBookFrameRejections(s, onRejection);
@@ -2801,6 +2828,9 @@ export class BaseExchange implements Exchange {
       case 'orderly-ed25519':
       case 'grvt-order':
       case 'grvt-address':
+      case 'derive-address':
+      case 'derive-login':
+      case 'derive-order':
       case 'kucoin-batch':
       case 'hyperliquid-l1':
       case 'hyperliquid-address':

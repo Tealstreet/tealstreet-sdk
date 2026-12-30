@@ -1,4 +1,5 @@
 //! Credentialed public candles retain their native wire shape and selection.
+use crate::public_candles::kline_window;
 use crate::{Pending, PhemexPerpetuals, dispatch_signing, resolution};
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::model::Interval;
@@ -40,19 +41,11 @@ impl PhemexPerpetuals {
             return;
         };
         let to = to_ms.unwrap_or(cx.protocol_now());
-        let requested_limit = limit.filter(|n| *n > 0);
-        let default_from = to - n as f64 * 1000. * requested_limit.unwrap_or(500).min(1000) as f64;
-        let from = if requested_limit.is_some() {
-            default_from
-        } else {
-            from_ms.unwrap_or(default_from)
-        };
+        let (from, to) = kline_window(n, limit, from_ms, to);
         let path = "/exchange/public/md/v2/kline/list";
         let query = format!(
-            "symbol={}&resolution={n}&from={:.0}&to={:.0}",
+            "symbol={}&resolution={n}&from={from:.0}&to={to:.0}",
             safe_cex_engine::url::encode(self.native_symbol(symbol)),
-            (from / 1000.).floor(),
-            (to / 1000.).ceil()
         );
         let leg = match root.leg(
             cx,

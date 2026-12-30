@@ -5,10 +5,13 @@ use crate::account::{V1_ROUTE_RETIRED, venue_error};
 use crate::request::NONCE_REJECTED;
 use crate::sign::{Query, Version};
 use crate::{AsterDex, Options, Pending};
+use safe_cex_engine::builder_fee::BuilderFee;
 use safe_cex_engine::classify::{
     CodeTable, Intent, Key, Native, NativeCode, Row, Verdict, WriteFact,
 };
 use safe_cex_engine::credential_selection::CredentialRole;
+use safe_cex_engine::error::{GONE_ORDER_TEXT, closed_unconfirmed};
+use safe_cex_engine::gone_order::OrderEnd;
 use safe_cex_engine::model::{
     CancelOrderRef, MarginType, Order, OrderSide, OrderStatus, OrderType, PlaceOrderOpts,
     PositionSide, StopTriggerType, StpMode, TimeInForce,
@@ -25,6 +28,7 @@ use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
 
 mod cascade;
+pub(crate) use cascade::order_end;
 
 pub struct Request {
     command: CommandId,
@@ -331,6 +335,8 @@ enum Call {
     Modify {
         id: String,
         symbol: String,
+        /// It asks for the price and size the order already has, once rounded.
+        unchanged: bool,
     },
     /// Reaches orders the store has not seen; their rows follow from the stream.
     CancelSymbol(String),
@@ -546,18 +552,21 @@ fn builder(options: &Options) -> Result<Option<Builder>, String> {
     if options.skip_builder_fee {
         return Ok(None);
     }
-    let maker = fee_rate(
-        options
-            .builder_fee_rate_maker
-            .as_deref()
-            .unwrap_or("0.0001"),
-    )?;
-    let taker = fee_rate(
-        options
-            .builder_fee_rate_taker
-            .as_deref()
-            .unwrap_or("0.0001"),
-    )?;
+    let (maker, taker) = match options.builder_fee {
+        BuilderFee::Unknown => return Ok(None),
+        BuilderFee::Rate(rate) => {
+            // A hundredth of a basis point is 1e-6 of notional.
+            let rate = fee_rate(&format!("0.{rate:06}"))?;
+            (rate.clone(), rate)
+        }
+        BuilderFee::Standard => {
+            let configured = |rate: &Option<String>| fee_rate(rate.as_deref().unwrap_or("0.0001"));
+            (
+                configured(&options.builder_fee_rate_maker)?,
+                configured(&options.builder_fee_rate_taker)?,
+            )
+        }
+    };
     if maker == "0" && taker == "0" {
         return Ok(None);
     }
@@ -1301,6 +1310,8 @@ impl AsterDex {
         let mut unrouted = None;
         // A cascade leg's cancel whose reply doesn't prove the leg ended (TEAL-181).
         let mut leg_unproven = false;
+        // Not open, by an answer that doesn't say whether it filled (TEAL-1262).
+        let mut found_gone = false;
         // A gateway failure is unproven whatever body it carries.
         let unproven = response
             .as_ref()
@@ -1329,10 +1340,38 @@ impl AsterDex {
                     }
                 ) && message.to_ascii_lowercase().contains("unknown order") =>
             {
+                // A cascade leg is read again by its own cascade.
+                if let (None | Some(cascade::Link::Entry(_)), Some(id)) = (cancel_link, &cancel_id)
+                {
+                    cx.cancel_found_gone(command, id, None);
+                    found_gone = true;
+                }
                 Ok("")
+            }
+            Ok(body) => {
+                // An accepted cancel whose own row says it filled cancelled nothing.
+                if let (None | Some(cascade::Link::Entry(_)), Some(id)) = (cancel_link, &cancel_id)
+                    && let Some(end @ OrderEnd::Filled(_)) = order_end(body, id)
+                {
+                    cx.cancel_found_gone(command, id, Some(end));
+                    found_gone = true;
+                }
+                Ok(body)
             }
             outcome => outcome,
         };
+        // The order already rests as asked. Any other modify refused this way stays a refusal.
+        let already_there = matches!(
+            (call, &outcome),
+            (
+                Call::Modify {
+                    unchanged: true,
+                    ..
+                },
+                Err((INVALID_MODIFICATION, _))
+            )
+        );
+        let outcome = if already_there { Ok("") } else { outcome };
         let replied = outcome.is_ok();
         // A 429 or a documented rate-limit code (-1003 TOO_MANY_REQUESTS, -1015
         // TOO_MANY_ORDERS) may have placed the order: a guarded leg's outcome is unknown.
@@ -1463,7 +1502,11 @@ impl AsterDex {
                     }
                 }
             }
-            (Call::Modify { id, symbol }, Ok(body)) => {
+            (Call::Modify { .. }, Ok(_)) if already_there => {
+                modify_proven = true;
+                Ok(())
+            }
+            (Call::Modify { id, symbol, .. }, Ok(body)) => {
                 let ack = serde_json::from_str::<ModifyAck>(body)
                     .ok()
                     .filter(|ack| ack.order_id.as_ref().is_some_and(|own| own.matches(&id)));
@@ -1594,7 +1637,9 @@ impl AsterDex {
                     cx.http_write_fact(
                         leg,
                         WriteFact::Accepted {
-                            order_ids: placed.iter().cloned().chain(cancelled).collect(),
+                            order_ids: (placed.iter().cloned())
+                                .chain(cancelled.into_iter().filter(|_| !found_gone))
+                                .collect(),
                         },
                         None,
                     )
@@ -1878,7 +1923,9 @@ impl AsterDex {
                 }
             }
             if let (Some(index), Some(journal)) = (request.write, &mut job.journal) {
-                let result = if outcome.is_ok() || cancel_applied || modify_proven {
+                let result = if found_gone {
+                    failed_element(closed_unconfirmed("", GONE_ORDER_TEXT, false))
+                } else if outcome.is_ok() || cancel_applied || modify_proven {
                     if let Some(id) = &placed {
                         ElementResult::Placed {
                             order_ids: vec![id.clone()],
@@ -1933,6 +1980,16 @@ impl AsterDex {
             },
             Err(error) => cascade::ReadReply::Failed(error.message.clone()),
         };
+        if let (Some(id), cascade::ReadReply::Body(body)) = (
+            job.cascade
+                .as_ref()
+                .and_then(|cascade| cascade.entry_id(link)),
+            &reply,
+        ) && let Some(end) = order_end(body, id)
+        {
+            // Read here already: the gone entry's cancel needs no second read.
+            cx.cancel_found_gone(command, id, Some(end));
+        }
         let (follow, reopened) = job
             .cascade
             .as_mut()
@@ -2311,6 +2368,8 @@ impl AsterDex {
             Call::Modify {
                 id: order.id.clone(),
                 symbol: order.symbol.clone(),
+                unchanged: num::format(price) == num::format(order.price)
+                    && num::format(quantity) == num::format(order.amount),
             },
         );
         job.result = Some(serde_json::to_string(&[&order.id]).unwrap_or_default());
@@ -2760,6 +2819,8 @@ fn protective_failure(code: i64, message: String) -> VenueError {
 /// failure, a non-JSON HTTP error or an unproven acknowledgement.
 /// REDUCE_ONLY_REJECT: nothing on the order's side to reduce.
 const REDUCE_ONLY_REJECT: i64 = -2022;
+/// "invalid order modification": undocumented, and Aster's answer to a modify that changes nothing.
+const INVALID_MODIFICATION: i64 = -2033;
 
 /// The user's words for a native refusal. A reduce-only refusal reads as the
 /// engine's one text on every venue; Aster's own words stay the venue message.

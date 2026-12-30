@@ -44,6 +44,16 @@ impl<K: PartialEq> Backoff<K> {
     /// As `failed`, waiting at least `minimum_ms`: a venue rate-limit or ban
     /// window must not be retried into, since bans escalate and block trading.
     pub fn failed_after<P>(&mut self, cx: &mut Cx<'_, P>, key: K, minimum_ms: f64) {
+        self.failed_because(cx, key, minimum_ms, None);
+    }
+
+    fn failed_because<P>(
+        &mut self,
+        cx: &mut Cx<'_, P>,
+        key: K,
+        minimum_ms: f64,
+        reason: Option<&str>,
+    ) {
         let minimum = if minimum_ms.is_finite() {
             minimum_ms.max(0.0)
         } else {
@@ -85,10 +95,16 @@ impl<K: PartialEq> Backoff<K> {
             .max(minimum);
         read.timer = Some(cx.set_timer(delay));
         read.due = cx.now + delay;
-        cx.notice(
+        // Hosts read these fields to keep the failure's own words over this line.
+        let mut fields = vec![("retryScheduled", true.into())];
+        if let Some(reason) = reason {
+            fields.push(("reason", reason.to_owned().into()));
+        }
+        cx.event(
             Level::Warn,
             code::REQUEST_FAILED,
             "Startup read failed; retry scheduled",
+            fields,
         );
     }
 
@@ -150,7 +166,8 @@ impl PublicRetries {
         );
         self.ready(cx);
         let waiting = self.retry.waiting(&read);
-        self.retry.failed_after(cx, read, minimum_ms);
+        self.retry
+            .failed_because(cx, read, minimum_ms, Some(&error.message));
         if waiting || self.ready || self.degraded {
             return;
         }

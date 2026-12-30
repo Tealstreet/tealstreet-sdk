@@ -271,7 +271,7 @@ impl Hyperliquid {
         } else {
             num::adjust(opts.amount, precision)
         };
-        if !keep_full && (size <= 0. || size * protected.target < MIN_ORDER_VALUE) {
+        if !keep_full && size <= 0. {
             return Err("Hyperliquid protective replacement is below the minimum".into());
         }
         wire.s = float_wire(size)?;
@@ -333,20 +333,13 @@ impl Hyperliquid {
                 modify::quote_refusal(
                     &source.symbol,
                     detail,
-                    self.trading
-                        .active
-                        .as_ref()
-                        .is_some_and(|job| job.command == trade.command && job.linked_entry),
+                    self.sent_job(trade).is_some_and(|job| job.linked_entry),
                 )
             })?;
             // HL keeps an admitted entry's children but never resizes them: a fill
             // seen after the sizing read withdraws the admission.
-            let cutting = self.trading.active.as_ref().is_some_and(Job::cutting);
-            let admitted = self
-                .trading
-                .active
-                .as_ref()
-                .is_some_and(|j| j.command == trade.command && j.linked_entry);
+            let cutting = self.sent_job(trade).is_some_and(Job::cutting);
+            let admitted = self.sent_job(trade).is_some_and(|job| job.linked_entry);
             if admitted
                 && store.order(&source.id).is_none_or(|live| {
                     live.filled > 0.
@@ -360,12 +353,7 @@ impl Hyperliquid {
                 )));
             }
         }
-        let Some(job) = self
-            .trading
-            .active
-            .as_ref()
-            .filter(|j| j.command == trade.command)
-        else {
+        let Some(job) = self.sent_job(trade) else {
             return Ok(());
         };
         if !job.effective && !job.cancel_missed && self.linkage_fenced(job) {
@@ -511,11 +499,9 @@ impl Hyperliquid {
 }
 
 impl Amend {
-    /// A proven whole stop that stays a stop. Take profits were not proven to rest side by side.
-    pub(super) fn moves_whole_stop(&self) -> bool {
-        self.grouping.is_some()
-            && self.before.kind == OrderType::StopLoss
-            && self.target_kind == OrderType::StopLoss
+    /// `moves_whole_stop`, proven by the exchange's own row.
+    pub(super) fn moves_whole_stop(&self, amount: Option<f64>) -> bool {
+        self.grouping.is_some() && moves_whole_stop(&self.before, self.target_kind, amount)
     }
     fn restore_unconfirmed(&self) -> String {
         let noun = match self.before.kind {

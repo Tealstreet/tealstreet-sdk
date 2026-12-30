@@ -1,6 +1,8 @@
 //! A plain limit amend's one `batchModify` row, read by what HL's answer proves.
 //! HL cancels the original first, then places the new order under a new oid.
-use super::custody::{MODIFY, MODIFY_PLACEMENT, NOT_MODIFIABLE, POST_ONLY, table_message};
+use super::custody::{
+    MODIFY, MODIFY_PLACEMENT, NOT_MODIFIABLE, POST_ONLY, table_message, without_asset,
+};
 use super::*;
 use safe_cex_engine::classify::{Native, NativeCode, WriteFact};
 use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
@@ -112,10 +114,9 @@ impl Hyperliquid {
         let side = if order_side == OrderSide::Buy { 1 } else { 0 };
         let acquired = self
             .trading
-            .active
-            .as_ref()
-            .and_then(|job| job.amend_quote.as_ref())
-            .filter(|quote| quote.symbol == symbol);
+            .under_way()
+            .filter_map(|job| job.amend_quote.as_ref())
+            .find(|quote| quote.symbol == symbol);
         let Some(ladder) = self.books.get(symbol) else {
             let quote = acquired.ok_or(QUOTE_UNAVAILABLE)?;
             return check_quote(
@@ -369,7 +370,7 @@ impl Hyperliquid {
         let crossed = native.message == POST_ONLY;
         let text = match crossed {
             true => post_only_lost_text(&source.symbol),
-            false => native.message.to_owned(),
+            false => without_asset(detail).to_owned(),
         };
         // A placement refusal HL documents is a known partial beside the applied cancel,
         // never Unknown, so nothing is fenced behind it (F23). An admitted linked entry's

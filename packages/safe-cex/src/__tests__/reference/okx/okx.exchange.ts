@@ -87,7 +87,7 @@ import { mapOkxBillToIncomeRecords, OKX_BILL_TYPE_BY_INCOME_TYPE } from './okx.i
 import { mapOkxHistoricalOrder } from './okx.order-history';
 import { OKXBusinessWebsocket } from './okx.ws-business';
 import { OKXPrivateWebsocket } from './okx.ws-private';
-import { OKXPublicWebsocket } from './okx.ws-public';
+import { derivativeQuoteVolume, OKXPublicWebsocket } from './okx.ws-public';
 
 const OKX_ORDER_DOES_NOT_EXIST = '51603';
 const OKX_LOOKUP_STATUS: Record<string, OrderStatus> = {
@@ -516,7 +516,7 @@ export class OKXExchange extends BaseExchange {
           fundingRate: 0,
           fundingTime: 0,
           volume: tickerNumber(t.volCcy24h),
-          quoteVolume: tickerNumber(t.vol24h),
+          quoteVolume: derivativeQuoteVolume(market, tickerNumber(t.vol24h), last),
           openInterest: 0,
         };
 
@@ -2242,6 +2242,14 @@ export class OKXExchange extends BaseExchange {
     });
 
     if (opts.type === OrderType.Conditional) {
+      const closing = opts.reduceOnly || opts.close;
+      if (closing && this._accountPositionMode !== PositionMode.Hedged) {
+        const message =
+          "OKX can't hold a reduce-only order with a trigger price. Use a stop-loss or take-profit instead.";
+        this.emitAndLogError(message);
+        throw new Error(message);
+      }
+      if (closing) req.reduceOnly = true;
       const triggerPrice = opts.triggerPrice ? adjust(opts.triggerPrice, pPrice) : 0;
       if (!Number.isFinite(triggerPrice) || triggerPrice <= 0) {
         const message = 'Trigger price is required for OKX opening conditional orders';
@@ -2270,19 +2278,24 @@ export class OKXExchange extends BaseExchange {
       req.reduceOnly = true;
     }
 
+    // Two prices are a stop-limit: it fires at triggerPrice and rests at price (TEAL-1178).
+    const stopTrigger = opts.triggerPrice ? adjust(opts.triggerPrice, pPrice) : price;
+    const stopExecution = price && price !== stopTrigger ? `${price}` : '-1';
+
     if (opts.type === OrderType.StopLoss) {
-      req.slTriggerPx = `${price}`;
-      req.slOrdPx = '-1';
+      req.slTriggerPx = `${stopTrigger}`;
+      req.slOrdPx = stopExecution;
       req.slTriggerPxType = getOKXTriggerPxType(opts.slTriggerType ?? OrderStopTriggerType.MarkPrice);
     }
 
     if (opts.type === OrderType.TakeProfit) {
-      req.tpTriggerPx = `${price}`;
-      req.tpOrdPx = '-1';
+      req.tpTriggerPx = `${stopTrigger}`;
+      req.tpOrdPx = stopExecution;
       req.tpTriggerPxType = getOKXTriggerPxType(opts.tpTriggerType);
     }
 
     if (opts.type === OrderType.TrailingStopLoss) {
+      req.reduceOnly = true;
       req.activePx = '';
       req.callbackRatio = '';
       req.callbackSpread = `${price}`;
@@ -2482,7 +2495,7 @@ export class OKXExchange extends BaseExchange {
     return 3;
   };
 
-  private getPositionSide = (opts: Pick<PlaceOrderOpts, 'reduceOnly' | 'side' | 'type'>) => {
+  private getPositionSide = (opts: Pick<PlaceOrderOpts, 'close' | 'reduceOnly' | 'side' | 'type'>) => {
     if (!this._accountPositionMode) {
       throw new Error('Account position mode not loaded');
     }
@@ -2494,7 +2507,8 @@ export class OKXExchange extends BaseExchange {
       opts.type === OrderType.StopLoss ||
       opts.type === OrderType.TakeProfit ||
       opts.type === OrderType.TrailingStopLoss ||
-      (opts.type !== OrderType.Conditional && opts.reduceOnly)
+      opts.reduceOnly ||
+      (opts.type === OrderType.Conditional && opts.close)
     ) {
       side = side === 'long' ? 'short' : 'long';
     }

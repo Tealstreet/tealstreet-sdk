@@ -61,7 +61,7 @@ pub(super) struct Cover {
     tpsl: Option<String>,
 }
 impl Cover {
-    pub(super) fn new(entries: Vec<(Order, Target)>, named: &[String]) -> Self {
+    pub(super) fn new(entries: Vec<(Order, Target)>, owed: &Owed) -> Self {
         let mut reads = VecDeque::new();
         for (_, target) in &entries {
             let read = CoverRead::Entries(target.inst_id.clone());
@@ -70,8 +70,13 @@ impl Cover {
             }
         }
         let (orders, targets): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+        let named = owed.named.iter().map(|id| (id.clone(), None)).collect();
+        let mut plan = engine_cover::Cover::new("BloFin", 0., orders, named);
+        for (new, old) in &owed.successors {
+            plan.stands_for(new.clone(), old.clone());
+        }
         Self {
-            plan: engine_cover::Cover::new("BloFin", 0., orders, named.iter().cloned().collect()),
+            plan,
             targets: targets.into_iter().map(|t| (t.id.clone(), t)).collect(),
             reads,
             rows: Vec::new(),
@@ -86,6 +91,38 @@ impl Cover {
     /// Whether the write going out is this cover's own.
     pub(super) fn writing(&self) -> bool {
         self.plan.now.is_some()
+    }
+    /// The cancel out now, or the one that takes the separate stop back, found its order gone.
+    pub(super) fn note_gone(&mut self) -> bool {
+        self.plan.note_gone();
+        self.plan.ends_entry()
+    }
+    /// One result for each order the command names, then what is unproven besides. A leg that goes
+    /// with its own entry has no result of its own, or the engine would try it again.
+    pub(super) fn outcomes(
+        &self,
+        named: &[String],
+        rows: Vec<ElementOutcome>,
+    ) -> Vec<ElementOutcome> {
+        let (own, beside): (Vec<_>, Vec<_>) =
+            (rows.into_iter()).partition(|row| row.element.index < named.len());
+        let sent = own
+            .into_iter()
+            .map(|row| (named[row.element.index].clone(), row.result))
+            .collect();
+        let stop_unproven = beside
+            .iter()
+            .any(|row| matches!(row.result, ElementResult::Unknown { .. }));
+        let mut rows = self.plan.outcomes(&sent, stop_unproven);
+        rows.retain(|row| {
+            let id = named.get(row.element.index);
+            let entry = id
+                .and_then(|id| id.split_once("__"))
+                .map(|(entry, _)| entry);
+            !(matches!(row.result, ElementResult::NotSent { error: None })
+                && entry.is_some_and(|entry| named.iter().any(|id| id == entry)))
+        });
+        rows
     }
     pub(super) fn if_lost(&self) -> Option<String> {
         self.plan.if_lost()
@@ -189,9 +226,16 @@ impl Blofin {
                 Stage::Next | Stage::Topping | Stage::Dropping => {
                     cover.tpsl = None;
                     cover.tries = 0;
-                    match cover.plan.next(|_| minted(cx)) {
+                    let next = cover.plan.next(cx.store, |_| minted(cx));
+                    tell(cx, &mut cover.plan);
+                    match next {
                         Next::Done => return Ok(()),
                         Next::Held(error) => return Err(error),
+                        Next::Clear(entry) => {
+                            let target = cover.targets.get(&entry.id).cloned();
+                            self.cancel_entry(job, target);
+                            continue;
+                        }
                         Next::Place(stop) => {
                             self.place_separate_stop(cx, job, *stop)?;
                             continue;
@@ -389,8 +433,8 @@ impl Blofin {
                         .unconfirmed()
                         .partial_ids(std::slice::from_ref(id)));
                 }
-                CoverRead::Final(..) => cover.plan.end_unread(false),
-                CoverRead::Own(_) => cover.plan.end_unread(true),
+                CoverRead::Final(..) => cover.plan.end_unread(false, GONE_ORDER_TEXT),
+                CoverRead::Own(_) => cover.plan.end_unread(true, GONE_ORDER_TEXT),
                 _ => {
                     cover.reads.clear();
                     cover.plan.unread();
@@ -630,6 +674,7 @@ impl Blofin {
         cover.plan.whole(true);
         let separate = Target {
             store_ids: vec![format!("{id}__stop_loss")],
+            named: vec![],
             id,
             inst_id: inst,
             family: 1,

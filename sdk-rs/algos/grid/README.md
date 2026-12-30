@@ -1,0 +1,211 @@
+# Dynamic grid
+
+`safe-cex-algo-grid` is the Strategy Bots grid. The contract is
+`docs/plans/STRATEGY_BOTS_PHASE0_CONTRACT_v1.md` in tealstreet-next. **No host registers it
+yet**, so no user can start one, and it has only run against a simulated exchange.
+
+- `plan`, `reanchor` and `outcome` are pure: level prices, the equal level size, the one
+  stop price, re-anchoring and what each order answer means.
+- `book` holds one grid. Every event goes in, `step` says what to send, and it acts on
+  `outcome`'s answers rather than deciding again. It has no clock, socket or store.
+- `factory` runs the books over one account's `AccountPort` and is the only part that sends.
+
+## Planning
+
+What the code settles where the contract leaves room:
+
+- **Both ends of the range hold an opening level**, so the outermost close sits one
+  spacing past the range. A short whose lowest close would be at or below zero is refused.
+- **Prices are planned as the venue will accept them.** The published tick follows the
+  current price, so `price_digits` also limits significant digits.
+- **The stop price rounds towards the market**, so rounding never takes the loss at the
+  stop past `max_loss`. Fees assume maker entries and a taker stop.
+- **The venue minimum is checked at the cheapest planned order**, closes and stops
+  included. No reduce-only exemption is assumed. A long's stop is measured 10% below its
+  trigger, the slippage Hyperliquid allows when it fires. A short's can only be worth more.
+  An unknown minimum (0) refuses the start.
+- **On isolated margin the stop is checked against the outermost level filled alone**: a
+  long's highest open, a short's lowest. That is the worst of any set of fills. No other
+  level can be counted on to fill: a pause or a lost host cancels or strands it.
+- **The fee check assumes maker on both sides** of a round trip. A close that ends up as
+  taker costs more, a known cost. `Fees` must carry
+  everything the user pays, a builder fee included.
+- **Compare plans with `GridPlan::same_orders`, not `==`.** The liquidation estimate moves
+  with live equity, so equality would refuse almost every cross-margin start.
+- **A re-anchor is planned from the start range plus whole spacings**, never from the last
+  rounded range, and capped by the start plan. Repeated moves cannot drift or grow.
+- **A new range that fails a start check other than the minimum is not used**, and the old
+  range stays. Below the minimum the grid pauses.
+- **Silence is not proof that a stop is gone.** Once the look-ups run out, the level is
+  cancelled, no stop is placed and the grid pauses (`attached_stop_unconfirmed`).
+- **Every settled cancel of an unprotected level ends in `protect_after_cancel`**, because
+  the level can fill until then. If the cancel is never confirmed, the grid pauses and says
+  the level may be unprotected.
+- **A close counts as closed from the moment it is sent** until it is proven refused. While
+  a stop or close of a level is unanswered, that level gets no other.
+- **A separate stop proven not placed closes the part of the fill nothing else covers** at
+  market, then pauses (`separate_stop`; lead, 2026-12-28). It is retried first, up to 3
+  times, only where a retry could work. An unknown one is looked up and never leads to a
+  close.
+- **The stop keeps `LIQUIDATION_GAP`** (0.5% of its price) from the liquidation estimate.
+- **A removed stop is a normal cancel only when its level has ended** (`stop_gone`; lead,
+  2026-12-22). Flat is not enough, and an unknown level counts as resting.
+
+## Running
+
+- **Levels open one at a time**, nearest the market first. The next waits until the last
+  one's stop is confirmed, so at most one level is ever without a proven stop.
+- **A level's stop is confirmed by the `attached` list of the level's own client-ID look-up**
+  (Hyperliquid README, "Client IDs"): same price, same size and an ID of its own. A stop row
+  that only looks right is never adopted. The list proves the stop was placed, so once the
+  level has ended the stop itself is read too.
+- **A level's own stop counts only once the level has filled completely.** Hyperliquid lists
+  it as open before that, but it does nothing, and it goes when the remainder is cancelled
+  (live, 2026-12-28). So each part fill gets a separate stop at once, before any cancel of
+  the remainder, and the next level waits for it. Once the level is full and its own stop is
+  read as live, the separate ones are cancelled. Until then they can add up to more than the
+  position: such a stop closes the position and opens nothing (live, 2026-12-28, for longs
+  and shorts; two such stops at once only for a short).
+- **A level whose placement answer was lost expects a stop as soon as a look-up finds it**,
+  before its fill is booked.
+- **A stop for the whole position comes back with its client ID, not an order ID**
+  (Hyperliquid README, "Cancel by client ID"), so it is read for the real one. No fill would
+  match it otherwise. There Hyperliquid closes whatever the position is, not the size sent,
+  so its fill is booked up to everything the grid holds. If it is never found it still
+  counts as cover, and does not keep a stopping grid alive.
+- **A placement or a look-up has `ANSWER_MS` to answer**, then it counts as unknown and is
+  looked up. The engine's own wait only refuses a command that starts late.
+- **A stop's fill is shared across levels**, because it can close more than its own.
+- **Every answered cancel is followed by a read of the order.** The engine answers "already
+  ended" as a success, so the answer alone hides a fill.
+- **A close is the smallest of what is wanted, what the grid holds and the live position**,
+  rounded down to whole lots, so it can never take a lot that is not there.
+- **While fills may be missing** (a reconnect), only protection is placed, and the loss
+  check waits: the venue's stops are the protection until every order is read.
+- **A position that does not match pauses the grid** after 5 s and a fresh read. The grid
+  does not guess whose it is.
+- **In a loss close the market order goes out first**, in the same step as the cancels. The
+  stops go only once every level has ended and a fresh positions read shows the account flat.
+- **A stop whose look-ups ran out does not keep a stopping grid alive.** The grid ends and
+  tells the user to check. An unsettled level does keep it: `grid:stop` again reads it again.
+- **An automatic pause can be resumed by the user.** A resume reads every order again first.
+
+Known limits, for the build steps that follow:
+
+- When more than 512 orders (`KEPT_ENDED_ORDERS`) ended between two copies, the newer one can
+  have forgotten a stop that filled. Taking it over books that close twice, so the level's next
+  stop is too small.
+- Taking over from an older copy doesn't book a stop that already filled for a level the newer
+  copy no longer has, nor a market close for a level the two don't share. The grid then counts
+  more than the account holds, so it protects more than needed, never less.
+- Nothing stops a copy from claiming a higher `revision`. Its plan is still checked and it never
+  resumes by itself, so at worst it rolls back settings, which the trader sees at the resume.
+- `max_loss` can change only while the grid is paused and holds nothing (lead, 2026-12-28).
+- A leftover fill below the venue minimum has no closing order. Its stop stays.
+- One-way positions only, which is all Hyperliquid has.
+- Bare fills are counted per level. Two that are each under the minimum get no stop while the
+  trader shares the position, though one stop for both could be large enough.
+- A stop for the whole position stays live until the grid has seen that the trader added, at
+  least 5 s and a fresh read. If it fires before that, it closes what they added too.
+- A grid that has stopped and kept its position changes no stop any more, so one that is too
+  large for a position shared later stays.
+
+A separate stop is sent with its own size (contract, section 12), so it never closes what the
+trader adds. One worth less than the venue minimum at the worst price it can fill at could be
+accepted and then refused when it fires, so that one is sent for the whole position (`amount: 0`), and only while
+the position is no larger than what the grid holds. Once it is larger, the grid cancels that
+stop and says how much has none, over all levels. `unprotectedSize` in the state carries the
+same total. A stop for the whole position does not replace another one
+(live, 2026-12-28).
+
+**Stops never move, with one exception** (lead, 2026-12-28). Once the trader shares the
+position, a stop for more than its level still holds would close part of theirs, for example
+after the closing order filled in part. So `fit_stops` places one for what is left, and cancels
+the larger one only when the new one is live. This covers a level's own stop too. When what is
+left is under the minimum, or the new stop is refused or unconfirmed, the larger one stays. The
+trader is told so, except after an unconfirmed one, which pauses the grid with
+`stopUnconfirmed`.
+
+A full level whose own stop was never confirmed can still have a stop for the whole position,
+from when its fill was too small for one of its own. Once the trader shares the position, the
+grid reads the level's own stop once more. If that does not find it, one of the grid's size goes
+in and then the one for the whole position goes. If the level's own turns up later, the extra
+one is cancelled (`replace_whole`).
+
+**Leaving and joining a server.** `GridFactory::shutdown` pauses every grid, which cancels its
+levels and keeps the position and its stops, and waits at most 8 seconds for all of them
+together. A state frame carries `saved`, which the client sends back in `grid:state`. A
+restored grid is always paused and trusts none of it: every order is read again, what still
+rests is cancelled, and a position it cannot account for shows `positionMismatch`. A part fill
+had no working stop while no server ran, so the grid first reads every level and gets a live
+stop for each part fill, and only then cancels any level (`stops_first`; lead, 2026-12-29). It
+does not wait for a stop that was refused or cannot be confirmed, nor in a loss close. After 30
+seconds it cancels the levels anyway, says how much of the position has no stop, and keeps trying
+to get that stop live; a stop the venue refuses closes its part instead. The warning that a part
+fill may have no stop also waits until its stop has been looked up.
+
+**A saved copy is the client's word**, so it is checked in three ways. A copy that cannot be read,
+or has a client ID without the grid's marker, is not taken up at all (`Saved::is_sound`). One that
+can be read but not trusted is taken up only to protect what it holds: the stops stay, part fills
+get theirs, the open levels are cancelled in the order above, and resume, update, `maxLoss` and
+the duration are off for good (`refuse_copy`, reason `restoreRefused`).
+
+- `Saved::adds_up` plans the grid again from its parameters, with the fees and market rules it was
+  planned with (`start_terms`, `plan_terms`: fees change with volume), and compares every level,
+  the size and the stop.
+- An older copy than the grid's last change shows in two ways: the exchange has an opening order
+  of the grid that the copy doesn't know, or another device brings a higher `revision` or says the
+  grid was stopped. A re-anchor raises the revision too. Without either, nothing on the server can
+  tell. The orders such a copy doesn't know are left alone, and the trader is told the side, price,
+  size and fill of each. **What filled of them may have no stop**, as a level's own does nothing
+  until the level has filled completely. No grid starts on that coin while an earlier one's opening
+  orders are open, and neither a start nor a resume of a copy is taken before the orders are read.
+
+**A newer copy takes the place of an older one** (`Inner::take_newer`, `GridBook::take_over`; lead,
+2026-12-29), so that a part fill only the newer one knows gets its stop whichever device comes
+first. It waits until the older grid has read its levels, and reads and takes over the stops that
+one sent, so none is sent twice. A stop for a level the newer copy no longer has (`Role::Leftover`)
+goes once every fill has one of its own, unless the position is larger than the grid's: then it may
+protect the rest, so it stays and the trader is told. An older grid that has run since it was
+taken up, or whose own levels rest without the newer copy knowing them, is refused and stays
+instead: the two went different ways, and neither knows everything. So does one that another device
+says was stopped. A waiting copy only ever adds stops, and everything is checked again on resume.
+The wait ends once the account's orders have loaded; after 30 seconds without
+them, or if the grid ends first, the trader is told.
+
+**A device keeps the copy with the higher `saved.revision` of each grid ID, and never lets a frame
+with a lower one overwrite it.** While an older copy waits or is refused, its frames go to every
+device, the one with the newer copy too. No client saves copies yet; the one that will must do this.
+
+A stop or a shutdown in the first 30 seconds of a restore also waits for the stops of part fills
+before it cancels a level, so a shutdown can end with levels still resting.
+
+A restored grid never resumes by itself: only `grid:resume` does it. The server does not remember
+a grid's latest version, so an older copy can go unrecognised, and the trader's look at what they
+resume is the check that is left. Resuming without being asked needs that memory first (lead,
+2026-12-29).
+
+A sound copy is also held to the account as it is now (`GridBook::allowed`: leverage, margin,
+smallest order, liquidation), once the host knows the leverage (`check_restored`) and again at
+each resume. A grid the account no longer allows shows `restoreRefused` too, but can resume once
+the account allows it.
+
+`stop_for_nuke` ends the grids and names what may rest.
+`pause_all` is a shutdown that can be resumed, for a drain. `freeze` only marks the grids paused
+and sends nothing, for a server that may no longer trade for the account.
+
+`grid:plan` places nothing. Its answer is a `grid:plan` event with the same `requestId` and
+either `plan` or `error`.
+
+A level's stop is normally named by the open orders. When they never show it, the level's
+look-up gives the client ID the stop was sent with, and the grid reads the stop by that once
+before it gives up.
+
+`tests/runtime.rs` has a case for each row of the contract's section 7. `tests/soak.rs`
+runs random markets and faults; `GRID_SOAK_SEED=<n>` replays one.
+
+## Origin
+
+This is written from the contract, not ported from Hummingbot, whose planner changes the
+number of levels to make them fit. A later port keeps its copyright notice and adds a
+NOTICE entry.

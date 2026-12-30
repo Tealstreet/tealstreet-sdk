@@ -295,12 +295,12 @@ fn native_unsigned_discovery_keeps_urls_rows_and_volume_conversion() {
     assert_eq!((t.last, t.volume, t.percentage), (60000., 5., 1.));
 }
 #[test]
-fn native_live_depth_replays_buffered_versions_and_scaled_amounts() {
+fn native_live_depth_replays_buffered_versions_and_keeps_contracts() {
     let (mut e, socket, r) = snapshot();
     e.handle(201., Event::WsMessage { socket, text: r#"{"channel":"push.depth","symbol":"BTC_USDT","data":{"version":11,"bids":[[60000,30,1]],"asks":[]}}"# });
     reply(&mut e, 202., &r, DEPTH);
-    assert_eq!(e.book("BTCUSDT").unwrap().bids(), [(60000., 0.003)]);
-    assert_eq!(e.book("BTCUSDT").unwrap().asks(), [(60001., 0.004)]);
+    assert_eq!(e.book("BTCUSDT").unwrap().bids(), [(60000., 30.)]);
+    assert_eq!(e.book("BTCUSDT").unwrap().asks(), [(60001., 40.)]);
     no_command_or_auth(&actions(&mut e, 202.));
 }
 #[test]

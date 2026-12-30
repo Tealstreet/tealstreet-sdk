@@ -258,7 +258,14 @@ pub struct ReduceOnlyClampContext<'a> {
     pub ticker: Option<&'a Ticker>,
 }
 
-fn below_lot_step(requested: f64, rounded: f64, symbol: &str) -> ScriptValidationError {
+/// Why TypeScript's `assertSendableOrderSize` refuses this size.
+fn unsendable_size(requested: f64, rounded: f64, symbol: &str) -> ScriptValidationError {
+    if !requested.is_finite() || requested < 0.0 {
+        return ScriptValidationError::new(format!(
+            "order size {} for '{symbol}' is not a valid size",
+            js_number_string(requested)
+        ));
+    }
     ScriptValidationError::new(format!(
         "order size {} rounds to {} for '{symbol}' — below the venue lot step",
         js_number_string(requested),
@@ -288,8 +295,9 @@ pub fn prepare_order<T: Borrow<PlaceOrderOpts> + BorrowMut<PlaceOrderOpts> + Clo
                 context.exchange_name.unwrap_or("this venue")
             )));
         }
-    } else if !amount.is_finite() || amount <= 0.0 {
-        return Err(below_lot_step(opts.amount, amount, &opts.symbol));
+    } else if !opts.amount.is_finite() || opts.amount < 0.0 || !amount.is_finite() || amount <= 0.0
+    {
+        return Err(unsendable_size(opts.amount, amount, &opts.symbol));
     }
     let symbol = opts.symbol.clone();
     let mut result = input.clone();
@@ -343,7 +351,7 @@ pub fn clamp_reduce_only_order<T: Borrow<PlaceOrderOpts> + BorrowMut<PlaceOrderO
                 order.symbol
             )));
         }
-        return Err(below_lot_step(order.amount, 0.0, &order.symbol));
+        return Err(unsendable_size(order.amount, 0.0, &order.symbol));
     }
     let Some(name) = context.policy.exchange_name.filter(|n| !n.is_empty()) else {
         return Ok(input);
