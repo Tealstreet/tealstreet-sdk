@@ -1560,7 +1560,7 @@ async fn grouped_cancel_all_receipt_keeps_only_an_unambiguous_unknown_cause() {
 
 #[tokio::test]
 async fn cancel_all_reports_when_an_order_is_still_being_confirmed() {
-    let unconfirmed = safe_cex_engine::engine::UNCERTAIN_AFTER_CANCEL_ALL;
+    let unconfirmed = safe_cex_engine::error::UNCERTAIN_AFTER_CANCEL_ALL;
     let held = || Err(json!({"message":unconfirmed,"outcome":"unknown"}));
     let refused = || Err(json!({"message":"refused","outcome":"rejected"}));
     let both = format!("main cancel-all failed: {unconfirmed}; refused");

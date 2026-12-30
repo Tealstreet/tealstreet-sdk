@@ -354,6 +354,12 @@ fn is_authorization(name: &str) -> bool {
 }
 
 impl Managed {
+    /// Whether `command` alone owns this request.
+    #[cfg(feature = "order-locks")]
+    pub(super) fn is_for(&self, command: crate::CommandId) -> bool {
+        matches!(self.lifecycle.context().owner(), Owner::Command { id, .. } if id == command)
+    }
+
     fn validate(
         &self,
         registry: &request_context_registry::ContextRegistry,

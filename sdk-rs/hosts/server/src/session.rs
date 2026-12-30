@@ -110,7 +110,7 @@ impl Group {
     /// A cancel-all that reports an order still being confirmed, however its legs end.
     fn unconfirmed(remaining: usize) -> Self {
         Self {
-            failures: vec![safe_cex_engine::engine::UNCERTAIN_AFTER_CANCEL_ALL.to_owned()],
+            failures: vec![safe_cex_engine::error::UNCERTAIN_AFTER_CANCEL_ALL.to_owned()],
             unknown: true,
             ..Self::new(remaining)
         }
@@ -3972,7 +3972,7 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
             }
             if group.failures.is_empty() {
                 Ok(Value::Null)
-            } else if group.failures == [safe_cex_engine::engine::UNCERTAIN_AFTER_CANCEL_ALL] {
+            } else if group.failures == [safe_cex_engine::error::UNCERTAIN_AFTER_CANCEL_ALL] {
                 // Nothing failed: the one reason why it is not confirmed says it all.
                 Err(failure_detail("Error", &group.failures[0], true))
             } else {
