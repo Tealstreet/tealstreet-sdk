@@ -3,7 +3,7 @@ import type { Order } from '@tealstreet/safe-cex/src/types';
 import { describe, expect, it } from 'vitest';
 
 import { OrderSide, OrderStatus, OrderStopScope, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { decideEnforcedRisk, decideStopEdit, readEnforcedRiskBudget } from './enforcedRisk';
+import { decideEnforcedRisk, decideOpeningAmend, decideStopEdit, readEnforcedRiskBudget } from './enforcedRisk';
 import { enforcedRiskBook, limitEntry, openPosition, stopOrder } from './enforcedRisk.fixtures';
 
 /**
@@ -25,13 +25,13 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
     ['Phemex', [entry(), leg({ reduceOnly: false, amount: 0 })]],
     ['an entry being cancelled', [entry({ status: OrderStatus.Canceling }), leg()]],
   ];
-  const book = (orders: Order[], open = true, record?: number) =>
+  const book = (orders: Order[], open = true, record?: number, max = 6.2) =>
     enforcedRiskBook({
       farthestBrackets: record === undefined ? {} : { [side]: record },
       orders,
       positions: open ? [openPosition(side, 0.003, 60_000)] : [],
       referencePrice: at(60_100),
-      maxLoss: { kind: 'amount', value: 6.2 },
+      maxLoss: { kind: 'amount', value: max },
     });
   const loss = (orders: Order[], open = true, record?: number) =>
     readEnforcedRiskBudget(book(orders, open, record), side)?.committedLoss;
@@ -74,9 +74,40 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
     });
   });
 
+  describe.each(shapes.slice(0, 5))('counts once while it is being edited (%s)', (_name, [waiting, own]) => {
+    const farther = { orderId: own.id, fromPrice: at(59_700), toPrice: at(58_500) };
+    const held = stopOrder(side, at(58_000), 0, { id: 'own' });
+
+    it('beside the position’s own stop, at the loss both leave', () => {
+      const after = loss([entry({ stopLoss: at(58_500) }), held]) as number;
+      const decide = (max: number) =>
+        decideStopEdit(book([waiting, own, held], true, undefined, max), side, farther, 'refuse').kind;
+      expect(decide(after - 0.1)).toBe('refuse');
+      expect(decide(after + 0.1)).toBe('allow');
+    });
+
+    it('and leaves a position without a stop unlimited', () => {
+      const open = book([waiting, own], true, undefined, 1_000);
+      expect(decideStopEdit(open, side, farther, 'refuse').kind).toBe('refuse');
+      const nearer = decideStopEdit(open, side, { ...farther, toPrice: at(59_750) }, 'refuse');
+      expect(nearer).toMatchObject({ kind: 'allow', warning: expect.anything() });
+    });
+  });
+
+  it('is no proof that it follows a bigger size', () => {
+    const rows = [entry({ stopLoss: undefined }), leg({ parentId: undefined })];
+    const amend = (toNativeSize: number, toPrice = at(59_900)) =>
+      decideOpeningAmend(book(rows, false), { orderId: 'e', toPrice, toNativeSize }, 'refuse');
+    expect(amend(0.004)).toMatchObject({ kind: 'refuse', reason: 'unknownBracket' });
+    expect(amend(0.002).kind).toBe('allow');
+    expect(amend(0.003, at(59_850)).kind).toBe('allow');
+  });
+
   it('counts a filled entry’s stop, which is the position’s by then', () => {
     const own = leg({ id: 't__stop_loss', extra: { stopScope: OrderStopScope.Standalone } });
     expect(loss([own])).toBeLessThan(6.2);
+    // still named by an entry the list has not dropped yet
+    expect(loss([entry(), own])).toBeLessThan(6.2);
   });
 
   it.each(shapes)('can still be moved nearer by hand (%s)', (_name, orders) => {

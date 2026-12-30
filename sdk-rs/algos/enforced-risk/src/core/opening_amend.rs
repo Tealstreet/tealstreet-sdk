@@ -3,8 +3,8 @@
 use super::budget::{listed_committed_loss, search_stop_tick};
 use super::decide::{not_enforced_market, refusal_message, size_text, solve_available_size};
 use super::exposure::{
-    conversion_ready, costs_ready, is_working_opening_order, model_trade, side_of_order,
-    side_position, valid_price, valid_size,
+    conversion_ready, costs_ready, is_working_opening_order, listed_stop_of, model_trade,
+    side_of_order, side_position, valid_price, valid_size, waiting_entry_stops,
 };
 use super::{EPSILON, LOSS_EPSILON, ModelOptions};
 use crate::messages::{
@@ -256,6 +256,31 @@ pub fn decide_opening_amend(
     let Some(position) = side_position(book, side) else {
         return refuse(Refusal::UnknownSize);
     };
+    // a stop known only from its own row (KuCoin, Bitunix) is not proven to follow a bigger size (TEAL-1404)
+    let reserved = book.bracket_stop_of.as_ref().and_then(|of| of(row));
+    let known = book.known_stops_of.as_ref().and_then(|of| of(row));
+    if to_native_size > from_size
+        && !valid_price(row.stop_loss)
+        && reserved.is_none()
+        && !known.is_some_and(|known| known.iter().any(|stop| valid_price(Some(*stop))))
+        && listed_stop_of(side, row, &waiting_entry_stops(book), None).is_some()
+    {
+        let entry = UnknownBracketEntry {
+            order_id: Some(row.id.clone()),
+            side: row.side,
+            price: row.price,
+            native_size: from_size,
+            filled: false,
+            add_stop_at: None,
+            pending: false,
+            cancelling: false,
+        };
+        return refusal(
+            OpeningAmendRefusal::Risk(Refusal::UnknownBracket),
+            None,
+            Some(&[entry]),
+        );
+    }
     let from_fill = entry_fill_of(row);
     let prior_worst = book.worst_fill_of.as_ref().and_then(|of| of(row));
     let gap_fill = |price| {

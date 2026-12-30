@@ -4,9 +4,9 @@
 use std::rc::Rc;
 
 use safe_cex_enforced_risk::currency::RiskCurrencyContext;
-use safe_cex_enforced_risk::read_enforced_risk_budget;
 use safe_cex_enforced_risk::settings::AccountPolicy;
 use safe_cex_enforced_risk::types::*;
+use safe_cex_enforced_risk::{decide_opening_amend, decide_stop_edit, read_enforced_risk_budget};
 use serde_json::{Value, json};
 
 fn at(side: PositionSide, price: f64) -> f64 {
@@ -93,9 +93,20 @@ fn loss(side: PositionSide, rows: Vec<Value>, open: bool) -> f64 {
 }
 
 fn loss_with(side: PositionSide, rows: Vec<Value>, open: bool, record: Option<f64>) -> Option<f64> {
+    let book = book(side, rows, open, record, 50.0);
+    read_enforced_risk_budget(&book, side, None, None).map(|budget| budget.committed_loss)
+}
+
+fn book(
+    side: PositionSide,
+    rows: Vec<Value>,
+    open: bool,
+    record: Option<f64>,
+    max_loss: f64,
+) -> Book {
     let ctx: RiskCurrencyContext = serde_json::from_value(json!({"market":{"symbol":"SYM","base":"BASE","quote":"USD","precision":{"price":0.5,"amount":0.25},"takerFee":0},"balanceInQuote":true})).unwrap();
     let policy: AccountPolicy = serde_json::from_value(
-        json!({"kind":"enforced","maxLoss":{"kind":"amount","value":50},"bufferBps":0}),
+        json!({"kind":"enforced","maxLoss":{"kind":"amount","value":max_loss},"bufferBps":0}),
     )
     .unwrap();
     let positions = if open {
@@ -103,7 +114,7 @@ fn loss_with(side: PositionSide, rows: Vec<Value>, open: bool, record: Option<f6
     } else {
         vec![]
     };
-    let book = Book {
+    Book {
         ctx,
         policy,
         adjusted_balance: 1000.0,
@@ -141,8 +152,18 @@ fn loss_with(side: PositionSide, rows: Vec<Value>, open: bool, record: Option<f6
         frozen_max_loss: None,
         auto_stop_max_adverse_move_bps: None,
         auto_stop_loss: false,
-    };
-    read_enforced_risk_budget(&book, side, None, None).map(|budget| budget.committed_loss)
+    }
+}
+
+fn edit(side: PositionSide, id: &Value, to: f64) -> StopEdit {
+    StopEdit {
+        order_id: id.as_str().unwrap().into(),
+        from_price: at(side, 90.0),
+        to_price: at(side, to),
+        from_native_size: None,
+        to_native_size: None,
+        reduce_only: Some(true),
+    }
 }
 
 #[test]
@@ -202,9 +223,77 @@ fn a_waiting_entry_is_priced_no_nearer_than_the_stop_listed_for_it() {
 }
 
 #[test]
+fn it_counts_once_while_it_is_being_edited() {
+    for side in [PositionSide::Long, PositionSide::Short] {
+        let own = stop(
+            side,
+            json!({"id":"own","price":at(side, 60.0),"amount":0,"remaining":0}),
+        );
+        let moved = entry(side, json!({"stopLoss":at(side, 70.0)}));
+        let after = loss(side, vec![moved, own.clone()], true);
+        for (name, rows) in shapes(side).into_iter().take(5) {
+            let farther = edit(side, &rows[1]["id"], 70.0);
+            let beside: Vec<_> = rows.iter().cloned().chain([own.clone()]).collect();
+            for (max, passes) in [(after - 0.5, false), (after + 0.5, true)] {
+                let book = book(side, beside.clone(), true, None, max);
+                let decision = decide_stop_edit(&book, side, &farther, AmendMode::Refuse);
+                assert_eq!(
+                    matches!(decision, StopEditDecision::Allow(_)),
+                    passes,
+                    "{name} {side:?} at {max}"
+                );
+            }
+            let alone = book(side, rows.clone(), true, None, 1000.0);
+            assert!(
+                matches!(
+                    decide_stop_edit(&alone, side, &farther, AmendMode::Refuse),
+                    StopEditDecision::Refuse(_)
+                ),
+                "{name} {side:?}"
+            );
+            let nearer = edit(side, &rows[1]["id"], 91.0);
+            assert!(
+                matches!(
+                    decide_stop_edit(&alone, side, &nearer, AmendMode::Refuse),
+                    StopEditDecision::Allow(StopEditAllow { warning: Some(_) })
+                ),
+                "{name} {side:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn it_is_no_proof_that_it_follows_a_bigger_size() {
+    for side in [PositionSide::Long, PositionSide::Short] {
+        let mut unread = entry(side, json!({}));
+        unread.as_object_mut().unwrap().remove("stopLoss");
+        let book = book(side, vec![unread, stop(side, json!({}))], false, None, 50.0);
+        let amend = |to_native_size: f64| {
+            let amend = OpeningAmend {
+                order_id: "e".into(),
+                to_price: at(side, 95.0),
+                to_native_size,
+                to_limit_price: None,
+            };
+            decide_opening_amend(&book, &amend, AmendMode::Refuse)
+        };
+        assert!(matches!(
+            amend(1.5),
+            OpeningAmendDecision::Refuse(refuse)
+                if refuse.reason == OpeningAmendRefusal::Risk(Refusal::UnknownBracket)
+        ));
+        assert_eq!(amend(0.5), OpeningAmendDecision::Allow);
+    }
+}
+
+#[test]
 fn a_filled_entrys_stop_is_the_positions() {
     for side in [PositionSide::Long, PositionSide::Short] {
         let own = json!({"id":"t__stop_loss","parentId":"e","extra":{"stopScope":"standalone"}});
-        assert!(loss(side, vec![stop(side, own)], true).is_finite());
+        assert!(loss(side, vec![stop(side, own.clone())], true).is_finite());
+        // still named by an entry the list has not dropped yet
+        let rows = vec![entry(side, json!({})), stop(side, own)];
+        assert!(loss(side, rows, true).is_finite());
     }
 }

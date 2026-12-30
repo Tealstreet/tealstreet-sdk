@@ -2605,6 +2605,9 @@ fn kept_attached_tpsl_leg_is_not_duplicated_by_its_parent() {
     };
     poll_lists(&mut h, 10_000.0, POSITION, parent, tpsl);
     assert_eq!(legs(&h), ["T1__take_profit"]);
+    let leg = h.e.store().order("T1__take_profit").unwrap();
+    assert_eq!(leg.parent_id.as_deref(), Some("X"));
+    assert_eq!(leg.extra.as_ref().and_then(|extra| extra.stop_scope), None);
     let bad = tpsl.replace("\"size\":\"1\"", "\"filledSize\":null");
     let logs = poll_lists(&mut h, 20_000.0, POSITION, parent, &bad);
     assert!(

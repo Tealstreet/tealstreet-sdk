@@ -80,9 +80,12 @@ const isLegOfEntry = (order: Order, orders: readonly Order[], statuses: Readonly
 export const isRestingEntryLeg = (order: Order, orders: readonly Order[]): boolean =>
   isLegOfEntry(order, orders, RESTING_ENTRY_STATUSES);
 
-/** The same, and of an entry whose cancel is unanswered too: it may still fill. Never the open position's own stop. */
+/**
+ * The same, and of an entry whose cancel is unanswered too: it may still fill. Never the open position's own stop, which
+ * a venue marks standalone though it still names a just-filled entry the list has not dropped yet (BloFin).
+ */
 export const isWaitingEntryLeg = (order: Order, orders: readonly Order[]): boolean =>
-  isLegOfEntry(order, orders, WAITING_ENTRY_STATUSES);
+  order.extra?.stopScope !== OrderStopScope.Standalone && isLegOfEntry(order, orders, WAITING_ENTRY_STATUSES);
 
 /** The position an order of `closeSide` closes: its own field names it, and a reduce-only or close order has no other. */
 const closesThatSide = (order: Order, closeSide: `${OrderSide}`): boolean | undefined => {

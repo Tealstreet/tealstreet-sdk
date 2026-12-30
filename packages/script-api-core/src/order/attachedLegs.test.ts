@@ -90,6 +90,8 @@ describe('isRestingEntryLeg', () => {
     expect(isRestingEntryLeg(leg, [cancelling, leg])).toBe(false);
     expect(isWaitingEntryLeg(leg, [cancelling, leg])).toBe(true);
     expect(isWaitingEntryLeg(leg, [{ ...entry, status: OrderStatus.Closed }, leg])).toBe(false);
+    const standalone = { ...leg, extra: { stopScope: OrderStopScope.Standalone } };
+    expect(isWaitingEntryLeg(standalone, [entry, standalone])).toBe(false);
   });
 
   it('is false for a standalone stop and for a child order that could open a position', () => {

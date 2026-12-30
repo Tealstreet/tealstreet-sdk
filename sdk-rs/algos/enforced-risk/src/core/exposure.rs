@@ -19,7 +19,7 @@ use crate::currency::{
 use crate::settings::{EnforcedPolicy, MaxLoss};
 use crate::types::{
     self, Book, Candidate, ClassifyOptions, Exposure, Leg, Market, Order, OrderHook, OrderSide,
-    OrderStatus, OrderType, Position, PositionMode, PositionSide, PtrKey, StopState,
+    OrderStatus, OrderType, Position, PositionMode, PositionSide, PtrKey, StopSize, StopState,
     UnknownBracketEntry,
 };
 use crate::walk::{
@@ -178,6 +178,32 @@ pub(crate) fn listed_stop_of(
                 .and_then(|edited| valid_or_undefined(Some(edited.price)));
             farther_of(side, far, farther_of(side, Some(stop.price), to))
         })
+}
+
+/// TS: pricesEntryStop. Whether an edit of `stop`, one of a waiting entry's `stops`, is priced through that entry, so
+/// it is counted once. Not at a size below its entry's, nor with a limit of its own.
+pub(crate) fn prices_entry_stop(
+    book: &Book,
+    entry_side: OrderSide,
+    stops: &[Rc<Order>],
+    stop: &Rc<Order>,
+    native_size: Option<StopSize>,
+) -> bool {
+    let limit = stop
+        .extra
+        .as_ref()
+        .and_then(|extra| extra.conditional_order_price);
+    if !stops.iter().any(|row| Rc::ptr_eq(row, stop)) || valid_price(limit) {
+        return false;
+    }
+    let entry = book.orders.iter().find(|row| {
+        is_working_opening_order(row, entry_side, book.leg_of.as_ref())
+            && is_waiting_entry_leg(stop, std::slice::from_ref(*row))
+    });
+    entry.is_some_and(|entry| match native_size {
+        Some(StopSize::Native(size)) => size >= (book.native_remaining)(entry) - EPSILON,
+        _ => true,
+    })
 }
 
 /// TS: entrySideOf.

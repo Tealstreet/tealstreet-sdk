@@ -9,7 +9,9 @@ use std::rc::Rc;
 use safe_cex_num::{math_max, math_min};
 
 use crate::core::exposure::is_working_opening_order;
-use crate::types::{Order, OrderHook, OrderSide, OrderStatus, OrderType, PositionSide, PtrKey};
+use crate::types::{
+    Order, OrderHook, OrderSide, OrderStatus, OrderStopScope, OrderType, PositionSide, PtrKey,
+};
 
 const LEG_TYPES: [OrderType; 2] = [OrderType::StopLoss, OrderType::TakeProfit];
 /// The core's `WORKING_STOP`: a leg being cancelled protects nothing, so it gives its entry no level.
@@ -49,9 +51,10 @@ pub fn attached_leg_entry(order: &Order, orders: &[Rc<Order>]) -> Option<Rc<Orde
 /// TS: isWaitingEntryLeg. The stop or take profit of an entry still waiting in `orders`, or whose cancel is unanswered:
 /// it closes only what that entry fills, so it is never the open position's own. KuCoin and Bitunix name the entry only
 /// in the leg's id. A child row that is not reduce-only may guard a partly filled entry, unless it is the SDK's copy of
-/// the entry's own fields.
+/// the entry's own fields. A row marked standalone is the position's, though it still names a just-filled entry.
 pub fn is_waiting_entry_leg(order: &Order, orders: &[Rc<Order>]) -> bool {
-    if !LEG_TYPES.contains(&order.order_type) {
+    let scope = order.extra.as_ref().and_then(|extra| extra.stop_scope);
+    if !LEG_TYPES.contains(&order.order_type) || scope == Some(OrderStopScope::Standalone) {
         return false;
     }
     let entry_id = if is_child_row(order) {

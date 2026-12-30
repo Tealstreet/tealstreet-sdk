@@ -477,6 +477,24 @@ const listedStopOf = (
     const to = edited?.orderId === stop.id ? validOrUndefined(edited.price) : undefined;
     return fartherOf(side, far, fartherOf(side, stop.price, to));
   }, undefined);
+/**
+ * Whether an edit of `stop`, one of a waiting entry's `stops`, is priced through that entry (`listedStopOf`), so it is
+ * counted once, never as a stop of the position's too. Not at a size below its entry's, nor with a limit of its own.
+ */
+const pricesEntryStop = (
+  book: EnforcedRiskBook,
+  entrySide: OrderSide,
+  stops: readonly Order[],
+  stop: Order,
+  nativeSize: EnforcedRiskStopSize | undefined,
+): boolean => {
+  if (!stops.includes(stop) || validPrice(stop.extra?.conditionalOrderPrice)) return false;
+  const entry = book.orders.find(
+    (row) => isWorkingOpeningOrder(row, entrySide, book.legOf) && isWaitingEntryLeg(stop, [row]),
+  );
+  if (entry === undefined) return false;
+  return typeof nativeSize !== 'number' || nativeSize >= book.nativeRemaining(entry) - EPSILON;
+};
 /** Quanto PnL divides by the BTC price; without one every loss reads as zero. */
 const conversionReady = ({ market, btcPrice }: RiskCurrencyContext) => !market.info?.isQuanto || validPrice(btcPrice);
 const takerFeeOf = (ctx: RiskCurrencyContext) => ctx.market.takerFee ?? ENFORCED_RISK_FALLBACK_TAKER_FEE;
@@ -1141,7 +1159,8 @@ const walkTrade = (
     // reports them with `close: false`) protects only its native size. The chart's walk still ends at it.
     const override = options.stopOverride?.orderId === order.id ? options.stopOverride : undefined;
     // it closes only what its entry fills, so it is that entry's, not the position's (TEAL-1404)
-    if (override === undefined && isWaitingEntryLeg(order, book.orders)) continue;
+    const isEntryLeg = isWaitingEntryLeg(order, book.orders);
+    if (isEntryLeg && override === undefined) continue;
     const overriddenSize = override?.nativeSize;
     const full = overriddenSize === undefined ? order.close === true || order.amount === 0 : overriddenSize === 'whole';
     if (!(order.reduceOnly || full) || !WORKING_STOP.has(order.status)) continue;
@@ -1152,6 +1171,10 @@ const walkTrade = (
     // an unreadable stop is unknown, never dropped: dropping it can hand the side to a planned stop
     if (!validPrice(ownTrigger)) {
       unknown ??= 'noPrice';
+      continue;
+    }
+    if (isEntryLeg) {
+      if (pricesEntryStop(book, entrySide, entryStops, order, overriddenSize)) overrideStopPriced = true;
       continue;
     }
     // At or past the market a stop fires at once: before anything on the walk, at the market (TEAL-495). Dropping it
@@ -6098,12 +6121,17 @@ const exactVenueWorlds = (
     }
     if (order.type === OrderType.Limit || order.type === OrderType.Market) continue;
     const own = override?.orderId === order.id ? override : undefined;
-    if (own === undefined && isWaitingEntryLeg(order, book.orders)) continue; // as in the walk (TEAL-1404)
+    const isEntryLeg = isWaitingEntryLeg(order, book.orders); // as in the walk (TEAL-1404)
+    if (isEntryLeg && own === undefined) continue;
     const full =
       own?.nativeSize === undefined ? order.close === true || order.amount === 0 : own.nativeSize === 'whole';
     if (!(order.reduceOnly || full) || !WORKING_STOP.has(order.status)) continue;
     const ownTrigger = own ? own.price : order.price;
     if (!validPrice(ownTrigger)) return undefined;
+    if (isEntryLeg) {
+      if (pricesEntryStop(book, entrySide, entryStops, order, own?.nativeSize)) overridden = true;
+      continue;
+    }
     // past the market a stop fires at once, first, at the market (TEAL-495); a take profit there is no stop
     const firesNow = !after(ownTrigger, reference);
     if (firesNow && (own || !LOSS_SIDE_STOP.has(order.type))) {
@@ -7701,6 +7729,17 @@ export const decideOpeningAmend = (
   const side = sideOfOrder(row.side);
   const position = sidePosition(book, side);
   if (position === null) return openingAmendRefusal('unknownSize');
+  // a stop known only from its own row (KuCoin, Bitunix) is not proven to follow a bigger size (TEAL-1404)
+  if (
+    toNativeSize > fromSize &&
+    !validPrice(row.stopLoss) &&
+    book.bracketStopOf?.(row) === undefined &&
+    !(book.knownStopsOf?.(row) ?? []).some(validPrice) &&
+    listedStopOf(side, row, waitingEntryStops(book)) !== undefined
+  )
+    return openingAmendRefusal('unknownBracket', {}, [
+      { orderId: row.id, side: row.side, price: row.price, nativeSize: fromSize },
+    ]);
 
   // inside a cancel-and-replace gap a lot may fill at the old terms: the new ones pay no better than they would
   const fromFill = entryFillOf(row);

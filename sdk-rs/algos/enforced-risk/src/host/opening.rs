@@ -11,7 +11,7 @@ use super::state::{
     AutoStopState, HostPosition, holds_one_whole_stop, is_full_stop, is_loss_stop_for,
     stop_trigger_of, takes_whole_stop_alone,
 };
-use crate::attached_legs::{is_waiting_entry_leg, is_working_opening_row};
+use crate::attached_legs::is_working_opening_row;
 use crate::core::auto_stop::{auto_stop_add_floor, auto_stop_entry_bound, auto_stop_entry_prices};
 use crate::core::exposure::valid_price;
 use crate::currency::native_position_size;
@@ -213,21 +213,6 @@ fn owns_entry_bracket_of(
         .owns_entry_bracket
 }
 
-/// TS: isOwnEntryLeg. The stop of an entry whose bracket auto stop loss owns: KuCoin's and Bitunix's
-/// rows carry no tag of their own.
-fn is_own_entry_leg(
-    order: &Order,
-    orders: &[Rc<Order>],
-    owns_entry_bracket: Option<&OwnsEntryBracket>,
-) -> bool {
-    order.order_type == OrderType::StopLoss
-        && orders.iter().any(|entry| {
-            entry.status != OrderStatus::Canceling
-                && is_waiting_entry_leg(order, std::slice::from_ref(entry))
-                && owns_entry_bracket.is_none_or(|owns| (owns.0)(BracketEntry::Order(entry)))
-        })
-}
-
 /// The id of the row `with_stop_to_come` adds; no venue order carries it.
 const STOP_TO_COME: &str = "auto-stop-to-come:stop";
 
@@ -356,9 +341,7 @@ pub fn tightened_book(
                 .as_ref()
                 .is_none_or(|owns| (owns.0)(BracketEntry::Order(order)))
         } else {
-            order.id == STOP_TO_COME
-                || state.owns_auto_stop(order, &book.orders, account, now)
-                || is_own_entry_leg(order, &book.orders, owns_entry_bracket.as_ref())
+            order.id == STOP_TO_COME || state.owns_auto_stop(order, &book.orders, account, now)
         }
     };
     tightened.orders = tightened
@@ -645,12 +628,10 @@ fn decide_opening(
         let owned =
             state.auto_stop_options_of(account, &as_read.orders, positions, symbol, side, now);
         let owns_stop: Option<OwnsStop> = owned.owns_stop.map(|owns| {
-            let (orders, brackets) = (as_read.orders.clone(), owned.owns_entry_bracket.clone());
-            HostFn(Rc::new(move |order: &Order| {
-                order.id == STOP_TO_COME
-                    || (owns.0)(order)
-                    || is_own_entry_leg(order, &orders, brackets.as_ref())
-            }) as Rc<dyn Fn(&Order) -> bool>)
+            HostFn(
+                Rc::new(move |order: &Order| order.id == STOP_TO_COME || (owns.0)(order))
+                    as Rc<dyn Fn(&Order) -> bool>,
+            )
         });
         let opening_options = AutoStopOpeningOptions {
             stop_order_id: owned.stop_order_id,

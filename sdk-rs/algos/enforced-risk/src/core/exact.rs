@@ -9,8 +9,8 @@ use safe_cex_num::{math_max, math_min};
 
 use super::exposure::{
     LOSS_SIDE_STOP, WORKING_STOP, entry_side_of, farther_of, is_working_opening_order,
-    listed_stop_of, resolve_max_loss, taker_fee_of, valid_or_undefined, valid_price, valid_size,
-    waiting_entry_stops,
+    listed_stop_of, prices_entry_stop, resolve_max_loss, taker_fee_of, valid_or_undefined,
+    valid_price, valid_size, waiting_entry_stops,
 };
 use super::{EPSILON, LOSS_EPSILON, SidePosition, StopOverride};
 use crate::attached_legs::is_waiting_entry_leg;
@@ -873,7 +873,8 @@ pub(crate) fn exact_venue_worlds(
         }
         let own = stop_override.filter(|own| own.order_id == order.id);
         // as in the walk (TEAL-1404)
-        if own.is_none() && is_waiting_entry_leg(order, &book.orders) {
+        let is_entry_leg = is_waiting_entry_leg(order, &book.orders);
+        if is_entry_leg && own.is_none() {
             continue;
         }
         let full = match own.and_then(|own| own.native_size) {
@@ -886,6 +887,13 @@ pub(crate) fn exact_venue_worlds(
         let own_trigger = own.map_or(order.price, |own| own.price);
         if !valid_price(Some(own_trigger)) {
             return None;
+        }
+        if is_entry_leg {
+            let native_size = own.and_then(|own| own.native_size);
+            if prices_entry_stop(book, entry_side, &entry_stops, order, native_size) {
+                overridden = true;
+            }
+            continue;
         }
         // past the market a stop fires at once, first, at the market (TEAL-495); a take profit there is no stop
         let fires_now = !after(own_trigger, reference);

@@ -12,8 +12,8 @@ use safe_cex_num::{js_number_string, math_max, math_max_of, math_min, math_min_o
 use super::entry_stop::{cancellable_entries, cancelled_with, may_rest, same_entry};
 use super::exposure::{
     LOSS_SIDE_STOP, WORKING_STOP, entry_side_of, farther_of, is_working_opening_order,
-    listed_stop_of, merge_sorted, orders_at_tie, remembered, resolve_max_loss, taker_fee_of,
-    valid_or_undefined, valid_price, valid_size, waiting_entry_stops, walk_to_flat,
+    listed_stop_of, merge_sorted, orders_at_tie, prices_entry_stop, remembered, resolve_max_loss,
+    taker_fee_of, valid_or_undefined, valid_price, valid_size, waiting_entry_stops, walk_to_flat,
 };
 use super::{
     BeyondCause, EPSILON, EntrySet, EntrySource, Lot, MASS_GRAIN, MAX_FLOOR_BRACKETS,
@@ -1830,7 +1830,8 @@ pub(crate) fn walk_trade(
             .as_ref()
             .filter(|stop_override| stop_override.order_id == order.id);
         // it closes only what its entry fills, so it is that entry's, not the position's (TEAL-1404)
-        if stop_override.is_none() && is_waiting_entry_leg(order, &book.orders) {
+        let is_entry_leg = is_waiting_entry_leg(order, &book.orders);
+        if is_entry_leg && stop_override.is_none() {
             continue;
         }
         let overridden_size = stop_override.and_then(|stop_override| stop_override.native_size);
@@ -1852,6 +1853,12 @@ pub(crate) fn walk_trade(
         // an unreadable stop is unknown, never dropped: dropping it can hand the side to a planned stop
         if !valid_price(Some(own_trigger)) {
             walk.note(ModelUnknown::NoPrice);
+            continue;
+        }
+        if is_entry_leg {
+            if prices_entry_stop(book, entry_side, &entry_stops, order, overridden_size) {
+                override_stop_priced = true;
+            }
             continue;
         }
         // At or past the market a stop fires at once: before anything on the walk, at the market (TEAL-495). Only a
