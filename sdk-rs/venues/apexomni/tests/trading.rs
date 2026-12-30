@@ -4200,6 +4200,14 @@ fn run_edit(
     first: Vec<HttpRequest>,
     mut answer: impl FnMut(&HttpRequest) -> Option<String>,
 ) -> Ended {
+    run_commands(e, first, 1, |_, request| answer(request))
+}
+fn run_commands(
+    e: &mut TestEngine,
+    first: Vec<HttpRequest>,
+    commands: u32,
+    mut answer: impl FnMut(&mut TestEngine, &HttpRequest) -> Option<String>,
+) -> Ended {
     let mut ended = Ended {
         legs: vec![],
         replaced: None,
@@ -4207,7 +4215,7 @@ fn run_edit(
         done: false,
     };
     let (mut queue, mut timers) = (first, Vec::new());
-    let (mut over, mut after) = (false, 0);
+    let (mut over, mut after) = (0, 0);
     for _ in 0..2000 {
         for action in actions(e) {
             match action {
@@ -4218,9 +4226,12 @@ fn run_edit(
                 }
                 Action::Notice(Notice::CommandFailed { error, .. }) => {
                     ended.texts.push(error.message);
-                    over = true;
+                    over += 1;
                 }
-                Action::Notice(Notice::CommandDone { .. }) => (ended.done, over) = (true, true),
+                Action::Notice(Notice::CommandDone { .. }) => {
+                    ended.done = true;
+                    over += 1;
+                }
                 _ => {}
             }
         }
@@ -4232,7 +4243,7 @@ fn run_edit(
             };
             let now = at.max(e.now);
             e.handle(now, Event::TimerFired { timer });
-            after += u32::from(over);
+            after += u32::from(over >= commands);
             if after == 4 {
                 ended.texts.extend(warnings(&actions(e)));
                 return ended;
@@ -4250,7 +4261,7 @@ fn run_edit(
             }
         }
         let now = e.now;
-        match answer(&request) {
+        match answer(e, &request) {
             Some(body) if body == "500" => response_status(e, &request, now, 500),
             Some(body) => response(e, &request, now, &body),
             None => e.handle(
@@ -4411,6 +4422,99 @@ fn ends_after_the_cancel(cases: &[(&str, f64, i32)]) {
         }
     }
 }
+const BARE_STOP: &str =
+    "2 BTC of your BTCUSDT order has filled and has no stop. Place a stop for 2 BTC.";
+/// An edit the engine ends itself, by an HTTP 500 to its cancel; 2 filled late.
+fn ended_by_the_engine(before: impl FnOnce(&mut TestEngine)) -> (TestEngine, HttpRequest) {
+    let (mut e, socket, cancel) = covered(6.0);
+    parent_update(&mut e, socket, NOW + 12.0, 8.0, "OPEN", false);
+    before(&mut e);
+    (e, cancel)
+}
+fn count(texts: &[String], text: &str) -> usize {
+    texts.iter().filter(|told| *told == text).count()
+}
+
+#[test]
+fn an_edit_the_engine_ended_is_told_once_though_a_placement_ends_next() {
+    let (mut e, cancel) = ended_by_the_engine(|e| {
+        let orders = vec![order(serde_json::json!({"amount":1,"price":40000}))];
+        let command = Command::PlaceOrders {
+            command: 98,
+            orders,
+        };
+        e.handle(NOW + 13.0, Event::Command(command));
+    });
+    let ended = run_commands(&mut e, vec![cancel], 2, |_, request| {
+        let cancels = request.url.ends_with("/v3/delete-order");
+        Some(if cancels {
+            "500".into()
+        } else {
+            apex(request, "CANCELED", 8.0)
+        })
+    });
+    assert!(ended.done, "the placement: {:?}", ended.texts);
+    assert_eq!(count(&ended.texts, BARE_STOP), 1, "{:?}", ended.texts);
+}
+
+#[test]
+fn an_edit_the_engine_ended_is_told_when_the_next_event_is_a_failed_request() {
+    let (mut e, cancel) = ended_by_the_engine(|_| {});
+    let now = e.now;
+    response_status(&mut e, &cancel, now, 500);
+    let out = actions(&mut e);
+    let mut told = warnings(&out);
+    let mut reads = std::mem::take(&mut e.lists);
+    reads.extend(http(out));
+    let request = reads.first().expect("a read of every order").id;
+    let error = "lost";
+    e.handle(now + 1.0, Event::HttpFailed { request, error });
+    told.extend(warnings(&actions(&mut e)));
+    assert_eq!(count(&told, BARE_STOP), 1, "{told:?}");
+}
+
+#[test]
+fn two_edits_the_engine_ended_are_both_told() {
+    let (mut e, socket) = part_filled(6.0);
+    let row = |filled: f64, at: f64| {
+        format!(
+            r#"{{"id":"other","symbol":"BTC-USDT","side":"BUY","type":"LIMIT","status":"OPEN","size":"10","price":"60000","cumSuccessFillSize":"{filled}","updatedAt":{at},"openSlParam":{{"clientOrderId":"other-sl","triggerPrice":"50000","triggerPriceType":"INDEX"}}}}"#
+        )
+    };
+    let other = |filled: f64, at: f64| {
+        let row = row(filled, at);
+        format!(r#"{{"topic":"ws_zk_accounts_v3","type":"delta","contents":{{"orders":[{row}]}}}}"#)
+    };
+    ws(&mut e, socket, NOW + 6.0, &other(1.0, NOW + 6.0));
+    for (command, id) in [(98, "parent"), (99, "other")] {
+        let command = Command::AmendOrder {
+            command,
+            id: id.into(),
+            price: Some(59000.0),
+            amount: None,
+        };
+        e.handle(NOW + 7.0, Event::Command(command));
+    }
+    let ended = run_commands(&mut e, vec![], 2, |e, request| {
+        if request.url.ends_with("/v3/delete-order") {
+            let at = e.now;
+            if form(request)["id"] == "parent" {
+                parent_update(e, socket, at, 8.0, "OPEN", false);
+            } else {
+                ws(e, socket, at, &other(4.0, at));
+            }
+            return Some("500".into());
+        }
+        if request.url.ends_with("/v3/open-orders") {
+            return Some(format!(r#"{{"data":[{}]}}"#, row(1.0, NOW + 6.0)));
+        }
+        Some(apex(request, "CANCELED", 20.0))
+    });
+    assert_eq!(count(&ended.texts, BARE_STOP), 1, "{:?}", ended.texts);
+    let three = BARE_STOP.replace("2 BTC", "3 BTC");
+    assert_eq!(count(&ended.texts, &three), 1, "{:?}", ended.texts);
+}
+
 fn num_text(value: f64) -> String {
     format!("{value}")
 }
@@ -4418,6 +4522,41 @@ fn holds(contracts: f64) -> safe_cex_engine::model::Position {
     let mut position = long_position();
     position.contracts = contracts;
     position
+}
+
+#[test]
+fn a_moved_take_profit_is_placed_though_the_old_one_still_rests_when_a_stop_fires() {
+    let (mut e, socket, cancel) = covered(6.0);
+    // ApeX refuses the cancel and the order stands, and so do its legs for 6.
+    let at = e.now;
+    response(&mut e, &cancel, at, r#"{"code":10002,"msg":"refused"}"#);
+    prove_cancel_as(&mut e, "OPEN");
+    failure_of(&actions(&mut e));
+    parent_update(&mut e, socket, NOW + 100.0, 8.0, "OPEN", false);
+    e.handle(
+        NOW + 200.0,
+        Event::Command(Command::AmendOrder {
+            command: 99,
+            id: "parent__take_profit".into(),
+            price: Some(66000.0),
+            amount: None,
+        }),
+    );
+    for id in ["own-stop", "own-profit"] {
+        let read = without_reconcile_read(requests(&mut e)).remove(0);
+        assert!(read.url.ends_with(id), "{}", read.url);
+        let at = e.now;
+        response(&mut e, &read, at, &order_answer(id, "UNTRIGGERED"));
+    }
+    let leg = next_write(&mut e);
+    assert_eq!(form(&leg)["type"], "STOP_MARKET");
+    assert_eq!(form(&leg)["size"], "2");
+    answer_leg(&mut e, &leg, "more-stop", "FILLED");
+    let leg = next_write(&mut e);
+    assert_eq!(form(&leg)["type"], "TAKE_PROFIT_MARKET");
+    assert_eq!(form(&leg)["triggerPrice"], "66000");
+    answer_leg(&mut e, &leg, "new-profit", "UNTRIGGERED");
+    assert_eq!(form(&next_write(&mut e))["id"], "own-profit");
 }
 
 #[test]

@@ -73,8 +73,8 @@ pub(super) struct Edit {
     pub(super) proven: Vec<OrderType>,
     /// The cancel was sent: from now on the edit ends with everything covered or named.
     pub(super) cancelling: bool,
-    /// What the edit's own error already names as uncovered, or as unconfirmed.
-    pub(super) named: f64,
+    /// What the edit's own error already names as uncovered, or as unconfirmed: stop, take profit.
+    pub(super) named: [f64; 2],
     /// What is uncovered was judged, at the edit's end.
     pub(super) judged: bool,
     /// ApeX's own legs that still have the price or trigger source from before the edit.
@@ -197,6 +197,9 @@ fn uncovered(held: f64, open: f64, resting: f64) -> f64 {
     crate::account::subtract(held.min(open), resting).max(0.0)
 }
 
+pub(super) fn slot(kind: OrderType) -> usize {
+    usize::from(kind == OrderType::TakeProfit)
+}
 /// The trigger source ApeX is sent, and answers with, for a leg.
 fn source(kind: OrderType, reference: Option<StopTriggerType>) -> &'static str {
     match (kind, reference) {
@@ -434,7 +437,7 @@ impl ApexOmni {
                     job.edit.rechecked = false;
                     steps.map_err(|reason| match phase {
                         Phase::Late => {
-                            job.edit.named = part;
+                            job.edit.named = [part; 2];
                             unplaced_text(&job.edit, part, &reason)
                         }
                         _ => reason,
@@ -598,7 +601,7 @@ impl ApexOmni {
     }
 
     /// The safety net at the end of every edit whose cancel was sent, however it ends: a filled part
-    /// that is still held must have a resting stop, or a take profit where the order has no stop.
+    /// that is still held must have the resting stop and the take profit the order asks for.
     /// Stops the trader placed count too.
     pub(super) fn tell_uncovered(&mut self, cx: &mut Cx<'_, Pending>) {
         let seen = self.trading.amendment.as_ref().map_or(0.0, |a| a.filled);
@@ -609,28 +612,29 @@ impl ApexOmni {
         if !job.edit.cancelling || std::mem::replace(&mut job.edit.judged, true) {
             return;
         }
+        job.trust_unread_leg();
         let edit = std::mem::take(&mut job.edit);
         self.tell_uncovered_of(cx, &edit);
         if let Some(job) = self.trading.active.as_mut() {
             job.edit = edit;
         }
     }
-    /// An edit the engine ended by itself: judged at the next event.
+    /// Edits the engine ended by itself: told at the next event of any kind, all of them.
     pub(crate) fn tell_ended(&mut self, cx: &mut Cx<'_, Pending>) {
-        if let Some(edit) = self.trading.ended.take() {
+        while let Some(edit) = self.trading.ended.pop_front() {
             self.tell_uncovered_of(cx, &edit);
         }
     }
     fn tell_uncovered_of(&self, cx: &mut Cx<'_, Pending>, edit: &Edit) {
-        if let Some(text) = self.uncovered_text(cx, edit) {
-            cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
+        let wanted = edit.order.as_ref().map(legs).into_iter().flatten();
+        for (kind, ..) in wanted.filter(|(_, trigger, _)| trigger.is_some()) {
+            if let Some(text) = self.uncovered_text(cx, edit, kind) {
+                cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
+            }
         }
     }
-    fn uncovered_text(&self, cx: &Cx<'_, Pending>, edit: &Edit) -> Option<String> {
+    fn uncovered_text(&self, cx: &Cx<'_, Pending>, edit: &Edit, kind: OrderType) -> Option<String> {
         let order = edit.order.as_ref()?;
-        let (kind, ..) = legs(order)
-            .into_iter()
-            .find(|(_, trigger, _)| trigger.is_some())?;
         if edit.proven.contains(&kind) {
             return None;
         }
@@ -660,7 +664,7 @@ impl ApexOmni {
         let part = uncovered(minus(held, others), minus(edit.filled, closed), resting);
         let part = num::adjust(part, market.precision.amount);
         // A part under the minimum is told where it is found.
-        if part <= edit.named || part < market.limits.amount.min {
+        if part <= edit.named[slot(kind)] || part < market.limits.amount.min {
             return None;
         }
         let (what, part) = (what(kind), format!("{} {}", num::format(part), market.base));
@@ -1002,7 +1006,7 @@ impl ApexOmni {
             } else {
                 "your positions couldn’t be read"
             };
-            job.edit.named = part;
+            job.edit.named = [part; 2];
             unplaced_text(&job.edit, part, reason)
         };
         self.trading.waiting = false;
@@ -1022,8 +1026,9 @@ impl ApexOmni {
         let fires = fired && kept.known != Known::Fired;
         kept.known = if fired { Known::Fired } else { Known::Resting };
         let closed = if fires { kept.leg.amount } else { 0.0 };
+        let kind = kept.leg.kind;
         if let Some(job) = self.trading.active.as_mut() {
-            job.edit.named = 0.0;
+            job.edit.named[slot(kind)] = 0.0;
             if let Some((left, _)) = job.edit.left.as_mut() {
                 *left = crate::account::subtract(*left, closed).max(0.0);
             }
@@ -1039,7 +1044,10 @@ impl ApexOmni {
         let open = crate::account::subtract(job.edit.filled, closed);
         job.steps.retain(|step| match step {
             Step::Write(_, Accepted::Cover(leg), ..) if closed > 0.0 => {
-                let rests = self.trading.sum_of(&leg.entry, |l| l.kind == leg.kind);
+                // One at another price or source is about to be removed.
+                let rests = self.trading.sum_of(&leg.entry, |l| {
+                    l.kind == leg.kind && l.trigger == leg.trigger && l.reference == leg.reference
+                });
                 open > rests.map_or(0.0, |leg| leg.amount)
             }
             _ => true,
@@ -1224,6 +1232,7 @@ impl ApexOmni {
         if unknown {
             self.emit_native_unknown(cx, delivery, &error, false);
         }
+        self.tell_uncovered(cx);
         cx.fail_plan(&delivery.plan, error)
     }
 }
