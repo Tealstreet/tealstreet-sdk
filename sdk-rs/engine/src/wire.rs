@@ -78,6 +78,9 @@ pub mod section {
     /// or a position. [symbol ref, pad, f64 last/mark/index ages in ms (NaN: not seen again)].
     pub const TICKER_REFERENCES: u16 = 40;
     // 41 is `store_frame_wire::Section::ActiveGrids`.
+    /// After a STATUS with ORDERS_STALE: u32 count, then count u32 symbol refs, the only
+    /// symbols the order list is stale for. Absent beside that bit means the whole account (TEAL-992).
+    pub const ORDERS_STALE_SYMBOLS: u16 = 42;
 }
 
 pub mod ticker_receipt_flag {

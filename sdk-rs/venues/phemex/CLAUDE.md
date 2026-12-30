@@ -132,8 +132,11 @@ Reconnect with backoff for a new account snapshot once trading is settled, excep
 is stale only because unreadable working orders still rest: a new snapshot would list them again, so
 the stream is kept until they end or read, then refreshed once; a 15-minute backstop also
 refreshes it once in case their end is never delivered. Each such order is told once through
-the engine's `orders.unreadable` notice and cleared by `orders.readable` (TEAL-935; per-symbol
-coverage is TEAL-992).
+the engine's `orders.unreadable` notice and cleared by `orders.readable` (TEAL-935). It holds its
+own symbol only (TEAL-992): a snapshot whose one gap is such orders is taken as current for every
+other symbol. It names every working order, so a stored row it leaves out is gone on a held symbol
+too; only the orders it names but can't read keep their last known rows. An order on a
+market it does not know, or any other gap, holds the account.
 Keep the stream open while a stop replacement still needs it for the cancel, or a moved stop for its row.
 A refused replace (`ReplaceRejected`) is no replacement: it never waits for a successor row or marks the
 live list stale. A snapshot showing only that row for a live order cannot cover it.

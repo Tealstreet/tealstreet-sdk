@@ -88,6 +88,18 @@ not at all after a failed read. An older source never sends the bit.
 - A list read while the socket is still down clears the flag until the socket
   reopens.
 
+A working order the SDK can't read, on a venue that says so (OKX, Phemex), stales only its own
+symbol (TEAL-992). `loaded.ordersStale` is still set, exactly as for a gap, and
+the store's `ordersStaleSymbols`, beside `loaded` (section 42 `ORDERS_STALE_SYMBOLS`, sent after STATUS) names the only
+symbols it is about. Absent beside a set flag means the whole account: a gap, a failed read, an
+unreadable order on no known market, or an older source.
+
+- Every other symbol's rows are current. A named symbol's rows prove nothing, neither that an
+  order rests nor that it is gone, so keep counting its known risk and place nothing on it.
+- A reader that knows only `ordersStale` keeps pausing the whole account, which is safe.
+- A venue narrows with `Cx::hold_order_coverage_on` / `hold_order_coverage_only_on`; any
+  `hold_order_coverage` or socket gap widens it to the account again.
+
 `loaded.positionsStale` (STATUS loaded bit 7, TEAL-1099) says the same of positions: the
 Private socket closed or reopened, and the account's positions have not been listed since.
 The last rows stay visible, and `positionsComplete` keeps what the last list proved, so
@@ -329,6 +341,23 @@ that state changes together with `set_markets`, or the venue calls
 positions and balances are still read whole. So is the list of symbols whose price may be
 old (`Venue::stale_tickers`, TEAL-943): a price grows old without a write, so an unchanged
 row is never proof of a fresh one. `cargo run --release -p safe-cex-algos --example projection_profile` times it.
+
+## Order book sizes (TEAL-1400)
+
+A book level's `amount`, live or from `fetchOrderBook`, is the size the venue sent. It is in contracts
+wherever `Market.contractSize` is not 1, on linear and inverse markets alike, in dollars on Bybit inverse, which
+has no contract size, and in coins elsewhere and on Spot. An adapter must not multiply it by the contract size or
+the lot step. The frame carries that size alone. The TypeScript frame reader (`packages/safe-cex/src/store/bookFrames.ts`)
+adds the coin size as `amountBase` and the quote-currency size as `amountQuote` to every level; read those instead of
+converting `amount` again. A Rust reader that wants coins multiplies by `contractSize`, and on an inverse market also
+divides by the price. OKX, MEXC, Bitrue and Kraken futures used to scale first, so readers scaled twice. Tickers, candles, fills
+and positions keep their own units.
+
+The `amount` you place or change an order with uses that same unit. The `amount` of an order you read back is in
+coins on OKX, MEXC, KuCoin futures, BloFin and Coinbase US futures. That a Rust reader still converts a book itself is
+a gap to close, not an exception to copy. No contract count may reach a person or a script,
+though some still do: see "RULE — sizes are coins or dollars, never contracts" in `packages/safe-cex/CLAUDE.md` for the rule and what
+every new venue must prove.
 
 ## Ticker reference seen-times across table replacement
 
@@ -912,3 +941,10 @@ scrubs native error text without mutating engine errors or live signing/transpor
 Browser error text continues through the caller's TypeScript diagnostic redactor;
 the native text inspector is not linked into WASM.
 The hosted server reports panic locations without forwarding panic payloads.
+
+## Why an account check ran out of time
+
+`validateAccount` adds the last reason the venue or the connection gave to its timeout message,
+scrubbed and then cut to 200 characters (`shownReason`): keep the reason short and free of account data.
+`startup::Backoff` reports each scheduled retry as `request.failed` with `retryScheduled`, and
+`PublicRetries` adds the failure as `reason`. A host must not let that retry line replace a venue's own reason.

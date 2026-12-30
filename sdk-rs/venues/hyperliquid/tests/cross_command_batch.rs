@@ -7,7 +7,7 @@ use safe_cex_engine::{Action, Command, CommandId, Engine, Event, HttpRequest, No
 use safe_cex_venue_hyperliquid::Hyperliquid;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use support::{prepared_now, ready};
+use support::{prepared_now, ready, ready_custom};
 
 /// One signed round trip in the simulation, above the 334 ms pacing gap.
 const ROUND_TRIP_MS: f64 = 400.;
@@ -86,19 +86,30 @@ fn burst(
     commands: Vec<Vec<PlaceOrderOpts>>,
     mut answer: impl FnMut(usize, &Value) -> Option<String>,
 ) -> Trace {
-    let (mut engine, _) = ready("disabled");
+    let (engine, _) = ready("disabled");
+    let answer = |index, action: &Value| answer(index, action).map(|body| (200, body));
+    burst_on(engine, commands, |_| None, answer)
+}
+
+/// `burst` on this engine, where a command may have its own wait and an answer its own status.
+fn burst_on(
+    mut engine: Engine<Hyperliquid>,
+    commands: Vec<Vec<PlaceOrderOpts>>,
+    wait: impl Fn(usize) -> Option<u32>,
+    mut answer: impl FnMut(usize, &Value) -> Option<(u16, String)>,
+) -> Trace {
     let count = commands.len();
     let start = 2000.;
     let mut trace = Trace::default();
     let mut inflight: Vec<(f64, HttpRequest, Value)> = Vec::new();
     for (index, orders) in commands.into_iter().enumerate() {
-        engine.handle(
-            start + index as f64,
-            Event::Command(Command::PlaceOrders {
-                command: FIRST + index as CommandId,
-                orders,
-            }),
-        );
+        let command = Command::PlaceOrders {
+            command: FIRST + index as CommandId,
+            orders,
+        };
+        engine
+            .handle_command(start + index as f64, command, wait(index))
+            .unwrap();
         collect(&mut engine, &mut trace, &mut inflight);
     }
     while trace.terminals.len() < count {
@@ -115,12 +126,12 @@ fn burst(
             .position(|(_, written)| *written == action)
             .expect("written");
         match answer(index, &action) {
-            Some(body) => engine.handle(
+            Some((status, body)) => engine.handle(
                 due,
                 Event::HttpResponse {
                     request: request.id,
                     response: Response {
-                        status: 200,
+                        status,
                         headers: "",
                         body: &body,
                     },
@@ -459,4 +470,311 @@ fn a_multi_order_command_keeps_all_its_rows_together() {
     assert_eq!(error["partial"]["orderIds"], json!(["201", "203"]));
     assert_eq!(error["elements"].as_array().unwrap().len(), 3);
     assert_eq!(trace.done(FIRST + 2), ["204"]);
+}
+
+fn order(value: Value) -> Vec<PlaceOrderOpts> {
+    vec![serde_json::from_value(value).expect("fixture order")]
+}
+
+/// A reduce-only stop of its own size, each at another price.
+fn stop(symbol: &str, index: usize) -> Vec<PlaceOrderOpts> {
+    order(json!({
+        "symbol": symbol, "type": "stop_market", "side": "sell", "amount": 1,
+        "price": 40. + index as f64 / 10., "reduceOnly": true,
+        "clientOrderId": format!("0x{:032x}", index + 1)
+    }))
+}
+
+fn stops(count: usize) -> Vec<Vec<PlaceOrderOpts>> {
+    (0..count).map(|index| stop("BTC-PERP", index)).collect()
+}
+
+/// Fifty stops of one coin took a write each, 334 ms or more apart: 16 s to the last one.
+/// The first still leaves at once, and none waits for another to fill up an action.
+#[test]
+fn waiting_stops_of_one_coin_share_an_action() {
+    let trace = burst(stops(50), rest_all);
+    assert_eq!(trace.sizes(), [1, 40, 9]);
+    assert_eq!(trace.writes[0].0, 2000.);
+    assert!(trace.writes[2].0 - 2000. <= 2. * ROUND_TRIP_MS + 50.);
+    let mut sent = 0;
+    for (index, (_, action)) in trace.writes.iter().enumerate() {
+        assert_eq!(action["grouping"], "na");
+        for (row, wire) in action["orders"].as_array().unwrap().iter().enumerate() {
+            let command = FIRST + sent as CommandId;
+            sent += 1;
+            assert_eq!(wire["c"], format!("0x{sent:032x}"), "in the order asked");
+            assert_eq!(wire["r"], true);
+            assert_eq!(wire["t"]["trigger"]["tpsl"], "sl");
+            assert_eq!(trace.done(command), [(100 * (index + 1) + row).to_string()]);
+        }
+    }
+    assert_eq!(sent, 50);
+}
+
+#[test]
+fn one_refused_stop_fails_only_its_own_command() {
+    let trace = burst(stops(4), |index, action| {
+        if index == 0 {
+            return rest_all(index, action);
+        }
+        statuses(vec![
+            json!({"resting":{"oid":201}}),
+            json!({"error":"Order has invalid price. asset=0"}),
+            json!({"resting":{"oid":203}}),
+        ])
+    });
+    assert_eq!(trace.sizes(), [1, 3], "no stop is sent again");
+    assert_eq!(trace.done(FIRST + 1), ["201"]);
+    assert_eq!(trace.done(FIRST + 3), ["203"]);
+    let error = trace.failed(FIRST + 2);
+    assert_eq!(error["outcome"], "rejected");
+    assert_eq!(error["elements"].as_array().expect("own row").len(), 1);
+}
+
+/// No answer, one answer for all, or an answer without an order ID: each stop it says nothing
+/// about is unknown under its own client ID, and none is sent again.
+#[test]
+fn stops_without_an_answer_of_their_own_are_unknown_and_never_resent() {
+    for rows in [
+        None,
+        Some(vec![json!({"error":"Order has invalid price. asset=0"})]),
+        Some(vec![json!("waitingForTrigger"); 3]),
+    ] {
+        let trace = burst(stops(4), |index, action| match index {
+            0 => rest_all(index, action),
+            _ => rows.clone().and_then(statuses),
+        });
+        assert_eq!(trace.sizes(), [1, 3], "{rows:?}");
+        for index in 1..4 {
+            let command = FIRST + index;
+            assert_eq!(trace.failed(command)["outcome"], "unknown", "{rows:?}");
+            assert_eq!(trace.receipts[&command], [format!("0x{:032x}", index + 1)]);
+        }
+    }
+}
+
+/// Stops of several coins share one action. Everything else stays out of it, as before.
+#[test]
+fn only_reduce_only_stops_of_their_own_size_share_with_a_stop() {
+    let other = |kind: &str, amount: f64, reduces: bool| {
+        order(json!({
+            "symbol": "BTC-PERP", "type": kind, "side": "sell", "amount": amount,
+            "price": if kind == "take_profit_market" { 130. } else { 45. }, "reduceOnly": reduces
+        }))
+    };
+    let shapes = |between: Vec<PlaceOrderOpts>| {
+        let commands = vec![
+            stop("BTC-PERP", 0),
+            stop("BTC-PERP", 1),
+            stop("ETH-PERP", 2),
+            between,
+            stop("BTC-PERP", 3),
+            stop("BTC-PERP", 4),
+        ];
+        let trace = burst(commands, rest_all);
+        assert!(trace.writes.iter().all(|(_, action)| {
+            let rows = action["orders"].as_array().unwrap();
+            let stop = |row: &Value| row["t"]["trigger"]["tpsl"] == "sl" && row["r"] == true;
+            rows.len() == 1 || rows.iter().all(stop)
+        }));
+        trace.sizes()
+    };
+    assert_eq!(shapes(stop("ETH-PERP", 9)), [1, 5]);
+    for alone in [
+        other("stop_market", 0., true),
+        other("stop_market", 1., false),
+        other("take_profit_market", 1., true),
+        vec![tap(0)],
+    ] {
+        assert_eq!(shapes(alone.clone()), [1, 2, 1, 2], "{alone:?}");
+    }
+    // Stops already leave before another coin's order, so they share past it too.
+    let mut commands = stops(5);
+    commands.insert(1, vec![tap(1)]);
+    let trace = burst(commands, rest_all);
+    assert_eq!(trace.sizes(), [1, 4, 1]);
+    assert_eq!(trace.done(FIRST + 1), ["300"]);
+    assert_eq!(trace.done(FIRST + 5), ["203"]);
+}
+
+#[test]
+fn the_stops_of_one_command_share_an_action() {
+    let trace = burst(vec![stops(3).concat()], rest_all);
+    assert_eq!(trace.sizes(), [3]);
+    assert_eq!(trace.done(FIRST), ["100", "101", "102"]);
+}
+
+/// Hyperliquid takes a size of 0 as the whole position, so a size that rounds to it never leaves,
+/// marked as closing or not, alone or among others.
+#[test]
+fn a_stop_whose_size_rounds_to_nothing_is_refused() {
+    for kind in ["stop_market", "take_profit_market"] {
+        for close in [false, true] {
+            let mut tiny = stop("BTC-PERP", 1);
+            tiny[0] = order(json!({
+                "symbol": "BTC-PERP", "type": kind, "side": "sell", "amount": 0.000004,
+                "price": if kind == "stop_market" { 45 } else { 130 },
+                "reduceOnly": true, "close": close
+            }))
+            .remove(0);
+            let alone = burst(vec![tiny.clone()], rest_all);
+            let queued = burst(
+                vec![stop("BTC-PERP", 0), tiny.clone(), stop("BTC-PERP", 2)],
+                rest_all,
+            );
+            let mixed = [tiny, stop("BTC-PERP", 3)].concat();
+            let together = burst(vec![mixed], rest_all);
+            assert!(alone.writes.is_empty() && together.writes.is_empty());
+            assert_eq!(queued.sizes(), [1, 1]);
+            for error in [
+                alone.failed(FIRST),
+                queued.failed(FIRST + 1),
+                together.failed(FIRST),
+            ] {
+                assert_eq!(error["outcome"], "notSent", "{kind} {close}");
+                assert!(
+                    error["message"].as_str().unwrap().contains("smallest"),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+/// A refused request refuses every stop in it: none is left unconfirmed.
+#[test]
+fn a_refused_request_refuses_each_stop_in_it() {
+    let err = json!({"status":"err","response":"User or API Wallet does not exist."});
+    for refusal in [
+        (422, "Failed to deserialize the JSON body".to_owned()),
+        (200, err.to_string()),
+    ] {
+        let (engine, _) = ready("disabled");
+        let trace = burst_on(
+            engine,
+            stops(4),
+            |_| None,
+            |index, action| match index {
+                0 => rest_all(index, action).map(|body| (200, body)),
+                _ => Some(refusal.clone()),
+            },
+        );
+        assert_eq!(trace.sizes(), [1, 3]);
+        for command in FIRST + 1..FIRST + 4 {
+            assert_eq!(trace.failed(command)["outcome"], "rejected", "{refusal:?}");
+        }
+    }
+}
+
+#[test]
+fn a_wrong_number_of_answers_leaves_every_stop_unknown() {
+    for rows in [2, 4] {
+        let trace = burst(stops(4), |index, action| match index {
+            0 => rest_all(index, action),
+            _ => statuses(
+                (0..rows)
+                    .map(|n| json!({"resting":{"oid":200 + n}}))
+                    .collect(),
+            ),
+        });
+        assert_eq!(trace.sizes(), [1, 3], "nothing is sent again");
+        for command in FIRST + 1..FIRST + 4 {
+            assert_eq!(
+                trace.failed(command)["outcome"],
+                "unknown",
+                "{rows} answers"
+            );
+        }
+    }
+}
+
+/// Each answer names its order. One in another's place proves nothing about any of them.
+#[test]
+fn an_answer_that_names_another_stop_leaves_every_stop_unknown() {
+    for swapped in [false, true] {
+        let trace = burst(stops(4), |index, action| {
+            let mut rows: Vec<Value> = (action["orders"].as_array().unwrap().iter())
+                .enumerate()
+                .map(|(row, wire)| {
+                    json!({"resting":{"oid":100 * (index + 1) + row,"cloid":wire["c"]}})
+                })
+                .collect();
+            if swapped && index == 1 {
+                rows.swap(0, 1);
+            }
+            statuses(rows)
+        });
+        assert_eq!(trace.sizes(), [1, 3]);
+        for command in FIRST + 1..FIRST + 4 {
+            if swapped {
+                assert_eq!(trace.failed(command)["outcome"], "unknown");
+            } else {
+                assert_eq!(trace.done(command).len(), 1);
+            }
+        }
+    }
+}
+
+/// The third stop's caller stops waiting before its turn: it is never sent, and the answers of
+/// the others stay their own.
+#[test]
+fn a_stop_dropped_before_sending_takes_no_ones_answer() {
+    let (engine, _) = ready("disabled");
+    let wait = |index| (index == 2).then_some(300);
+    let trace = burst_on(engine, stops(5), wait, |index, action| {
+        rest_all(index, action).map(|body| (200, body))
+    });
+    assert_eq!(trace.failed(FIRST + 2)["outcome"], "notSent");
+    let mut sent = 0;
+    for (write, (_, action)) in trace.writes.iter().enumerate() {
+        for (row, wire) in action["orders"].as_array().unwrap().iter().enumerate() {
+            let id = wire["c"].as_str().unwrap();
+            let index = u32::from_str_radix(&id[2..], 16).unwrap() - 1;
+            assert_eq!(
+                trace.done(FIRST + index),
+                [(100 * (write + 1) + row).to_string()]
+            );
+            sent += 1;
+        }
+    }
+    assert_eq!(sent, 4);
+}
+
+#[test]
+fn stops_without_a_client_id_of_the_callers_share_too() {
+    let bare = |index| {
+        let mut own = stop("BTC-PERP", index);
+        own[0].client_order_id = None;
+        own
+    };
+    let trace = burst((0..4).map(bare).collect(), rest_all);
+    assert_eq!(trace.sizes(), [1, 3]);
+    let ids: std::collections::BTreeSet<&str> = (trace.writes[1].1["orders"].as_array().unwrap())
+        .iter()
+        .map(|wire| wire["c"].as_str().expect("one is made for it"))
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(trace.done(FIRST + 3), ["202"]);
+}
+
+/// Without a confirmed approval an opening order carries the builder and a stop must not.
+#[test]
+fn stops_share_without_the_builder_while_its_approval_is_open() {
+    let (engine, _) = ready_custom("disabled", false, None, "0");
+    let commands = vec![
+        vec![tap(0)],
+        stop("BTC-PERP", 1),
+        stop("BTC-PERP", 2),
+        vec![tap(2)],
+    ];
+    let trace = burst_on(
+        engine,
+        commands,
+        |_| None,
+        |index, action| rest_all(index, action).map(|body| (200, body)),
+    );
+    assert_eq!(trace.sizes(), [1, 2, 1]);
+    let builder = |write: usize| trace.writes[write].1.get("builder").is_some();
+    assert_eq!([builder(0), builder(1), builder(2)], [true, false, true]);
 }

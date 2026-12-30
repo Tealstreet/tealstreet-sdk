@@ -1608,6 +1608,10 @@ These drift fast. Prefer:
    runtime contract. Never copy deleted exchange-tree test fixtures.
 7. Run `yarn test-ci` from `packages/safe-cex` — `exchangeMetadata.test.ts`
    has invariant checks that catch impossible flag combinations.
+8. Prove the sizes. The integration is not finished until tests against recorded exchange data show the order
+   book, positions, open orders, fills, 24h volume and order placing right in coins and in dollars, on a market where
+   a contract is not one coin and on an inverse market. Contracts must stay inside the adapter. See
+   `packages/safe-cex/CLAUDE.md` → "RULE — sizes are coins or dollars, never contracts".
 
 ## Reference
 

@@ -15,11 +15,13 @@ use crate::attached_legs::{is_waiting_entry_leg, is_working_opening_row};
 use crate::core::auto_stop::{auto_stop_add_floor, auto_stop_entry_bound, auto_stop_entry_prices};
 use crate::core::exposure::valid_price;
 use crate::currency::native_position_size;
+use crate::native_size_text::native_size_text;
 use crate::types::{
     AutoStopBlock, AutoStopBlockKind, AutoStopNoneReason, AutoStopOpening, AutoStopOpeningAt,
     AutoStopOpeningOptions, AutoStopOptions, AutoStopOrRefused, Book, BracketEntry, Candidate,
-    CandidateHead, Decision, GateMode, HostFn, Leg, Literal, NotSentOutcome, Order, OrderHook,
-    OrderSide, OrderStatus, OrderType, Outcome, OwnsEntryBracket, OwnsStop, PositionSide, Refusal,
+    CandidateHead, Decision, GateMode, HostFn, Leg, Literal, Market, NotSentOutcome, Order,
+    OrderHook, OrderSide, OrderStatus, OrderType, Outcome, OwnsEntryBracket, OwnsStop,
+    PositionSide, Refusal,
 };
 use crate::venues::{AttachedStopHeld, attached_stop_held_by};
 use crate::{auto_stop_book, auto_stop_opening, enforce_opening_risk};
@@ -126,8 +128,8 @@ fn order_side_text(side: OrderSide) -> &'static str {
 
 /// TS: autoStopWorded. A core refusal that reads "this trade has no stop" says auto stop loss has
 /// not covered it yet (TEAL-615).
-pub fn auto_stop_worded(outcome: Outcome) -> Outcome {
-    match auto_stop_wording(&outcome) {
+pub fn auto_stop_worded(outcome: Outcome, market: &Market) -> Outcome {
+    match auto_stop_wording(&outcome, market) {
         None => outcome,
         Some(message) => worded_with(outcome, &message),
     }
@@ -146,7 +148,7 @@ fn worded_with(outcome: Outcome, message: &RuntimeMessage) -> Outcome {
 }
 
 /// The runtime message [`auto_stop_worded`] words `outcome` with, if it rewords it.
-pub fn auto_stop_wording(outcome: &Outcome) -> Option<RuntimeMessage> {
+pub fn auto_stop_wording(outcome: &Outcome, market: &Market) -> Option<RuntimeMessage> {
     let Outcome::NotSent(not_sent) = outcome else {
         return None;
     };
@@ -169,7 +171,7 @@ pub fn auto_stop_wording(outcome: &Outcome) -> Option<RuntimeMessage> {
                         format!(
                             "{} {} at {}",
                             order_side_text(entry.side),
-                            js_number_string(entry.native_size),
+                            native_size_text(entry.native_size, market),
                             js_number_string(entry.price)
                         )
                     })
@@ -763,7 +765,9 @@ fn decide_opening(
                 .then_some(percent)
             })
             .map(messages::auto_stop_distance_cap),
-        Outcome::NotSent(_) if auto_stop_loss => refused_wording(&decided, refused_floor),
+        Outcome::NotSent(_) if auto_stop_loss => {
+            refused_wording(&decided, refused_floor, &book.ctx.market)
+        }
         Outcome::NotSent(_) => None,
     };
     let outcome = match &worded {
@@ -841,8 +845,9 @@ fn smallest_fits_nearer(
 pub(crate) fn refused_wording(
     outcome: &Outcome,
     refused_floor: Option<f64>,
+    market: &Market,
 ) -> Option<RuntimeMessage> {
-    auto_stop_wording(outcome).or_else(|| match (outcome, refused_floor) {
+    auto_stop_wording(outcome, market).or_else(|| match (outcome, refused_floor) {
         (Outcome::NotSent(not_sent), Some(percent))
             if matches!(
                 &not_sent.decision,

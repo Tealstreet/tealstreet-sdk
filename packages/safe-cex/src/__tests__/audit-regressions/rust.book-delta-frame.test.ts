@@ -62,7 +62,9 @@ const initial = () =>
       { market: 1, bids: [49, 6, 6], asks: [51, 7, 7] },
     ],
   });
-const levels = (rows: number[][]) => rows.map(([price, amount, total]) => ({ price, amount, total }));
+/** These markets are linear with a contract size of 1, so the coin size is the amount. */
+const levels = (rows: number[][]) =>
+  rows.map(([price, amount, total]) => ({ price, amount, total, amountBase: amount, amountQuote: amount * price }));
 
 describe('Rust BOOK_DELTA reconstruction', () => {
   it('updates and deletes levels, inserts best prices, sorts and recomputes cumulative totals', () => {
@@ -381,7 +383,13 @@ describe('Rust BOOK_DELTA reconstruction', () => {
       let total = 0;
       return [...map]
         .sort(([a], [b]) => (descending ? b - a : a - b))
-        .map(([price, amount]) => ({ price, amount, total: (total += amount) }));
+        .map(([price, amount]) => ({
+          price,
+          amount,
+          total: (total += amount),
+          amountBase: amount,
+          amountQuote: amount * price,
+        }));
     };
     let seed = 7;
     const random = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
