@@ -2201,6 +2201,8 @@ impl BitunixFutures {
             // A caller ID names exactly one order: the parent, not its virtual legs.
             if !tpsl {
                 row.client_order_id = None;
+            } else if let Some(mark) = self.separate_mark(&raw) {
+                row.client_order_id = Some(mark);
             }
             row.time_in_force = if tpsl {
                 None

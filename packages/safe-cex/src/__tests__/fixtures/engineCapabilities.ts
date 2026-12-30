@@ -29,7 +29,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
   const noOrdersOrIncome = noHistory || is('apexomni', 'bitrue', 'kucoinspot');
   const record: EngineCapabilities = {
     refusesRestingEntryLegs: is('paradex', 'binancespot', 'krakenspot'),
-    attachedStopStartsWhenWhole: is('blofin', 'hyperliquid'),
+    attachedStopStartsWhenWhole: is('bitunix', 'blofin', 'hyperliquid'),
     linkedSellExits: is('okxspot', 'okxdemospot'),
     linksRestingExits: is('okxspot', 'okxdemospot'),
     reduceOnlyMarket: is(

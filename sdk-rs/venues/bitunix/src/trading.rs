@@ -22,6 +22,8 @@ use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePl
 use safe_cex_engine::{Command, Cx, ErrorKind, Method, Outcome, Response, VenueError, num};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+
+mod cover;
 const PLACE: &str = "/api/v1/futures/trade/place_order";
 const BATCH: &str = "/api/v1/futures/trade/batch_order";
 const TPSL: &str = "/api/v1/futures/tpsl/place_order";
@@ -205,6 +207,11 @@ enum Call {
     Mode {
         hedged: bool,
     },
+    /// A read for a filled part's separate stop (TEAL-1292).
+    Keep {
+        symbol: String,
+        read: cover::KeepRead,
+    },
 }
 struct Step {
     protection: Option<Box<PositionProtection>>,
@@ -220,6 +227,7 @@ impl Step {
             Call::ReconcileReplacement { .. }
                 | Call::ReconcilePositionProtection { .. }
                 | Call::ConfirmProtectionCancel { .. }
+                | Call::Keep { .. }
         )
     }
     /// What the trader is told when the read of a cancelled entry fails.
@@ -345,6 +353,8 @@ struct Live {
     settings_released: bool,
     /// An amend job: its fallback replacement is fenced as a placement.
     amend: bool,
+    /// A resting entry's filled part is being given its stop.
+    keep: Option<Box<cover::Keep>>,
 }
 #[derive(Default)]
 pub struct TradingState {
@@ -356,6 +366,7 @@ pub struct TradingState {
     held: HashMap<String, Option<u64>>,
     /// Jobs the engine sealed itself; their rows restore at the next callback.
     retired: Vec<Job>,
+    separate: cover::Separate,
 }
 impl TradingState {
     pub(crate) fn plan(&self, command: u32) -> Option<&Plan> {
@@ -647,6 +658,7 @@ impl BitunixFutures {
             Command::PlaceOrders { .. }
             | Command::CancelOrders { .. }
             | Command::CancelSymbolOrders { .. }
+            | Command::CoverFilledPart { .. }
             | Command::AmendOrder { .. } => None,
             Command::SetLeverage { symbol, .. } | Command::SetMarginType { symbol, .. } => {
                 Some(format!("symbol:{symbol}"))
@@ -677,6 +689,7 @@ impl BitunixFutures {
             Command::PlaceOrders { command, .. }
             | Command::CancelOrders { command, .. }
             | Command::CancelSymbolOrders { command, .. }
+            | Command::CoverFilledPart { command, .. }
             | Command::AmendOrder { command, .. }
             | Command::SetLeverage { command, .. }
             | Command::SetMarginType { command, .. }
@@ -699,6 +712,7 @@ impl BitunixFutures {
                 replacing: None,
                 settings_released: false,
                 amend: matches!(command, Command::AmendOrder { .. }),
+                keep: None,
             },
         );
         self.restore_retired(cx);
@@ -737,6 +751,7 @@ impl BitunixFutures {
                 }
                 return self.start_place(cx, command, orders, false);
             }
+            Command::CoverFilledPart { command, id } => return self.start_keep(cx, command, &id),
             Command::CancelOrders { ids, .. } => self.plan_cancel(cx, &ids),
             Command::CancelSymbolOrders { symbol, .. } => {
                 let ids: Vec<_> = cx
@@ -917,6 +932,9 @@ impl BitunixFutures {
                     ErrorKind::InvalidInput,
                 ),
             );
+        }
+        if live.keep.is_some() {
+            return self.keep_listed(cx, command);
         }
         let Some(p) = live.prepare.as_mut() else {
             return;
@@ -1837,6 +1855,11 @@ impl BitunixFutures {
         }
     }
     fn advance(&mut self, cx: &mut Cx<'_, Pending>, command: u32) {
+        if (self.trading.live.get(&command)).is_some_and(|live| live.job.steps.is_empty())
+            && let Err(error) = self.keep_next(cx, command)
+        {
+            return self.end(cx, command, error);
+        }
         let Some(live) = self.trading.live.get_mut(&command) else {
             return;
         };
@@ -1967,7 +1990,7 @@ impl BitunixFutures {
                 (Method::Get, Params::default().str("orderId", parent), None)
             }
             // Both the history and the pending list are read by symbol.
-            Call::ConfirmProtectionCancel { symbol, .. } => (
+            Call::ConfirmProtectionCancel { symbol, .. } | Call::Keep { symbol, .. } => (
                 Method::Get,
                 Params::default().str("symbol", symbol).str("limit", "100"),
                 None,
@@ -2156,9 +2179,12 @@ impl BitunixFutures {
             error.message = unknown_failure_text(&error.message);
             error.presents = true;
         }
-        let Some(live) = self.take_live(command) else {
+        let Some(mut live) = self.take_live(command) else {
             return;
         };
+        if let Some(keep) = &mut live.keep {
+            error = keep.failed(error, cx.store, &mut self.trading.separate);
+        }
         Self::cleanup(cx, &live.job);
         self.reread_held(cx);
         if let Some(report) = &live.job.cancel_report {
@@ -2205,7 +2231,12 @@ impl BitunixFutures {
                 if let Some((slot, context)) = &live.current {
                     let _ = cx.finish_plan_call(plan, slot, context);
                 }
-                if cx.done_plan(plan, result).is_err() {
+                let done = match live.keep {
+                    // Its reads may find nothing to place.
+                    Some(_) => cx.done_unwritten_plan(plan, result),
+                    None => cx.done_plan(plan, result),
+                };
+                if done.is_err() {
                     let error = VenueError::new("Bitunix job ended without its call");
                     let failed = cx.fail_plan(plan, error);
                     debug_assert!(failed.is_ok(), "Plan terminal stranded");
@@ -2441,6 +2472,9 @@ impl BitunixFutures {
         if matches!(request.step.call, Call::ConfirmProtectionCancel { .. }) {
             return self.protection_cancel_answer(cx, request, response);
         }
+        if matches!(request.step.call, Call::Keep { .. }) {
+            return self.keep_answer(cx, request, response);
+        }
         if request.step.read() {
             return self.replacement_answer(cx, request, response);
         }
@@ -2604,7 +2638,8 @@ impl BitunixFutures {
             }
             Call::ReconcileReplacement { .. }
             | Call::ReconcilePositionProtection { .. }
-            | Call::ConfirmProtectionCancel { .. } => unreachable!("a Read call"),
+            | Call::ConfirmProtectionCancel { .. }
+            | Call::Keep { .. } => unreachable!("a Read call"),
         };
         // Settings writes record their acceptance here; order writes did above.
         if accepted.is_ok()
@@ -4397,7 +4432,9 @@ fn serial(step: &Step) -> SerialCall {
         },
         timeout_ms: if matches!(
             step.call,
-            Call::ReconcilePositionProtection { .. } | Call::ConfirmProtectionCancel { .. }
+            Call::ReconcilePositionProtection { .. }
+                | Call::ConfirmProtectionCancel { .. }
+                | Call::Keep { .. }
         ) {
             5_000
         } else {

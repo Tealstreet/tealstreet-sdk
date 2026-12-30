@@ -659,6 +659,8 @@ impl Venue for BitunixFutures {
             position_history: safe_cex_engine::PositionHistory::Bitunix,
             closed_position_format: safe_cex_engine::ClosedPositionFormat::Bitunix,
             fresh_positions: true,
+            // Live 2026-12-24: no stop is listed for the filled part until the entry has ended.
+            attached_stop_starts_when_whole: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
