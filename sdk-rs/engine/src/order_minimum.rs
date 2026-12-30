@@ -864,6 +864,7 @@ mod tests {
                 &store,
                 &rows,
                 |market, _| OrderMinimum::in_contracts(market),
+                false,
                 Some("OKX"),
             )
         };
@@ -955,7 +956,6 @@ mod tests {
             symbol,
             Some(amount),
             |market, _| OrderMinimum::of_market(market),
-            false,
             Some("Bybit"),
         )
     }

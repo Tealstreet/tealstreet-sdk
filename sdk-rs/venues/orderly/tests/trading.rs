@@ -1390,15 +1390,15 @@ fn whole_position_stop_without_a_position_uses_the_selected_margin_mode() {
 
 #[test]
 fn other_sizes_keep_the_amount_check_before_writes() {
-    const MINIMUM: &str = "Orderly amount must meet the market minimum";
+    const ZERO: &str = "Order size 0 for BTCUSDC is not a valid size.";
     for (order, expected) in [
         (
             r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0,"price":50000}"#,
-            MINIMUM,
+            ZERO,
         ),
         (
             r#"{"symbol":"BTCUSDC","type":"market","side":"sell","amount":0,"reduceOnly":true}"#,
-            MINIMUM,
+            ZERO,
         ),
         (
             r#"{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":-1,"price":48000}"#,
@@ -1410,7 +1410,7 @@ fn other_sizes_keep_the_amount_check_before_writes() {
         ),
         (
             r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0,"price":50000,"stopLoss":48000}"#,
-            MINIMUM,
+            ZERO,
         ),
     ] {
         let (mut e, _) = ready();

@@ -218,9 +218,10 @@ A request Hyperliquid cannot read (HTTP 422) is refused whole, and so is every r
 A row's answer names its client ID. When one names another order than the one sent in its place,
 nothing says which answer belongs to which order, so every row is Unknown (`answers_match`).
 
-**A stop or take profit whose size rounds to 0 is refused** (`small_stop::no_size`), when the command
-arrives and again as its row is built. Hyperliquid takes a size of 0 as the whole position. Only an
-order that asks for no size at all is sent that way.
+**An order whose size rounds to 0 is refused** by the engine when the command arrives, with its attached
+legs and its batch (`order_minimum::placement_refusal`). A stop or take profit is checked once more as its
+row is built (`small_stop::no_size`), which also covers the stops the SDK makes itself. Hyperliquid takes a
+size of 0 as the whole position. Only a stop that asks for no size at all is sent that way.
 
 ## Order stream protection evidence
 

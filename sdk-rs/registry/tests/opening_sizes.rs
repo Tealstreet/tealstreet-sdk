@@ -218,7 +218,7 @@ impl Visit for Nothing<'_> {
                         .step;
                     tiny.amount = step * 0.3;
                     // Attached legs must not take over a size of which nothing is left. On an order
-                    // that only reduces they are refused in their own words.
+                    // that only reduces, or where a market has none, they are refused in their own words.
                     if matches!(kind, "limit" | "market") {
                         let mut legs = tiny.clone();
                         (legs.stop_loss, legs.take_profit) = (Some(110.0), Some(90.0));
@@ -227,7 +227,8 @@ impl Visit for Nothing<'_> {
                         let place = Command::PlaceOrders { command, orders };
                         let reason = refused_unsent(&mut engine, place, &of);
                         let size = reason.starts_with("Order size ");
-                        assert!(close || reduce_only || size, "{of}: {reason}");
+                        let untied = reason.contains("attach a stop-loss or take-profit");
+                        assert!(close || reduce_only || untied || size, "{of}: {reason}");
                     }
                     let mut whole = tiny.clone();
                     whole.amount = step * 1000.0;
