@@ -83,7 +83,7 @@ pub const PART_LOOK_MS: f64 = 1_000.0;
 /// TS: GATHER_LOOK_MS. How soon a stop kept for an add in flight is looked at again (TEAL-1205).
 const GATHER_LOOK_MS: f64 = 1_000.0;
 /// TS: UNSEEN_STOP_READ_MS.
-const UNSEEN_STOP_READ_MS: f64 = 30_000.0;
+pub(super) const UNSEEN_STOP_READ_MS: f64 = 30_000.0;
 /// TS: MOVE_DEADLINE_MS. How long an accepted move may take to show before the side is past its max loss.
 pub const MOVE_DEADLINE_MS: f64 = 15_000.0;
 /// TS: MAX_UNSEEN_REPLACEMENTS. One old stop's replacements unseen at once, each for another price or size.
@@ -7526,6 +7526,10 @@ impl SidePass {
                 || ctx.maintainer.is_replacing(&k)
                 || ctx.maintainer.stop_awaiting_frame.contains_key(&k))
         {
+            // no update may come to wake the side, as for a growth part
+            if ctx.maintainer.stop_awaiting_frame.contains_key(&k) {
+                ctx.maintainer.recheck_after(&k, PART_LOOK_MS);
+            }
             return self.done(ctx);
         }
         let Some(kept) = kept.filter(|_| !is_part_too_small) else {
