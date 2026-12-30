@@ -383,7 +383,8 @@
       }
     },
     "method": "delegatedAlgo",
-    "fingerprint": "b12481f66b1a1abbd68f212f81a14645dea9b4f53244e07b5aec163abf6a6fcc"
+    "fingerprint": "b12481f66b1a1abbd68f212f81a14645dea9b4f53244e07b5aec163abf6a6fcc",
+    "refused": true
   },
   {
     "action": {
