@@ -819,7 +819,7 @@ describe('acknowledged program dispatch', () => {
       if (mode === 'off') f.host.openingOrderPolicy = () => undefined;
       const orders = [limit(2.09), close(), flip()];
       const pending = f.adapter.placeOrders(orders, 'main');
-      expect(JSON.stringify(f.sent)).toBe(JSON.stringify([[limit(2.1), close(), flip()]]));
+      expect(JSON.stringify(f.sent)).toBe(JSON.stringify([[limit(2), close(), flip()]]));
       expect(f.placeOrders).toHaveBeenCalledOnce();
       expect(f.placeOrder).not.toHaveBeenCalled();
       expect(JSON.stringify(await pending)).toBe('{"orderIds":["venue-1"]}');

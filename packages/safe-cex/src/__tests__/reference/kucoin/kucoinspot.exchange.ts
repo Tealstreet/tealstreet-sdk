@@ -38,6 +38,7 @@ import { omitUndefined } from '../../../utils/omitUndefined';
 import { adjust } from '../../../utils/safe-math';
 import { uuid } from '../../../utils/uuid';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize } from '../orderSizes';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs } from '../stopEntryLegs';
 import { createKucoinSpotAPI } from './kucoinspot.api';
 import {
@@ -468,7 +469,7 @@ export class KucoinSpotExchange extends BaseExchange {
     const market = this.store.marketsBySymbol[opts.symbol];
     if (!market) throw new Error(`Market ${opts.symbol} not found`);
 
-    const amount = adjust(opts.amount, market.precision.amount);
+    const amount = orderSize(opts, market.precision.amount);
     const price = opts.price && opts.type === OrderType.Limit ? adjust(opts.price, market.precision.price) : undefined;
 
     const timeInForce =

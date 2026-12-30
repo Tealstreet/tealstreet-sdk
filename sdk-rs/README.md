@@ -843,6 +843,32 @@ Only a venue that refuses with `notSent` before anything went out may turn it on
 that way is tried again order by order. Binance, BingX, Bitget, BloFin, Bybit, Derive, Hyperliquid
 and OKX have it.
 
+## Opening orders are never larger than entered (TEAL-1400)
+
+Before any venue sees it, the engine rounds the size of every order that can open or grow a position DOWN to the
+step in `Venue::order_minimum`, for a placement and for an amend's new size (`order_minimum::round_openings_down`,
+`round_amend_down`). Under one step, or under the minimum after rounding, it is refused with the minimum-size message.
+
+- **What keeps its size:** `reduceOnly`, `close`, stop-loss, take-profit and trailing orders, a linked pair of exits,
+  and size 0. Rounding one of those down could leave part of a position open or unprotected.
+- **A size on a step goes on bit for bit**, float noise included (`num::on_step`, relative 1e-12, the same as the TS
+  `roundToNearestMultipleDown`). So a full close sent as a plain order keeps the exact count.
+- **An amend of an order the store has not seen** may be of a stop, so its size is left alone. A price-only amend
+  sends no size.
+- **Lots:** `num::split_lots` splits an order above the venue's maximum. The lots add up to exactly the order, for
+  closing orders too: steps that do not divide evenly go one each to the first lots, and a remainder below the
+  minimum is spread over them. The legacy TypeScript allocation it replaces could send more or less than the order.
+- **Telling the user:** the answer to a placement or an amend carries every size that was cut, as a non-enumerable
+  `roundedSizes` on its order IDs: `{ index, symbol, entered, rounded }`. Read it with `roundedSizesOf(answer)`
+  (safe-cex); an order not listed went out as entered. It crosses the worker and the exchange server beside
+  `completeness`. It comes from the engine event `order.size_rounded`, which passes every log level. DELEGATED receipts
+  do not carry it. A form can know the size beforehand from `sendableOrderSize` (`script-api-core`); a caller that
+  already rounded gets no entry, because nothing was cut.
+- **Opt-out:** `Venue::rounds_openings_down` is off for Bitrue only, whose step is in coins while its orders go out
+  in contracts and whose order units were never measured live (TEAL-1113). Its lots keep the legacy allocation.
+
+A new venue must state its step in the order's own unit in `order_minimum` and split through `split_lots`.
+
 ## Stop sizes that round to zero (TEAL-1165)
 
 Many venues read a stop or take profit of size 0 as the whole position. The engine

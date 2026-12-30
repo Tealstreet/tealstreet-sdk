@@ -2589,23 +2589,13 @@ impl BitgetFutures {
             if max <= 0.0 {
                 return Err("Bitget maximum size is smaller than one lot".into());
             }
-            let max = if cap.is_finite() { cap } else { max };
-            let count = (total / max).ceil() as usize;
-            if o.client_order_id.is_some() && count > 1 {
+            let sizes =
+                num::split_lots(total, max, m.limits.amount.min, m.precision.amount, 10_000)
+                    .ok_or("Bitget order exceeds the split bound")?;
+            if o.client_order_id.is_some() && sizes.len() > 1 {
                 return Err("Bitget caller clientOrderId would split across native orders".into());
             }
-            if count > 10_000 {
-                return Err("Bitget order exceeds the split bound".into());
-            }
-            // TS: packages/safe-cex/src/__tests__/reference/bitget/bitget.exchange.ts:2059-2073,2127-2141.
-            // Both routes repeat the rounded equal lot, then append its rounded remainder.
-            let rest = if total > max {
-                num::adjust(total % max, m.precision.amount)
-            } else {
-                0.0
-            };
-            let size = num::adjust((total - rest) / count as f64, m.precision.amount);
-            for size in std::iter::repeat_n(size, count).chain((rest != 0.0).then_some(rest)) {
+            for size in sizes {
                 let payload = self.normal_payload(cx, o, size)?;
                 if self.account.uta {
                     calls.push(Planned {

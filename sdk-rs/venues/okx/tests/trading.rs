@@ -94,7 +94,7 @@ fn caller_id_and_contract_amount_are_sent_verbatim_after_lot_adjustment() {
     let request = a.iter().find(|a| matches!(a, Action::Http(_))).unwrap();
     let Action::Http(r) = request else { panic!() };
     let body = r.body.as_deref().unwrap();
-    assert!(body.contains("\"sz\":\"2.35\""));
+    assert!(body.contains("\"sz\":\"2.34\""));
     assert!(body.contains("\"clOrdId\":\"Caller123\""));
     assert!(body.contains("\"px\":\"38000\""));
     assert!(r.headers.iter().any(|(k, _)| *k == "OK-ACCESS-SIGN"));
@@ -345,7 +345,7 @@ fn rounded_caller_amount_cannot_split_and_rejects_whole_batch() {
         vec![
             order(r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":0.1}"#),
             order(
-                r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":0.26,"clientOrderId":"MustNotSplit"}"#,
+                r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":0.3,"clientOrderId":"MustNotSplit"}"#,
             ),
         ],
     );

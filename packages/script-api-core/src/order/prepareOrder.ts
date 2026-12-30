@@ -11,7 +11,7 @@ import {
   isStopLikeOrderType,
   roundMarketOrderSize,
   roundOrderPrice,
-  roundOrderSize,
+  sendableOrderSize,
   venueAutoDownsizesReduceOrders,
   venueReduceOrdersLockPositionSize,
   venueSupportsInfinityStops,
@@ -74,7 +74,7 @@ export const prepareOrder = <T extends { symbol: string; type: OrderType; amount
   const isReduceOnlyMarket = reduceOnly && opts.type === OrderType.Market;
   const amount = isReduceOnlyMarket
     ? roundMarketOrderSize(opts.amount, market, { reduceOnly: true, exchangeName })
-    : roundOrderSize(opts.amount, market, exchangeName);
+    : sendableOrderSize(opts.amount, opts, market, exchangeName);
 
   // A stop-like order with size 0 is a Full ("infinity") TP/SL covering the
   // whole position. A bare `amount <= 0` guard silently breaks it.

@@ -5899,6 +5899,12 @@ pub trait Venue {
         crate::order_minimum::OrderMinimum::of_market(market)
     }
 
+    /// Whether the engine rounds opening orders down to [`Self::order_minimum`]'s step
+    /// (TEAL-1400). Off only where that step is not known to be in the order's own unit.
+    fn rounds_openings_down(&self) -> bool {
+        true
+    }
+
     /// What this venue answers beyond the common commands; the engine gates
     /// option and symbol-routed commands from it.
     fn capabilities(&self) -> Capabilities {
@@ -8679,6 +8685,41 @@ impl<V: Venue> Engine<V> {
                     cx.refuse_before_entry(command, crate::order_minimum::refused(reason));
                     return;
                 }
+                // TEAL-1400: after the refusals, which name the size as entered.
+                if self.venue.rounds_openings_down() {
+                    let rounded = match &mut command {
+                        Command::PlaceOrders { orders, .. } => {
+                            crate::order_minimum::round_openings_down(cx.store, orders, minimum)
+                        }
+                        Command::AmendOrder { id, amount, .. } => {
+                            crate::order_minimum::round_amend_down(cx.store, id, amount, minimum)
+                                .into_iter()
+                                .collect()
+                        }
+                        #[cfg(feature = "command-kucoinspot")]
+                        Command::AmendOrderWithSymbol { id, amount, .. } => {
+                            crate::order_minimum::round_amend_down(cx.store, id, amount, minimum)
+                                .into_iter()
+                                .collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    let id = command.completion_id();
+                    for size in rounded {
+                        cx.event(
+                            Level::Info,
+                            log_code::ORDER_SIZE_ROUNDED,
+                            size.to_string(),
+                            vec![
+                                ("command", id.unwrap_or_default().into()),
+                                ("index", (size.index as u32).into()),
+                                ("symbol", size.symbol.into()),
+                                ("entered", size.entered.into()),
+                                ("rounded", size.rounded.into()),
+                            ],
+                        );
+                    }
+                }
                 #[cfg(feature = "order-locks")]
                 let guarded = self.venue.guard_order_mutations()
                     || self.venue.guards_order_mutation(cx.store, &command);
@@ -10983,8 +11024,12 @@ fn push_event(
     if event.code != log_code::AUTH_REJECTED {
         health.count(event.code);
     }
-    // History coverage is part of the result contract, even when Warn logs are hidden.
-    if event.level < min_level && event.code != log_code::HISTORY_INCOMPLETE {
+    // Both are part of a command's result contract, even when logs at their level are hidden.
+    let is_result = matches!(
+        event.code,
+        log_code::HISTORY_INCOMPLETE | log_code::ORDER_SIZE_ROUNDED
+    );
+    if event.level < min_level && !is_result {
         return;
     }
     event.message = crate::log::cap(event.message);

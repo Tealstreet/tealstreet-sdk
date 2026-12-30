@@ -109,16 +109,15 @@ fn legacy_split_preserves_attachments_and_distinct_ids() {
         }
         place(&mut h, json!([intent]));
         let rows = accept_batch(&mut h, 100);
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 11 of requested 12); kept for exact TS parity per Sam's decision
-        // TS:2199-2220 rounds each of three lots to 3, then appends remainder 2.
-        assert_eq!(rows.len(), 4);
+        // Three lots; a remainder of 2 is below the minimum of 4, so it joins them.
+        assert_eq!(rows.len(), 3);
         let allocated = rows
             .iter()
             .map(|row| row["size"].as_str().unwrap().parse::<u64>().unwrap())
             .sum::<u64>();
-        assert_eq!(allocated, 11);
+        assert_eq!(allocated, 12);
         let mut ids = std::collections::HashSet::new();
-        for (row, size) in rows.into_iter().zip(["3", "3", "3", "2"]) {
+        for (row, size) in rows.into_iter().zip(["4", "4", "4"]) {
             assert_eq!(row["size"], size);
             assert!(row.get("attachAlgoOrders").is_none(), "{row}");
             if reduce {
@@ -518,12 +517,11 @@ fn an_order_below_the_minimum_is_refused_but_a_split_tail_is_left_to_the_venue()
     let mut h = harness(4.0, 5.0, 1.0);
     place(&mut h, json!([order(3.0)]));
     refused_below_minimum(&h);
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 10 of requested 11); kept for exact TS parity per Sam's decision
     let mut h = harness(4.0, 5.0, 1.0);
     place(&mut h, json!([order(11.0)]));
     let rows = accept_batch(&mut h, 100);
     let sizes: Vec<_> = rows.iter().map(|row| row["size"].clone()).collect();
-    assert_eq!(sizes, vec![json!("3"), json!("3"), json!("3"), json!("1")]);
+    assert_eq!(sizes, vec![json!("4"), json!("4"), json!("3")]);
     assert_eq!(h.requests.len(), 1);
     assert!(h.failures.is_empty());
 }

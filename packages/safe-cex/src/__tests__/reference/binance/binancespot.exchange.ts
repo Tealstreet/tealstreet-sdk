@@ -7,7 +7,6 @@ import dayjs from 'dayjs';
 import chunk from 'lodash/chunk';
 import groupBy from 'lodash/groupBy';
 import omit from 'lodash/omit';
-import times from 'lodash/times';
 import { forEachSeries } from 'p-iteration';
 
 import { BaseExchange } from '../../../exchanges/base';
@@ -45,6 +44,7 @@ import { adjust, subtract } from '../../../utils/safe-math';
 import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize, splitLots } from '../orderSizes';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -542,7 +542,7 @@ export class BinanceSpotExchange extends BaseExchange {
     const pPrice = market.precision.price;
 
     const pAmount = market.precision.amount;
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount);
 
     if (!Number.isFinite(amount) || amount <= 0) {
       const message = `Binance Spot orders require an explicit quantity greater than zero for ${opts.symbol}`;
@@ -585,13 +585,9 @@ export class BinanceSpotExchange extends BaseExchange {
         opts.type === OrderType.Limit && opts.timeInForce !== OrderTimeInForce.PostOnly ? timeInForce : undefined,
     });
 
-    const shouldSplitLots = maxSize > 0 && amount > maxSize;
-    const lots = shouldSplitLots ? Math.ceil(amount / maxSize) : 1;
-    const rest = shouldSplitLots ? adjust(amount % maxSize, pAmount) : 0;
+    const { lots, rest } = splitLots(amount, maxSize > 0 ? maxSize : amount, 0, pAmount);
 
-    const lotSize = adjust((amount - rest) / lots, pAmount);
-
-    const payloads: Array<Record<string, any>> = times(lots, () => ({
+    const payloads: Array<Record<string, any>> = lots.map((lotSize) => ({
       ...req,
       quantity: `${lotSize}`,
     }));

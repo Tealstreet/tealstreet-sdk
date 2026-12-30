@@ -2,7 +2,7 @@ import type { OemsContext, OemsMarketRef, OemsOrderRef, OemsPositionRef } from '
 import type { OemsIntent, OemsIntentKind, OemsOrderScope, OemsPlan, OemsPositionScope } from './intent.types';
 import type { OemsWriteMethod } from './surface';
 
-import { roundCloseSize, roundToStep } from '@tealstreet/script-api-core/src/order/rounding';
+import { floorToStep, roundCloseSize, roundToStep } from '@tealstreet/script-api-core/src/order/rounding';
 import {
   assertCloseLikeOrderAmount,
   venueUsesBaseAmountRails,
@@ -689,7 +689,8 @@ const resolvePlace = (
     out.reasons.push(amountProblem);
     return out;
   }
-  const amount = roundToStep(step.amount, market.amountStep);
+  // As the host sends it: an opening order rounds down (TEAL-1400).
+  const amount = (step.reduceOnly ? roundToStep : floorToStep)(step.amount, market.amountStep);
   if (!(amount > 0)) {
     out.reasons.push(`${trim(step.amount)} ${step.symbol} rounds to zero at this market's lot step`);
     return out;

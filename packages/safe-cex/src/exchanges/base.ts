@@ -34,6 +34,7 @@ import { classifiedError, deserializeCommandError, exchangeErrorTags, markErrorR
 import { createApiWithSecondaryKey } from '../createApiWithSecondaryKey';
 import { exchangeMetadata, getExchangeMetadata } from '../exchangeMetadata';
 import { withHistoryCompleteness } from '../historyCompleteness';
+import { withRoundedSizes } from '../roundedSizes';
 import { buildFoldedPositionRecords } from '../journal/buildRecords';
 import { FrameApplyError } from '../store/frameStore';
 import { WorkerFrameRecoveryScopes } from '../store/workerFrameRecoveryScopes';
@@ -2214,7 +2215,10 @@ export class BaseExchange implements Exchange {
             emitWriteTiming(this, timing, event.success ? 'ok' : 'error');
           }
           if (event.success) {
-            const result = withHistoryCompleteness(event.result, event.completeness);
+            const result = withRoundedSizes(
+              withHistoryCompleteness(event.result, event.completeness),
+              event.roundedSizes,
+            );
             resolve(result);
             this.afterMethodCalledInWorker(result, method, ...args);
           } else {

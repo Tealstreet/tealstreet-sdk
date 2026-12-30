@@ -646,7 +646,7 @@ fn hf_native_place_and_amend_keep_caller_identity_on_original() {
     assert_eq!(r.method, Method::Post);
     assert_eq!(
         serde_json::from_str::<Value>(r.body.as_deref().unwrap()).unwrap(),
-        json!({"clientOid":"caller-123","symbol":"BTC-USDT","type":"limit","side":"buy","price":"95.3","size":"1.235","timeInForce":"GTC"})
+        json!({"clientOid":"caller-123","symbol":"BTC-USDT","type":"limit","side":"buy","price":"95.3","size":"1.234","timeInForce":"GTC"})
     );
     assert!(
         r.headers
@@ -3079,7 +3079,7 @@ fn alloc_ts_oversized_7_3_half_step() {
 #[test]
 // KNOWN-ISSUE: TS sends above-max; venue refuses
 fn alloc_ts_oversized_fractional_thousandth_step() {
-    assert_ts_oversized_write(1.0005, 0.3, 0.001, "1.001");
+    assert_ts_oversized_write(1.0005, 0.3, 0.001, "1");
 }
 #[test]
 fn alloc_ts_at_maximum_control() {

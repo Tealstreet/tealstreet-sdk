@@ -235,7 +235,7 @@ fn caller_receipt_precedes_write_and_missing_id_stays_missing() {
     }
 }
 #[test]
-fn caller_id_and_precision_are_sent_verbatim() {
+fn caller_id_is_sent_verbatim_and_the_size_on_the_step() {
     let mut h = Harness::new();
     h.load();
     command(
@@ -248,7 +248,7 @@ fn caller_id_and_precision_are_sent_verbatim() {
     let r = h.http("private/create-order");
     let body = r.body.as_deref().unwrap();
     assert!(body.contains(r#""client_oid":"caller-123""#));
-    assert!(body.contains(r#""quantity":"0.0021""#));
+    assert!(body.contains(r#""quantity":"0.002""#));
     assert!(body.contains(r#""price":"90.04""#));
     h.respond(&r, r#"{"code":0,"result":{"order_id":9007199254740993}}"#);
     pace(&mut h);

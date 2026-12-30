@@ -2013,18 +2013,14 @@ impl Blofin {
         };
         let quantities = if family == 0 && amount > m.limits.amount.max {
             positive(m.limits.amount.max, "maximum size")?;
-            let lots = (amount / m.limits.amount.max).ceil();
-            if lots > 1000.0 {
-                return Err("BloFin order requires too many splits".into());
-            }
-            // TS:2199-2220 rounds equal lots, then appends its native remainder.
-            let rest = num::adjust(amount % m.limits.amount.max, m.precision.amount);
-            let each = num::adjust((amount - rest) / lots, m.precision.amount);
-            let mut quantities = vec![each; lots as usize];
-            if rest != 0.0 {
-                quantities.push(rest);
-            }
-            quantities
+            num::split_lots(
+                amount,
+                m.limits.amount.max,
+                safe_cex_engine::Venue::order_minimum(self, m, opts.kind).amount,
+                m.precision.amount,
+                1000,
+            )
+            .ok_or("BloFin order requires too many splits")?
         } else {
             vec![amount]
         };

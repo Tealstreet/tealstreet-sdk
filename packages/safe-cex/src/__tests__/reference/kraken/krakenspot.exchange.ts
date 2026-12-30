@@ -32,6 +32,7 @@ import { loop } from '../../../utils/loop';
 import { adjust } from '../../../utils/safe-math';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { LadderPace } from '../ladderPace';
+import { orderSize } from '../orderSizes';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -362,7 +363,7 @@ export class KrakenSpotExchange extends BaseExchange {
         ordertype = 'trailing-stop';
       }
 
-      const volume = adjust(opts.amount, market.precision.amount);
+      const volume = orderSize(opts, market.precision.amount);
       const clOrdId = createKrakenSpotClientOrderId();
 
       if (!KRAKEN_SPOT_CL_ORD_ID_PATTERN.test(clOrdId)) {

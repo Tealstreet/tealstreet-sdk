@@ -32,7 +32,7 @@ fn assert_lots(amount: f64, maximum: f64, step: f64, expected: &[f64], expected_
     }
     assert!(
         (actual_sum - expected_sum).abs() < 1e-12,
-        "TS lot sum {actual_sum}, expected {expected_sum}: {amount}/{maximum}/{step}"
+        "lot sum {actual_sum}, expected {expected_sum}: {amount}/{maximum}/{step}"
     );
     assert!(h.requests.is_empty(), "no additional tail");
     assert!(h.failures.is_empty());
@@ -43,20 +43,17 @@ fn assert_lots(amount: f64, maximum: f64, step: f64, expected: &[f64], expected_
 
 #[test]
 fn twenty_six_uses_six_equal_lots_and_the_native_remainder() {
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 25 of requested 26); kept for exact TS parity per Sam's decision
-    assert_lots(26., 5., 1., &[4., 4., 4., 4., 4., 4., 1.], 25.);
+    assert_lots(26., 5., 1., &[5., 4., 4., 4., 4., 4., 1.], 26.);
 }
 
 #[test]
 fn eleven_uses_three_equal_lots_and_the_native_remainder() {
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 10 of requested 11); kept for exact TS parity per Sam's decision
-    assert_lots(11., 5., 1., &[3., 3., 3., 1.], 10.);
+    assert_lots(11., 5., 1., &[4., 3., 3., 1.], 11.);
 }
 
 #[test]
-fn twelve_keeps_the_ts_rounded_total() {
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 11 of requested 12); kept for exact TS parity per Sam's decision
-    assert_lots(12., 5., 1., &[3., 3., 3., 2.], 11.);
+fn twelve_adds_up_to_twelve() {
+    assert_lots(12., 5., 1., &[4., 3., 3., 2.], 12.);
 }
 
 #[test]
@@ -71,11 +68,5 @@ fn half_step_uses_equal_lots_before_the_remainder() {
 
 #[test]
 fn thousandth_step_normalizes_before_allocating_equal_lots() {
-    assert_lots(
-        1.0005,
-        0.3,
-        0.001,
-        &[0.225, 0.225, 0.225, 0.225, 0.101],
-        1.001,
-    );
+    assert_lots(1.0005, 0.3, 0.001, &[0.225, 0.225, 0.225, 0.225, 0.1], 1.);
 }

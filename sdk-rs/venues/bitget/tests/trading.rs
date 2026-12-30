@@ -51,8 +51,8 @@ fn classic_with_market_cap(cap: Option<&str>) -> Harness {
 #[test]
 fn market_quantity_cap_splits_reduce_only_children_but_keeps_the_limit_cap() {
     for (kind, reduce_only, expected) in [
-        ("market", false, vec![26.667, 26.667, 26.667, 20.0]),
-        ("market", true, vec![26.667, 26.667, 26.667, 20.0]),
+        ("market", false, vec![26.667, 26.667, 26.666, 20.0]),
+        ("market", true, vec![26.667, 26.667, 26.666, 20.0]),
         ("limit", false, vec![100.0]),
     ] {
         let mut h = classic_with_market_cap(Some("40"));
@@ -353,7 +353,7 @@ fn caller_id_rejects_brackets_stops_and_precision_induced_split() {
         m.limits.amount.max = 10.6;
     });
     let mut o = limit();
-    o["amount"] = json!(10.6);
+    o["amount"] = json!(11);
     o["clientOrderId"] = json!("caller");
     place(&mut h, vec![o]);
     assert!(h.done[0].1.is_err());
@@ -361,38 +361,35 @@ fn caller_id_rejects_brackets_stops_and_precision_induced_split() {
 }
 
 #[test]
-fn classic_lot_allocation_matches_the_six_ts_audit_sequences() {
+fn classic_lot_allocation_adds_up_to_the_order() {
     assert_lot_allocation(false);
 }
 
 #[test]
-fn uta_lot_allocation_matches_the_six_ts_audit_sequences() {
+fn uta_lot_allocation_adds_up_to_the_order() {
     assert_lot_allocation(true);
 }
 
 fn assert_lot_allocation(unified: bool) {
     let mut mismatches = vec![];
     for (amount, max, step, expected, expected_sum) in [
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 25 of requested 26); kept for exact TS parity per Sam's decision
         (
             26.0,
             5.0,
             1.0,
-            vec!["4", "4", "4", "4", "4", "4", "1"],
-            25.0,
+            vec!["5", "4", "4", "4", "4", "4", "1"],
+            26.0,
         ),
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 10 of requested 11); kept for exact TS parity per Sam's decision
-        (11.0, 5.0, 1.0, vec!["3", "3", "3", "1"], 10.0),
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 11 of requested 12); kept for exact TS parity per Sam's decision
-        (12.0, 5.0, 1.0, vec!["3", "3", "3", "2"], 11.0),
+        (11.0, 5.0, 1.0, vec!["4", "3", "3", "1"], 11.0),
+        (12.0, 5.0, 1.0, vec!["4", "3", "3", "2"], 12.0),
         (10.0, 5.0, 1.0, vec!["5", "5"], 10.0),
         (7.0, 3.0, 0.5, vec!["2", "2", "2", "1"], 7.0),
         (
             1.0005,
             0.3,
             0.001,
-            vec!["0.225", "0.225", "0.225", "0.225", "0.101"],
-            1.001,
+            vec!["0.225", "0.225", "0.225", "0.225", "0.1"],
+            1.0,
         ),
     ] {
         let mut h = if unified { uta() } else { Harness::classic() };
@@ -473,7 +470,7 @@ fn split_uses_ts_equal_lots_and_batches_at_fifty() {
             .iter()
             .map(|p| p["size"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["2", "2", "2", "2", "1"]
+        ["3", "2", "2", "2", "1"]
     );
     batch_success(&mut h, request, &["a", "b", "c", "d", "e"]);
     let mut h = Harness::classic();
@@ -1978,7 +1975,7 @@ fn split_remainder_stays_on_the_lot_step() {
         .iter()
         .map(|row| row["size"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(sizes, ["48000", "48000", "48000", "36000.1"]);
+    assert_eq!(sizes, ["48000", "48000", "48000", "36000"]);
 }
 
 fn account_cancel(h: &mut Harness, command: u32) {

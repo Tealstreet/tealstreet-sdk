@@ -31,6 +31,15 @@ step arithmetic), `orderPricing.ts` (the `Market`-shaped rules plus
 `venueSupportsInfinityStops`), `shouldRoundSizeDown.ts` and
 `downSizeReduceOrder.ts`.
 
+**No opening order is sent larger than entered (TEAL-1400).** `sendableOrderSize(size, order, market, exchangeName)`
+is the size that goes out, for a placement and an amend alike: an order that can open or grow a position is rounded
+DOWN to the step on every venue, one that can only reduce (`reduceOnly`, `close`, a stop or take-profit) to the
+nearest. Compare it with the entered size to tell the trader. An amend used to round to nearest so that it never
+shrank an order nobody asked to shrink; but only a NEW size is rounded, a price-only amend carries none, and
+rounding a new size up made the order larger than typed. The engine applies the same rule and tolerance again, so a
+size rounded here goes out unchanged. A dollar or coin amount converts with `convertFromQuoteSizeToNative` or
+`convertFromBaseSizeToNative` and `'down'`; without it they round to nearest, for closes.
+
 They moved out of `apps/web` because a host-local policy is a policy only one
 host obeys, and that had already happened: the CLI adapter applied none of it.
 `downSizeReduceOrder` took a web `OpenOrder` (`Order & { account }`) and reads

@@ -289,8 +289,8 @@ struct NativeQuantity {
 
 fn assert_attached_children_preserve_ts_whole_intent(variant: Variant) {
     for (amount, entry, entry_total) in [
-        (11.0, vec![3.0, 3.0, 3.0, 1.0], 10.0),
-        (7.0, vec![3.0, 3.0, 2.0], 8.0),
+        (11.0, vec![4.0, 3.0, 3.0, 1.0], 11.0),
+        (7.0, vec![3.0, 2.0, 2.0], 7.0),
         (2.0, vec![2.0], 2.0),
     ] {
         let mut h = ready(variant);
@@ -378,12 +378,12 @@ fn standalone_stops_keep_ts_primary_lot_allocation() {
             lots.push(param(&request.url, "quantity").unwrap());
             h.reply(request.id, 200, "", r#"{"orderId":1,"algoId":1}"#);
         }
-        assert_eq!(lots, ["3", "3", "3", "1"], "{variant:?}");
+        assert_eq!(lots, ["4", "3", "3", "1"], "{variant:?}");
         assert_eq!(
             lots.iter()
                 .map(|lot| lot.parse::<f64>().unwrap())
                 .sum::<f64>(),
-            10.0
+            11.0
         );
         assert!(h.result(77).unwrap().is_ok());
     }
@@ -391,8 +391,7 @@ fn standalone_stops_keep_ts_primary_lot_allocation() {
 
 #[test]
 // TS: reference/binance/binancespot.exchange.ts:535-547,550-571 and
-// binanceinverse.exchange.ts:871-924. Entry emits 3,3,3,1; each attached child stays 11.
-// KNOWN-ISSUE: legacy TS under-allocates (sum 10 of requested 11); kept for exact TS parity per Sam's decision
+// binanceinverse.exchange.ts:871-924. Entry emits 4,3,3,1; each attached child stays 11.
 fn spot_and_inverse_splits_keep_ts_entry_and_whole_brackets() {
     for variant in [Variant::Spot, Variant::CoinM] {
         let mut h = ready(variant);
@@ -439,7 +438,7 @@ fn spot_and_inverse_splits_keep_ts_entry_and_whole_brackets() {
         assert_eq!(totals.len(), 3, "{variant:?}");
         for (kind, sequence) in &lots {
             let (expected, total) = if matches!(kind.as_str(), "LIMIT" | "MARKET") {
-                (&["3", "3", "3", "1"][..], 10.0)
+                (&["4", "3", "3", "1"][..], 11.0)
             } else {
                 (&["11"][..], 11.0)
             };
@@ -829,14 +828,14 @@ fn generated_split_and_bracket_receipts_precede_each_actual_write() {
         }
         assert_eq!(
             ids.len(),
-            5, // TS splits the entry into 3,3,2; each attached SL/TP stays 7.
+            5, // TS splits the entry into 3,2,2; each attached SL/TP stays 7.
             "every split entry and SL/TP has its actual identity"
         );
         assert!(writes > 0);
         assert_eq!(lots.len(), 3);
         for (kind, sequence) in &lots {
             let (expected, total) = if matches!(kind.as_str(), "LIMIT" | "MARKET") {
-                (&["3", "3", "2"][..], 8.0)
+                (&["3", "2", "2"][..], 7.0)
             } else {
                 (&["7"][..], 7.0)
             };

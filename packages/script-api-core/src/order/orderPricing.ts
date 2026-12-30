@@ -2,7 +2,7 @@ import type { ExchangeName, Market, OrderType, PlaceOrderOpts, Position } from '
 import type { NativeAmountMarket } from './nativeAmountRules';
 
 import { roundToNearestMultiple, roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestMultiple';
-import { roundCloseSize, roundMarketOrderSize as roundMarketOrderSizeToStep } from './rounding';
+import { floorToStep, roundCloseSize, roundMarketOrderSize as roundMarketOrderSizeToStep } from './rounding';
 import { exchangeMetadata, getExchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { OrderSide, OrderType as OrderTypes, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { venueUsesBaseAmountRails } from '@tealstreet/safe-cex/src/utils/nativeAmountRules';
@@ -28,22 +28,23 @@ export { venueUsesBaseAmountRails } from '@tealstreet/safe-cex/src/utils/nativeA
  * without inheriting their toasts, sound, fat-finger modal or optimistic order
  * ids.
  *
- * ## The five size rules, and why they are five
+ * ## The size rules (TEAL-1400)
  *
- * | Path                          | Rule                                        |
- * | ----------------------------- | ------------------------------------------- |
- * | `placeOrder` limit / non-reduce | `roundOrderSize` — round-down branch        |
- * | market order                    | `roundMarketOrderSize` — reduce-only fallback |
- * | amend                           | `roundOrderSizeToNearest` — never truncate  |
- * | reduce-only close               | `roundMarketCloseSize` — always falls back  |
+ * An order that can open or grow a position is never sent larger than entered, so
+ * its size is rounded DOWN, on every venue, for a placement and an amend alike. An
+ * order that can only reduce keeps the nearest step: rounding a close or a stop down
+ * could leave part of the position open or unprotected.
  *
- * **Market orders and limit orders disagree about round-down, deliberately.**
- * `createMarketOrder` has never applied `shouldRoundSizeDown`; `createLimitOrder`
- * has. The round-down exists so a Hyperliquid SPOT buy cannot exceed the
- * balance held, which applies to a market buy just as much — so this is a
- * latent gap, not a rule. It is preserved rather than fixed here because
- * changing it moves money; `roundDown` is an explicit argument so the
- * difference is visible at both call sites instead of hidden in two files.
+ * | Order                                  | Rule                                          |
+ * | -------------------------------------- | --------------------------------------------- |
+ * | any, when the order itself is at hand  | `sendableOrderSize` — picks between the rows below |
+ * | opening limit, market or trigger order | `roundOrderSize` — down                       |
+ * | market order                           | `roundMarketOrderSize` — down unless reduce-only |
+ * | reduce-only or protective              | `roundOrderSizeToNearest`                     |
+ * | reduce-only market close               | `roundMarketCloseSize` — nearest, never to zero |
+ *
+ * The engine rounds an opening order down by the same rule and the same tolerance
+ * (`num::floor_to_step`), so a size rounded here goes out unchanged.
  */
 
 export const roundOrderPrice = (rawPrice: number, market: Market): number =>
@@ -57,16 +58,11 @@ export const assertMinimumPrice = (price: number, market: Market): void => {
   }
 };
 
+/** The size of an opening order: down to the venue's step, never above `rawSize`. */
 export const roundOrderSize = (rawSize: number, market: Market, exchangeName?: string): number =>
-  shouldRoundSizeDown(market, exchangeName)
-    ? roundToNearestMultipleDown(rawSize, nativeAmountRules(market, exchangeName).step)
-    : roundToNearestMultiple(rawSize, nativeAmountRules(market, exchangeName).step);
+  floorToStep(rawSize, nativeAmountRules(market, exchangeName).step);
 
-/**
- * Plain round-to-nearest sizing with **no** `shouldRoundSizeDown` branch.
- * This is the rule `updateOrder` uses — an amend must not silently truncate
- * a resting order's size on the venues where placement rounds down.
- */
+/** The size of an order that can only reduce: the nearest step. An opening order takes `roundOrderSize`. */
 export const roundOrderSizeToNearest = (rawSize: number, market: Market, exchangeName?: string): number =>
   roundToNearestMultiple(rawSize, nativeAmountRules(market, exchangeName).step);
 
@@ -107,8 +103,7 @@ export const roundPercentageCloseSize = (
 
 /**
  * Sizing for a market order — `createMarketOrder` and the script adapter's
- * reduce-only branch. It never applies `shouldRoundSizeDown`, which is the
- * documented market-vs-limit gap above.
+ * reduce-only branch: down for an opening order, to the nearest step for a close.
  */
 export const roundMarketOrderSize = (
   rawSize: number,
@@ -119,6 +114,22 @@ export const roundMarketOrderSize = (
   return roundMarketOrderSizeToStep(rawSize, nativeAmountRules(market, opts.exchangeName).step, {
     reduceOnly: opts.reduceOnly,
   });
+};
+
+/**
+ * The size that is sent for `order` when `rawSize` is entered, for a placement or an amend. Compare the two to tell
+ * the trader that less goes out than they entered. Hyperliquid Spot also rounds a sell down: it refuses one above the balance.
+ */
+export const sendableOrderSize = (
+  rawSize: number,
+  order: Pick<PlaceOrderOpts, 'type' | 'reduceOnly' | 'close'>,
+  market: Market,
+  exchangeName?: string,
+): number => {
+  const reduces = order.reduceOnly || order.close || isStopLikeOrderType(order.type);
+  return reduces && !shouldRoundSizeDown(market, exchangeName)
+    ? roundOrderSizeToNearest(rawSize, market, exchangeName)
+    : roundOrderSize(rawSize, market, exchangeName);
 };
 
 /** A store's positions, with whether the list is current. */

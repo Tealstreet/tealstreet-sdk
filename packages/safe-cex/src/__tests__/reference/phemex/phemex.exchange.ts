@@ -9,7 +9,6 @@ import capitalize from 'lodash/capitalize';
 import chunk from 'lodash/chunk';
 import groupBy from 'lodash/groupBy';
 import sumBy from 'lodash/sumBy';
-import times from 'lodash/times';
 import uniqBy from 'lodash/uniqBy';
 import { mapSeries } from 'p-iteration';
 
@@ -61,6 +60,7 @@ import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { LadderPace } from '../ladderPace';
+import { orderSize, splitLots } from '../orderSizes';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -1422,7 +1422,7 @@ export class PhemexExchange extends BaseExchange {
     const pPrice = market.precision.price;
 
     const pAmount = market.precision.amount;
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount);
 
     // We use price only for limit orders
     // Market order should not define price
@@ -1475,12 +1475,9 @@ export class PhemexExchange extends BaseExchange {
       }),
     });
 
-    const lots = amount > maxSize ? Math.ceil(amount / maxSize) : 1;
-    const rest = amount > maxSize ? adjust(amount % maxSize, pAmount) : 0;
+    const { lots, rest } = splitLots(amount, maxSize, market.limits.amount.min, pAmount);
 
-    const lotSize = adjust((amount - rest) / lots, pAmount);
-
-    const payloads: Array<Record<string, any>> = times(lots, () => ({
+    const payloads: Array<Record<string, any>> = lots.map((lotSize) => ({
       ...req,
       orderQtyRq: lotSize ? `${lotSize}` : undefined,
     }));

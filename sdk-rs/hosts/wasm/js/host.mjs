@@ -2017,6 +2017,11 @@ export class EngineHost {
             operation: fields.historyOperation, kind: fields.historyFailureKind, venueCode: fields.historyVenueCode,
           }) : undefined;
         }
+        // TEAL-1400: the answer to a placement or an amend says which sizes were cut to the venue's step.
+        if (code === 'order.size_rounded' && pending) {
+          const { index, symbol, entered, rounded } = fields;
+          (pending.roundedSizes ??= []).push({ index, symbol, entered, rounded });
+        }
         const event = { level, code, message, fields };
         let callbackFailure;
         try { pending?.onEvent?.(event); }
@@ -2107,6 +2112,11 @@ export class EngineHost {
             Object.defineProperty(result, 'incomplete', { value: true, writable: true, configurable: true });
             if (typeof pending.incomplete === 'string') Object.defineProperty(result, 'incompleteReason', { value: pending.incomplete, writable: true, configurable: true });
             if (pending.historyFailure) Object.defineProperty(result, 'historyFailure', { value: pending.historyFailure, writable: true, configurable: true });
+          }
+          if (pending.roundedSizes) {
+            const ids = Array.isArray(result) ? result : result?.orderIds;
+            if (Array.isArray(ids))
+              Object.defineProperty(ids, 'roundedSizes', { value: pending.roundedSizes, writable: true, configurable: true });
           }
           // A soft-shape read (OKX candles) answers [] after its request failed; say so, and whether it was transient.
           if (pending.firstCommandError !== undefined && Array.isArray(result)) {

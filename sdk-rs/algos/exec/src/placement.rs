@@ -154,6 +154,10 @@ pub(crate) fn adjust(value: f64, step: f64) -> f64 {
     let factor = 10f64.powi(decimals);
     js_round(rounded * factor) / factor
 }
+/// `value` rounded down to a multiple of `step`, as every opening order is (TEAL-1400).
+pub(crate) fn floor(value: f64, step: f64) -> f64 {
+    safe_cex_engine::num::floor_to_step(value, step)
+}
 pub(crate) fn native_position(position: &Value, market: &Value) -> Result<f64, String> {
     safe_cex_position_math::native_position_size(
         &safe_cex_position_math::NativeSizeInputs {
@@ -280,11 +284,13 @@ impl Placement {
         let size = self.size.trim();
         let inverse = market["isInverse"] == true;
         let contract = positive(n(market, "contractSize"), 1.);
+        // An opening size rounds down, one that reduces to the nearest lot (TEAL-1400).
+        let round = if self.reduce { adjust } else { floor };
         let from_notional = |notional: f64| -> Result<f64, String> {
             if inverse {
-                Ok(adjust(notional / contract, lot))
+                Ok(round(notional / contract, lot))
             } else if last != 0. {
-                Ok(adjust(notional / last / contract, lot))
+                Ok(round(notional / last / contract, lot))
             } else {
                 Err("Price data is not available yet for a symbol".into())
             }
@@ -326,7 +332,7 @@ impl Placement {
                         self.symbol
                     )
                 })?;
-            Ok(adjust(native_position(p, market)? * pct / 100., lot))
+            Ok(round(native_position(p, market)? * pct / 100., lot))
         } else {
             let balance = store
                 .get("balance")

@@ -165,7 +165,12 @@ fn refusal(
     } else {
         step
     };
-    let rounded = crate::num::adjust(amount, step);
+    // An opening order is rounded down before it is sent (TEAL-1400), a closing one to the nearest step.
+    let rounded = if closing {
+        crate::num::adjust(amount, step)
+    } else {
+        crate::num::floor_to_step(amount, step)
+    };
     if rounded >= required * (1.0 - TOLERANCE) {
         return None;
     }
@@ -217,6 +222,95 @@ fn protective(kind: OrderType) -> bool {
 /// An order that can only reduce: reduce-only, close, or a protective stop.
 fn closing(order: &PlaceOrderOpts) -> bool {
     order.reduce_only == Some(true) || order.close == Some(true) || protective(order.kind)
+}
+
+/// An opening size cut to the venue's step before any venue saw it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoundedSize {
+    /// The order's place in its command.
+    pub index: usize,
+    pub symbol: String,
+    /// The size as entered, and after rounding, in order-amount units.
+    pub entered: f64,
+    pub rounded: f64,
+}
+
+impl std::fmt::Display for RoundedSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} order size {} was rounded down to {}",
+            self.symbol,
+            crate::num::format(self.entered),
+            crate::num::format(self.rounded)
+        )
+    }
+}
+
+/// `amount` rounded down when it lies between two steps. A size on a step, or within
+/// float noise of one, is left as it is: a full close by a plain order keeps the exact count.
+fn cut(index: usize, symbol: &str, amount: f64, step: f64) -> Option<RoundedSize> {
+    if !(amount.is_finite() && amount > 0.0 && step.is_finite() && step > 0.0) {
+        return None;
+    }
+    (!crate::num::on_step(amount, step)).then(|| RoundedSize {
+        index,
+        symbol: symbol.to_owned(),
+        entered: amount,
+        rounded: crate::num::floor_to_step(amount, step),
+    })
+}
+
+/// Rounds every opening order down to its market's step, so nothing larger than the entered
+/// size is ever sent (TEAL-1400). Orders that can only reduce keep their size: rounding one
+/// down could leave part of a position open or unprotected. A linked pair of exits is one too.
+pub fn round_openings_down(
+    store: &Store,
+    orders: &mut [PlaceOrderOpts],
+    minimum: impl Fn(&Market, OrderType) -> OrderMinimum,
+) -> Vec<RoundedSize> {
+    let mut rounded = Vec::new();
+    for (index, order) in orders
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, order)| !closing(order) && !order.linked_exit_pair())
+    {
+        let Some(market) = store.market(&order.symbol) else {
+            continue;
+        };
+        let step = minimum(market, order.kind).step;
+        if let Some(size) = cut(index, &order.symbol, order.amount, step) {
+            // A row of a batch under half a step is nothing at the venue as it is, which then names
+            // the entered size when it refuses it.
+            if size.rounded > 0.0 || crate::num::adjust(order.amount, step) > 0.0 {
+                order.amount = size.rounded;
+                rounded.push(size);
+            }
+        }
+    }
+    rounded
+}
+
+/// The same for an amend's new size. An order the Store has not seen may be a stop or a
+/// reduce-only order, so its size is left alone, and so is one that is not being changed.
+pub fn round_amend_down(
+    store: &Store,
+    id: &str,
+    amount: &mut Option<f64>,
+    minimum: impl Fn(&Market, OrderType) -> OrderMinimum,
+) -> Option<RoundedSize> {
+    let order = store.order(id)?;
+    if order.reduce_only || order.close == Some(true) || protective(order.kind) {
+        return None;
+    }
+    let market = store.market(&order.symbol)?;
+    let entered = (*amount)?;
+    if entered == order.amount {
+        return None;
+    }
+    let size = cut(0, &order.symbol, entered, minimum(market, order.kind).step)?;
+    *amount = Some(size.rounded);
+    Some(size)
 }
 
 /// A negative size can round or clamp to 0, so a venue must never see one.
@@ -395,7 +489,11 @@ mod tests {
     fn at_or_above_the_minimum_passes_including_float_noise() {
         let m = market(0.001, 0.01);
         assert_eq!(check(&m, 0.01, false), None);
-        assert_eq!(check(&m, 0.0095, false), None, "rounds up to the minimum");
+        assert!(
+            check(&m, 0.0095, false).is_some(),
+            "an opening order is not rounded up to the minimum"
+        );
+        assert_eq!(check(&m, 0.0106, false), None);
         assert_eq!(check(&m, 0.1 + 0.2 - 0.29, false), None);
         assert_eq!(check(&m, 5.0, false), None);
     }
@@ -410,10 +508,14 @@ mod tests {
                 Some("Order size 0.0004 BTC is below Bybit's smallest order step of 0.001 BTC."),
                 "{min}"
             );
+            assert!(
+                check(&m, 0.0006, false).is_some(),
+                "{min}: an opening order is not rounded up to one step"
+            );
             assert_eq!(
-                check(&m, 0.0006, false),
+                check(&m, 0.0006, true),
                 None,
-                "{min}: rounds up to one step"
+                "{min}: a closing order rounds up to one step"
             );
         }
     }
@@ -544,6 +646,93 @@ mod tests {
             |market, _| OrderMinimum::of_market(market),
             Some("Bybit"),
         )
+    }
+
+    fn openings(rows: &mut [PlaceOrderOpts]) -> Vec<(f64, f64)> {
+        round_openings_down(&store(), rows, |market, _| OrderMinimum::of_market(market))
+            .into_iter()
+            .map(|size| (size.entered, size.rounded))
+            .collect()
+    }
+
+    #[test]
+    fn openings_are_rounded_down_and_everything_that_reduces_keeps_its_size() {
+        let step = store().market("BTCUSDT").unwrap().precision.amount;
+        for kind in ["limit", "market", "conditional"] {
+            let mut rows = [row("BTCUSDT", kind, step * 3.9, false)];
+            assert_eq!(openings(&mut rows).len(), 1, "{kind}");
+            assert_eq!(
+                rows[0].amount,
+                crate::num::adjust(step * 3.0, step),
+                "{kind}"
+            );
+            assert_eq!(
+                openings(&mut rows),
+                [],
+                "{kind}: rounding again changes nothing"
+            );
+        }
+        for kind in ["stop_market", "take_profit_market", "trailing_stop_market"] {
+            let mut rows = [row("BTCUSDT", kind, step * 3.9, false)];
+            assert_eq!(openings(&mut rows), [], "{kind}");
+            assert_eq!(rows[0].amount, step * 3.9, "{kind}");
+        }
+        let mut reduce = [row("BTCUSDT", "market", step * 3.9, false)];
+        reduce[0].reduce_only = Some(true);
+        let mut close = [row("BTCUSDT", "market", step * 3.9, true)];
+        let mut pair = [row("BTCUSDT", "conditional", step * 3.9, false)];
+        pair[0].price = None;
+        (pair[0].stop_loss, pair[0].take_profit) = (Some(1.0), Some(2.0));
+        for rows in [&mut reduce, &mut close, &mut pair] {
+            assert_eq!(openings(rows), []);
+            assert_eq!(rows[0].amount, step * 3.9);
+        }
+    }
+
+    #[test]
+    fn a_size_on_a_step_is_sent_bit_for_bit() {
+        let step = store().market("BTCUSDT").unwrap().precision.amount;
+        for n in 1..500 {
+            let exact = f64::from(n) * step;
+            for amount in [exact, exact.next_down(), exact.next_up()] {
+                let mut rows = [row("BTCUSDT", "limit", amount, false)];
+                assert_eq!(openings(&mut rows), [], "{amount}");
+                assert_eq!(rows[0].amount.to_bits(), amount.to_bits());
+            }
+        }
+        let mut unknown = [row("NOPE", "limit", step * 1.5, false)];
+        assert_eq!(openings(&mut unknown), [], "an unlisted market has no step");
+    }
+
+    #[test]
+    fn an_amend_rounds_a_new_size_down_only_on_an_opening_order() {
+        let step = store().market("BTCUSDT").unwrap().precision.amount;
+        let amend = |store: &Store, amount: Option<f64>| {
+            let mut sent = amount;
+            let told = round_amend_down(store, "1", &mut sent, |market, _| {
+                OrderMinimum::of_market(market)
+            });
+            assert_eq!(told.is_some(), sent != amount);
+            sent
+        };
+        let down = Some(crate::num::adjust(step * 3.0, step));
+        let entered = Some(step * 3.9);
+        assert_eq!(amend(&stored(OrderType::Limit, false), entered), down);
+        assert_eq!(amend(&stored(OrderType::Conditional, false), entered), down);
+        assert_eq!(amend(&stored(OrderType::Limit, true), entered), entered);
+        assert_eq!(amend(&stored(OrderType::StopLoss, false), entered), entered);
+        assert_eq!(
+            amend(&store(), entered),
+            entered,
+            "an unseen order may be a stop"
+        );
+        // A price-only amend, with or without the size named, keeps the exact size.
+        assert_eq!(amend(&stored(OrderType::Limit, false), None), None);
+        let mut odd = stored(OrderType::Limit, false);
+        let mut order = odd.order("1").unwrap().clone();
+        order.amount = step * 3.9;
+        odd.upsert_order(order);
+        assert_eq!(amend(&odd, entered), entered);
     }
 
     #[test]

@@ -233,6 +233,10 @@ pub mod code {
     /// An order was carried out only in part: a market order's rest was cancelled, or a stop does
     /// not cover its whole size. Hosts show it to the user.
     pub const ORDER_PARTIALLY_FILLED: &str = "order.partially_filled";
+    /// An opening order's size was cut to the venue's step, with its `command`, `index` in it,
+    /// `symbol`, and `entered` and `rounded` in order-amount units (TEAL-1400). Hosts put it on
+    /// the command's answer, so it passes every log level.
+    pub const ORDER_SIZE_ROUNDED: &str = "order.size_rounded";
     /// One leg of a multi-order command (bracket, close, replace) failed.
     pub const CHILD_LEG_FAILED: &str = "child_leg.failed";
     /// Existing orders were cancelled or replaced as part of a command.

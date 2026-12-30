@@ -1,6 +1,8 @@
-import type { ExchangeName, Market } from '@tealstreet/safe-cex/src/types';
+import type { ExchangeName, Market, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 
 import { describe, expect, it } from 'vitest';
+import { exchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
+import { OrderType } from '@tealstreet/safe-cex/src/types';
 import { venueUsesBaseAmountRails as publicVenueUsesBaseAmountRails } from '../index';
 
 import {
@@ -9,6 +11,7 @@ import {
   roundOrderPrice,
   roundOrderSize,
   roundOrderSizeToNearest,
+  sendableOrderSize,
   venueAutoDownsizesReduceOrders,
   venueUsesBaseAmountRails,
   venueSupportsInfinityStops,
@@ -22,38 +25,75 @@ const market = (over: Partial<Market> & { isSpot?: boolean } = {}): Market =>
     ...over,
   }) as unknown as Market;
 
+const VENUES = [...Object.keys(exchangeMetadata), undefined] as (ExchangeName | undefined)[];
+
 describe('roundOrderSize', () => {
-  it('rounds to nearest on a perp', () => {
-    expect(roundOrderSize(1.06, market(), 'hyperliquid')).toBeCloseTo(1.1, 8);
-    expect(roundOrderSize(1.04, market(), 'hyperliquid')).toBeCloseTo(1.0, 8);
-  });
-
-  // The venue AND market halves of shouldRoundSizeDown are both load-bearing:
-  // one `hyperliquid` connection serves spot and perps.
-  it('rounds DOWN only for hyperliquid spot', () => {
-    expect(roundOrderSize(1.09, market({ isSpot: true }), 'hyperliquid')).toBeCloseTo(1.0, 8);
-    expect(roundOrderSize(1.09, market({ isSpot: true }), 'hyperliquidspot')).toBeCloseTo(1.0, 8);
-  });
-
-  it('keeps hyperliquid PERPS on round-to-nearest', () => {
-    expect(roundOrderSize(1.09, market({ isSpot: false }), 'hyperliquid')).toBeCloseTo(1.1, 8);
-  });
-
-  it('keeps other spot venues on round-to-nearest', () => {
-    for (const venue of ['coinbase', 'backpack', 'kucoin', 'bybitspot']) {
-      expect(roundOrderSize(1.09, market({ isSpot: true }), venue)).toBeCloseTo(1.1, 8);
+  // TEAL-1400: 150 DOGE on a venue with 100 DOGE per contract is 1.5 contracts, and one goes out.
+  it('rounds down on every venue, on perps and spot', () => {
+    for (const venue of VENUES) {
+      if (venue === 'mexc') continue;
+      for (const isSpot of [false, true]) {
+        expect(roundOrderSize(1.09, market({ isSpot }), venue)).toBe(1);
+      }
     }
+    const doge = market({ contractSize: 100, precision: { price: 0.00001, amount: 100 } });
+    expect(roundOrderSize(1.5, doge, 'mexc')).toBe(1);
+  });
+
+  it('never exceeds the entered size, for every venue, contract size and step, linear and inverse', () => {
+    const wrong: string[] = [];
+    for (const venue of VENUES) {
+      for (const contractSize of [undefined, 0.0001, 0.01, 1, 10, 100, 1000]) {
+        for (const isInverse of [false, true]) {
+          if (venue === 'mexc' && (isInverse || contractSize === undefined)) continue;
+          for (const step of [0.00001, 0.001, 0.1, 0.5, 1, 10]) {
+            const amount = venue === 'mexc' ? step * (contractSize ?? 1) : step;
+            const row = market({ contractSize, isInverse, precision: { price: 0.01, amount } });
+            for (const lots of [0.4, 0.999, 1, 1.0001, 1.5, 2.9999, 3, 17.25, 1234.56]) {
+              const entered = lots * step;
+              const sent = roundOrderSize(entered, row, venue);
+              const isRight = sent <= entered * (1 + 1e-12) && sent > entered - step;
+              if (!isRight || roundOrderSize(sent, row, venue) !== sent) {
+                wrong.push(`${venue} ${contractSize} ${isInverse} ${step}: ${entered} sent as ${sent}`);
+              }
+            }
+          }
+        }
+      }
+    }
+    expect(wrong).toEqual([]);
+  });
+
+  it('keeps a size that float noise puts just off a step', () => {
+    expect(roundOrderSize(0.1 + 0.2, market(), 'bybit')).toBe(0.3);
+    expect(roundOrderSize(0.7 - 0.4, market(), 'bybit')).toBe(0.3);
+    expect(roundOrderSize(0.29999999, market(), 'bybit')).toBe(0.2);
   });
 
   it('falls back to the default amount precision when the market has none', () => {
     const m = market({ precision: { price: 0.01, amount: 0 } });
-    // 10dp, not 8: at 8dp a no-op passes too, since the input sits 1e-9 away.
-    // A missing fallback yields NaN (roundToNearestMultiple(x, 0)).
-    expect(roundOrderSize(1.123456789, m, 'bybit')).toBeCloseTo(1.12345679, 10);
+    expect(roundOrderSize(1.123456789, m, 'bybit')).toBeCloseTo(1.12345678, 10);
+  });
+});
+
+describe('sendableOrderSize', () => {
+  it('rounds down only what can open or grow a position', () => {
+    const size = (order: Partial<PlaceOrderOpts>) =>
+      sendableOrderSize(1.09, { type: OrderType.Limit, ...order } as PlaceOrderOpts, market(), 'bybit');
+    expect(size({})).toBe(1);
+    expect(size({ type: OrderType.Market })).toBe(1);
+    expect(size({ type: OrderType.Conditional })).toBe(1);
+    expect(size({ reduceOnly: true })).toBe(1.1);
+    expect(size({ close: true })).toBe(1.1);
+    for (const type of [OrderType.StopLoss, OrderType.TakeProfit, OrderType.TrailingStopLoss]) {
+      expect(size({ type })).toBe(1.1);
+    }
   });
 
-  it('rounds to nearest when the exchange name is unknown', () => {
-    expect(roundOrderSize(1.09, market({ isSpot: true }), undefined)).toBeCloseTo(1.1, 8);
+  it('still rounds a hyperliquid spot sell down: it may not exceed the balance', () => {
+    const order = { type: OrderType.Limit, reduceOnly: true } as PlaceOrderOpts;
+    expect(sendableOrderSize(1.09, order, market({ isSpot: true }), 'hyperliquid')).toBe(1);
+    expect(sendableOrderSize(1.09, order, market({ isSpot: true }), 'bybitspot')).toBe(1.1);
   });
 });
 
@@ -69,13 +109,12 @@ describe('roundOrderPrice', () => {
 });
 
 describe('roundOrderSizeToNearest', () => {
-  // updateOrder must NOT inherit the placement round-down rule: truncating an
-  // amend would silently shrink a resting order on hyperliquid spot.
+  // For orders that can only reduce: rounding one down could leave part of a position open.
   it('rounds to nearest even on hyperliquid spot', () => {
     expect(roundOrderSizeToNearest(1.09, market({ isSpot: true }))).toBeCloseTo(1.1, 8);
   });
 
-  it('differs from roundOrderSize on exactly the round-down venues', () => {
+  it('differs from roundOrderSize, which rounds down', () => {
     const spot = market({ isSpot: true });
     expect(roundOrderSize(1.09, spot, 'hyperliquid')).toBeCloseTo(1.0, 8);
     expect(roundOrderSizeToNearest(1.09, spot)).toBeCloseTo(1.1, 8);

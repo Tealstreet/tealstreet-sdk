@@ -879,10 +879,51 @@ fn the_minimum_is_counted_in_contracts_not_base() {
     assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::NotSent));
 }
 
-/// Whole contracts pass through, and half a contract or more rounds to the nearest one.
+/// The host puts these on the placement's answer, so a high log level must not hide them (TEAL-1400).
 #[test]
-fn contract_sizes_round_to_the_nearest_whole_contract() {
-    for (amount, vol) in [(200.0, "\"vol\":200.0"), (0.6, "\"vol\":1.0")] {
+fn a_cut_size_is_told_for_its_command_at_any_log_level() {
+    let mut e = ready();
+    e.set_log_level(safe_cex_engine::log::Level::Error);
+    let mut cut = order();
+    cut.amount = 1.5;
+    let mut close = order();
+    (close.amount, close.reduce_only) = (1.5, Some(true));
+    e.handle(
+        200.0,
+        Event::Command(Command::PlaceOrders {
+            command: 9,
+            orders: vec![order(), close, cut],
+        }),
+    );
+    let told: Vec<_> = drained(&mut e)
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Notice(Notice::Event(event)) if event.code == "order.size_rounded" => {
+                Some(serde_json::to_value(event.fields).unwrap())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [serde_json::json!([
+            ["command", 9.0],
+            ["index", 2.0],
+            ["symbol", "BTCUSDT"],
+            ["entered", 1.5],
+            ["rounded", 1.0]
+        ])]
+    );
+}
+
+/// Whole contracts pass through, and a part of one is left out (TEAL-1400).
+#[test]
+fn contract_sizes_round_down_to_a_whole_contract() {
+    for (amount, vol) in [
+        (200.0, "\"vol\":200.0"),
+        (1.5, "\"vol\":1.0"),
+        (2.999, "\"vol\":2.0"),
+    ] {
         let mut e = ready();
         let mut opts = order();
         opts.amount = amount;
@@ -2084,7 +2125,7 @@ fn an_explicit_zero_regular_amend_does_not_become_a_full_position_order() {
 }
 
 #[test]
-fn an_amend_below_the_contract_minimum_is_refused_before_the_cancel() {
+fn an_amend_that_leaves_no_whole_contract_is_refused_before_the_cancel() {
     let (mut e, _) = amend_fixture();
     e.handle(
         300.0,
@@ -2103,7 +2144,7 @@ fn an_amend_below_the_contract_minimum_is_refused_before_the_cancel() {
     assert!(
         actions.iter().any(
             |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
-            if error.message.contains("the order is unchanged"))
+            if error.message.contains("already filled"))
         ),
         "{actions:?}"
     );

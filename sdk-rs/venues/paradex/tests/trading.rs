@@ -4623,13 +4623,7 @@ fn assert_batch_refusal(h: &Harness, command: u32, accepted: Vec<String>, messag
 fn parity_later_native_rule_violations_reach_the_venue_after_the_first_batch() {
     // Legacy TS: packages/safe-cex/src/__tests__/reference/paradex/paradex.exchange.ts:1574-1593,1683-1713,1949-1965.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: paradex | trading.rs:423/ten-row-batch-and-serial-placement
-    for (amount, price) in [
-        (0.5, 100.0),
-        (1.05, 100.0),
-        (6.0, 100.0),
-        (1.0, 100.05),
-        (0.01, 100.0),
-    ] {
+    for (amount, price) in [(0.5, 100.0), (6.0, 100.0), (1.0, 100.05), (0.01, 100.0)] {
         let mut h = private();
         parity_market_limits(&mut h, 1.0);
         h.receipt_trace.clear();

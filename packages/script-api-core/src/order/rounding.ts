@@ -1,4 +1,4 @@
-import { roundToNearestMultiple } from '@tealstreet/math/src/roundToNearestMultiple';
+import { roundToNearestMultiple, roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestMultiple';
 
 /**
  * The order-sizing arithmetic, in the one place it is defined.
@@ -14,14 +14,16 @@ import { roundToNearestMultiple } from '@tealstreet/math/src/roundToNearestMulti
  * this package deliberately does not import safe-cex — so the split is a
  * SHAPE adapter over one rule, not a second rule.
  *
- * One thing the host has that this cannot: `shouldRoundSizeDown` gates
- * round-down on specific venues and needs `apps/web`'s exchange metadata. It
- * stays in `orderPricing.ts`, on the limit-placement rule that uses
- * it — a market order has never applied it.
+ * An opening size rounds down and a reducing one to the nearest step (TEAL-1400);
+ * `orderPricing.ts` states which order is which.
  */
 
 export const roundToStep = (value: number, step: number): number =>
   step > 0 ? roundToNearestMultiple(value, step) : value;
+
+/** Down to a multiple of `step`; a value within float noise of a multiple is that multiple. */
+export const floorToStep = (value: number, step: number): number =>
+  step > 0 ? roundToNearestMultipleDown(value, step) : value;
 
 /**
  * The market-order sizing rule, for both the preview and the host.
@@ -37,17 +39,16 @@ export const roundToStep = (value: number, step: number): number =>
  * infinity stops it reads as the WHOLE position. Falling back to the raw size
  * keeps the residual closable instead of rejecting it client-side.
  *
- * Round-DOWN is not here. `shouldRoundSizeDown` is venue-specific, needs
- * `apps/web`'s exchange metadata, and applies to limit placement rather than to
- * market orders — `roundOrderSize` in `orderPricing.ts` owns it.
+ * Without `reduceOnly` the order opens or grows a position, so it is rounded down.
  */
 export const roundMarketOrderSize = (
   value: number,
   step: number,
   opts: { readonly reduceOnly?: boolean } = {},
 ): number => {
+  if (!opts.reduceOnly) return floorToStep(value, step);
   const rounded = roundToStep(value, step);
-  return rounded > 0 || !opts.reduceOnly ? rounded : value;
+  return rounded > 0 ? rounded : value;
 };
 
 /** A reduce-only close: `roundMarketOrderSize` with the fallback always on. */

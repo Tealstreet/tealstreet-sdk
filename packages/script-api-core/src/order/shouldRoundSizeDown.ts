@@ -1,8 +1,8 @@
 import { ExchangeName, Market } from '@tealstreet/safe-cex/src/types';
 
 /**
- * Whether an order size should be rounded DOWN to the lot step rather than to
- * the nearest step.
+ * Whether even an order that reduces is rounded DOWN to the lot step. Opening
+ * orders are rounded down on every venue (TEAL-1400, `sendableOrderSize`).
  *
  * Rounding down on spot avoids asking for slightly more base than the wallet
  * actually holds, which Hyperliquid rejects. It is deliberately scoped to

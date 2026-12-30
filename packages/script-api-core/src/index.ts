@@ -164,6 +164,7 @@ export {
   roundOrderPrice,
   roundOrderSize,
   roundOrderSizeToNearest,
+  sendableOrderSize,
   venueAutoDownsizesReduceOrders,
   venueUsesBaseAmountRails,
   venueSupportsInfinityStops,

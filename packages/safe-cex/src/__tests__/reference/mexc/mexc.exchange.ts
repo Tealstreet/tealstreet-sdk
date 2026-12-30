@@ -42,6 +42,7 @@ import { adjust } from '../../../utils/safe-math';
 import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize } from '../orderSizes';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -843,7 +844,7 @@ export class MexcExchange extends BaseExchange {
         ? REVERSE_TIME_IN_FORCE[opts.timeInForce] || REVERSE_ORDER_TYPE[opts.type]
         : REVERSE_ORDER_TYPE[opts.type];
     const nativeVolumeStep = toNumber(market.info?.volUnit, 1);
-    const vol = Math.max(toNumber(adjust(opts.amount, nativeVolumeStep), nativeVolumeStep), nativeVolumeStep);
+    const vol = Math.max(toNumber(orderSize(opts, nativeVolumeStep), nativeVolumeStep), nativeVolumeStep);
     const side = opts.reduceOnly ? REVERSE_ORDER_SIDE[opts.side].close : REVERSE_ORDER_SIDE[opts.side].open;
     const leverage = this.getLeverageForOrder(opts);
     return omitUndefined({
@@ -937,7 +938,7 @@ export class MexcExchange extends BaseExchange {
     }
 
     const nativeVolumeStep = toNumber(market.info?.volUnit, 1);
-    const vol = toNumber(adjust(opts.amount, nativeVolumeStep), 0);
+    const vol = toNumber(orderSize(opts, nativeVolumeStep), 0);
     if (!Number.isFinite(vol) || vol <= 0) {
       const message = `MEXC ${opts.type} requires a positive explicit amount`;
       this.emitAndLogError(message);
@@ -1090,7 +1091,7 @@ export class MexcExchange extends BaseExchange {
     if (!market) return;
 
     const nativeVolumeStep = toNumber(market.info?.volUnit, 1);
-    const nativeVol = Math.max(toNumber(adjust(opts.amount, nativeVolumeStep), nativeVolumeStep), nativeVolumeStep);
+    const nativeVol = Math.max(toNumber(orderSize(opts, nativeVolumeStep), nativeVolumeStep), nativeVolumeStep);
     const amount = nativeVolumeToAmount(nativeVol, market);
     const price = toNumber(adjust(opts.price || 0, market.precision.price));
 

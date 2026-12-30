@@ -283,7 +283,9 @@ fn exact_native_max_pair_control() -> Result {
         assert_eq!(rows.len(), 2);
         let mut acknowledgements = vec![];
         for (row_index, row) in rows.iter().enumerate() {
-            assert_eq!(row["quantity"], "1.0");
+            // 0.95 rounds down; the orders of exactly 1 keep their size.
+            let quantity = if pair == row_index { "0.9" } else { "1.0" };
+            assert_eq!(row["quantity"], quantity);
             assert_eq!(row["side"], if row_index == 0 { "Bid" } else { "Ask" });
             if pair == 0 && row_index == 1 {
                 assert_eq!(row["reduceOnly"], true);
@@ -359,7 +361,7 @@ fn valid_bracket_places_each_leg_once() -> Result {
         let row: Value =
             serde_json::from_str(packet.body.as_deref().ok_or("missing bracket body")?)?;
         if index == 0 {
-            assert_eq!(row["quantity"], "0.9");
+            assert_eq!(row["quantity"], "0.8");
             assert_eq!(row["postOnly"], true);
             assert_eq!(row["side"], "Bid");
         } else {
@@ -523,11 +525,11 @@ fn rounded_pair_quantities_follow_legacy_ts_without_wire_bound_recheck() -> Resu
     // TS reference/backpack/backpack.exchange.ts:746-779,872-878,1203-1232 rounds after raw bounds.
     // KNOWN-ISSUE: a rounded quantity may be rejected after earlier pairs were placed.
     for (amounts, quantities) in [
-        (vec![0.4, 0.95], vec![vec!["0.4", "1.0"]]),
-        (vec![0.4, 0.5, 0.95], vec![vec!["0.4", "0.5"], vec!["1.0"]]),
+        (vec![0.4, 0.95], vec![vec!["0.4", "0.9"]]),
+        (vec![0.4, 0.5, 0.95], vec![vec!["0.4", "0.5"], vec!["0.9"]]),
         (
             vec![0.4, 0.5, 0.6, 0.95],
-            vec![vec!["0.4", "0.5"], vec!["0.6", "1.0"]],
+            vec![vec!["0.4", "0.5"], vec!["0.6", "0.9"]],
         ),
     ] {
         let mut engine = constrained(0.1, 0.95);
@@ -550,9 +552,9 @@ fn rounded_bracket_quantity_follows_legacy_ts() -> Result {
                 quantities.push(vec!["0.4", "0.5"]);
             }
             orders.push(json!({"symbol":SYMBOL,"type":kind,"side":"buy","amount":0.95,"price":140,"takeProfit":150,"stopLoss":130}));
-            quantities.push(vec!["1.0"]);
+            quantities.push(vec!["0.9"]);
             if kind == "limit" {
-                quantities.extend([vec!["1.0"], vec!["1.0"]]);
+                quantities.extend([vec!["0.9"], vec!["0.9"]]);
             }
             let mut engine = constrained(0.1, 0.95);
             submit(&mut engine, orders)?;
@@ -563,15 +565,12 @@ fn rounded_bracket_quantity_follows_legacy_ts() -> Result {
 }
 
 #[test]
-fn rounded_last_row_below_min_follows_legacy_ts() -> Result {
-    // TS reference/backpack/backpack.exchange.ts:746-779,918-925 formats without rounded bounds.
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 1 of requested 1.04); kept for exact TS parity per Sam's decision
+fn a_row_that_rounds_down_below_the_minimum_refuses_the_batch_unsent() -> Result {
     let mut engine = constrained(0.14, 1.);
     let amounts = [0.4, 0.5, 0.14];
     assert_eq!(amounts.iter().sum::<f64>(), 1.04);
     submit(&mut engine, amounts.into_iter().map(limit).collect())?;
-    let sent_sum = assert_placement_sequence_sum(&mut engine, &[vec!["0.4", "0.5"], vec!["0.1"]])?;
-    assert_eq!(sent_sum, 1.);
+    assert!(requests(&mut engine).is_empty());
     Ok(())
 }
 
@@ -602,7 +601,7 @@ fn rounded_replacement_follows_legacy_cancel_then_place() -> Result {
         200,
         r#"{"id":"123","status":"Cancelled","executedQuantity":"0"}"#,
     );
-    assert_placement_sequence(&mut engine, &[vec!["1.0"]])
+    assert_placement_sequence(&mut engine, &[vec!["0.9"]])
 }
 
 #[test]

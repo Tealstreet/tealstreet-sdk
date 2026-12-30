@@ -210,12 +210,12 @@ fn positional_zero_trigger_control() {
 }
 
 #[test]
-fn final_wire_bounds_allow_rounding_to_exact_minimum_and_maximum() {
+fn final_wire_sizes_round_down_within_the_bounds() {
     // One batched action since feat/hyperliquid-batched-placements; rows keep caller order.
     let payloads = submit_valid(vec![order(1.6), order(4.9)]);
     assert_eq!(payloads.len(), 1);
-    assert_eq!(payloads[0]["action"]["orders"][0]["s"], "2");
-    assert_eq!(payloads[0]["action"]["orders"][1]["s"], "5");
+    assert_eq!(payloads[0]["action"]["orders"][0]["s"], "1");
+    assert_eq!(payloads[0]["action"]["orders"][1]["s"], "4");
 }
 
 fn runtime_failure(status: u16, second_reply: &str, expected: &str) {
@@ -704,7 +704,7 @@ fn caller_id_size_gate_matches_ts_rounded_maximum() {
     engine
         .store_mut()
         .update_markets(|market| market.limits.amount.max = 4.9);
-    let mut refused = order(4.9);
+    let mut refused = order(5.);
     refused.client_order_id = Some("0x00000000000000000000000000000001".into());
     engine.handle(
         2000.,
