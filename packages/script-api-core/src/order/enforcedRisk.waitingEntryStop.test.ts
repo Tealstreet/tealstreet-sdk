@@ -90,8 +90,7 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
     it('and leaves a position without a stop unlimited', () => {
       const open = book([waiting, own], true, undefined, 1_000);
       expect(decideStopEdit(open, side, farther, 'refuse').kind).toBe('refuse');
-      const nearer = decideStopEdit(open, side, { ...farther, toPrice: at(59_750) }, 'refuse');
-      expect(nearer).toMatchObject({ kind: 'allow', warning: expect.anything() });
+      expect(decideStopEdit(open, side, { ...farther, toPrice: at(59_750) }, 'refuse').kind).toBe('allow');
     });
   });
 

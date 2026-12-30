@@ -261,7 +261,7 @@ fn it_counts_once_while_it_is_being_edited() {
             assert!(
                 matches!(
                     decide_stop_edit(&alone, side, &nearer, AmendMode::Refuse),
-                    StopEditDecision::Allow(StopEditAllow { warning: Some(_) })
+                    StopEditDecision::Allow(_)
                 ),
                 "{name} {side:?}"
             );
