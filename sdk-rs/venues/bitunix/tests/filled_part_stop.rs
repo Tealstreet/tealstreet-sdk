@@ -1,6 +1,5 @@
 //! TEAL-1292: while a partly filled entry rests, its filled part gets a stop of its own.
 mod support;
-use safe_cex_engine::model::*;
 use safe_cex_engine::test_support::prepared_actions;
 use safe_cex_engine::{Action, Command, Event, HttpRequest, Method, Notice, Outcome, VenueError};
 use serde_json::{Value, json};
