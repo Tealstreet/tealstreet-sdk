@@ -12,6 +12,7 @@ mod setting_slot;
 mod small_order;
 pub(crate) mod small_stop;
 mod stop_move;
+mod trader_first;
 mod unknown_telemetry;
 mod write_plan;
 
@@ -116,7 +117,8 @@ pub struct Trading {
     beside: Vec<beside::Beside>,
     /// When the last write was handed over, and the end of the gap after it.
     sent_at: f64,
-    beside_timer: Option<TimerId>,
+    /// When the queue is looked at again, and the time that is due.
+    beside_timer: Option<(TimerId, f64)>,
     /// A sent leverage or margin change waiting for its answer.
     setting: Option<setting_slot::SentSetting>,
     /// The market of a change that ended unconfirmed, until the orders held for it are refused.
@@ -215,8 +217,10 @@ struct Job {
     cover: Option<Box<cover::Cover>>,
     /// A plain limit amend's fill evidence (TEAL-1185); triggers and placements have none.
     fills: Option<Box<partial_fill::Fills>>,
-    /// Queued plain placements sharing this job's one order action.
+    /// Queued placements sharing this job's one order action.
     batch: Option<custody::Batch>,
+    /// A grid's own write: the trader's own go first (`trading/trader_first.rs`).
+    grid: bool,
     /// The command's success answer when it is not the placed order IDs. Only the
     /// background referral write sets it, and its failure reports no Unknown outcome.
     result: Option<&'static str>,
@@ -648,6 +652,7 @@ impl Hyperliquid {
         let mut replacing_order = None;
         let mut amend_size = None;
         let mut cover = None;
+        let grid = trader_first::from_grid(cx.store, &command);
         let (command, steps) = match command {
             Command::PlaceOrders {
                 command,
@@ -1006,6 +1011,7 @@ impl Hyperliquid {
                 cover,
                 fills,
                 batch: None,
+                grid,
                 result: None,
             },
         );
@@ -1485,13 +1491,17 @@ impl Hyperliquid {
         }
     }
     fn take_next_trade(&mut self) -> Option<Job> {
+        let index = self.next_in_queue()?;
+        self.trading.queue.remove(index)
+    }
+    fn next_in_queue(&self) -> Option<usize> {
         let queue = &self.trading.queue;
         let closes = |order: &PlaceOrderOpts| self.sent_reduce_only(order);
         let waiting = self.held_jobs();
-        let index = queue
+        queue
             .iter()
             .enumerate()
-            .filter(|(index, _)| !waiting[*index])
+            .filter(|(index, _)| !waiting[*index] && !self.trader_waits(&waiting, *index))
             .find_map(|(index, job)| {
                 (job.urgent(&closes)
                     && queue
@@ -1501,8 +1511,7 @@ impl Hyperliquid {
                         .all(|(older, waits)| *waits || job.independent(older)))
                 .then_some(index)
             })
-            .or_else(|| waiting.iter().position(|waits| !waits))?;
-        self.trading.queue.remove(index)
+            .or_else(|| waiting.iter().position(|waits| !waits))
     }
     fn remember_trade_effect(
         &mut self,

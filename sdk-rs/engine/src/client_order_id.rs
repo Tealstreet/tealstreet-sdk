@@ -1,5 +1,9 @@
 //! Prefix continuity for independently minted bracket identities.
 
+/// The first eight hex digits of every grid order's client ID ("tsgd"), which an attached
+/// stop inherits. A venue also tells a grid's waiting writes from the trader's own by it.
+pub const GRID_MARKER: &str = "0x74736764";
+
 /// Keep a caller's namespace while retaining fresh random suffix bytes within the native length limit.
 /// Hex cloids retain eight hex prefix digits; other ASCII IDs retain at most eight characters.
 /// The entry still carries the caller ID verbatim, and each child has its own identity.

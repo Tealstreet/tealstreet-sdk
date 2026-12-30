@@ -76,6 +76,7 @@ impl Hyperliquid {
                 cover: None,
                 fills: None,
                 batch: None,
+                grid: false,
                 result: None,
             },
         );

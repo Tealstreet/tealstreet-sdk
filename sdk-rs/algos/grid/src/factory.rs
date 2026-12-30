@@ -19,9 +19,7 @@ use crate::book::{Effect, GridBook, Key, OnDuration, RESTORE_STOPS_MS, Settings,
 use crate::outcome::{CancelOutcome, StopReason};
 use crate::plan::{GridParams, GridPlan, GridSide, PlanContext, Quote, Spacing, Terms, plan};
 
-/// The first eight hex digits of every grid order's client ID ("tsgd"), which an attached
-/// stop inherits.
-pub const CLIENT_ID_MARKER: &str = "0x74736764";
+pub const CLIENT_ID_MARKER: &str = safe_cex_engine::client_order_id::GRID_MARKER;
 /// How long a cancel has to answer (contract, section 5).
 pub const CANCEL_ANSWER_MS: u64 = 8_000;
 /// How long anything else has to answer before it counts as unknown. The engine's own wait

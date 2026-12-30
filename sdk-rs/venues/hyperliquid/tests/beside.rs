@@ -560,13 +560,15 @@ fn at_most_four_trades_are_out_at_once() {
     run.place(2, stop("BTC"));
     run.place(3, trigger("BTC", "take_profit_market", 130.));
     run.place(4, close("BTC", 1.));
-    run.place(5, stop("ETH"));
+    // A target since 2026-12-31: a stop now shares the action of the stop before it, past the
+    // trades between them (`batch_queued_placements`), so it would not be a fifth one.
+    run.place(5, trigger("ETH", "take_profit_market", 230.));
     run.later(5000.);
     assert_eq!(run.sent().len(), 4);
     run.answer(2, &resting(33));
     run.later(GAP);
     assert_eq!(run.sent().len(), 5);
-    assert_eq!(run.sent()[4], "sl ETH 80");
+    assert_eq!(run.sent()[4], "tp ETH 230");
     run.nonces_differ();
 }
 

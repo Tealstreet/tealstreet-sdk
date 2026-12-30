@@ -159,7 +159,8 @@ impl Hyperliquid {
         let ready = self.trading.active.is_none()
             && self.trading.beside.is_empty()
             && self.trading.queue.is_empty()
-            && !self.setting_holds(&job, std::iter::empty());
+            && !self.setting_holds(&job, std::iter::empty())
+            && !(job.grid && self.gap_left(cx.now) > 0.);
         let intent_timer = cx.set_timer(f64::from(remaining));
         if !ready && let Err(error) = cx.park_preflight_for(&preflight, None) {
             cx.clear_timer(intent_timer);
@@ -178,7 +179,7 @@ impl Hyperliquid {
             wait: None,
             settled: false,
         });
-        self.trading.queue.push_back(job);
+        self.queue_trade(job);
         self.pump_trades(cx);
     }
     pub(crate) fn trade_preflight_ready(&mut self, cx: &mut Cx<'_, Pending>, owner: &Preflight) {
@@ -372,12 +373,16 @@ impl Hyperliquid {
         let mut candidates = Vec::new();
         // A stop that may leave before an order queued ahead of it may join past it as well, or
         // the stops behind that order would still leave one at a time (`take_next_trade`).
-        let stops = class & STOPS != 0 && self.trading.beside.is_empty();
+        let stops = class & STOPS != 0;
         let held = self.held_jobs();
         let mut passed: Vec<usize> = Vec::new();
         for (index, queued) in self.trading.queue.iter().enumerate() {
             // Beside a write without an answer, only what may pass it joins.
             if !self.may_join_beside(cx.store, queued) {
+                if stops {
+                    passed.push(index);
+                    continue;
+                }
                 break;
             }
             // Taken in queue order, so everything before this one is already in the batch.
@@ -891,7 +896,8 @@ impl Hyperliquid {
             }
         }
         // With others still under way, `resume_after_retirement` looks on in the next turn.
-        if self.trading.active.is_none() && self.trading.beside.is_empty() {
+        // So it does with a grid's write, which stays queued until it can leave.
+        if self.trading.active.is_none() && self.trading.beside.is_empty() && !self.grid_next() {
             self.trading.active = self.take_next_trade();
         }
         // An amend waiting on its own read is woken by that read, not by another command's end.

@@ -76,6 +76,22 @@ of such a stop, and cancels. Before, every coin waited up to 20 s for one lost a
 - Hyperliquid's 334 ms gap between writes still holds. One that would only wait for that gap stays
   queued until it is over, so closes asked for together still share one action.
 
+**The trader's own actions go ahead of a grid's waiting writes** (`trading/trader_first.rs`). A grid
+can queue dozens at once, and a manual cancel or stop in its coin left only after all of them.
+- A grid's write is a placement whose client IDs all carry `GRID_MARKER`, or a cancel sent with
+  `own_orders` that names only such orders. Everything else counts as the trader's: the app, scripts,
+  the other algos, and the trader's own cancel of a grid's order.
+- A trader's action is queued ahead of every grid write that has not left. That equals having asked a
+  moment earlier. The trader's own actions keep their order.
+- A grid's write stays queued until the 334 ms gap is over, so what is asked for in between still goes
+  first. An action therefore takes the next write; if it may not pass one under way in its coin, it
+  waits for that answer too, but not for another grid write.
+- To keep it so, a grid's writes also hold back while a trader's action only waits for an answer, up
+  to `TURN_MS` after the last write. After that the answer is taken as lost and a grid's stops go on.
+- A grid uses at most three of the four places under way.
+- A cancel that first gives a filled part its own stop still reads before it cancels, and the grid's
+  writes in that coin wait for it.
+
 One job is active; the others wait in `Trading::beside` with their own timers and reads. Every
 callback (answer, failure, read, timer, ready, retirement) first brings its own job back to the active
 place (`bring_job`, `bring_amend`, `bring_timer`). A new callback that uses the active job must too.
