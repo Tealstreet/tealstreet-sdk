@@ -251,6 +251,8 @@ const TAKEOVER_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
 const NUKE_WAITING: &str = "Nuke is waiting for this account's positions and orders to load. It runs once they are known, and fails if they have not loaded within 30s.";
 
 pub const SNAPSHOT_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often a small stop told on this socket is looked up in its proofs.
+const PROOF_CHECK: std::time::Duration = std::time::Duration::from_millis(250);
 const SNAPSHOT_HOLD_CHECK: std::time::Duration = std::time::Duration::from_millis(250);
 /// How long a hold's load check may wait on the engine; a miss is retried next hold tick.
 const HOLD_LOAD_CHECK: std::time::Duration = std::time::Duration::from_millis(20);
@@ -2186,7 +2188,7 @@ impl Session {
         account
             .handle
             .configure_store_frames(&account.name, &account.venue);
-        let link = account.handle.join(id, true).await?;
+        let link = account.handle.join_proving(id).await?;
         if self.token_expired() {
             account.handle.leave(id);
             return Err(crate::auth::TOKEN_EXPIRED);
@@ -4134,6 +4136,9 @@ async fn pump(
     );
     let mut configuration_open = true;
     let mut hold_tick = tokio::time::interval(SNAPSHOT_HOLD_CHECK);
+    // Small stops told on this socket and not yet proved: the order, and the frames that told it.
+    let mut proving: Vec<(String, u64, u64)> = Vec::new();
+    let mut proof_tick = tokio::time::interval(PROOF_CHECK);
     loop {
         // Service cadence after each received item, even with a permanently ready inbox.
         // The preceding item's private sections/notices have already been sent.
@@ -4194,6 +4199,17 @@ async fn pump(
                 release_hold(&handle, &name, &mut hold, held.expect("holding")).await;
                 continue;
             }
+            _ = proof_tick.tick(), if !proving.is_empty() => {
+                let delivery = out.delivery();
+                proving.retain(|(order, before, after)| {
+                    let is_proved = delivery.proves(*before, *after);
+                    if is_proved {
+                        handle.notice_heard(order);
+                    }
+                    !is_proved
+                });
+                continue;
+            }
 
         };
         match item {
@@ -4246,7 +4262,16 @@ async fn pump(
                 let Ok(notice) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
+                let small_stop = (notice["code"] == "order.stop_too_small")
+                    .then(|| notice["fields"]["orderId"].as_str().map(str::to_owned))
+                    .flatten();
+                let before = out.delivery().queued();
                 late.receive(&out, &name, notice, &pending);
+                if let Some(order) = small_stop {
+                    let delivery = out.delivery();
+                    proving.push((order, before, delivery.queued()));
+                    delivery.want_proof();
+                }
                 if draining.load(Ordering::Relaxed) && pending.lock().unwrap().is_empty() {
                     break;
                 }
@@ -7811,6 +7836,91 @@ mod tests {
                 LateDecisions::new("testvenue"),
             ));
             (sent, task)
+        }
+
+        /// Has told one resting stop too small before anyone joins.
+        struct TellsSmallStop;
+        impl Venue for TellsSmallStop {
+            type Pending = ();
+            fn start(&mut self, cx: &mut Cx<'_, ()>) {
+                let order = safe_cex_engine::model::CancelOrderRef {
+                    id: "stop-1".into(),
+                    symbol: "BTCUSDT".into(),
+                };
+                cx.store.set_orders(vec![order.limit_stand_in()]);
+            }
+            fn standing_notices(&self) -> Vec<safe_cex_engine::LogEvent> {
+                vec![safe_cex_engine::LogEvent {
+                    level: safe_cex_engine::Level::Warn,
+                    code: safe_cex_engine::log::code::STOP_TOO_SMALL,
+                    message: "too small".into(),
+                    fields: vec![("orderId", "stop-1".into())],
+                }]
+            }
+            fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
+            fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
+            fn on_close(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: u16) {}
+            fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: Response<'_>) {}
+            fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
+            fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {}
+            fn on_command(&mut self, _: &mut Cx<'_, ()>, _: Command) {}
+            fn book(&self, _: &str) -> Option<&safe_cex_engine::book::Book> {
+                None
+            }
+            fn books(&self) -> Box<dyn Iterator<Item = (&str, &safe_cex_engine::book::Book)> + '_> {
+                Box::new(std::iter::empty())
+            }
+        }
+
+        /// TEAL-1424: a phone that never answered is told again; one that answered is the last.
+        #[tokio::test]
+        async fn a_small_stop_is_replayed_until_a_phone_proves_it_got_it() {
+            async fn warned(sent: &mut crate::out::Receiver) -> bool {
+                let wait = std::time::Duration::from_millis(600);
+                tokio::time::timeout(wait, async {
+                    while let Some(text) = sent.recv().await {
+                        let frame: Value = serde_json::from_str(&text).unwrap();
+                        if frame["d"]["op"] == "warning" {
+                            return true;
+                        }
+                    }
+                    false
+                })
+                .await
+                .unwrap_or(false)
+            }
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let engine = safe_cex_engine::test_support::seeded_engine(TellsSmallStop);
+                    let (handle, _task) = safe_cex_native::spawn_account(
+                        Host::new(engine, Tape::default()),
+                        ServerConfig::default(),
+                    )
+                    .unwrap();
+                    let link = handle.join_proving(1).await.unwrap();
+                    let (mut asleep, pump) = spawn_pump(&handle, link, 1);
+                    assert!(warned(&mut asleep).await);
+                    pump.abort();
+                    handle.leave(1);
+
+                    let link = handle.join_proving(2).await.unwrap();
+                    let (mut awake, _pump) = spawn_pump(&handle, link, 2);
+                    assert!(warned(&mut awake).await, "nobody had proved it");
+                    let delivery = awake.delivery().clone();
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        delivery.proof_wanted(),
+                    )
+                    .await
+                    .expect("a ping at once");
+                    delivery.ponged(&delivery.ping());
+                    tokio::time::sleep(PROOF_CHECK * 3).await;
+
+                    let link = handle.join_proving(3).await.unwrap();
+                    let (mut again, _pump) = spawn_pump(&handle, link, 3);
+                    assert!(!warned(&mut again).await, "not at every reconnect");
+                })
+                .await;
         }
 
         #[tokio::test]

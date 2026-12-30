@@ -12,6 +12,8 @@ pub const OUTBOUND_CAPACITY: usize = 1024;
 #[derive(Default)]
 pub struct Delivery {
     state: Mutex<DeliveryState>,
+    /// A frame just queued wants its proof now, not at the next keepalive.
+    wanted: Notify,
 }
 
 #[derive(Default)]
@@ -28,6 +30,15 @@ impl Delivery {
     /// The number of the last frame queued.
     pub fn queued(&self) -> u64 {
         self.state.lock().unwrap().queued
+    }
+
+    /// Asks the socket to ping once what is queued has been written.
+    pub fn want_proof(&self) {
+        self.wanted.notify_one();
+    }
+
+    pub async fn proof_wanted(&self) {
+        self.wanted.notified().await;
     }
 
     /// The keepalive Ping's payload: how many frames precede it.

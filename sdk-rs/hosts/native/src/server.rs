@@ -688,8 +688,25 @@ impl AccountHandle {
 
     /// `client` must be unique among this account's live clients.
     pub async fn join(&self, client: u64, account_auth: bool) -> Result<ClientLink, &'static str> {
-        self.join_with_capacity(client, account_auth, self.config.client_queue_capacity)
+        let capacity = self.config.client_queue_capacity;
+        self.join_as(client, account_auth, capacity, Hearing::WhenSent)
             .await
+    }
+
+    /// `join` for a host that says itself what its client received (`notice_heard`).
+    pub async fn join_proving(&self, client: u64) -> Result<ClientLink, &'static str> {
+        let capacity = self.config.client_queue_capacity;
+        self.join_as(client, true, capacity, Hearing::WhenProved)
+            .await
+    }
+
+    /// A client of `join_proving` provably received the standing notice of `order`: it is not
+    /// replayed to clients that join from here on.
+    pub fn notice_heard(&self, order: &str) {
+        // Lost to a full queue, it is only told once more.
+        let _ = self
+            .commands
+            .try_send(Control::NoticeHeard(order.to_owned()));
     }
 
     /// `join` with its own outbound queue depth, for trusted in-process clients
@@ -700,6 +717,17 @@ impl AccountHandle {
         account_auth: bool,
         capacity: usize,
     ) -> Result<ClientLink, &'static str> {
+        self.join_as(client, account_auth, capacity, Hearing::Never)
+            .await
+    }
+
+    async fn join_as(
+        &self,
+        client: u64,
+        account_auth: bool,
+        capacity: usize,
+        hearing: Hearing,
+    ) -> Result<ClientLink, &'static str> {
         let (outgoing, frames) = mpsc::channel(capacity.max(1));
         let (cancel, canceled) = watch::channel(false);
         let (ready, joined) = oneshot::channel();
@@ -708,6 +736,7 @@ impl AccountHandle {
             outgoing,
             cancel,
             account_auth,
+            hearing,
             ready,
         };
         self.commands
@@ -946,13 +975,33 @@ fn has_order_view(store: &safe_cex_engine::Store, view: OrderView) -> bool {
     loaded.orders && !store.orders_stale_everywhere() && OrderView::of(store) == view
 }
 
+/// When a client counts as having heard a standing notice (`Engine::standing_notices`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hearing {
+    /// As soon as it is queued to the client.
+    WhenSent,
+    /// Once the client's host says so (`AccountHandle::notice_heard`).
+    WhenProved,
+    /// Never: a client in this process, with nobody behind it.
+    Never,
+}
+
+/// The order a standing notice names.
+fn noticed_order(event: &safe_cex_engine::LogEvent) -> Option<&str> {
+    let (_, id) = event.fields.iter().find(|(name, _)| *name == "orderId")?;
+    id.as_str()
+}
+
 enum Control {
+    /// Some client provably received the standing notice of this order.
+    NoticeHeard(String),
     FlushStore(oneshot::Sender<()>),
     Join {
         client: u64,
         outgoing: mpsc::Sender<Outgoing>,
         cancel: watch::Sender<bool>,
         account_auth: bool,
+        hearing: Hearing,
         ready: oneshot::Sender<Result<(), &'static str>>,
     },
     Command {
@@ -1102,6 +1151,10 @@ struct Account<V: Venue, T: Transport> {
     next_command: u32,
     /// Replayed to clients that join after startup failed, so none waits on it.
     startup_failure: Option<StartupFailure>,
+    /// How each client hears a standing notice; `Hearing::WhenSent` where it is not named.
+    hearing: HashMap<u64, Hearing>,
+    /// Orders whose standing notice some client has heard, so it is not replayed.
+    heard: HashSet<String>,
     /// Warn+ notices mirrored to stderr while clients are attached: per code, the
     /// last line written and how many were held back since.
     mirrored: HashMap<String, (std::time::Instant, u32)>,
@@ -1133,6 +1186,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
             legs_revision: None,
             next_command: 0,
             startup_failure: None,
+            hearing: HashMap::new(),
+            heard: HashSet::new(),
             mirrored: HashMap::new(),
             disposal: Arc::default(),
             store_inputs: Arc::default(),
@@ -1208,7 +1263,12 @@ impl<V: Venue, T: Transport> Account<V, T> {
             tokio::select! {
                 _ = shutdown.changed() => break,
                 control = inbox.recv() => match control {
-                    Some(Control::Join { client, outgoing, cancel, account_auth, ready }) => {
+                    Some(Control::NoticeHeard(order)) => { self.heard.insert(order); }
+                    Some(Control::Join { client, outgoing, cancel, account_auth, hearing, ready }) => {
+                        if !self.peers.contains_key(&client) {
+                            self.hearing.retain(|client, _| self.peers.contains_key(client));
+                            self.hearing.insert(client, hearing);
+                        }
                         let _ = ready.send(self.join(client, outgoing, cancel, account_auth));
                     }
                     Some(Control::Command { client, command, authority, fence }) if unstarted => {
@@ -1324,6 +1384,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             });
             let _ = outgoing.try_send(Outgoing::Text(text));
         }
+        self.replay_standing(client, &outgoing);
         self.peers.insert(
             client,
             Peer {
@@ -1336,6 +1397,45 @@ impl<V: Venue, T: Transport> Account<V, T> {
             },
         );
         Ok(())
+    }
+
+    fn hearing_of(&self, client: u64) -> Hearing {
+        let hearing = self.hearing.get(&client).copied();
+        hearing.unwrap_or(Hearing::WhenSent)
+    }
+
+    /// Notices told while nobody heard them, for a client that joins while their cause stands.
+    fn replay_standing(&mut self, client: u64, outgoing: &mpsc::Sender<Outgoing>) {
+        let hearing = self.hearing_of(client);
+        if hearing == Hearing::Never {
+            return;
+        }
+        let store = self.host.engine.store();
+        self.heard.retain(|id| store.order(id).is_some());
+        for event in self.host.engine.standing_notices() {
+            let Some(order) = noticed_order(&event).filter(|id| !self.heard.contains(*id)) else {
+                continue;
+            };
+            let text = encode_notice(ServerNotice::Event {
+                level: event.level.as_str(),
+                code: event.code,
+                message: &event.message,
+                fields: NoticeFields(&event.fields),
+            });
+            if outgoing.try_send(Outgoing::Text(text)).is_ok() && hearing == Hearing::WhenSent {
+                self.heard.insert(order.to_owned());
+            }
+        }
+    }
+
+    /// A standing notice just told live: heard at once by a client that needs no proof.
+    fn note_told(&mut self, event: &safe_cex_engine::LogEvent) {
+        if event.code == safe_cex_engine::log::code::STOP_TOO_SMALL
+            && let Some(order) = noticed_order(event)
+            && (self.peers.keys()).any(|client| self.hearing_of(*client) == Hearing::WhenSent)
+        {
+            self.heard.insert(order.to_owned());
+        }
     }
 
     fn execute(&mut self) {
@@ -1637,6 +1737,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         None
                     };
                     managed(&self.managed_orders).quiet(&mut event);
+                    self.note_told(&event);
                     let level = event.level.as_str();
                     self.route_log(
                         owner,
@@ -2883,6 +2984,7 @@ async fn connection(
         outgoing,
         cancel,
         account_auth,
+        hearing: Hearing::WhenSent,
         ready,
     };
     let joined = async {
@@ -5250,6 +5352,127 @@ mod tests {
         fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
             Box::new(std::iter::empty())
         }
+    }
+
+    /// Tells one resting stop too small as it starts.
+    #[derive(Default)]
+    struct TellsSmallStop {
+        told: bool,
+    }
+    fn small_stop() -> safe_cex_engine::LogEvent {
+        safe_cex_engine::LogEvent {
+            level: Level::Warn,
+            code: safe_cex_engine::log::code::STOP_TOO_SMALL,
+            message: "too small".into(),
+            fields: vec![("orderId", "stop-1".into())],
+        }
+    }
+    impl Venue for TellsSmallStop {
+        type Pending = ();
+        fn start(&mut self, cx: &mut Cx<'_, ()>) {
+            let order = safe_cex_engine::model::CancelOrderRef {
+                id: "stop-1".into(),
+                symbol: "BTCUSDT".into(),
+            };
+            cx.store.set_orders(vec![order.limit_stand_in()]);
+            self.told = true;
+            let told = small_stop();
+            cx.event(told.level, told.code, told.message, told.fields);
+        }
+        fn standing_notices(&self) -> Vec<safe_cex_engine::LogEvent> {
+            self.told.then(small_stop).into_iter().collect()
+        }
+        fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
+        fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
+        fn on_close(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: u16) {}
+        fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: Response<'_>) {}
+        fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
+        fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {}
+        fn on_command(&mut self, _: &mut Cx<'_, ()>, _: Command) {}
+        fn book(&self, _: &str) -> Option<&Book> {
+            None
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
+            Box::new(std::iter::empty())
+        }
+    }
+
+    fn small_stop_actor() -> Account<TellsSmallStop, NoTransport> {
+        Account::new(
+            Host::new(
+                safe_cex_engine::test_support::seeded_engine(TellsSmallStop::default()),
+                NoTransport,
+            ),
+            ServerConfig::default(),
+        )
+    }
+    fn hears(
+        actor: &mut Account<TellsSmallStop, NoTransport>,
+        client: u64,
+        hearing: Hearing,
+    ) -> mpsc::Receiver<Outgoing> {
+        let (outgoing, messages) = mpsc::channel(8);
+        actor.hearing.insert(client, hearing);
+        actor
+            .join(client, outgoing, watch::channel(false).0, false)
+            .unwrap();
+        messages
+    }
+    fn small_stops(messages: &mut mpsc::Receiver<Outgoing>) -> usize {
+        std::iter::from_fn(|| messages.try_recv().ok())
+            .filter(|message| matches!(message, Outgoing::Text(text) if text.contains("order.stop_too_small")))
+            .count()
+    }
+    fn tell(actor: &mut Account<TellsSmallStop, NoTransport>) {
+        let now = (actor.host.clock)();
+        actor.host.engine.start(now);
+        actor.execute();
+    }
+
+    /// TEAL-1424: told with nobody there, or only the algos, it waits for the first client.
+    #[tokio::test]
+    async fn a_small_stop_told_to_nobody_is_told_to_the_next_client_once() {
+        let mut actor = small_stop_actor();
+        let mut algos = hears(&mut actor, 1, Hearing::Never);
+        tell(&mut actor);
+        assert_eq!(small_stops(&mut algos), 1, "live, as every event");
+        let mut later = hears(&mut actor, 2, Hearing::Never);
+        assert_eq!(
+            small_stops(&mut later),
+            0,
+            "no replay to an in-process client"
+        );
+        let mut phone = hears(&mut actor, 3, Hearing::WhenSent);
+        assert_eq!(small_stops(&mut phone), 1);
+        actor.leave(3);
+        let mut again = hears(&mut actor, 4, Hearing::WhenSent);
+        assert_eq!(small_stops(&mut again), 0, "not at every reconnect");
+    }
+
+    #[tokio::test]
+    async fn a_small_stop_a_client_heard_is_not_told_again() {
+        let mut actor = small_stop_actor();
+        let mut phone = hears(&mut actor, 1, Hearing::WhenSent);
+        tell(&mut actor);
+        assert_eq!(small_stops(&mut phone), 1);
+        let mut second = hears(&mut actor, 2, Hearing::WhenSent);
+        assert_eq!(small_stops(&mut second), 0);
+        assert_eq!(small_stops(&mut phone), 0, "nor to the first again");
+    }
+
+    /// A suspended phone's socket looks open for a while: only its proof counts.
+    #[tokio::test]
+    async fn a_small_stop_sent_without_proof_is_told_again_until_proved() {
+        let mut actor = small_stop_actor();
+        let mut asleep = hears(&mut actor, 1, Hearing::WhenProved);
+        tell(&mut actor);
+        assert_eq!(small_stops(&mut asleep), 1);
+        actor.leave(1);
+        let mut awake = hears(&mut actor, 2, Hearing::WhenProved);
+        assert_eq!(small_stops(&mut awake), 1);
+        actor.heard.insert("stop-1".into());
+        let mut again = hears(&mut actor, 3, Hearing::WhenProved);
+        assert_eq!(small_stops(&mut again), 0);
     }
 
     /// TEAL-935 (reviewers A and B, #4482): an order told unreadable before a client joins is
