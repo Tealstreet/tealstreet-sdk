@@ -79,14 +79,15 @@ describe('BloFin remaining audit regressions', () => {
       data: { bids: [['50000', '1']], asks: [], prevSeqId: '9', seqId: '11' },
     });
 
-    expect(callback).toHaveBeenCalledTimes(1);
+    expect(callback).toHaveBeenCalledTimes(2);
+    expect(callback.mock.calls.at(-1)![0]).toEqual({ bids: [], asks: [] });
     expect(sent.slice(-2).map((frame) => JSON.parse(frame))).toEqual([
       { op: 'unsubscribe', args: [{ channel: 'books', instId: MARKET.id }] },
       { op: 'subscribe', args: [{ channel: 'books', instId: MARKET.id }] },
     ]);
   });
 
-  it('keeps books sorted when a top-five snapshot moves through old levels', () => {
+  it('writes the book from the full feed alone, past the last trade and beside a top-five snapshot', () => {
     const exchange = createExchange();
     const websocket = exchange.publicWebsocket;
     websocket.ws = { readyState: WebSocket.OPEN, send: vi.fn() } as unknown as WebSocket;
@@ -126,8 +127,10 @@ describe('BloFin remaining audit regressions', () => {
     });
     const book = callback.mock.calls.at(-1)![0];
     expect(book.bids.map(({ price, amount }: { price: number; amount: number }) => [price, amount])).toEqual([
-      [98, 5],
-      [97, 6],
+      [99, 1],
+      [98, 2],
+      [97, 3],
+      [96, 4],
     ]);
     full({
       action: 'update',
@@ -138,8 +141,8 @@ describe('BloFin remaining audit regressions', () => {
         seqId: '2',
       },
     });
-    expect(book.bids.map(({ price }: { price: number }) => price)).toEqual([98]);
-    expect(book.asks.map(({ price }: { price: number }) => price)).toEqual([102, 103]);
+    expect(book.bids.map(({ price }: { price: number }) => price)).toEqual([99, 98, 96]);
+    expect(book.asks.map(({ price }: { price: number }) => price)).toEqual([101, 102, 103, 104]);
     dispose();
   });
 

@@ -27,7 +27,7 @@ it.each(switches)('does not retry a failed A attempt after switching during its 
   const run = vi.fn(async () => {
     if (run.mock.calls.length === 1) {
       await wait.promise;
-      throw new Error('retryable fixture');
+      throw Object.assign(new Error('retryable fixture'), { outcome: 'notSent' });
     }
   });
   const pending = storage.runInStorageSession(() => runCommandWithRetries(run, 1)).catch((error) => error);
@@ -58,6 +58,7 @@ it.each(['barrier', 'block', 'retry', 'capture'])('fences the next chain step af
       {
         ...storage,
         getAdapterContext: () => undefined,
+        typedSymbolRefused: () => false,
         session: {},
         preprocessStore: {},
         preprocessCommand: () => ({
@@ -97,6 +98,7 @@ const chainFixture = async (steps: { command: string; awaitPrior?: boolean; bloc
     {
       ...storage,
       getAdapterContext: () => undefined,
+      typedSymbolRefused: () => false,
       session: {},
       preprocessStore: {},
       adapter: { printError: (message: string) => void errors.push(message) },

@@ -31,7 +31,13 @@ import {
 import { loop } from '../../../utils/loop';
 import { adjust } from '../../../utils/safe-math';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
-import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs } from '../stopEntryLegs';
+import { LadderPace } from '../ladderPace';
+import {
+  REDUCE_ONLY_LEGS_REFUSAL,
+  refusesReduceOnlyLegs,
+  spotLimitLegsRefusal,
+  spotLimitWithAttachedLegs,
+} from '../stopEntryLegs';
 import { createAPI } from './krakenspot.api';
 import {
   ENDPOINTS,
@@ -313,16 +319,24 @@ export class KrakenSpotExchange extends BaseExchange {
   };
 
   // AGT-120: the inherited batch places one by one, so refuse a reduce-only order with legs first.
+  /** The lowest tier's order counter, as the Rust venue's `order_limit`. */
+  private ladderPace = LadderPace.counter(60, 1);
+
   placeOrders = async (orders: PlaceOrderOpts[]) => {
     if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
+    if (orders.some(spotLimitWithAttachedLegs)) this.rejectPreflight(spotLimitLegsRefusal('Kraken'));
     this.assertCallerClientOrderIds(orders);
-    const orderIds = await mapSeries(orders, (order) => this.placeOrder(order));
+    const orderIds = await mapSeries(orders, async (order) => {
+      await this.ladderPace.turn(orders.length);
+      return await this.placeOrder(order);
+    });
     return orderIds.flat();
   };
 
   placeOrder = async (opts: PlaceOrderOpts): Promise<string[]> => {
     // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
     if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
+    if (spotLimitWithAttachedLegs(opts)) this.rejectPreflight(spotLimitLegsRefusal('Kraken'));
     this.resolveCallerClientOrderId(opts);
     try {
       const market = this.store.marketsBySymbol[opts.symbol];
@@ -406,17 +420,7 @@ export class KrakenSpotExchange extends BaseExchange {
 
       const { data } = await this.unlimitedXHR.post(ENDPOINTS.ADD_ORDER, body);
 
-      const txids = data?.result?.txid || [];
-
-      // Place attached TP/SL as separate orders if present
-      const ids: string[] = [...txids];
-      if (opts.type === OrderType.Limit && (opts.stopLoss || opts.takeProfit)) {
-        const derived = this.deriveAlgoOrdersFromNormalOrdersOpts([opts]);
-        const extraIds = await this.placeOrders(derived);
-        ids.push(...extraIds);
-      }
-
-      return ids;
+      return data?.result?.txid || [];
     } catch (err: any) {
       const errorMessage = err?.message || 'Failed to place order';
       this.emitAndLogError(errorMessage, 'PlaceOrder Error');

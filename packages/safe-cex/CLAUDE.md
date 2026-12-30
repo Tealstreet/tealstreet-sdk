@@ -333,6 +333,8 @@ their own clocks, with 5 s future tolerance, so an ACK can land after 10 s. An
 `acknowledged` intent is admitted and may be waiting in the venue's write queue,
 so it waits for its outcome until `DELEGATED_ACKNOWLEDGED_MAX_AGE_MS` (160 s): the
 receipt bound + the engine's 120 s `DEFAULT_COMMAND_WAIT_MS` + a 20 s venue write.
+That wait grows only past 32 orders in one command, the most a box admits, so it stays 120 s here
+(TEAL-1227); raising the box's cap means deriving this window again.
 That age never proves the box is done: a write plan's own span can exceed the command
 wait (a 32-target Bybit cancel), so hosts must not infer "not placed" from it (NX gates
 those verdicts on the outcome or a disconnect). Each then becomes
@@ -762,10 +764,14 @@ merely because its name is registered in Rust.
 
 ## Exchange event listeners
 
-`utils/diagnosticRedaction.ts` makes detached diagnostic copies before console,
-log events, telemetry or retained diagnostic buffers receive them. It shares the
-HTTP diagnostic string policy; live command and market messages stay untouched.
-Its parity fixtures are pinned to the host diagnostic contract at `6fde9450cf`.
+`utils/diagnosticRedaction.ts` only re-exports the policy `service-telemetry` owns
+(`diagnostic-redaction-policy.md` there); never add a second matcher here. It makes
+detached copies before console, log events, telemetry or retained diagnostic buffers
+receive them; live command and market messages stay untouched. Emitter listeners act
+on these copies (order ids, stack frames, field names), so a policy change must keep
+`service-telemetry/src/diagnosticReadability.test.ts` true. Worker `error` ops go through
+`redactWorkerError`: message and options are named parts, because as a pair an
+auth-sounding message would drop its options.
 Structured `ws-diagnostic` events use this same detached redaction boundary before
 emitter listeners and worker forwarding; live-result events retain their identity.
 
@@ -883,6 +889,10 @@ read committed; the read runs even with no rows in the store, and at least
 `NUKE_READ_SETTLE_MS` after a close round. A nonempty `open` closes again, within the
 rounds, then reports did not leave flat. A failed, timed-out, malformed or old array
 read sends no close and reports not confirmed flat, as do skipped symbols.
+Elsewhere flat needs `loaded.positionsComplete` without `positionsStale`: the engine keeps the first through a
+private-stream gap. The nuke still closes what an out-of-date list shows, then reports not confirmed (TEAL-1180).
+Where the market takes no reduce-only market order (`reduceOnlyMarket` false, such as Coinbase US futures) that close is a
+plain order an old size could turn into an opening one, so it waits for the read (10 s at most) and is not sent when it fails.
 `nuke` and `nukeOrders` first cancel every traded symbol (known orders, open
 positions, attempted placements on either engine), or the venue-wide cancel on a
 `native` venue; a failed cancel is reported and does not block the close. Where a
@@ -1062,7 +1072,20 @@ write whose outcome is unknown fences its symbol. From a source advertising
 a symbol not yet named turns uncertain or a partial lift leaves some standing,
 and the page asks the source for `refreshAccountOrders(symbols)` once
 `liftAfterMs + 500 ms` has passed: one timer, the latest names, the earliest due
-time. The source's engine (`refreshOrders`) bounds the reads. A plain Unknown
+time. While the engine still holds a symbol (`EngineHost.heldOrders`), the same
+timer asks again after 5 s, doubling to 60 s, since a question, its answer or its
+orders can be lost (TEAL-1371); an engine build without `heldOrders` is asked for
+once and its `holdsUncertainWrites` reads false, and one that cannot answer counts as still holding. `holdsUncertainWrites` is true for as long as
+anything is held; `hasUnsettledWrites` counts only the first ask, up to its 30 s deadline, so a long hold
+never puts off a reload. A reload frees nothing: a new page engine holds what the account's earlier ones left
+unanswered (`heldOrders.ts`). In one page (a rebuild, a dead engine, changed settings) they leave
+it in memory for the account's next engine and hand it to the open ones; without an id or a wallet to tell accounts
+apart that is every engine of that exchange; for a page load each engine keeps its own localStorage entry (coin, send time, end of
+the write's own wait), written before an order leaves, and nothing is refused when storage fails. An engine
+holds a Web Lock named as its entry, and another removes that entry only once it gets the lock. Entries are named
+by `ExchangeOptions.accountId` (a saved account's `syncId`), else by exchange and public wallet address, never the API key; without
+either nothing is stored. A carried hold lifts on a read sent after the write's own wait, or ends 10 minutes
+after the send. The source's engine (`refreshOrders`) bounds the reads. A plain Unknown
 cancel has no placement fence: for a source-refreshing venue,
 `orders.refresh { symbols }` asks the source once without disturbing that
 placement-hold timer. It preserves the cancel's Unknown error, never replays,
@@ -1089,7 +1112,13 @@ report there once. `fetchHistoricalPositions` is NOT forwarded: the mirror
 loads the worker's capability record and folds the journal itself with the TS
 mappers, from forwarded raw reads (fills, orders, income, and the raw
 `fetchClosedPositions` rows), because the hosted Rust server has no TS mappers
-and serves only those reads. The hosted server answers `fetchOrders` and
+and serves only those reads. OKX, BloFin, Bitunix and WOO map in
+`buildVenuePositionRecords` (`src/journal/venueRecords.ts`), the one
+implementation for `RustEngineExchange` and for DELEGATED clients, which have
+the raw hosted reads but no engine; add a venue's mapping there, never in the
+engine class. It takes the live store, because markets are looked up after the
+rows arrive. Reported closes keep `provenance: 'reported'`. Bybit still maps in
+`bybitJournal`. The hosted server answers `fetchOrders` and
 `fetchPositions` with `{ accountFrame }`, its engine's base64 snapshot frame,
 which the mirror applies to a scratch store with `FrameApplier`, so hosted rows
 carry the same native-unit extras and NaN handling as a worker's. This holds even if a
@@ -1210,7 +1239,8 @@ HyroTrader validates its configured mode/network URLs before loading WASM and
 reports a missing configuration through the normal error event as
 `invalidInput/notSent`. No venue or simulator address is inferred.
 
-Rust command waits default to 120 seconds. `extra.rustCommandTimeoutMs` sets a
+Rust command waits default to 120 seconds, plus 2 seconds for each order past 32 in one
+`placeOrders` (`commandWaitMs`, TEAL-1219). `extra.rustCommandTimeoutMs` sets a
 positive integer deadline up to 2147482647 ms; long paginated queries may need
 a larger value. The Rust worker RPC allows one additional second for delivery;
 TS worker RPCs retain their five-second wait. Expiry does not cancel the venue
@@ -1311,6 +1341,37 @@ incomplete source still refuses the fold; a small target window cannot hide
 a saturated lookback. Other venues retain their existing read shape and limits.
 
 ## Rust incomplete history
+
+Canonical Bybit closed positions (`journal/bybit.evidence.ts`, TEAL-1127) join closed-PnL rows,
+order legs, fills and the transaction log's `positionAfter`/`executionQuantity` by native id. Entry
+price and time gaps never establish identity. The engine's `positionHistory: 'bybitLifecycles'`
+selects this path; variants and older engines report `'bybit'` and keep the closed-PnL aggregate.
+
+- **Lookback is adaptive.** Only the window is read, unless a close in it belongs to a position
+  (`positionAfter` shows it was already open) or a resting order that began earlier. Then that symbol
+  is read back one 7-day span at a time until flat, a permanent refusal, or 729 days. Settled whole
+  spans are cached per session (32).
+- **Every reported close is represented.** A proven position is one record, keyed
+  `bybit-lifecycle-v2` plus account, symbol, leg and native opening/closing execution ids. Any other
+  closed-PnL row is its own record, keyed `bybit-closing-order` plus account, symbol, order id and
+  `createdTime`; the leg stays out of that key so finding it later updates the row. Both carry `closingOrderIds`, by
+  which a store retires the per-order rows once the position is proven.
+- **Bybit is not proven to write one closed-PnL row per order or one per partial close; both work.**
+  Rows with one order id and one `createdTime` are versions of one close: the newest stays. Different
+  `createdTime`s are separate closes and all stay, unless together they exceed the row's own `qty`
+  (the order's size); then only the newest stays and it is logged once per engine. That check sees only
+  the rows read together, so two such rows in separate windows are not caught.
+- A leg not found after a complete search is published as `positionSide: 'both'`; `side` is Bybit's.
+- One closing order may close two positions: each is valued from its own fills (`provenance: 'derived'`).
+- **A window is incomplete only for something a retry can change**: a failed read, a leg search cut
+  short, or a close under an hour old whose fills have not all arrived. Permanent gaps publish
+  per-order records and complete.
+
+`historical_positions` in NX is keyed `(user_id, exchange, account, venue_id)` and `venue_id` is this
+record key, so old aggregates and new records for one close are different rows. **Ship order: the NX SQL
+(`closing_order_ids`, `superseded_by`, and `fn_historical_positions_read` with the other readers
+skipping replaced rows), the NX release, then this projection.** Nothing is deleted or replayed.
+Raw closing events stay available through `fetchClosedPositions`.
 
 A successful partial Rust history read returns the available rows with a
 command-attributed `history.incomplete` notice. The JS host marks
@@ -1448,6 +1509,9 @@ timers, up to 45 s apart (Kraken's public connect timeout, 30 s backoff caps), a
 tab's timers run once a minute. At 20 s each of those gaps read as a wake and the notice
 never fired. A sleep under 120 s can still notice on wake. A feed still failing a full wait
 after resuming is noticed, at error level, as before.
+When a public socket opens after that notice, the engine emits `ws.public_recovered` (info) once, at
+any `logLevel` like the notice itself, so a host can take the notice down. The socket retries on its own backoff either way. A venue's public connect
+timeout should stay well under the 20 s wait, or one hung dial is noticed before its retry (TEAL-1226).
 
 A soft-shape read (`[]` plus `commandError`) is downgraded to a warning tagged
 `kind: 'network'` only for the transport causes that mean no answer arrived:
@@ -1455,6 +1519,9 @@ A soft-shape read (`[]` plus `commandError`) is downgraded to a warning tagged
 `aborted` and `disposed` keep their error report. The page candle source counts a
 `network` read as unanswered (no `succeeded()`, no reset of its timeout run) but not
 as a wedged engine; only `timeout` counts toward the rebuild.
+`timeout` includes this transport's own deadline expiring after send
+(`HttpPreparationError('timedOut')`, which has no own `name`); it read as `unknown`
+before TEALSTREET-NEXT-EJZ. A write's outcome is unchanged: it stays Unknown.
 
 `store.latency` is nullable: null means no measurement, including on reset.
 STATUS keeps its fixed layout and uses `LATENCY_MEASURED` to distinguish an
@@ -1606,6 +1673,23 @@ and fences further placement; the preflight never grants replay or restoration.
 Ordinary peer orders may omit or null their irrelevant `triggerBy`; the captured
 protective target must still carry its exact known trigger source before cancel
 and in fresh terminal proof. Peer lineage and completeness checks remain required.
+
+## Confirmed placements (`confirmPlacements`)
+
+`ExchangeOptions.confirmPlacements` (the CLI sets it) makes `placeOrders` wait for the venue's
+accept or refuse of each acknowledged order, on venues whose answer comes before that decision
+(`exchanges/rust/placementConfirmation.ts`). A refusal rejects with the venue's words; a live or
+undecided order is always named in `partialOrderIds` and never leaves the outcome `rejected` or
+`notSent`; no decision within 5 s is `unknown`. Nothing is resent. Other venues ignore the option.
+The send itself first waits up to 3 s for the order stream to connect (`orders.stream_live`). MEXC
+and BloFin show a refused order as open first, so an unfilled order must stay open for the venue's
+hold time before it counts.
+On Paradex a Local or Cosigned page always waits, using the decisions its worker or exchange server
+relays (`confirmsOnPage`). `RefusalNotices` drops the source's own error for a refusal the placement
+already reports, so it is told once; that error is a separate message, so it is expected for up to 1 s
+after the placement ends. Other orders' refusals are still shown. TWAP, chase and
+DELEGATED placements on Paradex wait in Rust, by the same rules (`sdk-rs/algos/runtime/src/decisions.rs`).
+Venue side: `sdk-rs/README.md`, "Orders decided after the placement answer".
 
 ## Automatic retries are for reads only
 
@@ -2092,21 +2176,41 @@ A page engine's host rejection with no typed kind (the engine's `CommandFailed` 
 message-only text) gets that kind only for a `fetch*`/`refresh*` op whose text is an unanswered
 request (`Request timed out`, transport `disconnect`/`direct-fetch`/`timeout`), as the soft shape
 does. A typed kind stands, and writes stay unclassified (TEALSTREET-NEXT-EQV/EQZ).
+**A listed read lost to `HTTP transport request failed (cause: disconnect)` is sent once more**
+before its command failure is reported, when its caller states its own deadline (`timeoutMs`; today
+the page candle source) (TEAL-820, TEALSTREET-NEXT-EVS). One tunnel socket close fails every read in
+flight on it, and the host sink counted three such candle reads as a persistent outage. A
+worker-served read is never resent: it cannot see its mirror's wait. Only the host's untyped text
+qualifies (kind `network`, no venue code, no write command); an unreadable error does not. The
+resend carries a plain copy whose op must still be the op admitted at entry, which also keys
+reporting, and rechecks the public-data refusal. Its wait is what is left of the one deadline at
+handoff, floored, with elapsed time the larger of `performance.now()` and the host's own clock since
+the first handoff; under 1 s it is not sent. A second loss is reported as before; an expired or bare
+`COMMAND_TIMEOUT` resend (its shortened wait can expire before the engine's request budget, ED8)
+reports the original disconnect. Other causes, timeouts, writes and unlisted ops are never resent.
+The transport's relay outage notice (once per failure streak) is separate and unchanged: the relay
+really dropped.
 
 **A placement, amend or cancel-all the uncertain-order fence refuses carries
 `cause_code: ORDER_FENCED`** (engine `ErrorCause::OrderFenced`, TEAL-929). It is
 always `notSent`, and the same order may be sent again once orders are re-read.
 Match the code, not the message. Only break-even's replacement stop retries on it.
+A plain cancel that finds its order already gone never fences; it only asks for the read (TEAL-1279).
 A blocked placement emits no exchange `error`: its caller gets the rejection and reports it.
 
 **An edit or cancel of an order the venue says is already filled or cancelled carries
 `cause_code: ORDER_GONE`** (engine `ErrorCause::OrderGone`, set through
 `Fact::order_gone`, TEALSTREET-NEXT-ENQ). Only a proven refusal carries it: the write
-changed nothing, so the host sink may report it as a warning. The toast and the
+changed nothing, so the host sink may report it as a warning. It is `rejected`, or `notSent`
+when the venue's own fill report stopped a Lighter edit before it was sent (FH3). The toast and the
 rejection are unchanged, and an Unknown outcome never carries it.
 **A write the venue refused for its transaction nonce, after the venue's own resync,
 carries `cause_code: STALE_NONCE`** (Lighter `21104`, TEALSTREET-NEXT-FC5). It was not
 accepted and its text asks the user to try again; the same Rejected-only rule applies.
+
+**A failed `findOrderByClientOrderId` is not reported** (TEAL-797): the lookup settles a send
+whose answer was lost, and its caller (NX's lost-send resolver, a TWAP restore) owns that
+unknown outcome. A raw "HTTP admission deadline expired" toast beside it read as the order failing.
 
 **A rate-limited candle read is not reported at all** (TEALSTREET-NEXT-ECD): a `fetchCandles`
 failure classified `rateLimited` rejects to its caller, is marked reported and leaves one
@@ -2129,7 +2233,8 @@ open a socket (relay, or routing headers). Factories get their tunnel adapter fr
 `installTransportAdapter`; one-off calls (coinbase/woo absolute URLs, builder
 approvals, the public CORS proxy for clocks, UDF and lighter, the secondary-key and
 public-server proxies) use `proxyPrefix` / `privateProxy` / `withPublicCorsProxy` /
-`serverProxyUrl`. A method returning nothing means "go direct". Tealstreet's pools,
+`serverProxyUrl`. A method returning nothing means "go direct". An adapter with
+`carries(request)` takes only the engine requests it accepts; `rest()` routes the others. Tealstreet's pools,
 tunnel and passthroughs are `transport/tealstreet/tealstreetTransport.ts`.
 
 **Engine hosts use the same provider.** `RustEngineExchange` wraps its raw host
@@ -2437,8 +2542,8 @@ truthiness checks so unknown legacy exchange names fail closed.
 
 The certified mobile set is locked by `exchangeMetadata.test.ts`: Binance
 (`binance`, `binancepm`, `binancespot`), Bitget, BloFin, Bybit (`bybit`,
-`bybitdemo`, `bybitspot`, `bybitinverse`), Hyperliquid, Kraken, Lighter, and
-OKX. Spread variants not in that list must pin `supportedOnMobile: false` so
+`bybitdemo`, `bybitspot`, `bybitinverse`), Hyperliquid, Kraken, Lighter, OKX
+and the demo account (`paper`). Spread variants not in that list must pin `supportedOnMobile: false` so
 they do not inherit mobile availability accidentally.
 
 `supportsSpotToggle` drives `ExchangeAccountConfig.enableSpotMarkets` →
@@ -2454,12 +2559,23 @@ options account gets its own exchange name instead. Option markets carry
 `fetchOptionChains`, `fetchOptionChain` and `fetchAccountGreeks`; check them with
 `exchange.capabilities` (`optionChains`, `optionChain`, `accountGreeks`).
 
-**`setTickerInterest(symbols | 'all')` names the tickers a host reads** (TEAL-943; worker:
-`ui:state` with `tickerInterest`, which a page mirror emits itself). Never called, every
+**`setTickerInterest(symbols | 'all', visible?)` names the tickers a host reads** (TEAL-943; worker:
+`ui:state` with `tickerInterest` and `visibleTickers`, which a page mirror emits itself). Never called, every
 ticker streams. The engine adds positions, live orders and open books; the wrapper adds
-running chasers and TWAPs. Only Bybit is narrowed (`helpers.tickerInterest`); every other
-venue keeps the set `setActiveTickerSymbols` gives it, because only Bybit reads an old price
-again before trading on it. Contract: `docs/plans/callers/ticker-interest.md`.
+running chasers and TWAPs. Only Bybit and Bitget are narrowed (`helpers.tickerInterest`); every
+other venue keeps the set `setActiveTickerSymbols` gives it, because only those two read an old
+price again before trading on it. Bitget never streams a whole list: under `'all'` it streams
+`visible` and reads the rest every 2 s. Contract: `docs/plans/callers/ticker-interest.md`.
+
+**`setBuilderFeeBps(bps | null)` names the trader's own builder rate on Lighter and AsterDEX**
+(TEAL-758; worker: `ui:state` with `builderFeeBps`, which a page mirror emits itself). Never
+called, the venue's standard fee applies; `null` (unknown) and 0 send no builder fields. It
+reaches a running engine, and an order already being prepared keeps its rate. Contract:
+`docs/plans/callers/teal-758-lighter-aster-link-rates.md`.
+
+**`setTickerReceipts(symbols)` reports every delivery of those tickers**, equal prices included, to
+`store.subscribeTickerReceipts`, saying whether `last` is a trade print (TEAL-750). LOCAL with its own
+feed only. Contract: the last section of `docs/plans/callers/ticker-interest.md`.
 
 **Option tickers stream only by interest** (TEAL-429), which `setTickerInterest` never touches.
 A chain is about 1,000 options per underlying, so an option ticker enters the store's
@@ -2562,19 +2678,25 @@ Is requiresCors true?
   provider's `authorize` polls for up to `PROXY_TOKEN_WAIT_MS` (15 s), then
   throws `ProxyTokenUnavailableError` ("Tealstreet proxy authorization
   missing"), naming the last `/api/proxykey` failure when there is one
-  (`lastProxyKeyFailure`: HTTP status, timeout, network error or no token). The edge's plain-text 401 (`Authorization header is missing` /
-  `Invalid JWT`) reaches a Rust engine as a transport failure, after a token
-  refresh, never as a 401: venues classify a 401 as a refused key
-  (`auth.rejected`). The engine transport reports either failure once per
+  (`lastProxyKeyFailure`: HTTP status, timeout, network error or no token). The edge's plain-text refusal on a proxied
+  route (401 `Authorization header is missing`, 403 `Invalid JWT` for a rejected
+  token, TEALSTREET-NEXT-FB9) reaches a Rust engine as a transport failure, after a
+  token refresh, never as a 401/403: venues classify those as a refused key
+  (`auth.rejected`). The edge checks the login before it forwards, so its own refusal
+  means nothing was sent: its `x-ts-edge-refusal: 1` header, or its exact status and body pair
+  (`EDGE_REFUSALS`, native `edge_refused`; TEAL-1120, remove once every proxy sends the header). A write settles
+  `notSent` with cause `PROXY_AUTHORIZATION` through `httpProxyRefused`, is never resent, and
+  stops a chaser. An unmarked mismatched pair, an engine without that export, or a grouped write stays
+  `unknown`. Any other 401/403 body, and every direct route, stays the venue's. The engine transport reports either failure once per
   outage through `createEngineTransport`'s `onProxyAuthorizationFailure`, which
-  `RustEngineExchange` sends to `emitAndLogError`. A venue's own 401 passes through.
+  `RustEngineExchange` sends to `emitAndLogError`. A venue's own 401/403 passes through.
 - **Proxy-token freshness**: browser/worker caches and custom refresh caches
   renew within 60 seconds of expiry, using the same margin as scheduled refresh.
   Every lookup rechecks wall time after suspension; a near-expiry token cannot
   satisfy the recent-fetch throttle, an arrival race, or a failed-refresh fallback.
   A custom callback's result that reads expired locally triggers one shared,
   rate-limited server-time measurement (`syncClientServerTime({ afterClockStep:
-  true })`, never the local clock) and is handed on only if the measured offset
+true })`, never the local clock) and is handed on only if the measured offset
   makes it fresh (TEAL-558); skew is never tolerated beyond what was measured, and
   a Node/Bun host measures none. Empty/throwing callbacks still cannot reuse a
   cache in the refresh window.
@@ -2737,7 +2859,7 @@ number.
   earlier than it looks.** `createStoreWorker` returns the exchange-server port
   _before_ it reaches `applyWorkerConfig`, so the setter is never called on that
   path at all — this is not a question of which ops the server forwards.
-  Independently, `ExchangeServerWorker`'s `INIT_FIELDS` omits `extra`, so the
+  Independently, `ExchangeServerWorker`'s `INIT_FIELDS` sends only the HyroTrader demo mark from `extra`, so the
   hosted server already ticks on raw metadata regardless. If rate limits show up
   in hosted mode the lever has to be built server-side; do not assume this one
   covers it.
@@ -2967,12 +3089,13 @@ reconciliation, then normal ancillary reads and bulk caller history/candles in b
 admission layers. Account State/Orders, reconnect snapshots and Role/Mode/Spot
 use the reconciliation class; its 1,000-weight ceiling shares the critical reserve,
 while explicit fence/amend reads retain first rank. The three-slot financial bound
-stays in place. Startup fees/builder are queued until financial reads settle; a live
-placement can release its queued builder check with its ordinary class and bound. The 1,000-weight
+stays in place. Startup fees/builder are queued until financial reads settle; a settings
+check releases a queued builder read with its ordinary class, while an opening amend's
+approval read is critical and slot-free (TEAL-797). The 1,000-weight
 bucket refills at 1,000/min; noncritical work can occupy 800, reserving 200 for
 critical reads. Native refill is continuous. Pending native metadata supplies the
-closed class through the Hyperliquid-only WASM `httpReadClass` export; a caller
-orderStatus lookup stays bulk. Classes never enter HTTP bytes or grant authority.
+closed class through the Hyperliquid-only WASM `httpReadClass` export; the client-ID
+orderStatus lookup is critical, other caller history bulk (TEAL-797). Classes never enter HTTP bytes or grant authority.
 Weight-blocked preparations keep their leased FIFO position through dispatch.
 Candles retain their original 20 s native bound, capped by a shorter caller wait;
 queued expiry cannot turn into a late send. See `docs/plans/callers/hl-critical-read-priority.md`.
@@ -3119,7 +3242,6 @@ without transport/runtime jargon; unconfirmed orders still say to check open
 orders before trying again. Locale summary fragments retain check-before-retry guidance for consumers
 that show them directly. Presenters with a shared footer avoid repeating it. Cross Trade holds recognize both the previous and current wording
 while server, WASM and retained notices move through the rollout.
-
 
 Expected native order refusals retain `causeCode` through worker serialization
 and public error-event classification: `REDUCE_ONLY_NO_POSITION` or

@@ -1,0 +1,145 @@
+name: Prepare the private NX candidate
+description: Check out NX with the SDK PR applied, in any job that needs it, and refuse anything but the same tree everywhere
+# The only place NX is checked out. The job checks out `gate/` (the workflow's own revision) first, since
+# this action runs from there. Nothing here may save a cache or upload: this repository is public.
+inputs:
+  nx-key:
+    description: Read-only NX deploy key
+    required: false
+  master:
+    description: NX master commit the base job resolved; empty resolves it
+    required: false
+  ready:
+    description: Staged import commit the base job resolved, or "none"; empty resolves it
+    required: false
+  tree:
+    description: Git tree of the base job's candidate, which this one must equal
+    required: false
+  install:
+    description: Whether to install the frozen NX dependencies
+    default: 'false'
+  types:
+    description: Whether to build the internal packages and generate Next types; needs install
+    default: 'false'
+outputs:
+  sha:
+    description: NX baseline commit in this checkout
+    value: ${{ steps.baseline.outputs.sha }}
+  sdk-base:
+    description: SDK revision the baseline carries
+    value: ${{ steps.baseline.outputs.sdk-base }}
+  master:
+    description: NX master commit used
+    value: ${{ steps.baseline.outputs.master }}
+  ready:
+    description: Staged import commit used, or "none"
+    value: ${{ steps.baseline.outputs.ready }}
+  tree:
+    description: Git tree of the candidate
+    value: ${{ steps.overlay.outputs.tree }}
+runs:
+  using: composite
+  steps:
+    - name: Require a maintainer branch and read-only NX credential
+      id: admission
+      shell: bash
+      env:
+        SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        NX_KEY: ${{ inputs.nx-key }}
+      run: |
+        echo admission > "$RUNNER_TEMP/nx-stage"
+        test "$SAME_REPO" = true || { printf '%s\n' 'NX integration requires a maintainer branch'; exit 1; }
+        test -n "$NX_KEY" || { printf '%s\n' 'NX_INTEGRATION_DEPLOY_KEY is not configured'; exit 1; }
+        echo checkout > "$RUNNER_TEMP/nx-stage"
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+    - uses: actions/checkout@v7
+      env:
+        # The full history can take GitHub a minute to prepare; the callers' step limits leave room for it.
+        GIT_HTTP_LOW_SPEED_TIME: 90
+        GIT_LIMIT_SECONDS: 120
+      with:
+        ref: ${{ github.event.pull_request.head.sha }}
+        path: sdk
+        fetch-depth: 0
+        filter: blob:none
+        persist-credentials: false
+    # A staged, unadmitted SDK import makes NX master lag SDK master; PR deltas touching
+    # files it changed would conflict. The key lives only for this step.
+    - name: Check out NX and select the baseline and the SDK revision it carries
+      id: baseline
+      shell: bash
+      env:
+        NX_KEY: ${{ inputs.nx-key }}
+        SDK_PR_BASE: ${{ github.event.pull_request.base.sha }}
+        NX_MASTER: ${{ inputs.master }}
+        NX_READY: ${{ inputs.ready }}
+        GIT_SSH_VARIANT: ssh
+      # The HTTP stall limits do not reach SSH, and a stuck server still answers its keep-alives. So each
+      # connection may last 150 seconds (all of them together take about 40), and nx-base.mjs tries again.
+      run: |
+        ssh_dir=$(mktemp -d "$RUNNER_TEMP/nx-ssh.XXXXXX")
+        trap 'rm -rf "$ssh_dir"' EXIT
+        (umask 077 && printf '%s\n' "$NX_KEY" > "$ssh_dir/key")
+        unset NX_KEY
+        printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
+        GIT_SSH_COMMAND="timeout -k 10 150 ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts" \
+          node gate/.github/scripts/nx-base.mjs "$GITHUB_WORKSPACE/sdk" "$GITHUB_WORKSPACE/nx" "$SDK_PR_BASE" \
+            git@github.com:Tealstreet/tealstreet-next.git "$NX_MASTER" "$NX_READY"
+    - name: Apply the exact SDK PR delta with conflict refusal
+      id: overlay
+      shell: bash
+      env:
+        SDK_BASE: ${{ steps.baseline.outputs.sdk-base }}
+        SDK_HEAD: ${{ github.event.pull_request.head.sha }}
+        EXPECTED_TREE: ${{ inputs.tree }}
+      run: |
+        echo overlay > "$RUNNER_TEMP/nx-stage"
+        node gate/.github/scripts/nx-overlay.mjs "$GITHUB_WORKSPACE/sdk" "$GITHUB_WORKSPACE/nx" "$SDK_BASE" "$SDK_HEAD"
+        tree=$(git -C nx rev-parse 'HEAD^{tree}')
+        if [ -n "$EXPECTED_TREE" ] && [ "$tree" != "$EXPECTED_TREE" ]; then
+          echo tree > "$RUNNER_TEMP/nx-stage"
+          printf 'NX candidate tree %s differs from the base job tree %s\n' "$tree" "$EXPECTED_TREE"
+          exit 1
+        fi
+        printf 'tree=%s\n' "$tree" >> "$GITHUB_OUTPUT"
+        echo install > "$RUNNER_TEMP/nx-stage"
+    # Read only. SDK CI saved this from the SDK's public lockfile, and it holds about half of NX's packages.
+    # What NX adds stays on the runner: a saved copy would publish NX's dependency list.
+    - name: Locate the public SDK Yarn cache
+      id: seed
+      if: ${{ inputs.install == 'true' }}
+      shell: bash
+      working-directory: sdk
+      run: |
+        corepack enable
+        printf 'dir=%s\nversion=%s\n' "$(corepack yarn cache dir)" "$(corepack yarn --version)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@v6
+      if: ${{ inputs.install == 'true' }}
+      with:
+        path: ${{ steps.seed.outputs.dir }}
+        key: yarn-dependencies-${{ runner.os }}-${{ runner.arch }}-${{ steps.seed.outputs.version }}-${{ hashFiles('sdk/yarn.lock') }}
+    - name: Install frozen NX dependencies
+      id: install
+      if: ${{ inputs.install == 'true' }}
+      shell: bash
+      env:
+        SEED: ${{ steps.seed.outputs.dir }}
+        YARN_VERSION: ${{ steps.seed.outputs.version }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/nx-yarn"
+        if [ -d "$SEED" ]; then mv "$SEED" "$RUNNER_TEMP/nx-yarn/$(basename "$SEED")"; fi
+        export YARN_CACHE_FOLDER="$RUNNER_TEMP/nx-yarn"
+        node gate/.github/scripts/fast-yarn.mjs "$HOME/.cache/node/corepack/v1/yarn/$YARN_VERSION" "$RUNNER_TEMP/fast-yarn"
+        node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" install "$RUNNER_TEMP/fast-yarn/bin/yarn" install --frozen-lockfile --non-interactive --network-timeout 600000 --cache-folder "$RUNNER_TEMP/nx-yarn"
+        corepack yarn global add bun@1.4.3
+        corepack yarn global bin >> "$GITHUB_PATH"
+    - name: Prepare NX internal packages and Next types
+      id: types
+      if: ${{ inputs.types == 'true' }}
+      shell: bash
+      run: |
+        echo types > "$RUNNER_TEMP/nx-stage"
+        node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" internal corepack yarn turbo run build --filter='@tealstreet/ui-tokens' --filter='@tealstreet/theme' --filter='@tealstreet/ui'
+        node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" typegen corepack yarn workspace tealstreet-next typegen

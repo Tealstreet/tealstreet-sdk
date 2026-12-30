@@ -8,7 +8,7 @@ import test from 'node:test';
 import { Frame, NativeSectionState, NATIVE_DELTA_REVISION, SECTION } from './wire.mjs';
 import { frameOf, nativeValue, rawPayload } from '../../scxf-native/js/encode.mjs';
 
-const KINDS = [26, 27, 28, 29, 30, 31, 32, 33];
+const KINDS = [26, 27, 28, 29, 30, 31, 32, 33, 41];
 
 function corpus() {
   const bytes = readFileSync(new URL('../../scxf-native/tests/fixtures/delta-corpus.bin', import.meta.url));

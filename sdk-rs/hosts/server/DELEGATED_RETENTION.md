@@ -135,17 +135,21 @@ pushes then.
 
 Retention emits for DELEGATED residents only:
 
-- `delegated.shutdownWarning` at `deadline - 1 h`, by the same task that owns the
-  retention deadline, so cancelling retention also cancels the warning. It
+- `delegated.shutdownWarning` at `deadline - 12 h` and again at `deadline - 1 h`
+  (TEAL-1305), each with its own id and the same `deadline`, by the same task that owns the
+  retention deadline, so cancelling retention also cancels both warnings. Each
   rechecks the account incarnation, timer generation and live holders first.
-  An interval shorter than one hour (a nearly expired proxy token) has none.
+  A warning whose moment has passed when the interval starts is skipped: an interval
+  under twelve hours has only the last, one under an hour (a nearly expired proxy
+  token) has none. The gateway words the time left from `deadline`, so roll it first.
 - `delegated.shutdown` on expiry with cause `noClient48h` or `proxyTokenExpired`.
 - `delegated.shutdown` with cause `serverRestart` for each DELEGATED resident
   stopped by drain/SIGTERM. The gateway treats it as a diagnostic: it logs it
   and never stores, pushes or replays it (Sam, 2026-11-21: notifications to end
   users are not telemetry; never push server-lifecycle events that are not
-  user-specific). An ordinary roll waits for the user's chases and TWAPs, so it
-  stops only idle residents; what a drain cuts short is reported per algo below.
+  user-specific). An ordinary roll waits for the user's chases and TWAPs and
+  pauses their grids, so it stops only idle residents; what a drain cuts short,
+  each paused grid included, is reported per algo below.
   The drain waits for delivery beside the engine shutdown, bounded to 3 seconds
   in all: first for each algo host to queue its `algo.stopped` events, then for
   the hub to ack everything the outbox holds.
@@ -186,7 +190,8 @@ never from a snapshot or a rejoin replay:
   Tealstreet user; a second API key on the same venue account is another
   digest, so its fills stay unclaimed there. No id or key leaves the box. A key the venue-account hash cannot read
   falls back to that login's own account and logs `cause=unreadable_key`, so
-  its fills fail open. `placedHere` is true when the native host's per-actor
+  its fills fail open. A public-only account (no key, no private fills) takes that
+  fallback without the warning. `placedHere` is true when the native host's per-actor
   ledger (`safe_cex_native::own_placements`: engine-generated dispatch receipts
   and completion ids of this actor's placements, proven legs of a failed batch,
   and amends only of orders it already holds; never a caller-chosen client id,

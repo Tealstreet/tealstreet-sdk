@@ -93,6 +93,8 @@ export type ExchangeName =
   | 'lighter-robinhood'
   | 'mexc'
   | 'okx'
+  | 'okxspot'
+  | 'okxdemospot'
   | 'okxdemo'
   | 'okxeu'
   | 'okxeudemo'
@@ -300,6 +302,20 @@ export { LogSeverity } from '@tealstreet/logging/src/LogSeverity';
 
 
 
+/**
+ * Second argument of an exchange's `warning` event when an immediate order filled only partly and the
+ * exchange cancelled the rest. Every other warning is its text alone.
+ */
+export type PartialFill = {
+  readonly orderId: string;
+  readonly symbol: string;
+  readonly side: OrderSide;
+  /** The size that was asked for. */
+  readonly amount: number;
+  /** The part of `amount` that filled. */
+  readonly filled: number;
+};
+
 export type ActiveChaser = {
   id: string;
   symbol: string;
@@ -326,6 +342,35 @@ export type OrderRiskProfile = {
   orderLineText?: string;
   fee?: number;
 };
+
+/** A grid as its host reports it. `reason` and `detail` say why it paused or stopped. */
+export type ActiveGrid = {
+  readonly id: string;
+  readonly symbol: string;
+  readonly side: 'long' | 'short';
+  readonly status: 'running' | 'paused' | 'stopping' | 'stopped';
+  readonly reason: GridStopReason | null;
+  readonly detail: string;
+  readonly [field: string]: unknown;
+  /** What `grid:state` needs to restore it. Not for display. */
+  readonly saved?: unknown;
+};
+
+export type GridStopReason =
+  | 'user'
+  | 'maxLoss'
+  | 'duration'
+  | 'unknownOutcome'
+  | 'venueRejected'
+  | 'notSent'
+  | 'refusedRepeatedly'
+  | 'belowMinimum'
+  | 'positionMismatch'
+  | 'stopUnconfirmed'
+  | 'serverRestart'
+  | 'ownerMoved'
+  | 'noClient48h'
+  | 'proxyTokenExpired';
 
 export type ActiveTWAP = TwapOptions & TwapState & Pick<TwapInstance, 'id'> & { symbol: string };
 
@@ -471,6 +516,11 @@ export interface RemoteSignerRequest {
       // the digest from; `hyperliquid-address` binds the agent address.
       | 'grvt-order'
       | 'grvt-address'
+      // Derive: `toSign` is a `derive-login/1` or `derive-order/1` statement the
+      // device rebuilds the digests from; `derive-address` binds the session key.
+      | 'derive-address'
+      | 'derive-login'
+      | 'derive-order'
       | 'hyperliquid-l1'
       | 'hyperliquid-address'
       | 'txflow-agent'

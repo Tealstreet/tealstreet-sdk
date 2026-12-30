@@ -10,9 +10,12 @@ use safe_cex_engine::request_context::{
     plan::{CallAuth, SerialCall, SerialPolicy, Slot},
 };
 use safe_cex_engine::signing::{Algorithm, KeyUse, Need};
-use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePlan};
+use safe_cex_engine::write_plan::{
+    AppliedEffect, Element, ElementOutcomes, ElementResult, WritePlan,
+};
 use std::borrow::Cow;
 
+const REQUESTS_USED_UP: &str = "Too many cumulative requests sent";
 const CANCEL_UNKNOWN: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
 
@@ -56,6 +59,18 @@ pub(super) struct Custody {
     settled: bool,
 }
 impl Custody {
+    pub(super) fn context(&self) -> Option<&Context> {
+        self.context.as_ref()
+    }
+    pub(super) fn plan(&self) -> Option<&Plan> {
+        self.plan.as_ref()
+    }
+    pub(super) fn take_intent_timer(&mut self) -> Option<TimerId> {
+        self.intent_timer.take()
+    }
+    pub(super) fn times(&self, timer: TimerId) -> bool {
+        self.intent_timer == Some(timer)
+    }
     pub(super) fn settled(&self) -> bool {
         self.settled
     }
@@ -141,7 +156,10 @@ impl Hyperliquid {
             Ok(owner) => owner,
             Err(_) => return,
         };
-        let ready = self.trading.active.is_none() && self.trading.queue.is_empty();
+        let ready = self.trading.active.is_none()
+            && self.trading.beside.is_empty()
+            && self.trading.queue.is_empty()
+            && !self.setting_holds(&job, std::iter::empty());
         let intent_timer = cx.set_timer(f64::from(remaining));
         if !ready && let Err(error) = cx.park_preflight_for(&preflight, None) {
             cx.clear_timer(intent_timer);
@@ -164,7 +182,10 @@ impl Hyperliquid {
         self.pump_trades(cx);
     }
     pub(crate) fn trade_preflight_ready(&mut self, cx: &mut Cx<'_, Pending>, owner: &Preflight) {
-        if self.trading.active.is_none() {
+        self.trading.bring_job(|job| {
+            (job.custody.as_ref()).is_some_and(|c| c.preflight.owner() == owner.owner())
+        });
+        if self.trading.active.is_none() && self.trading.beside.is_empty() {
             self.trading.active = self.take_next_trade();
         }
         let Some(custody) = self
@@ -182,6 +203,11 @@ impl Hyperliquid {
         self.pump_trades(cx);
     }
     pub(crate) fn trade_plan_ready(&mut self, cx: &mut Cx<'_, Pending>, owner: &Plan) {
+        self.trading.bring_job(|job| {
+            (job.custody.as_ref())
+                .and_then(|c| c.plan.as_ref())
+                .is_some_and(|plan| plan.owner() == owner.owner())
+        });
         let Some(custody) = self
             .trading
             .active
@@ -345,6 +371,14 @@ impl Hyperliquid {
         let mut total = founder_rows;
         let mut candidates = 0;
         for queued in &self.trading.queue {
+            // Beside a write without an answer, only what may pass it joins.
+            if !self.may_join_beside(cx.store, queued) {
+                break;
+            }
+            // Taken in queue order, so everything before this one is already in the batch.
+            if self.setting_holds(queued, std::iter::empty()) {
+                break;
+            }
             let parked = queued.custody.as_ref().is_some_and(|custody| {
                 !custody.ready
                     && custody.plan.is_none()
@@ -432,6 +466,7 @@ impl Hyperliquid {
             || job.replacement.is_some()
             || job.replacing_stop.is_some()
             || job.replacing_order.is_some()
+            || job.cover.is_some()
             || job.steps.len() != 1
         {
             return None;
@@ -493,6 +528,8 @@ impl Hyperliquid {
             if records.first().is_some_and(|record| self.spot_market(cx, &record.order.symbol)));
         let order_reply = OrderReply::for_action(action, spot);
         let job = self.trading.active.as_mut().unwrap();
+        // A refused stop does not end a cancel that goes on without it.
+        let refusals_complete = job.cover.is_some();
         let custody = job.custody.as_mut().unwrap();
         match custody.plan.as_ref() {
             None => {
@@ -503,7 +540,7 @@ impl Hyperliquid {
                         SerialPolicy {
                             credential: Some(authority),
                             pacing: None,
-                            refusals_complete: false,
+                            refusals_complete,
                         },
                     )
                     .map_err(|e| e.venue_error())?;
@@ -540,6 +577,11 @@ impl Hyperliquid {
         let slot = custody.slot.as_ref().unwrap().clone();
         let context = if matches!(effect, Effect::Cancel(_)) && job.protection.is_some() {
             cx.plan_protection_cancel_leg_context(&plan, &slot)
+        } else if let Effect::Place(records) = &effect
+            && job.cover.is_some()
+        {
+            let orders = records.iter().map(|record| &record.order);
+            cx.plan_cancel_cover_leg_context(&plan, &slot, orders)
         } else {
             cx.plan_leg_context_with_intent(
                 &plan,
@@ -571,7 +613,8 @@ impl Hyperliquid {
             (!job.effective).then_some(job.amend_deadline.map_or(custody.intent_deadline, |at| {
                 at.min(custody.intent_deadline)
             }));
-        let cancel_deadline = if matches!(&effect, Effect::Cancel(_)) {
+        // A stop move's cancel follows its listed new stop, not the amend's sizing (TEAL-797).
+        let cancel_deadline = if matches!(&effect, Effect::Cancel(_)) && job.stop_move.is_none() {
             job.amend_deadline
         } else {
             None
@@ -597,7 +640,9 @@ impl Hyperliquid {
         ) {
             Ok(_) => {
                 self.trading.inflight = true;
+                self.trading.sent_at = cx.now;
                 self.remember_trade_effect(cx, command, &committed_effect);
+                self.trading.active.as_mut().unwrap().write = Some(committed_effect);
                 Ok(())
             }
             Err((Pending::Trade(request), error)) => {
@@ -616,10 +661,7 @@ impl Hyperliquid {
             .is_ok()
     }
     pub(crate) fn present_linked_amend(&self, cx: &mut Cx<'_, Pending>) {
-        if let Some(job) = self
-            .trading
-            .active
-            .as_ref()
+        let linked = (self.trading.under_way())
             .filter(|job| job.effective || (job.steps.is_empty() && job.journal.pending()))
             .filter(|job| {
                 (!job.linked_entry || job.journal.pending())
@@ -627,13 +669,11 @@ impl Hyperliquid {
                         .amend_source
                         .as_ref()
                         .is_some_and(|id| self.account.native_linked_orders.contains(id))
-            })
-            && let Some(plan) = job
-                .custody
-                .as_ref()
-                .and_then(|custody| custody.plan.as_ref())
-        {
-            let _ = cx.present_plan_failure(plan, LINKED_UNKNOWN_TEXT);
+            });
+        for job in linked {
+            if let Some(plan) = job.custody.as_ref().and_then(|c| c.plan.as_ref()) {
+                let _ = cx.present_plan_failure(plan, LINKED_UNKNOWN_TEXT);
+            }
         }
     }
     pub(super) fn finish_trade_owner(
@@ -644,7 +684,11 @@ impl Hyperliquid {
         reporter: UnknownReporter,
     ) {
         let result = result.map_err(|error| {
-            let error = job.journal.failure(job.amend_error(error));
+            let mut error = job.journal.failure(job.amend_error(error));
+            // The journal's rows are in write order, so they never stand for the named orders.
+            if let Some(cover) = job.cover.as_deref() {
+                error.elements = Some(Box::new(ElementOutcomes(cover.outcomes(&job.journal))));
+            }
             // The background referral write (`result`) reports no Unknown outcome.
             if matches!(reporter, UnknownReporter::Venue) && job.result.is_none() {
                 match &job.batch {
@@ -690,6 +734,13 @@ impl Hyperliquid {
             };
         }
     }
+    /// The job whose write `request` is, wherever it waits.
+    pub(super) fn sent_job(&self, request: &Request) -> Option<&Job> {
+        self.trading
+            .under_way()
+            .chain(self.trading.setting.iter().map(|setting| &setting.job))
+            .find(|job| job.sent(request))
+    }
     pub(crate) fn check_trade_intent(
         &self,
         request: &Request,
@@ -697,12 +748,10 @@ impl Hyperliquid {
     ) -> Result<(), safe_cex_engine::request_context::Error> {
         request.check_intent_deadline(now)?;
         if request.intent_deadline.is_some()
-            && self.trading.active.as_ref().is_some_and(|job| {
-                job.command == request.command
-                    && job.custody.as_ref().is_some_and(|custody| {
-                        custody.context.as_ref() == Some(&request.context) && custody.intent_expired
-                    })
-            })
+            && self
+                .sent_job(request)
+                .and_then(|job| job.custody.as_ref())
+                .is_some_and(|custody| custody.intent_expired)
         {
             return Err(safe_cex_engine::request_context::Error::TimedOut);
         }
@@ -729,11 +778,19 @@ impl Hyperliquid {
             self.finish_trade_owner(cx, &job, Err(intent_expired()), UnknownReporter::Venue);
             return true;
         }
-        let Some(job) = self.trading.active.as_mut().filter(|job| {
+        let times = |job: &Job| {
             job.custody
                 .as_ref()
                 .is_some_and(|custody| custody.intent_timer == Some(timer))
-        }) else {
+        };
+        let setting = self.trading.setting.as_mut();
+        if let Some(job) = setting.map(|sent| &mut sent.job).filter(|job| times(job)) {
+            let custody = job.custody.as_mut().unwrap();
+            custody.intent_timer = None;
+            custody.intent_expired = true;
+            return true;
+        }
+        let Some(job) = self.trading.active.as_mut().filter(|job| times(job)) else {
             return false;
         };
         let custody = job.custody.as_mut().unwrap();
@@ -760,11 +817,25 @@ impl Hyperliquid {
             {
                 self.trading.retired_intent_timers.push(timer);
             }
+            if retired && let Some(timer) = job.cover.as_mut().and_then(|cover| cover.end_wait()) {
+                self.trading.retired_intent_timers.push(timer);
+            }
             if retired && let Some(timer) = job.custody.as_mut().and_then(|c| c.intent_timer.take())
             {
                 self.trading.retired_intent_timers.push(timer);
             }
             !retired
+        });
+        self.retire_setting(retired);
+        // A job beside the active one takes its place to be ended there, and then gives it back.
+        let returns = self.trading.active.as_ref().map(|job| job.command);
+        self.trading.bring_job(|job| {
+            job.custody.as_ref().is_some_and(|c| {
+                retired.matches_preflight(&c.preflight)
+                    || c.plan
+                        .as_ref()
+                        .is_some_and(|plan| retired.matches_plan(plan))
+            })
         });
         if self
             .trading
@@ -801,9 +872,17 @@ impl Hyperliquid {
             self.trading.inflight = false;
             self.trading.builder_wait = None;
             self.trading.amend_wait = None;
+            if let Some(command) = returns {
+                self.trading.bring_job(|job| job.command == command);
+            }
         }
-        if self.trading.active.is_none() {
+        // With others still under way, `resume_after_retirement` looks on in the next turn.
+        if self.trading.active.is_none() && self.trading.beside.is_empty() {
             self.trading.active = self.take_next_trade();
+        }
+        // An amend waiting on its own read is woken by that read, not by another command's end.
+        if self.trading.builder_wait.is_some() || self.trading.amend_wait.is_some() {
+            return None;
         }
         self.trading
             .active
@@ -828,6 +907,11 @@ const NATIVE_ERROR: safe_cex_engine::classify::CodeTable = safe_cex_engine::clas
             ErrorKind::Rejected,
         ),
         refusal(SCHEDULE_VOLUME, ErrorKind::Rejected),
+        // Live 2026-12-28: the leverage read back unchanged (TEAL-1325).
+        refusal(
+            "Cross position does not have sufficient margin available to decrease leverage. To decrease leverage, deposit more collateral.",
+            ErrorKind::Rejected,
+        ),
     ],
     success: &[],
     unlisted: safe_cex_engine::classify::Verdict::Unknown(None),
@@ -836,6 +920,9 @@ const NATIVE_ERROR: safe_cex_engine::classify::CodeTable = safe_cex_engine::clas
 pub(super) const WALLET_MISSING: &str = "User or API Wallet does not exist.";
 const SCHEDULE_VOLUME: &str = "Cannot set scheduled cancel time until enough volume traded";
 pub(super) const POST_ONLY: &str = "Post only order would have immediately matched";
+/// Stands for the text with any whole percentage. It becomes the venue message, so it names
+/// no number Hyperliquid did not send.
+const PRICE_TOO_FAR: &str = "Order price cannot be more than N% away from the reference price";
 const REDUCE_ONLY: &str = "Reduce only order would increase position.";
 pub(super) const fn refusal(
     message: &'static str,
@@ -868,15 +955,26 @@ pub(super) fn refusal_text(error: &str) -> Cow<'_, str> {
 }
 pub(super) const NO_MATCH: &str = "Order could not immediately match against any resting orders.";
 pub(super) const MARKET_UNFILLED: &str = "Your market order was not filled because there were no orders to match within 5% of the current price. It was cancelled. Try a limit order.";
+/// Hyperliquid's own words without the asset index it appends.
+pub(super) fn without_asset(message: &str) -> &str {
+    message
+        .split_once(" asset=")
+        .map_or(message, |(text, _)| text)
+}
 /// The fixed text of a venue message: it appends " asset=N" and embeds live values.
 pub(super) fn table_message(message: &str) -> &str {
-    let message = message
-        .split_once(" asset=")
-        .map_or(message, |(text, _)| text);
+    let message = without_asset(message);
     for fixed in [POST_ONLY, SCHEDULE_VOLUME, REDUCE_ONLY] {
         if message.starts_with(fixed) {
             return fixed;
         }
+    }
+    if message
+        .strip_prefix("Order price cannot be more than ")
+        .and_then(|rest| rest.strip_suffix("% away from the reference price"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return PRICE_TOO_FAR;
     }
     if message.starts_with("User or API Wallet ") && message.ends_with(" does not exist.") {
         return WALLET_MISSING;
@@ -899,7 +997,7 @@ pub(super) const MODIFY: safe_cex_engine::classify::CodeTable =
     };
 // Official Error responses / PerpMargin is a definite per-row rejection.
 // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses
-const PLACE_REFUSALS: [safe_cex_engine::classify::Row; 11] = [
+const PLACE_REFUSALS: [safe_cex_engine::classify::Row; 12] = [
     place_refusal("Insufficient margin to place order."),
     // BadAloPx: the normalized native row message proves post-only would match.
     // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses
@@ -921,6 +1019,8 @@ const PLACE_REFUSALS: [safe_cex_engine::classify::Row; 11] = [
     // AGT-117: a spot bracket (limit or marketable entry) answers this as one row for the
     // whole group, with nothing filled or resting (live 2026-11-21, HYPE/USDC).
     place_refusal("Placing trigger orders is not enabled on spot trading yet."),
+    // Live 2026-12-28 for a sized and a whole-position stop; nothing rested (TEAL-1325).
+    place_refusal(PRICE_TOO_FAR),
 ];
 const BATCH: safe_cex_engine::classify::CodeTable = safe_cex_engine::classify::CodeTable {
     rows: &PLACE_REFUSALS,
@@ -928,6 +1028,18 @@ const BATCH: safe_cex_engine::classify::CodeTable = safe_cex_engine::classify::C
     unlisted: safe_cex_engine::classify::Verdict::Unknown(Some(ErrorKind::Rejected)),
     status: &[],
 };
+/// A whole-position stop is sent as a Setting (its answer names no order), and HL refuses it
+/// with the same words as any placement (TEAL-1325).
+const FULL_POSITION: safe_cex_engine::classify::CodeTable = safe_cex_engine::classify::CodeTable {
+    rows: &scoped(PLACE_REFUSALS, safe_cex_engine::classify::Intent::Setting),
+    ..BATCH
+};
+fn row_table(reply: OrderReply) -> &'static safe_cex_engine::classify::CodeTable {
+    match reply {
+        OrderReply::FullPosition => &FULL_POSITION,
+        _ => &BATCH,
+    }
+}
 /// "Error placing new order during modify: …" carries the new order's own placement
 /// refusal, after HL's cancel ran: the same rows, read under the modify's Amend intent.
 pub(super) const MODIFY_PLACEMENT: safe_cex_engine::classify::CodeTable =
@@ -982,6 +1094,11 @@ impl Hyperliquid {
         request: Request,
         mut error: VenueError,
     ) {
+        if self.takes_setting_slot(&request) {
+            self.settle_setting(cx, |venue, cx| venue.trade_failed(cx, request, error));
+            return;
+        }
+        self.trading.bring_job(|job| job.sent(&request));
         if self
             .trading
             .active
@@ -1007,8 +1124,8 @@ impl Hyperliquid {
         } else if error.outcome == Some(Outcome::Unknown) {
             self.mark_settings_uncertain(cx, &request.effect);
             self.schedule_orders(cx);
-        } else if let Effect::Leverage { symbol, .. } = &request.effect {
-            self.settings_reconciled(symbol);
+        } else if let Effect::Leverage { symbol, before, .. } = &request.effect {
+            self.setting_refused(symbol, *before);
         }
         // Released transport failures are reported by the engine hook. Signing
         // failures before release remain NotSent and produce no Unknown event.
@@ -1020,11 +1137,8 @@ impl Hyperliquid {
         response: Response<'_>,
         evidence: &mut safe_cex_engine::request_context::UnprovenEvidence,
     ) {
-        if let Some(job) = self.trading.active.as_ref().filter(|job| {
-            job.command == request.command
-                && job.custody.as_ref().and_then(|c| c.context.as_ref()) == Some(&request.context)
-        }) {
-            job.journal.evidence(evidence);
+        if let Some(job) = self.sent_job(request) {
+            job.journal.evidence(job.cover.as_deref(), evidence);
         }
         if let Ok(reply) = serde_json::from_str::<Reply<'_>>(response.body)
             && reply.status == "err"
@@ -1140,6 +1254,7 @@ impl Hyperliquid {
             .active
             .as_ref()
             .is_some_and(|job| job.amend_source.is_some());
+        let plain = self.trading.active.as_ref().is_some_and(Job::plain_cancel);
         let mut results = Vec::new();
         for row in 0..count {
             let status = if let Effect::Place(_) = &request.effect
@@ -1159,13 +1274,21 @@ impl Hyperliquid {
                 (Effect::Cancel(orders), Some(Status::Text(text))) if text == "success" => {
                     applied(AppliedEffect::Cancel, Some(orders[row].id.clone()), None)
                 }
+                // Unproven until the order's final status is read (`cancel_check`).
+                (Effect::Cancel(_), Some(Status::Error { error }))
+                    if idempotent_cancel && only_terminal_cancel(error) && plain =>
+                {
+                    ElementResult::Unknown {
+                        error: Box::new(unproven(error)),
+                    }
+                }
                 (Effect::Cancel(orders), Some(Status::Error { error }))
                     if idempotent_cancel && only_terminal_cancel(error) && !amending =>
                 {
                     applied(AppliedEffect::Cancel, Some(orders[row].id.clone()), None)
                 }
                 // An amend's original already ended, filled or cancelled; HL cannot say
-                // which, so its journal claims no cancel. Plain cancels keep `applied`.
+                // which, so its journal claims no cancel.
                 (Effect::Cancel(_), Some(Status::Error { error }))
                     if idempotent_cancel && only_terminal_cancel(error) =>
                 {
@@ -1185,7 +1308,7 @@ impl Hyperliquid {
                     };
                     let table = if self.protective_replacement_active()
                         && statuses.iter().all(|status| matches!(status, Status::Error { error } if known_protective_refusal(error)))
-                    { &PROTECTIVE_REFUSAL } else { &BATCH };
+                    { &PROTECTIVE_REFUSAL } else { row_table(request.order_reply) };
                     // Native batch rows use table.verdict, matching classify::batch.
                     let error = Box::new(classify::error(
                         table.verdict(&native, intent),
@@ -1296,6 +1419,13 @@ impl Hyperliquid {
             && statuses.iter().all(|status| matches!(status, Status::Text(text) if text == "success")
                 || matches!(status, Status::Error { error } if idempotent_cancel && only_terminal_cancel(error)))
         {
+            // An already-gone row proves no cancel: the write stays pending for `cancel_check`.
+            if self.trading.active.as_ref().is_some_and(Job::checks_gone)
+                && statuses.iter().any(|status| matches!(status, Status::Error { .. }))
+            {
+                self.trading.gone_receipt = Some(cx.http_pending_cancel(&request.context)?);
+                return Ok(());
+            }
             return cx.http_write_fact(&request.context, WriteFact::Accepted { order_ids: vec![] }, None).map(drop);
         }
         let ids: Vec<_> = statuses
@@ -1341,7 +1471,7 @@ impl Hyperliquid {
                 )) {
             &PROTECTIVE_REFUSAL
         } else {
-            &BATCH
+            row_table(request.order_reply)
         };
         let message = if message.is_empty()
             && statuses
@@ -1368,8 +1498,17 @@ impl Hyperliquid {
                         })
                         .collect(),
                 );
+                let plain = self.trading.active.as_ref().is_some_and(Job::plain_cancel);
                 for (index, item) in items.iter().enumerate() {
                     let result = match item {
+                        // Already gone, and the refused sibling ends the command unread.
+                        BatchItem::Accepted(_)
+                            if plain && matches!(statuses[index], Status::Error { .. }) =>
+                        {
+                            ElementResult::Unknown {
+                                error: Box::new(unproven(CANCEL_UNKNOWN)),
+                            }
+                        }
                         BatchItem::Accepted(_) => ElementResult::Applied {
                             effect: AppliedEffect::Cancel,
                             target_order_id: Some(orders[index].id.clone()),
@@ -1383,6 +1522,10 @@ impl Hyperliquid {
                                 native.message,
                             )?;
                             let mut error = fact.error().clone();
+                            // The account's own limit: the next cancel would get the same answer.
+                            if native.message.starts_with(REQUESTS_USED_UP) {
+                                error.kind = Some(ErrorKind::RateLimited);
+                            }
                             if error.outcome == Some(Outcome::Unknown) {
                                 error.message = CANCEL_UNKNOWN.into();
                                 ElementResult::Unknown {

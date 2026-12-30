@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { exchangeMetadata } from '../../exchangeMetadata';
 import { exchangeRegistry } from '../../exchanges/registry';
-import { assertBetaAccount, remoteSignerPending } from '../../exchanges/rust/betaVenues';
+import { assertBetaAccount } from '../../exchanges/rust/betaVenues';
 import { deriveRemoteSigningPolicy } from '../../exchanges/rust/construction';
 import { runsOnRustEngine, RUST_VENUES, RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { createExchange } from '../../index';
@@ -40,8 +40,7 @@ describe('Rust-only hosted account selection', () => {
         passphrase: 'hosted-passphrase',
         ...(name === 'derive' && { applicationId: '0x2222222222222222222222222222222222222222' }),
       });
-      // A family whose remote-signer adapter cannot sign yet (Derive, TEAL-492) is refused too.
-      if (deriveRemoteSigningPolicy(name)?.enabled === true && !remoteSignerPending(name)) {
+      if (deriveRemoteSigningPolicy(name)?.enabled === true) {
         const exchange = await createExchange(name, options);
         expect(exchange).toBeInstanceOf(RustEngineExchange);
         exchange.dispose();

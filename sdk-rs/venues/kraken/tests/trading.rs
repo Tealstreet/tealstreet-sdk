@@ -1936,28 +1936,6 @@ fn a_market_order_placed_with_executions_does_not_rest() {
 }
 
 #[test]
-fn cancelling_a_gone_order_is_done() {
-    let (mut e, _) = ready();
-    inject(&mut e, "a", OrderType::Limit, None);
-    command(
-        &mut e,
-        Command::CancelOrders {
-            command: 8,
-            ids: vec!["a".into()],
-        },
-    );
-    let r = http(&mut e, "cancelorder");
-    reply(
-        &mut e,
-        &r,
-        200,
-        r#"{"result":"success","cancelStatus":{"status":"notFound","order_id":"a"}}"#,
-    );
-    assert!(done(&mut e).is_ok());
-    assert!(e.store().order("a").is_none());
-}
-
-#[test]
 fn order_events_of_any_shape_never_make_a_placed_order_invalid() {
     for events in [
         r#"null"#,
@@ -2120,11 +2098,44 @@ fn an_amended_size_is_rounded_to_the_step() {
 }
 
 /// An order already filled or gone cannot be cancelled, and that is not a failure.
+/// `filled` says how the order ended; `notFound` does not, so its own status is read. Kraken
+/// drops an ended order after 5 s, and an answer without it proves nothing.
 #[test]
-fn a_cancel_of_an_order_already_gone_is_done() {
-    for body in [
-        json!({"result":"success","cancelStatus":{"status":"notFound"}}),
-        json!({"result":"success","cancelStatus":{"status":"filled","order_id":"a"}}),
+fn a_cancel_of_an_order_already_gone_ends_as_kraken_says() {
+    use safe_cex_engine::{ErrorCause, Outcome};
+    let status = |status: &str, filled: f64| {
+        json!({"result":"success","orders":[{"order":{"type":"ORDER","orderId":"a","symbol":"PF_XBTUSD",
+            "quantity":0.123,"filled":filled},"status":status}]})
+        .to_string()
+    };
+    let not_found = json!({"status":"notFound"});
+    for (cancel, read, ended) in [
+        (
+            json!({"status":"filled","order_id":"a"}),
+            None,
+            Some("filled"),
+        ),
+        (
+            not_found.clone(),
+            Some(status("FULLY_EXECUTED", 0.123)),
+            Some("filled"),
+        ),
+        (
+            not_found.clone(),
+            Some(status("CANCELLED", 0.)),
+            Some("cancelled"),
+        ),
+        (
+            json!({"status":"notFound","order_id":"a"}),
+            Some(status("CANCELLED", 0.)),
+            Some("cancelled"),
+        ),
+        (not_found.clone(), Some(status("ENTERED_BOOK", 0.)), None),
+        (
+            not_found,
+            Some(json!({"result":"success","orders":[]}).to_string()),
+            None,
+        ),
     ] {
         let (mut e, _) = ready();
         inject(&mut e, "a", OrderType::Limit, None);
@@ -2136,8 +2147,32 @@ fn a_cancel_of_an_order_already_gone_is_done() {
             },
         );
         let r = http(&mut e, "cancelorder");
-        reply(&mut e, &r, 200, &body.to_string());
-        assert!(done(&mut e).is_ok(), "{body}");
+        let body = json!({"result":"success","cancelStatus":cancel}).to_string();
+        reply(&mut e, &r, 200, &body);
+        assert!(e.store().order("a").is_none());
+        if let Some(read) = &read {
+            let r = http(&mut e, "/api/v3/orders/status");
+            assert_eq!(
+                (r.method, param(&r, "orderIds").as_deref()),
+                (Method::Post, Some("a"))
+            );
+            reply(&mut e, &r, 200, read);
+        }
+        let actions: Vec<_> = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        let end = actions.iter().find_map(|action| match action {
+            Action::Notice(Notice::CommandDone { .. }) => Some(Ok(())),
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(Err(error.clone())),
+            _ => None,
+        });
+        match ended {
+            Some("filled") => {
+                let error = end.expect("settled").unwrap_err();
+                assert_eq!(error.outcome, Some(Outcome::Rejected));
+                assert_eq!(error.cause_code, Some(ErrorCause::OrderGone));
+            }
+            Some(_) => assert!(matches!(end, Some(Ok(()))), "{body}"),
+            None => assert!(end.is_none(), "asked again inside the bound: {end:?}"),
+        }
     }
 }
 
@@ -2736,4 +2771,99 @@ fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_se
     assert!(out.iter().any(|a| matches!(a,
         Action::Notice(Notice::CommandFailed { command: 7, error })
             if error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
+}
+
+#[test]
+fn an_edit_refused_without_an_order_id_is_refused_with_krakens_reason() {
+    use safe_cex_engine::Outcome;
+    // editStatus.orderId is documented as nullable:
+    // docs.kraken.com/api/docs/futures-api/trading/edit-order-spring/
+    let with = |id: Value, status: &str| json!({"orderId":id,"status":status,"orderEvents":[]});
+    let mut cases = vec![];
+    for id in [Value::Null, json!("")] {
+        for status in [
+            "invalidPrice",
+            "orderForEditNotFound",
+            "wouldNotReducePosition",
+            "makerProtectionOrderLimitExceeded",
+            "editAlreadyHeld",
+        ] {
+            cases.push((with(id.clone(), status), Outcome::Rejected, Some(status)));
+        }
+        // An edit these stop removes the resting order.
+        cases.push((
+            with(id.clone(), "postWouldExecute"),
+            Outcome::Unknown,
+            Some("postWouldExecute"),
+        ));
+        cases.push((
+            with(id.clone(), "newStatus"),
+            Outcome::Unknown,
+            Some("newStatus"),
+        ));
+        cases.push((with(id.clone(), "edited"), Outcome::Unknown, None));
+        cases.push((with(id, ""), Outcome::Unknown, None));
+    }
+    cases.push((
+        json!({"status":"invalidPrice"}),
+        Outcome::Rejected,
+        Some("invalidPrice"),
+    ));
+    // A reply naming another order says nothing about this one.
+    cases.push((with(json!("other"), "invalidPrice"), Outcome::Unknown, None));
+    for (edit, outcome, code) in cases {
+        let (mut e, _) = ready();
+        inject(&mut e, "old", OrderType::StopLoss, None);
+        command(
+            &mut e,
+            Command::AmendOrder {
+                command: 8,
+                id: "old".into(),
+                price: Some(91.0),
+                amount: None,
+            },
+        );
+        let r = http(&mut e, "editorder");
+        let body = json!({"result":"success","editStatus":edit}).to_string();
+        reply(&mut e, &r, 200, &body);
+        let [error] = failures(&mut e).try_into().unwrap();
+        assert_eq!(error.outcome, Some(outcome), "{body}");
+        if let Some(code) = code {
+            assert_eq!(error.venue_code.as_deref(), Some(code), "{body}");
+            assert!(error.message.contains(code), "{}", error.message);
+        }
+        assert_eq!(e.store().order("old").unwrap().price, 90.0, "{body}");
+    }
+}
+
+#[test]
+fn a_stops_trigger_type_reads_back_as_the_one_sent() {
+    // Kraken takes `index` on sendorder and lists the same choice as `spot`:
+    // docs.kraken.com/api/docs/futures-api/trading/send-order/ and .../get-open-orders/
+    for (trigger, sent, returned) in [
+        (StopTriggerType::MarkPrice, "mark", "mark"),
+        (StopTriggerType::LastPrice, "last", "last"),
+        (StopTriggerType::IndexPrice, "index", "spot"),
+    ] {
+        let (mut e, _) = ready();
+        let mut stop = limit();
+        stop.kind = OrderType::StopLoss;
+        stop.side = OrderSide::Sell;
+        stop.sl_trigger_type = Some(trigger);
+        place(&mut e, vec![stop]);
+        let r = http(&mut e, "sendorder");
+        assert_eq!(param(&r, "triggerSignal").as_deref(), Some(sent));
+
+        // A fresh session: a row the engine already holds would keep its placed trigger type.
+        let (mut e, socket) = ready();
+        let row = json!({"feed":"open_orders","order":{"order_id":"stop","instrument":"PF_XBTUSD",
+            "type":"stop","direction":1,"qty":0.123,"filled":0,"stop_price":100.5,
+            "reduce_only":true,"triggerSignal":returned,"last_update_time":NOW}});
+        message(&mut e, socket, NOW, &row.to_string());
+        assert_eq!(
+            e.store().order("stop").unwrap().trigger_type,
+            Some(trigger),
+            "{returned}"
+        );
+    }
 }

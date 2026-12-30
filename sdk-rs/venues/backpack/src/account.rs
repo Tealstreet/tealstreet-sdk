@@ -622,7 +622,7 @@ impl Backpack {
                     } else {
                         self.report_unlisted_market(cx, &r.symbol);
                         for side in ["long", "short"] {
-                            rows.reject(Some(format!("{}-{side}", r.symbol)));
+                            rows.reject_in(Some(format!("{}-{side}", r.symbol)), &r.symbol);
                         }
                     }
                 } else if r.net_quantity != 0.0 || r.net_exposure_notional != 0.0 {
@@ -715,7 +715,7 @@ impl Backpack {
             } else {
                 self.report_unlisted_market(cx, &symbol);
                 for side in ["long", "short"] {
-                    rows.reject(Some(format!("{symbol}-{side}")));
+                    rows.reject_in(Some(format!("{symbol}-{side}")), &symbol);
                 }
             }
             return;
@@ -788,13 +788,17 @@ impl Backpack {
         let Request { read, data } = *pending;
         let next = data.next();
         if !(200..300).contains(&response.status) {
-            cx.startup_read_refused(&crate::trading::http_failure(
-                response.status,
-                format!("Backpack refused the API key: {}", response.body),
-            ));
+            let reason = crate::trading::refusal_text(response.body);
+            cx.startup_read_refused(
+                &crate::trading::http_failure(
+                    response.status,
+                    format!("Backpack refused the API key ({reason})"),
+                )
+                .venue_message(reason.clone()),
+            );
             cx.retried_failure(
                 "backpack.account:613",
-                format!("Backpack HTTP {}: {}", response.status, response.body),
+                format!("Backpack HTTP {}: {reason}", response.status),
             );
             if cx.finish_http_context(read.context()).is_ok() && cx.now.is_finite() {
                 self.next_account(cx, next);
@@ -831,11 +835,11 @@ impl Backpack {
                             self.account.position_skips.clear();
                         }
                         // A rejected row cannot prove its position flat; keep the stored copy.
-                        let complete = rows.rejected() == 0;
+                        let missing = rows.unproven().to_vec();
                         let rows =
                             rows.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                         cx.store.set_positions(rows);
-                        cx.store.reconcile_positions(complete);
+                        cx.store.reconcile_positions_except(true, &missing);
                     }
                 }
                 ReadData::Balance {
@@ -1135,20 +1139,18 @@ impl Backpack {
                 self.account
                     .order_times
                     .insert(d.i.to_string(), d.event_time);
-                if new_event
+                let refusal = (new_event
                     && matches!(d.e.as_ref(), "orderExpired" | "triggerFailed")
-                    && matches!(d.status.as_ref(), "Expired" | "TriggerFailed")
-                    && let Some(error) = expiry_refusal(&d.expiry_reason)
-                {
-                    cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
-                }
+                    && matches!(d.status.as_ref(), "Expired" | "TriggerFailed"))
+                .then(|| expiry_refusal(&d.expiry_reason))
+                .flatten();
                 let order_kind = kind(cx.store, &d.s, side, &d.o, trigger);
                 if matches!(order_kind, OrderType::StopLoss | OrderType::TakeProfit)
                     && unpriced(cx.store, &d.s)
                 {
                     self.account.unpriced_triggers.insert(d.i.to_string());
                 }
-                cx.store.upsert_order(Order {
+                let order = Order {
                     id: d.i.to_string(),
                     parent_id: None,
                     status: status(&d.status),
@@ -1194,7 +1196,11 @@ impl Backpack {
                         .flatten(),
                         ..Default::default()
                     }),
-                });
+                };
+                if let Some(error) = refusal {
+                    cx.exchange_cancelled_row(Some(&order), &error);
+                }
+                cx.store.upsert_order(order);
             }
             self.retire_unsafe_replacements(cx);
             if d.e == "orderFill"
@@ -1255,7 +1261,12 @@ impl Backpack {
                 }
             });
             if d.q != 0.0 || d.n != 0.0 {
-                let leverage = if d.f > 0.0 { (1.0 / d.f).round() } else { 1.0 };
+                // Leverage can be fractional; two decimals drop the fraction's own rounding.
+                let leverage = if d.f > 0.0 {
+                    (100.0 / d.f).round() / 100.0
+                } else {
+                    1.0
+                };
                 cx.store.update_setting(&d.s, |s| {
                     s.leverage = leverage;
                     s.margin_type = Some(MarginType::Cross);

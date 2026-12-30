@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use serde_json::json;
 
-use super::closed_trade::{SideAsk, SidePosition, TradesView};
+use super::closed_trade::{SideAsk, SidePosition, TradesView, lists_live};
 use super::fixtures::*;
 use super::flat_side_tests::{Scene, percent};
 use super::maintainer::{CorePricing, MaintainerState, plan_side};
@@ -92,9 +92,10 @@ impl Trade {
             let trades = TradesView {
                 positions: view.positions,
                 positions_loaded: view.positions_loaded,
-                positions_complete: view.positions_complete,
+                positions_cover: view.positions_cover,
+                positions_stale: view.positions_stale,
                 balance_loaded: view.balance_loaded,
-                live: view.private_live && !view.orders_stale && !view.positions_stale,
+                live: lists_live(view.private_live, view.orders_stale, view.positions_stale),
                 positions_requested_at: view.positions_requested_at,
                 positions_undated: view.positions_undated,
                 has_market: &|symbol| symbol == SYMBOL,
@@ -118,6 +119,13 @@ impl Trade {
         let moves = self.scene.round_now();
         self.scene.now += 300.0;
         moves
+    }
+
+    /// The position closed: a complete and current list no longer has its row.
+    fn closed(&mut self) {
+        self.scene.positions_complete = true;
+        self.frame(vec![], vec![]);
+        self.scene.positions_complete = false;
     }
 
     fn wait(&mut self, ms: f64) {
@@ -180,7 +188,7 @@ fn the_next_trade_opens_at_its_own_balance() {
         (20_000.0, 58_000.0, 200.0),
     ] {
         let mut trade = Trade::open(percent(1.0));
-        trade.frame(vec![], vec![]);
+        trade.closed();
         assert_eq!(trade.frozen(), None);
         trade.scene.balance = balance;
         near(trade.next_stop(0.1), stop);
@@ -189,6 +197,60 @@ fn the_next_trade_opens_at_its_own_balance() {
         trade.wait(30_000.0);
         assert_eq!(trade.frozen(), Some(budget));
     }
+}
+
+// TEAL-1258: a list that is not complete may only lack the row, so the trade is held until something proves it closed
+#[test]
+fn a_position_missing_from_an_incomplete_list_ends_no_trade() {
+    let mut trade = Trade::open(percent(1.0));
+    trade.scene.balance = 5_000.0;
+    trade.frame(vec![], vec![]);
+    trade.wait(600_000.0);
+    assert_eq!(trade.frozen(), Some(100.0));
+    let unsettled = |trade: &Trade| {
+        let state = &trade.scene.state;
+        state.closed_trade_unsettled(ACCOUNT, SYMBOL, PositionSide::Long)
+    };
+    assert!(unsettled(&trade));
+    near(trade.next_stop(0.1), 59_500.0);
+    // the row that shows next may be another trade's: its stop is not moved away
+    let moves = trade.frame(vec![long(0.1)], trade_stop(59_500.0));
+    assert!(moves.is_empty() && !unsettled(&trade), "moved to {moves:?}");
+    assert_eq!(trade.frozen(), Some(100.0));
+    trade.closed();
+    assert_eq!(trade.frozen(), None);
+}
+
+#[test]
+fn the_exchange_is_asked_at_once_when_a_position_leaves_an_incomplete_list() {
+    for (answer, left) in [
+        (SidePosition::Flat, None),
+        (SidePosition::Open, Some(100.0)),
+        (SidePosition::Unlisted, Some(100.0)),
+    ] {
+        let mut trade = Trade::open(percent(1.0));
+        trade.answer = Some(answer);
+        trade.frame(vec![], vec![]);
+        assert_eq!((trade.reads, trade.frozen()), (1, left), "{answer:?}");
+    }
+}
+
+#[test]
+fn a_wait_from_before_the_row_showed_never_delays_the_ask_when_it_leaves() {
+    let mut trade = Trade::open(percent(1.0));
+    trade.answer = Some(SidePosition::Open);
+    trade.frame(vec![], vec![]);
+    trade.wait(100_000.0);
+    let due = trade.scene.state.closed_trades_due(ACCOUNT);
+    assert!(
+        due.is_some_and(|due| due > trade.scene.now + 1_000.0),
+        "a wait runs"
+    );
+    trade.frame(vec![long(0.1)], trade_stop(59_000.0));
+    let before = trade.reads;
+    trade.answer = Some(SidePosition::Flat);
+    trade.frame(vec![], vec![]);
+    assert_eq!((trade.reads, trade.frozen()), (before + 1, None));
 }
 
 // TS: "keeps an open trade at the max loss it was opened with through every balance move"
@@ -206,15 +268,11 @@ fn an_open_trade_keeps_its_max_loss_through_every_balance_move() {
 // TS: "ends with the position while the order list is $list, for a next one opened elsewhere"
 #[test]
 fn it_ends_with_the_position_whatever_the_order_list_says() {
-    for (loaded, stale, proven) in [
-        (true, true, false),
-        (false, false, false),
-        (true, true, true),
-    ] {
+    for (loaded, stale) in [(true, true), (false, false)] {
         let mut trade = Trade::open(percent(1.0));
         trade.scene.orders_loaded = loaded;
         trade.scene.orders_stale = stale;
-        trade.scene.positions_complete = proven;
+        trade.scene.positions_complete = true;
         trade.scene.positions = vec![];
         trade.tick(0.0);
         trade.scene.balance = 5_000.0;
@@ -223,7 +281,7 @@ fn it_ends_with_the_position_whatever_the_order_list_says() {
         (trade.scene.orders_loaded, trade.scene.orders_stale) = (true, false);
         trade.scene.positions_complete = false;
         trade.frame(vec![long(0.1)], vec![]);
-        assert_eq!(trade.frozen(), Some(50.0), "{loaded} {stale} {proven}");
+        assert_eq!(trade.frozen(), Some(50.0), "{loaded} {stale}");
     }
 }
 
@@ -912,7 +970,7 @@ fn no_hold_to_an_unnamed_stop(exchange: &str, tag: &str) {
 #[test]
 fn the_hold_ends_with_the_record() {
     let mut trade = next_trade_on_an_unproven_record(None);
-    trade.frame(vec![], vec![]);
+    trade.closed();
     assert_eq!(trade.frozen(), None);
     let moves = trade.frame(vec![long(0.1)], trade_stop(59_800.0));
     assert_eq!(trade.frozen(), Some(50.0));
@@ -1066,14 +1124,16 @@ fn a_hedged_long_ends_without_its_short() {
         &max_loss,
         Some(100.0),
         false,
+        "USD",
     );
     trade.frame(vec![long(0.1), short.clone()], trade_stop(59_000.0));
+    trade.scene.positions_complete = true;
     trade.frame(vec![short], vec![]);
     trade.wait(30_000.0);
     let left = trade
         .scene
         .state
-        .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false);
+        .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false, None);
     assert_eq!((left.long, left.short), (None, Some(100.0)));
 }
 
@@ -1181,7 +1241,7 @@ fn a_fixed_max_loss_is_the_one_set_now() {
         trade.scene.balance = 5_000.0;
         trade.frame(vec![long(0.1)], trade_stop(59_000.0));
         assert_eq!(trade.frozen(), Some(100.0));
-        trade.frame(vec![], vec![]);
+        trade.closed();
         assert_eq!(trade.frozen(), None);
         trade.scene.max_loss = MaxLoss::Amount { value };
         trade.scene.state.mode.max_loss = MaxLoss::Amount { value };
@@ -1206,7 +1266,7 @@ fn a_delivery_never_brings_back_a_trade_the_resident_saw_end() {
     trade.restart(true, trade_stop(59_000.0));
     trade.scene.state = trade.scene.state.clone().resident();
     trade.frame(vec![long(0.1)], trade_stop(59_000.0));
-    trade.frame(vec![], vec![]);
+    trade.closed();
     trade.scene.state.set_frozen_max_loss(&settings);
     assert_eq!(trade.frozen(), None);
     // nor once its own next trade is open, or over again
@@ -1215,7 +1275,7 @@ fn a_delivery_never_brings_back_a_trade_the_resident_saw_end() {
     trade.scene.state.set_frozen_max_loss(&settings);
     assert_eq!(trade.frozen(), Some(50.0));
     trade.tick(0.0);
-    trade.frame(vec![], vec![]);
+    trade.closed();
     trade.scene.state.set_frozen_max_loss(&settings);
     assert_eq!(trade.frozen(), None);
     // nor on an engine built again, whose settings are the page's
@@ -1233,4 +1293,99 @@ fn a_delivery_never_brings_back_a_trade_the_resident_saw_end() {
     newer[ACCOUNT][SYMBOL]["long"]["value"] = json!(70.0);
     trade.scene.state.set_frozen_max_loss(&newer);
     assert_eq!(trade.frozen(), Some(70.0));
+}
+
+// TEAL-1099, NX #12522: a row that left an out-of-date list is no close, and the first current list decides
+fn left_an_out_of_date_list(rows: Vec<HostPosition>) -> Trade {
+    let mut trade = Trade::open(percent(1.0));
+    trade.read_list();
+    trade.frame(vec![long(0.1)], trade_stop(59_000.0));
+    trade.scene.positions_stale = true;
+    trade.scene.balance = 20_000.0;
+    trade.frame(rows, trade_stop(59_000.0));
+    trade
+}
+
+#[test]
+fn a_position_missing_from_an_out_of_date_list_ends_no_trade() {
+    for rows in [Vec::new(), vec![long(0.0)]] {
+        let mut trade = left_an_out_of_date_list(rows.clone());
+        trade.wait(120_000.0);
+        assert_eq!(trade.frozen(), Some(100.0));
+        assert!(
+            trade
+                .scene
+                .state
+                .closed_trade_unsettled(ACCOUNT, SYMBOL, PositionSide::Long)
+        );
+        // back once the list is current: the same trade, whose stop may move farther again
+        trade.scene.positions_stale = false;
+        for moved in trade.frame(vec![long(0.1)], trade_stop(59_000.0)) {
+            near(moved, 59_000.0);
+        }
+        assert_eq!(trade.frozen(), Some(100.0));
+        assert!(
+            !trade
+                .scene
+                .state
+                .may_be_next_trade(ACCOUNT, SYMBOL, PositionSide::Long)
+        );
+
+        // or gone from it: over
+        let mut trade = left_an_out_of_date_list(rows);
+        trade.wait(30_000.0);
+        trade.scene.positions_stale = false;
+        trade.tick(0.0);
+        assert_eq!(trade.frozen(), None);
+    }
+}
+
+#[test]
+fn after_a_gap_a_list_not_complete_ends_no_trade_but_the_exchange_is_asked_at_once() {
+    let mut trade = left_an_out_of_date_list(Vec::new());
+    trade.wait(300_000.0);
+    (trade.scene.positions_stale, trade.scene.positions_complete) = (false, false);
+    trade.answer = Some(SidePosition::Open);
+    let before = trade.reads;
+    trade.tick(10.0);
+    assert_eq!(trade.reads, before + 1);
+    trade.wait(60_000.0);
+    assert_eq!(trade.frozen(), Some(100.0));
+    trade.answer = Some(SidePosition::Flat);
+    trade.wait(120_000.0);
+    assert_eq!(trade.frozen(), None);
+}
+
+#[test]
+fn a_short_missing_from_an_out_of_date_list_ends_only_once_it_is_current() {
+    let mut trade = Trade::open(percent(1.0));
+    trade.read_list();
+    let mut short = long(0.1);
+    short.position.side = PositionSide::Short;
+    let max_loss = percent(1.0);
+    trade.scene.state.note_auto_stop_trade(
+        ACCOUNT,
+        SYMBOL,
+        PositionSide::Short,
+        Some(AutoStopTradeState::Open),
+        &max_loss,
+        Some(100.0),
+        false,
+        "USD",
+    );
+    let of_short = |trade: &Trade| {
+        let state = &trade.scene.state;
+        state
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false, None)
+            .short
+    };
+    trade.frame(vec![long(0.1), short], trade_stop(59_000.0));
+    trade.scene.positions_stale = true;
+    trade.frame(vec![long(0.1)], trade_stop(59_000.0));
+    trade.wait(120_000.0);
+    assert_eq!(of_short(&trade), Some(100.0));
+    trade.scene.positions_stale = false;
+    trade.tick(0.0);
+    assert_eq!(of_short(&trade), None);
+    assert_eq!(trade.frozen(), Some(100.0), "the long is still open");
 }

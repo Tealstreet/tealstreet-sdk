@@ -65,7 +65,11 @@ on `fills-history` (10 per 2 s). Each endpoint gets the orders axis's 50-page
 budget; a spent budget ends the window `pageBudget`, a repeated cursor
 `cursorStalled`, and a failed or unsigned later page `laterPageFailed`. A page
 that could not reach its 20 s leg timeout inside the command wait is not sent;
-the window ends `requestBudget`. Each stop keeps the accepted rows. A limited read still takes one page per endpoint, without a
+the window ends `requestBudget`. Each stop keeps the accepted rows.
+Any history page that got no usable answer (a lost connection, HTTP 5xx, or a 2xx that is not OKX's JSON)
+is asked for once more after a second, once per read and only if that answer still fits the wait. After
+that the read fails as `VenueUnavailable` (a lost connection as `Network`). Its message never quotes a
+web page. A refusal, a page that used its own 20 s and a lookup by client order ID are not repeated. A limited read still takes one page per endpoint, without a
 cursor. OKX no longer reports `pageFull`.
 
 ## Execution parity
@@ -160,6 +164,41 @@ the TS reference does. Any algo entry (`conditional`, `stop_market`,
 be placed without it; the whole command now refuses before any write with the
 engine's shared `stop_entry_legs_refusal` copy. A zero leg still means "none".
 
+## Attached legs on the wrong side (TEAL-1173)
+
+An entry's stop-loss and take-profit go out after the entry, and OKX judges them at the
+price then. A leg past its reference is refused (51304, 51279, …) with the entry already
+filled or resting. `plan_place` refuses the whole command before any write, through the
+engine's shared `protective_amend::attached_leg_refusal`: against the leg's own trigger
+source (mark for a stop, last for a target, unless the order names one) and against a
+resting limit's price. So a target between a resting entry and the market is refused too;
+OKX does not take it (live, 51279). Without a price seen within 5 s only a limit entry's stop is
+judged, against its limit: a marketable limit fills at the market, so its target may be right.
+A mark or index counts only once OKX's own channel delivered it: the REST seed fills both with the
+last price. Prices are compared as they are sent, rounded to the market's step.
+A leg that fails for any other reason is `notSent` or `unknown` under its `role`, with the
+entry's ID kept.
+
+## Reduce-only trigger and trailing orders (TEAL-1232)
+
+Every closing algo carries `reduceOnly: true`; without it, one that outlives its position opens a
+new one. Read live on 2026-12-26 (XRP-USDT-SWAP):
+
+| Native type | One-way (net) mode | Hedge (long/short) mode |
+| --- | --- | --- |
+| `trigger` | OKX refuses the flag, `51205` "Reduce Only is not available", so `order_payload` refuses the order before sending | sent with the `posSide` it closes; OKX stores `reduceOnly: true` with or without the flag |
+| `move_order_stop` | stored only when sent; unsent reads back `false` and the stop outlives the position | OKX stores `true` by itself |
+| `conditional`, `oco` | always sent | always sent |
+
+A hedge `trigger` fired after its position closed ended `order_failed` with `51169` and opened
+nothing. `amend-algos` has no `reduceOnly` field and keeps the stored one. A trailing edit cancels
+and re-places, so both the replacement and the put-back set it, even when the held stop lacks it.
+OKX's docs list `reduceOnly` for TP/SL, chase and trailing algos and not for `trigger`.
+
+A hedge `trigger` must also name the held margin mode. Beside an isolated long (live, 2026-12-29), one sent
+as `cross` was accepted and rested, then ended `order_failed` with `51169` when it fired and left the position
+open; sent as `isolated` it fired and closed it.
+
 ## Entire-position TP/SL (AGT-68, AGT-98)
 
 OKX keeps one entire-position (`closeFraction=1`) TP/SL algo per position and
@@ -194,6 +233,45 @@ and an update that moves one across the price removes its old-suffix row. Sized 
 take the same leg deletion, also verified live. Partial-size placements and
 other positions are unaffected.
 
+## Margin mode of a closing order (TEAL-1313)
+
+OKX keys a position by margin mode, and an order that closes one must name that mode in `tdMode`.
+This crate opens every position as cross, but a position opened in OKX's own app can be isolated.
+A stop sent as cross for it is refused with `51023` ("Position doesn't exist"), so the position had
+no stop (TEALSTREET-NEXT-FHT). Stop loss, take profit, trailing stop and reduce-only orders therefore
+take `tdMode` from the open position on the side they close (`closing_mode`). With no such position,
+and for every opening order, triggers included, it stays `cross`. A new entry's own TP/SL legs stay cross
+with it. A reduce-only trigger (hedge mode only, TEAL-1232) closes a position, so it takes the held mode too.
+
+A standalone TP/SL refused with `51023` is counted. The second one repeats the request, since OKX may
+not have had the position yet; after that every other one names the other margin mode, so a caller that
+keeps retrying never sends the same refused request for good. The count starts over when OKX takes a
+TP/SL for the position, and when its side, margin mode, entry price or size changes. Size is OKX's own
+contract count, because an inverse row's `contracts` follow the mark price. Each refusal still reaches the caller.
+
+Only TP/SL orders look for the other mode. A trailing stop, a reduce-only trigger and an ordinary close always name the mode the
+position shows, and every trailing stop is sent `reduceOnly`: without it, one-way mode could open a
+position when it triggers.
+
+The TypeScript reference (`packages/safe-cex/src/__tests__/reference/okx/okx.exchange.ts`) still sends every
+order as `cross`. This crate differs from it on purpose; do not restore that parity.
+
+A cross entry placed or cancelled beside an isolated position makes OKX push a size-0 row for the cross one.
+Both share our position id, so a size-0 row closes the held position only when its `mgnMode` matches
+(`closes_another`). In a full list, a size-0 row never replaces the live row that shares its id. A full list
+without the position still ends it.
+The TypeScript reference closes on any size-0 row; no parity case covers that.
+
+Known limit (TEAL-1317): the store keeps one row per symbol and side, so where OKX holds a cross and an isolated
+position on the same side, only the last one reported is shown and closed.
+
+## Stop-limits (TEAL-1178)
+
+A sized stop whose `price` differs from its `triggerPrice` goes out as a `conditional` algo
+with `slTriggerPx`/`tpTriggerPx` at the trigger and `slOrdPx`/`tpOrdPx` at the limit. An edit
+keeps the limit price from the row. `closeFraction` accepts market execution only (51330), so
+the engine refuses a whole-position stop-limit unsent.
+
 ## Native write refusal diagnostics
 
 One ACK decoder borrows plain messages and owns escaped messages. Owned text
@@ -204,8 +282,23 @@ the native code and message. Mixed settings rows retain Unknown and include the
 failed-row reasons; they never prove the whole call was refused. Nonempty
 settings-envelope messages and successful ACK handling are unchanged.
 
-Cancellation keeps `51400` as a satisfied intent in every envelope, quiet behind
-any genuine sibling failure. On the protective cancel/replace path, which still
+A plain cancel answered `51400` ("filled, already canceled or does not exist") ends as the order's
+own row says (TEAL-1262, `src/gone_order.rs`): `GET /trade/order`, or `/trade/order-algo` for an
+algo. `canceled` succeeds, `filled` is `ORDER_GONE`, and an `effective` algo stays Unknown, since it
+does not say what its order filled. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
+
+An entry answered `51400` whose own stop-loss or take-profit the same cancel names is read before
+any of those (TEAL-1361): it may have filled, and then they protect a position. They are cancelled
+only when its row reads cancelled with a fill of exactly zero. Anything else keeps them, each reported
+as not sent, and the entry gets the result its row proves. A read that fails in any way (an error
+status, an unreadable answer, a timeout, a dropped connection) keeps only that entry's own legs; the
+other cancels still go out. The reads go out behind every
+plain cancel, which never waits for them, and before the stops. The bound of 120 s that lets the other
+cancels go on is taken as a read goes out, and anew after each read that comes back in time. After 20
+reads that time out in a row the entries left are not read, and their legs are kept. The same goes
+where the engine gives no bound, as when the last plain batch had a refused order.
+
+`51400` stays quiet behind any genuine sibling failure, its row Unknown. On the protective cancel/replace path, which still
 stops on a nonzero envelope, an already-absent row supplies the native code/reason
 instead of an empty `OKX 1:`. Complete identity-validated cancellation batches
 also retain passive per-order outcomes on failure. Dispatch, retry, store and
@@ -213,11 +306,12 @@ aggregate outcome rules are unchanged. Missing or unusable row diagnostics are
 explicitly unavailable; contradictory acknowledgements remain Unknown.
 
 Settings refusals OKX documents in its Account error range (59001, 59002, 59101, 59102,
-59104, 59105, 59107, 59109, 59112, 59128, 59132–59139, 59668, 59669, 59670; 59000, 59103
-and 59108 were listed already) are proven refusals: the setting is unchanged and the
+59104, 59105, 59107, 59109, 59112, 59128, 59132–59139, 59247, 59668, 59669, 59670; 59000,
+59103 and 59108 were listed already) are proven refusals: the setting is unchanged and the
 command fails Rejected with OKX's own reason. 59669 ("Cancel cross-margin TP/SL,
 trailing, trigger, and chase orders…") answered every leverage change on a symbol
-with resting cross algos and read as Unknown (TEALSTREET-NEXT-ECJ). An unlisted code
+with resting cross algos and read as Unknown (TEALSTREET-NEXT-ECJ); 59247 (the position is
+too large for the requested leverage) read the same way until it was listed. An unlisted code
 stays Unknown. When OKX's own reply leaves a leverage or position-mode write Unknown
 (a busy code, 50004, an unreadable 200), it says "Check your leverage" (or position
 mode) rather than open orders, and re-reads that one setting in the background so the
@@ -238,7 +332,7 @@ code `2` ("Bulk operation partially successful") and code `1` when every row
 failed, each row carrying its own `sCode`. Stopping on that envelope left every
 later batch unsent, so cancel-all kept the algo SL and conditional orders open
 whenever one limit row answered `51400`. A cancel job now settles such rows
-individually: `0` is cancelled, `51400` is already gone, and other definitive
+individually: `0` is cancelled, `51400` waits for its own status (above), and other definitive
 codes are refused. Then the next batch goes. Once every batch has run, a job with
 refused rows fails with `OKX left N of M orders open: <id>: <reason> (code X); ...`
 and per-order `elements` across all batches. Optimistic `Canceling` rows revert
@@ -478,6 +572,11 @@ genuine signature answers still receive only one retry before permanent refusal.
 Public/frame-fed, non-EEA and already-configured refresh paths retain their
 existing behavior. No startup step places or replays a trading write.
 
+OKX answers a price read with every market of that kind, listed for the account or not. An account
+with no market of a kind (an EU account that lists only X-Perps, asked for perpetual swaps) matches no
+row, and that part still counts as read (TEAL-1349). It is read again when a row cannot be read, or when the
+account does list such markets and none of them got a row.
+
 ## Ordinary-order history coverage
 
 An explicit range older than seven days reads ordinary recent history first,
@@ -528,3 +627,91 @@ Missing, null, blank, malformed and non-finite monetary strings remain absent;
 a reported zero remains zero. Non-financial order fields, query scope, paging
 and write behavior are unchanged. Adding these fields does not promote the
 orders axis from unmeasured: an independent financial check is still required.
+
+## Hedge leg on order rows (TEAL-487)
+
+OKX documents `reduceOnly` for net mode only, and ignores it in long/short mode. Every ordinary
+and algo row therefore carries its own `posSide` as `Order.positionSide`: `long` or `short` only,
+so `net` and rows without one leave it unset. Contract and
+frame bits: `sdk-rs/venues/binance/README.md` "Hedge leg on order rows".
+
+## Global cash Spot
+
+`okxspot` and `okxdemospot` load the SPOT catalogue and use the same
+signer and broker tag as the corresponding Global swaps venue. Demo uses
+`openapi.okx.com`, `wspap.okx.com`, and `x-simulated-trading: 1`.
+Balances use trading-account cash and available amounts for each currency.
+An account push received during the balance read takes precedence for the
+currencies it contains. A refresh requested during a read, such as after a
+reconnect, is followed by another read. The USD total starts with the first
+full read, because OKX may split its first account push. It waits for a price
+only when OKX gives no valuation. A listed coin that OKX values at zero counts
+as zero until its first public price. The Spot position section is empty.
+
+Amounts are in base units. Regular market orders use `tgtCcy=base_ccy` and
+disable OKX's automatic size reduction for insufficient funds. Use a sized
+stop-loss or take-profit for a native `conditional` order. To send a
+standalone OCO, submit a sell `conditional` with a base amount, both
+`stopLoss` and `takeProfit`, and no separate `price` or `triggerPrice`.
+Both legs trigger on the last trade and execute at market. `linkedSellExits` says
+so to hosts (TEAL-1285); `reduceOnly` and `close` are accepted on it and not sent. A
+buy pair, or a sell whose take profit is not above its stop loss, is refused before
+sending, never split into two orders. Moving one leg goes
+through amend-algos and keeps the other. OKX can't remove one: on Spot it answers
+`51543`, "you can only adjust the price and quantity", so cancelling one leg alone is
+refused before sending and both are cancelled together. Checked live 2026-12-27, with a
+minimum-size pair: it reserves the coins once, each side moves in place under the same
+algoId, and when one side fires the algo reads `effective` and the other is gone.
+
+`linksRestingExits`: that pair may name a resting stop-loss or take-profit in
+`replacesOrderId`, repeating its price and size, and takes that order's place. OKX Spot
+adds no second side to an open algo (`51543`, checked live in both directions; the order
+stays as it was), and that order reserves the coins, so a pair placed beside it is
+refused (`51008`). Futures positions do allow the join above. So the open order is
+cancelled first, then the pair is placed: about 0.4 s without either, measured from the
+cancel's send through a proxy. This shares the trailing stop's cancel, place and restore
+steps:
+
+- Refused before the cancel: the order changed, already has two sides, executes at a
+  limit price, or the last price is stale or not between the two prices.
+- A cancel that is refused, unconfirmed or finds the order gone (`51400`, it may just have
+  fired) places nothing. A gone order is read again at once, so its
+  row does not stay open; a trailing stop's edit does the same.
+- A pair that is refused, or that never left, puts the old order back once, under a new algo
+  ID, and the command still fails. A moved trailing stop does the same.
+- The put-back keeps the old order's `algoClOrdId`. OKX refuses it only while the first order
+  is live (`51068`) and takes it again right after the cancel (checked live on Spot,
+  2026-12-29, for a stop and a take profit). If OKX still answers `51068`, the put-back goes
+  out once more under a fresh ID and the orders are read again. A bracket's stop stays tied to
+  its entry through that, however often it is put back. Under a fresh ID only this client's
+  memory holds the tie: a restart, or a put-back whose reply never came, loses it.
+- An unconfirmed pair or restore sends nothing more and says which of the two is in doubt.
+- A pair or put-back that never left is not called refused. A plan the engine has ended
+  refuses the put-back as well as the pair; the trader is then told there is no protection.
+
+`tests/fixtures/spot-linked-pair.json` holds the recorded replies.
+
+A generic buy
+trigger requires an execution limit because OKX documents base-currency
+market buy sizing for `conditional` and regular market orders only.
+A sell with `reduceOnly` or `close` is sent as a plain cash sell: it can only
+spend held coins, and OKX refuses more. A buy with either is refused before
+sending, whatever its kind, because Spot has no short to reduce. The engine
+refuses it for every Spot venue, and a batch holding one is refused whole.
+A stop needs a size, so `supportsInfinityStops` is false, and a resting sell
+stop holds its coins.
+See [OKX place order](https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-place-order)
+and [OKX algo orders](https://www.okx.com/docs-v5/en/#order-book-trading-algo-trading-post-place-algo-order).
+
+Fills can be read for the whole account, unlike the swap venues: Spot has no
+income ledger to name the traded symbols. OKX trade IDs are unique per
+instrument only, so rows are keyed by instrument and trade ID. Fills of a pair
+OKX no longer lists are kept, since their sizes are already in base units.
+
+From the repository root, build the family's WASM with
+`bash sdk-rs/harness/build.sh --venue okx`. Generate a lifecycle tape with
+`node sdk-rs/harness/private-tape-okx-spot.mjs --venue okxspot --out /tmp/okxspot.jsonl`
+and run `node sdk-rs/harness/gate.mjs --venue okxspot --tape /tmp/okxspot.jsonl --books '' --correctness-only`.
+Use `okxdemospot` to replay demo. The gate compares signed requests and
+the expected account and command results. It reports its missing TypeScript
+oracle marker for both Spot variants.

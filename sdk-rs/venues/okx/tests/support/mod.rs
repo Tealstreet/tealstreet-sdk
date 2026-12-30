@@ -106,6 +106,38 @@ pub fn reply(engine: &mut Engine<Okx>, action: &Action, body: &str, now: f64) {
         },
     );
 }
+/// Answers the status read of every order a cancel found gone with `state` (TEAL-1262),
+/// keeping the actions seen on the way.
+pub fn gone_reads(
+    engine: &mut Engine<Okx>,
+    mut out: Vec<Action>,
+    now: f64,
+    state: &str,
+) -> Vec<Action> {
+    let mut next = 0;
+    while let Some(at) = out[next..].iter().position(|action| {
+        matches!(action, Action::Http(r) if r.method == Method::Get
+            && (r.url.contains("/trade/order?") || r.url.contains("/trade/order-algo?")))
+    }) {
+        next += at + 1;
+        let read = out[next - 1].clone();
+        let Action::Http(r) = &read else {
+            unreachable!()
+        };
+        let field = if r.url.contains("algoId=") {
+            "algoId"
+        } else {
+            "ordId"
+        };
+        let id = r.url.rsplit(&format!("{field}=")).next().unwrap();
+        let row = envelope(&format!(
+            r#"{{"instId":"BTC-USDT-SWAP","{field}":"{id}","state":"{state}","accFillSz":"1","sz":"1","side":"buy","ordType":"limit"}}"#
+        ));
+        reply(engine, &read, &row, now);
+        out.extend(prepared(engine, now));
+    }
+    out
+}
 pub fn envelope(row: &str) -> String {
     format!(r#"{{"code":"0","msg":"","data":[{row}]}}"#)
 }
@@ -150,6 +182,42 @@ pub fn public(options: Options) -> (Engine<Okx>, SocketId, SocketId) {
 pub fn ws(engine: &mut Engine<Okx>, socket: SocketId, text: &str) {
     engine.handle(4.0, Event::WsMessage { socket, text });
 }
+
+pub fn acknowledge_order_topic(
+    engine: &mut Engine<Okx>,
+    socket: SocketId,
+    at: f64,
+    topic: &str,
+    instrument_type: &str,
+) -> Vec<Action> {
+    let text = format!(
+        r#"{{"event":"subscribe","arg":{{"channel":"{topic}","instType":"{instrument_type}"}}}}"#
+    );
+    engine.handle(
+        at,
+        Event::WsMessage {
+            socket,
+            text: &text,
+        },
+    );
+    prepared(engine, at)
+}
+
+pub fn handoff_actions(engine: &mut Engine<Okx>, now: f64) -> Vec<Action> {
+    let mut pending = std::collections::VecDeque::from(prepared(engine, now));
+    let mut output = Vec::new();
+    while let Some(action) = pending.pop_front() {
+        match action {
+            Action::SetTimer { timer, at_ms } if at_ms == now => {
+                engine.handle(now, Event::TimerFired { timer });
+                pending.extend(prepared(engine, now));
+            }
+            action => output.push(action),
+        }
+    }
+    output
+}
+
 pub fn is_get(action: &Action, suffix: &str) -> bool {
     matches!(action, Action::Http(r) if r.method == Method::Get && r.url.ends_with(suffix))
 }
@@ -159,15 +227,16 @@ pub fn trading_engine() -> Engine<Okx> {
 }
 
 pub fn trading_engine_configure(configure: impl FnOnce(&mut Engine<Okx>)) -> Engine<Okx> {
-    trading_engine_with(
-        Options {
-            key: Some("test-key".into()),
-            secret: Some("test-secret".into()),
-            passphrase: Some("test-passphrase".into()),
-            ..Options::default()
-        },
-        configure,
-    )
+    trading_engine_with(trading_options(), configure)
+}
+
+pub fn trading_options() -> FixtureOptions {
+    FixtureOptions {
+        key: Some("test-key".into()),
+        secret: Some("test-secret".into()),
+        passphrase: Some("test-passphrase".into()),
+        ..FixtureOptions::default()
+    }
 }
 
 /// A ready private account from explicit credentials, e.g. with read keys.
@@ -193,6 +262,21 @@ pub fn trading_engine_at_level_with_instrument(
     level: &str,
     instrument: &str,
 ) -> Engine<Okx> {
+    trading_engine_and_startup(options, configure, level, instrument).0
+}
+
+/// The same account, with what its startup sent, e.g. to find a socket.
+pub fn trading_engine_and_startup(
+    options: FixtureOptions,
+    configure: impl FnOnce(&mut Engine<Okx>),
+    level: &str,
+    instrument: &str,
+) -> (Engine<Okx>, Vec<Action>) {
+    let instrument_types: &[&str] = if options.eea {
+        &["SWAP", "FUTURES"]
+    } else {
+        &["SWAP"]
+    };
     let mut e = engine(options);
     configure(&mut e);
     e.start(0.0);
@@ -212,7 +296,38 @@ pub fn trading_engine_at_level_with_instrument(
         &envelope(&format!(r#"{{"posMode":"net_mode","acctLv":"{level}"}}"#)),
         3.0,
     );
-    let mut pending: Vec<_> = prepared(&mut e, 3.0)
+    let mut startup = prepared(&mut e, 3.0);
+    let order_sockets: Vec<_> = out
+        .iter()
+        .chain(&startup)
+        .filter_map(|action| match action {
+            Action::WsConnect { socket, url, .. } if url.ends_with("/private") => {
+                Some((*socket, &["orders"][..]))
+            }
+            Action::WsConnect { socket, url, .. } if url.ends_with("/business") => {
+                Some((*socket, &["orders-algo", "algo-advance"][..]))
+            }
+            _ => None,
+        })
+        .collect();
+    for (socket, topics) in order_sockets {
+        e.handle(4., Event::WsOpened { socket });
+        startup.extend(prepared(&mut e, 4.));
+        ws(&mut e, socket, r#"{"event":"login","code":"0","msg":""}"#);
+        startup.extend(handoff_actions(&mut e, 4.));
+        for instrument_type in instrument_types {
+            for topic in topics {
+                startup.extend(acknowledge_order_topic(
+                    &mut e,
+                    socket,
+                    4.,
+                    topic,
+                    instrument_type,
+                ));
+            }
+        }
+    }
+    let mut pending: Vec<_> = startup
         .into_iter()
         .filter(|a| matches!(a, Action::Http(_)))
         .collect();
@@ -229,7 +344,7 @@ pub fn trading_engine_at_level_with_instrument(
                 .filter(|a| matches!(a, Action::Http(_))),
         );
     }
-    e
+    (e, out)
 }
 
 /// Raw test inputs enter the same trusted local-provider setup as the registry.
@@ -246,7 +361,14 @@ pub struct FixtureOptions {
 }
 
 pub fn try_engine(
+    options: FixtureOptions,
+) -> Result<Engine<Okx>, safe_cex_engine::signing::SignError> {
+    engine_with_constructor(options, Okx::new)
+}
+
+pub fn engine_with_constructor(
     mut options: FixtureOptions,
+    construct: impl FnOnce(NativeOptions) -> Okx,
 ) -> Result<Engine<Okx>, safe_cex_engine::signing::SignError> {
     use safe_cex_crypto::signer::{LocalIdentity, LocalSetup, LocalSigner, Secret};
     use safe_cex_engine::signing::{CredentialSetupPolicy, IdentitySetupPolicy, SetupFieldPolicy};
@@ -281,7 +403,7 @@ pub fn try_engine(
     };
     let (provider, identities) =
         LocalSigner::from_setup_with_policy_and_mode(setup, policy, options.public_data_only)?;
-    let mut engine = safe_cex_engine::test_support::seeded_engine(Okx::new(NativeOptions {
+    let mut engine = safe_cex_engine::test_support::seeded_engine(construct(NativeOptions {
         testnet: options.testnet,
         eea: options.eea,
         public_data_only: options.public_data_only,

@@ -17,7 +17,13 @@ import { readNativeDerivedSections } from './nativeDerivedFrames';
 import { OrderFrameReader } from './orderFrames';
 import { readPositionFrame } from './positionFrames';
 import { readStoreSettings, readStoreStatus } from './storeFrames';
-import { readTickerDeltaFrame, readTickerFrame, readTickerObservationFrame } from './tickerFrames';
+import {
+  readTickerDeltaFrame,
+  readTickerFrame,
+  readTickerObservationFrame,
+  readTickerReceiptFrame,
+  type TickerReceipt,
+} from './tickerFrames';
 import { WorkerFrameRecoveryScopes } from './workerFrameRecoveryScopes';
 
 export type { FrameBook } from './bookFrames';
@@ -114,8 +120,14 @@ export class FrameStore {
   get activeTWAPs(): StoreData['activeTWAPs'] {
     return this.state.activeTWAPs;
   }
+  get activeGrids(): StoreData['activeGrids'] {
+    return this.state.activeGrids;
+  }
   get loaded(): StoreData['loaded'] {
     return this.state.loaded;
+  }
+  get positionsCompleteExcept(): StoreData['positionsCompleteExcept'] {
+    return this.state.positionsCompleteExcept;
   }
   get options(): StoreData['options'] {
     return this.state.options;
@@ -213,6 +225,7 @@ export class FrameStore {
   /** The source venue's own VENUE_STATE bytes; undefined until a frame carries them. */
   private venueState?: Uint8Array;
   private statusLoaded = initialStoreData.loaded;
+  private statusPositionsExcept: StoreData['positionsCompleteExcept'];
   private managedOrders: NonNullable<ReturnType<Frame['managedOrders']>> = {};
   /** Decoded order rows kept across frames; unchanged rows keep their identity (TEAL-388). */
   private readonly orderRows = new OrderFrameReader();
@@ -309,6 +322,28 @@ export class FrameStore {
     return () => {
       this.observationListeners.delete(listener);
     };
+  }
+  private readonly tickerReceiptListeners = new Set<(receipts: readonly TickerReceipt[]) => void>();
+  /**
+   * Every delivery of the tickers named by `setTickerReceipts`, equal prices included, once the
+   * frame that carried them is published. Nothing arrives for a kept row or a snapshot.
+   */
+  subscribeTickerReceipts(listener: (receipts: readonly TickerReceipt[]) => void): () => void {
+    this.tickerReceiptListeners.add(listener);
+    return () => {
+      this.tickerReceiptListeners.delete(listener);
+    };
+  }
+  private notifyTickerReceipts(receipts: readonly TickerReceipt[]): void {
+    const errors: unknown[] = [];
+    for (const listener of this.tickerReceiptListeners) {
+      try {
+        listener(receipts);
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length) throw new FrameStoreObserverError(errors, 'FrameStore ticker receipt subscriber failed');
   }
   private notifyAccountObservations(): void {
     const errors: unknown[] = [];
@@ -482,6 +517,7 @@ export class FrameStore {
       this.clearBookBaselines();
       this.appliedSections = 0;
       this.statusLoaded = initialStoreData.loaded;
+      this.statusPositionsExcept = undefined;
       this.managedOrders = {};
       this.marketSymbols = [];
       this.marketIds = [];
@@ -504,6 +540,7 @@ export class FrameStore {
     this.needsSnapshot = false;
     this.appliedSections = 0;
     this.statusLoaded = initialStoreData.loaded;
+    this.statusPositionsExcept = undefined;
     this.managedOrders = {};
     this.orderRows.clear();
     this.marketSymbols = [];
@@ -607,6 +644,7 @@ export class FrameStore {
 
     const errors: unknown[] = [];
     let accepted = 0;
+    let rejected = 0;
     let bookRejected = false;
     const attempt = (read: () => void, section = 0) => {
       try {
@@ -614,6 +652,7 @@ export class FrameStore {
       } catch (error) {
         this.appliedSections &= ~section;
         accepted &= ~section;
+        rejected |= section;
         errors.push(error);
       }
     };
@@ -696,6 +735,30 @@ export class FrameStore {
       }
     }, LOADED_FLAG.TICKERS);
 
+    let receipts: readonly TickerReceipt[] = [];
+    attempt(() => {
+      if (marketsFailed || !this.tickerReceiptListeners.size) return;
+      receipts = readTickerReceiptFrame(frame, update.tickers ?? this.tickers);
+    });
+
+    attempt(() => {
+      if (marketsFailed) return;
+      const options = frame.optionTickers?.();
+      if (!options?.length) return;
+      const current = update.tickers ?? this.tickers;
+      if (options.some(([index]) => !current[index])) throw new Error('Invalid option ticker row');
+      const rows: Writable<StoreData['tickers'][number]>[] = current === freshTickers ? current : [...current];
+      for (const [index, option] of options) {
+        const row = rows[index];
+        if (freshTickerRows.has(row)) row.option = option;
+        else {
+          rows[index] = { ...row, option };
+          freshTickerRows.add(rows[index]);
+        }
+      }
+      update.tickers = rows;
+    }, LOADED_FLAG.TICKERS);
+
     attempt(() => {
       // Read even when markets failed: a skipped patch would break the section's chain.
       const ownership = frame.managedOrders?.(this.nativeSections);
@@ -755,6 +818,7 @@ export class FrameStore {
       if (status) {
         const statusUpdate = readStoreStatus(status);
         this.statusLoaded = { ...this.statusLoaded, ...statusUpdate.loaded };
+        this.statusPositionsExcept = frame.positionsCompleteExcept?.();
         update.latency = statusUpdate.latency;
         update.options = { ...this.options, ...statusUpdate.options };
         statusRead = true;
@@ -762,8 +826,10 @@ export class FrameStore {
     });
     // Producers send STATUS beside every positions table; a table that arrives
     // alone (a split route) cannot inherit the previous table's completeness.
-    if (positionsRead && !statusRead && this.statusLoaded.positionsComplete)
+    if (positionsRead && !statusRead) {
       this.statusLoaded = { ...this.statusLoaded, positionsComplete: false };
+      this.statusPositionsExcept = undefined;
+    }
 
     attempt(() => {
       if (marketsFailed) return;
@@ -840,6 +906,8 @@ export class FrameStore {
         ? { positionsStale: true }
         : {}),
     };
+    update.positionsCompleteExcept =
+      update.loaded.positions && !update.loaded.positionsComplete ? this.statusPositionsExcept : undefined;
 
     let changed = false;
     for (const _key in update) {
@@ -848,14 +916,18 @@ export class FrameStore {
     }
     // A current-state read is not another independent venue observation. Its
     // pending stream frame still owns order/position freshness when it arrives.
-    if (changed) {
+    // A failing subscriber is reported once every other one has heard; the frame itself was good.
+    const observerErrors: unknown[] = [];
+    const notify = (deliver: () => void) => {
       try {
-        this.publish(update, snapshot || accountRead);
+        deliver();
       } catch (error) {
-        if (!errors.length) throw error;
-        errors.push(error);
+        (errors.length ? errors : observerErrors).push(error);
       }
-    }
+    };
+    if (changed) notify(() => this.publish(update, snapshot || accountRead));
+    // A refused ticker section leaves an older price in the row, which this frame never delivered.
+    if (receipts.length && !(rejected & LOADED_FLAG.TICKERS)) notify(() => this.notifyTickerReceipts(receipts));
     if (errors.length) {
       const error = new FrameApplyError(
         errors.map(String).join('; '),
@@ -865,6 +937,7 @@ export class FrameStore {
       if (error.otherRejected) this.recovery.reject('frame', error);
       throw error;
     }
+    if (observerErrors.length) throw observerErrors[0];
   }
 
   invalidateMarketIdentity(): void {
@@ -872,10 +945,11 @@ export class FrameStore {
     this.appliedSections &= ~(LOADED_FLAG.MARKETS | LOADED_FLAG.ORDERS | LOADED_FLAG.POSITIONS | LOADED_FLAG.TICKERS);
     this.marketsNeedSnapshot = true;
     this.bookFrames.clear();
-    if (this.loaded.positionsComplete) {
+    this.statusPositionsExcept = undefined;
+    if (this.loaded.positionsComplete || this.positionsCompleteExcept) {
       const loaded = { ...this.loaded };
       delete loaded.positionsComplete;
-      this.publish({ loaded });
+      this.publish({ loaded, positionsCompleteExcept: undefined });
     }
   }
 

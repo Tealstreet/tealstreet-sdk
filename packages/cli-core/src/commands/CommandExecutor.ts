@@ -4,6 +4,7 @@ import type { CommandContext, CommandResult as CmdResult } from './Command';
 import type { PreprocessStore } from '../preprocess/types';
 import { commandRegistry } from './CommandRegistry';
 import { parseArgs, refusedOrderToken } from './parseArgs';
+import { placementFailureText, watchFilledOrders } from '../order/placementFailureText';
 
 // Import all commands to register them
 import { HelpCommand } from './session/HelpCommand';
@@ -70,6 +71,7 @@ import {
   WhenCommand,
 } from './utility';
 import type { PromptConfig } from '../utils/PromptFormatter';
+import { marketRefusal, resolveMarketSymbol } from '../utils/resolveMarketSymbol';
 
 // Register all built-in commands
 let commandsRegistered = false;
@@ -270,21 +272,21 @@ export async function executeCommand(
     }
   }
 
-  // Bare-instrument shorthand: typing `BTCUSDT` (or any other known
-  // market on the active exchange) acts as `switch BTCUSDT`. Only kicks
-  // in when (a) the input is a single positional token, (b) we're
-  // connected, and (c) the token matches a market — so a typo like
-  // `buyy 100$` still falls through to "unknown command" rather than
-  // getting absorbed silently.
+  // Bare-instrument shorthand: a lone token acts as `symbol <token>` when it
+  // names a market on the active exchange (`resolveMarketSymbol`), or reads
+  // like one this exchange refuses (`marketRefusal`: another venue, quote or
+  // product, or several fits), so it prints the same refusal and choices.
+  // Only kicks in when (a) the input is a single positional token, (b) we're
+  // connected, and (c) one of those holds — so a typo like `buyy 100$` still
+  // falls through to "unknown command". A bare number is never a market here,
+  // though Lighter's ids are numbers.
   let bareInstrumentSymbol: string | null = null;
-  if (!command && positionalArgs.length === 1 && exchange) {
-    const raw = positionalArgs[0];
-    const upper = raw.toUpperCase();
-    const markets = exchange.store?.markets ?? [];
-    const hit = markets.find((m) => m.symbol === upper || m.symbol === raw);
+  if (!command && positionalArgs.length === 1 && exchange && !/^\d+$/.test(positionalArgs[0])) {
+    const typed = positionalArgs[0];
+    const hit = resolveMarketSymbol(exchange, typed) ?? (marketRefusal(exchange, typed) ? typed : undefined);
     if (hit) {
       command = commandRegistry.find('symbol');
-      bareInstrumentSymbol = hit.symbol;
+      bareInstrumentSymbol = hit;
     }
   }
 
@@ -296,7 +298,7 @@ export async function executeCommand(
   const refusal = refusedOrderToken(command.name, trimmed);
   if (refusal) {
     adapter.printError(refusal);
-    return { handled: true, success: false, error: refusal, errorReported: true };
+    return refused(refusal);
   }
 
   // Adjust args: keep command name at index 0, followed by remaining args
@@ -324,16 +326,18 @@ export async function executeCommand(
   if (command.requiresConnection && !exchange) {
     const error = 'Not connected to any exchange. Use "account <name>" to connect.';
     adapter.printError(error);
-    return { handled: true, success: false, error, errorReported: true };
+    return refused(error);
   }
 
   // Execute the command
+  const filled = watchFilledOrders(exchange);
   try {
     if (command.requiresConnection) exchange?.syncAccountState?.();
     const result = await command.execute(ctx);
     return convertResult(result);
   } catch (error) {
-    const message = (error as Error).message;
+    const details = error instanceof Error ? serializeCommandError(error) : undefined;
+    const message = details ? await placementFailureText(details, exchange, filled.ids) : (error as Error).message;
     // The exchange 'error' channel is filtered and deduplicated for account health,
     // so it cannot stand in for the command's own result line.
     adapter.printError(`Command failed: ${message}`);
@@ -342,10 +346,21 @@ export async function executeCommand(
       success: false,
       error: message,
       errorReported: true,
-      ...(error instanceof Error && { errorDetails: serializeCommandError(error) }),
+      ...(details && { errorDetails: details }),
     };
+  } finally {
+    filled.stop();
   }
 }
+
+/** A printed refusal before the command ran. */
+const refused = (message: string): ExecuteResult => ({
+  handled: true,
+  success: false,
+  error: message,
+  errorReported: true,
+  errorDetails: { message, outcome: 'notSent' },
+});
 
 /**
  * Convert command result to execute result

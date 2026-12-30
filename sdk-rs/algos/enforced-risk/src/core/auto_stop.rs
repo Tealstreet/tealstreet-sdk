@@ -110,6 +110,7 @@ fn candidate_of(options: &AutoStopOptions, entry_side: OrderSide, legs: Vec<Leg>
         Some(head) => Candidate {
             side: head.side,
             legs,
+            own_stop: false,
             reduce_only: head.reduce_only,
             closes_position: head.closes_position,
             position_side: head.position_side,
@@ -118,6 +119,7 @@ fn candidate_of(options: &AutoStopOptions, entry_side: OrderSide, legs: Vec<Leg>
         None => Candidate {
             side: entry_side,
             legs,
+            own_stop: false,
             reduce_only: None,
             closes_position: None,
             position_side: None,
@@ -1115,6 +1117,7 @@ fn auto_stop_book_with(
         extra: Some(OrderExtra {
             stop_scope: Some(OrderStopScope::Position),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
     });
     let mut orders = tightened.orders.clone();

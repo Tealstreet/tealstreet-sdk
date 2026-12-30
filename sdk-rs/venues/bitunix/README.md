@@ -9,6 +9,13 @@ timeout. A unique match must prove the full-position identity, closing side
 and exact submitted triggers. The [pending TP/SL list](https://www.bitunix.com/api-docs/futures/tp_sl/get_pending_tp_sl_order.html)
 does not document a type or side. A typeless row therefore needs a fresh
 private `POSITION_TPSL` update for the same ID with matching side and triggers.
+When a position holds only a stop on the mark price, that push leaves out
+`slStopType` (captured live 2026-12-24, long and short, hedge and one-way,
+TEAL-1144). A stop on the last price, a take profit and a two-leg order all state
+theirs. So a lone stop's missing field reads as the mark price and nothing else:
+the push must still match the price, and the list row must state the mark price
+itself. A push that names another type, or leaves it out for a stop sent on the
+last price, is a mismatch.
 A row already matching before the write or overlapping writes on the same
 position cannot prove a change. An amend also
 requires the same trusted native ID as the original stop. A successful read
@@ -80,15 +87,22 @@ a lost read does at once. Any other receipt stays Unknown without a read. The re
 never resend the cancel. Ordinary order history never lists TP/SL IDs, so it cannot
 serve as this proof.
 
-A `20007` (order not found) answer to a cancel that places nothing afterwards also
-counts as cancelled (TEAL-1147), without a history read. It must be the whole reply,
+A `20007` (order not found) answer to a cancel that places nothing afterwards means the
+order ended (TEAL-1147), but not how: it covers a fill too. It must be the whole reply,
 under a 2xx status, to a cancel of one native order, or that order's only failure row.
-It does not say how the order ended, so listed rows keep their status until the order
-read that follows. Before a placement, and as the whole reply for
+A plain cancel then ends as the order's own row says (TEAL-1262, `src/gone_order.rs`):
+`get_order_detail`, or TP/SL history for a TP/SL order, where only a cancelled status proves
+anything. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
+Listed rows keep their status until the order read that follows. Before a placement, and as the whole reply for
 several orders, `20007` stays refused.
 
 An entry that just filled can show its attached legs as cancelled until the next read:
-Bitunix has moved them onto the position, but the cancel only knows the entry is gone.
+Bitunix has moved them onto the position, but the cancel only knows the entry is gone. A leg
+named in such a cancel ends Unknown, since it may now rest on the position. It counts as cancelled only
+when the entry's row says cancelled with a `tradeQty` of zero.
+
+Bitunix also answers _success_ to cancelling an order that had filled (live, 2026-12-24). That reply
+is not covered here: a plain cancel still reports it as cancelled.
 
 ## Cancelling one leg of a TP/SL (TEAL-1104)
 
@@ -135,8 +149,8 @@ second time. Asked for alone, a kept leg is still refused, as above.
 
 An accepted cancel ends every covered row and copy, including rows a private CREATE
 restored before the reply; a Closed row and its fill stay. A `20007` (order
-not found) ends every covered copy. When nothing is placed afterwards it also counts as
-cancelled, as it does for a listed row. It must be that target's only failure row in a
+not found) ends every covered copy. When nothing is placed afterwards the cancel
+ends as the order's own row says, as it does for a listed row. It must be that target's only failure row in a
 well-formed reply, or the whole reply to a cancel of one native order; rows it covers are
 left to the next order read, as listed rows are. A malformed reply, or one that also accepts
 or fails the same target, proves nothing about it, nor does one with a failure row that

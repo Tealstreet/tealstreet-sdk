@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import type { ExchangeLike, ExchangeAccountConfig } from '@tealstreet/cli-core';
 import type { ScriptRecord } from '@tealstreet/script-api-core';
+import * as refusedSymbol from './refused-symbol';
 import { isReplExitCommand } from './repl-session-end';
 
 vi.mock('./logger', () => ({
@@ -98,6 +99,7 @@ describe('actual readline callbacks', () => {
         commandQueue: blocked,
         input: command,
         processCommandInSession: execute,
+        ...refusedSymbol,
         appendToHistory: vi.fn(),
         adapter: {
           printInfo: (message: string) => {
@@ -141,6 +143,7 @@ describe('actual readline callbacks', () => {
       commandQueue: Promise.resolve(),
       input: 'probe',
       processCommandInSession: execute,
+      ...refusedSymbol,
       appendToHistory: vi.fn(),
       adapter: { printError: vi.fn() },
       console: { error: vi.fn() },
@@ -152,7 +155,7 @@ describe('actual readline callbacks', () => {
     };
     evaluate(`${functionText('processCommand')}\n(${lineCallback(receiver)})(input);`, scope);
     await scope.commandQueue;
-    expect(execute).toHaveBeenCalledWith('probe', {});
+    expect(execute).toHaveBeenCalledWith('probe', { typedAt: 0 });
   });
 });
 
@@ -268,4 +271,45 @@ it('rejects retained host bindings outside the old async scope after login chang
   expect(() => bindings.getStore('Main')).toThrow('login changed');
   expect(() => bindings.readActiveAccount()).toThrow('login changed');
   expect(() => bindings.readActiveSymbol()).toThrow('login changed');
+});
+
+describe('a script step under retry', () => {
+  const run = async (outcomes: (string | undefined)[], idempotent = true) => {
+    const { storage } = await fixture();
+    const results = outcomes.map((outcome) => (outcome === 'ok' ? { ok: true } : { ok: false, error: 'no', outcome }));
+    const runScriptFromHost = vi.fn(async () => results.shift() ?? { ok: true });
+    const failures: string[] = [];
+    const scope = {
+      ...storage,
+      parseScriptInvocation: () => ({ name: 'mine', rawArgs: '' }),
+      awaitScriptsLoaded: () => undefined,
+      refreshEnforcedRiskSettingsIfStale: async () => {},
+      lookupScript: () => ({ name: 'mine', capabilities: { idempotent } }),
+      getCliTranspile: () => undefined,
+      getAdapterContext: () => undefined,
+      recordScriptWrite: vi.fn(),
+      runScriptFromHost,
+      exchangeManager: {},
+      sessionForScript: () => ({}),
+      session: {},
+      adapter: {},
+      preprocessStore: {},
+      step: { retry: 2 },
+      reportStepError: (_step: unknown, error: Error) => failures.push(error.message),
+    };
+    await evaluate(`${functionText('runScriptStep')}\nrunScriptStep('script:mine', step);`, scope);
+    return { runs: runScriptFromHost.mock.calls.length, failures };
+  };
+
+  it.each(['rejected', 'unknown', undefined])('is never repeated after %s', async (outcome) => {
+    expect(await run([outcome])).toEqual({ runs: 1, failures: ['no'] });
+  });
+  it('is repeated while nothing was sent, then reports the retries it used', async () => {
+    expect(await run(['notSent', 'ok'])).toEqual({ runs: 2, failures: [] });
+    expect(await run(['notSent', 'rejected'])).toEqual({ runs: 2, failures: ['no'] });
+    expect(await run(['notSent', 'notSent', 'notSent'])).toEqual({ runs: 3, failures: ['(after 2 retries) no'] });
+  });
+  it('still needs a script marked idempotent', async () => {
+    expect(await run(['notSent'], false)).toMatchObject({ runs: 0 });
+  });
 });

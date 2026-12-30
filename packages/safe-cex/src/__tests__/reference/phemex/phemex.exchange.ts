@@ -60,6 +60,7 @@ import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { LadderPace } from '../ladderPace';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -1316,11 +1317,16 @@ export class PhemexExchange extends BaseExchange {
     if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     if (orders.some(phemexDropsStopEntryLegs)) this.rejectPreflight(stopEntryLegsRefusal('Phemex'));
     this.assertCallerClientOrderIds(orders);
-    const orderIds = await mapSeries(orders, (order) => this.placeOrder(order));
+    const orderIds = await mapSeries(orders, (order) => this.placeLots(order, orders.length));
     return orderIds.flat();
   };
 
-  placeOrder = async (opts: PlaceOrderOpts) => {
+  /** 500 contract requests a minute, as the Rust venue's `order_limit`. */
+  private ladderPace = LadderPace.per(500, 60_000);
+
+  placeOrder = (opts: PlaceOrderOpts) => this.placeLots(opts, 1);
+
+  private placeLots = async (opts: PlaceOrderOpts, orders: number) => {
     // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
     if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     this.resolveCallerClientOrderId(opts);
@@ -1329,7 +1335,8 @@ export class PhemexExchange extends BaseExchange {
     const orderIds = [];
     const openOrders: Order[] = [];
     let errMsg = '';
-    for (const payload of payloads) {
+    for (const [sent, payload] of payloads.entries()) {
+      await this.ladderPace.turn(orders, sent);
       const { data } = await this.unlimitedXHR.put(ENDPOINTS.ORDER, undefined, {
         params: payload,
       });

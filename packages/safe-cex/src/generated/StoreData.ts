@@ -7,7 +7,7 @@ import type { StoreOptions } from './StoreOptions';
 import type { StoreUpdateIds } from './StoreUpdateIds';
 import type { AccountReconnectDiagnostics } from '@tealstreet/http-over-websocket/src/connectionDiagnostics';
 import type { MessageHandlersStats } from '../exchanges/types';
-import type { ActiveChaser, ActiveTWAP, Balance, DisplayedPosition, Market, MessageHandlerStatsType, Order, OrderRiskProfile, Position, RequestOutcomeCounts, Ticker } from '../types';
+import type { ActiveChaser, ActiveGrid, ActiveTWAP, Balance, DisplayedPosition, Market, MessageHandlerStatsType, Order, OrderRiskProfile, Position, RequestOutcomeCounts, Ticker } from '../types';
 export type StoreData = {
     readonly latency: number | null;
     readonly balance: Balance;
@@ -38,7 +38,17 @@ export type StoreData = {
     readonly ordersRisk: Record<string, OrderRiskProfile[]>;
     readonly activeChasers: ActiveChaser[];
     readonly activeTWAPs: ActiveTWAP[];
+    /**
+     * Absent until the account has had a grid.
+     */
+    readonly activeGrids?: ActiveGrid[];
     readonly loaded: StoreDataLoaded;
+    /**
+     * The only symbols, or market ids, whose positions the list can't show: markets the
+     * SDK doesn't list. Present only while `loaded.positionsComplete` is absent and every other
+     * listed symbol is proven (TEAL-1258).
+     */
+    readonly positionsCompleteExcept?: Array<string>;
     readonly options: StoreOptions;
     readonly updateIds: StoreUpdateIds;
     readonly messageHandlerStats?: Partial<Record<MessageHandlerStatsType, MessageHandlersStats>>;
@@ -49,6 +59,8 @@ export type StoreData = {
         privateHealthy: boolean;
         publicInitialized: boolean;
         privateInitialized: boolean;
+        businessInitialized?: boolean;
+        businessDisconnectCount?: number;
         publicLastMessage?: number;
         privateLastMessage?: number;
         reconnectDiagnostics?: AccountReconnectDiagnostics;

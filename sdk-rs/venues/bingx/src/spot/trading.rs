@@ -96,6 +96,8 @@ pub(super) struct Run {
     error: Option<VenueError>,
     journal: WritePlan,
     total: usize,
+    /// An accepted write still owes the account read that follows the last one.
+    unread: bool,
 }
 impl Run {
     fn attach(&self, error: VenueError, index: usize) -> VenueError {
@@ -200,8 +202,6 @@ impl BingxSpot {
             || o.trigger_type.is_some()
             || o.tp_trigger_type.is_some()
             || o.sl_trigger_type.is_some()
-            || o.reduce_only == Some(true)
-            || o.close == Some(true)
             || o.stp_mode.is_some()
             || o.bybit_bbo.is_some()
             || o.bybit_slippage_tolerance_ticks.is_some()
@@ -484,6 +484,7 @@ impl BingxSpot {
                         error: None,
                         journal,
                         total,
+                        unread: false,
                     },
                 );
                 self.advance(cx, command);
@@ -612,7 +613,15 @@ impl BingxSpot {
             let _ = run.journal.record(r.index, result);
             error = run.attach(error, r.index);
         }
+        let owed = self.jobs.get(&r.command).is_some_and(|run| run.unread);
         let _ = cx.fail_plan(&r.plan, error);
+        if owed {
+            self.read_account(cx);
+        }
+    }
+    fn read_account(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.orders(cx, true);
+        self.balances(cx);
     }
     fn finish_step(&mut self, cx: &mut Cx<'_, Pending>, r: &Request) -> bool {
         if let Some(run) = self.jobs.get_mut(&r.command) {
@@ -689,11 +698,15 @@ impl BingxSpot {
                 run.ids.extend(ids);
             }
             self.balance_revision = self.balance_revision.saturating_add(1);
-            if !self.finish_step(cx, &r) {
-                return;
+            // Reading after every leg would pass BingX's read limit mid-ladder (TEAL-1219), so the
+            // account is read once, after the last.
+            let more = (self.jobs.get_mut(&r.command)).is_some_and(|run| {
+                run.unread = !run.steps.is_empty();
+                run.unread
+            });
+            if self.finish_step(cx, &r) && !more {
+                self.read_account(cx);
             }
-            self.orders(cx, true);
-            self.balances(cx);
         } else {
             let native = envelope.as_ref().map(|e| Native {
                 code: NativeCode::Int(e.code),
@@ -740,7 +753,12 @@ impl BingxSpot {
                     );
                     run.error.get_or_insert(error);
                 }
+                let owed = (self.jobs.get(&r.command))
+                    .is_some_and(|run| run.unread && run.steps.is_empty());
                 self.finish_step(cx, &r);
+                if owed {
+                    self.read_account(cx);
+                }
             } else {
                 self.write_failed(cx, r, error, true);
             }

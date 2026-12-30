@@ -7,6 +7,7 @@ use safe_cex_engine::model::{
     UpdateIds,
 };
 use safe_cex_engine::order_minimum::OrderMinimums;
+use safe_cex_engine::store::positions_cover;
 
 use crate::projection::EngineRead;
 
@@ -29,6 +30,9 @@ pub struct AlgoStore {
     /// The engine's `Store::positions_undated`.
     #[cfg(not(target_arch = "wasm32"))]
     pub positions_undated: u64,
+    /// The engine's `Store::positions_complete_except`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub positions_except: Vec<Box<str>>,
     pub tickers: HashMap<String, Ticker>,
     pub markets: HashMap<String, Market>,
     pub update_ids: UpdateIds,
@@ -37,10 +41,17 @@ pub struct AlgoStore {
     pub private_socket: PrivateSocketHealth,
     /// Per-coin holdings (TS `balance.coins`); `None` until a frame carries them.
     pub coins: Option<Vec<CoinBalance>>,
+    /// Per-currency balances (TS `balance.currencies`); `None` until the venue reports them. Only
+    /// the native server's Auto SL resident reads them here (TEAL-1091).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub currency_balances: Option<Vec<safe_cex_engine::model::CurrencyBalance>>,
     /// The frame status section's loaded flags; `None` until one arrives.
     pub loaded: Option<Loaded>,
     /// Account-wide order read coverage, on the engine's wall clock.
     pub account_orders_read_at: Option<f64>,
+    /// The causal order reads `orders` hold the cover of (`Store::orders_read_covers`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub orders_read_covers: Vec<safe_cex_engine::model::OrdersReadCover>,
     /// Native instrument labels by symbol (TS `market.info` classification),
     /// for the TradFi placement guard. `None` until the venue sends the
     /// section; a symbol absent from a present map has no labels.
@@ -85,6 +96,23 @@ pub struct PrivateSocketHealth {
 impl AlgoStore {
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
+    }
+
+    /// The engine's `Store::positions_complete_except`; the wasm hosts' store carries none.
+    pub fn positions_except(&self) -> &[Box<str>] {
+        #[cfg(not(target_arch = "wasm32"))]
+        return &self.positions_except;
+        #[cfg(target_arch = "wasm32")]
+        &[]
+    }
+
+    /// The engine's `Store::positions_complete_for`: whether `symbol` with no row holds no position.
+    /// `loaded.positions_stale` still says whether the list is current.
+    pub fn positions_complete_for(&self, symbol: &str) -> bool {
+        self.loaded.is_some_and(|loaded| {
+            let (complete, except) = (loaded.positions_complete, self.positions_except());
+            loaded.positions && positions_cover(complete, except, self.markets.get(symbol))
+        })
     }
 
     /// The stored price may be old: read it again (`AlgoCx::fresh_price`) before trading on it.

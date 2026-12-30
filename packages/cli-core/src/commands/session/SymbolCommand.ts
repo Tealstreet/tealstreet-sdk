@@ -1,4 +1,4 @@
-import { marketSymbolExists, resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
+import { resolveSymbolIfListed, symbolRefusal } from '../../utils/resolveMarketSymbol';
 import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 
@@ -14,9 +14,10 @@ export class SymbolCommand extends BaseCommand {
   readonly requiresConnection = false;
 
   async execute(ctx: CommandContext): Promise<CommandResult> {
-    const newSymbol = this.getArg(ctx, 1)?.toUpperCase();
+    const rawSymbol = this.getArg(ctx, 1);
+    const newSymbol = rawSymbol?.toUpperCase();
 
-    if (!newSymbol) {
+    if (!rawSymbol || !newSymbol) {
       this.printInfo(ctx, `Current symbol: ${ctx.symbol}`);
       this.printInfo(ctx, 'Usage: symbol <symbol>');
       return this.success();
@@ -27,18 +28,22 @@ export class SymbolCommand extends BaseCommand {
     // exist on the exchange, and the failure surfaced one command later as
     // "Price data is not available yet for a symbol" — which reads as a
     // market-data outage rather than a symbol that was never real.
-    const markets = ctx.exchange?.store?.markets;
-    const resolved = resolveMarketSymbol(markets, newSymbol);
-
+    //
     // No connection yet (requiresConnection is false) means no markets to
-    // resolve against — keep the old behaviour rather than rejecting input the
-    // user cannot yet validate.
-    if (markets?.length && !marketSymbolExists(markets, resolved)) {
-      return this.error(`Unknown symbol "${newSymbol}" on ${ctx.exchange?.name ?? 'this exchange'}.`);
+    // resolve against — keep the text as typed. The REPL picks its market once
+    // the account's markets are listed (`pickTypedSymbol`).
+    const resolved = resolveSymbolIfListed(ctx.exchange, rawSymbol);
+    if (!resolved) {
+      return this.error(symbolRefusal(ctx.exchange, rawSymbol));
     }
 
     ctx.adapter.setDefaultSymbol(resolved);
-    this.printInfo(ctx, `Symbol set to ${resolved}`);
+    this.printInfo(
+      ctx,
+      ctx.exchange?.store?.markets?.length
+        ? `Symbol set to ${resolved}`
+        : `Symbol set to ${resolved}. Its market is looked up once an account has connected.`,
+    );
 
     return {
       success: true,

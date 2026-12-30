@@ -26,6 +26,7 @@ mod signing;
 pub(crate) use settings::SettingsConflict;
 use signing::AccountSigner;
 mod flowstack_cap;
+pub mod partner_accounts;
 mod proof_queue;
 mod resident_budget;
 mod retention;
@@ -36,6 +37,8 @@ pub(crate) mod identity;
 mod all_venues_tests;
 #[cfg(test)]
 mod fill_claim_tests;
+#[cfg(test)]
+mod fill_replay_tests;
 #[cfg(test)]
 mod identity_tests;
 
@@ -687,15 +690,14 @@ impl Account {
         &self,
         deadline_ms: u64,
     ) -> (
-        Arc<dyn Fn() -> bool + Send + Sync>,
+        crate::automation::MayStart,
         Option<safe_cex_engine::CommandAuthority>,
     ) {
         let signing = Arc::downgrade(&self.signing);
-        let may_start: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-            now_ms() < deadline_ms
-                && signing
-                    .upgrade()
-                    .is_some_and(|signing| signing.resident_available())
+        let may_start: crate::automation::MayStart = Arc::new(move || {
+            (now_ms() < deadline_ms)
+                .then(|| signing.upgrade()?.hold_resident())
+                .flatten()
         });
         let authority = self.handle.fences_command_writes().then(|| {
             let lease = self.signing.resident_authority();
@@ -1069,16 +1071,18 @@ impl Account {
         holders.retention.is_some() || holders.by_id.values().any(Option::is_none)
     }
 
-    /// TEAL-835: the one ingress for a client's risk policy; TEAL-656 wires its message here.
+    /// TEAL-835: the one ingress for a client's risk policy; the session's `risk.policy` lands here.
     /// The revision is published to the account before the algo host reads it, so a resident
     /// round on an older one stops before its next write. False when no algo host reads it.
-    pub fn deliver_risk_policy(&self, delivery: crate::resident_auto_stop::Delivery) -> bool {
+    pub fn deliver_risk_policy(&self, mut delivery: crate::resident_auto_stop::Delivery) -> bool {
         {
             // under the holders lock, as the resident gate admits: a write on an older revision
             // is queued wholly before this one is published, or refused
             // a poisoned lock refuses every resident write, so publishing without it is safe
             let _holders = self.holders.lock();
-            self.running.note_risk_revision(delivery.revision);
+            self.running
+                .report_risk_policy(delivery.revision, delivery.mode["enabled"] == true);
+            delivery.transit = Some(self.running.risk_transit());
         }
         self.algos.as_ref().is_some_and(|algos| {
             algos
@@ -1340,6 +1344,12 @@ fn resident_holder(signing: &Arc<AccountSigner>) -> crate::algos::ResidentSigner
     Arc::new(move || signing.upgrade()?.hold_resident())
 }
 
+/// `Account::signing_generation` for the algo host, held weakly.
+fn signing_generation(signing: &Arc<AccountSigner>) -> crate::algos::SigningGeneration {
+    let signing = Arc::downgrade(signing);
+    Arc::new(move || Some(signing.upgrade()?.label_version()))
+}
+
 /// `AccountSigner::resident_authority` for those writes, held weakly.
 fn resident_authority(signing: &Arc<AccountSigner>) -> crate::algos::ResidentAuthority {
     let signing = Arc::downgrade(signing);
@@ -1349,8 +1359,8 @@ fn resident_authority(signing: &Arc<AccountSigner>) -> crate::algos::ResidentAut
 /// Runs `take` while the resident may send on `revision`: the account is still the registry's
 /// current entry, its holders not disposed, no live client writes Auto SL (TEAL-838: one standing
 /// down does not), no maintaining client held it since `maintaining` (the count the resident's
-/// settle check read, #4464 review J2) and no newer
-/// revision was delivered. It runs under the registry's `accounts` lock, then the account's holders lock, the
+/// settle check read, #4464 review J2), no newer revision was delivered and no delivery, a
+/// trader's claim at the same revision included, still waits for the resident. It runs under the registry's `accounts` lock, then the account's holders lock, the
 /// order `stop` and a return to the browser take them, so none of those lands between the checks
 /// and what `take` holds (the resident signer or a signing lease, under the signer lock last).
 fn resident_may_send<T>(
@@ -1369,6 +1379,7 @@ fn resident_may_send<T>(
         || holders.client_writes_auto_stop()
         || holders.maintaining_holds > maintaining
         || account.running.risk_revision() > revision
+        || account.running.risk_policy_in_transit()
     {
         return None;
     }
@@ -1599,6 +1610,8 @@ pub struct Registry {
     proof_queues: proof_queue::ProofQueues,
     resident_budget: resident_budget::Budget,
     flowstack_cap: flowstack_cap::FlowstackCap,
+    /// Told of each account after it is published; the router's heartbeat reads it.
+    pub partner_accounts: partner_accounts::PartnerAccounts,
     parked: Mutex<HashMap<String, Parked>>,
     /// Only an init carrying an explicit Delegated choice (`claimDelegated`) lifts one.
     /// Lock order: `accounts` before this.
@@ -1747,17 +1760,10 @@ pub const NOTICE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// If that origin is absent, refuse instead of falling back to Bybit.
 pub const HYROTRADER_UNHOSTED: &str = "HyroTrader accounts cannot run on the hosted server: its HyroTrader endpoints are not configured. Turn hosted mode off for this account.";
 
-/// Tealstreet Demo is LOCAL only until its hosted modes are verified (TEAL-594).
-pub const PAPER_UNHOSTED: &str =
-    "Tealstreet Demo accounts run only in the browser. Turn hosted mode off for this account.";
-
 /// A venue the server cannot run correctly is refused at init, never started degraded.
 pub fn refuse_unhosted(venue: &str) -> Result<(), String> {
     if venue == "hyrotrader" && resolve::rest_base_url(venue, false).is_err() {
         return Err(HYROTRADER_UNHOSTED.into());
-    }
-    if venue == "paper" {
-        return Err(PAPER_UNHOSTED.into());
     }
     Ok(())
 }
@@ -1767,7 +1773,14 @@ const BYBIT_SITE_VENUES: [&str; 3] = ["bybit", "bybitinverse", "bybitspot"];
 /// Venues that read the Hyperliquid builder and vault; the browser sends the
 /// builder with every account's init, whatever its venue.
 const HYPERLIQUID_VENUES: [&str; 2] = ["hyperliquid", "hyperliquidspot"];
-const OKX_VENUES: [&str; 4] = ["okx", "okxeu", "okxdemo", "okxeudemo"];
+const OKX_VENUES: [&str; 6] = [
+    "okx",
+    "okxeu",
+    "okxdemo",
+    "okxeudemo",
+    "okxspot",
+    "okxdemospot",
+];
 
 /// A Bybit site on another venue would change nothing the browser engine does,
 /// so the init is refused rather than trusted to route.
@@ -1883,6 +1896,24 @@ fn exempt_from_builder_fees(options: String) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+/// Built engine options with the trader's builder rate, when the client named one. Kept out of
+/// `engine_options`, so two devices that know different rates still share the account.
+fn with_builder_fee(
+    options: String,
+    fee: safe_cex_engine::builder_fee::BuilderFee,
+) -> Result<String, String> {
+    let Some(bps) = fee.bps() else {
+        return Ok(options);
+    };
+    let mut value: Value =
+        serde_json::from_str(&options).map_err(|_| "Invalid engine options".to_owned())?;
+    value
+        .as_object_mut()
+        .ok_or("Invalid engine options")?
+        .insert("builderFeeBps".into(), bps.into());
+    Ok(value.to_string())
+}
+
 pub fn engine_options(init: &InitPayload, public_only: bool) -> Value {
     let mut options = Map::new();
     if let Some(tuning) = &init.tuning {
@@ -1930,10 +1961,10 @@ pub fn engine_options(init: &InitPayload, public_only: bool) -> Value {
     if init.testnet == Some(true) {
         options.insert("testnet".into(), true.into());
     }
-    // Use the same canonical challenge origin as native routing; init JSON and
-    // browser build overrides never select the hosted endpoint map.
+    // The same compiled-in origin as native routing. The init only marks the demo
+    // account; it never supplies a URL.
     if init.exchange_name == "hyrotrader"
-        && let Ok(rest) = resolve::rest_base_url("hyrotrader", init.testnet.unwrap_or(false))
+        && let Ok(rest) = rest_base_url(init)
         && let Some(authority) = rest.strip_prefix("https://")
     {
         options.insert(
@@ -1967,7 +1998,7 @@ pub fn engine_options(init: &InitPayload, public_only: bool) -> Value {
             options.insert(field.into(), true.into());
         }
     }
-    // As `isUsableBuilder`: an unusable builder falls back to the default.
+    // An unusable builder falls back to the default; an explicit 0 fee is usable.
     // The registry parses `feeTenthsBps` as u32, so it must go out as an integer.
     if let Some(builder) = init
         .hyperliquid_builder
@@ -2008,15 +2039,29 @@ pub struct Prepared {
     pub remote: Option<safe_cex_remote_signer::RemoteAccount>,
 }
 
+/// The host this account's venue answers on, always one compiled into the server.
+fn rest_base_url(init: &InitPayload) -> Result<&'static str, resolve::RoutingError> {
+    if init.is_hyrotrader_demo() {
+        return Ok(resolve::HYROTRADER_DEMO_BASE_URL);
+    }
+    resolve::rest_base_url(&init.exchange_name, init.testnet.unwrap_or(false))
+}
+
 /// The account's resolved routing, as its engine thread receives it.
 pub(crate) fn routing_plan(init: &InitPayload, public_only: bool) -> Result<RoutingPlan, String> {
     let venue = &init.exchange_name;
-    let transport_flags = AccountTransport {
-        tealstreet_proxy: init.tealstreet_proxy,
-        tealstreet_tunnel: init.tealstreet_tunnel,
-        tealstreet_ws_route: init.tealstreet_ws_route,
-        proxy_region: init.proxy_region.clone(),
-        testnet: init.testnet,
+    // The demo account talks to Tealstreet's own service, so no saved route applies:
+    // its key never passes through a proxy, tunnel or relay (TEAL-594).
+    let transport_flags = if venue == "paper" {
+        AccountTransport::default()
+    } else {
+        AccountTransport {
+            tealstreet_proxy: init.tealstreet_proxy,
+            tealstreet_tunnel: init.tealstreet_tunnel,
+            tealstreet_ws_route: init.tealstreet_ws_route,
+            proxy_region: init.proxy_region.clone(),
+            testnet: init.testnet,
+        }
     };
     refuse_unhosted(venue)?;
     refuse_misplaced_site(init)?;
@@ -2032,7 +2077,7 @@ pub(crate) fn routing_plan(init: &InitPayload, public_only: bool) -> Result<Rout
         inputs.public_data_only = Some(true);
         inputs.has_key = false;
     }
-    let base_url = resolve::rest_base_url(venue, init.testnet.unwrap_or(false)).map_err(|_| {
+    let base_url = rest_base_url(init).map_err(|_| {
         format!("{venue} cannot run on the Hosted server. Turn Hosted off to use this account.")
     })?;
     resolve::resolve_routing_plan(venue, &inputs, base_url, Provider::Tealstreet)
@@ -2071,6 +2116,18 @@ pub fn build_fingerprint(init: &InitPayload) -> String {
         _ => Map::new(),
     };
     settings::canonicalize_tuning(&mut fields, init);
+    // naming the engine's own default builder changes nothing it is built from (TEAL-965)
+    if fields.get("hyperliquidBuilder").is_some_and(|builder| {
+        builder["address"]
+            .as_str()
+            .zip(builder["feeTenthsBps"].as_u64())
+            .is_some_and(|(address, fee)| {
+                let testnet = init.testnet == Some(true);
+                safe_cex_venues::is_default_hyperliquid_builder(testnet, address, fee)
+            })
+    }) {
+        fields.remove("hyperliquidBuilder");
+    }
     fields.insert("venue".into(), init.exchange_name.clone().into());
     if matches!(
         init.exchange_name.as_str(),
@@ -2183,7 +2240,7 @@ fn usable_builder(builder: &crate::envelope::HyperliquidBuilder) -> bool {
         && address.starts_with(b"0x")
         && address[2..].iter().all(u8::is_ascii_hexdigit)
         && builder.fee_tenths_bps.fract() == 0.0
-        && builder.fee_tenths_bps > 0.0
+        && builder.fee_tenths_bps >= 0.0
         && builder.fee_tenths_bps <= f64::from(u32::MAX)
 }
 
@@ -2199,6 +2256,7 @@ impl Registry {
             proof_queues: Default::default(),
             resident_budget: Default::default(),
             flowstack_cap: Default::default(),
+            partner_accounts: Default::default(),
             parked: Mutex::default(),
             delegated_bars: Mutex::default(),
             released_twaps: ReleasedTwaps::default(),
@@ -2243,6 +2301,15 @@ impl Registry {
 
     pub fn with_flowstack_limits(mut self, limits: crate::config::FlowstackLimits) -> Self {
         self.flowstack_cap = flowstack_cap::FlowstackCap::new(limits);
+        self
+    }
+
+    /// See `DESIGN.md` "Open addresses of partner sessions".
+    pub fn with_partner_accounts(
+        mut self,
+        partner_accounts: partner_accounts::PartnerAccounts,
+    ) -> Self {
+        self.partner_accounts = partner_accounts;
         self
     }
 
@@ -3092,6 +3159,7 @@ impl Registry {
                 return Err(error.into());
             }
         };
+        self.partner_accounts.watch(&account, init);
         if let Some(retired) = attempt.retired_resident.take() {
             self.dispose_for(
                 &retired,
@@ -3249,6 +3317,11 @@ impl Registry {
         } else {
             options
         };
+        let options = if public_only {
+            options
+        } else {
+            with_builder_fee(options, init.builder_fee_bps)?
+        };
         let options = with_session_blofin_broker_id(
             options,
             &venue,
@@ -3318,13 +3391,14 @@ impl Registry {
         let algo_held = held.clone();
         let running = Arc::new(crate::algos::Running::new(self.algos_ended.clone()));
         running.set_resident_signer(resident_holder(&signing), resident_authority(&signing));
+        running.set_signing_generation(signing_generation(&signing));
         let identity = if public_only {
             None
         } else {
             identity::actor_digest(user, init)?
         };
         let registry_name = identity.as_deref().unwrap_or(&init.account_name);
-        let venue_account = shared_venue_account(user, &venue, registry_name, init);
+        let venue_account = shared_venue_account(user, &venue, registry_name, init, public_only);
         self.user_drains
             .track(user, registry_name, &running, std::sync::Weak::new());
         if let Some(lease) = &authority.lease {
@@ -4319,6 +4393,7 @@ impl Registry {
             | Disposal::JoinFailed
             | Disposal::SocketClosed => DisposalCause::Stopped,
         };
+        account.running.mark_disposal(disposal);
         self.stop(account, reason, stopped, cause, None);
     }
 
@@ -5272,13 +5347,19 @@ pub fn resume_id() -> String {
 /// AGT-196: the venue account `init` connects to, the same for every login
 /// holding its key, so their fills share one `fillKey`. A key this cannot read
 /// falls back to this user's own account, which no other login shares: its
-/// fills match no other login's claim and fail open, so it is logged.
+/// fills match no other login's claim and fail open, so it is logged. A
+/// public-only account has no key and no private fills, so it falls back quietly.
 pub(crate) fn shared_venue_account(
     user: &str,
     venue: &str,
     registry_name: &str,
     init: &InitPayload,
+    public_only: bool,
 ) -> String {
+    let own = || crate::host_notify::Scope::new(user, venue, registry_name, "").account_digest;
+    if public_only {
+        return own();
+    }
     identity::venue_account(init).unwrap_or_else(|_| {
         // Closed fields only: the venue name, never the key or the user.
         Log::warn(&format!(
@@ -5290,7 +5371,7 @@ pub(crate) fn shared_venue_account(
                 "unknown"
             }
         ));
-        crate::host_notify::Scope::new(user, venue, registry_name, "").account_digest
+        own()
     })
 }
 
@@ -5318,6 +5399,7 @@ pub mod testing {
                 30 => "displayedPositions",
                 31 => "displayedMargin",
                 32 => "balanceInfo",
+                41 => "activeGrids",
                 _ => continue,
             };
             let value = safe_cex_store_frames::decode_section(payload).expect("native section");
@@ -5612,13 +5694,13 @@ pub mod testing {
             origin: "test".into(),
             twap_owner: account.twap_owner.snapshot(),
             action: None,
+            signing: None,
         };
-        let sent = account.algos.as_ref().map(|algos| algos.send(input));
-        assert!(
-            matches!(sent, Some(Ok(()))),
-            "{} runs no algo host",
-            account.name
-        );
+        let sent = account
+            .algos
+            .as_ref()
+            .map(|algos| algos.send(input).is_ok());
+        assert!(sent == Some(true), "{} runs no algo host", account.name);
     }
 
     /// Who holds one account on this box, and whether it can sign.
@@ -5856,6 +5938,37 @@ pub mod testing {
         notify: Option<crate::algo_notify::AlgoNotify>,
     ) -> Arc<Account> {
         run_algos_with(account, link, inbox, notify, None)
+    }
+
+    /// `setup`'s Cosigned signer with `resident` installed in place, and its engine options.
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn upgraded_signing(
+        setup: &InitPayload,
+        link: Arc<SignerLink>,
+        resident: Arc<ResidentCopy>,
+    ) -> (
+        String,
+        Arc<AccountSigner>,
+        safe_cex_engine::signing::Provider,
+    ) {
+        let remote = prepare(setup, false, Some(link.clone()))
+            .unwrap()
+            .remote
+            .unwrap();
+        let options: serde_json::Value = serde_json::from_str(&remote.options_json).unwrap();
+        let identities = serde_json::from_value(options["signing"].clone()).unwrap();
+        let signing = AccountSigner::new(Some(remote.provider), identities, Some(link), None);
+        assert_eq!(signing.upgrade(resident), Ok(true));
+        let provider = signing.provider();
+        (remote.options_json, signing, provider)
+    }
+
+    /// Whether the account returned to `out`'s browser signer.
+    #[cfg(all(test, feature = "delegated-order-frames"))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn return_to_browser(account: &Account, out: Outbox) -> bool {
+        account.signing.return_to_browser(9, out).is_ok()
     }
 
     /// Whether a signature or resident write in flight holds the account's signer, which refuses
@@ -6859,6 +6972,7 @@ pub(crate) mod tests {
                 origin: "test".into(),
                 twap_owner: account.twap_owner.snapshot(),
                 action: None,
+                signing: None,
             })
             .unwrap();
         settle().await;
@@ -7923,8 +8037,11 @@ pub(crate) mod tests {
             options.contains(r#""feeTenthsBps":10}"#),
             "the fee must serialize as an integer: {options}"
         );
+        // An explicit 0 is a rate, not a missing one (TEAL-927).
+        let options = engine_options(&init(&good, 0.0), false).to_string();
+        assert!(options.contains(r#""feeTenthsBps":0}"#), "{options}");
         for (address, fee) in [
-            (good.as_str(), 0.0),
+            (good.as_str(), -10.0),
             (good.as_str(), f64::NAN),
             (good.as_str(), f64::INFINITY),
             (good.as_str(), 10.5),
@@ -7936,6 +8053,34 @@ pub(crate) mod tests {
                     .get("hyperliquidBuilder")
                     .is_none()
             );
+        }
+    }
+
+    /// Missing is not 0: only a fee the client sent may set one (TEAL-927).
+    #[test]
+    fn a_missing_builder_or_fee_never_becomes_a_zero_fee() {
+        let init = |builder: Option<serde_json::Value>| {
+            let mut init = json!({"accountName": "a", "exchangeName": "hyperliquid"});
+            if let Some(builder) = builder {
+                init["hyperliquidBuilder"] = builder;
+            }
+            serde_json::from_value::<InitPayload>(init)
+        };
+        for absent in [None, Some(serde_json::Value::Null)] {
+            let options = engine_options(&init(absent).unwrap(), false);
+            assert!(options.get("hyperliquidBuilder").is_none(), "{options}");
+        }
+        let address = format!("0x{}", "a".repeat(40));
+        let sent = init(Some(json!({"address": address, "feeTenthsBps": 0}))).unwrap();
+        assert_eq!(
+            engine_options(&sent, false)["hyperliquidBuilder"]["feeTenthsBps"],
+            0
+        );
+        for unset in [
+            json!({"address": address}),
+            json!({"address": address, "feeTenthsBps": null}),
+        ] {
+            assert!(init(Some(unset.clone())).is_err(), "{unset}");
         }
     }
 
@@ -8071,6 +8216,38 @@ pub(crate) mod tests {
         assert!(with_session_blofin_broker_id("[]".into(), "blofin", false, broker()).is_err());
     }
 
+    #[test]
+    fn a_builder_rate_reaches_the_build_but_never_the_fingerprint() {
+        let plain = init_frame("");
+        for (field, expected) in [
+            ("2.5", json!(2.5)),
+            ("0", json!(0.0)),
+            ("null", Value::Null),
+            ("11", Value::Null),
+            (r#""1""#, Value::Null),
+        ] {
+            let init = init_frame(&format!(r#","builderFeeBps":{field}"#));
+            let built = with_builder_fee("{}".into(), init.builder_fee_bps).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&built).unwrap(),
+                json!({ "builderFeeBps": expected }),
+                "{field}"
+            );
+            assert_eq!(build_fingerprint(&init), build_fingerprint(&plain));
+        }
+        assert_eq!(
+            with_builder_fee("{}".into(), plain.builder_fee_bps).unwrap(),
+            "{}"
+        );
+        assert!(
+            with_builder_fee(
+                "[]".into(),
+                init_frame(r#","builderFeeBps":1"#).builder_fee_bps
+            )
+            .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn only_a_live_exempt_session_marks_its_builds_exempt() {
         let registry = registry();
@@ -8158,7 +8335,14 @@ pub(crate) mod tests {
     #[test]
     fn a_valid_okx_sub_broker_code_reaches_the_okx_engine_options() {
         let code = format!(r#","okxBrokerId":"{OKX_SUB_BROKER}""#);
-        for venue in ["okx", "okxeu", "okxdemo", "okxeudemo"] {
+        for venue in [
+            "okx",
+            "okxeu",
+            "okxdemo",
+            "okxeudemo",
+            "okxspot",
+            "okxdemospot",
+        ] {
             let init = okx_init(venue, &code);
             // DELEGATED construction parses these same options before adding its signer.
             let native: safe_cex_venues::EngineOptions =
@@ -8410,6 +8594,105 @@ pub(crate) mod tests {
             .await;
     }
 
+    const DEFAULT_BUILDER: &str = "0xea629e1e8534B82f704A818643F2DAF38cB7Fd4d";
+    const TESTNET_BUILDER: &str = "0x76676949EA8f83A3a461AdfefD9a8C35d8e41fba";
+
+    fn hyperliquid_init(venue: &str, builder: Option<(&str, f64)>) -> InitPayload {
+        InitPayload {
+            account_name: "acct".into(),
+            exchange_name: venue.into(),
+            key: format!("0x{}", "1".repeat(40)),
+            hyperliquid_signer_address: Some(format!("0x{}", "2".repeat(40))),
+            hyperliquid_builder: builder.map(|(address, fee_tenths_bps)| {
+                crate::envelope::HyperliquidBuilder {
+                    address: address.into(),
+                    fee_tenths_bps,
+                }
+            }),
+            ..InitPayload::default()
+        }
+    }
+
+    // TEAL-965: naming the engine's own default builder is the same setting as naming none. An explicit
+    // 0 is a rate of its own (TEAL-927), and any other rate or wallet differs.
+    #[test]
+    fn naming_the_default_builder_is_the_same_as_naming_none() {
+        let other = format!("0x{}", "4".repeat(40));
+        for venue in HYPERLIQUID_VENUES {
+            for (testnet, default, elsewhere) in [
+                (false, DEFAULT_BUILDER, TESTNET_BUILDER),
+                (true, TESTNET_BUILDER, DEFAULT_BUILDER),
+            ] {
+                for mode in ["cosigned", "delegated"] {
+                    let fingerprint = |builder: Option<(&str, f64)>| {
+                        admission::admission_fingerprint(&InitPayload {
+                            testnet: Some(testnet),
+                            signing_mode: Some(mode.into()),
+                            ..hyperliquid_init(venue, builder)
+                        })
+                    };
+                    let missing = fingerprint(None);
+                    let lowercase = default.to_ascii_lowercase();
+                    for same in [default, lowercase.as_str()] {
+                        let named = fingerprint(Some((same, 10.0)));
+                        assert!(
+                            same_handover_settings(&missing, &named),
+                            "{venue} {testnet} {mode} {same}"
+                        );
+                    }
+                    for differs in [
+                        (default, 0.0),
+                        (default, 5.0),
+                        (default, 11.0),
+                        (other.as_str(), 10.0),
+                        (elsewhere, 10.0),
+                    ] {
+                        let named = fingerprint(Some(differs));
+                        assert!(
+                            !same_handover_settings(&missing, &named),
+                            "{venue} {testnet} {mode} {differs:?}"
+                        );
+                        assert_eq!(differing_fields(&missing, &named), ["hyperliquidBuilder"]);
+                    }
+                }
+            }
+        }
+    }
+
+    // TEAL-965: an init that names the default builder joins the parked resident built without one, and
+    // the other way round. The controls are still refused, and nothing is disposed.
+    #[tokio::test(start_paused = true)]
+    async fn a_parked_resident_takes_an_init_that_only_spells_out_the_default_builder() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let named = Some((DEFAULT_BUILDER, 10.0));
+                for venue in HYPERLIQUID_VENUES {
+                    for (built, joins) in [(None, named), (named, None)] {
+                        let registry = registry();
+                        let link = SignerLink::new(7, Arc::new(|_| true));
+                        let init = hyperliquid_init(venue, built);
+                        let (account, mut algos) = held_account_for_init(Some(link), &init);
+                        register(&registry, &account);
+                        registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                        assert!(account.live_holders_besides(0).is_empty(), "parked");
+                        for differs in [(DEFAULT_BUILDER, 0.0), (DEFAULT_BUILDER, 5.0)] {
+                            let init = hyperliquid_init(venue, Some(differs));
+                            assert!(registry.rebuild_refusal("u", &init, false, 8).is_some());
+                        }
+                        let init = hyperliquid_init(venue, joins);
+                        assert_eq!(registry.rebuild_refusal("u", &init, false, 8), None);
+                        let joined = registry
+                            .obtain("u", &init, false, 8, None, Arc::new(|_| true))
+                            .await
+                            .unwrap();
+                        assert!(Arc::ptr_eq(&joined, &account), "{venue} {built:?}");
+                        assert!(algos.try_recv().is_err(), "never disposed");
+                    }
+                }
+            })
+            .await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_sole_holder_changing_its_builder_requires_an_explicit_action() {
         tokio::task::LocalSet::new()
@@ -8625,14 +8908,15 @@ pub(crate) mod tests {
         assert_eq!(
             options["endpoints"],
             json!({
-                "rest":"https://sim-tealstreet.hyro.site",
-                "publicWs":"wss://sim-tealstreet.hyro.site/v5/public/linear",
-                "privateWs":"wss://sim-tealstreet.hyro.site/v5/private"
+                "rest":"https://sim-bybit.hyro.trade",
+                "publicWs":"wss://sim-bybit.hyro.trade/v5/public/linear",
+                "privateWs":"wss://sim-bybit.hyro.trade/v5/private"
             })
         );
         assert!(!options.to_string().contains("client.invalid"));
         assert!(routing_plan(&init, false).is_ok());
         init.testnet = Some(true);
+        init.extra = hyrotrader_init(json!({"hyrotraderMode":"demo"})).extra;
         assert!(engine_options(&init, false).get("endpoints").is_none());
         assert!(routing_plan(&init, false).is_err());
         let other = InitPayload {
@@ -8642,6 +8926,59 @@ pub(crate) mod tests {
         assert!(engine_options(&other, false).get("endpoints").is_none());
     }
 
+    fn hyrotrader_init(extra: Value) -> InitPayload {
+        serde_json::from_value(json!({
+            "exchangeName":"hyrotrader", "accountName":"fixture", "key":"synthetic-key",
+            "extra":extra
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn hosted_hyrotrader_demo_account_reaches_only_the_demo_simulator() {
+        let demo = hyrotrader_init(json!({
+            "hyrotraderMode":"demo", "endpoints":{"rest":"https://client.invalid"}
+        }));
+        assert_eq!(
+            engine_options(&demo, false)["endpoints"],
+            json!({
+                "rest":"https://sim-tealstreet.hyro.site",
+                "publicWs":"wss://sim-tealstreet.hyro.site/v5/public/linear",
+                "privateWs":"wss://sim-tealstreet.hyro.site/v5/private"
+            })
+        );
+        assert!(
+            !serde_json::to_string(&demo)
+                .unwrap()
+                .contains("client.invalid")
+        );
+        assert_eq!(rest_base_url(&demo), Ok("https://sim-tealstreet.hyro.site"));
+        assert!(routing_plan(&demo, false).is_ok());
+        // Anything but the exact mark is an ordinary account, on production.
+        for extra in [
+            json!({"hyrotraderMode":"production"}),
+            json!({"hyrotraderMode":true}),
+            json!({"hyrotraderMode":"DEMO"}),
+            json!({}),
+            json!("demo"),
+            json!(null),
+        ] {
+            let ordinary = hyrotrader_init(extra);
+            assert_eq!(rest_base_url(&ordinary), Ok("https://sim-bybit.hyro.trade"));
+            assert_ne!(build_fingerprint(&ordinary), build_fingerprint(&demo));
+            assert_ne!(
+                identity::digest("u", &ordinary).unwrap(),
+                identity::digest("u", &demo).unwrap()
+            );
+        }
+        let bybit = InitPayload {
+            exchange_name: "bybit".into(),
+            ..demo
+        };
+        assert_eq!(rest_base_url(&bybit), Ok("https://api.bybit.com"));
+        assert!(engine_options(&bybit, false).get("endpoints").is_none());
+    }
+
     #[test]
     fn hosted_hyrotrader_uses_the_native_origin_gate() {
         assert_eq!(refuse_unhosted("hyrotrader"), Ok(()));
@@ -8649,14 +8986,48 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn hosted_paper_is_refused_at_init() {
-        assert_eq!(refuse_unhosted("paper"), Err(PAPER_UNHOSTED.into()));
-        let init = InitPayload {
-            exchange_name: "paper".into(),
-            ..Default::default()
-        };
-        assert_eq!(routing_plan(&init, true).err(), Some(PAPER_UNHOSTED.into()));
-        assert!(!crate::delegated::enabled("paper"));
+    fn hosted_paper_reaches_only_the_paper_service() {
+        const PAPER: &str = "https://paper-tyo.tealstreet.io";
+        assert_eq!(refuse_unhosted("paper"), Ok(()));
+        assert!(crate::delegated::enabled("paper"));
+        assert_eq!(resolve::rest_base_url("paper", false), Ok(PAPER));
+        for venue in crate::delegated::enabled_venues() {
+            if venue != "paper" {
+                assert_ne!(
+                    resolve::rest_base_url(&venue, false),
+                    Ok(PAPER),
+                    "{venue}: a real key must never reach the paper service"
+                );
+            }
+        }
+        let plain: InitPayload = serde_json::from_value(json!({
+            "accountName":"demo", "exchangeName":"paper", "key":"synthetic-key",
+            "endpoints":{"rest":"https://client.invalid"}
+        }))
+        .unwrap();
+        assert_eq!(
+            engine_options(&plain, false),
+            json!({"brokerAttribution":true,"key":"synthetic-key"})
+        );
+        // No saved route may put a proxy, tunnel or relay between a demo key and its service.
+        let mut routed = plain.clone();
+        routed.tealstreet_proxy = Some(true);
+        routed.tealstreet_tunnel = Some(true);
+        routed.tealstreet_ws_route = Some(true);
+        routed.proxy_region = Some("JA".into());
+        for public_only in [false, true] {
+            let expected = routing_plan(&plain, public_only).unwrap();
+            assert_eq!(expected.http.prefix, "");
+            assert!(expected.http.tunnel_url.is_none());
+            assert!(expected.ws.private.host.is_none());
+            assert_eq!(
+                serde_json::to_value(routing_plan(&routed, public_only).unwrap()).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+        }
+        // The paper service has one network; a testnet flag would name a second account on it.
+        routed.testnet = Some(true);
+        assert!(routing_plan(&routed, false).is_err());
     }
 
     #[test]

@@ -2,10 +2,11 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
 
+use safe_cex_engine::engine::Command;
 use safe_cex_engine::error::VenueError;
 
-use crate::AccountPort;
 use crate::executor::{self, TaskHandle};
+use crate::{AccountPort, CommandFuture};
 
 #[derive(Default)]
 struct ScopeState {
@@ -121,6 +122,14 @@ impl AlgoCx {
             self.port.command(command).await?;
         }
         Ok(())
+    }
+
+    /// Sends an algo's own placement: [`AccountPort::place`] where the build has one.
+    pub fn place(&self, command: Command) -> CommandFuture {
+        #[cfg(feature = "late-decisions")]
+        return self.port.place(command);
+        #[cfg(not(feature = "late-decisions"))]
+        self.port.command(command)
     }
 
     /// Wall-clock epoch milliseconds.

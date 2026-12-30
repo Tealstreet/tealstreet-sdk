@@ -18,6 +18,7 @@ after(() => rmSync(tapes, { recursive: true, force: true }));
 
 const venue = (symbol, amount, script, args = [], extra = {}) => ({ symbol, amount, script: `private-tape-${script}.mjs`, args, ...extra });
 const okx = (name) => venue('BTCUSDT', 0.01, 'okx', ['--venue', name]);
+const okxSpot = (name) => venue('BTCUSDT', 0.01, 'okx-spot', ['--venue', name]);
 const orderly = (name) => venue('BTCUSDC', 0.01, 'orderly', ['--venue', name]);
 const binance = (name, symbol, amount) => venue(symbol, amount, 'binance-variants', ['--venue', name]);
 const bybit = (name, symbol, amount) => venue(symbol, amount, 'bybit-variants', ['--venue', name]);
@@ -69,6 +70,8 @@ const VENUES = {
   okxdemo: okx('okxdemo'),
   okxeu: okx('okxeu'),
   okxeudemo: okx('okxeudemo'),
+  okxspot: okxSpot('okxspot'),
+  okxdemospot: okxSpot('okxdemospot'),
   orderly: orderly('orderly'),
   kodiakfi: orderly('kodiakfi'),
   mode: orderly('mode'),

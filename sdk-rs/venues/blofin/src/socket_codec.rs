@@ -9,6 +9,15 @@ use safe_cex_engine::socket_lifecycle::{
 };
 use std::collections::BTreeSet;
 
+/// In subscribe order: `orders-algo` last, after `orders`.
+const PRIVATE_CHANNELS: [&str; 5] = [
+    "account",
+    "usdc-account",
+    "positions",
+    "orders",
+    "orders-algo",
+];
+
 pub(super) enum Change {
     AddBook(String),
     RemoveBook(String),
@@ -23,7 +32,8 @@ fn policy(private: bool) -> FeedPolicy {
             safe_cex_engine::SocketChannel::Public
         },
         supervision: Config {
-            connect_timeout_ms: if private { 10_000. } else { 20_000. },
+            // Half the engine's 20 s public-feed notice, so one hung dial is retried before it shows.
+            connect_timeout_ms: 10_000.,
             auth_timeout_ms: private.then_some(10_000.),
             idle_timeout_ms: 20_000.,
             ping_interval_ms: Some(5_000.),
@@ -145,7 +155,7 @@ impl Blofin {
         change: Option<&Change>,
     ) -> Vec<Interest> {
         if private {
-            return ["account", "positions", "orders", "orders-algo"]
+            return PRIVATE_CHANNELS
                 .into_iter()
                 .map(|channel| Interest::from_wire_args(format!("{{\"channel\":\"{channel}\"}}")))
                 .collect();
@@ -376,7 +386,9 @@ impl Blofin {
             }
             LifecycleEvent::Retired { .. } if private => {
                 self.account.connection.socket = None;
-                self.account.authenticated = false;
+                if std::mem::take(&mut self.account.authenticated) {
+                    self.positions_stream_gap(cx);
+                }
             }
             LifecycleEvent::Retired { .. } => {
                 self.public.socket = None;
@@ -451,7 +463,7 @@ impl Blofin {
         if private {
             let mut ordered: Vec<_> = interests.iter().collect();
             ordered.sort_by_key(|item| {
-                ["account", "positions", "orders", "orders-algo"]
+                PRIVATE_CHANNELS
                     .iter()
                     .position(|channel| {
                         item.wire_args.as_ref() == format!("{{\"channel\":\"{channel}\"}}")

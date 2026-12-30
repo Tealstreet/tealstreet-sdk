@@ -309,6 +309,64 @@ async fn cosigned_hyperliquid_fresh_resident_delivers_its_first_sign_request() {
         .await;
 }
 
+/// TEAL-1244, through the real join: possession proof, build, publish and native load.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_partner_sessions_joined_account_reaches_its_open_addresses() {
+    use crate::accounts::partner_accounts::{PartnerAccounts, Role};
+    const USER: &str = "fs:one:0123456789abcdef0123456789abcdef";
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mock = MockVenue::for_hyperliquid(address(8), scalar(7));
+            let registry = crate::accounts::testing::e2e_registry(USER, mock);
+            let signer = address(7).to_lowercase();
+            let partners = PartnerAccounts::new(Arc::new(move |asked| {
+                assert_eq!(asked, signer);
+                let user = address(8).to_lowercase();
+                Box::pin(async move { Some(Role::Agent { user }) })
+            }));
+            let registry = Arc::try_unwrap(registry).ok().unwrap();
+            let registry = Arc::new(registry.with_partner_accounts(partners));
+            let (mut session, mut sent) = user_session(registry.clone(), USER);
+            let mut verified = session.take_verified();
+            let init = InitPayload {
+                key: address(7),
+                application_id: Some(address(8)),
+                ..init("hyperliquid")
+            };
+            session.init(init).await.unwrap();
+            let request = challenge(&mut sent).await;
+            session.handle(&response(&request, 7)).await.unwrap();
+            let completed = verified.recv().await.unwrap();
+            session.verification_completed(completed).await.unwrap();
+            assert!(session.joined.contains_key("acct"));
+            let listed = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    // The device declines its later requests, so startup does not wait for them.
+                    while let Ok(frame) = sent.try_recv() {
+                        let frame: Value = serde_json::from_str(&frame).unwrap();
+                        if frame["t"] == "sign-req" {
+                            let refusal = json!({"id":frame["d"]["id"],"error":"declined"});
+                            let refusal = json!({"t":"sign-res","d":refusal}).to_string();
+                            session.handle(&refusal).await.unwrap();
+                        }
+                    }
+                    let open = registry.partner_accounts.open(USER);
+                    if !open.is_empty() {
+                        break open;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the joined account is listed once it loads");
+            assert_eq!(listed, [address(8).to_lowercase()]);
+            session.identity.resumable = false;
+            session.close();
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn hyperliquid_replay_and_foreign_socket() {
     tokio::task::LocalSet::new()

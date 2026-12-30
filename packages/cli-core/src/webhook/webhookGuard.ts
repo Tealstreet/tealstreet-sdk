@@ -28,6 +28,8 @@ const REFUSED_FROM_WEBHOOK = new Set([
   'log',
   'clearlogs',
   'audit',
+  'autosl',
+  'spike',
   'footer',
   'script',
   'scripts',

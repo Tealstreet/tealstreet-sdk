@@ -23,6 +23,7 @@ fn signer() -> (Provider, Identities) {
 }
 
 struct Harness {
+    now: f64,
     e: Engine<Derive>,
     actions: Vec<Action>,
     requests: Vec<HttpRequest>,
@@ -34,15 +35,21 @@ impl Harness {
     }
     /// With a claimed session key address, which startup checks against the verified key.
     fn with(subaccount_id: Option<u64>, session_key: Option<&str>) -> Self {
-        Self::build(subaccount_id, session_key, session_key.is_some())
+        Self::build(subaccount_id, session_key, session_key.is_some(), false)
     }
     /// `verify` runs address setup before start; without it the signing address stays unverified.
-    fn build(subaccount_id: Option<u64>, session_key: Option<&str>, verify: bool) -> Self {
+    fn build(
+        subaccount_id: Option<u64>,
+        session_key: Option<&str>,
+        verify: bool,
+        enable_option_markets: bool,
+    ) -> Self {
         let (provider, identities) = signer();
         let mut e = safe_cex_engine::test_support::seeded_engine(Derive::new(Options {
             wallet: Some(WALLET.into()),
             credentials: identities.primary.clone(),
             subaccount_id,
+            enable_option_markets,
             session_key: session_key.map(Into::into),
             ..Default::default()
         }));
@@ -54,6 +61,7 @@ impl Harness {
         e.start(NOW);
         let mut h = Self {
             e,
+            now: NOW,
             actions: vec![],
             requests: vec![],
         };
@@ -61,7 +69,7 @@ impl Harness {
         h
     }
     fn collect(&mut self) {
-        for a in safe_cex_engine::test_support::prepared_actions(&mut self.e, NOW) {
+        for a in safe_cex_engine::test_support::prepared_actions(&mut self.e, self.now) {
             match a {
                 Action::Http(r) => self.requests.push(r),
                 a => self.actions.push(a),
@@ -76,7 +84,7 @@ impl Harness {
             .unwrap_or_else(|| panic!("no request {needle}"));
         let request = self.requests.remove(i);
         self.e.handle(
-            NOW,
+            self.now,
             Event::HttpResponse {
                 request: request.id,
                 response: Response {
@@ -245,24 +253,112 @@ fn single_subaccount_snapshot_and_signed_reads() {
     assert_eq!(order.client_order_id.as_deref(), Some("caller-1"));
 }
 
+const SEVERAL: &str = r#"{"result":{"subaccount_ids":[8,9,10],"wallet":"0x1111111111111111111111111111111111111111"}}"#;
+
+fn portfolios(rows: &[(u64, u64, bool)]) -> String {
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|(id, universe, failed)| {
+            format!(
+                r#"{{"subaccount_id":{id},"risk_universe_id":{universe},"failed_to_fetch":{failed},"positions":[],"open_orders":[]}}"#
+            )
+        })
+        .collect();
+    format!(r#"{{"result":[{}]}}"#, rows.join(","))
+}
+
+fn startup_failure(h: &Harness) -> Option<&str> {
+    h.actions.iter().find_map(|a| match a {
+        Action::Notice(Notice::StartupFailed { error, .. }) => Some(error.message.as_str()),
+        _ => None,
+    })
+}
+
 #[test]
-fn several_subaccounts_without_a_choice_refuse_startup() {
+fn the_fallback_subaccount_every_wallet_has_is_never_a_choice() {
     let mut h = Harness::new(None);
     h.seed_public();
     h.reply(
         "/private/get_subaccounts",
-        r#"{"result":{"subaccount_ids":[9,10],"wallet":"0x1111111111111111111111111111111111111111"}}"#,
+        r#"{"result":{"subaccount_ids":[8,9],"wallet":"0x1111111111111111111111111111111111111111"}}"#,
     );
-    assert!(
-        h.requests
-            .iter()
-            .all(|r| !r.url.ends_with("/private/get_subaccount"))
+    let request = h.reply(
+        "/private/get_all_portfolios",
+        &portfolios(&[(8, 0, false), (9, 1, false)]),
     );
-    assert!(
-        h.actions
-            .iter()
-            .any(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. })))
+    assert_eq!(
+        request.body.as_deref(),
+        Some(r#"{"wallet":"0x1111111111111111111111111111111111111111"}"#)
     );
+    assert_login_headers(&request);
+    assert_eq!(startup_failure(&h), None);
+    let read = h.reply(
+        "/private/get_trigger_orders",
+        r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
+    );
+    assert_eq!(read.body.as_deref(), Some(r#"{"subaccount_id":9}"#));
+}
+
+#[test]
+fn several_tradable_subaccounts_refuse_startup_and_name_the_choices() {
+    // A placeholder row's universe is not the subaccount's, and a refused read names none:
+    // neither may drop a subaccount from the choice.
+    let refused = r#"{"error":{"code":14031,"message":"Unauthorized Key Scope","data":null}}"#;
+    for (reply, choices) in [
+        (
+            portfolios(&[(8, 0, false), (9, 1, false), (10, 4, false)]),
+            "9, 10",
+        ),
+        (
+            portfolios(&[(8, 0, false), (9, 1, false), (10, 0, true)]),
+            "9, 10",
+        ),
+        (refused.to_owned(), "8, 9, 10"),
+    ] {
+        let mut h = Harness::new(None);
+        h.seed_public();
+        h.reply("/private/get_subaccounts", SEVERAL);
+        h.reply("/private/get_all_portfolios", &reply);
+        assert_eq!(
+            startup_failure(&h),
+            Some(
+                format!(
+                    "Derive wallet has several subaccounts ({choices}); enter one in the account's Subaccount field"
+                )
+                .as_str()
+            )
+        );
+        assert!(
+            h.requests
+                .iter()
+                .all(|r| !r.url.ends_with("/private/get_trigger_orders"))
+        );
+    }
+}
+
+#[test]
+fn a_refused_account_read_says_why() {
+    // A blocked account ends startup; anything else is reported and read again.
+    for (code, message, ends) in [
+        (14026, "Session key not found", true),
+        (16000, "You are in a restricted region", true),
+        (-32602, "Invalid params", false),
+    ] {
+        let mut h = Harness::new(None);
+        h.seed_public();
+        h.reply(
+            "/private/get_subaccounts",
+            &format!(r#"{{"error":{{"code":{code},"message":"{message}","data":null}}}}"#),
+        );
+        let expected = format!("Derive subaccount read refused: {message}");
+        assert_eq!(startup_failure(&h), ends.then_some(expected.as_str()));
+        assert!(
+            h.actions
+                .iter()
+                .any(|a| matches!(a, Action::Notice(Notice::Event(e)) if e.message == expected)),
+            "{code}"
+        );
+    }
 }
 
 #[test]
@@ -275,7 +371,7 @@ fn a_session_key_address_must_name_the_signing_key() {
         ("0x2222222222222222222222222222222222222222", true, false),
         ("0x2222222222222222222222222222222222222222", false, true),
     ] {
-        let mut h = Harness::build(Some(9), Some(claimed), verify);
+        let mut h = Harness::build(Some(9), Some(claimed), verify, false);
         h.seed_public();
         let failed = h
             .actions
@@ -347,6 +443,76 @@ fn login_frame_then_stream_orders_and_fills() {
             .iter()
             .any(|r| r.url.ends_with("/private/get_trigger_orders"))
     );
+}
+
+#[test]
+fn option_catalogue_uses_the_selected_subaccounts_risk_universe() {
+    use serde_json::{Value, json};
+    let mut h = Harness::build(Some(9), None, false, true);
+    h.seed_public();
+    assert!(
+        !h.requests
+            .iter()
+            .any(|request| request.url.ends_with("/public/get_all_instruments"))
+    );
+    let mut account: Value = serde_json::from_str(&snapshot("", "")).unwrap();
+    account["result"]["risk_universe_id"] = json!(3);
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &account.to_string());
+
+    let tape: Value = serde_json::from_str(include_str!("fixtures/mainnet-options.json")).unwrap();
+    let response = json!({
+        "result": {
+            "instruments": tape["instruments"],
+            "pagination": { "count": 5, "num_pages": 1 },
+        },
+    });
+    let request = h.reply("/public/get_all_instruments", &response.to_string());
+    assert_eq!(
+        serde_json::from_str::<Value>(request.body.as_deref().unwrap()).unwrap()["risk_universe_id"],
+        3
+    );
+    assert!(
+        !request
+            .headers
+            .iter()
+            .any(|(name, _)| name.starts_with("X-Derive"))
+    );
+    assert_eq!(
+        h.e.store()
+            .markets()
+            .iter()
+            .map(|market| market.id.as_str())
+            .collect::<Vec<_>>(),
+        ["ETH-PERP", "ZEC-20261218-700-C"]
+    );
+
+    // A resting option order is never listed, and never keeps the account re-reading.
+    let snapshots = |h: &Harness| {
+        h.requests
+            .iter()
+            .filter(|request| request.url.contains("/private/get_"))
+            .count()
+    };
+    h.e.handle(
+        NOW,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 903,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec!["ETHUSDC".into()]),
+                token: "01234567-89ab-4def-8123-456789abcdef-000000000003".into(),
+            },
+        }),
+    );
+    h.collect();
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    let resting = ORDER
+        .replace("ETH-PERP", "ZEC-20261218-700-C")
+        .replace("o-1", "opt-1");
+    h.reply("/private/get_subaccount", &snapshot(&resting, ""));
+    assert!(h.e.store().order("opt-1").is_none());
+    assert!(covered(&mut h));
+    assert_eq!(snapshots(&h), 0, "nothing is read again");
 }
 
 const STOP: &str = r#"{"result":{"subaccount_id":9,"orders":[{"order_id":"t-1","instrument_name":"ETH-PERP","direction":"sell","order_type":"market","order_status":"untriggered","time_in_force":"gtc","amount":"1","filled_amount":"0","limit_price":"1500","trigger_price":"1550","trigger_type":"stoploss","last_update_timestamp":1796221963000}]}}"#;
@@ -599,5 +765,328 @@ fn an_uncarried_market_leaves_the_carried_ones_covered_and_an_unnamed_one_does_n
         assert_eq!(covered(&mut h), proves, "{name}");
         assert!(h.e.store().order("o-1").is_some());
         assert!(h.e.store().order("t-1").is_none(), "never claimed");
+    }
+}
+
+const REFUSED: &str = r#"{"error":{"code":-32603,"message":"unavailable"}}"#;
+const LONG: &str = r#"{"instrument_name":"ETH-PERP","instrument_type":"perp","amount":"0.5","average_price":"1600","mark_price":"1669","mark_value":"834.5","unrealized_pnl":"34.5","liquidation_price":"0","leverage":"2","initial_margin":"-50"}"#;
+
+/// The table's rows and whether a missing one proves flat, as the engine and as a host read it.
+fn held(h: &mut Harness) -> (usize, bool) {
+    use safe_cex_engine::wire::{section, sections};
+    const COMPLETE: u32 = 1 << 5;
+    let status = sections(h.e.snapshot_frame(NOW))
+        .find(|(kind, _)| *kind == section::STATUS)
+        .map(|(_, body)| u32::from_le_bytes(body[..4].try_into().unwrap()))
+        .expect("status section");
+    let store = h.e.store();
+    assert_eq!(status & COMPLETE != 0, store.positions_complete());
+    (store.positions().len(), store.positions_complete())
+}
+fn loaded(positions: &str) -> Harness {
+    let mut h = Harness::new(Some(9));
+    h.seed_public();
+    assert!(!held(&mut h).1, "nothing read yet");
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &snapshot("", positions));
+    h
+}
+/// Fires the 10 s refresh, which starts the next pair of reads.
+fn refresh(h: &mut Harness) {
+    let timer = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == NOW + 10_000. => Some(*timer),
+            _ => None,
+        })
+        .expect("refresh timer");
+    h.e.handle(NOW, Event::TimerFired { timer });
+    h.collect();
+}
+/// Opens the private socket (the newest one), logs in and returns it.
+fn log_in(h: &mut Harness) -> SocketId {
+    let socket = h.sockets().last().unwrap().0;
+    h.open(socket);
+    h.ws(socket, r#"{"id":"login","result":[9]}"#);
+    socket
+}
+fn stream(h: &mut Harness, socket: SocketId, channel: &str, data: &str) {
+    h.ws(
+        socket,
+        &format!(
+            r#"{{"method":"subscription","params":{{"channel":"9.{channel}","data":{data}}}}}"#
+        ),
+    );
+}
+const BOUGHT: &str = r#"[{"trade_id":"t-9","order_id":"o-9","subaccount_id":9,"instrument_name":"ETH-PERP","direction":"buy","trade_price":"1600","trade_amount":"0.5","trade_fee":"0.1","realized_pnl":"0"}]"#;
+const LIQUIDATED: &str = r#"[{"name":"ETH-PERP","new_balance":"0","previous_balance":"0.5","update_type":"liquidation"}]"#;
+
+#[test]
+fn a_complete_position_list_proves_a_missing_row_flat() {
+    assert_eq!(held(&mut loaded("")), (0, true));
+    assert_eq!(held(&mut loaded(LONG)), (1, true));
+    let closed = LONG
+        .replace(r#""amount":"0.5""#, r#""amount":"0""#)
+        .replace("834.5", "0");
+    assert_eq!(held(&mut loaded(&closed)), (0, true));
+}
+/// Exposure the table cannot show must not read as flat.
+#[test]
+fn a_list_with_a_row_the_table_cannot_show_is_not_complete() {
+    for (odd, missing) in [
+        (LONG.replace("ETH-PERP", "DOGE-PERP"), "DOGE-PERP"),
+        (
+            LONG.replace("ETH-PERP", "ETH-20261225-2000-C")
+                .replace(r#""perp""#, r#""option""#),
+            "ETH-20261225-2000-C",
+        ),
+        (LONG.replace(r#""amount":"0.5""#, r#""amount":"0""#), ""),
+    ] {
+        let mut h = loaded(&odd);
+        assert_eq!(held(&mut h), (0, false), "{odd}");
+        assert_eq!(h.e.store().positions_complete_except().join(","), missing);
+        assert_eq!(
+            held(&mut loaded(&format!("{POSITION},{odd}"))),
+            (1, false),
+            "{odd}"
+        );
+    }
+}
+#[test]
+fn a_failed_or_partial_read_keeps_the_rows_and_withdraws_the_proof() {
+    let empty = snapshot("", "");
+    for body in [
+        REFUSED.to_string(),
+        "{}".into(),
+        "not json".into(),
+        empty.replace(r#""positions":[],"#, ""),
+        empty.replace(r#""positions":[]"#, r#""positions":null"#),
+        snapshot("", &LONG.replace(r#""amount":"0.5","#, "")),
+        empty.replace(r#""subaccount_id":9"#, r#""subaccount_id":10"#),
+        empty.replace(r#""label":"""#, r#""label":"","failed_to_fetch":true"#),
+    ] {
+        let mut h = loaded(LONG);
+        refresh(&mut h);
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &body);
+        assert_eq!(held(&mut h), (1, false), "{body}");
+        refresh(&mut h);
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &empty);
+        assert_eq!(held(&mut h), (0, true), "{body}");
+    }
+}
+#[test]
+fn a_read_that_never_answers_or_is_rate_limited_withdraws_the_proof() {
+    let mut h = loaded("");
+    refresh(&mut h);
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    let i = h
+        .requests
+        .iter()
+        .position(|r| r.url.ends_with("/private/get_subaccount"))
+        .unwrap();
+    let request = h.requests.remove(i).id;
+    h.e.handle(
+        NOW,
+        Event::HttpFailed {
+            request,
+            error: "timeout",
+        },
+    );
+    assert_eq!(held(&mut h), (0, false));
+
+    for needle in ["/private/get_trigger_orders", "/private/get_subaccount"] {
+        let mut h = loaded("");
+        refresh(&mut h);
+        if needle.ends_with("subaccount") {
+            h.reply("/private/get_trigger_orders", NO_STOPS);
+        }
+        let limited = Response {
+            status: 429,
+            headers: "",
+            body: "",
+        };
+        h.limit(needle, limited, 10_000.);
+        assert_eq!(held(&mut h), (0, false), "{needle}");
+    }
+}
+/// Listing the option gives it a market, but still no row in the table.
+#[test]
+fn a_held_option_is_not_complete_once_the_option_list_has_loaded() {
+    use serde_json::{Value, json};
+    const OPTION: &str = "ETH-20261218-1200-C";
+    let option = LONG
+        .replace("ETH-PERP", OPTION)
+        .replace(r#""perp""#, r#""option""#);
+    let mut h = Harness::build(Some(9), None, false, true);
+    h.seed_public();
+    let mut account: Value = serde_json::from_str(&snapshot("", &option)).unwrap();
+    account["result"]["risk_universe_id"] = json!(1);
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &account.to_string());
+    assert_eq!(held(&mut h), (0, false), "option not listed yet");
+    let tape: Value = serde_json::from_str(include_str!("fixtures/mainnet-options.json")).unwrap();
+    let page = json!({
+        "result": {
+            "instruments": tape["instruments"],
+            "pagination": { "count": 5, "num_pages": 1 },
+        },
+    });
+    h.reply("/public/get_all_instruments", &page.to_string());
+    assert!(h.e.store().market_by_id(OPTION).is_some());
+    assert_eq!(held(&mut h), (0, false), "listing it proves nothing");
+    for (positions, expected) in [
+        (option.clone(), (0, false)),
+        (format!("{LONG},{option}"), (1, false)),
+        (LONG.to_string(), (1, true)),
+        (String::new(), (0, true)),
+    ] {
+        refresh(&mut h);
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &snapshot("", &positions));
+        assert_eq!(held(&mut h), expected, "{positions}");
+    }
+}
+/// The trigger list says nothing about positions.
+#[test]
+fn a_failed_trigger_list_does_not_withhold_the_position_proof() {
+    let mut h = Harness::new(Some(9));
+    h.seed_public();
+    h.reply("/private/get_trigger_orders", REFUSED);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    assert_eq!(held(&mut h), (0, true));
+}
+#[test]
+fn a_position_closing_while_subscribed_is_proven_closed_by_the_next_read() {
+    for (channel, data) in [
+        ("trades", BOUGHT.replace(r#""buy""#, r#""sell""#)),
+        ("balances", LIQUIDATED.into()),
+        ("trades", "[{}]".into()),
+    ] {
+        let mut h = loaded(LONG);
+        let socket = log_in(&mut h);
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &snapshot("", LONG));
+        assert_eq!(held(&mut h), (1, true));
+        stream(&mut h, socket, channel, &data);
+        assert_eq!(held(&mut h), (1, false), "{channel} {data}");
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &snapshot("", ""));
+        assert_eq!(held(&mut h), (0, true), "{channel} {data}");
+    }
+}
+/// The read left before the fill, so its empty list is older than the position.
+#[test]
+fn an_empty_list_overtaken_by_a_fill_does_not_prove_flat() {
+    let mut h = loaded("");
+    let socket = log_in(&mut h);
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    stream(&mut h, socket, "trades", BOUGHT);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    assert_eq!(held(&mut h), (0, false));
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &snapshot("", LONG));
+    assert_eq!(held(&mut h), (1, true));
+}
+/// The close happened while the stream was down, so only the read after login can tell.
+#[test]
+fn a_position_closed_during_a_disconnect_is_proven_closed_after_the_reconnect() {
+    for fails in [false, true] {
+        let mut h = loaded(LONG);
+        let socket = log_in(&mut h);
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &snapshot("", LONG));
+        h.actions.clear();
+        h.e.handle(NOW, Event::WsClosed { socket, code: 1006 });
+        h.collect();
+        let timer = h
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("reconnect timer");
+        h.e.handle(timer.1, Event::TimerFired { timer: timer.0 });
+        h.collect();
+        log_in(&mut h);
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        if fails {
+            h.reply("/private/get_subaccount", REFUSED);
+            assert_eq!(held(&mut h), (1, false));
+        } else {
+            h.reply("/private/get_subaccount", &snapshot("", ""));
+            assert_eq!(held(&mut h), (0, true));
+        }
+    }
+}
+
+#[test]
+fn one_option_catalogue_read_keeps_the_universe_it_started_with() {
+    use serde_json::{Value, json};
+    let mut h = Harness::build(Some(9), None, false, true);
+    h.seed_public();
+    let mut account: Value = serde_json::from_str(&snapshot("", "")).unwrap();
+    account["result"]["risk_universe_id"] = json!(3);
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &account.to_string());
+    // A later snapshot that names no universe lands between the two pages.
+    h.e.handle(
+        NOW,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 904,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec!["ETHUSDC".into()]),
+                token: "01234567-89ab-4def-8123-456789abcdef-000000000004".into(),
+            },
+        }),
+    );
+    h.collect();
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    let tape: Value = serde_json::from_str(include_str!("fixtures/mainnet-options.json")).unwrap();
+    let page = json!({
+        "result": {
+            "instruments": tape["instruments"],
+            "pagination": { "count": 5, "num_pages": 2 },
+        },
+    });
+    // Public reads are paced, so the second page needs a later clock.
+    h.now += 251.;
+    h.reply("/public/get_all_instruments", &page.to_string());
+    let mut last = page;
+    last["result"]["instruments"] = json!([]);
+    let request = h.reply("/public/get_all_instruments", &last.to_string());
+    let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        (&body["page"], &body["risk_universe_id"]),
+        (&json!(2), &json!(3))
+    );
+    assert_eq!(
+        h.e.store().markets().len(),
+        2,
+        "one perp, one option of universe 3"
+    );
+}
+
+/// TEAL-1296: a position message the SDK cannot decode is an update it lost.
+#[test]
+fn an_undecodable_position_update_has_the_list_read_again() {
+    for channel in ["trades", "balances"] {
+        let mut h = loaded("");
+        let socket = log_in(&mut h);
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &snapshot("", ""));
+        assert_eq!(held(&mut h), (0, true));
+        let frame = format!(r#"{{"method":7,"params":{{"channel":"9.{channel}","data":[]}}}}"#);
+        h.ws(socket, &frame);
+        assert_eq!(held(&mut h), (0, false), "{channel}");
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &snapshot("", LONG));
+        assert_eq!(held(&mut h), (1, true), "{channel}");
     }
 }

@@ -1,5 +1,30 @@
 # Bitget agent notes
 
+**Tickers stream by interest once a host names one** (TEAL-943, `src/ticker_interest.rs`,
+`SetTickerInterest`). Until then every ticker streams. Contract:
+[`docs/plans/callers/ticker-interest.md`](../../../docs/plans/callers/ticker-interest.md).
+What differs from Bybit, measured live 2026-12-24:
+
+- Bitget pushes a full row about 9 times a second for every subscribed symbol, quiet or busy:
+  0.32 MB a minute each. So `All` never streams every market once a host named one. It streams
+  the symbols named beside it and reads the bulk tickers every 2 s instead of 5 s.
+- Every frame is a whole row, so a symbol needs no anchor, no fresh snapshot and no repair. A
+  socket with no topic stays open on pings alone.
+- About 30 messages a second closes a socket (`30006`). Bitget also documents 240 subscription
+  requests an hour per connection. That counts messages, not channels, and is not enforced
+  today: 301 one-channel subscribes in a minute were all accepted (live 2026-12-24).
+- So topic changes go out at most every 3 s, as one difference per socket, and each connection
+  has an allowance for ticker messages: 120 at once, refilled at 100 an hour. The last 20 are
+  for positions and orders. What has to wait shows its bulk row and counts as old.
+- Market `i` streams on socket `i % 3` until a host names an interest. After that a new ticker
+  goes on socket `1 + i % 2`, so none shares socket 0 with books and candles; one already
+  streaming stays put. A refused ticker topic goes out again with the next change.
+- Bulk rows go in through `Store::show_ticker` and never count as fresh. An algo's
+  `ReadTicker` and a trailing stop, measured from the last price, read the one-symbol
+  endpoint first when nothing streams the symbol, and refuse `notSent` if it has no answer.
+- A public engine that names no symbol at all has no reader (the page's candle source, the
+  CLI's book recorder): it reads nothing either.
+
 Bitget login-only timestamp-expiry recovery samples a bounded public clock and
 re-signs on the current socket at dispatch. See `sdk-rs/venues/bitget/README.md`.
 
@@ -10,7 +35,10 @@ the published `buy/sellLimitPriceRatio` band (TEAL-31). See `sdk-rs/venues/bitge
 A caller client order ID on one standalone stop-loss or take-profit goes out as its `clientOid`, on
 Classic `place-tpsl-order` and UTA `place-strategy-order` alike (TEAL-550). Live 2026-12-13 on UTA:
 `unfilled-strategy-orders` and the `strategy-order` topic echo it. The team account is UTA-only, so
-Classic rests on Bitget's docs. Trailing stops and brackets still refuse a caller ID. A UTA
-full-position stop edit is cancel and re-place, so the replacement gets a generated ID, per the
-client order ID contract. See
+Classic rests on Bitget's docs. Trailing stops and brackets still refuse a caller ID. See
 `tests/caller_stop_id.rs` and packages/safe-cex/CLIENT_ORDER_IDS.md.
+
+A UTA whole-position TP/SL moves in place through `modify-strategy-order` with no `qty`, like a sized
+one (TEAL-1158, live 2026-12-24): the order ID, `clientOid` and trigger source are kept, it still follows
+the position, and a refusal (`25590`) leaves it resting. Giving it a size is still cancel and re-place, so
+that replacement gets a generated ID, per the client order ID contract.

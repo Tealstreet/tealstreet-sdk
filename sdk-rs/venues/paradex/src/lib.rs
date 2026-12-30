@@ -49,6 +49,10 @@ pub enum Pending {
     Public(public::Request),
     Account(account::Request),
     Trade(trading::Request),
+    GoneOrder {
+        token: u64,
+        id: String,
+    },
     History(history::Request),
     PublicTrades(history::public_trades::Request),
     Identity(safe_cex_engine::request_context::Context),
@@ -98,6 +102,12 @@ impl Venue for Paradex {
             pending,
             Pending::Trade(_) | Pending::Account(account::Request::Auth { .. })
         ))
+    }
+    fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
+        safe_cex_engine::model::TriggerEntries::Conditional {
+            reduce_only: false,
+            time_in_force: true,
+        }
     }
     fn display_name(&self) -> Option<&str> {
         Some("Paradex")
@@ -287,6 +297,22 @@ impl Venue for Paradex {
         }
         self.failures(cx);
     }
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        let token = read.token;
+        let path = trading::closed_order_path(cx, &read);
+        match self.account.background_context(cx) {
+            Some(context) => {
+                let pending = Pending::GoneOrder { token, id: read.id };
+                self.account.read(cx, context, &path, None, pending);
+            }
+            None => cx.gone_order_read(token, None),
+        }
+        self.failures(cx);
+    }
     fn on_item(&mut self, cx: &mut Cx<'_, Pending>, pending: &mut Pending, item: &str) {
         match pending {
             Pending::Public(request) => self.public_item(cx, request, item),
@@ -294,6 +320,7 @@ impl Venue for Paradex {
             Pending::History(request) => self.history.on_item(cx, request, item),
             Pending::PublicTrades(read) => history::public_trades::item(cx, read, item),
             Pending::Trade(_)
+            | Pending::GoneOrder { .. }
             | Pending::Identity(_)
             | Pending::Leverage(..)
             | Pending::BookQuery(_) => {}
@@ -318,6 +345,12 @@ impl Venue for Paradex {
                 }
             }
             Pending::Account(request) => self.account.on_response(cx, request, response),
+            Pending::GoneOrder { token, id } => {
+                let end = success(response)
+                    .ok()
+                    .and_then(|()| trading::order_end(response.body, &id));
+                cx.gone_order_read(token, end);
+            }
             Pending::Trade(request) => {
                 self.trading
                     .on_response(cx, &mut self.account, request, response)
@@ -545,6 +578,7 @@ impl Paradex {
                 self.trading
                     .on_failed(cx, &mut self.account, request, error)
             }
+            Pending::GoneOrder { token, .. } => cx.gone_order_read(token, None),
             Pending::History(request) => self.history.on_failed(cx, request, error),
         }
     }

@@ -27,8 +27,27 @@ const WAIT_STAMPS: usize = 4096;
 
 /// The SDK's documented default caller wait, used when the host sends none.
 pub const DEFAULT_COMMAND_WAIT_MS: u32 = 120_000;
+/// How many orders `DEFAULT_COMMAND_WAIT_MS` covers, and what each further one adds: a venue
+/// with no batch call sends them one at a time. `commandWaitMs` in the WASM host is the
+/// same rule for its own timer; `hostcommandtimeout.test.mjs` pins the two.
+pub const COMMAND_WAIT_ORDERS: u32 = 32;
+pub const COMMAND_WAIT_PER_ORDER_MS: u32 = 2_000;
 /// The host's own bound on a caller wait.
 pub const MAX_COMMAND_WAIT_MS: u32 = 2_147_483_647;
+
+/// The default caller wait for `command`, by how many orders it places.
+pub(super) fn default_wait(command: &Command) -> u32 {
+    let orders = match command {
+        Command::PlaceOrders { orders, .. } => u32::try_from(orders.len()).unwrap_or(u32::MAX),
+        _ => 0,
+    };
+    orders
+        .saturating_sub(COMMAND_WAIT_ORDERS)
+        .saturating_mul(COMMAND_WAIT_PER_ORDER_MS)
+        .saturating_add(DEFAULT_COMMAND_WAIT_MS)
+        .min(MAX_COMMAND_WAIT_MS)
+}
+
 /// Absolute caller deadlines by command, each tied to the receipt that set it.
 /// A held or deferred command's stamp leaves only with its own terminal, so it
 /// still reads `Expired`. Past capacity, expired stamps nothing carries are
@@ -227,6 +246,16 @@ impl<P> Io<P> {
         }
         self.core.command_waits.receive(command, deadline);
     }
+    /// Orders of one placement are spaced together while its wait is live.
+    pub(super) fn note_placement(&mut self, id: CommandId, command: &Command) {
+        if let Command::PlaceOrders { orders, .. } = command {
+            let core = &mut self.core;
+            let waits = &core.command_waits;
+            let deadline = waits.stamp(id).map(|(_, at)| at);
+            core.order_pace
+                .note(id, orders, deadline, |held| waits.stamp(held).is_some());
+        }
+    }
     pub(super) fn end_command_entry(&mut self) {
         self.core.command_entry = None;
     }
@@ -303,6 +332,7 @@ impl crate::engine::CoreIoRef<'_> {
             return true;
         }
         self.core.placement_acks.carries(receipt)
+            || self.core.order_pace.carries(receipt)
             || self.core.command_waits.batched.contains(&receipt)
     }
 
@@ -508,6 +538,13 @@ impl crate::engine::CoreCx<'_> {
         } else {
             reason.venue_error()
         };
+        #[cfg(feature = "cancel-split")]
+        let (held, error) = match self.cancel_part_ended(command, Err(error)) {
+            Some(Err(error)) => (false, error),
+            _ => (true, VenueError::new(String::new())),
+        };
+        #[cfg(not(feature = "cancel-split"))]
+        let held = false;
         #[cfg(feature = "order-locks")]
         {
             self.io.core.order_locks.finish(command, true);
@@ -520,6 +557,9 @@ impl crate::engine::CoreCx<'_> {
             .core
             .visible_cancel_commands
             .retain(|id| *id != command);
+        if held {
+            return CommandEntryError::Rejected(reason);
+        }
         self.io.finish_command_wait(command);
         self.io
             .core

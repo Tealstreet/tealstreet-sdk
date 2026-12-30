@@ -129,6 +129,8 @@ impl Hyperliquid {
     /// Nothing queued or in flight, and none for `QUIET_MS`: a user write never waits behind it.
     fn trading_quiet(&self, now: f64, read_at: f64) -> bool {
         self.trading.active.is_none()
+            && self.trading.beside.is_empty()
+            && self.trading.setting.is_none()
             && self.trading.queue.is_empty()
             && !self.trading.inflight
             && now - self.trading.last_write.max(read_at) >= QUIET_MS
@@ -144,12 +146,15 @@ impl Hyperliquid {
                 command,
                 steps: VecDeque::from([Step::SetReferrer]),
                 ids: vec![],
+                write: None,
                 journal: Default::default(),
                 replacement: None,
                 amend_source: None,
                 amend_target: None,
                 amend_filled: false,
                 cancel_missed: false,
+                gone: None,
+                listed_only: false,
                 amend_total: None,
                 amend_read: false,
                 amend_quote_read: false,
@@ -165,6 +170,7 @@ impl Hyperliquid {
                 linked_entry: false,
                 entry_link: None,
                 stop_move: None,
+                cover: None,
                 fills: None,
                 batch: None,
                 result: Some("set"),

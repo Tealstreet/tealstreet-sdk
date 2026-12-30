@@ -8,7 +8,7 @@ use safe_cex_engine::model::{Interval, Order, OrderSide, OrderStatus, OrderType,
 use safe_cex_engine::request_context::{HttpAction, Preparation};
 use safe_cex_engine::{Action, Command, Engine, ErrorKind, Event, Notice, Response};
 use safe_cex_venue_okx::Okx;
-use support::{prepared, reply, trading_engine};
+use support::{gone_reads, prepared, reply, trading_engine};
 
 const OWNER: u32 = 41;
 
@@ -477,6 +477,7 @@ fn legacy_cancel_envelope_selects_continue_or_stop() {
                     now += 1.;
                     assert!(sequence.len() <= 3);
                 }
+                output = gone_reads(&mut engine, output, now, "canceled");
                 let field = if algo { "algoId" } else { "ordId" };
                 let expected_path = if algo {
                     "/cancel-algos"
@@ -570,6 +571,7 @@ fn native_code_zero_all_absent_cancels_continue_then_finish_empty_without_errors
         7.,
     );
     let output = prepared(&mut engine, 7.);
+    let output = gone_reads(&mut engine, output, 7., "canceled");
     assert_eq!(
         output
             .iter()
@@ -981,10 +983,10 @@ fn a_native_stop_amend_refusal_never_prepares_a_replacement() {
 #[test]
 fn a_lost_create_fences_a_reduce_only_close_of_every_kind() {
     // TEAL-488: OKX's published capability does not say the venue enforces
-    // reduce-only (its trigger orders carry no such flag), so a reduce-only order
-    // of any kind waits behind the uncertain-placement fence like any other.
+    // reduce-only (one-way trigger orders refuse the flag), so a reduce-only order
+    // of any kind waits behind the uncertain-placement fence like any other. A
+    // one-way reduce-only trigger never reaches it: it is refused unsent (TEAL-1232).
     for (kind, extra) in [
-        ("conditional", r#","triggerPrice":30000"#),
         ("market", ""),
         ("limit", r#","price":30000"#),
         ("stop_market", r#","price":30000"#),
@@ -1801,6 +1803,7 @@ fn a_stale_regular_row_in_code_one_still_cancels_the_algo_orders() {
         7.,
     );
     let output = prepared(&mut engine, 7.);
+    let output = gone_reads(&mut engine, output, 7., "canceled");
     assert!(output.iter().any(|action| matches!(
         action,
         Action::Notice(Notice::CommandDone { command: OWNER, .. })
@@ -1990,6 +1993,7 @@ fn empty_code_one_absent_cancel_is_satisfied_without_retry() {
             6.,
         );
         let output = prepared(&mut engine, 6.);
+        let output = gone_reads(&mut engine, output, 6., "canceled");
         assert!(failures(&output).is_empty(), "{output:?}");
         assert!(
             output.iter().any(|a| matches!(a,
@@ -2042,14 +2046,18 @@ fn empty_partial_cancel_retains_applied_and_refused_order_diagnostics() {
         .as_ref()
         .expect("one passive outcome per requested order");
     assert_eq!(elements.len(), 3);
-    assert_eq!(errors[0].outcome, None);
+    // The third order may have filled, so the request is not proven as a whole.
+    assert_eq!(errors[0].outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert_eq!(errors[0].partial.as_ref().unwrap().total, Some(3));
     assert_eq!(errors[0].partial.as_ref().unwrap().failed_index, Some(1));
-    for index in [0, 2] {
-        assert!(matches!(&elements[index].result, ElementResult::Applied {
-            effect: AppliedEffect::Cancel, target_order_id: Some(id), ..
-        } if id == if index == 0 { "101" } else { "103" }));
-    }
+    assert!(matches!(&elements[0].result, ElementResult::Applied {
+        effect: AppliedEffect::Cancel, target_order_id: Some(id), ..
+    } if id == "101"));
+    // 51400 covers a fill too, and a failed command asks nothing more (TEAL-1262).
+    assert!(
+        matches!(&elements[2].result, ElementResult::Unknown { error }
+        if error.message.contains("Check your fills"))
+    );
     assert!(
         matches!(&elements[1].result, ElementResult::NotSent { error: Some(error) }
         if error.venue_code.as_deref() == Some("51000")

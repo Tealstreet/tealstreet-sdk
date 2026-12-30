@@ -1,7 +1,8 @@
 //! Official clearinghouseState, frontendOpenOrders and WsUserFills payload shapes.
 mod support;
 use safe_cex_engine::test_support::prepared_now;
-use safe_cex_engine::{Action, Event};
+use safe_cex_engine::{Action, Engine, Event, HttpRequest, SocketId};
+use safe_cex_venue_hyperliquid::Hyperliquid;
 use support::*;
 /// Native cadence of the venue's recurring account poll; policy scales it.
 const POLL_MS: f64 = 120_000.0;
@@ -351,6 +352,51 @@ fn same_millisecond_partial_executions_both_update_position() {
     assert_eq!(fill_count(e.take_frame(2000.0).unwrap()), 2);
 }
 
+/// TEAL-1263: a fill moved its coin to the end, and the next account update moved it back.
+#[test]
+fn fills_and_account_updates_leave_positions_where_they_were() {
+    let (mut e, s) = ready("disabled");
+    let account = |time: u32, coins: &[(&str, &str)]| {
+        let rows: Vec<_> = coins
+            .iter()
+            .map(|(coin, size)| {
+                format!(
+                    r#"{{"position":{{"coin":"{coin}","szi":"{size}","entryPx":"100","positionValue":"200","unrealizedPnl":"0","marginUsed":"20","leverage":{{"type":"cross","value":10}}}}}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"channel":"clearinghouseState","data":{{"user":"x","dex":"","clearinghouseState":{{"assetPositions":[{}],"marginSummary":{{"accountValue":"1000","totalMarginUsed":"40"}},"time":{time}}}}}}}"#,
+            rows.join(",")
+        )
+    };
+    let fill = |time: u32, coin: &str, start: &str| {
+        format!(
+            r#"{{"channel":"userFills","data":{{"fills":[{{"coin":"{coin}","side":"B","px":"100","sz":"1","time":{time},"tid":{time},"oid":99,"startPosition":"{start}"}}]}}}}"#
+        )
+    };
+    let updates = [
+        account(2000, &[("BTC", "2"), ("ETH", "2")]),
+        fill(3000, "BTC", "2"),
+        account(4000, &[("BTC", "3"), ("ETH", "2")]),
+        account(5000, &[("ETH", "2"), ("BTC", "3")]),
+        fill(6000, "ETH", "2"),
+        fill(7000, "BTC", "3"),
+        account(8000, &[("ETH", "3"), ("BTC", "4")]),
+    ];
+    for (step, update) in updates.iter().enumerate() {
+        message(&mut e, s, 2000.0 + 1000.0 * step as f64, update);
+        let held: Vec<_> = e
+            .store()
+            .positions()
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(held, ["BTC-PERP", "ETH-PERP"], "after update {step}");
+    }
+    assert_eq!(e.store().positions()[0].contracts, 4.0);
+}
+
 #[test]
 fn delayed_hip3_state_preserves_position_after_newer_fill() {
     let (mut e, s) = ready_with_dex("disabled", true);
@@ -508,7 +554,8 @@ fn streamed_snapshot_does_not_resurrect_acknowledged_cancel() {
         );
         e.handle(
             3300.0,
-            Event::Command(safe_cex_engine::Command::CancelOrders {
+            // The list is still loading, so a plain cancel would read it first (TEAL-1267).
+            Event::Command(safe_cex_engine::Command::CancelOrdersWithoutStop {
                 command: 1,
                 ids: vec!["9".into()],
             }),
@@ -1445,6 +1492,103 @@ fn malformed_state_envelopes_revoke_proof_and_fence_older_censuses() {
     }
 }
 
+/// Reads asked for on a reconnect, answered only after the stream's own list of 3000 landed.
+fn overtaken_reads(dex: bool) -> (Engine<Hyperliquid>, SocketId, Vec<HttpRequest>) {
+    let (mut e, socket) = ready_with_dex("disabled", dex);
+    let (socket, _) = reconnect(&mut e, socket, 2000.0);
+    let reads = prepared_now(&mut e)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::Http(r) if kind(&r) == "clearinghouseState" => Some(r),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(!reads.is_empty());
+    message(&mut e, socket, 3000.0, &state_frame("", 3000, "BTC", "3"));
+    if dex {
+        message(
+            &mut e,
+            socket,
+            3000.0,
+            &state_frame("xyz", 3000, "xyz:FOO", "2"),
+        );
+    }
+    assert!(e.store().positions_complete());
+    (e, socket, reads)
+}
+fn state_at(time: u64, coin: &str, size: &str) -> String {
+    format!(
+        r#"{{"assetPositions":[{{"position":{{"coin":"{coin}","szi":"{size}","entryPx":"100","positionValue":"200","unrealizedPnl":"0","marginUsed":"20","leverage":{{"type":"cross","value":10}}}}}}],"marginSummary":{{"accountValue":"1000","totalMarginUsed":"20"}},"time":{time}}}"#
+    )
+}
+fn state_frame(dex: &str, time: u64, coin: &str, size: &str) -> String {
+    let state = state_at(time, coin, size);
+    format!(
+        r#"{{"channel":"clearinghouseState","data":{{"user":"x","dex":"{dex}","clearinghouseState":{state}}}}}"#
+    )
+}
+
+#[test]
+fn a_read_older_than_the_stream_list_leaves_positions_complete() {
+    for coin in ["BTC", "UNLISTED"] {
+        let (mut e, _, reads) = overtaken_reads(false);
+        reply(&mut e, &reads[0], 200, &state_at(2000, coin, "2"));
+        assert!(e.store().positions_complete(), "{coin}");
+        assert_eq!(e.store().position("BTC-PERP").unwrap().contracts, 3.0);
+    }
+}
+
+#[test]
+fn an_older_stream_frame_leaves_positions_complete() {
+    for coin in ["BTC", "UNLISTED"] {
+        let (mut e, socket, _) = overtaken_reads(false);
+        message(&mut e, socket, 3100.0, &state_frame("", 2000, coin, "2"));
+        assert!(e.store().positions_complete(), "{coin}");
+        assert_eq!(e.store().position("BTC-PERP").unwrap().contracts, 3.0);
+    }
+}
+
+#[test]
+fn a_newer_list_that_cannot_be_mapped_still_clears_the_proof() {
+    let (mut e, _, reads) = overtaken_reads(false);
+    reply(&mut e, &reads[0], 200, &state_at(4000, "UNLISTED", "2"));
+    assert!(!e.store().positions_complete(), "read");
+    let (mut e, socket, _) = overtaken_reads(false);
+    message(
+        &mut e,
+        socket,
+        4000.0,
+        &state_frame("", 4000, "UNLISTED", "2"),
+    );
+    assert!(!e.store().positions_complete(), "frame");
+}
+
+/// A builder-DEX fill changes no row itself: until a newer list shows it, an older answer must
+/// not leave the list it moved past proven.
+#[test]
+fn an_older_read_after_a_fill_the_list_lacks_still_clears_the_proof() {
+    let (mut e, socket, reads) = overtaken_reads(true);
+    message(
+        &mut e,
+        socket,
+        5000.0,
+        r#"{"channel":"userFills","data":{"fills":[{"coin":"xyz:FOO","side":"B","px":"50","sz":"1","time":5000,"tid":11,"oid":91,"dir":"Open Long","startPosition":"2"}]}}"#,
+    );
+    let read = reads
+        .iter()
+        .find(|r| r.body.as_ref().unwrap().contains("xyz"))
+        .unwrap();
+    reply(&mut e, read, 200, &state_at(2000, "xyz:FOO", "2"));
+    assert!(!e.store().positions_complete());
+    message(
+        &mut e,
+        socket,
+        6000.0,
+        &state_frame("xyz", 6000, "xyz:FOO", "3"),
+    );
+    assert!(e.store().positions_complete());
+}
+
 /// TEAL-933: a list asked for before the stream came back proves nothing about the gap and takes
 /// the place of the new ask, and no regular poll would list orders later.
 #[test]
@@ -1489,22 +1633,16 @@ fn a_list_in_flight_at_a_reopen_is_followed_by_another() {
 fn stale_positions_wait_for_every_dex_to_be_listed() {
     let (mut e, s) = ready_with_dex("disabled", true);
     assert!(e.store().loaded().positions && !e.store().loaded().positions_stale);
-    reconnect(&mut e, s, 2000.0);
+    let (s, _) = reconnect(&mut e, s, 2000.0);
     assert!(e.store().loaded().positions_stale);
-    let (core, dexes): (Vec<_>, Vec<_>) = prepared_now(&mut e)
-        .into_iter()
-        .filter_map(|action| match action {
-            Action::Http(request) if kind(&request) == "clearinghouseState" => Some(request),
-            _ => None,
-        })
-        .partition(|r| !String::from_utf8_lossy(r.body.as_ref().unwrap().as_ref()).contains("xyz"));
-    assert!(!core.is_empty() && !dexes.is_empty());
-    for request in core {
-        reply(&mut e, &request, 200, STATE);
-    }
-    assert!(e.store().loaded().positions_stale, "a dex is still out");
-    for request in dexes {
-        reply(&mut e, &request, 200, STATE);
-    }
-    assert!(!e.store().loaded().positions_stale);
+    // The snapshots the new subscriptions send.
+    let mut snapshot = |dex: &str, time: u32| {
+        let frame = format!(
+            r#"{{"channel":"clearinghouseState","data":{{"dex":"{dex}","clearinghouseState":{{"assetPositions":[],"time":{time}}}}}}}"#
+        );
+        message(&mut e, s, f64::from(time), &frame);
+        e.store().loaded().positions_stale
+    };
+    assert!(snapshot("", 5000), "a dex is still out");
+    assert!(!snapshot("xyz", 6000));
 }

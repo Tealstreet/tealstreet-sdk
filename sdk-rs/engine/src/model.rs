@@ -34,6 +34,24 @@ impl OrderSide {
     }
 }
 
+/// One causal orders read the store's rows are at least as new as.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrdersReadCover {
+    pub token: String,
+    /// The symbols it speaks for; `None` is the whole account.
+    pub symbols: Option<Vec<String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OrdersReadCover {
+    pub fn covers(&self, symbol: &str) -> bool {
+        self.symbols
+            .as_ref()
+            .is_none_or(|symbols| symbols.iter().any(|covered| covered == symbol))
+    }
+}
+
 /// A terminal stop execution and corroborating position close for an acknowledged group.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,6 +251,20 @@ pub enum OrderType {
     TakeProfit,
     #[serde(rename = "trailing_stop_market")]
     TrailingStopLoss,
+}
+
+impl OrderType {
+    /// Its serialized name, which hosts read as their own `OrderType`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Market => "market",
+            Self::Limit => "limit",
+            Self::Conditional => "conditional",
+            Self::StopLoss => "stop_market",
+            Self::TakeProfit => "take_profit_market",
+            Self::TrailingStopLoss => "trailing_stop_market",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -551,12 +583,21 @@ pub struct OrderExtra {
     /// it as bit 16 of the trigger word, which older decoders mask away.
     #[serde(skip)]
     pub native_algo: bool,
+    /// The hedge leg the venue's own row names, published as `Order.positionSide`. None for a
+    /// one-way or unknown row: enforced risk trusts a set leg in any position mode (TEAL-487).
+    #[serde(skip)]
+    pub position_side: Option<PositionSide>,
+    /// The venue's own row says it has taken this order: resting, or waiting for its trigger or
+    /// entry. False says nothing: the venue is still processing it, or its adapter does not tell.
+    #[serde(skip)]
+    pub taken: bool,
 }
 
 /// ORDERS' per-row trigger word: bits 0-7 the take-profit trigger and 8-15 the
 /// stop-loss trigger (0 none, else the type + 1), bit 16 `OrderExtra::native_algo`,
-/// bits 17-18 the stop scope (0 unknown, 1 position, 2 standalone) and bit 19
-/// `OrderExtra::stop_loss_absent`.
+/// bits 17-18 the stop scope (0 unknown, 1 position, 2 standalone), bit 19
+/// `OrderExtra::stop_loss_absent`, bits 20-21 the hedge leg (0 none, 1 long, 2 short) and
+/// bit 22 `OrderExtra::taken`.
 /// Decoders mask each field, so a bit an older build does not know is ignored.
 pub mod order_trigger_word {
     pub const TP_SHIFT: u32 = 0;
@@ -566,6 +607,9 @@ pub mod order_trigger_word {
     pub const STOP_SCOPE_SHIFT: u32 = 17;
     pub const STOP_SCOPE_MASK: u32 = 3;
     pub const STOP_LOSS_ABSENT: u32 = 1 << 19;
+    pub const POSITION_SIDE_SHIFT: u32 = 20;
+    pub const POSITION_SIDE_MASK: u32 = 3;
+    pub const TAKEN: u32 = 1 << 22;
 
     pub fn stop_scope(word: u32) -> Option<super::StopScope> {
         match (word >> STOP_SCOPE_SHIFT) & STOP_SCOPE_MASK {
@@ -579,18 +623,43 @@ pub mod order_trigger_word {
         scope.map_or(0, |scope| scope as u32) << STOP_SCOPE_SHIFT
     }
 
+    pub fn position_side(word: u32) -> Option<super::PositionSide> {
+        match (word >> POSITION_SIDE_SHIFT) & POSITION_SIDE_MASK {
+            1 => Some(super::PositionSide::Long),
+            2 => Some(super::PositionSide::Short),
+            _ => None,
+        }
+    }
+
+    pub fn position_side_word(side: Option<super::PositionSide>) -> u32 {
+        side.map_or(0, |side| side as u32 + 1) << POSITION_SIDE_SHIFT
+    }
+
     /// The word for one order's extra fields.
     pub fn encode(extra: &super::OrderExtra) -> u32 {
         let trigger = |t: Option<super::StopTriggerType>| t.map_or(0, |t| t as u32 + 1);
         (trigger(extra.tp_trigger_type) << TP_SHIFT)
             | (trigger(extra.sl_trigger_type) << SL_SHIFT)
             | scope_word(extra.stop_scope)
+            | position_side_word(extra.position_side)
             | if extra.native_algo { NATIVE_ALGO } else { 0 }
             | if extra.stop_loss_absent {
                 STOP_LOSS_ABSENT
             } else {
                 0
             }
+            | if extra.taken { TAKEN } else { 0 }
+    }
+}
+
+impl Order {
+    /// The order this one is part of. A standalone stop may name its filled entry too, but is an
+    /// order of its own, with its own edit and cancel (TEAL-1252).
+    pub fn attached_to(&self) -> Option<&str> {
+        let scope = self.extra.as_ref().and_then(|extra| extra.stop_scope);
+        self.parent_id
+            .as_deref()
+            .filter(|_| scope != Some(StopScope::Standalone))
     }
 }
 
@@ -758,7 +827,10 @@ pub fn sort_candles_by_time(rows: &mut [Candle]) {
 
 /// Which quantity an entry's attached stop-loss/take-profit covers once the entry fills
 /// (TEAL-644). `Position` asks for one whole-position stop that each fill replaces; `Order`
-/// covers only that order. Only Bybit linear/inverse reads it; every other venue ignores it.
+/// covers only that order. Bybit linear/inverse reads it. On a standalone Hyperliquid stop,
+/// `Order` keeps the size as sent (contract: Strategy Bots, section 12): without it a
+/// reduce-only stop at least as large as the position is sent for the whole position. Every
+/// other venue ignores it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AttachedStopScope {
@@ -825,9 +897,32 @@ pub struct PlaceOrderOpts {
         skip_serializing_if = "Option::is_none"
     )]
     pub attached_stop_scope: Option<AttachedStopScope>,
-    /// The resting stop this one replaces. Only Coinbase reads it (TEAL-1122).
+    /// The resting stop this one replaces. Read by Coinbase (TEAL-1122) and on a linked pair, where
+    /// it names the resting stop or take profit that becomes one side of the pair (TEAL-1285).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces_order_id: Option<String>,
+}
+
+/// Why a venue that can't put `reduceOnly` on a trigger order refuses one (TEAL-1194, TEAL-1232).
+pub fn reduce_only_trigger_refusal(venue: &str) -> String {
+    format!(
+        "{venue} can't hold a reduce-only order with a trigger price. Use a stop-loss or take-profit instead."
+    )
+}
+
+/// How a venue takes a limit or market order that waits for `triggerPrice` (TEAL-1194).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriggerEntries {
+    /// Refused `NotSent`: the adapter has no opening trigger order.
+    Unsupported,
+    /// Sent as `OrderType::Conditional`. Each flag says whether the adapter's conditional
+    /// carries that field; an order needing one it drops is refused.
+    Conditional {
+        reduce_only: bool,
+        time_in_force: bool,
+    },
+    /// The adapter formats the limit or market order's own trigger.
+    AsTyped,
 }
 
 impl PlaceOrderOpts {
@@ -839,6 +934,108 @@ impl PlaceOrderOpts {
             OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
         ) && self.trigger_price.is_some()
             && self.trigger_price == self.price
+    }
+
+    /// The level a standalone stop-loss or take-profit fires at: `triggerPrice`, else `price`.
+    pub fn stop_trigger(&self) -> Option<f64> {
+        self.trigger_price
+            .filter(|trigger| *trigger != 0.0)
+            .or(self.price)
+    }
+
+    /// TEAL-1178: the limit price of a stop-loss or take-profit that fires at one price and
+    /// rests at another. `None` for a market stop, whose two prices agree.
+    pub fn stop_limit_price(&self) -> Option<f64> {
+        let trigger = self.trigger_price.filter(|trigger| *trigger != 0.0)?;
+        self.price.filter(|price| {
+            matches!(self.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                && *price != 0.0
+                && *price != trigger
+        })
+    }
+
+    /// The one rule for an order carrying both `price` and `triggerPrice` (TEAL-1178, TEAL-1194),
+    /// judged before any venue sees it: an adapter that reads only one of them places a different
+    /// order. Rewrites a triggered entry to the venue's own shape, or says why it can't be sent.
+    pub(crate) fn settle_trigger(
+        &mut self,
+        venue: Option<&str>,
+        stop_limits: bool,
+        entries: TriggerEntries,
+    ) -> Option<String> {
+        let venue = venue.unwrap_or("this exchange");
+        if matches!(
+            self.kind,
+            OrderType::Limit | OrderType::Market | OrderType::Conditional
+        ) {
+            return self.settle_trigger_entry(venue, entries);
+        }
+        self.stop_limit_price()?;
+        if !stop_limits {
+            return Some(format!(
+                "Stops with a limit price aren't supported on {venue}. Use one price for a market stop."
+            ));
+        }
+        if self.amount == 0.0 {
+            return Some(format!(
+                "A stop with a limit price needs a size on {venue}. Only a market stop can cover the whole position."
+            ));
+        }
+        self.leaves_good_till_cancelled()
+            .then(|| format!("A stop with a limit price must be good till cancelled on {venue}."))
+    }
+
+    /// A limit or market order with a non-zero `triggerPrice` waits for the trigger, then goes
+    /// out at its limit price or at market: the order type `Conditional` already names. One typed
+    /// `Conditional` is left to its adapter, unless that would drop its reduce-only flag.
+    fn settle_trigger_entry(&mut self, venue: &str, entries: TriggerEntries) -> Option<String> {
+        self.trigger_price.filter(|trigger| *trigger != 0.0)?;
+        let market = self.kind == OrderType::Market;
+        let typed = self.kind == OrderType::Conditional;
+        let (reduce_only, time_in_force) = match entries {
+            TriggerEntries::AsTyped => return None,
+            // An adapter without opening triggers refuses the type itself.
+            TriggerEntries::Unsupported if typed => return None,
+            TriggerEntries::Unsupported => {
+                let kind = if market { "Market" } else { "Limit" };
+                return Some(format!(
+                    "{kind} orders with a trigger price aren't supported on {venue}. Remove the trigger price to send it now."
+                ));
+            }
+            TriggerEntries::Conditional {
+                reduce_only,
+                time_in_force,
+            } => (reduce_only, time_in_force),
+        };
+        let closing = self.close == Some(true);
+        if (closing || self.reduce_only == Some(true)) && !reduce_only {
+            return Some(reduce_only_trigger_refusal(venue));
+        }
+        if typed {
+            return None;
+        }
+        if closing {
+            return Some(format!(
+                "A closing order can't wait for a trigger price on {venue}. Use a stop-loss or take-profit instead."
+            ));
+        }
+        if !market && !time_in_force && self.leaves_good_till_cancelled() {
+            return Some(format!(
+                "A limit order with a trigger price must be good till cancelled on {venue}."
+            ));
+        }
+        self.kind = OrderType::Conditional;
+        if market {
+            // A conditional with a price would rest at it instead of running at market.
+            self.price = None;
+            self.time_in_force = None;
+        }
+        None
+    }
+
+    fn leaves_good_till_cancelled(&self) -> bool {
+        self.time_in_force
+            .is_some_and(|tif| tif != TimeInForce::GoodTillCancel)
     }
 
     /// AGT-115: a stop-type, trigger or trailing entry carrying a non-zero attached
@@ -855,6 +1052,20 @@ impl PlaceOrderOpts {
         (self.reduce_only == Some(true) || self.close == Some(true)) && self.has_attached_legs()
     }
 
+    /// TEAL-1255: why a buy marked `reduceOnly` or `close` is refused on Spot, which holds no
+    /// short: it would spend cash under a label that promises it can't. A sell is never refused.
+    pub fn position_only_buy(&self) -> Option<&'static str> {
+        if self.side != OrderSide::Buy {
+            None
+        } else if self.reduce_only == Some(true) {
+            Some("Reduce only can't be used on a Spot buy: there is no position to reduce.")
+        } else if self.close == Some(true) {
+            Some("Close can't be used on a Spot buy: there is no position to close.")
+        } else {
+            None
+        }
+    }
+
     /// TEAL-1181: a limit order that may rest carrying a non-zero stop-loss or take-profit.
     /// IOC and FOK never rest. A price that would cross counts too: its remainder can rest.
     pub fn resting_entry_with_attached_legs(&self) -> bool {
@@ -864,6 +1075,57 @@ impl PlaceOrderOpts {
                 Some(TimeInForce::ImmediateOrCancel | TimeInForce::FillOrKill)
             )
             && self.has_attached_legs()
+    }
+
+    /// TEAL-1285: a stop-loss and a take-profit on one conditional order with no price or
+    /// trigger of its own: one linked pair, where the venue cancels one when the other triggers.
+    pub fn linked_exit_pair(&self) -> bool {
+        self.kind == OrderType::Conditional
+            && self.price.is_none()
+            && self.trigger_price.is_none()
+            && self.stop_loss.is_some_and(|price| price != 0.0)
+            && self.take_profit.is_some_and(|price| price != 0.0)
+    }
+
+    /// Why a linked pair can't go out, if it can't. Never answered by placing two orders.
+    /// `links_resting`: the venue can turn the order named by `replaces_order_id` into the pair.
+    pub fn linked_exit_refusal(
+        &self,
+        links_sells: bool,
+        links_resting: bool,
+        venue: Option<&str>,
+    ) -> Option<String> {
+        if !self.linked_exit_pair() {
+            return None;
+        }
+        if self.replaces_order_id.is_some() && !links_resting {
+            let venue = venue.unwrap_or("This exchange");
+            return Some(format!(
+                "{venue} can't link a take profit or stop loss to an order that is already open."
+            ));
+        }
+        if self.side != OrderSide::Sell || !links_sells {
+            let venue = venue.unwrap_or("This exchange");
+            let side = if self.side == OrderSide::Sell {
+                "sell"
+            } else {
+                "buy"
+            };
+            return Some(format!(
+                "{venue} can't place a linked take profit and stop loss for a {side}. Place just one of them."
+            ));
+        }
+        let ordered = matches!((self.stop_loss, self.take_profit), (Some(sl), Some(tp)) if sl > 0.0 && tp > sl);
+        (!ordered).then(|| "On a sell, the take profit must be above the stop loss.".to_owned())
+    }
+
+    /// A limit order whose non-zero stop-loss or take-profit can be left without its fill, where
+    /// the venue ties none to the entry. An IOC or FOK that ends unfilled leaves its legs too, unless
+    /// the venue itself refuses a reduce-only order with nothing to reduce (TEAL-1285).
+    pub fn limit_with_untied_legs(&self, venue_enforces_reduce_only: bool) -> bool {
+        self.kind == OrderType::Limit
+            && self.has_attached_legs()
+            && (!venue_enforces_reduce_only || self.resting_entry_with_attached_legs())
     }
 
     /// A non-zero attached stop-loss or take-profit, which split-bracket venues place as
@@ -880,8 +1142,13 @@ impl PlaceOrderOpts {
 pub const REDUCE_ONLY_LEGS_REFUSAL: &str = "A stop-loss or take-profit can't be attached to a reduce-only order. Place it as its own order.";
 
 /// The refusal where [`crate::Capabilities::refuses_resting_entry_legs`] holds (TEAL-1181).
-pub fn resting_entry_legs_refusal(venue: Option<&str>) -> String {
+pub fn resting_entry_legs_refusal(venue: Option<&str>, venue_enforces_reduce_only: bool) -> String {
     let venue = venue.unwrap_or("This exchange");
+    if !venue_enforces_reduce_only {
+        return format!(
+            "{venue} can't attach a stop-loss or take-profit to this limit order. Place it after the order fills."
+        );
+    }
     format!(
         "{venue} can't attach a stop-loss or take-profit to a limit order that may rest. Place it after the order fills, or use a market order."
     )
@@ -1021,6 +1288,93 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_pair_goes_only_where_the_venue_links_that_side() {
+        let order = |side: &str, extra: &str| -> PlaceOrderOpts {
+            serde_json::from_str(&format!(
+                r#"{{"symbol":"BTCUSDT","type":"conditional","side":"{side}","amount":1{extra}}}"#
+            ))
+            .unwrap()
+        };
+        let both = r#","stopLoss":1,"takeProfit":2"#;
+        for (extra, pair) in [
+            ("", true),
+            (r#","reduceOnly":true"#, true),
+            (r#","price":3"#, false),
+            (r#","triggerPrice":3"#, false),
+        ] {
+            let order = order("sell", &format!("{both}{extra}"));
+            assert_eq!(order.linked_exit_pair(), pair, "{extra}");
+            assert_eq!(
+                order.linked_exit_refusal(true, false, None),
+                None,
+                "{extra}"
+            );
+        }
+        for one in [r#","stopLoss":1"#, r#","stopLoss":1,"takeProfit":0"#] {
+            assert!(!order("sell", one).linked_exit_pair(), "{one}");
+        }
+        assert_eq!(
+            order("sell", both).linked_exit_refusal(false, false, Some("WEEX")),
+            Some("WEEX can't place a linked take profit and stop loss for a sell. Place just one of them.".into())
+        );
+        assert_eq!(
+            order("buy", both).linked_exit_refusal(true, true, Some("OKX")),
+            Some("OKX can't place a linked take profit and stop loss for a buy. Place just one of them.".into())
+        );
+        let joining = order("sell", &format!(r#"{both},"replacesOrderId":"7""#));
+        assert_eq!(joining.linked_exit_refusal(true, true, None), None);
+        assert_eq!(
+            joining.linked_exit_refusal(true, false, Some("Binance")),
+            Some(
+                "Binance can't link a take profit or stop loss to an order that is already open."
+                    .into()
+            )
+        );
+        for crossed in [
+            r#","stopLoss":2,"takeProfit":1"#,
+            r#","stopLoss":2,"takeProfit":2"#,
+            r#","stopLoss":-1,"takeProfit":2"#,
+        ] {
+            assert_eq!(
+                order("sell", crossed).linked_exit_refusal(true, true, None),
+                Some("On a sell, the take profit must be above the stop loss.".into()),
+                "{crossed}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_buy_marked_reduce_only_or_close_is_a_position_only_buy() {
+        for (side, fields, expected) in [
+            ("buy", r#","reduceOnly":true"#, Some("Reduce only")),
+            ("buy", r#","close":true"#, Some("Close")),
+            (
+                "buy",
+                r#","reduceOnly":true,"close":true"#,
+                Some("Reduce only"),
+            ),
+            ("buy", r#","reduceOnly":false,"close":false"#, None),
+            ("buy", "", None),
+            ("sell", r#","reduceOnly":true,"close":true"#, None),
+        ] {
+            for kind in ["limit", "market", "conditional", "stop_market"] {
+                let order: PlaceOrderOpts = serde_json::from_str(&format!(
+                    r#"{{"symbol":"A","type":"{kind}","side":"{side}","amount":1{fields}}}"#
+                ))
+                .unwrap();
+                let reason = order.position_only_buy();
+                assert_eq!(reason.is_some(), expected.is_some(), "{kind}{side}{fields}");
+                assert!(
+                    reason
+                        .unwrap_or_default()
+                        .starts_with(expected.unwrap_or_default()),
+                    "{kind}{side}{fields}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn only_a_limit_that_may_rest_with_a_non_zero_leg_is_a_resting_entry() {
         for (kind, extra, expected) in [
             ("limit", r#","stopLoss":1"#, true),
@@ -1054,8 +1408,24 @@ mod tests {
                 expected,
                 "{kind}{extra}"
             );
+            assert_eq!(
+                order.limit_with_untied_legs(true),
+                expected,
+                "{kind}{extra}"
+            );
+            // Without reduce-only enforcement an unfilled IOC or FOK leaves its legs too (TEAL-1285).
+            assert_eq!(
+                order.limit_with_untied_legs(false),
+                kind == "limit" && order.has_attached_legs(),
+                "{kind}{extra}"
+            );
         }
-        assert!(resting_entry_legs_refusal(None).starts_with("This exchange can't attach"));
+        for enforces_reduce_only in [true, false] {
+            assert!(
+                resting_entry_legs_refusal(None, enforces_reduce_only)
+                    .starts_with("This exchange can't attach")
+            );
+        }
     }
 
     #[test]
@@ -1087,6 +1457,134 @@ mod tests {
         assert!(serde_json::from_str::<PlaceOrderOpts>(
             r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"clientOrderId":null}"#,
         ).is_err());
+    }
+
+    #[test]
+    fn a_limit_or_market_order_with_a_trigger_becomes_conditional_or_is_refused() {
+        let parse = |kind: &str, fields: &str| {
+            serde_json::from_str::<PlaceOrderOpts>(&format!(
+                r#"{{"symbol":"BTCUSDT","type":"{kind}","side":"buy","amount":1{fields}}}"#
+            ))
+            .unwrap()
+        };
+        let settle = |kind: &str, fields: &str, entries| {
+            let mut order = parse(kind, fields);
+            let refusal = order.settle_trigger(Some("Venue"), false, entries);
+            (order, refusal)
+        };
+        let conditional = |reduce_only, time_in_force| TriggerEntries::Conditional {
+            reduce_only,
+            time_in_force,
+        };
+        let two = r#","price":90,"triggerPrice":110"#;
+
+        let (order, refusal) = settle("limit", two, conditional(false, false));
+        assert_eq!(refusal, None);
+        assert_eq!(order.kind, OrderType::Conditional);
+        assert_eq!((order.price, order.trigger_price), (Some(90.), Some(110.)));
+
+        let market = r#","price":90,"triggerPrice":110,"timeInForce":"ImmediateOrCancel""#;
+        let (order, refusal) = settle("market", market, conditional(false, false));
+        assert_eq!(refusal, None);
+        assert_eq!(order.kind, OrderType::Conditional);
+        assert_eq!((order.price, order.time_in_force), (None, None));
+
+        for kind in ["limit", "market"] {
+            let (order, refusal) = settle(kind, two, TriggerEntries::Unsupported);
+            assert!(
+                refusal
+                    .unwrap()
+                    .contains("trigger price aren't supported on Venue")
+            );
+            assert_ne!(order.kind, OrderType::Conditional);
+            assert_eq!(
+                settle(kind, two, TriggerEntries::AsTyped),
+                (parse(kind, two), None)
+            );
+            // No trigger, or a zero one, is an ordinary order everywhere.
+            for plain in [r#","price":90"#, r#","price":90,"triggerPrice":0"#] {
+                let kept = settle(kind, plain, TriggerEntries::Unsupported);
+                assert_eq!(kept, (parse(kind, plain), None));
+            }
+        }
+
+        let reduce = r#","price":90,"triggerPrice":110,"reduceOnly":true"#;
+        let (order, refusal) = settle("limit", reduce, conditional(true, false));
+        assert_eq!((refusal, order.reduce_only), (None, Some(true)));
+        let (_, refusal) = settle("limit", reduce, conditional(false, true));
+        assert!(refusal.unwrap().contains("reduce-only"));
+        let close = r#","price":90,"triggerPrice":110,"close":true"#;
+        let (_, refusal) = settle("limit", close, conditional(true, true));
+        assert!(refusal.unwrap().contains("closing order"));
+
+        // A typed conditional is the adapter's own, except for a reduce-only flag it would drop.
+        for fields in [reduce, close] {
+            let (_, refusal) = settle("conditional", fields, conditional(false, false));
+            assert!(refusal.unwrap().contains("reduce-only"));
+            for entries in [conditional(true, false), TriggerEntries::Unsupported] {
+                let kept = settle("conditional", fields, entries);
+                assert_eq!(kept, (parse("conditional", fields), None));
+            }
+        }
+        let opening = settle("conditional", two, conditional(false, false));
+        assert_eq!(opening, (parse("conditional", two), None));
+
+        let post = r#","price":90,"triggerPrice":110,"timeInForce":"PostOnly""#;
+        let (order, refusal) = settle("limit", post, conditional(false, true));
+        assert_eq!(
+            (refusal, order.time_in_force),
+            (None, Some(TimeInForce::PostOnly))
+        );
+        let (_, refusal) = settle("limit", post, conditional(true, false));
+        assert!(refusal.unwrap().contains("good till cancelled"));
+    }
+
+    #[test]
+    fn a_stop_with_two_prices_is_a_stop_limit_and_refused_where_unsupported() {
+        let parse = |kind: &str, fields: &str| {
+            serde_json::from_str::<PlaceOrderOpts>(&format!(
+                r#"{{"symbol":"BTCUSDT","type":"{kind}","side":"sell"{fields}}}"#
+            ))
+            .unwrap()
+        };
+        let two = r#","amount":1,"price":95,"triggerPrice":96"#;
+        for kind in ["stop_market", "take_profit_market"] {
+            let order = parse(kind, two);
+            assert_eq!(order.stop_limit_price(), Some(95.));
+            assert_eq!(order.stop_trigger(), Some(96.));
+            assert_eq!(
+                order
+                    .clone()
+                    .settle_trigger(Some("OKX"), true, TriggerEntries::Unsupported),
+                None
+            );
+            let refusal = order
+                .clone()
+                .settle_trigger(Some("Bybit"), false, TriggerEntries::Unsupported)
+                .unwrap();
+            assert!(refusal.contains("supported on Bybit"), "{refusal}");
+        }
+        for (kind, fields) in [
+            ("stop_market", r#","amount":1,"price":95,"triggerPrice":95"#),
+            ("stop_market", r#","amount":0,"price":95"#),
+            ("stop_market", r#","amount":1,"triggerPrice":95"#),
+            ("stop_market", r#","amount":1,"price":95,"triggerPrice":0"#),
+            ("trailing_stop_market", two),
+            ("conditional", two),
+        ] {
+            let order = parse(kind, fields);
+            assert_eq!(order.stop_limit_price(), None, "{kind} {fields}");
+            assert_eq!(
+                order
+                    .clone()
+                    .settle_trigger(None, false, TriggerEntries::Unsupported),
+                None
+            );
+        }
+        assert_eq!(
+            parse("stop_market", r#","amount":1,"price":95,"triggerPrice":0"#).stop_trigger(),
+            Some(95.)
+        );
     }
 
     #[test]

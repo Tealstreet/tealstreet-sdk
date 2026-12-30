@@ -462,7 +462,8 @@ const BASE_URLS: &[(&str, &str, Option<&str>)] = &[
     ),
     ("mexc", "https://api.mexc.com", None),
     ("kraken", "https://futures.kraken.com", None),
-    ("hyrotrader", "https://sim-tealstreet.hyro.site", None),
+    ("hyrotrader", "https://sim-bybit.hyro.trade", None),
+    ("paper", "https://paper-tyo.tealstreet.io", None),
     ("bitrue", "https://fapi.bitrue.com", None),
 ];
 

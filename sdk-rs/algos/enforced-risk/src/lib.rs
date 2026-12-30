@@ -4,13 +4,17 @@
 
 pub mod attached_legs;
 pub mod cli_gate;
+pub mod cli_ledger;
 pub mod core;
 pub mod currency;
 pub mod host;
+pub mod js;
+pub mod landed_fills;
 pub mod messages;
 pub mod port;
 pub mod reservations;
 pub mod settings;
+pub mod spike;
 pub mod stop_trigger;
 pub mod types;
 pub mod venues;

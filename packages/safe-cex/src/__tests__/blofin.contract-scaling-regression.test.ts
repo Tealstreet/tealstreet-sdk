@@ -186,10 +186,8 @@ describe('Blofin contract scaling regression', () => {
       },
     });
 
-    expect(callback).toHaveBeenLastCalledWith({
-      bids: [{ price: 76701.1, amount: 143, total: 143 }],
-      asks: [{ price: 76701.4, amount: 183, total: 183 }],
-    });
+    // Only `books` writes the book (TEAL-1384).
+    expect(callback).toHaveBeenCalledTimes(2);
 
     unsubscribe();
   });
@@ -455,7 +453,7 @@ describe('Blofin contract scaling regression', () => {
     expect(store.positions.find((position) => position.symbol === 'SOLUSDT')?.marginType).toBe(MarginType.Cross);
   });
 
-  it('includes attachAlgoOrders compatibility payload when TP/SL are attached to normal orders', async () => {
+  it('sends TP/SL attached to normal orders in the plain fields only (TEAL-1216)', async () => {
     const { exchange, store } = makeExchange();
     const markets = await (async () => {
       exchange.xhr = {
@@ -485,14 +483,7 @@ describe('Blofin contract scaling regression', () => {
     expect(payloads).toHaveLength(1);
     expect(payloads[0].slTriggerPrice).toBe('49000');
     expect(payloads[0].tpTriggerPrice).toBe('51000');
-    expect(payloads[0].attachAlgoOrders).toEqual([
-      {
-        slTriggerPrice: '49000',
-        slOrderPrice: '-1',
-        tpTriggerPrice: '51000',
-        tpOrderPrice: '-1',
-      },
-    ]);
+    expect(payloads[0]).not.toHaveProperty('attachAlgoOrders');
   });
 
   it('targets the net position for one-way full-position stop losses', async () => {

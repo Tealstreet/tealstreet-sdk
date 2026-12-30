@@ -64,6 +64,10 @@ export interface ExchangeLike {
     markets?: Market[];
     orders?: Order[];
     hasOrdersReadCover?: (symbol: string, token: string) => boolean;
+    /** When the shown orders were asked for (`''`: the whole account), on this process's clock. */
+    ordersReadCover?: (symbol: string) => number | undefined;
+    /** Counts each table and row change the engine published. */
+    observationIds?: { readonly orders: number; readonly positions: number };
     positions?: Position[];
     options?: { isHedged?: boolean };
     tickers?: Ticker[];
@@ -83,6 +87,7 @@ export interface ExchangeLike {
       privateInitialized: boolean;
       publicLastMessage?: number;
       privateLastMessage?: number;
+      privateCloseCountTotal?: number;
     };
   };
   /** Non-zero once the venue has rejected the credentials. The one-shot path
@@ -106,7 +111,7 @@ export interface ExchangeLike {
   placeOrder?: (opts: PlaceOrderOpts) => Promise<string[]>;
   placeOrders?: (opts: PlaceOrderOpts[]) => Promise<string[]>;
   updateOrder?: (opts: UpdateOrderOpts) => Promise<string[]>;
-  cancelOrders?: (orders: Order[]) => Promise<void>;
+  cancelOrders?: (orders: Order[], telemetry?: null, options?: { withoutStop?: boolean }) => Promise<void>;
   cancelSymbolOrders?: (symbol: string) => Promise<void>;
   // Nuke methods
   nuke?: (retries?: number) => Promise<void | NukeResult>;
@@ -191,6 +196,8 @@ export interface CLIPlatformAdapter {
   createExchange(account: ExchangeAccountConfig): Promise<ExchangeLike>;
   startExchange(exchange: ExchangeLike): Promise<void>;
   stopExchange(exchange: ExchangeLike): Promise<void>;
+  /** Connect a saved account, or join its connect if one is running: one account never gets two connections. */
+  connectAccount?(account: ExchangeAccountConfig): Promise<ExchangeLike>;
   /** Get exchange instance by account name (returns undefined if not connected) */
   getExchange?(accountName: string): ExchangeLike | undefined;
   /** Check if an account is connected */

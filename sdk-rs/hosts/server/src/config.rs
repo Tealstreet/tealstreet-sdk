@@ -56,7 +56,7 @@ impl Default for FlowstackLimits {
             per_box: 20,
             per_app: 5,
             per_user: 2,
-            exchanges: vec!["hyperliquid".into(), "hyperliquidspot".into()],
+            exchanges: vec!["hyperliquid".into()],
         }
     }
 }
@@ -174,6 +174,7 @@ impl Config {
     pub fn from_env() -> Result<Self, String> {
         delegated_order_frames_from_env()?;
         resident_auto_stop_from_env()?;
+        grid_starts_from_env()?;
         let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
         let number = |name: &str, default: usize| -> Result<usize, String> {
             var(name).map_or(Ok(default), |value| {
@@ -245,14 +246,27 @@ fn parse_delegated_order_frames(value: Option<&str>) -> Result<bool, String> {
 }
 
 /// TEAL-835: whether a DELEGATED resident may maintain Auto SL itself. Startup-only, like
-/// `TEALSTREET_DELEGATED_ORDER_FRAMES`; on by default (Sam, 2026-12-18), `0` turns it off. It is
-/// inert until TEAL-656 delivers a risk policy.
+/// `TEALSTREET_DELEGATED_ORDER_FRAMES`; on by default (Sam, 2026-12-18), `0` turns it off. It
+/// writes only once a client reports its whole risk policy (TEAL-656).
 pub(crate) fn resident_auto_stop_from_env() -> Result<bool, String> {
     parse_resident_auto_stop(
         std::env::var("TEALSTREET_RESIDENT_AUTO_STOP")
             .ok()
             .as_deref(),
     )
+}
+
+/// Whether grids may start or resume on this box. Startup-only; on by default, `0` refuses
+/// both. Grids already running are left alone: a drain stops those.
+pub(crate) fn grid_starts_from_env() -> Result<bool, String> {
+    parse_grid_starts(std::env::var("TEALSTREET_GRID_STARTS").ok().as_deref())
+}
+
+fn parse_grid_starts(value: Option<&str>) -> Result<bool, String> {
+    match value {
+        None | Some("") => Ok(true),
+        value => parse_switch("TEALSTREET_GRID_STARTS", value),
+    }
 }
 
 fn parse_resident_auto_stop(value: Option<&str>) -> Result<bool, String> {
@@ -282,8 +296,8 @@ fn release_label(value: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FlowstackLimits, ResidentLimits, parse_delegated_order_frames, parse_resident_auto_stop,
-        release_label,
+        FlowstackLimits, ResidentLimits, parse_delegated_order_frames, parse_grid_starts,
+        parse_resident_auto_stop, release_label,
     };
 
     #[test]
@@ -366,10 +380,8 @@ mod tests {
         };
         for unset in [None, Some("")] {
             let limits = parsed(unset).unwrap();
-            for allowed in ["hyperliquid", "hyperliquidspot"] {
-                assert_eq!(limits.exchange_refusal(allowed), None);
-            }
-            for refused in ["bybit", "okx", "Hyperliquid", ""] {
+            assert_eq!(limits.exchange_refusal("hyperliquid"), None);
+            for refused in ["hyperliquidspot", "bybit", "okx", "Hyperliquid", ""] {
                 assert_eq!(
                     limits.exchange_refusal(refused).as_deref(),
                     Some("This app supports Hyperliquid only")
@@ -382,6 +394,10 @@ mod tests {
             limits.exchange_refusal("okx").as_deref(),
             Some("This app supports Hyperliquid, bybit only")
         );
+        let limits = parsed(Some("hyperliquid,hyperliquidspot")).unwrap();
+        for allowed in ["hyperliquid", "hyperliquidspot"] {
+            assert_eq!(limits.exchange_refusal(allowed), None);
+        }
         for invalid in ["hyperliquid,", "nowhere", ","] {
             assert!(parsed(Some(invalid)).is_err(), "{invalid}");
         }
@@ -403,6 +419,21 @@ mod tests {
         }
         for value in ["true", "false", "on", "off", " 1", "1 ", "2"] {
             assert!(parse_delegated_order_frames(Some(value)).is_err());
+        }
+    }
+
+    #[test]
+    fn grid_starts_are_default_on_and_strict() {
+        for (value, expected) in [
+            (None, true),
+            (Some(""), true),
+            (Some("0"), false),
+            (Some("1"), true),
+        ] {
+            assert_eq!(parse_grid_starts(value), Ok(expected), "{value:?}");
+        }
+        for value in ["true", "off", " 0", "2"] {
+            assert!(parse_grid_starts(Some(value)).is_err());
         }
     }
 

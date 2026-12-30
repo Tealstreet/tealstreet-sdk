@@ -66,6 +66,13 @@ pub enum Action {
     },
     CancelOrders {
         orders: Vec<Target>,
+        /// The trader's own "cancel anyway" after a held cancel; only ever `true` (TEAL-1267).
+        #[serde(
+            default,
+            rename = "withoutStop",
+            skip_serializing_if = "Option::is_none"
+        )]
+        without_stop: Option<bool>,
     },
     CancelSymbol {
         symbol: String,
@@ -219,12 +226,22 @@ impl Action {
                 }
                 Ok(("placeOrder", vec![order.clone()]))
             }
-            Self::CancelOrders { orders } => {
-                if orders.is_empty() || orders.len() > 32 || orders.iter().any(|v| !valid_target(v))
+            Self::CancelOrders {
+                orders,
+                without_stop,
+            } => {
+                if orders.is_empty()
+                    || orders.len() > 32
+                    || orders.iter().any(|v| !valid_target(v))
+                    || *without_stop == Some(false)
                 {
                     return Err("not sent: invalid cancellation batch");
                 }
-                Ok(("cancelOrders", vec![json!(orders)]))
+                let mut args = vec![json!(orders)];
+                if without_stop.is_some() {
+                    args.extend([Value::Null, json!({"withoutStop": true})]);
+                }
+                Ok(("cancelOrders", args))
             }
             Self::CancelSymbol { symbol } => {
                 if !crate::full_writes::text(symbol) {
@@ -415,6 +432,7 @@ pub fn settle(
 ) -> bool {
     let mut data = json!({"version":1,"intentId":id,"seq":seq,"outcome":"unknown","result":null,
         "error":{"message":"We couldn’t confirm this action. Check your open orders and positions before trying again.","outcome":"unknown"}});
+    let mut dispatched = false;
     match answer {
         Ok(result) => {
             let applied = match kind {
@@ -467,6 +485,7 @@ pub fn settle(
             let not_sent = matches!(error["outcome"].as_str(), Some("notSent" | "rejected"))
                 && !crate::session::order_frames::partial_effects(&error);
             data["outcome"] = if not_sent { "refused" } else { "unknown" }.into();
+            dispatched = kind == "algo" && !not_sent && error["dispatched"] == true;
             let message: String = error["message"]
                 .as_str()
                 .unwrap_or("We couldn’t confirm this action. Check your open orders and positions before trying again.")
@@ -476,7 +495,11 @@ pub fn settle(
             data["error"] =
                 json!({"message":message,"outcome":if not_sent {"notSent"} else {"unknown"}});
             crate::order_contract::copy_error_classification(&error, &mut data["error"]);
+            crate::order_contract::copy_refusal_code(&error, &mut data);
         }
+    }
+    if dispatched {
+        return out.algo_dispatch_outcome(name, data);
     }
     out.action_outcome(name, data)
 }
@@ -879,6 +902,22 @@ mod tests {
         }
     }
 
+    /// TEAL-1265: an algo handed to its job stays `unknown` on the wire, the marker never
+    /// reaches the receipt, and a real algo unknown (interrupted) is not marked dispatched.
+    #[tokio::test]
+    async fn an_algo_dispatch_stays_unknown_on_the_wire_without_its_marker() {
+        for error in [
+            json!({"message":"Your automated-order request was sent. Check its status before trying again.","outcome":"unknown","dispatched":true}),
+            json!({"message":"This action was interrupted. Check your open orders and positions before trying again.","outcome":"unknown"}),
+        ] {
+            let (out, mut sent, _) = Out::channel(4);
+            settle(&out, "main", &json!("intent"), 1, "algo", Err(error));
+            let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["d"]["outcome"], "unknown", "{frame}");
+            assert!(frame["d"]["error"].get("dispatched").is_none(), "{frame}");
+        }
+    }
+
     /// AGT-68: OKX 51088 was logged unknown and left a sticky "still
     /// unconfirmed" toast. A whole-action venue rejection is no-effect proof,
     /// exactly as `order_frames::settle_intent` already treats placements.
@@ -923,15 +962,31 @@ mod tests {
                 "unknown",
             ),
         ] {
+            let code = answer
+                .as_ref()
+                .err()
+                .and_then(|error: &Value| error["venueCode"].as_str())
+                .map(str::to_owned);
+            let code = code.as_deref();
             let (out, mut sent, _) = Out::channel(4);
             settle(&out, "main", &json!("intent"), 1, kind, answer);
             let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
             assert_eq!(frame["d"]["outcome"], expected, "{kind}: {frame}");
             if expected == "refused" {
                 assert_eq!(frame["d"]["error"]["outcome"], "notSent", "{frame}");
-                assert_eq!(frame["d"]["error"]["message"], reason);
+                // TEAL-1273: beside `error`, whose keys an older router or page checks exactly.
+                assert_eq!(
+                    frame["d"]["error"],
+                    json!({"message":reason,"outcome":"notSent"})
+                );
                 assert!(frame["d"]["result"].is_null());
             }
+            let code = (expected == "refused").then_some(code).flatten();
+            assert_eq!(
+                frame["d"].get("venueCode").and_then(Value::as_str),
+                code,
+                "{kind}: {frame}"
+            );
         }
     }
 

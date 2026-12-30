@@ -3,6 +3,8 @@ use safe_cex_engine::ControlFrame;
 mod account;
 mod codes;
 mod error;
+mod exchange_cancel;
+mod gone_order;
 mod history;
 mod recovery;
 #[cfg(test)]
@@ -55,6 +57,7 @@ pub enum Pending {
         context: Context,
         rows: Vec<Market>,
         market_maxima: HashMap<String, f64>,
+        minima: HashMap<String, f64>,
         invalid: bool,
     },
     Tickers {
@@ -75,6 +78,7 @@ pub enum Pending {
         position_id: String,
         custody: Option<account::ReadCustody>,
     },
+    GoneOrder(gone_order::Read),
 }
 impl Pending {
     pub(crate) fn with_custody(self, custody: account::ReadCustody) -> Self {
@@ -98,12 +102,17 @@ impl Pending {
                 position_id,
                 custody: Some(custody),
             },
+            Self::GoneOrder(mut read) => {
+                read.custody = Some(custody);
+                Self::GoneOrder(read)
+            }
             other => other,
         }
     }
     fn custody(&self) -> Option<&account::ReadCustody> {
         match self {
             Self::Private(read) => read.custody.as_ref(),
+            Self::GoneOrder(read) => read.custody.as_ref(),
             Self::SymbolSettings { custody, .. } | Self::PositionFills { custody, .. } => {
                 custody.as_ref()
             }
@@ -115,6 +124,7 @@ impl Pending {
     pub(crate) fn release(&mut self, cx: &mut Cx<'_, Pending>) {
         let custody = match self {
             Self::Private(read) => &mut read.custody,
+            Self::GoneOrder(read) => &mut read.custody,
             Self::SymbolSettings { custody, .. } | Self::PositionFills { custody, .. } => custody,
             _ => return,
         };
@@ -163,6 +173,8 @@ pub struct BitunixFutures {
     funding_times: HashMap<String, f64>,
     /// `maxMarketOrderVolume` by symbol; absent or zero falls back to the limit maximum.
     market_maxima: HashMap<String, f64>,
+    /// `minTradeVolume` per symbol, for the rest of an entry placed again (TEAL-1166).
+    minima: HashMap<String, f64>,
 }
 impl BitunixFutures {
     pub fn new(options: Options) -> Self {
@@ -187,6 +199,7 @@ impl BitunixFutures {
             discovery: PublicRetries::default(),
             funding_times: HashMap::new(),
             market_maxima: HashMap::new(),
+            minima: HashMap::new(),
         }
     }
     fn read_policy() -> Policy {
@@ -231,6 +244,7 @@ impl BitunixFutures {
                     context: context.clone(),
                     rows: Vec::new(),
                     market_maxima: HashMap::new(),
+                    minima: HashMap::new(),
                     invalid: false,
                 },
             ),
@@ -689,11 +703,28 @@ impl Venue for BitunixFutures {
                     cx.notice(Level::Warn, code::STREAM_MALFORMED, e);
                 }
             }
-            Err(e) => cx.notice(
-                Level::Warn,
-                code::STREAM_MALFORMED,
-                format!("invalid Bitunix frame: {e}"),
-            ),
+            Err(e) => {
+                #[derive(serde::Deserialize)]
+                struct Topic<'a> {
+                    ch: &'a str,
+                }
+                // The update is lost: handle it as a position event without data.
+                if private
+                    && serde_json::from_str::<Topic<'_>>(text)
+                        .is_ok_and(|event| event.ch == "position")
+                {
+                    let lost = Message {
+                        ch: "position".into(),
+                        ..Message::default()
+                    };
+                    self.private_message(cx, &lost);
+                }
+                cx.notice(
+                    Level::Warn,
+                    code::STREAM_MALFORMED,
+                    format!("invalid Bitunix frame: {e}"),
+                );
+            }
         }
     }
     fn on_close(&mut self, _: &mut Cx<'_, Pending>, _: SocketId, _: u16) {}
@@ -712,6 +743,7 @@ impl Venue for BitunixFutures {
             Pending::Markets {
                 rows,
                 market_maxima,
+                minima,
                 invalid,
                 ..
             } => match serde_json::from_str::<Pair<'_>>(item) {
@@ -722,6 +754,9 @@ impl Venue for BitunixFutures {
                     {
                         if let Some(max) = m.max_market_order_volume.filter(|max| max.0 > 0.0) {
                             market_maxima.insert(m.symbol.to_string(), max.0);
+                        }
+                        if let Some(min) = m.min_trade_volume.filter(|min| min.0 > 0.0) {
+                            minima.insert(m.symbol.to_string(), min.0);
                         }
                         rows.push(Market {
                             id: format!("{}/{}", m.base, m.quote),
@@ -853,6 +888,10 @@ impl Venue for BitunixFutures {
                 self.position_fills_answer(cx, &position_id, Some(&response));
                 return;
             }
+            Pending::GoneOrder(read) => {
+                self.gone_order_settled(cx, read, Some(&response));
+                return;
+            }
             other => other,
         };
         match &pending {
@@ -883,11 +922,13 @@ impl Venue for BitunixFutures {
                 context,
                 mut rows,
                 market_maxima,
+                minima,
                 ..
             } if !rows.is_empty() => {
                 rows.shrink_to_fit();
                 cx.store.set_markets(rows);
                 self.market_maxima = market_maxima;
+                self.minima = minima;
                 if cx.finish_http_context(&context).is_err() {
                     return;
                 }
@@ -980,6 +1021,10 @@ impl Venue for BitunixFutures {
                 self.position_fills_answer(cx, &position_id, Some(&response));
                 return;
             }
+            Pending::GoneOrder(read) => {
+                self.gone_order_settled(cx, read, Some(&response));
+                return;
+            }
             pending => pending,
         };
         if matches!(pending, Pending::Markets { .. } | Pending::Tickers { .. }) {
@@ -1032,6 +1077,10 @@ impl Venue for BitunixFutures {
                 self.position_fills_answer(cx, &position_id, Some(&response));
                 return;
             }
+            Pending::GoneOrder(read) => {
+                self.gone_order_settled(cx, read, Some(&response));
+                return;
+            }
             pending => pending,
         };
         if matches!(pending, Pending::Markets { .. } | Pending::Tickers { .. }) {
@@ -1048,6 +1097,13 @@ impl Venue for BitunixFutures {
                 VenueError::new(error).kind(ErrorKind::Internal),
             );
         }
+    }
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        self.gone_order_get(cx, read);
     }
     fn read_root_retired(
         &mut self,
@@ -1100,6 +1156,7 @@ impl Venue for BitunixFutures {
             Pending::PositionFills { position_id, .. } => {
                 self.position_fills_answer(cx, &position_id, None)
             }
+            Pending::GoneOrder(read) => self.gone_order_settled(cx, read, None),
             pending @ (Pending::Markets { .. } | Pending::Tickers { .. }) => {
                 let failure = classify::read(&codes::BITUNIX, Released::Transport, None, error);
                 self.public_read_failed(cx, pending, failure, 0.0);

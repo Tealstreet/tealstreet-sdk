@@ -140,7 +140,24 @@ describe('UiStateHandler', () => {
         (mockExchange as { setTickerInterest?: unknown }).setTickerInterest = setTickerInterest;
         for (const tickerInterest of [['BTCUSDT', 7], [], 'all', 'every', undefined])
           handler.handle({ op: 'ui:state', data: { tickerInterest } });
-        expect(setTickerInterest.mock.calls).toEqual([[['BTCUSDT']], [[]], ['all']]);
+        handler.handle({ op: 'ui:state', data: { tickerInterest: 'all', visibleTickers: ['ETHUSDT', 7] } });
+        expect(setTickerInterest.mock.calls).toEqual([[['BTCUSDT']], [[]], ['all'], ['all', ['ETHUSDT']]]);
+      });
+
+      it('forwards a builder rate or null, and nothing malformed', () => {
+        const setBuilderFeeBps = vi.fn();
+        (mockExchange as { setBuilderFeeBps?: unknown }).setBuilderFeeBps = setBuilderFeeBps;
+        for (const builderFeeBps of [1, 0, null, '1', 11, Number.NaN, undefined])
+          handler.handle({ op: 'ui:state', data: { builderFeeBps } });
+        expect(setBuilderFeeBps.mock.calls).toEqual([[1], [0], [null]]);
+      });
+
+      it('forwards the tickers whose deliveries are counted, and an empty list to stop', () => {
+        const setTickerReceipts = vi.fn();
+        (mockExchange as { setTickerReceipts?: unknown }).setTickerReceipts = setTickerReceipts;
+        for (const tickerReceipts of [['BTCUSDT', 7], [], 'all', undefined])
+          handler.handle({ op: 'ui:state', data: { tickerReceipts } });
+        expect(setTickerReceipts.mock.calls).toEqual([[['BTCUSDT']], [[]]]);
       });
 
       it('should not fetch if fetchLeverageOnMarginSymbolChange is false', () => {

@@ -507,7 +507,10 @@ impl BingxSpot {
                     .map(Wallet::map)
                     .collect::<Result<Vec<_>, _>>()?;
                 if revision == self.balance_revision {
-                    self.valuation(cx, rows)?;
+                    // It keeps the coins it read even when it cannot price them.
+                    let valued = self.valuation(cx, rows);
+                    cx.store.currency_balances_read();
+                    valued?;
                 }
             }
             ReadKind::Orders { epoch } => {
@@ -712,8 +715,17 @@ impl BingxSpot {
     }
 }
 impl Venue for BingxSpot {
+    /// 10 orders a second per UID:
+    /// https://github.com/BingX-API/api-ai-skills/blob/main/skills/spot-trade/api-reference.md
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        Some(safe_cex_engine::OrderLimit::per(10, 1_000))
+    }
     /// Every command write is a managed request its command owns (TEAL-872).
     fn fences_command_writes() -> bool {
+        true
+    }
+
+    fn splits_cancels() -> bool {
         true
     }
 
@@ -896,6 +908,15 @@ impl Venue for BingxSpot {
         topic: &safe_cex_engine::SubscriptionTopic,
     ) -> Option<(FeedId, String)> {
         self.interest(store, topic)
+    }
+    fn socket_control(
+        &self,
+        _: &safe_cex_engine::Store,
+        _: FeedId,
+        _: bool,
+        text: &str,
+    ) -> safe_cex_engine::socket_lifecycle::Control {
+        Self::control(text)
     }
     fn on_open(&mut self, _: &mut Cx<'_, Pending>, _: SocketId) {}
     fn on_close(&mut self, _: &mut Cx<'_, Pending>, _: SocketId, _: u16) {}

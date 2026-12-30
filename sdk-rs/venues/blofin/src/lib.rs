@@ -4,6 +4,7 @@ mod account;
 mod closed;
 #[path = "sign/dispatch.rs"]
 pub mod dispatch_signing;
+mod gone_order;
 mod history;
 mod socket_codec;
 mod trading;
@@ -74,7 +75,11 @@ struct DepthState {
     sequence: Option<u64>,
     subscribers: u32,
     resync: bool,
+    /// When a new snapshot was last asked for.
+    asked: Option<f64>,
 }
+/// A book that stays broken asks for a new snapshot at most this often.
+const BOOK_RESYNC_MS: f64 = 5_000.;
 #[derive(Default)]
 struct CandleState {
     subscribers: u32,
@@ -408,86 +413,55 @@ impl Blofin {
                     }
                 }
             }
+            // It can stop for minutes while `books` goes on: a level left here would stay.
+            return;
         }
         let Some(state) = self.books.get_mut(symbol) else {
             return;
         };
-        let secondary = message.arg.channel == "books5";
-        if !secondary
-            && message.action == "update"
+        if message.action == "update"
             && (state.sequence.is_none()
                 || d.prev_seq_id.map(|n| n.0) != state.sequence
                 || d.seq_id.is_none())
         {
-            state.book.clear();
-            state.sequence = None;
-            let request = !state.resync;
-            state.resync = true;
-            if request {
-                self.repair_book_interest(cx, symbol);
-            }
+            self.resync_book(cx, symbol);
             return;
         }
-        if !secondary && message.action == "snapshot" {
+        if message.action == "snapshot" {
             state.book.clear();
             state.resync = false;
         }
-        if !secondary {
-            state.sequence = d.seq_id.map(|n| n.0);
-        }
+        state.sequence = d.seq_id.map(|n| n.0);
         for (side, rows) in [(BookSide::Bids, &d.bids), (BookSide::Asks, &d.asks)] {
-            if secondary {
-                let old = if side == BookSide::Bids {
-                    state.book.bids()
-                } else {
-                    state.book.asks()
-                };
-                let mut levels: Vec<_> = rows
-                    .iter()
-                    .filter(|r| r.len() >= 2 && r[1].0 != 0.0)
-                    .map(|r| (r[0].0, r[1].0))
-                    .collect();
-                if levels.len() >= 5
-                    && let Some(boundary) = levels.last().map(|(price, _)| *price)
-                {
-                    levels.extend(old.iter().copied().filter(|(price, _)| {
-                        if side == BookSide::Bids {
-                            *price < boundary
-                        } else {
-                            *price > boundary
-                        }
-                    }));
-                }
-                state.book.load_sorted(side, levels);
-            } else {
-                for row in rows {
-                    if row.len() >= 2 {
-                        state.book.apply(side, row[0].0, row[1].0);
-                    }
+            for row in rows {
+                if row.len() >= 2 {
+                    state.book.apply(side, row[0].0, row[1].0);
                 }
             }
         }
-        if !secondary
-            && let Some(last) = cx.store.ticker(symbol).map(|t| t.last).filter(|v| *v > 0.0)
+        if let (Some(bid), Some(ask)) = (state.book.best_bid(), state.book.best_ask())
+            && bid >= ask
         {
-            let bids = state
-                .book
-                .bids()
-                .iter()
-                .copied()
-                .filter(|(p, _)| *p <= last)
-                .collect::<Vec<_>>();
-            let asks = state
-                .book
-                .asks()
-                .iter()
-                .copied()
-                .filter(|(p, _)| *p >= last)
-                .collect::<Vec<_>>();
-            state.book.load_sorted(BookSide::Bids, bids);
-            state.book.load_sorted(BookSide::Asks, asks);
+            self.resync_book(cx, symbol);
+            return;
         }
         cx.book_changed(symbol);
+    }
+    /// Publishes the book empty and asks for a new snapshot. Asked too recently, it leaves the
+    /// asking to the next update, which finds no sequence.
+    fn resync_book(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
+        let Some(state) = self.books.get_mut(symbol) else {
+            return;
+        };
+        state.book.clear();
+        state.sequence = None;
+        cx.book_changed(symbol);
+        if state.resync || state.asked.is_some_and(|at| cx.now - at < BOOK_RESYNC_MS) {
+            return;
+        }
+        state.resync = true;
+        state.asked = Some(cx.now);
+        self.repair_book_interest(cx, symbol);
     }
 }
 impl Blofin {
@@ -530,10 +504,38 @@ impl Venue for Blofin {
         true
     }
 
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        self.shared_cancel(order)
+    }
+    // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS goes on.
+    fn unclear_cancel_stops_the_rest() -> bool {
+        true
+    }
+
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        self.gone_order_get(cx, read);
+    }
+
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(unknown_telemetry::project)
     }
 
+    fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
+        safe_cex_engine::model::TriggerEntries::Conditional {
+            reduce_only: true,
+            time_in_force: false,
+        }
+    }
     fn display_name(&self) -> Option<&str> {
         Some("BloFin")
     }

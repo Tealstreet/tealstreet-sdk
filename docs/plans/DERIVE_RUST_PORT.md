@@ -145,6 +145,70 @@ Frames are sent byte-for-byte as below, because the replay gate compares subscri
   after open and after each heartbeat. The server replies with the text `pong`, which is ignored.
 - A connection may hold at most 10,000 channels, and an IP at most 4 connections.
 
+### Read-only option markets and quotes (TEAL-432)
+
+- Opt in with the existing SDK `enableOptionMarkets` setting. The public catalogue
+  reads `public/get_all_instruments` with `instrument_type: "option"` and
+  `expired: false`, across all risk universes. Private accounts scope that
+  public request to the selected subaccount's `risk_universe_id`.
+- A complete paginated listing appends its rows to the perp catalogue. An
+  empty listing or Derive code `12001` completes with no option markets. Active
+  status comes from the instrument. The venue instrument name is both the ID
+  and the option symbol. Expiry is `option_details.expiry * 1000`; strike,
+  call/put, index and settlement price also come from the details. Options
+  carry a contract size of one and cash settlement in the quoted asset.
+- `fetchOptionChains` groups active rows by underlying and chain. The ID is
+  `<currency>-USD` in PRIME (risk universe 1), with `@<id>` elsewhere.
+  `fetchOptionChain` uses the catalogue to resolve the chain and its selected
+  UTC dates, then joins the relevant `public/get_tickers` option responses by
+  instrument ID. The endpoint takes a currency and `expiry_date` (YYYYMMDD).
+- `ticker_slim.<instrument>.1000` sends the same quote fields as the REST
+  snapshot. The direct engine subscribes to listed active options named by
+  ticker interest or an open order book. Perps keep their normal subscriptions.
+  Option fields travel in sparse SCXF section 37, `OPTION_TICKERS`, indexed by
+  the existing ticker table. Each row has 4 little-endian u32 header words
+  (ticker row, Greek convention code, units string ref, padding) and 14 f64s
+  (mark/bid/ask IV; bid/ask size; index/forward; min/max price; delta/gamma/theta/
+  vega/rho). NaN encodes absent numbers. Code and string ref are both
+  `u32::MAX` for a missing Greeks object. A zero bid or ask clears that side's
+  IV and size. IVs are fractions.
+- The mainnet capture at 2026-12-16 17:04 UTC covered 5,700 unexpired options
+  over six pages. The replay fixture retains selected ETH, BTC and ZEC
+  instrument and expiry snapshots and a live ETH WebSocket quote. Its
+  TypeScript reference and Rust venue compare against the same mapped rows.
+  A native mainnet smoke test sent the SDK's public requests and loaded 18
+  chains, 36 quotes for one ETH expiry, and an ETH ticker from the live socket.
+
+Derive's Greeks use `bsQuote`. Across nine mainnet expiry snapshots (ETH, BTC
+and ZEC), compare ticker Greeks to Black-Scholes/Black-76 at the reported
+forward, mark IV and time to the listed expiry (365 calendar days per year).
+Median relative errors, for published magnitudes greater than 1e-6, were
+0.005% for forward-based delta (486 samples), 0.039% for gamma per USDC move
+(446), 0.021% for vega per volatility point (470), and 0.361% for theta per day
+(486). Rho is the venue's published premium-times-years measure, carried
+without rescaling. The SDK carries the measured convention with each quote.
+
+Public references: [Instruments](https://docs.derive.xyz/api-reference/market-data/publicget_all_instruments),
+[per-expiry tickers](https://docs.derive.xyz/api-reference/market-data/publicget_tickers),
+[slim channel](https://docs.derive.xyz/api-reference/channels/tickerslim), and
+[risk universes](https://docs.derive.xyz/trading/managers-and-risk-universes).
+
+### NX follow-on
+
+- Expose `supportsOptionsToggle` for Derive when wiring the existing account
+  setting. Surface the instrument selector's Options category once the
+  account lists options. Use `fetchOptionChains` for the underlying, chain and
+  expiry picker. Request `fetchOptionChain({ underlying, chain, expiry })`
+  for the selected expiry and layer fresher `Ticker.option` updates over it.
+- Use `setOptionInterest(viewId, symbols)` for visible rows and release it
+  when the view closes. The SDK's option symbol is the exact Derive
+  instrument name, which can go through normal active-symbol selection and
+  order book display. Respect `isReadOnly` while TEAL-434 adds writes.
+- TEAL-425 covers catalogue refresh and retained expired rows. TEAL-433 and
+  TEAL-435 cover account-held option interest and private option positions.
+  TEAL-439 covers shared hosted snapshots and upstream interest. Keep the
+  UI and device/hosted enablement tied to those follow-ons.
+
 ## Private account (PR 3)
 
 Credentials follow the NX wallet-venue form, as Hyperliquid's do:
@@ -161,9 +225,13 @@ fails construction.
   dispatch. The private socket sends `public/login` with the same fields and id
   `"login"`. That reply is the only auth evidence; interests wait for it.
 - **Subaccount.** `private/get_subaccounts {wallet}` when none is configured:
-  one id is used; none refuses startup ("deposit on Derive first"); several refuse
-  startup ("choose one in the account settings"). Error codes 14xxx are
-  authentication refusals and fail startup before the first snapshot.
+  one id is used; none refuses startup ("deposit on Derive first"). Derive gives every wallet
+  a [fallback subaccount](https://docs.derive.xyz/trading/managers-and-risk-universes#the-fallback-universe)
+  in risk universe 0 that cannot trade, so several ids are the normal case:
+  `private/get_all_portfolios {wallet}` tells which one that is and it is left out. If several
+  remain, or that read is refused, startup is refused and names the ids. Error codes 14xxx
+  (authentication) and 16xxx (restricted region, disabled account) fail startup before the first
+  snapshot; any other refusal is reported in Derive's words and read again.
 - **Snapshot.** `private/get_trigger_orders {subaccount_id}` and then
   `private/get_subaccount {subaccount_id}` at startup, on a `balances` or `trades`
   frame, and every 10 s. The second carries positions, open orders and margin:
@@ -172,6 +240,12 @@ fails construction.
   - positions are perps only, id = symbol, cross margin, one-way, leverage from the
     row (1 when absent). Each position's leverage is that market's setting; a
     market with no position keeps its last setting;
+  - the position list is complete (`positionsComplete`, TEAL-1200) when every row is shown or
+    is a plain zero. An option, an unlisted market, or a zero size with a `mark_value` leaves it
+    incomplete. A failed, unreadable or rate-limited read, and one marked `failed_to_fetch`,
+    withdraw it and keep the stored rows. So do a `trades` or `balances` frame (the second also
+    reports position changes) and a write reply that filled or may have. Only a
+    `get_subaccount` sent after them restores it;
   - open orders commit only if no streamed order row landed while the read was in
     flight. Otherwise another read follows;
   - after a [rate-limit refusal](https://docs.derive.xyz/reference/rate-limits) (error codes
@@ -182,7 +256,7 @@ fails construction.
   frame. An open or untriggered order row upserts; filled, cancelled, rejected and
   expired rows remove it. A trade is one fill keyed by `trade_id` (a replayed frame
   is not a second fill), with its fee and realized PnL. `label` is the client
-  order id.
+  order id, after the closing mark on a reduce-only trigger (see Trigger orders).
 
 ## Trading (PR 4)
 
@@ -201,7 +275,8 @@ Writes run one at a time through an engine serial plan, in `src/trading.rs`.
   no `time_in_force`; its `limit_price` is the ticker's `maxp` for a buy or
   `minp` for a sell, rounded inward to the tick. `reduce_only` is accepted only on
   market, IOC and FOK, as Derive requires. `clientOrderId` is the `label`
-  (1 to 64 bytes, unique among open orders). Trigger, protective, STP and
+  (1 to 64 bytes, unique among open orders; at most 59 on a reduce-only trigger,
+  whose label starts with the closing mark, see Trigger orders). Trigger, protective, STP and
   option fields are refused before sending.
 - **`max_fee`** is a cap, not the fee charged:
   `2 × max(maker, taker) × max(limit, index) + base_fee / amount`, rounded up to
@@ -247,6 +322,17 @@ Writes run one at a time through an engine serial plan, in `src/trading.rs`.
     Cancel-by-symbol also cancels each stored trigger on that symbol after
     `cancel_by_instrument`, because one left behind can still fire.
   - Derive refuses replacing a trigger (11054); amend accepts only limit orders.
+  - No Derive order row says reduce-only, under any name. A trigger sent `reduce_only` therefore
+    carries a label starting `tsro:`, followed by the caller's id if there is one; the row returns
+    it, and maps to reduce-only with the mark taken off the id. A caller id that starts with the
+    mark, or is too long to share the 64 bytes with it, is refused before sending.
+  - The mark counts only on a row with a `trigger_type`. Any other order with that prefix can open
+    a position: it reads as not reduce-only and keeps its label whole, also through a replace.
+  - Reduce-only market, IOC and FOK orders carry no mark, because they never rest. Their
+    short-lived open rows and their order history therefore read as not reduce-only.
+  - An unmarked trigger (placed on Derive's site, by another tool, or before TEAL-1145) is not
+    known to close. Its size and side against the position prove nothing: Derive leaves a
+    trigger in place when the position closes, and without `reduce_only` it then opens one.
 - **Not yet:** conditional limit orders, attached TP/SL, leverage, margin type and
   position mode. These are refused as unsupported.
 
@@ -311,20 +397,21 @@ gaps COSIGNED waits on.
   - a stamp more than 60 s from the device clock;
   - an expiry past 120 days or already passed;
   - a nonce off the stamp;
-  - an unknown field.
+  - an unknown or duplicate field.
 
   The module is fixed to the trade module, so no statement can sign a transfer or a
   withdrawal.
-- **Remote signer.** `Family::Derive` binds the address at setup. It forwards a login
-  (one signature) or an order (action and login) and returns `[sha256, address, signatures]`.
-  The venue checks that each signature recovers to the bound address over its own digest.
+- **Remote signer.** `Family::Derive` (native) and the TS `remoteSignerProvider` bind the
+  address at setup. Each forwards a login (one signature) or an order (action and login) and
+  returns `[sha256, address, signatures]`; an order's receipt carries its nonce as decimal
+  text. The venue's login and order steps both check that the hash is their own statement's
+  and that each signature recovers over their own digest; the order step also checks the
+  bound address. `rust.derive-hosted-provider.wasm.test.ts` drives a keyless engine through
+  the TS provider to the device's WASM, against local custody.
 - **Server.** `remoteSigning` is enabled, so DELEGATED is available on the server. The
   account identity is the session key's address under the owner wallet and subaccount. A
   DELEGATED init's session key address must be the sealed secret's own address. This settles
   TEAL-503: a second session key for the same wallet is a separate account.
-- **SDK RemoteSigner.** The TypeScript remote-signer adapter has no Derive family yet, so beta
-  admission refuses a private Derive account with a `remoteSigner` callback
-  (`remoteSignerPending` in `betaVenues.ts`) until it does (TEAL-492).
 - **COSIGNED stays excluded** in the proof catalog until a live Hosted test passes with a
   funded account. NX keeps Derive LOCAL (`AWAITING_LIVE_TEST`) until then.
 

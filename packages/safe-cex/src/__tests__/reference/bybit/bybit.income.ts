@@ -27,7 +27,8 @@ import { ENDPOINTS, ORDER_HISTORY_MAX_WINDOW_MS } from '../../../exchanges/bybit
 const TYPE_CATEGORY: Record<string, IncomeCategory> = {
   TRADE: 'realized_pnl',
   DELIVERY: 'realized_pnl',
-  SETTLEMENT: 'funding',
+  // The cash flow is the USDC 8-hour session profit; `funding` is its own term below.
+  SETTLEMENT: 'realized_pnl',
   LIQUIDATION: 'liquidation',
   TRANSFER_IN: 'transfer',
   TRANSFER_OUT: 'transfer',

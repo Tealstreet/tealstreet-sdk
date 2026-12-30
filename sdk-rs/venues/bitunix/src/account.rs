@@ -220,9 +220,14 @@ impl Read {
             .ok()
             .filter(|v| !v.symbol.is_empty())
             .map(|v| v.symbol.into_owned());
-        self.position_rejected.skip(
+        let missing = key
+            .clone()
+            .filter(|symbol| cx.store.market(symbol).is_none())
+            .unwrap_or_default();
+        self.position_rejected.skip_in(
             cx,
             key,
+            &missing,
             Level::Warn,
             "Bitunix malformed position row; keeping its cached scope",
         );
@@ -497,12 +502,13 @@ impl BitunixFutures {
         pending: Pending,
     ) {
         let scope = match &pending {
-            Pending::Private(read) => match read.axis {
+            Pending::Private(read) => Some(match read.axis {
                 Axis::Balance => safe_cex_engine::AccountReadScope::Balance,
                 Axis::Positions => safe_cex_engine::AccountReadScope::Positions,
                 Axis::Orders | Axis::Tpsl => safe_cex_engine::AccountReadScope::Orders,
-            },
-            _ => safe_cex_engine::AccountReadScope::Settings,
+            }),
+            Pending::GoneOrder(_) => None,
+            _ => Some(safe_cex_engine::AccountReadScope::Settings),
         };
         let stream = matches!(&pending, Pending::Private(read) if read.axis != Axis::Balance)
             .then_some(crate::recovery::LIST);
@@ -510,9 +516,9 @@ impl BitunixFutures {
         let role = match &pending {
             Pending::Private(read) if read.reconcile => ReadRole::Primary {
                 reason: PrimaryReason::PostUnknownOrderRead,
-                scope: Some(scope),
+                scope,
             },
-            _ => ReadRole::Read { scope: Some(scope) },
+            _ => ReadRole::Read { scope },
         };
         let selected = SelectedRead::select(&self.slots, role);
         let policy = ReadPolicy {
@@ -937,6 +943,7 @@ impl BitunixFutures {
             Pending::PositionFills { position_id, .. } => {
                 self.position_fills_answer(cx, &position_id, None)
             }
+            Pending::GoneOrder(read) => self.gone_order_settled(cx, read, None),
             _ => cx.retried_failure("bitunix.account:2", error),
         }
     }
@@ -1568,8 +1575,9 @@ impl BitunixFutures {
                 self.account.position_ids = identities;
                 held.extend(read.positions);
                 cx.store.set_positions(held);
-                cx.store.reconcile_positions(
-                    !rejected && read.generation == self.account.generations[1],
+                cx.store.reconcile_positions_except(
+                    read.generation == self.account.generations[1],
+                    read.position_rejected.unproven(),
                 );
                 if !rejected {
                     self.account.fresh_positions.committed(cx, 0, serial, &[]);
@@ -2326,6 +2334,9 @@ impl BitunixFutures {
                         self.debounce(cx, Axis::Orders);
                         row_skipped(cx, Level::Warn, "Bitunix order event missing identity");
                         return;
+                    }
+                    if !tpsl {
+                        self.note_exchange_cancel(cx, &o);
                     }
                     if tpsl && o.kind.eq_ignore_ascii_case("TPSL") && o.event != "CLOSE" {
                         self.prove_sized(cx, raw);

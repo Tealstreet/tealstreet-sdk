@@ -1,6 +1,15 @@
-import type { Order } from '@tealstreet/safe-cex/src/types';
+import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
+import type { Order, OrderSide, Position } from '@tealstreet/safe-cex/src/types';
 
-import { OrderStopScope, OrderType } from '@tealstreet/safe-cex/src/types';
+import {
+  OrderSide as OrderSides,
+  OrderStatus,
+  OrderStopScope,
+  OrderType,
+  PositionMode,
+  PositionSide,
+} from '@tealstreet/safe-cex/src/types';
+import { isStopLikeOrderType } from './orderPricing';
 
 /**
  * Bybit reports an entry's attached stop or take profit as its own row (`<entry>__stop_loss`), cloned from the
@@ -33,3 +42,89 @@ export const attachedLegEntry = <T extends Order>(order: Order, orders: readonly
 /** The stop loss attached to `entry` in `orders`, or undefined when it carries none. */
 export const attachedStopLegOf = <T extends Order>(entry: Order, orders: readonly T[]): T | undefined =>
   orders.find((row) => row.type === OrderType.StopLoss && attachedLegEntry(row, orders)?.id === entry.id);
+
+const RESTING_ENTRY_STATUSES = new Set<string>([OrderStatus.Open, OrderStatus.Creating, OrderStatus.Updating]);
+
+/** Bitunix (`<entry>__sl`) and KuCoin (`<entry>__stop_loss`) name a leg's entry only in the leg's id. */
+const entryIdOf = (order: Order): string | undefined => {
+  if (isChildRow(order)) return order.parentId;
+  const end = order.id.lastIndexOf('__');
+  return end > 0 ? order.id.slice(0, end) : undefined;
+};
+
+/**
+ * The stop or take profit of an entry still waiting in `orders`: it protects that entry, not the open position, so
+ * replacing the position's stop must leave it (TEAL-1183). A venue's own child order that is not reduce-only may
+ * already guard a partly filled entry, so only the SDK's copy of the entry's fields stays without that flag. The Rust
+ * exec's `resting_entry_leg` follows this same rule.
+ */
+export const isRestingEntryLeg = (order: Order, orders: readonly Order[]): boolean => {
+  if (!LEG_TYPES.has(order.type)) return false;
+  const entryId = entryIdOf(order);
+  if (entryId === undefined) return false;
+  const entryCopy = order.id === `${entryId}__stop_loss` || order.id === `${entryId}__take_profit`;
+  if (!order.reduceOnly && !entryCopy) return false;
+  const entry = orders.find((row) => row.id === entryId);
+  return (
+    entry !== undefined &&
+    !isChildRow(entry) &&
+    RESTING_ENTRY_STATUSES.has(entry.status) &&
+    entry.symbol === order.symbol &&
+    entry.side !== order.side &&
+    !entry.reduceOnly &&
+    entry.close !== true
+  );
+};
+
+/** The position an order of `closeSide` closes: its own field names it, and a reduce-only or close order has no other. */
+const closesThatSide = (order: Order, closeSide: `${OrderSide}`): boolean | undefined => {
+  if (order.positionSide)
+    return order.positionSide === (closeSide === OrderSides.Sell ? PositionSide.Long : PositionSide.Short);
+  return order.reduceOnly || order.close === true ? true : undefined;
+};
+
+/**
+ * The stops, take profits and other close orders a full close leaves with nothing to protect, by whether they are that
+ * position's. In hedge mode a stop on the same order side may instead open the other position (TEAL-1359): most venues'
+ * rows don't say, and those are `unknown`. Only with `oneWay`, the market's mode proven, is there no other position.
+ */
+export const closeOrdersBySide = (
+  orders: readonly Order[],
+  symbol: string,
+  closeSide: `${OrderSide}`,
+  oneWay: boolean,
+): { readonly own: Order[]; readonly unknown: Order[] } => {
+  const own: Order[] = [];
+  const unknown: Order[] = [];
+  for (const order of orders) {
+    if (
+      order.symbol !== symbol ||
+      order.side !== closeSide ||
+      order.status !== OrderStatus.Open ||
+      order.type === OrderType.Market ||
+      !(isStopLikeOrderType(order.type) || order.reduceOnly || order.close) ||
+      isRestingEntryLeg(order, orders)
+    )
+      continue;
+    const closes = closesThatSide(order, closeSide) ?? (oneWay ? true : undefined);
+    if (closes === undefined) unknown.push(order);
+    else if (closes) own.push(order);
+  }
+  return { own, unknown };
+};
+
+/**
+ * Proven one-way: the position's own row says so and nothing says hedged. The account's flag proves nothing alone: it
+ * reads false until the venue's mode is read, and some venues set the mode per market.
+ */
+export const provenOneWay = (
+  store: Partial<Pick<Exchange['store'], 'options' | 'positions'>>,
+  position: Pick<Position, 'symbol' | 'positionMode'>,
+): boolean =>
+  position.positionMode === PositionMode.OneWay &&
+  store.options?.isHedged !== true &&
+  !(store.positions ?? []).some((row) => row.symbol === position.symbol && row.positionMode === PositionMode.Hedged);
+
+/** The same where the caller does not know the position mode: only an order that names another position is left out. */
+export const closeOrdersLeftBy = (orders: readonly Order[], symbol: string, closeSide: `${OrderSide}`): Order[] =>
+  closeOrdersBySide(orders, symbol, closeSide, true).own;

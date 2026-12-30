@@ -7,6 +7,7 @@ import { RustEngineExchange, setWasmEngineLoader } from '../../exchanges/rust/ru
 import { FrameStore } from '../../store/frameStore';
 import { createCancelTelemetry, setTelemetrySink } from '../../telemetry';
 import { OrderSide, OrderType } from '../../types';
+import { diagnosticConsole } from '../../utils/diagnosticRedaction';
 import { consumerFrame } from '../cutover/consumerFrame';
 import { applyReferenceFixture } from '../cutover/referenceFixture';
 import { engineCapabilities } from '../fixtures/engineCapabilities';
@@ -25,12 +26,15 @@ type Fake = {
   /** The next placement leaves an uncertain write, held as its engine names it. */
   holdOrders?: { symbols: string; liftAfterMs: number };
   offsets: Array<number | undefined>;
+  /** Commands already sent at each export of the account's bracket links. */
+  exports: number[];
+  exportError?: string;
 };
 
 let lastModule: WasmEngineModule | undefined;
 
 const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as ExchangeName } = {}): Fake => {
-  const fake: Fake = { commands: [], applied: [], started: 0, constructed: 0, offsets: [] };
+  const fake: Fake = { commands: [], applied: [], started: 0, constructed: 0, offsets: [], exports: [] };
   const idle = () => '[]';
   const frame = () =>
     new Uint8Array(
@@ -56,6 +60,7 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
     httpChunk: idle,
     httpEnd: idle,
     httpFailed: idle,
+    httpCommandOwner: () => undefined,
     timer: idle,
     command: (json: string) => {
       const command = JSON.parse(json) as { op: string; command?: number };
@@ -94,6 +99,14 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
     },
     snapshotFrame: frame,
     takeFrame: frame,
+    exportRestartState: () => {
+      if (fake.exportError) throw new Error(fake.exportError);
+      fake.exports.push(fake.commands.length);
+      return new Uint8Array([fake.commands.length]);
+    },
+    restoreRestartState: () => 0,
+    restartLinkCount: () => 2,
+    restartLinksDropped: () => 1,
   };
   const construct = function () {
     fake.constructed += 1;
@@ -110,10 +123,11 @@ const mirrorWith = (
   fake: Fake,
   failure?: Record<string, unknown>,
   pause?: (event: { requestId: string; method: string }, exchange: RustEngineExchange) => boolean,
+  venue: ExchangeName = 'bybit',
 ) => {
   void fake;
   const exchange = new RustEngineExchange(
-    'bybit',
+    venue,
     {
       key: 'k',
       secret: 's',
@@ -175,6 +189,57 @@ describe('manual page writes never fall back to the hosted RPC', () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     setTelemetrySink({});
+  });
+
+  it('reports a failed BingX cancel with what its bracket links were restored from (TEAL-501)', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('localStorage', { length: 0, getItem: () => null, setItem: () => {}, removeItem: () => {} });
+    const captureException = vi.fn();
+    setTelemetrySink({ captureException });
+    const fake = fakeEngine({ venue: 'bingx' });
+    fake.cancelError = 'leg may still be open';
+    fake.commandError = 'placement refused';
+    ({ exchange } = mirrorWith(fake, undefined, undefined, 'bingx'));
+    await flush();
+    await expect(exchange.frameFedReady).resolves.toBe(true);
+    // Past the bounded wait for a source orders frame, which this fixture never sends.
+    await vi.advanceTimersByTimeAsync(80_000);
+    fake.exports.length = 0;
+    const sent = fake.commands.length;
+    const cancelled = await exchange.cancelOrders([]).catch((error: unknown) => error);
+    const bracketLinks = { outcome: 'none', restored: 0, held: 2, droppedOpen: 1, engineAgeSeconds: 80 };
+    expect(cancelled).toMatchObject({ message: 'leg may still be open', bracketLinks });
+    // Shared with other tabs before the command, once it is under way, and when it ends.
+    expect(fake.exports).toEqual([sent, sent + 1, sent + 1]);
+    expect(captureException).toHaveBeenCalledTimes(1);
+    expect(captureException.mock.calls[0][1].extra).toMatchObject({ bracketLinks });
+    expect(captureException.mock.calls[0][1].tags).toMatchObject({ bracket_links_restore: 'none' });
+    // Only an order cancel carries it.
+    const placed = await exchange.placeOrders([order]).catch((error: unknown) => error);
+    expect(placed).toMatchObject({ message: 'placement refused' });
+    expect(placed).not.toHaveProperty('bracketLinks');
+    vi.unstubAllGlobals();
+  });
+
+  it('logs bracket links it cannot save once per HTTP handoff, not on every save (TEAL-501)', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('localStorage', { length: 0, getItem: () => null, setItem: () => {}, removeItem: () => {} });
+    const warn = vi.spyOn(diagnosticConsole, 'warn').mockImplementation(() => {});
+    const notSaved = () => warn.mock.calls.filter(([message]) => String(message).includes('links not saved')).length;
+    const fake = fakeEngine({ venue: 'bingx' });
+    ({ exchange } = mirrorWith(fake, undefined, undefined, 'bingx'));
+    await flush();
+    await vi.advanceTimersByTimeAsync(80_000);
+    for (const handoff of [1, 2]) {
+      fake.exportError = 'HTTP group handoff cannot be interrupted';
+      await exchange.cancelOrders([]).catch(() => {});
+      await exchange.cancelOrders([]).catch(() => {});
+      expect(notSaved()).toBe(handoff);
+      fake.exportError = undefined;
+      await exchange.cancelOrders([]).catch(() => {});
+      expect(notSaved()).toBe(handoff);
+    }
+    vi.unstubAllGlobals();
   });
 
   it.each(['direct', 'worker-helper'])('retains cancel correlation across page readiness through %s', async (entry) => {
@@ -274,6 +339,112 @@ describe('manual page writes never fall back to the hosted RPC', () => {
       expect.objectContaining({ symbol: 'BTCUSDT', leverage: 5 }),
     ]);
     expect(mirror.calls).toEqual(['fetchLeverageForSymbol']);
+  });
+
+  describe('while the account data is too old', () => {
+    const market = { symbol: 'BTCUSDT', type: OrderType.Market, side: OrderSide.Buy, amount: 1 };
+    const resting = { id: 'o-1', symbol: 'BTCUSDT', type: OrderType.Limit } as never;
+    const sent = (fake: Fake) =>
+      fake.commands.map(({ op }) => op).filter((op) => /^(place|cancel|amend|setLeverage)/.test(op));
+    const mirrored = async (read: () => number | undefined) => {
+      const fake = fakeEngine();
+      exchange = mirrorWith(fake).exchange;
+      await exchange.frameFedReady;
+      exchange.setAccountDataSource(read);
+      return { fake, exchange };
+    };
+
+    it.each<[string, (account: RustEngineExchange) => Promise<unknown>]>([
+      ['a market order', (account) => account.placeOrder(market)],
+      ['a batch with one market order', (account) => account.placeOrders([order, market])],
+      ['a stop', (account) => account.placeOrder({ ...order, type: OrderType.StopLoss, triggerPrice: 2 })],
+      ['a limit with a stop attached', (account) => account.placeOrder({ ...order, stopLoss: 1 })],
+      ['a limit that closes the position', (account) => account.placeOrder({ ...order, close: true })],
+      ['a limit without a price', (account) => account.placeOrder({ ...order, price: undefined })],
+      ['an edit', (account) => account.updateOrder({ order: resting, update: { amount: 2 } } as never)],
+      ['closing every position', (account) => account.nukePositions()],
+      ['a leverage change', (account) => account.setLeverage('BTCUSDT', 5)],
+    ])('refuses %s as not sent', async (_, act) => {
+      const { fake, exchange: account } = await mirrored(() => undefined);
+      await expect(act(account)).rejects.toMatchObject({
+        outcome: 'notSent',
+        message: expect.stringContaining('may be old'),
+      });
+      expect(sent(fake)).toEqual([]);
+    });
+
+    it('still sends a cancel, and a plain limit whose price and size were given', async () => {
+      const { fake, exchange: account } = await mirrored(() => undefined);
+      await account.cancelOrders([resting]);
+      await account.cancelSymbolOrders('BTCUSDT');
+      await account.placeOrder({ ...order, reduceOnly: true, stopLoss: undefined });
+      expect(sent(fake)).toEqual(['cancelOrders', 'cancelSymbolOrders', 'placeOrders']);
+    });
+
+    it('sends what completes a write already begun, and nothing else', async () => {
+      const { fake, exchange: account } = await mirrored(() => undefined);
+      const stop = { ...order, type: OrderType.StopLoss, triggerPrice: 2, reduceOnly: true };
+      const completing = account.finishWrite(() => account.placeOrder(stop));
+      const another = expect(account.placeOrder(market)).rejects.toMatchObject({ outcome: 'notSent' });
+      await completing;
+      await another;
+      expect(sent(fake)).toEqual(['placeOrders']);
+    });
+
+    it('sets every leverage once it has begun', async () => {
+      let begun = false;
+      const { fake, exchange: account } = await mirrored(() => (begun ? undefined : 1));
+      const { loaded } = account.store;
+      vi.spyOn(account.store, 'loaded', 'get').mockReturnValue({ ...loaded, positionsComplete: true });
+      vi.spyOn(account, 'fetchPositions').mockImplementation(async () => {
+        begun = true;
+        return [{ symbol: 'BTCUSDT' }, { symbol: 'ETHUSDT' }] as never;
+      });
+      await account.setAllLeverage(5);
+      expect(sent(fake)).toEqual(['setLeverage', 'setLeverage']);
+    });
+
+    it('sends everything while the data is current', async () => {
+      const { fake, exchange: account } = await mirrored(() => 1);
+      await account.placeOrder(market);
+      expect(sent(fake)).toEqual(['placeOrders']);
+    });
+
+    it('refuses a market order that waited across a gap, even on fresh data', async () => {
+      let data: number | undefined = 1;
+      const { fake, exchange: account } = await mirrored(() => data);
+      // Until its first snapshot, a cancel or an edit waits for the page's orders, and any order for its markets.
+      const placed = account.placeOrder(market);
+      data = 2;
+      await expect(placed).rejects.toMatchObject({ outcome: 'notSent' });
+      expect(sent(fake)).toEqual([]);
+    });
+  });
+
+  it('has the engine host ask about the account data before each send, and not of an answer', async () => {
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    let data = 1;
+    exchange.setAccountDataSource(() => data);
+    const { host } = exchange as unknown as { host: { command: (...args: unknown[]) => Promise<unknown> } };
+    const command = vi.spyOn(host, 'command').mockResolvedValue(['placed-1']);
+    const resting = { id: 'o-1', symbol: 'BTCUSDT', type: OrderType.Limit } as never;
+    await exchange.placeOrder({ ...order, type: OrderType.Market });
+    await exchange.updateOrder({ order: resting, update: { amount: 2 } } as never);
+    await exchange.placeOrder(order);
+    await exchange.cancelOrders([resting]);
+    const [market, edit, limit, cancel] = command.mock.calls
+      .filter(([sent]) => /^(place|amend|cancel)/.test((sent as { op: string }).op))
+      .map(([, options]) => options as { assertCurrent?(): void; beforeSend?(): void });
+    // `assertCurrent` is asked of answers too: old data must never cost one.
+    for (const options of [market, edit, limit, cancel]) expect(options.assertCurrent).toBeUndefined();
+    expect([limit.beforeSend, cancel.beforeSend]).toEqual([undefined, undefined]);
+    market.beforeSend!();
+    edit.beforeSend!();
+    data = 2;
+    expect(() => market.beforeSend!()).toThrow('may be old');
+    expect(() => edit.beforeSend!()).toThrow('may be old');
   });
 
   it('times out locally and never sends after late readiness', async () => {

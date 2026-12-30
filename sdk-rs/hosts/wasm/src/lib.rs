@@ -145,6 +145,15 @@ trait AnyEngine {
         _: safe_cex_engine::VenueError,
     ) {
     }
+    fn released_write_not_sent(
+        &mut self,
+        _: f64,
+        _: RequestId,
+        _: safe_cex_engine::request_context::Error,
+        _: safe_cex_engine::VenueError,
+    ) -> bool {
+        false
+    }
     #[cfg(feature = "http-mutation-barriers")]
     fn http_group_pending(&self, _: &safe_cex_engine::request_context::GroupPermit) -> bool {
         false
@@ -188,13 +197,35 @@ trait AnyEngine {
     fn handle(&mut self, now: f64, event: Event<'_>);
     /// The data source's clock offset for a frame-fed engine.
     fn set_source_clock_offset(&mut self, _offset_ms: Option<f64>) {}
+    /// `Engine::held_orders`: what a frame-fed engine's uncertain writes still hold.
+    fn held_orders(&self) -> Option<String> {
+        None
+    }
+    /// `Engine::unanswered_orders`: what the engine replacing this one must hold.
+    fn unanswered_orders(&self) -> Option<String> {
+        None
+    }
+    /// `Engine::hold_orders`: `""` is the account.
+    fn hold_orders(&mut self, _now: f64, _symbol: &str, _lands_by: f64, _ends_at: f64) {}
     /// `Engine::export_restart_state`: venue state kept across a restart.
     fn export_restart_state(&mut self, _scope: &str) -> Option<Vec<u8>> {
         None
     }
     /// `Engine::restore_restart_state`, for the same account scope only.
-    fn restore_restart_state(&mut self, _scope: &str, _record: &[u8]) -> bool {
-        false
+    fn restore_restart_state(
+        &mut self,
+        _scope: &str,
+        _record: &[u8],
+    ) -> Result<(), safe_cex_engine::restart_state::Refusal> {
+        Err(safe_cex_engine::restart_state::Refusal::Malformed)
+    }
+    /// `Engine::restart_link_count`, for diagnostics.
+    fn restart_link_count(&self) -> Option<u32> {
+        None
+    }
+    /// `Engine::restart_links_dropped`, for diagnostics.
+    fn restart_links_dropped(&self) -> Option<u32> {
+        None
     }
     /// A data source's frame into a frame-fed engine (`Engine::apply_frame`).
     fn apply_frame(&mut self, _now: f64, _frame: &[u8], _snapshot: bool) -> Result<(), String> {
@@ -336,6 +367,15 @@ impl<V: Venue> AnyEngine for Engine<V> {
     ) {
         Engine::http_preparation_failed(self, now, token, reason, error);
     }
+    fn released_write_not_sent(
+        &mut self,
+        now: f64,
+        request: RequestId,
+        reason: safe_cex_engine::request_context::Error,
+        error: safe_cex_engine::VenueError,
+    ) -> bool {
+        Engine::released_write_not_sent(self, now, request, reason, error)
+    }
     #[cfg(feature = "http-mutation-barriers")]
     fn http_group_pending(&self, permit: &safe_cex_engine::request_context::GroupPermit) -> bool {
         Engine::http_group_pending(self, permit)
@@ -395,11 +435,30 @@ impl<V: Venue> AnyEngine for Engine<V> {
     fn set_source_clock_offset(&mut self, offset_ms: Option<f64>) {
         Engine::set_source_clock_offset(self, offset_ms);
     }
+    fn held_orders(&self) -> Option<String> {
+        Engine::held_orders(self)
+    }
+    fn unanswered_orders(&self) -> Option<String> {
+        Engine::unanswered_orders(self)
+    }
+    fn hold_orders(&mut self, now: f64, symbol: &str, lands_by: f64, ends_at: f64) {
+        Engine::hold_orders(self, now, symbol, lands_by, ends_at);
+    }
     fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
         Engine::export_restart_state(self, scope)
     }
-    fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
+    fn restore_restart_state(
+        &mut self,
+        scope: &str,
+        record: &[u8],
+    ) -> Result<(), safe_cex_engine::restart_state::Refusal> {
         Engine::restore_restart_state(self, scope, record)
+    }
+    fn restart_link_count(&self) -> Option<u32> {
+        Engine::restart_link_count(self)
+    }
+    fn restart_links_dropped(&self) -> Option<u32> {
+        Engine::restart_links_dropped(self)
     }
     fn handle(&mut self, now: f64, event: Event<'_>) {
         Engine::handle(self, now, event);
@@ -869,8 +928,12 @@ fn host_resource_id(value: f64) -> Result<u64, js_sys::Error> {
 }
 
 fn construction_error(detail: safe_cex_engine::VenueError) -> js_sys::Error {
-    let error = js_sys::Error::new(&detail.message);
-    if let Ok(json) = serde_json::to_string(&detail) {
+    detailed_error(&detail.message, &detail)
+}
+
+fn detailed_error(message: &str, detail: &impl serde::Serialize) -> js_sys::Error {
+    let error = js_sys::Error::new(message);
+    if let Ok(json) = serde_json::to_string(detail) {
         let _ = js_sys::Reflect::set(error.as_ref(), &"venueError".into(), &json.into());
     }
     error
@@ -936,7 +999,9 @@ pub struct WasmEngine {
     #[cfg(feature = "hosted-signing")]
     hosted_identity: Option<(String, safe_cex_engine::signing::Identities)>,
     #[cfg(feature = "hosted-join-proof")]
-    join_proof_identity: Option<safe_cex_venues::hosted_join_proof::Account>,
+    join_proof_identity: Option<
+        Result<safe_cex_venues::hosted_join_proof::Account, safe_cex_engine::signing::SignError>,
+    >,
     #[cfg(any(feature = "hosted-signing", feature = "hosted-join-proof"))]
     hosted_captures: safe_cex_engine::signing_capture::Capture<HostedCapture>,
     #[cfg(feature = "hosted-wallet")]
@@ -952,6 +1017,11 @@ pub struct WasmEngine {
 #[cfg(any(feature = "hosted-signing", feature = "hosted-join-proof"))]
 fn hosted_error(error: safe_cex_engine::signing::SignError) -> js_sys::Error {
     construction_error(error.venue_error())
+}
+
+#[cfg(feature = "hosted-join-proof")]
+fn join_refusal(refusal: safe_cex_venues::hosted_join_proof::Refusal) -> js_sys::Error {
+    detailed_error(&refusal.message, &refusal)
 }
 
 #[cfg(any(feature = "hosted-signing", feature = "hosted-join-proof"))]
@@ -1061,7 +1131,13 @@ impl WasmEngine {
         let account = self
             .join_proof_identity
             .as_ref()
-            .ok_or_else(|| hosted_error(SignError::Unsupported))?;
+            .ok_or_else(|| hosted_error(SignError::Unsupported))?
+            .as_ref()
+            .map_err(|error| {
+                join_refusal(safe_cex_venues::hosted_join_proof::Refusal::of_capture(
+                    *error,
+                ))
+            })?;
         let (protocol_now, revision) = self.inner.signing_clock(now);
         if !protocol_now.is_finite() || !(0. ..=9_007_199_254_740_991.).contains(&protocol_now) {
             return Err(hosted_error(SignError::InvalidRequest));
@@ -1073,7 +1149,7 @@ impl WasmEngine {
         }
         let (work, pending) = account
             .prepare(raw, protocol_now.floor() as u64, &entropy)
-            .map_err(hosted_error)?;
+            .map_err(join_refusal)?;
         let remaining = work
             .receipt
             .expiry_ms
@@ -1244,14 +1320,11 @@ impl WasmEngine {
         })
         .flatten();
         #[cfg(feature = "hosted-join-proof")]
-        let join_proof_identity = if dispatch_signing {
-            options.signing.as_ref().and_then(|identities| {
-                safe_cex_venues::hosted_join_proof::Account::capture(venue, identities, &options)
-                    .ok()
-            })
-        } else {
-            None
-        };
+        let join_proof_identity = dispatch_signing.then(|| {
+            let none = safe_cex_engine::signing::Identities::default();
+            let identities = options.signing.as_ref().unwrap_or(&none);
+            safe_cex_venues::hosted_join_proof::Account::capture(venue, identities, &options)
+        });
         #[cfg(feature = "hosted-wallet")]
         let hosted_wallet = (dispatch_signing && safe_cex_venues::hosted_wallet::admitted(venue))
             .then(|| {
@@ -1519,6 +1592,29 @@ impl WasmEngine {
         self.inner.set_source_clock_offset(offset_ms);
     }
 
+    /// The symbols a frame-fed engine still holds for an uncertain write,
+    /// comma-joined (`""`: the account), or `undefined` when it holds none.
+    #[wasm_bindgen(js_name = heldOrders)]
+    pub fn held_orders(&self) -> Option<String> {
+        self.inner.held_orders()
+    }
+
+    /// Symbols the engine replacing this frame-fed one must hold, named as `heldOrders`
+    /// names them: every order in flight or without an answer.
+    #[wasm_bindgen(js_name = unansweredOrders)]
+    pub fn unanswered_orders(&self) -> Option<String> {
+        self.inner.unanswered_orders()
+    }
+
+    /// Hold one symbol an earlier engine's `unansweredOrders` named (`""`: the account) until
+    /// the data source sends orders from a read made after this call and after `landsBy`, or
+    /// until `endsAt`. All three on the host clock.
+    #[wasm_bindgen(js_name = holdOrders)]
+    pub fn hold_orders(&mut self, symbol: &str, lands_by: f64, ends_at: f64, now: f64) -> String {
+        self.inner.hold_orders(now, symbol, lands_by, ends_at);
+        self.flush()
+    }
+
     /// Venue state the host keeps for `scope` (its account) across an engine
     /// restart, or `undefined` when the venue keeps none. Contains no keys.
     #[wasm_bindgen(js_name = exportRestartState)]
@@ -1526,11 +1622,26 @@ impl WasmEngine {
         self.inner.export_restart_state(scope)
     }
 
-    /// Restore a record exported for the same `scope` by an earlier engine;
-    /// `false`, applying nothing, for any other scope or an unreadable record.
+    /// Restore a record exported for the same `scope` by an earlier engine: 0
+    /// once applied, else the negated `restart_state::Refusal`, applying nothing.
     #[wasm_bindgen(js_name = restoreRestartState)]
-    pub fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
-        self.inner.restore_restart_state(scope, record)
+    pub fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> i32 {
+        match self.inner.restore_restart_state(scope, record) {
+            Ok(()) => 0,
+            Err(refusal) => -(refusal as i32),
+        }
+    }
+
+    /// How many restart links the engine holds now; `undefined` when it keeps none.
+    #[wasm_bindgen(js_name = restartLinkCount)]
+    pub fn restart_link_count(&self) -> Option<u32> {
+        self.inner.restart_link_count()
+    }
+
+    /// How many brackets were dropped for room without being known closed.
+    #[wasm_bindgen(js_name = restartLinksDropped)]
+    pub fn restart_links_dropped(&self) -> Option<u32> {
+        self.inner.restart_links_dropped()
     }
 
     #[wasm_bindgen(js_name = applyFrame)]
@@ -1758,6 +1869,27 @@ impl WasmEngine {
         Ok(self.flush())
     }
 
+    /// Tealstreet's proxy refused our login before forwarding: a write is `notSent`, and
+    /// anything else fails with `error` as `httpFailed` would.
+    #[wasm_bindgen(js_name = httpProxyRefused)]
+    pub fn http_proxy_refused(
+        &mut self,
+        request: f64,
+        error: &str,
+        now: f64,
+    ) -> Result<String, js_sys::Error> {
+        let request = RequestId(host_resource_id(request)?);
+        if !self.inner.released_write_not_sent(
+            now,
+            request,
+            safe_cex_engine::request_context::Error::State,
+            safe_cex_engine::VenueError::proxy_authorization(),
+        ) {
+            self.inner.handle(now, Event::HttpFailed { request, error });
+        }
+        Ok(self.flush())
+    }
+
     pub fn timer(&mut self, timer: f64, now: f64) -> Result<String, js_sys::Error> {
         let timer = host_resource_id(timer)?;
         let timer = TimerId(timer);
@@ -1891,6 +2023,12 @@ impl WasmEngine {
 
 #[cfg(feature = "algos")]
 mod algos;
+
+#[cfg(feature = "enforced-risk")]
+mod enforced_risk;
+
+#[cfg(feature = "spike-triggers")]
+mod spike_triggers;
 
 #[cfg(feature = "algos")]
 impl WasmEngine {
@@ -2670,6 +2808,7 @@ mod tests {
                         "bingx",
                         "bitunix",
                         "blofin",
+                        "coinbase",
                         "cryptocom",
                         "hyperliquid",
                         "kraken",
@@ -2832,7 +2971,8 @@ mod tests {
                     "binance" | "hyperliquid" | "paradex" => {
                         safe_cex_engine::PositionHistory::FillsSymbol
                     }
-                    "bybit" | "bybitdemo" | "hyrotrader" => safe_cex_engine::PositionHistory::Bybit,
+                    "bybit" => safe_cex_engine::PositionHistory::BybitLifecycles,
+                    "bybitdemo" | "hyrotrader" => safe_cex_engine::PositionHistory::Bybit,
                     "okx" | "okxeu" | "okxdemo" | "okxeudemo" => {
                         safe_cex_engine::PositionHistory::Okx
                     }
@@ -2939,7 +3079,10 @@ mod tests {
                     ],
                     venue,
                 ) || any(&OKX, venue),
-                refuses_resting_entry_legs: venue == "paradex",
+                refuses_resting_entry_legs: any(&["paradex", "binancespot", "krakenspot"], venue),
+                attached_stop_starts_when_whole: venue == "hyperliquid",
+                linked_sell_exits: any(&["okxspot", "okxdemospot"], venue),
+                links_resting_exits: any(&["okxspot", "okxdemospot"], venue),
                 reduce_only_market: any(
                     &[
                         "bingx",
@@ -3380,6 +3523,8 @@ mod tests {
             r#"{"op":"setTickerSymbols","symbols":["BTCUSDT"]}"#,
             r#"{"op":"setTickerInterest","symbols":["BTCUSDT"]}"#,
             r#"{"op":"setTickerInterest","symbols":null}"#,
+            r#"{"op":"setBuilderFee","bps":2.5}"#,
+            r#"{"op":"setBuilderFee","bps":null}"#,
             r#"{"op":"setPollScale","scale":4}"#,
             r#"{"op":"setPollScale","scale":null}"#,
             r#"{"op":"publicFeedUpdate","tickers":[]}"#,
