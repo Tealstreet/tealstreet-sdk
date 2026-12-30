@@ -263,6 +263,127 @@ fn no_exchange_is_sent_an_order_of_which_nothing_is_left() {
     assert!(built > 0);
 }
 
+struct Sized<'a>(&'a str);
+impl Visit for Sized<'_> {
+    type Output = usize;
+    fn visit<V: Venue + 'static>(self, engine: Engine<V>) -> usize {
+        let (name, venue) = (self.0, engine.venue());
+        let rules = safe_cex_engine::order_size::Rules {
+            minimum: |market: &Market, kind: OrderType| venue.order_minimum(market, kind),
+            units_known: venue.rounds_openings_down(),
+            quantity_units: venue.capabilities().quantity_units as u32,
+            venue: Some(name),
+        };
+        let mut checked = 0;
+        for contract in [None, Some(0.0001), Some(0.01), Some(1.0), Some(100.0)] {
+            for inverse in [false, true] {
+                for amount in [0.0001, 0.01, 0.1, 1.0, 10.0] {
+                    let published = match contract {
+                        Some(size) if name == "mexc" => amount * size,
+                        _ => amount,
+                    };
+                    let mut store = Store::default();
+                    let mut listed = market(contract, inverse, published);
+                    // Some exchanges list the minimum in coins: keep it below every size here.
+                    listed.limits.amount.min = 1e-12;
+                    store.set_markets(vec![listed]);
+                    for kind in ["limit", "market"] {
+                        let listed = store.market("BTCUSDT").unwrap();
+                        let step = venue
+                            .order_minimum(listed, order(kind, 1.0, false).kind)
+                            .step;
+                        for lots in [1000.0, 1000.5, 2999.999, 17000.25] {
+                            // What a form does today: the coins or dollars, over the contract size.
+                            let value = lots * step * contract.unwrap_or(1.0);
+                            let of = format!("{name} {kind} {contract:?} {inverse} {value}");
+                            let mut old = [order(kind, value / contract.unwrap_or(1.0), false)];
+                            round_openings_down(&store, &mut old, |market, kind| {
+                                venue.order_minimum(market, kind)
+                            });
+                            let unit = if inverse { "quote" } else { "base" };
+                            let json = serde_json::json!({
+                                "symbol": "BTCUSDT", "type": kind, "side": "buy", "price": 100,
+                                "size": {"unit": unit, "value": value},
+                            });
+                            let sized = serde_json::from_value(json).unwrap();
+                            let (new, told) = rules.resolve(&store, vec![sized]).expect(&of);
+                            let gap = (new[0].amount - old[0].amount).abs();
+                            assert!(gap <= old[0].amount * 1e-12, "{of}: {new:?} {old:?}");
+                            let mut again = [new[0].clone()];
+                            assert!(
+                                round_openings_down(&store, &mut again, |market, kind| {
+                                    venue.order_minimum(market, kind)
+                                })
+                                .is_empty(),
+                                "{of}: the size is final"
+                            );
+                            assert!(told[0].sent <= value * (1.0 + 1e-12), "{of}: {told:?}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        checked
+    }
+}
+
+/// The new input and the old one give the same order, so the same request, on every exchange.
+#[test]
+fn a_size_in_coins_or_dollars_is_the_amount_a_form_works_out_today() {
+    for name in VENUES.iter().copied().filter(|name| supported(name)) {
+        let entropy = safe_cex_engine::test_support::seeded_entropy(1400);
+        let checked = build(name, public(name), Some(entropy), Sized(name))
+            .unwrap_or_else(|error| panic!("{name}: {}", error.message));
+        assert_eq!(checked, 400, "{name}");
+    }
+}
+
+/// Every exchange reads the new input through its engine, and refuses it unsent.
+#[test]
+fn a_sized_order_or_amend_of_which_nothing_is_left_is_refused_everywhere() {
+    struct Tiny<'a>(&'a str);
+    impl Visit for Tiny<'_> {
+        type Output = ();
+        fn visit<V: Venue + 'static>(self, mut engine: Engine<V>) {
+            let name = self.0;
+            let mut listed = market(Some(1.0), false, 0.01);
+            listed.is_inverse = Some(false);
+            engine.store_mut().set_markets(vec![listed]);
+            let _ = engine.drain_actions().count();
+            let size = r#""size":{"unit":"base","value":1e-9}"#;
+            for json in [
+                format!(
+                    r#"{{"op":"placeOrders","command":1,"orders":[{{"symbol":"BTCUSDT","type":"stop_market","side":"sell","price":90,{size}}}]}}"#
+                ),
+                format!(
+                    r#"{{"op":"amendOrderSize","command":2,"id":"1","symbol":"BTCUSDT",{size}}}"#
+                ),
+            ] {
+                let command = safe_cex_engine::command::decode_command(&json).unwrap();
+                let reason = refused_unsent(&mut engine, command, name);
+                let known = engine.venue().rounds_openings_down();
+                let wanted = if known {
+                    "Order size "
+                } else {
+                    "Orders sized in coins"
+                };
+                assert!(reason.starts_with(wanted), "{name}: {reason}");
+            }
+        }
+    }
+    for name in VENUES
+        .iter()
+        .copied()
+        .chain(["bitrue"])
+        .filter(|name| supported(name))
+    {
+        let entropy = safe_cex_engine::test_support::seeded_entropy(1400);
+        build(name, public(name), Some(entropy), Tiny(name))
+            .unwrap_or_else(|error| panic!("{name}: {}", error.message));
+    }
+}
+
 /// Its step is in coins while its orders go out in contracts (TEAL-1113).
 #[test]
 #[cfg(feature = "bitrue")]

@@ -86,6 +86,8 @@ order. Orders that only reduce keep their size. An adapter states its step in th
 [`sdk-rs/README.md`](sdk-rs/README.md#opening-orders-are-never-larger-than-entered-teal-1400).
 A size that rounds to 0 refuses the whole command `NotSent`, whatever its flags. Only a typed 0 on a stop, take
 profit or trailing stop (on MEXC also on a plain `close` order) means the whole position; never send a 0 that came from rounding.
+An order may carry `size` in coins or dollars instead of `amount`, never both, and an edit of it is the command
+`amendOrderSize`. Rule: [`sdk-rs/README.md`](sdk-rs/README.md#orders-sized-in-coins-or-dollars-teal-1400).
 
 The capability `refusesRestingEntryLegs` (TEAL-1181, extension word bit 1) says the venue cannot tie
 a stop-loss or take-profit to a limit that may rest. The engine refuses such an order whole, `NotSent`,

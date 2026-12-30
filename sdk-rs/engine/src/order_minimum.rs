@@ -133,16 +133,20 @@ impl OrderMinimums {
     }
 }
 
-fn per_contract(market: &Market, value: f64) -> f64 {
-    let contract = market
+/// What one unit of an order amount is worth: base, or quote on an inverse market.
+pub(crate) fn contract_size(market: &Market) -> f64 {
+    market
         .contract_size
         .filter(|size| size.is_finite() && *size > 0.0)
-        .unwrap_or(1.0);
-    crate::num::significant15(value / contract)
+        .unwrap_or(1.0)
+}
+
+pub(crate) fn per_contract(market: &Market, value: f64) -> f64 {
+    crate::num::significant15(value / contract_size(market))
 }
 
 /// Rounded sizes this close to the minimum (relative) count as meeting it.
-const TOLERANCE: f64 = 1e-9;
+pub(crate) const TOLERANCE: f64 = 1e-9;
 
 /// Why `amount` of `market` must not be sent, if it must not. `closing` orders can
 /// only reduce a position: they are held to one amount step but not to the
@@ -223,7 +227,7 @@ fn rounds_to_nothing(amount: f64, step: f64, closing: bool) -> bool {
 }
 
 /// Kinds a venue reads as covering the whole position when their size is 0.
-fn protective(kind: OrderType) -> bool {
+pub(crate) fn protective(kind: OrderType) -> bool {
     matches!(
         kind,
         OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
@@ -231,7 +235,7 @@ fn protective(kind: OrderType) -> bool {
 }
 
 /// An order that can only reduce: reduce-only, close, or a protective stop.
-fn closing(order: &PlaceOrderOpts) -> bool {
+pub(crate) fn closing(order: &PlaceOrderOpts) -> bool {
     order.reduce_only == Some(true) || order.close == Some(true) || protective(order.kind)
 }
 

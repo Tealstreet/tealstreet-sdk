@@ -9,7 +9,8 @@ use crate::builder_fee::BuilderFee;
 use crate::model::CancelOrderRef;
 #[cfg(feature = "command-asterdex")]
 use crate::model::StpMode;
-use crate::model::{Interval, PlaceOrderOpts, PositionSide};
+use crate::model::{Interval, PositionSide};
+use crate::order_size::{OrderSize, SizedOrder};
 #[cfg(feature = "command-ticker-interest")]
 use crate::ticker_interest::TickerInterest;
 use crate::{Command, Query, SubscriptionTopic};
@@ -71,7 +72,7 @@ enum CommandIn {
     },
     PlaceOrders {
         command: u32,
-        orders: Vec<PlaceOrderOpts>,
+        orders: Vec<SizedOrder>,
     },
     CancelOrders {
         command: u32,
@@ -92,6 +93,13 @@ enum CommandIn {
         id: String,
         price: Option<f64>,
         amount: Option<f64>,
+    },
+    AmendOrderSize {
+        command: u32,
+        id: String,
+        symbol: String,
+        size: OrderSize,
+        price: Option<f64>,
     },
     #[cfg(feature = "command-kucoinspot")]
     AmendOrderWithSymbol {
@@ -271,6 +279,7 @@ enum Op {
     #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
     CancelOrdersWithSymbols,
     AmendOrder,
+    AmendOrderSize,
     #[cfg(feature = "command-kucoinspot")]
     AmendOrderWithSymbol,
     CancelSymbolOrders,
@@ -402,7 +411,7 @@ struct RepairSubscriptionIn {
 #[serde(expecting = "struct variant CommandIn::PlaceOrders with 2 elements")]
 struct PlaceOrdersIn {
     command: u32,
-    orders: Vec<PlaceOrderOpts>,
+    orders: Vec<SizedOrder>,
 }
 
 #[derive(Deserialize)]
@@ -439,6 +448,24 @@ struct AmendOrderIn {
     price: Option<f64>,
     #[serde(default)]
     amount: Option<f64>,
+}
+
+/// A command of its own: `amendOrder` ignores a field it does not know, so an older engine
+/// would change the price and leave the size as it was.
+#[derive(Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "struct variant CommandIn::AmendOrderSize with 5 elements"
+)]
+struct AmendOrderSizeIn {
+    #[serde(rename = "op")]
+    _op: serde::de::IgnoredAny,
+    command: u32,
+    id: String,
+    symbol: String,
+    size: OrderSize,
+    #[serde(default)]
+    price: Option<f64>,
 }
 
 #[cfg(feature = "command-kucoinspot")]
@@ -831,6 +858,23 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
                 amount,
             }
         }
+        Op::AmendOrderSize => {
+            let AmendOrderSizeIn {
+                command,
+                id,
+                symbol,
+                size,
+                price,
+                ..
+            } = payload(json)?;
+            CommandIn::AmendOrderSize {
+                command,
+                id,
+                symbol,
+                size,
+                price,
+            }
+        }
         #[cfg(feature = "command-kucoinspot")]
         Op::AmendOrderWithSymbol => {
             let AmendOrderWithSymbolIn {
@@ -1154,7 +1198,28 @@ impl From<CommandIn> for Command {
                 Self::UnsubscribeCandles { symbol, interval }
             }
             CommandIn::RepairSubscription { topic } => Self::RepairSubscription(topic),
-            CommandIn::PlaceOrders { command, orders } => Self::PlaceOrders { command, orders },
+            CommandIn::PlaceOrders { command, orders }
+                if orders.iter().any(|order| order.size.is_some()) =>
+            {
+                Self::PlaceSizedOrders { command, orders }
+            }
+            CommandIn::PlaceOrders { command, orders } => Self::PlaceOrders {
+                command,
+                orders: orders.into_iter().map(|order| order.order).collect(),
+            },
+            CommandIn::AmendOrderSize {
+                command,
+                id,
+                symbol,
+                size,
+                price,
+            } => Self::AmendOrderSize {
+                command,
+                id,
+                symbol,
+                size,
+                price,
+            },
             CommandIn::CancelOrders {
                 command,
                 ids,

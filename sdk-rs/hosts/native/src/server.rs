@@ -2269,6 +2269,24 @@ impl<V: Venue, T: Transport> Account<V, T> {
             }
             _ => {}
         }
+        // Audits, fences and own-placement records read plain orders only, so a server takes no
+        // sized one until they do (TEAL-1400).
+        if let Command::PlaceSizedOrders { command, .. } | Command::AmendOrderSize { command, .. } =
+            command
+        {
+            let error =
+                VenueError::new("Orders sized in coins or dollars aren't supported here yet.")
+                    .kind(safe_cex_engine::ErrorKind::Unsupported)
+                    .outcome(safe_cex_engine::Outcome::NotSent);
+            let text = encode_notice(ServerNotice::Done {
+                command,
+                result: None,
+                error: Some(error.legacy_text().into()),
+                detail: Some(&error),
+            });
+            self.send(client, Outgoing::Text(self.bounded_done(command, text)));
+            return;
+        }
         let id = command_id(&mut command).expect("all non-subscription commands have an ID");
         let original = *id;
         let owned = self
@@ -2566,6 +2584,8 @@ fn command_id(command: &mut Command) -> Option<&mut u32> {
         | Command::FetchOptionChains { command }
         | Command::FetchAccountGreeks { command, .. }
         | Command::PlaceOrders { command, .. }
+        | Command::PlaceSizedOrders { command, .. }
+        | Command::AmendOrderSize { command, .. }
         | Command::CancelOrders { command, .. }
         | Command::CancelOrdersWithoutStop { command, .. }
         | Command::CancelOrdersWithSymbols { command, .. }
@@ -4569,6 +4589,28 @@ mod tests {
             None,
         );
         assert_eq!(actor.host.engine.venue().0.borrow().len(), 1);
+    }
+
+    /// TEAL-1400: its records read plain orders only, so a sized one must not slip past them.
+    #[test]
+    fn a_sized_order_or_amend_is_refused_unsent() {
+        let mut actor = stub_account(8192);
+        let (mut outgoing, _) = peer(&mut actor, 1);
+        for json in [
+            r#"{"op":"placeOrders","command":40,"orders":[{"symbol":"BTC-USD","type":"limit","side":"buy","price":2,"size":{"unit":"base","value":1}}]}"#,
+            r#"{"op":"amendOrderSize","command":40,"id":"1","symbol":"BTC-USD","size":{"unit":"base","value":1}}"#,
+        ] {
+            let command = safe_cex_engine::command::decode_command(json).unwrap();
+            actor.command_guarded(1, command, None, None);
+            let Outgoing::Text(text) = outgoing.try_recv().unwrap() else {
+                panic!("expected a refusal");
+            };
+            let notice: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(notice["command"], 40);
+            assert_eq!(notice["detail"]["outcome"], "notSent");
+        }
+        assert!(actor.host.engine.venue().0.borrow().is_empty());
+        assert!(actor.pending.is_empty());
     }
 
     /// TEAL-992: a list stale for one symbol is a view for the others; a list stale for the account is not.

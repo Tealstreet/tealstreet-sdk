@@ -929,6 +929,21 @@ pub enum Command {
         command: CommandId,
         orders: Vec<PlaceOrderOpts>,
     },
+    /// Orders of which at least one has a size in coins or dollars. The engine turns it into
+    /// `PlaceOrders` before anything else reads it (TEAL-1400).
+    PlaceSizedOrders {
+        command: CommandId,
+        orders: Vec<crate::order_size::SizedOrder>,
+    },
+    /// A resting order's new total size, fills included, and optionally its price. The engine
+    /// turns it into the venue's own amend the same way.
+    AmendOrderSize {
+        command: CommandId,
+        id: String,
+        symbol: String,
+        size: crate::order_size::OrderSize,
+        price: Option<f64>,
+    },
     CancelOrders {
         command: CommandId,
         ids: Vec<String>,
@@ -1039,7 +1054,7 @@ impl Command {
     pub(crate) fn write_intent(&self) -> crate::classify::Intent {
         use crate::classify::Intent;
         match self {
-            Self::PlaceOrders { .. } => Intent::Place,
+            Self::PlaceOrders { .. } | Self::PlaceSizedOrders { .. } => Intent::Place,
             Self::CancelOrders { .. }
             | Self::CancelOrdersWithoutStop { .. }
             | Self::CancelOrdersWithSymbols { .. }
@@ -1049,7 +1064,9 @@ impl Command {
                 action: VenueAction::CancelAccountOrders,
                 ..
             } => Intent::Cancel,
-            Self::AmendOrder { .. } | Self::AmendOrderWithSymbol { .. } => Intent::Amend,
+            Self::AmendOrder { .. }
+            | Self::AmendOrderSize { .. }
+            | Self::AmendOrderWithSymbol { .. } => Intent::Amend,
             Self::SetLeverage { .. }
             | Self::SetMarginType { .. }
             | Self::SetPositionMode { .. }
@@ -1085,6 +1102,8 @@ impl Command {
     pub fn completion_id(&self) -> Option<CommandId> {
         match self {
             Self::PlaceOrders { command, .. }
+            | Self::PlaceSizedOrders { command, .. }
+            | Self::AmendOrderSize { command, .. }
             | Self::AmendOrderWithSymbol { command, .. }
             | Self::AmendOrder { command, .. }
             | Self::CancelOrders { command, .. }
@@ -7904,6 +7923,29 @@ impl<V: Venue> Engine<V> {
         );
     }
 
+    #[inline(never)]
+    fn tell_sent_size(&mut self, command: CommandId, size: crate::order_size::SentSize) {
+        let mut fields: Vec<(&'static str, Value)> = vec![
+            ("command", command.into()),
+            ("index", (size.index as u32).into()),
+            ("symbol", size.symbol.into()),
+            ("unit", size.unit.into()),
+            ("sent", size.sent.into()),
+        ];
+        fields.extend(size.entered.map(|entered| ("entered", entered.into())));
+        push_event(
+            &mut self.io.core.actions,
+            &mut self.io.core.health,
+            self.io.core.min_level,
+            LogEvent {
+                level: Level::Info,
+                code: log_code::ORDER_SIZE_SENT,
+                message: "Order size in coins or dollars, as sent".into(),
+                fields,
+            },
+        );
+    }
+
     /// Ends the long placements a cancel-all covers and names those it must wait for.
     #[inline(never)]
     fn stop_covered_ladders(&mut self, now: f64, command: &Command) -> Option<Vec<CommandId>> {
@@ -7991,6 +8033,14 @@ impl<V: Venue> Engine<V> {
         {
             self.duplicate_command();
             return;
+        }
+        if let Event::Command(command) = &mut event
+            && let Some(Ok((plain, told))) = sized_command(&self.venue, &self.store, command)
+        {
+            for size in told {
+                self.tell_sent_size(command.completion_id().unwrap_or_default(), size);
+            }
+            *command = plain;
         }
         if self.venue.cancel_needs_stored_order() && !self.releasing {
             if let Event::Command(Command::PlaceOrders { command, .. }) = &event {
@@ -8508,6 +8558,14 @@ impl<V: Venue> Engine<V> {
                         self.venue.judges_protective_amend(store, order)
                     });
                 cx.refuse_before_entry(command, crate::protective_amend::refused(reason));
+            }
+            // One that can be sent is a plain command by now.
+            Event::Command(
+                command @ (Command::PlaceSizedOrders { .. } | Command::AmendOrderSize { .. }),
+            ) => {
+                if let Some(Err(error)) = sized_command(&self.venue, cx.store, &command) {
+                    cx.refuse_before_entry(command.completion_id().unwrap_or_default(), error);
+                }
             }
             Event::Command(command) => {
                 let command = if let Command::CancelVisibleOrder { command, order } = command {
@@ -11063,6 +11121,66 @@ fn auth_kind(kind: &str) -> Option<ErrorKind> {
     .find(|auth| auth.as_str() == kind)
 }
 
+/// The plain command a sized one becomes, with what each size goes out as; `None` for any
+/// other command.
+fn sized_command<V: Venue>(
+    venue: &V,
+    store: &Store,
+    command: &Command,
+) -> Option<Result<(Command, Vec<crate::order_size::SentSize>), VenueError>> {
+    if !matches!(
+        command,
+        Command::PlaceSizedOrders { .. } | Command::AmendOrderSize { .. }
+    ) {
+        return None;
+    }
+    let capabilities = venue.capabilities();
+    let rules = crate::order_size::Rules {
+        minimum: |market: &crate::model::Market, kind| venue.order_minimum(market, kind),
+        units_known: venue.rounds_openings_down(),
+        quantity_units: capabilities.quantity_units as u32,
+        venue: venue.display_name(),
+    };
+    Some(match command {
+        Command::PlaceSizedOrders { command, orders } => {
+            rules.resolve(store, orders.clone()).map(|(orders, told)| {
+                let command = *command;
+                (Command::PlaceOrders { command, orders }, told)
+            })
+        }
+        Command::AmendOrderSize {
+            command,
+            id,
+            symbol,
+            size,
+            price,
+        } => rules
+            .resolve_amend(store, id, symbol, *size)
+            .map(|(amount, told)| {
+                let (command, id, price, amount) = (*command, id.clone(), *price, Some(amount));
+                let plain = if capabilities.amend_with_symbol {
+                    let symbol = symbol.clone();
+                    Command::AmendOrderWithSymbol {
+                        command,
+                        id,
+                        symbol,
+                        price,
+                        amount,
+                    }
+                } else {
+                    Command::AmendOrder {
+                        command,
+                        id,
+                        price,
+                        amount,
+                    }
+                };
+                (plain, told.into_iter().collect())
+            }),
+        _ => return None,
+    })
+}
+
 fn push_event(
     actions: &mut Vec<Action>,
     health: &mut Health,
@@ -11075,7 +11193,7 @@ fn push_event(
     // Both are part of a command's result contract, even when logs at their level are hidden.
     let is_result = matches!(
         event.code,
-        log_code::HISTORY_INCOMPLETE | log_code::ORDER_SIZE_ROUNDED
+        log_code::HISTORY_INCOMPLETE | log_code::ORDER_SIZE_ROUNDED | log_code::ORDER_SIZE_SENT
     );
     if event.level < min_level && !is_result {
         return;

@@ -237,6 +237,10 @@ pub mod code {
     /// `symbol`, and `entered` and `rounded` in order-amount units (TEAL-1400). Hosts put it on
     /// the command's answer, so it passes every log level.
     pub const ORDER_SIZE_ROUNDED: &str = "order.size_rounded";
+    /// What an order sized in coins or dollars goes out as, with its `command`, `index` in it,
+    /// `symbol`, `unit` (`base` or `quote`), `sent` and, unless it is the whole position,
+    /// `entered` (TEAL-1400). Part of the command's answer, like `ORDER_SIZE_ROUNDED`.
+    pub const ORDER_SIZE_SENT: &str = "order.size_sent";
     /// One leg of a multi-order command (bracket, close, replace) failed.
     pub const CHILD_LEG_FAILED: &str = "child_leg.failed";
     /// Existing orders were cancelled or replaced as part of a command.

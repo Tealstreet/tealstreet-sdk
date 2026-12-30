@@ -1552,7 +1552,11 @@ impl Venue for Polymarket {
                     },
                 )
             }
-            Command::AmendOrderWithSymbol { .. } | Command::CancelVisibleOrder { .. } => {
+            // The engine turned a sized order or amend into the plain one before this.
+            Command::AmendOrderWithSymbol { .. }
+            | Command::CancelVisibleOrder { .. }
+            | Command::PlaceSizedOrders { .. }
+            | Command::AmendOrderSize { .. } => {
                 public_read::local(
                     cx,
                     safe_cex_engine::request_context::Operation::Mutation,

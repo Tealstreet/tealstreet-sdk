@@ -898,6 +898,33 @@ step in `Venue::order_minimum`, for a placement and for an amend's new size (`or
 
 A new venue must state its step in the order's own unit in `order_minimum` and split through `split_lots`.
 
+## Orders sized in coins or dollars (TEAL-1400)
+
+`amount` is the venue's own unit, contracts on many markets, and never means anything else. An order may leave it out
+and carry `size` instead; `engine/src/order_size.rs` turns that into the venue's units once, before anything else in the
+engine reads the command. **Nothing sends it yet.**
+
+- `size: {"unit": "base", "value": 0.05}`: coins, on a linear market.
+- `size: {"unit": "quote", "value": 500}`: dollars, on an inverse market. A contract there is a fixed number of dollars,
+  so a coin size would move with the price. Each market takes only its own unit; the forms convert the other one.
+- `size: {"unit": "position"}`: the whole position, on a stop, take profit, trailing stop, reduce-only or `close`
+  order. The engine uses the position's exact count and refuses when it does not know it.
+
+The value is rounded down to the venue's step, for closing orders too. Less than the smallest order refuses the whole
+command, `NotSent`, in the unit the trader entered. `size` and `amount` together do not decode.
+
+- **An edit is a command of its own**, `amendOrderSize {id, symbol, size, price?}`, with the order's new total. An older
+  engine ignores an unknown field on `amendOrder`, so it would change the price and silently leave the size.
+- **The answer** is the event `order.size_sent`, at any log level: `command`, `index`, `symbol`, `unit`, `sent` and
+  `entered`, which is absent for the whole position. A dollar value on a linear market is left to the reader, which
+  knows the price. A sized order gets no `order.size_rounded`, which counts the venue's units.
+- **An older engine or server refuses a sized order**, because `amount` is missing. `hosts/native` refuses both
+  commands until its audits, fences and own-placement records read them.
+- **Refused:** options, which are counted in contracts, and venues whose step is not known to be in the order's unit
+  (`Venue::rounds_openings_down`, Bitrue only).
+
+Every size conversion divides by `Market.contractSize`, so an adapter must publish what one unit of `amount` is worth.
+
 ## Sizes that round to zero (TEAL-1165, TEAL-1400)
 
 Many venues read a stop or take profit of size 0 as the whole position. The engine
