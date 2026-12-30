@@ -4935,7 +4935,8 @@ export class RustEngineExchange extends BaseExchange {
   /**
    * Coins with an order the exchange has not confirmed, asked of every engine that sends this account's writes:
    * the page's own sends manual ones, its worker or server the chases and TWAPs. It never rejects: an older server
-   * or worker, one that gives no answer, or an exchange whose orders are not tracked, `cannotTell`.
+   * or worker, one that gives no answer, or an exchange whose orders are not tracked, `cannotTell`. It speaks for this
+   * page and its worker or server only: an empty answer says nothing of an order another open tab sent.
    */
   fetchUnconfirmedOrders = async (): Promise<UnconfirmedOrders> => {
     if (!this.routesToWorker) return this.pageUnconfirmedOrders();

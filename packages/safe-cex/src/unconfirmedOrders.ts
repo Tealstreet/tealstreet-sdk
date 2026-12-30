@@ -24,12 +24,14 @@ export const readUnconfirmedOrders = (answer: unknown): UnconfirmedOrders => {
 };
 
 /**
- * Two engines' answers about one account's orders, each knowing only those it sent. An unknown coin on either side
- * is an unknown coin; else one that cannot tell leaves the whole untold; else the coins of both.
+ * Two engines' answers about one account's orders, each knowing only those it sent. A coin one of them knows beside
+ * one that cannot tell is `account`: something is not confirmed, and nobody knows how much more. `cannotTell` is left
+ * where neither knows of any.
  */
 export const mergeUnconfirmedOrders = (a: UnconfirmedOrders, b: UnconfirmedOrders): UnconfirmedOrders => {
   if (a.kind === 'account' || b.kind === 'account') return { kind: 'account' };
-  if (a.kind !== 'coins' || b.kind !== 'coins') return CANNOT_TELL;
+  if (a.kind !== 'coins' || b.kind !== 'coins')
+    return [a, b].some((answer) => answer.kind === 'coins' && answer.coins.length) ? { kind: 'account' } : CANNOT_TELL;
   const merged = new Map(a.coins.map((coin) => [coin.symbol, coin]));
   for (const coin of b.coins) {
     const known = merged.get(coin.symbol);

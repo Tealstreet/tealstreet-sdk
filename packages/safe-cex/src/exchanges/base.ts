@@ -591,7 +591,10 @@ export interface Exchange {
   cancelOrders: (orders: Order[], telemetry?: CancelTelemetry | null, options?: CancelOrdersOptions) => Promise<void>;
   cancelSymbolOrders: (symbol: string) => Promise<void>;
   cancelAllOrders: () => Promise<void>;
-  /** Rust engines only. Asks after a cancel; it cancels nothing and never rejects. */
+  /**
+   * Rust engines only. Asks after a cancel; it cancels nothing and never rejects. It covers this page and its worker
+   * or server, not other open tabs: never read an empty answer as nothing anywhere.
+   */
   fetchUnconfirmedOrders?: () => Promise<UnconfirmedOrders>;
   scheduleCancel: (time?: number | null) => Promise<void>;
   fetchOHLCV: (opts: OHLCVOptions) => Promise<Candle[]>;

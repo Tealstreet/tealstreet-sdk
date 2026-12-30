@@ -1069,7 +1069,8 @@ describe('frame-fed main-thread mirror', () => {
         ['', coins(btc), coins(btc)],
         ['-BTCUSDT', coins(btc), coins({ symbol: 'BTCUSDT' })],
         ['=', coins(btc), { kind: 'account' }],
-        ['+BTCUSDT', cannotTell, cannotTell],
+        ['+BTCUSDT', cannotTell, { kind: 'account' }],
+        ['', cannotTell, cannotTell],
       ] as const) {
         fake.unconfirmed = () => page;
         results.fetchUnconfirmedOrders = source;
@@ -1085,11 +1086,13 @@ describe('frame-fed main-thread mirror', () => {
       expect(await exchange.fetchUnconfirmedOrders()).toEqual(cannotTell);
     });
 
-    it('cannot tell when an older worker or server refuses, or gives no answer', async () => {
+    it('names the account for what it knows itself when an older worker or server refuses or gives no answer', async () => {
       const fake = fakeEngine();
       fake.unconfirmed = () => '+BTCUSDT';
       exchange = mirrorWith(fake, refusal).exchange;
       await exchange.frameFedReady;
+      expect(await exchange.fetchUnconfirmedOrders()).toEqual({ kind: 'account' });
+      fake.unconfirmed = () => '';
       expect(await exchange.fetchUnconfirmedOrders()).toEqual(cannotTell);
       exchange.dispose();
 
