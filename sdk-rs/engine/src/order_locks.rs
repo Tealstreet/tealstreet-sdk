@@ -9,8 +9,8 @@ pub(crate) struct OrderLocks {
     /// Deferred cancel-all commands (ID and symbol) and the caller-wait receipt
     /// each carries. Only the fields are kept, so no whole Command is cloned.
     waiting: Vec<(CommandId, String, Option<u64>)>,
-    /// Cancel-alls sent while an order on their symbol (`""`: every symbol) was unconfirmed.
-    beside_uncertain: Vec<CommandId>,
+    /// Cancel-alls that have not ended.
+    cancel_alls: Vec<CancelAll>,
     /// Symbols (`""`: every symbol) a fresh order read must still speak for.
     uncertain: HashMap<String, Mark>,
     /// Exclusive Unknown seals, used only by authoritative single-order proofs.
@@ -163,7 +163,7 @@ fn mutates(scope: &Scope) -> bool {
 }
 
 /// The lock scope a placement, amend or cancel would hold.
-fn scope_of(command: &Command, store: &Store) -> Option<(CommandId, Scope)> {
+fn scope_of(command: &Command, store: &Store, admission: Admission) -> Option<(CommandId, Scope)> {
     let mut scope = Scope {
         ids: Vec::new(),
         symbols: Vec::new(),
@@ -238,7 +238,11 @@ fn scope_of(command: &Command, store: &Store) -> Option<(CommandId, Scope)> {
     }
     if mutates(&scope) {
         scope.held = Held {
-            apart: stops_apart(input, &scope, store),
+            apart: if admission.covers_position {
+                Vec::new()
+            } else {
+                stops_apart(input, &scope, store)
+            },
             side: side_of(input, store),
         };
     }
@@ -279,6 +283,24 @@ pub(crate) const ACTIVE_SCOPES: usize = 64;
 pub(crate) const CAPACITY_REACHED: &str =
     "Order command capacity reached: 64 order commands are in flight; retry after one finishes";
 
+/// What the engine and the venue know about a placement or amend before it is admitted.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Admission {
+    /// It cannot open a position, nor be the unconfirmed order: the placement fence lets it by.
+    pub only_closes: bool,
+    /// Its own stop covers the whole position, so no stop is `Mark::apart`.
+    pub covers_position: bool,
+}
+
+struct CancelAll {
+    command: CommandId,
+    symbol: String,
+    /// Sent while an order on `symbol` (empty: every symbol) was unconfirmed.
+    beside_uncertain: bool,
+    /// Placements and amends on `symbol` without an answer when it was sent.
+    in_flight: Vec<CommandId>,
+}
+
 /// Why entry refused an order command's scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
@@ -314,19 +336,19 @@ impl OrderLocks {
     }
 
     /// Admission for a command that holds no lock scope: a placement or amend
-    /// is refused (with its ID) while its symbols are uncertain, unless `only_closes`,
+    /// is refused (with its ID) while its symbols are uncertain, unless it `only_closes`,
     /// else marked for an Unknown outcome. It holds nothing, so it cannot conflict or
     /// fill capacity.
     pub fn admit_unscoped(
         &mut self,
         command: &Command,
         store: &Store,
-        only_closes: bool,
+        admission: Admission,
     ) -> Result<(), CommandId> {
-        let Some((command, scope)) = scope_of(command, store) else {
+        let Some((command, scope)) = scope_of(command, store, admission) else {
             return Ok(());
         };
-        if !only_closes && self.fenced(&scope) {
+        if !admission.only_closes && self.fenced(&scope) {
             return Err(command);
         }
         self.mark(command, &scope);
@@ -415,18 +437,17 @@ impl OrderLocks {
 
     #[cfg(test)]
     pub fn acquire(&mut self, command: &Command, store: &Store) -> Result<(), Refusal> {
-        self.acquire_admitting(command, store, false)
+        self.acquire_admitting(command, store, Admission::default())
     }
 
-    /// `acquire`, with `only_closes` passing the placement fence: the write cannot open
-    /// a position, nor be the unconfirmed order.
+    /// `acquire`, with what is known about the write.
     pub fn acquire_admitting(
         &mut self,
         command: &Command,
         store: &Store,
-        only_closes: bool,
+        admission: Admission,
     ) -> Result<(), Refusal> {
-        let Some((command, scope)) = scope_of(command, store) else {
+        let Some((command, scope)) = scope_of(command, store, admission) else {
             return Ok(());
         };
         let overlaps_symbol = |all: &str, other: &Scope| {
@@ -438,7 +459,7 @@ impl OrderLocks {
                     .as_ref()
                     .is_some_and(|s| s.is_empty() || s == all)
         };
-        if !only_closes && self.fenced(&scope) {
+        if !admission.only_closes && self.fenced(&scope) {
             return Err(Refusal::Uncertain(command));
         }
         if self.active.iter().any(|(_, held)| {
@@ -564,16 +585,38 @@ impl OrderLocks {
     /// A cancel-all on `symbol` is about to run. It cannot reach an order that has not arrived
     /// yet, and a read that lifts the fence meanwhile may show that order open.
     pub fn note_cancel_all(&mut self, command: CommandId, symbol: &str) {
-        if self.uncertain(symbol) {
-            self.beside_uncertain.push(command);
-        }
+        let in_flight = (self.marks.iter())
+            .filter(|(_, symbols, _)| {
+                symbol.is_empty()
+                    || (symbols.as_ref())
+                        .is_none_or(|symbols| symbols.iter().any(|name| name == symbol))
+            })
+            .map(|(id, ..)| *id)
+            .collect();
+        self.cancel_alls.push(CancelAll {
+            command,
+            symbol: symbol.to_owned(),
+            beside_uncertain: self.uncertain(symbol),
+            in_flight,
+        });
     }
 
-    /// Whether `command` was such a cancel-all; asked once, as it ends.
+    /// Whether `command` is a cancel-all with an order on its symbol still being confirmed.
+    /// Asked once, as it ends.
     pub fn ended_beside_uncertain(&mut self, command: CommandId) -> bool {
-        let before = self.beside_uncertain.len();
-        self.beside_uncertain.retain(|id| *id != command);
-        self.beside_uncertain.len() < before
+        let Some(index) = (self.cancel_alls.iter()).position(|noted| noted.command == command)
+        else {
+            return false;
+        };
+        let noted = self.cancel_alls.swap_remove(index);
+        noted.beside_uncertain
+            || self.uncertain(&noted.symbol)
+            || (self.marks.iter()).any(|(id, ..)| noted.in_flight.contains(id))
+    }
+
+    /// Whether an order on `symbol` is unconfirmed.
+    pub fn holds(&self, symbol: &str) -> bool {
+        self.fence_placements && self.uncertain(symbol)
     }
 
     pub fn defer(&mut self, command: &Command, receipt: Option<u64>) -> bool {
@@ -907,7 +950,7 @@ mod command_proof_tests {
                     amount: None,
                 },
                 &Store::default(),
-                false,
+                Admission::default(),
             )
             .unwrap();
     }
@@ -1055,7 +1098,7 @@ mod managed_tests {
         let mut locks = OrderLocks::fencing_placements(true);
         for (command, symbol) in [(1, "BTCUSDT"), (2, "ETHUSDT")] {
             locks
-                .admit_unscoped(&amend(command, symbol), &store, false)
+                .admit_unscoped(&amend(command, symbol), &store, Admission::default())
                 .unwrap();
         }
         assert_eq!(locks.unanswered(), ["BTCUSDT", "ETHUSDT"]);
@@ -1236,7 +1279,14 @@ mod repair_cancel_overlap_tests {
         assert!(locks.acquire(&close, &Store::default()).is_err());
         assert!(
             locks
-                .acquire_admitting(&close, &Store::default(), true)
+                .acquire_admitting(
+                    &close,
+                    &Store::default(),
+                    Admission {
+                        only_closes: true,
+                        ..Admission::default()
+                    }
+                )
                 .is_ok()
         );
     }
@@ -1253,7 +1303,11 @@ mod unconfirmed_tests {
             command,
             orders: serde_json::from_value(orders).unwrap(),
         };
-        (locks.admit_unscoped(&command, &Store::default(), true)).unwrap();
+        let closes = Admission {
+            only_closes: true,
+            ..Admission::default()
+        };
+        (locks.admit_unscoped(&command, &Store::default(), closes)).unwrap();
     }
     fn limit(symbol: &str, side: &str) -> serde_json::Value {
         serde_json::json!({"symbol": symbol, "type": "limit", "side": side, "amount": 1, "price": 1})

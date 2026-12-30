@@ -679,6 +679,25 @@ fn a_held_symbol_moves_only_the_stop_bybit_edits_in_place() {
 }
 
 #[test]
+fn an_entrys_stop_scope_decides_which_stops_are_known_apart() {
+    for (scope, apart) in [("order", "sl-1"), ("position", "")] {
+        let mut h = frame_fed();
+        load(&mut h);
+        h.engine
+            .apply_frame(h.now, &one_way_position_frame(), true)
+            .unwrap();
+        let entry = serde_json::json!({"symbol":"BTCUSDT","type":"limit","side":"buy",
+            "amount":0.01,"price":100,"stopLoss":90,"attachedStopScope":scope});
+        h.command(Command::PlaceOrders {
+            command: 2,
+            orders: vec![serde_json::from_value(entry).unwrap()],
+        });
+        assert!(h.result(2).is_none(), "{scope}: {:?}", h.result(2));
+        assert_eq!(h.engine.stops_apart("BTCUSDT"), apart, "{scope}");
+    }
+}
+
+#[test]
 fn a_partial_switch_names_the_symbols_that_kept_their_mode() {
     let h = partially_switched_to_hedge();
     assert_eq!(

@@ -1535,9 +1535,7 @@ impl Venue for Hyperliquid {
         order: &safe_cex_engine::model::Order,
         amount: Option<f64>,
     ) -> bool {
-        order.kind == safe_cex_engine::model::OrderType::StopLoss
-            && order.amount == 0.0
-            && amount.is_none()
+        trading::moves_whole_stop(order, order.kind, amount)
     }
 
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, symbols: Option<&[String]>) {
