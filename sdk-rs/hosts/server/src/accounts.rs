@@ -4586,18 +4586,18 @@ impl Registry {
         request: &str,
         ttl: Duration,
     ) -> Result<Value, crate::user_drain::IdleReleaseError> {
-        let proof = self.user_drains.idle_release_guarded(
+        self.user_drains.idle_release_guarded(
             user,
             request,
             ttl,
             crate::user_drain::IdleReleasePurpose::ReturnHome,
             || self.has_retained_delegated(user),
-        )?;
-        // The latch is in place, so nothing can have started since the check.
-        if let Some(lease) = self.router_leases.lookup(user) {
-            lease.released_idle();
-        }
-        Ok(proof)
+            || {
+                if let Some(lease) = self.router_leases.lookup(user) {
+                    lease.released_idle();
+                }
+            },
+        )
     }
 
     /// Detached from the HTTP request: disconnecting an operator cannot abandon cleanup.

@@ -1106,6 +1106,7 @@ per-user lease: that would give a shadow authority. Count a lapse's effect outsi
 lock, since that takes the account locks. Contract: `DESIGN.md` "Box lease (shadow)".
 
 `return-home` asks have their own request budget; keep every proof a connect waits for off it.
+Set the released-idle mark only inside `idle_release_guarded`'s latch section, never after it.
 
 ## Resident movement guards (TEAL-659 prerequisite)
 

@@ -388,7 +388,8 @@ impl Users {
         request: &str,
         ttl: Duration,
     ) -> Result<Value, IdleReleaseError> {
-        self.idle_release_guarded(user, request, ttl, IdleReleasePurpose::Recovery, || false)
+        let recovery = IdleReleasePurpose::Recovery;
+        self.idle_release_guarded(user, request, ttl, recovery, || false, || {})
     }
 
     pub(crate) fn idle_release_guarded(
@@ -398,6 +399,7 @@ impl Users {
         ttl: Duration,
         purpose: IdleReleasePurpose,
         has_retained_resident: impl FnOnce() -> bool,
+        latched: impl FnOnce(),
     ) -> Result<Value, IdleReleaseError> {
         let entry = self.get(user);
         let mut state = entry.state.lock().unwrap();
@@ -452,6 +454,8 @@ impl Users {
         let id = drain.id.clone();
         state.rebalance_start_token = None;
         state.drain = Some(drain);
+        // Still under the user's lock: no latch can end and no session begin before this ran.
+        latched();
         drop(state);
         let entry = Arc::downgrade(&entry);
         tokio::spawn(async move {
@@ -1954,8 +1958,9 @@ mod resident_movement_guard_tests {
         let ttl = Duration::from_secs(20);
         for purpose in [IdleReleasePurpose::Recovery, IdleReleasePurpose::ReturnHome] {
             let users = Users::default();
-            let issue =
-                |purpose| users.idle_release_guarded("fixture", "request", ttl, purpose, || false);
+            let issue = |purpose| {
+                users.idle_release_guarded("fixture", "request", ttl, purpose, || false, || {})
+            };
             let proof = issue(purpose).unwrap();
             let other = match purpose {
                 IdleReleasePurpose::Recovery => IdleReleasePurpose::ReturnHome,
@@ -1986,11 +1991,30 @@ mod resident_movement_guard_tests {
                 assert!(entry.state.try_lock().is_err());
                 true
             },
+            || panic!("a refusal latches nothing"),
         );
         assert!(
             matches!(refusal, Err(IdleReleaseError::Refused(body)) if body["reason"] == "delegated-resident")
         );
         assert!(users.status("fixture")["drainId"].is_null());
+        let mut latched = 0;
+        for _ in 0..2 {
+            let ttl = Duration::from_secs(20);
+            let purpose = IdleReleasePurpose::ReturnHome;
+            let mark = || {
+                assert!(entry.state.try_lock().is_err());
+                latched += 1;
+            };
+            users
+                .idle_release_guarded("fixture", "granted", ttl, purpose, || false, mark)
+                .unwrap();
+        }
+        assert_eq!(latched, 1, "a repeated proof installs no second latch");
+        let id = users.status("fixture")["drainId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(users.cancel("fixture", &id));
         assert!(users.reserve_socket("fixture").is_ok());
     }
 }

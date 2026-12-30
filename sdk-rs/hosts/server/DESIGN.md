@@ -377,14 +377,22 @@ router sends one for each idle user, and every proof reaches the box from one pe
 the shared budget (40 at once, 10 a second) they would block the proofs a connect waits for.
 
 After a `return-home` proof nothing ran here, so when the lease then ends it starts no
-restore fence: a saved TWAP restores as it was saved. A private account still here, or a
-new admission, clears that mark. A fence from an earlier interruption stays.
+restore fence: a saved TWAP restores as it was saved. The mark for this is set under
+`User::state` together with the latch, so it cannot land on a user who is already back. Two
+things clear it: a private account that starts here (it takes a new permit), and a send by
+an account still here that the lease allows. A refused ask and a `recovery` proof never set
+it, and a fence from an earlier interruption stays.
+
+`expectedBootId` is optional. If it names another process than this one, the answer is 409
+`boot-changed` before anything is latched or spent. The router's exact bodies are in
+`tests/data/idle-release-requests.json`; its code and that file change together.
 
 Success is 200 `{userTag,drainId,released:true,checkedAt,expiresAt,bootId}`; `bootId` is
 the process that gave the proof, as in `/health`. Refusal is 409
 `{released:false,reason,checkedAt}` and changes no admission or job state. The
 closed reasons are `live-socket`, `running-jobs`, `parked-jobs`, `pending-starts`,
-`already-draining` and `request-spent`. Paused TWAPs and jobs held by a parked
+`already-draining`, `request-spent`, `boot-changed` and, for `return-home`,
+`delegated-resident`. Paused TWAPs and jobs held by a parked
 session still prevent release. Positive work on a revoked lease or already lease-parked account
 returns `parked-jobs`, including pending work before its actor publishes paused
 rows. The idle-release route never invokes the park or cancel path. Its on-box
@@ -601,7 +609,8 @@ heartbeats can be replaced later on measured gaps.
   is answered with the current ones, which is how a sender learns them.
 - **`POST /lease/user-placement`** `{box,userId,bootId,term,ownerEpoch,sequence,issuedAt}`
   puts a user under the current term, if its lease is running and `(ownerEpoch, sequence)`
-  is newer than the one held.
+  is newer than the one held. Once a minute the box forgets placements older than a minute
+  whose user is no longer hosted here.
 - **The answer** to both is `{mode:"shadow",enforcing:false,accepted,bootId,term,leaseUntil,checkedAt}`.
   A caller must never read it as custody, end a per-user heartbeat on it or move a user on it.
 - Both take the Access identity of `/lease/router-heartbeat`, each with its own request budget.
@@ -646,7 +655,9 @@ account host. It does **not** cancel resting/manual/chase orders. A request alre
 handed to the network may still complete or fill, and has no fabricated canceled
 outcome. The same generation check on session cleanup prevents ordinary disposal
 from racing expiry into cancel-on-dispose. Reconnect builds a fresh account;
-restored running TWAP state is forced paused after a lease generation change.
+restored running TWAP state is forced paused after a lease generation change, unless the
+lease ended after a granted `return-home` proof with nothing started or sent since
+("Lazy owner moves and idle-release lease").
 The user checks Open Orders, explicitly resumes TWAPs, or starts a new chase.
 
 ### Interruption warnings
@@ -2844,6 +2855,12 @@ Reusing an active request ID with a different purpose returns `request-spent`.
 Both checks hold `User::state` through the registry/holder read and
 latch decision. Refusal does not revoke a provider, stop a job or change a latch.
 `/proof/user-drain` and the existing lease/release authorities are unchanged.
+
+**The router's lazy return to the home box is not active.** Before it moves a user it wants
+`residentTransferV1` from this box, in the capabilities and in the proof, and this box sends
+it in neither. That is on purpose until the transfer protocol exists: without it a move would
+lose a resident signer. The router then keeps the owner where it is. An idle ask that moves
+nobody does not need the capability.
 
 The guards add no export path or transfer capability advertisement. Planned-roll
 resident migration still requires the reviewed box-to-box protocol and router

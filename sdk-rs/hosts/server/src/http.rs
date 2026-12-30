@@ -382,6 +382,8 @@ struct IdleReleaseRequest {
     request_id: String,
     #[serde(default)]
     purpose: IdleReleasePurpose,
+    /// The process the router means. Another one refuses, and releases nothing.
+    expected_boot_id: Option<String>,
 }
 
 fn idle_request(body: &[u8]) -> Result<IdleReleaseRequest, StatusCode> {
@@ -425,7 +427,16 @@ async fn user_idle_release(
         Ok(request) => request,
         Err(status) => return status.into_response(),
     };
+    let other_process = request
+        .expected_boot_id
+        .as_deref()
+        .is_some_and(|expected| expected != crate::state::boot_id());
     let answer = match request.purpose {
+        _ if other_process => Err(crate::user_drain::IdleReleaseError::Refused(json!({
+            "released": false,
+            "reason": "boot-changed",
+            "checkedAt": now_ms(),
+        }))),
         IdleReleasePurpose::Recovery => proof.registry.user_drains.idle_release(
             &request.user_id,
             &request.request_id,
@@ -2435,13 +2446,12 @@ mod tests {
         assert!(!state.fenced);
     }
 
-    /// The real routes on a loopback listener, so admin and proof routes see an on-box peer.
-    async fn serve_fixture(
+    fn fixture_app(
         registry: Arc<crate::accounts::Registry>,
-    ) -> (Arc<App>, SocketAddr, tokio::task::JoinHandle<()>) {
-        let ttl = Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS);
-        let app = Arc::new(App {
-            registry: registry.clone(),
+        box_lease: crate::box_lease::Mode,
+    ) -> Arc<App> {
+        Arc::new(App {
+            registry,
             metrics: Arc::default(),
             verifier: Arc::new(Verifier::unsigned()),
             config: Config {
@@ -2455,25 +2465,22 @@ mod tests {
                 resume_grace: Duration::from_secs(60),
                 account_flush: Duration::from_millis(60),
                 access: None,
-                idle_release_ttl: ttl,
+                idle_release_ttl: Duration::from_millis(
+                    crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
+                ),
                 router_lease: Default::default(),
-                box_lease: Default::default(),
+                box_lease,
             },
             started: Instant::now(),
             public_per_ip: Mutex::default(),
             closing: tokio::sync::watch::channel(false).0,
-        });
-        let proof = Arc::new(Proof {
-            registry: registry.clone(),
-            verifier: Arc::new(crate::access::tests::verifier().await),
-            limiter: crate::access::Limiter::default(),
-            idle_release_ttl: ttl,
-            heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
-            idle_limiter: crate::access::Limiter::idle_asks(),
-        });
+        })
+    }
+
+    /// Serves on a loopback listener, so admin and proof routes see an on-box peer.
+    async fn on_loopback(router: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let router = routes(app.clone(), proof);
         let server = tokio::spawn(async move {
             axum::serve(
                 listener,
@@ -2482,6 +2489,22 @@ mod tests {
             .await
             .unwrap();
         });
+        (address, server)
+    }
+
+    async fn serve_fixture(
+        registry: Arc<crate::accounts::Registry>,
+    ) -> (Arc<App>, SocketAddr, tokio::task::JoinHandle<()>) {
+        let app = fixture_app(registry.clone(), Default::default());
+        let proof = Arc::new(Proof {
+            registry: registry.clone(),
+            verifier: Arc::new(crate::access::tests::verifier().await),
+            limiter: crate::access::Limiter::default(),
+            idle_release_ttl: app.config.idle_release_ttl,
+            heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
+            idle_limiter: crate::access::Limiter::idle_asks(),
+        });
+        let (address, server) = on_loopback(routes(app.clone(), proof)).await;
         (app, address, server)
     }
 
@@ -2603,32 +2626,248 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_the_shadow_there_are_no_box_lease_routes() {
-        let (app, _, server) = serve_fixture(crate::accounts::tests::registry()).await;
-        server.abort();
-        let access = Arc::new(crate::access::tests::verifier().await);
-        let router = router_with_access(app, access);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap();
-        });
-        for path in [
-            "/lease/box-renewal",
-            "/lease/user-placement",
-            "/admin/box-lease/summary",
-        ] {
+    async fn the_shadow_adds_its_routes_and_changes_no_other_answer() {
+        use crate::box_lease::Mode;
+        let token = crate::access::tests::token(json!({}), "test");
+        let ask = json!({"userId":"u","requestId":"not-a-uuid"});
+        // (method, path, with the router's identity, body)
+        let existing = [
+            ("GET", "/health", false, json!({})),
+            ("OPTIONS", "/health", false, json!({})),
+            ("GET", "/capabilities", false, json!({})),
+            ("GET", "/no-such-route", false, json!({})),
+            ("POST", "/admin/router-lease/summary", false, json!({})),
+            ("POST", "/admin/users", false, json!({})),
+            ("POST", "/lease/router-heartbeat", false, json!({})),
+            ("POST", "/lease/router-heartbeat", true, json!({})),
+            ("POST", "/proof/user-idle-release", false, ask.clone()),
+            ("POST", "/proof/user-idle-release", true, ask),
+        ];
+        let boot = crate::state::boot_id();
+        let now = now_ms();
+        let renewal = json!({"box":"01","lane":"cron","bootId":boot,"term":1,"sequence":1,
+            "issuedAt":now,"notAfter":now + 60_000});
+        let placement = json!({"box":"01","userId":"u","bootId":boot,"term":1,"ownerEpoch":1,
+            "sequence":1,"issuedAt":now});
+        let mut answers = Vec::new();
+        for mode in [Mode::Off, Mode::Shadow] {
+            let mut registry = crate::accounts::tests::registry();
+            Arc::get_mut(&mut registry).unwrap().router_leases = Arc::new(
+                crate::router_lease::Users::new(crate::router_lease::Config {
+                    box_id: Some("01".into()),
+                    ..Default::default()
+                }),
+            );
+            let access = Arc::new(crate::access::tests::verifier().await);
+            let (address, server) =
+                on_loopback(router_with_access(fixture_app(registry, mode), access)).await;
+            let client = reqwest::Client::new();
+            let call =
+                async |method: &str, path: &str, identity: bool, body: &serde_json::Value| {
+                    let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+                    let mut call = client.request(method, format!("http://{address}{path}"));
+                    if identity {
+                        call = call.header("Cf-Access-Jwt-Assertion", &token);
+                    }
+                    let response = call.body(body.to_string()).send().await.unwrap();
+                    let status = response.status();
+                    let mut headers: Vec<_> = response
+                        .headers()
+                        .iter()
+                        .filter(|(name, _)| *name != "date" && *name != "content-length")
+                        .map(|(name, value)| (name.to_string(), value.clone()))
+                        .collect();
+                    headers.sort_by(|a, b| a.0.cmp(&b.0));
+                    let text = String::from_utf8(response.bytes().await.unwrap().to_vec()).unwrap();
+                    let mut body: serde_json::Value =
+                        serde_json::from_str(&text).unwrap_or(json!(text));
+                    if let Some(fields) = body.as_object_mut() {
+                        // The two that move with time.
+                        fields.remove("uptime");
+                        fields.remove("checkedAt");
+                    }
+                    (status, headers, body)
+                };
+            let mut seen = Vec::new();
+            for (method, path, identity, body) in &existing {
+                seen.push((*method, *path, call(method, path, *identity, body).await));
+            }
+            answers.push(seen);
+            for (path, body) in [
+                ("/lease/box-renewal", &renewal),
+                ("/lease/user-placement", &placement),
+            ] {
+                let anonymous = call("POST", path, false, body).await;
+                let named = call("POST", path, true, body).await;
+                if mode == Mode::Off {
+                    assert_eq!(anonymous.0, StatusCode::NOT_FOUND, "{path}");
+                    assert_eq!(named.0, StatusCode::NOT_FOUND, "{path}");
+                } else {
+                    assert_eq!(anonymous.0, StatusCode::FORBIDDEN, "{path}");
+                    assert_eq!(named.0, StatusCode::OK, "{path}");
+                    assert_eq!(named.2["accepted"], true, "{path}");
+                    assert_eq!(named.2["enforcing"], false, "{path}");
+                }
+            }
+            let summary = call("POST", "/admin/box-lease/summary", false, &json!({})).await;
+            if mode == Mode::Off {
+                assert_eq!(summary.0, StatusCode::NOT_FOUND);
+            } else {
+                assert_eq!(summary.0, StatusCode::OK);
+                assert_eq!(summary.2["cron"]["accepted"], 1);
+                assert_eq!(summary.2["placements"], 1);
+            }
+            server.abort();
+        }
+        assert_eq!(answers[0], answers[1]);
+    }
+
+    /// The three bodies the router sends, from the file both sides are written against.
+    fn router_request(name: &str) -> serde_json::Value {
+        let all: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/data/idle-release-requests.json")).unwrap();
+        let mut request = all[name].clone();
+        if request["expectedBootId"] == "BOOT" {
+            request["expectedBootId"] = json!(crate::state::boot_id());
+        }
+        assert!(request.is_object(), "{name}");
+        request
+    }
+
+    #[tokio::test]
+    async fn every_idle_release_body_of_the_router_is_answered() {
+        let token = crate::access::tests::token(json!({}), "test");
+        for name in ["idleUser", "returnHome", "recovery"] {
+            let registry = crate::accounts::tests::registry();
+            let (_app, address, server) = serve_fixture(registry.clone()).await;
+            let call = async |body: &serde_json::Value| {
+                let response = reqwest::Client::new()
+                    .post(format!("http://{address}/proof/user-idle-release"))
+                    .header("Cf-Access-Jwt-Assertion", &token)
+                    .body(body.to_string())
+                    .send()
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = response.bytes().await.unwrap();
+                (status, serde_json::from_slice(&body).unwrap_or(json!(null)))
+            };
+            let request = router_request(name);
+            let mut other = request.clone();
+            other["expectedBootId"] = json!("00000000-0000-4000-8000-000000000000");
+            let (status, refusal): (_, serde_json::Value) = call(&other).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{name}");
+            assert_eq!(refusal["reason"], "boot-changed");
+            assert_eq!(refusal["released"], false);
+            assert_eq!(refusal.as_object().unwrap().len(), 3);
+            assert!(!registry.user_drains.get("u").latched(), "{name}");
+            let mut unknown = request.clone();
+            unknown["expectedBoot"] = json!("x");
+            assert_eq!(call(&unknown).await.0, StatusCode::BAD_REQUEST, "{name}");
+            assert!(!registry.user_drains.get("u").latched(), "{name}");
+            // The refused ask spent nothing: the same request ID is still good.
+            let (status, proof) = call(&request).await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            assert_eq!(proof["released"], true);
+            assert_eq!(proof["bootId"], crate::state::boot_id());
+            assert!(registry.user_drains.get("u").latched(), "{name}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_granted_return_home_proof_lets_a_saved_twap_restore_running() {
+        // (user, the answer, whether the TWAP saved before must come back paused)
+        let cases = [
+            ("idle", StatusCode::OK, false),
+            ("returning", StatusCode::OK, false),
+            ("recovery", StatusCode::OK, true),
+            ("other-boot", StatusCode::CONFLICT, true),
+            ("draining", StatusCode::CONFLICT, true),
+            ("full", StatusCode::TOO_MANY_REQUESTS, true),
+            ("back-again", StatusCode::OK, true),
+        ];
+        let mut registry = crate::accounts::tests::registry();
+        Arc::get_mut(&mut registry).unwrap().router_leases = Arc::new(
+            crate::router_lease::Users::new(crate::router_lease::Config {
+                box_id: Some("01".into()),
+                enforce: true,
+                ..Default::default()
+            }),
+        );
+        let (_app, address, server) = serve_fixture(registry.clone()).await;
+        let leases = registry.router_leases.clone();
+        let assert_owner = |epoch: u64, lasts: u64| {
+            let issued_at = now_ms();
+            let users = cases
+                .iter()
+                .map(|(user, ..)| crate::router_lease::Assertion {
+                    user_id: (*user).into(),
+                    owner_epoch: epoch,
+                    sequence: 1,
+                    not_after: issued_at + lasts,
+                })
+                .collect();
+            let beat = crate::router_lease::Heartbeat {
+                r#box: "01".into(),
+                issued_at,
+                users,
+            };
+            assert_eq!(leases.accept(&beat).unwrap().accepted, cases.len());
+        };
+        assert_owner(1, 3_000);
+        for (user, ..) in cases {
+            assert!(leases.get(user).unwrap().permit().allowed(), "{user}");
+        }
+        registry.start_user_drain("draining", crate::user_drain::DEFAULT_CAP_MS);
+        for n in 0..crate::user_drain::MAX_IDLE_REQUESTS {
+            let (request, ttl) = (format!("spent-{n}"), Duration::from_secs(20));
+            let proof = registry.user_drains.idle_release("full", &request, ttl);
+            let id = proof.unwrap()["drainId"].as_str().unwrap().to_owned();
+            assert!(registry.user_drains.cancel("full", &id));
+        }
+        let token = crate::access::tests::token(json!({}), "test");
+        for (user, answer, _) in cases {
+            let mut request = router_request(match user {
+                "recovery" => "recovery",
+                "returning" | "other-boot" => "returnHome",
+                _ => "idleUser",
+            });
+            request["userId"] = json!(user);
+            if user == "other-boot" {
+                request["expectedBootId"] = json!("00000000-0000-4000-8000-000000000000");
+            }
             let response = reqwest::Client::new()
-                .post(format!("http://{address}{path}"))
+                .post(format!("http://{address}/proof/user-idle-release"))
+                .header("Cf-Access-Jwt-Assertion", &token)
+                .body(request.to_string())
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(response.status(), answer, "{user}");
+        }
+        // This user's release was cancelled and an account started again before the lease ended.
+        let id = registry.user_drains.status("back-again")["drainId"].clone();
+        assert!(
+            registry
+                .user_drains
+                .cancel("back-again", id.as_str().unwrap())
+        );
+        drop(leases.get("back-again").unwrap().permit());
+        for (user, ..) in cases {
+            assert!(!leases.fenced(user), "the lease must outlast the asks");
+        }
+        tokio::time::sleep(Duration::from_millis(3_100)).await;
+        for (user, ..) in cases {
+            assert!(leases.fenced(user), "{user}");
+        }
+        assert_owner(2, 45_000);
+        for (user, _, paused) in cases {
+            // What `Running` asks when it restores a saved job.
+            let permit = leases.get(user).unwrap().permit();
+            let guard = registry.interruptions.account(user, "account");
+            let epoch = guard.epoch(permit.restore_generation());
+            assert_eq!(guard.must_pause("twap", epoch), paused, "{user}");
         }
         server.abort();
     }

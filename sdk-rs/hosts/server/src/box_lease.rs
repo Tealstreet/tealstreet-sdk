@@ -26,6 +26,7 @@ const MAX_PLACEMENTS: usize = 65_536;
 /// Lapses kept with their detail; the total keeps counting.
 const KEPT_LAPSES: usize = 32;
 const BODY_MAX: usize = 4096;
+const ARRIVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -163,7 +164,9 @@ struct State {
     both: Pace,
     alarm_sequence: u64,
     cron_sequence: u64,
-    placements: HashMap<String, (u64, u64)>,
+    /// `(ownerEpoch, sequence)` and when it arrived.
+    placements: HashMap<String, ((u64, u64), Instant)>,
+    cleared: Option<Instant>,
     lapsed: u64,
     lapses: VecDeque<Lapse>,
 }
@@ -320,10 +323,11 @@ impl BoxLease {
         let accepted = placement.boot_id == self.boot_id
             && placement.term == state.term
             && state.until.is_some()
-            && known.is_none_or(|held| incoming > *held)
+            && known.is_none_or(|(held, _)| incoming > *held)
             && (known.is_some() || state.placements.len() < MAX_PLACEMENTS);
         if accepted {
-            state.placements.insert(user.clone(), incoming);
+            let placed = (incoming, Instant::now());
+            state.placements.insert(user.clone(), placed);
         }
         Ok(self.ack(&state, accepted))
     }
@@ -351,6 +355,26 @@ impl BoxLease {
                 lapse.term, impact.accounts, impact.running_algos, lapse.placements
             ));
         }
+    }
+
+    /// Once a minute, forgets users who left, so that a long term does not fill up with them.
+    /// A placement comes before its socket, so a new one stays for a minute; by then an old
+    /// message for a forgotten user is too old to be accepted.
+    pub fn forget_departed(&self, hosted: impl FnOnce() -> HashSet<String>) {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.placements.is_empty() || state.cleared.is_some_and(|at| at.elapsed() < ARRIVAL)
+            {
+                return;
+            }
+            state.cleared = Some(Instant::now());
+        }
+        let hosted = hosted();
+        self.state
+            .lock()
+            .unwrap()
+            .placements
+            .retain(|user, (_, placed)| hosted.contains(user) || placed.elapsed() < ARRIVAL);
     }
 
     fn summary(&self, live_users: &HashSet<String>) -> Summary {
@@ -403,6 +427,7 @@ pub fn routes(
                     return;
                 };
                 lease.tick(|| registry.box_lease_impact());
+                lease.forget_departed(|| registry.hosted_users());
             }
         }
     });
@@ -793,6 +818,39 @@ mod tests {
                 accepted
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn users_who_left_are_forgotten_but_one_on_the_way_is_not() {
+        let (lease, now) = setup();
+        lease.renew(&renewal(&now, Lane::Alarm, 1, 1)).unwrap();
+        for user in ["stays", "left"] {
+            lease.place(&placement(&now, user, 1, (1, 1))).unwrap();
+        }
+        let hosted = || HashSet::from(["stays".to_owned()]);
+        lease.forget_departed(hosted);
+        assert_eq!(lease.summary(&hosted()).placements, 2, "too early to tell");
+        advance(&now, 61_000).await;
+        lease.place(&placement(&now, "arrives", 1, (1, 1))).unwrap();
+        lease.forget_departed(|| {
+            assert!(
+                lease.state.try_lock().is_ok(),
+                "the caller takes its own locks"
+            );
+            hosted()
+        });
+        let summary = lease.summary(&hosted());
+        assert_eq!(summary.placements, 2);
+        assert_eq!(summary.live_users_without_placement, 0);
+        assert_eq!(
+            lease
+                .summary(&HashSet::from(["left".to_owned()]))
+                .live_users_without_placement,
+            1
+        );
+        lease.forget_departed(|| panic!("at most once a minute"));
+        let again = lease.place(&placement(&now, "left", 1, (1, 2))).unwrap();
+        assert!(again.accepted, "a user who comes back is placed again");
     }
 
     #[tokio::test(start_paused = true)]
