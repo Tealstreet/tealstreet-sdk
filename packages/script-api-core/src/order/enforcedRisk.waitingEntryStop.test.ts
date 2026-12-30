@@ -201,12 +201,11 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
   describe('that is part of its order follows its size', () => {
     const unnamed = entry({ stopLoss: undefined });
     const position = OrderStopScope.Position;
-    const rows: [string, Order, Order, boolean][] = [
-      ['Bybit', unnamed, leg({ reduceOnly: false, extra: { stopScope: position } }), true],
-      ['Bitget', entry(), leg({ reduceOnly: false, extra: { remainingNative: 0.003 } }), true],
-      ['ApeX', unnamed, leg({ reduceOnly: false }), true],
-      ['BloFin', unnamed, leg(), false],
-      ['Weex', unnamed, leg({ id: 'e__sl' }), false],
+    const rows: [string, Order, Order][] = [
+      ['Bybit', unnamed, leg({ reduceOnly: false, extra: { stopScope: position } })],
+      ['Bitget', entry(), leg({ reduceOnly: false, extra: { remainingNative: 0.003 } })],
+      ['ApeX', unnamed, leg({ reduceOnly: false })],
+      ['BloFin', unnamed, leg()],
     ];
     const amend = (orders: Order[], toNativeSize: number, open = false) =>
       decideOpeningAmend(
@@ -215,19 +214,31 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
         'refuse',
       );
 
-    it.each(rows)('%s', (_name, waiting, own, whenPartly) => {
+    it.each(rows)('%s', (_name, waiting, own) => {
       expect(amend([waiting, own], 0.004).kind).toBe('allow');
       // the max loss still decides
       expect(amend([waiting, own], 0.1)).toMatchObject({ kind: 'cap', adjusted: 'size' });
       // its row still at the old size once the order is bigger
       expect(loss([{ ...waiting, amount: 0.004, remaining: 0.004 }, own], false)).toBeLessThan(2);
       const partly = { ...waiting, filled: 0.001, remaining: 0.002 };
-      const decided = amend([partly, own, whole], 0.0025, true);
-      expect(decided).toMatchObject(whenPartly ? { kind: 'allow' } : { kind: 'refuse', reason: 'stopCoversLess' });
+      expect(amend([partly, own, whole], 0.0025, true)).toMatchObject({ kind: 'refuse', reason: 'stopCoversLess' });
+      // another stop of the order, whose size cannot be read
+      const unread = leg({ id: 'child', amount: NaN, remaining: NaN });
+      for (const stops of [
+        [own, unread],
+        [unread, own],
+      ])
+        expect(amend([waiting, ...stops], 0.004)).toMatchObject({ kind: 'refuse', reason: 'stopCoversLess' });
     });
 
     it('but not where it is an order of its own', () => {
-      const separate = [leg({ id: 'child' }), leg({ id: 't__stop_loss' }), leg({ parentId: undefined })];
+      const separate = [
+        leg({ id: 'child' }),
+        leg({ id: 't__stop_loss' }),
+        leg({ parentId: undefined }),
+        // Weex: part of the order, but not checked on the exchange
+        leg({ id: 'e__sl' }),
+      ];
       for (const own of separate)
         expect(amend([unnamed, own], 0.004)).toMatchObject({ kind: 'refuse', reason: 'stopCoversLess' });
     });

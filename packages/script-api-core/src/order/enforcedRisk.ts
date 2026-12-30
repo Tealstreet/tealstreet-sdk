@@ -493,9 +493,10 @@ const listedSizeOf = (
 ): number | undefined =>
   stops.reduce<number | undefined>((total, stop) => {
     if (!isWaitingEntryLeg(stop, [entry])) return total;
-    if (followsItsEntry(stop, entry)) return Infinity;
-    const whole = stop.close === true || stop.amount === 0 ? 'whole' : book.nativeRemaining(stop);
-    const size = (edited?.orderId === stop.id ? edited.nativeSize : undefined) ?? whole;
+    const listed = stop.close === true || stop.amount === 0 ? 'whole' : book.nativeRemaining(stop);
+    const size = followsItsEntry(stop, entry)
+      ? 'whole'
+      : ((edited?.orderId === stop.id ? edited.nativeSize : undefined) ?? listed);
     return (total ?? 0) + (size === 'whole' ? Infinity : size);
   }, undefined);
 /** Whether `entry` lists stops of its own that close less than all of `nativeSize`. */

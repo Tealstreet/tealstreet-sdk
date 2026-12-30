@@ -101,17 +101,14 @@ describe('isRestingEntryLeg', () => {
     expect(isWaitingEntryLeg(standalone, [entry, standalone])).toBe(false);
   });
 
-  it('follows its entry only as the row the SDK builds from it', () => {
-    const own = { ...leg, id: `${entry.id}__stop_loss`, parentId: entry.id, reduceOnly: false };
-    const partly = { ...entry, filled: 0.0005 };
-    for (const row of [own, { ...own, id: `${entry.id}__sl` }]) {
-      expect([followsItsEntry(row, entry), followsItsEntry(row, partly)]).toEqual([true, true]);
-      const closing = { ...row, reduceOnly: true };
-      expect([followsItsEntry(closing, entry), followsItsEntry(closing, partly)]).toEqual([true, false]);
-      expect(followsItsEntry({ ...row, parentId: undefined }, entry)).toBe(false);
+  it('follows its entry only as the row the SDK builds from it, and while nothing has filled', () => {
+    const own = { ...leg, id: 'e__stop_loss', parentId: 'e' };
+    for (const row of [own, { ...own, reduceOnly: false }]) {
+      expect(followsItsEntry(row, entry)).toBe(true);
+      expect(followsItsEntry(row, { ...entry, filled: 0.0005 })).toBe(false);
     }
-    expect(followsItsEntry({ ...own, id: 'child' }, entry)).toBe(false);
-    expect(followsItsEntry({ ...own, id: 'tpsl__stop_loss' }, entry)).toBe(false);
+    for (const over of [{ parentId: undefined }, { id: 'e__sl' }, { id: 'child' }, { id: 'tpsl__stop_loss' }])
+      expect(followsItsEntry({ ...own, ...over }, entry)).toBe(false);
   });
 
   it('is false for a standalone stop and for a child order that could open a position', () => {

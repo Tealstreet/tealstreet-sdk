@@ -383,19 +383,18 @@ fn it_keeps_its_own_size() {
 
 #[test]
 fn one_that_is_part_of_its_order_follows_its_size() {
-    // Bybit, Bitget, ApeX; then BloFin and Weex, whose row is reduce-only; then orders of their own
+    // Bybit, Bitget and ApeX, then BloFin; Weex, not checked on the exchange; then orders of their own
     let rows = [
         (
             json!({"parentId":"e","reduceOnly":false,"extra":{"stopScope":"position"}}),
             true,
-            true,
         ),
-        (json!({"parentId":"e","reduceOnly":false}), true, true),
-        (json!({"parentId":"e"}), true, false),
-        (json!({"id":"e__sl","parentId":"e"}), true, false),
-        (json!({"id":"child","parentId":"e"}), false, false),
-        (json!({"id":"t__stop_loss","parentId":"e"}), false, false),
-        (json!({}), false, false),
+        (json!({"parentId":"e","reduceOnly":false}), true),
+        (json!({"parentId":"e"}), true),
+        (json!({"id":"e__sl","parentId":"e"}), false),
+        (json!({"id":"child","parentId":"e"}), false),
+        (json!({"id":"t__stop_loss","parentId":"e"}), false),
+        (json!({}), false),
     ];
     for side in [PositionSide::Long, PositionSide::Short] {
         let own = stop(
@@ -405,9 +404,9 @@ fn one_that_is_part_of_its_order_follows_its_size() {
         let mut unread = entry(side, json!({}));
         unread.as_object_mut().unwrap().remove("stopLoss");
         for waiting in [entry(side, json!({})), unread] {
-            for (shape, follows, when_partly) in &rows {
-                let allowed = |waiting: Value, more: Option<Value>, size: f64| {
-                    let open = more.is_some();
+            for (shape, follows) in &rows {
+                let allowed = |waiting: Value, more: Option<Value>, size: f64, unread: bool| {
+                    let open = more.is_some() && !unread;
                     let orders = [waiting, stop(side, shape.clone())];
                     let orders = orders.into_iter().chain(more).collect();
                     let amend = OpeningAmend {
@@ -416,7 +415,11 @@ fn one_that_is_part_of_its_order_follows_its_size() {
                         to_native_size: size,
                         to_limit_price: None,
                     };
-                    let book = book(side, orders, open, None, 100.0);
+                    let mut book = book(side, orders, open, None, 100.0);
+                    if unread {
+                        let last = Rc::make_mut(book.orders.last_mut().unwrap());
+                        (last.amount, last.remaining) = (f64::NAN, f64::NAN);
+                    }
                     match decide_opening_amend(&book, &amend, AmendMode::Refuse) {
                         OpeningAmendDecision::Allow => true,
                         OpeningAmendDecision::Refuse(refuse) => {
@@ -431,17 +434,17 @@ fn one_that_is_part_of_its_order_follows_its_size() {
                         cap => panic!("{cap:?}"),
                     }
                 };
+                let name = format!("{side:?} {shape}");
                 assert_eq!(
-                    allowed(waiting.clone(), None, 1.5),
+                    allowed(waiting.clone(), None, 1.5, false),
                     *follows,
-                    "{side:?} {shape}"
+                    "{name}"
                 );
                 let partly = row(waiting.clone(), json!({"amount":1.5,"filled":0.5}));
-                assert_eq!(
-                    allowed(partly, Some(own.clone()), 1.25),
-                    *when_partly,
-                    "{side:?} {shape} partly filled"
-                );
+                assert!(!allowed(partly, Some(own.clone()), 1.25, false), "{name}");
+                // another stop of the order, whose size cannot be read
+                let unread = stop(side, json!({"id":"other","parentId":"e"}));
+                assert!(!allowed(waiting.clone(), Some(unread), 1.5, true), "{name}");
             }
         }
     }

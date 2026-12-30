@@ -53,6 +53,20 @@ seeded general books and small books with stop-limits, tied prices and partial c
 short of it, beside an entry they already left beyond (TEAL-493). `tests/amends.rs` keeps
 their functional contracts independent of the temporary oracle.
 
+A bigger order needs its own stop to grow with it. A stop on a row of its own counts at its own size, unless the row is
+part of the order itself (`follows_its_entry`), and then only while nothing of the order has filled:
+
+| Exchange | Order not filled yet | Partly filled |
+| --- | --- | --- |
+| Bybit (USDT perpetuals, order and position scope) | follows, checked on the exchange | follows too, checked on the exchange, but not allowed here |
+| Bitget Unified | follows, checked on the exchange | follows too, checked on the exchange, but not allowed here |
+| Bitget Classic | allowed, not checked on the exchange: its stop is on the order itself, as on Unified | not allowed |
+| ApeX, BloFin | follows, checked on the exchange | not allowed |
+| Weex | not allowed, not checked on the exchange | not allowed |
+
+The rows alone do not tell these exchanges apart, so a partly filled order takes the strictest answer. To allow it on
+Bybit and Bitget Unified, the host has to say which exchange and account mode it is.
+
 Same-size closer edits also ask the exact venue listing about independent resting
 reservations at one known set of terms. Beside an immediate stop, indivisible at-once
 fills are interleaved with stops at the reference, preserving each world's relative

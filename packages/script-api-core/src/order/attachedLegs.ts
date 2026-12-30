@@ -88,15 +88,12 @@ export const isWaitingEntryLeg = (order: Order, orders: readonly Order[]): boole
   order.extra?.stopScope !== OrderStopScope.Standalone && isLegOfEntry(order, orders, WAITING_ENTRY_STATUSES);
 
 /**
- * Whether `stop` is the SDK's row for a stop that is part of `entry` itself, not an order of its own: its id is made from
- * the entry's and it names the entry as its parent (Bybit, Bitget, ApeX, BloFin, Weex). A new size of the entry is then
- * the stop's too. A reduce-only one (BloFin, Weex) is proven to follow only until the entry starts to fill. KuCoin's and
- * Bitunix's rows name no parent, and a venue's own stop order (Bitrue) has an id of its own: those keep their size.
+ * Whether `stop` is the SDK's row for a stop that is part of `entry` itself, not an order of its own (its id is made from
+ * the entry's, which it names as its parent), so a new size of the entry is the stop's too. Only while nothing of the
+ * entry has filled. What was checked on which exchange: `sdk-rs/algos/enforced-risk/README.md`.
  */
 export const followsItsEntry = (stop: Order, entry: Order): boolean =>
-  stop.parentId === entry.id &&
-  (stop.id === `${entry.id}__stop_loss` || stop.id === `${entry.id}__sl`) &&
-  (!stop.reduceOnly || entry.filled === 0);
+  stop.parentId === entry.id && stop.id === `${entry.id}__stop_loss` && entry.filled === 0;
 
 /** The position an order of `closeSide` closes: its own field names it, and a reduce-only or close order has no other. */
 const closesThatSide = (order: Order, closeSide: `${OrderSide}`): boolean | undefined => {

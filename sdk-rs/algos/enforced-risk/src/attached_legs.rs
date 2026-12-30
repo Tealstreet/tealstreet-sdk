@@ -96,15 +96,12 @@ pub fn is_waiting_entry_leg(order: &Order, orders: &[Rc<Order>]) -> bool {
 }
 
 /// TS: followsItsEntry. Whether `stop` is the SDK's row for a stop that is part of `entry` itself, not an order of its
-/// own: its id is made from the entry's and it names the entry as its parent. A new size of the entry is then the stop's
-/// too. A reduce-only one is proven to follow only until the entry starts to fill.
+/// own (its id is made from the entry's, which it names as its parent), so a new size of the entry is the stop's too.
+/// Only while nothing of the entry has filled. The README lists what was checked on which exchange.
 pub fn follows_its_entry(stop: &Order, entry: &Order) -> bool {
     stop.parent_id.as_ref() == Some(&entry.id)
-        && matches!(
-            stop.id.strip_prefix(entry.id.as_str()),
-            Some("__stop_loss" | "__sl")
-        )
-        && (!stop.reduce_only || entry.filled == 0.0)
+        && stop.id.strip_prefix(entry.id.as_str()) == Some("__stop_loss")
+        && entry.filled == 0.0
 }
 
 /// TS: isWorkingOpeningRow. The core's working opening order, never an entry's attached leg.

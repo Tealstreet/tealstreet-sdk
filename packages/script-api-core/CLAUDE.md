@@ -639,7 +639,7 @@ entries } }` names every entry the trader can cancel (working rows and
   The crate's `is_waiting_entry_leg` is the same rule.
   It says where its entry's stop rests (`listedStopOf`): an entry whose own row and reservation name none is priced at
   it, and one listed farther than they say counts there. `listedSizeOf` is its size, its
-  entry's where the row is part of that entry (`followsItsEntry`: by what the row is, never by exchange name);
+  entry's where the row is part of that entry (`followsItsEntry`: by what the row is, never by exchange name, and only until the entry starts to fill);
   `decideOpeningAmend` and `decideStopEdit` refuse with `stopCoversLess` by it.
 - **Hedge mode: a working row's leg comes from the host's `legOf`** (TEAL-487).
   A Binance hedge closer (a sell on the long leg) is not reduce-only, so
