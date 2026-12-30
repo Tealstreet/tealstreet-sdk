@@ -234,15 +234,20 @@ wait, or the moment its answer was given up on.
   engine leaves them for the account's next one, and hands them to the open ones too. This
   needs no storage. Accounts are told apart by exchange, the host's account id, network and
   public wallet: the vault or `applicationId` on Hyperliquid, the Paradex address, and on Lighter
-  the account number (a wallet address there may be the same account as a number, so it does not
-  count). An exchange with API keys alone has none: two keys may belong to one account.
-  Where that cannot say, as without an id and a wallet or when an account gets
-  its first id, every engine of that exchange that may be the account's takes the coin, and it
-  stays there for later ones until its 10 minutes are over.
+  the account number, up to 2^63 - 1 as in the engine. An exchange with API keys alone has none:
+  two keys may belong to one account.
+  Where that cannot say, every engine of that exchange that may be the account's takes the coin,
+  and it stays there for later ones until its 10 minutes are over. That is so:
+  - without an id and a wallet, or when an account gets its first id;
+  - when two ids name one wallet, as after an account is removed and added again;
+  - on Hyperliquid, for two accounts without a vault that share an API wallet, since it has one
+    owner, and when `applicationId` is the API wallet itself. A vault or sub-account is never taken
+    for its leader or master;
+  - on Lighter, when a wallet address stands in for the number of either account.
 - **For a page load** each engine keeps one localStorage entry, written before an order leaves
-  and after every answer or lift. It is named by the host's account id, else by exchange and
-  public wallet address (never the API key); without either nothing is stored. An engine with
-  both also reads the entries named by its wallet. The engine holds a Web Lock of the
+  and after every answer or lift. It is named by the host's account id and by exchange and
+  public wallet address (never the API key); without either nothing is stored. An engine reads
+  the entries that carry its id or its wallet. The engine holds a Web Lock of the
   entry's name while it lives. A new engine copies every entry of its account and removes one
   only once it gets that lock.
 

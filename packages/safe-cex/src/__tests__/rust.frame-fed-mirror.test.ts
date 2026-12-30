@@ -2204,6 +2204,11 @@ describe('unanswered orders kept for the next page engine', () => {
     await settle();
     return mirror.exchange;
   };
+  /** An account without an id, unless one is given. */
+  const openOn = async (venue: string, account: Record<string, unknown>) => {
+    const fake = fakeEngine({ venue: venue as ExchangeName });
+    return { fake, exchange: await open(fake, { accountId: undefined, ...account }) };
+  };
   const sendWithoutAnswer = async (fake: Fake, exchange: RustEngineExchange, coin = 'BTCUSDT') => {
     fake.onCommand = (op) => {
       if (op === 'placeOrders') fake.unanswered = coin;
@@ -2270,10 +2275,10 @@ describe('unanswered orders kept for the next page engine', () => {
     expect(entries()).toEqual([]);
   });
 
-  it('names its entry by the account id of the host', async () => {
-    await openWithLostOrder('BTCUSDT', { key: 'visible-key', secret: 'visible-secret', vault: 'visible-vault' });
+  it('names its entry by the account id of the host and its public wallet', async () => {
+    await openWithLostOrder('BTCUSDT', { key: 'visible-key', secret: 'visible-secret', vault: '0xAa' });
     expect(stored()).toEqual([['BTCUSDT']]);
-    expect(entries()[0][0]).toContain('bybit:id:acct-1\n');
+    expect(entries()[0][0]).toMatch(/\nbybit:id:acct-1\n[^\n]+\nbybit:live:0xaa:$/);
     expect(JSON.stringify(entries())).not.toMatch(/visible/);
   });
 
@@ -2318,6 +2323,17 @@ describe('unanswered orders kept for the next page engine', () => {
       expect(same({ applicationId: mine, vault: '0xV' }, { applicationId: mine })).toBe(false);
       expect(same({ applicationId: mine, vault: '0xV' }, { applicationId: other, vault: '0xv' })).toBe(true);
       expect(same({ applicationId: mine }, {})).toBeUndefined();
+      const [mineKey, otherKey] = [`0x${'1a'.repeat(20)}`, `0x${'2b'.repeat(20)}`];
+      expect(same({ key: mineKey, applicationId: mine }, { key: otherKey, applicationId: other })).toBe(false);
+      // One API wallet has one owner, whatever wallet each was saved with.
+      expect(same({ key: mineKey, applicationId: mine }, { key: mineKey.toUpperCase(), applicationId: other })).toBe(
+        undefined,
+      );
+      // The key itself in place of its owner names nobody else.
+      expect(same({ key: mineKey, applicationId: mineKey }, { key: otherKey, applicationId: mine })).toBeUndefined();
+      // A vault is never its leader, even with one API wallet for both.
+      for (const applicationId of [mine, mineKey, undefined])
+        expect(same({ key: mineKey, applicationId: mine, vault: '0xV' }, { key: mineKey, applicationId })).toBe(false);
     }
   });
 
@@ -2330,6 +2346,29 @@ describe('unanswered orders kept for the next page engine', () => {
       expect(same('12', '13')).toBe(false);
       for (const unsure of [wallet, '', undefined]) expect(same('12', unsure)).toBeUndefined();
       expect(same(wallet, `0x${'cd'.repeat(20)}`)).toBeUndefined();
+      // The engine takes a number up to 2^63 - 1 and looks any larger one up by wallet.
+      expect(same('9223372036854775807', '12')).toBe(false);
+      expect(same('9223372036854775808', '12')).toBeUndefined();
+      const named = (options: Record<string, unknown>) => heldOrdersAccount(venue, options);
+      const numbered = (applicationId: string, accountId?: string) => named({ applicationId, accountId, key: wallet });
+      for (const id of [undefined, 'a'])
+        expect(sameAccount(numbered('12', id), numbered('13', id && 'b')), 'two accounts of one wallet').toBe(false);
+      expect(named({ applicationId: '9223372036854775808', key: wallet }).wallet).toBe(`${wallet}:`);
+    }
+  });
+
+  it('two saved accounts with different ids and one wallet may be the same', () => {
+    const wallet = `0x${'ab'.repeat(20)}`;
+    for (const [venue, options] of [
+      ['hyperliquid', { applicationId: wallet }],
+      ['hyperliquid', { applicationId: '0x1', vault: wallet }],
+      ['paradex', { paradexAddress: wallet }],
+      ['lighter', { applicationId: '12' }],
+      ['lighter', { applicationId: wallet }],
+    ] as const) {
+      const saved = (accountId: string, more = {}) => heldOrdersAccount(venue, { ...options, ...more, accountId });
+      expect(sameAccount(saved('a'), saved('b')), venue).toBeUndefined();
+      expect(sameAccount(saved('a'), saved('b', { testnet: true })), venue).toBe(false);
     }
   });
 
@@ -2339,22 +2378,50 @@ describe('unanswered orders kept for the next page engine', () => {
   });
 
   it.each([
-    ['hyperliquid', { applicationId: '0xAa' }, { applicationId: '0xBb' }],
+    ['hyperliquid', { applicationId: '0xAa', key: '0x1' }, { applicationId: '0xBb', key: '0x2' }],
     ['hyperliquid', { applicationId: '0xAa', vault: '0xV1' }, { applicationId: '0xAa', vault: '0xV2' }],
+    ['hyperliquid', { applicationId: '0xAa', vault: '0xV1' }, { applicationId: '0xAa' }],
     ['lighter', { applicationId: '12', apiKeyIndex: '2' }, { applicationId: '13', apiKeyIndex: '2' }],
   ])('an unanswered order on one %s account never holds another without an id', async (venue, own, others) => {
-    const openOn = async (account: Record<string, unknown>) => {
-      const fake = fakeEngine({ venue: venue as ExchangeName });
-      return { fake, exchange: await open(fake, { accountId: undefined, ...account }) };
-    };
-    const beside = await openOn(others);
-    const lost = await openOn(own);
+    const beside = await openOn(venue, others);
+    const lost = await openOn(venue, own);
     await sendWithoutAnswer(lost.fake, lost.exchange);
     lost.exchange.dispose();
-    const later = await openOn(others);
+    const later = await openOn(venue, others);
     expect(beside.fake.taken).toEqual([]);
     expect(later.fake.taken).toEqual([]);
-    expect((await openOn(own)).fake.taken).toEqual(['BTCUSDT']);
+    expect((await openOn(venue, own)).fake.taken).toEqual(['BTCUSDT']);
+  });
+
+  describe.each(['in the page', 'after a reload'])('an account added again %s', (when) => {
+    it.each([
+      ['hyperliquid', { applicationId: '0xAa', key: '0x1' }, { key: '0x2' }],
+      ['hyperliquid', { applicationId: '0xAa', vault: '0xV1' }, {}],
+      ['paradex', { paradexAddress: '0xAa' }, {}],
+      ['lighter', { applicationId: '12', apiKeyIndex: '2' }, {}],
+      ['lighter', { applicationId: `0x${'ab'.repeat(20)}`, apiKeyIndex: '2' }, {}],
+    ])('still holds its coin on %s %o', async (venue, own, changed) => {
+      const { fake, exchange } = await openOn(venue, { ...own, accountId: 'first' });
+      // Paradex goes on waiting for its decision, so this is not awaited.
+      void sendWithoutAnswer(fake, exchange).catch(() => {});
+      await vi.waitFor(() => expect(fake.unanswered).toBe('BTCUSDT'));
+      await settle();
+      if (when === 'in the page') exchange.dispose();
+      else tab.endPages();
+      const again = await openOn(venue, { ...own, ...changed, accountId: 'second' });
+      expect(again.fake.taken).toEqual(['BTCUSDT']);
+      expect(entries().some(([key]) => key.includes(':id:second\n'))).toBe(true);
+    });
+  });
+
+  it.each([
+    ['its API wallet as the account', { applicationId: '0x1', key: '0x1' }, { applicationId: '0xAa', key: '0x2' }],
+    ['another wallet as the account', { applicationId: '0xV1', key: '0x1' }, { applicationId: '0xAa', key: '0x1' }],
+  ])('an account saved with %s still holds its coin once that is corrected', async (_what, before, after) => {
+    const { fake, exchange } = await openOn('hyperliquid', before);
+    await sendWithoutAnswer(fake, exchange);
+    exchange.dispose();
+    expect((await openOn('hyperliquid', after)).fake.taken).toEqual(['BTCUSDT']);
   });
 
   it('after a page load the new engine holds the coin and the old entry goes', async () => {
