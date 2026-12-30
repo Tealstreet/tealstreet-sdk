@@ -607,7 +607,7 @@ export class KucoinExchange extends BaseExchange {
         fundingRate: 0,
         fundingTime: 0,
         openInterest: 0,
-        volume: parseFloat(ticker.volumeOf24h || ticker.volume24h || ticker.size || '0'),
+        volume: parseFloat(ticker.volumeOf24h || ticker.volume24h || '0'),
         quoteVolume: parseFloat(ticker.turnoverOf24h || ticker.turnover24h || '0'),
       });
     }

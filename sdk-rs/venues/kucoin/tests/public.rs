@@ -120,7 +120,9 @@ fn streamed_seeds_keep_native_lots_and_base_contract_multiplier() {
     assert_eq!(market.base, "BTC");
     assert_eq!(market.contract_size, Some(0.001));
     assert_eq!(market.precision.amount, 1.0);
-    assert_eq!(e.store().tickers()[0].volume, 12.0);
+    // The seed's `size` of 12 is one trade, not a day's volume (TEAL-1397); the snapshot fills it.
+    let seed = &e.store().tickers()[0];
+    assert_eq!((seed.volume, seed.quote_volume), (0.0, 0.0));
     assert_eq!(requests.len(), 2);
     assert!(
         requests

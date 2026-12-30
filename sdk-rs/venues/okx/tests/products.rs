@@ -213,6 +213,60 @@ fn index_underlying_updates_every_matching_swap_and_xperp() {
     assert_eq!(e.store().ticker("BTCUSD").unwrap().index, 41000.0);
     assert_eq!(e.store().ticker("BTCUSD261225").unwrap().index, 41000.0);
 }
+/// TEAL-1397: OKX counts derivative volume in contracts. The seed and the stream both turn it
+/// into quote currency: linear at the last price, inverse at the contract value alone.
+#[test]
+fn quote_volume_is_quote_currency_from_the_seed_and_the_stream() {
+    let (mut e, out) = catalog(Options {
+        eea: true,
+        ..Options::default()
+    });
+    let volumes = |e: &Engine<Okx>, symbol: &str| {
+        let t = e.store().ticker(symbol).unwrap();
+        (t.volume, t.quote_volume.round())
+    };
+    // 12340 contracts of 0.01 BTC at 40000, and of 100 USD.
+    for (symbol, quote) in [
+        ("BTCUSDT", 4_936_000.0),
+        ("BTCUSDT261225", 4_936_000.0),
+        ("BTCUSD", 1_234_000.0),
+        ("BTCUSD261225", 1_234_000.0),
+    ] {
+        assert_eq!(volumes(&e, symbol), (123.4, quote), "{symbol}");
+    }
+    let public = out
+        .iter()
+        .find_map(|a| match a {
+            Action::WsConnect { socket, url, .. } if url.ends_with("/public") => Some(*socket),
+            _ => None,
+        })
+        .unwrap();
+    e.handle(5.0, Event::WsOpened { socket: public });
+    prepared(&mut e, 5.0);
+    let mut tick = |id: &str, last: &str, coins: &str, contracts: &str| {
+        let text = format!(
+            r#"{{"arg":{{"channel":"tickers","instId":"{id}"}},"data":[{{"instId":"{id}","last":"{last}","open24h":"40000","bidPx":"1","askPx":"2","volCcy24h":"{coins}","vol24h":"{contracts}"}}]}}"#
+        );
+        ws(&mut e, public, &text);
+        let symbol = &e.store().market_by_id(id).unwrap().symbol.clone();
+        volumes(&e, symbol)
+    };
+    // The same volumes stream as the same values, so nothing jumps after the first load.
+    let same = tick("BTC-USDT-SWAP", "40000", "123.4", "12340");
+    assert_eq!(same, (123.4, 4_936_000.0));
+    let same = tick("BTC-USD-SWAP", "40000", "123.4", "12340");
+    assert_eq!(same, (123.4, 1_234_000.0));
+    // X-Perps drop the fraction of a coin from `volCcy24h`; the contract count keeps it.
+    let fraction = tick("BTC-USDT-261225", "50000", "2", "250");
+    assert_eq!(fraction, (2.0, 125_000.0));
+    // Without a last price, linear keeps the last known one and inverse needs none.
+    let blank = tick("BTC-USDT-SWAP", "", "200", "20000");
+    assert_eq!(blank, (200.0, 8_000_000.0));
+    let blank = tick("BTC-USD-SWAP", "", "200", "20000");
+    assert_eq!(blank, (200.0, 2_000_000.0));
+    assert_eq!(tick("BTC-USDT-SWAP", "0", "200", "20000"), (200.0, 0.0));
+    assert_eq!(tick("BTC-USDT-SWAP", "40000", "", ""), (0.0, 0.0));
+}
 #[test]
 fn inverse_public_pnl_is_already_usd_when_ticker_mark_differs() {
     let (mut e, _, out) = private_catalog();

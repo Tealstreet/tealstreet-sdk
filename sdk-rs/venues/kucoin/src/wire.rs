@@ -202,8 +202,6 @@ pub struct TickerRow<'a> {
     pub turnover_of_24h: Option<Number>,
     #[serde(default, rename = "turnover24h")]
     pub turnover_24h: Option<Number>,
-    #[serde(default)]
-    pub size: Number,
 }
 impl TickerRow<'_> {
     pub fn ticker(&self, symbol: String) -> Ticker {
@@ -215,11 +213,8 @@ impl TickerRow<'_> {
             last: self.price.0,
             mark: self.mark_price.unwrap_or(self.price).0,
             index: self.index_price.unwrap_or(self.price).0,
-            volume: self
-                .volume_of_24h
-                .or(self.volume_24h)
-                .unwrap_or(self.size)
-                .0,
+            // `allTickers` has no 24h volume; its `size` is the last trade alone.
+            volume: self.volume_of_24h.or(self.volume_24h).unwrap_or_default().0,
             quote_volume: self
                 .turnover_of_24h
                 .or(self.turnover_24h)
