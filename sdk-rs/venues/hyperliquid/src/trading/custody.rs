@@ -935,7 +935,11 @@ const NATIVE_ERROR: safe_cex_engine::classify::CodeTable = safe_cex_engine::clas
     ],
     success: &[],
     unlisted: safe_cex_engine::classify::Verdict::Unknown(None),
-    status: &[],
+    // The request could not be read, so nothing in it was carried out (live 2026-12-30).
+    status: &[(
+        422,
+        safe_cex_engine::classify::Verdict::Refused(ErrorKind::Rejected),
+    )],
 };
 pub(super) const WALLET_MISSING: &str = "User or API Wallet does not exist.";
 const SCHEDULE_VOLUME: &str = "Cannot set scheduled cancel time until enough volume traded";

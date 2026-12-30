@@ -67,6 +67,23 @@ pub(crate) fn stop_word(kind: OrderType) -> &'static str {
     }
 }
 
+/// Why a stop or take profit whose size rounds to nothing is not sent. Hyperliquid takes a size
+/// of 0 as the whole position (live 2026-12-30), which only an order without a size asks for.
+pub(super) fn no_size(store: &Store, order: &PlaceOrderOpts) -> Option<String> {
+    let step = store.market(&order.symbol)?.precision.amount;
+    (matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+        && order.amount != 0.
+        && num::adjust(order.amount, step) == 0.)
+        .then(|| {
+            format!(
+                "The size of this {} is too small for {}: the smallest step is {}. Nothing was sent.",
+                stop_word(order.kind),
+                order.symbol,
+                num::format(step)
+            )
+        })
+}
+
 /// Takes the size away from the stops of `orders` that close the whole position, which is how
 /// Hyperliquid is told. Decided once, when the command arrives.
 pub(super) fn mark_whole(store: &Store, orders: &mut [PlaceOrderOpts]) {
