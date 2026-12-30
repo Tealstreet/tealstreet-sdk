@@ -329,6 +329,7 @@ fn a_refused_chunk_stops_later_chunks_unsent() {
     assert_eq!(elements[41]["status"], "notSent");
 }
 
+/// A stop shares only with other stops (`cross_command_batch.rs`), never with plain orders.
 #[test]
 fn grouped_brackets_and_triggers_never_join_a_batch() {
     let mut bracketed = limit("BTC-PERP", "buy", 60.);
