@@ -1,4 +1,5 @@
 //! Admission for adapters that prepare replacements before dispatching writes.
+use crate::error::{Outcome, VenueError};
 use crate::model::{Order, OrderStatus, OrderType, PlaceOrderOpts};
 use crate::{Command, CommandId, Store};
 use std::collections::HashMap;
@@ -24,6 +25,8 @@ pub(crate) struct OrderLocks {
     /// an Unknown outcome fences them whether or not a lock scope holds them.
     /// The last field is `Mark::apart`.
     marks: Vec<(CommandId, Option<Vec<String>>, Vec<String>)>,
+    /// Admitted placements and amends that have not ended, with their symbols (`None`: unknown).
+    writes: Vec<(CommandId, Option<Vec<String>>)>,
     /// Scopes held by repair roots, keyed by root rather than any CommandId.
     #[cfg(feature = "repair-mutations")]
     repairs: Vec<(u64, Scope)>,
@@ -266,6 +269,29 @@ struct CancelAll {
     beside_uncertain: bool,
     /// Placements and amends on `symbol` without an answer when it was sent.
     in_flight: Vec<CommandId>,
+    /// The orders those have placed since: the exchange may have taken them after it.
+    placed: Vec<String>,
+}
+
+/// The orders a placement or amend that ended with `result` has at the exchange; `None`: unknown.
+fn placed_by(result: &Result<String, VenueError>) -> Option<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Placed {
+        order_ids: Vec<String>,
+    }
+    match result {
+        Ok(data) => serde_json::from_str::<Vec<String>>(data)
+            .or_else(|_| serde_json::from_str::<Placed>(data).map(|own| own.order_ids))
+            .ok()
+            .filter(|ids| !ids.is_empty()),
+        Err(error) => match (&error.partial, error.outcome) {
+            (_, Some(Outcome::Unknown)) => None,
+            (Some(partial), _) if !partial.order_ids.is_empty() => Some(partial.order_ids.clone()),
+            (_, Some(Outcome::NotSent | Outcome::Rejected)) => Some(Vec::new()),
+            _ => None,
+        },
+    }
 }
 
 /// Why entry refused an order command's scope.
@@ -333,6 +359,10 @@ impl OrderLocks {
     }
 
     fn mark(&mut self, command: CommandId, scope: &Scope) {
+        if mutates(scope) {
+            let symbols = (!scope.unknown_symbol).then(|| scope.symbols.clone());
+            self.writes.push((command, symbols));
+        }
         if self.fence_placements && mutates(scope) {
             let symbols = (!scope.unknown_symbol).then(|| scope.symbols.clone());
             self.marks.push((command, symbols, scope.apart.clone()));
@@ -552,8 +582,8 @@ impl OrderLocks {
     /// A cancel-all on `symbol` is about to run. It cannot reach an order that has not arrived
     /// yet, and a read that lifts the fence meanwhile may show that order open.
     pub fn note_cancel_all(&mut self, command: CommandId, symbol: &str) {
-        let in_flight = (self.marks.iter())
-            .filter(|(_, symbols, _)| {
+        let in_flight = (self.writes.iter())
+            .filter(|(_, symbols)| {
                 symbol.is_empty()
                     || (symbols.as_ref())
                         .is_none_or(|symbols| symbols.iter().any(|name| name == symbol))
@@ -565,20 +595,41 @@ impl OrderLocks {
             symbol: symbol.to_owned(),
             beside_uncertain: self.uncertain(symbol),
             in_flight,
+            placed: Vec::new(),
         });
+    }
+
+    /// `command` ended with `result`: what that leaves open beside each cancel-all under way.
+    pub fn write_ended(&mut self, command: CommandId, result: &Result<String, VenueError>) {
+        self.writes.retain(|(id, _)| *id != command);
+        for noted in &mut self.cancel_alls {
+            let before = noted.in_flight.len();
+            noted.in_flight.retain(|id| *id != command);
+            if noted.in_flight.len() < before {
+                match placed_by(result) {
+                    Some(ids) => noted.placed.extend(ids),
+                    None => noted.beside_uncertain = true,
+                }
+            }
+        }
     }
 
     /// Whether `command` is a cancel-all with an order on its symbol still being confirmed.
     /// Asked once, as it ends.
-    pub fn ended_beside_uncertain(&mut self, command: CommandId) -> bool {
+    pub fn ended_beside_uncertain(&mut self, command: CommandId, store: &Store) -> bool {
         let Some(index) = (self.cancel_alls.iter()).position(|noted| noted.command == command)
         else {
             return false;
         };
         let noted = self.cancel_alls.swap_remove(index);
+        let over = |id: &String| {
+            use OrderStatus::{Canceled, Closed};
+            (store.order(id)).is_some_and(|order| matches!(order.status, Canceled | Closed))
+        };
         noted.beside_uncertain
+            || !noted.in_flight.is_empty()
             || self.uncertain(&noted.symbol)
-            || (self.marks.iter()).any(|(id, ..)| noted.in_flight.contains(id))
+            || !noted.placed.iter().all(over)
     }
 
     /// Whether an order on `symbol` is unconfirmed.

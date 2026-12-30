@@ -3708,13 +3708,15 @@ impl Venue for BybitLinear {
         !self.variant.is_hyro()
     }
 
-    /// Partial legs, the default, cover their own entry (`format_lots`).
+    /// Partial legs, the default, cover their own entry (`format_lots`). Hyro has no such mode.
     fn entry_stop_covers_position(
         &self,
         _store: &safe_cex_engine::store::Store,
         order: &safe_cex_engine::model::PlaceOrderOpts,
     ) -> bool {
-        order.attached_stop_scope == Some(safe_cex_engine::model::AttachedStopScope::Position)
+        self.variant.is_hyro()
+            || order.attached_stop_scope
+                == Some(safe_cex_engine::model::AttachedStopScope::Position)
     }
 
     /// A Partial position stop falls back to cancel-then-place when its in-place edit is refused.
@@ -4510,6 +4512,35 @@ impl Then {
 mod public_decoder_tests {
     use super::*;
     use safe_cex_engine::Event;
+
+    #[test]
+    fn an_entrys_stop_covers_the_position_when_asked_and_always_on_hyro() {
+        use safe_cex_engine::model::AttachedStopScope::{Order, Position};
+        let store = safe_cex_engine::store::Store::default();
+        for (variant, scope, covers) in [
+            (Variant::Linear, None, false),
+            (Variant::Linear, Some(Order), false),
+            (Variant::Linear, Some(Position), true),
+            (Variant::Hyrotrader, None, true),
+            (Variant::Hyrotrader, Some(Order), true),
+        ] {
+            let venue = BybitLinear::new(Options {
+                variant,
+                endpoints: variant.is_hyro().then(|| Endpoints {
+                    rest: "https://hyro.example.test".into(),
+                    public_ws: "wss://hyro.example.test/public".into(),
+                    private_ws: "wss://hyro.example.test/private".into(),
+                }),
+                ..Options::default()
+            });
+            let order = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":100,"stopLoss":90}"#;
+            let mut order: safe_cex_engine::model::PlaceOrderOpts =
+                serde_json::from_str(order).unwrap();
+            order.attached_stop_scope = scope;
+            let found = venue.entry_stop_covers_position(&store, &order);
+            assert_eq!(found, covers, "{variant:?} {scope:?}");
+        }
+    }
 
     #[test]
     fn numeric_ticker_deltas_preserve_sparse_fields_and_product_conversions() {
