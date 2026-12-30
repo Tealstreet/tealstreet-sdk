@@ -1,40 +1,56 @@
 // record.mjs <image> <seconds>: public market data only. The server gets a throwaway key made here.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createSign, generateKeyPairSync } from 'node:crypto';
-import { createWriteStream, mkdirSync } from 'node:fs';
+import { chmodSync, createWriteStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 
 const [image, seconds] = process.argv.slice(2);
 const markets = {
   mexc: { BTCUSDT: 'BTC_USDT', DOGEUSDT: 'DOGE_USDT', PEPEUSDT: 'PEPE_USDT', BTCUSD: 'BTC_USD' },
   okx: { BTCUSDT: 'BTC-USDT-SWAP', DOGEUSDT: 'DOGE-USDT-SWAP', PEPEUSDT: 'PEPE-USDT-SWAP', BTCUSD: 'BTC-USD-SWAP' },
   bitrue: { 'E-BTC-USDT': 'E-BTC-USDT', 'E-DOGE-USDT': 'E-DOGE-USDT', 'E-1000PEPE-USDT': 'E-1000PEPE-USDT' },
-  bybit: { BTCUSDT: 'BTCUSDT', DOGEUSDT: 'DOGEUSDT', BTCUSD: 'BTCUSD' },
+  blofin: { BTCUSDT: 'BTC-USDT', DOGEUSDT: 'DOGE-USDT', PEPEUSDT: 'PEPE-USDT' },
 };
 const depth = {
   mexc: (s) => `https://contract.mexc.com/api/v1/contract/depth/${s}?limit=200`,
   okx: (s) => `https://www.okx.com/api/v5/market/books?instId=${s}&sz=200`,
   bitrue: (s) => `https://fapi.bitrue.com/fapi/v1/depth?contractName=${s}&limit=100`,
-  bybit: (s) => `https://api.bybit.com/v5/market/orderbook?category=${s === 'BTCUSD' ? 'inverse' : 'linear'}&symbol=${s}&limit=200`,
+  blofin: (s) => `https://openapi.blofin.com/api/v1/market/books?instId=${s}&size=100`,
 };
 const now = () => Math.floor(Date.now() / 1000);
 const klines = {
   mexc: (s) => `https://contract.mexc.com/api/v1/contract/kline/${s}?interval=Min1&start=${now() - 900}&end=${now()}`,
   okx: (s) => `https://www.okx.com/api/v5/market/candles?instId=${s}&bar=1m&limit=15`,
   bitrue: (s) => `https://fapi.bitrue.com/fapi/v1/klines?contractName=${s}&interval=1min&limit=15`,
-  bybit: (s) => `https://api.bybit.com/v5/market/kline?category=${s === 'BTCUSD' ? 'inverse' : 'linear'}&symbol=${s}&interval=1&limit=15`,
+  blofin: (s) => `https://openapi.blofin.com/api/v1/market/candles?instId=${s}&bar=1m&limit=15`,
 };
 const extra = {
   mexc: ['https://contract.mexc.com/api/v1/contract/ticker', 'https://contract.mexc.com/api/v1/contract/detail'],
   okx: ['https://www.okx.com/api/v5/market/tickers?instType=SWAP', 'https://www.okx.com/api/v5/public/instruments?instType=SWAP'],
   bitrue: ['https://fapi.bitrue.com/fapi/v1/contracts', ...['E-BTC-USDT', 'E-DOGE-USDT', 'E-1000PEPE-USDT'].map((s) => `https://fapi.bitrue.com/fapi/v1/ticker?contractName=${s}`)],
-  bybit: ['https://api.bybit.com/v5/market/tickers?category=linear', 'https://api.bybit.com/v5/market/tickers?category=inverse'],
+  blofin: ['https://openapi.blofin.com/api/v1/market/tickers', 'https://openapi.blofin.com/api/v1/market/instruments'],
 };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-const jwks = JSON.stringify({ keys: [{ ...publicKey.export({ format: 'jwk' }), kid: 'recording' }] });
-execFileSync('docker', ['run', '-d', '--name', 'server', '-p', '23456:23456', '-e', `FLOWSTACK_JWKS=${jwks}`, image], { stdio: 'inherit' });
+const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 4096 });
+// The image's own binary, with only its built-in public key replaced by the throwaway one of the same length.
+const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8' }).trim();
+docker('create', '--name', 'server', '-p', '23456:23456', image);
+const { Entrypoint, Cmd } = JSON.parse(docker('inspect', 'server'))[0].Config;
+const path = [...(Entrypoint ?? []), ...(Cmd ?? [])].map((word) => word.split(' ').at(-1)).find((word) => word.endsWith('exchange-server'));
+const binaryPath = path?.startsWith('/') ? path : '/usr/local/bin/exchange-server';
+console.log('entry', Entrypoint, Cmd, binaryPath);
+docker('cp', `server:${binaryPath}`, 'server.bin');
+const binary = readFileSync('server.bin');
+const begin = binary.indexOf('-----BEGIN PUBLIC KEY-----\nMIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEA');
+const end = binary.indexOf('-----END PUBLIC KEY-----', begin) + 24;
+const pem = Buffer.from(publicKey.export({ format: 'pem', type: 'spki' }).trim());
+if (begin < 0 || pem.length !== end - begin) throw new Error(`public key not replaceable: ${begin} ${end - begin} ${pem.length}`);
+pem.copy(binary, begin);
+writeFileSync('server.bin', binary, { mode: 0o755 });
+chmodSync('server.bin', 0o755);
+docker('cp', 'server.bin', `server:${binaryPath}`);
+docker('start', 'server');
 const part = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const head = `${part({ alg: 'RS256', typ: 'JWT', kid: 'recording' })}.${part({ userId: `recording:${'0'.repeat(32)}`, iss: 'https://api.flowstack.build', exp: now() + 900 })}`;
+const head = `${part({ alg: 'RS256', typ: 'JWT' })}.${part({ userId: 'recording', exp: now() + 900 })}`;
 const token = `${head}.${createSign('RSA-SHA256').update(head).sign(privateKey, 'base64url')}`;
 let health;
 for (let i = 0; i < 60 && !health; i++) { await sleep(1000); health = await fetch('http://127.0.0.1:23456/health').then((r) => r.json()).catch(() => undefined); }
