@@ -230,7 +230,11 @@ fn malformed_explicit_price_never_uses_aggregate_derived_fallback() {
         30.0,
         r#"{"code":0,"data":[{"side":"BUY","fillPrice":"bad","cumSuccessFillSize":"2","cumSuccessFillValue":"200","createdAt":1700000000000}]}"#,
     );
-    assert_eq!(result(&mut e, 30.0).unwrap(), "[]");
+    assert!(
+        result(&mut e, 30.0)
+            .unwrap_err()
+            .contains("could not be read")
+    );
 }
 #[test]
 fn malformed_fee_is_absent_and_zero_fee_remains_zero() {
@@ -681,25 +685,109 @@ fn transport_exhaustion_resets_all_sixteen_attempt_prefixes_before_typed_rejecti
             .contains("network unavailable")
     );
 }
+/// The four reads in order, each answered from `bodies` with its HTTP status.
+fn walk(e: &mut TestEngine, bodies: [(u16, &str); 4]) {
+    query(e, None, None, None, None);
+    for (i, (status, body)) in bodies.into_iter().enumerate() {
+        let r = owned_request(e, after(i));
+        candidate(&r, i);
+        e.handle(
+            30.0 + i as f64,
+            Event::HttpResponse {
+                request: r.id,
+                response: safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body,
+                },
+            },
+        );
+    }
+}
+const EMPTY: (u16, &str) = (200, r#"{"code":0,"data":[]}"#);
+const FAILURES: [(u16, &str); 5] = [
+    (500, "upstream unavailable"),
+    (429, r#"{"code":10003,"msg":"Too many requests"}"#),
+    (200, r#"{"code":40001,"msg":"unavailable"}"#),
+    (200, r#"{"code":0,"data":null}"#),
+    (200, r#"{"code":0,"data":["#),
+];
+// Until this change an empty answer from any one of the reads made the others' failures an
+// empty (or socket-only) success. The first and third read name the native symbol.
 #[test]
-fn validated_empty_or_filtered_success_keeps_cache_selection_amid_failed_alternatives() {
-    for success_at in [0, 3] {
+fn a_failed_native_symbol_read_is_reported_as_a_failure() {
+    for failure in FAILURES {
+        for failed_at in [0, 2] {
+            for mut e in [seeded(), cached()] {
+                let mut bodies = [EMPTY; 4];
+                bodies[failed_at] = failure;
+                walk(&mut e, bodies);
+                owned_error(&mut e, 33.0);
+            }
+        }
+    }
+}
+#[test]
+fn a_failed_display_name_read_leaves_the_native_answers_standing() {
+    for failure in FAILURES {
+        let bodies = [EMPTY, failure, EMPTY, failure];
+        let mut e = seeded();
+        walk(&mut e, bodies);
+        assert!(owned_rows(&mut e, 7, 33.0).is_empty());
+        let mut e = cached();
+        walk(&mut e, bodies);
+        assert_eq!(
+            owned_rows(&mut e, 7, 33.0)[0].order_id.as_deref(),
+            Some("cached-order")
+        );
+    }
+}
+#[test]
+fn an_unreadable_fill_fails_alone_and_marks_the_readable_ones_incomplete() {
+    for (from, to) in [
+        (r#""fillSize":"2""#, r#""fillSize":"""#),
+        (r#""fillPrice":"100""#, r#""fillPrice":"0""#),
+        (r#""side":"BUY""#, r#""side":"?""#),
+        ("1700000000123", r#""soon""#),
+        (r#""symbol":"BTC-USDT""#, r#""symbol":{}"#),
+    ] {
+        let bad = FILL.replace(from, to);
+        assert_ne!(bad, FILL);
         let mut e = cached();
         query(&mut e, None, None, None, None);
-        for i in 0..4 {
-            let r = owned_request(&mut e, 20.0);
-            candidate(&r, i);
-            let body = if i == success_at {
-                r#"{"code":0,"data":[]}"#
-            } else {
-                r#"{"code":40001,"msg":"unavailable"}"#
-            };
-            response(&mut e, &r, 30.0 + i as f64, body);
+        let r = owned_request(&mut e, 20.0);
+        response(&mut e, &r, 30.0, &format!(r#"{{"code":0,"data":[{bad}]}}"#));
+        let error = owned_error(&mut e, 30.0);
+        assert!(error.message.contains("could not be read"), "{to}");
+
+        let mut e = seeded();
+        query(&mut e, None, None, None, None);
+        let r = owned_request(&mut e, 20.0);
+        response(
+            &mut e,
+            &r,
+            30.0,
+            &format!(r#"{{"code":0,"data":[{FILL},{bad}]}}"#),
+        );
+        let (mut rows, mut incomplete) = (0, 0);
+        for action in e.prepared(30.0) {
+            match action {
+                Action::Notice(Notice::CommandDone { result, .. }) => {
+                    rows = serde_json::from_str::<Vec<Row>>(&result).unwrap().len();
+                }
+                Action::Notice(Notice::Event(event))
+                    if event.code == safe_cex_engine::log::code::HISTORY_INCOMPLETE =>
+                {
+                    incomplete += 1;
+                }
+                _ => {}
+            }
         }
-        let rows = owned_rows(&mut e, 7, 33.0);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].order_id.as_deref(), Some("cached-order"));
+        assert_eq!((rows, incomplete), (1, 1), "{to}");
     }
+}
+#[test]
+fn filtered_rows_leave_the_cache_standing() {
     let mut e = cached();
     query(&mut e, None, None, None, None);
     let r = owned_request(&mut e, 20.0);

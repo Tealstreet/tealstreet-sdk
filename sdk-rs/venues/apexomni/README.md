@@ -58,6 +58,15 @@ is bounded to 128 printable ASCII bytes and includes no other row fields. Unknow
 statuses remain refused; this diagnostic does not add status mappings or change
 orders. Real authentication refusals retain their existing advice.
 
+## Fill reads
+
+A fill read asks `/v3/fills`, then `/v3/history-orders`, each by native symbol (`BTC-USDT`) and
+display name (`BTCUSDT`), and stops at the first page with fills. A failed fill read is reported as
+a failure: when no page has a fill to return and a native-symbol read failed, the socket's fills or
+an empty list never stand in for it. A failed display-name read alone does not count, since the
+native symbol's answer covers the same market. A row that is a fill but cannot be read fails the
+read, or marks it incomplete beside readable fills.
+
 ## Order status mapping
 
 The [official open-order and history status catalogue](https://api-docs.omni.apex.exchange/#get-open-orders)
