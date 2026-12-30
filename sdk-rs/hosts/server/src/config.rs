@@ -256,17 +256,16 @@ pub(crate) fn resident_auto_stop_from_env() -> Result<bool, String> {
     )
 }
 
-/// Whether grids may start or resume on this box. Startup-only; on by default, `0` refuses
-/// both. Grids already running are left alone: a drain stops those.
+/// Whether grids may start, resume or be restored on this box. Startup-only, and off by default
+/// until traders can start grids (lead, 2026-12-30). The default goes back to on in the same
+/// release: a server without it could not bring grids back after a restart. Grids already
+/// running are left alone: a drain stops those.
 pub(crate) fn grid_starts_from_env() -> Result<bool, String> {
     parse_grid_starts(std::env::var("TEALSTREET_GRID_STARTS").ok().as_deref())
 }
 
 fn parse_grid_starts(value: Option<&str>) -> Result<bool, String> {
-    match value {
-        None | Some("") => Ok(true),
-        value => parse_switch("TEALSTREET_GRID_STARTS", value),
-    }
+    parse_switch("TEALSTREET_GRID_STARTS", value)
 }
 
 fn parse_resident_auto_stop(value: Option<&str>) -> Result<bool, String> {
@@ -423,10 +422,11 @@ mod tests {
     }
 
     #[test]
-    fn grid_starts_are_default_on_and_strict() {
+    fn grid_starts_are_default_off_and_strict() {
         for (value, expected) in [
-            (None, true),
-            (Some(""), true),
+            // Flipped from on (lead, 2026-12-30), until traders can start grids.
+            (None, false),
+            (Some(""), false),
             (Some("0"), false),
             (Some("1"), true),
         ] {

@@ -2828,7 +2828,8 @@ pub(crate) async fn run_with_identity(
         book.clone(),
         twap.clone(),
         // Checked at startup; a value that cannot be read never lets a grid start.
-        crate::config::grid_starts_from_env().unwrap_or(false),
+        // It is off by default, and the grid tests need it on.
+        cfg!(test) || crate::config::grid_starts_from_env().unwrap_or(false),
     );
     let (sweep_handle, nuked_grids) = (handle.clone(), grids.clone());
     let exec = Rc::new(

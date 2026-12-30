@@ -745,8 +745,8 @@ in tealstreet-next, sections 8 to 10). What is easy to break:
   `delegatedGridV1`). In a plain `msg` frame every `grid:*` op but `grid:stop` is refused as it
   arrives (`untyped_grid_refusal`), not when it is handled, as the account can go from COSIGNED to
   DELEGATED while it waits. `TEALSTREET_GRID_STARTS` is the operator's switch for starts,
-  resumes and restores. It does not change the flag. It is on by default, so set it to `0` on both
-  boxes until traders may start grids. Off, a grid that ran before a restart can't come back to put
+  resumes and restores. It does not change the flag. It is off unless it is `1`, until traders
+  can start grids; then the default goes back to on. Off, a grid that ran before a restart can't come back to put
   a stop on its part fills, so do not turn it off while traders have grids.
 - **An op that waited through a change of signer is refused** and the trader is asked to send it
   again (`Running::outlived`, by `Account::signing_generation`).
