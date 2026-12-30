@@ -80,7 +80,7 @@ it('matches a scope by coin and side, and an unknown side or coin always', () =>
 });
 
 it("says it in the engine's own words", () => {
-  const engine = readFileSync(resolve(__dirname, '../../../../sdk-rs/engine/src/engine.rs'), 'utf8');
+  const engine = readFileSync(resolve(__dirname, '../../../../sdk-rs/engine/src/error.rs'), 'utf8');
   const [, text] = /const UNCERTAIN_AFTER_CANCEL_ALL: &str =\s*"([^"]+)";/.exec(engine) ?? [];
   expect(text).toBe(UNCONFIRMED_AFTER_CANCEL_ALL);
 });
