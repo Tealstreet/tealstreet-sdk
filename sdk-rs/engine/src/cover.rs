@@ -354,6 +354,8 @@ pub struct Cover {
     said: Vec<(Level, String)>,
     /// The command's ending is told in full.
     over: bool,
+    /// The venue's past stops were read: a stop they do not show is not asked for again.
+    read_history: bool,
 }
 
 fn entry_text(order: &Order) -> String {
@@ -430,6 +432,7 @@ impl Cover {
             cancelled: Vec::new(),
             said: Vec::new(),
             over: false,
+            read_history: false,
         }
     }
     /// The command names `old`, which the venue has since placed again as `new`.
@@ -713,6 +716,7 @@ impl Cover {
     /// Whether the venue's history is still to be asked for separate stops that have ended.
     pub fn wants_history(&self, stops: &Stops, now: f64) -> bool {
         self.keeps()
+            && !self.read_history
             && self.judged.iter().any(|part| {
                 let Some(known) = stops.0.get(&part.entry.id) else {
                     return true;
@@ -726,7 +730,8 @@ impl Cover {
             })
     }
     /// The venue's past stops.
-    pub fn history(&self, rows: &[Past], stops: &mut Stops, now: f64) {
+    pub fn history(&mut self, rows: &[Past], stops: &mut Stops, now: f64) {
+        self.read_history = true;
         for part in &self.judged {
             let known = stops.of(&part.entry.id);
             known.read_at = Some(now);
@@ -787,8 +792,9 @@ impl Cover {
             .sum();
         part.held = held;
         let room = held - standing;
+        // `given` counts a stop placed again too, so all that fired ones left open is added back.
+        part.size = lot_floor((part.filled - given + sure + seen).min(room).max(0.), step);
         let vain = (sure + seen - known.refired).max(0.);
-        part.size = lot_floor((part.filled - given + vain).min(room).max(0.), step);
         let fired = known
             .ends
             .values()
@@ -1550,8 +1556,9 @@ mod tests {
         cover.history(past, stops, 0.);
         let part = cover.judged.pop().unwrap();
         cover.measure(part, held, &store, 0.1, stops);
-        let minted = format!("0x{}", "a".repeat(32));
-        let placed = match cover.next(&store, stops, |_| Ok(minted.clone())) {
+        // Each stop has an ID of its own.
+        let count = stops.0["9"].sizes.len();
+        let placed = match cover.next(&store, stops, |_| Ok(format!("0x{count:0>32}"))) {
             Next::Place(stop) => Some((stop.client_order_id.unwrap(), stop.amount)),
             _ => None,
         };
@@ -1649,5 +1656,28 @@ mod tests {
                 "{said}"
             );
         }
+    }
+
+    /// The first part had a stop only as the whole position, which it no longer is.
+    #[test]
+    fn a_small_whole_position_that_grows_during_the_cancel_is_told() {
+        let (store, mut stops) = (Store::default(), Stops::default());
+        let targets = vec![("9".to_owned(), None)];
+        let mut cover = Cover::new(RULES, Purpose::Cancel, vec![], targets);
+        cover.judge(entry(), (0.1, 3.), attached(), []);
+        let part = cover.judged.pop().unwrap();
+        cover.measure(part, 0.1, &store, 0.1, &mut stops);
+        let placed = cover.next(&store, &mut stops, |_| Ok("id".into()));
+        assert!(matches!(placed, Next::Place(_)));
+        assert!(cover.shown(&store).is_some());
+        let closed = cover.closed(0.2, 0.1, &mut stops, |_| Ok("other".into()));
+        assert!(matches!(closed, Closed::Next));
+        let said: String = cover
+            .take_said()
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        assert!(said.contains("does not run stops this small"), "{said}");
+        assert!(!said.contains("covers"), "{said}");
     }
 }

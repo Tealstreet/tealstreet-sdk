@@ -586,7 +586,7 @@ the stop itself. A take profit cancelled with the entry is named in the notice, 
 `CoverFilledPart { id }` (`coverFilledPart`, TEAL-1292) places the same stop without cancelling the entry. It is
 safe to repeat: each call reads the open orders, `historicalOrders` and the position, and places at most one stop
 for what is not covered yet. The engine never sends it by itself. The holder of the account's Auto SL lease asks
-`filledPartsDue` and sends it: the hosted resident does (`hosts/server/DESIGN.md`); **the web page does not yet**.
+`filledPartsDue` and sends it: the hosted resident (`hosts/server/DESIGN.md`) or the web page.
 
 - An entry is due about 1 s after a fill, on a current order list only, unless a whole-position stop as near is
   listed. A refused one is due again after 5 s, doubling; an unknown one only once more fills. After the entry ends
@@ -596,8 +596,11 @@ for what is not covered yet. The engine never sends it by itself. The holder of 
 
 - Its `cloid` keeps the attached stop's first eight hex digits, then `f9`, a hash of the entry's ID, the lots of
   smaller stops it replaced, and a random rest. Any client can tell from the venue's rows what the part was given.
-- One that ended still counts as given, so none is put back after the trader cancels it; history is asked at most
-  once a minute per entry. A lost answer counts too, so none is sent twice. A definite refusal does not count.
+- One the trader cancelled still counts as given, so none is put back; history is asked at most once a minute per
+  entry, and at once when one of ours leaves the list. A lost answer counts too, so none is sent twice. A definite refusal does not count.
+- One of ours that **fired** is looked at again: it can meet the rest of the trader's own order, which counts as
+  filled while the position stays. What it left open gets one more stop, once, and only while the price has not
+  reached it; otherwise the trader is told what is still open without a stop.
 - Fills worth less than a working stop are collected and told once. When one of ours is too small to run beside a
   larger position, it is cancelled and one stop takes its size and the new fills. It protected nothing by then.
 - A whole-position stop on the list means nothing is placed.

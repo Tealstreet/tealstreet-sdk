@@ -362,7 +362,11 @@ fn an_entry_that_fills_whole_meanwhile_keeps_only_its_own_stop() {
         ];
         run.read("orders-tpsl-pending?", &list(&both));
         run.cancelled(&["50"]);
-        assert!(run.done(), "gone {gone}: {:?}", run.failure());
+        // One that had filled before its cancel arrived is not reported cancelled (TEAL-1262).
+        let filled = run.failure().map(|error| error.message);
+        assert_eq!(run.done(), !gone, "{filled:?}");
+        let text = "had already filled (0.01 of 0.01) before the cancel";
+        assert_eq!(filled.is_some_and(|told| told.contains(text)), gone);
         assert_eq!(run.said(), "");
     }
 }
@@ -561,7 +565,7 @@ fn ours(id: &str, size: &str, client: &Value) -> Value {
     row["clientOrderId"] = client.clone();
     row
 }
-/// The reads before a stop is placed. History is asked for once.
+/// The reads before a stop is placed. History is asked for once, and again when a stop is gone.
 fn looked(run: &mut Run, filled: &str, stops: &[Value], history: Option<&[Value]>) {
     let row = entry("13", filled, "partially_filled");
     run.read("orders-pending?", &list(&[row]));
@@ -614,16 +618,16 @@ fn a_resting_entrys_filled_part_gets_one_stop_and_new_fills_only_theirs() {
 fn a_separate_stop_the_trader_cancelled_is_never_put_back() {
     let mut run = resting();
     let client = kept(&mut run);
+    let mut ended = ours("50", "4", &client);
+    ended["state"] = "canceled".into();
     keep(&mut run);
-    looked(&mut run, "4", &[], None);
+    looked(&mut run, "4", &[], Some(std::slice::from_ref(&ended)));
     assert!(run.done());
     assert_eq!(run.posts(), 1);
 
     // Another client knows it from BloFin's history alone.
     let mut other = resting();
     keep(&mut other);
-    let mut ended = ours("50", "4", &client);
-    ended["state"] = "canceled".into();
     looked(&mut other, "4", &[], Some(&[ended]));
     assert!(other.done());
     assert_eq!(other.posts(), 0);
@@ -675,7 +679,7 @@ fn a_lost_separate_stop_is_never_sent_again() {
     assert!(!error.message.contains(CANCEL_HELD), "{}", error.message);
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     keep(&mut run);
-    looked(&mut run, "4", &[], None);
+    looked(&mut run, "4", &[], Some(&[]));
     assert!(run.done());
     assert_eq!(run.posts(), 1);
 }

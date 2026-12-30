@@ -96,4 +96,5 @@ places a separate reduce-only stop for the filled part and is sent only once `or
 decisions and texts are the engine's `cover` module, shared with Hyperliquid: change them there, never here
 (`trading/cover.rs` has only BloFin's reads and writes). Test suites that cancel a limit answer its `orders-pending?instId=`
 read through `support::take`. README "Cancelling a partly filled entry". `CoverFilledPart` places it while the entry
-rests, and an attached leg's edit places it before the entry is cancelled and placed again; one that ended is never put back.
+rests, and an attached leg's edit places it before the entry is cancelled and placed again; one the trader cancelled is never put
+back, and one that fired but left the part open is placed once more, only while the price is ahead of it.
