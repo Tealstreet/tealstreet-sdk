@@ -519,6 +519,7 @@
       ]
     },
     "method": "delegatedAlgo",
-    "fingerprint": "8dfddf9e1378c11a4926a8f4b9e2da9a072cb962c0eb7025e04869aa239866df"
+    "fingerprint": "8dfddf9e1378c11a4926a8f4b9e2da9a072cb962c0eb7025e04869aa239866df",
+    "refused": true
   }
 ]
