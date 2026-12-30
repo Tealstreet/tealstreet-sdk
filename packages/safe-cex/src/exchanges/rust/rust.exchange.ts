@@ -483,6 +483,9 @@ const isFreshPositionsRead = (body: unknown): body is FreshPositionsRead => {
     )
   );
 };
+/** The engine's own words (`UNCERTAIN_AFTER_CANCEL_ALL`), for a cancel-all that had no coin to ask it about. */
+const UNCONFIRMED_AFTER_CANCEL_ALL =
+  'An earlier order hasn’t been confirmed and may still be open. Check your open orders.';
 const NUKE_ORDERS_MAY_REMAIN =
   'Not all orders were confirmed cancelled, including triggers and TP/SL. Check your open orders.';
 const NUKE_UNSEEN_ORDERS =
@@ -4853,6 +4856,7 @@ export class RustEngineExchange extends BaseExchange {
     }
     // Native current orders, not a JS store that can lag the engine's flush; frames can
     // lag placement ACKs, so attempted scopes stay for the account's lifetime.
+    const held = this.coinsHeldForCancelAll();
     const orders = capabilities.cancelAll === 'eachOpenSymbol' ? await this.fetchOrders() : this.store.orders;
     assertCurrent();
     await this.cancelEachSymbol(
@@ -4861,13 +4865,32 @@ export class RustEngineExchange extends BaseExchange {
         ...orders.map((order) => order.symbol),
         ...this.store.orders.map((order) => order.symbol),
         ...this.attemptedPlacementSymbols,
+        // Coins held since an earlier page: their order may be listed nowhere, and must not pass for cancelled.
+        ...held.filter((coin) => coin !== WHOLE_ACCOUNT),
         ...alsoSymbols,
       ]),
     );
+    if (!held.includes(WHOLE_ACCOUNT)) return;
+    // The held order's coin is unknown, so no cancel above could speak for it.
+    const error = new ExchangeError(UNCONFIRMED_AFTER_CANCEL_ALL, {
+      message: UNCONFIRMED_AFTER_CANCEL_ALL,
+      outcome: 'unknown',
+    });
+    this.reportCommandError(error);
+    throw error;
+  };
+
+  /** Coins whose order has no answer yet; an engine that cannot tell may hold any of them. */
+  private coinsHeldForCancelAll = (): string[] => {
+    try {
+      return this.host?.unansweredOrders?.()?.split(',') ?? [];
+    } catch {
+      return [WHOLE_ACCOUNT];
+    }
   };
 
   private cancelEachSymbol = async (assertCurrent: () => void, symbols: Set<string>) => {
-    const failures: string[] = [];
+    const failures: Array<{ symbol: string; error: unknown }> = [];
     for (const symbol of symbols) {
       assertCurrent();
       if (this.isDisposed) continue;
@@ -4875,10 +4898,19 @@ export class RustEngineExchange extends BaseExchange {
         await this.cancelSymbolOrders(symbol);
       } catch (error) {
         // A rejected scope must not prevent cancellation of later live orders.
-        failures.push(`${symbol}: ${error instanceof Error ? error.message : String(error)}`);
+        failures.push({ symbol, error });
       }
     }
-    if (failures.length) throw new Error(`${this.name} cancel-all failed: ${failures.join('; ')}`);
+    if (!failures.length) return;
+    const outcomes = failures.map(({ error }) => classifiedError(error)?.outcome);
+    // Nothing failed: every order known was cancelled, and the one reason why it is not confirmed says it all.
+    const [{ error: first }] = failures;
+    const sameReason = failures.every(({ error }) => errorMessage(error) === errorMessage(first));
+    if (sameReason && outcomes.every((outcome) => outcome === 'unknown')) throw first;
+    const reasons = failures.map(({ symbol, error }) => `${symbol}: ${errorMessage(error)}`).join('; ');
+    const message = `${this.name} cancel-all failed: ${reasons}`;
+    if (!outcomes.includes('unknown')) throw new Error(message);
+    throw new ExchangeError(message, { message, outcome: 'unknown' });
   };
 
   /** Identity reads leave failure visibility to their caller. */

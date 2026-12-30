@@ -1012,11 +1012,10 @@ fn an_unknown_placement_fences_neither_cancel_all_nor_cancel_by_id() {
     let admitted = command(&mut e, cancel_all);
     let sweep = write(&admitted, Method::Delete, "/allOpenOrders").clone();
     let swept = answer(&mut e, &sweep, 200, r#"{"code":"200","msg":"done"}"#);
-    assert!(
-        terminal(&swept).expect("one terminal").is_ok(),
-        "{:?}",
-        terminal(&swept)
-    );
+    // The Unknown order may still arrive, so "all cancelled" would be wrong.
+    let error = terminal(&swept).expect("one terminal").unwrap_err();
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(error.message.contains("may still be open"), "{error:?}");
 }
 
 /// Delegates admission and owned address setup to the fixture provider, so

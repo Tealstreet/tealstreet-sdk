@@ -2379,12 +2379,6 @@ fn cancel_all_goes_out_beside_an_unknown_placement() {
             .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 43, .. })))
     );
     assert_eq!(cancels(&sent), 1);
-    assert!(
-        sent.iter()
-            .any(|a| matches!(a, Action::Notice(Notice::Event(event))
-            if event.message.contains("may still be open"))),
-        "it says what it cannot reach"
-    );
 }
 
 /// A coded 200: the listed code refuses and leaves no fence.

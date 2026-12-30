@@ -7,8 +7,16 @@ out anyway (TEAL-1409). Earlier plans that say otherwise describe the state befo
 ## Cancel-all always goes out
 
 `fence_uncertain_cancel_all` is gone. A cancel-all cannot reach an order that has not arrived yet, so
-the engine adds a warning (`order.partially_filled`, which every host shows) that the unconfirmed order
-may still be open. The fence stays. Phemex alone still cancels an order that lands afterwards.
+one sent beside an unconfirmed order never ends as done: it fails with outcome `unknown` and "An earlier
+order hasn’t been confirmed and may still be open", even when the exchange answers success. The orders
+it did cancel leave the book as usual. This is the engine's own answer, so web, scripts, the CLI and
+Delegated all get it, as does a nuke's account-wide cancel. The fence stays. Phemex alone still cancels
+an order that lands afterwards.
+
+A caller that cancels coin by coin must also ask for coins whose order is listed nowhere. The server
+and `cancelAllOrders` add every coin they placed on, and a page adds the coins it still holds. When a page
+holds the whole account, that order's coin is unknown: the coins it does know are cancelled, and
+`cancelAllOrders` still fails with the same words and outcome.
 
 ## A stop that only closes may move
 
@@ -32,7 +40,7 @@ list on with its hold ([`RUST_FRAME_FED_READ_COVER.md`](../RUST_FRAME_FED_READ_C
 | --- | --- |
 | Bybit | all but a Partial position stop, which may fall back to cancel-then-place |
 | OKX, Kraken Futures, Crypto.com | stops and take profits |
-| Bitunix | a TP/SL order that names the position it closes |
+| Bitunix | an order of its TP/SL lists that names the position it closes |
 | Phemex | the trigger, not the size |
 | Paradex | `STOP_LOSS_MARKET`, `TAKE_PROFIT_MARKET` |
 | Lighter | while the stop waits on the mark price |

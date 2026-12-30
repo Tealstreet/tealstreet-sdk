@@ -6441,7 +6441,7 @@ mod tests {
 
     #[cfg(feature = "order-locks")]
     #[test]
-    fn unproven_seal_sends_its_deferred_cancel_once_and_says_what_it_cannot_reach() {
+    fn unproven_seal_sends_its_deferred_cancel_once() {
         let (mut engine, _) = start(Probe::default());
         engine
             .io
@@ -6494,11 +6494,12 @@ mod tests {
         assert_eq!(
             actions
                 .iter()
-                .filter(|action| matches!(action,
-            Action::Notice(Notice::Event(event))
-            if event.message == "An earlier order hasn’t been confirmed and may still be open. Check your open orders."))
+                .filter(|action| matches!(
+                    action,
+                    Action::Notice(Notice::CommandFailed { command: 8, .. })
+                ))
                 .count(),
-            1
+            0
         );
     }
 

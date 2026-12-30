@@ -1086,8 +1086,7 @@ fn a_refused_entry_refuses_stops_whose_rows_lag() {
     }
 }
 
-/// Cancel all during the confirmation waits for the group's end. After an unproven group it
-/// cancels what is known and says the rest may still be open.
+/// Cancel all during the confirmation waits for the group's end, proven or not.
 #[test]
 fn cancel_all_waits_for_the_group_and_runs_once_it_ends() {
     for proven in [true, false] {
@@ -1130,12 +1129,7 @@ fn cancel_all_waits_for_the_group_and_runs_once_it_ends() {
                 !matches!(terminal(&out, 9), Some(Notice::CommandFailed { .. })),
                 "{out:?}"
             );
-            assert!(
-                out.iter()
-                    .any(|a| matches!(a, Action::Notice(Notice::Event(event))
-                        if event.message.contains("may still be open"))),
-                "{out:?}"
-            );
+            assert!(!cancels.is_empty(), "{out:?}");
         }
     }
 }

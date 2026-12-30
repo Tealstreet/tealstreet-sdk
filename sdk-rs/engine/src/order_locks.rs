@@ -9,6 +9,8 @@ pub(crate) struct OrderLocks {
     /// Deferred cancel-all commands (ID and symbol) and the caller-wait receipt
     /// each carries. Only the fields are kept, so no whole Command is cloned.
     waiting: Vec<(CommandId, String, Option<u64>)>,
+    /// Cancel-alls sent while an order on their symbol (`""`: every symbol) was unconfirmed.
+    beside_uncertain: Vec<CommandId>,
     /// Symbols (`""`: every symbol) a fresh order read must still speak for.
     uncertain: HashMap<String, Mark>,
     /// Exclusive Unknown seals, used only by authoritative single-order proofs.
@@ -528,6 +530,21 @@ impl OrderLocks {
         }
         self.repairs.retain(|(id, _)| *id != root);
         marked
+    }
+
+    /// A cancel-all on `symbol` is about to run. It cannot reach an order that has not arrived
+    /// yet, and a read that lifts the fence meanwhile may show that order open.
+    pub fn note_cancel_all(&mut self, command: CommandId, symbol: &str) {
+        if self.uncertain(symbol) {
+            self.beside_uncertain.push(command);
+        }
+    }
+
+    /// Whether `command` was such a cancel-all; asked once, as it ends.
+    pub fn ended_beside_uncertain(&mut self, command: CommandId) -> bool {
+        let before = self.beside_uncertain.len();
+        self.beside_uncertain.retain(|id| *id != command);
+        self.beside_uncertain.len() < before
     }
 
     pub fn defer(&mut self, command: &Command, receipt: Option<u64>) -> bool {

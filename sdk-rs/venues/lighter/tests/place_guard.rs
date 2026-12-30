@@ -139,9 +139,9 @@ fn assert_place_admitted(e: &mut Engine<Lighter>, t: &mut Timers, at: f64, comma
 }
 
 // Lighter's cancel-all is composed from the local store (one cancel per known id), so it
-// skips the uncertain order: it cancels what is known, says so, and keeps the fence.
+// skips the uncertain order: it cancels what is known and keeps the fence.
 #[test]
-fn cancel_all_after_an_unknown_placement_cancels_what_is_known_and_says_the_rest() {
+fn cancel_all_after_an_unknown_placement_cancels_what_is_known() {
     let (mut e, mut t) = ready_eth();
     assert!(e.store().order("42").is_some());
     unknown_placement(&mut e, &mut t);
@@ -154,12 +154,6 @@ fn cancel_all_after_an_unknown_placement_cancels_what_is_known_and_says_the_rest
     );
     let mut out = drain(&mut e, &mut t);
     assert!(terminals(&out, 8).is_empty(), "{:?}", terminals(&out, 8));
-    assert!(
-        out.iter()
-            .any(|a| matches!(a, Action::Notice(Notice::Event(event))
-            if event.message.contains("may still be open"))),
-        "{out:?}"
-    );
     if let Some(read) = find(&out, "nextNonce") {
         reply(&mut e, &read, 200, r#"{"code":200,"nonce":20}"#);
         out = drain(&mut e, &mut t);

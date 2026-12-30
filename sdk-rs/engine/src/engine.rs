@@ -789,7 +789,7 @@ pub const REPAIR_SILENCE_MS: f64 = 30_000.0;
 const REPEAT_REPAIR_WINDOW_MS: f64 = 10.0 * 60_000.0;
 #[cfg(feature = "order-locks")]
 const UNCERTAIN_PLACEMENT: &str = "An earlier order hasn’t been confirmed. Check your open orders before placing or editing orders.";
-/// Told beside a cancel-all: it cannot reach an order that has not arrived yet.
+/// How a cancel-all ends beside an unconfirmed order, which it cannot reach before it arrives.
 #[cfg(feature = "order-locks")]
 const UNCERTAIN_AFTER_CANCEL_ALL: &str =
     "An earlier order hasn’t been confirmed and may still be open. Check your open orders.";
@@ -5038,6 +5038,12 @@ impl crate::engine::CoreCx<'_> {
         }
         #[cfg(not(feature = "order-locks"))]
         let _ = write_sealed;
+        // Every order it knew is cancelled, but "done" would say nothing is left open.
+        #[cfg(feature = "order-locks")]
+        if self.io.core.order_locks.ended_beside_uncertain(command) && result.is_ok() {
+            result =
+                Err(VenueError::new(UNCERTAIN_AFTER_CANCEL_ALL).outcome(crate::Outcome::Unknown));
+        }
         #[cfg(feature = "gone-orders")]
         let result = match result {
             Ok(result) => match self.gone_orders().hold(command, result, gone_deadline) {
@@ -8458,6 +8464,10 @@ impl<V: Venue> Engine<V> {
                 if action == VenueAction::CancelAccountOrders {
                     cx.plain_cancel(command, String::new(), None);
                 }
+                #[cfg(feature = "order-locks")]
+                if action == VenueAction::CancelAccountOrders {
+                    cx.io.core.order_locks.note_cancel_all(command, "");
+                }
                 cx.io.core.request_contexts.dispatch = Some((command, intent));
                 cx.io.core.request_contexts.dispatch_class =
                     crate::request_budget::RequestClass::venue_action(&action);
@@ -8855,14 +8865,8 @@ impl<V: Venue> Engine<V> {
                     return;
                 }
                 #[cfg(feature = "order-locks")]
-                if matches!(&command, Command::CancelSymbolOrders { symbol, .. }
-                    if cx.io.core.order_locks.uncertain(symbol))
-                {
-                    cx.notice(
-                        Level::Warn,
-                        log_code::ORDER_PARTIALLY_FILLED,
-                        UNCERTAIN_AFTER_CANCEL_ALL,
-                    );
+                if let Command::CancelSymbolOrders { command, symbol } = &command {
+                    cx.io.core.order_locks.note_cancel_all(*command, symbol);
                 }
                 let options = self.venue.capabilities().options;
                 if options.is_none() {
@@ -12096,16 +12100,22 @@ mod streaming_tests {
             let cancel = Command::CancelSymbolOrders { command, symbol };
             engine.handle(0., Event::Command(cancel));
         };
-        let warnings = |engine: &mut Engine<StreamVenue>| {
-            engine
-                .drain_actions()
-                .filter(|action| {
-                    matches!(action, Action::Notice(Notice::Event(event))
-                    if event.code == log_code::ORDER_PARTIALLY_FILLED
-                        && event.level == Level::Warn
-                        && event.message.contains("may still be open"))
-                })
-                .count()
+        // Commands that ended "not confirmed" for this reason, and those that ended done.
+        let ended = |engine: &mut Engine<StreamVenue>| {
+            let (mut unconfirmed, mut done) = (Vec::new(), Vec::new());
+            for action in engine.drain_actions() {
+                match action {
+                    Action::Notice(Notice::CommandFailed { command, error })
+                        if error.message == UNCERTAIN_AFTER_CANCEL_ALL =>
+                    {
+                        assert_eq!(error.outcome, Some(crate::Outcome::Unknown));
+                        unconfirmed.push(command);
+                    }
+                    Action::Notice(Notice::CommandDone { command, .. }) => done.push(command),
+                    _ => {}
+                }
+            }
+            (unconfirmed, done)
         };
         engine.handle(0., Event::Command(held_place(1, "A")));
         engine.io.core.order_locks.note_write();
@@ -12120,7 +12130,7 @@ mod streaming_tests {
         cancel_all(&mut engine, 3);
         assert_eq!(engine.venue.commands.len(), 3, "and so does a later one");
         complete_held(&mut engine, 3, false);
-        assert_eq!(warnings(&mut engine), 2);
+        assert_eq!(ended(&mut engine), (vec![2, 3], vec![]));
         assert!(
             engine.io.core.order_locks.uncertain("A"),
             "a cancel-all proves nothing about the unconfirmed order"
@@ -12136,14 +12146,18 @@ mod streaming_tests {
             engine.io.core.order_locks.uncertain("A"),
             "pre-write snapshot cannot clear uncertainty"
         );
+        // A read that lifts the fence while it runs may show the order open.
+        cancel_all(&mut engine, 6);
         engine
             .io
             .core
             .order_locks
             .reconciled(Some("A"), engine.io.core.order_locks.token());
+        complete_held(&mut engine, 6, false);
+        assert_eq!(ended(&mut engine), (vec![6], vec![]));
         cancel_all(&mut engine, 4);
-        assert_eq!(engine.venue.commands.len(), 4);
-        assert_eq!(warnings(&mut engine), 0, "nothing is unconfirmed any more");
+        complete_held(&mut engine, 4, false);
+        assert_eq!(ended(&mut engine), (vec![], vec![4]), "nothing is left");
         // A preflight failure without a dispatched write does not poison its market.
         engine.handle(0., Event::Command(held_place(5, "B")));
         complete_held(&mut engine, 5, true);

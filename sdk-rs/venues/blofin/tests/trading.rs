@@ -2538,10 +2538,10 @@ fn an_empty_cancel_all_after_an_ambiguous_placement_ack_says_the_order_may_be_op
     );
     h.collect();
     assert!(
-        h.actions
-            .iter()
-            .any(|a| matches!(a, Action::Notice(Notice::Event(event))
-                if event.message.contains("may still be open"))),
+        h.actions.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error })
+                if error.message.contains("may still be open"))
+        ),
         "successful empty ACK does not prove placement absence"
     );
 }

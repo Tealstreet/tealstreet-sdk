@@ -191,8 +191,8 @@ fn unknown_then_stale_then_fresh(spot: bool, reply: ReconcileReply) {
     assert!(
         cancelled
             .iter()
-            .any(|a| matches!(a, Action::Notice(Notice::Event(event))
-            if event.message.contains("may still be open"))),
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 106, error })
+            if error.outcome == Some(Outcome::Unknown) && error.message.contains("may still be open"))),
         "{cancelled:?}"
     );
     let initial_orders = if matches!(reply, ReconcileReply::TrailingUpdate) {

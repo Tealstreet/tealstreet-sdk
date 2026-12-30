@@ -230,9 +230,8 @@ pub mod code {
     pub const ORDER_ACCEPTED: &str = "order.accepted";
     /// The account's order stream is subscribed (`Cx::order_stream_live`).
     pub const ORDER_STREAM_LIVE: &str = "orders.stream_live";
-    /// An order was carried out only in part: a market order's rest was cancelled, a stop does not
-    /// cover its whole size, or a cancel-all could not reach an unconfirmed order. Hosts show it
-    /// to the user.
+    /// An order was carried out only in part: a market order's rest was cancelled, or a stop does
+    /// not cover its whole size. Hosts show it to the user.
     pub const ORDER_PARTIALLY_FILLED: &str = "order.partially_filled";
     /// One leg of a multi-order command (bracket, close, replace) failed.
     pub const CHILD_LEG_FAILED: &str = "child_leg.failed";

@@ -1515,7 +1515,8 @@ fn assert_fence_clears_only_on_the_primary_snapshot(
     assert!(!fenced(&cancelling, COMMAND + 1));
 }
 
-/// An Unknown create may land after the native DELETE: cancel-all goes out and says so.
+/// An Unknown create may land after the native DELETE: cancel-all goes out, and is not
+/// confirmed even when BingX answers success.
 #[test]
 fn cancel_all_goes_out_beside_a_lost_create() {
     let mut e = engine();
@@ -1529,14 +1530,23 @@ fn cancel_all_goes_out_beside_a_lost_create() {
         },
     );
     collect(&mut e, START + 1.);
-    let actions = cancel_all(&mut e, COMMAND + 1, START + 2.);
-    assert!(cancel_all_sent(&actions));
-    assert!(
-        actions
-            .iter()
-            .any(|a| matches!(a, Action::Notice(Notice::Event(event))
-        if event.message.contains("may still be open")))
+    let actions = cancel_all(&mut e, COMMAND, START + 2.);
+    let request = (actions.iter())
+        .find_map(|action| match action {
+            Action::Http(r) if r.url.contains("/trade/allOpenOrders") => Some(r.clone()),
+            _ => None,
+        })
+        .expect("the cancel-all goes out");
+    let answered = respond(
+        &mut e,
+        &request,
+        START + 3.,
+        200,
+        r#"{"code":0,"data":{"success":[],"failed":[]}}"#,
     );
+    let error = &failures(&answered)[0];
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert!(error.message.contains("may still be open"), "{error:?}");
 }
 
 #[test]
