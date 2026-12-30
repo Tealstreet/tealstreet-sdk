@@ -574,6 +574,7 @@ looks like one trade. And the hold is memory: a host that restarts and finds the
 hold on to, so that stop may then move to the record's max loss.
 
 `host/closed_trade_tests.rs` holds the web's cases and the `web.closedTrade` parity family runs both on seeded frames.
+`web.closedTradeStaleList` plays the same trade while its position list goes out of date and comes back.
 Three scenes are scripted: the first complete list, asked for or not; a next trade held through an unread list and a
 rebuilt engine; and a next trade's first stop. Four known differences are left out. A web pass polls through an
 out-of-date order list, which this crate leaves to its host. On an unread balance the web's `noteAutoStopTrade` still

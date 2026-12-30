@@ -695,6 +695,13 @@ const FAMILIES: Record<string, Family> = {
     sample: { first: 140, keep: [147, 150, 171, 244, 296, 328, 367] },
     run: (rng) => closedTradeCase(rng),
   },
+  // the same trade while its position list goes out of date and comes back: such a list ends no trade (TEAL-1099).
+  // Its own family, so a new step moves none of the cases kept above
+  'web.closedTradeStaleList': {
+    cases: 600,
+    sample: { first: 60, keep: [74, 173, 208, 546] },
+    run: (rng) => closedTradeCase(rng, false, true),
+  },
   // the same trade margined in a coin, its saved max loss in dollars, in the coin or in no currency (TEAL-1135)
   'web.savedMaxLoss': { cases: 300, sample: { first: 140, keep: [] }, run: (rng) => closedTradeCase(rng, true) },
   // a replacement that shows late, in parts, too small, or goes again, beside a cancel often refused (TEAL-1087)
@@ -2100,9 +2107,10 @@ const CLOSED_TRADE_KINDS = [
   'complete',
   'complete',
   'positionsLoaded',
-  'positionsStale',
   'rebuild',
 ];
+/** The private connection drops and the positions are not listed again for a while (TEAL-1099). */
+const STALE_LIST_KINDS = ['positionsStale', 'positionsStale', 'positionsStale'];
 /**
  * Only where the follower runs alone. A web pass polls through an out-of-date order list, a wait this crate leaves to
  * its host, and on an unread balance `noteAutoStopTrade` still drops an open record there, which the crate never does.
@@ -2160,7 +2168,7 @@ const CLOSED_TRADE_STEPS = [300, 1_000, 1_900, 2_100, 5_000, 15_500, 31_000, 61_
  * seen open here: on lists never proven complete, across balance moves, and with `readPositions` answering late, flat,
  * open, unlisted or not at all. Compared: each write, each question to the exchange, and the frozen record throughout.
  */
-const closedTradeCase = async (rng: Rng, saved = false) => {
+const closedTradeCase = async (rng: Rng, saved = false, staleList = false) => {
   const scene = genScene(rng);
   const coinMargined = { base: 'BTC', quote: 'USD', isInverse: true, info: undefined };
   const market = { ...scene.market, isSpot: undefined, takerFee: 0.0005, ...(saved ? coinMargined : {}) } as Market;
@@ -2233,8 +2241,8 @@ const closedTradeCase = async (rng: Rng, saved = false) => {
   const kinds = saved
     ? SAVED_MAX_LOSS_KINDS
     : passes
-      ? CLOSED_TRADE_KINDS
-      : [...CLOSED_TRADE_KINDS, ...FOLLOWER_ONLY_KINDS];
+      ? [...CLOSED_TRADE_KINDS, ...(staleList ? STALE_LIST_KINDS : [])]
+      : [...CLOSED_TRADE_KINDS, ...FOLLOWER_ONLY_KINDS, ...(staleList ? STALE_LIST_KINDS : [])];
   const frozen = synced
     ? {
         [ACCOUNT]: {

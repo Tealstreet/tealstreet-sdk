@@ -52,7 +52,7 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 23] = [
+const FAMILIES: [&str; 24] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
@@ -65,6 +65,7 @@ const FAMILIES: [&str; 23] = [
     "web.placementAmountOf",
     "web.maintainer",
     "web.closedTrade",
+    "web.closedTradeStaleList",
     "web.savedMaxLoss",
     "web.restingEntryStop",
     "web.restingMaxLoss",
@@ -418,7 +419,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
         | "web.repeatedAdds"
         | "web.coinbase"
         | "web.coinbaseEntryStop" => Replay::new(input).run(),
-        "web.closedTrade" | "web.savedMaxLoss" => {
+        "web.closedTrade" | "web.closedTradeStaleList" | "web.savedMaxLoss" => {
             Replay::new(input).run_closed_trade(input.get("notes"))
         }
         "web.plannedStops" => planned_stops(input),
@@ -2036,6 +2037,7 @@ web_family! {
     web_maintainer_3 => "web.maintainer", shard 3 of 4;
     web_closed_trade_0 => "web.closedTrade", shard 0 of 2;
     web_closed_trade_1 => "web.closedTrade", shard 1 of 2;
+    web_closed_trade_stale_list => "web.closedTradeStaleList";
     web_saved_max_loss_0 => "web.savedMaxLoss", shard 0 of 2;
     web_saved_max_loss_1 => "web.savedMaxLoss", shard 1 of 2;
     web_resting_entry_stop => "web.restingEntryStop";
