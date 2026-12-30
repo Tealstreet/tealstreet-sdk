@@ -310,6 +310,7 @@ fn it_is_no_proof_that_it_follows_a_bigger_size() {
                 to_price: at(side, 95.0),
                 to_native_size,
                 to_limit_price: None,
+                stop_follows_part_fill: false,
             };
             decide_opening_amend(&book, &amend, AmendMode::Refuse)
         };
@@ -342,6 +343,7 @@ fn it_keeps_its_own_size() {
                     to_price: at(side, 95.0),
                     to_native_size: 1.5,
                     to_limit_price: None,
+                    stop_follows_part_fill: false,
                 };
                 let book = book(side, rows, false, None, 50.0);
                 decide_opening_amend(&book, &amend, AmendMode::Refuse)
@@ -405,46 +407,60 @@ fn one_that_is_part_of_its_order_follows_its_size() {
         unread.as_object_mut().unwrap().remove("stopLoss");
         for waiting in [entry(side, json!({})), unread] {
             for (shape, follows) in &rows {
-                let allowed = |waiting: Value, more: Option<Value>, size: f64, unread: bool| {
-                    let open = more.is_some() && !unread;
-                    let orders = [waiting, stop(side, shape.clone())];
-                    let orders = orders.into_iter().chain(more).collect();
-                    let amend = OpeningAmend {
-                        order_id: "e".into(),
-                        to_price: at(side, 95.0),
-                        to_native_size: size,
-                        to_limit_price: None,
-                    };
-                    let mut book = book(side, orders, open, None, 100.0);
-                    if unread {
-                        let last = Rc::make_mut(book.orders.last_mut().unwrap());
-                        (last.amount, last.remaining) = (f64::NAN, f64::NAN);
-                    }
-                    match decide_opening_amend(&book, &amend, AmendMode::Refuse) {
-                        OpeningAmendDecision::Allow => true,
-                        OpeningAmendDecision::Refuse(refuse) => {
-                            assert_eq!(
-                                refuse.reason,
-                                OpeningAmendRefusal::Amend(
-                                    OpeningAmendOrderRefusal::StopCoversLess
-                                )
-                            );
-                            false
+                let allowed =
+                    |waiting: Value, more: Option<Value>, size: f64, unread: bool, proven: bool| {
+                        let open = more.is_some() && !unread;
+                        let orders = [waiting, stop(side, shape.clone())];
+                        let orders = orders.into_iter().chain(more).collect();
+                        let amend = OpeningAmend {
+                            order_id: "e".into(),
+                            to_price: at(side, 95.0),
+                            to_native_size: size,
+                            to_limit_price: None,
+                            stop_follows_part_fill: proven,
+                        };
+                        let mut book = book(side, orders, open, None, 100.0);
+                        if unread {
+                            let last = Rc::make_mut(book.orders.last_mut().unwrap());
+                            (last.amount, last.remaining) = (f64::NAN, f64::NAN);
                         }
-                        cap => panic!("{cap:?}"),
-                    }
-                };
+                        match decide_opening_amend(&book, &amend, AmendMode::Refuse) {
+                            OpeningAmendDecision::Allow => true,
+                            OpeningAmendDecision::Refuse(refuse) => {
+                                assert_eq!(
+                                    refuse.reason,
+                                    OpeningAmendRefusal::Amend(
+                                        OpeningAmendOrderRefusal::StopCoversLess
+                                    )
+                                );
+                                false
+                            }
+                            cap => panic!("{cap:?}"),
+                        }
+                    };
                 let name = format!("{side:?} {shape}");
                 assert_eq!(
-                    allowed(waiting.clone(), None, 1.5, false),
+                    allowed(waiting.clone(), None, 1.5, false, false),
                     *follows,
                     "{name}"
                 );
                 let partly = row(waiting.clone(), json!({"amount":1.5,"filled":0.5}));
-                assert!(!allowed(partly, Some(own.clone()), 1.25, false), "{name}");
+                assert!(
+                    !allowed(partly.clone(), Some(own.clone()), 1.25, false, false),
+                    "{name}"
+                );
+                // unless the host knows better
+                assert_eq!(
+                    allowed(partly, Some(own.clone()), 1.25, false, true),
+                    *follows,
+                    "{name}"
+                );
                 // another stop of the order, whose size cannot be read
                 let unread = stop(side, json!({"id":"other","parentId":"e"}));
-                assert!(!allowed(waiting.clone(), Some(unread), 1.5, true), "{name}");
+                assert!(
+                    !allowed(waiting.clone(), Some(unread), 1.5, true, false),
+                    "{name}"
+                );
             }
         }
     }

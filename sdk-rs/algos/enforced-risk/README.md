@@ -58,14 +58,14 @@ part of the order itself (`follows_its_entry`), and then only while nothing of t
 
 | Exchange | Order not filled yet | Partly filled |
 | --- | --- | --- |
-| Bybit (USDT perpetuals, order and position scope) | follows, checked on the exchange | follows too, checked on the exchange, but not allowed here |
-| Bitget Unified | follows, checked on the exchange | follows too, checked on the exchange, but not allowed here |
+| Bybit (USDT perpetuals, order and position scope) | follows, checked on the exchange | follows too, checked on the exchange: allowed with `stopFollowsPartFill` |
+| Bitget Unified | follows, checked on the exchange | follows too, checked on the exchange: allowed with `stopFollowsPartFill` |
 | Bitget Classic | allowed, not checked on the exchange: its stop is on the order itself, as on Unified | not allowed |
 | ApeX, BloFin | follows, checked on the exchange | not allowed |
 | Weex | not allowed, not checked on the exchange | not allowed |
 
-The rows alone do not tell these exchanges apart, so a partly filled order takes the strictest answer. To allow it on
-Bybit and Bitget Unified, the host has to say which exchange and account mode it is.
+The rows alone do not tell these exchanges apart, so a partly filled order takes the strictest answer unless the host,
+which knows the exchange and account mode, sets `stopFollowsPartFill` on the edit.
 
 Same-size closer edits also ask the exact venue listing about independent resting
 reservations at one known set of terms. Beside an immediate stop, indivisible at-once

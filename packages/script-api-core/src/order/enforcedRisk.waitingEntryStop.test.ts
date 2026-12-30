@@ -207,10 +207,10 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
       ['ApeX', unnamed, leg({ reduceOnly: false })],
       ['BloFin', unnamed, leg()],
     ];
-    const amend = (orders: Order[], toNativeSize: number, open = false) =>
+    const amend = (orders: Order[], toNativeSize: number, open = false, proven?: true) =>
       decideOpeningAmend(
         book(orders, open, undefined, 10),
-        { orderId: 'e', toPrice: at(59_900), toNativeSize },
+        { orderId: 'e', toPrice: at(59_900), toNativeSize, ...(proven && { stopFollowsPartFill: proven }) },
         'refuse',
       );
 
@@ -222,6 +222,9 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
       expect(loss([{ ...waiting, amount: 0.004, remaining: 0.004 }, own], false)).toBeLessThan(2);
       const partly = { ...waiting, filled: 0.001, remaining: 0.002 };
       expect(amend([partly, own, whole], 0.0025, true)).toMatchObject({ kind: 'refuse', reason: 'stopCoversLess' });
+      // unless the host knows better; the max loss still decides
+      expect(amend([partly, own, whole], 0.0025, true, true).kind).toBe('allow');
+      expect(amend([partly, own, whole], 0.1, true, true)).toMatchObject({ kind: 'cap', adjusted: 'size' });
       // another stop of the order, whose size cannot be read
       const unread = leg({ id: 'child', amount: NaN, remaining: NaN });
       for (const stops of [
@@ -240,7 +243,11 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
         leg({ id: 'e__sl' }),
       ];
       for (const own of separate)
-        expect(amend([unnamed, own], 0.004)).toMatchObject({ kind: 'refuse', reason: 'stopCoversLess' });
+        for (const proven of [undefined, true] as const)
+          expect(amend([unnamed, own], 0.004, false, proven)).toMatchObject({
+            kind: 'refuse',
+            reason: 'stopCoversLess',
+          });
     });
   });
 

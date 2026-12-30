@@ -322,6 +322,7 @@ fn larger_entry_is_capped_and_smaller_same_terms_pass_without_positions() {
             to_price: price,
             to_native_size: 4.0,
             to_limit_price: None,
+            stop_follows_part_fill: false,
         };
         assert!(
             matches!(decide_opening_amend(&book,&amend,AmendMode::Refuse),OpeningAmendDecision::Cap(cap) if cap.adjusted==safe_cex_enforced_risk::messages::AmendAdjusted::Size && cap.native_size==2.0)

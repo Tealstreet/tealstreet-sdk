@@ -7635,6 +7635,11 @@ export interface EnforcedRiskOpeningAmend {
   readonly toPrice: number;
   readonly toNativeSize: number;
   readonly toLimitPrice?: number;
+  /**
+   * The host knows that on this exchange and account mode a stop that is part of the order (`followsItsEntry`) follows
+   * a new size after a part fill too. Absent, it follows only while nothing has filled.
+   */
+  readonly stopFollowsPartFill?: true;
 }
 
 export type EnforcedRiskOpeningAmendRefusal =
@@ -7675,11 +7680,12 @@ const projectOpeningAmend = (
   price: number,
   limitPrice: number | undefined,
   oldFill: EnforcedRiskFill | undefined,
+  filled: number,
 ): EnforcedRiskBook => {
   const projected: Order =
     limitPrice === undefined
-      ? { ...row, price }
-      : { ...row, price, extra: { ...row.extra, conditionalOrderPrice: limitPrice } };
+      ? { ...row, filled, price }
+      : { ...row, filled, price, extra: { ...row.extra, conditionalOrderPrice: limitPrice } };
   const of = (order: Order) => (order === projected ? row : order);
   const { entryStopReplacementOf, bracketStopOf, knownStopsOf, bracketUnreadOf, worstFillOf } = book;
   return {
@@ -7808,7 +7814,9 @@ export const decideOpeningAmend = (
   const position = sidePosition(book, side);
   if (position === null) return openingAmendRefusal('unknownSize');
   // a stop that is an order of its own keeps its size, and part of it may belong to what already filled (TEAL-1404)
-  const stopSize = listedSizeOf(book, row, waitingEntryStops(book));
+  // where its own stop follows it after a part fill too, that stop is read as if nothing had filled
+  const filled = amend.stopFollowsPartFill ? 0 : row.filled;
+  const stopSize = listedSizeOf(book, { ...row, filled }, waitingEntryStops(book));
   if (
     toNativeSize > fromSize &&
     (isPartlyStopped(stopSize, toNativeSize) || (stopSize !== undefined && stopSize < Infinity && row.filled > 0))
@@ -7828,7 +7836,7 @@ export const decideOpeningAmend = (
       : priorWorst;
   };
   const projectAt = (nativeSize: number, price: number) =>
-    projectOpeningAmend(book, row, nativeSize, price, limitPrice, gapFill(price));
+    projectOpeningAmend(book, row, nativeSize, price, limitPrice, gapFill(price), filled);
   const modelAt = (nativeSize: number, price: number) =>
     modelTrade(projectAt(nativeSize, price), side, policy, position);
   const before = modelTrade(book, side, policy, position);

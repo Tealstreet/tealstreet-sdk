@@ -23,9 +23,11 @@ fn project_opening_amend(
     price: f64,
     limit_price: Option<f64>,
     old_fill: Option<Fill>,
+    filled: f64,
 ) -> Book {
     let mut projected = Order {
         price,
+        filled,
         ..Order::clone(row)
     };
     if let Some(limit) = limit_price {
@@ -261,7 +263,17 @@ pub fn decide_opening_amend(
         return refuse(Refusal::UnknownSize);
     };
     // a stop that is an order of its own keeps its size, and part of it may belong to what already filled (TEAL-1404)
-    let stop_size = listed_size_of(book, row, &waiting_entry_stops(book), None);
+    // where its own stop follows it after a part fill too, that stop is read as if nothing had filled
+    let filled = if amend.stop_follows_part_fill {
+        0.0
+    } else {
+        row.filled
+    };
+    let judged = Rc::new(Order {
+        filled,
+        ..Order::clone(row)
+    });
+    let stop_size = listed_size_of(book, &judged, &waiting_entry_stops(book), None);
     if to_native_size > from_size
         && (is_partly_stopped(stop_size, to_native_size)
             || (stop_size.is_some_and(|size| size < f64::INFINITY) && row.filled > 0.0))
@@ -310,8 +322,9 @@ pub fn decide_opening_amend(
             prior_worst.clone()
         }
     };
-    let project_at =
-        |size, price| project_opening_amend(book, row, size, price, limit_price, gap_fill(price));
+    let project_at = |size, price| {
+        project_opening_amend(book, row, size, price, limit_price, gap_fill(price), filled)
+    };
     let model_at = |size, price| {
         model_trade(
             &project_at(size, price),
