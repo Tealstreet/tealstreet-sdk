@@ -2912,7 +2912,7 @@ struct CoreIo<'a> {
 /// The venue-independent view of `Cx<P>`; see `CoreIo`.
 pub(crate) struct CoreCx<'a> {
     pub(crate) now: f64,
-    #[cfg(feature = "metadata-freshness")]
+    #[cfg(any(feature = "metadata-freshness", feature = "order-locks"))]
     store: &'a mut Store,
     io: CoreIo<'a>,
 }
@@ -2938,7 +2938,7 @@ impl<P> Cx<'_, P> {
     pub(crate) fn core(&mut self) -> CoreCx<'_> {
         CoreCx {
             now: self.now,
-            #[cfg(feature = "metadata-freshness")]
+            #[cfg(any(feature = "metadata-freshness", feature = "order-locks"))]
             store: &mut *self.store,
             io: self.io.core_io(),
         }
@@ -5010,6 +5010,7 @@ impl crate::engine::CoreCx<'_> {
             {
                 self.io.core.order_locks.managed_resolved(command);
             }
+            self.io.core.order_locks.write_ended(command, &result);
             let scope = self.io.core.order_locks.reconcile_scope(command);
             let absent = self.io.core.order_locks.absent_pending(command);
             let unknown = result
@@ -5061,7 +5062,9 @@ impl crate::engine::CoreCx<'_> {
         let _ = write_sealed;
         // Every order it knew is cancelled, but "done" would say nothing is left open.
         #[cfg(feature = "order-locks")]
-        if self.io.core.order_locks.ended_beside_uncertain(command) && result.is_ok() {
+        let beside = (self.io.core.order_locks).ended_beside_uncertain(command, self.store);
+        #[cfg(feature = "order-locks")]
+        if beside && result.is_ok() {
             result =
                 Err(VenueError::new(UNCERTAIN_AFTER_CANCEL_ALL).outcome(crate::Outcome::Unknown));
         }
@@ -11669,6 +11672,10 @@ mod streaming_tests {
                 let id = id.parse().unwrap();
                 if status == "ok" {
                     cx.done(id, "[]".into());
+                } else if status.starts_with('[') {
+                    cx.done(id, status.into());
+                } else if status == "refused" {
+                    cx.fail(id, VenueError::new("No").outcome(crate::Outcome::Rejected));
                 } else if status == "unknown" {
                     cx.fail(
                         id,
@@ -12440,11 +12447,31 @@ mod streaming_tests {
     #[cfg(feature = "order-locks")]
     #[test]
     fn cancel_all_reports_when_an_order_is_still_being_confirmed() {
+        use crate::model::OrderStatus;
         for symbol in ["A", ""] {
             // `answer`: what the placement hears before the cancel-all ends.
-            for (answer, confirmed) in [(None, false), (Some("unknown"), false), (Some("ok"), true)]
-            {
-                let mut engine = frame_engine();
+            // `row`: the status its order has by then.
+            let accepted = Some(r#"["9"]"#);
+            for (answer, row, confirmed) in [
+                (None, None, false),
+                (Some("unknown"), None, false),
+                (Some("error"), None, false),
+                (Some("refused"), None, true),
+                (Some("ok"), None, false),
+                (accepted, None, false),
+                (accepted, Some(OrderStatus::Open), false),
+                (accepted, Some(OrderStatus::Canceled), true),
+                (accepted, Some(OrderStatus::Closed), true),
+            ] {
+                let mut engine = engine_with_stop(|stop| stop.id = "9".into());
+                let mut rows = engine.store.orders().to_vec();
+                rows.retain_mut(|own| {
+                    row.is_some_and(|status| {
+                        own.status = status;
+                        true
+                    })
+                });
+                engine.store.set_orders(rows);
                 engine.venue.scoped = false;
                 engine.handle(0., Event::Command(held_place(1, "A")));
                 engine.handle(0., Event::Command(held_place(2, "B")));
@@ -12474,7 +12501,7 @@ mod streaming_tests {
                     }
                     _ => None,
                 });
-                assert_eq!(ended, Some(confirmed), "{symbol:?}, {answer:?}");
+                assert_eq!(ended, Some(confirmed), "{symbol:?}, {answer:?}, {row:?}");
             }
         }
     }
