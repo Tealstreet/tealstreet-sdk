@@ -3711,8 +3711,19 @@ fn ordinary_failure_envelopes_keep_the_base_classification() {
             "2006.5",
             Some(Outcome::Rejected),
         ),
+        (
+            r#"{"success":false,"code":6001}"#,
+            "6001",
+            Some(Outcome::Rejected),
+        ),
+        (
+            r#"{"success":false,"code":6002,"message":"Your futures position-opening has been restricted."}"#,
+            "6002",
+            Some(Outcome::Rejected),
+        ),
         (r#"{"success":false,"code":3001}"#, "3001", None),
         (r#"{"success":false,"code":3001.5}"#, "3001.5", None),
+        (r#"{"success":false,"code":6003}"#, "6003", None),
     ] {
         let mut e = ready();
         e.handle(
