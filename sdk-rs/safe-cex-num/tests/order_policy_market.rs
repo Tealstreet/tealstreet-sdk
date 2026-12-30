@@ -177,9 +177,9 @@ fn market_order_policy_matches_native_source_values() {
     let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
     // 52 current venue records plus 14 prototype/unknown witnesses, for two predicates.
     // Retired venues are excluded; every remaining source row is compared.
-    // 12*8*2*2*5*2 + (52+14)*2 + 6 + 6*7*7*2+24 + 6*2*2*2*11*5 + 8 + 3.
-    assert_eq!(rows.len(), 7961, "ORDER market source cardinality");
-    let mut compared = [0; 12];
+    // 12*8*2*2*5*2 + (52+14)*2 + 6 + 6*7*7*2+24 + 6*6*2*2*2*2 + 6*2*2*2*11*5 + 8 + 3.
+    assert_eq!(rows.len(), 8537, "ORDER market source cardinality");
+    let mut compared = [0; 13];
     for row in &rows {
         let input = &row["input"];
         let expected = &row["expected"];
@@ -195,9 +195,7 @@ fn market_order_policy_matches_native_source_values() {
                 let n = number(&input["raw"]);
                 let (actual, index) = match op {
                     "roundOrderPrice" => (round_order_price(n, &m), 0),
-                    "roundOrderSize" => {
-                        (round_order_size(n, &m, input["exchangeName"].as_str()), 1)
-                    }
+                    "roundOrderSize" => (round_order_size(n, &m), 1),
                     "roundOrderSizeToNearest" => (round_order_size_to_nearest(n, &m), 2),
                     "roundMarketCloseSize" => (round_market_close_size(n, &m), 3),
                     _ => (
@@ -207,6 +205,14 @@ fn market_order_policy_matches_native_source_values() {
                 };
                 native(actual, expected, op);
                 compared[index] += 1;
+            }
+            "sendableOrderSize" => {
+                let m = market(&input["market"]);
+                let name = input["exchangeName"].as_str();
+                let raw = number(&input["raw"]);
+                let actual = sendable_order_size(raw, &opts(&input["order"]), &m, name);
+                native(actual, expected, op);
+                compared[12] += 1;
             }
             "venueSupportsInfinityStops" => {
                 match venue_supports_infinity_stops(input["name"].as_str().unwrap()) {
@@ -370,7 +376,7 @@ fn market_order_policy_matches_native_source_values() {
     }
     assert_eq!(
         compared,
-        [768, 768, 768, 768, 768, 66, 66, 6, 612, 528, 2840, 3],
+        [768, 768, 768, 768, 768, 66, 66, 6, 612, 528, 2840, 3, 576],
         "ORDER market compared cardinality"
     );
 }

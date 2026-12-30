@@ -882,7 +882,8 @@ step in `Venue::order_minimum`, for a placement and for an amend's new size (`or
   and size 0. Rounding one of those down could leave part of a position open or unprotected.
 - **A size on a step goes on bit for bit**, float noise included (`num::on_step`, relative 1e-12, the same as the TS
   `roundToNearestMultipleDown`). So a full close sent as a plain order keeps the exact count.
-- **An amend of an order the store has not seen** may be of a stop, so its size is left alone. A price-only amend
+- **An amend of an order the store has not seen** may be of a stop, so its size is left alone, except on Spot, which
+  holds no position (KuCoin Spot names the market in the amend). A price-only amend
   sends no size.
 - **Lots:** `num::split_lots` splits an order above the venue's maximum. The lots add up to exactly the order, for
   closing orders too: steps that do not divide evenly go one each to the first lots, and a remainder below the

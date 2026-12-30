@@ -12,17 +12,21 @@ const wholeSteps = (value: number, step: number): number => {
   return Math.abs(quotient - nearest) <= Math.max(1, Math.abs(quotient)) * 1e-12 ? nearest : Math.floor(quotient);
 };
 
+type SizedOrder = Pick<PlaceOrderOpts, 'amount' | 'type' | 'reduceOnly' | 'close'>;
+
+const opens = (opts: SizedOrder, step: number): boolean =>
+  !(opts.reduceOnly || opts.close || PROTECTIVE.includes(opts.type)) && step > 0;
+
 /**
  * TEAL-1400: the Rust engine's `round_openings_down` (`sdk-rs/engine/src/order_minimum.rs`). An order that can open or
  * grow a position is rounded down to `step`; one that can only reduce is rounded to the nearest step.
  */
-export const orderSize = (
-  opts: Pick<PlaceOrderOpts, 'amount' | 'type' | 'reduceOnly' | 'close'>,
-  step: number,
-): number =>
-  opts.reduceOnly || opts.close || PROTECTIVE.includes(opts.type) || !(step > 0)
-    ? adjust(opts.amount, step)
-    : adjust(wholeSteps(opts.amount, step) * step, step);
+export const orderSize = (opts: SizedOrder, step: number): number =>
+  opens(opts, step) ? adjust(wholeSteps(opts.amount, step) * step, step) : adjust(opts.amount, step);
+
+/** The same for a venue whose adapter sends the size of an order that can only reduce exactly as entered. */
+export const orderSizeAsEntered = (opts: SizedOrder, step: number): number =>
+  opens(opts, step) ? orderSize(opts, step) : opts.amount;
 
 /**
  * TEAL-1400: the Rust engine's `split_lots` (`sdk-rs/engine/src/num.rs`). `lots` and `rest` add up to exactly `amount`:
