@@ -708,6 +708,18 @@ impl Account {
             None,
         );
     }
+    /// An order that may have filled is no longer open: what it opened or closed shows here.
+    pub(crate) fn order_may_have_filled(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        credentials: &Credentials,
+    ) {
+        // Frame-fed: the data source reads positions.
+        if !cx.frame_fed() {
+            self.bump_positions();
+            self.fetch_positions(cx, credentials);
+        }
+    }
     /// `readPositions`: wait on the next read. One already out may predate the
     /// close, so it is followed by a new read and never answers.
     pub(crate) fn read_positions(&mut self, cx: &mut Cx<'_, Pending>, credentials: &Credentials) {
@@ -1268,8 +1280,10 @@ impl Account {
                 if let Some(evidence) = open_order::protection_evidence(item)
                     && evidence.linked
                 {
-                    self.protection_evidence
-                        .insert(evidence.id.into_owned(), true);
+                    if evidence.fences() {
+                        self.protection_evidence
+                            .insert(evidence.id.into_owned(), true);
+                    }
                     for parent in evidence.parents {
                         self.protection_evidence.insert(parent, true);
                     }
@@ -1820,12 +1834,17 @@ impl Account {
         if let Some(evidence) = evidence.as_ref()
             && evidence.linked
         {
-            self.protection_evidence
-                .insert(evidence.id.to_string(), true);
+            if evidence.fences() {
+                self.protection_evidence
+                    .insert(evidence.id.to_string(), true);
+            }
             for parent in &evidence.parents {
                 self.protection_evidence.insert(parent.clone(), true);
             }
         }
+        let closed_leg = evidence
+            .as_ref()
+            .is_some_and(|evidence| evidence.linked && !evidence.fences());
         let Ok(event) = serde_json::from_str::<UserEvent<'_>>(text) else {
             #[derive(serde::Deserialize)]
             struct Kind<'a> {
@@ -1965,7 +1984,7 @@ impl Account {
             }
             "ORDER_TRADE_UPDATE" | "TRADE_UPDATE" => {
                 if let Some(native) = event.o {
-                    self.on_order(cx, native, event.time);
+                    self.on_order(cx, native, event.time, closed_leg);
                 }
             }
             _ => {}
@@ -2049,7 +2068,13 @@ impl Account {
         }
     }
 
-    fn on_order(&mut self, cx: &mut Cx<'_, Pending>, native: NativeOrder<'_>, event_time: f64) {
+    fn on_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        native: NativeOrder<'_>,
+        event_time: f64,
+        closed_leg: bool,
+    ) {
         // LIQUIDATION and future execution types need not map to an ordinary
         // resting OrderType. Process their executions before order conversion.
         let Some(id) = native.id() else {
@@ -2071,7 +2096,9 @@ impl Account {
                 .or_insert(false);
         }
         if native_protection(&native) {
-            self.protection_evidence.insert(id.to_owned(), true);
+            if !closed_leg {
+                self.protection_evidence.insert(id.to_owned(), true);
+            }
             if let Some(parent) = native
                 .parent_order_id
                 .as_deref()
@@ -2204,8 +2231,11 @@ impl Account {
             keep_client_order_id(&mut order, known.as_deref());
         }
         if native.complete_metadata() {
-            self.observations
-                .push(observation(order.clone(), &native, false));
+            let mut meta = observation(order.clone(), &native, false);
+            if closed_leg {
+                meta.3 = None;
+            }
+            self.observations.push(meta);
         }
         if order.status == OrderStatus::Open && order.kind != OrderType::Market {
             let existing = cx.store.order(&order.id);
@@ -2339,10 +2369,14 @@ fn observation(order: Order, native: &NativeOrder<'_>, rest: bool) -> OrderMeta 
 }
 
 /// Whether one REST order row is `id` and, under the open-orders rule, proves it
-/// carried no TP/SL, parent or group.
-pub(crate) fn proves_unprotected(item: &str, id: &str, cx: &Cx<'_, crate::Pending>) -> bool {
-    open_order::protection_evidence(item)
-        .is_some_and(|evidence| !evidence.linked && evidence.id == id)
+/// carried no TP/SL or group, nor a parent unless it is itself that parent's TP/SL.
+fn proves_unprotected(item: &str, id: &str, cx: &Cx<'_, crate::Pending>) -> bool {
+    // Both the raw fields and the typed row must agree, as the open-orders read has it.
+    let Some(evidence) = open_order::protection_evidence(item) else {
+        return false;
+    };
+    (!evidence.linked || evidence.own_leg)
+        && evidence.id == id
         && open_order::parse(item, cx)
             .is_ok_and(|parsed| parsed.order.id == id && parsed.fields.is_empty())
         // Not `observation`'s attachment: replaying a stop's native flags needs it
@@ -2350,9 +2384,34 @@ pub(crate) fn proves_unprotected(item: &str, id: &str, cx: &Cx<'_, crate::Pendin
         && serde_json::from_str::<NativeOrder<'_>>(item).is_ok_and(|native| {
             native.id() == Some(id)
                 && native.complete_metadata()
-                && !native_protection(&native)
+                && (evidence.own_leg || !native_protection(&native))
                 && map_order(&native, cx).is_some()
         })
+}
+
+/// What one REST order row says about the TP/SL on `id`.
+pub(crate) fn row_protection(
+    item: &str,
+    id: &str,
+    cx: &Cx<'_, crate::Pending>,
+) -> crate::trading::RowProtection {
+    use crate::trading::RowProtection;
+    let Some(native) = serde_json::from_str::<NativeOrder<'_>>(item)
+        .ok()
+        .filter(|native| native.id() == Some(id))
+    else {
+        return RowProtection::Unclear;
+    };
+    if proves_unprotected(item, id, cx) {
+        return RowProtection::Free {
+            shown: native.take_profit.is_some() && native.stop_loss.is_some(),
+        };
+    }
+    let carries = |leg: &Option<Protection>| leg.as_ref().is_some_and(Protection::meaningful);
+    match (carries(&native.stop_loss), carries(&native.take_profit)) {
+        (false, false) => RowProtection::Unclear,
+        (stop, take) => RowProtection::Attached { stop, take },
+    }
 }
 
 fn native_protection(native: &NativeOrder<'_>) -> bool {

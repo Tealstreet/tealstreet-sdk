@@ -6,11 +6,13 @@ import type { ExchangeName, Order } from '../types';
 import type { AppSettingsWorkerType } from '../webworker/AppSettingsWorkerType';
 import type { ExchangeMetadataWorkerType } from '../webworker/ExchangeMetadataWorkerType';
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import { SECTION } from '@tealstreet/safe-cex-wasm/wire';
 import visibleCancelOrder from '../../../../sdk-rs/engine/tests/fixtures/visible-cancel-order.json';
+import { serializeCommandError } from '../commandOutcome';
+import { entryNames, heldOrdersAccount, sameAccount } from '../exchanges/rust/heldOrders';
 import {
   PAGE_MARKETS_LOADING,
   PAGE_MARKETS_MISSING,
@@ -21,10 +23,12 @@ import {
 } from '../exchanges/rust/rust.exchange';
 import { FrameApplyError, FrameStore } from '../store/frameStore';
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '../types';
+import { diagnosticConsole } from '../utils/diagnosticRedaction';
 import { CallMethodHandler } from '../webworker/handlers/CallMethodHandler';
 import { consumerFrame } from './cutover/consumerFrame';
 import { nativeFixture, nativeStoreFrame } from './cutover/nativeFixture';
 import { engineCapabilities } from './fixtures/engineCapabilities';
+import { stubTabStorage } from './fixtures/tabStorage';
 
 const order = { symbol: 'BTCUSDT', type: OrderType.Limit, side: OrderSide.Buy, amount: 1, price: 2 };
 
@@ -42,6 +46,16 @@ type Fake = {
   hangSymbol?: string;
   /** The next placement leaves an uncertain write, held as its engine names it. */
   holdOrders?: { symbols: string; liftAfterMs: number };
+  /** What the engine answers when asked what it still holds; undefined once lifted. */
+  stillHeld?: string;
+  heldFails?: boolean;
+  /** Coins with an order in flight or without an answer, as the engine names them. */
+  unanswered?: string;
+  /** The coins each new engine was told to hold; undefined on a build that cannot. */
+  taken?: string[];
+  /** For each: how long its order may still land, and when its hold ends without a read. */
+  takenFor: Array<{ lands: number; ends: number }>;
+  onCommand?: (op: string) => void;
   offsets: Array<number | undefined>;
   /** Whether the page engine's own instrument catalogue has loaded, as its frames report. */
   marketsLoaded: boolean;
@@ -61,6 +75,8 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
     offsets: [],
     marketsLoaded: true,
     ordersLoaded: true,
+    taken: [],
+    takenFor: [],
   };
   const idle = () => '[]';
   const frame = () =>
@@ -98,6 +114,7 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
     command: (json: string) => {
       const command = JSON.parse(json) as { op: string; command?: number; symbol?: string };
       fake.commands.push(command);
+      fake.onCommand?.(command.op);
       if (command.op === 'cancelVisibleOrder' && fake.hangVisibleCancel) return '[]';
       if (command.op === 'cancelSymbolOrders' && command.symbol === fake.hangSymbol) return '[]';
       if (command.op === 'cancelVisibleOrder' && fake.failVisibleCancel)
@@ -132,6 +149,20 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
       fake.applied.push({ snapshot, bytes: bytes.byteLength });
       return '[]';
     },
+    heldOrders: () => {
+      if (fake.heldFails) throw new Error('engine busy');
+      return fake.stillHeld;
+    },
+    unansweredOrders: () => fake.unanswered,
+    get holdOrders() {
+      if (!fake.taken) return undefined;
+      return (coin: string, landsBy: number, endsAt: number, now: number) => {
+        fake.taken!.push(coin);
+        fake.takenFor.push({ lands: Math.round(landsBy - now), ends: Math.round(endsAt - now) });
+        fake.unanswered = [...new Set([...(fake.unanswered?.split(',') ?? []), coin])].sort().join(',');
+        return '[]';
+      };
+    },
     setSourceClockOffset: (offset: number | undefined) => {
       fake.offsets.push(offset);
     },
@@ -155,7 +186,12 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
   return fake;
 };
 
-const mirrorWith = (fake: Fake, failure?: Record<string, unknown>, results: Record<string, unknown> = {}) => {
+const mirrorWith = (
+  fake: Fake,
+  failure?: Record<string, unknown>,
+  results: Record<string, unknown> = {},
+  changed: Record<string, unknown> = {},
+) => {
   void fake;
   const exchange = new RustEngineExchange(
     fake.venue,
@@ -163,8 +199,10 @@ const mirrorWith = (fake: Fake, failure?: Record<string, unknown>, results: Reco
       key: 'k',
       secret: 's',
       ...(fake.venue.startsWith('bitget') ? { passphrase: 'fixture' } : {}),
+      ...(fake.venue === 'paradex' ? { paradexAddress: '0x1', subkeyAddress: '0x2' } : {}),
       workerMirror: true,
       publicDataOnly: false,
+      ...changed,
     },
     new FrameStore(),
   );
@@ -250,6 +288,129 @@ describe('frame-fed main-thread mirror', () => {
     expect(mirror.calls).not.toContain('setLeverage');
     expect(mirror.calls).not.toContain('cancelSymbolOrders');
     expect(mirror.calls).not.toContain('updateOrder');
+  });
+
+  describe('a placement Paradex decides after its answer (TEAL-1283)', () => {
+    afterEach(() => vi.useRealTimers());
+
+    const refusal = {
+      code: 'order.rejected',
+      level: 'error',
+      message: 'Paradex order rejected: NOT_ENOUGH_MARGIN',
+      fields: { orderId: 'placed-1', orderType: 'limit' },
+    };
+    const acceptance = { code: 'order.accepted', level: 'info', message: '', fields: { orderId: 'placed-1' } };
+    const place = async (venue: ExchangeName = 'paradex') => {
+      const fake = fakeEngine({ venue });
+      const page = mirrorWith(fake).exchange;
+      exchange = page;
+      await page.frameFedReady;
+      vi.useFakeTimers();
+      const shown: unknown[] = [];
+      page.on('error', (message: unknown) => shown.push(message));
+      let settled = false;
+      const result = page.placeOrder(order).then(
+        (ids) => ({ ids }),
+        (error: unknown) => ({ error: serializeCommandError(error) }),
+      );
+      void result.then(() => (settled = true));
+      // As the worker and the exchange server relay their engine's refusal: the event, then its error.
+      const source = (event: object, error?: string) => {
+        page.emitter.emit('engine-event', event, 'source');
+        if (error) page.emitter.emit('error', error);
+      };
+      const sourceError = (error: string) => page.emitter.emit('error', error);
+      const sent = () => fake.commands.filter(({ op }) => op === 'placeOrders').length;
+      await vi.advanceTimersByTimeAsync(1);
+      return { result, shown, source, sourceError, sent, isSettled: () => settled };
+    };
+
+    it('is placed once the source engine reports it accepted', async () => {
+      const page = await place();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(page.isSettled()).toBe(false);
+      page.source(acceptance);
+      expect(await page.result).toEqual({ ids: ['placed-1'] });
+      expect(page.sent()).toBe(1);
+    });
+
+    // The exchange server relays the bare message; the worker's error has a prefix.
+    it.each(['', 'Exchange Error: '])('is refused with the reason, told once (source error "%s…")', async (prefix) => {
+      const page = await place();
+      page.source(refusal, `${prefix}${refusal.message}`);
+      expect(await page.result).toMatchObject({ error: { message: refusal.message, outcome: 'rejected' } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.shown).toEqual([refusal.message]);
+    });
+
+    // The event and its error are separate messages, so the placement can end between them.
+    describe.each(['', 'Exchange Error: '])('with the error a message later (source error "%s…")', (prefix) => {
+      const error = `${prefix}${refusal.message}`;
+      const refused = async () => {
+        const page = await place();
+        page.source(refusal);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await page.result).toMatchObject({ error: { message: refusal.message, outcome: 'rejected' } });
+        expect(page.shown).toEqual([refusal.message]);
+        return page;
+      };
+
+      it('tells the refusal once', async () => {
+        const page = await refused();
+        page.sourceError(error);
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(page.shown).toEqual([refusal.message]);
+      });
+
+      it('drops that error only, and only once', async () => {
+        const page = await refused();
+        page.sourceError(`${prefix}Paradex order rejected: OTHER_REASON`);
+        page.sourceError(error);
+        page.sourceError(error);
+        expect(page.shown).toEqual([refusal.message, `${prefix}Paradex order rejected: OTHER_REASON`, error]);
+      });
+
+      it('shows another order refused in the same words', async () => {
+        const page = await refused();
+        page.source({ ...refusal, fields: { ...refusal.fields, orderId: 'other' } });
+        await vi.advanceTimersByTimeAsync(0);
+        page.sourceError(error);
+        expect(page.shown).toEqual([refusal.message, error]);
+      });
+
+      it('hides nothing once the window ends', async () => {
+        const page = await refused();
+        await vi.advanceTimersByTimeAsync(1_000);
+        page.sourceError(error);
+        expect(page.shown).toEqual([refusal.message, error]);
+      });
+    });
+
+    it('still shows the refusal of an order this page did not place', async () => {
+      const page = await place();
+      page.source({ ...refusal, fields: { ...refusal.fields, orderId: 'other' } }, refusal.message);
+      page.source({ code: 'request.failed', level: 'error', message: 'read failed' }, 'read failed');
+      expect(page.shown).toEqual(['read failed']);
+      page.source(acceptance);
+      expect(await page.result).toEqual({ ids: ['placed-1'] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.shown).toEqual(['read failed', refusal.message]);
+      page.source(refusal, refusal.message);
+      expect(page.shown).toHaveLength(3);
+    });
+
+    it('is unknown after 5 s without a decision, and is never sent again', async () => {
+      const page = await place();
+      await vi.advanceTimersByTimeAsync(4_900);
+      expect(page.isSettled()).toBe(false);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(await page.result).toMatchObject({ error: { outcome: 'unknown', partialOrderIds: ['placed-1'] } });
+      expect(page.sent()).toBe(1);
+    });
+
+    it('leaves a venue that is not confirmed on the page as it was', async () => {
+      expect(await (await place('mexc')).result).toEqual({ ids: ['placed-1'] });
+    });
   });
 
   describe('a placement clicked while the page engine loads', () => {
@@ -735,6 +896,134 @@ describe('frame-fed main-thread mirror', () => {
       expect(mirror.orderAsks).toEqual([[['BTCUSDT']]]);
       mirror.exchange.dispose();
       expect(vi.getTimerCount()).toBe(0);
+    });
+
+    // TEAL-1371: one lost question or answer left the coin blocked until a reload.
+    describe('and the answer is lost', () => {
+      const FIRST_ASK = 500;
+      const stillHeld = async (symbols = 'BTCUSDT') => {
+        const { fake, mirror } = await held({ symbols, liftAfterMs: 0 });
+        fake.stillHeld = symbols;
+        mirror.exchange.ingestSourceFrame(consumerFrame({ markets: [] }), true);
+        await mirror.exchange.placeOrder(order);
+        await vi.advanceTimersByTimeAsync(FIRST_ASK);
+        expect(mirror.orderAsks).toHaveLength(1);
+        return { fake, mirror };
+      };
+
+      it('asks again with a growing pause while no list arrives, one question at a time', async () => {
+        const { mirror } = await stillHeld();
+        for (const [index, pause] of [5_000, 10_000, 20_000, 40_000, 60_000, 60_000].entries()) {
+          await vi.advanceTimersByTimeAsync(pause - 1);
+          expect(mirror.orderAsks).toHaveLength(index + 1);
+          await vi.advanceTimersByTimeAsync(1);
+          expect(mirror.orderAsks).toHaveLength(index + 2);
+        }
+        expect(mirror.orderAsks.at(-1)).toEqual([['BTCUSDT']]);
+      });
+
+      // A reload waits for unsettled writes, and may be what brings the list that frees the coin.
+      it('a coin held for minutes counts as unsettled no longer than before, but still as held', async () => {
+        const { fake, mirror } = await stillHeld();
+        expect(mirror.exchange.hasUnsettledWrites).toBe(true);
+        await vi.advanceTimersByTimeAsync(29_999);
+        expect(mirror.exchange.hasUnsettledWrites).toBe(true);
+        await vi.advanceTimersByTimeAsync(1);
+        for (let second = 0; second < 300; second++) {
+          expect(mirror.exchange.hasUnsettledWrites).toBe(false);
+          expect(mirror.exchange.holdsUncertainWrites).toBe(true);
+          await vi.advanceTimersByTimeAsync(1_000);
+        }
+        fake.stillHeld = undefined;
+        expect(mirror.exchange.holdsUncertainWrites).toBe(false);
+      });
+
+      it('an engine that cannot say what it holds is still asked for, and warned about once', async () => {
+        const { fake, mirror } = await held({ symbols: 'BTCUSDT', liftAfterMs: 0 });
+        const warnings: string[] = [];
+        mirror.exchange.on('log', (message: string) => warnings.push(message));
+        fake.heldFails = true;
+        await mirror.exchange.placeOrder(order);
+        for (const pause of [FIRST_ASK, 5_000, 10_000]) await vi.advanceTimersByTimeAsync(pause);
+        expect(mirror.orderAsks).toEqual([[['BTCUSDT']], [['BTCUSDT']], [['BTCUSDT']]]);
+        expect(mirror.exchange.holdsUncertainWrites).toBe(true);
+        expect(warnings.filter((text) => text.includes('engine busy'))).toHaveLength(1);
+        fake.heldFails = false;
+        expect(mirror.exchange.holdsUncertainWrites).toBe(false);
+        await vi.advanceTimersByTimeAsync(300_000);
+        expect(mirror.orderAsks).toHaveLength(3);
+      });
+
+      it('asks again after a refused question', async () => {
+        const { fake, mirror } = await held({ symbols: 'BTCUSDT', liftAfterMs: 0 });
+        fake.stillHeld = 'BTCUSDT';
+        const ask = vi.spyOn(mirror.exchange, 'refreshAccountOrders').mockRejectedValueOnce(new Error('refused'));
+        await mirror.exchange.placeOrder(order);
+        await vi.advanceTimersByTimeAsync(FIRST_ASK);
+        expect(ask).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(ask).toHaveBeenCalledTimes(2);
+        expect(mirror.orderAsks).toEqual([[['BTCUSDT']]]);
+      });
+
+      it('asks no more, and is settled, once an orders frame frees the coin', async () => {
+        const { fake, mirror } = await stillHeld();
+        // A list that frees nothing leaves the question standing.
+        mirror.exchange.ingestSourceFrame(consumerFrame({ orders: [] }), false);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(mirror.orderAsks).toHaveLength(2);
+        fake.stillHeld = undefined;
+        mirror.exchange.ingestSourceFrame(consumerFrame({ orders: [] }), false);
+        expect(mirror.exchange.hasUnsettledWrites).toBe(false);
+        await vi.advanceTimersByTimeAsync(300_000);
+        expect(mirror.orderAsks).toHaveLength(2);
+      });
+
+      it('asks no more when the engine freed the coin without an orders frame', async () => {
+        const { fake, mirror } = await stillHeld();
+        fake.stillHeld = undefined;
+        await vi.advanceTimersByTimeAsync(300_000);
+        expect(mirror.orderAsks).toHaveLength(1);
+        expect(mirror.exchange.hasUnsettledWrites).toBe(false);
+      });
+
+      it('asks for what is held now, account-wide when the engine holds the account', async () => {
+        const { fake, mirror } = await stillHeld('BTCUSDT,ETHUSDT');
+        fake.stillHeld = 'ETHUSDT';
+        await vi.advanceTimersByTimeAsync(5_000);
+        fake.stillHeld = '';
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(mirror.orderAsks).toEqual([[['BTCUSDT', 'ETHUSDT']], [['ETHUSDT']], []]);
+      });
+
+      it('a new hold takes the timer over and is asked for when it can lift', async () => {
+        const { fake, mirror } = await stillHeld();
+        fake.stillHeld = 'BTCUSDT,ETHUSDT';
+        fake.holdOrders = { symbols: 'BTCUSDT,ETHUSDT', liftAfterMs: 6_000 };
+        await mirror.exchange.placeOrder({ ...order, symbol: 'ETHUSDT' });
+        await vi.advanceTimersByTimeAsync(6_499);
+        expect(mirror.orderAsks).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(mirror.orderAsks).toEqual([[['BTCUSDT']], [['BTCUSDT', 'ETHUSDT']]]);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(mirror.orderAsks).toHaveLength(3);
+      });
+
+      it('leaves no timer and asks nothing after disposal', async () => {
+        const { mirror } = await stillHeld();
+        mirror.exchange.dispose();
+        expect(vi.getTimerCount()).toBe(0);
+        await vi.advanceTimersByTimeAsync(300_000);
+        expect(mirror.orderAsks).toHaveLength(1);
+      });
+
+      it('asks nothing after the engine failed', async () => {
+        const { mirror } = await stillHeld();
+        mirror.exchange.on('error', () => {});
+        (mirror.exchange as any).receiveEngineFailure(new Error('engine gone'));
+        await vi.advanceTimersByTimeAsync(300_000);
+        expect(mirror.orderAsks).toHaveLength(1);
+      });
     });
 
     it('asks nothing after disposal', async () => {
@@ -1896,5 +2185,419 @@ describe('frame-fed main-thread mirror', () => {
   it('keeps hedge legs for a close placed through the main engine', () => {
     // Pinned so a nuke on main sizes a hedge leg the same way as the worker did.
     expect(PositionSide.Long).toBe('long');
+  });
+});
+
+// TEAL-1371: a new page engine still holds a coin whose order never got an answer.
+describe('unanswered orders kept for the next page engine', () => {
+  const live: RustEngineExchange[] = [];
+  let tab: ReturnType<typeof stubTabStorage>;
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const entries = () => [...tab.rows].filter(([key]) => key.startsWith('tealstreet.heldOrders\n'));
+  const stored = () => entries().map(([, value]) => JSON.parse(value).map(([coin]: [string]) => coin));
+  const open = async (fake: Fake, changed: Record<string, unknown> = {}) => {
+    const mirror = mirrorWith(fake, undefined, {}, { accountId: 'acct-1', ...changed });
+    live.push(mirror.exchange);
+    mirror.exchange.on('error', () => {});
+    await mirror.exchange.frameFedReady;
+    mirror.exchange.ingestSourceFrame(consumerFrame({ markets: [] }), true);
+    await settle();
+    return mirror.exchange;
+  };
+  const sendWithoutAnswer = async (fake: Fake, exchange: RustEngineExchange, coin = 'BTCUSDT') => {
+    fake.onCommand = (op) => {
+      if (op === 'placeOrders') fake.unanswered = coin;
+    };
+    await exchange.placeOrder({ ...order, symbol: coin });
+  };
+  /** An engine whose order on `coin` never got an answer. */
+  const openWithLostOrder = async (coin = 'BTCUSDT', changed: Record<string, unknown> = {}) => {
+    const fake = fakeEngine();
+    const exchange = await open(fake, changed);
+    await sendWithoutAnswer(fake, exchange, coin);
+    return { fake, exchange };
+  };
+  /** The engine's order leaves and stays pending. */
+  const sendPending = (fake: Fake, exchange: RustEngineExchange) => {
+    fake.onCommand = (op) => {
+      if (op === 'placeOrders') fake.unanswered = 'BTCUSDT';
+    };
+    const { host } = exchange as any;
+    const command = host.command.bind(host);
+    host.command = (...args: unknown[]) => command(...args).then(() => new Promise(() => {}));
+    void exchange.placeOrder(order).catch(() => {});
+  };
+  const listArrives = (fake: Fake, exchange: RustEngineExchange, left?: string) => {
+    fake.unanswered = left;
+    exchange.ingestSourceFrame(consumerFrame({ orders: [] }), false);
+  };
+
+  beforeEach(() => void (tab = stubTabStorage()));
+  afterEach(async () => {
+    live.splice(0).forEach((exchange) => exchange.dispose());
+    // What the last engines left in this page's memory is gone for one that starts ten minutes later.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 2 * 600_000);
+    (await open(fakeEngine())).dispose();
+    vi.useRealTimers();
+    live.splice(0);
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('stores the coin before the order leaves and removes it with the answer', async () => {
+    const fake = fakeEngine();
+    const exchange = await open(fake);
+    const seen: unknown[] = [];
+    fake.onCommand = (op) => seen.push([op, stored()]);
+    await exchange.placeOrder(order);
+    expect(seen).toEqual([['placeOrders', [['BTCUSDT']]]]);
+    expect(entries()).toEqual([]);
+  });
+
+  it('stores the coin of a changed order, or the account when that order is unknown here', async () => {
+    const fake = fakeEngine();
+    const exchange = await open(fake);
+    const seen: unknown[] = [];
+    fake.onCommand = () => seen.push(stored());
+    const coins = (exchange as any).coinsWritten as (wire: object) => string[];
+    expect(coins({ op: 'amendOrderWithSymbol', id: 'a', symbol: 'ETHUSDT' })).toEqual(['ETHUSDT']);
+    expect(coins({ op: 'amendOrder', id: 'nowhere' })).toEqual(['']);
+    expect(coins({ op: 'cancelOrders', ids: ['a'] })).toEqual([]);
+    await exchange.updateOrder({ order: { ...order, id: 'nowhere' }, update: { price: 3 } } as never);
+    expect(seen).toHaveLength(1);
+    expect((seen[0] as string[][])[0]).toHaveLength(1);
+    expect(entries()).toEqual([]);
+  });
+
+  it('names its entry by the account id of the host', async () => {
+    await openWithLostOrder('BTCUSDT', { key: 'visible-key', secret: 'visible-secret', vault: 'visible-vault' });
+    expect(stored()).toEqual([['BTCUSDT']]);
+    expect(entries()[0][0]).toContain('bybit:id:acct-1\n');
+    expect(JSON.stringify(entries())).not.toMatch(/visible/);
+  });
+
+  it('without an account id only the public wallet of the account names an entry, never the key', () => {
+    const address = `0x${'Ab'.repeat(20)}`;
+    const names = (venue: string, options: Record<string, unknown>) => entryNames(heldOrdersAccount(venue, options));
+    expect(names('hyperliquid', { key: address, vault: '0xVault', testnet: true })).toEqual([
+      'hyperliquid:testnet:0xvault:',
+    ]);
+    expect(names('paradex', { key: 'k', paradexAddress: '0x1' })).toEqual(['paradex:live:0x1:']);
+    expect(names('asterdex', { key: 'k', auth: { userAddress: address }, subaccount: '2' })).toEqual([
+      `asterdex:live:${address.toLowerCase()}:2`,
+    ]);
+    for (const venue of ['hyperliquid', 'asterdex', 'bybit'])
+      for (const key of [address, 'api-key', `0x${'ab'.repeat(32)}`]) expect(names(venue, { key })).toEqual([]);
+  });
+
+  it('tells two accounts apart by exchange, id, network or wallet, and says when it cannot', () => {
+    const account = (options: Record<string, unknown>, venue = 'hyperliquid') => heldOrdersAccount(venue, options);
+    expect(sameAccount(account({ accountId: 'a' }), account({ accountId: 'a', vault: '0x1' }))).toBe(true);
+    expect(sameAccount(account({ vault: '0x1' }), account({ accountId: 'a', vault: '0X1' }))).toBe(true);
+    for (const [one, other] of [
+      [account({ accountId: 'a' }), account({ accountId: 'b' })],
+      [account({ vault: '0x1' }), account({ vault: '0x2' })],
+      [account({ vault: '0x1' }), account({ accountId: 'a', vault: '0x2' })],
+      [account({ vault: '0x1' }), account({ vault: '0x1', subaccount: '2' })],
+      [account({}), account({ testnet: true })],
+      [account({}), account({}, 'bybit')],
+    ])
+      expect(sameAccount(one, other)).toBe(false);
+    expect(sameAccount(account({}), account({}))).toBeUndefined();
+    expect(sameAccount(account({}), account({ accountId: 'a' }))).toBeUndefined();
+  });
+
+  it('after a page load the new engine holds the coin and the old entry goes', async () => {
+    await openWithLostOrder();
+    const [[old]] = entries();
+    tab.endPages();
+    const next = fakeEngine();
+    await open(next);
+    expect(next.taken).toEqual(['BTCUSDT']);
+    expect(stored()).toEqual([['BTCUSDT']]);
+    expect(tab.rows.has(old)).toBe(false);
+  });
+
+  it.each([
+    ['the old engine closing', (old: RustEngineExchange) => old.dispose()],
+    ['a dead engine', (old: RustEngineExchange) => (old as any).receiveEngineFailure(new Error('engine gone'))],
+  ])('after %s the new engine holds the coin, once, with full storage and without any', async (_how, end) => {
+    for (const storage of ['working', 'full', 'none']) {
+      tab.rows.clear();
+      tab.state.full = storage === 'full';
+      if (storage === 'none') vi.stubGlobal('localStorage', undefined);
+      const { exchange } = await openWithLostOrder();
+      end(exchange);
+      const next = fakeEngine();
+      const replaced = await open(next);
+      expect(next.taken).toEqual(['BTCUSDT']);
+      expect(stored()).toEqual(storage === 'working' ? [['BTCUSDT']] : []);
+      listArrives(next, replaced);
+      const later = fakeEngine();
+      replaced.dispose();
+      (await open(later)).dispose();
+      expect(later.taken).toEqual([]);
+    }
+  });
+
+  it('an engine built before the old one lost its order takes the coin over when the old one closes', async () => {
+    const old = fakeEngine();
+    const oldExchange = await open(old);
+    const next = fakeEngine();
+    await open(next, { builderFeeExempt: true });
+    expect(next.taken).toEqual([]);
+    await sendWithoutAnswer(old, oldExchange);
+    oldExchange.dispose();
+    expect(next.taken).toEqual(['BTCUSDT']);
+    expect(stored()).toEqual([['BTCUSDT']]);
+  });
+
+  it.each([
+    ['of a saved account', 'acct-1'],
+    ['of an account without an id', undefined],
+  ])('changed settings %s keep the coin held', async (_what, accountId) => {
+    const { exchange } = await openWithLostOrder('BTCUSDT', { accountId, key: 'old-key' });
+    exchange.dispose();
+    const next = fakeEngine();
+    await open(next, { accountId, key: 'new-key' });
+    expect(next.taken).toEqual(['BTCUSDT']);
+  });
+
+  const wallet = { accountId: undefined, vault: '0xAa' };
+
+  it.each([
+    ['without an id, after a reload', { accountId: undefined }, { accountId: undefined }],
+    ['without an id, with a new key', { accountId: undefined }, { accountId: undefined, key: 'new-key' }],
+    ['known by its wallet, with a new key', wallet, { ...wallet, key: 'new-key' }],
+    ['that got its id', { accountId: undefined }, { accountId: 'acct-1' }],
+    ['known by its wallet that got its id', wallet, { ...wallet, accountId: 'acct-1' }],
+  ])('an account %s still holds its coin while another one is open', async (_what, before, after) => {
+    const other = fakeEngine();
+    await open(other, { accountId: undefined, key: 'other-key' });
+    const { exchange } = await openWithLostOrder('BTCUSDT', before);
+    exchange.dispose();
+    // A third one that starts first takes nothing away.
+    await open(fakeEngine(), { accountId: undefined, key: 'third-key' });
+    const next = fakeEngine();
+    await open(next, after);
+    expect(next.taken).toEqual(['BTCUSDT']);
+    expect(other.taken).toEqual(['BTCUSDT']);
+  });
+
+  it.each([
+    ['its id', { accountId: 'acct-2' }, { accountId: 'acct-3' }],
+    ['its wallet', wallet, { accountId: undefined, vault: '0xBb' }],
+  ])('an account told apart by %s holds nothing, open or opened later', async (_what, own, others) => {
+    const beside = fakeEngine();
+    await open(beside, others);
+    const { exchange } = await openWithLostOrder('BTCUSDT', own);
+    const [[entry]] = entries();
+    exchange.dispose();
+    const later = fakeEngine();
+    await open(later, others);
+    expect(beside.taken).toEqual([]);
+    expect(later.taken).toEqual([]);
+    expect(tab.rows.has(entry)).toBe(true);
+    const next = fakeEngine();
+    await open(next, own);
+    expect(next.taken).toEqual(['BTCUSDT']);
+    expect(tab.rows.has(entry)).toBe(false);
+  });
+
+  it('an account that got its id is still remembered after a page reload', async () => {
+    await openWithLostOrder('BTCUSDT', wallet);
+    tab.endPages();
+    const next = fakeEngine();
+    await open(next, { ...wallet, accountId: 'acct-1' });
+    expect(next.taken).toEqual(['BTCUSDT']);
+    expect(entries().map(([key]) => key.split('\n')[1])).toEqual(['bybit:id:acct-1']);
+  });
+
+  it('another account holds nothing', async () => {
+    await openWithLostOrder();
+    tab.endPages();
+    const next = fakeEngine();
+    await open(next, { accountId: 'acct-2' });
+    expect(next.taken).toEqual([]);
+    expect(stored()).toEqual([['BTCUSDT']]);
+  });
+
+  it('copies an entry whose lock is held and leaves it in place', async () => {
+    const { exchange: first } = await openWithLostOrder();
+    const [[entry]] = entries();
+    const second = fakeEngine();
+    const secondTab = await open(second);
+    expect(second.taken).toEqual(['BTCUSDT']);
+    listArrives(second, secondTab);
+    await settle();
+    expect(entries().map(([key]) => key)).toEqual([entry]);
+    tab.held.delete(entry);
+    const reloaded = fakeEngine();
+    await open(reloaded);
+    expect(reloaded.taken).toEqual(['BTCUSDT']);
+    expect(tab.rows.has(entry)).toBe(false);
+    expect(stored()).toEqual([['BTCUSDT']]);
+    expect(first.isDisposed).toBe(false);
+  });
+
+  it('writes its entry again once the lock is granted', async () => {
+    const { request } = tab.locks;
+    let grant!: () => void;
+    tab.locks.request = async (name, ...rest) => {
+      await new Promise<void>((resolve) => (grant = resolve));
+      return request(name, ...rest);
+    };
+    await openWithLostOrder();
+    tab.rows.clear();
+    grant();
+    await settle();
+    expect(stored()).toEqual([['BTCUSDT']]);
+  });
+
+  it('without Web Locks nobody removes the entry of another engine', async () => {
+    vi.stubGlobal('navigator', {});
+    await openWithLostOrder();
+    const [[entry]] = entries();
+    const next = fakeEngine();
+    await open(next);
+    expect(next.taken).toEqual(['BTCUSDT']);
+    expect(tab.rows.has(entry)).toBe(true);
+  });
+
+  it('several left entries become one, and it goes with the list that frees them', async () => {
+    await openWithLostOrder('BTCUSDT');
+    tab.rows.set(`${entries()[0][0]}-another-tab`, JSON.stringify([['ETHUSDT', Date.now(), Date.now()]]));
+    tab.endPages();
+    const next = fakeEngine();
+    const exchange = await open(next);
+    expect(next.taken!.sort()).toEqual(['BTCUSDT', 'ETHUSDT']);
+    expect(stored().map((coins) => coins.sort())).toEqual([['BTCUSDT', 'ETHUSDT']]);
+    listArrives(next, exchange, 'ETHUSDT');
+    expect(stored()).toEqual([['ETHUSDT']]);
+    listArrives(next, exchange);
+    expect(entries()).toEqual([]);
+  });
+
+  it.each(['', '{', '[]', '[1]', '["BTCUSDT"]', '"BTCUSDT"', '[["BTCUSDT",null,1]]'])(
+    'an unreadable entry (%s) holds nothing, is removed and is said',
+    async (text) => {
+      const warn = vi.spyOn(diagnosticConsole, 'warn').mockImplementation(() => {});
+      tab.rows.set('tealstreet.heldOrders\nbybit:id:acct-1\nold', text);
+      const next = fakeEngine();
+      await open(next);
+      expect(next.taken).toEqual([]);
+      expect(entries()).toEqual([]);
+      expect(warn.mock.calls.filter(([said]) => String(said).includes('unreadable'))).toHaveLength(1);
+    },
+  );
+
+  it('keeps the time the order left through reloads, and drops it ten minutes after that', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const minute = 60_000;
+    const first = await openWithLostOrder();
+    expect(first.fake.taken).toEqual([]);
+    for (const [after, left] of [
+      [4, 6],
+      [5, 1],
+    ]) {
+      vi.setSystemTime(Date.now() + after * minute);
+      tab.endPages();
+      const next = fakeEngine();
+      await open(next);
+      expect(next.taken).toEqual(['BTCUSDT']);
+      expect(next.takenFor).toEqual([{ lands: 0, ends: left * minute }]);
+      expect(entries()).toHaveLength(1);
+    }
+    vi.setSystemTime(Date.now() + minute);
+    tab.endPages();
+    const last = fakeEngine();
+    await open(last);
+    expect(last.taken).toEqual([]);
+    expect(entries()).toEqual([]);
+  });
+
+  it('a clock set back does not make a hold last longer than ten minutes', async () => {
+    const future = Date.now() + 86_400_000;
+    tab.rows.set('tealstreet.heldOrders\nbybit:id:acct-1\nold', JSON.stringify([['BTCUSDT', future, future + 1]]));
+    const next = fakeEngine();
+    await open(next);
+    expect(next.takenFor[0].ends).toBeLessThanOrEqual(600_000);
+    expect(next.takenFor[0].lands).toBeLessThanOrEqual(600_000);
+  });
+
+  it.each(['a page load', 'the old engine closing'])(
+    'after %s the hold keeps the rest of the write’s own wait',
+    async (how) => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const old = fakeEngine();
+      const exchange = await open(old, { extra: { rustCommandTimeoutMs: 10_000 } });
+      sendPending(old, exchange);
+      await settle();
+      expect(stored()).toEqual([['BTCUSDT']]);
+      vi.setSystemTime(Date.now() + 500);
+      if (how === 'a page load') tab.endPages();
+      else exchange.dispose();
+      const next = fakeEngine();
+      await open(next);
+      expect(next.taken).toEqual(['BTCUSDT']);
+      expect(next.takenFor).toEqual([{ lands: 9_500, ends: 599_500 }]);
+    },
+  );
+
+  it('takes a coin over as soon as the engine takes calls again', async () => {
+    const old = fakeEngine();
+    const oldExchange = await open(old);
+    const next = fakeEngine();
+    const { host } = (await open(next)) as any;
+    await sendWithoutAnswer(old, oldExchange);
+    const { managedHttp } = host;
+    host.managedHttp = { groupHandoff: {} };
+    oldExchange.dispose();
+    expect(next.taken).toEqual([]);
+    expect(stored()).toContainEqual(['BTCUSDT']);
+    host.managedHttp = managedHttp;
+    await settle();
+    expect(next.taken).toEqual(['BTCUSDT']);
+    expect(stored()).toEqual([['BTCUSDT']]);
+  });
+
+  it('an older engine build takes nothing and leaves the entry for a newer one', async () => {
+    const { exchange } = await openWithLostOrder();
+    exchange.dispose();
+    const older = fakeEngine();
+    older.taken = undefined;
+    (await open(older)).dispose();
+    expect(stored()).toEqual([['BTCUSDT']]);
+    const next = fakeEngine();
+    await open(next);
+    expect(next.taken).toEqual(['BTCUSDT']);
+  });
+
+  it('full storage never stops an order and is said once', async () => {
+    const warn = vi.spyOn(diagnosticConsole, 'warn').mockImplementation(() => {});
+    const exchange = await open(fakeEngine());
+    tab.state.full = true;
+    await expect(exchange.placeOrder(order)).resolves.toEqual(['placed-1']);
+    await expect(exchange.placeOrder(order)).resolves.toEqual(['placed-1']);
+    expect(warn.mock.calls.filter(([text]) => String(text).includes('not saved for a reload'))).toHaveLength(1);
+  });
+
+  it('asks for a later snapshot while a source that names no reads leaves the coin held', async () => {
+    const { exchange: old } = await openWithLostOrder();
+    old.dispose();
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const next = fakeEngine();
+    const exchange = await open(next);
+    let asked = 0;
+    exchange.on('frameFed:needsSnapshot', () => (asked += 1));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(asked).toBe(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(asked).toBe(2);
+    next.unanswered = undefined;
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(asked).toBe(2);
+    expect(entries()).toEqual([]);
   });
 });

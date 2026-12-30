@@ -554,6 +554,31 @@ fn a_leg_this_command_already_cancels_is_not_cancelled_twice() {
     assert!(p.h.done[1].is_ok(), "{:?}", p.h.done);
 }
 
+/// TEAL-1361: BingX drops a stop's client ID, so only this client's own placement ties it to its
+/// entry. An entry that filled before its cancel still keeps that stop.
+#[test]
+fn a_named_leg_known_only_from_its_placement_stays_with_a_filled_entry() {
+    let leg = Order {
+        id: "701".into(),
+        kind: OrderType::StopLoss,
+        side: OrderSide::Sell,
+        client_order_id: None,
+        ..order()
+    };
+    let mut p = Placed::new('s');
+    let entry = p.h.engine.store_mut().order(ENTRY).unwrap().clone();
+    p.h.engine.store_mut().set_orders(vec![entry, leg]);
+    p.cancel(&["701", ENTRY]);
+    p.reply(r#"{"code":80016,"msg":"order not exist"}"#);
+    p.reply(&order_reply(
+        &entry_row("FILLED", "1", SETTLED).replace("eb\"", "es\""),
+    ));
+    assert!(p.h.requests.is_empty(), "{}", url(&p.h));
+    let message = failure(&p.h);
+    assert!(message.contains("already filled"), "{message}");
+    assert!(message.contains("it was kept"), "{message}");
+}
+
 #[test]
 fn an_unlinked_entry_is_cancelled_alone() {
     let mut h = harness(vec![order()]);
@@ -1262,6 +1287,103 @@ impl Placed {
     /// Replies as BingX would to this bracket: its own stem, not the fixture's.
     fn reply(&mut self, body: &str) {
         self.h.reply(&body.replace(STEM, &self.stem));
+    }
+}
+
+/// A stop whose cancel got no answer keeps the clean-up's bound of 120 calls for the rest of the
+/// command. Each order past it is told as not cancelled, by its ID, and each before it as cancelled,
+/// also where another entry was gone first.
+#[test]
+fn a_large_cancel_cut_short_tells_each_order_its_own_result() {
+    for filled_first in [false, true] {
+        let mut p = Placed::new('s');
+        let mut rows = p.h.engine.store().orders().to_vec();
+        let many: Vec<String> = (1_000..1_150).map(|id| id.to_string()).collect();
+        rows.extend(many.iter().map(|id| Order {
+            id: id.clone(),
+            client_order_id: Some(format!("plain-{id}")),
+            ..order()
+        }));
+        let gone = |id: &str, mark: &str, kind, side| Order {
+            id: id.into(),
+            client_order_id: Some(format!("tslk{}{mark}", "f".repeat(32))),
+            kind,
+            side,
+            ..order()
+        };
+        rows.push(gone("21", "es", OrderType::Limit, OrderSide::Buy));
+        rows.push(gone("22", "s", OrderType::StopLoss, OrderSide::Sell));
+        p.h.engine.store_mut().set_orders(rows);
+        let mut ids = if filled_first {
+            vec!["21", "22"]
+        } else {
+            vec![]
+        };
+        ids.push(ENTRY);
+        ids.extend(many.iter().map(String::as_str));
+        p.cancel(&ids);
+        let mut sent = Vec::new();
+        while !p.h.requests.is_empty() {
+            let read = p.h.requests[0].method == safe_cex_engine::Method::Get;
+            let id = url(&p.h).split("orderId=").nth(1).unwrap_or_default();
+            let id = id.split('&').next().unwrap().to_owned();
+            match (&*id, read) {
+                ("21", false) => p.h.reply(r#"{"code":80016,"msg":"order not exist"}"#),
+                ("21", true) => {
+                    let row = leg_cancelled(21).replace("CANCELLED", "FILLED");
+                    p.h.reply(&row.replace("0.0000", "1"));
+                }
+                ("701", true) => {
+                    let row = leg_row('s', 701, "SELL", "NEW");
+                    p.reply(&order_reply(&row.replace(&format!("{STEM}s"), "")));
+                }
+                ("701", false) => p.h.failed(),
+                (ENTRY, _) => {
+                    let row = entry_row("CANCELLED", "0.0000", SETTLED);
+                    p.reply(&order_reply(&row.replace("eb\"", "es\"")));
+                }
+                _ => {
+                    p.h.reply(&leg_cancelled(id.parse().unwrap()));
+                    sent.push(id);
+                }
+            }
+        }
+        assert!(
+            (100..150).contains(&sent.len()),
+            "the bound: {}",
+            sent.len()
+        );
+        assert_eq!(p.h.failures.len(), 1);
+        let error = &p.h.failures[0];
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{}",
+            error.message
+        );
+        let rows = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), ids.len());
+        for (id, row) in ids.iter().zip(rows) {
+            let cancelled = *id == ENTRY || sent.iter().any(|sent| sent == id);
+            let expected = match *id {
+                // Its read was still waiting behind the plain orders.
+                "21" => "unknown",
+                _ if cancelled => "applied",
+                _ => "notSent",
+            };
+            assert_eq!(row["status"], expected, "{id} {row}");
+        }
+        let (_, skipped) = error.message.split_once("Not cancelled, because").unwrap();
+        for id in &many[sent.len()..] {
+            assert!(skipped.contains(&**id), "{id}: {}", error.message);
+        }
+        assert!(
+            error.message.contains("The stop-loss 701 of cancelled")
+                && error.message.contains("may still be open"),
+            "{}",
+            error.message
+        );
     }
 }
 

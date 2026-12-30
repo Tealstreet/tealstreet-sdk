@@ -235,6 +235,24 @@ fn the_exchange_is_asked_at_once_when_a_position_leaves_an_incomplete_list() {
     }
 }
 
+#[test]
+fn a_wait_from_before_the_row_showed_never_delays_the_ask_when_it_leaves() {
+    let mut trade = Trade::open(percent(1.0));
+    trade.answer = Some(SidePosition::Open);
+    trade.frame(vec![], vec![]);
+    trade.wait(100_000.0);
+    let due = trade.scene.state.closed_trades_due(ACCOUNT);
+    assert!(
+        due.is_some_and(|due| due > trade.scene.now + 1_000.0),
+        "a wait runs"
+    );
+    trade.frame(vec![long(0.1)], trade_stop(59_000.0));
+    let before = trade.reads;
+    trade.answer = Some(SidePosition::Flat);
+    trade.frame(vec![], vec![]);
+    assert_eq!((trade.reads, trade.frozen()), (before + 1, None));
+}
+
 // TS: "keeps an open trade at the max loss it was opened with through every balance move"
 #[test]
 fn an_open_trade_keeps_its_max_loss_through_every_balance_move() {

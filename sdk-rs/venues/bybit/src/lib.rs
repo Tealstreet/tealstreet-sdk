@@ -3488,6 +3488,12 @@ impl Venue for BybitLinear {
         true
     }
 
+    fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
+        safe_cex_engine::model::TriggerEntries::Conditional {
+            reduce_only: true,
+            time_in_force: true,
+        }
+    }
     fn display_name(&self) -> Option<&str> {
         Some(if self.variant.is_hyro() {
             "HyroTrader"
@@ -3511,6 +3517,15 @@ impl Venue for BybitLinear {
                 .unwrap_or(0.0),
             ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
         }
+    }
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        self.shared_cancel(order)
     }
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
@@ -3657,7 +3672,7 @@ impl Venue for BybitLinear {
         let query = sign::Query::new()
             .str("category", self.paths.category)
             .str("symbol", &read.symbol)
-            .str("orderId", &read.id);
+            .str("orderId", trading::native_id(&read.id));
         self.send_read(
             cx,
             Rest::get("/v5/order/realtime", query).signed(),
@@ -4276,6 +4291,7 @@ impl Venue for BybitLinear {
 
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
         if self.on_unlisted_timer(cx, timer)
+            || self.on_close_timer(cx, timer)
             || self.on_option_timer(cx, timer)
             || self.on_ticker_interest_timer(cx, timer)
         {

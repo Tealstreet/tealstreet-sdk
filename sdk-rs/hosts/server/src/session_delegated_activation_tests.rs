@@ -115,7 +115,15 @@ async fn partial_activation_cannot_bypass_the_action_gate_through_exec_or_algo_s
             let tape = Tape::default();
             let account = delegated_account(&registry, "A", "bybit", tape.clone());
             let (mut session, mut sent) = joined(registry.clone(), "A", account.clone()).await;
-            for op in ["exec", "chaser:start", "twap:start", "twap:resume"] {
+            for op in [
+                "exec",
+                "chaser:start",
+                "twap:start",
+                "twap:resume",
+                "grid:start",
+                "grid:state",
+                "grid:resume",
+            ] {
                 session
                     .handle(
                         &json!({"t":"msg","d":{
@@ -157,6 +165,36 @@ async fn partial_activation_cannot_bypass_the_action_gate_through_exec_or_algo_s
                 assert!(tape.writes.lock().unwrap().is_empty());
             }
             session.close();
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// Neither this gate nor closed grids may keep a trader from stopping one.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_grid_stop_reaches_the_algos_while_grids_are_closed() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape::default();
+            let (account, mut inbox) =
+                delegated_account_with_algo_inbox(&registry, "A", "bybit", tape.clone());
+            let (mut session, mut sent) = joined(registry.clone(), "A", account.clone()).await;
+            while inbox.try_recv().is_ok() {}
+            assert!(crate::algos::grids_closed("grid:start").is_some());
+            send_algo(&mut session, "grid:stop", json!({"id": "g"})).await;
+            let Ok(crate::algos::AlgoInput::Op { op, data, .. }) = inbox.try_recv() else {
+                panic!("the stop was not handed on");
+            };
+            assert_eq!(op, "grid:stop");
+            assert_eq!(data, json!({"id": "g"}).to_string());
+            while let Ok(text) = sent.try_recv() {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                assert_ne!(frame["d"]["op"], "error", "{frame}");
+            }
+            session.close();
+            drop(inbox);
             registry.dispose(&account, Disposal::PageDisposed);
         })
         .await;
@@ -272,6 +310,7 @@ async fn partial_activation_paused_restore_and_cleanup_preserve_dispatch() {
                     origin,
                     twap_owner,
                     action: None,
+                    ..
                 }) = inbox.recv().await
                 else {
                     panic!("missing safe algo dispatch");
@@ -318,6 +357,7 @@ async fn partial_activation_cosigned_running_restore_preserves_dispatch() {
                 origin,
                 twap_owner,
                 action: None,
+                ..
             }) = inbox.recv().await
             else {
                 panic!("missing COSIGNED restore dispatch");
@@ -489,6 +529,7 @@ async fn partial_activation_decoded_paused_restore_preserves_dispatch() {
                 origin,
                 twap_owner,
                 action: None,
+                ..
             }) = inbox.recv().await
             else {
                 panic!("missing paused restore dispatch");
@@ -555,6 +596,7 @@ async fn partial_activation_cosigned_decoded_running_restore_preserves_dispatch(
                 origin,
                 twap_owner,
                 action: None,
+                ..
             }) = inbox.recv().await
             else {
                 panic!("missing COSIGNED restore dispatch");

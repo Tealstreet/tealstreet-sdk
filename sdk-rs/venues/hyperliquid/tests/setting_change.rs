@@ -185,6 +185,11 @@ impl Run {
             })
             .collect()
     }
+    fn first_order(&self, write: usize) -> Value {
+        let body: Value =
+            serde_json::from_str(self.writes[write].body.as_deref().unwrap()).unwrap();
+        body["action"]["orders"][0].clone()
+    }
     fn result(&self, command: u32) -> Option<&Result<String, VenueError>> {
         let mut found = self.results.iter().filter(|(id, _)| *id == command);
         let result = found.next().map(|(_, result)| result);
@@ -285,8 +290,59 @@ fn everything_that_cannot_open_the_coin_passes_an_unanswered_change() {
         run.send(command);
         run.until(3000.);
         assert_eq!(run.sent(), ["leverage 5 cross", sent]);
+        // What passes says so on the wire: Hyperliquid may only reduce with it.
+        let wire: Value = serde_json::from_str(run.writes[1].body.as_deref().unwrap()).unwrap();
+        if sent != "cancel" {
+            assert_eq!(wire["action"]["orders"][0]["r"], true, "{sent}: {wire}");
+        }
         run.until(22_100.);
         assert_eq!(run.outcome(2), Some(Outcome::NotSent));
+    }
+}
+
+fn trigger(kind: &str, amount: f64, reduce_only: bool) -> Value {
+    json!({"symbol":"BTC-PERP","type":kind,"side":"sell","amount":amount,
+        "price":80,"triggerPrice":80,"reduceOnly":reduce_only})
+}
+
+/// A stop or target with its own size and without reduce-only can open a position.
+#[test]
+fn a_sized_trigger_without_reduce_only_waits_as_an_opening_order_does() {
+    for kind in ["stop_market", "take_profit_market"] {
+        for answered in [true, false] {
+            for mut run in [Run::own(), Run::page()] {
+                run.leverage(1, 5.);
+                run.send(place(2, trigger(kind, 1., false)));
+                run.until(12_000.);
+                assert_eq!(run.sent(), ["leverage 5 cross"], "{kind}");
+                if answered {
+                    run.answer(0, OK);
+                    run.until(13_000.);
+                    assert_eq!(run.sent().len(), 2, "{kind}");
+                    assert_eq!(run.first_order(1)["r"], false, "{kind}");
+                } else {
+                    run.until(22_100.);
+                    assert_eq!(run.outcome(2), Some(Outcome::NotSent), "{kind}");
+                    run.until(60_000.);
+                    assert_eq!(run.sent().len(), 1, "{kind}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reduce_only_or_whole_position_trigger_passes_an_unanswered_change() {
+    for kind in ["stop_market", "take_profit_market"] {
+        for (amount, reduce_only) in [(1., true), (0., true), (0., false)] {
+            for mut run in [Run::own(), Run::page()] {
+                run.leverage(1, 5.);
+                run.send(place(2, trigger(kind, amount, reduce_only)));
+                run.until(3000.);
+                assert_eq!(run.sent().len(), 2, "{kind} {amount} {reduce_only}");
+                assert_eq!(run.first_order(1)["r"], true, "{kind} {amount}");
+            }
+        }
     }
 }
 
@@ -321,6 +377,40 @@ fn an_amend_of_an_opening_order_waits_too() {
     assert_eq!(run.sent(), ["order 90", "leverage 5 cross"]);
     run.until(24_000.);
     assert_eq!(run.outcome(3), Some(Outcome::NotSent));
+}
+
+/// An amend is judged by the order it leaves, a stop or target like any other.
+#[test]
+fn an_amend_of_a_stop_or_target_waits_unless_it_is_reduce_only() {
+    for kind in ["stop_market", "take_profit_market"] {
+        for reduce_only in [false, true] {
+            let mut run = Run::own();
+            run.send(place(1, trigger(kind, 1., reduce_only)));
+            run.answer(0, RESTING);
+            run.until(3000.);
+            run.leverage(2, 5.);
+            run.reads.clear();
+            run.send(Command::AmendOrder {
+                command: 3,
+                id: "31".into(),
+                price: Some(85.),
+                amount: None,
+            });
+            run.until(4000.);
+            assert_eq!(run.sent().len(), 2, "{kind}: {:?}", run.sent());
+            // An amend that goes on first asks for the order it changes.
+            let started = run
+                .reads
+                .iter()
+                .any(|read| support::kind(read) == "orderStatus");
+            assert_eq!(started, reduce_only, "{kind} {reduce_only}");
+            if !reduce_only {
+                run.until(24_000.);
+                assert_eq!(run.outcome(3), Some(Outcome::NotSent), "{kind}");
+                assert_eq!(run.sent().len(), 2, "{kind}");
+            }
+        }
+    }
 }
 
 /// The caller's own time runs out, for the change and for the order that waits.

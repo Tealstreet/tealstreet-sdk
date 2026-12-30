@@ -2586,3 +2586,182 @@ fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_se
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
     assert_eq!(e.store().orders().len(), resting, "no placeholder row");
 }
+
+/// TEAL-1219: a long scaled order goes out one order at a time, inside the documented limit.
+#[test]
+fn a_long_scaled_order_stays_inside_the_order_limit() {
+    for legs in [100, 340] {
+        let (mut e, _) = ready();
+        let orders = (0..legs)
+            .map(|_| {
+                serde_json::from_str(
+                r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0.01,"price":50000}"#,
+            )
+            .unwrap()
+            })
+            .collect();
+        let ladder = safe_cex_engine::test_support::ladder(&mut e, 2_000., orders, |r, n| {
+            r.url
+                .ends_with("/v1/order")
+                .then(|| format!(r#"{{"success":true,"data":{{"order_id":{}}}}}"#, n + 1))
+        });
+        assert_eq!(ladder.placed(), legs);
+        assert_eq!(ladder.sent.len(), legs);
+        assert!(ladder.most_in(1_000.) <= 10, "{}", ladder.most_in(1_000.));
+    }
+}
+
+fn long_ladder(
+    commands: Vec<(usize, Command)>,
+    between: bool,
+) -> safe_cex_engine::test_support::Interrupted {
+    let (mut e, _) = ready();
+    let order: PlaceOrderOpts = serde_json::from_str(
+        r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0.01,"price":50000}"#,
+    )
+    .unwrap();
+    let orders = vec![order; 200];
+    safe_cex_engine::test_support::interrupted(&mut e, 2_000., orders, commands, between, |r, n| {
+        use safe_cex_engine::Method;
+        let data = match r.method {
+            Method::Post => format!(r#"{{"order_id":{}}}"#, n + 1),
+            Method::Put => r#"{"status":"EDIT_SENT"}"#.into(),
+            Method::Delete if r.url.contains("orders") => r#"{"status":"CANCEL_ALL_SENT"}"#.into(),
+            Method::Delete => r#"{"status":"CANCEL_SENT"}"#.into(),
+            _ => return None,
+        };
+        Some(format!(r#"{{"success":true,"data":{data}}}"#))
+    })
+}
+use safe_cex_engine::test_support::LADDER;
+const STOPPED: &str = "Placed 50 of 200 orders. 150 weren’t sent because you cancelled the orders.";
+
+/// TEAL-1219: a cancel that covers a long scaled order ends it, and does not wait for it.
+#[test]
+fn a_cancel_ends_a_long_scaled_order_at_once() {
+    let by_id = Command::CancelOrders {
+        command: 2,
+        ids: vec!["3".into()],
+    };
+    let symbol = |symbol: &str| Command::CancelSymbolOrders {
+        command: 2,
+        symbol: symbol.into(),
+    };
+    // The last is the nuke: every symbol.
+    let cancels = [by_id, symbol("BTCUSDC"), symbol("")];
+    for (cancel, between) in (cancels.into_iter()).flat_map(|c| [(c.clone(), false), (c, true)]) {
+        let run = long_ladder(vec![(50, cancel)], between);
+        assert_eq!(run.count("Post"), 50);
+        assert!(
+            run.at("Delete") > run.sent[49].0,
+            "after its last order is answered"
+        );
+        run.follows_at_once(50, "Delete");
+        assert_eq!(run.stopped(LADDER), (50, STOPPED));
+        run.succeeded(2);
+    }
+}
+
+/// TEAL-1219: closing positions never waits behind a long scaled order, which goes on after it.
+#[test]
+fn a_close_goes_ahead_of_a_long_scaled_order() {
+    for between in [false, true] {
+        let close = Command::PlaceOrders {
+            command: 2,
+            orders: vec![
+                serde_json::from_str::<PlaceOrderOpts>(
+                    r#"{"symbol":"BTCUSDC","type":"market","side":"sell","amount":0.01}"#,
+                )
+                .unwrap();
+                2
+            ],
+        };
+        let run = long_ladder(vec![(50, close)], between);
+        run.close_goes_first(50, "MARKET");
+        run.succeeded(2);
+        run.succeeded(LADDER);
+    }
+}
+
+/// Twenty closes in one placement are spaced too, and go on by themselves.
+#[test]
+fn a_long_placement_of_market_orders_runs_to_its_end() {
+    let (mut e, _) = ready();
+    let order: PlaceOrderOpts =
+        serde_json::from_str(r#"{"symbol":"BTCUSDC","type":"market","side":"sell","amount":0.01}"#)
+            .unwrap();
+    let ladder = safe_cex_engine::test_support::ladder(&mut e, 2_000., vec![order; 20], |r, n| {
+        (r.url.ends_with("/v1/order"))
+            .then(|| format!(r#"{{"success":true,"data":{{"order_id":{}}}}}"#, n + 1))
+    });
+    assert_eq!(ladder.placed(), 20);
+    assert!(ladder.most_in(1_000.) <= 10, "{}", ladder.most_in(1_000.));
+}
+
+#[test]
+fn an_unrelated_amend_or_cancel_runs_between_two_legs() {
+    for between in [false, true] {
+        let amend = Command::AmendOrder {
+            command: 2,
+            id: "9007199254740993".into(),
+            price: Some(50_001.),
+            amount: None,
+        };
+        let cancel = Command::CancelOrders {
+            command: 3,
+            ids: vec!["9007199254740993".into()],
+        };
+        let run = long_ladder(vec![(50, amend), (60, cancel)], between);
+        run.follows_at_once(50, "Put");
+        run.follows_at_once(60, "Delete");
+        assert!(run.result(2).is_ok() && run.result(3).is_ok());
+        assert_eq!(run.count("Post"), 200);
+        assert!(run.result(LADDER).is_ok());
+    }
+}
+
+/// A position's own stop names its group as parent (TEAL-936), and its edit is still checked: a
+/// trigger the mark is already past, or another symbol's price, is refused unsent (TEAL-1252).
+#[test]
+fn a_standalone_stop_edit_past_the_mark_is_refused_unsent() {
+    let amend = |id: &str, price: f64| {
+        let (mut e, _) = ready_with(ORDER, ALGO, POSITIONS);
+        requests(&mut e);
+        assert_eq!(stop_scope(&e, id), STANDALONE);
+        let mark = e.store().ticker("BTCUSDC").unwrap().mark;
+        assert_eq!(mark, 51_000.0);
+        e.handle(
+            2000.0,
+            Event::Command(Command::AmendOrder {
+                command: 1,
+                id: id.into(),
+                price: Some(price),
+                amount: None,
+            }),
+        );
+        actions(&mut e)
+    };
+    // 101 is the long's stop loss, 102 its take profit.
+    for (id, price) in [
+        ("101", 51_000.0),
+        ("101", 52_000.0),
+        ("101", 5_000.0),
+        ("102", 50_000.0),
+    ] {
+        let out = amend(id, price);
+        assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{price}");
+        let refused = out.iter().any(|a| {
+            matches!(a, Action::Notice(Notice::CommandFailed { command: 1, error })
+                if error.cause_code == Some(safe_cex_engine::ErrorCause::ProtectiveAmendRefused))
+        });
+        assert!(refused, "{id} at {price}");
+    }
+    for (id, price) in [("101", 50_999.0), ("101", 30_000.0), ("102", 51_001.0)] {
+        let out = amend(id, price);
+        assert!(
+            out.iter().any(|a| matches!(a, Action::Http(r)
+                if r.method == safe_cex_engine::Method::Put)),
+            "{id} at {price}"
+        );
+    }
+}

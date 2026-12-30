@@ -16,14 +16,6 @@ pub(super) struct Unconfirmed {
     margin: bool,
 }
 
-/// A stop or target only rests until it triggers, so it counts as protection here as it does
-/// for `Job::urgent`.
-fn may_open(order: &PlaceOrderOpts) -> bool {
-    !matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
-        && order.reduce_only != Some(true)
-        && order.close != Some(true)
-}
-
 impl Job {
     /// The market whose leverage or margin mode this still has to change.
     fn setting_symbol(&self) -> Option<&str> {
@@ -33,16 +25,15 @@ impl Job {
         })
     }
     /// Whether this could open or grow a position in `symbol`, an amend of such an order too.
-    fn may_open(&self, symbol: &str) -> bool {
-        self.replacing_stop.is_none()
-            && self.steps.iter().any(|step| match step {
-                Step::Place(order) => order.symbol == symbol && may_open(order),
-                Step::Places(orders) => orders
-                    .iter()
-                    .any(|order| order.symbol == symbol && may_open(order)),
-                Step::Modify { opts, .. } => opts.symbol == symbol && may_open(opts),
-                _ => false,
-            })
+    /// Only what Hyperliquid is told to reduce with cannot: a sized stop without that can open.
+    fn may_open(&self, symbol: &str, closes: beside::Closes<'_>) -> bool {
+        let may_open = |order: &PlaceOrderOpts| order.symbol == symbol && !closes(order);
+        self.steps.iter().any(|step| match step {
+            Step::Place(order) => may_open(order),
+            Step::Places(orders) => orders.iter().any(may_open),
+            Step::Modify { opts, .. } => may_open(opts),
+            _ => false,
+        })
     }
 }
 
@@ -77,15 +68,16 @@ impl Hyperliquid {
             .as_ref()
             .map(|setting| setting.symbol.as_str());
         let lost = self.trading.setting_lost.as_deref();
+        let closes = |order: &PlaceOrderOpts| self.sent_reduce_only(order);
         (sent.is_some() && job.setting_symbol().is_some())
             || sent
                 .into_iter()
                 .chain(lost)
-                .any(|symbol| job.may_open(symbol))
+                .any(|symbol| job.may_open(symbol, &closes))
             || older.any(|older| {
                 older
                     .setting_symbol()
-                    .is_some_and(|symbol| job.may_open(symbol))
+                    .is_some_and(|symbol| job.may_open(symbol, &closes))
             })
     }
     /// Ends the orders that waited for a change nobody confirmed: they were asked for with
@@ -94,9 +86,11 @@ impl Hyperliquid {
         let Some(symbol) = self.trading.setting_lost.take() else {
             return;
         };
-        let (held, queue): (VecDeque<Job>, VecDeque<Job>) = std::mem::take(&mut self.trading.queue)
+        let queue = std::mem::take(&mut self.trading.queue);
+        let closes = |order: &PlaceOrderOpts| self.sent_reduce_only(order);
+        let (held, queue): (VecDeque<Job>, VecDeque<Job>) = queue
             .into_iter()
-            .partition(|job| job.may_open(&symbol));
+            .partition(|job| job.may_open(&symbol, &closes));
         self.trading.queue = queue;
         for job in held {
             let error = not_sent(SETTING_UNCONFIRMED).kind(ErrorKind::Timeout);
@@ -145,13 +139,8 @@ impl Hyperliquid {
         cx: &mut Cx<'_, Pending>,
         settle: impl FnOnce(&mut Self, &mut Cx<'_, Pending>),
     ) {
-        let active = self.trading.active.take();
-        let inflight = std::mem::replace(&mut self.trading.inflight, true);
-        let waits = (
-            self.trading.builder_wait.take(),
-            self.trading.amend_wait.take(),
-            self.trading.amend_retry.take(),
-        );
+        let active = self.trading.set_aside();
+        self.trading.inflight = true;
         self.trading.active = self.trading.setting.take().map(|setting| setting.job);
         self.trading.settling = true;
         settle(self, cx);
@@ -160,13 +149,10 @@ impl Hyperliquid {
             self.trading.active.is_none(),
             "a settled change must have ended"
         );
-        self.trading.active = active;
-        self.trading.inflight = inflight;
-        (
-            self.trading.builder_wait,
-            self.trading.amend_wait,
-            self.trading.amend_retry,
-        ) = waits;
+        self.trading.inflight = false;
+        if let Some(active) = active {
+            self.trading.put_back(active);
+        }
         self.refuse_held_opens(cx);
         self.pump_trades(cx);
     }

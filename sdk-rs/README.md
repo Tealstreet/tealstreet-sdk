@@ -175,8 +175,8 @@ a retired generation is never reinstated on that binding.
 Bound restores refuse pre-release-8 untagged rows with a visible error; see the
 [TWAP ownership contract](algos/twap/README.md) for the exact messages.
 
-| Crate | Purpose |
-| --- | --- |
+| Crate             | Purpose                                                                                                |
+| ----------------- | ------------------------------------------------------------------------------------------------------ |
 | `safe-cex-crypto` | Signing primitives: HMAC, Ed25519, P-256, EIP-712, Starknet SNIP-12, Lighter Poseidon2/Schnorr, zkLink |
 
 EIP-712 venues encode their fixed domain and message words locally. Shared crypto
@@ -199,7 +199,7 @@ the private position row has not changed.
 | Bybit inverse perpetuals and dated futures (`bybitinverse`, plus `bybit` with `enableInverseMarkets`) | `unrealisedPnl`, settle coin                              | Engine output; internal positions and balance calculations retain native inputs                   |
 | Binance COIN-M perpetuals and delivery futures (`binanceinverse`, `Variant::CoinM`)                   | REST `unRealizedProfit`, private stream `up`, margin coin | Engine output                                                                                     |
 | Bitget Classic COIN-FUTURES (`bitgetinverse`)                                                         | `unrealizedPL`, margin coin                               | Engine output; inverse UTA remains unsupported                                                    |
-| OKX inverse swaps and supported EEA X-Perps (`okx`, `okxdemo`, `okxeu`, `okxeudemo`)                            | `upl`, settlement currency                                | OKX's mapper already converts base-coin `upl` at mark; engine output passes its USD value through |
+| OKX inverse swaps and supported EEA X-Perps (`okx`, `okxdemo`, `okxeu`, `okxeudemo`)                  | `upl`, settlement currency                                | OKX's mapper already converts base-coin `upl` at mark; engine output passes its USD value through |
 
 The other current discovery paths do not expose inverse positions: Kraken lists
 only `PF_` products (excluding `PI_`/`FI_` inverse contracts); KuCoin selects
@@ -268,10 +268,35 @@ A standalone `stop_market` or `take_profit_market` order fires at `triggerPrice`
 market when `price` agrees with it or is absent. When the two differ it is a stop-limit:
 fire at `triggerPrice`, rest at `price`. An adapter that reads only one of them places a
 different order than the one asked for, so the engine refuses a two-price stop `NotSent`
-before any venue sees it (`PlaceOrderOpts::stop_limit_refusal`) unless the venue declares
+before any venue sees it (`PlaceOrderOpts::settle_trigger`) unless the venue declares
 `Venue::places_stop_limits` and formats `PlaceOrderOpts::stop_limit_price`. OKX, Phemex
 perpetuals and Bitget futures do. They need a size (a whole-position stop runs at market only,
 OKX 51330) and good-till-cancelled.
+
+### Entries with a trigger price (TEAL-1194)
+
+The same rule covers a `limit` or `market` order with a non-zero `triggerPrice`: it waits for the
+trigger, then goes out at its limit or at market. Adapters that never read the trigger there put
+the order straight on the book. `Venue::trigger_entries` says what a venue does instead:
+
+| Venue                                     | Result                                                                                          |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Bybit, Binance USD-M and Portfolio Margin | sent as `conditional`, keeps `reduceOnly` and `timeInForce`                                     |
+| BloFin                                    | sent as `conditional`, keeps `reduceOnly`; good-till-cancelled only                             |
+| Paradex                                   | sent as `conditional`, limit only, keeps `timeInForce`; `reduceOnly` refused                    |
+| OKX                                       | sent as `conditional`, good-till-cancelled only; `reduceOnly` in hedge mode, refused in one-way |
+| WEEX                                      | sent as `conditional`, good-till-cancelled only; `reduceOnly` refused                           |
+| Backpack                                  | sent as typed: its limit and market orders take a trigger                                       |
+| Every other venue                         | refused `NotSent`                                                                               |
+
+An order marked `close` only ever reduces a position: outside Spot the engine also marks it
+`reduceOnly` before the venue sees it (TEAL-1370). A venue whose builder fee rules spare reducing
+orders (Hyperliquid) therefore counts a close as one too.
+
+`close` with a trigger is refused everywhere the order would become a `conditional`. A flag the
+venue's trigger order cannot carry is refused, never dropped. A typed `conditional` with
+`reduceOnly` is refused by the same rule where the table says so: OKX used to drop the flag,
+and the order could open a position.
 
 ## Journal-only Unknown telemetry
 
@@ -407,6 +432,36 @@ order components; unknown paths use the 20 s read default and non-GET requests
 conservatively use the short write default. Explicit transport deadlines win.
 No server, retry, outcome-unknown or socket-silence policy changes are needed.
 
+## Order spacing
+
+An exchange with no batch call takes a scaled order one request per leg. `Venue::order_limit` states
+its documented limit as one number and `engine/src/order_pace.rs` does the rest for every placement of
+two or more orders (TEAL-1219): `OrderLimit::per(orders, window_ms)` sends 12% at once and the rest at
+60% of the rate, `OrderLimit::counter(limit, per_second)` fits an exchange that counts orders up and
+drains the count. Single orders, amends, cancels and reads never wait, but one order split into more
+than three requests does from the fourth on (TEAL-1227). A placement of market orders only goes ahead
+of every resting one: it may use 12% more at once, and the resting ones wait until that is paid back,
+so closing positions never waits behind a scaled order. The wait comes before signing,
+so a held order is not signed early. A venue that sends through `Cx::request` asks `Cx::order_turn`
+itself (Orderly, Kraken Spot) and gets the timer to wait for. Do not add a second pace inside a venue, and do not read the account
+after each leg: read once, after the last. `test_support::ladder` drives a long placement in tests;
+`prepared_actions` does not space orders. The TS reference's copy is `reference/ladderPace.ts`.
+
+A cancel of a whole symbol or account ends the spaced placements it covers: the engine marks them
+stopped, holds the cancel until the leg in flight is answered, then runs it, so it covers that leg
+too. With none in flight it runs at once: a leg waiting for its turn is woken to end
+(`wake_order_turns`), and a placement that has sent nothing is not waited for. Unsent legs are never sent ("Placed N of M orders. K weren’t sent because …").
+A placement of market orders only runs on, and so does one order with its stop and target, up to its
+third request. A placement past
+its caller's deadline stops the same way. Managed legs are refused at `prepare_http_signing`; a venue
+that asks `Cx::order_turn` gets `OrderTurn::Stop`. A venue that runs one job at a time (Kraken Spot,
+Orderly, Derive, Bitrue) must also let every other command run between two legs (`Cx::is_ladder`),
+end the ladder when one of its orders is cancelled by id (`Cx::stop_ladder`), and refuse a queued job
+whose `Cx::command_deadline` has passed. `test_support::interrupted` drives all of this in tests.
+
+A command whose plan is reserved whole (Backpack, Binance, ApeX with room for one resend each) holds
+at most `MAX_PLANNED_ORDERS`; past it `too_many_orders` refuses the whole command `NotSent`.
+
 ## Host entropy
 
 Core construction is explicit: `Engine::new(venue, Some(entropy))` returns a
@@ -494,6 +549,7 @@ package is about a tenth of the combined engine's bytes and cold-load CPU
 `--venue hyperliquid` (or any venue name) builds that venue's family in place
 of the combined bindings, for replay gates. CI applies the 1.2 MB budget to
 every family package.
+
 ## Replay tapes
 
 From the repository root, `corepack yarn rust:test-harness` checks the tape
@@ -581,7 +637,6 @@ fills omit both. MEXC and WEEX retain their live realized-PnL fields and absolut
 fees. This does not change the separate gross realized-PnL convention used by
 historical execution queries.
 
-
 Private account-read dispatchers may call `Cx::tag_account_read` after selecting
 the signer. The pure `Venue::account_auth_outcome` hook returns only definitive
 final evidence, respecting typed validity, existing retry admission and session
@@ -595,9 +650,10 @@ untagged; generic HTTP or business success is not credential evidence.
 
 Some venues answer a placement before they accept or refuse the order. Such a venue
 reports each decision from its account stream: `Cx::order_accepted` emits an Info
-`order.accepted` event and `Cx::order_rejected` the Error `order.rejected`, both with
-`fields.orderId` (the id the placement returned), the latter also with `orderType`, and with
-`filled` when part of the order had executed. A row that is still undecided emits neither, and
+`order.accepted` event and `Cx::exchange_cancelled` the Error `order.rejected`, both with
+`fields.orderId` (the id the placement returned), the latter also with `orderType`, `filled` and
+the other facts listed under TEAL-1190 below. A leg that ended only because its entry did is the
+same `order.rejected` at `info` (`Cx::leg_dropped`): the user is told once, about the entry. A row that is still undecided emits neither, and
 an order's acceptance is reported once. `Cx::order_stream_live` emits `orders.stream_live` when
 the account's order stream has subscribed. Emission does not depend on any host option.
 
@@ -605,8 +661,32 @@ A host that sets `ExchangeOptions.confirmPlacements` has `RustEngineExchange` ho
 placement's result for those decisions (`placementConfirmation.ts`), up to 5 seconds. It
 first waits up to 3 seconds for `orders.stream_live`, because a decision made before the
 stream subscribes is never sent again; the order is sent either way. A refusal overrides an
-earlier acceptance unless part of the order filled, and the list gives how long an unfilled
-order must stay accepted on venues that show an order as open and then cancel it.
+earlier acceptance unless part of the order filled. A fill counts as an acceptance, because
+Paradex reports none for an order first seen open and partly filled; a stop's or take profit's
+fill doesn't end the wait. The list gives how long an unfilled order must stay accepted on
+venues that show an order as open and then cancel it. A stop or take profit is refused even
+when part of it filled, since the rest of the position has none.
+
+A frame-fed page engine (Local and Cosigned) has no order stream of its own, so it takes the
+decisions its account's source engine relays as `engine-event` (TEAL-1283). `CONFIRMED_ON_PAGE`
+in that file lists the venues this is on for: Paradex. It needs no host option and no extra
+request. The source must be a build that emits `order.accepted`: with an older exchange server
+every good placement reads as unknown after 5 seconds, so roll the servers before the page.
+
+TWAP slices, chase orders and DELEGATED placements are sent from Rust, where that file cannot
+run, so `safe_cex_algos::decisions` holds them by the same rules and the same 5 seconds
+(TEAL-1287), on Paradex. An algo places through `AlgoCx::place`; a DELEGATED client's answer is
+held in the server's `session/late_decisions.rs`, which also drops the separate error for a
+refusal the receipt tells; one for an order that filled in part is still sent. Another order's
+refusal goes out at once, or, while a placement is still unanswered and so could be its own, with
+that answer or after 5 seconds. A batch that failed part-way also waits, for the orders that got
+through. An automation's orders are independent, so all are sent first and then share one wait
+(`run_automation_orders`). Audit lines of all of these record the decided result. A slice refused
+late counts as not traded, one never decided halts the TWAP as unknown, and a chase stops with the
+venue's reason or prices a post-only refusal again. Exec's own orders and Auto SL's writes do not
+wait. Change both files together: both test suites read
+`algos/runtime/tests/fixtures/placement-decisions.json`. The Cargo feature `late-decisions` keeps
+the code out of every other venue's WASM.
 
 It applies only to venues in that file's list: Paradex, ApeX, KuCoin, MEXC, BloFin and
 Lighter. Add one only when its stream is known to decide every order: elsewhere a good
@@ -645,7 +725,8 @@ The UI chooses warning colour; SDK error levels and write authority stay unchang
 per order. The event stays `order.rejected` at `error` with its usual message, and adds
 `fields.exchangeCancel` (a `CancelReason` word), `orderId`, `clientOrderId`, `symbol`, `side`,
 `orderType`, `price`, `amount`, `filled` and `remaining`; `amount`, `filled` and `remaining` share
-one unit, and a market order has no `price`. Apps build their own text from the fields and show the venue's (`venueCode`,
+one unit, a market order has no `price`, and `filled` is there only when some of it filled, because
+hosts waiting on a placement take its presence for a fill. Apps build their own text from the fields and show the venue's (`venueCode`,
 `venueMessage`) when the word is `other` or unknown to them.
 
 - The venue crate decides what counts, in its own `exchange_cancel.rs` where it has one: never a
@@ -705,6 +786,12 @@ The engine keeps each named order's row, or a symbol cancel-all's symbol, from w
 sent, because a fill often takes the row before the cancel is answered; `GoneRead` carries them.
 Without the symbol its read needs, a venue answers `None` at once and sends nothing.
 
+A refusal that only may mean the order is gone is named with `Cx::cancel_doubted` and the error to
+report instead. It is held the same way, and `GoneRead::doubted` tells the venue that the order may
+still be open. Missing from the open orders is no end either, because the order may have filled: only
+its own status is. Without one that error stands. It returns false for an edit or stop move, whose
+venue then reports its own answer. A venue that needs a second request asks `Cx::gone_order_waits` first.
+
 An answer that already proves the end is passed as `end` and costs no read. Otherwise the venue
 answers `Venue::read_gone_order` with `Cx::gone_order_read`: one read at a time per engine, asked
 again after 400 ms, all inside 5 s per command or the caller's own deadline if sooner. A cancel-all
@@ -719,6 +806,55 @@ fails for another reason ends at once without reads, so the venue must record it
 Unknown (`closed_unconfirmed`), never as applied. Wired: AsterDEX, Binance, BingX, Bitget, Bitunix,
 BloFin, Bybit, Kraken futures, OKX, Paradex and Phemex. Hyperliquid has its own read (`trading/cancel_check.rs`) with the same words.
 
+## Cancelling several orders at once (TEAL-1306)
+
+A venue with the engine feature `cancel-split` that answers `Venue::splits_cancels` gets a
+cancel of several orders in parts (`engine/src/cancel_split.rs`), one after another under the
+same command ID. The caller still hears one terminal, with every order's result in its own order.
+
+- Every order that can still be cancelled gets its cancel. An order missing from the open orders
+  list, or refused by the exchange, stops no other. A row a list read dropped still counts as
+  known through its kept copy (`Store::last_known_order`).
+- A standalone stop is an order of its own, whatever entry its `parent_id` names: stops left by one
+  filled entry never share a refusal (`Order::attached_to`, TEAL-1252).
+- A rate limit, a login, key or signing problem, or no answer from the exchange stops the rest:
+  those orders are `notSent`. An unknown cancel is never sent again.
+- The whole request is `unknown` when one order can't be proven, `notSent` when nothing was sent,
+  and has no outcome when each order's end is proven but they differ.
+- `Venue::cancel_group` says which orders may share one part, up to how many, and whether they must be
+  one symbol's. The default sends each alone. A venue that batches and paces inside its own job
+  (BloFin) takes any number in one part.
+- An entry and its own stop-loss and take-profit always stay together, entry first. They are known by
+  `parent_id` or the ID they share; a venue that links them by client ID names the link in
+  `Venue::cancel_family`.
+- A row of a part's failure is found by its order's ID, never by the order things were sent in: its
+  `index` is that order's place in the part. A venue that sends a part in batches or in its own order
+  names the order of each row and lets `cancel_split::rows_by_order` place them. An order without a row
+  is unknown. A cancelled row that names another order than its place says makes the whole part unknown.
+  A row that is `notSent` without an error was never begun, and goes out in a further part unless
+  something stops the rest.
+- A named stop-loss or take-profit whose own entry's cancel was refused is not sent (`HELD_LEG`), so a
+  live entry keeps it.
+- An unlisted order may be the entry of a stop whose own entry isn't listed (TEAL-1361): always when the
+  stop names it, and by symbol when they share only a link. It then goes before that stop, which is
+  sent only if the venue accepts that cancel. Any other end keeps the stop, a gone order read as
+  cancelled included, since part of it may have filled. The stop can still be cancelled by itself.
+- BloFin also stops after an unclear answer (`Venue::unclear_cancel_stops_the_rest`); the others go on.
+- Entries go before stops and take-profits, so a cancel cut short leaves no live entry without its
+  stop. What a venue left open besides the named orders gets a row after theirs, and its text is
+  told too.
+- With `gone-orders`, a part that found an order already gone ends only with that order's proof (see
+  the section above): at most 5 s, or the caller's own deadline if sooner. The next part waits for it,
+  and the command keeps its ID, caller wait and send authority meanwhile. A filled order beside a
+  cancelled one is a proven difference, so the whole has no outcome there. An attached leg without
+  an order of its own is unknown when its entry was not proven cancelled.
+- Each part is admitted like a command of its own and needs the host's send authority again (TEAL-872). A
+  host that takes it back between two parts leaves the rest `notSent`.
+
+Only a venue that refuses with `notSent` before anything went out may turn it on: a part refused
+that way is tried again order by order. Binance, BingX, Bitget, BloFin, Bybit, Derive, Hyperliquid
+and OKX have it.
+
 ## Stop sizes that round to zero (TEAL-1165)
 
 Many venues read a stop or take profit of size 0 as the whole position. The engine
@@ -731,12 +867,23 @@ a batch with any sendable row goes to the venue.
 
 ## Independent cascade cleanup (TEAL-362)
 
-After a venue proves an entry cancelled without a fill, managed cascade calls can
-opt in through `Venue::independent_write_plans` and use
-`Cx::plan_independent_writes` on the exact delivered context. This retains the
-original command and journal. The first activation fixes a maximum of 120 physical
-attempts and a deadline no later than 120 seconds or the original command bound;
-repeated activation cannot replenish either. New calls inherit the deadline.
+Managed cascade calls can opt in through `Venue::independent_write_plans` and use
+`Cx::plan_independent_writes` on the exact delivered context. A cancel takes it at
+the first of two points: when the venue proves an entry cancelled without a fill, or
+when it answers that an entry is no longer open and the adapter must read whether it
+filled (TEAL-1361). A failed read or an unconfirmed stop cancel then ends only that
+entry's own work. This retains the original command and journal. The first activation
+fixes a maximum of 120 physical attempts and a deadline no later than 120 seconds or
+the original command bound; repeated activation cannot replenish either. New calls
+inherit the deadline.
+
+The bound is for the clean-up, not for the orders the user named. OKX, BingX and
+Binance call `Cx::end_independent_writes` before the next order of the user's own, so
+a cancel of any size reaches all of them and a later entry gets its own bound. The
+engine refuses to end it while a write is unconfirmed, because only independent calls
+may follow one. The bound then stays: a call past it is refused `NotSent` when it is
+issued, while the adapter can still give each order its own result, and every order
+not reached is reported as not cancelled.
 
 A transport failure or unproven HTTP envelope records the original Unknown attempt
 before the failure callback. Only that failed leg is retired. A fresh sibling read

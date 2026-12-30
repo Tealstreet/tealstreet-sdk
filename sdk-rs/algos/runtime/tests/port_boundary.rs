@@ -16,6 +16,8 @@ const ALLOWED: &[&str] = &[
     // The one venue action the port offers: `AlgoCx::fresh_price`.
     "engine::VenueAction::ReadTicker",
     "error",
+    // The names of the order decisions a port hears (`decisions.rs`).
+    "log::code",
     "write_plan",
     "command::decode_command",
     "Capabilities",

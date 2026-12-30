@@ -10,7 +10,11 @@ import type { StoreOptions } from "./StoreOptions";
 import type { StoreUpdateIds } from "./StoreUpdateIds";
 import type { Ticker } from "./Ticker";
 
-export type StoreData = { latency: number | null, balance: Balance, markets: Array<Market>, tickers: Array<Ticker>, orders: Array<Order>, starkConfig?: { usdtConfig?: unknown; usdcConfig?: unknown; positionId?: unknown; takerFeePerToken?: unknown }, zkLinkConfig?: { contractConfig?: unknown; l2Key?: unknown; ethereumAddress?: unknown; id?: unknown; spotAccount?: unknown; spotWallets?: unknown; contractAccount?: unknown; contractWallets?: unknown }, userData?: unknown, positions: Array<Position>, positionSettings: Record<string, PositionSettings>, displayedPositions: DisplayedPosition[], displayedMargin?: DisplayedMargin, ordersRisk: Record<string, OrderRiskProfile[]> , activeChasers: ActiveChaser[], activeTWAPs: ActiveTWAP[], loaded: StoreDataLoaded,
+export type StoreData = { latency: number | null, balance: Balance, markets: Array<Market>, tickers: Array<Ticker>, orders: Array<Order>, starkConfig?: { usdtConfig?: unknown; usdcConfig?: unknown; positionId?: unknown; takerFeePerToken?: unknown }, zkLinkConfig?: { contractConfig?: unknown; l2Key?: unknown; ethereumAddress?: unknown; id?: unknown; spotAccount?: unknown; spotWallets?: unknown; contractAccount?: unknown; contractWallets?: unknown }, userData?: unknown, positions: Array<Position>, positionSettings: Record<string, PositionSettings>, displayedPositions: DisplayedPosition[], displayedMargin?: DisplayedMargin, ordersRisk: Record<string, OrderRiskProfile[]> , activeChasers: ActiveChaser[], activeTWAPs: ActiveTWAP[],
+/**
+ * Absent until the account has had a grid.
+ */
+activeGrids?: ActiveGrid[], loaded: StoreDataLoaded,
 /**
  * The only symbols `loaded.ordersStale` is true for, each with a working order the SDK can't
  * read. Absent while the list is stale means the whole account (TEAL-992).

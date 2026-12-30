@@ -24,6 +24,10 @@ pub fn starts_job(op: &str) -> bool {
             | "twap:resume"
             | "twap:state"
             | "exec"
+            | "grid:start"
+            | "grid:update"
+            | "grid:resume"
+            | "grid:state"
     )
 }
 
@@ -169,6 +173,11 @@ impl User {
         Ok(state)
     }
 
+    /// The whole box is going, not only this user.
+    pub(crate) fn box_draining(&self) -> bool {
+        self.box_draining.load(Ordering::Acquire)
+    }
+
     pub fn latched(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         expire_idle(&mut state);
@@ -220,7 +229,11 @@ impl User {
             if let Some(running) = tracked.running.upgrade() {
                 let (rows, waiting) = running.jobs();
                 pending += waiting;
-                for row in rows {
+                // A paused grid never ends by itself: waiting for one would block every release.
+                for row in rows
+                    .iter()
+                    .filter(|row| !(row.kind == "grid" && row.parked))
+                {
                     jobs.push(json!({"accountName":tracked.name,"kind":row.kind,"id":row.id}));
                 }
             }
@@ -1183,6 +1196,7 @@ mod tests {
                             origin: "test".into(),
                             twap_owner: account.twap_owner.snapshot(),
                             action: Some(Box::new(receipt)),
+                            signing: None,
                         })
                         .unwrap();
                     let frame: Value = tokio::time::timeout(Duration::from_secs(2), async {
@@ -1394,6 +1408,37 @@ mod tests {
                 assert!(account.running.any());
             })
             .await;
+    }
+
+    #[test]
+    fn a_drain_waits_for_a_grid_until_it_is_paused_and_its_orders_have_ended() {
+        let users = Users::default();
+        let running = tracked(&users, "u");
+        let grid = |paused, settling| {
+            vec![safe_cex_algo_grid::factory::GridJob {
+                id: "g".into(),
+                symbol: "BTC".into(),
+                side: safe_cex_algo_grid::GridSide::Long,
+                paused,
+                settling,
+            }]
+        };
+        users.start("u", DEFAULT_CAP_MS);
+        running.refresh_grids(grid(false, false));
+        let status = users.status("u");
+        assert_eq!(
+            status["runningJobs"],
+            json!([{"accountName":"acct","kind":"grid","id":"g"}])
+        );
+        running.refresh_grids(grid(true, true));
+        let status = users.status("u");
+        assert_eq!(
+            (&status["runningJobs"], &status["pendingStarts"]),
+            (&json!([]), &json!(1))
+        );
+        assert_eq!(status["released"], false);
+        running.refresh_grids(grid(true, false));
+        assert_eq!(users.status("u")["released"], true);
     }
 
     #[test]

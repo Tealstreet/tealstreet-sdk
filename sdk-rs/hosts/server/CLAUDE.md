@@ -68,7 +68,7 @@ ownership, retry or resend authority; it is not forwarded to Sentry.
 ## Order audit stage timings
 
 Session command audit lines carry `stages_us` (µs offsets for received, admitted,
-queued, sent, responded, replied); `/health` `typedOutcomes` counts settled and
+queued, sent, responded, decided, replied); `/health` `typedOutcomes` counts settled and
 unknown typed receipts, and algo dispatches apart from unknown (TEAL-1265). Contract and the `scripts/audit-latency.sh` report are in
 `DESIGN.md` under "Order audit stage timings". The audit line is written after the
 reply is handed to the socket, so `replied` is real; keep that order. Add only
@@ -725,9 +725,38 @@ a governed chase start is refused; expiry, intent age, drain, mode and fence are
 once TEAL-835 sizes them instead. Contract:
 `docs/plans/callers/teal-837-farthest-bracket-fold.md`.
 
+## Grids
+
+`src/algo_grids.rs` hosts `safe-cex-algo-grid` (contract: `STRATEGY_BOTS_PHASE0_CONTRACT_v1.md`
+in tealstreet-next, sections 8 to 10). What is easy to break:
+
+- **A grid never ends by itself, so nothing may wait for one.** A drain pauses every grid within
+  `RECOUNT_EVERY`, and a paused one with no order out is not a running job. Only the user resumes.
+- **Grids run only while the server signs.** An account can go back to its browser's signature in
+  place, so `Running::server_signs` is asked each time and `page_signs` is not enough.
+- **The store's leverage is a guess until the venue is asked**: Hyperliquid seeds one. `grid:plan`
+  reads it first, and a start without that read is refused. A restored grid's market
+  is read as soon as it is taken up (`Grids::check_restored`), because it is then held to the account
+  as it is now, and a resume waits for that. What fails is tried again each minute.
+- **A fence sends nothing**, not even cancels: the next owner may be trading already. Every other
+  stop cancels the levels in the same 8 s window as the chases and TWAPs.
+- **Clients restore from the last `activeGrids` frame**, so it is flushed before the engine ends.
+  `Grids::publish` also runs on the recount, since a grid can pause with no feed change.
+- **Each pause has its own notification key.** A grid can pause many times under one id.
+- **Grids are closed to clients**: every `grid:*` op but `grid:stop` is refused as it arrives, in
+  both modes (`GRIDS_OPEN` in `algos.rs`), not when it is handled, as the account can go from
+  COSIGNED to DELEGATED while it waits. `TEALSTREET_GRID_STARTS` is the operator's switch for
+  starts and does not cover a restore. DELEGATED sessions keep refusing them until the typed v1
+  actions exist (step 5).
+- **An op that waited through a change of signer is refused** and the trader is asked to send it
+  again (`Running::outlived`, by `Account::signing_generation`). This stays once grids are open.
+
+Not modelled: Hyperliquid's margin tiers for very large positions. Maintenance is taken as half the
+initial margin at the market's highest leverage.
+
 ## Algo outcome notices
 
-`warning`, `chaser:complete` and `twap:complete` reach every live tab/device
+`warning`, `chaser:complete`, `twap:complete` and `grid:complete` reach every live tab/device
 holding the account, as algo errors do, not only the signing socket: a
 non-signing tab that missed an algo's end reported it as lost. Both ends are
 kept as unheard, replayed with `replayed: true`, and survive a dispose like
@@ -1105,3 +1134,17 @@ Its decisions are the crate's; change policy in the crate (TS
 parity), never here. A client starts it by reporting its whole risk policy (`risk.policy`, DESIGN
 "Hosted risk policy delivery"): a report without the exclusion, ownership, frozen and planned
 records never does. The settings route raises no revision for those records, so never drop an equal one.
+
+## Sizes on the phone's Lock Screen card and widget (TEAL-1388)
+
+Both show coins. `Position::contracts` is in the coin on every venue, inverse included (converted
+at the mark), so `event_link/positions.rs` always names the market's base; `contractSize` says
+nothing about it. A chase's or TWAP's `size` and `filled` are in ORDER units: contracts on OKX,
+BloFin, MEXC, KuCoin Futures, Coinbase dated futures and every inverse market, the coin elsewhere.
+`live_algos::rows` converts target, filled and `sizeDecimals` together, and only there. Ask
+`OrderMinimum::contracts` for the unit, never `contractSize != 1` (Bitrue orders are in the coin).
+An inverse size needs a real price (`coin_size`: mark, last, the job's average, index, bid/ask, its
+own live order); without any the answer is `unavailable`, never contracts. Convert only after the
+cut to the shown rows, so a job past them cannot blank the card. The `algo:activity` event and
+the older single-job read (`Activities::read`) stay in order units: the older card takes its
+decimals from the phone.

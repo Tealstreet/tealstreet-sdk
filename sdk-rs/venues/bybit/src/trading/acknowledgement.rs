@@ -484,15 +484,15 @@ fn created_with_peers(
         .enumerate()
         .filter_map(|(i, row)| row.is_none().then_some(i))
         .collect();
-    if !unnamed.is_empty() {
-        // Without a caller echo, only one new identity can be attributed after
-        // subtracting peers captured before dispatch. Never guess among rows.
-        if unnamed.len() != 1 || remaining.len() != 1 {
-            return Err(Malformed);
-        }
-        let (echo, row) = unnamed.pop().ok_or(Malformed)?;
-        let target = remaining[0];
-        if links[target].is_some() && !echo_matches(echo, links[target]) {
+    // Without a caller echo, the new rows are ours in the order sent, as in a reply without peers,
+    // but only when exactly as many are left as orders. An unknown peer would make one more (TEAL-1350).
+    if unnamed.len() != remaining.len() {
+        return Err(Malformed);
+    }
+    let several = unnamed.len() > 1;
+    for ((echo, row), target) in unnamed.into_iter().zip(remaining) {
+        let foreign = several && echo.as_deref().is_some_and(|echo| !echo.is_empty());
+        if foreign || (links[target].is_some() && !echo_matches(echo, links[target])) {
             return Err(Malformed);
         }
         matched[target] = Some(row);

@@ -4031,6 +4031,7 @@ name = "safe-cex-algos"
 version = "0.1.0"
 dependencies = [
  "safe-cex-engine",
+ "serde_json",
  "tokio",
 ]
 
@@ -4147,6 +4148,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "ryu-js",
+ "safe-cex-algo-grid",
  "safe-cex-algo-twap",
  "safe-cex-algos",
  "safe-cex-chaser",

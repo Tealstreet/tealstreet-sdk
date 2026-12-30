@@ -16,6 +16,7 @@ use safe_cex_engine::url::encode;
 use safe_cex_engine::{CommandId, Cx, Method, Query, Response, TimerId, num};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 const PAGE: usize = 100;
@@ -32,6 +33,8 @@ const PAGE_PACING_MS: f64 = 100.0;
 /// fills-history allows 10 requests per 2 s per user; fills allows 60.
 const FILLS_ARCHIVE_PACING_MS: f64 = 250.0;
 const LEG_TIMEOUT_MS: f64 = 20_000.0;
+/// The wait before a page that got no usable answer is asked for once more.
+const RETRY_MS: f64 = 1_000.0;
 
 #[derive(Default)]
 pub struct HistoryState {
@@ -57,6 +60,8 @@ pub struct Request {
     /// A window with no limit: fills page through it by bill id, nothing truncates.
     open_window: bool,
     pages: usize,
+    /// The read's one repeat of an unanswered page is spent.
+    retried: bool,
     rows_seen: usize,
     /// Rows committed before the page in flight; a failed page rolls back to it.
     accepted: usize,
@@ -338,6 +343,16 @@ fn numeric_id(value: &str) -> &str {
 fn id_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let (a, b) = (numeric_id(a), numeric_id(b));
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+/// OKX, or the edge in front of it, gave no answer that can be read.
+pub(crate) fn unusable(status: u16) -> safe_cex_engine::VenueError {
+    safe_cex_engine::VenueError::new(if status >= 500 {
+        format!("OKX is unavailable right now (HTTP {status})")
+    } else {
+        format!("OKX’s reply couldn’t be read (HTTP {status})")
+    })
+    .kind(safe_cex_engine::ErrorKind::VenueUnavailable)
 }
 
 impl Request {
@@ -647,6 +662,7 @@ impl Okx {
                 open_window: open_window && matches!(rows, Rows::Fills(_)),
                 rows,
                 pages: 0,
+                retried: false,
                 rows_seen: 0,
                 accepted: 0,
                 count: 0,
@@ -770,6 +786,7 @@ impl Okx {
             to: None,
             limit: 1,
             pages: 0,
+            retried: false,
             rows_seen: 0,
             accepted: 0,
             count: 0,
@@ -1429,6 +1446,66 @@ impl Okx {
         );
         r.finish(cx);
         None
+    }
+
+    /// A page OKX refused, or answered with an error page or anything else that is not its JSON.
+    /// The error never quotes such a body, which can be a whole web page (TEALSTREET-NEXT-E76).
+    pub(crate) fn history_refused(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        r: Request,
+        response: &Response<'_>,
+        error: String,
+    ) {
+        #[derive(Deserialize)]
+        struct Answer<'a> {
+            #[serde(borrow)]
+            code: Cow<'a, str>,
+            #[serde(borrow, default)]
+            msg: Cow<'a, str>,
+        }
+        let status = response.status;
+        let answered = (200..300).contains(&status);
+        let answer = serde_json::from_str::<Answer<'_>>(response.body).ok();
+        let native = answer
+            .as_ref()
+            .filter(|answer| !matches!(&*answer.code, "" | "0"))
+            .map(|answer| format!("OKX {}: {}", answer.code, answer.msg));
+        if status >= 500 || (answered && answer.is_none()) {
+            let mut error = unusable(status);
+            if let Some(native) = native {
+                error.message = native;
+            }
+            self.history_unanswered(cx, r, error);
+            return;
+        }
+        let refusal = native.unwrap_or_else(|| {
+            if answered {
+                error
+            } else {
+                format!("OKX refused the read (HTTP {status})")
+            }
+        });
+        self.history_failed(cx, r, refusal);
+    }
+
+    /// A page with no usable answer is read once more, if its answer can still arrive in time.
+    pub(crate) fn history_unanswered(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        mut r: Request,
+        error: safe_cex_engine::VenueError,
+    ) {
+        if r.retried || r.is_lookup() || cx.now + RETRY_MS + LEG_TIMEOUT_MS >= r.root().deadline() {
+            self.history_failed(cx, r, error);
+            return;
+        }
+        r.retried = true;
+        r.roll_back_page();
+        r.invalid = false;
+        r.pages -= 1;
+        let timer = cx.set_timer(RETRY_MS);
+        self.history.delayed.push((timer, r));
     }
 
     /// A failed page never claims absence. With accepted rows a query returns

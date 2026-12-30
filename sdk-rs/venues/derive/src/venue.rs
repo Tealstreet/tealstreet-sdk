@@ -626,6 +626,11 @@ impl Derive {
     }
 }
 impl Venue for Derive {
+    /// 5 matching requests in each 5 s per wallet, cancels included:
+    /// https://docs.derive.xyz/rate-limits
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        Some(safe_cex_engine::OrderLimit::per(5, 5_000))
+    }
     /// Every command write is a managed request its command owns (TEAL-872).
     fn fences_command_writes() -> bool {
         true
@@ -656,6 +661,10 @@ impl Venue for Derive {
         } else {
             safe_cex_engine::AddressSetupSlots::Primary
         }
+    }
+    /// One request cancels one order, so the engine sends each as its own part.
+    fn splits_cancels() -> bool {
+        true
     }
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {

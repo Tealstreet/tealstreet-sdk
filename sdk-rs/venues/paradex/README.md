@@ -54,6 +54,8 @@ sends one decision per order, usually within 0.2 s: `OPEN`, `UNTRIGGERED`, a fil
 Those become `order.accepted` and `order.rejected`, each naming its order; a `NEW`
 row reports neither. Stops attached to an entry are decided the same way, and a stop
 on a resting limit entry is refused (`REDUCE_ONLY_WILL_INCREASE`) while no position exists.
+That reason, on an order none of which filled, is told in the engine's reduce-only sentence
+with the cancel reason `largerThanPosition` (TEAL-1379).
 The error-level notice is the trader's message. When Paradex refuses a stop that a move placed, the
 move's own failure tells the trader, with the reason, so that `order.rejected` is a warning: it
 still names its order, but is only logged. The account keeps that refusal until the move finishes, and it
@@ -110,6 +112,13 @@ settles it. A replacement Paradex closed itself is a refusal: the old stop is pu
 user is told there is no stop. One that cannot be read is Unknown and nothing more is placed.
 Before the cancel, a stop larger than the known position is refused and the old one kept,
 since Paradex closes such an order (`REDUCE_ONLY_WILL_INCREASE`) and would close the put-back too.
+
+The old stop is also put back when, once its cancel is proven, the price has reached the new
+trigger or is no longer fresh, or the replacement fails before it is sent. A `STOP_MARKET` goes back
+as `STOP_LOSS_MARKET`: if the price has passed the old trigger too, Paradex refuses that kind and
+the user is told there is no stop, while the old kind would rest and fire from the other side. A
+stop entry (`STOP_LIMIT`) goes back only if fresh prices show its old trigger still ahead. A fill
+during the cancel, or a cancel that is not proven, puts nothing back: the size left is unknown.
 
 `docs/plans/RUST_PARADEX.md` records phase reviews and replay gates. The harness
 verifies emitted authentication/order signatures independently and replays

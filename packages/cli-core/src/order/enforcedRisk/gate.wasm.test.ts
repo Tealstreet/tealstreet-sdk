@@ -15,6 +15,7 @@ import {
   gateCliAlgoStart,
   installCliEnforcedRiskSettlement,
   noteCliEnforcedRiskFill,
+  releaseUnsentCliOrders,
   resetCliEnforcedRiskLedgers,
 } from './gate';
 import { setCliEnforcedRiskHost } from './host';
@@ -262,6 +263,18 @@ describe('openings cap through the crate (Sam, 2026-12-11)', () => {
     expect(resting).toThrow(EnforcedRiskRefusalError);
     expect(resting).toThrow(/^Not sent\. The CLI can't attach a stop loss to a resting order yet\./);
     expect(resting).not.toThrow(/This venue/);
+  });
+
+  it.each([OrderType.Limit, OrderType.Market])('gates a %s order with a trigger as a resting opening', (type) => {
+    const triggered = {
+      ...marketBuy(0.01),
+      type,
+      triggerPrice: 61_000,
+      ...(type === OrderType.Limit && { price: 61_100 }),
+    };
+    expect(() => prepareCliOrder(exchangeWith(), triggered)).toThrow(/can't attach a stop loss to a resting order yet/);
+    // reduce-only as typed still passes: it can't open anything
+    expect(prepareCliOrder(exchangeWith(), { ...triggered, reduceOnly: true }).reduceOnly).toBe(true);
   });
 
   it('sends only the close of a flip whose new part fits nothing, and says why in one sentence', () => {
@@ -641,6 +654,38 @@ describe('reservations price the next order beside the last', () => {
     const exchange = exchangeWith();
     expect(() => prepareCliOrders(exchange, [marketBuy(0.01), marketBuy(0.0001)])).toThrow();
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+
+  it('gives a cancelled resting order’s room to the first opening after it', async () => {
+    vi.useFakeTimers();
+    const sizeOf = (exchange: ExchangeLike) => {
+      const prepared = prepareCliOrder(exchange, marketBuy(10));
+      releaseUnsentCliOrders([prepared]);
+      return prepared.amount!;
+    };
+    const free = sizeOf(exchangeWith());
+    const resting = limitEntry(PositionSide.Long, 59_500, 0.05, { id: 'e1', stopLoss: 59_000 });
+    const exchange = Object.assign(exchangeWith({ orders: [resting] }), {
+      capabilities: { freshPositions: true },
+      refreshAccountOrders: vi.fn(async () => {}),
+      readPositions: vi.fn(async () => ({ skipped: [], open: [] })),
+    });
+    expect(sizeOf(exchange)).toBeLessThan(free);
+    // it rests longer than any read its answer asked for
+    await vi.advanceTimersByTimeAsync(60_000);
+    exchange.store!.orders = [];
+    noteCliStore(ACCOUNT, exchange);
+    // one update without it proves nothing by itself
+    expect(sizeOf(exchange)).toBeLessThan(free);
+    await vi.advanceTimersByTimeAsync(60_000);
+    exchange.store!.orders = [resting];
+    noteCliStore(ACCOUNT, exchange);
+    expect(sizeOf(exchange)).toBeLessThan(free);
+    await vi.advanceTimersByTimeAsync(60_000);
+    exchange.store!.orders = [];
+    noteCliStore(ACCOUNT, exchange);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(sizeOf(exchange)).toBe(free);
   });
 
   it('reserves a resting opening order placed elsewhere before pricing beside it', () => {
@@ -1158,5 +1203,59 @@ describe('a percentage max loss waits for the balance of the coin the market is 
   it('never waits under a fixed max loss', () => {
     useMaxLoss({ kind: 'amount', value: 100 });
     expect(prepareCliOrder(withBalance(INVERSE, dollarsOnly), marketBuy(1_000_000)).amount).toBeGreaterThan(0);
+  });
+});
+
+describe('an entry the engine refuses with a stop is refused by the gate (TEAL-1038)', () => {
+  const on = (name: string, over: Parameters<typeof exchangeWith>[0] = {}) =>
+    ({
+      ...exchangeWith(over),
+      name,
+      readPositions: vi.fn(),
+      capabilities: { freshPositions: true },
+    }) as unknown as ExchangeLike;
+  const limit = marketBuy(0.01, { type: OrderType.Limit, price: 59_500 });
+  const NO_MARKET_STOP =
+    "Not sent. This venue can't place a stop loss with a market order, and enforced risk mode needs one to open this position.";
+
+  it.each(['cryptocom', 'derive', 'txflow', 'kraken', 'coinbase'])(
+    '%s: a market entry from flat, with nothing reserved',
+    (name) => {
+      expect(() => prepareCliOrder(on(name), marketBuy(0.01))).toThrow(NO_MARKET_STOP);
+      expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+    },
+  );
+
+  it('ApeX: only past its largest order', () => {
+    const market = { ...MARKET, limits: { ...MARKET.limits, amount: { min: 0.001, max: 0.02 } } };
+    expect(prepareCliOrder(on('apexomni', { market }), marketBuy(0.02)).stopLoss).toBe(59_000);
+    resetCliEnforcedRiskLedgers();
+    expect(() => prepareCliOrder(on('apexomni', { market }), marketBuy(0.03))).toThrow(
+      /market order larger than 0\.02,/,
+    );
+  });
+
+  it('Kraken: a market add beside a stopped position carries no stop, so it goes', () => {
+    const exchange = on('kraken', {
+      positions: [openPosition(PositionSide.Long, 0.01, 60_000)],
+      orders: [stopOrder(PositionSide.Long, 59_000)],
+    });
+    expect(prepareCliOrder(exchange, marketBuy(0.01)).stopLoss).toBeUndefined();
+  });
+
+  it.each(['cryptocom', 'derive', 'txflow'])("%s: a resting limit gives the venue's reason", (name) => {
+    expect(() => prepareCliOrder(on(name), limit)).toThrow(
+      "Not sent. This venue can't attach a stop loss to a resting order of this type.",
+    );
+  });
+
+  it('Kraken: a resting limit says the CLI is what cannot attach it, and offers no market order', () => {
+    let message = '';
+    try {
+      prepareCliOrder(on('kraken'), limit);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toBe("Not sent. The CLI can't attach a stop loss to a resting order yet.");
   });
 });

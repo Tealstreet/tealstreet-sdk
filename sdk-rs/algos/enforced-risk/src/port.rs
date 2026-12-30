@@ -39,6 +39,8 @@ pub struct TradeRead {
     /// The smallest order the venue takes, in the units orders are sized in, or 0 (`Venue::order_minimum`).
     /// `market.limits.amount.min` alone is not that: OKX, BloFin and MEXC publish it in coins.
     pub minimum_amount: f64,
+    /// `market.limits.amount.max`; 0 when unpublished.
+    pub maximum_amount: f64,
     /// TS `reduceOnlyMarket(market)`.
     pub reduce_only_market: bool,
     pub balance_in_quote: bool,
@@ -340,6 +342,7 @@ pub fn read_trade(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Opti
     let ticker = store.tickers.get(symbol);
     Some(TradeRead {
         minimum_amount: smallest_order(store, listed),
+        maximum_amount: listed.limits.amount.max,
         reduce_only_market: listed.reduce_only_market,
         balance_in_quote: balance_in_quote(&store.venue, &market, balance, extras),
         adjusted_balance,

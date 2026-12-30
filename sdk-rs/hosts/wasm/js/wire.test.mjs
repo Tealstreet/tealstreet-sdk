@@ -1253,6 +1253,9 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
     enforcesReduceOnly: false,
     reduceOnlyMarket: false,
     refusesRestingEntryLegs: false,
+    attachedStopStartsWhenWhole: false,
+    linkedSellExits: false,
+    linksRestingExits: false,
     referrer: false,
     account: 'afterLoad',
     cancelAll: 'eachPlacedSymbol',
@@ -1570,6 +1573,7 @@ test('all native store sections survive transfer with explicit empty replacement
     ['SOCKET_HEALTH', 'socketHealth', { publicHealthy: true, privateHealthy: false, publicInitialized: true, privateInitialized: true, privateCloseCode: 1006 }],
     ['ACTIVE_CHASERS', 'activeChasers', [{ id: 'chase-1', symbol: 'BTCUSDT', size: 3, side: 'buy', currentOrderIds: ['o-1'] }]],
     ['ACTIVE_TWAPS', 'activeTWAPs', [{ id: 'twap-1', accountName: '账户', status: 'paused' }]],
+    ['ACTIVE_GRIDS', 'activeGrids', [{ id: 'grid-1', symbol: 'BTC', status: 'paused', reason: 'serverRestart', levels: [] }]],
     ['ORDERS_RISK', 'ordersRisk', { 'o-1': [{ orderPnl: -12.5, orderLineText: 'UPnL: -12.50', fee: 0.25 }] }],
     ['DISPLAYED_POSITIONS', 'displayedPositions', [{ id: 'p-1', account: '账户', ticker: { last: 100 }, oneMinUpnl: 8, fiveMinUpnl: -3 }]],
     ['DISPLAYED_MARGIN', 'displayedMargin', { longExposure: null, shortExposure: 120, totalNotional: null }],
@@ -1769,7 +1773,7 @@ test('position greeks read trailing rho and convention, and an older section rea
 
 test('the fourth-word capabilities default false on older frames', () => {
   for (const length of [8, 12, 16]) {
-    for (const extra of [0, 1, 2, 3]) {
+    for (const extra of [0, 1, 2, 3, 4, 8, 12, 16, 28]) {
       const frame = numericFrame([
         {
           kind: SECTION.CAPABILITIES,
@@ -1781,6 +1785,9 @@ test('the fourth-word capabilities default false on older frames', () => {
       ]);
       assert.equal(frame.capabilities().reduceOnlyMarket, length >= 16 && (extra & 1) !== 0);
       assert.equal(frame.capabilities().refusesRestingEntryLegs, length >= 16 && (extra & 2) !== 0);
+      assert.equal(frame.capabilities().attachedStopStartsWhenWhole, length >= 16 && (extra & 4) !== 0);
+      assert.equal(frame.capabilities().linkedSellExits, length >= 16 && (extra & 8) !== 0);
+      assert.equal(frame.capabilities().linksRestingExits, length >= 16 && (extra & 16) !== 0);
     }
   }
 });

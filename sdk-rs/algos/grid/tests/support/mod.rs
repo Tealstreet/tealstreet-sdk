@@ -1,6 +1,7 @@
 //! A simulated exchange behind the account port. It behaves as Hyperliquid was seen to in
-//! the step 1 runs: a level's stop waits with it, goes with an unfilled level, and every
-//! reduce-only order goes when the position does. Nothing here reaches a network.
+//! the live runs: a level's own stop is listed with it, does nothing until it has filled
+//! completely and goes with a cancelled remainder, and every reduce-only order goes when the
+//! position does. Nothing here reaches a network.
 
 #![allow(dead_code)] // each test file uses its own part of it
 
@@ -103,7 +104,15 @@ pub struct Sim {
     pub whole_stops_hidden: Cell<bool>,
     /// The open orders never list a level's stop.
     pub stops_unlisted: Cell<bool>,
+    /// Nothing ever finds a level's stop.
+    pub own_stops_hidden: Cell<bool>,
     pub lookups: Cell<u32>,
+    /// How much longer the answer to a stop's look-up takes. It says what was true when asked.
+    pub stop_lookups_take: Cell<u64>,
+    /// How many such answers were asked for while they were slow.
+    pub slow_stop_lookups: Cell<u32>,
+    /// How much longer the answer to a market close takes.
+    pub closes_take: Cell<u64>,
     /// The most the grid ever held or could have come to hold.
     pub peak: Cell<f64>,
     /// The venue leaves resting stops alone when the position goes flat.
@@ -360,13 +369,11 @@ impl Sim {
         {
             let rows = self.rows.borrow();
             let mut store = self.store.borrow_mut();
-            // A level's own stop is listed from the level's first fill, though it cannot fire yet.
+            // A level's own stop is listed from placement, though it cannot fire yet.
             store.orders = rows
                 .iter()
-                .filter(|(_, row)| {
-                    let begun = |id| rows[&id].filled > 0.0;
-                    row.open && (!row.waiting || row.parent.is_some_and(begun))
-                })
+                .filter(|(_, row)| row.open)
+                .filter(|(_, row)| row.parent.is_none() || !self.unlisted())
                 .map(|(id, row)| order(*id, row))
                 .collect();
             store.positions = position(self.position.get()).into_iter().collect();
@@ -396,6 +403,11 @@ impl Sim {
             .collect()
     }
 
+    /// Whether the open orders were read yet.
+    pub fn orders_loaded(&self, loaded: bool) {
+        self.store.borrow_mut().loaded.as_mut().unwrap().orders = loaded;
+    }
+
     pub fn reconnect(&self) {
         self.silent.set(false);
         self.publish(Change {
@@ -406,12 +418,18 @@ impl Sim {
         });
     }
 
+    fn unlisted(&self) -> bool {
+        self.stops_unlisted.get() || self.own_stops_hidden.get()
+    }
+
     fn look_up(&self, client_id: &str) -> Result<String, VenueError> {
         self.lookups.set(self.lookups.get() + 1);
         let rows = self.rows.borrow();
         let found = rows.iter().find(|(_, row)| row.client_id == client_id);
         let Some((id, row)) = found.filter(|(_, row)| {
-            !self.lookups_fail.get() && !(row.whole && self.whole_stops_hidden.get())
+            !self.lookups_fail.get()
+                && !(row.whole && self.whole_stops_hidden.get())
+                && !(row.parent.is_some() && self.own_stops_hidden.get())
         }) else {
             return Ok(r#"{"found":false,"definitive":false}"#.into());
         };
@@ -422,7 +440,7 @@ impl Sim {
         };
         let attached: Vec<Value> = rows
             .iter()
-            .filter(|(_, stop)| stop.parent == Some(*id) && !self.stops_unlisted.get())
+            .filter(|(_, stop)| stop.parent == Some(*id) && !self.unlisted())
             .map(|(id, stop)| {
                 json!({
                     "id": id.to_string(),
@@ -642,8 +660,29 @@ impl AccountPort for Sim {
             } => Some(Ok("null".into())),
             other => panic!("the grid must not send {other:?}"),
         };
+        let mut ms = 10;
+        if let Command::Query {
+            query: Query::OrderByClientId {
+                client_order_id, ..
+            },
+            ..
+        } = &command
+            && self.rows.borrow().values().any(|row| {
+                row.client_id == *client_order_id && row.kind == Kind::Stop && !row.waiting
+            })
+        {
+            ms += self.stop_lookups_take.get();
+            let slow = u32::from(self.stop_lookups_take.get() > 0);
+            self.slow_stop_lookups
+                .set(self.slow_stop_lookups.get() + slow);
+        }
+        if let Command::PlaceOrders { orders, .. } = &command
+            && kind(&orders[0]) == Kind::Market
+        {
+            ms += self.closes_take.get();
+        }
         Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(ms)).await;
             match answer {
                 Some(answer) => answer,
                 None => std::future::pending().await,
@@ -663,6 +702,8 @@ impl AccountPort for Sim {
 pub struct Host {
     pub refusal: RefCell<Option<String>>,
     pub min_notional: Cell<f64>,
+    pub equity: Cell<f64>,
+    pub taker_fee: Cell<f64>,
 }
 
 impl GridHost for Host {
@@ -678,9 +719,11 @@ impl GridHost for Host {
             },
             fees: Fees {
                 maker: 0.0002,
-                taker: 0.0005,
+                taker: self.taker_fee.get(),
             },
-            margin: Margin::Cross { equity: 100_000.0 },
+            margin: Margin::Cross {
+                equity: self.equity.get(),
+            },
             maintenance_rate: 0.01,
             open_orders_left: None,
         })
@@ -719,6 +762,7 @@ impl Grid {
             store.markets = HashMap::from([(SYMBOL.to_owned(), market())]);
             store.loaded = Some(Loaded {
                 positions: true,
+                orders: true,
                 ..Loaded::default()
             });
         }
@@ -727,6 +771,8 @@ impl Grid {
         let host = Rc::new(Host {
             refusal: RefCell::default(),
             min_notional: Cell::new(10.0),
+            equity: Cell::new(100_000.0),
+            taker_fee: Cell::new(0.0005),
         });
         let factory = GridFactory::new(cx.clone(), host.clone());
         Self {
@@ -734,6 +780,18 @@ impl Grid {
             host,
             factory,
             cx,
+        }
+    }
+
+    /// The same account on another server, which knows only what the client saved.
+    pub fn moved(self) -> Self {
+        self.cx.scope.dispose();
+        let cx = AlgoCx::new(self.sim.clone(), Scope::new());
+        let factory = GridFactory::new(cx.clone(), self.host.clone());
+        Self {
+            factory,
+            cx,
+            ..self
         }
     }
 
@@ -822,6 +880,10 @@ fn market() -> Market {
         taker_fee: None,
         maker_fee: None,
     }
+}
+
+pub fn now_ms() -> f64 {
+    executor::now_ms()
 }
 
 pub async fn wait(ms: u64) {

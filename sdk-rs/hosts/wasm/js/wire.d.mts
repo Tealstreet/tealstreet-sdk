@@ -45,6 +45,8 @@ export const SECTION: {
   OPTION_TICKERS: 37;
   TICKER_RECEIPTS: 38;
   POSITIONS_COMPLETE_EXCEPT: 39;
+  TICKER_REFERENCES: 40;
+  ACTIVE_GRIDS: 41;
   ORDERS_STALE_SYMBOLS: 42;
 };
 export const NONE: number;
@@ -357,6 +359,8 @@ export class Frame {
   socketHealth(state?: NativeSectionState): StoreData['socketHealth'] | undefined;
   activeChasers(state?: NativeSectionState): StoreData['activeChasers'] | undefined;
   activeTWAPs(state?: NativeSectionState): StoreData['activeTWAPs'] | undefined;
+  /** Absent until the account has had a grid. */
+  activeGrids(state?: NativeSectionState): StoreData['activeGrids'] | undefined;
   ordersRisk(state?: NativeSectionState): StoreData['ordersRisk'] | undefined;
   displayedPositions(state?: NativeSectionState): StoreData['displayedPositions'] | undefined;
   displayedMargin(state?: NativeSectionState): StoreData['displayedMargin'] | undefined;

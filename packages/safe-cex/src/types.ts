@@ -343,6 +343,35 @@ export type OrderRiskProfile = {
   fee?: number;
 };
 
+/** A grid as its host reports it. `reason` and `detail` say why it paused or stopped. */
+export type ActiveGrid = {
+  readonly id: string;
+  readonly symbol: string;
+  readonly side: 'long' | 'short';
+  readonly status: 'running' | 'paused' | 'stopping' | 'stopped';
+  readonly reason: GridStopReason | null;
+  readonly detail: string;
+  readonly [field: string]: unknown;
+  /** What `grid:state` needs to restore it. Not for display. */
+  readonly saved?: unknown;
+};
+
+export type GridStopReason =
+  | 'user'
+  | 'maxLoss'
+  | 'duration'
+  | 'unknownOutcome'
+  | 'venueRejected'
+  | 'notSent'
+  | 'refusedRepeatedly'
+  | 'belowMinimum'
+  | 'positionMismatch'
+  | 'stopUnconfirmed'
+  | 'serverRestart'
+  | 'ownerMoved'
+  | 'noClient48h'
+  | 'proxyTokenExpired';
+
 export type ActiveTWAP = TwapOptions & TwapState & Pick<TwapInstance, 'id'> & { symbol: string };
 
 /**

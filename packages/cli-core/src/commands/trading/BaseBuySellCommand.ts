@@ -1,7 +1,5 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
-import { releaseUnsentCliOrders } from '../../order/enforcedRisk/gate';
-import { runOrderLegs, type OrderLeg } from '../../order/orderOutcome';
 import { prepareCliOrders } from '../../order/prepareCliOrder';
 import { BUY_SELL_MODIFIERS, buySellSymbolSlots } from '../../order/orderTokens';
 import { OrderSide, OrderTimeInForce, OrderType, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
@@ -358,54 +356,9 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
   }
 
   private async submitOrders(ctx: CommandContext, orders: PlaceOrderOpts[]): Promise<string[]> {
-    const exchange = ctx.exchange;
-    if (!exchange) throw new Error('Not connected to exchange');
-    if (typeof exchange.placeOrder !== 'function') throw new Error('Exchange does not support placing orders');
-    const prepared = prepareCliOrders(exchange, orders, this.cutNotice(ctx));
-    // read after preparing: enforced risk mode wraps the method to settle what its gate admitted
-    const placeOrder = exchange.placeOrder;
-    const notionals = new Map<PlaceOrderOpts, number>();
-    let pendingNotional = 0;
-    try {
-      for (const order of prepared) {
-        if (order.reduceOnly) continue;
-        const blocked = this.healthGate(ctx);
-        if (blocked) throw new Error(blocked);
-        this.enforceFatfinger(ctx, order.symbol, order.amount);
-        const notional = this.checkBudget(ctx, exchange, order.symbol, order.amount, order.price, pendingNotional);
-        notionals.set(order, notional);
-        pendingNotional += notional;
-      }
-    } catch (error) {
-      // nothing was sent: the enforced-risk reservations these orders took hold nothing
-      releaseUnsentCliOrders(prepared);
-      throw error;
-    }
-
-    const legs: OrderLeg[] = [];
-    for (const order of prepared) {
-      legs.push({
-        name: order.symbol,
-        run: async (sending) => {
-          if (!order.reduceOnly) {
-            const blocked = this.healthGate(ctx);
-            if (blocked) throw new Error(blocked);
-          }
-          sending();
-          const ids = await placeOrder.call(exchange, order);
-          const notional = notionals.get(order) ?? 0;
-          if (notional > 0) ctx.preprocessStore?.addBudgetSpent(notional);
-          return ids;
-        },
-      });
-    }
-    const { orderIds, failure, error } = await runOrderLegs('place', legs, { attemptAll: false });
-    if (error) {
-      // the orders after a failed one are never sent; a dispatched order is settled by its own answer
-      releaseUnsentCliOrders(prepared);
-      throw legs.length === 1 ? failure : error;
-    }
-    return orderIds;
+    if (!ctx.exchange) throw new Error('Not connected to exchange');
+    if (typeof ctx.exchange.placeOrder !== 'function') throw new Error('Exchange does not support placing orders');
+    return this.submitPreparedOrders(ctx, prepareCliOrders(ctx.exchange, orders, this.cutNotice(ctx)));
   }
 
   /** Buy/sell are entry commands per Phase 0 decision 1, so a bare `%`

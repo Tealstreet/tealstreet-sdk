@@ -6,7 +6,13 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import { LOADED_FLAG } from '@tealstreet/safe-cex-wasm/wire';
 import { CandleCache } from '../../candleCache/CandleCache';
-import { enforcesReduceOnly, refusesRestingEntryLegs } from '../../exchanges/base';
+import {
+  attachedStopStartsWhenWhole,
+  enforcesReduceOnly,
+  linkedSellExits,
+  linksRestingExits,
+  refusesRestingEntryLegs,
+} from '../../exchanges/base';
 import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
 import { OrderSide, OrderType } from '../../types';
@@ -221,6 +227,9 @@ it.each([true, false])('preserves the complete authoritative capability record w
     orderReadCovers: enabled,
     enforcesReduceOnly: enabled,
     refusesRestingEntryLegs: enabled,
+    attachedStopStartsWhenWhole: enabled,
+    linkedSellExits: enabled,
+    linksRestingExits: enabled,
     finiteHistoryBounds: enabled,
   });
   for (const [key, value] of Object.entries(exchange.engineCapabilities!)) {
@@ -250,6 +259,17 @@ it('reads venue reduce-only enforcement as false until a record says otherwise (
   expect(enforcesReduceOnly(make('bybit', { enforcesReduceOnly: true }).exchange.capabilities)).toBe(true);
 });
 
+it('reads linked exits as false until a record says otherwise (TEAL-1285)', () => {
+  for (const read of [linkedSellExits, linksRestingExits]) {
+    expect(read(undefined)).toBe(false);
+    expect(read({ orderReadCovers: true })).toBe(false);
+  }
+  for (const links of [false, true]) {
+    const { capabilities } = make('phemex', { linkedSellExits: links, linksRestingExits: links }).exchange;
+    expect([linkedSellExits(capabilities), linksRestingExits(capabilities)]).toEqual([links, links]);
+  }
+});
+
 it('reads a refusal of legs on a resting entry as false until a record says otherwise (TEAL-1181)', () => {
   expect(refusesRestingEntryLegs(undefined)).toBe(false);
   expect(refusesRestingEntryLegs({ orderReadCovers: true })).toBe(false);
@@ -257,4 +277,24 @@ it('reads a refusal of legs on a resting entry as false until a record says othe
     expect(refusesRestingEntryLegs(make('paradex', { refusesRestingEntryLegs: refuses }).exchange.capabilities)).toBe(
       refuses,
     );
+});
+
+it('reads a stop that starts late as false until a record says otherwise (TEAL-1267)', () => {
+  expect(attachedStopStartsWhenWhole(undefined)).toBe(false);
+  expect(attachedStopStartsWhenWhole({ orderReadCovers: true })).toBe(false);
+  for (const late of [false, true]) {
+    const { exchange } = make('hyperliquid', { attachedStopStartsWhenWhole: late });
+    expect(attachedStopStartsWhenWhole(exchange.capabilities)).toBe(late);
+  }
+});
+
+it('asks for no stop only when the trader cancels anyway (TEAL-1267)', async () => {
+  const { exchange, command } = make('hyperliquid', {});
+  const resting = { id: '9', symbol: 'BTC-PERP', type: OrderType.Limit } as Parameters<
+    typeof exchange.cancelOrders
+  >[0][number];
+  await exchange.cancelOrders([resting]);
+  expect(command.mock.calls[0]?.[0]).not.toHaveProperty('withoutStop');
+  await exchange.cancelOrders([resting], null, { withoutStop: true });
+  expect(command.mock.calls[1]?.[0]).toMatchObject({ op: 'cancelOrders', ids: ['9'], withoutStop: true });
 });

@@ -3607,3 +3607,90 @@ fn a_fill_left_without_a_stop_is_reported_however_the_order_ended() {
         assert_eq!(count(&host.resolve(id, ended(size))), expected);
     }
 }
+
+/// What the engine says, and sends, on a market whose orders count contracts.
+fn contract_host(contract_size: f64, inverse: bool, actions: Value) -> (Host, Vec<Step>) {
+    let mut host = Host::new(&[], 0.0);
+    host.view.markets[0].contract_size = Some(contract_size);
+    host.view.markets[0].is_inverse = Some(inverse);
+    host.view.markets[0].precision.amount = 1.0;
+    let mut rule = rule_with(actions, json!({ "mode": "once" }));
+    rule["trigger"]["direction"] = json!("up");
+    let view = host.view.clone();
+    host.engine.configure(&[rule], &Firings::new(), &view, 0.0);
+    let steps = host.ramp((0.0, 40_000.0), (10_000.0, 40_400.0));
+    let steps = host.land(&records(&steps)[0].id);
+    (host, steps)
+}
+
+#[test]
+fn lines_read_in_coins_where_orders_count_contracts() {
+    let (mut host, steps) = contract_host(
+        1_000.0,
+        false,
+        json!([{ "kind": "open", "side": "buy", "size": 20_000, "execution": { "style": "market" } }]),
+    );
+    let (id, action) = sends(&steps)[0].clone();
+    // the host still gets the size the venue takes
+    assert_eq!(action.size(), 20.0);
+    let steps = host.resolve(
+        id,
+        ActionResult::Placed {
+            order_ids: vec!["o1".into()],
+            sent: 15.0,
+            filled: Some(3.0),
+        },
+    );
+    assert_eq!(
+        message_of(&steps, SpikeEventKind::SizedDown).text,
+        "Spike rule: market buy 20000 BTCUSDT placed for 15000 instead of 20000"
+    );
+    assert_eq!(
+        message_of(&steps, SpikeEventKind::Partial).text,
+        "Spike rule: market buy 20000 BTCUSDT filled 3000 of 15000; the rest did not fill"
+    );
+}
+
+#[test]
+fn a_limits_lines_read_in_coins_to_its_end() {
+    let (mut host, steps) = contract_host(
+        1_000.0,
+        false,
+        json!([{ "kind": "open", "side": "buy", "size": 20_000, "execution": { "style": "limit", "restMs": 5_000 } }]),
+    );
+    let id = sends(&steps)[0].0;
+    let steps = host.placed(id, 20.0);
+    let resting = message_of(&steps, SpikeEventKind::Resting).text;
+    assert!(resting.contains("buy 20000 BTCUSDT resting"), "{resting}");
+    let steps = host.resolve(
+        id,
+        ActionResult::Ended {
+            filled: 3.0,
+            reason: None,
+            unprotected: Some(2.0),
+        },
+    );
+    let partial = message_of(&steps, SpikeEventKind::Partial).text;
+    assert!(partial.contains("filled 3000,"), "{partial}");
+    let unprotected = message_of(&steps, SpikeEventKind::Unprotected).text;
+    assert!(
+        unprotected.starts_with("Spike rule: 2000 of "),
+        "{unprotected}"
+    );
+}
+
+#[test]
+fn an_inverse_orders_lines_are_valued_at_the_price_it_was_sized_at() {
+    let (mut host, steps) = contract_host(
+        100.0,
+        true,
+        json!([{ "kind": "open", "side": "buy", "size": 0.5, "execution": { "style": "market" } }]),
+    );
+    let (id, action) = sends(&steps)[0].clone();
+    // about 200 contracts of 100 USD at a little over 40,000
+    assert!((190.0..=210.0).contains(&action.size()), "{action:?}");
+    let steps = host.placed(id, action.size());
+    let line = serde_json::to_value(message_of(&steps, SpikeEventKind::Placed)).unwrap();
+    let coins = line["params"]["order"]["params"]["size"].as_f64().unwrap();
+    assert!((coins - 0.5).abs() < 0.002, "{coins}");
+}

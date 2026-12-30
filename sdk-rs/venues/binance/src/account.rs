@@ -45,6 +45,8 @@ const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
 const FRESH_PAUSED: &str = "Binance background reads are paused near the weight limit";
 /// Order events trigger a full REST order snapshot this long after the last one.
 const ORDERS_REFRESH_DEBOUNCE_MS: f64 = 10_000.0;
+/// Steady order events postpone the read no further than this after the first of them.
+const ORDERS_REFRESH_LIMIT_MS: f64 = 30_000.0;
 const ORDERS_RETRY_MS: f64 = 15_000.0;
 /// -2011 is no proof the order is gone. Snapshots still listing the row this many
 /// times (one refresh debounce apart, past any read lag) mean the order is live.
@@ -183,6 +185,63 @@ struct PmOrderOwner {
     source: PmOrderSource,
 }
 
+/// Failed tries before an outage its own retries have not ended is an error.
+const OUTAGE_ERROR_TRIES: u32 = 4;
+
+/// One spell without a working stream (or keepalive), reported as one error at most.
+struct Outage {
+    since: f64,
+    tries: u32,
+    reported: bool,
+}
+
+impl Outage {
+    fn new(since: f64) -> Self {
+        Self {
+            since,
+            tries: 0,
+            reported: false,
+        }
+    }
+
+    /// The level of one more failed try, and how long the outage has lasted once that
+    /// matters. A refusal is an error at once: no retry will end it.
+    fn failed(&mut self, now: f64, error: &VenueError) -> (Level, String) {
+        self.tries += 1;
+        let refused = !matches!(
+            error.kind,
+            None | Some(
+                ErrorKind::Network
+                    | ErrorKind::Timeout
+                    | ErrorKind::VenueUnavailable
+                    | ErrorKind::RateLimited
+            )
+        );
+        let lasting = self.tries >= OUTAGE_ERROR_TRIES;
+        let level = if !self.reported && (refused || lasting) {
+            self.reported = true;
+            Level::Error
+        } else {
+            Level::Warn
+        };
+        let down = if lasting {
+            format!(" for {}", spell((now - self.since) / 1_000.0))
+        } else {
+            String::new()
+        };
+        (level, down)
+    }
+}
+
+/// "95 s", or whole minutes from two minutes on.
+fn spell(seconds: f64) -> String {
+    if seconds < 120.0 {
+        format!("{} s", seconds as u64)
+    } else {
+        format!("{} min", (seconds / 60.0) as u64)
+    }
+}
+
 #[derive(Default)]
 struct SpotDelivery {
     bootstrap_floor: f64,
@@ -196,7 +255,9 @@ pub struct AccountState {
     listen_key_timer: Option<TimerId>,
     listen_key_session: Option<safe_cex_engine::request_context::Session>,
     keepalive_timer: Option<TimerId>,
-    keepalive_failing: bool,
+    /// Since the stream was first asked for and not yet open.
+    stream_outage: Option<Outage>,
+    keepalive_outage: Option<Outage>,
     has_opened: bool,
     pub resync_orders_on_open: bool,
     tick_timer: Option<TimerId>,
@@ -217,6 +278,9 @@ pub struct AccountState {
     pub(crate) regular_trailing: HashMap<String, crate::trading::NativeTrailing>,
     /// Orders whose native type executes at a limit price once triggered.
     pub(crate) limit_stops: HashSet<String>,
+    /// The client algo ID of USD-M and COIN-M algo orders by algo ID, which their rows lack: it
+    /// ties a stop to its entry. From the last open-algo snapshot and the updates since.
+    pub(crate) algo_clients: HashMap<String, String>,
     /// Spot orders in a Binance order list: cancelling one cancels the whole list.
     pub(crate) linked: HashSet<String>,
     /// The native hedge side of open rows; `reduceOnly` alone does not prove it.
@@ -254,6 +318,8 @@ pub struct AccountState {
     orders_generation: u32,
     orders: Option<OrdersJoin>,
     orders_refresh_timer: Option<TimerId>,
+    /// When the pending refresh is due however many events follow.
+    orders_refresh_by: Option<f64>,
     orders_stale: bool,
     /// A reconcile asked while a snapshot was in flight: read again once it settles.
     orders_owed: bool,
@@ -549,6 +615,7 @@ impl BinanceFutures {
 
     pub(crate) fn request_listen_key(&mut self, cx: &mut Cx<'_, Pending>) {
         if !cx.private_feed_policy().streaming() {
+            self.account.stream_outage = None;
             return;
         }
         if self.is_spot() {
@@ -556,6 +623,10 @@ impl BinanceFutures {
             self.connect_url(cx, Channel::Private, self.urls.private_ws);
             return;
         }
+        let now = cx.now;
+        self.account
+            .stream_outage
+            .get_or_insert_with(|| Outage::new(now));
         self.listen_key_request(cx, Method::Post, Request::ListenKey);
     }
 
@@ -706,12 +777,17 @@ impl BinanceFutures {
         );
     }
 
-    /// Coalesce bursts of order events into one REST snapshot.
+    /// Coalesce bursts of order events into one REST snapshot, within `ORDERS_REFRESH_LIMIT_MS`.
     pub(crate) fn schedule_orders_refresh(&mut self, cx: &mut Cx<'_, Pending>) {
         if let Some(timer) = self.account.orders_refresh_timer.take() {
             cx.clear_timer(timer);
         }
-        self.account.orders_refresh_timer = Some(cx.set_timer(ORDERS_REFRESH_DEBOUNCE_MS));
+        let by = *self
+            .account
+            .orders_refresh_by
+            .get_or_insert(cx.now + ORDERS_REFRESH_LIMIT_MS);
+        let wait = ORDERS_REFRESH_DEBOUNCE_MS.min(by - cx.now).max(1.0);
+        self.account.orders_refresh_timer = Some(cx.set_timer(wait));
     }
 
     fn schedule_position_repair(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -750,16 +826,15 @@ impl BinanceFutures {
         // Events while no stream was open were never delivered, the first open included:
         // the startup snapshot was read before the stream subscribed.
         self.account.resync_orders_on_open = false;
-        if cx.store.loaded().orders_stale && !cx.frame_fed() {
-            // A stop placed during the gap must not wait out the burst debounce. A list already
-            // in flight was asked for before the reopen: another follows it.
+        self.account.stream_outage = None;
+        if !cx.frame_fed() {
+            // An order placed before the open must not wait out the burst debounce. A list
+            // already in flight was asked for before the open: another follows it.
             if self.account.orders.is_some() {
                 self.account.orders_owed = true;
             } else {
                 self.fetch_orders(cx);
             }
-        } else if !cx.frame_fed() {
-            self.schedule_orders_refresh(cx);
         }
         // A snapshot from before the open still in flight proves nothing: repair after it.
         if !self.is_spot() && !cx.frame_fed() {
@@ -789,6 +864,9 @@ impl BinanceFutures {
             self.listen_key_request(cx, Method::Put, Request::Keepalive);
         } else if account.orders_refresh_timer == Some(timer) {
             account.orders_refresh_timer = None;
+            account.orders_refresh_by = None;
+            // A read already out may predate the event: this one follows it.
+            account.orders_owed |= account.orders.is_some();
             self.fetch_orders(cx);
         } else if account.repair_timer == Some(timer) {
             account.repair_timer = None;
@@ -886,13 +964,15 @@ impl BinanceFutures {
                 }
             }
             Request::ListenKey => {
-                let error = prefixed(error, "Binance user data stream unavailable: ");
-                // One toast per failure streak; later attempts only log.
-                let level = if self.account.listen_key_failures == 0 {
-                    Level::Error
-                } else {
-                    Level::Warn
-                };
+                let (level, down) = self
+                    .account
+                    .stream_outage
+                    .get_or_insert_with(|| Outage::new(cx.now))
+                    .failed(cx.now, &error);
+                let error = prefixed(
+                    error,
+                    &format!("Binance user data stream unavailable{down}: "),
+                );
                 cx.notice_error(level, code::STREAM_UNAVAILABLE, &error);
                 self.account.resync_orders_on_open = true;
                 let delay = cx.jittered(LISTEN_KEY_RETRY.delay(self.account.listen_key_failures));
@@ -900,14 +980,16 @@ impl BinanceFutures {
                 self.account.listen_key_timer = Some(cx.set_timer(delay));
             }
             Request::Keepalive => {
-                let error = prefixed(error, "Binance user data stream keepalive failed: ");
-                let level = if self.account.keepalive_failing {
-                    Level::Warn
-                } else {
-                    Level::Error
-                };
+                let (level, down) = self
+                    .account
+                    .keepalive_outage
+                    .get_or_insert_with(|| Outage::new(cx.now))
+                    .failed(cx.now, &error);
+                let error = prefixed(
+                    error,
+                    &format!("Binance user data stream keepalive failed{down}: "),
+                );
                 cx.notice_error(level, code::STREAM_UNAVAILABLE, &error);
-                self.account.keepalive_failing = true;
                 self.account.keepalive_timer = Some(cx.set_timer(LISTEN_KEY_RETRY_MAX_MS));
             }
             Request::PositionRisk { generation, .. } | Request::SymbolConfig { generation, .. } => {
@@ -1172,6 +1254,7 @@ impl BinanceFutures {
             Request::ListenKey => match serde_json::from_str::<ListenKey>(body) {
                 Ok(key) => {
                     self.account.listen_key_failures = 0;
+                    self.account.keepalive_outage = None;
                     if let Some(timer) = self.account.keepalive_timer.take() {
                         cx.clear_timer(timer);
                     }
@@ -1195,7 +1278,7 @@ impl BinanceFutures {
                 self.on_spot_server_time(cx, socket, &rejected, body)
             }
             Request::Keepalive => {
-                self.account.keepalive_failing = false;
+                self.account.keepalive_outage = None;
                 self.account.keepalive_timer = Some(cx.set_timer(LISTEN_KEY_REFRESH_MS));
             }
             Request::PositionMode => match serde_json::from_str::<PositionModeBody>(body) {
@@ -1592,6 +1675,7 @@ impl BinanceFutures {
                 let mut limit_stops = Vec::new();
                 let mut position_sides = Vec::new();
                 let mut trailing = HashMap::new();
+                let mut algo_clients = HashMap::new();
                 let (parsed, undecodable) = each_decodable::<OpenAlgoOrder>(body, |o| {
                     if &*o.order_type == "TRAILING_STOP_MARKET"
                         && let Some(rate) = o
@@ -1611,6 +1695,9 @@ impl BinanceFutures {
                                     .map(str::to_owned),
                             },
                         );
+                    }
+                    if let Some(client) = &o.client_algo_id {
+                        algo_clients.insert(o.algo_id.to_string(), client.to_string());
                     }
                     let Some(kind) = order_type(&o.order_type) else {
                         let id = o.algo_id.to_string();
@@ -1660,6 +1747,7 @@ impl BinanceFutures {
                 rejected.extend(undecodable);
                 if parsed.is_ok() {
                     self.account.trailing = trailing;
+                    self.account.algo_clients = algo_clients;
                 }
                 let read = cx.order_read_mark();
                 if let Some(join) = &mut self.account.orders
@@ -2836,6 +2924,9 @@ impl BinanceFutures {
     fn on_algo_update(&mut self, cx: &mut Cx<'_, Pending>, o: AlgoUpdate<'_>) {
         let id = o.aid.to_string();
         cx.store.invalidate_order_snapshots();
+        if let Some(client) = &o.caid {
+            (self.account.algo_clients).insert(id.clone(), client.to_string());
+        }
         // A fired trigger's order fills under its own matching-engine id, so
         // its fills name the algo that placed it (AGT-196). Native only.
         #[cfg(not(target_arch = "wasm32"))]

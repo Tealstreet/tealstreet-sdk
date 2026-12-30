@@ -466,6 +466,42 @@ fn a_look_up_names_the_stop_sent_with_an_entry_until_a_list_does() {
     );
 }
 
+/// A refused entry frees its client ID, so the next one under it may have no stop.
+#[test]
+fn a_look_up_never_names_the_stop_of_an_earlier_entry_with_the_same_id() {
+    let (mut e, _) = ready("disabled");
+    for (at, stop, status) in [
+        (
+            2000.0,
+            r#","stopLoss":80"#,
+            r#"{"error":"Insufficient margin to place order. asset=0"}"#,
+        ),
+        (2050.0, "", r#"{"resting":{"oid":9}}"#),
+    ] {
+        e.handle(
+            at,
+            Event::Command(Command::PlaceOrders {
+                command: at as _,
+                orders: vec![opts(&format!(
+                    r#"{{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1{stop},"clientOrderId":"{CLOID}"}}"#
+                ))],
+            }),
+        );
+        let r = write(&mut e);
+        reply(
+            &mut e,
+            &r,
+            200,
+            &format!(
+                r#"{{"status":"ok","response":{{"type":"order","data":{{"statuses":[{status}]}}}}}}"#
+            ),
+        );
+    }
+    let answer = look_up(&mut e);
+    assert_eq!(answer["order"]["id"], "9");
+    assert!(answer.get("attachedStopClientId").is_none(), "{answer}");
+}
+
 #[test]
 fn full_position_stop_without_oid_is_an_accepted_setting() {
     let (mut e, _) = ready("disabled");
@@ -1654,57 +1690,53 @@ fn same_signer_engines_and_vaults_share_one_action_nonce_sequence() {
     assert!(second > first);
 }
 
+// The mixed batch moved to `cancel_several.rs`, `a_missing_order_in_any_place_blocks_no_other`:
+// a missing order no longer keeps the others from being cancelled (TEAL-1306, c9a416a864).
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
+fn cancellation_missing_from_store_errors_before_any_write() {
     use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
     use safe_cex_engine::{Action, Notice};
-    for mixed in [false, true] {
-        let (mut e, _) = ready("disabled");
-        e.store_mut().set_orders(vec![Order {
-            id: "123".into(),
-            parent_id: None,
-            status: OrderStatus::Open,
-            symbol: "BTC-PERP".into(),
-            kind: OrderType::Limit,
-            side: OrderSide::Buy,
-            price: 90.0,
-            amount: 1.0,
-            filled: 0.0,
-            remaining: 1.0,
-            reduce_only: false,
-            close: None,
-            client_order_id: None,
-            time_in_force: None,
-            last_update: 0.0,
-            trigger_type: None,
-            take_profit: None,
-            stop_loss: None,
-            extra: None,
-        }]);
-        e.drain_plain().for_each(drop);
-        e.handle(
-            2000.0,
-            Event::Command(Command::CancelOrders {
-                command: 991,
-                ids: if mixed {
-                    vec!["123".into(), "456".into()]
-                } else {
-                    vec!["456".into()]
-                },
-            }),
-        );
-        let actions = e.drain_plain().collect::<Vec<_>>();
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(
-            actions.iter().any(|a| matches!(
-                a,
-                Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.legacy_text().contains("456") && error.legacy_text().contains("isn’t among your open orders")
-            )),
-            "missing cancellation error: {actions:?}"
-        );
-        assert_eq!(e.store().order("123").unwrap().status, OrderStatus::Open);
-    }
+    let (mut e, _) = ready("disabled");
+    e.store_mut().set_orders(vec![Order {
+        id: "123".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTC-PERP".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 90.0,
+        amount: 1.0,
+        filled: 0.0,
+        remaining: 1.0,
+        reduce_only: false,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.0,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }]);
+    e.drain_plain().for_each(drop);
+    e.handle(
+        2000.0,
+        Event::Command(Command::CancelOrders {
+            command: 991,
+            ids: vec!["456".into()],
+        }),
+    );
+    let actions = e.drain_plain().collect::<Vec<_>>();
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Notice(Notice::CommandFailed { command: 991, error })
+                if error.legacy_text().contains("456") && error.legacy_text().contains("isn’t among your open orders")
+        )),
+        "missing cancellation error: {actions:?}"
+    );
+    assert_eq!(e.store().order("123").unwrap().status, OrderStatus::Open);
 }
 #[test]
 fn flat_isolated_only_hip3_leverage_write_is_isolated_like_ts() {
@@ -2451,5 +2483,7 @@ fn a_rowless_perp_id_an_algo_names_is_cancelled_on_its_asset() {
 }
 #[path = "trading/cancel_after_fill.rs"]
 mod cancel_after_fill;
+#[path = "trading/cancel_several.rs"]
+mod cancel_several;
 #[path = "trading/lost_row_cancel.rs"]
 mod lost_row_cancel;

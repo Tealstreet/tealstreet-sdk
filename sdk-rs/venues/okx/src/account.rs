@@ -2701,17 +2701,19 @@ impl Okx {
                             "The post-only order will take liquidity in taker orders",
                         )
                         .venue_code("31");
-                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                        let orders = self.orders(cx, &row);
+                        cx.exchange_cancelled_row(orders.first(), &error);
                     }
                     if failed && !self.account.order_final(native_id) {
-                        cx.notice(
-                            Level::Error,
-                            code::ORDER_REJECTED,
-                            format!(
-                                "OKX {} order {native_id} on {} failed (state {}, code {})",
-                                row.ord_type, row.inst_id, row.state, row.fail_code
-                            ),
-                        );
+                        let error = safe_cex_engine::VenueError::new(format!(
+                            "OKX {} order {native_id} on {} failed (state {}, code {})",
+                            row.ord_type, row.inst_id, row.state, row.fail_code
+                        ))
+                        .venue_message(format!("{}, code {}", row.state, row.fail_code));
+                        // A stop and target pair fails as one; neither leg's facts describe both.
+                        let orders = self.orders(cx, &row);
+                        let one = orders.first().filter(|_| orders.len() == 1);
+                        cx.exchange_cancelled_row(one, &error);
                     }
                     if !terminal
                         && !triggered
@@ -3113,20 +3115,9 @@ impl Okx {
             "trigger" => {
                 let trigger = trigger(o.trigger_px_type);
                 let reference = cx.store.ticker(&m.symbol).map_or(0.0, |t| match trigger {
-                    StopTriggerType::MarkPrice => {
-                        if self.marks.contains(&m.id) {
-                            t.mark
-                        } else {
-                            0.0
-                        }
-                    }
-                    StopTriggerType::IndexPrice => {
-                        if self.indexes.contains(&m.id) {
-                            t.index
-                        } else {
-                            0.0
-                        }
-                    }
+                    _ if !self.price_delivered(&m.id, trigger) => 0.0,
+                    StopTriggerType::MarkPrice => t.mark,
+                    StopTriggerType::IndexPrice => t.index,
                     StopTriggerType::LastPrice => t.last,
                 });
                 let price = num::parse(o.trigger_px);

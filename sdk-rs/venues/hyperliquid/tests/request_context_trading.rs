@@ -1486,7 +1486,9 @@ fn deferred_child_terminal(status: &str, expire_record: bool, failed_leg: bool) 
                 .collect();
             assert_eq!(
                 terminal.len(),
-                usize::from(failed_leg && !materialized && delivery == 0)
+                usize::from(
+                    failed_leg && delivery == 0 && (!materialized || status.ends_with("Rejected"))
+                )
             );
             if let Some(event) = terminal.first() {
                 for (field, value) in [

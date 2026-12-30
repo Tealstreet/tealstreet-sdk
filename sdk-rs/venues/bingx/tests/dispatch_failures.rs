@@ -159,6 +159,16 @@ impl Harness {
     fn command(&mut self, command: Command) {
         self.event(Event::Command(command));
     }
+    /// The required order read may be waiting for its signature beside a cancel.
+    fn refuse_all(&mut self) {
+        while !self.signs.is_empty() {
+            let (attempt, _) = self.signs.remove(0);
+            self.event(Event::Signed {
+                attempt,
+                result: Err(SignError::Refused),
+            });
+        }
+    }
     fn refuse(&mut self, error: SignError) {
         assert_eq!(self.signs.len(), 1);
         let (attempt, _) = self.signs.remove(0);
@@ -406,7 +416,7 @@ fn cancellation_sent_evidence_survives_refusal_in_either_order() {
         h.release();
         h.reply(r#"{"code":80014,"msg":"invalid cancellation"}"#);
         if !provider_first {
-            h.refuse(SignError::Refused);
+            h.refuse_all();
         }
         assert_ne!(h.error().outcome, Some(Outcome::NotSent));
     }
@@ -443,22 +453,22 @@ fn unclassified_native_response_after_or_before_unsent_cancel_is_unknown() {
                     "upstream unavailable"
                 },
             );
-            if !provider_first {
-                assert!(
-                    h.preparing
-                        .values()
-                        .all(|request| request.method == safe_cex_engine::Method::Get),
-                    "Unknown must not prepare a later cancellation"
-                );
+            // An unclear answer about one order doesn't hold back the other's cancel, a rate limit does.
+            let next = h
+                .preparing
+                .values()
+                .filter(|request| request.method != safe_cex_engine::Method::Get)
+                .count();
+            assert_eq!(next, usize::from(!provider_first && status != 429));
+            if next == 1 {
+                h.refuse_all();
             }
             assert_eq!(
                 h.error().outcome,
                 Some(Outcome::Unknown),
                 "status {status}, provider first {provider_first}"
             );
-            const ENGINE_UNKNOWN_TEXT: &str =
-                "We couldn’t confirm this change. Check your open orders before trying again.";
-            assert!(h.error().message.contains(ENGINE_UNKNOWN_TEXT));
+            assert!(h.error().message.contains("We couldn’t confirm"));
         }
     }
 }

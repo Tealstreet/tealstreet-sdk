@@ -38,7 +38,7 @@ const HYRO_REFRESH_SPACING_MS: f64 = 1_000.0;
 const SAFETY_RECONCILE_MS: f64 = 60_000.0;
 /// /v5/position/list lags the private stream: a read issued this soon after a
 /// symbol's frame may omit it, so the frame wins (TS merges for the same 1 s).
-const POSITION_FRAME_GUARD_MS: f64 = 1_000.0;
+pub(crate) const POSITION_FRAME_GUARD_MS: f64 = 1_000.0;
 /// How long the per-tick position read outlives the last open position, so a
 /// lagging read that wrongly showed flat is repaired before the safety reconcile.
 const POSITION_READ_TAIL_MS: f64 = 30_000.0;
@@ -196,6 +196,10 @@ pub enum Request {
         parent: String,
         symbol: String,
         stop_loss: bool,
+    },
+    /// The side a split close was for, once its lots are answered (TEAL-1350).
+    ClosePosition {
+        command: safe_cex_engine::CommandId,
     },
     /// How an order a cancel found gone ended (`Venue::read_gone_order`).
     GoneOrder {
@@ -513,6 +517,11 @@ impl Request {
 }
 
 impl AccountState {
+    /// When this symbol's last position frame arrived, while it still outranks a read.
+    pub(crate) fn position_frame_at(&self, symbol: &str) -> Option<f64> {
+        self.position_frames_at.get(symbol).copied()
+    }
+
     fn mark_orders_stale(&mut self) {
         self.orders_stale = true;
         self.orders_stale_unproven = None;
@@ -3061,12 +3070,12 @@ impl BybitLinear {
                 {
                     // EC_PostOnlyWillTakeLiquidity: native post-only cancellation.
                     // https://bybit-exchange.github.io/docs/v5/enum#rejectreason
-                    if reason == POST_ONLY_REJECT_REASON {
-                        let error = VenueError::post_only_refused(reason, reason);
-                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                    let error = if reason == POST_ONLY_REJECT_REASON {
+                        VenueError::post_only_refused(reason, reason)
                     } else {
-                        cx.notice(Level::Error, code::ORDER_REJECTED, reason.to_owned());
-                    }
+                        VenueError::new(reason)
+                    };
+                    cx.exchange_cancelled_row(mapped.orders.first(), &error);
                 }
                 let final_status = if status == "Filled" {
                     OrderStatus::Closed
@@ -3664,6 +3673,9 @@ impl BybitLinear {
                     attached_leg_state(body, &parent, &symbol, stop_loss)
                 });
                 self.attached_leg_read(cx, command, &parent, stop_loss, state);
+            }
+            Request::ClosePosition { command } => {
+                self.close_position_read(cx, command, outcome.ok());
             }
             Request::FillRepair {
                 order_id,
@@ -4292,11 +4304,14 @@ impl BybitLinear {
             return;
         }
         // Issued too soon after a symbol's frame: this read cannot speak for it.
-        let frames = &mut self.account.position_frames_at;
-        frames.retain(|_, at| join.issued_at - *at < POSITION_FRAME_GUARD_MS);
-        let frame_held = !frames.is_empty();
-        let frame_guarded = frames.clone();
-        let frame_guarded = |symbol: &str| frame_guarded.contains_key(symbol);
+        // The times stay: a close's own read may have gone out before the frame.
+        let frames = self.account.position_frames_at.iter();
+        let frame_guarded: HashSet<String> = frames
+            .filter(|(_, at)| join.issued_at - **at < POSITION_FRAME_GUARD_MS)
+            .map(|(symbol, _)| symbol.clone())
+            .collect();
+        let frame_held = !frame_guarded.is_empty();
+        let frame_guarded = |symbol: &str| frame_guarded.contains(symbol);
         let mut best = best_positions(
             join.rows
                 .into_iter()

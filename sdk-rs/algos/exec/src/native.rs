@@ -1,7 +1,11 @@
 //! Adapter to the one shared account runtime. This module owns no scheduler.
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{future::Future, pin::Pin};
 
+#[cfg(not(target_arch = "wasm32"))]
+use safe_cex_algos::cleanup::NukeCleanup;
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoFactory};
 use safe_cex_engine::command::decode_command;
 use safe_cex_engine::engine::{Command, CommandId};
@@ -27,6 +31,8 @@ pub struct ExecFactory {
     chasers: Option<Rc<ChaserBook>>,
     twap: Option<TwapFactory>,
     cancel_all: Option<CancelAllScopes>,
+    #[cfg(not(target_arch = "wasm32"))]
+    grids: Option<StopGrids>,
 }
 
 /// How the venue's cancel-all reaches every order, decided by the host that
@@ -40,6 +46,11 @@ pub enum CancelAllScope {
 }
 pub type CancelAllScopes = Rc<dyn Fn() -> CancelAllScope>;
 
+/// Ends the account's grids for a nuke and answers with their IDs. It notes in the cleanup
+/// every order that may still trade.
+#[cfg(not(target_arch = "wasm32"))]
+pub type StopGrids = Rc<dyn Fn(Rc<NukeCleanup>) -> Pin<Box<dyn Future<Output = Vec<String>>>>>;
+
 impl ExecFactory {
     /// Work that can still continue into an algo handoff; hosts must not move it.
     pub fn pending_operations(&self) -> usize {
@@ -50,6 +61,12 @@ impl ExecFactory {
     /// symbol with an open order in the store.
     pub fn with_cancel_all(mut self, scopes: CancelAllScopes) -> Self {
         self.cancel_all = Some(scopes);
+        self
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_grids(mut self, stop: StopGrids) -> Self {
+        self.grids = Some(stop);
         self
     }
 }
@@ -96,6 +113,8 @@ impl ExecFactory {
             chasers: self.chasers.clone(),
             twap: self.twap.clone(),
             cancel_all: self.cancel_all.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            grids: self.grids.clone(),
         };
         let mode = mode.to_owned();
         Ok(async move {
@@ -166,6 +185,8 @@ impl ExecFactory {
             chasers: self.chasers.clone(),
             twap: self.twap.clone(),
             cancel_all: self.cancel_all.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            grids: self.grids.clone(),
         };
         exec.borrow_mut().handle(&payload, &mut host);
         Ok(())
@@ -208,6 +229,8 @@ impl AlgoFactory for ExecFactory {
             chasers: self.chasers.clone(),
             twap: self.twap.as_ref().map(TwapFactory::capture_owner),
             cancel_all: self.cancel_all.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            grids: self.grids.clone(),
         };
         exec.borrow_mut().handle(&payload, &mut host);
         Ok(())
@@ -228,6 +251,8 @@ struct Adapter {
     chasers: Option<Rc<ChaserBook>>,
     twap: Option<TwapFactory>,
     cancel_all: Option<CancelAllScopes>,
+    #[cfg(not(target_arch = "wasm32"))]
+    grids: Option<StopGrids>,
 }
 struct ParallelReservation(Rc<Cell<usize>>);
 impl Drop for ParallelReservation {
@@ -546,11 +571,18 @@ pub fn translate(
                     Ok(json!({"id":id,"symbol":symbol}))
                 })
                 .collect();
-            return Ok(safe_cex_algos::cancel_command(
+            let command = safe_cex_algos::cancel_command(
                 capabilities,
                 id,
                 serde_json::from_value(Value::Array(orders?)).map_err(|e| e.to_string())?,
-            ));
+            );
+            let anyway = args.get(2).is_some_and(|o| o["withoutStop"] == true);
+            return Ok(match command {
+                Command::CancelOrders { command, ids } if anyway => {
+                    Command::CancelOrdersWithoutStop { command, ids }
+                }
+                command => command,
+            });
         }
         "placeOrders" => {
             json!({"op":"placeOrders","command":id,"orders":args.first().filter(|v|v.is_array()).ok_or("Missing orders")?})

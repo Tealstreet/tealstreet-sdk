@@ -2,6 +2,7 @@
 //! reason a grid cannot start.
 
 use crate::rounding::{Round, from_steps, steps, to_step};
+use serde::{Deserialize, Serialize};
 
 pub const MIN_GRID_LEVELS: u32 = 2;
 /// Pause, stop and drain cancel at most two orders per level, which fits the box's
@@ -14,19 +15,19 @@ pub const ORDERS_PER_LEVEL: u32 = 3;
 /// market. To be revisited after real fills.
 pub const LIQUIDATION_GAP: f64 = 0.005;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GridSide {
     Long,
     Short,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Spacing {
     Arithmetic,
     Geometric,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GridParams {
     pub side: GridSide,
     /// The lowest and highest opening levels. Both ends of the range hold a level.
@@ -41,7 +42,7 @@ pub struct GridParams {
 }
 
 /// What the venue accepts on this market. Linear perps only.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MarketRules {
     pub price_tick: f64,
     /// The most significant digits a price may carry (5 on Hyperliquid). The published
@@ -93,7 +94,7 @@ impl MarketRules {
 
 /// Estimated rates as fractions of notional, every fee the user pays included (a builder
 /// fee too). A rebate counts as zero.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Fees {
     pub maker: f64,
     pub taker: f64,
@@ -122,14 +123,14 @@ pub struct PlanContext {
     pub open_orders_left: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GridLevel {
     pub open: f64,
     /// Where the reduce-only close goes once the level fills: one spacing in profit.
     pub close: f64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GridPlan {
     pub side: GridSide,
     /// Lowest price first.
@@ -147,6 +148,22 @@ pub struct GridPlan {
     pub liquidation_price: Option<f64>,
     /// Whole spacings the range has moved in the grid's favour since the start.
     pub shift: u32,
+}
+
+/// The part of [`PlanContext`] a grid keeps using after it is planned.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Terms {
+    pub market: MarketRules,
+    pub fees: Fees,
+}
+
+impl PlanContext {
+    pub fn terms(&self) -> Terms {
+        Terms {
+            market: self.market,
+            fees: self.fees,
+        }
+    }
 }
 
 /// The market a level is checked against before it is sent.

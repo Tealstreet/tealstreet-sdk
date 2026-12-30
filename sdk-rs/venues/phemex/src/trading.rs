@@ -39,8 +39,6 @@ pub(crate) struct State {
     /// Venue-originated late cancels, sent one at a time so no ack sees another's revision bump.
     late: VecDeque<Step>,
     repair: repair::State,
-    /// When every leg sent so far, spaced `LEG_GAP_MS` apart, would have gone out.
-    legs_paced_to: f64,
 }
 impl State {
     /// No command, nor any late cancel, still waits for its answer.
@@ -89,6 +87,8 @@ struct Job {
     deadline: Option<f64>,
     /// The next leg is admitted and waits for its turn (`trading_plan_ready`).
     pacing: bool,
+    /// The next leg's turn is past the last start its deadline allows.
+    late: bool,
     /// Phemex answered the live write 429, so it cannot still land.
     answered: bool,
 }
@@ -178,11 +178,6 @@ pub struct PlannedRequest {
 const WRITE_TIMEOUT_MS: u32 = 20_000;
 /// Kept free between a leg's own timeout and the caller's deadline, to report every leg.
 const STOP_MARGIN_MS: f64 = 5_000.;
-/// Phemex allows 500 contract requests a minute per user, reads and writes together, and
-/// browsers cannot see what is left. A minute's first `FREE_LEGS` go at once, then 300 a
-/// minute: at most 360, which leaves room for the account reads.
-const LEG_GAP_MS: f64 = 200.;
-const FREE_LEGS: f64 = 60.;
 /// The gap once `x-ratelimit-remaining-contract` shows the minute nearly spent.
 const LOW_BUDGET_LEG_GAP_MS: f64 = 3_000.;
 const LOW_BUDGET: u32 = 100;
@@ -309,6 +304,25 @@ fn reduce_only_abort((code, message): (String, String)) -> VenueError {
         message
     };
     VenueError::reduce_only_refused(message).venue_code(code)
+}
+/// Phemex's code for a market at its open-interest limit (`TE_OI_LIMIT_REDUCE_ONLY`).
+/// https://phemex-docs.github.io/
+const MARKET_FULL: i64 = 11150;
+/// Phemex's answer as the trader reads it: code and words, or a sentence where the
+/// words are only a code name.
+fn refusal_text(code: i64, message: &str) -> String {
+    if code == MARKET_FULL {
+        return format!(
+            "Phemex says this market is full right now and only takes orders that reduce a position ({code})"
+        );
+    }
+    // `exchange-open-order-limit` and `exchange-conditional-order-limit` in the app's texts.
+    let limit = match code {
+        11031 => "conditional order",
+        11032 => "open order",
+        _ => return format!("Phemex {code} {message}"),
+    };
+    format!("Your account is at Phemex’s {limit} limit. Cancel some orders, then try again.")
 }
 /// How a failed write ended, which decides when its open orders are read.
 pub(crate) enum Outcome {
@@ -579,6 +593,7 @@ struct CancelAck {
     /// The venue no longer has these: filled or canceled, it cannot say which.
     gone: HashSet<String>,
     fills: Vec<(String, f64)>,
+    final_fills: HashMap<String, f64>,
     problem: Option<String>,
     refusals: HashMap<String, NativeCode<'static>>,
 }
@@ -593,6 +608,7 @@ fn gone_ack(ids: &[String]) -> CancelAck {
             .collect(),
         gone: ids.iter().cloned().collect(),
         fills: Vec::new(),
+        final_fills: HashMap::new(),
         problem: None,
         refusals: HashMap::new(),
     }
@@ -611,6 +627,7 @@ fn decode_cancel_ack(raw: &str, ids: &[String]) -> Result<CancelAck, String> {
     let mut problem = None;
     let mut refusals = HashMap::new();
     let mut fills = Vec::new();
+    let mut final_fills = HashMap::new();
     let positional = !array || rows.len() == ids.len();
     for (index, mut row) in rows.into_iter().enumerate() {
         if row.order_id.is_empty()
@@ -623,6 +640,7 @@ fn decode_cancel_ack(raw: &str, ids: &[String]) -> Result<CancelAck, String> {
         if !ids.contains(&row.order_id) || !seen.insert(row.order_id.clone()) {
             accepted.remove(&row.order_id);
             finalized.remove(&row.order_id);
+            final_fills.remove(&row.order_id);
             refusals.remove(&row.order_id);
             problem = Some("Phemex cancel identity mismatch".to_string());
             continue;
@@ -650,7 +668,8 @@ fn decode_cancel_ack(raw: &str, ids: &[String]) -> Result<CancelAck, String> {
             ));
             continue;
         }
-        let filled = row.cum_qty_rq.or(row.cum_qty).or(row.exec_qty);
+        let cumulative = row.cum_qty_rq.or(row.cum_qty);
+        let filled = cumulative.or(row.exec_qty);
         if filled.is_some_and(|v| !v.is_finite() || v < 0.0) {
             problem = Some("Phemex invalid cancel cumulative fill".into());
             continue;
@@ -672,6 +691,13 @@ fn decode_cancel_ack(raw: &str, ids: &[String]) -> Result<CancelAck, String> {
         }
         accepted.insert(row.order_id.clone());
         if let Some(status) = status {
+            if !pending_cancel
+                && !row.exec_status.eq_ignore_ascii_case("ReplaceToCanceled")
+                && row.cum_qty_rq.zip(row.cum_qty).is_none_or(|(a, b)| a == b)
+                && let Some(qty) = cumulative
+            {
+                final_fills.insert(row.order_id.clone(), qty);
+            }
             finalized.insert(row.order_id, status);
         }
     }
@@ -688,6 +714,7 @@ fn decode_cancel_ack(raw: &str, ids: &[String]) -> Result<CancelAck, String> {
         finalized,
         gone,
         fills,
+        final_fills,
         problem,
         refusals,
     })
@@ -2293,6 +2320,7 @@ impl PhemexPerpetuals {
                         restoring: false,
                         deadline,
                         pacing: false,
+                        late: false,
                         answered: false,
                     },
                 );
@@ -2367,12 +2395,13 @@ impl PhemexPerpetuals {
             return;
         };
         let started = job.placement_report.is_some() && job.signed_until.is_some();
-        if started && job.out_of_time(cx.now) {
-            let error = job.stopped_early("the exchange was answering too slowly");
+        let paused = cx.now < self.paused_until;
+        if started && (job.out_of_time(cx.now) || job.late && !paused) {
+            let error = job.stopped_early("time ran out");
             self.fail_unissued_trade(cx, id, error);
             return;
         }
-        if cx.now < self.paused_until {
+        if paused {
             if started {
                 let error = job
                     .stopped_early("Phemex’s request limit was reached")
@@ -2428,9 +2457,6 @@ impl PhemexPerpetuals {
             );
             return;
         };
-        if job.placement_report.is_some() && !started {
-            self.trading.legs_paced_to = self.trading.legs_paced_to.max(cx.now) + LEG_GAP_MS;
-        }
         let plan = job.plan.clone();
         let identity = job.identity.clone();
         let context = match cx.plan_leg_context(&plan, &slot) {
@@ -2781,15 +2807,14 @@ impl PhemexPerpetuals {
                     resolved = true;
                     refusal_code = Some(NativeCode::Int(code));
                     return Err(format!(
-                        "Your {} {} was not changed: Phemex {} {}",
+                        "Your {} {} was not changed: {}",
                         before.symbol,
                         match before.kind {
                             OrderType::StopLoss => "stop loss",
                             OrderType::TakeProfit => "take profit",
                             _ => "limit order",
                         },
-                        code,
-                        env.msg
+                        refusal_text(code, &env.msg)
                     ));
                 }
                 if matches!(call, Call::Place { .. })
@@ -2808,7 +2833,7 @@ impl PhemexPerpetuals {
                 }
                 // The shown text replaces this one, so the code has to travel by itself.
                 unproven_code = (!resolved).then_some(code);
-                return Err(format!("Phemex {} {}", code, env.msg));
+                return Err(refusal_text(code, &env.msg));
             }
             match &request.call {
                 Call::Place {
@@ -3290,7 +3315,8 @@ impl PhemexPerpetuals {
         }
     }
 
-    /// Admits the command's next write: at once, or when a multi-leg placement's turn comes.
+    /// Admits the command's next write: at once, or, for a multi-leg placement, once a nearly
+    /// spent minute or a 429 pause allows it. The engine spaces the legs (`order_limit`).
     fn continue_trade(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -3306,18 +3332,15 @@ impl PhemexPerpetuals {
         };
         let mut at = cx.now;
         if job.placement_report.is_some() {
-            let paced_to = self.trading.legs_paced_to.max(cx.now) + LEG_GAP_MS;
             let low = self
                 .contract_remaining
                 .is_some_and(|left| left <= LOW_BUDGET);
             let gap = if low { LOW_BUDGET_LEG_GAP_MS } else { 0. };
-            let turn = (cx.now + gap)
-                .max(paced_to - (FREE_LEGS + 1.) * LEG_GAP_MS)
-                .max(self.paused_until);
-            // A turn past the deadline is not worth waiting for: stop now and say so.
-            if !job.out_of_time(turn) {
+            let turn = (cx.now + gap).max(self.paused_until);
+            // A turn past the deadline is not waited for: `trade_next` stops there and says so.
+            job.late = job.out_of_time(turn);
+            if !job.late {
                 at = turn;
-                self.trading.legs_paced_to = paced_to;
             }
         }
         if at > cx.now {
@@ -3495,19 +3518,31 @@ impl PhemexPerpetuals {
                 }
             }
         }
-        for id in accepted {
-            self.trading.acknowledged.remove(id);
-        }
         for (id, status) in finalized {
+            let rowless = cx.store.order(id).is_none();
+            if let Some(&filled) = ack.final_fills.get(id) {
+                let row = cx
+                    .store
+                    .order(id)
+                    .cloned()
+                    .or_else(|| self.trading.acknowledged.get(id).cloned())
+                    .or_else(|| cx.store.lost_order(id).cloned());
+                if let Some(mut row) = row
+                    && crate::account_wire::record_final_limit_fill(&mut row, *status, filled)
+                {
+                    cx.store.upsert_order(row);
+                }
+            }
             self.account.terminal(id, cx.now);
             // A lost row has no row to finish: its kept copy, and its legs', end instead.
-            if matches!(status, OrderStatus::Closed | OrderStatus::Canceled)
-                && cx.store.order(id).is_none()
-            {
+            if matches!(status, OrderStatus::Closed | OrderStatus::Canceled) && rowless {
                 let legs = [format!("{id}__stop_loss"), format!("{id}__take_profit")];
                 cx.store
                     .forget_lost_orders(&[id.as_str(), legs[0].as_str(), legs[1].as_str()]);
             }
+        }
+        for id in accepted {
+            self.trading.acknowledged.remove(id);
         }
         for o in before {
             if native(&o.id).is_ok_and(|id| gone.contains(id)) {
@@ -3844,6 +3879,7 @@ mod tests {
                     restoring: false,
                     deadline: None,
                     pacing: false,
+                    late: false,
                     answered: false,
                 },
             );

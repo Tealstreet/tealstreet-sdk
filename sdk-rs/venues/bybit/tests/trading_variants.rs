@@ -142,6 +142,9 @@ fn ready_listing_with_instruments(
     h
 }
 
+#[path = "trading/cancel_several.rs"]
+mod cancel_several;
+
 fn order(symbol: &str, amount: f64) -> PlaceOrderOpts {
     PlaceOrderOpts {
         symbol: symbol.into(),
@@ -5144,7 +5147,7 @@ fn applied_cancel_confirmed_and_refused_rows_emit_no_unknown_event() {
 }
 
 #[test]
-fn applied_cancel_reports_prior_batches_and_an_unsent_tail_after_unknown() {
+fn an_unproven_row_of_one_batch_leaves_every_other_batch_its_cancel() {
     let mut h = ready(Variant::Demo);
     let ids: Vec<String> = (0..21).map(|index| format!("target-{index}")).collect();
     let rows: Vec<_> = ids
@@ -5164,20 +5167,20 @@ fn applied_cancel_reports_prior_batches_and_an_unsent_tail_after_unknown() {
         command: 123,
         ids: ids.clone(),
     });
-    for batch in 0..2 {
+    for batch in 0..3 {
         let request = h.take("/v5/order/cancel-batch");
         let wire: serde_json::Value = serde_json::from_str(body(&request)).unwrap();
-        let expected: Vec<_> = ids[batch * 10..batch * 10 + 10]
+        let expected: Vec<_> = ids[batch * 10..(batch * 10 + 10).min(21)]
             .iter()
             .map(|id| serde_json::json!({"symbol":"BTCUSDT", "orderId":id}))
             .collect();
         assert_eq!(wire["request"], serde_json::json!(expected));
-        let targets: Vec<_> = ids[batch * 10..batch * 10 + 10]
+        let targets: Vec<_> = ids[batch * 10..(batch * 10 + 10).min(21)]
             .iter()
             .rev()
             .map(|id| serde_json::json!({"orderId":id}))
             .collect();
-        let statuses: Vec<_> = ids[batch * 10..batch * 10 + 10]
+        let statuses: Vec<_> = ids[batch * 10..(batch * 10 + 10).min(21)]
             .iter()
             .rev()
             .map(|id| serde_json::json!({"code":if id == "target-11" {10016} else {0}}))
@@ -5195,21 +5198,13 @@ fn applied_cancel_reports_prior_batches_and_an_unsent_tail_after_unknown() {
         assert_eq!(elements[index]["index"], index);
         if index == 11 {
             assert_eq!(elements[index]["status"], "unknown");
-        } else if index == 20 {
-            assert_eq!(
-                elements[index],
-                serde_json::json!({"index":20,"status":"notSent"})
-            );
         } else {
             assert_eq!(
                 elements[index],
                 serde_json::json!({"index":index,"status":"applied","effect":"cancel","targetOrderId":id})
             );
         }
-        assert_eq!(
-            h.engine.store().order(id).is_some(),
-            index == 11 || index == 20
-        );
+        assert_eq!(h.engine.store().order(id).is_some(), index == 11);
     }
     assert!(error.partial.as_ref().unwrap().order_ids.is_empty());
     assert!(
@@ -5231,10 +5226,25 @@ fn applied_cancel_reports_prior_batches_and_an_unsent_tail_after_unknown() {
     assert!(
         events[0]
             .fields
-            .contains(&("attemptedCount", 20_f64.into()))
+            .contains(&("attemptedCount", 10_f64.into()))
     );
-    assert!(events[0].fields.contains(&("appliedCount", 19_f64.into())));
+    assert!(events[0].fields.contains(&("appliedCount", 9_f64.into())));
     assert!(events[0].fields.contains(&("unknownCount", 1_f64.into())));
+}
+
+/// An order whose cancel never went out says so itself, with the reason.
+fn assert_unsent(element: &serde_json::Value, index: usize) {
+    assert_eq!(element["index"], index);
+    assert_eq!(element["status"], "notSent");
+    assert_eq!(element["error"]["outcome"], "notSent");
+    let message = element["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(
+            "The cancel of your BTCUSDT order was not sent, so it may still be open: "
+        ),
+        "{message}"
+    );
+    assert!(!message.contains("couldn’t confirm"), "{message}");
 }
 
 fn cancel_journal_started(ids: Vec<String>) -> Harness {
@@ -5309,10 +5319,7 @@ fn assert_cancel_journal_terminal(h: &mut Harness, ids: &[String], states: &[&st
         } else if *state == "unknown" {
             assert_eq!(elements[index]["error"]["outcome"], "unknown");
         } else {
-            assert_eq!(
-                elements[index],
-                serde_json::json!({"index":index,"status":"notSent"})
-            );
+            assert_unsent(&elements[index], index);
         }
     }
     assert!(
@@ -5347,29 +5354,30 @@ fn cancel_journal_terminal_case(failure: &str) {
             h.now += 200_000.0;
             h.advance(0.0);
         }
-        "malformed" => h.reply(request.id, 200, r#"{"retCode":0}"#),
+        // An unreadable answer is about its own ten orders: the last one still gets its cancel.
+        "malformed" => {
+            h.reply(request.id, 200, r#"{"retCode":0}"#);
+            h.advance(1_000.0);
+            h.respond("/v5/order/cancel-batch", 200, r#"{"retCode":0,"result":{"list":[{"orderId":"terminal-20"}]},"retExtInfo":{"list":[{"code":0}]}}"#);
+        }
         _ => panic!("unknown test failure"),
     }
     if matches!(failure, "expiry" | "timeout") {
-        // Whole-Plan expiry owns the final seal: native cleanup contributes
-        // passive elements, while the engine retains the physical timeout
-        // fact. Call timeout instead uses the venue's presented terminal text.
         let error = spot_parity_error(&h, 124);
         assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Timeout));
         assert_eq!(
-            error.message.starts_with(
-                "We couldn’t confirm this change. Check your open orders before trying again."
-            ),
-            failure == "timeout",
-            "whole-Plan expiry must own the seal; call timeout remains venue-presented"
+            error.message,
+            "We couldn’t confirm the cancel of 10 of your BTCUSDT orders, so they may still be open. Check your open orders and fills before trying again. The cancel of your BTCUSDT order was not sent, so it may still be open: The exchange didn’t confirm an earlier cancel."
         );
     }
     let mut states = vec!["applied"; 10];
     states.extend(["unknown"; 10]);
-    states.push("notSent");
+    let last_sent = failure == "malformed";
+    states.push(if last_sent { "applied" } else { "notSent" });
     assert_cancel_journal_terminal(&mut h, &ids, &states);
     for (index, id) in ids.iter().enumerate() {
-        assert_eq!(h.engine.store().order(id).is_some(), index >= 10);
+        let open = index >= 10 && !(index == 20 && last_sent);
+        assert_eq!(h.engine.store().order(id).is_some(), open);
     }
 }
 
@@ -5422,10 +5430,7 @@ fn cancel_journal_plan_expiry_between_batches_keeps_confirmed_prefix() {
             assert_eq!(elements[index]["effect"], "cancel");
             assert_eq!(elements[index]["targetOrderId"], *id);
         } else {
-            assert_eq!(
-                elements[index],
-                serde_json::json!({"index":index,"status":"notSent"})
-            );
+            assert_unsent(&elements[index], index);
         }
     }
     assert!(
@@ -5441,56 +5446,26 @@ fn cancel_journal_malformed_reply_control_keeps_all_occurrences() {
 }
 
 #[test]
-fn cancel_journal_repeated_target_keeps_both_mixed_response_orders() {
-    for unknown in [0, 1] {
+fn an_order_named_twice_gets_one_cancel_and_one_result() {
+    for code in [0, 10016] {
         let ids = vec!["one".to_owned(), "one".to_owned()];
         let mut h = cancel_journal_started(ids.clone());
         let request = h.take("/v5/order/cancel-batch");
         let wire: serde_json::Value = serde_json::from_str(body(&request)).unwrap();
-        assert_eq!(wire["request"].as_array().unwrap().len(), 2);
-        let rows: Vec<_> = (0..2)
-            .map(|index| {
-                serde_json::json!({
-                    "code":if index == unknown {10016} else {0}, "msg":"native cancel outcome"
-                })
-            })
-            .collect();
+        assert_eq!(wire["request"].as_array().unwrap().len(), 1);
         h.reply(
             request.id,
             200,
-            &serde_json::json!({"retCode":0,"retExtInfo":{"list":rows}}).to_string(),
+            &serde_json::json!({"retCode":0,"result":{"list":[{"orderId":"one"}]},"retExtInfo":{"list":[{"code":code,"msg":"native cancel outcome"}]}}).to_string(),
         );
-        let mut states = ["applied"; 2];
-        states[unknown] = "unknown";
-        assert_cancel_journal_terminal(&mut h, &ids, &states);
-        let events: Vec<_> = h
-            .notices
-            .iter()
-            .filter_map(|notice| match notice {
-                safe_cex_engine::Notice::Event(event) if event.code == "order.outcome_unknown" => {
-                    Some(event)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(events.len(), 1);
-        assert!(events[0].fields.contains(&("attemptedCount", 2_f64.into())));
-        assert!(events[0].fields.contains(&("appliedCount", 1_f64.into())));
-        assert!(events[0].fields.contains(&("unknownCount", 1_f64.into())));
+        if code == 0 {
+            h.advance(1_000.0);
+            assert_eq!(h.result(124), Some(&Ok("[]".into())));
+            assert!(!h.has_request("/v5/order/cancel"));
+        } else {
+            assert_cancel_journal_terminal(&mut h, &ids, &["unknown"; 2]);
+        }
     }
-}
-
-#[test]
-fn cancel_journal_repeated_unsent_tail_does_not_inherit_an_earlier_acceptance() {
-    let mut ids: Vec<_> = (0..21).map(|index| format!("repeated-{index}")).collect();
-    ids[20] = ids[0].clone();
-    let mut h = cancel_journal_second_batch(&ids);
-    let request = h.take("/v5/order/cancel-batch");
-    h.reply(request.id, 200, r#"{"retCode":0}"#);
-    let mut states = vec!["applied"; 10];
-    states.extend(["unknown"; 10]);
-    states.push("notSent");
-    assert_cancel_journal_terminal(&mut h, &ids, &states);
 }
 
 #[test]
@@ -5507,15 +5482,16 @@ fn cancel_journal_private_readiness_refusal_keeps_confirmed_prefix() {
     );
     h.advance(1_000.0);
     let error = spot_parity_error(&h, 124);
-    assert_eq!(error.message, "HyroTrader private state is recovering");
+    assert_eq!(
+        error.message,
+        "The cancel of your BTCUSDT order was not sent, so it may still be open: HyroTrader account is reconnecting; wait for private state reconciliation."
+    );
     let elements = serde_json::to_value(error).unwrap()["elements"].clone();
     assert_eq!(
-        elements,
-        serde_json::json!([
-            {"index":0,"status":"applied","effect":"cancel","targetOrderId":"confirmed"},
-            {"index":1,"status":"notSent"}
-        ])
+        elements[0],
+        serde_json::json!({"index":0,"status":"applied","effect":"cancel","targetOrderId":"confirmed"})
     );
+    assert_unsent(&elements[1], 1);
     assert!(
         h.requests
             .iter()
@@ -5544,7 +5520,10 @@ fn top_level_already_gone_case(native_failure: bool) {
             200,
             &serde_json::json!({"retCode":code,"retMsg":"order not exists"}).to_string(),
         );
-        h.advance(1_000.0);
+        // No status is shown for any of them, so the next batch waits out the whole bound.
+        h.advance(4_000.0);
+        assert!(!h.has_request("/v5/order/cancel-batch"));
+        h.advance(1_100.0);
         let next = h.take("/v5/order/cancel-batch");
         let wire: serde_json::Value = serde_json::from_str(body(&next)).unwrap();
         assert_eq!(wire["request"][0]["orderId"], ids[10]);
@@ -5567,12 +5546,8 @@ fn top_level_already_gone_case(native_failure: bool) {
         assert_cancel_journal_terminal(&mut h, &ids, &states);
         let error = spot_parity_error(&h, 124);
         let elements = serde_json::to_value(error).unwrap()["elements"].clone();
-        if native_failure {
-            assert_eq!(elements[0]["error"]["venueCode"], code.to_string());
-        } else {
-            // The existing unproven-HTTP boundary normalizes Unknown diagnostics.
-            assert_eq!(elements[0]["error"]["kind"], "venueUnavailable");
-        }
+        let message = elements[0]["error"]["message"].as_str().unwrap();
+        assert!(message.contains("Check your fills"), "{message}");
     }
 }
 
@@ -6876,9 +6851,7 @@ fn seed_applied_cancel_orders(h: &mut Harness) {
 }
 
 #[test]
-fn after_failure_cancel_prefix_is_reported_with_targets_and_stops_the_suffix() {
-    // TS awaits each cancel: reference/bybit/hyrotrader.exchange.ts:419-445.
-    // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: bybit | ordinary cancellation and cancel-all compensating re-place
+fn a_refused_cancel_is_reported_on_its_own_order_and_the_next_one_is_still_sent() {
     let mut h = ready(Variant::Spot);
     seed_applied_cancel_orders(&mut h);
     h.command(Command::CancelOrders {
@@ -6897,6 +6870,12 @@ fn after_failure_cancel_prefix_is_reported_with_targets_and_stops_the_suffix() {
         200,
         r#"{"retCode":110007,"retMsg":"native refusal"}"#,
     );
+    let third = h.take("/v5/order/cancel");
+    h.reply(
+        third.id,
+        200,
+        r#"{"retCode":0,"result":{"orderId":"cancel-2"}}"#,
+    );
     let elements = applied_failure(&h, 151)
         .elements
         .as_ref()
@@ -6909,7 +6888,9 @@ fn after_failure_cancel_prefix_is_reported_with_targets_and_stops_the_suffix() {
     assert!(
         matches!(&elements[1].result, ElementResult::NotSent { error: Some(error) } if error.outcome == Some(safe_cex_engine::Outcome::Rejected))
     );
-    assert_eq!(elements[2].result, ElementResult::NotSent { error: None });
+    assert!(
+        matches!(&elements[2].result, ElementResult::Applied { target_order_id: Some(id), .. } if id == "cancel-2")
+    );
     h.advance(1_201.0);
     assert!(
         !h.requests
@@ -6919,7 +6900,7 @@ fn after_failure_cancel_prefix_is_reported_with_targets_and_stops_the_suffix() {
 }
 
 #[test]
-fn applied_amend_prefix_names_existing_parent_without_placing_an_order() {
+fn a_cancelled_attached_leg_is_named_by_its_own_id_without_placing_an_order() {
     let mut h = ready(Variant::Spot);
     seed_applied_cancel_orders(&mut h);
     h.command(Command::CancelOrders {
@@ -6930,17 +6911,24 @@ fn applied_amend_prefix_names_existing_parent_without_placing_an_order() {
             "cancel-1".into(),
         ],
     });
-    let first = h.take("/v5/order/amend");
+    // The leg goes after the entries, and its result keeps its own place (TEAL-1306).
+    let first = h.take("/v5/order/cancel");
     h.reply(
         first.id,
         200,
-        r#"{"retCode":0,"result":{"orderId":"parent"}}"#,
+        r#"{"retCode":110007,"retMsg":"native refusal"}"#,
     );
     let second = h.take("/v5/order/cancel");
     h.reply(
         second.id,
         200,
-        r#"{"retCode":110007,"retMsg":"native refusal"}"#,
+        r#"{"retCode":0,"result":{"orderId":"cancel-1"}}"#,
+    );
+    let third = h.take("/v5/order/amend");
+    h.reply(
+        third.id,
+        200,
+        r#"{"retCode":0,"result":{"orderId":"parent"}}"#,
     );
     let elements = applied_failure(&h, 152)
         .elements
@@ -6948,14 +6936,16 @@ fn applied_amend_prefix_names_existing_parent_without_placing_an_order() {
         .expect("amend outcomes");
     use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
     assert!(
-        matches!(&elements[0].result, ElementResult::Applied { effect: AppliedEffect::Amend, target_order_id: Some(id), .. } if id == "parent")
+        matches!(&elements[0].result, ElementResult::Applied { effect: AppliedEffect::Cancel, target_order_id: Some(id), .. } if id == "parent__stop_loss")
     );
     assert!(
         !elements
             .iter()
             .any(|row| matches!(row.result, ElementResult::Placed { .. }))
     );
-    assert_eq!(elements[2].result, ElementResult::NotSent { error: None });
+    assert!(
+        matches!(&elements[2].result, ElementResult::Applied { target_order_id: Some(id), .. } if id == "cancel-1")
+    );
     assert!(
         !h.requests
             .iter()
@@ -7006,7 +6996,7 @@ fn applied_trading_stop_prefix_survives_a_rejected_create_without_an_order_id() 
 }
 
 #[test]
-fn applied_cancel_batch_keeps_native_target_rows_and_stops_later_chunks() {
+fn a_failed_row_keeps_its_own_result_and_the_next_chunk_is_still_sent() {
     for code in [10001, 10016] {
         let mut h = ready(Variant::Demo);
         seed_applied_cancel_orders(&mut h);
@@ -7043,6 +7033,9 @@ fn applied_cancel_batch_keeps_native_target_rows_and_stops_later_chunks() {
             &serde_json::json!({"retCode":0,"result":{"list":rows},"retExtInfo":{"list":statuses}})
                 .to_string(),
         );
+        h.advance(1_201.0);
+        let next = h.take("/v5/order/cancel-batch");
+        h.reply(next.id, 200, r#"{"retCode":0,"result":{"list":[{"orderId":"batch-cancel-10"},{"orderId":"batch-cancel-11"}]},"retExtInfo":{"list":[{"code":0},{"code":0}]}}"#);
         assert!(
             applied_failure(&h, 155)
                 .partial
@@ -7074,7 +7067,6 @@ fn applied_cancel_batch_keeps_native_target_rows_and_stops_later_chunks() {
                 1 => assert!(
                     matches!(&row.result, ElementResult::Unknown { error } if error.outcome == Some(safe_cex_engine::Outcome::Unknown))
                 ),
-                10.. => assert_eq!(row.result, ElementResult::NotSent { error: None }),
                 _ => assert!(
                     matches!(&row.result, ElementResult::Applied { effect: AppliedEffect::Cancel, target_order_id: Some(id), .. } if id == &format!("batch-cancel-{index}"))
                 ),
@@ -8867,6 +8859,34 @@ fn a_released_cancel_that_never_left_the_host_is_not_sent() {
     assert!(partial.order_ids.is_empty(), "no order is claimed");
     assert_eq!((partial.total, partial.failed_index), (Some(1), Some(0)));
     assert!(!h.has_request("/v5/order/cancel"), "never sent again");
+}
+
+// TEAL-1194: Bybit already took the trigger; the limit, flag and source must survive.
+#[test]
+fn an_entry_with_a_trigger_keeps_its_limit_and_reduce_only() {
+    for (kind, native, price) in [
+        (OrderType::Limit, "Limit", true),
+        (OrderType::Market, "Market", false),
+    ] {
+        let mut h = ready(Variant::Demo);
+        let mut opts = order("BTCUSDT", 1.0);
+        opts.kind = kind;
+        opts.price = Some(60000.0);
+        opts.trigger_price = Some(70000.0);
+        opts.reduce_only = Some(true);
+        place(&mut h, 1, vec![opts]);
+        resolve_mode(&mut h, "BTCUSDT");
+        let create = h.take("/v5/order/create");
+        let sent = body(&create);
+        for field in [
+            &format!("\"orderType\":\"{native}\""),
+            "\"triggerPrice\":\"70000\"",
+            "\"reduceOnly\":true",
+        ] {
+            assert!(sent.contains(field), "{field}: {sent}");
+        }
+        assert_eq!(sent.contains("\"price\":\"60000\""), price, "{sent}");
+    }
 }
 
 /// TEAL-1262: a fill can take the row before Bybit's absent answer. The symbol kept from

@@ -35,14 +35,19 @@ fn kind_of(random: &mut Random) -> Kind {
     [Kind::Level, Kind::Close, Kind::Stop, Kind::Market][random.next(4) as usize]
 }
 
-async fn soak(seed: u64) {
+/// `shared`: the trader adds to the position partway through.
+async fn soak(seed: u64, shared: bool) {
     let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let grid = Grid::at(1_010.0);
     let mut start = grid.start_json(params());
     start["reanchor"] = json!(seed.is_multiple_of(2));
     grid.op("grid:start", start).unwrap();
     let mut mark = 1_010.0_f64;
-    for _ in 0..60 {
+    let theirs = if shared { 5.0 } else { 0.0 };
+    for turn in 0..60 {
+        if shared && turn == 20 {
+            grid.sim.trader_adds(theirs);
+        }
         match random.next(12) {
             0 => {
                 let kind = kind_of(&mut random);
@@ -86,7 +91,7 @@ async fn soak(seed: u64) {
             "seed {seed}: a close went past flat"
         );
         assert!(
-            grid.sim.peak.get() <= 5.0 + 1e-6,
+            grid.sim.peak.get() <= 5.0 + theirs + 1e-6,
             "seed {seed}: could have held {}",
             grid.sim.peak.get()
         );
@@ -101,7 +106,11 @@ async fn soak(seed: u64) {
     let writes = grid.sim.writes.borrow();
     assert_eq!(writes.len(), before, "seed {seed}: still sending");
 
-    let held = grid.sim.position.get();
+    let held = if shared {
+        grid.state()["inventory"].as_f64().unwrap()
+    } else {
+        grid.sim.position.get()
+    };
     let stops = grid.sim.open(Kind::Stop);
     let covered: f64 = stops
         .iter()
@@ -115,35 +124,54 @@ async fn soak(seed: u64) {
         "seed {seed}: holds {held} with {covered} stopped and said nothing: {}",
         grid.state()
     );
+    // Nor may it be left with more, which would close part of what the trader added.
+    let warned = grid.sim.told("it can also close part of what you added")
+        || grid.sim.told("We couldn’t confirm")
+        || grid.sim.told("covers your whole position");
+    assert!(
+        !shared || covered <= held + 1e-6 || warned,
+        "seed {seed}: holds {held} with {covered} stopped and said nothing: {}",
+        grid.state()
+    );
 }
 
 /// `GRID_SOAK_SEED` replays one seed.
-async fn soak_all(seeds: std::ops::Range<u64>) {
+async fn soak_all(seeds: std::ops::Range<u64>, shared: bool) {
     let only: Option<u64> = std::env::var("GRID_SOAK_SEED")
         .ok()
         .map(|seed| seed.parse().unwrap());
     for seed in seeds.filter(|seed| only.is_none_or(|only| only == *seed)) {
-        run(soak(seed)).await;
+        run(soak(seed, shared)).await;
     }
 }
 
-// Four tests, so they run at the same time.
+// Six tests, so they run at the same time.
 #[tokio::test(start_paused = true)]
 async fn random_markets_and_faults_keep_every_limit_1() {
-    soak_all(0..100).await;
+    soak_all(0..100, false).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn random_markets_and_faults_keep_every_limit_2() {
-    soak_all(100..200).await;
+    soak_all(100..200, false).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn random_markets_and_faults_keep_every_limit_3() {
-    soak_all(200..300).await;
+    soak_all(200..300, false).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn random_markets_and_faults_keep_every_limit_4() {
-    soak_all(300..400).await;
+    soak_all(300..400, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_position_the_trader_shares_keeps_every_limit_1() {
+    soak_all(400..500, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_position_the_trader_shares_keeps_every_limit_2() {
+    soak_all(500..600, true).await;
 }

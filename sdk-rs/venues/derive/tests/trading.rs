@@ -12,9 +12,12 @@ const ASSET: &str = "0xAf65752C4643E25C02F693f9D4FE19cF23a095E3";
 const MARKET: &str = r#"{"instrument_type":"perp","instrument_name":"ETH-PERP","is_active":true,"tick_size":"0.01","minimum_amount":"0.01","maximum_amount":"10000","amount_step":"0.001","maker_fee_rate":"0.0001","taker_fee_rate":"0.0003","base_fee":"0.01","base_currency":"ETH","quote_currency":"USDC","perp_details":{"srm_perp_margin_requirements":{"im_perp_req":"0.066","max_leverage":"15.15"}},"base_asset_address":"0xAf65752C4643E25C02F693f9D4FE19cF23a095E3","base_asset_sub_id":"0"}"#;
 
 fn signer() -> (Provider, Identities) {
+    signer_from("ab")
+}
+fn signer_from(byte: &str) -> (Provider, Identities) {
     let policy = serde_json::from_str(r#"{"primary":{"source":"scalarOnly","signingAlgorithm":"secp256k1Digest","secretEncoding":"hex","trimSigning":false}}"#).unwrap();
     let (provider, identities, _) = safe_cex_crypto::signer::LocalSigner::from_json_with_facts(
-        serde_json::json!({"primary":{"secret":format!("0x{}", "ab".repeat(32))}}).to_string(),
+        serde_json::json!({"primary":{"secret":format!("0x{}", byte.repeat(32))}}).to_string(),
         policy,
         false,
     )
@@ -30,13 +33,18 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        let mut h = Self::priced();
+        Self::seeded(Self::booted(WALLET))
+    }
+    fn seeded(h: Self) -> Self {
+        let mut h = Self::priced_from(h);
         h.subaccount();
         h
     }
     /// Markets and prices loaded, the account reads next.
     fn priced() -> Self {
-        let mut h = Self::booted(WALLET);
+        Self::priced_from(Self::booted(WALLET))
+    }
+    fn priced_from(mut h: Self) -> Self {
         h.reply(
             "/public/get_tickers",
             r#"{"result":{"tickers":{"ETH-PERP":{"t":1796221963877,"b":"2999","a":"3001","M":"3000","I":"3000","f":"0.0000125","minp":"2940.004","maxp":"3059.996","stats":{"p":"0.01"}}}}}"#,
@@ -55,7 +63,9 @@ impl Harness {
     }
     /// Markets loaded, the startup ticker read still in flight.
     fn booted(wallet: &str) -> Self {
-        let (provider, identities) = signer();
+        Self::booted_as(wallet, signer())
+    }
+    fn booted_as(wallet: &str, (provider, identities): (Provider, Identities)) -> Self {
         let mut e = safe_cex_engine::test_support::seeded_engine(Derive::new(Options {
             wallet: Some(wallet.into()),
             credentials: identities.primary.clone(),
@@ -166,6 +176,9 @@ impl Harness {
         })
     }
 }
+
+#[path = "trading/cancel_several.rs"]
+mod cancel_several;
 
 fn opts(value: serde_json::Value) -> PlaceOrderOpts {
     serde_json::from_value(value).unwrap()
@@ -923,6 +936,142 @@ fn a_replace_reply_is_read_by_its_new_order_id() {
     );
     assert_eq!(h.done(62), Some(r#"["o-9"]"#));
     assert!(h.e.store().order("o-7").is_none());
+}
+
+/// TEAL-1219: a long scaled order goes out one order at a time, inside the documented limit.
+#[test]
+fn a_long_scaled_order_stays_inside_the_order_limit() {
+    for legs in [100, 340] {
+        // Nonces are shared by key across this process, and this test runs minutes ahead.
+        let mut h = Harness::seeded(Harness::booted_as(WALLET, signer_from("cd")));
+        let orders = (0..legs)
+            .map(|_| {
+                opts(serde_json::json!({
+                    "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900.5,
+                }))
+            })
+            .collect();
+        let ladder = safe_cex_engine::test_support::ladder(&mut h.e, NOW, orders, |r, n| {
+            r.url
+                .ends_with("/private/order")
+                .then(|| PLACED.replace("o-7", &format!("o-{n}")))
+        });
+        assert_eq!(ladder.placed(), legs);
+        assert_eq!(ladder.sent.len(), legs);
+        assert!(ladder.most_in(5_000.) <= 5, "{}", ladder.most_in(5_000.));
+    }
+}
+
+/// Nonces are shared by key across this process, so each run signs with its own.
+fn long_ladder(
+    key: &str,
+    legs: usize,
+    commands: Vec<(usize, Command)>,
+    between: bool,
+) -> safe_cex_engine::test_support::Interrupted {
+    let mut h = Harness::seeded(Harness::booted_as(WALLET, signer_from(key)));
+    let order = opts(serde_json::json!({
+        "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900.5,
+    }));
+    let orders = vec![order; legs];
+    safe_cex_engine::test_support::interrupted(&mut h.e, NOW, orders, commands, between, |r, n| {
+        match r.url.rsplit('/').next().unwrap() {
+            "order" => Some(PLACED.replace("o-7", &format!("o-{n}"))),
+            "replace" => Some(PLACED.replace("o-7", "r-1")),
+            "cancel" => Some(PLACED.replace(r#""open""#, r#""cancelled""#)),
+            "cancel_by_instrument" => Some(r#"{"result":0}"#.into()),
+            _ => None,
+        }
+    })
+}
+use safe_cex_engine::test_support::LADDER;
+
+/// TEAL-1219: a cancel that covers a long scaled order ends it, and does not wait for it.
+#[test]
+fn a_cancel_ends_a_long_scaled_order_at_once() {
+    let by_id = Command::CancelOrders {
+        command: 2,
+        ids: vec!["o-3".into()],
+    };
+    let symbol = Command::CancelSymbolOrders {
+        command: 2,
+        symbol: "ETHUSDC".into(),
+    };
+    for (key, cancel, between) in [
+        ("a1", by_id.clone(), false),
+        ("a2", symbol.clone(), false),
+        ("a5", by_id, true),
+        ("a6", symbol, true),
+    ] {
+        let run = long_ladder(key, 100, vec![(20, cancel)], between);
+        assert_eq!(run.count("/private/order"), 20, "{:?}", run.ended);
+        run.follows_at_once(20, "/private/cancel");
+        let (placed, words) = run.stopped(LADDER);
+        assert_eq!(placed, 20);
+        assert!(
+            words.contains("weren’t sent because you cancelled the orders"),
+            "{words}"
+        );
+        let outcome = run.result(LADDER).as_ref().unwrap_err().outcome;
+        assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
+        run.succeeded(2);
+    }
+}
+
+/// TEAL-1219: closing positions never waits behind a long scaled order, which goes on after it.
+#[test]
+fn a_close_goes_ahead_of_a_long_scaled_order() {
+    for (key, between) in [("a8", false), ("a9", true)] {
+        let close = Command::PlaceOrders {
+            command: 2,
+            orders: vec![
+                opts(serde_json::json!({
+                    "symbol":"ETHUSDC","type":"market","side":"sell","amount":0.5,
+                }));
+                2
+            ],
+        };
+        let run = long_ladder(key, 100, vec![(20, close)], between);
+        run.close_goes_first(20, "\"order_type\":\"market\"");
+        run.succeeded(2);
+        run.succeeded(LADDER);
+    }
+}
+
+#[test]
+fn an_unrelated_amend_runs_between_two_legs() {
+    for (key, between) in [("a3", false), ("a7", true)] {
+        let amend = Command::AmendOrder {
+            command: 2,
+            id: "o-1".into(),
+            price: Some(2_901.),
+            amount: None,
+        };
+        let run = long_ladder(key, 100, vec![(20, amend)], between);
+        run.follows_at_once(20, "/private/replace");
+        run.succeeded(2);
+        assert_eq!(run.count("/private/order"), 100);
+        run.succeeded(LADDER);
+    }
+}
+
+#[test]
+fn a_placement_queued_past_its_deadline_is_never_sent() {
+    let second = Command::PlaceOrders {
+        command: 2,
+        orders: vec![
+            opts(serde_json::json!({
+                "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2800,
+            }));
+            2
+        ],
+    };
+    let run = long_ladder("a4", 100, vec![(1, second)], false);
+    assert!(run.result(LADDER).is_ok());
+    assert_eq!(run.count("/private/order"), 100);
+    let refused = run.result(2).as_ref().unwrap_err();
+    assert_eq!(refused.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(refused.message, "This wasn’t sent because time ran out.");
 }
 
 /// Every field of Derive's documented `Order`, as `private/get_trigger_orders` returns it. None

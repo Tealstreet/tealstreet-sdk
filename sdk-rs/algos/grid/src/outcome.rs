@@ -1,6 +1,8 @@
 //! What the grid does with each order answer. Unknown is never resent, and an answer that
 //! does not prove an order is gone never counts as proof.
 
+use serde::{Deserialize, Serialize};
+
 use crate::rounding::{Round, from_steps, steps};
 
 /// Reads of an order whose outcome is unknown, each after this delay: the chaser's
@@ -13,7 +15,7 @@ pub const CLOSE_RETRIES: u32 = 3;
 
 /// Why a grid paused or stopped: one closed list for the state frame, activity, audit and
 /// push.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StopReason {
     User,
     MaxLoss,
@@ -30,6 +32,8 @@ pub enum StopReason {
     OwnerMoved,
     NoClient48h,
     ProxyTokenExpired,
+    /// The saved copy a restore got can't be trusted, or the account no longer allows the grid.
+    RestoreRefused,
 }
 
 impl StopReason {
@@ -49,6 +53,7 @@ impl StopReason {
             Self::OwnerMoved => "ownerMoved",
             Self::NoClient48h => "noClient48h",
             Self::ProxyTokenExpired => "proxyTokenExpired",
+            Self::RestoreRefused => "restoreRefused",
         }
     }
 }

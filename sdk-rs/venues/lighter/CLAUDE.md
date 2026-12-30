@@ -1,7 +1,9 @@
 # Lighter agent notes
 
 Lighter placements complete only on venue proof (an `accountOrders` row or a
-failed `tx`), never on the `sendTx` ACK alone; plain limit amends are one native
+failed `tx`), never on the `sendTx` ACK alone. An executed `tx` can carry an error in
+`event_info.ae`: only `21738` on a stop and `21700` on an edit refuse at once, any other needs a later
+order read, because part of the order may have filled; plain limit amends are one native
 modify, completed only by its executed `tx`. A failed or unproven transaction
 resyncs the nonce. See `sdk-rs/venues/lighter/README.md` (AGT-45, AGT-77).
 The one `21104` fresh-nonce retry belongs to each transaction, not each command; only a
@@ -41,3 +43,9 @@ Each order of a group, entry included, is decided from its own row's status by i
 IOC entry that ends unfilled is refused (`leg_decision`): a refused leg settles the group but
 reports `order.rejected` under the client order index the placement returned, and `in-progress`
 proves nothing (TEAL-1184).
+
+A frame-fed engine has no stream, so a group is proven by the ordinary placement `Proof`
+(`accountOrders` by client index), never by ingested frames: those depend on the data source's
+release and drop a leg that ended first (TEAL-1278). A group refused at execution never gets rows:
+only its transaction says so, and only with a code or text in `event_info`; a bare `status` 0 stays
+Unknown, for every placement and modify. An engine with a stream never makes that read.

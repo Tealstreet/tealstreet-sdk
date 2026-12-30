@@ -356,6 +356,15 @@ pub struct StoreData {
     #[serde(rename = "activeTWAPs")]
     #[ts(type = "ActiveTWAP[]")]
     pub active_twaps: Vec<ActiveTWAP>,
+    /// Absent until the account has had a grid.
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[serde(rename = "activeGrids")]
+    #[ts(type = "ActiveGrid[]", optional)]
+    pub active_grids: Option<Value>,
     pub loaded: StoreDataLoaded,
     /// The only symbols `loaded.ordersStale` is true for, each with a working order the SDK can't
     /// read. Absent while the list is stale means the whole account (TEAL-992).
@@ -443,6 +452,7 @@ pub fn initial_store_data() -> StoreData {
         orders_risk: IndexMap::new(),
         active_chasers: vec![],
         active_twaps: vec![],
+        active_grids: None,
         loaded: StoreDataLoaded {
             balance: false,
             orders: false,
@@ -1219,6 +1229,13 @@ mod strict_codecs {
         active_chasers: Vec<ActiveChaser>,
         #[serde(rename = "activeTWAPs")]
         active_twaps: Vec<ActiveTWAP>,
+        #[serde(
+            default,
+            deserialize_with = "crate::deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[serde(rename = "activeGrids")]
+        active_grids: Option<Value>,
         loaded: StoreDataLoaded,
         #[serde(
             default,

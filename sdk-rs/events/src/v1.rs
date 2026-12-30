@@ -1885,6 +1885,59 @@ pub enum BoxFrame {
     Gap(LinkGap),
     /// A resident's start, a change of its running jobs, or its end (§7).
     Epoch(LinkEpoch),
+    /// Which accounts' stops this box places now (TEAL-1248), repeated every
+    /// `WRITERS_REPEAT_MS` and never acked. The hub tells the owner's pages, so
+    /// one that cannot see the server leaves those stops to it. An account the
+    /// box stops repeating lapses; one named with nothing covered ends at once.
+    /// The hub answers each writer that `asks` in `pages`.
+    Writers { writers: Vec<StopWriter> },
+}
+
+/// How often a box repeats every account in `writers`. The hub keeps one for 8 s.
+pub const WRITERS_REPEAT_MS: u64 = 2_000;
+/// Accounts one `writers` frame may name.
+pub const MAX_WRITERS: usize = 250;
+
+/// The kinds of stop a server places for an account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StopCover {
+    AutoStop,
+    /// The stop for the filled part of an entry that is still open.
+    FilledPart,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopWriter {
+    pub owner: String,
+    /// The opaque key the account's own pages use for it (`valid_lease_key`).
+    pub lease: String,
+    pub covers: Vec<StopCover>,
+    /// The server cannot place its stops now and keeps trying: tell it which
+    /// ones a page places, so it stops once one does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asks: bool,
+}
+
+/// What the page holding an account's lease says it places. `covers` is empty
+/// when no page holds it or the holder does not say.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopPage {
+    pub owner: String,
+    pub lease: String,
+    pub covers: Vec<StopCover>,
+    /// How long the page holds the lease unless it renews it.
+    pub expires_in_ms: u64,
+}
+
+/// The longest hold a `pages` entry may name.
+pub const MAX_PAGE_HOLD_MS: u64 = 60_000;
+
+/// Printable ASCII, 1 to 128 bytes.
+pub fn valid_lease_key(key: &str) -> bool {
+    (1..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// Jobs one `epoch` frame lists; `jobCount` stays the true count.
@@ -2080,6 +2133,10 @@ pub enum HubFrame {
         #[serde(rename = "stateFloorMs")]
         state_floor_ms: u64,
     },
+    /// The answer to every writer of a `writers` frame that `asks` (TEAL-1248).
+    Pages {
+        pages: Vec<StopPage>,
+    },
     /// Re-read the venue's fills for a window an abnormally ended epoch could
     /// not report (§10.4).
     Replay(LinkReplay),
@@ -2247,6 +2304,10 @@ impl std::fmt::Debug for BoxFrame {
             }
             Self::Gap(gap) => f.debug_tuple("Gap").field(gap).finish(),
             Self::Epoch(epoch) => f.debug_tuple("Epoch").field(epoch).finish(),
+            Self::Writers { writers } => f
+                .debug_struct("Writers")
+                .field("count", &writers.len())
+                .finish(),
         }
     }
 }
@@ -2287,6 +2348,10 @@ impl std::fmt::Debug for HubFrame {
             Self::Slow { state_floor_ms } => f
                 .debug_struct("Slow")
                 .field("state_floor_ms", state_floor_ms)
+                .finish(),
+            Self::Pages { pages } => f
+                .debug_struct("Pages")
+                .field("count", &pages.len())
                 .finish(),
             Self::Replay(replay) => f
                 .debug_struct("Replay")
@@ -2357,6 +2422,14 @@ impl BoxFrame {
                             && stream.owner_epoch.is_some(),
                     Invalid::Stream,
                 )
+            }
+            Self::Writers { writers } => {
+                check((1..=MAX_WRITERS).contains(&writers.len()), Invalid::Bounds)?;
+                for writer in writers {
+                    check(valid_owner(&writer.owner), Invalid::Owner)?;
+                    check(valid_lease_key(&writer.lease), Invalid::Account)?;
+                }
+                Ok(())
             }
             Self::Gap(gap) => {
                 check(hex(&gap.id, 64), Invalid::Id)?;
@@ -2448,6 +2521,15 @@ impl HubFrame {
             }
             Self::Slow { state_floor_ms } => {
                 check(*state_floor_ms <= MAX_STATE_CADENCE_MS, Invalid::Bounds)
+            }
+            Self::Pages { pages } => {
+                check((1..=MAX_WRITERS).contains(&pages.len()), Invalid::Bounds)?;
+                for page in pages {
+                    check(valid_owner(&page.owner), Invalid::Owner)?;
+                    check(valid_lease_key(&page.lease), Invalid::Account)?;
+                    check(page.expires_in_ms <= MAX_PAGE_HOLD_MS, Invalid::Bounds)?;
+                }
+                Ok(())
             }
             Self::Replay(replay) => {
                 check(valid_owner(&replay.owner), Invalid::Owner)?;

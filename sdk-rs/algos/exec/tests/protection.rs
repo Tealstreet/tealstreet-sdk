@@ -159,6 +159,84 @@ fn unsupported_infinity_and_malformed_trigger_refuse_before_call() {
         assert_eq!(result(&p)["success"], false);
     }
 }
+fn run_on_spot_venue(venue: &str, command: &str) -> Port {
+    let mut p = port();
+    p.store["venue"] = json!(venue);
+    for market in p.store["markets"].as_array_mut().unwrap() {
+        market["isSpot"] = json!(true);
+    }
+    p.store["tickers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"symbol":"ETHUSDT","last":3000,"mark":3000}));
+    Exec::default().handle(&req(command), &mut p);
+    p
+}
+// Copied as it stands, the example must be the order the trader asked for, on their market.
+#[test]
+fn a_spot_stop_sell_without_a_size_is_refused_with_the_traders_own_trigger() {
+    for (typed, example, symbol, kind) in [
+        (
+            "stop sell at 49000",
+            "stop sell $500 at 49000",
+            "BTCUSDT",
+            "stop_market",
+        ),
+        (
+            "stop 49000",
+            "stop sell $500 at 49000",
+            "BTCUSDT",
+            "stop_market",
+        ),
+        (
+            "stop sell at 1%",
+            "stop sell $500 at 1%",
+            "BTCUSDT",
+            "take_profit_market",
+        ),
+        (
+            "stop sell at 48900 trigger 49000",
+            "stop sell $500 at 48900 trigger 49000",
+            "BTCUSDT",
+            "stop_market",
+        ),
+        (
+            "stop sell at 2900 ETHUSDT",
+            "stop sell $500 at 2900 ETHUSDT",
+            "ETHUSDT",
+            "stop_market",
+        ),
+    ] {
+        for venue in ["bybitspot", "kucoinspot", "hyperliquidspot", "hyperliquid"] {
+            let p = run_on_spot_venue(venue, typed);
+            assert!(p.calls.is_empty(), "{venue}: {typed}");
+            assert_eq!(
+                result(&p)["error"],
+                format!(
+                    "stop: {symbol} is a spot market, so a stop sell needs a size, e.g. `{example}`; nothing was placed"
+                )
+            );
+            let p = run_on_spot_venue(venue, example);
+            let order = &p.calls[0].2[0];
+            assert_eq!(order["symbol"], symbol);
+            assert_eq!(order["side"], "sell");
+            assert_eq!(order["type"], kind, "{typed}");
+            assert_ne!(order["amount"], 0.);
+        }
+    }
+    let (_, p) = run("stop sell at 49000");
+    assert_eq!(p.calls[0].2[0]["amount"], 0.);
+}
+#[test]
+fn a_spot_stop_buy_without_a_size_and_break_even_send_nothing() {
+    for venue in ["bybitspot", "kucoinspot", "hyperliquidspot"] {
+        for command in ["stop buy at 51000", "be"] {
+            let p = run_on_spot_venue(venue, command);
+            assert!(p.calls.is_empty(), "{venue}: {command}");
+            assert_eq!(result(&p)["success"], false, "{venue}: {command}");
+        }
+    }
+}
 // How the move itself runs is in `breakeven.rs`.
 #[test]
 fn breakeven_makes_one_move_with_the_rounded_order_and_reports_its_result() {

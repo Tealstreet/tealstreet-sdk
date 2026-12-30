@@ -220,7 +220,7 @@ Reconnection is handled by `BaseWebSocket`:
 | `funding-rate`     | Funding rate and next funding time                                     | Per instrument (all markets) |
 | `candle<interval>` | OHLCV candlestick updates                                              | Per instrument (on demand)   |
 | `books`            | Full order book with incremental updates (snapshot + update actions)   | Per instrument (on demand)   |
-| `books5`           | Top-5 order book snapshots (used for mid-market price in candle chart) | Per instrument (on demand)   |
+| `books5`           | Top-5 order book snapshots (only the mid-market price in the candle chart) | Per instrument (on demand)   |
 
 Initial all-market ticker/funding subscriptions and incremental
 `markets:changed` additions are serialized into UTF-8-size-aware batches. Every
@@ -441,11 +441,9 @@ BloFin's public `Order.filled` remains base quantity. `Order.extra.filledInPlace
 
 ### Book snapshots
 
-`books5` replaces the price range covered by its top levels, preserving only
-levels deeper than that range. Replacing the first N array entries loses sorted
-price order and can duplicate a price after the top of book moves. The Rust
-engine uses the same merge and requires matching `prevSeqId` for full-book
-updates; a gap clears sequence state and requests a fresh snapshot.
+Only `books` writes the order book; it requires matching `prevSeqId`, and a gap
+clears sequence state and requests a fresh snapshot. Why `books5` and the last
+trade never touch it: `sdk-rs/venues/blofin/CLAUDE.md` (TEAL-1384).
 
 ### Order Book Amount Conversion
 

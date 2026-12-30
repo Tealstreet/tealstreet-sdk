@@ -7,7 +7,7 @@ import type { StoreOptions } from './StoreOptions';
 import type { StoreUpdateIds } from './StoreUpdateIds';
 import type { AccountReconnectDiagnostics } from '@tealstreet/http-over-websocket/src/connectionDiagnostics';
 import type { MessageHandlersStats } from '../exchanges/types';
-import type { ActiveChaser, ActiveTWAP, Balance, DisplayedPosition, Market, MessageHandlerStatsType, Order, OrderRiskProfile, Position, RequestOutcomeCounts, Ticker } from '../types';
+import type { ActiveChaser, ActiveGrid, ActiveTWAP, Balance, DisplayedPosition, Market, MessageHandlerStatsType, Order, OrderRiskProfile, Position, RequestOutcomeCounts, Ticker } from '../types';
 export type StoreData = {
     readonly latency: number | null;
     readonly balance: Balance;
@@ -38,6 +38,10 @@ export type StoreData = {
     readonly ordersRisk: Record<string, OrderRiskProfile[]>;
     readonly activeChasers: ActiveChaser[];
     readonly activeTWAPs: ActiveTWAP[];
+    /**
+     * Absent until the account has had a grid.
+     */
+    readonly activeGrids?: ActiveGrid[];
     readonly loaded: StoreDataLoaded;
     /**
      * The only symbols `loaded.ordersStale` is true for, each with a working order the SDK can't

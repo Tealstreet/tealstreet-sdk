@@ -388,6 +388,8 @@ pub struct OpenOrder<'a> {
 pub struct OpenAlgoOrder<'a> {
     pub algo_id: Id,
     #[serde(borrow, default)]
+    pub client_algo_id: Option<Str<'a>>,
+    #[serde(borrow, default)]
     pub position_side: Option<Str<'a>>,
     #[serde(borrow)]
     pub symbol: Str<'a>,

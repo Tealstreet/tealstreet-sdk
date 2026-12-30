@@ -1731,3 +1731,22 @@ fn an_order_placed_after_the_read_went_out_is_covered_only_by_the_next_read() {
     h.reply("/openOrders", ORDER);
     assert!(covered(&mut h));
 }
+
+/// TEAL-1296: a position message the SDK cannot decode is an update it lost.
+#[test]
+fn an_account_update_has_the_list_read_again_even_when_it_cannot_be_decoded() {
+    for event in [
+        r#"{"e":"ACCOUNT_UPDATE"}"#,
+        r#"{"e":"ACCOUNT_UPDATE","status":1}"#,
+    ] {
+        let mut h = Harness::new();
+        h.seed();
+        assert!(h.e.store().positions_complete());
+        h.ws(event);
+        assert!(!h.e.store().positions_complete(), "{event}");
+        h.fire_at(h.now + 350.0);
+        h.reply("/account", POSITION);
+        assert_eq!(h.e.store().positions().len(), 1);
+        assert!(h.e.store().positions_complete(), "{event}");
+    }
+}

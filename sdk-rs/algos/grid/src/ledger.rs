@@ -29,6 +29,13 @@ impl Ledger {
         }
     }
 
+    /// As it was saved. The sign and contract size come from the grid.
+    pub(crate) fn restored(mut self, size: f64, average: f64, realised: f64, fees: f64) -> Self {
+        (self.size, self.average) = (size, average);
+        (self.realised, self.fees) = (realised, fees);
+        self
+    }
+
     pub(crate) fn open(&mut self, price: f64, amount: f64, fee_rate: f64) {
         let size = self.size + amount;
         self.average = (self.average * self.size + price * amount) / size;

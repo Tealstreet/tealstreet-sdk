@@ -1,6 +1,7 @@
 //! Hyperliquid perpetuals: typed, deterministic state machines without I/O.
 mod account;
 mod candle_read;
+mod exchange_cancel;
 mod history;
 pub mod sign;
 mod socket_codec;
@@ -1434,8 +1435,30 @@ pub(crate) const BUILDER_HOLD: safe_cex_engine::setting_holds::SettingKey =
 
 impl Venue for Hyperliquid {
     /// Every command write is a managed request its command owns (TEAL-872).
+    fn added_fee_rate(&self) -> f64 {
+        if self.options.skip_builder_fee {
+            return 0.0;
+        }
+        // In tenths of a basis point.
+        f64::from(self.builder().f) / 100_000.0
+    }
     fn fences_command_writes() -> bool {
         true
+    }
+
+    fn splits_cancels() -> bool {
+        true
+    }
+    /// One signed action cancels any number of orders and answers for each.
+    fn cancel_group(
+        &self,
+        _order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        safe_cex_engine::cancel_split::CancelGroup {
+            key: 1,
+            max: usize::MAX,
+            one_symbol: false,
+        }
     }
 
     /// Hyperliquid's flat minimum order value; metadata does not publish it.
@@ -1552,6 +1575,9 @@ impl Venue for Hyperliquid {
                 // reduceOnlyCanceled (gitbook api/info-endpoint, TEAL-486). Spot has no positions.
                 enforces_reduce_only: true,
                 reduce_only_market: true,
+                // Live 2026-12-27 (TEAL-1267): the mark crossed the trigger of a part-filled
+                // entry's stop and it did not fire; cancelling that entry cancelled it.
+                attached_stop_starts_when_whole: true,
                 referrer: true,
                 ..safe_cex_engine::Capabilities::BASE
             }
@@ -1777,7 +1803,7 @@ impl Venue for Hyperliquid {
         }
         self.account.builder_approved = source;
         // A source confirming the approval answers an amend waiting on its own read.
-        if source == Some(true) && self.trading.builder_wait.is_some() {
+        if source == Some(true) && self.trading.builder_waits() {
             self.builder_result(cx);
         }
     }
@@ -2328,6 +2354,7 @@ impl Venue for Hyperliquid {
     }
     fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
         self.settle_retired_setting(cx);
+        self.resume_after_retirement(cx);
         self.referrer_sealed(cx);
         self.resume_candle_reads(cx);
     }

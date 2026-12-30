@@ -160,6 +160,9 @@ pub fn parse(frame: &[u8]) -> Result<Frame<'_>, IngestError> {
 pub struct IngestState {
     /// STATUS can certify only a position table decoded since the last refusal.
     pub(crate) positions_decoded: bool,
+    /// When the frame being applied was written, on this host's clock; `None` until the
+    /// source's clock offset is known.
+    pub(crate) frame_written_at: Option<f64>,
     /// The source's market symbols, by its market index.
     pub source_markets: Vec<String>,
     /// The source's native market ids, by its market index.
@@ -314,6 +317,9 @@ pub fn apply(
                             }
                         }
                     }
+                }
+                section::TICKER_REFERENCES => {
+                    ticker_references(store, state.frame_written_at, frame, section)?
                 }
                 section::ORDERS => {
                     orders(store, state, frame, section)?;
@@ -636,6 +642,35 @@ fn tickers(
     Ok(())
 }
 
+/// `TICKER_REFERENCES`: every row is checked before any price is dated.
+fn ticker_references(
+    store: &mut Store,
+    written_at: Option<f64>,
+    frame: &Frame<'_>,
+    section: &Section<'_>,
+) -> Result<(), IngestError> {
+    if section.revision != 0 || !section.payload.len().is_multiple_of(32) {
+        return Err(IngestError("invalid ticker reference section"));
+    }
+    // The ages count from the write, so time spent on the way here makes a price older too.
+    let written_at = written_at.map_or(store.clock(), |at| at.min(store.clock()));
+    for apply in [false, true] {
+        let mut cursor = Cursor::new(section.payload);
+        while cursor.at < section.payload.len() {
+            let symbol = frame.strings.required(cursor.u32()?)?;
+            cursor.u32()?;
+            let ages = [cursor.f64()?, cursor.f64()?, cursor.f64()?];
+            if ages.iter().any(|age| age.is_infinite() || *age < 0.0) {
+                return Err(IngestError("invalid ticker reference age"));
+            }
+            if apply {
+                store.see_references_again(symbol, ages.map(|age| written_at - age));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `TICKER_DELTAS`: per changed ticker, its source row, a field mask and the
 /// masked values in field order.
 fn ticker_deltas(
@@ -799,6 +834,7 @@ fn orders(
             native_algo: tp_sl & word::NATIVE_ALGO != 0,
             stop_loss_absent: tp_sl & word::STOP_LOSS_ABSENT != 0,
             position_side: word::position_side(tp_sl),
+            taken: tp_sl & word::TAKEN != 0,
         };
         orders.push(Order {
             id: strings.required(id)?.to_owned(),
@@ -2056,6 +2092,198 @@ pub(crate) mod tests {
         assert_eq!(store.tickers(), rows.as_slice());
     }
 
+    fn stop(id: &str) -> crate::model::Order {
+        use crate::model::{Order, OrderSide, OrderStatus, OrderType};
+        Order {
+            id: id.into(),
+            parent_id: None,
+            status: OrderStatus::Open,
+            symbol: "BTCUSDT".into(),
+            kind: OrderType::StopLoss,
+            side: OrderSide::Sell,
+            price: 90.,
+            amount: 1.,
+            filled: 0.,
+            remaining: 1.,
+            reduce_only: true,
+            close: None,
+            client_order_id: None,
+            time_in_force: None,
+            last_update: 0.,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        }
+    }
+
+    /// A data source and a consumer that hold BTCUSDT and ETHUSDT, seeded at 1 000 ms. The
+    /// source has an order on BTCUSDT only.
+    fn priced_pair() -> (Store, IngestState, Store) {
+        let (mut source, mut state, mut store) =
+            (Store::default(), IngestState::default(), Store::default());
+        source.set_clock(1_000.);
+        store.set_clock(1_000.);
+        source.set_markets(vec![market("BTCUSDT"), market("ETHUSDT")]);
+        source.set_tickers(vec![
+            ticker("BTCUSDT", 100., None),
+            ticker("ETHUSDT", 10., None),
+        ]);
+        source.set_orders(vec![stop("stop")]);
+        ingest(&mut source, &mut state, &mut store, true);
+        (source, state, store)
+    }
+
+    /// The source's next frame at `now`, ingested there, and the sections it carried.
+    fn flush(source: &mut Store, state: &mut IngestState, store: &mut Store, now: f64) -> Vec<u16> {
+        source.set_clock(now);
+        store.set_clock(now);
+        let pending = source.take_pending();
+        let mut writer = FrameWriter::new(Vec::new(), now);
+        source.write(&pending, &mut writer);
+        let frame = writer.finish();
+        let frame = parse(&frame).unwrap();
+        apply(store, state, &frame, false).unwrap();
+        frame.sections.iter().map(|section| section.kind).collect()
+    }
+
+    fn mark_at(store: &Store, symbol: &str, now: f64) -> Option<f64> {
+        let mark = crate::model::StopTriggerType::MarkPrice;
+        crate::protective_amend::fresh_reference(store, symbol, mark, now)
+    }
+
+    const LAST_MARK_INDEX: u16 = (1 << 2) | (1 << 3) | (1 << 4);
+
+    #[test]
+    fn an_unchanged_price_the_venue_keeps_sending_stays_fresh_for_the_consumer() {
+        let (mut source, mut state, mut store) = priced_pair();
+        for now in [4_000., 7_000., 10_000.] {
+            source.set_clock(now);
+            for symbol in ["BTCUSDT", "ETHUSDT"] {
+                source.observe_ticker_fields(symbol, LAST_MARK_INDEX);
+            }
+            let sections = flush(&mut source, &mut state, &mut store, now);
+            assert_eq!(sections, [section::TICKER_REFERENCES], "nothing else moves");
+            assert_eq!(mark_at(&store, "BTCUSDT", now + 2_900.), Some(100.5));
+        }
+        assert!(
+            mark_at(&store, "ETHUSDT", 10_000.).is_none(),
+            "no order or position asks for it"
+        );
+    }
+
+    #[test]
+    fn a_stopped_stream_turns_stale_whatever_else_the_source_sends() {
+        let (mut source, mut state, mut store) = priced_pair();
+        source.set_clock(4_000.);
+        source.observe_ticker_fields("BTCUSDT", LAST_MARK_INDEX);
+        flush(&mut source, &mut state, &mut store, 4_000.);
+        // The stream is dead from here; the account keeps sending frames.
+        for now in [4_000., 5_500., 8_900.] {
+            source.set_orders(vec![stop(&now.to_string())]);
+            flush(&mut source, &mut state, &mut store, now);
+        }
+        assert_eq!(mark_at(&store, "BTCUSDT", 9_000.), Some(100.5));
+        assert!(mark_at(&store, "BTCUSDT", 9_001.).is_none());
+    }
+
+    #[test]
+    fn a_late_frame_says_how_old_its_price_is() {
+        let (mut source, mut state, mut store) = priced_pair();
+        source.set_clock(4_000.);
+        source.observe_ticker_fields("BTCUSDT", LAST_MARK_INDEX);
+        flush(&mut source, &mut state, &mut store, 8_000.);
+        assert_eq!(mark_at(&store, "BTCUSDT", 9_000.), Some(100.5));
+        assert!(mark_at(&store, "BTCUSDT", 9_001.).is_none());
+    }
+
+    #[test]
+    fn a_frame_delayed_on_the_way_does_not_make_its_price_look_newer() {
+        // The receiver's clock is ahead of the stamp by the 3 s the frame was under way.
+        for (written_at, stale_after) in [
+            (Some(4_000.), 9_000.),
+            (Some(8_000.), 12_000.),
+            (None, 12_000.),
+        ] {
+            let (mut source, mut state, mut store) = priced_pair();
+            source.set_clock(4_000.);
+            source.observe_ticker_fields("BTCUSDT", LAST_MARK_INDEX);
+            state.frame_written_at = written_at;
+            let pending = source.take_pending();
+            let mut writer = FrameWriter::new(Vec::new(), 4_000.);
+            source.write(&pending, &mut writer);
+            let frame = writer.finish();
+            store.set_clock(7_000.);
+            apply(&mut store, &mut state, &parse(&frame).unwrap(), false).unwrap();
+            assert_eq!(mark_at(&store, "BTCUSDT", stale_after), Some(100.5));
+            assert!(mark_at(&store, "BTCUSDT", stale_after + 1.).is_none());
+        }
+    }
+
+    #[test]
+    fn unchanged_prices_add_at_most_one_frame_a_second_and_never_repeat_a_change() {
+        let (mut source, mut state, mut store) = priced_pair();
+        let sections = flush(&mut source, &mut state, &mut store, 3_000.);
+        assert!(
+            sections.is_empty(),
+            "the consumer already has the seed's prices"
+        );
+        let mut frames = 0;
+        for tick in 0..100 {
+            let now = 4_000. + f64::from(tick) * 100.;
+            source.set_clock(now);
+            source.observe_ticker_fields("BTCUSDT", LAST_MARK_INDEX);
+            frames += flush(&mut source, &mut state, &mut store, now).len();
+            assert_eq!(mark_at(&store, "BTCUSDT", now), Some(100.5));
+        }
+        assert_eq!(frames, 10, "ten seconds of a price sent ten times a second");
+        source.set_clock(20_000.);
+        source.update_ticker("BTCUSDT", |t| {
+            t.last = 101.;
+            t.mark = 101.5;
+            t.index = 100.5;
+        });
+        assert_eq!(
+            flush(&mut source, &mut state, &mut store, 20_000.),
+            [section::TICKER_DELTAS],
+            "a change already dates its price"
+        );
+        assert_eq!(mark_at(&store, "BTCUSDT", 20_000.), Some(101.5));
+        assert!(flush(&mut source, &mut state, &mut store, 22_000.).is_empty());
+    }
+
+    #[test]
+    fn a_repeated_price_outlives_a_replaced_ticker_table() {
+        let (mut source, mut state, mut store) = priced_pair();
+        source.set_clock(4_000.);
+        source.observe_ticker_fields("BTCUSDT", LAST_MARK_INDEX);
+        let mut rows = source.tickers().to_vec();
+        rows.reverse();
+        source.set_tickers(rows);
+        flush(&mut source, &mut state, &mut store, 4_000.);
+        assert_eq!(mark_at(&store, "BTCUSDT", 9_000.), Some(100.5));
+    }
+
+    #[test]
+    fn a_malformed_reference_age_refuses_the_frame_and_dates_nothing() {
+        let (_, mut state, mut store) = priced_pair();
+        store.set_clock(9_000.);
+        for age in [f64::INFINITY, -1.] {
+            let mut writer = FrameWriter::new(Vec::new(), 9_000.);
+            writer.begin(section::TICKER_REFERENCES);
+            for ages in [[0.; 3], [0., age, 0.]] {
+                let symbol = writer.string("BTCUSDT");
+                writer.u32(symbol);
+                writer.u32(0);
+                writer.f64s(ages);
+            }
+            writer.end();
+            let frame = writer.finish();
+            assert!(apply(&mut store, &mut state, &parse(&frame).unwrap(), false).is_err());
+            assert!(mark_at(&store, "BTCUSDT", 9_000.).is_none());
+        }
+    }
+
     #[test]
     fn ticker_deltas_apply_only_the_masked_fields_by_source_row() {
         let mut source = Store::default();
@@ -2846,6 +3074,36 @@ pub(crate) mod tests {
         let flag = |id: &str| store.order(id).unwrap().extra.as_ref().unwrap().native_algo;
         assert!(flag("algo"));
         assert!(!flag("legacy"));
+    }
+
+    /// Bit 22 says the venue has taken the order. An older producer's word never says it, and
+    /// an older reader's masks do not see it.
+    #[test]
+    fn a_taken_order_round_trips_and_an_older_word_does_not_claim_it() {
+        use crate::model::{OrderExtra, PositionSide, order_trigger_word as word};
+        let extra = |taken| OrderExtra {
+            native_algo: true,
+            position_side: Some(PositionSide::Short),
+            taken,
+            ..OrderExtra::default()
+        };
+        let (older, newer) = (word::encode(&extra(false)), word::encode(&extra(true)));
+        assert_eq!(older >> 22, 0);
+        assert_eq!(newer, older | (1 << 22));
+        assert_eq!(word::position_side(newer), Some(PositionSide::Short));
+        let row = |id: &str, taken| {
+            let mut order = crate::model::CancelOrderRef {
+                id: id.into(),
+                symbol: "BTCUSDT".into(),
+            }
+            .limit_stand_in();
+            order.extra = Some(extra(taken));
+            order
+        };
+        let mut source = Store::default();
+        source.set_orders(vec![row("taken", true), row("undecided", false)]);
+        let (store, _) = round_trip(&source);
+        assert_eq!(store.orders(), source.orders());
     }
 
     #[test]

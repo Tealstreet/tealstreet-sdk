@@ -49,12 +49,15 @@ Stop and trigger replacements keep the complete native parameters, including the
 original quantity and closing/guaranteed-stop flags. A reduce-only LIMIT keeps
 `positionId`, `priceProtect` and `stopGuaranteed` from a matching native snapshot;
 a flag it cannot carry refuses the edit before cancellation, as does any other
-native flag that cannot be preserved.
+native flag that cannot be preserved. An enabled `priceProtect` or `stopGuaranteed`
+goes out as a string, never a JSON boolean, and a disabled one is left out.
 
-Nothing is ever placed automatically after a failure. A refused cancel leaves the
-original open. After a proven cancellation, a definitive replacement refusal
-reports typed Unprotected with a visible re-place warning; an unclear replacement
-is Unknown with Open Orders wording. Neither resends nor puts the original back.
+A refused cancel leaves the original open. After a proven cancellation, a definitive
+refusal of a moved stop or take profit puts the original back once (EK1): accepted is
+typed Restored, refused is Unprotected with a visible re-place warning, and an unclear
+put-back is Unknown and never resent. A replacement that never left puts it back once too,
+unless the original changed or filled or its TP/SL is in doubt. A closing LIMIT, a split replacement and an
+unclear replacement put nothing back. No leg is ever resent.
 
 HTTP 429 and native 100410 on guarded legs are Unknown, even with a refusal-shaped
 body. An Unknown leg never resends and never claims protection. Unrelated gateway

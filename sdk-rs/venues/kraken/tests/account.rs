@@ -2134,3 +2134,108 @@ fn malformed_position_notification_fences_an_older_empty_census() {
     );
     assert!(!e.store().positions_complete());
 }
+
+/// The re-read timer a lost position update arms.
+fn reread(e: &mut Engine<Kraken>, due: f64) -> TimerId {
+    let timer = e.drain_actions().find_map(|action| match action {
+        Action::SetTimer { timer, at_ms } if at_ms == due => Some(timer),
+        _ => None,
+    });
+    timer.expect("read again")
+}
+fn positions_read(e: &mut Engine<Kraken>) -> Option<safe_cex_engine::HttpRequest> {
+    let reads = requests(e).into_iter();
+    reads.into_iter().find(|r| r.url.contains("openpositions"))
+}
+const FLAT: &str = r#"{"result":"success","openPositions":[]}"#;
+const LOST: &str = r#"{"feed":"open_positions","reason":1,"positions":[]}"#;
+fn answer_flat(e: &mut Engine<Kraken>, request: &safe_cex_engine::HttpRequest, at: f64) {
+    let response = safe_cex_engine::Response {
+        status: 200,
+        headers: "",
+        body: FLAT,
+    };
+    let request = request.id;
+    e.handle(at, Event::HttpResponse { request, response });
+}
+
+/// TEAL-1296: a position message the SDK cannot read whole is an update it lost.
+#[test]
+fn a_position_push_that_cannot_be_read_has_the_list_read_again() {
+    for lost in [
+        r#"{"feed":"open_positions","reason":1,"positions":[]}"#,
+        r#"{"feed":"open_positions","positions":{}}"#,
+        r#"{"feed":"open_positions","positions":[{"instrument":"PF_XBTUSD"}]}"#,
+        r#"{"feed":"open_positions"}"#,
+    ] {
+        let (mut e, socket) = ready();
+        message(&mut e, socket, NOW, POSITION);
+        assert!(e.store().positions_complete());
+        let _ = requests(&mut e);
+        message(&mut e, socket, NOW, lost);
+        assert!(!e.store().positions_complete(), "{lost}");
+        let timer = reread(&mut e, NOW + 1_000.0);
+        e.handle(NOW + 1_000.0, Event::TimerFired { timer });
+        let read = positions_read(&mut e).expect(lost);
+        reply(&mut e, &read, 200, FLAT);
+        assert!(e.store().positions().is_empty() && e.store().positions_complete());
+    }
+}
+
+/// TEAL-1296: the read already out cannot answer for the lost update, so another follows it.
+#[test]
+fn a_position_update_lost_while_a_read_is_out_is_read_after_it() {
+    let (mut e, socket) = ready();
+    message(&mut e, socket, NOW, POSITION);
+    let reads = poll(&mut e, socket);
+    let older = reads.iter().find(|r| r.url.contains("openpositions"));
+    message(&mut e, socket, NOW + 1_001.0, LOST);
+    let timer = reread(&mut e, NOW + 2_001.0);
+    e.handle(NOW + 2_001.0, Event::TimerFired { timer });
+    assert!(positions_read(&mut e).is_none(), "one read at a time");
+    answer_flat(&mut e, older.unwrap(), NOW + 2_100.0);
+    assert!(!e.store().positions_complete() && e.store().positions().len() == 1);
+    let timer = reread(&mut e, NOW + 3_100.0);
+    e.handle(NOW + 3_100.0, Event::TimerFired { timer });
+    let read = positions_read(&mut e).expect("a read sent after the update");
+    answer_flat(&mut e, &read, NOW + 3_200.0);
+    assert!(e.store().positions().is_empty() && e.store().positions_complete());
+}
+
+/// TEAL-1296: accounts share an address and its rate limit, so pushes that keep failing are read
+/// after ever longer, up to the regular 5 s, until one can be read.
+#[test]
+fn position_pushes_that_keep_failing_are_read_after_ever_longer() {
+    let (mut e, socket) = ready();
+    message(&mut e, socket, NOW, POSITION);
+    let mut now = NOW;
+    for delays in [
+        &[1_000.0, 2_000.0, 4_000.0, 5_000.0, 5_000.0][..],
+        &[1_000.0, 2_000.0],
+    ] {
+        for delay in delays {
+            let _ = requests(&mut e);
+            message(&mut e, socket, now, LOST);
+            message(&mut e, socket, now, LOST);
+            now += delay;
+            let timer = reread(&mut e, now);
+            e.handle(now, Event::TimerFired { timer });
+            for read in requests(&mut e) {
+                let body = if read.url.contains("openpositions") {
+                    FLAT
+                } else {
+                    r#"{"result":"success","openOrders":[],"leveragePreferences":[],"accounts":{}}"#
+                };
+                let response = safe_cex_engine::Response {
+                    status: 200,
+                    headers: "",
+                    body,
+                };
+                let request = read.id;
+                e.handle(now, Event::HttpResponse { request, response });
+            }
+            assert!(e.store().positions_complete());
+        }
+        message(&mut e, socket, now, POSITION);
+    }
+}

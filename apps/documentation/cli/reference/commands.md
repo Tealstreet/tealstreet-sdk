@@ -92,6 +92,16 @@ where they are parsed. Conflicting side selectors such as
 conflicting modifiers and numeric operands with trailing text are refused. `po` requires `at PRICE` or `best`; it cannot be
 applied to a market order.
 
+On OKX an attached stop or target on the wrong side of the price is refused and
+nothing is sent, as long as the CLI has a price from the last five seconds to
+check it against. Without one, the entry can go in and OKX then refuses its stop
+or target. When an entry goes in but its stop or target is refused, on any exchange
+that places them separately, the error says what is open without a stop and
+names the order ID. Do not send the order again. If the position is open, add the
+stop with `stop PRICE`. If the entry is still waiting to fill, `stop` has no
+position to protect: cancel it with `cancel ORDER_ID` and place it again with a
+valid stop.
+
 Use `stop PRICE` for an attached stop loss and `tp PRICE` for an attached
 take-profit on `buy`/`sell` (market, limit, or `best`). Relative prices use the
 current ticker, just like `at`. `sl=PRICE` and `tp=PRICE` are not supported:
@@ -136,9 +146,12 @@ command says so: on a long, `stop 1%` prints `Placing a take profit order, not a
 | `stop at 18500`                  | Same, with the optional `at`                 |
 | `stop $entry -1%`                | 1% below entry                               |
 | `stop buy at +100`               | Explicit side (when hedge-mode is ambiguous) |
-| `stop $500 at 1%`                | Partial-size stop                            |
+| `stop $500 at 18500`             | Partial-size stop                            |
 | `stop at 3000 ETHUSDT`           | Symbol override                              |
 | `stop at 18400 trigger 18500`    | **Limit** stop — trigger ≠ limit price       |
+
+On a spot market a `stop sell` needs a size (`stop sell $500 at 18500`), because
+there is no position for it to cover. Without one it is refused.
 
 Bare negative offsets such as `stop -1%` are
 [refused for now](./sizing-and-prices.md#negative-offsets).
@@ -146,6 +159,11 @@ Bare negative offsets such as `stop -1%` are
 A limit stop with no size covers the position's size when you place it and does
 not grow with the position. OKX, Phemex and Bitget hold limit stops; on other
 exchanges the command is refused and nothing is placed.
+
+On a spot market `stop buy` closes nothing, so it is an ordinary buy that waits
+for its trigger, not a reduce-only one: it needs a size (`stop buy $500 at 1%`)
+and follows the same [fatfinger](./safety.md#fatfinger) and
+[budget](./safety.md#budget) limits as `buy`. Without a size it is refused. `stop sell` works as it does elsewhere.
 
 Source: `StopCommand.ts`.
 
@@ -297,6 +315,10 @@ connection. It closes what is listed first (a partial close checks
 first, and isn't sent if your position can't be read while the list is out of date), asks the exchange again where it can, and closes what that shows too. If the list
 can't be confirmed, `close` says a position may still be open and exits 1, even when it closed
 others.
+
+On exchanges with no reduce-only close, such as Coinbase US futures, every `close` and `nuke`
+checks the position first while the list is out of date. If it can't be read, or is now on the
+other side, `close` isn't sent and says why.
 
 Plain `close` closes both legs in hedge mode.
 
@@ -659,8 +681,11 @@ A bare ticker is resolved for you — `sym btc` focuses `BTCUSDT`; see
 [Symbols](#symbols) for every form it reads. A written quote picks that
 market when the account lists it, so `sym btcusdc` focuses the USDC one. A
 symbol that names no market is rejected here rather than accepted and failing
-on your next order. Until the account's markets have loaded there is nothing to
-check against, so the text is focused as typed, in capitals.
+on your next order. If you type it while the account is still connecting, the
+CLI looks it up once the account's markets have loaded. If none fits, it says so
+and goes back to the symbol you had. A command or script you typed before that
+message is not run on the old symbol: it fails, nothing is sent for it, and the
+rest of its line stops. Commands you type afterwards run on the symbol shown.
 
 Source: `SymbolCommand.ts`.
 
@@ -1015,7 +1040,10 @@ spike add <symbol> move <300|1.5%> in <30s|5m> [up|down] [once|every <5m>]
 
 Sizes are in coins. Each action is sent as a market order; add `limit` for a
 limit at the trigger price (`limit 30s` cancels what is left after 30 seconds),
-or `chase` to chase the price, which cannot open a position.
+or `chase` to chase the price, which cannot open a position. An exchange that
+cannot confirm order fills allows one action per rule. A rule saved earlier with
+more does not run there, and `spike list` says so: keep one action, or make a
+separate rule for each.
 
 ```bash
 spike add BTC move 1% in 30s down name dip do close 50%

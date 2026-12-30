@@ -114,10 +114,9 @@ impl Hyperliquid {
         let side = if order_side == OrderSide::Buy { 1 } else { 0 };
         let acquired = self
             .trading
-            .active
-            .as_ref()
-            .and_then(|job| job.amend_quote.as_ref())
-            .filter(|quote| quote.symbol == symbol);
+            .under_way()
+            .filter_map(|job| job.amend_quote.as_ref())
+            .find(|quote| quote.symbol == symbol);
         let Some(ladder) = self.books.get(symbol) else {
             let quote = acquired.ok_or(QUOTE_UNAVAILABLE)?;
             return check_quote(
@@ -312,6 +311,7 @@ impl Hyperliquid {
                 crate::account::Placement {
                     order: order.clone(),
                     at: cx.now,
+                    with_legs: record.with_legs,
                 },
             );
         }

@@ -7,7 +7,9 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
+import time
 
 
 FETCH = ['fetch', '--no-tags', '--no-recurse-submodules', '--no-auto-gc', '--filter=blob:none']
@@ -15,6 +17,47 @@ FETCH = ['fetch', '--no-tags', '--no-recurse-submodules', '--no-auto-gc', '--fil
 
 def git(*args):
     return subprocess.check_output(['git', *args], text=True).strip()
+
+
+def running(session):
+    found = []
+    for line in subprocess.check_output(['ps', '-axo', 'pid=,stat='], text=True).splitlines():
+        pid, state = line.split()[:2]
+        try:
+            if not state.startswith('Z') and os.getsid(int(pid)) == session:
+                found.append(int(pid))
+        except OSError:
+            pass  # it has ended since, or is not ours to ask about
+    return found
+
+
+def end_session(session):
+    deadline = time.monotonic() + 30
+    while pids := running(session):
+        if time.monotonic() > deadline:
+            raise RuntimeError('The failed fetch is still running, so its lock files stay')
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.1)
+
+
+def fetch(*args, options=(), names=None):
+    command = ['git', *options, *FETCH, *args]
+    # `timeout` gives Git a process group of its own, but not a session, so the session finds all of it.
+    process = subprocess.Popen(command, text=True, start_new_session=True,
+                               stdin=None if names is None else subprocess.PIPE)
+    process.communicate(names)
+    if process.returncode == 0:
+        return
+    # A fetch that was cut off can leave processes and locks behind, and either would fail the next try.
+    end_session(process.pid)
+    for lock in Path(git('rev-parse', '--git-common-dir')).rglob('*.lock'):
+        print(f'Removing {lock}, left by the failed fetch', flush=True)
+        lock.unlink(missing_ok=True)
+    raise subprocess.CalledProcessError(process.returncode, command)
 
 
 def missing_objects(commits):
@@ -54,8 +97,7 @@ shallow = git('rev-parse', '--is-shallow-repository') == 'true'
 # The checkout's own packs came from this remote too. Unmarked, git copies all their files into a new pack.
 for pack in Path(git('rev-parse', '--git-path', 'objects/pack')).glob('*.pack'):
     pack.with_suffix('.promisor').touch()
-subprocess.run(['git', *FETCH, *(['--unshallow'] if shallow else []),
-                'origin', *dict.fromkeys(specs)], check=True)
+fetch(*(['--unshallow'] if shallow else []), 'origin', *dict.fromkeys(specs))
 if git('rev-parse', '--is-shallow-repository') != 'false' or git('rev-parse', 'HEAD') != checkout:
     raise ValueError('Targeted history fetch changed checkout or left shallow ancestry')
 for sha in required:
@@ -73,8 +115,8 @@ if len(required) > 1:
 read = list(dict.fromkeys(read))
 missing = missing_objects(read)
 if missing:
-    subprocess.run(['git', '-c', 'fetch.negotiationAlgorithm=noop', *FETCH, '--no-write-fetch-head',
-                    '--stdin', 'origin'], input='\n'.join(missing) + '\n', text=True, check=True)
+    fetch('--no-write-fetch-head', '--stdin', 'origin',
+          options=['-c', 'fetch.negotiationAlgorithm=noop'], names='\n'.join(missing) + '\n')
     if missing_objects(read):
         raise ValueError('File contents of the commits the guards read are still missing')
 print(f'Fetched {len(missing)} files of {len(read)} commits the guards read.')

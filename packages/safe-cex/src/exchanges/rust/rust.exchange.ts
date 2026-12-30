@@ -16,6 +16,7 @@ import type {
 } from '@tealstreet/safe-cex-wasm/host';
 import type { ExchangeErrorKind } from '../../commandOutcome';
 import type { JoinProofResponse } from '../../joinProof.types';
+import type { CancelOrdersOptions } from '../../cancelHeld';
 import type { BybitEvidence } from '../../journal/bybit.evidence';
 import type { VenuePositionHistory } from '../../journal/venueRecords';
 import type { CancelTelemetry } from '../../telemetry';
@@ -131,6 +132,7 @@ import {
   BaseExchange,
   CAPABILITY_METHODS,
   markBaseCapabilityFallback,
+  reduceOnlyMarket,
   summarizeSocketHealth,
   WORKER_FORWARDED_METHODS,
   WORKER_WRITE_METHODS,
@@ -186,7 +188,14 @@ import {
   PageCandleSources,
 } from './pageCandleSources';
 import { mapParadexSignerSetup } from './paradexSignerSetup';
-import { decidesAfterAnswer, ORDER_STREAM_WAIT_MS, placementFailure, PlacementWatch } from './placementConfirmation';
+import {
+  confirmsOnPage,
+  decidesAfterAnswer,
+  ORDER_STREAM_WAIT_MS,
+  placementFailure,
+  PlacementWatch,
+  RefusalNotices,
+} from './placementConfirmation';
 import {
   IN_PROCESS_PUBLIC_FEED_TIMEOUT_MS,
   inProcessPortPair,
@@ -194,6 +203,7 @@ import {
   rustPublicFeedIdentity,
   serveInProcessPublicData,
 } from './publicFeed';
+import { HeldOrdersKeeper, heldOrdersAccount, WHOLE_ACCOUNT, type HeldWrite } from './heldOrders';
 import { restartStateScope, restoreRestartState, saveRestartState } from './restartState';
 import { RUST_SOCKET_STALE_MS, RustSocketHandle } from './rustSockets';
 import { failedPrivateReadKind, startupDiagnosticTags } from './startupDiagnostics';
@@ -234,6 +244,9 @@ const bybitClientOrderIdRule = patternClientOrderIdRule('Bybit', /^[A-Za-z0-9_-]
 const LIGHTER_TIER_SYNC_MS = 15_000;
 /** Past a hold's `liftAfterMs`, so the source's read goes out after the write it must cover. */
 const SOURCE_ORDERS_SLACK_MS = 500;
+/** Pauses between repeated orders asks while the engine still holds a symbol: the first, doubling to the longest. */
+const SOURCE_ORDERS_FIRST_PAUSE_MS = 5_000;
+const SOURCE_ORDERS_LONGEST_PAUSE_MS = 60_000;
 /** The engine's unsynced grace, for an `orders.held` event that names none. */
 const UNSYNCED_FENCE_GRACE_MS = 30_000;
 /** TS replaces `balance.info` on each REST balance tick; the engine caches the same payload. */
@@ -445,6 +458,8 @@ const NUKE_FLAT_ROUNDS = 3;
 const NUKE_FLAT_SETTLE_MS = 2_000;
 /** The least wait after a close round before the read that can prove flat. */
 const NUKE_READ_SETTLE_MS = 500;
+/** How long a nuke waits for the read a held close is sized from. */
+const NUKE_HELD_READ_MS = 10_000;
 const NUKE_NOT_CONFIRMED = 'Nuke couldn’t confirm all positions were closed';
 const describeOpen = (positions: Pick<Position, 'symbol' | 'side' | 'contracts'>[]) =>
   positions.map((p) => `${p.symbol} ${p.side} ${p.contracts}`).join(', ');
@@ -1057,6 +1072,9 @@ export class RustEngineExchange extends BaseExchange {
   /** Why the last save failed, so one HTTP handoff or full storage is logged once. */
   private restartSaveError?: string;
   private restartRestore?: RestartRestore & { at: number };
+  /** What this page engine's unanswered orders hold, for the engine that replaces it. */
+  private heldOrdersKeeper?: HeldOrdersKeeper;
+  private heldSnapshotTimer?: ReturnType<typeof setTimeout>;
   private sourceBaseline = false;
   /** The page write engine's own baseline: it takes frames the UI rejected for display (TEAL-290). */
   private pageBaseline = false;
@@ -1894,7 +1912,10 @@ export class RustEngineExchange extends BaseExchange {
     // (books, candles, fills) must not starve the orders its cancels need (TEAL-290).
     if (page && !this.feedPageEngine(host, frame, snapshot)) rejected = true;
     // A frame can fence or close links (VENUE_STATE, closed orders); a reload runs no dispose.
-    else if (page) this.saveRestartState();
+    else if (page) {
+      this.saveRestartState();
+      if (this.heldOrdersKeeper?.holding) this.heldOrdersKeeper.save();
+    }
     // A delta a live page engine skipped for want of a baseline is not accepted: NX would
     // take it as proven and stop re-asking for the snapshot the page engine still needs.
     if (rejected || pageStarved) {
@@ -1903,7 +1924,11 @@ export class RustEngineExchange extends BaseExchange {
     }
     if (rejected || pageStarved || !display) return false;
     this.settleWorkerFrameRecovery();
-    if (this.sourceOrdersAwaited !== undefined && sourceFrameHasOrders(frame)) this.settleSourceOrders();
+    const repeating = this.sourceOrdersAsk?.pause !== undefined;
+    if ((repeating || this.sourceOrdersAwaited !== undefined) && sourceFrameHasOrders(frame)) {
+      this.settleSourceOrders();
+      if (repeating && this.heldOrders() === undefined) this.dropSourceOrdersAsk();
+    }
     return true;
   }
 
@@ -1965,7 +1990,8 @@ export class RustEngineExchange extends BaseExchange {
     });
   };
 
-  private sourceOrdersAsk: { symbols: string[] | undefined; due: number } | undefined;
+  /** The next orders ask. `pause` marks a repeat: how long it waits after the ask before it. */
+  private sourceOrdersAsk: { symbols: string[] | undefined; due: number; pause?: number } | undefined;
   private sourceOrdersTimer: ReturnType<typeof setTimeout> | undefined;
   private sourceCancelChecks: { id: string; symbol: string }[] = [];
 
@@ -1973,7 +1999,7 @@ export class RustEngineExchange extends BaseExchange {
    * A frame-fed engine holds an uncertain write until its data source sends orders from a read
    * sent after it. The source never saw that write, so the page asks once `liftAfterMs` has
    * passed. Each event names every standing symbol (`''` is the account), timed for the oldest:
-   * the latest names replace the ask, and the earliest due time stands.
+   * the latest names replace the ask, and the earliest due time of the asks not yet sent stands.
    */
   private askSourceForOrders = (fields: Record<string, unknown> | undefined) => {
     const liftAfterMs = fields?.liftAfterMs;
@@ -1983,18 +2009,57 @@ export class RustEngineExchange extends BaseExchange {
         : UNSYNCED_FENCE_GRACE_MS;
     const named = typeof fields?.symbols === 'string' ? fields.symbols.split(',') : [''];
     const symbols = named.includes('') ? undefined : named;
-    const due = Math.min(this.sourceOrdersAsk?.due ?? Infinity, Date.now() + lift + SOURCE_ORDERS_SLACK_MS);
-    this.sourceOrdersAsk = { symbols, due };
+    this.lastHeldOrders = symbols?.join(',') ?? '';
+    const waiting = this.sourceOrdersAsk;
+    const firstDue = waiting && waiting.pause === undefined ? waiting.due : Infinity;
+    this.armSourceOrdersAsk({ symbols, due: Math.min(firstDue, Date.now() + lift + SOURCE_ORDERS_SLACK_MS) });
+  };
+
+  private armSourceOrdersAsk = (ask: NonNullable<typeof this.sourceOrdersAsk>) => {
+    this.sourceOrdersAsk = ask;
     clearTimeout(this.sourceOrdersTimer);
-    this.sourceOrdersTimer = setTimeout(this.sendSourceOrdersAsk, Math.max(0, due - Date.now()));
+    this.sourceOrdersTimer = setTimeout(this.sendSourceOrdersAsk, Math.max(0, ask.due - Date.now()));
+  };
+
+  private dropSourceOrdersAsk = () => {
+    clearTimeout(this.sourceOrdersTimer);
+    this.sourceOrdersTimer = undefined;
+    this.sourceOrdersAsk = undefined;
+  };
+
+  /** The last known held names, for when the engine cannot be asked. */
+  private lastHeldOrders: string | undefined;
+  private heldOrdersReadFailed = false;
+
+  /** What the page engine still holds for an uncertain write, as `orders.held` names it. */
+  private heldOrders = (): string | undefined => {
+    if (this.isDisposed || this.engineFailure) return undefined;
+    try {
+      this.lastHeldOrders = this.host?.heldOrders?.();
+    } catch (error) {
+      // An engine that cannot answer frees nothing: what it last held stands.
+      if (!this.heldOrdersReadFailed) {
+        this.heldOrdersReadFailed = true;
+        const reason = error instanceof Error ? error.message : String(error);
+        this.log(`${this.name} could not read which orders are held: ${reason}`, LogSeverity.Warning);
+      }
+    }
+    return this.isDisposed || this.engineFailure ? undefined : this.lastHeldOrders;
   };
 
   private sendSourceOrdersAsk = () => {
     const ask = this.sourceOrdersAsk;
-    this.sourceOrdersAsk = undefined;
-    this.sourceOrdersTimer = undefined;
+    this.dropSourceOrdersAsk();
     if (!ask || this.isDisposed || this.engineFailure) return;
-    this.refreshSourceOrders(ask.symbols);
+    // The question, its answer or the orders after it can be lost, so it repeats while the engine holds.
+    const held = this.heldOrders();
+    if (ask.pause !== undefined && held === undefined) return;
+    const symbols = ask.pause === undefined ? ask.symbols : held ? held.split(',') : undefined;
+    if (held !== undefined) {
+      const pause = Math.min((ask.pause ?? SOURCE_ORDERS_FIRST_PAUSE_MS / 2) * 2, SOURCE_ORDERS_LONGEST_PAUSE_MS);
+      this.armSourceOrdersAsk({ symbols, due: Date.now() + pause, pause });
+    }
+    this.refreshSourceOrders(symbols, ask.pause !== undefined);
   };
 
   /** Source order reads asked for and not yet answered: the held writes they settle are still open. */
@@ -2002,15 +2067,17 @@ export class RustEngineExchange extends BaseExchange {
   /** An answered ask whose orders frame has not landed yet; the deadline stops a lost frame holding forever. */
   private sourceOrdersAwaited: ReturnType<typeof setTimeout> | undefined;
 
-  private refreshSourceOrders = (symbols?: string[]) => {
+  /** A repeated ask leaves `hasUnsettledWrites` alone, or a long hold would put off a reload. */
+  private refreshSourceOrders = (symbols?: string[], repeated = false) => {
     if (this.isDisposed || this.engineFailure) return;
     const checks = this.sourceCancelChecks;
     this.sourceCancelChecks = [];
-    this.sourceOrderReads += 1;
+    const counts = !repeated || checks.length > 0;
+    if (counts) this.sourceOrderReads += 1;
     void this.refreshAccountOrders(symbols, checks.length ? checks : undefined)
       .then(
         () => {
-          if (this.isDisposed) return;
+          if (this.isDisposed || !counts) return;
           clearTimeout(this.sourceOrdersAwaited);
           this.sourceOrdersAwaited = setTimeout(this.settleSourceOrders, SOURCE_ORDERS_FRAME_DEADLINE_MS);
         },
@@ -2021,7 +2088,7 @@ export class RustEngineExchange extends BaseExchange {
         },
       )
       .finally(() => {
-        this.sourceOrderReads -= 1;
+        if (counts) this.sourceOrderReads -= 1;
       });
   };
 
@@ -2660,6 +2727,18 @@ export class RustEngineExchange extends BaseExchange {
     this.restartScope = this.frameFedEngine
       ? restartStateScope(this.name, this.options.key, this.options.testnet === true)
       : undefined;
+    if (this.frameFedEngine) {
+      this.heldOrdersKeeper = new HeldOrdersKeeper(this.name, heldOrdersAccount(this.name, this.options), {
+        unanswered: () => {
+          if (this.engineFailure || !this.host) throw this.engineFailure ?? new Error('no engine');
+          return this.host.unansweredOrders?.();
+        },
+        hold: this.holdEarlierOrder,
+        took: () => this.askForLaterSnapshot(SOURCE_ORDERS_FIRST_PAUSE_MS),
+        waitMs: this.commandTimeoutMs,
+      });
+      this.heldOrdersKeeper.start();
+    }
     if (this.restartScope) {
       // A failed cancel reports this too: the breadcrumb scrolls out of a busy page's report.
       this.restartRestore = { ...restoreRestartState(host, this.restartScope), at: transport.now() };
@@ -2921,8 +3000,9 @@ export class RustEngineExchange extends BaseExchange {
         (method === 'placeOrder' || method === 'placeOrders' || method === 'placeOrderWithClientOrderId');
       if (!callerReports) {
         const requestId = method === 'cancelOrders' ? cancelTelemetryId(args[1]) : undefined;
-        if (requestId) this.reportCommandError(error, undefined, requestId);
-        else this.reportCommandError(error);
+        const report = () => this.reportCommandError(error, undefined, requestId);
+        if (this.refusalNotices) this.refusalNotices.tell(report);
+        else report();
       }
       throw error;
     } finally {
@@ -3137,11 +3217,19 @@ export class RustEngineExchange extends BaseExchange {
     });
   };
 
-  /** A user write here has not answered, or an uncertain one still waits for its source's orders. */
+  /** The engine holds a symbol until a newer orders read shows what became of an uncertain write; no time limit. */
+  get holdsUncertainWrites(): boolean {
+    return this.heldOrders() !== undefined;
+  }
+
+  /**
+   * A user write here has not answered, or an uncertain one waits for the first orders asked of its
+   * source. Time-limited: a coin held for longer shows in `holdsUncertainWrites` only.
+   */
   get hasUnsettledWrites(): boolean {
     return (
       this.writesInFlight > 0 ||
-      this.sourceOrdersAsk !== undefined ||
+      (this.sourceOrdersAsk !== undefined && this.sourceOrdersAsk.pause === undefined) ||
       this.sourceCancelChecks.length > 0 ||
       this.sourceOrderReads > 0 ||
       this.sourceOrdersAwaited !== undefined
@@ -3616,7 +3704,7 @@ export class RustEngineExchange extends BaseExchange {
     this.emitter.emit('host-diagnostic', diagnostic);
   };
 
-  private readonly placementWatches = new Set<PlacementWatch>();
+  private refusalNotices?: RefusalNotices;
   private isOrderStreamLive = false;
 
   private receiveEvent = (event: EngineEvent) => {
@@ -3643,7 +3731,10 @@ export class RustEngineExchange extends BaseExchange {
       this.lastReadFailure = event.message;
     if (event.code === 'auth.rejected') this.noteAuthFailure();
     if (event.code === 'settings.held' && this.frameFed) this.refreshSourceSettings(event.fields?.symbol);
-    if (event.code === 'orders.held' && this.frameFed) this.askSourceForOrders(event.fields);
+    if (event.code === 'orders.held' && this.frameFed) {
+      this.askSourceForOrders(event.fields);
+      this.heldOrdersKeeper?.save();
+    }
     if (
       event.code === 'orders.cancel_check' &&
       this.frameFed &&
@@ -3679,7 +3770,6 @@ export class RustEngineExchange extends BaseExchange {
       const named = typeof event.fields?.symbols === 'string' ? event.fields.symbols.split(',') : [''];
       this.refreshSourceOrders(named.includes('') ? undefined : named);
     }
-    for (const watch of this.placementWatches) watch.receiveEvent(event);
     this.emitter.emit('engine-event', event);
     // Signals for whoever waits on a placement, not lines for the log.
     if (event.code === 'orders.stream_live') this.isOrderStreamLive = true;
@@ -3939,6 +4029,8 @@ export class RustEngineExchange extends BaseExchange {
       return Promise.reject(notReadOnPublicData(op));
     // Both clocks at the first handoff: the host enforces its own, which an explicit transport owns.
     let firstHandoff: { monotonic: number; engine: number } | undefined;
+    let heldWrites: HeldWrite[] = [];
+    let answered = false;
     const send = async (wire: { op: string; [field: string]: unknown }, resend = false): Promise<T> => {
       if (resend && this.options.publicDataOnly === true && PRIVATE_HISTORY_OPS.has(op)) throw notReadOnPublicData(op);
       if (this.isDelegatedMirror) throw this.pageWriterUnavailable(op);
@@ -3979,6 +4071,11 @@ export class RustEngineExchange extends BaseExchange {
         ...(timing ? { onStage: timing.mark } : {}),
         ...(waitMs !== undefined ? { timeoutMs: waitMs } : {}),
       };
+      if (this.heldOrdersKeeper) {
+        const orders = wire.op === 'placeOrders' ? (wire.orders as unknown[]).length : 0;
+        const landsInMs = waitMs ?? commandWaitMs(this.commandTimeoutMs, orders);
+        heldWrites = this.heldOrdersKeeper.sending(this.coinsWritten(wire), landsInMs);
+      }
       const linked = RESTART_STATE_OPS.has(op);
       // Another tab may have placed the bracket this command is about.
       if (linked) this.saveRestartState();
@@ -3989,7 +4086,9 @@ export class RustEngineExchange extends BaseExchange {
     };
     try {
       try {
-        return await send(command);
+        const result = await send(command);
+        answered = true;
+        return result;
       } catch (error) {
         // Only a caller that states its own deadline (the page candle source) gets a resend: a
         // worker-served read cannot see its mirror's wait, which may already have ended.
@@ -4017,6 +4116,12 @@ export class RustEngineExchange extends BaseExchange {
         }
       }
     } catch (error) {
+      try {
+        const outcome = classifiedError(error)?.outcome;
+        answered = outcome === 'notSent' || outcome === 'rejected';
+      } catch {
+        /* An unreadable failure is no answer, and reaches the caller as itself. */
+      }
       if (op === 'cancelOrders' || op === 'cancelOrdersWithSymbols') this.noteBracketLinks(error);
       // The web's placement failure names the order; a second raw report would only repeat it.
       const callerReports = op === 'placeOrders' && this.options.callerReportsPlacementFailures;
@@ -4046,7 +4151,10 @@ export class RustEngineExchange extends BaseExchange {
       }
       throw error;
     } finally {
-      if (RESTART_STATE_OPS.has(op)) this.saveRestartState();
+      if (RESTART_STATE_OPS.has(op)) {
+        this.saveRestartState();
+        this.heldOrdersKeeper?.settled(heldWrites, answered);
+      }
     }
   };
 
@@ -4069,6 +4177,37 @@ export class RustEngineExchange extends BaseExchange {
     };
     Object.assign(error, { bracketLinks });
   }
+
+  /** Hold a coin an earlier page engine of this account left without an answer. */
+  private holdEarlierOrder = (coin: string, landsInMs: number, endsInMs: number): boolean | 'busy' => {
+    if (!this.host || this.isDisposed || this.engineFailure) return false;
+    if (this.host.handingOffHttp) return 'busy';
+    try {
+      return this.host.holdOrders?.(coin, landsInMs, endsInMs) ?? false;
+    } catch (error) {
+      this.log(`${this.name} could not hold an earlier unanswered order: ${String(error)}`, LogSeverity.Warning);
+      return false;
+    }
+  };
+
+  /** A source without read covers names no hold to ask for: only a snapshot it writes later lifts one. */
+  private askForLaterSnapshot = (pause: number) => {
+    clearTimeout(this.heldSnapshotTimer);
+    this.heldSnapshotTimer = setTimeout(() => {
+      this.heldOrdersKeeper?.save();
+      if (this.isDisposed || !this.heldOrdersKeeper?.holding || this.heldOrders() !== undefined) return;
+      if (this.pageBaseline) this.emitter.emit('frameFed:needsSnapshot');
+      this.askForLaterSnapshot(Math.min(pause * 2, SOURCE_ORDERS_LONGEST_PAUSE_MS));
+    }, pause);
+  };
+
+  /** The coins a command may place or change an order on; `''` when its order is unknown here. */
+  private coinsWritten = (wire: { op: string; [field: string]: unknown }): string[] => {
+    if (wire.op === 'placeOrders') return (wire.orders as { symbol: string }[]).map(({ symbol }) => symbol);
+    if (wire.op === 'amendOrderWithSymbol') return [wire.symbol as string];
+    if (wire.op !== 'amendOrder') return [];
+    return [this.store.orders.find(({ id }) => id === wire.id)?.symbol ?? WHOLE_ACCOUNT];
+  };
 
   /** Share this page engine's restart state with the account's other and later engines. */
   private saveRestartState() {
@@ -4209,15 +4348,15 @@ export class RustEngineExchange extends BaseExchange {
     assertCurrent();
     const send = () =>
       this.writeCommand<string[]>(timing, { op: 'placeOrders', orders }, undefined, undefined, assertCurrentData);
-    return this.options.confirmPlacements && decidesAfterAnswer(this.name)
-      ? this.confirmPlaced(orders, send, assertCurrent)
-      : send();
+    const isConfirmed = this.frameFed ? confirmsOnPage(this.name) : this.options.confirmPlacements;
+    return isConfirmed && decidesAfterAnswer(this.name) ? this.confirmPlaced(orders, send, assertCurrent) : send();
   };
 
   /** Resolves once the order stream has connected, or the wait is over: the order is sent either way. */
   private orderStreamReady = () =>
     new Promise<void>((resolve) => {
-      if (this.isOrderStreamLive) return resolve();
+      // A page's source had its stream before the page could write, and said so before it joined.
+      if (this.isOrderStreamLive || this.frameFed) return resolve();
       const done = () => {
         clearTimeout(timer);
         this.emitter.off('engine-event', onEvent);
@@ -4239,8 +4378,12 @@ export class RustEngineExchange extends BaseExchange {
     await this.orderStreamReady();
     assertCurrent();
     const watch = new PlacementWatch(this.name, orders);
-    this.placementWatches.add(watch);
+    // The page hears its source engine's decisions here too; its own engine has no order stream.
+    this.emitter.on('engine-event', watch.receiveEvent);
     this.emitter.on('fill', watch.receiveFill);
+    const notices = this.frameFed ? this.pageRefusalNotices() : undefined;
+    notices?.begin();
+    let told: string[] = [];
     try {
       let failure: unknown;
       const ids = await send().catch((error: unknown) => {
@@ -4252,13 +4395,25 @@ export class RustEngineExchange extends BaseExchange {
         return ids;
       }
       const venue = exchangeMetadata[this.name]?.prettyName ?? this.name;
-      const result = placementFailure(venue, orders, ids, await watch.settle(ids), failure);
+      const decisions = await watch.settle(ids);
+      told = decisions.refused.map(({ id }) => id);
+      const result = placementFailure(venue, orders, ids, decisions, failure);
       if (result) throw result;
       return ids;
     } finally {
-      this.placementWatches.delete(watch);
+      this.emitter.off('engine-event', watch.receiveEvent);
       this.emitter.off('fill', watch.receiveFill);
+      notices?.end(told);
     }
+  };
+
+  private pageRefusalNotices = () => {
+    if (!this.refusalNotices) {
+      this.refusalNotices = new RefusalNotices();
+      this.emitter.on('engine-event', this.refusalNotices.receiveEvent);
+      this.emitter.holdError = this.refusalNotices.hold;
+    }
+    return this.refusalNotices;
   };
 
   placeOrder = async (opts: AsterDEXPlaceOrderOpts) => {
@@ -4297,7 +4452,7 @@ export class RustEngineExchange extends BaseExchange {
     return Array.isArray(result) ? result : withReplacementClientOrderId(result.orderIds, result.clientOrderId);
   };
 
-  cancelOrders = async (orders: Order[], telemetry?: CancelTelemetry) => {
+  cancelOrders = async (orders: Order[], telemetry?: CancelTelemetry | null, options?: CancelOrdersOptions) => {
     const timing = claimWriteTiming('cancelOrders');
     const cancelRequestId = cancelTelemetryId(telemetry);
     const descriptors = orders.map(({ id, symbol, type }) => ({ id, symbol, type }));
@@ -4315,6 +4470,7 @@ export class RustEngineExchange extends BaseExchange {
           op: 'cancelOrders',
           ids: orders.map((order) => order.id),
           orders: descriptors,
+          ...(options?.withoutStop ? { withoutStop: true } : {}),
         },
         undefined,
         cancelRequestId,
@@ -4440,6 +4596,10 @@ export class RustEngineExchange extends BaseExchange {
     }
   };
 
+  /** A missing row means closed: the engine keeps `positionsComplete` through a stream gap, whose rows are old. */
+  private positionsProveAbsence = (): boolean =>
+    this.store.loaded.positionsComplete === true && this.store.loaded.positionsStale !== true;
+
   /** What still needs closing; a position that cannot be sized counts as open. */
   private positionsStillOpen = async (): Promise<Position[]> =>
     (await this.fetchPositions()).filter((position) => {
@@ -4467,16 +4627,18 @@ export class RustEngineExchange extends BaseExchange {
    */
   private closeUntilFlat = async (assertCurrent: () => void): Promise<void> => {
     const capabilities = await this.capabilitiesFor('nuke');
+    const held = capabilities.freshPositions ? (await this.fetchPositions()).filter(this.closeNeedsRead) : [];
     for (let round = 0; round < NUKE_FLAT_ROUNDS; round += 1) {
       assertCurrent();
-      const closed = await this.closeAllPositions(assertCurrent);
+      const first = round === 0 ? held : [];
+      const closed = await this.closeAllPositions(assertCurrent, new Set(first.map(({ symbol }) => symbol)));
       assertCurrent();
       if (closed || !capabilities.freshPositions)
         await this.settleAfterClose(capabilities.freshPositions, assertCurrent);
       assertCurrent();
       if (this.isDisposed) return;
       if (capabilities.freshPositions) {
-        const { skipped, open } = await this.freshNukeRead();
+        const { skipped, open } = await this.freshNukeRead(first);
         if (!open.length) {
           if (skipped.length) throw new Error(`${NUKE_NOT_CONFIRMED}: ${skipped.join(', ')} on no listed market`);
           return;
@@ -4487,7 +4649,7 @@ export class RustEngineExchange extends BaseExchange {
       }
       const left = await this.positionsStillOpen();
       if (!left.length) {
-        if (!this.store.loaded.positionsComplete) throw new Error(NUKE_NOT_CONFIRMED);
+        if (!this.positionsProveAbsence()) throw new Error(NUKE_NOT_CONFIRMED);
         return;
       }
       if (round === NUKE_FLAT_ROUNDS - 1)
@@ -4511,15 +4673,40 @@ export class RustEngineExchange extends BaseExchange {
     }
   };
 
-  private freshNukeRead = async (): Promise<FreshPositionsRead> => {
+  /**
+   * The rows are out of date and the market takes no reduce-only order: the close is a plain one, and past the
+   * position's size it opens the other side.
+   */
+  private closeNeedsRead = ({ symbol, contracts }: Position): boolean =>
+    contracts !== 0 &&
+    this.store.loaded.positionsStale === true &&
+    !reduceOnlyMarket(this.store.marketsBySymbol[symbol]);
+
+  /** `held` positions had no close sent: they wait for this read, no longer than its limit. */
+  private freshNukeRead = async (held: readonly Position[]): Promise<FreshPositionsRead> => {
+    let limit: ReturnType<typeof setTimeout> | undefined;
     try {
-      const read: unknown = await this.readPositions();
+      const reads: Promise<unknown>[] = [this.readPositions()];
+      if (held.length > 0)
+        reads.push(
+          new Promise((_, reject) => {
+            limit = setTimeout(() => reject(new Error('the exchange didn’t answer in time')), NUKE_HELD_READ_MS);
+          }),
+        );
+      const read: unknown = await Promise.race(reads);
       if (!isFreshPositionsRead(read)) throw new Error('unexpected positions read result');
       return read;
     } catch (error) {
+      if (held.length > 0) {
+        const symbols = held.map(({ symbol }) => symbol).join(', ');
+        const message = `${NUKE_NOT_CONFIRMED}: ${symbols} close: not sent, ${errorMessage(error)}`;
+        throw Object.assign(new Error(message), { cause: error });
+      }
       const left = await this.positionsStillOpen().catch(() => []);
       const named = left.length ? `These positions may still be open: ${describeOpen(left)}. ` : '';
       throw Object.assign(new Error(`${NUKE_NOT_CONFIRMED}: ${named}${errorMessage(error)}`), { cause: error });
+    } finally {
+      clearTimeout(limit);
     }
   };
 
@@ -4527,9 +4714,9 @@ export class RustEngineExchange extends BaseExchange {
    * Closes one position at a time so a failure names its symbol, as legacy, and
    * retries only a failed close whose position still shows open: a close that
    * succeeded behind a lagging store is never sent again. Every close is reduce-only.
-   * Resolves whether any close was attempted.
+   * Resolves whether any close was attempted. `held` symbols are left for a later round.
    */
-  private closeAllPositions = async (assertCurrent: () => void): Promise<boolean> => {
+  private closeAllPositions = async (assertCurrent: () => void, held: ReadonlySet<string>): Promise<boolean> => {
     let attempted = false;
     const unusable: { symbol: string; error: unknown }[] = [];
     let failures = new Map<string, { symbol: string; error: unknown }>();
@@ -4543,7 +4730,7 @@ export class RustEngineExchange extends BaseExchange {
       for (const position of positions) {
         assertCurrent();
         const key = `${position.symbol}:${position.side}`;
-        if (this.isDisposed || (attempt > 0 && !failedLast.has(key))) continue;
+        if (this.isDisposed || held.has(position.symbol) || (attempt > 0 && !failedLast.has(key))) continue;
         let order: PlaceOrderOpts | undefined;
         try {
           order = this.nukeCloseOrder(position);
@@ -4624,10 +4811,11 @@ export class RustEngineExchange extends BaseExchange {
       .filter((position) => position.contracts !== 0)
       .map((position) => position.symbol)
       .join(', ');
-    // Unloaded rows are not "none": the failure may be that they never loaded.
-    const list = (rows: string, loaded: boolean) => rows || (loaded ? 'none' : 'unknown, not loaded');
+    // Unloaded or out-of-date rows are not "none": the failure may be that they never loaded.
+    const { loaded } = this.store;
+    const list = (rows: string, proven: boolean) => rows || (proven ? 'none' : 'unknown, not loaded');
     this.log(
-      `Nuke incomplete. Open orders: ${list(orders, this.store.loaded.orders)}. Open positions: ${list(positions, this.store.loaded.positionsComplete === true)}.`,
+      `Nuke incomplete. Open orders: ${list(orders, loaded.orders && loaded.ordersStale !== true)}. Open positions: ${list(positions, this.positionsProveAbsence())}.`,
       LogSeverity.Error,
     );
   };
@@ -5610,9 +5798,7 @@ export class RustEngineExchange extends BaseExchange {
   dispose() {
     this.stopTimeSync?.();
     this.stopTimeSync = undefined;
-    clearTimeout(this.sourceOrdersTimer);
-    this.sourceOrdersTimer = undefined;
-    this.sourceOrdersAsk = undefined;
+    this.dropSourceOrdersAsk();
     this.settleSourceOrders();
     this.candleSourceLease?.release();
     this.candleSourceLease = undefined;
@@ -5642,7 +5828,10 @@ export class RustEngineExchange extends BaseExchange {
     this.privateSocketInitialized = false;
     this.flushTimers.forEach(clearInterval);
     this.flushTimers = [];
+    clearTimeout(this.heldSnapshotTimer);
     this.saveRestartState();
+    this.heldOrdersKeeper?.close();
+    this.heldOrdersKeeper = undefined;
     const host = this.host;
     this.host = undefined;
     // Running chases cancel their resting orders first (bounded by the engine).

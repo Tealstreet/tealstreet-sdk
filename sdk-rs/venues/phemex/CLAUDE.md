@@ -5,6 +5,11 @@ pause retain `rateLimited` and `retryAfterMs`, for credentialed and public-only
 sources. The SDK candle caller logs those refusals as warnings and owns retry
 backoff; it still receives a rejection rather than a successful empty history.
 
+Kline `to` is exclusive: a candle opening exactly at `to` is left out (live 2026-12-29). Callers and the
+candle cache count it as included, so `kline_window` asks for one second more. Without it, each page read
+beside stored candles lost its newest candle, and no reload brought it back (TEAL-1389). Phemex also
+refuses, with code 30000, a `to` past min(resolution, 5 min) ahead of its clock and a `from` below 1.
+
 Phemex moves a plain limit's price with one native `/g-orders/replace`, which keeps the order id;
 the command reports that id, so a DELEGATED receipt settles applied, not Unknown (TEAL-212). Its
 private frame reports the replaced version as `ReplaceToCanceled`/Canceled before the same id
@@ -62,13 +67,16 @@ place call, so each leg is one `/g-orders/create`. Creates, cancels, `activeList
 `accountPositions` share one budget of 500 requests a minute per user. Live (2026-12-26) it is a
 fixed window that refills whole at the minute, not a rolling one, and a create past it answers HTTP
 429 / `39995`. The browser proxy does not expose the `x-ratelimit-*` headers, so pace without them:
-61 legs go at once, later ones 200 ms apart across all ladders (`legs_paced_to`), at most 361 a minute
+61 legs go at once, later ones 200 ms apart across all ladders (`order_limit`, `sdk-rs/README.md`
+"Order spacing"), at most 361 a minute
 beside the 2 s account poll. Where the header is readable and shows 100 or fewer left, legs go 3 s
 apart until it refills. Do not read the account after each leg: two reads a leg is what spent the
 budget (341 legs: 313 creates and 388 reads, then a 429 at 76 s). It is read after the last leg.
 A leg due during a 429 pause waits for it. No leg starts that could not be answered 5 s before the
-caller's deadline; the command then ends with every leg's own result, the rest never sent.
-The TS reference paces the same way (`waitForLegTurn`).
+caller's deadline, counting any wait for its turn; the command then ends with every leg's own result,
+the rest never sent. One order split into many lots is paced the same way but keeps the flat 120 s wait,
+so about 536 lots fit; past that it ends "Placed N of M orders" (TEAL-1227).
+The TS reference paces the same way (`LadderPace`).
 
 A 429 on a leg stays Unknown and is never resent, but it is an answer: its symbol is read back when
 the pause ends. An unanswered leg waits for its signed expiry plus 5 s, unless its clOrdID is already
@@ -78,7 +86,8 @@ one answer, so its 20-row cut (`RESTING_LIST_MAX_ROWS`) is more careful than Phe
 An error code outside the documented refusals (`listed` in `trade_response_inner`, and `REFUSALS`) stays
 Unknown, but its number is kept as `venueCode`: the shown text replaces Phemex's, and without the code
 nobody could tell which answer ended a ladder (TEALSTREET-NEXT-FGQ). 11031 and 11032, the account's
-conditional and active order limits, are refusals.
+conditional and active order limits, are refusals. Their sentences are the app's
+`exchange-conditional-order-limit` and `exchange-open-order-limit`, so change both together.
 
 The 32-job trading cap refuses new writes before any position-mode read or mutation is admitted.
 It returns `rateLimited` / `notSent` with `PHEMEX_TRADING_CAPACITY`. A chaser stops on this

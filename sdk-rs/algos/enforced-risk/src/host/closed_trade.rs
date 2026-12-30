@@ -169,6 +169,8 @@ impl Watch {
             self.held_since = now;
             self.at_start = false;
             self.absent = None;
+            // the exchange is asked at once when the row leaves
+            (self.ask_at, self.ask_delay) = (0.0, ASK_AGAIN_MS);
             return false;
         }
         self.missing = true;

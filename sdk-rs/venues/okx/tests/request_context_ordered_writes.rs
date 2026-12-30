@@ -983,10 +983,10 @@ fn a_native_stop_amend_refusal_never_prepares_a_replacement() {
 #[test]
 fn a_lost_create_fences_a_reduce_only_close_of_every_kind() {
     // TEAL-488: OKX's published capability does not say the venue enforces
-    // reduce-only (its trigger orders carry no such flag), so a reduce-only order
-    // of any kind waits behind the uncertain-placement fence like any other.
+    // reduce-only (one-way trigger orders refuse the flag), so a reduce-only order
+    // of any kind waits behind the uncertain-placement fence like any other. A
+    // one-way reduce-only trigger never reaches it: it is refused unsent (TEAL-1232).
     for (kind, extra) in [
-        ("conditional", r#","triggerPrice":30000"#),
         ("market", ""),
         ("limit", r#","price":30000"#),
         ("stop_market", r#","price":30000"#),
@@ -2046,7 +2046,8 @@ fn empty_partial_cancel_retains_applied_and_refused_order_diagnostics() {
         .as_ref()
         .expect("one passive outcome per requested order");
     assert_eq!(elements.len(), 3);
-    assert_eq!(errors[0].outcome, None);
+    // The third order may have filled, so the request is not proven as a whole.
+    assert_eq!(errors[0].outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert_eq!(errors[0].partial.as_ref().unwrap().total, Some(3));
     assert_eq!(errors[0].partial.as_ref().unwrap().failed_index, Some(1));
     assert!(matches!(&elements[0].result, ElementResult::Applied {

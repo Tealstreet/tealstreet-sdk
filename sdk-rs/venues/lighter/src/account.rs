@@ -4,6 +4,7 @@ use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::SnapshotCoverage;
 use safe_cex_engine::de::number;
+use safe_cex_engine::exchange_cancel::CancelReason;
 use safe_cex_engine::fresh_positions::{self, FreshPositions};
 use safe_cex_engine::history::BackgroundCoverage;
 use safe_cex_engine::log::code;
@@ -548,6 +549,13 @@ enum OrderRowError {
 impl OrderRowError {
     fn serde(error: serde_json::Error) -> Self {
         Self::Invalid(error.to_string())
+    }
+}
+fn cancel_reason(order: &Order) -> CancelReason {
+    match order.extra.as_ref().and_then(|extra| extra.reject_reason) {
+        Some(RejectReason::PostOnly) => CancelReason::PostOnly,
+        Some(RejectReason::ReduceOnly) => CancelReason::ReduceOnly,
+        _ => CancelReason::Other,
     }
 }
 /// Native stream rejection with a readable post-only explanation.
@@ -2082,6 +2090,8 @@ impl Lighter {
                 remaining_native: Some(remaining),
                 remaining_notional: Some(remaining_notional),
                 reject_reason,
+                // `in-progress` also reads as Open: only this says Lighter is done deciding.
+                taken: crate::trading::taken(&wire.status, protective),
                 ..OrderExtra::default()
             }),
         }))
@@ -2897,14 +2907,17 @@ impl Lighter {
                         // The placement returned the client index, so its decision names that.
                         match crate::trading::leg_decision(row, shape) {
                             Some(Ok(())) => cx.order_accepted(index),
-                            Some(Err(error)) if !self.account.suppressed.contains(&order.id) => cx
-                                .order_rejected(
-                                    &Order {
-                                        id: index.into(),
-                                        ..order.clone()
-                                    },
-                                    &error,
-                                ),
+                            Some(Err(error)) if !self.account.suppressed.contains(&order.id) => {
+                                let order = Order {
+                                    id: index.into(),
+                                    ..order.clone()
+                                };
+                                if crate::trading::ended_with_its_entry(&error) {
+                                    cx.leg_dropped(&order, &error);
+                                } else {
+                                    cx.exchange_cancelled(&order, cancel_reason(&order), &error);
+                                }
+                            }
                             Some(Err(_)) => {}
                             None => proves_leg = false,
                         }
@@ -2941,7 +2954,7 @@ impl Lighter {
                         && cx.now - self.account.connection.connected_at > 5_000.0
                         && let Some(error) = rejection_error(row, &order)
                     {
-                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                        cx.exchange_cancelled(&order, cancel_reason(&order), &error);
                     }
                     if matches!(order.status, OrderStatus::Canceled | OrderStatus::Closed) {
                         self.protection.originals.remove(&order.id);

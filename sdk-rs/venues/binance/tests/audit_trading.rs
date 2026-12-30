@@ -119,7 +119,7 @@ fn ready_reads(
     );
     let private = h.socket(socket(variant)).unwrap();
     h.event(Event::WsOpened { socket: private });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h
 }
 fn amend(h: &mut Harness, variant: Variant, command: u32, amount: Option<f64>) {
@@ -697,8 +697,11 @@ fn pm_old_symbol_strategy_ack_and_stream_cannot_retire_the_new_symbol_row() {
         assert_eq!(h.engine.store().order("stop"), Some(&before));
         h.message("/pm/ws", &update("ETHUSDT", 43, "NEW"));
         h.advance(10_000.0);
-        h.respond("/papi/v1/um/openOrders", 200, "[]");
-        h.respond("/papi/v1/um/algo/openAlgoOrders", 200, r#"[{"symbol":"ETHUSDT","algoId":43,"clientAlgoId":"stop","algoStatus":"NEW","orderType":"STOP_MARKET","quantity":"9","price":"0","side":"SELL","triggerPrice":"89"}]"#);
+        // The list already out when that event's read fell due predates it, so one more follows.
+        for _ in 0..2 {
+            h.respond("/papi/v1/um/openOrders", 200, "[]");
+            h.respond("/papi/v1/um/algo/openAlgoOrders", 200, r#"[{"symbol":"ETHUSDT","algoId":43,"clientAlgoId":"stop","algoStatus":"NEW","orderType":"STOP_MARKET","quantity":"9","price":"0","side":"SELL","triggerPrice":"89"}]"#);
+        }
         assert_eq!(h.engine.store().orders().len(), 1);
         let current = h.engine.store().order("stop").unwrap();
         assert_eq!(
@@ -1337,4 +1340,36 @@ fn a_pm_second_whole_stop_names_the_one_still_in_force() {
     );
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
     assert_eq!(error.venue_code.as_deref(), Some("-4130"));
+}
+
+/// TEAL-1370: one-way mode takes `reduceOnly`; hedge mode refuses it and names the held side.
+#[test]
+fn a_close_order_reduces_in_both_position_modes() {
+    for hedged in [false, true] {
+        for (kind, side, held) in [
+            ("limit", "sell", "LONG"),
+            ("limit", "buy", "SHORT"),
+            ("market", "sell", "LONG"),
+            ("market", "buy", "SHORT"),
+        ] {
+            let mut h = ready(Variant::UsdM);
+            h.engine.store_mut().set_hedged(hedged);
+            let order = serde_json::from_value(serde_json::json!({
+                "symbol":"BTCUSDT","type":kind,"side":side,"amount":0.01,"price":50000.0,"close":true
+            }))
+            .unwrap();
+            h.event(Event::Command(Command::PlaceOrders {
+                command: 12,
+                orders: vec![order],
+            }));
+            let url = h.take("/fapi/v1/order").url;
+            let wanted = format!("positionSide={held}");
+            assert_eq!(url.contains(&wanted), hedged, "{kind} {side}: {url}");
+            assert_eq!(
+                url.contains("reduceOnly=true"),
+                !hedged,
+                "{kind} {side}: {url}"
+            );
+        }
+    }
 }

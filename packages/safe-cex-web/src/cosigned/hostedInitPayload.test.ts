@@ -19,6 +19,12 @@ describe('buildHostedInitPayload', () => {
     expect(JSON.stringify(payload)).not.toContain(SECRET);
   });
 
+  it("keeps the saved account's own id in the page", () => {
+    const payload = buildHostedInitPayload('Main', 'bybit', { key: 'k', accountId: 'acct-1' });
+    expect(payload).toEqual(buildHostedInitPayload('Main', 'bybit', { key: 'k' }));
+    expect(payload).not.toHaveProperty('accountId');
+  });
+
   it('marks an account without a key as public', () => {
     expect(buildHostedInitPayload('Main', 'bybit', {}).publicOnly).toBe(true);
     expect(
@@ -34,6 +40,13 @@ describe('buildHostedInitPayload', () => {
     expect(sent(null)).toBeNull();
     for (const unnamed of [undefined, '1', Number.NaN]) expect(sent(unnamed)).toBeUndefined();
     expect(sent(1, '')).toBeUndefined();
+  });
+
+  it('marks only a HyroTrader demo account, and sends nothing else from extra', () => {
+    const extra = { hyrotraderMode: 'demo', endpoints: 'https://client.invalid', token: SECRET };
+    expect(buildHostedInitPayload('Demo', 'hyrotrader', { key: 'k', extra }).extra).toEqual({ hyrotraderMode: 'demo' });
+    for (const other of [undefined, null, 'demo', {}, { hyrotraderMode: 'production' }, { okxBrokerId: 'abc123' }])
+      expect(buildHostedInitPayload('Main', 'hyrotrader', { key: 'k', extra: other })).not.toHaveProperty('extra');
   });
 
   it('asks for diagnostics only when told to', () => {

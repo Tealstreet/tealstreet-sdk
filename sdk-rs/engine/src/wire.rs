@@ -74,6 +74,10 @@ pub mod section {
     /// Directly after a STATUS without POSITIONS_COMPLETE: u32 count, then count u32 string refs,
     /// the venue's names for the only symbols the position list is not whole for (TEAL-1258).
     pub const POSITIONS_COMPLETE_EXCEPT: u16 = 39;
+    /// For a frame-fed engine: prices seen again without changing, on symbols with an order
+    /// or a position. [symbol ref, pad, f64 last/mark/index ages in ms (NaN: not seen again)].
+    pub const TICKER_REFERENCES: u16 = 40;
+    // 41 is `store_frame_wire::Section::ActiveGrids`.
     /// After a STATUS with ORDERS_STALE: u32 count, then count u32 symbol refs, the only
     /// symbols the order list is stale for. Absent beside that bit means the whole account (TEAL-992).
     pub const ORDERS_STALE_SYMBOLS: u16 = 42;

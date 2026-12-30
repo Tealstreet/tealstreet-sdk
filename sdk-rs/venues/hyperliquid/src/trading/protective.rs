@@ -271,7 +271,7 @@ impl Hyperliquid {
         } else {
             num::adjust(opts.amount, precision)
         };
-        if !keep_full && (size <= 0. || size * protected.target < MIN_ORDER_VALUE) {
+        if !keep_full && size <= 0. {
             return Err("Hyperliquid protective replacement is below the minimum".into());
         }
         wire.s = float_wire(size)?;
@@ -309,6 +309,7 @@ impl Hyperliquid {
             Effect::Place(vec![Placement {
                 at: cx.now,
                 order: after,
+                with_legs: false,
             }]),
         ))
     }
@@ -332,20 +333,13 @@ impl Hyperliquid {
                 modify::quote_refusal(
                     &source.symbol,
                     detail,
-                    self.trading
-                        .active
-                        .as_ref()
-                        .is_some_and(|job| job.command == trade.command && job.linked_entry),
+                    self.sent_job(trade).is_some_and(|job| job.linked_entry),
                 )
             })?;
             // HL keeps an admitted entry's children but never resizes them: a fill
             // seen after the sizing read withdraws the admission.
-            let cutting = self.trading.active.as_ref().is_some_and(Job::cutting);
-            let admitted = self
-                .trading
-                .active
-                .as_ref()
-                .is_some_and(|j| j.command == trade.command && j.linked_entry);
+            let cutting = self.sent_job(trade).is_some_and(Job::cutting);
+            let admitted = self.sent_job(trade).is_some_and(|job| job.linked_entry);
             if admitted
                 && store.order(&source.id).is_none_or(|live| {
                     live.filled > 0.
@@ -359,12 +353,7 @@ impl Hyperliquid {
                 )));
             }
         }
-        let Some(job) = self
-            .trading
-            .active
-            .as_ref()
-            .filter(|j| j.command == trade.command)
-        else {
+        let Some(job) = self.sent_job(trade) else {
             return Ok(());
         };
         if !job.effective && !job.cancel_missed && self.linkage_fenced(job) {
@@ -500,7 +489,11 @@ impl Hyperliquid {
                 orders: vec![wire],
                 grouping,
             },
-            Effect::Place(vec![Placement { at: cx.now, order }]),
+            Effect::Place(vec![Placement {
+                at: cx.now,
+                order,
+                with_legs: false,
+            }]),
         ))
     }
 }
@@ -540,13 +533,14 @@ impl Amend {
 }
 impl Hyperliquid {
     pub(super) fn protective_replacement_active(&self) -> bool {
-        self.trading.active.as_ref().is_some_and(|j| {
-            j.protection.is_some()
-                && match &j.stop_move {
-                    Some(moving) => moving.placing(),
-                    None => j.effective,
-                }
-        })
+        self.placing_cover()
+            || self.trading.active.as_ref().is_some_and(|j| {
+                j.protection.is_some()
+                    && match &j.stop_move {
+                        Some(moving) => moving.placing(),
+                        None => j.effective,
+                    }
+            })
     }
     pub(super) fn placing_stop_first(&self) -> bool {
         self.trading
