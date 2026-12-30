@@ -3708,6 +3708,16 @@ impl Venue for BybitLinear {
         !self.variant.is_hyro()
     }
 
+    /// A Partial position stop falls back to cancel-then-place when its in-place edit is refused.
+    fn moves_stop_in_place(
+        &self,
+        _store: &safe_cex_engine::store::Store,
+        order: &safe_cex_engine::model::Order,
+        _amount: Option<f64>,
+    ) -> bool {
+        !self.partial_stop(order)
+    }
+
     fn judges_protective_amend(
         &self,
         _store: &safe_cex_engine::store::Store,

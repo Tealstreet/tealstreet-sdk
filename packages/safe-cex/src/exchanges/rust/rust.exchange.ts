@@ -2733,6 +2733,7 @@ export class RustEngineExchange extends BaseExchange {
           if (this.engineFailure || !this.host) throw this.engineFailure ?? new Error('no engine');
           return this.host.unansweredOrders?.();
         },
+        stopsApart: (coin) => this.host?.stopsApart?.(coin),
         hold: this.holdEarlierOrder,
         took: () => this.askForLaterSnapshot(SOURCE_ORDERS_FIRST_PAUSE_MS),
         waitMs: this.commandTimeoutMs,
@@ -4179,11 +4180,16 @@ export class RustEngineExchange extends BaseExchange {
   }
 
   /** Hold a coin an earlier page engine of this account left without an answer. */
-  private holdEarlierOrder = (coin: string, landsInMs: number, endsInMs: number): boolean | 'busy' => {
+  private holdEarlierOrder = (
+    coin: string,
+    landsInMs: number,
+    endsInMs: number,
+    apart?: string[],
+  ): boolean | 'busy' => {
     if (!this.host || this.isDisposed || this.engineFailure) return false;
     if (this.host.handingOffHttp) return 'busy';
     try {
-      return this.host.holdOrders?.(coin, landsInMs, endsInMs) ?? false;
+      return this.host.holdOrders?.(coin, landsInMs, endsInMs, apart) ?? false;
     } catch (error) {
       this.log(`${this.name} could not hold an earlier unanswered order: ${String(error)}`, LogSeverity.Warning);
       return false;

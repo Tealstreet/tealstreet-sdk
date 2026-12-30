@@ -1086,10 +1086,10 @@ fn a_refused_entry_refuses_stops_whose_rows_lag() {
     }
 }
 
-/// Cancel all during the confirmation is held, not refused: it goes out once the group is
-/// proven. After an unproven group it is refused like after any unconfirmed order.
+/// Cancel all during the confirmation waits for the group's end. After an unproven group it
+/// cancels what is known and says the rest may still be open.
 #[test]
-fn cancel_all_waits_for_the_group_and_runs_once_it_is_proven() {
+fn cancel_all_waits_for_the_group_and_runs_once_it_ends() {
     for proven in [true, false] {
         let (mut e, mut timers) = fed();
         let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
@@ -1126,11 +1126,14 @@ fn cancel_all_waits_for_the_group_and_runs_once_it_is_proven() {
             assert_eq!(sent.len(), 1, "{sent:?}");
             assert!(sent[0].body.as_deref().unwrap().contains("tx_type=15"));
         } else {
-            assert!(cancels.is_empty(), "{out:?}");
             assert!(
-                matches!(terminal(&out, 9), Some(Notice::CommandFailed { error, .. })
-                    if error.outcome == Some(Outcome::NotSent)
-                        && error.message.contains("before cancelling all orders")),
+                !matches!(terminal(&out, 9), Some(Notice::CommandFailed { .. })),
+                "{out:?}"
+            );
+            assert!(
+                out.iter()
+                    .any(|a| matches!(a, Action::Notice(Notice::Event(event))
+                        if event.message.contains("may still be open"))),
                 "{out:?}"
             );
         }

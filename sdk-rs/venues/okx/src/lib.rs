@@ -1111,6 +1111,23 @@ impl Venue for Okx {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
+    /// `amend-algos` keeps the algo and its flags. Hedge mode ignores `reduceOnly`: only the
+    /// row's own `posSide` says what it closes (TEAL-487).
+    fn moves_stop_in_place(
+        &self,
+        store: &safe_cex_engine::Store,
+        order: &safe_cex_engine::model::Order,
+        _amount: Option<f64>,
+    ) -> bool {
+        use safe_cex_engine::model::{OrderSide, PositionSide};
+        let closes = order.extra.as_ref().and_then(|extra| extra.position_side);
+        match (closes, order.side) {
+            (Some(PositionSide::Long), OrderSide::Sell)
+            | (Some(PositionSide::Short), OrderSide::Buy) => true,
+            (None, _) => !store.hedged(),
+            _ => false,
+        }
+    }
 
     fn capture_http_reconciliation(
         &self,

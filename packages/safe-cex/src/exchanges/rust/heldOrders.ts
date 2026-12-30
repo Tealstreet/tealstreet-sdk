@@ -10,8 +10,10 @@ import { browserStorage } from './restartState';
  * The coins an account's page engines have an unanswered order on, so the engine that replaces one
  * still holds them (TEAL-1371). Engines of one page hand them over in memory. For a page load each
  * engine keeps its own localStorage entry, written before an order leaves: coin names, when the order
- * left and until when it could still land. An engine holds a Web Lock named as its entry for as long
- * as it lives, so another one copies the entry and removes it only once that lock is free.
+ * left, until when it could still land, and the stops that are not that order (TEAL-1409). A release
+ * without that last part reads an entry with it, and the other way round. An engine holds a Web Lock
+ * named as its entry for as long as it lives, so another one copies the entry and removes it only once
+ * that lock is free.
  */
 const STORAGE_PREFIX = 'tealstreet.heldOrders\n';
 /** As the engine names it: every coin of the account. */
@@ -19,8 +21,11 @@ export const WHOLE_ACCOUNT = '';
 /** From the send: no hold outlives it, since a coin may be one no read ever covers. */
 export const HELD_ORDER_LIMIT_MS = 10 * 60_000;
 
-/** When an order left, and until when it could still reach the venue; both on `Date.now()`. */
-type HeldTimes = { sent: number; lands: number };
+/**
+ * When an order left, and until when it could still reach the venue; both on `Date.now()`. `apart`: the
+ * coin's stops known to be other orders, which may still move; without it none may.
+ */
+type HeldTimes = { sent: number; lands: number; apart?: string[] };
 type HeldOrders = Map<string, HeldTimes>;
 /** One coin of a write, `open` until its answer. */
 export type HeldWrite = HeldTimes & { coin: string; open: boolean };
@@ -36,8 +41,10 @@ type Handover = {
 type PageEngine = {
   /** Coins with an order in flight or without an answer, comma-joined. Throws when it cannot say. */
   unanswered(): string | undefined;
+  /** The stops on one of those coins that are none of those orders. */
+  stopsApart(coin: string): string[] | undefined;
   /** Hold a coin; `false` on a build that cannot, `'busy'` to be asked again at once. */
-  hold(coin: string, landsInMs: number, endsInMs: number): boolean | 'busy';
+  hold(coin: string, landsInMs: number, endsInMs: number, apart?: string[]): boolean | 'busy';
   /** Something was taken over. */
   took(): void;
   /** How long a write this keeper was never told of could still land. */
@@ -175,19 +182,26 @@ const surelySame = (a: HeldOrdersAccount, b: HeldOrdersAccount): boolean => {
 
 const locks = (): LockManager | undefined => (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
 
-const merge = (into: HeldOrders, coin: string, { sent, lands }: HeldTimes) => {
+const merge = (into: HeldOrders, coin: string, { sent, lands, apart }: HeldTimes) => {
   const known = into.get(coin);
-  into.set(coin, { sent: Math.max(sent, known?.sent ?? sent), lands: Math.max(lands, known?.lands ?? lands) });
+  into.set(coin, {
+    sent: Math.max(sent, known?.sent ?? sent),
+    lands: Math.max(lands, known?.lands ?? lands),
+    apart: known ? known.apart?.filter((id) => apart?.includes(id)) : apart,
+  });
 };
+
+const stopIds = (value: unknown): string[] | undefined =>
+  Array.isArray(value) && value.every((id) => typeof id === 'string') ? value : undefined;
 
 const readEntry = (value: string | null): HeldOrders | undefined => {
   try {
     const rows: unknown = JSON.parse(value ?? '');
     if (!Array.isArray(rows) || !rows.length) return undefined;
     const held: HeldOrders = new Map();
-    for (const [coin, sent, lands] of rows) {
+    for (const [coin, sent, lands, apart] of rows) {
       if (typeof coin !== 'string' || !Number.isFinite(sent) || !Number.isFinite(lands)) return undefined;
-      merge(held, coin, { sent, lands });
+      merge(held, coin, { sent, lands, apart: stopIds(apart) });
     }
     return held;
   } catch {
@@ -273,7 +287,9 @@ export class HeldOrdersKeeper {
     const held = this.current();
     try {
       const text = held.size
-        ? JSON.stringify([...held].map(([coin, { sent, lands }]) => [coin, sent, lands]))
+        ? JSON.stringify(
+            [...held].map(([coin, { sent, lands, apart }]) => [coin, sent, lands, ...(apart?.length ? [apart] : [])]),
+          )
         : undefined;
       if (this.entry !== undefined && text !== this.saved) {
         const store = browserStorage('localStorage');
@@ -330,8 +346,15 @@ export class HeldOrdersKeeper {
   private current(): HeldOrders {
     const known: HeldOrders = new Map();
     let names: string[];
+    // An engine that can no longer say knows of no stop apart: its last answer may be older than a move.
+    const apart = new Map<string, string[] | undefined>();
     try {
       names = this.engine.unanswered()?.split(',') ?? [];
+      try {
+        for (const coin of names) apart.set(coin, this.engine.stopsApart(coin));
+      } catch {
+        apart.clear();
+      }
     } catch {
       names = [...this.held.keys()];
     }
@@ -343,6 +366,13 @@ export class HeldOrdersKeeper {
     const now = Date.now();
     for (const coin of names)
       if (!known.has(coin)) known.set(coin, this.held.get(coin) ?? { sent: now, lands: now + this.engine.waitMs });
+    for (const [coin, times] of known) {
+      // The engine does not know yet what is only on its way to it or to the venue.
+      const unheard =
+        this.writes.some((write) => write.open && (write.coin === coin || write.coin === WHOLE_ACCOUNT)) ||
+        this.waiting.some(({ held }) => held.has(coin) || held.has(WHOLE_ACCOUNT));
+      known.set(coin, { ...times, apart: unheard ? undefined : apart.get(coin) });
+    }
     return known;
   }
 
@@ -350,16 +380,16 @@ export class HeldOrdersKeeper {
     const now = Date.now();
     const held: HeldOrders = new Map();
     for (const { held: coins } of left) {
-      for (const [coin, { sent, lands }] of coins) {
+      for (const [coin, { sent, lands, apart }] of coins) {
         // A clock set back since then must not make it last longer.
         const since = Math.min(sent, now);
         if (now - since < HELD_ORDER_LIMIT_MS)
-          merge(held, coin, { sent: since, lands: Math.min(lands, since + HELD_ORDER_LIMIT_MS) });
+          merge(held, coin, { sent: since, lands: Math.min(lands, since + HELD_ORDER_LIMIT_MS), apart });
       }
     }
     if (!held.size) return;
-    for (const [coin, { sent, lands }] of [...held].sort(([, a], [, b]) => a.lands - b.lands)) {
-      const taken = this.engine.hold(coin, Math.max(0, lands - now), sent + HELD_ORDER_LIMIT_MS - now);
+    for (const [coin, { sent, lands, apart }] of [...held].sort(([, a], [, b]) => a.lands - b.lands)) {
+      const taken = this.engine.hold(coin, Math.max(0, lands - now), sent + HELD_ORDER_LIMIT_MS - now, apart);
       if (taken === 'busy') {
         this.waiting.push(...left);
         this.save();

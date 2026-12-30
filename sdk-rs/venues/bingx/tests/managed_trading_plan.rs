@@ -861,12 +861,6 @@ fn ambiguous_http_timestamp_refusal_fences_writes_until_primary_snapshot() {
             "HTTP {status}: follow-up must be refused by the placement fence: {held:?}"
         );
 
-        let cancel = cancel_all(&mut engine, COMMAND + 11, START + 2.5);
-        assert!(
-            !cancel_all_sent(&cancel),
-            "HTTP {status}: cancel-all must stay fenced before reconciliation: {cancel:?}"
-        );
-        assert!(fenced(&cancel, COMMAND + 11));
         assert_fence_clears_only_on_the_primary_snapshot(&mut engine, &after);
     }
 }
@@ -1491,11 +1485,11 @@ fn fenced(actions: &[Action], command: u32) -> bool {
     actions.iter().any(|a| {
         matches!(a, Action::Notice(Notice::CommandFailed { command: id, error })
             if *id == command
-                && error.message == "An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders.")
+                && error.message.starts_with("An earlier order hasn’t been confirmed."))
     })
 }
 /// The clearing snapshot is Primary-signed even with a read key configured, and
-/// cancel-all is refused until it commits.
+/// another placement is refused until it commits. Cancel-all goes out meanwhile.
 fn assert_fence_clears_only_on_the_primary_snapshot(
     engine: &mut Engine<Bingx>,
     actions: &[Action],
@@ -1503,9 +1497,8 @@ fn assert_fence_clears_only_on_the_primary_snapshot(
     let reads = order_reads(actions);
     assert_eq!(reads.len(), 1, "one fresh reconciliation snapshot");
     assert_eq!(api_key(&reads[0]), "primary-key", "PostUnknownOrderRead");
-    let refused = cancel_all(engine, COMMAND + 1, START + 3.);
-    assert!(fenced(&refused, COMMAND + 1));
-    assert!(!cancel_all_sent(&refused));
+    place(engine, 1);
+    assert!(fenced(&collect(engine, START + 2.), COMMAND));
     respond(
         engine,
         &reads[0],
@@ -1513,18 +1506,41 @@ fn assert_fence_clears_only_on_the_primary_snapshot(
         200,
         r#"{"code":0,"data":{"orders":[]}}"#,
     );
-    let admitted = cancel_all(engine, COMMAND + 2, START + 5.);
-    assert!(!fenced(&admitted, COMMAND + 2));
+    place(engine, 1);
     assert!(
-        cancel_all_sent(&admitted),
+        !fenced(&collect(engine, START + 5.), COMMAND),
         "a clean snapshot clears the fence"
+    );
+    let cancelling = cancel_all(engine, COMMAND + 1, START + 6.);
+    assert!(!fenced(&cancelling, COMMAND + 1));
+}
+
+/// An Unknown create may land after the native DELETE: cancel-all goes out and says so.
+#[test]
+fn cancel_all_goes_out_beside_a_lost_create() {
+    let mut e = engine();
+    place(&mut e, 1);
+    let first = packet(&collect(&mut e, START));
+    e.handle(
+        START + 1.,
+        Event::HttpFailed {
+            request: first.id,
+            error: "transport lost",
+        },
+    );
+    collect(&mut e, START + 1.);
+    let actions = cancel_all(&mut e, COMMAND + 1, START + 2.);
+    assert!(cancel_all_sent(&actions));
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::Event(event))
+        if event.message.contains("may still be open")))
     );
 }
 
-/// The beta ruling keeps cancel-all fenced: an Unknown create may land after
-/// the native DELETE, and BingX has no automatic late-landing cancellation.
 #[test]
-fn lost_create_fences_cancel_all_until_the_fresh_primary_read() {
+fn lost_create_fences_the_symbol_until_the_fresh_primary_read() {
     let mut e = engine();
     place(&mut e, 1);
     let first = packet(&collect(&mut e, START));
@@ -1660,9 +1676,17 @@ fn an_order_read_epoch_cannot_clear_a_later_concurrent_unknown_write() {
         200,
         r#"{"code":0,"data":{"orders":[]}}"#,
     );
-    let refused = cancel_all(&mut e, COMMAND + 2, START + 4.);
-    assert!(fenced(&refused, COMMAND + 2));
-    assert!(!cancel_all_sent(&refused));
+    let retry = |e: &mut Engine<Bingx>, command, now| {
+        let mut retried = orders(1);
+        retried[0].client_order_id = Some(format!("epoch-{command}"));
+        let orders = retried;
+        e.handle(
+            now,
+            Event::Command(Command::PlaceOrders { command, orders }),
+        );
+        fenced(&collect(e, now), command)
+    };
+    assert!(retry(&mut e, COMMAND + 2, START + 4.));
     respond(
         &mut e,
         &fresh[0],
@@ -1670,9 +1694,7 @@ fn an_order_read_epoch_cannot_clear_a_later_concurrent_unknown_write() {
         200,
         r#"{"code":0,"data":{"orders":[]}}"#,
     );
-    let admitted = cancel_all(&mut e, COMMAND + 3, START + 6.);
-    assert!(!fenced(&admitted, COMMAND + 3));
-    assert!(cancel_all_sent(&admitted));
+    assert!(!retry(&mut e, COMMAND + 3, START + 6.));
 }
 
 fn coded_placement(e: &mut Engine<Bingx>, code: i64) -> Vec<Action> {

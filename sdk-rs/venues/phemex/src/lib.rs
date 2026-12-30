@@ -529,6 +529,16 @@ impl Venue for PhemexPerpetuals {
         true
     }
 
+    /// `/g-orders/replace` moves a trigger alone; a resize or a stop with legs cancels first.
+    fn moves_stop_in_place(
+        &self,
+        _store: &safe_cex_engine::Store,
+        order: &safe_cex_engine::model::Order,
+        amount: Option<f64>,
+    ) -> bool {
+        amount.is_none() && order.take_profit.is_none() && order.stop_loss.is_none()
+    }
+
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, symbols: Option<&[String]>) {
         self.reconcile_uncertain_orders(cx);
         if let Some(symbols) = symbols {
@@ -559,11 +569,6 @@ impl Venue for PhemexPerpetuals {
 
     fn guard_order_mutations(&self) -> bool {
         true
-    }
-
-    // A panic close must always go out; late landings are canceled after the read.
-    fn fence_uncertain_cancel_all(&self) -> bool {
-        false
     }
 
     type Pending = Pending;

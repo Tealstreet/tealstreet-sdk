@@ -253,6 +253,15 @@ impl Venue for Paradex {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
+    fn moves_stop_in_place(
+        &self,
+        _store: &safe_cex_engine::Store,
+        order: &safe_cex_engine::model::Order,
+        _amount: Option<f64>,
+    ) -> bool {
+        (self.account.native_order(&order.id))
+            .is_some_and(|native| trading::editable_trigger(&native.kind))
+    }
     // Private reads bind the account's JWT Session; the engine copies the Bearer
     // only at prepare and re-prepares when the JWT moves before release.
     fn session_bearer(&self, generation: u64) -> safe_cex_engine::request_context::SessionBearer {

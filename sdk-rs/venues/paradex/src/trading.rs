@@ -2314,7 +2314,7 @@ impl Trading {
 }
 /// Live Paradex edits these untriggered orders in place. It answers
 /// ORDER_IS_NOT_OPEN for STOP_MARKET and STOP_LIMIT, despite its docs (2026-12-24).
-fn editable_trigger(kind: &str) -> bool {
+pub(crate) fn editable_trigger(kind: &str) -> bool {
     matches!(kind, "STOP_LOSS_MARKET" | "TAKE_PROFIT_MARKET")
 }
 fn unconfirmed_trigger() -> VenueError {

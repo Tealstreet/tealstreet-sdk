@@ -6441,7 +6441,7 @@ mod tests {
 
     #[cfg(feature = "order-locks")]
     #[test]
-    fn unproven_seal_rejects_deferred_uncertain_cancel_once_without_native_codec() {
+    fn unproven_seal_sends_its_deferred_cancel_once_and_says_what_it_cannot_reach() {
         let (mut engine, _) = start(Probe::default());
         engine
             .io
@@ -6453,7 +6453,6 @@ mod tests {
                     orders: vec![],
                 },
                 &engine.store,
-                true,
             )
             .unwrap();
         assert!(engine.io.core.order_locks.defer(
@@ -6479,7 +6478,7 @@ mod tests {
                 },
             );
         }
-        assert!(engine.venue.command_calls.is_empty());
+        assert_eq!(engine.venue.command_calls, vec![8]);
         assert_eq!(engine.venue.responses, 0);
         assert!(engine.io.core.http_delivery.is_none());
         let actions = engine.drain_actions().collect::<Vec<_>>();
@@ -6496,9 +6495,8 @@ mod tests {
             actions
                 .iter()
                 .filter(|action| matches!(action,
-            Action::Notice(Notice::CommandFailed { command: 8, error })
-            if error.message == "An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders."
-                && error.outcome == Some(crate::Outcome::NotSent)))
+            Action::Notice(Notice::Event(event))
+            if event.message == "An earlier order hasn’t been confirmed and may still be open. Check your open orders."))
                 .count(),
             1
         );
@@ -6652,7 +6650,7 @@ mod tests {
             .io
             .core
             .order_locks
-            .acquire(&placing, &engine.store, true)
+            .acquire(&placing, &engine.store)
             .unwrap();
         assert!(engine.io.core.order_locks.defer(
             &Command::CancelSymbolOrders {
@@ -6680,7 +6678,7 @@ mod tests {
 
     #[cfg(feature = "order-locks")]
     #[test]
-    fn managed_read_callback_cannot_suppress_an_engine_owned_deferred_uncertainty_failure() {
+    fn managed_read_callback_cannot_hold_back_a_deferred_cancel_after_an_unknown_placement() {
         let (mut engine, tokens) = start(Probe {
             count: 1,
             command: Some(9),
@@ -6696,7 +6694,6 @@ mod tests {
                     orders: vec![],
                 },
                 &engine.store,
-                true,
             )
             .unwrap();
         engine.io.core.order_locks.note_write();
@@ -6722,9 +6719,8 @@ mod tests {
             },
         );
         assert_eq!(
-            engine
-                .drain_actions()
-                .filter(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, .. })))
+            (engine.venue.command_calls.iter())
+                .filter(|id| **id == 8)
                 .count(),
             1
         );
@@ -6749,7 +6745,6 @@ mod tests {
                     orders: vec![],
                 },
                 &engine.store,
-                true,
             )
             .unwrap();
         assert!(engine.io.core.order_locks.defer(
@@ -6782,7 +6777,6 @@ mod tests {
                         orders: vec![],
                     },
                     &engine.store,
-                    true,
                 )
                 .unwrap();
             let (first, first_token, _) = mutation(&mut engine, 7, 0.);
@@ -6879,7 +6873,7 @@ mod tests {
             .io
             .core
             .order_locks
-            .acquire(lock, &engine.store, false)
+            .acquire(lock, &engine.store)
             .unwrap();
         let (context, token, _) = mutation(engine, id, at);
         let permit = bind(engine, token, at);
@@ -6925,15 +6919,11 @@ mod tests {
         );
         let locks = &mut engine.io.core.order_locks;
         assert_eq!(
-            locks.acquire(&place(8, "BTCUSDT"), &engine.store, false),
+            locks.acquire(&place(8, "BTCUSDT"), &engine.store),
             Err(crate::order_locks::Refusal::Uncertain(8)),
             "a retry cannot duplicate the possibly placed order"
         );
-        assert!(
-            locks
-                .acquire(&place(9, "ETHUSDT"), &engine.store, false)
-                .is_ok()
-        );
+        assert!(locks.acquire(&place(9, "ETHUSDT"), &engine.store).is_ok());
         assert!(
             locks
                 .acquire(
@@ -6942,14 +6932,13 @@ mod tests {
                         ids: vec!["resting".into()],
                     },
                     &engine.store,
-                    false,
                 )
                 .is_ok(),
             "a cancel is still admitted"
         );
         locks.reconciled(Some("BTCUSDT"), stale);
         assert_eq!(
-            locks.acquire(&place(11, "BTCUSDT"), &engine.store, false),
+            locks.acquire(&place(11, "BTCUSDT"), &engine.store),
             Err(crate::order_locks::Refusal::Uncertain(11)),
             "a stale read does not release the fence"
         );
@@ -6957,11 +6946,7 @@ mod tests {
         let token = locks.token();
         locks.reconciled(Some("BTCUSDT"), token);
         assert!(!locks.uncertain("BTCUSDT"));
-        assert!(
-            locks
-                .acquire(&place(12, "BTCUSDT"), &engine.store, false)
-                .is_ok()
-        );
+        assert!(locks.acquire(&place(12, "BTCUSDT"), &engine.store).is_ok());
     }
 
     #[cfg(feature = "order-locks")]
@@ -7128,7 +7113,7 @@ mod tests {
             assert_eq!(engine.venue.reconciles, vec![None], "exactly one read");
             let locks = &mut engine.io.core.order_locks;
             assert!(!locks.uncertain("BTCUSDT"));
-            assert!(locks.acquire(&place(8), &engine.store, true).is_ok());
+            assert!(locks.acquire(&place(8), &engine.store).is_ok());
             locks.finish(8, false);
             assert_eq!(locks.uncertain_epochs().count(), 1, "the read is owed");
             engine.finish_event_scope(3.);
@@ -7213,7 +7198,7 @@ mod tests {
             .io
             .core
             .order_locks
-            .acquire(&place, &engine.store, false)
+            .acquire(&place, &engine.store)
             .unwrap();
         let (context, token, _) = mutation(&mut engine, 7, 0.);
         let permit = bind(&mut engine, token, 1.);

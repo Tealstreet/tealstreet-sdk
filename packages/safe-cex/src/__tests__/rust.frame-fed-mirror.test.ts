@@ -55,6 +55,10 @@ type Fake = {
   taken?: string[];
   /** For each: how long its order may still land, and when its hold ends without a read. */
   takenFor: Array<{ lands: number; ends: number }>;
+  /** What the engine answers when asked which stops are none of the unanswered orders. */
+  apart?: string;
+  /** What each new engine was told of that, per coin it took. */
+  takenApart: Array<string | undefined>;
   onCommand?: (op: string) => void;
   offsets: Array<number | undefined>;
   /** Whether the page engine's own instrument catalogue has loaded, as its frames report. */
@@ -77,6 +81,7 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
     ordersLoaded: true,
     taken: [],
     takenFor: [],
+    takenApart: [],
   };
   const idle = () => '[]';
   const frame = () =>
@@ -153,11 +158,18 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
       if (fake.heldFails) throw new Error('engine busy');
       return fake.stillHeld;
     },
-    unansweredOrders: () => fake.unanswered,
+    unansweredOrders: () => {
+      if (fake.unanswered === 'throws') throw new Error('engine busy');
+      return fake.unanswered;
+    },
+    get stopsApart() {
+      return fake.apart === undefined ? undefined : () => fake.apart;
+    },
     get holdOrders() {
       if (!fake.taken) return undefined;
-      return (coin: string, landsBy: number, endsAt: number, now: number) => {
+      return (coin: string, landsBy: number, endsAt: number, now: number, apart?: string) => {
         fake.taken!.push(coin);
+        fake.takenApart.push(apart);
         fake.takenFor.push({ lands: Math.round(landsBy - now), ends: Math.round(endsAt - now) });
         fake.unanswered = [...new Set([...(fake.unanswered?.split(',') ?? []), coin])].sort().join(',');
         return '[]';
@@ -2734,6 +2746,56 @@ describe('unanswered orders kept for the next page engine', () => {
       expect(warn.mock.calls.filter(([said]) => String(said).includes('unreadable'))).toHaveLength(1);
     },
   );
+
+  it.each(['a page load', 'the old engine closing'])(
+    'after %s the next engine is told which stops are not the unanswered order',
+    async (how) => {
+      const old = fakeEngine();
+      old.apart = 'one,two';
+      const exchange = await open(old);
+      await sendWithoutAnswer(old, exchange);
+      // The answer the fake gives settles the write; a list from the source stores what stands.
+      listArrives(old, exchange, 'BTCUSDT');
+      expect(JSON.parse(entries()[0][1])[0][3]).toEqual(['one', 'two']);
+      if (how === 'a page load') tab.endPages();
+      else exchange.dispose();
+      const next = fakeEngine();
+      await open(next);
+      expect(next.takenApart).toEqual(['one,two']);
+    },
+  );
+
+  it('names no stop apart while a write is out, nor once its engine can no longer say', async () => {
+    const fake = fakeEngine();
+    fake.apart = 'one';
+    const exchange = await open(fake);
+    sendPending(fake, exchange);
+    await settle();
+    expect(stored()).toEqual([['BTCUSDT']]);
+    expect(JSON.parse(entries()[0][1])[0]).toHaveLength(3);
+    const other = fakeEngine();
+    other.apart = 'one';
+    const dying = await open(other, { accountId: 'acct-2' });
+    await sendWithoutAnswer(other, dying);
+    listArrives(other, dying, 'BTCUSDT');
+    listArrives(other, dying, 'throws');
+    const rows = entries().find(([key]) => key.includes('acct-2'))!;
+    expect(JSON.parse(rows[1])).toEqual([['BTCUSDT', expect.any(Number), expect.any(Number)]]);
+  });
+
+  it.each([
+    ['an older release, without them', undefined, ''],
+    ['this one', ['one', 'two'], 'one,two'],
+    ['a newer one, in a form unknown here', { ids: ['one'] }, ''],
+  ])('reads an entry saved by %s', async (_who, apart, told) => {
+    const now = Date.now();
+    const row = ['BTCUSDT', now, now, ...(apart ? [apart] : [])];
+    tab.rows.set('tealstreet.heldOrders\nbybit:id:acct-1\nold', JSON.stringify([row]));
+    const next = fakeEngine();
+    await open(next);
+    expect(next.taken).toEqual(['BTCUSDT']);
+    expect(next.takenApart).toEqual([told]);
+  });
 
   it('keeps the time the order left through reloads, and drops it ten minutes after that', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });

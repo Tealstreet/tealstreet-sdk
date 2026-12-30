@@ -995,50 +995,27 @@ fn a_rejected_row_on_another_market_releases_the_fence() {
     write(&command(&mut e, place()), Method::Post, "/order");
 }
 
-/// Cancel-all keeps the engine's default fence: refused NotSent while a
-/// placement is Unknown, because it could miss the uncertain order. Cancel by
-/// ID stays admitted; the fresh read releases cancel-all too.
+/// Neither cancel can place an order, so both go out while a placement is Unknown.
 #[test]
-fn an_unknown_placement_fences_cancel_all_but_not_cancel_by_id() {
+fn an_unknown_placement_fences_neither_cancel_all_nor_cancel_by_id() {
     let mut e = engine();
     let sent = command(&mut e, place());
     let lost = write(&sent, Method::Post, "/order").clone();
-    let failed = answer(&mut e, &lost, 503, "upstream timeout");
-    let fresh = failed
-        .requests
-        .iter()
-        .find(|r| r.url.contains("/openOrders"))
-        .expect("the reconcile read starts at once")
-        .clone();
-    let cancel_all = || Command::CancelSymbolOrders {
+    answer(&mut e, &lost, 503, "upstream timeout");
+    let by_id = command(&mut e, cancel());
+    let delete = write(&by_id, Method::Delete, "/order").clone();
+    answer(&mut e, &delete, 200, r#"{"status":"CANCELED"}"#);
+    let cancel_all = Command::CancelSymbolOrders {
         command: COMMAND,
         symbol: "BTCUSDT".into(),
     };
-    let refused = command(&mut e, cancel_all());
-    assert!(
-        refused.requests.iter().all(|r| r.method != Method::Delete),
-        "no cancel-all while the placement is Unknown"
-    );
-    let error = terminal(&refused).expect("one terminal").unwrap_err();
-    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
-    assert_eq!(
-        error.legacy_text(),
-        "An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders."
-    );
-    // Cancel by ID cannot place, so it is admitted.
-    let by_id = command(&mut e, cancel());
-    let delete = write(&by_id, Method::Delete, "/order").clone();
-    // The fresh read releases the fence; the cancel's reply then settles it.
-    answer(&mut e, &fresh, 200, "[]");
-    answer(&mut e, &delete, 200, r#"{"status":"CANCELED"}"#);
-    // Admitted now; the fresh read showed no open orders, so there is nothing to cancel.
-    let mut admitted = command(&mut e, cancel_all());
+    let admitted = command(&mut e, cancel_all);
     let sweep = write(&admitted, Method::Delete, "/allOpenOrders").clone();
-    admitted = answer(&mut e, &sweep, 200, r#"{"code":"200","msg":"done"}"#);
+    let swept = answer(&mut e, &sweep, 200, r#"{"code":"200","msg":"done"}"#);
     assert!(
-        terminal(&admitted).expect("one terminal").is_ok(),
-        "cancel-all is admitted after the fresh read: {:?}",
-        terminal(&admitted)
+        terminal(&swept).expect("one terminal").is_ok(),
+        "{:?}",
+        terminal(&swept)
     );
 }
 

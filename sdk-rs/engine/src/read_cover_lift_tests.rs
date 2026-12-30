@@ -541,7 +541,29 @@ const ENDS: f64 = MARKED + 600_000.;
 
 /// Take over an earlier engine's order on `symbol`, which may land until `lands_by`.
 fn take_over(engine: &mut Engine<Page>, symbol: &str, lands_by: f64) {
-    engine.hold_orders(MARKED, symbol, lands_by, ENDS);
+    engine.hold_orders(MARKED, symbol, lands_by, ENDS, "");
+}
+
+/// The stops an earlier engine told apart from its unanswered order stay apart here; one
+/// saved without them, or with other ones, narrows the list and never widens it.
+#[test]
+fn a_hold_taken_over_keeps_the_stops_that_are_apart_from_its_order() {
+    let mut engine = page();
+    engine.hold_orders(MARKED, "BTCUSDT", MARKED, ENDS, "one,two");
+    assert_eq!(engine.stops_apart("BTCUSDT"), "one,two");
+    assert_eq!(engine.stops_apart("ETHUSDT"), "");
+    engine.hold_orders(MARKED, "BTCUSDT", MARKED, ENDS, "two,three");
+    assert_eq!(engine.stops_apart("BTCUSDT"), "two");
+    take_over(&mut engine, "BTCUSDT", MARKED);
+    assert_eq!(engine.stops_apart("BTCUSDT"), "");
+    let mut account = page();
+    account.hold_orders(MARKED, "BTCUSDT", MARKED, ENDS, "one");
+    account.hold_orders(MARKED, "", MARKED, ENDS, "one");
+    assert_eq!(
+        account.stops_apart("BTCUSDT"),
+        "",
+        "the account names no coin"
+    );
 }
 
 /// A hold taken over from an earlier engine: only a read sent after it lifts it, however
@@ -644,7 +666,7 @@ fn a_hold_taken_over_and_sealed_again_still_waits_for_the_writes_own_wait() {
             command: 7,
             orders: vec![order],
         };
-        locks.admit_unscoped(&place, store, false, true).unwrap();
+        locks.admit_unscoped(&place, store, true).unwrap();
         assert!(locks.settle_mark(7, true).is_some());
     };
     let account = |locks: &mut OrderLocks, _: &Store| locks.fence(None);
@@ -743,8 +765,8 @@ fn a_symbol_this_engine_holds_itself_does_not_end_with_the_carried_hold() {
 #[test]
 fn a_symbol_taken_over_twice_ends_with_the_later_order() {
     let mut engine = page();
-    engine.hold_orders(MARKED, "BTCUSDT", MARKED, ENDS);
-    engine.hold_orders(MARKED, "BTCUSDT", MARKED, ENDS - 60_000.);
+    engine.hold_orders(MARKED, "BTCUSDT", MARKED, ENDS, "");
+    engine.hold_orders(MARKED, "BTCUSDT", MARKED, ENDS - 60_000., "");
     let frame = source(0., Some(true), &[]);
     engine.apply_frame(ENDS - 1., &frame, true).unwrap();
     assert!(fenced(&engine, "BTCUSDT"));
