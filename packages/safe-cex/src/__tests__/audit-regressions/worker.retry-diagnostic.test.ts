@@ -70,6 +70,10 @@ it.each([`gateway failed jwt="${material}"`, 'gateway busy (request-17)'])(
       expect((worker as unknown as { _startAnswer?: string })._startAnswer).not.toContain(material);
       if (!message.includes(material)) expect(warnings[0].data[0]).toContain(message);
       expect(fixture.message).toBe(message);
+      // The logged start error carries the reason too.
+      const packets = JSON.stringify(postMessage.mock.calls);
+      expect(packets).toContain('Exchange start timed out after');
+      expect(packets).not.toContain(material);
     } finally {
       worker.dispose();
     }

@@ -69,7 +69,6 @@ pub enum Pending {
     },
     BookQuery {
         context: Context,
-        size: f64,
         limit: usize,
     },
     Candles {
@@ -537,11 +536,11 @@ impl MexcFutures {
         // deltas apply to the snapshot, and it is per symbol, not a shared retry herd.
         state.retry = Some(cx.set_timer(Backoff::new(250.0, 7, 30_000.0).delay(state.failures)));
     }
-    fn apply_depth(book: &mut Book, depth: &Depth, size: f64) {
+    fn apply_depth(book: &mut Book, depth: &Depth) {
         for (side, rows) in [(BookSide::Bids, &depth.bids), (BookSide::Asks, &depth.asks)] {
             for Level(price, amount, _) in rows {
                 if *price > 0.0 && *amount >= 0.0 {
-                    book.apply(side, *price, *amount * size);
+                    book.apply(side, *price, *amount);
                 }
             }
         }
@@ -556,11 +555,6 @@ impl MexcFutures {
             self.resync(cx, symbol);
             return;
         }
-        let size = cx
-            .store
-            .market(symbol)
-            .and_then(|m| m.contract_size)
-            .unwrap_or(1.0);
         let Some(state) = self.books.get_mut(symbol) else {
             return;
         };
@@ -581,7 +575,7 @@ impl MexcFutures {
             self.resync(cx, symbol);
             return;
         }
-        Self::apply_depth(&mut state.book, &depth, size);
+        Self::apply_depth(&mut state.book, &depth);
         state.version = Some(depth.version);
         state.failures = 0;
         cx.book_changed(symbol);
@@ -1122,13 +1116,8 @@ impl Venue for MexcFutures {
             self.trade_response(cx, request, response);
             return;
         }
-        if let Pending::BookQuery {
-            context,
-            size,
-            limit,
-        } = pending
-        {
-            self.book_query_response(cx, context, size, limit, response);
+        if let Pending::BookQuery { context, limit } = pending {
+            self.book_query_response(cx, context, limit, response);
             return;
         }
         if matches!(&pending, Pending::Markets { .. } | Pending::Tickers { .. })
@@ -1280,13 +1269,8 @@ impl Venue for MexcFutures {
                     self.resync(cx, &symbol);
                     return;
                 };
-                let size = cx
-                    .store
-                    .market(&symbol)
-                    .and_then(|m| m.contract_size)
-                    .unwrap_or(1.0);
                 state.book.clear();
-                Self::apply_depth(&mut state.book, &depth, size);
+                Self::apply_depth(&mut state.book, &depth);
                 state.version = Some(depth.version);
                 let buffer = state.buffering.take().unwrap_or_default();
                 for update in buffer {

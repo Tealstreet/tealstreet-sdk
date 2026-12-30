@@ -868,12 +868,6 @@ impl Okx {
                 return;
             };
             let symbol = m.symbol.clone();
-            // The TS book contract scales by lotSz, unlike orders/fills (ctVal). Spot sizes are base units already.
-            let step = if self.is_spot() {
-                1.0
-            } else {
-                m.precision.amount
-            };
             let Some(state) = self.books.get_mut(&symbol) else {
                 return;
             };
@@ -912,11 +906,9 @@ impl Okx {
                     }
                     for (side, rows) in [(BookSide::Bids, d.bids), (BookSide::Asks, d.asks)] {
                         for row in rows {
-                            state.book.apply(
-                                side,
-                                num::parse(row[0]),
-                                scaled(num::parse(row[1]), step),
-                            );
+                            state
+                                .book
+                                .apply(side, num::parse(row[0]), num::parse(row[1]));
                         }
                     }
                     cx.book_changed(&symbol);

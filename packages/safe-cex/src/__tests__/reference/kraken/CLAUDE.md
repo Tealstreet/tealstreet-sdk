@@ -344,7 +344,7 @@ The `fetchOHLCV` method constructs the full URL directly, bypassing the base URL
 - Maintains an in-memory cache per symbol using `Map<number, number>` for bids and asks
 - Snapshot: clears and rebuilds the cache from `bids[]` and `asks[]` arrays (objects with `price` and `qty` fields)
 - Delta: updates a single price level; `qty === 0` means remove the level
-- Emits: sorted arrays limited to 100 levels, with quantities multiplied by `contractSize`
+- Emits: sorted arrays limited to 100 levels, with quantities in plain contracts
 - Subscription sent immediately if connected, otherwise retries every 100ms
 
 **OHLCV**: Not supported via WebSocket. Returns no-op unsubscribe function from `listenOHLCV`.
@@ -490,7 +490,7 @@ The `fetchOHLCV` method constructs the full URL directly, bypassing the base URL
 ### Contract Size
 
 - `contractSize` from instrument data, defaults to `1`
-- Orderbook quantities are multiplied by `contractSize` for display (`kraken.ws-public.ts`)
+- Orderbook quantities are plain contracts (`kraken.ws-public.ts`, TEAL-1400); readers must use `amountBase` / `amountQuote`, which some do not yet ("Not there yet" in `packages/safe-cex/CLAUDE.md`)
 
 ### Max Leverage
 
@@ -579,7 +579,7 @@ The `fetchOHLCV` method constructs the full URL directly, bypassing the base URL
 
 1. **OHLCV via polling only**: Kraken Futures does NOT support OHLCV via WebSocket. Candles are fetched via REST polling with recursive `setTimeout` at 5-second intervals (`kraken.exchange.ts`). The `listenOHLCV` method in the public WS returns a no-op.
 
-2. **Orderbook quantities in contracts**: Raw WebSocket orderbook quantities are in contracts, NOT notional. Must multiply by `contractSize` from market data for correct display (`kraken.ws-public.ts`).
+2. **Orderbook quantities in contracts**: Raw WebSocket orderbook quantities are in contracts, NOT notional, and are published as they come (TEAL-1400). Readers must use `amountBase` / `amountQuote` and must not multiply; some still do ("Not there yet" in `packages/safe-cex/CLAUDE.md`).
 
 3. **Field name differences from other exchanges**:
    - `limitPrice` instead of `price` for limit orders
@@ -684,7 +684,7 @@ backlog. Run the relevant subset before enabling or releasing Kraken Futures.
 - Position tracking: correct OneWay mode, margin type detection (cross/isolated via `maxFixedLeverage`)
 - Margin type switching: cross to isolated and back
 - Leverage setting in isolated mode
-- Orderbook: snapshot + delta updates, quantities multiplied by contractSize
+- Orderbook: snapshot + delta updates, quantities in plain contracts
 - OHLCV chart data via REST polling (not WebSocket)
 - Ticker updates via WebSocket (ticker feed)
 - Fake positions generated for all active perpetual markets

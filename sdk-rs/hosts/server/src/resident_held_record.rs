@@ -233,10 +233,15 @@ impl HeldSides {
             .collect()
     }
 
-    /// Clears every pause mark and returns the sides it was on, in one step, so two residents
-    /// sharing the entry (a predecessor not yet disposed) never both answer one mark.
-    pub(super) fn take_paused(&mut self, now: f64) -> Vec<(String, engine::OrderSide)> {
-        let paused = self.paused();
+    /// Clears every pause mark on a symbol `of` admits and returns the sides it was on, in one step,
+    /// so two residents sharing the entry (a predecessor not yet disposed) never both answer one mark.
+    pub(super) fn take_paused(
+        &mut self,
+        now: f64,
+        of: impl Fn(&str) -> bool,
+    ) -> Vec<(String, engine::OrderSide)> {
+        let mut paused = self.paused();
+        paused.retain(|(symbol, _)| of(symbol));
         for (symbol, stop) in &paused {
             self.set_paused(symbol, *stop, false, now);
         }

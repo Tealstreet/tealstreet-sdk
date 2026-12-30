@@ -2562,6 +2562,8 @@ struct IoCore {
     accepted_orders: std::collections::VecDeque<String>,
     /// Working orders reported `orders.unreadable` and not yet cleared: (id, symbol).
     unreadable_orders: Vec<(String, String)>,
+    /// More were reported than `UNREADABLE_ORDERS_TOLD`, so `unreadable_orders` misses some.
+    unreadable_orders_cut: bool,
     exchange_cancels: crate::exchange_cancel::Reported,
     /// Cancels whose success waits for how an already-gone order ended (TEAL-1262).
     #[cfg(feature = "gone-orders")]
@@ -2859,6 +2861,7 @@ impl Default for IoCore {
             retried_failures: HashMap::new(),
             accepted_orders: Default::default(),
             unreadable_orders: Vec::new(),
+            unreadable_orders_cut: false,
             exchange_cancels: Default::default(),
             #[cfg(feature = "gone-orders")]
             gone_orders: Default::default(),
@@ -4346,7 +4349,11 @@ impl<P> Cx<'_, P> {
     /// stays stale while it rests, so the user is told once, naming it (TEAL-935).
     pub fn order_unreadable(&mut self, id: &str, symbol: &str) {
         let known = &mut self.io.core.unreadable_orders;
-        if known.iter().any(|(known, _)| known == id) || known.len() >= UNREADABLE_ORDERS_TOLD {
+        if known.iter().any(|(known, _)| known == id) {
+            return;
+        }
+        if known.len() >= UNREADABLE_ORDERS_TOLD {
+            self.io.core.unreadable_orders_cut = true;
             return;
         }
         known.push((id.to_owned(), symbol.to_owned()));
@@ -4354,13 +4361,15 @@ impl<P> Cx<'_, P> {
         self.event(event.level, event.code, event.message, event.fields);
     }
 
-    /// `id` ended or became readable: clears its `orders.unreadable` notice.
-    pub fn order_readable(&mut self, id: &str) {
+    /// `id` ended or became readable: clears its `orders.unreadable` notice; true when it had one.
+    pub fn order_readable(&mut self, id: &str) -> bool {
         let known = &mut self.io.core.unreadable_orders;
-        if let Some(index) = known.iter().position(|(known, _)| known == id) {
-            let (id, symbol) = known.remove(index);
-            self.orders_readable_notice(&id, &symbol);
-        }
+        let Some(index) = known.iter().position(|(known, _)| known == id) else {
+            return false;
+        };
+        let (id, symbol) = known.remove(index);
+        self.orders_readable_notice(&id, &symbol);
+        true
     }
 
     /// A complete listing of the account's orders: every told order not in `still` is gone.
@@ -4373,6 +4382,9 @@ impl<P> Cx<'_, P> {
                 self.orders_readable_notice(&id, &symbol);
             }
         }
+        let known = &self.io.core.unreadable_orders;
+        let untold = |id: &&str| !known.iter().any(|(known, _)| known == id);
+        self.io.core.unreadable_orders_cut = still.iter().any(untold);
     }
 
     /// Whether an `orders.unreadable` order is still outstanding.
@@ -4395,6 +4407,35 @@ impl<P> Cx<'_, P> {
     /// Retain the order freshness marker after a venue publishes an incomplete list.
     pub fn hold_order_coverage(&mut self) {
         self.store.mark_orders_stale(self.now);
+    }
+
+    /// A working order on `symbol` can't be read: only that symbol's rows go stale (TEAL-992).
+    /// With no market of that name, the whole list does.
+    pub fn hold_order_coverage_on(&mut self, symbol: &str) {
+        if self.store.market(symbol).is_none() {
+            self.hold_order_coverage();
+        } else {
+            self.store.mark_orders_stale_on(symbol);
+        }
+    }
+
+    /// The whole account was just listed by a read sent at `sent`, but for orders on `symbols` the
+    /// SDK can't read. A gap since `sent`, or a symbol naming no market, holds the whole list.
+    pub fn hold_order_coverage_only_on(&mut self, sent: f64, symbols: &[String]) {
+        let named = symbols.iter().all(|s| self.store.market(s).is_some());
+        if !named || !self.store.orders_listed_except(sent, symbols) {
+            self.hold_order_coverage();
+        }
+    }
+
+    /// On a stream with no gap since: a symbol none of whose told orders is still unreadable is
+    /// current again. Does nothing from when one went untold until a listing shows none did.
+    pub fn release_readable_symbols(&mut self) {
+        let told = &self.io.core.unreadable_orders;
+        if !self.io.core.unreadable_orders_cut {
+            self.store
+                .retain_orders_stale_symbols(|symbol| told.iter().any(|(_, held)| held == symbol));
+        }
     }
 
     /// `commit_orders_read` for rows drawn from several independent reads: the
@@ -5616,7 +5657,7 @@ pub trait Venue {
     /// Whether every working order this venue reports but cannot read reaches the user as
     /// `orders.unreadable` while it keeps the order list stale (`Cx::order_unreadable`, TEAL-935).
     /// Only such a venue's stale list holds the hosted resident Auto SL: elsewhere it would wait
-    /// silently, so it keeps reading a loaded list until per-symbol coverage lands (TEAL-992).
+    /// silently, so it keeps reading a loaded list.
     #[inline]
     fn reports_unreadable_orders() -> bool
     where
