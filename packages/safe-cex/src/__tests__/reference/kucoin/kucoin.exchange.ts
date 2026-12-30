@@ -607,8 +607,9 @@ export class KucoinExchange extends BaseExchange {
         fundingRate: 0,
         fundingTime: 0,
         openInterest: 0,
-        volume: parseFloat(ticker.volumeOf24h || ticker.volume24h || '0'),
-        quoteVolume: parseFloat(ticker.turnoverOf24h || ticker.turnover24h || '0'),
+        // Not in this answer: `size` is the last trade alone. The snapshot channel sends both.
+        volume: 0,
+        quoteVolume: 0,
       });
     }
 

@@ -130,6 +130,40 @@ fn streamed_seeds_keep_native_lots_and_base_contract_multiplier() {
             .all(|r| r.method == safe_cex_engine::Method::Post && r.url.ends_with("bullet-public"))
     );
 }
+/// The seed's zero volume can replace no live one: no socket opens until it is in, failed reads
+/// included, and `partial_catalogue_commits_then_rereads...` pins that nothing reads it again.
+#[test]
+fn no_live_feed_opens_before_the_ticker_seed() {
+    let mut e = safe_cex_engine::test_support::seeded_engine(Kucoin::new(Options {
+        public_data_only: true,
+        ..Default::default()
+    }));
+    e.start(0.0);
+    let r = requests(&mut e).remove(0);
+    answer(
+        &mut e,
+        &r,
+        &format!(r#"{{"code":"200000","data":[{MARKET}]}}"#),
+    );
+    let seed = requests(&mut e);
+    assert_eq!(seed.len(), 1);
+    assert!(seed[0].url.ends_with("/api/v1/allTickers"));
+    answer(&mut e, &seed[0], r#"{"code":"429000","msg":"slow down"}"#);
+    let (mut timer, mut opened) = (None, 0);
+    for action in support::actions(&mut e) {
+        match action {
+            Action::SetTimer { timer: t, at_ms } => timer = Some((t, at_ms)),
+            Action::Http(_) | Action::WsConnect { .. } => opened += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(opened, 0, "a failed seed opens nothing");
+    let (timer, at_ms) = timer.expect("the seed is read again");
+    e.handle(at_ms, Event::TimerFired { timer });
+    let again = requests(&mut e);
+    assert_eq!(again.len(), 1);
+    assert!(again[0].url.ends_with("/api/v1/allTickers"));
+}
 #[test]
 fn snapshot_pool_stays_under_session_and_frame_limits() {
     let (mut e, requests) = seeded(761);
