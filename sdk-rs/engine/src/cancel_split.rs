@@ -162,6 +162,11 @@ struct Sweep {
     unanswered: bool,
     /// Some order was cancelled ahead of the cancel-all.
     begun: bool,
+    /// `Capabilities::symbol_cancel_misses_unseen`.
+    misses: bool,
+    /// The IDs edits gave their orders meanwhile, and whether the venue has the cancel of those.
+    renamed: Vec<String>,
+    renaming: bool,
     stage: Stage,
 }
 
@@ -198,6 +203,8 @@ pub(crate) struct Splits {
     sweeps: Vec<Sweep>,
     /// The entering cancel-all stopped a ladder whose last order has no answer yet.
     ladder: bool,
+    /// The IDs edits gave orders that a cancel here still names.
+    renamed: Vec<String>,
     dispatching: Option<CommandId>,
     /// Orders of cancels that ended at their venue and wait for a gone order's proof.
     #[cfg(feature = "gone-orders")]
@@ -259,6 +266,7 @@ impl Splits {
         store: &Store,
         locks: &OrderLocks,
         fenced: bool,
+        misses: bool,
     ) -> Begun {
         let Command::CancelSymbolOrders { command, symbol } = command else {
             return Begun::Whole;
@@ -284,6 +292,9 @@ impl Splits {
             beside: locks.beside(symbol),
             unanswered: false,
             begun: false,
+            misses,
+            renamed: Vec::new(),
+            renaming: false,
             stage: if waits { Stage::Waiting } else { Stage::Free },
         });
         if waits {
@@ -485,9 +496,17 @@ impl Splits {
             }
         }
         let own = self.sweeps.iter_mut().find(|own| own.due(locks))?;
+        self.dispatching = Some(own.command);
+        let mut ids = std::mem::take(&mut own.renamed);
+        ids.retain(|id| own.misses && store.last_known_order(id).is_none());
+        if !ids.is_empty() {
+            own.stage = Stage::Free;
+            own.renaming = true;
+            let command = own.command;
+            return Some(Command::CancelOrders { command, ids });
+        }
         // It may still wait for a placement, outside this.
         own.stage = Stage::All;
-        self.dispatching = Some(own.command);
         Some(Command::CancelSymbolOrders {
             command: own.command,
             symbol: own.symbol.clone(),
@@ -503,13 +522,27 @@ impl Splits {
         result: &Result<String, VenueError>,
     ) -> Vec<(CommandId, Result<String, VenueError>)> {
         let unanswered = matches!(result, Err(error) if error.outcome == Some(Outcome::Unknown));
+        let renamed = successor(result);
         for own in &mut self.sweeps {
-            own.unanswered |= unanswered && own.beside.iter().any(|busy| busy.command == command);
+            let Some(busy) = own.beside.iter().find(|busy| busy.command == command) else {
+                continue;
+            };
+            own.unanswered |= unanswered;
+            if !busy.cancels && !busy.places {
+                own.renamed.extend(renamed.clone());
+                self.renamed.extend(renamed.clone());
+            }
         }
         let mut finished = Vec::new();
         for at in (0..self.active.len()).rev() {
             let id = self.active[at].command;
-            if self.active[at].other_ended(command, named, result)
+            let waited = self.active[at].other_ended(command, named, result);
+            if let Some(id) = &renamed
+                && self.active[at].queued(id)
+            {
+                self.renamed.push(id.clone());
+            }
+            if waited
                 && self.active[at].running.is_empty()
                 && let Terminal::Ends(result) = self.go_on(at)
                 && let Terminal::Ends(result) = self.sweep_terminal(id, result)
@@ -518,6 +551,11 @@ impl Splits {
             }
         }
         finished
+    }
+
+    /// The new IDs of edited orders that a cancel still names, once.
+    pub(crate) fn renamed(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.renamed)
     }
 
     pub(crate) fn dispatched(&mut self) {
@@ -551,6 +589,7 @@ impl Splits {
                 Err(error) => (error.elements.as_ref())
                     .is_some_and(|rows| rows.iter().any(|row| cancelled(&row.result))),
             };
+            own.unanswered |= std::mem::take(&mut own.renaming) && result.is_err();
             own.stage = Stage::Waiting;
             return Terminal::Held;
         }
@@ -673,6 +712,8 @@ fn result_for(
     let row = (error.elements.as_ref()).and_then(|rows| rows.iter().find(own));
     match row.map(|row| &row.result) {
         Some(result) if cancelled(result) => Ok(String::new()),
+        // The whole says it in the venue's fuller words.
+        _ if named.len() == 1 => Err(error.clone()),
         Some(
             ElementResult::NotSent { error: Some(own) } | ElementResult::Unknown { error: own },
         ) => Err((**own).clone()),
@@ -853,6 +894,10 @@ fn stop_reason(stop: &VenueError) -> String {
 impl Split {
     fn due(&self) -> bool {
         self.running.is_empty() && self.stopped.is_none() && !self.queue.is_empty()
+    }
+
+    fn queued(&self, id: &str) -> bool {
+        (self.queue.iter().flatten()).any(|at| self.targets[*at].id == id)
     }
 
     fn goes_on(&self) -> bool {

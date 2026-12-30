@@ -486,7 +486,7 @@ fn a_stop_move_keeps_its_order_and_lets_other_protection_pass() {
     assert!(!run.sent().iter().any(|sent| sent.starts_with("cancel")));
     run.answer(1, &resting(33));
     run.later(1000.);
-    assert_eq!(run.outcome(2), Some(Outcome::NotSent));
+    assert!(run.result(2).is_none(), "it waits for the move");
     assert_eq!(run.sent()[3..], ["sl BTC 80"], "the second stop, as before");
     run.answer(3, &resting(34));
     run.later(1000.);
@@ -494,6 +494,7 @@ fn a_stop_move_keeps_its_order_and_lets_other_protection_pass() {
     run.answer(4, CANCELLED);
     run.later(1000.);
     assert!(run.result(1).unwrap().is_ok(), "{:?}", run.result(1));
+    assert_eq!(run.sent()[5..], ["cancel BTC 12"], "the moved stop");
     run.nonces_differ();
 }
 

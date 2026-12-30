@@ -8032,7 +8032,15 @@ impl<V: Venue> Engine<V> {
             (id, wait.map(|(receipt, _)| receipt))
         });
         let outer = self.io.core.command_waits.carry(carried);
-        let was_releasing = std::mem::replace(&mut self.releasing, true);
+        let core = &mut self.io.core;
+        for id in core.cancel_splits.renamed() {
+            if self.venue.cancel_needs_stored_order() && self.store.order(&id).is_none() {
+                core.placement_acks.expect(id, now);
+            }
+        }
+        // Entry held it for the orders it named then; an edit's new ID may still have to arrive.
+        let waits = (core.placement_acks).awaits(&self.store, &command, now);
+        let was_releasing = std::mem::replace(&mut self.releasing, !waits);
         self.handle_received(now, Event::Command(command));
         self.releasing = was_releasing;
         self.io.core.command_waits.carry(outer);
@@ -8639,7 +8647,8 @@ impl<V: Venue> Engine<V> {
                             || venue.guards_order_mutation(cx.store, command)
                     };
                     let all = if splits.ladder() || locked(&command) {
-                        splits.begin_all(&command, cx.store, locks, fenced)
+                        let misses = venue.capabilities().symbol_cancel_misses_unseen;
+                        splits.begin_all(&command, cx.store, locks, fenced, misses)
                     } else {
                         Begun::Whole
                     };
@@ -11639,10 +11648,14 @@ mod streaming_tests {
         enforces_reduce_only: bool,
         /// Placements and amends hold lock scopes (both guard flags).
         scoped: bool,
+        needs_stored: bool,
         commands: Vec<Command>,
     }
 
     impl Venue for StreamVenue {
+        fn cancel_needs_stored_order(&self) -> bool {
+            self.needs_stored
+        }
         fn answers_cancel_with_symbols(&self) -> bool {
             true
         }
@@ -12032,6 +12045,12 @@ mod streaming_tests {
             assert!(sent(&mut engine).is_empty(), "{case}");
             answer(&mut engine, 1, how);
             assert_eq!(ended(&mut engine)[0].0, 1, "{case}");
+            if how == "now 4" {
+                // The venue's cancel-all would miss an order whose new ID is not listed yet.
+                assert_eq!(sent(&mut engine), ["c2:4"], "{case}");
+                answer(&mut engine, 2, "ok");
+                assert!(ended(&mut engine).is_empty(), "{case}");
+            }
             assert_eq!(sent(&mut engine), ["s2:A"], "{case}");
             answer(&mut engine, 2, "ok");
             assert_eq!(ended(&mut engine), [(2, end.to_owned())], "{case}");
@@ -12095,6 +12114,41 @@ mod streaming_tests {
         let all = ended(&mut engine);
         assert_eq!(all, [(1, "Unknown".into()), (2, "Unknown".into())]);
         assert_eq!(sent(&mut engine), ["a1:1", "c2:2"]);
+    }
+
+    /// The order an edit replaced has to be listed before a venue that needs its row can cancel
+    /// it, and a refused cancel of it leaves the cancel-all unconfirmed.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_waits_for_the_row_of_an_edits_new_id() {
+        for all in [false, true] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.needs_stored = true;
+            amend(&mut engine, 1, "1");
+            if all {
+                cancel_all(&mut engine, 2);
+            } else {
+                cancel(&mut engine, 2, &["1"]);
+            }
+            sent(&mut engine);
+            answer(&mut engine, 1, "now 4");
+            assert_eq!(ended(&mut engine), [(1, "done".into())]);
+            assert!(sent(&mut engine).is_empty(), "{all}: its row is not there");
+            let mut row = engine.store.order("1").unwrap().clone();
+            row.id = "4".into();
+            engine.store.set_orders(vec![row]);
+            let (socket, text) = (SocketId(1), "x");
+            engine.handle(2., Event::WsMessage { socket, text });
+            assert!(ended(&mut engine).is_empty(), "{all}");
+            assert_eq!(sent(&mut engine), ["c2:4"], "{all}");
+            answer(&mut engine, 2, "error");
+            if all {
+                assert!(ended(&mut engine).is_empty());
+                assert_eq!(sent(&mut engine), ["s2:A"]);
+                answer(&mut engine, 2, "ok");
+            }
+            assert_eq!(ended(&mut engine), [(2, "Unknown".into())]);
+        }
     }
 
     /// The other command may answer first, and may have every order.
@@ -12894,6 +12948,7 @@ mod streaming_tests {
             fence_uncertain: true,
             enforces_reduce_only: false,
             scoped: true,
+            needs_stored: false,
             commands: Vec::new(),
         });
         engine.start(0.0);
@@ -12932,6 +12987,7 @@ mod streaming_tests {
             fence_uncertain: true,
             enforces_reduce_only: false,
             scoped: true,
+            needs_stored: false,
             commands: Vec::new(),
         })
     }

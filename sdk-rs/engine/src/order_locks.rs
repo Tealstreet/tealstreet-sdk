@@ -60,6 +60,7 @@ pub(crate) struct Busy {
     pub command: CommandId,
     /// It cancels that same order, so its result is the new cancel's too.
     pub cancels: bool,
+    pub places: bool,
 }
 
 fn seal(marks: &mut HashMap<String, Mark>, symbol: &str, epoch: u64, blocks: bool) {
@@ -493,6 +494,7 @@ impl OrderLocks {
             (covered || held.ids.iter().any(|own| own == root)).then(|| Busy {
                 command: *command,
                 cancels: held.cancel_only && (covered || held.named.iter().any(named)),
+                places: held.placing,
             })
         })
     }
@@ -506,6 +508,7 @@ impl OrderLocks {
             .map(|(command, held)| Busy {
                 command: *command,
                 cancels: held.cancel_only,
+                places: held.placing,
             })
             .collect()
     }
