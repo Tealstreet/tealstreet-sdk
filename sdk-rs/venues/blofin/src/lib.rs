@@ -1,6 +1,7 @@
 //! BloFin linear perpetuals on the sans-I/O engine.
 use safe_cex_engine::ControlFrame;
 mod account;
+mod candles;
 mod closed;
 #[path = "sign/dispatch.rs"]
 pub mod dispatch_signing;
@@ -80,11 +81,6 @@ struct DepthState {
 }
 /// A book that stays broken asks for a new snapshot at most this often.
 const BOOK_RESYNC_MS: f64 = 5_000.;
-#[derive(Default)]
-struct CandleState {
-    subscribers: u32,
-    last: Option<Candle>,
-}
 pub struct Blofin {
     options: Options,
     account: account::Account,
@@ -96,7 +92,7 @@ pub struct Blofin {
     reread_stalls: u8,
     live_tickers: safe_cex_engine::startup::LiveTickers,
     books: HashMap<String, DepthState>,
-    candles: HashMap<(String, Interval), CandleState>,
+    candles: candles::Candles,
 }
 #[derive(Serialize)]
 struct Topic<'a> {
@@ -173,7 +169,7 @@ impl Blofin {
             reread_stalls: 0,
             live_tickers: Default::default(),
             books: HashMap::new(),
-            candles: HashMap::new(),
+            candles: candles::Candles::default(),
         }
     }
     fn host(&self) -> &'static str {
@@ -388,30 +384,11 @@ impl Blofin {
     }
     fn depth(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str, message: &Message<'_>, d: &Depth) {
         if message.arg.channel == "books5" {
-            for ((s, i), state) in &mut self.candles {
-                if s != symbol {
-                    continue;
-                }
-                if let (Some(last), Some(bid), Some(ask)) =
-                    (state.last.as_mut(), d.bids.first(), d.asks.first())
-                {
-                    if bid.is_empty() || ask.is_empty() {
-                        continue;
-                    }
-                    let step = i.ms() / 1000.0;
-                    let time = (d.ts.0 / 1000.0 / step).floor() * step;
-                    if last.timestamp == time {
-                        let mut prices = [bid[0].0, last.close, ask[0].0];
-                        prices.sort_by(f64::total_cmp);
-                        if last.close == prices[1] {
-                            continue;
-                        }
-                        last.close = prices[1];
-                        last.high = last.high.max(last.close);
-                        last.low = last.low.min(last.close);
-                        cx.candle(s, *i, *last);
-                    }
-                }
+            if let (Some(bid), Some(ask)) = (
+                d.bids.first().and_then(|row| row.first()),
+                d.asks.first().and_then(|row| row.first()),
+            ) {
+                self.candles.quote(cx, symbol, bid.0, ask.0, d.ts.0);
             }
             // It can stop for minutes while `books` goes on: a level left here would stay.
             return;
@@ -439,13 +416,15 @@ impl Blofin {
                 }
             }
         }
-        if let (Some(bid), Some(ask)) = (state.book.best_bid(), state.book.best_ask())
-            && bid >= ask
-        {
+        let top = state.book.best_bid().zip(state.book.best_ask());
+        if top.is_some_and(|(bid, ask)| bid >= ask) {
             self.resync_book(cx, symbol);
             return;
         }
         cx.book_changed(symbol);
+        if let Some((bid, ask)) = top {
+            self.candles.quote(cx, symbol, bid, ask, d.ts.0);
+        }
     }
     /// Publishes the book empty and asks for a new snapshot. Asked too recently, it leaves the
     /// asking to the next update, which finds no sequence.
@@ -827,19 +806,15 @@ impl Venue for Blofin {
             }
             channel if channel.starts_with("candle") => {
                 if let Ok(rows) = serde_json::from_str::<Data<OneOrMany<CandleWire>>>(text)
-                    && let Some(c) = rows.data.first().and_then(CandleWire::candle)
+                    && let Some(row) = rows.data.first()
+                    && let Some(c) = row.candle()
+                    && let Some(i) = Interval::ALL
+                        .into_iter()
+                        .find(|i| socket_codec::candle_channel(*i).as_deref() == Some(channel))
                     && let Some(market) = cx.store.market_by_id(&m.arg.inst_id)
                 {
                     let symbol = market.symbol.clone();
-                    for ((s, i), state) in &mut self.candles {
-                        if *s == symbol
-                            && interval(*i).is_some_and(|bar| format!("candle{bar}") == channel)
-                            && state.last != Some(c)
-                        {
-                            state.last = Some(c);
-                            cx.candle(s, *i, c);
-                        }
-                    }
+                    self.candles.native(cx, &symbol, i, c, row.closed());
                 }
             }
             _ => {}

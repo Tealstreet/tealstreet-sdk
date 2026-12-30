@@ -1,5 +1,6 @@
 //! Native wire codecs; the engine owns epochs, authentication and retries.
 use super::*;
+use candles::CandleState;
 use safe_cex_engine::ControlFrame;
 use safe_cex_engine::SubscriptionTopic;
 use safe_cex_engine::socket::Config;
@@ -61,7 +62,7 @@ fn policy(private: bool) -> FeedPolicy {
 }
 /// A book's streams; the first carries the book itself.
 const BOOK_CHANNELS: [&str; 2] = ["books", "books5"];
-fn candle_channel(i: Interval) -> Option<String> {
+pub(super) fn candle_channel(i: Interval) -> Option<String> {
     interval(i).map(|bar| format!("candle{bar}"))
 }
 fn interest(channel: &str, id: &str) -> Interest {
@@ -176,7 +177,7 @@ impl Blofin {
                 add(symbol, &BOOK_CHANNELS);
             }
         }
-        for (symbol, i) in self.candles.keys() {
+        for (symbol, i) in self.candles.open.keys() {
             if !matches!(change, Some(Change::RemoveCandle(s, n)) if s == symbol && n == i)
                 && let Some(channel) = candle_channel(*i)
             {
@@ -209,16 +210,12 @@ impl Blofin {
                 self.books.remove(&symbol);
             }
             Change::AddCandle(symbol, i) => {
-                self.candles.insert(
-                    (symbol, i),
-                    CandleState {
-                        subscribers: 1,
-                        last: None,
-                    },
-                );
+                self.candles
+                    .open
+                    .insert((symbol, i), CandleState::subscribed());
             }
             Change::RemoveCandle(symbol, i) => {
-                self.candles.remove(&(symbol, i));
+                self.candles.open.remove(&(symbol, i));
             }
         }
     }
@@ -248,13 +245,13 @@ impl Blofin {
                     }
                 }
                 Change::AddCandle(symbol, i) => {
-                    if let Some(state) = self.candles.get_mut(&(symbol.clone(), *i)) {
+                    if let Some(state) = self.candles.open.get_mut(&(symbol.clone(), *i)) {
                         state.subscribers += 1;
                         continue;
                     }
                 }
                 Change::RemoveCandle(symbol, i) => {
-                    let Some(state) = self.candles.get_mut(&(symbol.clone(), *i)) else {
+                    let Some(state) = self.candles.open.get_mut(&(symbol.clone(), *i)) else {
                         continue;
                     };
                     if state.subscribers > 1 {
@@ -392,6 +389,7 @@ impl Blofin {
             }
             LifecycleEvent::Retired { .. } => {
                 self.public.socket = None;
+                self.candles.stream_ended();
                 if let Some((_, change)) = self.public.pending.take() {
                     self.commit_change(change);
                 }
