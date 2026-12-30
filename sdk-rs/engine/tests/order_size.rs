@@ -110,6 +110,19 @@ fn an_order_without_a_size_is_read_as_before() {
             r#"{"symbol":"BTCUSDT","size":{"unit":"base","value":1},"type":"limit","side":"buy","amount":0}"#,
             "an order takes a size or an amount, not both",
         ),
+        (
+            r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","price":90,"size":null}"#,
+            "missing field `amount`",
+        ),
+        (
+            r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":null,"size":{"unit":"base","value":1}}"#,
+            "duplicate field `amount`",
+        ),
+        (
+            r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","size":{"unit":"base","value":1},"size":{"unit":"base","value":2}}"#,
+            "duplicate field `size`",
+        ),
+        (r#"[{"unit":"base","value":1},null,"size"]"#, ""),
     ] {
         let json = format!(r#"{{"op":"placeOrders","command":7,"orders":[{order}]}}"#);
         let error = decode_command(&json).unwrap_err().to_string();

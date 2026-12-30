@@ -1,6 +1,7 @@
 //! TEAL-1400: no exchange is sent an opening order larger than the entered size, whatever its
 //! contract size or step, linear or inverse. Each exchange states its own step in order units.
 //! A size of which nothing is left is refused by the engine before any exchange sees it.
+use safe_cex_engine::command::decode_command;
 use safe_cex_engine::model::{
     Limits, Market, MinMax, OrderSide, OrderType, PlaceOrderOpts, Precision,
 };
@@ -306,8 +307,14 @@ impl Visit for Sized<'_> {
                                 "symbol": "BTCUSDT", "type": kind, "side": "buy", "price": 100,
                                 "size": {"unit": unit, "value": value},
                             });
-                            let sized = serde_json::from_value(json).unwrap();
-                            let (new, told) = rules.resolve(&store, vec![sized]).expect(&of);
+                            let json = serde_json::json!({
+                                "op": "placeOrders", "command": 1, "orders": [json],
+                            });
+                            let command = decode_command(&json.to_string()).unwrap();
+                            let Command::PlaceSizedOrders { orders, .. } = command else {
+                                panic!("{of}: not sized")
+                            };
+                            let (new, told) = rules.resolve(&store, orders).expect(&of);
                             let gap = (new[0].amount - old[0].amount).abs();
                             assert!(gap <= old[0].amount * 1e-12, "{of}: {new:?} {old:?}");
                             let mut again = [new[0].clone()];
@@ -361,7 +368,7 @@ fn a_sized_order_or_amend_of_which_nothing_is_left_is_refused_everywhere() {
                     r#"{{"op":"amendOrderSize","command":2,"id":"1","symbol":"BTCUSDT",{size}}}"#
                 ),
             ] {
-                let command = safe_cex_engine::command::decode_command(&json).unwrap();
+                let command = decode_command(&json).unwrap();
                 let reason = refused_unsent(&mut engine, command, name);
                 let known = engine.venue().rounds_openings_down();
                 let wanted = if known {

@@ -8,9 +8,8 @@ use crate::error::VenueError;
 use crate::model::{Market, OrderSide, OrderType, PlaceOrderOpts, PositionSide};
 use crate::order_minimum::{OrderMinimum, closing, protective};
 use crate::store::Store;
-use serde::de::{self, IntoDeserializer, MapAccess, SeqAccess, Visitor, value};
-use serde::{Deserialize, Deserializer};
-use std::fmt;
+use serde::{Deserialize, Deserializer, de};
+use serde_json::value::RawValue;
 
 /// `{unit: "base" | "quote", value}` or `{unit: "position"}`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,83 +52,44 @@ pub struct SizedOrder {
     pub size: Option<OrderSize>,
 }
 
-impl<'de> Deserialize<'de> for SizedOrder {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Row;
-        impl<'de> Visitor<'de> for Row {
-            type Value = SizedOrder;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("struct PlaceOrderOpts")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<SizedOrder, A::Error> {
-                let order = Deserialize::deserialize(value::SeqAccessDeserializer::new(seq))?;
-                Ok(SizedOrder { order, size: None })
-            }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<SizedOrder, A::Error> {
-                let mut fields = Fields {
-                    map,
-                    size: None,
-                    has_amount: false,
-                    fills_amount: false,
-                };
-                let order =
-                    Deserialize::deserialize(value::MapAccessDeserializer::new(&mut fields))?;
-                Ok(SizedOrder {
-                    order,
-                    size: fields.size,
-                })
-            }
-        }
-        deserializer.deserialize_map(Row)
+/// The orders of a `placeOrders` command that names a `size`. Each goes through the one parser
+/// plain orders use, with an `amount` put in for it: a second parser would grow every build.
+#[inline(never)]
+pub(crate) fn decode_orders(json: &str) -> Result<(u32, Vec<SizedOrder>), serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Rows<'a> {
+        command: u32,
+        #[serde(borrow)]
+        orders: Vec<&'a RawValue>,
     }
-}
-
-/// An order's fields with `size` taken out and, in its place, an `amount` that is not a number.
-struct Fields<A> {
-    map: A,
-    size: Option<OrderSize>,
-    has_amount: bool,
-    fills_amount: bool,
-}
-
-impl<'de, A: MapAccess<'de>> MapAccess<'de> for &mut Fields<A> {
-    type Error = A::Error;
-
-    fn next_key_seed<K: de::DeserializeSeed<'de>>(
-        &mut self,
-        seed: K,
-    ) -> Result<Option<K::Value>, A::Error> {
-        while let Some(key) = self.map.next_key::<String>()? {
-            if key != "size" {
-                self.has_amount |= key == "amount";
-                return seed.deserialize(key.into_deserializer()).map(Some);
-            }
-            if self.size.replace(self.map.next_value()?).is_some() {
-                return Err(de::Error::duplicate_field("size"));
-            }
-        }
-        if self.size.is_none() || self.fills_amount {
-            return Ok(None);
-        }
-        if self.has_amount {
-            return Err(de::Error::custom(
-                "an order takes a size or an amount, not both",
-            ));
-        }
-        self.fills_amount = true;
-        seed.deserialize("amount".into_deserializer()).map(Some)
+    #[derive(Deserialize)]
+    struct Sizes {
+        size: Option<OrderSize>,
+        amount: Option<de::IgnoredAny>,
     }
-
-    fn next_value_seed<T: de::DeserializeSeed<'de>>(
-        &mut self,
-        seed: T,
-    ) -> Result<T::Value, A::Error> {
-        if self.fills_amount {
-            seed.deserialize(f64::NAN.into_deserializer())
-        } else {
-            self.map.next_value_seed(seed)
-        }
+    let Rows { command, orders } = serde_json::from_str(json)?;
+    let mut sized = Vec::with_capacity(orders.len());
+    for row in orders {
+        let row = row.get();
+        let Sizes { size, amount } = serde_json::from_str(row)?;
+        let order = match (size, amount) {
+            (None, _) => serde_json::from_str(row)?,
+            (Some(_), Some(_)) => {
+                return Err(de::Error::custom(
+                    "an order takes a size or an amount, not both",
+                ));
+            }
+            (Some(_), None) => {
+                let fields = row.strip_prefix('{').unwrap_or_default();
+                let mut order: PlaceOrderOpts =
+                    serde_json::from_str(&format!("{{\"amount\":0,{fields}"))?;
+                order.amount = f64::NAN;
+                order
+            }
+        };
+        sized.push(SizedOrder { order, size });
     }
+    Ok((command, sized))
 }
 
 /// What a sized order goes out as, in the unit it was entered in.

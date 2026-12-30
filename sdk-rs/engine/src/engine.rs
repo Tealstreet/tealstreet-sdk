@@ -7929,6 +7929,28 @@ impl<V: Venue> Engine<V> {
         );
     }
 
+    #[inline(never)]
+    fn settle_size(&mut self, command: &mut Command) -> Option<VenueError> {
+        let (venue, core) = (&self.venue, &mut self.io.core);
+        let capabilities = venue.capabilities();
+        let rules = crate::order_size::Rules {
+            minimum: &|market, kind| venue.order_minimum(market, kind),
+            units_known: venue.rounds_openings_down(),
+            spot_closes_down: venue.rounds_spot_closes_down(),
+            quantity_units: capabilities.quantity_units as u32,
+            venue: venue.display_name(),
+        };
+        settle_size(
+            &rules,
+            &self.store,
+            command,
+            capabilities.amend_with_symbol,
+            &mut core.actions,
+            &mut core.health,
+            core.min_level,
+        )
+    }
+
     /// Ends the long placements a cancel-all covers and names those it must wait for.
     #[inline(never)]
     fn stop_covered_ladders(&mut self, now: f64, command: &Command) -> Option<Vec<CommandId>> {
@@ -8017,17 +8039,12 @@ impl<V: Venue> Engine<V> {
             self.duplicate_command();
             return;
         }
-        if let Event::Command(command) = &mut event
-            && let Some(Ok((plain, told))) = sized_command(&self.venue, &self.store, command)
+        let mut refused_size = None;
+        if let Event::Command(
+            command @ (Command::PlaceSizedOrders { .. } | Command::AmendOrderSize { .. }),
+        ) = &mut event
         {
-            tell_sent_sizes(
-                &mut self.io.core.actions,
-                &mut self.io.core.health,
-                self.io.core.min_level,
-                command.completion_id().unwrap_or_default(),
-                told,
-            );
-            *command = plain;
+            refused_size = self.settle_size(command);
         }
         if self.venue.cancel_needs_stored_order() && !self.releasing {
             if let Event::Command(Command::PlaceOrders { command, .. }) = &event {
@@ -8550,7 +8567,7 @@ impl<V: Venue> Engine<V> {
             Event::Command(
                 command @ (Command::PlaceSizedOrders { .. } | Command::AmendOrderSize { .. }),
             ) => {
-                if let Some(Err(error)) = sized_command(&self.venue, cx.store, &command) {
+                if let Some(error) = refused_size {
                     cx.refuse_before_entry(command.completion_id().unwrap_or_default(), error);
                 }
             }
@@ -11116,43 +11133,29 @@ fn auth_kind(kind: &str) -> Option<ErrorKind> {
     .find(|auth| auth.as_str() == kind)
 }
 
-/// The plain command a sized one becomes, with what each size goes out as; `None` for any
-/// other command. Everything but this call is shared by the venues, to keep each build small.
+/// Turns a sized command into the plain one it means and tells what each size goes out as, or
+/// says why it can't be sent. Shared by the venues, to keep each build small.
 #[inline(never)]
-fn sized_command<V: Venue>(
-    venue: &V,
+fn settle_size(
+    rules: &crate::order_size::Rules,
     store: &Store,
-    command: &Command,
-) -> Option<Result<(Command, Vec<crate::order_size::SentSize>), VenueError>> {
-    if !matches!(
-        command,
-        Command::PlaceSizedOrders { .. } | Command::AmendOrderSize { .. }
-    ) {
-        return None;
-    }
-    let capabilities = venue.capabilities();
-    let rules = crate::order_size::Rules {
-        minimum: &|market, kind| venue.order_minimum(market, kind),
-        units_known: venue.rounds_openings_down(),
-        spot_closes_down: venue.rounds_spot_closes_down(),
-        quantity_units: capabilities.quantity_units as u32,
-        venue: venue.display_name(),
-    };
-    rules.plain(store, command, capabilities.amend_with_symbol)
-}
-
-/// Tells what each sized order of a command goes out as.
-#[inline(never)]
-fn tell_sent_sizes(
+    command: &mut Command,
+    by_symbol: bool,
     actions: &mut Vec<Action>,
     health: &mut Health,
     min_level: Level,
-    command: CommandId,
-    told: Vec<crate::order_size::SentSize>,
-) {
+) -> Option<VenueError> {
+    let id = command.completion_id().unwrap_or_default();
+    let told = match rules.plain(store, command, by_symbol)? {
+        Ok((plain, told)) => {
+            *command = plain;
+            told
+        }
+        Err(error) => return Some(error),
+    };
     for size in told {
         let mut fields: Vec<(&'static str, Value)> = vec![
-            ("command", command.into()),
+            ("command", id.into()),
             ("index", (size.index as u32).into()),
             ("symbol", size.symbol.into()),
             ("unit", size.unit.into()),
@@ -11167,6 +11170,7 @@ fn tell_sent_sizes(
         };
         push_event(actions, health, min_level, event);
     }
+    None
 }
 
 fn push_event(

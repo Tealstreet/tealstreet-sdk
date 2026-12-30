@@ -9,7 +9,7 @@ use crate::builder_fee::BuilderFee;
 use crate::model::CancelOrderRef;
 #[cfg(feature = "command-asterdex")]
 use crate::model::StpMode;
-use crate::model::{Interval, PositionSide};
+use crate::model::{Interval, PlaceOrderOpts, PositionSide};
 use crate::order_size::{OrderSize, SizedOrder};
 #[cfg(feature = "command-ticker-interest")]
 use crate::ticker_interest::TickerInterest;
@@ -71,6 +71,10 @@ enum CommandIn {
         topic: SubscriptionTopic,
     },
     PlaceOrders {
+        command: u32,
+        orders: Vec<PlaceOrderOpts>,
+    },
+    PlaceSizedOrders {
         command: u32,
         orders: Vec<SizedOrder>,
     },
@@ -411,7 +415,7 @@ struct RepairSubscriptionIn {
 #[serde(expecting = "struct variant CommandIn::PlaceOrders with 2 elements")]
 struct PlaceOrdersIn {
     command: u32,
-    orders: Vec<SizedOrder>,
+    orders: Vec<PlaceOrderOpts>,
 }
 
 #[derive(Deserialize)]
@@ -819,6 +823,10 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let RepairSubscriptionIn { topic } = payload(json)?;
             CommandIn::RepairSubscription { topic }
         }
+        Op::PlaceOrders if json.contains("\"size\"") => {
+            let (command, orders) = crate::order_size::decode_orders(json)?;
+            CommandIn::PlaceSizedOrders { command, orders }
+        }
         Op::PlaceOrders => {
             let PlaceOrdersIn { command, orders } = payload(json)?;
             CommandIn::PlaceOrders { command, orders }
@@ -1198,15 +1206,10 @@ impl From<CommandIn> for Command {
                 Self::UnsubscribeCandles { symbol, interval }
             }
             CommandIn::RepairSubscription { topic } => Self::RepairSubscription(topic),
-            CommandIn::PlaceOrders { command, orders }
-                if orders.iter().any(|order| order.size.is_some()) =>
-            {
+            CommandIn::PlaceOrders { command, orders } => Self::PlaceOrders { command, orders },
+            CommandIn::PlaceSizedOrders { command, orders } => {
                 Self::PlaceSizedOrders { command, orders }
             }
-            CommandIn::PlaceOrders { command, orders } => Self::PlaceOrders {
-                command,
-                orders: orders.into_iter().map(|order| order.order).collect(),
-            },
             CommandIn::AmendOrderSize {
                 command,
                 id,
