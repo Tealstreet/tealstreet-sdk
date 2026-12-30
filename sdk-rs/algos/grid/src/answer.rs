@@ -116,25 +116,27 @@ pub fn cancelled(result: Result<String, VenueError>, orders: usize) -> Vec<Cance
     let Err(error) = result else {
         return vec![CancelOutcome::AlreadyEnded; orders];
     };
-    let gone = |error: &VenueError| error.cause_code == Some(ErrorCause::OrderGone);
-    let ended = |index| {
-        let rows = error.elements.iter().flat_map(|rows| rows.iter());
-        match rows
-            .map(|row| (row.element.index, &row.result))
-            .find(|row| row.0 == index)
-        {
-            Some((_, ElementResult::Applied { .. })) => true,
-            Some((_, ElementResult::NotSent { error: Some(own) })) => gone(own),
-            Some(_) => false,
-            None => orders == 1 && gone(&error),
-        }
-    };
-    let outcome = |index| {
-        if ended(index) {
+    let failed = |error: &VenueError| {
+        if error.cause_code == Some(ErrorCause::OrderGone) {
             CancelOutcome::AlreadyEnded
+        } else if error.outcome == Some(Outcome::NotSent) {
+            CancelOutcome::NotSent
         } else {
             CancelOutcome::Unconfirmed
         }
+    };
+    let own = |index| {
+        let mut rows = error.elements.iter().flat_map(|rows| rows.iter());
+        rows.find(|row| row.element.index == index)
+            .map(|row| &row.result)
+    };
+    let outcome = |index| match own(index) {
+        Some(ElementResult::Applied { .. }) => CancelOutcome::AlreadyEnded,
+        Some(ElementResult::NotSent { error: Some(own) }) => failed(own),
+        Some(_) => CancelOutcome::Unconfirmed,
+        // Without rows, only what never left is said of every order.
+        None if orders == 1 || error.outcome == Some(Outcome::NotSent) => failed(&error),
+        None => CancelOutcome::Unconfirmed,
     };
     (0..orders).map(outcome).collect()
 }
@@ -212,6 +214,65 @@ mod tests {
             kind,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn each_order_of_a_cancel_has_its_own_result() {
+        use CancelOutcome::{AlreadyEnded, NotSent, Unconfirmed};
+        use safe_cex_engine::write_plan::AppliedEffect;
+        let gone = || VenueError {
+            cause_code: Some(ErrorCause::OrderGone),
+            ..error(Some(Outcome::Rejected), None)
+        };
+        let not_sent = |own| ElementResult::NotSent {
+            error: Some(Box::new(own)),
+        };
+        let results = [
+            ElementResult::Applied {
+                effect: AppliedEffect::Cancel,
+                target_order_id: None,
+                position_key: None,
+            },
+            not_sent(gone()),
+            not_sent(error(Some(Outcome::NotSent), None)),
+            not_sent(error(Some(Outcome::Rejected), None)),
+            ElementResult::NotSent { error: None },
+            ElementResult::Unknown {
+                error: Box::new(error(Some(Outcome::Unknown), None)),
+            },
+        ];
+        let rows = results.into_iter().enumerate();
+        let rows = rows.map(|(index, result)| ElementOutcome {
+            element: Element {
+                index,
+                client_order_id: None,
+                role: None,
+            },
+            result,
+        });
+        let mixed = VenueError {
+            elements: Some(Box::new(ElementOutcomes(rows.collect()))),
+            ..error(None, None)
+        };
+        assert_eq!(
+            cancelled(Err(mixed), 7),
+            [
+                AlreadyEnded,
+                AlreadyEnded,
+                NotSent,
+                Unconfirmed,
+                Unconfirmed,
+                Unconfirmed,
+                // It has no row.
+                Unconfirmed,
+            ]
+        );
+        assert_eq!(cancelled(Ok("[]".into()), 2), [AlreadyEnded; 2]);
+        assert_eq!(cancelled(Err(gone()), 1), [AlreadyEnded]);
+        assert_eq!(cancelled(Err(gone()), 2), [Unconfirmed; 2]);
+        let refused = || Err(error(Some(Outcome::NotSent), None));
+        assert_eq!(cancelled(refused(), 2), [NotSent; 2]);
+        assert_eq!(cancelled(Err(error(None, None)), 2), [Unconfirmed; 2]);
     }
 
     #[test]

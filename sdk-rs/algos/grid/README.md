@@ -91,6 +91,8 @@ What the code settles where the contract leaves room:
     looked up, and then a fresh list of the open orders decides (`RefreshOrders`): it is there, or it
     is sent again. A list proves nothing before the command has ended, as the stop could still leave
     until then. That can take the 20 s an answer may take, the 15 s of look-ups and the list.
+  - The trader is told once a stop has been unconfirmed for 5 s, with the size, and once more with the
+    result (`tell_waiting`; lead, 2026-12-31).
   - Only when no list comes within 8 s (`LIST_MS`) does the grid pause (`stopUnconfirmed`) and say how
     much of the position may have no stop. It keeps asking, and a list that comes later still leads to
     a stop.
@@ -189,10 +191,26 @@ shares the position, the grid reads that one once more (`look_again`), as the tw
 close part of theirs. If the level's own turns up, now or later, the shared one gets smaller or goes.
 
 **Leaving and joining a server.** `GridFactory::shutdown` pauses every grid, which cancels its
-levels and keeps the position and its stops, and waits at most 8 seconds for all of them
-together. That limit is for the whole shutdown. Otherwise each cancel has 8 seconds to answer from the
-moment it leaves the server (`AccountPort::cancel_own_orders`, `sent`), because it can wait behind
-others: on Hyperliquid the cancels of 50 levels take about 17 seconds to leave. A state frame carries `saved`, which the client sends back in `grid:state`. It is
+levels and keeps the position, its stops and its closing orders (`GridBook::leave`; those can only
+reduce it, and any other pause does cancel them). It waits at most 8 seconds for all grids together.
+Otherwise a cancel has 8 seconds to answer from the moment it leaves the server
+(`AccountPort::cancel_own_orders`, `sent`), because it can wait behind others.
+
+- **One command cancels all of a grid's levels**, the nearest to the market first
+  (`levels_to_cancel`; lead, 2026-12-31). Hyperliquid takes it as one action. One command for each
+  level would leave 334 ms apart, so fifty would need about 17 seconds.
+- **Each order has its own result** (`answer::cancelled`). A level that failed says nothing about the
+  others. A lost answer is one message to the trader, not one for each level (`cancels_answered`).
+- **Levels to cancel again wait 250 ms for each other** (`CANCEL_AGAIN_MS`), so that they share a
+  command too. One that never left, as when the trader is cancelling a level at that moment, is tried
+  again up to eight times before it counts as unknown (`UNSENT_CANCELS`).
+- **Measured on the real Hyperliquid engine**, 150 ms away (`venues/hyperliquid/tests/grid_stops.rs`):
+  the last of 50 levels closes after 0.2 s and the last of 150, in three coins, after 0.8 s. With the
+  answers lost they close as fast, and the server is sure of it after 1.7 and 2.3 s. When the trader
+  is cancelling one of the 50, the last closes after 2.1 s. When no cancel arrives at all, the server
+  says after 8 s that the levels may still be open, and the restored grid cancels them.
+
+A state frame carries `saved`, which the client sends back in `grid:state`. It is
 `{revision, packed}`: the copy itself is compressed (`pack.rs`), because a message holds 64 KB and
 a busy grid of 50 levels, with every stop and closing order it has replaced, is far larger. A
 restored grid is always paused and trusts none of it: every order is read again, what still

@@ -69,6 +69,8 @@ pub enum CancelFault {
     Hang,
     /// The answer is lost and the order stays.
     Lose,
+    /// It never leaves.
+    Refuse,
 }
 
 #[derive(Clone, Debug)]
@@ -348,6 +350,7 @@ impl Sim {
         match Self::take(&self.cancel_faults, of) {
             Some(CancelFault::Hang) => return None,
             Some(CancelFault::Lose) => return Some(Err(unknown())),
+            Some(CancelFault::Refuse) => return Some(Err(error(Outcome::NotSent, None, None))),
             None => {}
         }
         if self.fills_before_cancel.take() {

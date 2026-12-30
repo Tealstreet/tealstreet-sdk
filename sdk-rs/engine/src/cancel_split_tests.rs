@@ -659,3 +659,27 @@ fn a_stop_kept_for_a_part_filled_entry_is_told_in_the_apps_words() {
     let message = end.unwrap_err().message;
     assert_eq!(message, text);
 }
+
+/// One order that something else is cancelling is found in a few steps, and the others stay
+/// together: alone, each of fifty would wait for the answer to the one before it.
+#[test]
+fn a_request_that_could_not_leave_is_halved() {
+    let ids = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let mut own = Rig::new(limits(&ids), 50, false);
+    let mut sent = Vec::new();
+    let result = loop {
+        let clash = own.part.contains(&"c".to_owned());
+        if !clash {
+            sent.push(own.part.concat());
+        }
+        let answer = match clash {
+            true => Err(VenueError::new("in flight").outcome(Outcome::NotSent)),
+            false => Ok("null".into()),
+        };
+        if let Some(result) = own.end(answer) {
+            break result;
+        }
+    };
+    assert_eq!(sent, ["ab", "d", "efgh"]);
+    assert_eq!(ends(&result), "yynyyyyy");
+}

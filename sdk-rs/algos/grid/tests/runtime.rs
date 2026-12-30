@@ -2327,6 +2327,35 @@ async fn each_level_of_one_cancel_has_its_own_result() {
     .await;
 }
 
+/// The trader is cancelling one level at that moment. That is tried again soon, without a word,
+/// and the levels tried again go together too.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_that_never_left_is_tried_again_in_one_command() {
+    run(async {
+        let grid = resting().await;
+        let levels = grid.level_prices().len();
+        grid.sim
+            .fail_cancel(Kind::Level, vec![CancelFault::Refuse; levels]);
+        grid.factory.pause_all(StopReason::OwnerMoved);
+        wait(1_000).await;
+        assert_eq!(*grid.sim.cancels.borrow(), [levels, levels]);
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+        assert!(!grid.sim.told("couldn’t confirm"));
+
+        // It isn't tried for ever before the trader hears of it.
+        let grid = resting().await;
+        grid.sim
+            .fail_cancel(Kind::Level, vec![CancelFault::Refuse; 9 * levels]);
+        grid.factory.pause_all(StopReason::OwnerMoved);
+        wait(2_500).await;
+        assert!(
+            grid.sim
+                .told("We couldn’t confirm that 5 levels were cancelled")
+        );
+    })
+    .await;
+}
+
 /// The cancel never arrives before the server is gone. The restored grid finds the levels and
 /// cancels them before anything else, and a resume waits for that.
 #[tokio::test(start_paused = true)]

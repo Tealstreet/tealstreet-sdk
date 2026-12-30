@@ -58,6 +58,10 @@ const UNANSWERED_STOPS: usize = 3;
 /// How long a fresh list of the open orders may take to say whether a stop is there. The grid then
 /// pauses, and keeps asking.
 const LIST_MS: f64 = 8_000.0;
+/// Levels to cancel again wait this long for each other, so that they go in one command.
+const CANCEL_AGAIN_MS: f64 = 250.0;
+/// How often a level's cancel that never left is tried again before its outcome counts as unknown.
+const UNSENT_CANCELS: u32 = 8;
 /// How long a stop may stay unconfirmed before the trader is told (lead, 2026-12-31).
 const STOP_NOTICE_MS: f64 = 5_000.0;
 /// What the grids of one account may send at once and then each second, below the 128 and 16
@@ -126,6 +130,9 @@ struct Order {
     /// Cancels in a row that had no answer.
     #[serde(skip)]
     lost_cancels: u32,
+    /// Cancels in a row that never left.
+    #[serde(skip)]
+    unsent_cancels: u32,
     #[serde(skip)]
     check_at: Option<f64>,
     #[serde(skip)]
@@ -335,6 +342,8 @@ pub(crate) struct GridBook {
     read_outdated: bool,
     /// The server is stopping, so only the levels are cancelled.
     leaving: bool,
+    /// Until then the levels to cancel again wait for each other.
+    cancels_at: f64,
     close_retries: u32,
     close_retry_at: f64,
     close_after_closes: bool,
@@ -536,6 +545,7 @@ impl GridBook {
             positions_fresh: false,
             read_outdated: false,
             leaving: false,
+            cancels_at: 0.0,
             close_retries: 0,
             close_retry_at: 0.0,
             close_after_closes: false,
@@ -1229,6 +1239,7 @@ impl GridBook {
             cancel: Cancel::No,
             checks: 0,
             lost_cancels: 0,
+            unsent_cancels: 0,
             check_at: None,
             reading: false,
             read_again: false,
@@ -1400,7 +1411,17 @@ impl GridBook {
             return;
         }
         let role = order.role;
-        if outcome != CancelOutcome::Unconfirmed {
+        // One order that something else is cancelling holds back the whole command.
+        if outcome == CancelOutcome::NotSent
+            && matches!(role, Role::Open(_))
+            && order.unsent_cancels < UNSENT_CANCELS
+        {
+            order.unsent_cancels += 1;
+            order.cancel = Cancel::No;
+            self.cancels_at = now + CANCEL_AGAIN_MS;
+            return;
+        }
+        if !matches!(outcome, CancelOutcome::Unconfirmed | CancelOutcome::NotSent) {
             order.cancel = Cancel::Answered;
             self.check(key, now, true);
             return;
@@ -1591,6 +1612,9 @@ impl GridBook {
                 if cancel == Cancel::Lost {
                     // Proven still open, so cancelling again is not a blind resend.
                     order.cancel = Cancel::No;
+                    if matches!(order.role, Role::Open(_)) && self.cancels_at <= now {
+                        self.cancels_at = now + CANCEL_AGAIN_MS;
+                    }
                 }
             }
         }
@@ -2846,6 +2870,7 @@ impl GridBook {
         if !(level.condemned || !running || moving)
             || self.orders[&open].state == State::Ended
             || self.orders[&open].cancel != Cancel::No
+            || view.now < self.cancels_at
         {
             return;
         }
@@ -3366,6 +3391,7 @@ impl GridBook {
             cancel: Cancel::No,
             checks: 0,
             lost_cancels: 0,
+            unsent_cancels: 0,
             check_at: None,
             reading: false,
             read_again: false,
@@ -3419,6 +3445,7 @@ impl GridBook {
                 self.guard.protect_at,
                 self.guard.rests_until,
                 self.writes_at,
+                self.cancels_at,
                 self.close_retry_at,
                 self.read_positions_at,
             ])

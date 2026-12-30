@@ -829,6 +829,8 @@ A venue with the engine feature `cancel-split` that answers `Venue::splits_cance
 cancel of several orders in parts (`engine/src/cancel_split.rs`), one after another under the
 same command ID. The caller still hears one terminal, with every order's result in its own order.
 
+- A part of which nothing could leave is tried again in halves, as the refusal may be about any one
+  of its orders. That finds it in a few steps and keeps the others together.
 - Every order that can still be cancelled gets its cancel. An order missing from the open orders
   list, or refused by the exchange, stops no other. A row a list read dropped still counts as
   known through its kept copy (`Store::last_known_order`).

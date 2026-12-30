@@ -655,12 +655,14 @@ impl Split {
             row.or(whole).filter(|_| self.halts_unclear)
         });
         if error.outcome == Some(Outcome::NotSent) && stops.is_none() {
-            // Nothing went out, so the refusal may be about any one of them.
-            let families = families(&self.targets, part.iter().copied());
+            // Nothing went out, so the refusal may be about any one of them. Halves find it in a
+            // few steps and keep the others together: alone, each of fifty would wait for the
+            // answer to the one before it.
+            let mut families = families(&self.targets, part.iter().copied());
             if families.len() > 1 {
-                for family in families.into_iter().rev() {
-                    self.queue.push_front(family);
-                }
+                let second = families.split_off(families.len().div_ceil(2));
+                self.queue.push_front(second.concat());
+                self.queue.push_front(families.concat());
                 return;
             }
         }
