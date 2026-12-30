@@ -2543,6 +2543,20 @@ describe('unanswered orders kept for the next page engine', () => {
     expect(corrected.fake.taken).toEqual(['BTCUSDT']);
   });
 
+  it.each([
+    ['cannot answer', 'throws'],
+    ['holds the whole account', ''],
+  ])('an engine that %s frees nothing for the next one', async (_what, unanswered) => {
+    const lost = await openOn('bybit', { key: 'one-key', accountId: 'first' });
+    await sendWithoutAnswer(lost.fake, lost.exchange);
+    lost.exchange.dispose();
+    const again = await openOn('bybit', { key: 'one-key', accountId: 'second' });
+    listArrives(again.fake, again.exchange, unanswered);
+    // `again` stays open, so only what the first one left can tell the third.
+    const third = await openOn('bybit', { key: 'one-key', accountId: 'third' });
+    expect(third.fake.taken).toEqual(['BTCUSDT']);
+  });
+
   it('saved accounts known to differ never count as the same, whatever else is unsure', () => {
     const wallet = (digit: string) => `0x${digit.repeat(40)}`;
     const secrets = [`0x${'1'.repeat(64)}`, `0x${'2'.repeat(64)}`];
