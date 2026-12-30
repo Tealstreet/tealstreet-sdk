@@ -44,6 +44,20 @@ it.each([
   expect(store.loaded).toEqual(loaded);
 });
 
+it('names the symbols a stale order list is about, and none once it is stale for the account', () => {
+  const stale = { markets: true, tickers: true, balance: true, orders: true, positions: true, ordersStale: true };
+  const store = new FrameStore();
+  store.ingest(frame(fixtures.ready), { snapshot: true });
+  store.apply(nativeFixture({ loaded: stale, ordersStaleSymbols: ['BTCUSDT'] }));
+  expect(store.loaded).toEqual(stale);
+  expect(store.ordersStaleSymbols).toEqual(['BTCUSDT']);
+  store.apply(nativeFixture({ loaded: stale }));
+  expect(store.loaded).toEqual(stale);
+  expect(store.ordersStaleSymbols).toBeUndefined();
+  store.apply(nativeFixture({ loaded: { ...stale, ordersStale: false }, ordersStaleSymbols: ['BTCUSDT'] }));
+  expect(store.ordersStaleSymbols).toBeUndefined();
+});
+
 it('names the only symbols a position list misses, and none once it proves nothing', () => {
   const loaded = { markets: true, tickers: true, balance: true, orders: true, positions: true };
   const store = new FrameStore();

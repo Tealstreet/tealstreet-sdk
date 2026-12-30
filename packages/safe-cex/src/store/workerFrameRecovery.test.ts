@@ -6,6 +6,7 @@ import { resolve } from 'node:path';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 
 import { Frame } from '@tealstreet/safe-cex-wasm/wire';
+import { bookMarket, bookSnapshotFrame } from '../__tests__/cutover/bookFrameFixture';
 import { consumerFrame } from '../__tests__/cutover/consumerFrame';
 import { BaseExchange } from '../exchanges/base';
 import { FrameStore } from './frameStore';
@@ -173,6 +174,16 @@ it('ignores an older in-flight recovery snapshot after an accepted replacement f
   reply({ frame: new ArrayBuffer(0) });
   await settle();
   expect(rejection).toHaveBeenCalledTimes(1);
+});
+
+it('sizes a book that a server sent as JSON, without the coin and dollar sizes', () => {
+  const { exchange } = mirror(() => ({ frame: valid() }));
+  exchange.applyWorkerFrame(bookSnapshotFrame(bookMarket('SIZED', 0.01), [], []), true);
+  const book = vi.fn();
+  exchange.listenOrderBookWebworker('SIZED', book);
+  const level = { price: 100, amount: 300, total: 300 };
+  exchange.emitter.emit('listenOrderBook', { symbol: 'SIZED', orderbook: { bids: [level], asks: [] } });
+  expect(book).toHaveBeenCalledExactlyOnceWith({ bids: [{ ...level, amountBase: 3, amountQuote: 300 }], asks: [] });
 });
 
 it('isolates rejection observers and never requests recovery after disposal', async () => {
