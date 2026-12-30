@@ -8,12 +8,13 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 
-import { afterEach, beforeAll, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { loadNodeEngine } from '../../exchanges/rust/loadNodeEngine';
 import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
 import { OrderSide, OrderType } from '../../types';
+import { stubTabStorage } from '../fixtures/tabStorage';
 import { prepareRecordedHttp } from '../support/managedHttp';
 
 // COSIGNED end to end with the real Bybit wasm: the page engine the web builds
@@ -38,7 +39,12 @@ afterEach(() => {
   setRustEngineTransport();
 });
 
-const pageEngine = ({ losePlacement = false, loseCancel = false } = {}) => {
+/** One per test: what a test leaves unanswered is not the next one's. */
+let account = 0;
+beforeEach(() => void (account += 1));
+
+type PageOptions = { losePlacement?: boolean; pendingPlacement?: boolean; loseCancel?: boolean } & Partial<ExchangeOptions>;
+const pageEngine = ({ losePlacement = false, pendingPlacement = false, loseCancel = false, ...changed }: PageOptions = {}) => {
   const sent: { method: string; url: string }[] = [];
   const sockets: string[] = [];
   const transport: Transport = {
@@ -49,6 +55,7 @@ const pageEngine = ({ losePlacement = false, loseCancel = false } = {}) => {
       // The placement reached the venue, but its response never came back.
       if (losePlacement && new URL(request.url).pathname === '/v5/order/create-batch')
         throw new Error('socket hang up');
+      if (pendingPlacement && new URL(request.url).pathname === '/v5/order/create-batch') return new Promise(() => {});
       if (loseCancel && new URL(request.url).pathname === '/v5/order/cancel-batch')
         throw new Error('cancel response lost');
       const row = recorded.get(request.url);
@@ -85,7 +92,7 @@ const pageEngine = ({ losePlacement = false, loseCancel = false } = {}) => {
     clearTimeout: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
   };
   setRustEngineTransport(() => transport);
-  const options = { key: 'page-key', secret: 'page-mac-key', workerMirror: true } as ExchangeOptions;
+  const options = { key: 'page-key', secret: 'page-mac-key', accountId: `acct-${account}`, workerMirror: true, ...changed } as ExchangeOptions;
   const exchange = new RustEngineExchange('bybit', options, new FrameStore());
   live.push(exchange);
   // The hosted bridge: what the controller wires to the exchange-server facade.
@@ -261,3 +268,109 @@ it('a lost page placement asks the server for a fresh read of the held symbol', 
   expect(exchange.holdsUncertainWrites).toBe(false);
   expect(exchange.hasUnsettledWrites).toBe(false);
 }, 30_000);
+
+// A page engine that replaces another one: an order without an answer is still remembered.
+describe('a page engine that replaces one with an unanswered order', () => {
+  const order = { symbol: BTC, type: OrderType.Limit, side: OrderSide.Buy, amount: 0.01, price: 95_000 };
+  type Page = ReturnType<typeof pageEngine>;
+  const placed = ({ sent }: Page) => sent.filter((r) => new URL(r.url).pathname === '/v5/order/create-batch').length;
+  const take = async (page: Page, source: RustEngineExchange) => {
+    await page.exchange.frameFedReady;
+    page.exchange.ingestSourceFrame(source.snapshotFrame()!, true);
+    await settled();
+  };
+  const pageWithLostOrder = async (source: RustEngineExchange) => {
+    const page = pageEngine({ losePlacement: true });
+    page.exchange.on('error', () => {});
+    await take(page, source);
+    await expect(page.exchange.placeOrder(order)).rejects.toMatchObject({ outcome: 'unknown' });
+    return page;
+  };
+
+  let tab: ReturnType<typeof stubTabStorage>;
+  beforeEach(() => void (tab = stubTabStorage()));
+  afterEach(() => vi.unstubAllGlobals());
+
+  // A page load closes nothing: the old page is simply gone.
+  const loadPage = () => {
+    tab.endPages();
+    return pageEngine();
+  };
+  const replacements: Record<string, (old: Page) => Page> = {
+    'a full page load': loadPage,
+    'an engine rebuilt because it never got ready': (old) => {
+      old.exchange.dispose();
+      return pageEngine();
+    },
+    'a page engine that died': (old) => {
+      (old.exchange as any).receiveEngineFailure(new Error('engine gone'));
+      return pageEngine();
+    },
+    'changed credentials': (old) => {
+      old.exchange.dispose();
+      return pageEngine({ key: 'new-page-key' });
+    },
+    'changed account settings, the old engine closed last': (old) => {
+      const page = pageEngine({ builderFeeExempt: true });
+      void page.exchange.frameFedReady.then(() => old.exchange.dispose());
+      return page;
+    },
+  };
+  const sources = ['a server that kept running (Cosigned)', 'a new worker (Local)'];
+  const cases = Object.keys(replacements).flatMap((how) => sources.map((source) => [how, source] as const));
+
+  it.each(cases)('after %s, %s: the first list frees nothing', async (how, source) => {
+    const server = await serverEngine();
+    const old = await pageWithLostOrder(server);
+    const page = replacements[how](old);
+    await take(page, source === sources[0] ? server : await serverEngine());
+    await expect(page.exchange.placeOrder(order)).rejects.toMatchObject({ outcome: 'notSent' });
+    expect(placed(page)).toBe(0);
+  }, 30_000);
+
+  it.each(sources)('with %s, a list read after the load frees the coin, for later pages too', async (source) => {
+    const server = await serverEngine();
+    await pageWithLostOrder(server);
+    const page = loadPage();
+    await page.exchange.frameFedReady;
+    const feed = source === sources[0] ? server : await serverEngine();
+    await take(page, feed);
+    await new Promise((resolve) => setTimeout(resolve, 4_000));
+    // An old list sent again is still an old list.
+    await take(page, feed);
+    expect(page.exchange.holdsUncertainWrites).toBe(true);
+    expect(page.asks).toContainEqual({ method: 'refreshAccountOrders', args: [[BTC]] });
+    await feed.refreshAccountOrders([BTC]);
+    await settled();
+    await take(page, feed);
+    expect(page.exchange.holdsUncertainWrites).toBe(false);
+    await expect(page.exchange.placeOrder(order)).resolves.toEqual(['page-1']);
+    const next = loadPage();
+    await take(next, server);
+    expect(next.exchange.holdsUncertainWrites).toBe(false);
+  }, 30_000);
+
+  it('the hold lasts until a read sent after the write’s own wait', async () => {
+    const server = await serverEngine();
+    const old = pageEngine({ pendingPlacement: true, extra: { rustCommandTimeoutMs: 6_000 } });
+    old.exchange.on('error', () => {});
+    await take(old, server);
+    const sentAt = Date.now();
+    void old.exchange.placeOrder(order).catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(placed(old)).toBe(1);
+    const page = loadPage();
+    await take(page, server);
+    const readAt = async (after: number) => {
+      await new Promise((resolve) => setTimeout(resolve, sentAt + after - Date.now()));
+      await server.refreshAccountOrders([BTC]);
+      await settled();
+      await take(page, server);
+      return page.exchange.holdsUncertainWrites;
+    };
+    expect(await readAt(5_000)).toBe(true);
+    await expect(page.exchange.placeOrder(order)).rejects.toMatchObject({ outcome: 'notSent' });
+    expect(await readAt(9_500)).toBe(false);
+    expect(placed(page)).toBe(0);
+  }, 30_000);
+});

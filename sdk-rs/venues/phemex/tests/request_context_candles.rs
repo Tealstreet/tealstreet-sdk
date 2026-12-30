@@ -129,7 +129,7 @@ fn unsigned_read_waits_for_binding_and_one_claim_then_preserves_native_rows() {
     let (preparation, request, _) = parked(&mut e, 7);
     assert_eq!(
         request.url,
-        "https://api.phemex.com/exchange/public/md/v2/kline/list?symbol=BTC%2FUSDT%2BP&resolution=60&from=60&to=180"
+        "https://api.phemex.com/exchange/public/md/v2/kline/list?symbol=BTC%2FUSDT%2BP&resolution=60&from=61&to=181"
     );
     assert!(
         reply(&mut e, 1_001., &request).is_empty(),

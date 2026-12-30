@@ -951,6 +951,27 @@ export class EngineHost {
     return this.invoke(this.engine.heldOrders) ?? undefined;
   }
 
+  /** What the engine replacing a frame-fed one must hold: every symbol with an order in flight or without
+   * an answer, named as `heldOrders` does; `undefined` when none, disposed, or on an older build. */
+  unansweredOrders() {
+    if (this.disposed || typeof this.engine.unansweredOrders !== 'function') return undefined;
+    return this.invoke(this.engine.unansweredOrders) ?? undefined;
+  }
+
+  /** Whether a group of requests is being handed off: until that returns, most calls throw. */
+  get handingOffHttp() { return Boolean(this.managedHttp?.groupHandoff); }
+
+  /** Hold one symbol an earlier engine's `unansweredOrders` named, whose order may still land for
+   * `landsInMs`, until the data source sends orders read after both that and this call, or until
+   * `endsInMs`. `false`, holding nothing, on an older build or a disposed engine. */
+  holdOrders(symbol, landsInMs, endsInMs) {
+    this.assertHttpHandoffIdle();
+    if (this.disposed || typeof this.engine.holdOrders !== 'function') return false;
+    const now = this.transport.now();
+    this.run(this.invoke(this.engine.holdOrders, symbol, now + landsInMs, now + endsInMs, now));
+    return true;
+  }
+
   /** Venue state to keep for `scope` (the host's account key) across an engine
    * restart, as bytes; `undefined` when the venue keeps none or the engine is gone. */
   exportRestartState(scope) {

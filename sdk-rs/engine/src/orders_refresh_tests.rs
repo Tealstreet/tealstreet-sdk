@@ -11,6 +11,8 @@ use crate::{Method, RequestId, Response, SocketId, TimerId};
 struct Source {
     refreshes: bool,
     symbols_only: bool,
+    /// Symbols this source cannot read orders for.
+    unreadable: Vec<&'static str>,
     /// Sends its own orders read at start, as a venue's startup census does.
     startup_read: bool,
     /// The account scope keys (one read each); empty: one key, "all".
@@ -59,6 +61,9 @@ impl Venue for Source {
     fn on_command(&mut self, _: &mut Cx<'_, ()>, _: Command) {}
     fn refreshes_orders(&self) -> bool {
         self.refreshes
+    }
+    fn refreshes_orders_symbol(&self, symbol: &str) -> bool {
+        !self.unreadable.contains(&symbol)
     }
     fn refreshes_account_orders(&self) -> bool {
         self.refreshes && !self.symbols_only
@@ -527,6 +532,35 @@ fn a_symbol_only_source_refuses_an_account_token_but_accepts_a_symbol_token() {
     h.collect(2.);
     assert_eq!(h.done, vec![8]);
     assert_eq!(h.reads(), &[Some(vec!["BTC".into()])]);
+}
+
+#[test]
+fn a_token_refresh_leaves_out_what_the_source_cannot_read_and_reads_the_rest() {
+    let mut h = Harness::with(Source {
+        refreshes: true,
+        unreadable: vec!["GONE", "LOST"],
+        ..Source::default()
+    });
+    let ask = |command, symbols: &[&str]| {
+        Event::Command(Command::Venue {
+            command,
+            action: VenueAction::RefreshOrdersWithToken {
+                symbols: Some(symbols.iter().map(|&symbol| symbol.into()).collect()),
+                token: format!("01234567-89ab-4def-8123-456789abcdef-{command:012x}"),
+            },
+        })
+    };
+    h.engine.handle(1., ask(7, &["GONE", "BTC", "LOST"]));
+    h.collect(1.);
+    assert_eq!(h.done, vec![7]);
+    assert_eq!(h.reads(), &[Some(vec!["BTC".into()])]);
+
+    h.engine.handle(2., ask(8, &["GONE", "LOST"]));
+    assert!(h.engine.drain_actions().any(|action| matches!(
+        action,
+        Action::Notice(crate::Notice::CommandFailed { command: 8, .. })
+    )));
+    assert_eq!(h.reads().len(), 1);
 }
 
 #[test]
