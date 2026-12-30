@@ -53,6 +53,16 @@ impl PositionNativeExtras {
     }
 }
 
+/// Whether a positions list that is `complete`, or misses only `except`
+/// ([`Store::positions_complete_except`]), shows every position on a listed `market` (TEAL-1258).
+pub fn positions_cover(complete: bool, except: &[Box<str>], market: Option<&Market>) -> bool {
+    let misses = |market: &Market| {
+        let mut names = except.iter();
+        names.any(|name| **name == *market.symbol || **name == *market.id)
+    };
+    complete || !except.is_empty() && market.is_some_and(|market| !misses(market))
+}
+
 /// Most symbols a position list may miss and still say so by name: they travel with every STATUS.
 pub(crate) const MAX_POSITIONS_EXCEPT: usize = 64;
 
@@ -1752,14 +1762,8 @@ impl Store {
     /// Whether `symbol` with no row holds no position. `loaded.positions_stale` still says
     /// whether the list is current; a symbol the SDK does not list needs the whole list.
     pub fn positions_complete_for(&self, symbol: &str) -> bool {
-        self.positions_complete()
-            || !self.positions_complete_except().is_empty()
-                && self.market(symbol).is_some_and(|market| {
-                    !self
-                        .positions_except
-                        .iter()
-                        .any(|name| **name == *market.symbol || **name == *market.id)
-                })
+        let (complete, except) = (self.positions_complete(), self.positions_complete_except());
+        positions_cover(complete, except, self.market(symbol))
     }
 
     /// Whether the list proves nothing and a market was listed since it was asked for, so a new

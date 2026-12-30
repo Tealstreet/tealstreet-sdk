@@ -1048,7 +1048,7 @@ mod tests {
         let view = safe_cex_enforced_risk::host::closed_trade::TradesView {
             positions: &[],
             positions_loaded: true,
-            positions_complete: false,
+            positions_cover: &|_| false,
             positions_stale: false,
             balance_loaded: true,
             live: true,

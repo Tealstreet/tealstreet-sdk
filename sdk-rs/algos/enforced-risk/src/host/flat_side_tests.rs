@@ -143,14 +143,14 @@ impl Scene {
         let (book, market) = (self.book(), self.market.clone());
         let (orders, positions) = (self.orders.clone(), self.positions.clone());
         let exchange = self.exchange.clone();
-        let remaining_native = |_: &Order| None;
+        let (covered, remaining_native) = (self.positions_complete, |_: &Order| None);
         let view = StoreView {
             exchange_name: &exchange,
             orders: &orders,
             positions: &positions,
             positions_loaded: self.positions_loaded,
             balance_loaded: self.balance_loaded,
-            positions_complete: self.positions_complete,
+            positions_cover: &|_| covered,
             positions_requested_at: self.positions_requested_at,
             positions_undated: self.positions_undated,
             private_live: self.private_live,
@@ -178,7 +178,7 @@ impl Scene {
             &self.orders,
             &self.positions,
             self.positions_loaded,
-            self.positions_complete,
+            &|_| self.positions_complete,
             self.orders_loaded,
             self.orders_stale,
             self.positions_stale,

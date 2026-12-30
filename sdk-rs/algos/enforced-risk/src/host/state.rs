@@ -2685,13 +2685,10 @@ impl AutoStopState {
     }
 
     /// TS: forgetLearnedAutoStopBandsBeyond. The bands of `account`'s symbols not in `live`.
-    pub fn forget_learned_bands_beyond(&mut self, account: &str, live: &[String]) {
+    pub fn forget_learned_bands_beyond(&mut self, account: &str, kept: &dyn Fn(&str) -> bool) {
         self.learned_bands.retain(|key, _| {
             let mut parts = key.split('\u{0}');
-            parts.next() != Some(account)
-                || parts
-                    .next()
-                    .is_none_or(|symbol| live.iter().any(|held| held == symbol))
+            parts.next() != Some(account) || parts.next().is_none_or(kept)
         });
     }
 

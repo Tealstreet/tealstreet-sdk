@@ -2349,11 +2349,27 @@ async fn a_newer_delivery_replaces_the_frozen_max_loss() {
 impl Venue {
     /// A frame that brought these positions, on a list never proven complete.
     fn show(&self, positions: Vec<engine::Position>) {
+        self.list(positions, false);
+    }
+
+    /// The position closed: a complete list no longer has its row (TEAL-1258).
+    fn close(&self) {
+        self.list(Vec::new(), true);
+    }
+
+    /// A list that misses only a position on each market of `names` (TEAL-1258).
+    fn show_missing(&self, positions: Vec<engine::Position>, names: &[&str]) {
+        let names = names.iter().map(|name| (*name).into()).collect();
+        self.store.borrow_mut().positions_except = names;
+        self.show(positions);
+    }
+
+    fn list(&self, positions: Vec<engine::Position>, complete: bool) {
         {
             let mut store = self.store.borrow_mut();
             store.positions = positions;
             store.update_ids.positions += 1;
-            store.loaded.as_mut().unwrap().positions_complete = false;
+            store.loaded.as_mut().unwrap().positions_complete = complete;
         }
         for subscriber in self.subscribers.borrow().iter() {
             let _ = subscriber.send(Change {
@@ -2414,6 +2430,8 @@ async fn a_closed_trades_max_loss_goes_whoever_writes() {
             .unwrap()
             .orders_stale = true;
         world.venue.show(vec![]);
+        assert!(!world.resident.follow_trades(false), "not complete");
+        world.venue.close();
         assert!(world.resident.follow_trades(false), "held {held}");
         assert_eq!(frozen_value(&world.resident), None);
         world.venue.show(long);
@@ -2510,6 +2528,76 @@ async fn the_first_complete_list_after_a_restart_ends_an_unseen_trade_where_ther
     assert_eq!(frozen_value(&world.resident), None);
 }
 
+/// An account with a position on a market the SDK doesn't list, and what its lists miss besides.
+const ONE_UNLISTED: [(&[&str], bool); 3] = [
+    (&["NEW-PERP"], true),
+    (&["NEW-PERP", SYMBOL], false),
+    (&[], false),
+];
+
+// TEAL-1258: with one unlisted position the list is never complete. It still ends the trades it covers after a load:
+// one that closed before the engine read its first list, and one that closes later.
+#[tokio::test]
+async fn one_unlisted_position_holds_back_no_other_trades_end_after_a_load() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    for (names, covered) in ONE_UNLISTED {
+        let left = if covered { None } else { Some(25.0) };
+        let mut world = world();
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.positions.clear();
+            store.loaded.as_mut().unwrap().positions = false;
+        }
+        world.resident.deliver(&frozen_long(1));
+        assert!(!world.resident.follow_trades(true));
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.positions_requested_at = Some(1_000_001.0);
+            store.loaded.as_mut().unwrap().positions = true;
+        }
+        world.venue.show_missing(vec![], names);
+        assert_eq!(world.resident.follow_trades(false), covered, "{names:?}");
+        assert_eq!(frozen_value(&world.resident), left, "{names:?}");
+
+        let mut world = self::world();
+        let long = world.venue.store.borrow().positions.clone();
+        world.venue.show_missing(long, names);
+        world.resident.deliver(&frozen_long(1));
+        assert!(!world.resident.follow_trades(true));
+        world.venue.show_missing(vec![], names);
+        assert_eq!(world.resident.follow_trades(false), covered, "{names:?}");
+        assert_eq!(frozen_value(&world.resident), left, "{names:?}");
+    }
+}
+
+// TEAL-1258: the same after a reconnect. A named market waits for a newer list that covers it, or the exchange.
+#[tokio::test]
+async fn one_unlisted_position_holds_back_no_other_trades_end_after_a_reconnect() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    for (names, covered) in ONE_UNLISTED {
+        let mut world = world();
+        let stale = |world: &World, stale| {
+            let mut store = world.venue.store.borrow_mut();
+            store.loaded.as_mut().unwrap().positions_stale = stale;
+        };
+        let long = world.venue.store.borrow().positions.clone();
+        world.venue.show_missing(long, names);
+        world.resident.deliver(&frozen_long(1));
+        assert!(!world.resident.follow_trades(true));
+        stale(&world, true);
+        world.venue.show_missing(vec![], names);
+        assert!(!world.resident.follow_trades(false), "out of date");
+        stale(&world, false);
+        assert_eq!(world.resident.follow_trades(false), covered, "{names:?}");
+        if !covered {
+            assert_eq!(frozen_value(&world.resident), Some(25.0), "{names:?}");
+            world.venue.show_missing(vec![], &["NEW-PERP"]);
+            assert!(world.resident.follow_trades(false), "a newer list");
+        }
+        assert_eq!(frozen_value(&world.resident), None);
+    }
+}
+
 // TEAL-1099: a list the private stream missed changes to is no proof that the trade is over.
 #[tokio::test]
 async fn an_out_of_date_list_ends_no_unseen_trade() {
@@ -2580,7 +2668,11 @@ async fn a_rebuilt_resident_keeps_what_its_predecessor_knew_of_the_trades() {
         }
         first.resident.deliver(&frozen_long(1));
         first.resident.follow_trades(true);
-        first.venue.show(if ended { vec![] } else { long });
+        if ended {
+            first.venue.close();
+        } else {
+            first.venue.show(long);
+        }
         first.resident.follow_trades(false);
         drop(first);
         holds
@@ -2655,7 +2747,7 @@ fn closed_on_a_nan_balance(frozen: &Delivery) -> World {
     let mut store = world.venue.store.borrow_mut();
     store.balance.as_mut().unwrap().total = f64::NAN;
     drop(store);
-    world.venue.show(vec![]);
+    world.venue.close();
     assert_eq!(frozen_value(&world.resident), Some(25.0));
     world
 }
@@ -2731,7 +2823,7 @@ async fn a_trade_that_closes_during_a_write_is_over() {
             tokio::task::spawn_local(async move {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 assert_eq!(venue.sent.borrow().len(), 1, "the write is out");
-                venue.show(vec![]);
+                venue.close();
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 venue.show(long);
             });

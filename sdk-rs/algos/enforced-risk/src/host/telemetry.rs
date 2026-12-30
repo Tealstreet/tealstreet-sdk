@@ -1003,7 +1003,7 @@ impl AutoStopTelemetry {
         &mut self,
         account: &str,
         end: WindowEnd,
-        keep: Option<&BTreeSet<String>>,
+        keep: Option<&dyn Fn(&str) -> bool>,
         now: f64,
         out: &mut Vec<Event>,
     ) {
@@ -1012,7 +1012,7 @@ impl AutoStopTelemetry {
             .iter()
             .filter(|(_, episode)| {
                 episode.side.account == account
-                    && !keep.is_some_and(|keep| keep.contains(&episode.side.symbol))
+                    && !keep.is_some_and(|keep| keep(&episode.side.symbol))
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -1090,15 +1090,14 @@ impl AutoStopTelemetry {
     pub fn forget_sides_beyond(
         &mut self,
         account: &str,
-        held: &BTreeSet<String>,
+        held: &dyn Fn(&str) -> bool,
         orders_read: bool,
         now: f64,
         out: &mut Vec<Event>,
     ) {
         let gone = |k: &str| {
             let parts: Vec<&str> = k.split('\u{0}').collect();
-            parts.get(1) == Some(&account)
-                && parts.get(2).is_some_and(|symbol| !held.contains(*symbol))
+            parts.get(1) == Some(&account) && parts.get(2).is_some_and(|symbol| !held(symbol))
         };
         let side_of_entry = |key: &str| key.rsplit_once('\u{0}').map_or("", |(k, _)| k).to_owned();
         self.last_decision.retain(|k, _| !gone(k));
