@@ -64,13 +64,15 @@ pub struct MarketRules {
 /// How far past its trigger Hyperliquid lets a market stop fill (its own 10%, whatever price
 /// the order was sent with).
 const STOP_SLIPPAGE: f64 = 0.1;
+const BUY_STOP_MARGIN: f64 = 0.01;
 
 /// The price a stop's value is measured at: the venue checks its minimum when the stop fires,
-/// and a sell can fill below its trigger. A buy fills above, so its trigger is the worst.
+/// and a sell can fill below its trigger. A buy fills around its trigger, so 1% is kept in hand,
+/// as for every other stop that buys on Hyperliquid (lead, 2026-12-31).
 pub(crate) fn stop_fill_price(side: GridSide, stop_price: f64) -> f64 {
     match side {
         GridSide::Long => stop_price * (1.0 - STOP_SLIPPAGE),
-        GridSide::Short => stop_price,
+        GridSide::Short => stop_price / (1.0 + BUY_STOP_MARGIN),
     }
 }
 
@@ -551,4 +553,18 @@ pub(crate) fn build(
         liquidation_price,
         shift,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a stop must be worth at its trigger for a minimum of $10.
+    #[test]
+    fn a_stop_keeps_the_minimum_where_it_can_fill() {
+        for (side, worth) in [(GridSide::Long, 11.12), (GridSide::Short, 10.10)] {
+            assert!(stop_fill_price(side, worth) >= 10.0 - 1e-9);
+            assert!(stop_fill_price(side, worth - 0.02) < 10.0);
+        }
+    }
 }

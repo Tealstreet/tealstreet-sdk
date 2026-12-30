@@ -89,7 +89,8 @@ can queue dozens at once, and a manual cancel or stop in its coin left only afte
   waits for that answer too, but not for another grid write.
 - To keep it so, a grid's writes also hold back while a trader's action only waits for an answer, up
   to `TURN_MS` after the last write. After that the answer is taken as lost and a grid's stops go on.
-- A grid's stop for something no stop covers yet (its client ID starts with `GRID_FIRST_STOP`) lets the
+- A grid's stop for something no stop covers yet, the first one or a larger one for later fills (its
+  client ID starts with `GRID_FIRST_STOP`), lets the
   trader's actions go first for `STOP_WAIT_MS`, so a script that never stops sending cannot hold it up.
   It then takes the next write, even past what the trader asked for in the same coin, and the trader's
   actions take the one after it. Everything else of a grid's keeps waiting.
@@ -98,6 +99,7 @@ can queue dozens at once, and a manual cancel or stop in its coin left only afte
   cancel that still works out its own stop. `tests/grid_stops.rs` measures it with the grid itself.
 - A trader's cancel of exactly the orders a grid is already cancelling sends nothing: it gets that
   cancel's answer (`Venue::share_cancel`), and if that still waits it now goes as the trader's own.
+  "Cancel without the stop" stays the trader's choice there too.
 - A grid uses at most three of the four places under way, but for such a stop once it is due.
 - A cancel that first gives a filled part its own stop still reads before it cancels, and the grid's
   writes in that coin wait for it.

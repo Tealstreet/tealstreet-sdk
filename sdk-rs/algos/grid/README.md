@@ -22,7 +22,7 @@ What the code settles where the contract leaves room:
   stop past `max_loss`. Fees assume maker entries and a taker stop.
 - **The venue minimum is checked at the cheapest planned order**, closes and stops
   included. No reduce-only exemption is assumed. A long's stop is measured 10% below its
-  trigger, the slippage Hyperliquid allows when it fires. A short's can only be worth more.
+  trigger, the slippage Hyperliquid allows when it fires, and a short's 1% below (lead, 2026-12-31).
   An unknown minimum (0) refuses the start.
 - **On isolated margin the stop is checked against the outermost level filled alone**: a
   long's highest open, a short's lowest. That is the worst of any set of fills. No other

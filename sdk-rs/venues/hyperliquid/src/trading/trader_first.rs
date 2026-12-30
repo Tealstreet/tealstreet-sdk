@@ -139,6 +139,13 @@ impl Hyperliquid {
         }
         job.shared_cancel = true;
         job.grid = false;
+        if let Command::CancelOrdersWithoutStop { ids, .. } = asked {
+            // Still the trader's choice, though the grid's cancel is the one that is sent.
+            for id in ids {
+                let order = self.cancel_target(cx, id).map(|order| order.id.clone());
+                self.account.without_stop.extend(order);
+            }
+        }
         if let Some(index) = (self.trading.queue.iter()).position(|job| job.command == running) {
             let job = self.trading.queue.remove(index).unwrap();
             self.queue_trade(job);
