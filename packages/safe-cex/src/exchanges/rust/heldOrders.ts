@@ -38,19 +38,32 @@ type AccountOptions = {
   testnet?: boolean;
   accountId?: string;
   vault?: string;
+  applicationId?: string;
   subaccount?: string;
   paradexAddress?: string;
   auth?: { userAddress?: string };
 };
 
-/** Whose orders they are, as far as the host says: the saved account's id and its public wallet. */
+/** Whose orders they are, as far as the host says: the saved account's id and its public wallet or number. */
 export type HeldOrdersAccount = { venue: string; testnet: boolean; id?: string; wallet?: string };
+
+/**
+ * `applicationId` where it alone names the account orders act for. On Lighter only its account number
+ * does: an account saved by its wallet address may be the same one as another saved by its number.
+ */
+const namedByApplicationId = (venue: string, applicationId = ''): string | undefined => {
+  if (/^hyperliquid(spot)?$/.test(venue)) return applicationId;
+  if (/^lighter(-robinhood)?$/.test(venue) && /^\d+$/.test(applicationId.trim())) return `${BigInt(applicationId)}`;
+  return undefined;
+};
 
 /** Never the API key: where it is an address (Hyperliquid, AsterDEX) it is the signer's, not the account's. */
 export const heldOrdersAccount = (venue: string, options: AccountOptions): HeldOrdersAccount => {
-  const { accountId, vault, paradexAddress, auth, subaccount } = options;
+  const { accountId, vault, applicationId, paradexAddress, auth, subaccount } = options;
   const id = accountId?.trim();
-  const address = [vault, paradexAddress, auth?.userAddress].map((value) => value?.trim().toLowerCase()).find(Boolean);
+  const address = [vault, namedByApplicationId(venue, applicationId), paradexAddress, auth?.userAddress]
+    .map((value) => value?.trim().toLowerCase())
+    .find(Boolean);
   return {
     venue,
     testnet: options.testnet === true,

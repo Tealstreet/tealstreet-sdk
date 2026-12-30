@@ -36,12 +36,17 @@ const REPO_ROOT = path.resolve(__dirname, '../../../..');
 // package.json, not the directory: the mirror's CI can leave a generated apps/web/ behind.
 const HAS_WEB_APP = existsSync(path.join(REPO_ROOT, 'apps/web/package.json'));
 
+/** Every detection in placesAnOrder needs this text, so a file without it is never read past it. */
+const CAN_NAME_AN_ORDER_SEND = /placeOrder|\\u/;
+
 /** Direct calls retain the textual guard. Captured sends require a const binding
  * from an order method, invoked with its original receiver and an order argument.
  * Destructuring, computed properties and indirect alias chains remain out of scope. */
 const placesAnOrder = (source: string): boolean => {
   if (/\.placeOrders?[!?]?\s*\(/.test(source)) return true;
   if (!/\.call\s*\(/.test(source)) return false;
+  // A captured send names placeOrder(s), spelled out or with a \u escape; nothing else can match.
+  if (!CAN_NAME_AN_ORDER_SEND.test(source)) return false;
 
   const fileName = 'order-entry.ts';
   const file = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true);
@@ -204,6 +209,28 @@ const trackedFiles = (): readonly string[] =>
     .filter(Boolean)
     .filter((file) => !file.startsWith('v2/'));
 
+/**
+ * The tracked files that can place an order: those containing `placeOrder` or a `\u` escape
+ * (CAN_NAME_AN_ORDER_SEND). Reading every tracked file instead took 22.7 s on a cold disk;
+ * git grep reads in parallel and hands back only these. Same `v2/` scope as trackedFiles.
+ */
+const candidateFiles = (): readonly string[] => {
+  try {
+    return execFileSync('git', ['grep', '-l', '-z', '-F', '-e', 'placeOrder', '-e', '\\u', '--', '*.ts', '*.tsx'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+    })
+      .split('\0')
+      .filter(Boolean)
+      .filter((file) => !file.startsWith('v2/'));
+  } catch (error) {
+    // git grep exits 1 when nothing matches.
+    if ((error as { status?: number }).status === 1) return [];
+    throw error;
+  }
+};
+
 describe('the set of order entry points is closed', () => {
   it('recognizes the listed CLI buy/sell/stop sender without the web host', () => {
     const file = 'packages/cli-core/src/commands/trading/TradingBaseCommand.ts';
@@ -216,7 +243,7 @@ describe('the set of order entry points is closed', () => {
 
   // Walks the source tree; under CI load this outruns vitest's 5s default.
   it('nothing outside the known set sends an order', () => {
-    const offenders = trackedFiles()
+    const offenders = candidateFiles()
       .filter((file) => !isVenueImplementation(file) && !isTest(file) && !(file in ENTRY_POINTS))
       .filter((file) => placesAnOrder(withoutComments(readFileSync(path.join(REPO_ROOT, file), 'utf8'))))
       .sort();
