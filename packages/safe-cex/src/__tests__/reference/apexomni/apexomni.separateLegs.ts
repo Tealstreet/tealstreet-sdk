@@ -35,6 +35,7 @@ type Seen = {
   state: 'absent' | 'ended' | 'fired' | 'resting';
   id: string;
   size: number;
+  filled: number;
   trigger: number;
   source: string;
   reason: string;
@@ -44,7 +45,7 @@ type Edit = {
   /** What of the last positions read is still held, and what had filled then. */
   left?: [held: number, filled: number];
   /** What the edit's own error already names as uncovered, or as unconfirmed. */
-  named: number;
+  named: Partial<Record<Kind, number>>;
   /** The kinds ApeX's own leg was seen for, so it covers the whole order. */
   proven: Kind[];
   judged: boolean;
@@ -225,6 +226,7 @@ export class SeparateLegs {
             state,
             id: row.id,
             size: Number(row.size),
+            filled: Number(row.cumSuccessFillSize) || 0,
             trigger: Number(row.triggerPrice),
             source: String(row.triggerPriceType ?? ''),
             reason: reason || 'no reason given',
@@ -338,16 +340,19 @@ export class SeparateLegs {
 
   /**
    * The safety net at the end of every edit whose cancel was sent, however it ends: a filled part
-   * that is still held must have a resting stop, or a take profit where the order has no stop.
+   * that is still held must have the resting stop and the take profit the order asks for.
    * Stops the trader placed count too, and what else the trader holds without one is not told.
    */
   tellUncovered = (entry: string, order: PlaceOrderOpts, filled: number) => {
     const edit = this.editing.get(entry)!;
     if (edit.judged || filled <= 0) return;
-    const kind = this.legsOf(order)[0]?.kind;
-    if (!kind) return;
     edit.judged = true;
-    if (edit.proven.includes(kind)) return;
+    for (const { kind } of this.legsOf(order)) {
+      if (!edit.proven.includes(kind)) this.tellUncoveredBy(kind, edit, entry, order, filled);
+    }
+  };
+
+  private tellUncoveredBy = (kind: Kind, edit: Edit, entry: string, order: PlaceOrderOpts, filled: number) => {
     const { store } = this.exchange;
     const market = store.marketsBySymbol[order.symbol]!;
     // What filled after the last positions read is held too, as far as is known.
@@ -368,7 +373,7 @@ export class SeparateLegs {
     const open = Math.min(subtract(held, others), subtract(filled, this.closed(entry)));
     const part = adjust(subtract(open, this.sumOf(entry, kind)?.amount ?? 0), market.precision.amount);
     // A part under the minimum is told where it is found.
-    if (part <= edit.named || part < market.limits.amount.min) return;
+    if (part <= (edit.named[kind] ?? 0) || part < market.limits.amount.min) return;
     const [size, name] = [`${part} ${market.base}`, what(kind)];
     this.warn(`${size} of your ${order.symbol} order has filled and has no ${name}. Place a ${name} for ${size}.`);
   };
@@ -437,22 +442,22 @@ export class SeparateLegs {
         const last = sent.at(-1);
         if (!last) {
           if (phase !== 'late') throw error;
-          edit.named = amount;
+          edit.named = { [OrderType.StopLoss]: amount, [OrderType.TakeProfit]: amount };
           const reason = error instanceof Error ? error.message : String(error);
           throw new Error(
             `Your ${order.symbol} order was cancelled and not replaced: ${amount} filled in the meantime and has no stop or take profit (${reason})`,
           );
         }
-        edit.named = last.amount;
+        edit.named[kind] = last.amount;
         throw this.failed(last, provenRefusal(error));
       }
       for (const leg of sent) {
         const seen = await this.look(ENDPOINTS.CREATE_ORDER, leg.id!, ['resting', 'fired', 'ended']);
-        edit.named = leg.amount;
+        edit.named[kind] = leg.amount;
         if (!seen) throw this.failed(leg);
         if (seen.state === 'ended') throw this.failed(leg, seen.reason);
         leg.known = seen.state === 'fired' ? 'fired' : 'resting';
-        edit.named = 0;
+        edit.named[kind] = 0;
         if (leg.known === 'fired') {
           left = Math.max(0, subtract(left, leg.amount));
           edit.left = [left, filled];
@@ -479,7 +484,7 @@ export class SeparateLegs {
 
   /** Before the cancel: every filled part has its legs, proven, and only those. */
   beforeCancel = async (entry: Order, order: PlaceOrderOpts) => {
-    this.editing.set(entry.id, { named: 0, proven: [], judged: false });
+    this.editing.set(entry.id, { named: {}, proven: [], judged: false });
     if (entry.filled <= 0 || (!order.stopLoss && !order.takeProfit)) return;
     const { store } = this.exchange;
     const market = store.marketsBySymbol[entry.symbol]!;
@@ -514,7 +519,7 @@ export class SeparateLegs {
     }
     const held = await this.heldOrShown(entry.id, order, filled, 'late');
     if (typeof held !== 'number') {
-      this.editing.get(entry.id)!.named = part;
+      this.editing.get(entry.id)!.named = { [OrderType.StopLoss]: part, [OrderType.TakeProfit]: part };
       throw new Error(
         `Your ${entry.symbol} order was cancelled and not replaced: ${part} filled in the meantime and has no stop or take profit (your positions ${held})`,
       );
@@ -568,8 +573,8 @@ export class SeparateLegs {
     }
   };
 
-  /** What became of an order whose cancel ApeX refused; `undefined` when it can't be read. */
-  stateOf = async (id: string) => (await this.look(ENDPOINTS.CREATE_ORDER, id, ['resting', 'fired', 'ended']))?.state;
+  /** An order whose cancel ApeX refused; `undefined` when it can't be read. */
+  lookAt = (id: string) => this.look(ENDPOINTS.CREATE_ORDER, id, ['resting', 'fired', 'ended']);
 
   done = (id: string) => this.editing.delete(id);
 

@@ -158,16 +158,43 @@ Rules around them:
   another read may follow a failed one, so the order is read once more before the next write.
 - Once the cancel was sent, no edit ends without either the stops in place or a message that names
   what is uncovered (`tell_uncovered`, `tellUncovered`), however it ends: by an answer, a failure, or
-  the engine itself. That is a filled part that is still held and that no resting stop covers (no
-  take profit, if the order has no stop). Stops the trader placed count. What else the trader holds
-  without a stop is not told.
+  the engine itself. That is a filled part that is still held and lacks the resting stop or take
+  profit the order asks for; each is told by itself. Those the trader placed count. What else the
+  trader holds is not told.
+- It is told where the edit ends. The engine can end an edit by itself, with no call to the venue:
+  that edit is kept, one for each order, and told at the next event of any kind, before anything
+  else runs. It leaves the list only once it was told (`tell_ended`).
 - A removal without an answer ends the edit as unknown. The next whole list of orders, asked for
   after it, settles the leg, and what stays is told then.
 - The record holds 64 legs. A full one drops a leg whose state is known first; one never confirmed
   goes only when there is no other, with a warning.
 
+How an edit can end once its cancel was sent, and what the trader gets:
+
+| End                                                           | Result                                                                                     |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Cancel unanswered, or its proof can't be read                 | "cancellation wasn’t confirmed"; the uncovered size, as far as known                       |
+| Cancel refused, the order stands                              | What stays, and the uncovered size of a later fill                                         |
+| Cancel refused, the order can't be read                       | Rust: "cancellation wasn’t confirmed". TypeScript: ApeX's reason. Both: the uncovered size |
+| Cancel refused, the order had ended                           | The edit goes on, sized by that read                                                       |
+| More fills than are counted (4096)                            | The error and the uncovered size                                                           |
+| Positions can't be read or lag, the stream shows a position   | Legs placed, the edit goes on                                                              |
+| Positions can't be read or lag, the stream shows none         | No replacement; the message names the size                                                 |
+| A separate leg can't be read again                            | A warning names it, a new leg is placed, the edit goes on                                  |
+| ApeX's own leg can't be read after a whole fill               | What filled during the edit gets a separate leg                                            |
+| A late leg is declined, unanswered or unproven                | No replacement; the message names the size                                                 |
+| A late fill is under the market minimum                       | Its size is named; the replacement is placed                                               |
+| A removal is unanswered after a whole fill                    | The leg is named; ApeX's own is proven by then                                             |
+| Replacement refused, unanswered or impossible to build        | The legs are in place; the message says that the order is gone                             |
+| ApeX can't be reached before the next write (Rust)            | "ApeX couldn’t be reached", that the order is gone, and the uncovered size                 |
+| An internal engine error, or an answer it can't record (Rust) | The error, that the order is gone or unconfirmed, and the uncovered size                   |
+| The engine ends the edit itself: HTTP 408 or 5xx, a deadline  | The words prepared for that call, then the uncovered size                                  |
+
 Known limits:
 
+- A late fill that ApeX has not told by the time the edit ends can't be named when the cancel is
+  never confirmed. The message then says to check open orders. Nothing can be shown if the app
+  closes during an edit.
 - An order that fills after its edit failed leaves its separate legs beside ApeX's own. Only a
   command may write here (`fences_command_writes`), so they are named once, and the trader can
   cancel them by hand. TEAL-1292 is to remove them.
@@ -175,7 +202,6 @@ Known limits:
   place a second one. A separate leg's client ID carries the ID of the order it belongs to where
   other IDs carry the account's (`apexomni-<order>-<time>-<number>`, unless the size had to be split),
   and `/v3/open-orders` returns it, so TEAL-1292 can recognise them.
-
 
 `/v3/open-orders` answers every order at once, untriggered separate legs included (110 of 110 live,
 2026-12-30; `limit` and `page` are ignored). ApeX cancels a separate leg when the position it

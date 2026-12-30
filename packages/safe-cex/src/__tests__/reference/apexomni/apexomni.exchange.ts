@@ -1861,7 +1861,10 @@ export class ApexOmniExchange extends BaseExchange {
         // ApeX refused: the order had filled, or it stands and so do its separate legs.
         const reason = provenRefusal(error);
         if (reason === undefined) throw error;
-        const state = await this.separateLegs.stateOf(baseOrderId);
+        const seen = await this.separateLegs.lookAt(baseOrderId);
+        const state = seen?.state;
+        // The stream may lag what the read tells.
+        filled = Math.max(filled, seen?.filled ?? 0);
         if (state === 'resting') this.separateLegs.tellStays(baseOrderId);
         if (state === 'resting' || state === undefined) throw error;
         filledWhole = state === 'fired';

@@ -549,6 +549,20 @@ describe('ApeX Omni partial-fill cancellation and replacement', () => {
     }
   });
 
+  it('sizes everything by the read when a refused cancel finds the order ended', async () => {
+    const fixture = fixtureForTest();
+    const { pending } = await fixture.start();
+    // The stream has not told the last 2 yet.
+    fixture.venue.set('parent', { id: 'parent', status: 'CANCELED', size: '10', cumSuccessFillSize: '8' });
+    fixture.fail('[10002] refused');
+    await expect(pending).resolves.toEqual(['replacement']);
+    expect(fixture.legs.slice(2).map((leg) => [leg.type, leg.amount])).toEqual([
+      ['stop_market', 2],
+      ['take_profit_market', 2],
+    ]);
+    expect(fixture.place).toHaveBeenCalledWith(expect.objectContaining({ amount: 2 }));
+  });
+
   // What cannot be read or placed after the cancel. `whole`: the last 4 filled during it.
   const afterCancel = async (lost: string, whole: boolean, held = whole ? 10 : 8, shown = 0) => {
     vi.useFakeTimers();
