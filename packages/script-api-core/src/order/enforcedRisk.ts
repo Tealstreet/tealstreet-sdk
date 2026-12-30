@@ -455,6 +455,28 @@ const isPositiveFinite = (value: number | null | undefined): value is number =>
 const validPrice = isPositiveFinite;
 const validSize = isPositiveFinite;
 const validOrUndefined = (value: number | null | undefined) => (validPrice(value) ? value : undefined);
+
+/** The stop rows of entries still waiting on the book (`isWaitingEntryLeg`): each says where its own entry's stop rests. */
+const waitingEntryStops = (book: EnforcedRiskBook): Order[] =>
+  book.orders.filter(
+    (order) =>
+      order.type === OrderType.StopLoss &&
+      WORKING_STOP.has(order.status) &&
+      validPrice(order.price) &&
+      isWaitingEntryLeg(order, book.orders),
+  );
+/** The farthest of `stops` that is `entry`'s own; one being edited counts at both its prices. */
+const listedStopOf = (
+  side: PositionSide,
+  entry: Order,
+  stops: readonly Order[],
+  edited?: { readonly orderId: string; readonly price: number },
+): number | undefined =>
+  stops.reduce<number | undefined>((far, stop) => {
+    if (!isWaitingEntryLeg(stop, [entry])) return far;
+    const to = edited?.orderId === stop.id ? validOrUndefined(edited.price) : undefined;
+    return fartherOf(side, far, fartherOf(side, stop.price, to));
+  }, undefined);
 /** Quanto PnL divides by the BTC price; without one every loss reads as zero. */
 const conversionReady = ({ market, btcPrice }: RiskCurrencyContext) => !market.info?.isQuanto || validPrice(btcPrice);
 const takerFeeOf = (ctx: RiskCurrencyContext) => ctx.market.takerFee ?? ENFORCED_RISK_FALLBACK_TAKER_FEE;
@@ -1058,6 +1080,7 @@ const walkTrade = (
   let overrideStopPriced = false;
   let overrideStopProtectsNothing = false;
   // the host's record: the farthest an unread bracket may be
+  const entryStops = waitingEntryStops(book);
   const recorded = isLong ? book.farthestBrackets?.long : book.farthestBrackets?.short;
   const unreadAt = (source: EntrySource) =>
     options.unreadBracketsAt?.has(source) && validPrice(recorded) ? recorded : undefined;
@@ -1075,10 +1098,14 @@ const walkTrade = (
       // of every known bracket the reservation holds (a row may show one amend's while another may still apply)
       const reserved = book.bracketStopOf?.(order);
       const rowStop = validOrUndefined(order.stopLoss);
-      const knownStops = [...(rowStop === undefined ? [] : [rowStop]), ...(book.knownStopsOf?.(order) ?? [])].filter(
-        (known) => validPrice(known),
-      );
-      const shown = fartherOf(side, rowStop, validOrUndefined(reserved));
+      const named = fartherOf(side, rowStop, validOrUndefined(reserved));
+      // a stop row of its own says it too, as Bybit's folded one does; a venue may show a move there first
+      const shown = fartherOf(side, named, listedStopOf(side, order, entryStops, options.stopOverride));
+      const knownStops = [
+        ...(rowStop === undefined ? [] : [rowStop]),
+        ...(book.knownStopsOf?.(order) ?? []),
+        ...(shown === undefined || shown === named ? [] : [shown]),
+      ].filter((known) => validPrice(known));
       const stop =
         reserved === null
           ? null
@@ -6031,6 +6058,7 @@ const exactVenueWorlds = (
   let overridden = false;
   let firesAtOnce = false;
   let atOnceTies = false;
+  const entryStops = waitingEntryStops(book);
   for (const order of book.orders) {
     if (order.side === entrySide) {
       if (!isWorkingOpeningOrder(order, entrySide, book.legOf)) continue;
@@ -6041,19 +6069,21 @@ const exactVenueWorlds = (
       if (!validSize(size) || book.worstFillOf?.(order) || book.bracketUnreadOf?.(order)) return undefined;
       const reserved = book.bracketStopOf?.(order);
       const rowStop = validOrUndefined(order.stopLoss);
+      const listed = listedStopOf(side, order, entryStops, override);
       // the venue holds one bracket the gate can name, or surely none
       let bracket: number | undefined;
       if (reserved === null) {
         if (rowStop !== undefined) return undefined;
       } else if (reserved === undefined) {
-        if (rowStop === undefined) return undefined;
-        bracket = rowStop;
+        bracket = rowStop ?? listed;
+        if (bracket === undefined) return undefined;
       } else {
         if (!validPrice(reserved) || (rowStop !== undefined && rowStop !== reserved)) return undefined;
         bracket = reserved;
       }
       // Repeated evidence of the same bracket is one stop; differing alternatives remain unlistable.
       if ((book.knownStopsOf?.(order) ?? []).some((known) => known !== bracket)) return undefined;
+      if (bracket !== undefined && fartherOf(side, bracket, listed) !== bracket) return undefined;
       if (bracket !== undefined && !after(bracket, order.price)) return undefined;
       entries.push({
         id: `entry:${entries.length}`,

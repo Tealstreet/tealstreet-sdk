@@ -12,8 +12,8 @@ use safe_cex_num::{js_number_string, math_max, math_max_of, math_min, math_min_o
 use super::entry_stop::{cancellable_entries, cancelled_with, may_rest, same_entry};
 use super::exposure::{
     LOSS_SIDE_STOP, WORKING_STOP, entry_side_of, farther_of, is_working_opening_order,
-    merge_sorted, orders_at_tie, remembered, resolve_max_loss, taker_fee_of, valid_or_undefined,
-    valid_price, valid_size, walk_to_flat,
+    listed_stop_of, merge_sorted, orders_at_tie, remembered, resolve_max_loss, taker_fee_of,
+    valid_or_undefined, valid_price, valid_size, waiting_entry_stops, walk_to_flat,
 };
 use super::{
     BeyondCause, EPSILON, EntrySet, EntrySource, Lot, MASS_GRAIN, MAX_FLOOR_BRACKETS,
@@ -1686,6 +1686,7 @@ pub(crate) fn walk_trade(
     let mut override_stop_priced = false;
     let mut override_stop_protects_nothing = false;
     // the host's record: the farthest an unread bracket may be
+    let entry_stops = waiting_entry_stops(book);
     let recorded = if is_long {
         book.farthest_brackets.long
     } else {
@@ -1729,6 +1730,13 @@ pub(crate) fn walk_trade(
             // of every known bracket the reservation holds
             let reserved = book.bracket_stop_of.as_ref().and_then(|of| of(order));
             let row_stop = valid_or_undefined(order.stop_loss);
+            let named = farther_of(side, row_stop, valid_or_undefined(reserved.flatten()));
+            // a stop row of its own says it too, as Bybit's folded one does; a venue may show a move there first
+            let shown = farther_of(
+                side,
+                named,
+                listed_stop_of(side, order, &entry_stops, options.stop_override.as_ref()),
+            );
             let known_stops: Vec<f64> = row_stop
                 .into_iter()
                 .chain(
@@ -1738,9 +1746,9 @@ pub(crate) fn walk_trade(
                         .into_iter()
                         .flatten(),
                 )
+                .chain(shown.filter(|_| shown != named))
                 .filter(|known| valid_price(Some(*known)))
                 .collect();
-            let shown = farther_of(side, row_stop, valid_or_undefined(reserved.flatten()));
             let stop: Option<Option<f64>> = if reserved == Some(None) {
                 Some(None)
             } else {

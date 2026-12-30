@@ -1283,6 +1283,10 @@ fn a_floor_refusal_is_worded_as_the_floors_only_where_the_gate_refuses() {
         refused_wording(&refused(Refusal::OverRisked, None), Some(0.5)),
         Some(messages::auto_no_fit_distance(0.5))
     );
+    assert_eq!(
+        refused_wording(&refused(Refusal::NeedsAttachedStop, None), Some(0.5)),
+        Some(messages::auto_no_fit_distance(0.5))
+    );
     // auto stop loss's own reasons keep their words
     for reason in [Refusal::NotFullyStopped, Refusal::RestingNeedsStop] {
         let worded = auto_stop_wording(&refused(reason, None));

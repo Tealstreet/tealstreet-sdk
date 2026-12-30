@@ -89,6 +89,10 @@ fn shapes(side: PositionSide) -> Vec<(&'static str, Vec<Value>)> {
 }
 
 fn loss(side: PositionSide, rows: Vec<Value>, open: bool) -> f64 {
+    loss_with(side, rows, open, None).expect("readable")
+}
+
+fn loss_with(side: PositionSide, rows: Vec<Value>, open: bool, record: Option<f64>) -> Option<f64> {
     let ctx: RiskCurrencyContext = serde_json::from_value(json!({"market":{"symbol":"SYM","base":"BASE","quote":"USD","precision":{"price":0.5,"amount":0.25},"takerFee":0},"balanceInQuote":true})).unwrap();
     let policy: AccountPolicy = serde_json::from_value(
         json!({"kind":"enforced","maxLoss":{"kind":"amount","value":50},"bufferBps":0}),
@@ -113,7 +117,16 @@ fn loss(side: PositionSide, rows: Vec<Value>, open: bool) -> f64 {
         reference_price: Some(100.0),
         lot_step: Some(0.25),
         planned_stops: None,
-        farthest_brackets: PerSide::default(),
+        farthest_brackets: match side {
+            PositionSide::Long => PerSide {
+                long: record,
+                short: None,
+            },
+            PositionSide::Short => PerSide {
+                long: None,
+                short: record,
+            },
+        },
         reduce_only_market: true,
         attached_stop_on_resting: true,
         entry_stop_refused: None,
@@ -129,9 +142,7 @@ fn loss(side: PositionSide, rows: Vec<Value>, open: bool) -> f64 {
         auto_stop_max_adverse_move_bps: None,
         auto_stop_loss: false,
     };
-    read_enforced_risk_budget(&book, side, None, None)
-        .expect("readable")
-        .committed_loss
+    read_enforced_risk_budget(&book, side, None, None).map(|budget| budget.committed_loss)
 }
 
 #[test]
@@ -163,6 +174,30 @@ fn it_changes_nothing_for_its_entry_nor_beside_the_positions_own_stop() {
             let rows = rows.into_iter().chain([own()]).collect();
             assert_eq!(loss(side, rows, true), beside, "{name} {side:?}");
         }
+    }
+}
+
+#[test]
+fn a_waiting_entry_is_priced_no_nearer_than_the_stop_listed_for_it() {
+    for side in [PositionSide::Long, PositionSide::Short] {
+        let own = stop(
+            side,
+            json!({"id":"own","price":at(side, 85.0),"amount":0,"remaining":0}),
+        );
+        let mut unread = entry(side, json!({}));
+        unread.as_object_mut().unwrap().remove("stopLoss");
+        let far = stop(side, json!({"price":at(side, 70.0)}));
+        let known = entry(side, json!({"stopLoss":at(side, 70.0)}));
+        let expected = loss(side, vec![known, own.clone()], true);
+        let rows = vec![unread, far.clone(), own.clone()];
+        let record = Some(at(side, 90.0));
+        assert_eq!(loss_with(side, rows.clone(), true, record), Some(expected));
+        assert_eq!(loss_with(side, rows.clone(), true, None), Some(expected));
+        let mut cancelling = rows;
+        cancelling[1]["status"] = json!("canceling");
+        assert_eq!(loss_with(side, cancelling, true, None), None);
+        let nearer_row = vec![entry(side, json!({})), far, own];
+        assert_eq!(loss(side, nearer_row, true), expected);
     }
 }
 

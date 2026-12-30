@@ -25,14 +25,16 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
     ['Phemex', [entry(), leg({ reduceOnly: false, amount: 0 })]],
     ['an entry being cancelled', [entry({ status: OrderStatus.Canceling }), leg()]],
   ];
-  const book = (orders: Order[], open = true) =>
+  const book = (orders: Order[], open = true, record?: number) =>
     enforcedRiskBook({
+      farthestBrackets: record === undefined ? {} : { [side]: record },
       orders,
       positions: open ? [openPosition(side, 0.003, 60_000)] : [],
       referencePrice: at(60_100),
       maxLoss: { kind: 'amount', value: 6.2 },
     });
-  const loss = (orders: Order[], open = true) => readEnforcedRiskBudget(book(orders, open), side)?.committedLoss;
+  const loss = (orders: Order[], open = true, record?: number) =>
+    readEnforcedRiskBudget(book(orders, open, record), side)?.committedLoss;
   const whole = stopOrder(side, at(59_500), 0, { id: 'own' });
 
   it.each(shapes)('counts for its own order alone (%s)', (_name, orders) => {
@@ -47,6 +49,29 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
   it.each(shapes)('changes nothing for its entry, nor beside the position’s own stop (%s)', (_name, orders) => {
     expect(loss(orders, false)).toBeCloseTo(loss([entry()], false) as number, 9);
     expect(loss([...orders, whole])).toBeCloseTo(loss([entry(), whole]) as number, 9);
+  });
+
+  describe('says where its entry’s stop rests', () => {
+    const far = leg({ price: at(58_000), parentId: undefined });
+    const unread = entry({ stopLoss: undefined });
+    const atFar = loss([entry({ stopLoss: at(58_000) }), whole]) as number;
+
+    it('where nothing else does, or the saved record or the entry’s own row has it nearer', () => {
+      expect(loss([unread, far, whole])).toBeCloseTo(atFar, 9);
+      expect(loss([unread, far, whole], true, at(59_700))).toBeCloseTo(atFar, 9);
+      expect(loss([entry(), far, whole])).toBeCloseTo(atFar, 9);
+      expect(loss([entry(), leg({ price: at(59_800) }), whole])).toBeCloseTo(loss([entry(), whole]) as number, 9);
+    });
+
+    it('but not once it is being cancelled', () => {
+      expect(loss([unread, { ...far, status: OrderStatus.Canceling }, whole])).toBeUndefined();
+    });
+
+    it('and at both prices while it is being moved', () => {
+      const edit = { orderId: far.id, fromPrice: at(58_000), toPrice: at(50_000) };
+      const moved = book([unread, far, whole], false, at(59_700));
+      expect(decideStopEdit(moved, side, edit, 'refuse').kind).toBe('refuse');
+    });
   });
 
   it('counts a filled entry’s stop, which is the position’s by then', () => {

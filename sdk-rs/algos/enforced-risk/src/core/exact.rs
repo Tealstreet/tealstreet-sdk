@@ -8,8 +8,9 @@ use std::rc::Rc;
 use safe_cex_num::{math_max, math_min};
 
 use super::exposure::{
-    LOSS_SIDE_STOP, WORKING_STOP, entry_side_of, is_working_opening_order, resolve_max_loss,
-    taker_fee_of, valid_or_undefined, valid_price, valid_size,
+    LOSS_SIDE_STOP, WORKING_STOP, entry_side_of, farther_of, is_working_opening_order,
+    listed_stop_of, resolve_max_loss, taker_fee_of, valid_or_undefined, valid_price, valid_size,
+    waiting_entry_stops,
 };
 use super::{EPSILON, LOSS_EPSILON, SidePosition, StopOverride};
 use crate::attached_legs::is_waiting_entry_leg;
@@ -796,6 +797,7 @@ pub(crate) fn exact_venue_worlds(
     let mut optional = 0usize;
     let mut overridden = false;
     let mut fires_at_once = false;
+    let entry_stops = waiting_entry_stops(book);
     for order in &book.orders {
         if order.side == entry_side {
             if !is_working_opening_order(order, entry_side, book.leg_of.as_ref()) {
@@ -822,6 +824,7 @@ pub(crate) fn exact_venue_worlds(
             }
             let reserved = book.bracket_stop_of.as_ref().and_then(|of| of(order));
             let row_stop = valid_or_undefined(order.stop_loss);
+            let listed = listed_stop_of(side, order, &entry_stops, stop_override);
             // the venue holds one bracket the gate can name, or surely none
             let bracket = match reserved {
                 Some(None) => {
@@ -830,10 +833,7 @@ pub(crate) fn exact_venue_worlds(
                     }
                     None
                 }
-                None => {
-                    row_stop?;
-                    row_stop
-                }
+                None => Some(row_stop.or(listed)?),
                 Some(Some(reserved)) => {
                     if !valid_price(Some(reserved)) || row_stop.is_some_and(|row| row != reserved) {
                         return None;
@@ -848,6 +848,9 @@ pub(crate) fn exact_venue_worlds(
                 .and_then(|of| of(order))
                 .is_some_and(|known| known.iter().any(|stop| Some(*stop) != bracket))
             {
+                return None;
+            }
+            if bracket.is_some() && farther_of(side, bracket, listed) != bracket {
                 return None;
             }
             if bracket.is_some_and(|bracket| !after(bracket, order.price)) {

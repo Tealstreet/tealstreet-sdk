@@ -9,9 +9,10 @@ use safe_cex_num::{js_number_string, math_max, math_min};
 
 use super::walk_trade::walk_trade;
 use super::{
-    BeyondCause, EPSILON, Lot, MAX_TIE_GROUP, ModelOptions, SidePosition, TradeModel, WalkItem,
-    WalkRole, js_comparator_order,
+    BeyondCause, EPSILON, Lot, MAX_TIE_GROUP, ModelOptions, SidePosition, StopOverride, TradeModel,
+    WalkItem, WalkRole, js_comparator_order,
 };
+use crate::attached_legs::is_waiting_entry_leg;
 use crate::currency::{
     RiskCurrencyContext, is_quanto, native_position_size, quote_to_risk_currency,
 };
@@ -145,6 +146,38 @@ pub(crate) fn farther_of(side: PositionSide, a: Option<f64>, b: Option<f64>) -> 
             math_max(a, b)
         }),
     }
+}
+
+/// TS: waitingEntryStops. The stop rows of entries still waiting on the book: each says where its own entry's stop rests.
+pub(crate) fn waiting_entry_stops(book: &Book) -> Vec<Rc<Order>> {
+    book.orders
+        .iter()
+        .filter(|order| {
+            order.order_type == OrderType::StopLoss
+                && WORKING_STOP.contains(&order.status)
+                && valid_price(Some(order.price))
+                && is_waiting_entry_leg(order, &book.orders)
+        })
+        .cloned()
+        .collect()
+}
+
+/// TS: listedStopOf. The farthest of `stops` that is `entry`'s own; one being edited counts at both its prices.
+pub(crate) fn listed_stop_of(
+    side: PositionSide,
+    entry: &Rc<Order>,
+    stops: &[Rc<Order>],
+    edited: Option<&StopOverride>,
+) -> Option<f64> {
+    stops
+        .iter()
+        .filter(|stop| is_waiting_entry_leg(stop, std::slice::from_ref(entry)))
+        .fold(None, |far, stop| {
+            let to = edited
+                .filter(|edited| edited.order_id == stop.id)
+                .and_then(|edited| valid_or_undefined(Some(edited.price)));
+            farther_of(side, far, farther_of(side, Some(stop.price), to))
+        })
 }
 
 /// TS: entrySideOf.
