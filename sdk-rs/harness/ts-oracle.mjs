@@ -368,6 +368,7 @@ const KNOWN_TS_FIXES = {
     // Native failure tests prove this; no replay liveness output is rewritten.
     // Paired TS/Rust fix: only `books` writes the book, and it keeps levels past the last trade.
     // Paired TS/Rust fix (TEAL-1397): quoteVolume is coin volume at the last price, not the contract count.
+    // Paired TS/Rust fix (TEAL-1401): the open candle's close stays between a fresh best bid and ask on every message.
     if (ts.account) fixBlofinAccount(ts.account);
     // TS never follows BloFin's separate USDC account (TEAL-1380). Expect exactly one more
     // private subscription beside its own `account` one; the tape declares the two reads.

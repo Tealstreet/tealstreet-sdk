@@ -87,6 +87,68 @@ describe('BloFin remaining audit regressions', () => {
     ]);
   });
 
+  it("keeps the open candle's close between a fresh bid and ask, and a finished one as BloFin sent it (TEAL-1401)", () => {
+    vi.useFakeTimers();
+    try {
+      const exchange = createExchange();
+      const websocket = exchange.publicWebsocket;
+      websocket.ws = {
+        readyState: WebSocket.OPEN,
+        send: vi.fn(),
+        removeEventListener: vi.fn(),
+      } as unknown as WebSocket;
+      const callback = vi.fn();
+      websocket.listenOHLCV({ symbol: MARKET.symbol, interval: '1w' }, callback);
+      websocket.listenOrderBook(MARKET.symbol, vi.fn());
+      const handler = (channel: string) => websocket.messageHandlers[`${channel}.${MARKET.id}`][0];
+      const monday = 4 * 86_400_000;
+      const candle = (bar: number, close: number, confirm = 0) =>
+        handler('candle1W')({
+          data: [[bar, 100, 102, 98, close, 9, 10, 42, confirm].map(String)],
+        });
+      const quote = (channel: string, ts: number, bid: number, ask: number) =>
+        handler(channel)({
+          action: 'snapshot',
+          data: { ts: String(monday + ts), seqId: '1', bids: [[String(bid), '1']], asks: [[String(ask), '1']] },
+        });
+      const shown = () => callback.mock.calls.map(([row]) => [row.high, row.low, row.close]);
+
+      quote('books5', 1_000, 105, 106);
+      candle(monday, 100);
+      // `books` is newer; the late `books5` is not. The close returns to BloFin's, and the wick goes.
+      quote('books', 2_000, 99, 101);
+      quote('books5', 1_900, 105, 106);
+      expect(shown()).toEqual([
+        [105, 98, 105],
+        [102, 98, 100],
+      ]);
+
+      quote('books5', 3_000, 105, 106);
+      candle(monday, 100, 1);
+      quote('books5', 3_100, 105, 106);
+      expect(shown().slice(2)).toEqual([
+        [105, 98, 105],
+        [102, 98, 100],
+      ]);
+
+      const next = 7 * 86_400_000;
+      quote('books5', next + 1_000, 105, 106);
+      vi.advanceTimersByTime(1_001);
+      candle(monday + next, 100);
+      expect(shown().slice(4)).toEqual([[102, 98, 100]]);
+
+      quote('books5', next + 2_000, 105, 106);
+      (websocket as unknown as { onClose: () => void }).onClose();
+      candle(monday + next, 101);
+      expect(shown().slice(5)).toEqual([
+        [105, 98, 105],
+        [102, 98, 101],
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('writes the book from the full feed alone, past the last trade and beside a top-five snapshot', () => {
     const exchange = createExchange();
     const websocket = exchange.publicWebsocket;
