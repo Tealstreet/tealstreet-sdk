@@ -85,6 +85,8 @@ report fills, a rule with several actions never reaches the engine, however it w
 loading it waits. Ask `exchangeProvesFills`: `capabilities.fillHistory` reads `true` until the engine's record arrives.
 `priceAge.ts` repeats the engine's stall limit, by the window of the rule that fired, for prices read outside it;
 `apps/cli`'s `session.wasm.test.ts` holds the two together.
+Past fills are counted in contracts through `nativeFillQty`: on inverse markets only OKX reports coins, so never
+multiply another exchange's fill by its price.
 
 **Enforced risk mode's policy is here** (TEAL-452,
 `docs/plans/ENFORCED_RISK_MODE_v1.md` in tealstreet-next):

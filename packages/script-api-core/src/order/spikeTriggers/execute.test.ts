@@ -210,22 +210,28 @@ describe('a market order', () => {
     expect(answers).toEqual([{ kind: 'placed', orderIds: ['o1'], sent: 1 }]);
   });
 
-  it('counts contracts, on linear and inverse markets', async () => {
-    for (const [isInverse, qty] of [
-      [false, 0.02],
-      [true, 0.2],
-    ] as const) {
-      const contract = { ...market, precision: { amount: 1, price: 0.5 }, contractSize: 0.01, isInverse };
-      const { send, answers } = setup(
+  it.each([
+    // [exchange, market, sent, price, what its fill of the whole order reports]
+    ['bybit', { contractSize: undefined }, 2, 50_000, 2],
+    ['kucoin', { contractSize: 0.01 }, 2, 50_000, 0.02],
+    ['bybitinverse', { contractSize: undefined, isInverse: true }, 1_000, 50_000, 1_000],
+    ['bitgetinverse', { contractSize: undefined, isInverse: true }, 1_000, 50_000, 1_000],
+    ['binanceinverse', { contractSize: 100, isInverse: true }, 10, 50_000, 10],
+    ['okx', { contractSize: 100, isInverse: true }, 10, 50_000, 0.02],
+  ])('counts whole and part fills in contracts on %s: %o', async (name, terms, sent, price, qty) => {
+    const contract = { ...market, precision: { amount: 1, price: 0.5 }, ...terms };
+    for (const share of [1, 0.5]) {
+      const h = setup(
         {
-          market: vi.fn(async () => ({ ids: ['o1'], sent: 2 })),
-          readOrderFills: vi.fn(async () => [fill('o1', isInverse ? qty / 1_000 : qty)]),
+          limit: vi.fn(async () => ({ ids: ['o1'], sent })),
+          readOrderFills: vi.fn(async () => [{ ...fill('o1', qty * share), price }]),
         },
-        { marketsBySymbol: { BTCUSDT: contract } },
+        { marketsBySymbol: { BTCUSDT: contract }, orders: [{ id: 'o1', symbol: 'BTCUSDT', status: 'canceled' }] },
       );
-      void send(open({ size: 2 }));
-      await pass(1_000);
-      expect(answers).toMatchObject([{ filled: 2 }]);
+      h.exchange.name = name;
+      void h.send(open({ size: sent, execution: limit }));
+      await pass(3_000);
+      expect(h.answers.at(-1)).toEqual({ kind: 'ended', filled: expect.closeTo(sent * share, 9) });
     }
   });
 
