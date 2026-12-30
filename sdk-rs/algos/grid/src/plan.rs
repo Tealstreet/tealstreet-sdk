@@ -9,8 +9,8 @@ pub const MIN_GRID_LEVELS: u32 = 2;
 /// 128 write burst.
 pub const MAX_GRID_LEVELS: u32 = 50;
 /// A partly filled level holds its remainder, that order's own stop, a separate stop and one
-/// closing order. Each further part fill adds a separate stop until the level is full.
-pub const ORDERS_PER_LEVEL: u32 = 4;
+/// closing order. While it fills on, up to two more separate stops, until one covers it all.
+pub const ORDERS_PER_LEVEL: u32 = 6;
 /// The least gap between the stop and the estimated liquidation price, as a fraction of the
 /// stop price (lead, 2026-12-28). Funding and fees move the estimate, and the stop fills at
 /// market. To be revisited after real fills.

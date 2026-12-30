@@ -61,11 +61,24 @@ What the code settles where the contract leaves room:
   level has ended the stop itself is read too.
 - **A level's own stop counts only once the level has filled completely.** Hyperliquid lists
   it as open before that, but it does nothing, and it goes when the remainder is cancelled
-  (live, 2026-12-28). So each part fill gets a separate stop at once, before any cancel of
-  the remainder, and the next level waits for it. Once the level is full and its own stop is
+  (live, 2026-12-28). So the first part fill gets a separate stop at once, and any later one
+  does before a cancel of the remainder. The next level waits for it. Once the level is full and its own stop is
   read as live, the separate ones are cancelled. Until then they can add up to more than the
   position: such a stop closes the position and opens nothing (live, 2026-12-28, for longs
   and shorts; two such stops at once only for a short).
+- **A level that fills on ends up with one separate stop** (`merge_stops`; lead, 2026-12-30). It
+  works the other way round than the closing order: the larger stop is for everything the level
+  holds and goes in first, and the old ones are cancelled only once it is live. If it is refused
+  or not found, the old ones stay. While fills keep coming, no single stop may cover the level, so
+  then a stop goes only if the others still cover it without it: at most two live and one on its
+  way. A larger one waits until the last has stood 1 s (`STOP_RESTS_MS`), and the whole grid sends
+  at most one every 250 ms (`STOP_PACE_MS`), the longest waiting first. **So a later part fill can
+  be without a stop for that long**, or longer when many levels fill at once; `unprotectedSize`
+  shows it. A level's first stop never waits, nor does any stop once the grid pauses.
+- **An order whose cancel is never answered is cancelled again only after a look-up finds it
+  open.** For a closing order, or a stop another one covers for, the grid pauses and says so after
+  three in a row (`LOST_CANCELS`); any other pauses it at the first. It is told once, and later
+  tries wait longer. A resume counts from zero.
 - **A level whose placement answer was lost expects a stop as soon as a look-up finds it**,
   before its fill is booked.
 - **A stop for the whole position comes back with its client ID, not an order ID**
@@ -92,7 +105,11 @@ What the code settles where the contract leaves room:
   The whole grid replaces at most one every 500 ms (`CLOSE_PACE_MS`), the longest waiting first,
   as the server allows a user 16 writes and 8 reads a second. It is never post-only, so one past
   its price fills at once. If a new one gets no answer it is looked up before the grid pauses. One
-  that is never found is not sent again, as it could still arrive: the grid pauses and says so.
+  that is never found is not sent again, as it could still arrive: the grid pauses and says so,
+  and that the level's stop stays. `grid:stop` then ends the grid once the account's open orders
+  are loaded and do not hold its client ID (`give_up_closes`).
+  A fill of an older closing order that is reported late can leave the new one too large, and it
+  could then close another level's part. It is cancelled at once and a smaller one follows.
 - **The saved copy leaves before the order it names** (`run` publishes first). It is not
   confirmed by the browser, so `unknown_orders` still catches a copy that never arrived.
 - **A closing order the copy does not know keeps a restored grid from resuming**, as an unknown

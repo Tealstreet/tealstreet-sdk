@@ -9,7 +9,7 @@ use std::rc::Rc;
 use safe_cex_algos::{AlgoCx, AlgoFactory, Change, executor};
 use safe_cex_engine::engine::{Command, Query, VenueAction};
 use safe_cex_engine::error::{Outcome, VenueError};
-use safe_cex_engine::model::{CancelOrderRef, OrderSide, OrderType, PositionSide};
+use safe_cex_engine::model::{CancelOrderRef, Order, OrderSide, OrderType, PositionSide};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -879,6 +879,12 @@ impl Inner {
             live,
             context: &|| self.host.context(&symbol),
             mint: &|| self.mint(),
+            listed: &|id| {
+                self.orders_known().ok()?;
+                let store = self.cx.port.store();
+                let ours = |order: &Order| order.client_order_id.as_deref() == Some(id);
+                Some(store.orders.iter().any(ours))
+            },
         };
         Some(act(grid, &view))
     }
