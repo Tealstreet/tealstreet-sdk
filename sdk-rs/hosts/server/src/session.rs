@@ -3436,9 +3436,22 @@ impl Session {
                     });
                 }
                 Plan::Unconfirmed => {
+                    // Behind every order command already sent, and as bounded as any other read:
+                    // asks can never fill the queue those commands need.
+                    let Ok(permit) = account.reads.clone().try_acquire_owned() else {
+                        self.reply_failure(
+                            name,
+                            &request_id,
+                            "Error",
+                            "too many account reads in flight; retry shortly",
+                            None,
+                        );
+                        continue;
+                    };
                     let (handle, out) = (account.handle.clone(), self.account_out(name));
                     let (name, request_id) = (name.to_owned(), request_id.clone());
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let result = methods::unconfirmed_orders(handle.unconfirmed_orders().await);
                         out.send(envelope::msg(
                             &name,
@@ -5430,25 +5443,36 @@ mod tests {
             .run_until(async {
                 let registry = crate::accounts::tests::registry();
                 let init = acct_init();
-                crate::accounts::testing::trading_account(&registry, "u", &init);
+                let account = crate::accounts::testing::trading_account(&registry, "u", &init);
                 let (mut session, mut sent) = user_session(registry, "u");
                 session.init(init).await.unwrap();
-                let ask =
-                    json!({"requestId": "ask", "method": "fetchUnconfirmedOrders", "args": []});
-                session.call("acct", ask).await;
-                let reply = async {
-                    loop {
-                        let text = sent.recv().await.unwrap();
-                        if text.contains("callMethod:done") {
-                            return text;
+                // Past the account's read permits it is refused at once, never queued.
+                let mut held = Some(
+                    (account.reads.clone())
+                        .acquire_many_owned(crate::accounts::MAX_READS as u32)
+                        .await
+                        .unwrap(),
+                );
+                for answer in ["too many account reads in flight", "\"kind\":"] {
+                    let ask =
+                        json!({"requestId": "ask", "method": "fetchUnconfirmedOrders", "args": []});
+                    session.call("acct", ask).await;
+                    let reply = async {
+                        loop {
+                            let text = sent.recv().await.unwrap();
+                            if text.contains("callMethod:done") {
+                                return text;
+                            }
                         }
-                    }
-                };
-                let reply = tokio::time::timeout(std::time::Duration::from_secs(5), reply)
-                    .await
-                    .unwrap();
-                assert!(reply.contains("\"success\":true"), "{reply}");
-                assert!(reply.contains("\"kind\":"), "{reply}");
+                    };
+                    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), reply)
+                        .await
+                        .unwrap();
+                    assert!(reply.contains(answer), "{reply}");
+                    let success = format!("\"success\":{}", held.is_none());
+                    assert!(reply.contains(&success), "{reply}");
+                    held = None;
+                }
             })
             .await;
     }

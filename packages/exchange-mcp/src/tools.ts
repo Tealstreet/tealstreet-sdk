@@ -13,7 +13,12 @@ import { z } from 'zod';
 
 import { prepareCliAmendPrice, prepareCliOrder } from '@tealstreet/cli-core/src/order/prepareCliOrder';
 import { copyHistoryCompleteness } from '@tealstreet/safe-cex/src/historyCompleteness';
-import { mayHoldUnconfirmedOrder, UNCONFIRMED_AFTER_CANCEL_ALL } from '@tealstreet/safe-cex/src/unconfirmedOrders';
+import {
+  mayHoldUnconfirmedOrder,
+  readUnconfirmedOrders,
+  UNCONFIRMED_AFTER_CANCEL_ALL,
+  unconfirmedCoinsIn,
+} from '@tealstreet/safe-cex/src/unconfirmedOrders';
 import { CAPABILITY_METHODS } from '@tealstreet/safe-cex/src/exchanges/base';
 import { createCoreAdapter } from '@tealstreet/script-api-core/src/adapter/createCoreAdapter';
 import {
@@ -403,7 +408,7 @@ export const tools: Tool[] = [
   tool({
     name: 'cancel_all_orders',
     description:
-      'Cancel every open order, or every open order on one market. `unconfirmed` in the result means an earlier order is still being confirmed and may be open: check the open orders again.',
+      'Cancel every open order, or every open order on one market. `unconfirmed` in the result lists the coins with an earlier order that is still being confirmed and may be open, [] when there is none: check the open orders again. "account" means there is one on an unknown coin. "cannotTell" means it is not known whether there is one.',
     method: 'cancelOrders',
     input: { symbol: symbol.optional() },
     run: async (exchange, { symbol: market }) => {
@@ -411,12 +416,12 @@ export const tools: Tool[] = [
       const orders = inMarkets(await exchange.fetchOrders(wanted?.length ? wanted : undefined), wanted);
       if (orders.length) await exchange.cancelOrders(orders);
       // Asked after the cancel, never instead of it: an order without an answer is in no list.
-      const unconfirmed = await exchange.fetchUnconfirmedOrders?.();
+      const answer = readUnconfirmedOrders(await exchange.fetchUnconfirmedOrders?.());
+      const scope = { symbols: wanted };
       return {
         cancelled: orders.map((o) => o.id),
-        ...(unconfirmed && mayHoldUnconfirmedOrder(unconfirmed, { symbols: wanted })
-          ? { unconfirmed: UNCONFIRMED_AFTER_CANCEL_ALL }
-          : {}),
+        unconfirmed: answer.kind === 'coins' ? unconfirmedCoinsIn(answer.coins, scope) : answer.kind,
+        ...(mayHoldUnconfirmedOrder(answer, scope) ? { warning: UNCONFIRMED_AFTER_CANCEL_ALL } : {}),
       };
     },
   }),

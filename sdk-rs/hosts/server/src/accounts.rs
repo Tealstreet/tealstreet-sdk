@@ -5790,6 +5790,9 @@ pub mod testing {
         fn fences_command_writes() -> bool {
             true
         }
+        fn fence_uncertain_placements(&self) -> bool {
+            !self.ticker
+        }
         type Pending = ();
         fn start(&mut self, cx: &mut safe_cex_engine::Cx<'_, ()>) {
             if let Some(delay) = self.load_after_ms {

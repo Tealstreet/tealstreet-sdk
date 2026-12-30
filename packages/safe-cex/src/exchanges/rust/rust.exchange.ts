@@ -205,7 +205,12 @@ import {
   rustPublicFeedIdentity,
   serveInProcessPublicData,
 } from './publicFeed';
-import { readUnconfirmedOrders, UNCONFIRMED_AFTER_CANCEL_ALL, type UnconfirmedOrders } from '../../unconfirmedOrders';
+import {
+  mergeUnconfirmedOrders,
+  readUnconfirmedOrders,
+  UNCONFIRMED_AFTER_CANCEL_ALL,
+  type UnconfirmedOrders,
+} from '../../unconfirmedOrders';
 import { HeldOrdersKeeper, heldOrdersAccount, WHOLE_ACCOUNT, type HeldWrite } from './heldOrders';
 import { restartStateScope, restoreRestartState, saveRestartState } from './restartState';
 import { RUST_SOCKET_STALE_MS, RustSocketHandle } from './rustSockets';
@@ -486,6 +491,8 @@ const isFreshPositionsRead = (body: unknown): body is FreshPositionsRead => {
     )
   );
 };
+/** The worker or server answers from memory; one that takes longer cannot tell. */
+const UNCONFIRMED_SOURCE_WAIT_MS = 5_000;
 const NUKE_ORDERS_MAY_REMAIN =
   'Not all orders were confirmed cancelled, including triggers and TP/SL. Check your open orders.';
 const NUKE_UNSEEN_ORDERS =
@@ -4926,18 +4933,50 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   /**
-   * Coins with an order the exchange has not confirmed, asked of the engine that sends this account's writes.
-   * It never rejects: an older server or worker, or an exchange whose orders are not tracked, `cannotTell`.
+   * Coins with an order the exchange has not confirmed, asked of every engine that sends this account's writes:
+   * the page's own sends manual ones, its worker or server the chases and TWAPs. It never rejects: an older server
+   * or worker, one that gives no answer, or an exchange whose orders are not tracked, `cannotTell`.
    */
   fetchUnconfirmedOrders = async (): Promise<UnconfirmedOrders> => {
+    if (!this.routesToWorker) return this.pageUnconfirmedOrders();
+    const source = this.sourceUnconfirmedOrders();
+    if (!this.isWorkerMirror || this.isDelegatedMirror || this.isPublicDataOnly) return source;
+    // Asked at once where it can be: an order answered while the source replies was still unconfirmed now.
+    const page = this.frameFedSettled ? this.pageUnconfirmedOrders() : this.pageUnconfirmedOnceLoaded();
+    return mergeUnconfirmedOrders(...(await Promise.all([page, source])));
+  };
+
+  /** After a reload the page engine still has to take over what earlier ones left unanswered. */
+  private pageUnconfirmedOnceLoaded = async (): Promise<UnconfirmedOrders> => {
     try {
-      const asked =
-        this.routesToWorker && !this.frameFed
-          ? await this.callWorker('fetchUnconfirmedOrders')
-          : this.host?.unconfirmedOrders?.();
-      return readUnconfirmedOrders(asked);
+      await this.untilFrameFedSettled('fetchUnconfirmedOrders');
     } catch {
       return { kind: 'cannotTell' };
+    }
+    return this.pageUnconfirmedOrders();
+  };
+
+  private pageUnconfirmedOrders = (): UnconfirmedOrders => {
+    // Where the page engine cannot send, the worker or server sends every write.
+    if (this.isWorkerMirror && this.pageWriteSupported === false) return { kind: 'coins', coins: [] };
+    try {
+      return readUnconfirmedOrders(this.host?.unconfirmedOrders?.());
+    } catch {
+      return { kind: 'cannotTell' };
+    }
+  };
+
+  private sourceUnconfirmedOrders = async (): Promise<UnconfirmedOrders> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), UNCONFIRMED_SOURCE_WAIT_MS);
+    });
+    try {
+      return readUnconfirmedOrders(await Promise.race([this.callWorker('fetchUnconfirmedOrders'), late]));
+    } catch {
+      return { kind: 'cannotTell' };
+    } finally {
+      clearTimeout(timer);
     }
   };
 

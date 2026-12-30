@@ -13,21 +13,42 @@ export const readUnconfirmedOrders = (answer: unknown): UnconfirmedOrders => {
   const { kind, coins } = (typeof answer === 'object' && answer !== null ? answer : {}) as Record<string, unknown>;
   if (kind === 'account') return { kind };
   if (kind !== 'coins' || !Array.isArray(coins)) return CANNOT_TELL;
+  // An empty name is the engine's own for the whole account.
+  if (coins.some((coin) => (coin as { symbol?: unknown } | null | undefined)?.symbol === '')) return { kind: 'account' };
   const read = coins.map((coin) => {
     const { symbol, side } = (coin ?? {}) as Record<string, unknown>;
-    if (typeof symbol !== 'string' || !symbol) return undefined;
+    if (typeof symbol !== 'string') return undefined;
     return { symbol, ...(side === 'buy' || side === 'sell' ? { side: side as 'buy' | 'sell' } : {}) };
   });
   return read.includes(undefined) ? CANNOT_TELL : { kind, coins: read.filter((coin) => coin !== undefined) };
+};
+
+/**
+ * Two engines' answers about one account's orders, each knowing only those it sent. An unknown coin on either side
+ * is an unknown coin; else one that cannot tell leaves the whole untold; else the coins of both.
+ */
+export const mergeUnconfirmedOrders = (a: UnconfirmedOrders, b: UnconfirmedOrders): UnconfirmedOrders => {
+  if (a.kind === 'account' || b.kind === 'account') return { kind: 'account' };
+  if (a.kind !== 'coins' || b.kind !== 'coins') return CANNOT_TELL;
+  const merged = new Map(a.coins.map((coin) => [coin.symbol, coin]));
+  for (const coin of b.coins) {
+    const known = merged.get(coin.symbol);
+    merged.set(coin.symbol, !known || known.side === coin.side ? coin : { symbol: coin.symbol });
+  }
+  return { kind: 'coins', coins: [...merged.values()] };
 };
 
 /** What a cancel was about; a field left out means all of them. */
 export type CancelScope = { readonly symbols?: readonly string[]; readonly side?: 'buy' | 'sell' };
 
 /** Whether an unconfirmed order may be one `scope` is about. An order whose coin or side is not known may be. */
-export const mayHoldUnconfirmedOrder = (answer: UnconfirmedOrders, { symbols, side }: CancelScope): boolean =>
-  answer.kind === 'account' ||
-  (answer.kind === 'coins' &&
-    answer.coins.some(
-      (coin) => (!symbols || symbols.includes(coin.symbol)) && (!side || coin.side === undefined || coin.side === side),
-    ));
+export const mayHoldUnconfirmedOrder = (answer: UnconfirmedOrders, scope: CancelScope): boolean =>
+  answer.kind === 'account' || (answer.kind === 'coins' && unconfirmedCoinsIn(answer.coins, scope).length > 0);
+
+type UnconfirmedCoin = Extract<UnconfirmedOrders, { kind: 'coins' }>['coins'][number];
+
+/** The coins `scope` is about. */
+export const unconfirmedCoinsIn = (coins: readonly UnconfirmedCoin[], { symbols, side }: CancelScope): UnconfirmedCoin[] =>
+  coins.filter(
+    (coin) => (!symbols || symbols.includes(coin.symbol)) && (!side || coin.side === undefined || coin.side === side),
+  );

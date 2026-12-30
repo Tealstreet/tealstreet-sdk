@@ -2,7 +2,7 @@ import type { UnconfirmedOrders } from '../unconfirmedOrders';
 
 import { expect, it } from 'vitest';
 
-import { mayHoldUnconfirmedOrder, readUnconfirmedOrders } from '../unconfirmedOrders';
+import { mayHoldUnconfirmedOrder, mergeUnconfirmedOrders, readUnconfirmedOrders } from '../unconfirmedOrders';
 
 const coins = (...held: { symbol: string; side?: 'buy' | 'sell' }[]): UnconfirmedOrders => ({
   kind: 'coins',
@@ -21,6 +21,9 @@ it('reads the three answers, and takes anything else for "cannot tell"', () => {
       ],
     }),
   ).toEqual(coins({ symbol: 'BTCUSDT', side: 'buy' }, { symbol: 'ETHUSDT' }));
+  expect(readUnconfirmedOrders({ kind: 'coins', coins: [{ symbol: 'BTCUSDT' }, { symbol: '' }] })).toEqual({
+    kind: 'account',
+  });
   for (const answer of [
     undefined,
     null,
@@ -32,6 +35,27 @@ it('reads the three answers, and takes anything else for "cannot tell"', () => {
     { kind: 'coins', coins: [{}] },
   ])
     expect(readUnconfirmedOrders(answer)).toEqual({ kind: 'cannotTell' });
+});
+
+it('merges what two engines know, and says no more than both can', () => {
+  const [btc, eth] = [{ symbol: 'BTCUSDT', side: 'buy' } as const, { symbol: 'ETHUSDT', side: 'sell' } as const];
+  const [account, cannotTell] = [{ kind: 'account' } as const, { kind: 'cannotTell' } as const];
+  const cases: [UnconfirmedOrders, UnconfirmedOrders, UnconfirmedOrders][] = [
+    [coins(), coins(), coins()],
+    [coins(btc), coins(), coins(btc)],
+    [coins(btc), coins(eth), coins(btc, eth)],
+    [coins(btc), coins(btc), coins(btc)],
+    [coins(btc), coins({ ...btc, side: 'sell' }), coins({ symbol: 'BTCUSDT' })],
+    [coins(btc), coins({ symbol: 'BTCUSDT' }), coins({ symbol: 'BTCUSDT' })],
+    [coins(btc), account, account],
+    [cannotTell, account, account],
+    [coins(btc), cannotTell, cannotTell],
+    [cannotTell, cannotTell, cannotTell],
+  ];
+  for (const [a, b, merged] of cases) {
+    expect(mergeUnconfirmedOrders(a, b)).toEqual(merged);
+    expect(mergeUnconfirmedOrders(b, a).kind).toBe(merged.kind);
+  }
 });
 
 it('matches a scope by coin and side, and an unknown side or coin always', () => {

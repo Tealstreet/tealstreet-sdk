@@ -793,7 +793,8 @@ impl AccountHandle {
     }
 
     /// `Engine::unconfirmed_orders`, after every command already queued; `None` when the engine
-    /// cannot tell or the account is closed.
+    /// cannot tell or the account is closed. It waits in the queue of the account's commands, so a caller
+    /// must bound how many it has in flight.
     pub async fn unconfirmed_orders(&self) -> Option<UnconfirmedCoins> {
         let (reply, result) = oneshot::channel();
         self.commands.send(Control::Unconfirmed(reply)).await.ok()?;

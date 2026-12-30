@@ -31,6 +31,12 @@ then asks `fetchUnconfirmedOrders`, which cancels nothing:
   refuses the method by name), and so does every venue that does not track lost answers
   (`fence_uncertain_placements` is false).
 
+A page that sends its own manual orders asks two engines, since its worker or server sends the account's chases and
+TWAPs: `account` from either wins; otherwise one that cannot tell (it refuses, or gives no answer within 5 s) makes the
+whole answer `cannotTell`; otherwise it is the coins of both, a side only where they agree. After a reload it waits for
+the page engine, which first takes over what earlier ones left unanswered. The server answers within the account's read
+permits, refusing past them, which reads as `cannotTell`.
+
 It is a new method and adds no field to a frame or to the capability record, so a released client never sees it.
 `mayHoldUnconfirmedOrder` in `packages/safe-cex/src/unconfirmedOrders.ts` compares an answer with a cancel's coins and side.
 

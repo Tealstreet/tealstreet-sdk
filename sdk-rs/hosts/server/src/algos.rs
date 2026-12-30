@@ -4716,6 +4716,14 @@ mod tests {
                     1,
                     "the ended one never reaches the venue"
                 );
+                assert_eq!(
+                    account.handle.unconfirmed_orders().await,
+                    Some(vec![(
+                        "BTCUSDT".to_owned(),
+                        Some(safe_cex_engine::model::OrderSide::Sell)
+                    )]),
+                    "an algo's own order counts as unconfirmed until it is answered"
+                );
                 while link.outgoing.try_recv().is_ok() {}
                 account.handle.dispose();
             })
