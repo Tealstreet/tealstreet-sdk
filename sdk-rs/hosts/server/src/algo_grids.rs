@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 pub(crate) const GRIDS_NEED_DELEGATED: &str =
@@ -40,8 +41,6 @@ struct Host {
     port: Rc<Port>,
     book: Rc<ChaserBook>,
     twap: Rc<safe_cex_algo_twap::factory::TwapFactory>,
-    /// The operator's switch (contract, section 10).
-    starts: bool,
     /// The leverage and margin mode of markets a grid was planned on.
     settings: RefCell<HashMap<String, MarketSetting>>,
     /// When the venue last reported them. The account's own row is a guess until then.
@@ -55,13 +54,11 @@ impl Grids {
         cx: AlgoCx,
         book: Rc<ChaserBook>,
         twap: Rc<safe_cex_algo_twap::factory::TwapFactory>,
-        starts: bool,
     ) -> Rc<Self> {
         let host = Rc::new(Host {
             port,
             book,
             twap,
-            starts,
             settings: RefCell::default(),
             read: RefCell::default(),
         });
@@ -88,7 +85,7 @@ impl Grids {
         op_refusal(
             op,
             port.running.server_signs(port.page_signs),
-            self.host.starts,
+            self.host.starts(),
         )
     }
 
@@ -189,6 +186,11 @@ impl Grids {
 }
 
 impl Host {
+    /// The operator's switch (contract, section 10).
+    fn starts(&self) -> bool {
+        self.port.running.grid_starts.load(Ordering::Relaxed)
+    }
+
     async fn read_leverage(&self, symbol: &str) -> Result<(), String> {
         let read = self.read.borrow().get(symbol).copied();
         if read.is_none_or(|at| at.elapsed() >= LEVERAGE_FRESH) {
@@ -302,7 +304,7 @@ impl GridHost for Host {
             .active_twaps(&self.port.name)
             .iter()
             .any(|twap| twap["activeMarket"]["symbol"] == symbol && twap["reduceOnly"] != true);
-        start_refusal(self.starts, chase, twap, symbol)
+        start_refusal(self.starts(), chase, twap, symbol)
     }
 }
 

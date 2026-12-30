@@ -119,6 +119,10 @@ pub struct Sim {
     pub stops_stay: Cell<bool>,
     /// Fills land without an event, as while the feed is down.
     pub silent: Cell<bool>,
+    /// Checks that the last copy a client was sent names every order as it arrives.
+    pub saved_first: Cell<bool>,
+    /// The next cancelled order fills just before its cancel arrives, with no news of it.
+    pub fills_before_cancel: Cell<bool>,
 }
 
 fn error(outcome: Outcome, kind: Option<ErrorKind>, cause: Option<ErrorCause>) -> VenueError {
@@ -208,6 +212,14 @@ impl Sim {
 
     /// `None` never answers.
     fn place(&self, order: &PlaceOrderOpts) -> Option<Result<String, VenueError>> {
+        if self.saved_first.get() {
+            let emits = self.emits.borrow();
+            let last = emits.iter().rfind(|(op, _)| op == "grid:stateUpdate");
+            let packed = &last.unwrap().1["grids"][0]["saved"];
+            let copy = unpack::<Value>(packed, &mut UNPACKED_MAX.clone());
+            let id = order.client_order_id.as_deref().unwrap();
+            assert!(copy.unwrap().unwrap().to_string().contains(id), "{id}");
+        }
         self.sent.borrow_mut().push(order.clone());
         let kind = kind(order);
         self.wrote(format!("{kind:?}"));
@@ -283,6 +295,13 @@ impl Sim {
             Some(CancelFault::Hang) => return None,
             Some(CancelFault::Lose) => return Some(Err(unknown())),
             None => {}
+        }
+        if self.fills_before_cancel.take() {
+            self.silent.set(true);
+            self.execute(id, f64::MAX);
+            self.silent.set(false);
+            let gone = Some(ErrorCause::OrderGone);
+            return Some(Err(error(Outcome::Rejected, None, gone)));
         }
         self.remove(id);
         self.publish(Change {

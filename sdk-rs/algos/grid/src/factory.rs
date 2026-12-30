@@ -9,13 +9,13 @@ use std::rc::Rc;
 use safe_cex_algos::{AlgoCx, AlgoFactory, Change, executor};
 use safe_cex_engine::engine::{Command, Query, VenueAction};
 use safe_cex_engine::error::{Outcome, VenueError};
-use safe_cex_engine::model::{CancelOrderRef, OrderSide, PositionSide};
+use safe_cex_engine::model::{CancelOrderRef, OrderSide, OrderType, PositionSide};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::answer;
-use crate::book::{Effect, GridBook, Key, OnDuration, RESTORE_STOPS_MS, Settings, View, revision};
+use crate::book::{Effect, GridBook, Key, OnDuration, RESTORE_STOPS_MS, Saved, Settings, View};
 use crate::outcome::{CancelOutcome, StopReason};
 use crate::pack::{UNPACKED_MAX, pack, unpack};
 use crate::plan::{GridParams, GridPlan, GridSide, PlanContext, Quote, Spacing, Terms, plan};
@@ -35,6 +35,10 @@ const SETTLE_POLL_MS: u64 = 25;
 const ENDED_KEPT: usize = 1_000;
 /// The only venue whose attached stops are proven (contract, section 12).
 const VENUE: &str = "hyperliquid";
+
+/// How the refusal of a restore starts when other grids of the same message may have been taken
+/// up. Any other refusal of one means that nothing happened.
+pub const SOME_REFUSED: &str = "Some grids couldn’t be restored";
 
 pub const GRID_OPS: &[&str] = &[
     "grid:plan",
@@ -145,11 +149,12 @@ struct Ask {
 
 /// A grid's last state frame, of which only this much is read.
 #[derive(Deserialize)]
-struct Restore {
+struct Restore<S = Option<Saved>> {
     id: String,
     symbol: String,
     status: String,
-    saved: Value,
+    /// `None` for one that can't be read.
+    saved: S,
 }
 
 #[derive(Deserialize)]
@@ -399,13 +404,22 @@ impl AlgoFactory for GridFactory {
         match op {
             "grid:plan" => inner.ask(parse(op, data)?),
             "grid:state" => {
-                let mut rows: Vec<Restore> = parse(op, data)?;
+                let packed: Vec<Restore<Value>> = parse(op, data)?;
                 let mut left = UNPACKED_MAX;
-                for row in &mut rows {
-                    // One that can't be read is refused by itself, as [`GridBook::restore`] says.
-                    row.saved = unpack(&row.saved, &mut left)
-                        .map_err(|_| "Your saved grids are too large to restore together. Restore them one at a time")?
-                        .unwrap_or_default();
+                let mut rows = Vec::with_capacity(packed.len());
+                for row in packed {
+                    let saved = unpack(&row.saved, &mut left).map_err(|_| {
+                        "Your saved grids are too large to restore together. Restore them one at a time"
+                    })?;
+                    rows.push(Restore {
+                        // The device chose this copy by the revision it could read. One that
+                        // can't be read is refused by itself, as [`GridBook::restore`] says.
+                        saved: saved
+                            .filter(|saved: &Saved| row.saved["revision"] == saved.revision),
+                        id: row.id,
+                        symbol: row.symbol,
+                        status: row.status,
+                    });
                 }
                 inner.restore(rows)
             }
@@ -443,11 +457,13 @@ struct Newer {
 }
 
 fn is_newer(row: &Restore, grid: &GridBook) -> bool {
-    revision(&row.saved).is_some_and(|it| it > grid.revision().into())
+    let saved = row.saved.as_ref();
+    saved.is_some_and(|saved| saved.revision > grid.revision())
 }
 
 fn is_newer_row(row: &Restore, other: &Restore) -> bool {
-    revision(&row.saved) > revision(&other.saved)
+    let revision = |row: &Restore| row.saved.as_ref().map(|saved| saved.revision);
+    revision(row) > revision(other)
 }
 
 impl Inner {
@@ -539,7 +555,7 @@ impl Inner {
             return Ok(());
         }
         Err(format!(
-            "Some grids couldn’t be restored, and their orders may still be open. Check your open orders. {}",
+            "{SOME_REFUSED}, and their orders may still be open. Check your open orders. {}",
             refused.join(". ")
         ))
     }
@@ -655,7 +671,9 @@ impl Inner {
         }
     }
 
-    /// Names every opening order a grid left open on `symbol` that `grid` knows nothing of.
+    /// Names every opening or closing order a grid left open on `symbol` that `grid` knows
+    /// nothing of. A second closing order for a level could close more than it bought. Stops are
+    /// left out: a grid that ended keeps them.
     fn unknown_orders(&self, symbol: &str, grid: Option<&GridBook>) -> Option<String> {
         let store = self.cx.port.store();
         let ours =
@@ -663,7 +681,8 @@ impl Inner {
         let named: Vec<String> = store
             .orders
             .iter()
-            .filter(|order| order.symbol == symbol && !order.reduce_only)
+            .filter(|order| order.symbol == symbol)
+            .filter(|order| !order.reduce_only || order.kind == OrderType::Limit)
             .filter(|order| order.client_order_id.as_deref().is_some_and(ours))
             .map(|order| {
                 let side = match order.side {
@@ -672,6 +691,7 @@ impl Inner {
                 };
                 let filled = match order.filled {
                     0.0 => String::new(),
+                    filled if order.reduce_only => format!(" ({filled} filled)"),
                     filled => format!(" ({filled} filled, which may have no stop)"),
                 };
                 format!("{side} {} at {}{filled}", order.amount, order.price)
@@ -1049,6 +1069,12 @@ impl Inner {
 
     fn run(self: &Rc<Self>, id: &str, effects: Vec<Effect>) {
         let epoch = self.epoch(id);
+        // The saved copy that names a new order leaves before the order does, so a grid restored
+        // from it looks that order up instead of placing another.
+        let places = |effect: &Effect| matches!(effect, Effect::Place { .. });
+        if effects.iter().any(places) {
+            self.publish();
+        }
         for effect in effects {
             match effect {
                 Effect::Place { order } => {

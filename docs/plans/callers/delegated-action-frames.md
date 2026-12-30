@@ -313,6 +313,8 @@ advertises the router's. Without them an action stays queued, as any other does,
 a screen checks both flags before it offers a start. The flag says that the ops are
 understood. Whether a grid may start, resume or be restored is answered
 when it is asked (`TEALSTREET_GRID_STARTS`). `grid:stop` always works.
+A refused grid action ends as `notSent`, a restore too, unless only some of its grids were refused:
+that one stays `unknown`.
 
 The payload types are in `packages/safe-cex/src/delegatedGridActions.ts`, and
 `full_writes/grid.rs` holds the server's copy to the same shared cases.
@@ -331,7 +333,8 @@ The payload types are in `packages/safe-cex/src/delegatedGridActions.ts`, and
   All the copies of one action may unpack to 1 MB together; more refuses the whole action.
   Send a row with `status: "stopped"` for a grid that ended on this device: the server then
   refuses an older copy of it, as it does for one that ended there. It forgets both when it
-  restarts.
+  restarts or the account is unloaded. A refused action takes none of these rows, so send them
+  again once grids are switched on.
 - A refusal known at once settles `refused/notSent`, except for `grid:state`. All else
   is `unknown`, and `activeGrids` and the `grid:complete` event say what happened.
 
