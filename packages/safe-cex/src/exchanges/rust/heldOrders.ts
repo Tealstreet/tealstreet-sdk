@@ -1,0 +1,329 @@
+import { diagnosticConsole } from '../../utils/diagnosticRedaction';
+import { uuid } from '../../utils/uuid';
+import { browserStorage } from './restartState';
+
+/**
+ * The coins an account's page engines have an unanswered order on, so the engine that replaces one
+ * still holds them (TEAL-1371). Engines of one page hand them over in memory. For a page load each
+ * engine keeps its own localStorage entry, written before an order leaves: coin names, when the order
+ * left and until when it could still land. An engine holds a Web Lock named as its entry for as long
+ * as it lives, so another one copies the entry and removes it only once that lock is free.
+ */
+const STORAGE_PREFIX = 'tealstreet.heldOrders\n';
+/** As the engine names it: every coin of the account. */
+export const WHOLE_ACCOUNT = '';
+/** From the send: no hold outlives it, since a coin may be one no read ever covers. */
+export const HELD_ORDER_LIMIT_MS = 10 * 60_000;
+
+/** When an order left, and until when it could still reach the venue; both on `Date.now()`. */
+type HeldTimes = { sent: number; lands: number };
+type HeldOrders = Map<string, HeldTimes>;
+/** One coin of a write, `open` until its answer. */
+export type HeldWrite = HeldTimes & { coin: string; open: boolean };
+/** What an earlier engine left, its storage entry, if it has one, and its account if this page closed it. */
+type Handover = { held: HeldOrders; entry?: string; from?: HeldOrdersAccount };
+
+type PageEngine = {
+  /** Coins with an order in flight or without an answer, comma-joined. Throws when it cannot say. */
+  unanswered(): string | undefined;
+  /** Hold a coin; `false` on a build that cannot, `'busy'` to be asked again at once. */
+  hold(coin: string, landsInMs: number, endsInMs: number): boolean | 'busy';
+  /** Something was taken over. */
+  took(): void;
+  /** How long a write this keeper was never told of could still land. */
+  waitMs: number;
+};
+
+type AccountOptions = {
+  testnet?: boolean;
+  accountId?: string;
+  vault?: string;
+  subaccount?: string;
+  paradexAddress?: string;
+  auth?: { userAddress?: string };
+};
+
+/** Whose orders they are, as far as the host says: the saved account's id and its public wallet. */
+export type HeldOrdersAccount = { venue: string; testnet: boolean; id?: string; wallet?: string };
+
+/** Never the API key: where it is an address (Hyperliquid, AsterDEX) it is the signer's, not the account's. */
+export const heldOrdersAccount = (venue: string, options: AccountOptions): HeldOrdersAccount => {
+  const { accountId, vault, paradexAddress, auth, subaccount } = options;
+  const id = accountId?.trim();
+  const address = [vault, paradexAddress, auth?.userAddress].map((value) => value?.trim().toLowerCase()).find(Boolean);
+  return {
+    venue,
+    testnet: options.testnet === true,
+    ...(id ? { id } : {}),
+    ...(address ? { wallet: `${address}:${subaccount ?? ''}` } : {}),
+  };
+};
+
+/** What the account's entries may be named by, its own first; without any it stores nothing. */
+export const entryNames = ({ venue, testnet, id, wallet }: HeldOrdersAccount): string[] => [
+  ...(id ? [`${venue}:id:${id}`] : []),
+  ...(wallet ? [`${venue}:${testnet ? 'testnet' : 'live'}:${wallet}`] : []),
+];
+
+/** Undefined when nothing tells them apart, as when an account gets its first id. */
+export const sameAccount = (a: HeldOrdersAccount, b: HeldOrdersAccount): boolean | undefined => {
+  if (a.venue !== b.venue) return false;
+  if (a.id && b.id) return a.id === b.id;
+  if (a.testnet !== b.testnet) return false;
+  return a.wallet && b.wallet ? a.wallet === b.wallet : undefined;
+};
+
+const locks = (): LockManager | undefined => (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
+
+const merge = (into: HeldOrders, coin: string, { sent, lands }: HeldTimes) => {
+  const known = into.get(coin);
+  into.set(coin, { sent: Math.max(sent, known?.sent ?? sent), lands: Math.max(lands, known?.lands ?? lands) });
+};
+
+const readEntry = (value: string | null): HeldOrders | undefined => {
+  try {
+    const rows: unknown = JSON.parse(value ?? '');
+    if (!Array.isArray(rows) || !rows.length) return undefined;
+    const held: HeldOrders = new Map();
+    for (const [coin, sent, lands] of rows) {
+      if (typeof coin !== 'string' || !Number.isFinite(sent) || !Number.isFinite(lands)) return undefined;
+      merge(held, coin, { sent, lands });
+    }
+    return held;
+  } catch {
+    return undefined;
+  }
+};
+
+const isRecent = ({ sent }: HeldTimes) => Date.now() - sent < HELD_ORDER_LIMIT_MS;
+
+/** This page's engines, and what closed ones left for their account's next one. */
+const pageEngines = new Set<HeldOrdersKeeper>();
+const leftBehind = new Set<Handover>();
+
+export class HeldOrdersKeeper {
+  private readonly entry?: string;
+  private writes: HeldWrite[] = [];
+  /** What the entry names now; also the answer of an engine that can no longer say. */
+  private held: HeldOrders = new Map();
+  /** Taken over while the engine was busy. */
+  private waiting: Handover[] = [];
+  private releaseLock?: () => void;
+  private closed = false;
+  private saveError?: string;
+  private saved?: string;
+
+  constructor(
+    private readonly name: string,
+    private readonly account: HeldOrdersAccount,
+    private readonly engine: PageEngine,
+  ) {
+    const [ownName] = entryNames(account);
+    if (ownName && browserStorage('localStorage')) this.entry = `${STORAGE_PREFIX}${ownName}\n${uuid()}`;
+  }
+
+  /** Join the account's engines and take over what earlier ones left. */
+  start() {
+    pageEngines.add(this);
+    this.lockEntry();
+    const left: Handover[] = [];
+    for (const handover of [...leftBehind]) {
+      const same = sameAccount(handover.from!, this.account);
+      const recent = [...handover.held.values()].some(isRecent);
+      if (recent && same !== false) left.push(handover);
+      // One that may be another account's stays for that account's next engine.
+      if (same || !recent) leftBehind.delete(handover);
+    }
+    this.take([...left, ...this.readEntries()]);
+  }
+
+  get holding(): boolean {
+    return this.held.size > 0;
+  }
+
+  /** A write is about to leave: store its coins first. `settled` takes the result. */
+  sending(coins: string[], waitMs: number): HeldWrite[] {
+    if (!coins.length) return [];
+    this.retry();
+    const sent = Date.now();
+    const writes = [...new Set(coins)].map((coin) => ({ coin, sent, lands: sent + waitMs, open: true }));
+    this.writes.push(...writes);
+    this.save();
+    return writes;
+  }
+
+  /** An unanswered write is over for this engine, so it can land no later than now. */
+  settled(writes: HeldWrite[], answered: boolean) {
+    if (answered) this.writes = this.writes.filter((write) => !writes.includes(write));
+    for (const write of writes) {
+      write.open = false;
+      write.lands = Math.min(write.lands, Date.now());
+    }
+    this.save();
+  }
+
+  /** Store what is unanswered now; false when it could not. */
+  save(): boolean {
+    if (this.closed) return false;
+    const held = this.current();
+    try {
+      const text = held.size
+        ? JSON.stringify([...held].map(([coin, { sent, lands }]) => [coin, sent, lands]))
+        : undefined;
+      if (this.entry !== undefined && text !== this.saved) {
+        const store = browserStorage('localStorage');
+        if (text === undefined) store?.removeItem(this.entry);
+        else store?.setItem(this.entry, text);
+        this.saved = text;
+        this.saveError = undefined;
+      }
+      return true;
+    } catch (error) {
+      // Storage never stops an order.
+      const reason = String(error);
+      if (reason !== this.saveError)
+        diagnosticConsole.warn(`${this.name} unanswered orders not saved for a reload`, error);
+      this.saveError = reason;
+      return false;
+    } finally {
+      this.held = held;
+    }
+  }
+
+  /**
+   * The engine is going: the account's next engine takes over what is unanswered, and so do the open
+   * ones that are not known to be another account's.
+   */
+  close() {
+    if (this.closed) return;
+    this.save();
+    this.closed = true;
+    pageEngines.delete(this);
+    if (this.held.size) {
+      const left = { held: this.held, entry: this.entry, from: this.account };
+      leftBehind.add(left);
+      for (const other of [...pageEngines]) if (sameAccount(this.account, other.account) !== false) other.take([left]);
+    }
+    this.releaseLock?.();
+  }
+
+  private current(): HeldOrders {
+    const known: HeldOrders = new Map();
+    let names: string[];
+    try {
+      names = this.engine.unanswered()?.split(',') ?? [];
+    } catch {
+      names = [...this.held.keys()];
+    }
+    // The account speaks for every coin, so none of them can be told to be over.
+    const account = names.includes(WHOLE_ACCOUNT);
+    this.writes = this.writes.filter(({ open, coin }) => open || account || names.includes(coin));
+    for (const write of this.writes) merge(known, write.coin, write);
+    for (const { held } of this.waiting) for (const [coin, times] of held) merge(known, coin, times);
+    const now = Date.now();
+    for (const coin of names)
+      if (!known.has(coin)) known.set(coin, this.held.get(coin) ?? { sent: now, lands: now + this.engine.waitMs });
+    return known;
+  }
+
+  private take(left: Handover[]) {
+    const now = Date.now();
+    const held: HeldOrders = new Map();
+    for (const { held: coins } of left) {
+      for (const [coin, { sent, lands }] of coins) {
+        // A clock set back since then must not make it last longer.
+        const since = Math.min(sent, now);
+        if (now - since < HELD_ORDER_LIMIT_MS)
+          merge(held, coin, { sent: since, lands: Math.min(lands, since + HELD_ORDER_LIMIT_MS) });
+      }
+    }
+    if (!held.size) return;
+    for (const [coin, { sent, lands }] of [...held].sort(([, a], [, b]) => a.lands - b.lands)) {
+      const taken = this.engine.hold(coin, Math.max(0, lands - now), sent + HELD_ORDER_LIMIT_MS - now);
+      if (taken === 'busy') {
+        this.waiting.push(...left);
+        this.save();
+        queueMicrotask(this.retry);
+        return;
+      }
+      if (!taken) {
+        // An entry read from storage is still there.
+        for (const handover of left) if (handover.from) leftBehind.add(handover);
+        return;
+      }
+    }
+    for (const [coin, times] of held) this.writes.push({ coin, ...times, open: false });
+    if (this.save()) {
+      for (const { entry, from } of left) {
+        if (entry === undefined) continue;
+        if (!from) this.removeWhenOwnerGone(entry);
+        else if (sameAccount(from, this.account)) this.remove(entry);
+      }
+    }
+    this.engine.took();
+  }
+
+  private retry = () => {
+    if (this.closed || !this.waiting.length) return;
+    this.take(this.waiting.splice(0));
+  };
+
+  /** Held until this engine closes; the browser lets go of it when the page does. */
+  private lockEntry() {
+    if (this.entry === undefined) return;
+    void locks()
+      ?.request(this.entry, () => {
+        if (this.closed) return undefined;
+        // An engine that came before the lock may have removed the entry.
+        this.saved = undefined;
+        if (this.held.size) this.save();
+        return new Promise<void>((release) => (this.releaseLock = release));
+      })
+      .catch((error: unknown) => diagnosticConsole.warn(`${this.name} held orders lock refused`, error));
+  }
+
+  /** The account's other entries. One that is unreadable or too old holds nothing and goes. */
+  private readEntries(): Handover[] {
+    if (this.entry === undefined) return [];
+    const left: Handover[] = [];
+    try {
+      const store = browserStorage('localStorage')!;
+      const own = entryNames(this.account).map((name) => `${STORAGE_PREFIX}${name}\n`);
+      const keys = Array.from({ length: store.length }, (_, index) => store.key(index));
+      for (const entry of keys) {
+        if (!entry?.startsWith(STORAGE_PREFIX) || entry === this.entry) continue;
+        const held = readEntry(store.getItem(entry));
+        const live = held && [...held.values()].some(isRecent);
+        if (!live) {
+          diagnosticConsole.warn(`${this.name} ignored a held orders entry: ${held ? 'too old' : 'unreadable'}`);
+          this.removeWhenOwnerGone(entry, true);
+        } else if (own.some((prefix) => entry.startsWith(prefix))) left.push({ held, entry });
+      }
+    } catch (error) {
+      diagnosticConsole.warn(`${this.name} could not read held orders`, error);
+    }
+    return left;
+  }
+
+  private remove(entry: string) {
+    try {
+      browserStorage('localStorage')?.removeItem(entry);
+    } catch {
+      /* It grows too old. */
+    }
+  }
+
+  /** Without Web Locks nothing proves an owner gone, so only a `useless` entry goes; the rest grow too old. */
+  private removeWhenOwnerGone(entry: string, useless = false) {
+    const manager = locks();
+    if (!manager) {
+      if (useless) this.remove(entry);
+      return;
+    }
+    void manager
+      .request(entry, { ifAvailable: true }, (lock) => {
+        if (lock) this.remove(entry);
+      })
+      .catch(() => {});
+  }
+}

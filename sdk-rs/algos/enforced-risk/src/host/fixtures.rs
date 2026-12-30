@@ -298,6 +298,8 @@ pub struct World {
     pub native: BTreeMap<String, f64>,
     pub positions: Vec<HostPosition>,
     pub positions_complete: bool,
+    /// The markets a list that is otherwise whole could not show.
+    pub positions_missed: Vec<String>,
     pub positions_stale: bool,
     /// `StoreView::positions_undated`.
     pub positions_undated: u64,
@@ -341,6 +343,7 @@ impl World {
             native: BTreeMap::new(),
             positions: vec![long(1.0)],
             positions_complete: true,
+            positions_missed: Vec::new(),
             positions_stale: false,
             positions_undated: 0,
             balance_loaded: true,
@@ -376,7 +379,11 @@ impl World {
     }
 
     pub fn pass_on(&mut self, side: PositionSide, k: &str, m: &str) {
-        let mut pass = SidePass::new(ACCOUNT, SYMBOL, side, k, m);
+        self.pass_for(SYMBOL, side, k, m);
+    }
+
+    pub fn pass_for(&mut self, symbol: &str, side: PositionSide, k: &str, m: &str) {
+        let mut pass = SidePass::new(ACCOUNT, symbol, side, k, m);
         let mut step = self.step(|pass, ctx| pass.begin(ctx), &mut pass);
         while let PassStep::Send(action) = step {
             self.sent.push(action.clone());
@@ -401,7 +408,11 @@ impl World {
             positions: &self.positions,
             positions_loaded: true,
             balance_loaded: self.balance_loaded,
-            positions_complete: self.positions_complete,
+            positions_cover: &|symbol| {
+                let missed = &self.positions_missed;
+                let named = !symbol.is_empty() && !missed.iter().any(|name| name == symbol);
+                self.positions_complete && (missed.is_empty() || named)
+            },
             positions_requested_at: None,
             positions_undated: self.positions_undated,
             private_live: true,

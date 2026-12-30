@@ -20,3 +20,41 @@ test('an older engine, or a disposed one, holds nothing', () => {
   disposed.dispose();
   assert.equal(disposed.heldOrders(), undefined);
 });
+
+test('what is unanswered passes on, and a hold runs its actions on the host clock', () => {
+  const calls = [];
+  const events = [];
+  const engine = {
+    command: () => '[]',
+    unansweredOrders: () => 'BTCUSDT',
+    holdOrders: (...args) => {
+      calls.push(args);
+      return JSON.stringify([{ op: 'event', level: 'info', code: 'orders.held', message: 'held', fields: {} }]);
+    },
+  };
+  const transport = { now: () => 5, setTimeout: () => 1, clearTimeout() {}, request() {} };
+  const host = new EngineHost(engine, transport, { onEvent: (event) => events.push(event.code) });
+  assert.equal(host.unansweredOrders(), 'BTCUSDT');
+  assert.equal(host.holdOrders('BTCUSDT', 100, 1_000), true);
+  assert.deepEqual(calls, [['BTCUSDT', 105, 1_005, 5]]);
+  assert.deepEqual(events, ['orders.held']);
+  host.dispose();
+  assert.equal(host.unansweredOrders(), undefined);
+  assert.equal(host.holdOrders('BTCUSDT', 0, 0), false);
+});
+
+test('a hold is refused while a group of requests is handed off, and the host says so', () => {
+  const host = rig({ holdOrders: () => '[]' });
+  assert.equal(host.handingOffHttp, false);
+  const { managedHttp } = host;
+  host.managedHttp = { groupHandoff: {} };
+  assert.equal(host.handingOffHttp, true);
+  assert.throws(() => host.holdOrders('BTCUSDT', 0, 0), /handoff/);
+  host.managedHttp = managedHttp;
+  assert.equal(host.holdOrders('BTCUSDT', 0, 0), true);
+});
+
+test('an older engine names nothing and takes no hold', () => {
+  assert.equal(rig({}).unansweredOrders(), undefined);
+  assert.equal(rig({}).holdOrders('BTCUSDT', 0, 0), false);
+});

@@ -320,7 +320,7 @@ fn an_account_ends_only_windows_off_its_kept_symbols() {
         telemetry.unprotected(k, &at, UnprotectedReason::Placing, T0, &mut out);
     }
     out.clear();
-    let keep = ["BTCUSDT".to_owned()].into_iter().collect();
+    let keep = |symbol: &str| symbol == "BTCUSDT";
     telemetry.end_windows("main", WindowEnd::Flat, Some(&keep), T0, &mut out);
     let ended: Vec<_> = records(&out).into_iter().map(|r| r.side.symbol).collect();
     assert_eq!(ended, ["ETHUSDT"]);
@@ -724,14 +724,14 @@ fn a_stop_that_closed_its_position_is_recorded_gone() {
     };
     telemetry.write_sent(K, &side(), WriteAction::Cancel, cancel, T0, &mut out);
     out.clear();
-    telemetry.forget_sides_beyond(&account, &BTreeSet::new(), false, T0, &mut out);
+    telemetry.forget_sides_beyond(&account, &|_| false, false, T0, &mut out);
     assert!(out.is_empty(), "an incomplete list proves nothing");
-    telemetry.forget_sides_beyond(&account, &BTreeSet::new(), true, T0, &mut out);
+    telemetry.forget_sides_beyond(&account, &|_| false, true, T0, &mut out);
     assert_eq!(
         lifecycle_events(&out),
         [(LifecycleEvent::StopGone, "hit".to_owned())]
     );
     out.clear();
-    telemetry.forget_sides_beyond(&account, &BTreeSet::new(), true, T0, &mut out);
+    telemetry.forget_sides_beyond(&account, &|_| false, true, T0, &mut out);
     assert!(out.is_empty(), "once");
 }

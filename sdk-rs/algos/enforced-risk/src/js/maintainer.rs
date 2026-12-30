@@ -200,6 +200,15 @@ fn view_of(view: &Wire, state: &AutoStopState, account: &str, now: f64) -> Res<V
 }
 
 impl ViewData {
+    /// The CLI's view says only whether the whole list is complete.
+    fn cover(&self) -> &'static dyn Fn(&str) -> bool {
+        if self.positions_complete {
+            &|_| true
+        } else {
+            &|_| false
+        }
+    }
+
     fn store<'a>(
         &'a self,
         symbol: &str,
@@ -210,7 +219,7 @@ impl ViewData {
             orders: &self.orders,
             positions: &self.positions,
             positions_loaded: self.positions_loaded,
-            positions_complete: self.positions_complete,
+            positions_cover: self.cover(),
             balance_loaded: self.balance_loaded,
             positions_requested_at: self.positions_requested_at,
             positions_undated: self.positions_undated,
@@ -825,7 +834,7 @@ impl Maintainer {
             &TradesView {
                 positions: &data.positions,
                 positions_loaded: data.positions_loaded,
-                positions_complete: data.positions_complete,
+                positions_cover: data.cover(),
                 positions_stale: data.positions_stale,
                 balance_loaded: data.balance_loaded,
                 live: lists_live(data.private_live, data.orders_stale, data.positions_stale),
@@ -928,7 +937,7 @@ impl Maintainer {
             &data.orders,
             &data.positions,
             data.positions_loaded,
-            data.positions_complete,
+            data.cover(),
             data.orders_read,
             data.orders_stale,
             data.positions_stale,

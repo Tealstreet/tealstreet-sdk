@@ -457,7 +457,7 @@ mod lists {
                 positions: &self.positions,
                 positions_loaded: true,
                 balance_loaded: true,
-                positions_complete: true,
+                positions_cover: &|_| true,
                 positions_requested_at: None,
                 positions_undated: 0,
                 private_live: true,

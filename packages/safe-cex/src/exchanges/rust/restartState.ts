@@ -30,7 +30,8 @@ type RestartStateHost = {
 /** When each engine took its record in: an account removed since then is not written back. */
 const startedAt = new WeakMap<RestartStateHost, number>();
 
-const area = (name: 'localStorage' | 'sessionStorage'): Storage | undefined => {
+/** This browser's storage, or undefined where there is none or it is refused. */
+export const browserStorage = (name: 'localStorage' | 'sessionStorage'): Storage | undefined => {
   try {
     return typeof globalThis[name] === 'undefined' ? undefined : globalThis[name];
   } catch {
@@ -111,13 +112,13 @@ export type BracketLinkFacts = RestartRestore & { held?: number; droppedOpen?: n
  * unless a newer build wrote it. */
 export const restoreRestartState = (host: RestartStateHost, scope: string): RestartRestore => {
   startedAt.set(host, Date.now());
-  const store = area('localStorage');
+  const store = browserStorage('localStorage');
   if (!store || !sharesLinks(host)) return { outcome: 'unavailable', restored: 0 };
   const key = STORAGE_PREFIX + scope;
   let stored: Stored | undefined;
   let earlier: string | null | undefined;
   let unreadable: string | undefined;
-  const session = area('sessionStorage');
+  const session = browserStorage('sessionStorage');
   try {
     const value = store.getItem(key);
     stored = parse(value);
@@ -158,7 +159,7 @@ export const restoreRestartState = (host: RestartStateHost, scope: string): Rest
  * removed, or one older than the stored record writes nothing. Throws when storage fails.
  */
 export const saveRestartState = (host: RestartStateHost, scope: string, seen?: string): string | undefined => {
-  const store = area('localStorage');
+  const store = browserStorage('localStorage');
   if (!store || !sharesLinks(host)) return seen;
   const key = STORAGE_PREFIX + scope;
   const value = store.getItem(key);
@@ -187,8 +188,8 @@ export const forgetRestartState = (venue: string, apiKey: unknown, testnet = fal
   if (!scope) return;
   const key = STORAGE_PREFIX + scope;
   try {
-    area('sessionStorage')?.removeItem(key);
-    const store = area('localStorage');
+    browserStorage('sessionStorage')?.removeItem(key);
+    const store = browserStorage('localStorage');
     store?.removeItem(key);
     store?.setItem(key, format(''));
   } catch {

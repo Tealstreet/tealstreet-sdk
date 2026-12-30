@@ -131,8 +131,9 @@ pub struct StoreView<'a> {
     pub positions_loaded: bool,
     /// `store.loaded?.balance !== false`; one that is no finite number waits by `live_book`.
     pub balance_loaded: bool,
-    /// `store.loaded?.positionsComplete === true`.
-    pub positions_complete: bool,
+    /// TS `listCovers`: no row for a symbol means no position there, as the list is complete or names all it
+    /// misses and not that market (TEAL-1258). Says nothing of the list's age.
+    pub positions_cover: &'a dyn Fn(&str) -> bool,
     /// When the read that last proved the positions list complete was asked for, or earlier.
     pub positions_requested_at: Option<f64>,
     /// Complete lists no request dates, as a stream's, counted.
@@ -858,7 +859,7 @@ impl MaintainerState {
             view.orders_stale,
             view.positions_loaded,
             view.positions_stale,
-        ) && view.positions_complete;
+        ) && (view.positions_cover)(symbol);
         if !current
             || !(since(view.positions_requested_at) || view.positions_undated > over.undated)
         {
@@ -872,9 +873,12 @@ impl MaintainerState {
         if !all && !covered {
             return false;
         }
-        let shown = view.orders.iter().filter(|o| all || o.symbol == symbol);
+        // the whole account only by a list that misses nothing: no other covers "", which is no market. One that
+        // names what it misses counts for this symbol alone (TEAL-1258)
+        let whole = all && (view.positions_cover)("");
+        let shown = view.orders.iter().filter(|o| whole || o.symbol == symbol);
         over.found.extend(shown.map(|o| o.id.clone()));
-        if all {
+        if whole {
             over.read_all = true;
             over.asked.clear();
         } else {
@@ -1085,15 +1089,15 @@ pub fn both_lists_current(
 /// TS: sideOpen. Open, flat or unproven, from the store rows. An out-of-date list proves neither, so each
 /// caller keeps what it knew until the next current one (TEAL-1099); [`side_shown`] is what it may still place for.
 pub fn side_open(view: &StoreView<'_>, symbol: &str, side: PositionSide) -> Option<bool> {
-    let (loaded, complete) = (view.positions_loaded, view.positions_complete);
-    let stale = view.positions_stale;
-    listed_open(view.positions, loaded, complete, stale, symbol, side)
+    let (loaded, stale) = (view.positions_loaded, view.positions_stale);
+    let covered = (view.positions_cover)(symbol);
+    listed_open(view.positions, loaded, covered, stale, symbol, side)
 }
 
 fn listed_open(
     positions: &[HostPosition],
     loaded: bool,
-    complete: bool,
+    covered: bool,
     stale: bool,
     symbol: &str,
     side: PositionSide,
@@ -1107,7 +1111,7 @@ fn listed_open(
         .filter(|p| p.symbol == symbol && p.side == side)
         .collect();
     if rows.is_empty() {
-        return (complete && !stale).then_some(false);
+        return (covered && !stale).then_some(false);
     }
     if rows
         .iter()
@@ -3243,7 +3247,7 @@ impl MaintainerState {
         orders: &[Rc<Order>],
         positions: &[HostPosition],
         positions_loaded: bool,
-        positions_complete: bool,
+        positions_cover: &dyn Fn(&str) -> bool,
         orders_loaded: bool,
         orders_stale: bool,
         positions_stale: bool,
@@ -3274,8 +3278,15 @@ impl MaintainerState {
         };
         // an out-of-date list can miss an order on the symbol; past the wait it is all there is
         let orders_read = self.stale_orders_settled(account, orders_stale, now) && orders_loaded;
-        let positions_proven = positions_loaded && positions_complete && !positions_stale;
-        if positions_loaded && !positions_stale {
+        let positions_current = positions_loaded && !positions_stale;
+        // no position and no order there, and the list would show one
+        let empty = |symbol: &str| !held(symbol) && positions_current && positions_cover(symbol);
+        let ended = |key: &str, at: usize| {
+            let parts = parts(key);
+            parts.get(at).map(String::as_str) == Some(account)
+                && parts.get(at + 1).is_some_and(|symbol| empty(symbol))
+        };
+        if positions_current {
             let sides = std::mem::take(&mut self.bare_on_stale_list);
             let (ours, others): (BTreeSet<String>, BTreeSet<String>) = sides
                 .into_iter()
@@ -3316,24 +3327,24 @@ impl MaintainerState {
             listed_open(
                 positions,
                 positions_loaded,
-                positions_complete,
+                positions_cover(symbol),
                 positions_stale,
                 symbol,
                 side,
             ) == Some(false)
         });
-        if orders_read && positions_proven {
-            self.blofin_stop_slot_retries.retain(|m, _| !gone(m, 2));
-            self.unseen_stops.retain(|k, _| !gone(k, 1));
-            self.moving_stops.retain(|k, _| !gone(k, 1));
+        if orders_read {
+            self.blofin_stop_slot_retries.retain(|m, _| !ended(m, 2));
+            self.unseen_stops.retain(|k, _| !ended(k, 1));
+            self.moving_stops.retain(|k, _| !ended(k, 1));
             // a side seen open whose symbol now holds nothing: its trade ended
-            let ended: Vec<String> = self
+            let closed: Vec<String> = self
                 .sides_seen_open
                 .iter()
-                .filter(|k| gone(k, 1))
+                .filter(|k| ended(k, 1))
                 .cloned()
                 .collect();
-            for k in ended {
+            for k in closed {
                 self.sides_seen_open.remove(&k);
                 let parts = parts(&k);
                 let side = match parts.get(3).map(String::as_str) {
@@ -3345,10 +3356,10 @@ impl MaintainerState {
         }
         // TEAL-971: a filled stop takes its position along, so no pass sees the side flat. Its trade's
         // band and refused prices are no part of the next one; a list still out of date proves nothing
-        if orders_loaded && !orders_stale && positions_proven {
-            state.forget_learned_bands_beyond(account, &symbols);
-            self.refused_prices.retain(|k, _| !gone(k, 1));
-            self.last_sent_price.retain(|k, _| !gone(k, 1));
+        if orders_loaded && !orders_stale {
+            state.forget_learned_bands_beyond(account, &|symbol| !empty(symbol));
+            self.refused_prices.retain(|k, _| !ended(k, 1));
+            self.last_sent_price.retain(|k, _| !ended(k, 1));
         }
         self.first_stop_reads.retain(|m, _| !gone(m, 2));
         self.first_stop_refusals.retain(|m, _| !gone(m, 2));
@@ -3396,8 +3407,8 @@ impl MaintainerState {
         }
         // TEAL-631: a side no pass visits (nothing on its symbol) ends its window, once the store
         // can say so
-        if positions_proven && orders_loaded {
-            let kept: BTreeSet<String> = symbols.iter().cloned().collect();
+        if orders_loaded {
+            let kept = |symbol: &str| !empty(symbol);
             self.telemetry.end_windows(
                 account,
                 WindowEnd::Flat,
@@ -4653,7 +4664,8 @@ impl SidePass {
             maintainer.forget_leftovers(&k);
             return None;
         };
-        if !view.positions_complete || !view.orders_loaded || view.orders_stale {
+        if !(view.positions_cover)(&plan.market.symbol) || !view.orders_loaded || view.orders_stale
+        {
             return Some(PassStep::Finished);
         }
         // a send this host's book holds may open the side before a frame shows it

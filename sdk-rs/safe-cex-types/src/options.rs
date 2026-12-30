@@ -1043,6 +1043,15 @@ pub struct ExchangeOptions {
         skip_serializing_if = "Option::is_none"
     )]
     pub confirm_placements: Option<bool>,
+    /// The host's own id for this account, never sent anywhere: a new page engine finds the
+    /// account's unanswered orders by it.
+    #[serde(
+        rename = "accountId",
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub account_id: Option<String>,
     #[serde(
         rename = "workerMirror",
         default,
@@ -2220,6 +2229,13 @@ mod strict_codecs {
             skip_serializing_if = "Option::is_none"
         )]
         confirm_placements: Option<bool>,
+        #[serde(
+            rename = "accountId",
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        account_id: Option<String>,
         #[serde(
             rename = "workerMirror",
             default,

@@ -422,3 +422,34 @@ fn a_short_sides_moving_stop_is_waited_for_too() {
         assert_eq!(world.placed().is_empty(), waits, "{price}");
     }
 }
+
+/// TEAL-1258: the wait goes with its trade once the positions list proves this market holds nothing.
+#[test]
+fn a_moving_stop_is_forgotten_only_where_the_list_covers_its_market() {
+    for (missed, looked_for) in [("NEW-PERP", 0), (SYMBOL, 1)] {
+        let mut world = okx(vec![stop("a", 57_000.0)]);
+        world.pass();
+        world.orders.clear();
+        world.maintainer.begin_account_round(
+            &mut world.state,
+            ACCOUNT,
+            &world.exchange,
+            &world.orders,
+            &[],
+            true,
+            &|symbol| symbol != missed,
+            true,
+            false,
+            false,
+            &|_, _| false,
+            world.now,
+        );
+        world.advance(200.0);
+        world.pass();
+        assert_eq!(
+            (asked(&world), world.placed().len()),
+            (looked_for, 1),
+            "{missed}"
+        );
+    }
+}

@@ -83,9 +83,9 @@ whether the position holds a lot, it counts beside it: twice puts the stop too n
   lasts: no 15 s, no credit, no known start. What an order filled keeps counting when it leaves the list, and
   `count_may_be_low` holds every side. Its unfilled part counts too, on its last terms: it may have filled unheard,
   and a row that reads cancelled does not say what filled. The first current list proves what showed before it was asked for.
-  Each leg ends its own wait: a row proves it, complete list or not; a missing row only on a complete list, or once the
+  Each leg ends its own wait: a row proves it, complete list or not; a missing row only on a list that covers its market, or once the
   exchange's own answer says flat (`ask_due`, `note_read`).
-  A list goes out of date with no row changed, and `observe` has to see that too (`out_of_date`).
+  What a list proves can change with no row changed, and `observe` has to see that too (`list_moved`).
   **While a lot stopped counting that the position has not moved by since it showed, the count may be low**
   (`count_may_be_low`): the side's stop may move nearer, never farther, until the position moves by it, the other
   order's fill comes, a read asked for after it lands, or the side closes. Time never ends that. The resident asks the
@@ -528,12 +528,16 @@ cannot prove, ends the asking early.
 An open trade's frozen max loss ends when its position closes, so the next trade on that side is priced from its
 own balance (TEAL-1071), also on an account whose positions are never proven complete. **Only proof of a close ends
 it**: never time, what was sent from here, or a failed read. Dropping an open trade's record would freeze it again at
-another balance. The rule is the web's (`host/closed_trade.rs`, NX `autoStopClosedTrade.ts`). The proofs:
+another balance. The rule is the web's (`host/closed_trade.rs`, NX `autoStopClosedTrade.ts`).
 
-- A position this host saw leaves a current positions list, whatever the order list says. If the list was out of date at
-  any point since the position last showed (`Watch::gap`), its leaving alone proves nothing: it takes a complete current
-  list, a row at zero on a current one, or the exchange's answer, which is asked for again at once when the list is
-  current (TEAL-1099).
+"Complete" is per market here and in every rule above (TEAL-1258): a list that names all it misses
+(`Store::positions_complete_except`) covers each listed market it doesn't name (`StoreView::positions_cover`, the web's
+`listCovers`), so a position on a market the SDK doesn't list holds back no other. The proofs in full:
+
+- A position this host saw is missing from a complete and current positions list, or shows there at zero, whatever the
+  order list says. Its leaving any other list proves nothing (TEAL-1258): a list that is not complete may lack a row it
+  could not read, and one that is out of date may be older than the trade (TEAL-1099). The exchange is then asked at once,
+  and again when an out-of-date list is current.
 - The exchange answers that the side is flat (`take_side_asks`, `note_side_answer`). It counts for the record it was
   asked about, though a row shows by the time it arrives. `Open`, `Unlisted` and a failed read keep the record; the
   host asks again after 15 s, doubling to 5 min.
@@ -563,7 +567,8 @@ delivery that still carries it. `note_auto_stop_trade` and `forget_frozen_max_lo
 records only.
 
 **Known limits**, all but the last keeping the record: a venue without the read, on an account never proven complete,
-keeps a trade that closed unwatched; the next trade there keeps its max loss, with its stop held as above. So does one
+keeps every trade that closed; the next trade there keeps its max loss, with its stop held as above. So does one that
+opens before the next complete list, on such a venue whose list a close leaves incomplete, and one
 whose next trade fills before the exchange was asked. A trade closed and reopened between two frames, or unwatched,
 looks like one trade. And the hold is memory: a host that restarts and finds the row in its first list has no doubt to
 hold on to, so that stop may then move to the record's max loss.

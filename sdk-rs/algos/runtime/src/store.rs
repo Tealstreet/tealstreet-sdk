@@ -7,6 +7,7 @@ use safe_cex_engine::model::{
     UpdateIds,
 };
 use safe_cex_engine::order_minimum::OrderMinimums;
+use safe_cex_engine::store::positions_cover;
 
 use crate::projection::EngineRead;
 
@@ -29,6 +30,9 @@ pub struct AlgoStore {
     /// The engine's `Store::positions_undated`.
     #[cfg(not(target_arch = "wasm32"))]
     pub positions_undated: u64,
+    /// The engine's `Store::positions_complete_except`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub positions_except: Vec<Box<str>>,
     pub tickers: HashMap<String, Ticker>,
     pub markets: HashMap<String, Market>,
     pub update_ids: UpdateIds,
@@ -92,6 +96,23 @@ pub struct PrivateSocketHealth {
 impl AlgoStore {
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
+    }
+
+    /// The engine's `Store::positions_complete_except`; the wasm hosts' store carries none.
+    pub fn positions_except(&self) -> &[Box<str>] {
+        #[cfg(not(target_arch = "wasm32"))]
+        return &self.positions_except;
+        #[cfg(target_arch = "wasm32")]
+        &[]
+    }
+
+    /// The engine's `Store::positions_complete_for`: whether `symbol` with no row holds no position.
+    /// `loaded.positions_stale` still says whether the list is current.
+    pub fn positions_complete_for(&self, symbol: &str) -> bool {
+        self.loaded.is_some_and(|loaded| {
+            let (complete, except) = (loaded.positions_complete, self.positions_except());
+            loaded.positions && positions_cover(complete, except, self.markets.get(symbol))
+        })
     }
 
     /// The stored price may be old: read it again (`AlgoCx::fresh_price`) before trading on it.

@@ -19,6 +19,12 @@ describe('buildHostedInitPayload', () => {
     expect(JSON.stringify(payload)).not.toContain(SECRET);
   });
 
+  it("keeps the saved account's own id in the page", () => {
+    const payload = buildHostedInitPayload('Main', 'bybit', { key: 'k', accountId: 'acct-1' });
+    expect(payload).toEqual(buildHostedInitPayload('Main', 'bybit', { key: 'k' }));
+    expect(payload).not.toHaveProperty('accountId');
+  });
+
   it('marks an account without a key as public', () => {
     expect(buildHostedInitPayload('Main', 'bybit', {}).publicOnly).toBe(true);
     expect(

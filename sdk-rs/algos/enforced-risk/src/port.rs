@@ -49,7 +49,7 @@ pub struct TradeRead {
     pub adjusted_balance: f64,
     pub positions: Vec<Position>,
     pub positions_loaded: bool,
-    /// The list is known to hold every open position (TS `loaded.positionsComplete`).
+    /// The list is known to hold every open position on this market (TS `listCovers`).
     pub positions_complete: bool,
     /// A stream gap may have outdated the list, which stays `positions_complete` (TS `loaded.positionsStale`).
     pub positions_stale: bool,
@@ -348,7 +348,7 @@ pub fn read_trade(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Opti
         adjusted_balance,
         positions,
         positions_loaded: store.loaded.is_some_and(|loaded| loaded.positions),
-        positions_complete: store.loaded.is_some_and(|loaded| loaded.positions_complete),
+        positions_complete: store.positions_complete_for(symbol),
         positions_stale: store.loaded.is_some_and(|loaded| loaded.positions_stale),
         // the algo store holds no account mode; a host that knows it sets it
         account_hedged: false,

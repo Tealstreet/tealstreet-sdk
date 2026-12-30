@@ -201,6 +201,12 @@ trait AnyEngine {
     fn held_orders(&self) -> Option<String> {
         None
     }
+    /// `Engine::unanswered_orders`: what the engine replacing this one must hold.
+    fn unanswered_orders(&self) -> Option<String> {
+        None
+    }
+    /// `Engine::hold_orders`: `""` is the account.
+    fn hold_orders(&mut self, _now: f64, _symbol: &str, _lands_by: f64, _ends_at: f64) {}
     /// `Engine::export_restart_state`: venue state kept across a restart.
     fn export_restart_state(&mut self, _scope: &str) -> Option<Vec<u8>> {
         None
@@ -431,6 +437,12 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn held_orders(&self) -> Option<String> {
         Engine::held_orders(self)
+    }
+    fn unanswered_orders(&self) -> Option<String> {
+        Engine::unanswered_orders(self)
+    }
+    fn hold_orders(&mut self, now: f64, symbol: &str, lands_by: f64, ends_at: f64) {
+        Engine::hold_orders(self, now, symbol, lands_by, ends_at);
     }
     fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
         Engine::export_restart_state(self, scope)
@@ -1585,6 +1597,22 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = heldOrders)]
     pub fn held_orders(&self) -> Option<String> {
         self.inner.held_orders()
+    }
+
+    /// Symbols the engine replacing this frame-fed one must hold, named as `heldOrders`
+    /// names them: every order in flight or without an answer.
+    #[wasm_bindgen(js_name = unansweredOrders)]
+    pub fn unanswered_orders(&self) -> Option<String> {
+        self.inner.unanswered_orders()
+    }
+
+    /// Hold one symbol an earlier engine's `unansweredOrders` named (`""`: the account) until
+    /// the data source sends orders from a read made after this call and after `landsBy`, or
+    /// until `endsAt`. All three on the host clock.
+    #[wasm_bindgen(js_name = holdOrders)]
+    pub fn hold_orders(&mut self, symbol: &str, lands_by: f64, ends_at: f64, now: f64) -> String {
+        self.inner.hold_orders(now, symbol, lands_by, ends_at);
+        self.flush()
     }
 
     /// Venue state the host keeps for `scope` (its account) across an engine
