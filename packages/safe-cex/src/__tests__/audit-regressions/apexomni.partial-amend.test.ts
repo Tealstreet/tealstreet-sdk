@@ -57,8 +57,20 @@ const fixtureForTest = () => {
   const legs: any[] = [];
   const venue = new Map<string, any>();
   const lost = new Set<string>();
-  venue.set('own-sl', { id: 'own-sl', status: 'UNTRIGGERED', size: '10', triggerPrice: '50000' });
-  venue.set('own-tp', { id: 'own-tp', status: 'UNTRIGGERED', size: '10', triggerPrice: '65000' });
+  venue.set('own-sl', {
+    id: 'own-sl',
+    status: 'UNTRIGGERED',
+    size: '10',
+    triggerPrice: '50000',
+    triggerPriceType: 'INDEX',
+  });
+  venue.set('own-tp', {
+    id: 'own-tp',
+    status: 'UNTRIGGERED',
+    size: '10',
+    triggerPrice: '65000',
+    triggerPriceType: 'MARKET',
+  });
   venue.set('positions', [{ symbol: 'BTC-USDT', side: 'LONG', size: '10' }]);
   const place = vi.fn(async (_order: any) => ['replacement']);
   vi.spyOn(exchange, 'placeOrder').mockImplementation(async (order: any, entry?: string, sent?: any) => {
@@ -68,7 +80,8 @@ const fixtureForTest = () => {
     legs.push({ ...order, id, entry, cancelled: post.mock.calls.length > 0 });
     const declined = venue.get(`decline ${order.type}`);
     if (declined) throw new Error(declined);
-    const leg = { id, clientOrderId: `client-${id}`, status: 'UNTRIGGERED', size: `${order.amount}` };
+    const status = venue.get(`status ${id}`) ?? 'UNTRIGGERED';
+    const leg = { id, clientOrderId: `client-${id}`, status, size: `${order.amount}` };
     if (!lost.has('never arrives')) venue.set(id, leg).set(`client-${id}`, leg);
     if (lost.size > 0) throw new Error('network');
     return [id];
@@ -463,6 +476,76 @@ describe('ApeX Omni partial-fill cancellation and replacement', () => {
     await failed;
     // The take profits agree, so only ours goes.
     expect(fixture.removed).toEqual(['leg-2']);
+  });
+
+  it('keeps both stops when only the trigger source came too late', async () => {
+    const fixture = fixtureForTest();
+    fixture.venue.get('own-sl').triggerPriceType = 'MARKET';
+    const { pending } = await fixture.start();
+    const failed = expect(pending).rejects.toThrow(
+      'ApeX’s stop at 50000 is still there, and a separate stop at 50000 for 6 BTC is there too.',
+    );
+    fixture.websocket.handleOrderTopic([row(10, 'FILLED')] as any);
+    fixture.finish();
+    await failed;
+    expect(fixture.removed).toEqual(['leg-2']);
+  });
+
+  it.each([true, false])('gives a later fill its own stop after the moved one fired (at once: %s)', async (atOnce) => {
+    const fixture = fixtureForTest();
+    if (atOnce) fixture.venue.set('status leg-1', 'FILLED');
+    const order = fixture.store.orders.find((stored) => stored.id === 'parent__stop_loss')!;
+    const pending = fixture.exchange.updateOrder({ order, update: { price: 51000 } });
+    await vi.waitFor(() => expect(fixture.post).toHaveBeenCalledTimes(1));
+    fixture.venue.get('leg-1').status = 'FILLED';
+    fixture.venue.set('positions', [{ symbol: 'BTC-USDT', side: 'LONG', size: '2' }]);
+    fixture.websocket.handleOrderTopic([row(8, 'CANCELED')] as any);
+    fixture.finish();
+    await expect(pending).resolves.toEqual(['replacement']);
+    // The take profit for 6 still rests and covers the 2 held.
+    expect(fixture.legs.map((leg) => [leg.type, leg.amount])).toEqual([
+      ['stop_market', 6],
+      ['take_profit_market', 6],
+      ['stop_market', 2],
+    ]);
+    expect(fixture.warned).not.toHaveBeenCalled();
+  });
+
+  it('covers what is held now after an earlier stop fired', async () => {
+    const fixture = fixtureForTest();
+    fixture.venue.set('decline take_profit_market', '[10002] refused');
+    await expect(edit(fixture)).rejects.toThrow(/declined a separate take profit/);
+    fixture.venue.delete('decline take_profit_market');
+    fixture.warned.mockClear();
+    fixture.venue.get('leg-1').status = 'FILLED';
+    fixture.websocket.handleOrderTopic([row(9, 'OPEN', NOW + 1)] as any);
+    fixture.venue.set('positions', [{ symbol: 'BTC-USDT', side: 'LONG', size: '3' }]);
+    const { pending } = await fixture.start();
+    fixture.finish();
+    await pending;
+    expect(fixture.legs.slice(2).map((leg) => [leg.type, leg.amount])).toEqual([
+      ['stop_market', 3],
+      ['take_profit_market', 3],
+    ]);
+    expect(fixture.warned).not.toHaveBeenCalled();
+  });
+
+  it('says that the positions are still updating after a partial close right after a fill', async () => {
+    vi.useFakeTimers();
+    try {
+      const fixture = fixtureForTest();
+      holdPosition(fixture, 0);
+      fixture.venue.set('positions', [{ symbol: 'BTC-USDT', side: 'LONG', size: '2' }]);
+      const failed = expect(edit(fixture)).rejects.toThrow(
+        'Your BTCUSDT order was not changed because your positions are still updating. Try again in a few seconds.',
+      );
+      await vi.runAllTimersAsync();
+      await failed;
+      expect(fixture.legs).toHaveLength(0);
+      expect(fixture.post).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('places the rest when a late fill is too small for its own stop', async () => {

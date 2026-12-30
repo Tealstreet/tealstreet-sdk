@@ -2,7 +2,14 @@ import type { Order, PlaceOrderOpts } from '../../../types';
 import type { ApexOmniExchange } from './apexomni.exchange';
 
 import { sleep } from '@tealstreet/sleep/src/sleep';
-import { OrderSide, OrderStopTriggerType, OrderTimeInForce, OrderType, PositionSide } from '../../../types';
+import {
+  OrderSide,
+  OrderStatus,
+  OrderStopTriggerType,
+  OrderTimeInForce,
+  OrderType,
+  PositionSide,
+} from '../../../types';
 import { adjust, subtract } from '../../../utils/safe-math';
 import { virtualClock } from '../../../utils/virtualClock';
 import { ENDPOINTS } from './apexomni.types';
@@ -29,8 +36,11 @@ type Seen = {
   id: string;
   size: number;
   trigger: number;
+  source: string;
   reason: string;
 };
+/** Why the positions could not be used. */
+type NoPositions = 'are still updating' | 'couldn’t be read';
 
 const KEPT = 64;
 const LOOKS = 30;
@@ -39,6 +49,16 @@ const OWN_MS = 3000;
 const ARRIVAL_MS = 5000;
 const POSITION_LAG_MS = 5000;
 const what = (kind: Kind) => (kind === OrderType.StopLoss ? 'stop' : 'take profit');
+
+/** The trigger source ApeX is sent, and answers with, for a leg. */
+const sourceOf = (kind: Kind, reference: OrderStopTriggerType | undefined) =>
+  kind === OrderType.StopLoss
+    ? reference === OrderStopTriggerType.LastPrice
+      ? 'MARKET'
+      : 'INDEX'
+    : reference === OrderStopTriggerType.IndexPrice
+      ? 'INDEX'
+      : 'MARKET';
 
 /** Only the codes the Rust engine lists prove a refusal. */
 export const provenRefusal = (error: unknown): string | undefined => {
@@ -61,6 +81,9 @@ export class SeparateLegs {
   private base = (symbol: string) => this.exchange.store.marketsBySymbol[symbol]!.base;
   private part = (leg: Leg) => `${leg.amount} ${this.base(leg.symbol)}`;
   private resting = (entry: string) => this.kept.filter((leg) => leg.entry === entry && leg.known === 'resting');
+  /** What of the entry its fired legs closed again. */
+  private closed = (entry: string) =>
+    this.kept.filter((leg) => leg.entry === entry && leg.known === 'fired').reduce((sum, leg) => sum + leg.amount, 0);
   private forget = (leg: Leg) => {
     this.kept = this.kept.filter((other) => other !== leg);
   };
@@ -88,6 +111,9 @@ export class SeparateLegs {
 
   private removal = (leg: Leg, whole: boolean) =>
     `Your ${leg.symbol} order ${whole ? 'has filled' : 'was not changed'}. Removing the separate ${what(leg.kind)} at ${leg.trigger} for ${this.part(leg)} wasn’t confirmed, so it may still be open. Check your open orders.`;
+
+  private neverConfirmed = (leg: Leg) =>
+    `A separate ${what(leg.kind)} for ${this.part(leg)} of your ${leg.symbol} order was never confirmed and may still be open. Check your open orders.`;
 
   private tooSmall = (symbol: string, part: number) =>
     `${part} ${this.base(symbol)} of your ${symbol} order filled while it was being edited. That is too small for its own stop, so it has no stop.`;
@@ -122,9 +148,7 @@ export class SeparateLegs {
         this.kept[0]!;
       this.forget(gone);
       if (gone.known === 'maybe') {
-        this.warn(
-          `A separate ${what(gone.kind)} for ${this.part(gone)} of your ${gone.symbol} order was never confirmed and may still be open. Check your open orders.`,
-        );
+        this.warn(this.neverConfirmed(gone));
       }
     }
     this.kept = [...this.kept, leg];
@@ -187,6 +211,7 @@ export class SeparateLegs {
             id: row.id,
             size: Number(row.size),
             trigger: Number(row.triggerPrice),
+            source: String(row.triggerPriceType ?? ''),
             reason: reason || 'no reason given',
           };
         }
@@ -228,45 +253,105 @@ export class SeparateLegs {
     throw this.failed(leg);
   };
 
+  /** A leg that may have fired since it was last read; one that can't be read covers nothing. */
+  private lookAgain = async (leg: Leg) => {
+    const seen = await this.look(ENDPOINTS.CREATE_ORDER, leg.id!, ['resting', 'fired', 'ended']);
+    if (seen?.state === 'ended') return this.forget(leg);
+    leg.known = seen ? (seen.state as 'fired' | 'resting') : 'maybe';
+    if (!seen) this.warn(this.neverConfirmed(leg));
+    return undefined;
+  };
+
   /**
    * The positions, asked for by this edit: what of `filled` the order's side holds. A list may lag
-   * a fill the stream has just told. `undefined` when none could be believed.
+   * a fill the stream has just told, and a leg that fired explains a smaller position.
    */
-  private held = async (entry: string, order: PlaceOrderOpts, filled: number): Promise<number | undefined> => {
+  private held = async (
+    entry: string,
+    order: PlaceOrderOpts,
+    filled: number,
+    phase: Phase,
+  ): Promise<number | NoPositions> => {
     const market = this.exchange.store.marketsBySymbol[order.symbol]!;
     const side = order.side === OrderSide.Buy ? 'LONG' : 'SHORT';
-    let retried = false;
+    let [retried, rechecked] = [false, false];
     for (let looks = 0; looks <= LOOKS; looks++) {
       if (looks > 0) await sleep(LOOK_MS);
+      let held: number;
       try {
         const { data } = await this.exchange.xhr.get(ENDPOINTS.ACCOUNT);
         const rows = data?.data?.positions;
         const sized = (row: any) => row?.symbol && ['LONG', 'SHORT'].includes(row.side) && Number(row.size) >= 0;
         if (!Array.isArray(rows) || !rows.every(sized)) throw new Error('unreadable');
-        const held = rows
+        held = rows
           .filter((row: any) => row.symbol === market.id && row.side === side)
           .reduce((sum: number, row: any) => sum + Number(row.size), 0);
-        const age = virtualClock.getCurrentTimeMs() - (this.exchange.streamedAt.get(entry) ?? -Infinity);
-        if (held >= filled || age >= POSITION_LAG_MS) return held;
       } catch {
-        if (retried) return undefined;
+        if (retried) return 'couldn’t be read';
         retried = true;
+        continue;
       }
+      if (held >= subtract(filled, this.closed(entry))) return held;
+      const resting = this.resting(entry);
+      if (!rechecked && resting.length > 0) {
+        rechecked = true;
+        for (const leg of resting) await (phase === 'before' ? this.findOut(leg) : this.lookAgain(leg));
+        looks = -1;
+        continue;
+      }
+      const age = virtualClock.getCurrentTimeMs() - (this.exchange.streamedAt.get(entry) ?? -Infinity);
+      if (age >= POSITION_LAG_MS) return held;
     }
-    return undefined;
+    return 'are still updating';
   };
 
   /** After the cancel the stream's position is the next best. */
-  private heldOrShown = async (entry: string, order: PlaceOrderOpts, filled: number): Promise<number | undefined> => {
-    const held = await this.held(entry, order, filled);
-    if (held !== undefined) return held;
+  private heldOrShown = async (
+    entry: string,
+    order: PlaceOrderOpts,
+    filled: number,
+    phase: Phase,
+  ): Promise<number | NoPositions> => {
+    const held = await this.held(entry, order, filled, phase);
+    if (typeof held === 'number') return held;
     const opens = order.side === OrderSide.Buy ? PositionSide.Long : PositionSide.Short;
     const shown = this.exchange.store.positions
       .filter((row) => row.symbol === order.symbol && row.side === opens)
       .reduce((sum, row) => sum + row.contracts, 0);
-    return shown > 0 ? shown : undefined;
+    return shown > 0 ? shown : held;
   };
 
+  /**
+   * The safety net: a filled part that is still held must have a resting stop, or a take profit
+   * where the order has no stop. Stops the trader placed count too, and what else the trader holds
+   * without one is not told at every edit.
+   */
+  private check = (entry: string, order: PlaceOrderOpts, filled: number, held: number) => {
+    const { store } = this.exchange;
+    const market = store.marketsBySymbol[order.symbol]!;
+    const { kind } = this.legsOf(order)[0]!;
+    const ids = this.kept.map((leg) => leg.id);
+    const others = store.orders
+      .filter(
+        (other) =>
+          other.symbol === order.symbol &&
+          other.type === kind &&
+          other.side !== order.side &&
+          other.reduceOnly &&
+          !other.id.includes('__') &&
+          other.status === OrderStatus.Open &&
+          !ids.includes(other.id),
+      )
+      .reduce((sum, other) => sum + other.remaining, 0);
+    const open = Math.min(subtract(held, others), subtract(filled, this.closed(entry)));
+    const part = adjust(subtract(open, this.sumOf(entry, kind)?.amount ?? 0), market.precision.amount);
+    // A part under the minimum is told where it is found.
+    if (part <= 0 || part < market.limits.amount.min) return;
+    const [size, name] = [`${part} ${market.base}`, what(kind)];
+    this.warn(`${size} of your ${order.symbol} order has filled and has no ${name}. Place a ${name} for ${size}.`);
+  };
+
+  /** Returns what of `held` is left once the legs that fired at once closed theirs. */
   private place = async (
     entry: string,
     order: PlaceOrderOpts,
@@ -274,18 +359,21 @@ export class SeparateLegs {
     held: number,
     phase: Phase,
     only?: Kind,
-  ) => {
+  ): Promise<number> => {
     const market = this.exchange.store.marketsBySymbol[order.symbol]!;
+    let left = held;
     for (const { kind, trigger, reference } of this.legsOf(order)) {
       if (only && kind !== only) continue;
-      const standing = this.kept
-        .filter(
-          (leg) => leg.entry === entry && leg.kind === kind && leg.trigger === trigger && leg.reference === reference,
-        )
-        .reduce((sum, leg) => sum + leg.amount, 0);
-      // Never more than the position holds: the trader may have closed some of the part.
+      const same = this.kept.filter(
+        (leg) => leg.entry === entry && leg.kind === kind && leg.trigger === trigger && leg.reference === reference,
+      );
+      const total = (legs: Leg[]) => legs.reduce((sum, leg) => sum + leg.amount, 0);
+      const standing = total(same);
+      const resting = total(same.filter((leg) => leg.known === 'resting'));
+      // Never more than the position holds: the trader may have closed some of the part. A fired
+      // leg closed its own, so the position lacks that already.
       const missing = phase === 'before' ? subtract(part, standing) : part;
-      const amount = adjust(Math.min(missing, subtract(held, standing)), market.precision.amount);
+      const amount = adjust(Math.min(missing, subtract(held, resting)), market.precision.amount);
       if (amount <= 0) continue;
       const sent: Leg[] = [];
       try {
@@ -341,8 +429,10 @@ export class SeparateLegs {
         if (!seen) throw this.failed(leg);
         if (seen.state === 'ended') throw this.failed(leg, seen.reason);
         leg.known = seen.state === 'fired' ? 'fired' : 'resting';
+        if (leg.known === 'fired') left = Math.max(0, subtract(left, leg.amount));
       }
     }
+    return left;
   };
 
   /** Cancels a leg that became superfluous. False when it may still rest. */
@@ -374,17 +464,19 @@ export class SeparateLegs {
       );
     }
     for (const leg of this.kept.filter((other) => other.entry === entry.id)) await this.findOut(leg);
-    const held = await this.held(entry.id, order, entry.filled);
-    if (held === undefined) {
-      throw new Error(`Your ${entry.symbol} order was not changed because your positions couldn’t be read. Try again.`);
+    const held = await this.held(entry.id, order, entry.filled, 'before');
+    if (typeof held !== 'number') {
+      const again = held === 'are still updating' ? ' in a few seconds' : '';
+      throw new Error(`Your ${entry.symbol} order was not changed because your positions ${held}. Try again${again}.`);
     }
-    await this.place(entry.id, order, entry.filled, held, 'before');
+    const left = await this.place(entry.id, order, entry.filled, held, 'before');
     const now = this.legsOf(order);
     const old = this.resting(entry.id).filter((leg) => {
       const price = now.find(({ kind }) => kind === leg.kind);
       return price && (price.trigger !== leg.trigger || price.reference !== leg.reference);
     });
     for (const leg of old) if (!(await this.remove(leg))) throw new Error(this.removal(leg, false));
+    this.check(entry.id, order, entry.filled, left);
   };
 
   /** After the cancel: what filled in the meantime gets legs of its own. */
@@ -395,13 +487,13 @@ export class SeparateLegs {
       this.warn(this.tooSmall(entry.symbol, part));
       return;
     }
-    const held = await this.heldOrShown(entry.id, order, filled);
-    if (held === undefined) {
+    const held = await this.heldOrShown(entry.id, order, filled, 'late');
+    if (typeof held !== 'number') {
       throw new Error(
-        `Your ${entry.symbol} order was cancelled and not replaced: ${part} filled in the meantime and has no stop or take profit (your positions couldn’t be read)`,
+        `Your ${entry.symbol} order was cancelled and not replaced: ${part} filled in the meantime and has no stop or take profit (your positions ${held})`,
       );
     }
-    await this.place(entry.id, order, part, held, 'late');
+    this.check(entry.id, order, filled, await this.place(entry.id, order, part, held, 'late'));
   };
 
   /**
@@ -411,16 +503,16 @@ export class SeparateLegs {
   settle = async (entry: Order, order: PlaceOrderOpts, own: Partial<Record<Kind, string>>, rest: number) => {
     const market = this.exchange.store.marketsBySymbol[entry.symbol]!;
     const tooLate: string[] = [];
-    for (const { kind, trigger } of this.legsOf(order)) {
+    for (const { kind, trigger, reference } of this.legsOf(order)) {
       const seen = own[kind]
         ? await this.look(ENDPOINTS.ORDER_BY_CLIENT_ID, own[kind]!, ['resting', 'fired'], OWN_MS)
         : undefined;
       if (seen?.size === entry.amount) {
-        if (seen.trigger === trigger) {
+        if (seen.trigger === trigger && seen.source === sourceOf(kind, reference)) {
           for (const leg of this.resting(entry.id).filter((other) => other.kind === kind)) await this.remove(leg);
           continue;
         }
-        // ApeX's own leg has the price from before the edit: both stay.
+        // ApeX's own leg has the price or source from before the edit: both stay.
         const ours = this.sumOf(entry.id, kind);
         const too = ours
           ? `, and a separate ${what(kind)} at ${ours.trigger} for ${this.part(ours)} is there too.`
@@ -432,13 +524,14 @@ export class SeparateLegs {
       } else if (rest > 0 && rest < market.limits.amount.min) {
         throw new Error(this.tooSmall(entry.symbol, rest));
       } else if (rest > 0) {
-        const held = await this.heldOrShown(entry.id, order, entry.amount);
-        if (held === undefined) {
+        const held = await this.heldOrShown(entry.id, order, entry.amount, 'whole');
+        if (typeof held !== 'number') {
           throw new Error(
             `Your ${entry.symbol} order has filled, but its stop and take profit weren’t confirmed. Check your open orders.`,
           );
         }
-        await this.place(entry.id, order, rest, held, 'whole', kind);
+        const left = await this.place(entry.id, order, rest, held, 'whole', kind);
+        if (kind === this.legsOf(order)[0]!.kind) this.check(entry.id, order, entry.amount, left);
       }
     }
     this.tellLeft(entry.id);

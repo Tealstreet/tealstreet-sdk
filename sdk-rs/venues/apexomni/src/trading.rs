@@ -117,6 +117,7 @@ enum Step {
     Cover(f64, separate::Phase),
     CoverRest(OrderType),
     DropOld,
+    Check,
     Settle,
 }
 struct Job {
@@ -1787,6 +1788,7 @@ impl ApexOmni {
                 cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
             } else {
                 late.push(Step::Cover(additional, separate::Phase::Late));
+                late.push(Step::Check);
             }
         }
         if let Some(job) = self.trading.active.as_mut() {
@@ -1795,6 +1797,7 @@ impl ApexOmni {
             job.edit.filled = amendment.filled;
             if filled_whole && separate::has_legs(&amendment.order) {
                 late.push(Step::Settle);
+                late.push(Step::Check);
             }
         }
         if !late.is_empty()
@@ -1976,6 +1979,9 @@ impl ApexOmni {
         let mut job = self.trading.active.take().expect("an active amend");
         let expanded = self.expand(cx, &mut job);
         let next = job.next_call();
+        if let Some(text) = job.edit.uncovered.take() {
+            cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
+        }
         self.trading.active = Some(job);
         if let Err(reason) = expanded {
             let _ = cx.finish_plan_call(&delivery.plan, &delivery.slot, &delivery.context);
