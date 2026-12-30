@@ -444,7 +444,7 @@ export class BlofinExchange extends BaseExchange {
           fundingRate: 0,
           fundingTime: 0,
           volume: parseFloat(t.volCurrency24h),
-          quoteVolume: parseFloat(t.vol24h),
+          quoteVolume: parseFloat(t.volCurrency24h) * last,
           openInterest: 0,
           info: t,
         };

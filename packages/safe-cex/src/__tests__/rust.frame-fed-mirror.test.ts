@@ -2308,6 +2308,55 @@ describe('unanswered orders kept for the next page engine', () => {
     expect(sameAccount(account({}), account({ accountId: 'a' }))).toBeUndefined();
   });
 
+  it('tells Hyperliquid accounts apart by the vault, else the wallet, their orders act for', () => {
+    const [mine, other] = [`0x${'Ab'.repeat(20)}`, `0x${'Cd'.repeat(20)}`];
+    for (const venue of ['hyperliquid', 'hyperliquidspot']) {
+      const same = (a: Record<string, unknown>, b: Record<string, unknown>) =>
+        sameAccount(heldOrdersAccount(venue, a), heldOrdersAccount(venue, b));
+      expect(same({ applicationId: mine }, { applicationId: mine.toLowerCase(), key: 'new-key' })).toBe(true);
+      expect(same({ applicationId: mine }, { applicationId: other })).toBe(false);
+      expect(same({ applicationId: mine, vault: '0xV' }, { applicationId: mine })).toBe(false);
+      expect(same({ applicationId: mine, vault: '0xV' }, { applicationId: other, vault: '0xv' })).toBe(true);
+      expect(same({ applicationId: mine }, {})).toBeUndefined();
+    }
+  });
+
+  it('tells Lighter accounts apart by number only, since a wallet may stand for a numbered one', () => {
+    const wallet = `0x${'ab'.repeat(20)}`;
+    for (const venue of ['lighter', 'lighter-robinhood']) {
+      const same = (a?: string, b?: string) =>
+        sameAccount(heldOrdersAccount(venue, { applicationId: a }), heldOrdersAccount(venue, { applicationId: b }));
+      expect(same('12', ' 012 ')).toBe(true);
+      expect(same('12', '13')).toBe(false);
+      for (const unsure of [wallet, '', undefined]) expect(same('12', unsure)).toBeUndefined();
+      expect(same(wallet, `0x${'cd'.repeat(20)}`)).toBeUndefined();
+    }
+  });
+
+  it('leaves the application id of any other exchange alone', () => {
+    for (const venue of ['bybit', 'okx', 'asterdex', 'paradex'])
+      expect(entryNames(heldOrdersAccount(venue, { applicationId: '12' }))).toEqual([]);
+  });
+
+  it.each([
+    ['hyperliquid', { applicationId: '0xAa' }, { applicationId: '0xBb' }],
+    ['hyperliquid', { applicationId: '0xAa', vault: '0xV1' }, { applicationId: '0xAa', vault: '0xV2' }],
+    ['lighter', { applicationId: '12', apiKeyIndex: '2' }, { applicationId: '13', apiKeyIndex: '2' }],
+  ])('an unanswered order on one %s account never holds another without an id', async (venue, own, others) => {
+    const openOn = async (account: Record<string, unknown>) => {
+      const fake = fakeEngine({ venue: venue as ExchangeName });
+      return { fake, exchange: await open(fake, { accountId: undefined, ...account }) };
+    };
+    const beside = await openOn(others);
+    const lost = await openOn(own);
+    await sendWithoutAnswer(lost.fake, lost.exchange);
+    lost.exchange.dispose();
+    const later = await openOn(others);
+    expect(beside.fake.taken).toEqual([]);
+    expect(later.fake.taken).toEqual([]);
+    expect((await openOn(own)).fake.taken).toEqual(['BTCUSDT']);
+  });
+
   it('after a page load the new engine holds the coin and the old entry goes', async () => {
     await openWithLostOrder();
     const [[old]] = entries();

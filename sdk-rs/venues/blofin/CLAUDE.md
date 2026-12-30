@@ -19,6 +19,9 @@ The tickers channel writes `last` as last, mark and index, and records all three
 row (`observe_ticker_fields`). Without that, a flat but live price aged past `FRESH_TICKER_MS` and
 the protective-edit guard refused the edit for want of a fresh price (the #4220 pattern).
 
+BloFin sends no quote volume (TEAL-1397, live 2026-12-30): `vol24h` counts contracts and `volCurrency24h` coins, in REST
+and on the stream alike. `Tick::quote_volume` is coins at the last price, right because only linear markets are listed.
+
 The open candle's close is held between the best bid and ask on every candle and quote message (TEAL-1401,
 `src/candles.rs`, live 2026-12-30). BloFin's own close lags the market, so holding it on quotes alone made the price jump
 back once a second. Always clamp from BloFin's own candle, never the shown one, and widen its high and low only by the

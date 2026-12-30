@@ -60,11 +60,16 @@ pub struct Tick<'a> {
     #[serde(default)]
     pub vol_currency24h: Number,
     #[serde(default)]
-    pub vol24h: Number,
-    #[serde(default)]
     pub funding_rate: Number,
     #[serde(default)]
     pub funding_time: Number,
+}
+impl Tick<'_> {
+    /// BloFin sends no quote volume: its `vol24h` counts contracts. Only linear markets are
+    /// listed, so the coin volume at the last price is the quote value.
+    pub fn quote_volume(&self) -> f64 {
+        self.vol_currency24h.0 * self.last.0
+    }
 }
 #[derive(Deserialize, Default)]
 pub struct Arg<'a> {
