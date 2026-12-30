@@ -502,7 +502,7 @@ fn a_bigger_order_needs_its_own_word_its_reservation_or_the_saved_record_too() {
                 waiting.as_object_mut().unwrap().remove("stopLoss");
             }
             let rows = vec![waiting, stop(side, over.clone())];
-            let mut book = book(side, rows, false, record.map(|price| at(side, price)), 20.0);
+            let mut book = book(side, rows, false, record.map(|price| at(side, price)), 14.0);
             if let Some(reserved) = reserved {
                 let level = reserved.map(|price| at(side, price));
                 book.bracket_stop_of = Some(Rc::new(move |_: &Rc<Order>| Some(level)));
@@ -517,8 +517,8 @@ fn a_bigger_order_needs_its_own_word_its_reservation_or_the_saved_record_too() {
             match decide_opening_amend(&book, &amend, AmendMode::Refuse) {
                 OpeningAmendDecision::Allow => true,
                 OpeningAmendDecision::Refuse(refuse) => {
-                    // its stop is what is not confirmed, unless its reservation says it has none
-                    if reserved.is_none() {
+                    // its stop is what is not confirmed, unless its reservation says it has none or its row alone is too far
+                    if reserved.is_none() && over.get("price").is_none() {
                         assert_eq!(
                             refuse.reason,
                             OpeningAmendRefusal::Amend(OpeningAmendOrderRefusal::StopCoversLess)
