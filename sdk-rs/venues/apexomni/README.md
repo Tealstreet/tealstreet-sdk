@@ -152,9 +152,15 @@ Rules around them:
   after it, the rest is still replaced and `order.partially_filled` names the size without one.
 - If the order filled completely before its stop or take profit could move, ApeX's own leg has the
   old price or trigger source. Both legs stay, and the edit fails with both prices named.
-- As a safety net, `order.partially_filled` names any filled part that is still held once its legs
-  are proven and that no resting stop covers (no take profit, if the order has no stop). Stops the
-  trader placed count. What else the trader holds without a stop is not told.
+- A leg that fires at once closed its part, so the other kind gets none for it.
+- After the cancel a read that never answers does not end the edit. A separate leg that can't be read
+  again counts as unconfirmed: it is named, covers nothing, and what it covered gets a new leg. Only
+  another read may follow a failed one, so the order is read once more before the next write.
+- Once the cancel was sent, no edit ends without either the stops in place or a message that names
+  what is uncovered (`tell_uncovered`, `tellUncovered`), however it ends: by an answer, a failure, or
+  the engine itself. That is a filled part that is still held and that no resting stop covers (no
+  take profit, if the order has no stop). Stops the trader placed count. What else the trader holds
+  without a stop is not told.
 - A removal without an answer ends the edit as unknown. The next whole list of orders, asked for
   after it, settles the leg, and what stays is told then.
 - The record holds 64 legs. A full one drops a leg whose state is known first; one never confirmed
@@ -170,8 +176,6 @@ Known limits:
   other IDs carry the account's (`apexomni-<order>-<time>-<number>`, unless the size had to be split),
   and `/v3/open-orders` returns it, so TEAL-1292 can recognise them.
 
-- A moved stop whose price was passed already fires at once, and the take profit is then placed with
-  nothing held. It covers later fills of the order, and stays if there are none.
 
 `/v3/open-orders` answers every order at once, untriggered separate legs included (110 of 110 live,
 2026-12-30; `limit` and `page` are ignored). ApeX cancels a separate leg when the position it

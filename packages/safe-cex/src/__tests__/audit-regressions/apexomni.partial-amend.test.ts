@@ -502,11 +502,12 @@ describe('ApeX Omni partial-fill cancellation and replacement', () => {
     fixture.websocket.handleOrderTopic([row(8, 'CANCELED')] as any);
     fixture.finish();
     await expect(pending).resolves.toEqual(['replacement']);
-    // The take profit for 6 still rests and covers the 2 held.
+    // The part a fired stop closed needs no take profit; one for 6 that still rests covers the 2 held.
     expect(fixture.legs.map((leg) => [leg.type, leg.amount])).toEqual([
       ['stop_market', 6],
-      ['take_profit_market', 6],
+      ...(atOnce ? [] : [['take_profit_market', 6]]),
       ['stop_market', 2],
+      ...(atOnce ? [['take_profit_market', 2]] : []),
     ]);
     expect(fixture.warned).not.toHaveBeenCalled();
   });
@@ -546,6 +547,76 @@ describe('ApeX Omni partial-fill cancellation and replacement', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  // What cannot be read or placed after the cancel. `whole`: the last 4 filled during it.
+  const afterCancel = async (lost: string, whole: boolean, held = whole ? 10 : 8, shown = 0) => {
+    vi.useFakeTimers();
+    try {
+      const fixture = fixtureForTest();
+      const { pending } = await fixture.start();
+      const read = fixture.look.getMockImplementation()!;
+      fixture.look.mockImplementation(async (url, config) => {
+        const what = url === '/v3/account' ? 'positions' : config?.params?.id;
+        if (lost === 'every read' || lost === what) throw new Error('network');
+        return read(url, config);
+      });
+      if (whole) ['own-sl', 'own-tp'].forEach((own) => fixture.venue.delete(own));
+      if (lost === 'placement') fixture.lost.add(lost);
+      if (lost === 'declined') fixture.venue.set('decline stop_market', '[10002] refused');
+      if (lost === 'replacement') fixture.place.mockRejectedValue(new Error('network'));
+      fixture.venue.set('positions', [{ symbol: 'BTC-USDT', side: 'LONG', size: `${held}` }]);
+      const { store } = fixture;
+      if (shown) {
+        vi.spyOn(store, 'positions', 'get').mockReturnValue([
+          { symbol: 'BTCUSDT', side: 'long', contracts: shown },
+        ] as any);
+      }
+      fixture.websocket.handleOrderTopic([whole ? row(10, 'FILLED') : row(8, 'CANCELED')] as any);
+      if (lost === 'cancel') fixture.fail('network');
+      else fixture.finish();
+      const outcome = pending.then(
+        () => '',
+        (error: Error) => error.message,
+      );
+      await vi.runAllTimersAsync();
+      const error = await outcome;
+      const texts = [...fixture.warned.mock.calls.map(([text]) => text as string), ...(error ? [error] : [])];
+      return { fixture, error, texts, late: fixture.legs.slice(2).map((leg) => [leg.type, leg.amount]) };
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+
+  it.each([false, true])(
+    'goes on when a stop can’t be read again after the cancel, and it covers nothing (whole: %s)',
+    async (whole) => {
+      const held = whole ? 7 : 5;
+      const { fixture, error, texts, late } = await afterCancel('leg-1', whole, held, held);
+      expect(error).toBe('');
+      expect(texts).toContain(
+        'A separate stop for 6 BTC of your BTCUSDT order was never confirmed and may still be open. Check your open orders.',
+      );
+      expect(texts.some((text) => text.includes('has no stop'))).toBe(false);
+      expect(late[0]).toEqual(['stop_market', held]);
+      expect(fixture.place).toHaveBeenCalledTimes(whole ? 0 : 1);
+    },
+  );
+
+  it.each(
+    [false, true].flatMap((whole) =>
+      ['nothing', 'every read', 'positions', 'leg-3', 'placement', 'declined', 'cancel', 'replacement'].map(
+        (lost) => [lost, whole] as const,
+      ),
+    ),
+  )('leaves no late fill without a stop or a word after the cancel: %s lost, whole %s', async (lost, whole) => {
+    const { error, texts, late } = await afterCancel(lost, whole);
+    const size = whole ? 4 : 2;
+    const unproven = ['every read', 'leg-3', 'placement', 'declined'].includes(lost);
+    const covered = !unproven && late.some(([type, amount]) => type === 'stop_market' && amount === size);
+    const named = texts.some((text) => text.includes(`${size} BTC`) || text.includes(`${size} filled`));
+    expect([covered, named], texts.join(' | ')).toEqual([covered, !covered]);
+    expect(error === '', texts.join(' | ')).toBe(lost === 'nothing' || (whole && lost === 'replacement'));
   });
 
   it('places the rest when a late fill is too small for its own stop', async () => {
