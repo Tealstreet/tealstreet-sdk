@@ -116,7 +116,7 @@ export const createSpikeExecutor = (
   const marketOf = (symbol: string) => exchange.store.marketsBySymbol?.[symbol];
   const rowOf = (id: string) => exchange.store.orders.find((order) => order.id === id);
 
-  /** The orders' proven fill in native units, `sent` itself when within half a lot of it. */
+  /** The orders' proven fill in native units, `sent` itself when within half a lot of it; undefined when unknown. */
   const readFilled = async (symbol: string, ids: readonly string[], sent: number): Promise<number | undefined> => {
     const market = marketOf(symbol);
     if (!market) return undefined;
@@ -126,6 +126,7 @@ export const createSpikeExecutor = (
       if (!fills) return undefined;
       filled += fills.reduce((sum, row) => sum + nativeFillQty(row, market, exchange.name), 0);
     }
+    if (!Number.isFinite(filled)) return undefined;
     return Math.abs(filled - sent) <= nativeAmountRules(market, exchange.name).step / 2 ? sent : filled;
   };
 

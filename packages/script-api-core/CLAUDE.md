@@ -86,7 +86,8 @@ loading it waits. Ask `exchangeProvesFills`: `capabilities.fillHistory` reads `t
 `priceAge.ts` repeats the engine's stall limit, by the window of the rule that fired, for prices read outside it;
 `apps/cli`'s `session.wasm.test.ts` holds the two together.
 Past fills are counted in contracts through `nativeFillQty`: on inverse markets only OKX reports coins, so never
-multiply another exchange's fill by its price.
+multiply another exchange's fill by its price. It answers NaN for an inverse fill without a usable price: treat the
+whole count as unknown.
 
 **Enforced risk mode's policy is here** (TEAL-452,
 `docs/plans/ENFORCED_RISK_MODE_v1.md` in tealstreet-next):
