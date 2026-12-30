@@ -241,6 +241,13 @@ describe('context a report needs', () => {
     trace.mockRestore();
   });
 
+  it.each(['=:', ',1:2', ';a:', '(a:', ',a:b@', 'a:b@a.'])('stays fast on long text without spaces: %s', (part) => {
+    const text = part.repeat(Math.ceil(65_536 / part.length));
+    const start = performance.now();
+    diagnosticText(text);
+    expect(performance.now() - start).toBeLessThan(3_000);
+  });
+
   it('stays fast on long text', () => {
     const start = performance.now();
     for (const part of ['order 1,', 'at a ', 'a.', 'orders ', 'passphrase ', 'secret ', 'a:', 'a:b@', '[', '0x1 and ']) diagnosticText(part.repeat(8_000));

@@ -7,6 +7,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { nativeTransport } from '@tealstreet/safe-cex-wasm/host';
 import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
+import { shownReason } from '../../utils/shownReason';
+import { consumerFrame } from '../cutover/consumerFrame';
 import { engineCapabilities } from '../fixtures/engineCapabilities';
 
 const TIMED_OUT = 'The exchange did not finish loading in time, so the key was not checked. Please try again.';
@@ -154,6 +156,16 @@ it('cuts a body of several KB to a short reason, after the scrubber', async () =
 });
 
 it.each([
+  [`read refused: ${'busy, '.repeat(500_000)}`, /^read refused: busy, .*…$/],
+  [`read refused: {"rows":[${'{"a":1},'.repeat(500_000)}`, /^read refused:$/],
+  [`{"rows":[${'{"a":1},'.repeat(500_000)}`, /^HTTP request failed$/],
+])('scrubs only the start of a huge body, and keeps its first words', (body, expected) => {
+  const start = performance.now();
+  expect(shownReason(body)).toMatch(expected);
+  expect(performance.now() - start).toBeLessThan(3_000);
+});
+
+it.each([
   ['response did not contain the expected list: ', '<title>403 Forbidden</title>', 'HTTP 403'],
   ['Bybit read failed (HTTP 503): ', '<title>Unavailable</title>', 'HTTP 503'],
   ['', '<title>Just a moment...</title>', 'HTTP request failed'],
@@ -180,12 +192,13 @@ it('never names a problem that is already over', async () => {
   expect((await first).error).toBe(TIMED_OUT);
 });
 
-it('forgets the reason once a read succeeds, and keeps one given after it', async () => {
+it('forgets the reason once a section loads, not on an HTTP 200 that may carry an error', async () => {
   vi.useRealTimers();
   let request!: (packet: object) => Promise<{ body: unknown }>;
   const exchange = account('derive');
   const inner = exchange as unknown as {
     receiveEvent: (event: unknown) => void;
+    applyEngineFrame: (frame: ArrayBuffer, recover: boolean) => void;
     lastLoadFailure?: string;
     host: { transport: { request: typeof request } };
     ensureHost: () => Promise<void>;
@@ -206,6 +219,9 @@ it('forgets the reason once a read succeeds, and keeps one given after it', asyn
   inner.receiveEvent({ code: 'request.failed', level: 'warn', message: 'busy' });
   expect(inner.lastLoadFailure).toBe('busy');
   await request({ method: 'POST', url: 'https://api.derive.xyz/v3/public/get_tickers', headers: {}, body: '{}' });
+  expect(inner.lastLoadFailure).toBe('busy');
+  const loaded = { markets: true, tickers: false, balance: false, orders: false, positions: false };
+  inner.applyEngineFrame(consumerFrame({ loaded }), false);
   expect(inner.lastLoadFailure).toBeUndefined();
   inner.receiveEvent({ code: 'request.failed', level: 'warn', message: 'refused' });
   expect(inner.lastLoadFailure).toBe('refused');

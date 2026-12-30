@@ -35,7 +35,8 @@ A passphrase or password named in prose loses the quoted value after it, or a ne
 holds a digit or an inner symbol; plain words (`Passphrase error`) stay. The word after `api key`, `api secret`, `api token`, `secret`,
 `secret key` or `bearer` goes the same way, also when it mixes case (`abcDEF`) or runs to 16 letters; a shorter
 one-case word cannot be told from prose and stays, except after `bearer`. `user:pass@host` without a scheme
-loses everything before the `@`. A `bg_` name of 16 or
+loses everything before the `@`, for a name of at most 64
+characters and a password of at most 256. A `bg_` name of 16 or
 more characters after the prefix is redacted.
 
 Absolute and scheme-relative URL userinfo and credential query values are

@@ -2555,10 +2555,7 @@ export class RustEngineExchange extends BaseExchange {
       withReadProgress(
         routedTransport,
         () => !this.startupLoaded,
-        () => {
-          this.lastNewReadAt = performance.now();
-          this.forgetLoadFailures();
-        },
+        () => (this.lastNewReadAt = performance.now()),
       ),
       this.name,
       (event, message) => this.emitter.emit(event, message),
@@ -3590,6 +3587,8 @@ export class RustEngineExchange extends BaseExchange {
     let receivedLoaded = this.nativeLoaded;
     try {
       receivedLoaded = frame.status()?.loaded ?? receivedLoaded;
+      // A loaded section proves a real result; an HTTP 200 may only carry the venue's error.
+      if (receivedLoaded & ~this.nativeLoaded) this.forgetLoadFailures();
       this.nativeLoaded = receivedLoaded;
     } catch (error) {
       needsSnapshot = true;

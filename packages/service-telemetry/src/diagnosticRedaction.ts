@@ -97,9 +97,10 @@ const namedCredential =
 const isValueShaped = (word: string): boolean =>
   /^["']|\d|[a-z][A-Z]|[!@#$%^&*~+=?]\S|[A-Za-z]{16}/.test(word);
 
-// `user:pass@host` without a scheme, which the URL pass cannot see.
+// `user:pass@host` without a scheme, which the URL pass cannot see. Every length is bounded: a match
+// may start after any delimiter, so an open run would rescan long text from each one.
 const bareUserinfo =
-  /(?<![^\s"'<>()[\]{},;=])[^\s"'<>()[\]{},;=:@/]*:(?!\/\/)[^\s"'<>@]+@(?=(?:(?:[a-z\d-]+\.)+[a-z]{2,}|(?:\d{1,3}\.){3}\d{1,3}|\[[\da-f:]+\]|localhost|[a-z][\w-]*:\d{1,5})(?![\w-]))/gi;
+  /(?<![^\s"'<>()[\]{},;=])[^\s"'<>()[\]{},;=:@/]{0,64}:(?!\/\/)[^\s"'<>@]{1,256}@(?=(?:(?:[a-z\d-]{1,63}\.){1,8}[a-z]{2,63}|(?:\d{1,3}\.){3}\d{1,3}|\[[\da-f:]{2,45}\]|localhost|[a-z][\w-]{0,62}:\d{1,5})(?![\w-]))/gi;
 
 // Value roles catch compact/unknown field names. UUIDs, short IDs and numeric
 // prices remain context; long proof-shaped runs are never useful log payloads.
