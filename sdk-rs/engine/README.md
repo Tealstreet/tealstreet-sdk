@@ -99,6 +99,14 @@ cargo test -p safe-cex-engine --features test-support
 Workspace CI enables the feature through the venue crates' dev-dependencies,
 so CI runs them.
 
+# Two cancels of one order
+
+An order lock refuses a second cancel of an order as "already in flight". A venue whose
+`share_cancel` answers `true` lets it wait instead, when both name exactly the same orders. It
+then ends with the first one's answer (`OrderLocks::follow`): this part's own in a split cancel,
+and the proof of an order found gone once that is read. Only Hyperliquid does so, for a trader's
+cancel of what a grid already cancels. Cancel-all is not covered.
+
 # Minimum order size
 
 Every `PlaceOrders`, `AmendOrder` and `AmendOrderWithSymbol` command crosses

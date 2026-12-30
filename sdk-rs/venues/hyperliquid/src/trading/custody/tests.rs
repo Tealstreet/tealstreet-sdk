@@ -63,6 +63,8 @@ impl Venue for RetirementProbe {
             fills: None,
             batch: None,
             grid: false,
+            asked_at: cx.now,
+            shared_cancel: false,
             result: None,
         };
         if self.0.trading.active.is_none() {

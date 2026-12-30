@@ -1,7 +1,7 @@
 //! The trader's own actions go ahead of a grid's waiting writes (`trading/trader_first.rs`).
 mod support;
 
-use safe_cex_engine::client_order_id::GRID_MARKER;
+use safe_cex_engine::client_order_id::{GRID_MARKER, first_stop_id};
 use safe_cex_engine::model::CancelOrderRef;
 use safe_cex_engine::{
     Action, Command, Engine, Event, HttpRequest, Notice, Response, SocketId, TimerId, VenueError,
@@ -25,6 +25,8 @@ struct Run {
     now: f64,
     answers: f64,
     lost: Option<usize>,
+    /// This write's one row is refused.
+    refuse: Option<usize>,
     timers: Vec<(TimerId, f64)>,
     writes: Vec<(f64, HttpRequest)>,
     answered: Vec<bool>,
@@ -38,6 +40,7 @@ impl Run {
             now: 2000.,
             answers,
             lost: None,
+            refuse: None,
             timers: vec![],
             writes: vec![],
             answered: vec![],
@@ -113,6 +116,11 @@ impl Run {
                 .map(|row| json!({"resting":{"oid":1000 * (write + 1) + row}}))
                 .collect()
         };
+        let statuses = if self.refuse == Some(write) {
+            vec![json!({"error":"Order was never placed, already canceled, or filled. asset=0"})]
+        } else {
+            statuses
+        };
         let body = json!({"status":"ok","response":{"type":kind,"data":{"statuses":statuses}}});
         let response = Response {
             status: 200,
@@ -140,7 +148,10 @@ impl Run {
     }
     /// The grid's own stops, one command each.
     fn grid_stops(&mut self, coin: &str, count: u32) {
-        for n in 0..count {
+        self.grid_stops_from(coin, 0, count);
+    }
+    fn grid_stops_from(&mut self, coin: &str, first: u32, count: u32) {
+        for n in first..first + count {
             let mut order = stop(coin, 0.2);
             order["clientOrderId"] = json!(grid_id(n));
             self.place(100 + n, order);
@@ -157,6 +168,12 @@ impl Run {
         (0..self.writes.len())
             .find(|write| self.action(*write).to_string().contains(mark))
             .unwrap_or_else(|| panic!("{mark} never left"))
+    }
+    /// Runs on until a write with this mark has left.
+    fn until(&mut self, mark: &str) {
+        while !(0..self.writes.len()).any(|write| self.action(write).to_string().contains(mark)) {
+            self.later(10.);
+        }
     }
     fn all_done(&self) {
         assert!(self.results.iter().all(|(_, result)| result.is_ok()));
@@ -302,4 +319,127 @@ fn a_grid_leaves_the_last_free_place_to_the_trader() {
         3,
         "a cancel waits for the writes under way in its coin"
     );
+}
+
+/// The trader cancels an order whose cancel by the grid still waits or is under way: one write,
+/// next to leave, whose answer is for both.
+#[test]
+fn a_cancel_the_grid_already_sends_answers_the_trader_too() {
+    for (asked, writes) in [(0_f64, 1), (50., 1), (2100., 0)] {
+        let mut run = Run::new(100.);
+        run.grid_stops("ETH", 1);
+        run.grid_stops_from("BTC", 10, 3);
+        run.send(cancel(200, "505", true));
+        run.later(asked.min(50.));
+        if asked > 50. {
+            // Under way already, and not answered yet.
+            run.until("505");
+        }
+        let before = run.writes.len();
+        run.send(cancel(TRADER, "505", false));
+        run.send(cancel(2, "505", false));
+        run.later(20_000.);
+        let named: Vec<_> = (0..run.writes.len())
+            .filter(|write| run.action(*write).to_string().contains("505"))
+            .collect();
+        assert_eq!(named.len(), 1, "asked after {asked} ms");
+        assert_eq!(named[0] + 1 - before, writes, "asked after {asked} ms");
+        for command in [TRADER, 2, 200] {
+            let own: Vec<_> = (run.results.iter())
+                .filter(|own| own.0 == command)
+                .collect();
+            assert_eq!(own.len(), 1, "{command}");
+            assert_eq!(own[0].1.as_deref().ok(), Some("[]"), "{command}");
+        }
+        run.all_done();
+    }
+}
+
+/// The same for one order of several: the others get their own cancel.
+#[test]
+fn a_cancel_of_several_shares_only_the_running_one() {
+    let mut run = Run::new(100.);
+    run.send(cancel(200, "505", true));
+    run.send(Command::CancelOrders {
+        command: TRADER,
+        ids: vec!["505".into(), "9".into()],
+    });
+    run.later(20_000.);
+    assert_eq!(run.writes.len(), 2);
+    assert_eq!([run.trader("505"), run.trader("\"o\":9}")], [0, 1]);
+    assert_eq!(run.results.len(), 2);
+    run.all_done();
+}
+
+/// A refusal is for both as well, and the same order can be cancelled again after it.
+#[test]
+fn a_refused_cancel_is_refused_for_the_trader_too() {
+    let mut run = Run::new(100.);
+    run.send(cancel(200, "505", true));
+    run.send(cancel(TRADER, "505", false));
+    run.refuse = Some(0);
+    run.later(20_000.);
+    let error = |run: &Run, command: u32| {
+        let own = run.results.iter().find(|own| own.0 == command);
+        own.unwrap().1.as_ref().unwrap_err().clone()
+    };
+    assert_eq!(error(&run, TRADER).message, error(&run, 200).message);
+    assert_eq!(error(&run, TRADER).outcome, error(&run, 200).outcome);
+    // Neither still holds the order, so a new cancel is not turned away.
+    run.send(cancel(3, "505", false));
+    run.later(20_000.);
+    assert!(!error(&run, 3).message.contains("in flight"));
+}
+
+/// Only what the grid cancels is shared: the trader's own second cancel is refused as before.
+#[test]
+fn the_traders_own_second_cancel_is_still_refused() {
+    let mut run = Run::new(100.);
+    run.send(cancel(TRADER, "9", false));
+    run.send(cancel(2, "9", false));
+    run.later(1_000.);
+    let second = run.results.iter().find(|own| own.0 == 2).unwrap();
+    assert!(second.1.as_ref().unwrap_err().message.contains("in flight"));
+}
+
+/// A script sends more than Hyperliquid's writes allow, for 20 s, in the grid's coin or another.
+#[test]
+fn a_script_holds_up_a_first_stop_for_a_second_at_most() {
+    for coin in ["BTC", "ETH"] {
+        for answers in [100., 250.] {
+            let mut run = Run::new(answers);
+            let mut asked = vec![];
+            for tick in 0..100 {
+                run.place(
+                    1_000 + tick,
+                    json!({"symbol":format!("{coin}-PERP"),"type":"limit","side":"buy",
+                        "amount":1,"price":90,"timeInForce":if tick % 2 == 0 { "GoodTillCancel" } else { "PostOnly" }}),
+                );
+                if tick % 25 == 5 {
+                    let id = first_stop_id(&grid_id(tick));
+                    let mut order = stop("BTC", 0.2);
+                    order["clientOrderId"] = json!(id);
+                    run.place(100 + tick, order);
+                    asked.push((run.now, id));
+                    // A stop that replaces another one, or a cancel, has no such limit.
+                    run.send(cancel(200 + tick, &format!("{}", 500 + tick / 25), true));
+                }
+                run.later(200.);
+            }
+            let ended = run.now;
+            let trader =
+                |run: &Run, write: usize| !run.action(write).to_string().contains("74736764");
+            for (at, id) in &asked {
+                let write = run.trader(id);
+                let waited = run.writes[write].0 - at;
+                let case = format!("{coin}, answers {answers} ms: {waited}");
+                assert!(waited <= 1_000. + 2. * GAP + answers, "{case}");
+                assert!(trader(&run, write + 1), "the trader is next: {case}");
+            }
+            // Everything else of the grid's still waits for the script to stop.
+            assert!((0..run.writes.len()).all(|write| {
+                run.writes[write].0 >= ended || run.action(write)["type"] != "cancel"
+            }));
+        }
+    }
 }

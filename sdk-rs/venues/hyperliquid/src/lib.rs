@@ -1527,6 +1527,15 @@ impl Venue for Hyperliquid {
         true
     }
 
+    fn share_cancel(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        running: CommandId,
+        asked: &Command,
+    ) -> bool {
+        Hyperliquid::share_cancel(self, cx, running, asked)
+    }
+
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, symbols: Option<&[String]>) {
         self.reconcile_order_scopes(cx, symbols);
         self.reconcile_settings(cx);

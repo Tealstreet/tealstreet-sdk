@@ -99,6 +99,7 @@ impl Hyperliquid {
     }
     pub(super) fn enqueue_trade(&mut self, cx: &mut Cx<'_, Pending>, mut job: Job) {
         self.trading.last_write = cx.now;
+        self.trading.looked_at = cx.now;
         if self.trading.queue.len() >= 256 {
             cx.refuse_command(
                 Operation::Mutation,

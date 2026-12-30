@@ -119,6 +119,10 @@ pub struct Trading {
     sent_at: f64,
     /// When the queue is looked at again, and the time that is due.
     beside_timer: Option<(TimerId, f64)>,
+    /// The time at the last look at the queue, for where a job ends without one.
+    looked_at: f64,
+    /// A grid's stop went ahead of the trader's waiting actions, and none of those left since.
+    stop_had_turn: bool,
     /// A sent leverage or margin change waiting for its answer.
     setting: Option<setting_slot::SentSetting>,
     /// The market of a change that ended unconfirmed, until the orders held for it are refused.
@@ -221,6 +225,10 @@ struct Job {
     batch: Option<custody::Batch>,
     /// A grid's own write: the trader's own go first (`trading/trader_first.rs`).
     grid: bool,
+    /// When it was asked for.
+    asked_at: f64,
+    /// A grid's cancel that the trader asked for as well, so its answer is for both.
+    shared_cancel: bool,
     /// The command's success answer when it is not the placed order IDs. Only the
     /// background referral write sets it, and its failure reports no Unknown outcome.
     result: Option<&'static str>,
@@ -1020,6 +1028,8 @@ impl Hyperliquid {
                 fills,
                 batch: None,
                 grid,
+                asked_at: cx.now,
+                shared_cancel: false,
                 result: None,
             },
         );
@@ -1503,12 +1513,15 @@ impl Hyperliquid {
     }
     fn take_next_trade(&mut self) -> Option<Job> {
         let index = self.next_in_queue()?;
-        self.trading.queue.remove(index)
+        self.take_queued(index)
     }
     fn next_in_queue(&self) -> Option<usize> {
         let queue = &self.trading.queue;
         let closes = |order: &PlaceOrderOpts| self.sent_reduce_only(order);
         let waiting = self.held_jobs();
+        if let Some(index) = (0..queue.len()).find(|index| self.stop_is_due(&waiting, *index)) {
+            return Some(index);
+        }
         queue
             .iter()
             .enumerate()
