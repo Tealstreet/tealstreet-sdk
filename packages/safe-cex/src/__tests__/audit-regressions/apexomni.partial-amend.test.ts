@@ -19,8 +19,8 @@ const row = (filled = 6, status = 'OPEN', updatedAt = NOW) => ({
   size: '10',
   price: '60000',
   cumSuccessFillSize: `${filled}`,
-  openSlParam: { triggerPrice: '50000', triggerPriceType: 'INDEX' },
-  openTpParams: { triggerPrice: '65000', triggerPriceType: 'MARKET' },
+  openSlParam: { clientOrderId: 'own-sl', triggerPrice: '50000', triggerPriceType: 'INDEX' },
+  openTpParams: { clientOrderId: 'own-tp', triggerPrice: '65000', triggerPriceType: 'MARKET' },
   updatedAt,
 });
 
@@ -53,25 +53,43 @@ const fixtureForTest = () => {
   const websocket = exchange.privateWebsocket;
   vi.spyOn(websocket, 'throttleFetchOrders').mockImplementation(() => undefined);
   websocket.handleOrderTopic([row()] as any, true);
-  // Separate legs of a filled part are placed as market triggers; the replacement is not.
+  // What ApeX holds: separate legs go through `placeOrder`'s second argument, the replacement not.
   const legs: any[] = [];
+  const venue = new Map<string, any>();
+  const lost = new Set<string>();
+  for (const id of ['own-sl', 'own-tp']) venue.set(id, { id, status: 'UNTRIGGERED', size: '10' });
   const place = vi.fn(async (_order: any) => ['replacement']);
-  vi.spyOn(exchange, 'placeOrder').mockImplementation(async (order: any, marketTrigger?: boolean) => {
-    if (!marketTrigger) return place(order);
-    legs.push({ ...order, cancelled: post.mock.calls.length > 0 });
-    return [`leg-${legs.length}`];
+  vi.spyOn(exchange, 'placeOrder').mockImplementation(async (order: any, separate?: any) => {
+    if (!separate) return place(order);
+    const id = `leg-${legs.length + 1}`;
+    separate(`client-${id}`, order.amount);
+    legs.push({ ...order, id, cancelled: post.mock.calls.length > 0 });
+    const declined = venue.get(`decline ${order.type}`);
+    if (declined) throw new Error(declined);
+    const leg = { id, clientOrderId: `client-${id}`, status: 'UNTRIGGERED', size: `${order.amount}` };
+    if (!lost.has('never arrives')) venue.set(id, leg).set(`client-${id}`, leg);
+    if (lost.size > 0) throw new Error('network');
+    return [id];
   });
-  const look = vi.fn(async (_url: string, config: any) => ({
-    data: { data: { id: config.params.id, status: 'UNTRIGGERED' } },
-  }));
+  const look = vi.fn(async (url: string, config: any): Promise<any> => {
+    if (url === '/v3/open-orders') return { data: { data: [...venue.values()].filter((leg) => leg.clientOrderId) } };
+    return { data: { data: venue.get(config.params.id) ?? { id: '', status: '' } } };
+  });
   exchange.xhr = { get: look } as any;
   let finish!: () => void;
-  let fail!: () => void;
+  let fail!: (message?: string) => void;
+  const removed: string[] = [];
   const post = vi.fn(
-    () =>
+    (_url: string, body: any) =>
       new Promise((resolve, reject) => {
+        if (venue.has(body.id)) {
+          removed.push(body.id);
+          venue.get(body.id).status = 'CANCELED';
+          resolve({ data: { data: null } });
+          return;
+        }
         finish = () => resolve({ data: { data: null } });
-        fail = () => reject(new Error('cancel failed'));
+        fail = (message = 'cancel failed') => reject(new Error(message));
       }),
   );
   exchange.unlimitedXHR = { post } as any;
@@ -109,8 +127,23 @@ const fixtureForTest = () => {
     start,
     fill,
     finish: () => finish(),
-    fail: () => fail(),
+    fail: (message?: string) => fail(message),
+    venue,
+    lost,
+    removed,
   };
+};
+
+type Fixture = ReturnType<typeof fixtureForTest>;
+const edit = (fixture: Fixture) =>
+  fixture.exchange.updateOrder({
+    order: fixture.store.orders.find((stored) => stored.id === 'parent')!,
+    update: { price: 59000 },
+  });
+/** Time passes, and the stream has sent the order's row again. */
+const holdPosition = (fixture: Fixture, later: number) => {
+  vi.mocked(virtualClock.getCurrentTimeMs).mockReturnValue(NOW + later);
+  fixture.websocket.handleOrderTopic([row(6, 'OPEN', NOW + later)] as any);
 };
 
 describe('ApeX Omni partial-fill cancellation and replacement', () => {
@@ -250,8 +283,7 @@ describe('ApeX Omni partial-fill cancellation and replacement', () => {
     try {
       const fixture = fixtureForTest();
       fixture.look.mockImplementation(async (_url, config) => ({ data: { data: { id: config.params.id, status } } }));
-      const order = fixture.store.orders.find((stored) => stored.id === 'parent')!;
-      const failed = expect(fixture.exchange.updateOrder({ order, update: { price: 59000 } })).rejects.toThrow(text);
+      const failed = expect(edit(fixture)).rejects.toThrow(text);
       await vi.runAllTimersAsync();
       await failed;
       expect(fixture.post).not.toHaveBeenCalled();
@@ -261,6 +293,128 @@ describe('ApeX Omni partial-fill cancellation and replacement', () => {
     }
   });
 
+  it.each([
+    ['found', 1],
+    ['never arrives', 2],
+  ])('finds out what an earlier edit left before placing again: %s', async (left, stops) => {
+    const fixture = fixtureForTest();
+    fixture.lost.add(left);
+    await expect(edit(fixture)).rejects.toThrow(/wasn’t confirmed and may still be open/);
+    if (left === 'never arrives') await expect(edit(fixture)).rejects.toThrow(/may still be open/);
+    expect(fixture.legs).toHaveLength(1);
+    fixture.lost.clear();
+    holdPosition(fixture, 9000);
+    const { pending } = await fixture.start();
+    fixture.finish();
+    await pending;
+    expect(fixture.legs.filter((leg) => leg.type === 'stop_market')).toHaveLength(stops);
+    expect(fixture.legs.filter((leg) => leg.type === 'take_profit_market')).toHaveLength(1);
+  });
+
+  it('removes a separate stop at the old price once the new one is proven', async () => {
+    const fixture = fixtureForTest();
+    fixture.venue.set('decline take_profit_market', '[10002] refused');
+    await expect(edit(fixture)).rejects.toThrow(
+      /declined a separate take profit .*\. A separate stop for the 6 BTC already filled was placed and stays\.$/,
+    );
+    fixture.venue.delete('decline take_profit_market');
+    const order = fixture.store.orders.find((stored) => stored.id === 'parent__stop_loss')!;
+    const pending = fixture.exchange.updateOrder({ order, update: { price: 51000 } });
+    await vi.waitFor(() => expect(fixture.post).toHaveBeenCalledTimes(2));
+    expect(fixture.removed).toEqual(['leg-1']);
+    expect(fixture.legs.map((leg) => leg.price)).toEqual([50000, 65000, 51000, 65000]);
+    fixture.finish();
+    await pending;
+  });
+
+  it.each([false, true])('keeps only the order’s own legs after a whole fill (cancel refused: %s)', async (refused) => {
+    const fixture = fixtureForTest();
+    const { pending } = await fixture.start();
+    if (refused) {
+      fixture.venue.set('parent', { id: 'parent', status: 'FILLED', size: '10' });
+      fixture.fail('[10002] refused');
+    } else {
+      fixture.websocket.handleOrderTopic([row(10, 'FILLED')] as any);
+      fixture.finish();
+    }
+    await expect(pending).resolves.toEqual([]);
+    expect(fixture.removed).toEqual(['leg-1', 'leg-2']);
+    expect(fixture.place).not.toHaveBeenCalled();
+  });
+
+  it('covers a whole fill with separate legs when the order’s own are not proven', async () => {
+    vi.useFakeTimers();
+    try {
+      const fixture = fixtureForTest();
+      const log = vi.spyOn(fixture.exchange, 'log').mockImplementation(() => undefined);
+      fixture.venue.delete('own-sl');
+      fixture.venue.delete('own-tp');
+      const { pending } = await fixture.start();
+      fixture.websocket.handleOrderTopic([row(10, 'FILLED')] as any);
+      fixture.finish();
+      await vi.runAllTimersAsync();
+      await expect(pending).resolves.toEqual([]);
+      expect(fixture.removed).toEqual([]);
+      expect(fixture.legs.map((leg) => [leg.type, leg.amount])).toEqual([
+        ['stop_market', 6],
+        ['take_profit_market', 6],
+        ['stop_market', 4],
+        ['take_profit_market', 4],
+      ]);
+      expect(log.mock.calls.map(([text]) => text)).toEqual([
+        expect.stringContaining('A separate stop at 50000 for 10 BTC is still open'),
+        expect.stringContaining('A separate take profit at 65000 for 10 BTC is still open'),
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('tells what stays when the cancel is refused and the order still stands', async () => {
+    const fixture = fixtureForTest();
+    const { pending } = await fixture.start();
+    fixture.venue.set('parent', { id: 'parent', status: 'OPEN', size: '10' });
+    const failed = expect(pending).rejects.toThrow(
+      'Your BTCUSDT order was not changed. A separate stop and take profit for the 6 BTC already filled was placed and stays. ([10002] refused)',
+    );
+    fixture.fail('[10002] refused');
+    await failed;
+    // It fills later: only a command may cancel, so the user is told, once.
+    const log = vi.spyOn(fixture.exchange, 'log').mockImplementation(() => undefined);
+    (fixture.websocket as any).terminalOrderIds.delete('parent');
+    fixture.exchange.recentlyCancelledOrders.clear();
+    fixture.websocket.handleOrderTopic([row(10, 'FILLED')] as any);
+    expect(log.mock.calls.map(([text]) => text)).toEqual([
+      expect.stringContaining('A separate stop at 50000 for 6 BTC is still open'),
+      expect.stringContaining('A separate take profit at 65000 for 6 BTC is still open'),
+    ]);
+  });
+
+  it('refuses the edit when the filled part is too small or no position is showing', async () => {
+    const fixture = fixtureForTest();
+    fixture.websocket.handleOrderTopic([{ ...row(6), cumSuccessFillSize: '0.0005' }] as any);
+    await expect(edit(fixture)).rejects.toThrow('the 0.0005 BTC already filled is too small for its own stop.');
+    fixture.websocket.handleOrderTopic([row(6)] as any);
+    vi.mocked(virtualClock.getCurrentTimeMs).mockReturnValue(NOW + 6000);
+    await expect(edit(fixture)).rejects.toThrow('no position is showing for the 6 BTC already filled');
+    expect(fixture.legs).toHaveLength(0);
+    expect(fixture.post).not.toHaveBeenCalled();
+  });
+
+  it('places the rest when a late fill is too small for its own stop', async () => {
+    const fixture = fixtureForTest();
+    const log = vi.spyOn(fixture.exchange, 'log').mockImplementation(() => undefined);
+    const { pending } = await fixture.start();
+    fixture.websocket.handleOrderTopic([{ ...row(6, 'CANCELED'), cumSuccessFillSize: '6.0005' }] as any);
+    fixture.finish();
+    await expect(pending).resolves.toEqual(['replacement']);
+    expect(fixture.legs).toHaveLength(2);
+    expect(log).toHaveBeenCalledWith(
+      expect.stringContaining('0.0005 BTC of your BTCUSDT order filled'),
+      expect.anything(),
+    );
+  });
+
   it('gives a fill during the cancel its own legs before the replacement', async () => {
     const fixture = fixtureForTest();
     const { pending } = await fixture.start();
@@ -268,6 +422,25 @@ describe('ApeX Omni partial-fill cancellation and replacement', () => {
     fixture.finish();
     await pending;
     expect(fixture.legs.slice(2).map((leg) => leg.amount)).toEqual([2, 2]);
+  });
+
+  it('keeps a stop that is being cancelled until it is gone, and after an unreadable first frame', () => {
+    const fixture = fixtureForTest();
+    const leg = {
+      ...row(0, 'UNTRIGGERED'),
+      id: 'leg',
+      type: 'STOP_MARKET',
+      triggerPrice: '50000',
+      isPositionTpsl: true,
+    };
+    const held = () => fixture.exchange.positionLegs.has('leg');
+    fixture.websocket.handleOrderTopic([leg] as any);
+    fixture.websocket.handleOrderTopic([{ ...leg, status: 'CANCELING' }] as any);
+    expect(held()).toBe(true);
+    fixture.websocket.handleOrderTopic([{ ...row(), type: 'unknown', id: 'other' }] as any, true);
+    expect(held()).toBe(true);
+    fixture.websocket.handleOrderTopic([row()] as any, true);
+    expect(held()).toBe(false);
   });
 
   it('keeps the stop of a filled order listed', async () => {

@@ -55,6 +55,7 @@ import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, replacing } from '../stopEntryLegs';
 import { createAPI } from './apexomni.api';
+import { provenRefusal, SeparateLegs } from './apexomni.separateLegs';
 import {
   BROKER_ID,
   ENDPOINTS,
@@ -1399,7 +1400,7 @@ export class ApexOmniExchange extends BaseExchange {
     return orderIds.flat();
   };
 
-  placeOrder = async (opts: PlaceOrderOpts, marketTrigger = false) => {
+  placeOrder = async (opts: PlaceOrderOpts, separate?: (clientOrderId: string, size: number) => void) => {
     // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
     if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     // Resolved before SDK init and signing: the ID is hashed into the signed nonce.
@@ -1487,7 +1488,7 @@ export class ApexOmniExchange extends BaseExchange {
       executionPrice = `${pPrice}`;
     }
 
-    const mappedOrderType = marketTrigger
+    const mappedOrderType = separate
       ? type === OrderType.StopLoss
         ? 'STOP_MARKET'
         : 'TAKE_PROFIT_MARKET'
@@ -1706,6 +1707,7 @@ export class ApexOmniExchange extends BaseExchange {
         },
       });
 
+      separate?.(clientOrderId, Number(p.size));
       const { data } = await this.unlimitedXHR.post(ENDPOINTS.CREATE_ORDER, stringifiedParams, {
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
@@ -1738,109 +1740,21 @@ export class ApexOmniExchange extends BaseExchange {
 
   /** Live stops and take profits marked `isPositionTpsl`, kept from the stream. */
   positionLegs = new Set<string>();
-  /** Separate legs proven resting, so an edit tried again does not place a second one. */
-  private separateLegs: Array<{ entry: string; id: string; type: OrderType; trigger: number; amount: number }> = [];
-  private streamedAt = new Map<string, number>();
+  /** When the stream last sent an order's row. */
+  streamedAt = new Map<string, number>();
+  /** The client ids a live entry's own legs carry once ApeX makes orders of them. */
+  private legClients = new Map<string, { [OrderType.StopLoss]?: string; [OrderType.TakeProfit]?: string }>();
+  separateLegs = new SeparateLegs(this);
 
-  /** The words both engines use when the separate leg of a filled part fails. */
-  private separateLegError = (order: PlaceOrderOpts, type: OrderType, part: number, late: boolean, reason?: string) => {
-    const what = type === OrderType.StopLoss ? 'stop' : 'take profit';
-    const size = `${part} ${this.store.marketsBySymbol[order.symbol]!.base}`;
-    const ended = `Your ${order.symbol} order was cancelled and not replaced: ${size} filled in the meantime and`;
-    const kept = `Your ${order.symbol} order was not changed`;
-    if (reason !== undefined) {
-      return new Error(
-        late
-          ? `${ended} has no ${what}, because ApeX declined it (${reason}). Place a ${what} for ${size}.`
-          : `${kept}: ApeX declined a separate ${what} for the ${size} already filled (${reason})`,
-      );
+  private noteLegClients = (row: Record<string, any>) => {
+    const id = String(row.id);
+    if (['FILLED', 'EXPIRED', 'CANCELED'].includes(row.status)) {
+      this.legClients.delete(id);
+      return;
     }
-    return new Error(
-      late
-        ? `${ended} its ${what} wasn’t confirmed. It may still be open. Check your open orders.`
-        : `${kept}. A separate ${what} for the ${size} already filled wasn’t confirmed and may still be open. Check your open orders.`,
-    );
-  };
-
-  /** ApeX answers `PENDING`: read the leg until it rests. A failed read is retried once. */
-  private proveSeparateLeg = async (id: string) => {
-    let retried = false;
-    for (let look = 0; look <= 30; look++) {
-      if (look > 0) await sleep(100);
-      try {
-        const { data } = await this.xhr.get(ENDPOINTS.CREATE_ORDER, { params: { id } });
-        const row = data?.data;
-        if (row?.id !== id) throw new Error('unreadable');
-        if (['UNTRIGGERED', 'OPEN', 'FILLED'].includes(row.status)) return undefined;
-        if (['CANCELED', 'EXPIRED'].includes(row.status)) {
-          return {
-            declined:
-              row.cancelReason && row.cancelReason !== 'UNKNOWN_ORDER_CANCEL_REASON'
-                ? row.cancelReason
-                : 'no reason given',
-          };
-        }
-      } catch {
-        if (retried) return {};
-        retried = true;
-      }
-    }
-    return {};
-  };
-
-  /** Editing an order keeps the stop for the part that already filled: legs of that part's own. */
-  private placeSeparateLegs = async (entry: string, order: PlaceOrderOpts, part: number, late: boolean) => {
-    const market = this.store.marketsBySymbol[order.symbol]!;
-    for (const [type, price] of [
-      [OrderType.StopLoss, order.stopLoss],
-      [OrderType.TakeProfit, order.takeProfit],
-    ] as const) {
-      if (!price) continue;
-      const trigger = adjust(price, market.precision.price);
-      const standing = late
-        ? 0
-        : this.separateLegs
-            .filter(
-              (leg) =>
-                leg.entry === entry &&
-                leg.type === type &&
-                leg.trigger === trigger &&
-                this.store.orders.some((row) => row.id === leg.id && row.status === OrderStatus.Open),
-            )
-            .reduce((sum, leg) => sum + leg.amount, 0);
-      const amount = adjust(subtract(part, standing), market.precision.amount);
-      if (amount <= 0) continue;
-      let ids: string[];
-      try {
-        ids = await this.placeOrder(
-          {
-            symbol: order.symbol,
-            type,
-            side: order.side === OrderSide.Buy ? OrderSide.Sell : OrderSide.Buy,
-            amount,
-            price: trigger,
-            triggerPrice: trigger,
-            reduceOnly: true,
-            timeInForce: OrderTimeInForce.ImmediateOrCancel,
-            slTriggerType: order.slTriggerType,
-            tpTriggerType: order.tpTriggerType,
-          },
-          true,
-        );
-      } catch (error: any) {
-        // Only the codes the Rust engine lists prove a refusal.
-        const reason = /^\[(401|10002|20016)\] /.test(error?.message) ? error.message : undefined;
-        throw this.separateLegError(order, type, amount, late, reason);
-      }
-      for (const id of ids) {
-        const failed = await this.proveSeparateLeg(id);
-        if (failed) throw this.separateLegError(order, type, amount, late, failed.declined);
-        this.separateLegs = [
-          ...this.separateLegs.slice(-63),
-          { entry, id, type, trigger, amount: amount / ids.length },
-        ];
-      }
-    }
+    const stop = (v(row, 'openSlParams') || v(row, 'openSlParam'))?.clientOrderId;
+    const profit = (v(row, 'openTpParams') || v(row, 'openTpParam'))?.clientOrderId;
+    if (stop || profit) this.legClients.set(id, { [OrderType.StopLoss]: stop, [OrderType.TakeProfit]: profit });
   };
 
   noteAmendOrderProgress = (id: string, filled: number, terminal: boolean, updatedAt?: unknown) => {
@@ -1935,14 +1849,19 @@ export class ApexOmniExchange extends BaseExchange {
     observers.add(observe);
     this.amendmentObservers.set(baseOrderId, observers);
     try {
-      const opens = baseOrder.side === OrderSide.Buy ? PositionSide.Long : PositionSide.Short;
-      // A position closed since needs no legs; one not listed yet does.
-      const held =
-        this.store.positions.some(
-          (row) => row.symbol === baseOrder.symbol && row.side === opens && row.contracts > 0,
-        ) || started - (this.streamedAt.get(baseOrderId) ?? -Infinity) < 5000;
-      if (baselineFilled > 0 && held) await this.placeSeparateLegs(baseOrderId, newOrder, baselineFilled, false);
-      await this.cancelOrders([baseOrder]);
+      const own = this.legClients.get(baseOrderId) ?? {};
+      await this.separateLegs.beforeCancel(baseOrder, newOrder);
+      let filledWhole = false;
+      try {
+        await this.cancelOrders([baseOrder]);
+      } catch (error) {
+        // ApeX refused: the order had filled, or it stands and so do its separate legs.
+        const reason = provenRefusal(error);
+        const stays = this.separateLegs.stays(baseOrderId);
+        if (reason === undefined || !stays) throw error;
+        filledWhole = await this.separateLegs.hadFilled(baseOrderId);
+        if (!filledWhole) throw new Error(`Your ${baseOrder.symbol} order was not changed. ${stays} (${reason})`);
+      }
       const latest = this.store.orders.find((stored) => stored.id === baseOrderId);
       if (latest) {
         filled = Math.max(filled, latest.filled);
@@ -1950,12 +1869,18 @@ export class ApexOmniExchange extends BaseExchange {
       }
       if (overflow) throw new Error('ApeX Omni amendment exceeded the observed fill limit');
       const late = subtract(filled, baselineFilled);
-      if (late > 0 && filled < totalAmount) await this.placeSeparateLegs(baseOrderId, newOrder, late, true);
+      if (filledWhole || filled >= totalAmount) {
+        const rest = subtract(filledWhole ? totalAmount : filled, baselineFilled);
+        await this.separateLegs.settle(baseOrder, newOrder, own, rest);
+        return [];
+      }
+      if (late > 0) await this.separateLegs.late(baseOrder, newOrder, late);
       if (terminal || filled >= totalAmount) return [];
       if (explicitAmount === undefined) newOrder.amount = Math.max(0, baselineRemaining - (filled - baselineFilled));
       if (newOrder.amount <= 0) return [];
       return await replacing(this, () => this.placeOrder(newOrder));
     } finally {
+      this.separateLegs.done(baseOrderId);
       observers.delete(observe);
       if (observers.size === 0) this.amendmentObservers.delete(baseOrderId);
     }
@@ -2305,6 +2230,7 @@ export class ApexOmniExchange extends BaseExchange {
   // "remainingSize": "0.001",
   // "status": "OPEN"
   mapOrder(o: Record<string, any>) {
+    this.noteLegClients(o);
     if (
       typeof o.symbol !== 'string' ||
       !o.symbol.trim() ||

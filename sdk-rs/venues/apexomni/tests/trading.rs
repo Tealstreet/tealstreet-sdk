@@ -3800,39 +3800,77 @@ fn a_whole_fill_during_the_edit_leaves_one_stop_and_one_take_profit() {
     }
 }
 
+/// A whole fill does not prove ApeX's own legs: without them the rest is covered here too.
 #[test]
-fn a_separate_stop_stays_and_is_told_when_the_orders_own_is_not_proven() {
-    let (mut e, _, cancel) = covered(6.0);
-    response(&mut e, &cancel, NOW + 15.0, REAL_CANCEL);
-    prove_cancel_as(&mut e, "FILLED");
-    let mut told = Vec::new();
-    for _ in 0..80 {
-        let out = actions(&mut e);
-        told.extend(warnings(&out));
-        let done = |a: &Action| matches!(a, Action::Notice(Notice::CommandDone { .. }));
-        if out.iter().any(done) {
-            break;
-        }
-        assert!(
-            placements(&http(out.clone())).is_empty(),
-            "nothing is removed"
-        );
-        for action in out {
-            match action {
-                Action::Http(read) if !read.url.ends_with("/v3/open-orders") => {
-                    let at = e.now;
-                    response(&mut e, &read, at, &order_answer("", ""));
+fn a_whole_fill_without_the_orders_own_legs_is_covered_by_separate_ones() {
+    for declined in [false, true] {
+        let (mut e, _, cancel) = covered(6.0);
+        response(&mut e, &cancel, NOW + 15.0, REAL_CANCEL);
+        prove_cancel_as(&mut e, "FILLED");
+        let (mut told, mut placed, mut failure) = (Vec::new(), Vec::new(), None);
+        for _ in 0..160 {
+            let out = actions(&mut e);
+            told.extend(warnings(&out));
+            let mut done = false;
+            for action in out {
+                let at = e.now;
+                match action {
+                    Action::Http(write) if write.method == safe_cex_engine::Method::Post => {
+                        assert!(write.url.ends_with("/v3/order"), "nothing is removed");
+                        let fields = form(&write);
+                        placed.push((fields["type"].clone(), fields["size"].clone()));
+                        let id = format!("rest-{}", placed.len());
+                        let accepted = format!(r#"{{"data":{{"id":"{id}"}}}}"#);
+                        response(
+                            &mut e,
+                            &write,
+                            at,
+                            if declined { REFUSED } else { &accepted },
+                        );
+                    }
+                    Action::Http(read) if read.url.contains("client-order-id") => {
+                        response(&mut e, &read, at, &order_answer("", ""));
+                    }
+                    Action::Http(read) if read.url.contains("/v3/order?id=") => {
+                        let id = read.url.rsplit('=').next().unwrap().to_owned();
+                        response(&mut e, &read, at, &order_answer(&id, "UNTRIGGERED"));
+                    }
+                    Action::SetTimer { timer, at_ms } if at_ms < at + 200.0 => {
+                        e.handle(at_ms, Event::TimerFired { timer });
+                    }
+                    Action::Notice(Notice::CommandDone { .. }) => done = true,
+                    Action::Notice(Notice::CommandFailed { error, .. }) => {
+                        (done, failure) = (true, Some(error));
+                    }
+                    _ => {}
                 }
-                Action::SetTimer { timer, at_ms } if at_ms < e.now + 200.0 => {
-                    e.handle(at_ms, Event::TimerFired { timer });
-                }
-                _ => {}
+            }
+            if done {
+                break;
             }
         }
+        if declined {
+            let error = failure.expect("a failure");
+            assert!(
+                error.message.starts_with(
+                    "Your BTCUSDT order has filled: 4 BTC of it has no stop, because ApeX declined it"
+                ),
+                "{}",
+                error.message
+            );
+            assert_eq!(
+                error.protection,
+                Some(safe_cex_engine::error::Protection::Unprotected)
+            );
+            continue;
+        }
+        assert!(failure.is_none());
+        let expected = [("STOP_MARKET", "4"), ("TAKE_PROFIT_MARKET", "4")];
+        assert_eq!(placed, expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[0].contains("A separate stop at 50000 for 10 BTC is still open"));
+        assert!(told[1].contains("A separate take profit at 65000 for 10 BTC is still open"));
     }
-    assert_eq!(told.len(), 2, "{told:?}");
-    assert!(told[0].contains("A separate stop at 50000 for 6 BTC is still open"));
-    assert!(told[1].contains("A separate take profit at 65000 for 6 BTC is still open"));
 }
 
 #[test]

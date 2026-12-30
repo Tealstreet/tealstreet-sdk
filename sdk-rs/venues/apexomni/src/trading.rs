@@ -112,7 +112,8 @@ enum Step {
     Delay,
     /// Expanded into requests once they are due (`ApexOmni::expand`).
     Look(String),
-    Cover(f64, bool),
+    Cover(f64, separate::Phase),
+    CoverRest(OrderType),
     DropOld,
     Settle,
 }
@@ -1770,25 +1771,21 @@ impl ApexOmni {
         let additional =
             crate::account::subtract(amendment.filled, amendment.baseline_filled).max(0.0);
         amendment.order.amount = crate::account::subtract(amendment.order.amount, additional);
-        // An entry that filled whole has the legs ApeX makes of it.
         let mut late = Vec::new();
         let filled_whole = amendment.filled >= amendment.total_amount;
         if additional > 0.0 && !filled_whole && separate::has_legs(&amendment.order) {
             let market = cx.store.market(&amendment.order.symbol);
-            if let Some(market) = market.filter(|m| additional < m.limits.amount.min) {
-                let part = format!("{} {}", num::format(additional), market.base);
-                let text = format!(
-                    "{part} of your {} order filled while it was being edited. That is too small for its own stop, so it has no stop.",
-                    amendment.order.symbol
-                );
+            let small = market.filter(|m| additional < m.limits.amount.min);
+            if let Some(text) = small.map(|m| separate::too_small_text(m, additional)) {
                 cx.notice(Level::Warn, code::SETTING_CAUTION, text);
             } else {
-                late.push(Step::Cover(additional, true));
+                late.push(Step::Cover(additional, separate::Phase::Late));
             }
         }
         if let Some(job) = self.trading.active.as_mut() {
             job.filled_whole = filled_whole;
-            if filled_whole && job.edit.covered {
+            job.edit.rest = additional;
+            if filled_whole && separate::has_legs(&amendment.order) {
                 late.push(Step::Settle);
             }
         }
@@ -1973,7 +1970,9 @@ impl ApexOmni {
         self.trading.active = Some(job);
         if let Err(reason) = expanded {
             let _ = cx.finish_plan_call(&delivery.plan, &delivery.slot, &delivery.context);
-            let _ = cx.fail_plan(&delivery.plan, reason);
+            let mut error = VenueError::new(reason);
+            error.presents = true;
+            let _ = cx.fail_plan(&delivery.plan, error);
             return;
         }
         let job = self.trading.active.as_ref().expect("an active amend");
