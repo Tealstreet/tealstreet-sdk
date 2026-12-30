@@ -72,10 +72,34 @@ pub(crate) fn mark(entry: &str) -> String {
 /// counts, so none is put back after the trader cancels it, and none is sent twice.
 #[derive(Default)]
 pub struct Stops(HashMap<String, Known>);
+/// How a separate stop ended, from the venue's past stops.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum End {
+    /// Taken back, by anyone, or it found nothing left to close.
+    Cancelled,
+    /// It fired. `closed`: how much it closed, where the venue says. It can close less than its size,
+    /// for example when it met the rest of the trader's own order.
+    Fired { closed: Option<f64> },
+}
+/// A stop in the venue's history; `end` is `None` while it is not over.
+pub struct Past {
+    pub tag: String,
+    pub size: f64,
+    pub end: Option<End>,
+}
 #[derive(Default)]
 struct Known {
     /// Sizes by client ID.
     sizes: HashMap<String, f64>,
+    /// How those that are over ended.
+    ends: HashMap<String, End>,
+    /// The position and the entry's fills as last read.
+    held: Option<(f64, f64)>,
+    /// What fired stops left open and was given a stop again, which happens once.
+    refired: f64,
+    placed_again: bool,
+    /// The most the trader was told is open after a stop fired.
+    told_open: f64,
     /// What the smaller stops held that a larger one replaced.
     replaced: f64,
     /// The entry's own attached stop.
@@ -351,6 +375,20 @@ fn stored_position(store: &Store, symbol: &str, side: OrderSide) -> f64 {
         .filter(|p| p.symbol == symbol && p.side == side)
         .map(|p| p.contracts.abs())
         .sum()
+}
+/// Whether the price has yet to reach the part's stop, as far as the store knows.
+fn is_ahead(store: &Store, part: &Part) -> bool {
+    store.ticker(&part.entry.symbol).is_some_and(|ticker| {
+        let price = if ticker.mark > 0. {
+            ticker.mark
+        } else {
+            ticker.last
+        };
+        match part.entry.side {
+            OrderSide::Buy => price > part.stop,
+            OrderSide::Sell => price > 0. && price < part.stop,
+        }
+    })
 }
 /// The size on the lot grid that never exceeds `amount`, forgiving float noise.
 pub fn lot_floor(amount: f64, step: f64) -> f64 {
@@ -676,20 +714,28 @@ impl Cover {
     pub fn wants_history(&self, stops: &Stops, now: f64) -> bool {
         self.keeps()
             && self.judged.iter().any(|part| {
-                let known = stops.0.get(&part.entry.id);
-                known
-                    .and_then(|known| known.read_at)
-                    .is_none_or(|at| now - at > HISTORY_MS)
+                let Some(known) = stops.0.get(&part.entry.id) else {
+                    return true;
+                };
+                // One that no longer rests ended somehow, and only the history says how.
+                let mut tags = known.sizes.keys();
+                let unexplained = tags.any(|tag| {
+                    !known.ends.contains_key(tag) && part.ours.iter().all(|(_, own, ..)| own != tag)
+                });
+                (known.read_at).is_none_or(|at| unexplained || now - at > HISTORY_MS)
             })
     }
-    /// The venue's past stops, by client ID and size.
-    pub fn history(&self, rows: &[(String, f64)], stops: &mut Stops, now: f64) {
+    /// The venue's past stops.
+    pub fn history(&self, rows: &[Past], stops: &mut Stops, now: f64) {
         for part in &self.judged {
             let known = stops.of(&part.entry.id);
             known.read_at = Some(now);
-            for (tag, size) in rows {
-                if self.rules.marks(Some(tag), &part.entry.id) {
-                    known.sizes.entry(tag.clone()).or_insert(*size);
+            for row in rows {
+                if self.rules.marks(Some(&row.tag), &part.entry.id) {
+                    known.sizes.entry(row.tag.clone()).or_insert(row.size);
+                    if let Some(end) = row.end {
+                        known.ends.insert(row.tag.clone(), end);
+                    }
                 }
             }
         }
@@ -715,6 +761,23 @@ impl Cover {
                 .replaced
                 .max(f64::from(self.rules.replaced(tag)) * step);
         }
+        // What fired stops did not close: `sure` as the venue says it, `seen` as the position shows it.
+        let (mut sure, mut silent) = (0., 0.);
+        for (tag, end) in &known.ends {
+            let size = known.sizes.get(tag).copied().unwrap_or_default();
+            match end {
+                End::Fired {
+                    closed: Some(closed),
+                } => sure += (size - closed).max(0.),
+                End::Fired { closed: None } => silent += size,
+                End::Cancelled => {}
+            }
+        }
+        let seen = known.held.map_or(0., |(held_before, filled_before)| {
+            let expected = held_before - silent + (part.filled - filled_before).max(0.);
+            (held - expected.max(0.)).clamp(0., silent)
+        });
+        known.held = Some((held + silent, part.filled));
         let given = known.sizes.values().sum::<f64>() - known.replaced;
         let standing: f64 = part
             .guards
@@ -724,7 +787,33 @@ impl Cover {
             .sum();
         part.held = held;
         let room = held - standing;
-        part.size = lot_floor((part.filled - given).min(room).max(0.), step);
+        let vain = (sure + seen - known.refired).max(0.);
+        part.size = lot_floor((part.filled - given + vain).min(room).max(0.), step);
+        let fired = known
+            .ends
+            .values()
+            .any(|end| matches!(end, End::Fired { .. }));
+        if self.keeps() && fired && part.size > 0. {
+            // One that met the rest of the trader's own order counts as filled, and that order fills by as
+            // much. Past its price the next one would fire at once and do the same again. A position that
+            // only looks too large may be another trade's.
+            if is_ahead(store, &part) && seen <= 0. && (vain <= 0. || !known.placed_again) {
+                known.placed_again |= vain > 0.;
+                known.refired += vain;
+            } else {
+                if part.size > known.told_open * (1. + 1e-9) {
+                    known.told_open = part.size;
+                    let text = format!(
+                        "Your separate stop at {} was triggered, but {} of your {} is still open without a stop. Check your position now.",
+                        part.stop,
+                        part.size,
+                        part.named()
+                    );
+                    self.said.push((Level::Warn, text));
+                }
+                part.size = 0.;
+            }
+        }
         // Ours that no longer work beside a larger position, where the trader left them.
         let mut small = 0.;
         let mut leaving = Vec::new();
@@ -1428,5 +1517,137 @@ mod tests {
             })
             .collect();
         assert_eq!(reasons, [Some("why"), None]);
+    }
+
+    /// One look at an entry 1 of 3 filled, with `ours` resting: the size placed, and what was said.
+    fn look(
+        stops: &mut Stops,
+        price: f64,
+        (filled, held): (f64, f64),
+        ours: Option<&str>,
+        past: &[Past],
+    ) -> (Option<(String, f64)>, String) {
+        let mut store = Store::default();
+        store.set_tickers(vec![crate::model::Ticker {
+            symbol: "BTCUSDT".into(),
+            mark: price,
+            last: price,
+            ..Default::default()
+        }]);
+        let mut cover = Cover::new(RULES, Purpose::Keep, vec![], vec![]);
+        let guard = ours.map(|tag| Guard {
+            id: "50".into(),
+            tag: Some(tag.to_owned()),
+            price: Some(80.),
+            size: 1.,
+            auto: false,
+            from: None,
+        });
+        cover.judge(entry(), (filled, 3.), attached(), guard);
+        // A known stop that no longer rests always has its end read first.
+        let unexplained = !stops.0.is_empty() && !past.is_empty();
+        assert!(!unexplained || cover.wants_history(stops, 0.) || repeats(stops, past));
+        cover.history(past, stops, 0.);
+        let part = cover.judged.pop().unwrap();
+        cover.measure(part, held, &store, 0.1, stops);
+        let minted = format!("0x{}", "a".repeat(32));
+        let placed = match cover.next(&store, stops, |_| Ok(minted.clone())) {
+            Next::Place(stop) => Some((stop.client_order_id.unwrap(), stop.amount)),
+            _ => None,
+        };
+        let said = cover.take_said().into_iter().map(|(_, text)| text);
+        (placed, said.collect())
+    }
+    fn repeats(stops: &Stops, past: &[Past]) -> bool {
+        let known = &stops.0["9"].ends;
+        past.iter().all(|row| known.contains_key(&row.tag))
+    }
+    fn past(tag: &str, end: End) -> [Past; 1] {
+        [Past {
+            tag: tag.to_owned(),
+            size: 1.,
+            end: Some(end),
+        }]
+    }
+
+    #[test]
+    fn a_stop_that_fired_without_closing_is_placed_once_more_and_then_told() {
+        let mut stops = Stops::default();
+        let (first, _) = look(&mut stops, 99., (1., 1.), None, &[]);
+        let (tag, size) = first.expect("the filled part gets its stop");
+        assert_eq!(size, 1.);
+        assert_eq!(look(&mut stops, 99., (1., 1.), Some(&tag), &[]).0, None);
+
+        // It met the rest of the trader's own order: 0.4 closed, and the price is back above it.
+        let vain = past(&tag, End::Fired { closed: Some(0.4) });
+        let (again, said) = look(&mut stops, 81., (1., 0.6), None, &vain);
+        let (second, size) = again.expect("the rest gets one again");
+        assert!(
+            (size - 0.6).abs() < 1e-9 && said.is_empty(),
+            "{size} {said}"
+        );
+
+        let mut both = Vec::from(vain);
+        both.extend(past(&second, End::Fired { closed: Some(0.) }));
+        both[1].size = 0.6;
+        let (third, said) = look(&mut stops, 81., (1., 0.6), None, &both);
+        assert_eq!(third, None, "never a third");
+        assert!(
+            said.contains("0.6 of your BTCUSDT buy at 99 is still open"),
+            "{said}"
+        );
+        assert_eq!(
+            look(&mut stops, 81., (1., 0.6), None, &both),
+            (None, String::new())
+        );
+    }
+
+    #[test]
+    fn past_its_price_or_seen_only_in_the_position_it_is_told_and_not_placed() {
+        for (price, end) in [
+            (79., End::Fired { closed: Some(0.) }),
+            (99., End::Fired { closed: None }),
+        ] {
+            let mut stops = Stops::default();
+            let (tag, _) = look(&mut stops, 99., (1., 1.), None, &[]).0.unwrap();
+            let (placed, said) = look(&mut stops, price, (1., 1.), None, &past(&tag, end));
+            assert_eq!(placed, None, "{end:?}");
+            assert!(
+                said.contains("is still open without a stop"),
+                "{end:?} {said}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stop_the_trader_cancelled_or_that_closed_its_part_is_never_put_back() {
+        for (held, end) in [
+            (1., End::Cancelled),
+            (0., End::Fired { closed: Some(1.) }),
+            (0., End::Fired { closed: None }),
+        ] {
+            let mut stops = Stops::default();
+            let (tag, _) = look(&mut stops, 99., (1., 1.), None, &[]).0.unwrap();
+            let seen = look(&mut stops, 99., (1., held), None, &past(&tag, end));
+            assert_eq!(seen, (None, String::new()), "{end:?}");
+        }
+    }
+
+    /// ApeX, live 2026-12-30: the stop counts as filled, the trader's own rest fills by as much, and the
+    /// position stays.
+    #[test]
+    fn a_stop_that_met_the_rest_of_its_own_order_is_replaced_only_while_the_price_is_ahead() {
+        for (price, placed) in [(81., Some(1.)), (79., None)] {
+            let mut stops = Stops::default();
+            let (tag, _) = look(&mut stops, 99., (1., 1.), None, &[]).0.unwrap();
+            let fired = past(&tag, End::Fired { closed: Some(1.) });
+            let (stop, said) = look(&mut stops, price, (2., 1.), None, &fired);
+            assert_eq!(stop.map(|(_, size)| size), placed, "at {price}");
+            assert_eq!(
+                said.contains("still open without a stop"),
+                placed.is_none(),
+                "{said}"
+            );
+        }
     }
 }

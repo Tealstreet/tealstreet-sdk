@@ -25,6 +25,9 @@ struct Watched {
     failed: u32,
     /// How often it was asked for since the entry ended.
     ended: Option<usize>,
+    /// How many of our separate stops rest for it. One that is gone may have fired without closing
+    /// its part, so the entry is looked at again.
+    ours: usize,
 }
 
 /// The entry's own attached stop: its price.
@@ -103,11 +106,14 @@ impl CoverDue {
                     asked: None,
                     failed: 0,
                     ended: None,
+                    ours: 0,
                 });
                 self.0.len() - 1
             });
             let watched = &mut self.0[index];
             watched.ended = None;
+            let ours = resting_of_ours(store, &entry.id);
+            let fewer = ours < std::mem::replace(&mut watched.ours, ours);
             if filled.is_nan() {
                 (watched.filled, watched.due, watched.failed) = (filled, None, 0);
             } else if watched.filled != filled {
@@ -117,6 +123,8 @@ impl CoverDue {
                     watched.due = Some(now + SETTLE_MS);
                 }
                 watched.failed = 0;
+            } else if fewer && watched.due.is_none() {
+                watched.due = Some(now + SETTLE_MS);
             }
         }
         self.0.retain_mut(|watched| {
@@ -124,15 +132,7 @@ impl CoverDue {
                 return true;
             }
             // Ended: only a separate stop of ours that still rests gives anything left to do.
-            let mark = crate::cover::mark(&watched.entry);
-            let ours = store.orders().iter().any(|row| {
-                row.kind == OrderType::StopLoss
-                    && row.status == OrderStatus::Open
-                    && row
-                        .client_order_id
-                        .as_deref()
-                        .is_some_and(|tag| tag.contains(&mark))
-            });
+            let ours = resting_of_ours(store, &watched.entry) > 0;
             if watched.ended.is_none() {
                 watched.ended = Some(0);
                 watched.failed = 0;
@@ -171,6 +171,17 @@ impl CoverDue {
         }
         // An unknown one is never sent again: only a further fill makes the entry due.
     }
+}
+
+/// How many separate stops for this entry's filled part rest.
+fn resting_of_ours(store: &Store, entry: &str) -> usize {
+    let mark = crate::cover::mark(entry);
+    let is_ours = |row: &&Order| {
+        row.kind == OrderType::StopLoss
+            && row.status == OrderStatus::Open
+            && (row.client_order_id.as_deref()).is_some_and(|tag| tag.contains(&mark))
+    };
+    store.orders().iter().filter(is_ours).count()
 }
 
 /// A resting limit that opens or grows a position and has filled in part.

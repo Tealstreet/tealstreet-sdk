@@ -98,6 +98,23 @@ fn a_whole_stop_as_near_covers_it_until_it_goes() {
 }
 
 #[test]
+fn an_entry_whose_separate_stop_is_gone_is_looked_at_again_once() {
+    let (mut due, mut store) = (CoverDue::default(), book(vec![entry(4.0), leg()]));
+    ask(&mut due, &store, 0.0);
+    assert_eq!(ask(&mut due, &store, 1_000.0), (one(false), None));
+    due.asked(7, "1");
+    store.set_orders(vec![entry(4.0), leg(), ours()]);
+    due.finished(7, None, 1_100.0);
+    assert_eq!(ask(&mut due, &store, 5_000.0), (vec![], None));
+    store.set_orders(vec![entry(4.0), leg()]);
+    assert_eq!(ask(&mut due, &store, 9_000.0), (vec![], Some(10_000.0)));
+    assert_eq!(ask(&mut due, &store, 10_000.0), (one(false), None));
+    due.asked(8, "1");
+    due.finished(8, None, 10_100.0);
+    assert_eq!(ask(&mut due, &store, 60_000.0), (vec![], None));
+}
+
+#[test]
 fn an_out_of_date_list_proves_nothing() {
     let mut due = CoverDue::default();
     let mut store = book(vec![entry(4.0), leg()]);
