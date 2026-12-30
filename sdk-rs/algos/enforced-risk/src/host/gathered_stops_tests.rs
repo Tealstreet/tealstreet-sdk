@@ -6,7 +6,7 @@ use std::rc::Rc;
 use super::fixtures::*;
 use super::maintainer::{
     Action, Event, FIRST_STOP_READ_WAIT_MS, MaintainerState, OrdersRead, SendResult,
-    WHOLE_PENDING_MS,
+    UNSEEN_STOP_READ_MS, WHOLE_PENDING_MS,
 };
 use super::messages;
 use crate::types::{Order, OrderSide, PositionSide, WorkingEntry};
@@ -375,5 +375,31 @@ fn a_small_part_never_holds_the_whole_stop_back_on_a_host_that_reads_orders_firs
             assert_eq!(wrote(&world), [PLACED], "covers: {covers}");
             assert!(asked(&world).iter().all(|read| *read == first), "one wait");
         }
+    }
+}
+
+/// No update arrives after the whole stop is sent, so the only looks at the side are those it asks for itself.
+#[test]
+fn a_quiet_side_looks_again_for_the_whole_stop_it_sent_beside_a_small_part() {
+    for mut world in worlds() {
+        world.set_orders(vec![
+            sized("a", 0.9999, 58_000.0),
+            sized("b", 0.0001, 58_000.0),
+        ]);
+        let sent_at = world.now;
+        world.pass();
+        assert_eq!(wrote(&world), [PLACED]);
+        world.events.clear();
+        world.pass();
+        while wrote(&world).len() == 1 {
+            let look = world.recheck().expect("another look");
+            // a page looks for an unlisted stop longer than a host whose stops arrive by id
+            assert!(world.now - sent_at <= UNSEEN_STOP_READ_MS + WHOLE_PENDING_MS);
+            world.events.clear();
+            world.advance(look);
+            world.pass();
+        }
+        assert_eq!(wrote(&world), [PLACED, PLACED], "it never was listed");
+        assert!(world.now - sent_at >= WHOLE_PENDING_MS);
     }
 }
