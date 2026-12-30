@@ -113,8 +113,9 @@ import { withRequestsLog } from '../../transport/requestsLog';
 import { tunnelProxyFallbackReport } from '../../transport/tunnelProxyFallbackTelemetry';
 import { LogSeverity, OrderSide, OrderStatus, OrderType, PositionSide } from '../../types';
 import { algoActionLabel } from '../../utils/algoActionLabel';
-import { diagnosticConsole, diagnosticText } from '../../utils/diagnosticRedaction';
+import { diagnosticConsole } from '../../utils/diagnosticRedaction';
 import { nativePositionSize } from '../../utils/nativePositionSize';
+import { shownReason } from '../../utils/shownReason';
 import { subscribeTickIntervalMultipliers } from '../../utils/tickIntervalOverride';
 import { uuid } from '../../utils/uuid';
 import { virtualClock } from '../../utils/virtualClock';
@@ -2554,7 +2555,10 @@ export class RustEngineExchange extends BaseExchange {
       withReadProgress(
         routedTransport,
         () => !this.startupLoaded,
-        () => (this.lastNewReadAt = performance.now()),
+        () => {
+          this.lastNewReadAt = performance.now();
+          this.forgetLoadFailures();
+        },
       ),
       this.name,
       (event, message) => this.emitter.emit(event, message),
@@ -3727,6 +3731,12 @@ export class RustEngineExchange extends BaseExchange {
   private refusalNotices?: RefusalNotices;
   private isOrderStreamLive = false;
 
+  /** A problem that is over must not be named by a later timeout. */
+  private forgetLoadFailures = () => {
+    this.lastLoadFailure = undefined;
+    this.lastHttpFailure = undefined;
+  };
+
   private noteLoadFailure = (event: EngineEvent) => {
     if (event.code === 'http.request_failed')
       this.lastHttpFailure = event.fields?.kind === 'timeout' ? 'HTTP request timed out' : 'HTTP request failed';
@@ -3937,6 +3947,7 @@ export class RustEngineExchange extends BaseExchange {
         return Promise.resolve({ error: 'Invalid API key index. Expected an integer from 0 to 255.' });
       }
     }
+    this.forgetLoadFailures();
     return new Promise((resolve) => {
       let settled = false;
       let started = false;
@@ -3976,7 +3987,7 @@ export class RustEngineExchange extends BaseExchange {
       const timeout = setTimeout(() => {
         const reason = this.lastLoadFailure ?? this.lastHttpFailure;
         finish({
-          error: reason ? `${VALIDATE_ACCOUNT_TIMEOUT} ${diagnosticText(reason)}` : VALIDATE_ACCOUNT_TIMEOUT,
+          error: reason ? `${VALIDATE_ACCOUNT_TIMEOUT} ${shownReason(reason)}` : VALIDATE_ACCOUNT_TIMEOUT,
           kind: 'timeout',
         });
       }, VALIDATE_ACCOUNT_TIMEOUT_MS);

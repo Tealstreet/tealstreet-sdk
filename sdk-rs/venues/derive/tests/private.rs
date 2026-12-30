@@ -743,6 +743,27 @@ fn a_failed_trigger_list_keeps_the_stored_orders() {
     assert!(h.e.store().order("o-1").is_none());
 }
 #[test]
+fn a_loaded_account_reads_its_positions_past_a_refused_trigger_request() {
+    let mut h = asked();
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    h.e.handle(
+        NOW,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 901,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        }),
+    );
+    h.collect();
+    h.reply(
+        "/private/get_trigger_orders",
+        r#"{"error":{"code":-32602,"message":"Invalid params","data":null}}"#,
+    );
+    assert_eq!(startup_failure(&h), None);
+    h.reply("/private/get_subaccount", &snapshot("", POSITION));
+    assert_eq!(h.e.store().positions().len(), 1);
+}
+#[test]
 fn an_order_placed_after_the_pair_went_out_is_covered_only_by_the_next_pair() {
     let mut h = Harness::new(Some(9));
     h.seed_public();

@@ -927,6 +927,7 @@ The hosted server reports panic locations without forwarding panic payloads.
 
 ## Why an account check ran out of time
 
-`validateAccount` adds the last reason the venue or the connection gave to its timeout message.
+`validateAccount` adds the last reason the venue or the connection gave to its timeout message,
+scrubbed and then cut to 200 characters (`shownReason`): keep the reason short and free of account data.
 `startup::Backoff` reports each scheduled retry as `request.failed` with `retryScheduled`, and
 `PublicRetries` adds the failure as `reason`. A host must not let that retry line replace a venue's own reason.

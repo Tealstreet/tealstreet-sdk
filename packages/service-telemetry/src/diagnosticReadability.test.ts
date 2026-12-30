@@ -82,6 +82,35 @@ describe('an exchange reason stays readable', () => {
     expect(diagnosticText(reason)).toBe(shown);
   });
 
+  it.each([
+    ['invalid api key abc123XYZ9', 'invalid api key [REDACTED]'],
+    ['api-key abc12 is unknown', 'api-key [REDACTED] is unknown'],
+    ['API key abcDEFghi expired', 'API key [REDACTED] expired'],
+    ['apiSecret made-up7, refused', 'apiSecret [REDACTED] refused'],
+    ['Secret key "made up" rejected', 'Secret key [REDACTED] rejected'],
+    ['the secret madeupmadeupmadeup is wrong', 'the secret [REDACTED] is wrong'],
+    ['sent Bearer madeup1', 'sent Bearer [REDACTED]'],
+    ['sent bearer madeup', 'sent Bearer [REDACTED]'],
+    ['proxy made:up1@proxy.example:80 failed', 'proxy [REDACTED]@proxy.example:80 failed'],
+    ['dial (made:u/p@203.0.113.7)', 'dial ([REDACTED]@203.0.113.7)'],
+    ['dial made:up@proxy:8080', 'dial [REDACTED]@proxy:8080'],
+  ])('without the value it names: %s', (reason, shown) => {
+    expect(diagnosticText(reason)).toBe(shown);
+    expect(diagnosticText(shown)).toBe(shown);
+  });
+
+  it.each([
+    'Invalid API key',
+    'API key is invalid',
+    'API key permissions are missing',
+    'api secret is wrong',
+    'mail help@venue.example',
+    'https://venue.example/a:b/@c',
+    'closed at 12:30 @ 97250.5',
+  ])('with no value to lose: %s', (reason) => {
+    expect(diagnosticText(reason)).toBe(reason);
+  });
+
   it('drops a labelled header value', () => {
     expect(diagnosticText('refused ACCESS-SIGN=made/up+value=')).not.toContain('made/up');
   });
@@ -214,7 +243,7 @@ describe('context a report needs', () => {
 
   it('stays fast on long text', () => {
     const start = performance.now();
-    for (const part of ['order 1,', 'at a ', 'a.', 'orders ', 'passphrase ', '[', '0x1 and ']) diagnosticText(part.repeat(8_000));
+    for (const part of ['order 1,', 'at a ', 'a.', 'orders ', 'passphrase ', 'secret ', 'a:', 'a:b@', '[', '0x1 and ']) diagnosticText(part.repeat(8_000));
     expect(performance.now() - start).toBeLessThan(3_000);
   });
 });

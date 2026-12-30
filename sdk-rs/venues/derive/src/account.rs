@@ -287,15 +287,17 @@ pub(crate) fn rpc_error(error: &RpcError, what: &str) -> VenueError {
 }
 
 /// The key, the account or the request itself was refused, so the same read cannot succeed.
-/// -32700 and -32600 to -32602 are JSON-RPC's verdicts on the request as sent.
-pub(crate) fn refuses_account(error: &VenueError) -> bool {
+/// -32700 and -32600 to -32602 are JSON-RPC's verdicts on the request as sent. They count only
+/// at `startup`: a loaded account keeps its other reads.
+pub(crate) fn refuses_account(error: &VenueError, startup: bool) -> bool {
     matches!(
         error.kind,
         Some(ErrorKind::AuthInvalid | ErrorKind::Rejected)
-    ) || matches!(
-        error.venue_code.as_deref(),
-        Some("-32700" | "-32600" | "-32601" | "-32602")
-    )
+    ) || startup
+        && matches!(
+            error.venue_code.as_deref(),
+            Some("-32700" | "-32600" | "-32601" | "-32602")
+        )
 }
 
 /// The wait a rate-limited read asks for: Derive's error codes -32000 to -32099 with
@@ -981,9 +983,9 @@ impl Derive {
                         error: Some(error), ..
                     }) => {
                         let error = rpc_error(&error, "trigger order read");
-                        let auth = refuses_account(&error);
+                        let refused = refuses_account(&error, !self.account.loaded);
                         self.account_read_failed(cx, error);
-                        if auth {
+                        if refused {
                             self.snapshot_ended(cx);
                             return;
                         }
@@ -1195,7 +1197,7 @@ impl Derive {
     /// The notice carries the venue's own words: without them a refusal reads as a slow load.
     fn account_read_failed(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) {
         cx.notice(Level::Warn, code::REQUEST_FAILED, &error.message);
-        if refuses_account(&error) && !self.account.loaded {
+        if !self.account.loaded && refuses_account(&error, true) {
             cx.startup_failed(error);
             return;
         }

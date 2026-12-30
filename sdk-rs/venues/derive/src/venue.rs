@@ -592,7 +592,10 @@ impl Derive {
                 |error| crate::account::rpc_error(&error, "read"),
             );
         cx.notice(Level::Warn, code::REQUEST_FAILED, &error.message);
-        if self.private() && !cx.store.loaded().markets && crate::account::refuses_account(&error) {
+        if self.private()
+            && !cx.store.loaded().markets
+            && crate::account::refuses_account(&error, true)
+        {
             cx.startup_failed(error);
             return;
         }
@@ -1338,8 +1341,11 @@ impl Venue for Derive {
         match pending {
             Pending::History(request) => self.history_stream_error(cx, *request, response),
             Pending::Markets { context, .. } => {
+                let live = cx.validate_http_context(&context).is_ok();
                 let _ = cx.finish_http_context(&context);
-                self.markets_refused(cx, response);
+                if live {
+                    self.markets_refused(cx, response);
+                }
             }
             pending => self.failed(
                 cx,
@@ -1506,3 +1512,7 @@ impl Venue for Derive {
         Box::new(self.books.iter().map(|b| (b.symbol.as_str(), &b.book)))
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/late_market_refusal.rs"]
+mod late_market_refusal;

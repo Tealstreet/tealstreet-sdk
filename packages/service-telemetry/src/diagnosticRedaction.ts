@@ -91,11 +91,22 @@ const entropy = (value: string): number => {
 const namedPassphrase =
   /\b(pass(?:phrase|word)\s+)(?!(?:error|code|invalid|incorrect)\b)("[^"]+"|'[^']+'|(?=\S*(?:\d|[!@#$%^&*~+=?]\S))[^\s("'[]\S{3,})/gi;
 
+// The word after an API key, secret or bearer named in prose: quoted, or shaped like a value. Plain words stay.
+const namedCredential =
+  /((?:api[ _-]?(?:key|secret|token)|secret(?:[ _-]?key)?|bearer)s?\s+)("[^"]+"|'[^']+'|[^\s("'[]{4,})/gi;
+const isValueShaped = (word: string): boolean =>
+  /^["']|\d|[a-z][A-Z]|[!@#$%^&*~+=?]\S|[A-Za-z]{16}/.test(word);
+
+// `user:pass@host` without a scheme, which the URL pass cannot see.
+const bareUserinfo =
+  /(?<![^\s"'<>()[\]{},;=])[^\s"'<>()[\]{},;=:@/]*:(?!\/\/)[^\s"'<>@]+@(?=(?:(?:[a-z\d-]+\.)+[a-z]{2,}|(?:\d{1,3}\.){3}\d{1,3}|\[[\da-f:]+\]|localhost|[a-z][\w-]*:\d{1,5})(?![\w-]))/gi;
+
 // Value roles catch compact/unknown field names. UUIDs, short IDs and numeric
 // prices remain context; long proof-shaped runs are never useful log payloads.
 const redactRunShapes = (value: string): string =>
   value
     .replace(namedPassphrase, '$1[REDACTED]')
+    .replace(namedCredential, (all, label: string, word: string) => (isValueShaped(word) ? `${label}[REDACTED]` : all))
     .replace(/\bbg_[a-z0-9]{16,}\b/gi, '[REDACTED]')
     .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g, '[REDACTED]')
     .replace(/[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, '[REDACTED]')
@@ -236,7 +247,7 @@ const scrubUrlUserinfo = (value: string): string =>
     } catch {
       return '[invalid URL]';
     }
-  });
+  }).replace(bareUserinfo, '[REDACTED]@');
 
 const serializedFragmentEnd = (value: string, start: number): number | undefined => {
   let depth = 0;

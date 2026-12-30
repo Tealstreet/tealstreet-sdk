@@ -4,7 +4,8 @@ import type { ExchangeName } from '../../types';
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-import { RustEngineExchange, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
+import { nativeTransport } from '@tealstreet/safe-cex-wasm/host';
+import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
 import { engineCapabilities } from '../fixtures/engineCapabilities';
 
@@ -16,6 +17,7 @@ beforeEach(() => {
   vi.useFakeTimers();
 });
 afterEach(() => {
+  setRustEngineTransport(nativeTransport);
   exchanges.splice(0).forEach((exchange) => exchange.dispose());
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -30,6 +32,32 @@ const account = (name: ExchangeName) => {
   exchange.emitter.on('error', () => {});
   exchanges.push(exchange);
   return exchange;
+};
+
+/** Loads a Derive engine whose start answers with `actions`. */
+const engineWith = (actions: object[]) => {
+  const empty = () => '[]';
+  const engine = {
+    capabilities: () => engineCapabilities('derive'),
+    start: () => JSON.stringify(actions),
+    command: empty,
+    syncHostTime: empty,
+    takeFrame: () => new Uint8Array(),
+    snapshotFrame: () => new Uint8Array(),
+    wsOpen: empty,
+    wsMessage: empty,
+    wsClose: empty,
+    wsRouteExhausted: empty,
+    httpStart: empty,
+    httpChunk: empty,
+    httpEnd: empty,
+    httpFailed: empty,
+    timer: empty,
+  } as unknown as WasmEngineLike;
+  const WasmEngine = vi.fn(function () {
+    return engine;
+  });
+  setWasmEngineLoader(async () => ({ WasmEngine }) as unknown as WasmEngineModule);
 };
 
 /** Validates an account that never loads while its engine reports `events`. */
@@ -102,10 +130,85 @@ it.each<[string, ExchangeName, Partial<EngineEvent>[], string]>([
   await expect(timedOut(name, events)).resolves.toEqual({ error, kind: 'timeout' });
 });
 
-it('redacts credentials in the reason it shows', async () => {
-  const { error } = await timedOut('bybit', [{ code: 'request.failed', message: 'gateway failed jwt="fixture-jwt"' }]);
-  expect(error).toContain('gateway failed');
-  expect(error).not.toContain('fixture-jwt');
+const shown = async (message: string) =>
+  (await timedOut('bybit', [{ code: 'request.failed', message }])).error.slice(TIMED_OUT.length + 1);
+
+it('keeps the reason free of account data', async () => {
+  const key = ['fixture', 'Key', '77'].join('');
+  expect(await shown(`gateway failed jwt="${key}"`)).toBe('gateway failed jwt="[REDACTED]"');
+  const url = await shown(`GET https://api.example.test/v5/account?api_key=${key}&signature=${key}&coin=BTC failed`);
+  expect(url).toBe('GET https://api.example.test/v5/account failed');
+  const body = await shown(`{"code":10003,"msg":"refused","apiKey":"${key}"}`);
+  expect(JSON.parse(body)).toEqual({ code: 10003, msg: 'refused', apiKey: '[REDACTED]' });
+  expect(await shown(`invalid api key ${key}`)).toBe('invalid api key [REDACTED]');
+});
+
+it('cuts a body of several KB to a short reason, after the scrubber', async () => {
+  const long = await shown(`response did not contain the expected list: ${'not a list, '.repeat(500)}`);
+  expect(Array.from(long)).toHaveLength(200);
+  expect(long).toMatch(/^response did not contain the expected list: not a list, .*…$/);
+  // The key straddles the cut: cut first, its start would no longer look like one.
+  const key = 'a1B2c3D4'.repeat(6);
+  const straddling = await shown(`${'busy '.repeat(37)}${key} ${'busy '.repeat(500)}`);
+  expect(straddling).not.toContain('a1B2');
+});
+
+it.each([
+  ['response did not contain the expected list: ', '<title>403 Forbidden</title>', 'HTTP 403'],
+  ['Bybit read failed (HTTP 503): ', '<title>Unavailable</title>', 'HTTP 503'],
+  ['', '<title>Just a moment...</title>', 'HTTP request failed'],
+])('shows only the status of an HTML page: %s%s', async (before, title, expected) => {
+  const page = `${before}<!DOCTYPE html><html><head>${title}</head><body>${'<p>Your address 203.0.113.7</p>'.repeat(200)}</body></html>`;
+  expect(await shown(page)).toBe(expected);
+});
+
+it('never names a problem that is already over', async () => {
+  const exchange = account('bybit');
+  vi.spyOn(exchange, 'start').mockReturnValue(new Promise(() => {}));
+  const { receiveEvent } = exchange as unknown as { receiveEvent: (event: unknown) => void };
+  const failed = { code: 'request.failed', level: 'warn', message: 'Bybit is busy' };
+  const http = {
+    code: 'http.request_failed',
+    level: 'debug',
+    message: 'HTTP request failed',
+    fields: { kind: 'network' },
+  };
+  receiveEvent(failed);
+  receiveEvent(http);
+  const first = exchange.validateAccount();
+  await vi.advanceTimersByTimeAsync(45_000);
+  expect((await first).error).toBe(TIMED_OUT);
+});
+
+it('forgets the reason once a read succeeds, and keeps one given after it', async () => {
+  vi.useRealTimers();
+  let request!: (packet: object) => Promise<{ body: unknown }>;
+  const exchange = account('derive');
+  const inner = exchange as unknown as {
+    receiveEvent: (event: unknown) => void;
+    lastLoadFailure?: string;
+    host: { transport: { request: typeof request } };
+    ensureHost: () => Promise<void>;
+  };
+  engineWith([]);
+  setRustEngineTransport(
+    () =>
+      ({
+        now: () => Date.now(),
+        connect: () => ({ send() {}, close() {} }),
+        request: async () => ({ status: 200, body: new Uint8Array() }),
+        setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms),
+        clearTimeout: (handle: ReturnType<typeof setTimeout>) => clearTimeout(handle),
+      }) as never,
+  );
+  await inner.ensureHost();
+  ({ request } = inner.host.transport);
+  inner.receiveEvent({ code: 'request.failed', level: 'warn', message: 'busy' });
+  expect(inner.lastLoadFailure).toBe('busy');
+  await request({ method: 'POST', url: 'https://api.derive.xyz/v3/public/get_tickers', headers: {}, body: '{}' });
+  expect(inner.lastLoadFailure).toBeUndefined();
+  inner.receiveEvent({ code: 'request.failed', level: 'warn', message: 'refused' });
+  expect(inner.lastLoadFailure).toBe('refused');
 });
 
 it('keeps the venue reason for a slow start when the retry line follows it', () => {
@@ -124,27 +227,6 @@ it.each([
   ["Derive wallet has several subaccounts (9, 10); enter one in the account's Subaccount field", 'invalidInput'],
 ])('ends the check at once on a refused start: %s', async (message, kind) => {
   vi.useRealTimers();
-  const empty = () => '[]';
-  const engine = {
-    capabilities: () => engineCapabilities('derive'),
-    start: () => JSON.stringify([{ op: 'startupFailed', detail: { message, kind } }]),
-    command: empty,
-    syncHostTime: empty,
-    takeFrame: () => new Uint8Array(),
-    snapshotFrame: () => new Uint8Array(),
-    wsOpen: empty,
-    wsMessage: empty,
-    wsClose: empty,
-    wsRouteExhausted: empty,
-    httpStart: empty,
-    httpChunk: empty,
-    httpEnd: empty,
-    httpFailed: empty,
-    timer: empty,
-  } as unknown as WasmEngineLike;
-  const WasmEngine = vi.fn(function () {
-    return engine;
-  });
-  setWasmEngineLoader(async () => ({ WasmEngine }) as unknown as WasmEngineModule);
+  engineWith([{ op: 'startupFailed', detail: { message, kind } }]);
   await expect(account('derive').validateAccount()).resolves.toEqual({ error: message, kind });
 });
