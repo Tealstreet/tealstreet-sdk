@@ -1,9 +1,12 @@
 //! TEAL-1400: no exchange is sent an opening order larger than the entered size, whatever its
 //! contract size or step, linear or inverse. Each exchange states its own step in order units.
-use safe_cex_engine::model::{Limits, Market, MinMax, OrderType, PlaceOrderOpts, Precision};
+//! A size of which nothing is left is refused by the engine before any exchange sees it.
+use safe_cex_engine::model::{
+    Limits, Market, MinMax, OrderSide, OrderType, PlaceOrderOpts, Precision,
+};
 use safe_cex_engine::order_minimum::round_openings_down;
 use safe_cex_engine::store::Store;
-use safe_cex_engine::{Engine, Venue};
+use safe_cex_engine::{Action, Command, Engine, Event, Notice, Outcome, Venue};
 use safe_cex_venues::{EngineOptions, Visit, build, supported};
 
 const VENUES: &[&str] = &[
@@ -169,6 +172,91 @@ fn no_exchange_is_sent_an_opening_order_larger_than_entered() {
         let checked = build(name, public(name), Some(entropy), Sizes(name))
             .unwrap_or_else(|error| panic!("{name}: {}", error.message));
         assert!(checked > 0, "{name}");
+        built += 1;
+    }
+    assert!(built > 0);
+}
+
+/// The refusal of `command`, which must leave nothing to send.
+fn refused_unsent<V: Venue>(engine: &mut Engine<V>, command: Command, of: &str) -> String {
+    engine.handle(1000.0, Event::Command(command));
+    let actions = safe_cex_engine::test_support::prepared_actions(engine, 1000.0);
+    let mut reason = None;
+    for action in &actions {
+        match action {
+            Action::Notice(Notice::CommandFailed { error, .. }) => {
+                assert_eq!(error.outcome, Some(Outcome::NotSent), "{of}");
+                reason = Some(error.message.to_string());
+            }
+            Action::Notice(_) => {}
+            other => panic!("{of}: {other:?}"),
+        }
+    }
+    reason.unwrap_or_else(|| panic!("{of}: not refused: {actions:?}"))
+}
+
+struct Nothing<'a>(&'a str);
+impl Visit for Nothing<'_> {
+    type Output = usize;
+    fn visit<V: Venue + 'static>(self, mut engine: Engine<V>) -> usize {
+        let name = self.0;
+        engine
+            .store_mut()
+            .set_markets(vec![market(Some(1.0), false, 0.01)]);
+        let _ = engine.drain_actions().count();
+        let mut command = 0;
+        for kind in ["limit", "market", "stop_market", "take_profit_market"] {
+            for close in [false, true] {
+                for reduce_only in [false, true] {
+                    let of = format!("{name} {kind} close {close} reduceOnly {reduce_only}");
+                    let mut tiny = order(kind, 1.0, reduce_only);
+                    tiny.side = OrderSide::Sell;
+                    tiny.close = Some(close);
+                    let step = engine
+                        .venue()
+                        .order_minimum(engine.store().market("BTCUSDT").unwrap(), tiny.kind)
+                        .step;
+                    tiny.amount = step * 0.3;
+                    // Attached legs must not take over a size of which nothing is left. On an order
+                    // that only reduces they are refused in their own words.
+                    if matches!(kind, "limit" | "market") {
+                        let mut legs = tiny.clone();
+                        (legs.stop_loss, legs.take_profit) = (Some(110.0), Some(90.0));
+                        command += 1;
+                        let orders = vec![legs];
+                        let place = Command::PlaceOrders { command, orders };
+                        let reason = refused_unsent(&mut engine, place, &of);
+                        let size = reason.starts_with("Order size ");
+                        assert!(close || reduce_only || size, "{of}: {reason}");
+                    }
+                    let mut whole = tiny.clone();
+                    whole.amount = step * 1000.0;
+                    for orders in [vec![tiny.clone()], vec![whole, tiny]] {
+                        command += 1;
+                        let place = Command::PlaceOrders { command, orders };
+                        let reason = refused_unsent(&mut engine, place, &of);
+                        assert!(reason.starts_with("Order size "), "{of}: {reason}");
+                    }
+                }
+            }
+        }
+        command as usize
+    }
+}
+
+#[test]
+fn no_exchange_is_sent_an_order_of_which_nothing_is_left() {
+    let mut built = 0;
+    for name in VENUES
+        .iter()
+        .copied()
+        .chain(["bitrue"])
+        .filter(|name| supported(name))
+    {
+        let entropy = safe_cex_engine::test_support::seeded_entropy(1400);
+        let checked = build(name, public(name), Some(entropy), Nothing(name))
+            .unwrap_or_else(|error| panic!("{name}: {}", error.message));
+        assert_eq!(checked, 40, "{name}");
         built += 1;
     }
     assert!(built > 0);

@@ -881,15 +881,17 @@ step in `Venue::order_minimum`, for a placement and for an amend's new size (`or
 
 A new venue must state its step in the order's own unit in `order_minimum` and split through `split_lots`.
 
-## Stop sizes that round to zero (TEAL-1165)
+## Sizes that round to zero (TEAL-1165, TEAL-1400)
 
 Many venues read a stop or take profit of size 0 as the whole position. The engine
-(`engine/src/order_minimum.rs`) therefore refuses a command `notSent`, before any venue
-sees it, when a stop, take profit or trailing stop has a non-zero size that rounds to 0,
-or when any row's size is negative or not finite. One such row refuses its whole batch.
-An explicit 0 still means the whole position, and `close: true` rows are exempt because
-their amount is not the size sent. Other rows below the venue minimum keep the older rule:
-a batch with any sendable row goes to the venue.
+(`engine/src/order_minimum.rs`) therefore refuses a placement or an amend `notSent`, before any
+venue sees it, when a size rounds to 0 at the venue's step, or is negative or not finite. This holds for
+every order kind, whatever `reduceOnly` or `close` says, and one such row refuses its whole batch.
+**Size 0 has one meaning:** the caller typed it for the whole position, on a stop, take profit or trailing
+stop, or on a plain `close` order where `Venue::closes_whole_without_size` says so (MEXC). On any other
+order, 0 is refused too. Code that sizes a stop itself must send its real size
+and never a 0 it got by rounding: the engine cannot tell that from the sign.
+Other rows below the venue minimum keep the older rule: a batch with any sendable row goes to the venue.
 
 ## Independent cascade cleanup (TEAL-362)
 

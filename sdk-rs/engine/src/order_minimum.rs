@@ -156,7 +156,7 @@ fn refusal(
     venue: Option<&str>,
 ) -> Option<String> {
     let step = minimum.step;
-    // A zero size means "the whole position" to protective orders; venues decide.
+    // A typed 0 that is left here means the whole position; `unusable` refuses every other one.
     if !(amount.is_finite() && amount > 0.0 && step.is_finite() && step > 0.0) {
         return None;
     }
@@ -165,12 +165,7 @@ fn refusal(
     } else {
         step
     };
-    // An opening order is rounded down before it is sent (TEAL-1400), a closing one to the nearest step.
-    let rounded = if closing {
-        crate::num::adjust(amount, step)
-    } else {
-        crate::num::floor_to_step(amount, step)
-    };
+    let rounded = sent(amount, step, closing);
     if rounded >= required * (1.0 - TOLERANCE) {
         return None;
     }
@@ -209,6 +204,22 @@ fn refusal(
         size(amount),
         size(required)
     ))
+}
+
+/// The size a venue is sent for `amount`: an opening order is rounded down (TEAL-1400), a
+/// closing one to the nearest step.
+fn sent(amount: f64, step: f64, closing: bool) -> f64 {
+    if closing {
+        crate::num::adjust(amount, step)
+    } else {
+        crate::num::floor_to_step(amount, step)
+    }
+}
+
+/// Whether nothing is left of a typed size at this step, which a venue may read as the whole
+/// position.
+fn rounds_to_nothing(amount: f64, step: f64, closing: bool) -> bool {
+    amount > 0.0 && step.is_finite() && step > 0.0 && sent(amount, step, closing) <= 0.0
 }
 
 /// Kinds a venue reads as covering the whole position when their size is 0.
@@ -280,12 +291,8 @@ pub fn round_openings_down(
         };
         let step = minimum(market, order.kind).step;
         if let Some(size) = cut(index, &order.symbol, order.amount, step) {
-            // A row of a batch under half a step is nothing at the venue as it is, which then names
-            // the entered size when it refuses it.
-            if size.rounded > 0.0 || crate::num::adjust(order.amount, step) > 0.0 {
-                order.amount = size.rounded;
-                rounded.push(size);
-            }
+            order.amount = size.rounded;
+            rounded.push(size);
         }
     }
     rounded
@@ -313,12 +320,13 @@ pub fn round_amend_down(
     Some(size)
 }
 
-/// A negative size can round or clamp to 0, so a venue must never see one.
-fn unusable(amount: f64, symbol: Option<&str>) -> Option<String> {
+/// A negative size can round or clamp to 0, so a venue must never see one. A typed 0 is only
+/// ever the caller's sign for the whole position, where the order can say that (`whole`).
+fn unusable(amount: f64, whole: bool, symbol: Option<&str>) -> Option<String> {
     let of = symbol.map_or_else(String::new, |symbol| format!(" for {symbol}"));
     // Spelled as the TypeScript check spells it, not Rust's `inf`.
     let shown = amount.to_string().replace("inf", "Infinity");
-    (!amount.is_finite() || amount < 0.0)
+    (!amount.is_finite() || amount < 0.0 || (amount == 0.0 && !whole))
         .then(|| format!("Order size {shown}{of} is not a valid size."))
 }
 
@@ -341,21 +349,21 @@ fn refused_with_its_batch(reason: String, order: &PlaceOrderOpts, rows: usize) -
 /// minimum, naming the first. A batch with any sendable row is left to the venue,
 /// which reports each row's own outcome: refusing it whole would refuse valid rows.
 /// Unknown markets are left to the venue, which reports them in its own words.
-/// A stop whose size rounds to 0, or any unusable size, refuses the whole command:
-/// a venue may read it as the whole position (TEAL-1165).
+/// A size that rounds to 0, or any unusable size, refuses the whole command whatever the
+/// order's flags: a venue may read it as the whole position (TEAL-1165, TEAL-1400).
+/// `sizeless_close` is `Venue::closes_whole_without_size`.
 pub fn placement_refusal(
     store: &Store,
     orders: &[PlaceOrderOpts],
     minimum: impl Fn(&Market, OrderType) -> OrderMinimum,
+    sizeless_close: bool,
     venue: Option<&str>,
 ) -> Option<String> {
+    let whole = |order: &PlaceOrderOpts| {
+        protective(order.kind) || (sizeless_close && order.close == Some(true))
+    };
     let row = |order: &PlaceOrderOpts| {
-        // A close order closes the whole position (Binance `closePosition`); its
-        // amount is not the size sent.
-        if order.close == Some(true) {
-            return None;
-        }
-        if let Some(reason) = unusable(order.amount, Some(&order.symbol)) {
+        if let Some(reason) = unusable(order.amount, whole(order), Some(&order.symbol)) {
             return Some(reason);
         }
         let market = store.market(&order.symbol)?;
@@ -367,12 +375,19 @@ pub fn placement_refusal(
             venue,
         )
     };
-    let whole_position = orders
+    let nothing = |order: &&PlaceOrderOpts| {
+        unusable(order.amount, whole(order), None).is_some()
+            || store.market(&order.symbol).is_some_and(|market| {
+                let step = minimum(market, order.kind).step;
+                rounds_to_nothing(order.amount, step, closing(order))
+            })
+    };
+    let zero = orders
         .iter()
-        .filter(|order| protective(order.kind) || unusable(order.amount, None).is_some())
+        .filter(nothing)
         .find_map(|order| Some(refused_with_its_batch(row(order)?, order, orders.len())));
-    if whole_position.is_some() {
-        return whole_position;
+    if zero.is_some() {
+        return zero;
     }
     let mut refusals = orders.iter().map(row);
     let first = refusals.next()??;
@@ -392,9 +407,10 @@ pub fn amend_refusal(
 ) -> Option<String> {
     let amount = amount?;
     let stored = store.order(id);
-    if stored.is_none_or(|order| order.close != Some(true))
-        && let Some(reason) = unusable(amount, stored.map(|order| order.symbol.as_str()).or(symbol))
-    {
+    // An unseen order without a symbol may be a stop of the whole position.
+    let whole = stored.map_or(symbol.is_none(), |order| protective(order.kind));
+    let named = stored.map(|order| order.symbol.as_str()).or(symbol);
+    if let Some(reason) = unusable(amount, whole, named) {
         return Some(reason);
     }
     let Some(order) = stored else {
@@ -407,12 +423,8 @@ pub fn amend_refusal(
             venue,
         );
     };
-    // A close order closes the whole position; its amount is not the size sent.
-    if order.close == Some(true) {
-        return None;
-    }
     let market = store.market(&order.symbol)?;
-    let closing = order.reduce_only || protective(order.kind);
+    let closing = order.reduce_only || order.close == Some(true) || protective(order.kind);
     refusal(market, minimum(market, order.kind), amount, closing, venue)
 }
 
@@ -531,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_or_unusable_inputs_are_left_to_the_venue() {
+    fn a_zero_or_unusable_input_is_not_measured_against_the_step() {
         let m = market(0.001, 0.01);
         assert_eq!(check(&m, 0.0, true), None, "whole-position stop");
         assert_eq!(check(&m, f64::NAN, false), None);
@@ -644,6 +656,7 @@ mod tests {
             &store(),
             rows,
             |market, _| OrderMinimum::of_market(market),
+            false,
             Some("Bybit"),
         )
     }
@@ -736,9 +749,47 @@ mod tests {
     }
 
     #[test]
-    fn a_close_order_is_left_to_the_venue_even_below_one_step() {
-        let close = row("BTCUSDT", "stop_market", 0.0003, true);
-        assert_eq!(placement(&[close]), None);
+    fn a_size_that_becomes_nothing_is_refused_whatever_the_flags() {
+        let kinds = [
+            "limit",
+            "market",
+            "conditional",
+            "stop_market",
+            "take_profit_market",
+            "trailing_stop_market",
+        ];
+        let good = row("BTCUSDT", "limit", 1.0, false);
+        for kind in kinds {
+            for (close, reduce_only) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let of = format!("{kind} close {close} reduceOnly {reduce_only}");
+                let order = |amount: f64| {
+                    let mut order = row("BTCUSDT", kind, amount, close);
+                    order.reduce_only = Some(reduce_only);
+                    order
+                };
+                let reason = placement(&[order(0.0003)]).expect(&of);
+                assert!(reason.starts_with("Order size 0.0003 BTC is below"), "{of}");
+                for batch in [[good.clone(), order(0.0003)], [order(0.0003), good.clone()]] {
+                    let reason = placement(&batch).expect(&of);
+                    assert!(
+                        reason.ends_with("none of the 2 orders were sent."),
+                        "{of}: {reason}"
+                    );
+                }
+                // Only a typed 0 on a stop asks for the whole position.
+                let typed = placement(&[order(0.0)]);
+                if protective(order(0.0).kind) {
+                    assert_eq!(typed, None, "{of}");
+                } else {
+                    assert_eq!(
+                        typed.as_deref(),
+                        Some("Order size 0 for BTCUSDT is not a valid size."),
+                        "{of}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -794,7 +845,7 @@ mod tests {
             assert!(placement(&[limit.clone(), stop(0.000_499)]).is_some());
             assert_eq!(placement(&[limit.clone(), stop(0.0)]), None, "{kind}");
             let close = row("BTCUSDT", kind, 0.0003, true);
-            assert_eq!(placement(&[limit.clone(), close]), None, "{kind}");
+            assert!(placement(&[limit.clone(), close]).is_some(), "{kind}");
         }
     }
 
@@ -904,6 +955,7 @@ mod tests {
             symbol,
             Some(amount),
             |market, _| OrderMinimum::of_market(market),
+            false,
             Some("Bybit"),
         )
     }
@@ -932,12 +984,21 @@ mod tests {
     }
 
     #[test]
-    fn an_amend_of_a_stored_close_order_is_left_to_the_venue() {
-        let mut store = stored(OrderType::StopLoss, true);
-        let mut order = store.order("1").unwrap().clone();
-        order.close = Some(true);
-        store.upsert_order(order);
-        assert_eq!(amend(&store, "1", None, 0.0003), None);
+    fn an_amend_to_nothing_is_refused_whatever_the_orders_flags() {
+        for kind in [OrderType::Limit, OrderType::StopLoss, OrderType::TakeProfit] {
+            for (close, reduce_only) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let of = format!("{kind:?} close {close} reduceOnly {reduce_only}");
+                let mut store = stored(kind, reduce_only);
+                let mut order = store.order("1").unwrap().clone();
+                order.close = Some(close);
+                store.upsert_order(order);
+                assert!(amend(&store, "1", None, 0.0003).is_some(), "{of}");
+                let typed = amend(&store, "1", None, 0.0);
+                assert_eq!(typed.is_none(), protective(kind), "{of}: {typed:?}");
+            }
+        }
+        assert!(amend(&store(), "unseen", Some("BTCUSDT"), 0.0).is_some());
     }
 
     #[test]

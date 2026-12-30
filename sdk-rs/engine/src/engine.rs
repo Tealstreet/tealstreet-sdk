@@ -5946,6 +5946,12 @@ pub trait Venue {
         true
     }
 
+    /// Whether a typed size of 0 on a plain order marked `close` closes the whole position
+    /// here. The engine refuses it elsewhere (TEAL-1400).
+    fn closes_whole_without_size(&self) -> bool {
+        false
+    }
+
     /// What this venue answers beyond the common commands; the engine gates
     /// option and symbol-routed commands from it.
     fn capabilities(&self) -> Capabilities {
@@ -8687,6 +8693,7 @@ impl<V: Venue> Engine<V> {
                             cx.store,
                             orders,
                             minimum,
+                            self.venue.closes_whole_without_size(),
                             self.venue.display_name(),
                         )
                         .map(|reason| (*command, reason))

@@ -699,7 +699,7 @@ fn write_failures_are_classified_without_changing_their_text() {
 #[test]
 // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: cryptocom | serial-placement-batch
 // TS packages/safe-cex/src/__tests__/reference/cryptocom/cryptocom.exchange.ts:501-511,630-636.
-fn parity_batch_sends_off_step_below_minimum_tail_verbatim() {
+fn a_tail_of_which_nothing_is_left_refuses_the_batch_unsent() {
     let mut h = Harness::new();
     h.load();
     let mut first = order();
@@ -715,22 +715,12 @@ fn parity_batch_sends_off_step_below_minimum_tail_verbatim() {
             orders: vec![first, tail],
         },
     );
-    for (qty, price, id) in [("0.002", "90", "1"), ("0.0001", "90.04", "2")] {
-        let write = h.http("private/create-order");
-        let body: serde_json::Value = serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
-        assert_eq!(body["params"]["quantity"], qty);
-        assert_eq!(body["params"]["price"], price);
-        h.respond(
-            &write,
-            &format!(r#"{{"code":0,"result":{{"order_id":"{id}"}}}}"#),
-        );
-        pace(&mut h);
-    }
-    assert!(
-        h.actions
-            .iter()
-            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 1104, .. })))
-    );
+    assert!(h.actions.iter().any(|a| matches!(
+        a,
+        Action::Notice(Notice::CommandFailed { command: 1104, error })
+            if error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+    )));
+    assert!(!h.actions.iter().any(|a| matches!(a, Action::Http(_))));
 }
 
 #[test]

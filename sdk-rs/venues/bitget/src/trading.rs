@@ -2063,9 +2063,7 @@ impl BitgetFutures {
                             .into(),
                     );
                 }
-                let (calls, below_lot) = self.place_calls(cx, orders)?;
-                job.calls = calls.into();
-                job.failures = below_lot.into_iter().collect();
+                job.calls = self.place_calls(cx, orders)?.into();
             }
             Command::CancelOrders { ids, .. } => {
                 let named: Vec<_> = ids.iter().map(String::as_str).collect();
@@ -2526,12 +2524,12 @@ impl BitgetFutures {
         Ok(())
     }
 
-    /// The calls for `orders`, and the refusal of any row that rounds below one lot.
+    /// The calls for `orders`. A row that rounds below one lot refuses them all (TEAL-1400).
     fn place_calls(
         &self,
         cx: &Cx<'_, Pending>,
         orders: &[PlaceOrderOpts],
-    ) -> Result<(Vec<Planned>, Option<VenueError>), String> {
+    ) -> Result<Vec<Planned>, VenueError> {
         // Recheck the detected route after queued work or an account-mode change.
         for order in orders {
             self.tpsl_trigger_selection(order)?;
@@ -2539,7 +2537,7 @@ impl BitgetFutures {
             if matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit) {
                 let m = cx.store.market(&order.symbol).ok_or("unknown market")?;
                 if let Some(refusal) = stop_below_lot(m, order.amount) {
-                    return Ok((vec![], Some(refusal)));
+                    return Err(refusal);
                 }
             }
         }
@@ -2548,30 +2546,24 @@ impl BitgetFutures {
             .iter()
             .filter(|o| !is_algo(o.kind))
             .partition(|o| rests_after_stop(o, orders, hedged));
-        let (mut calls, below_lot) = self.plain_calls(cx, &first)?;
+        let mut calls = self.plain_calls(cx, &first)?;
         self.stop_calls(cx, orders, &mut calls)?;
-        let (resting, resting_below_lot) = self.plain_calls(cx, &later)?;
-        calls.extend(resting);
-        Ok((calls, below_lot.or(resting_below_lot)))
+        calls.extend(self.plain_calls(cx, &later)?);
+        Ok(calls)
     }
 
     fn plain_calls(
         &self,
         cx: &Cx<'_, Pending>,
         orders: &[&PlaceOrderOpts],
-    ) -> Result<(Vec<Planned>, Option<VenueError>), String> {
+    ) -> Result<Vec<Planned>, VenueError> {
         let mut calls = vec![];
         let mut groups: Vec<(String, Vec<Payload>)> = vec![];
-        let mut below_lot = None;
         for &o in orders {
             let m = cx.store.market(&o.symbol).ok_or("unknown market")?;
             let total = num::adjust(o.amount, m.precision.amount);
-            // TS silently dropped an order that rounds below one lot; it is now
-            // refused visibly while the rest of the batch is sent. Explicit caller
-            // ids were rejected in preflight because a dropped row cannot honor them.
             if total <= 0.0 {
-                below_lot.get_or_insert_with(|| below_lot_refusal(m, o.amount));
-                continue;
+                return Err(below_lot_refusal(m, o.amount));
             }
             let cap = self
                 .order_caps
@@ -2631,7 +2623,7 @@ impl BitgetFutures {
                 });
             }
         }
-        Ok((calls, below_lot))
+        Ok(calls)
     }
 
     fn stop_calls(
@@ -3811,10 +3803,8 @@ impl BitgetFutures {
         let mut replacement = if standalone && self.account.uta {
             vec![]
         } else {
-            match self.place_calls(cx, &[opts.clone()])? {
-                (_, Some(below_lot)) => return Err(below_lot.message.into()),
-                (calls, None) => calls,
-            }
+            self.place_calls(cx, &[opts.clone()])
+                .map_err(|refusal| refusal.message.to_string())?
         };
         if standalone && self.account.uta {
             let retained = if order.kind == OrderType::TrailingStopLoss {

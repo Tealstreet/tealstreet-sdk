@@ -899,20 +899,20 @@ fn a_cut_size_is_told_for_its_command_at_any_log_level() {
         .into_iter()
         .filter_map(|action| match action {
             Action::Notice(Notice::Event(event)) if event.code == "order.size_rounded" => {
-                Some(serde_json::to_value(event.fields).unwrap())
+                Some(event.fields)
             }
             _ => None,
         })
         .collect();
     assert_eq!(
         told,
-        [serde_json::json!([
-            ["command", 9.0],
-            ["index", 2.0],
-            ["symbol", "BTCUSDT"],
-            ["entered", 1.5],
-            ["rounded", 1.0]
-        ])]
+        [vec![
+            ("command", 9_u32.into()),
+            ("index", 2_u32.into()),
+            ("symbol", "BTCUSDT".into()),
+            ("entered", 1.5.into()),
+            ("rounded", 1.0.into()),
+        ]]
     );
 }
 
@@ -2238,7 +2238,7 @@ fn a_market_close_without_an_amount_closes_the_whole_position() {
     assert!(
         actions.iter().any(
             |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
-                if error.message.contains("MEXC order requires a positive native amount"))
+                if error.message == "Order size 0 for BTCUSDT is not a valid size.")
         ),
         "{actions:?}"
     );
@@ -4595,6 +4595,10 @@ fn a_stop_entry_with_attached_legs_is_refused_before_any_write() {
                 stop.amount = amount;
                 stop.price = Some(61000.0);
                 stop.trigger_price = Some(61000.0);
+                // An opening trigger order can't cover a whole position, so its 0 is refused as a size.
+                if amount == 0.0 && kind == OrderType::Conditional {
+                    continue;
+                }
                 stop.stop_loss = stop_loss;
                 stop.take_profit = take_profit;
                 e.handle(

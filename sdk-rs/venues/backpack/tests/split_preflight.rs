@@ -365,7 +365,7 @@ fn valid_bracket_places_each_leg_once() -> Result {
             assert_eq!(row["postOnly"], true);
             assert_eq!(row["side"], "Bid");
         } else {
-            assert_eq!(row["triggerQuantity"], "0.9");
+            assert_eq!(row["triggerQuantity"], "0.8");
             assert_eq!(
                 row["triggerPrice"],
                 if index == 1 { "150.00" } else { "130.00" }

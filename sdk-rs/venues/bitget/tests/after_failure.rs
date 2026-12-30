@@ -195,38 +195,19 @@ fn later_batch_row_refusal_stops_remaining_rows_and_standalone_stop() {
 }
 
 #[test]
-// TS: packages/safe-cex/src/__tests__/reference/bitget/bitget.exchange.ts:1997,2003.
-// PARITY-EXCEPTION: TS omitted the zero-rounded row silently and resolved; Rust
-// sends the rest and reports that row in the terminal error, with the placed ID.
-fn zero_rounded_anonymous_row_is_reported_and_the_remaining_order_is_sent() {
+// PARITY-EXCEPTION: TS omitted the zero-rounded row silently and sent the rest. Bitget could read
+// that size as the whole position, so the batch is refused unsent (TEAL-1400).
+fn a_zero_rounded_row_refuses_its_batch_unsent() {
     for uta in [false, true] {
         let mut h = ready(uta);
         place(&mut h, vec![normal(0.0001), normal(1.0)]);
-        let (r, body) = take_write(
-            &mut h,
-            if uta {
-                "/place-order"
-            } else {
-                "/batch-place-order"
-            },
-        );
-        if uta {
-            assert_eq!(body["qty"], "1");
-        } else {
-            assert_eq!(body["orderList"].as_array().expect("rows").len(), 1);
-            assert_eq!(body["orderList"][0]["size"], "1");
-        }
-        accepted(&mut h, r, &body);
         let error = h.done[0].1.as_ref().unwrap_err();
         assert!(
-            error.contains("Order size 0.0001 BTC is below Bitget's smallest order step"),
+            error.contains("Order size 0.0001 BTC is below Bitget's minimum"),
             "{error}"
         );
         assert_eq!(h.failures[0].kind, Some(ErrorKind::InvalidInput));
-        assert_eq!(
-            h.failures[0].partial.as_ref().map(|p| p.order_ids.len()),
-            Some(1)
-        );
+        assert!(h.failures[0].partial.is_none());
         assert!(h.requests.iter().all(|r| r.method == Method::Get));
     }
 }

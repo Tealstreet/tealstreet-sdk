@@ -801,6 +801,9 @@ impl Venue for MexcFutures {
     ) -> safe_cex_engine::order_minimum::OrderMinimum {
         safe_cex_engine::order_minimum::OrderMinimum::scaled_to_contracts(market)
     }
+    fn closes_whole_without_size(&self) -> bool {
+        true
+    }
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(unknown_outcome::telemetry)
     }

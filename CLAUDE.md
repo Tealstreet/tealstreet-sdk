@@ -80,6 +80,8 @@ down to the venue's step, for a placement and an amend's new size, and the lots 
 order. Orders that only reduce keep their size. An adapter states its step in the order's own unit in
 `Venue::order_minimum` and splits with `num::split_lots`; Bitrue is the one exception. Rule:
 [`sdk-rs/README.md`](sdk-rs/README.md#opening-orders-are-never-larger-than-entered-teal-1400).
+A size that rounds to 0 refuses the whole command `NotSent`, whatever its flags. Only a typed 0 on a stop, take
+profit or trailing stop (on MEXC also on a plain `close` order) means the whole position; never send a 0 that came from rounding.
 
 The capability `refusesRestingEntryLegs` (TEAL-1181, extension word bit 1) says the venue cannot tie
 a stop-loss or take-profit to a limit that may rest. The engine refuses such an order whole, `NotSent`,

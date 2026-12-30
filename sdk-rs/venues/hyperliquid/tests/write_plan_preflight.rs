@@ -56,7 +56,6 @@ fn legacy_serial_dispatch_does_not_add_native_rule_gates() {
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: hyperliquid | serial-placement-batch/audit trading.rs:367
     for last in [
         order(1.),
-        order(0.4),
         order(6.),
         {
             let mut last = order(3.);
@@ -760,7 +759,7 @@ fn market_bracket_rows_are_journaled_when_refused_or_unsent() {
 fn serial_tail_pins_native_rounding_and_below_minimum_group_wire() {
     // TS hyperliquid.exchange.ts:3639-3719 rounds the due row and builds all its children.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: hyperliquid | serial-placement-batch/audit trading.rs:367
-    for (amount, expected_size) in [(0.4, "0"), (1., "1"), (6., "6")] {
+    for (amount, expected_size) in [(1., "1"), (6., "6")] {
         let mut tail = order(amount);
         tail.price = Some(30.);
         tail.stop_loss = Some(20.);
@@ -900,5 +899,33 @@ fn an_entry_with_a_trigger_refuses_entire_batch() {
                     && error.message.contains("trigger price aren't supported"))),
             "{kind}: {actions:?}"
         );
+    }
+}
+
+/// TEAL-1400: an entry's attached legs take its size, so a size too small for the market
+/// refuses the entry, its legs and the rest of the batch, whatever the flags.
+#[test]
+fn an_entry_too_small_for_the_market_is_refused_with_its_legs() {
+    use safe_cex_engine::model::OrderType;
+    for kind in [OrderType::Limit, OrderType::Market] {
+        for close in [None, Some(true)] {
+            let mut small = order(0.4);
+            small.kind = kind;
+            small.close = close;
+            small.stop_loss = Some(20.);
+            small.take_profit = Some(40.);
+            for orders in [vec![small.clone()], vec![order(3.), small]] {
+                let mut engine = configured();
+                let command = 77;
+                let place = Command::PlaceOrders { command, orders };
+                engine.handle(2000., Event::Command(place));
+                let actions = prepared_now(&mut engine);
+                assert!(
+                    matches!(&actions[..], [Action::Notice(Notice::CommandFailed { error, .. })]
+                        if error.outcome == Some(Outcome::NotSent)),
+                    "{kind:?} {close:?}: {actions:?}"
+                );
+            }
+        }
     }
 }

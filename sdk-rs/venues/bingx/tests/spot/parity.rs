@@ -211,13 +211,28 @@ fn below_minimum_and_notional_rows_follow_the_prefix_and_refusal_continues() {
 // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: bingx-spot | quantity-normalization
 #[test]
 fn rounded_quantity_is_sent_without_a_conservation_gate() {
-    // TEAL-1400: an opening order rounds down, so under one step nothing is left of it.
     partial_row(
         batch_order(0.002004, 41000., "rounded"),
         0.002,
         Some(41000.),
     );
-    partial_row(batch_order(0.000006, 41000., "tiny"), 0., Some(41000.));
+}
+
+// TEAL-1400: under one step nothing is left of an opening order, and its batch is not sent.
+#[test]
+fn a_row_of_which_nothing_is_left_refuses_the_batch_unsent() {
+    let (mut e, _) = seed(true);
+    let rows = vec![
+        batch_order(0.002, 41000., "first"),
+        batch_order(0.000006, 41000., "tiny"),
+    ];
+    let actions = submit_batch(&mut e, rows);
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, Action::Http(_))),
+        "{actions:?}"
+    );
 }
 
 // TS: packages/safe-cex/src/__tests__/reference/bingx/bingx.exchange.ts:1491-1492,1854-1889.

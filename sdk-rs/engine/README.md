@@ -117,15 +117,14 @@ The rule is to refuse only what the venue would reject, and never valid rows
 with it. A batch that holds a sendable row therefore goes to the venue.
 
 Two kinds of row are the exception and refuse the whole batch, valid rows included
-(TEAL-1165): a stop, take profit or trailing stop whose size rounds to 0, which
-a venue may read as the whole position, and any negative or non-finite size. The
-message names that row and says that none of the orders were sent. An explicit 0
-on such a stop is still the whole position, and `close: true` rows are exempt.
+(TEAL-1165, TEAL-1400): a size that rounds to 0, which a venue may read as the whole
+position, and any negative or non-finite size, whatever the order's kind, `reduceOnly` or
+`close`. The message names that row and says that none of the orders were sent. An explicit 0
+is still the whole position on a stop, take profit or trailing stop, and on a `close` order
+where `Venue::closes_whole_without_size` says so (MEXC). It is refused elsewhere.
 
 For any other row, the venue reports a below-minimum refusal itself, and the parity pins for those
-rows stand (OKX and BloFin later rows, split tails the venue makes). Bitget
-used to drop a row that rounds below one lot silently. It now reports that row
-in its terminal error (see `venues/bitget/README.md`).
+rows stand (OKX and BloFin later rows, split tails the venue makes).
 
 `Venue::order_minimum` states the minimum in the venue's order-amount units. The
 default is the market's step and `limits.amount.min`. Some venues mix units, so
