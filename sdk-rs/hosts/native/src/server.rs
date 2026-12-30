@@ -701,12 +701,11 @@ impl AccountHandle {
     }
 
     /// A client of `join_proving` provably received the standing notice of `order`: it is not
-    /// replayed to clients that join from here on.
-    pub fn notice_heard(&self, order: &str) {
-        // Lost to a full queue, it is only told once more.
-        let _ = self
-            .commands
-            .try_send(Control::NoticeHeard(order.to_owned()));
+    /// replayed to clients that join from here on. False when the account could not take it now.
+    pub fn notice_heard(&self, order: &str) -> bool {
+        self.commands
+            .try_send(Control::NoticeHeard(order.to_owned()))
+            .is_ok()
     }
 
     /// `join` with its own outbound queue depth, for trusted in-process clients
@@ -1413,15 +1412,24 @@ impl<V: Venue, T: Transport> Account<V, T> {
         let store = self.host.engine.store();
         self.heard.retain(|id| store.order(id).is_some());
         for event in self.host.engine.standing_notices() {
+            if event.code != safe_cex_engine::log::code::STOP_TOO_SMALL {
+                continue;
+            }
             let Some(order) = noticed_order(&event).filter(|id| !self.heard.contains(*id)) else {
                 continue;
             };
-            let text = encode_notice(ServerNotice::Event {
-                level: event.level.as_str(),
-                code: event.code,
-                message: &event.message,
-                fields: NoticeFields(&event.fields),
-            });
+            let message = safe_cex_engine::diagnostic::scrub(&event.message);
+            let encode = |message: &str| {
+                encode_notice(ServerNotice::Event {
+                    level: event.level.as_str(),
+                    code: event.code,
+                    message,
+                    fields: NoticeFields(&event.fields),
+                })
+            };
+            let Some(text) = self.fitted(encode, message.as_str()) else {
+                continue;
+            };
             if outgoing.try_send(Outgoing::Text(text)).is_ok() && hearing == Hearing::WhenSent {
                 self.heard.insert(order.to_owned());
             }
@@ -1921,6 +1929,17 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 }
             }
         }
+        if let Some(text) = self.fitted(&encode, message) {
+            if let Some(client) = owner {
+                self.send(client, Outgoing::Text(text));
+            } else {
+                self.broadcast(Outgoing::Text(text));
+            }
+        }
+    }
+
+    /// The notice of a scrubbed `message`, shortened until it fits a frame; `None` if nothing does.
+    fn fitted(&self, encode: impl Fn(&str) -> Arc<str>, message: &str) -> Option<Arc<str>> {
         let limit = self.config.max_frame_bytes;
         let mut text = encode(message);
         if text.len() > limit {
@@ -1942,13 +1961,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             }
             text = encode(&message[..fits]);
         }
-        if text.len() <= limit {
-            if let Some(client) = owner {
-                self.send(client, Outgoing::Text(text));
-            } else {
-                self.broadcast(Outgoing::Text(text));
-            }
-        }
+        (text.len() <= limit).then_some(text)
     }
 
     fn flush(&mut self) {
@@ -5358,12 +5371,13 @@ mod tests {
     #[derive(Default)]
     struct TellsSmallStop {
         told: bool,
+        message: String,
     }
-    fn small_stop() -> safe_cex_engine::LogEvent {
+    fn small_stop(message: &str) -> safe_cex_engine::LogEvent {
         safe_cex_engine::LogEvent {
             level: Level::Warn,
             code: safe_cex_engine::log::code::STOP_TOO_SMALL,
-            message: "too small".into(),
+            message: message.into(),
             fields: vec![("orderId", "stop-1".into())],
         }
     }
@@ -5376,11 +5390,16 @@ mod tests {
             };
             cx.store.set_orders(vec![order.limit_stand_in()]);
             self.told = true;
-            let told = small_stop();
+            let told = small_stop(&self.message);
             cx.event(told.level, told.code, told.message, told.fields);
         }
         fn standing_notices(&self) -> Vec<safe_cex_engine::LogEvent> {
-            self.told.then(small_stop).into_iter().collect()
+            let other = safe_cex_engine::LogEvent {
+                code: safe_cex_engine::log::code::ORDER_REJECTED,
+                ..small_stop("another code is never replayed")
+            };
+            let told = [other, small_stop(&self.message)];
+            told.into_iter().filter(|_| self.told).collect()
         }
         fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
         fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
@@ -5458,6 +5477,42 @@ mod tests {
         let mut second = hears(&mut actor, 2, Hearing::WhenSent);
         assert_eq!(small_stops(&mut second), 0);
         assert_eq!(small_stops(&mut phone), 0, "nor to the first again");
+    }
+
+    /// The replay reads as the live notice did: scrubbed, and cut to a frame.
+    #[tokio::test]
+    async fn a_replayed_small_stop_is_the_live_notice_again() {
+        let long = "long text ".repeat(200);
+        let secret = "Bearer abcdefghijklmnopqrstuvwxyz0123456789";
+        for (message, limit) in [(format!("too small {secret}"), 65_536), (long, 512)] {
+            let mut config = ServerConfig::default();
+            config.max_frame_bytes = 65_536;
+            let venue = TellsSmallStop {
+                message: message.clone(),
+                ..TellsSmallStop::default()
+            };
+            let engine = safe_cex_engine::test_support::seeded_engine(venue);
+            let mut actor = Account::new(Host::new(engine, NoTransport), config);
+            let mut live = hears(&mut actor, 1, Hearing::WhenProved);
+            actor.config.max_frame_bytes = limit;
+            tell(&mut actor);
+            let texts = |messages: &mut mpsc::Receiver<Outgoing>| -> Vec<String> {
+                std::iter::from_fn(|| messages.try_recv().ok())
+                    .filter_map(|message| match message {
+                        Outgoing::Text(text) => Some(text.to_string()),
+                        Outgoing::Frame(_) => None,
+                    })
+                    .collect()
+            };
+            let live = texts(&mut live);
+            assert_eq!(live.len(), 1);
+            assert!(live[0].len() <= limit);
+            assert!(!live[0].contains(secret) && !live[0].contains(&message));
+            let (outgoing, mut replayed) = mpsc::channel(8);
+            actor.hearing.insert(2, Hearing::WhenProved);
+            actor.replay_standing(2, &outgoing);
+            assert_eq!(texts(&mut replayed), live);
+        }
     }
 
     /// A suspended phone's socket looks open for a while: only its proof counts.
