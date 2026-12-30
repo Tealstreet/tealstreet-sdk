@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use support::Options;
 
 const NOW: f64 = 1_700_000_000_000.;
-const PRODUCTS: &str = r#"{"code":0,"data":{"perpProductsV2":[{"symbol":"BTCUSDT","type":"PerpetualV2","settleCurrency":"USDT","baseCurrency":"BTC","quoteCurrency":"USDT","qtyStepSize":"0.001","tickSize":"0.1","maxOrderQtyRq":"1000","maxLeverage":"100"}]}}"#;
+const PRODUCTS: &str = r#"{"code":0,"data":{"perpProductsV2":[{"symbol":"BTCUSDT","type":"PerpetualV2","settleCurrency":"USDT","baseCurrency":"BTC","quoteCurrency":"USDT","qtyStepSize":"0.001","tickSize":"0.1","maxOrderQtyRq":"1000","maxLeverage":"100"},{"symbol":"ETHUSDT","type":"PerpetualV2","settleCurrency":"USDT","baseCurrency":"ETH","quoteCurrency":"USDT","qtyStepSize":"0.001","tickSize":"0.1","maxOrderQtyRq":"1000","maxLeverage":"100"}]}}"#;
 const DAILY: &str = r#"{"result":[{"symbol":"BTCUSDT","bidRp":"69999","askRp":"70001","lastRp":"70000","markRp":"70000","indexRp":"70000","openRp":"69000","openInterestRv":"100","fundingRateRr":"0","volumeRq":"10"}]}"#;
 const AUTHED: &str = r#"{"id":999,"error":null,"result":{"status":"success"}}"#;
 const PONG: &str = r#"{"id":1201,"error":null,"result":"pong"}"#;
@@ -454,8 +454,8 @@ fn an_unrecognized_working_order_keeps_the_snapshot_stale_until_a_retry() {
         "an unreadable stop can still rest"
     );
     assert!(
-        h.e.store().order("one").is_some(),
-        "the old rows are still the last known coverage"
+        h.e.store().order("one").is_none(),
+        "the snapshot names every working order, and not this one"
     );
 
     // TEAL-935: a new snapshot would list the same unreadable stop, so the stream is kept.
@@ -1583,7 +1583,7 @@ fn review_socket_retries_never_mark_an_incomplete_snapshot_current() {
             "no refresh while only the unreadable row holds it"
         );
         assert!(h.e.store().loaded().orders_stale);
-        assert!(review_open(&h), "last covered rows kept");
+        assert!(!review_open(&h), "the snapshot left it out: gone");
     }
     let readable = at_version(ORDER, 2).replace("one", "unread-stop");
     h.message(&format!(
@@ -1897,4 +1897,225 @@ fn review_b_a_missed_terminal_row_is_refreshed_by_the_backstop() {
     h.message(&unreadable);
     assert!(h.e.store().loaded().orders_stale);
     assert_eq!(h.unreadable.len(), 1, "told once, never repeated");
+}
+
+/// TEAL-992: BTCUSDT alone is held; `loaded.ordersStale` still says stale to older readers.
+fn assert_only_btc_is_held(h: &Harness) {
+    let store = h.e.store();
+    assert!(store.loaded().orders_stale);
+    assert!(!store.orders_stale_everywhere());
+    assert!(store.orders_stale_for("BTCUSDT"));
+    assert!(!store.orders_stale_for("ETHUSDT"));
+}
+
+fn on_eth(row: &str, id: &str) -> String {
+    row.replace("BTCUSDT", "ETHUSDT").replace("one", id)
+}
+
+/// TEAL-992: a pushed working order it can't read holds its own symbol; one naming a market it
+/// does not know holds the account.
+#[test]
+fn a_pushed_unreadable_order_holds_only_the_symbol_it_names() {
+    for symbol in ["BTCUSDT", "OTHERUSDT"] {
+        let mut h = Harness::new();
+        h.open();
+        h.message(AUTHED);
+        h.message(&snapshot(1));
+        let row = unreadable_working(2).replace("BTCUSDT", symbol);
+        h.message(&format!(
+            r#"{{"type":"incremental","sequence":2,"orders_p":[{row}]}}"#
+        ));
+        if symbol == "BTCUSDT" {
+            assert_only_btc_is_held(&h);
+        } else {
+            assert!(h.e.store().orders_stale_everywhere());
+        }
+    }
+}
+
+/// TEAL-992: the snapshot after a reconnect ends the account's gap for every symbol but the one
+/// with an order it can't read. That order keeps its last known rows; one it leaves out is gone.
+#[test]
+fn a_reconnect_snapshot_covers_every_symbol_but_the_unreadable_one() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    let (gone, kept) = (on_eth(ORDER, "eth-gone"), on_eth(ORDER, "eth-kept"));
+    let known = ORDER.replace("one", "unread-stop");
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{ORDER},{known},{gone},{kept}]}}"#
+    ));
+    assert!(!h.e.store().loaded().orders_stale);
+    h.event(Event::WsClosed {
+        socket: h.socket(),
+        code: 1006,
+    });
+    assert!(
+        h.e.store().orders_stale_everywhere(),
+        "the gap is everyone's"
+    );
+    h.advance(h.now + 10_000.);
+    h.open();
+    h.message(AUTHED);
+    let unread = unreadable_working(2);
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{unread},{kept}]}}"#
+    ));
+    assert_only_btc_is_held(&h);
+    let store = h.e.store();
+    assert!(store.order("eth-gone").is_none(), "proven gone");
+    assert!(store.order("eth-kept").is_some());
+    assert!(
+        store.order("one").is_none(),
+        "gone from the held symbol too"
+    );
+    assert!(
+        store.order("unread-stop").is_some(),
+        "still working: its last known row still counts"
+    );
+}
+
+/// TEAL-992: with two symbols held, the one whose order ends is released on its own.
+#[test]
+fn an_ended_unreadable_order_releases_its_symbol_while_another_is_held() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    let eth = on_eth(&at_version(ORDER, 2), "eth-stop")
+        .replace("Limit", "Stop")
+        .replace("New", "UntriggeredV2");
+    let btc = unreadable_working(2);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{btc},{eth}]}}"#
+    ));
+    assert!(!h.e.store().orders_stale_everywhere());
+    assert_eq!(h.e.store().orders_stale_symbols().len(), 2);
+    let ended = on_eth(&at_version(ORDER, 3), "eth-stop")
+        .replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":3,"orders_p":[{ended}]}}"#
+    ));
+    assert_only_btc_is_held(&h);
+}
+
+/// TEAL-992: an ETH stop cancelled while disconnected must not come back as current. The snapshot
+/// holds both symbols, then ETH's unreadable order ends while BTC stays held.
+#[test]
+fn a_released_symbol_keeps_no_order_cancelled_during_the_disconnect() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    let stop = on_eth(ORDER, "eth-stop")
+        .replace("Limit", "Stop")
+        .replace("New", "Untriggered");
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{stop}]}}"#
+    ));
+    assert!(h.e.store().order("eth-stop").is_some());
+    h.event(Event::WsClosed {
+        socket: h.socket(),
+        code: 1006,
+    });
+    h.advance(h.now + 10_000.);
+    h.open();
+    h.message(AUTHED);
+    let btc = unreadable_working(2);
+    let eth = on_eth(&at_version(ORDER, 2), "eth-unread")
+        .replace("Limit", "Stop")
+        .replace("New", "UntriggeredV2");
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{btc},{eth}]}}"#
+    ));
+    assert_eq!(h.e.store().orders_stale_symbols().len(), 2);
+    let ended = on_eth(&at_version(ORDER, 3), "eth-unread")
+        .replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{ended}]}}"#
+    ));
+    assert_only_btc_is_held(&h);
+    assert!(
+        h.e.store().order("eth-stop").is_none(),
+        "a current list must not show a stop that is gone"
+    );
+}
+
+/// TEAL-992: a kept order read again ends the attached legs its new row leaves out, so its symbol
+/// is not released with a stop removed while it could not be read.
+#[test]
+fn an_order_read_again_ends_the_legs_it_no_longer_has() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    let with_stop = ORDER.replace(r#""priceRp""#, r#""stopLossRp":"60000","priceRp""#);
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{with_stop}]}}"#
+    ));
+    let open_leg = |h: &Harness| {
+        let leg = h.e.store().order("one__stop_loss");
+        leg.is_some_and(|leg| leg.status == OrderStatus::Open)
+    };
+    assert!(open_leg(&h));
+    h.event(Event::WsClosed {
+        socket: h.socket(),
+        code: 1006,
+    });
+    h.advance(h.now + 10_000.);
+    h.open();
+    h.message(AUTHED);
+    let unread = at_version(ORDER, 2).replace("New", "NewV2");
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{unread}]}}"#
+    ));
+    assert_only_btc_is_held(&h);
+    assert!(open_leg(&h), "kept with its order while it can't be read");
+    let read = at_version(ORDER, 3);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{read}]}}"#
+    ));
+    assert!(h.e.store().order("one").is_some());
+    assert!(!open_leg(&h));
+}
+
+/// TEAL-992: only 32 unreadable orders are told. The 33rd, alone on its symbol, still holds it
+/// once one of the others ends, until a snapshot leaves it out.
+#[test]
+fn an_unreadable_order_past_the_told_limit_still_holds_its_symbol() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    let mut rows: Vec<String> = (0..32)
+        .map(|n| unreadable_working(2).replace("unread-stop", &format!("btc-{n}")))
+        .collect();
+    let eth = on_eth(&at_version(ORDER, 2), "eth-unread")
+        .replace("Limit", "Stop")
+        .replace("New", "UntriggeredV2");
+    rows.push(eth);
+    let rows = rows.join(",");
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{rows}]}}"#
+    ));
+    assert_eq!(h.unreadable.len(), 32);
+    let ended = at_version(ORDER, 3)
+        .replace("one", "btc-0")
+        .replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{ended}]}}"#
+    ));
+    assert!(
+        h.e.store().orders_stale_for("ETHUSDT"),
+        "its order still rests, told or not"
+    );
+    h.event(Event::WsClosed {
+        socket: h.socket(),
+        code: 1006,
+    });
+    h.advance(h.now + 10_000.);
+    h.open();
+    h.message(AUTHED);
+    let btc = unreadable_working(4).replace("unread-stop", "btc-1");
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{btc}]}}"#
+    ));
+    assert_only_btc_is_held(&h);
 }

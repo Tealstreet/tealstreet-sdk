@@ -329,11 +329,6 @@ impl Kraken {
                 return;
             }
         }
-        let scale = cx
-            .store
-            .market(symbol)
-            .and_then(|m| m.contract_size)
-            .unwrap_or(1.0);
         if snapshot {
             if state.sequence.is_some_and(|seq| row.seq <= seq) {
                 return;
@@ -351,7 +346,7 @@ impl Kraken {
             state.book.clear();
             for (side, levels) in [(BookSide::Bids, bids), (BookSide::Asks, asks)] {
                 for level in levels {
-                    state.book.apply(side, level.price, level.qty * scale);
+                    state.book.apply(side, level.price, level.qty);
                 }
             }
         } else {
@@ -363,7 +358,7 @@ impl Kraken {
             if row.price <= 0.0 || row.qty < 0.0 {
                 return;
             }
-            state.book.apply(side, row.price, row.qty * scale);
+            state.book.apply(side, row.price, row.qty);
         }
         state.sequence = Some(row.seq);
         state.last_received = cx.now;

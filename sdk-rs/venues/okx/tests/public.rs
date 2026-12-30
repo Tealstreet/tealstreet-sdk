@@ -31,7 +31,7 @@ fn accepts_sequence_reset_keepalive_and_recovers_gap_once() {
         socket,
         r#"{"arg":{"channel":"books","instId":"BTC-USDT-SWAP"},"action":"snapshot","data":[{"seqId":100,"prevSeqId":-1,"bids":[["39999","5","0","1"]],"asks":[["40001","7","0","1"]]}]}"#,
     );
-    assert_eq!(e.book("BTCUSDT").unwrap().bids(), [(39999.0, 0.05)]);
+    assert_eq!(e.book("BTCUSDT").unwrap().bids(), [(39999.0, 5.0)]);
     ws(
         &mut e,
         socket,
@@ -226,7 +226,7 @@ fn malformed_levels_force_resnapshot_and_valid_depth_ignores_stale_trade() {
         socket,
         r#"{"arg":{"channel":"books","instId":"BTC-USDT-SWAP"},"action":"snapshot","data":[{"seqId":102,"bids":[["40001","8","0","1"]],"asks":[]}]}"#,
     );
-    assert_eq!(e.book("BTCUSDT").unwrap().bids(), [(40001.0, 0.08)]);
+    assert_eq!(e.book("BTCUSDT").unwrap().bids(), [(40001.0, 8.0)]);
 }
 
 #[test]

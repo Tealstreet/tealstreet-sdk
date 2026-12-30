@@ -2054,6 +2054,36 @@ fn begin_round(world: &mut World) -> Vec<String> {
     )
 }
 
+// TEAL-992: a symbol whose own orders can't be read is still visited, so what is known of its sides is kept
+// although the rest of the account's list is current and shows nothing on it.
+#[test]
+fn a_symbol_with_an_unreadable_order_is_not_forgotten() {
+    let mut world = World::new();
+    let mut round = |unread: Vec<String>| {
+        world.maintainer.set_unread_symbols(ACCOUNT, unread);
+        world.maintainer.begin_account_round(
+            &mut world.state,
+            ACCOUNT,
+            &world.exchange,
+            &[],
+            &[],
+            true,
+            &|_| true,
+            true,
+            false,
+            false,
+            &|_, _| false,
+            world.now,
+        )
+    };
+    assert!(
+        round(vec![SYMBOL.to_owned()])
+            .iter()
+            .any(|symbol| symbol == SYMBOL)
+    );
+    assert!(!round(Vec::new()).iter().any(|symbol| symbol == SYMBOL));
+}
+
 // TEAL-1011: BloFin's refusal says that position's slot was taken, and the slot goes with the position. An
 // out-of-date order list says nothing of the next one, so its first stop is not held for it.
 #[test]

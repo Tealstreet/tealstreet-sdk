@@ -13,6 +13,9 @@ decodes row by row, holds coverage and asks for a census, as it does for a worki
 through `orders.unreadable`; a readable row or a committed census without it sends `orders.readable`.
 Iceberg, TWAP and chase algo rows (`unmodelled_algo`) are out of scope: skipped, never
 unreadable, and no census lists them; any other unknown type still holds coverage.
+An unreadable working order holds only the symbol it names (TEAL-992): a census with no other gap makes
+the list current for the rest. A row with no id or `instId`, an unreadable page or a stream gap
+holds the account.
 A symbol-wide cancel on a stale list first reads that symbol's pending orders and algos from OKX,
 then cancels what the read lists (known rows by store id, so legs and brackets follow; others by
 native id). A refused, unreadable or timed-out read cancels nothing and fails `NotSent`, saying the
@@ -65,6 +68,9 @@ A derivative ticker's `vol24h` counts contracts and `volCcy24h` coins; Spot's `v
 live 2026-12-30). `ContractValue::quote_volume` turns contracts into quote currency for the seed and the stream: contract
 value alone when inverse, at the last price when linear. It never uses `volCcy24h`, which drops fractions of a coin on
 X-Perps (12.79 contracts of one share read as 5). `volume` still shows OKX's own figure.
+
+Book sizes are OKX's `sz` untouched: contracts on derivatives, linear and inverse, and coins on Spot
+(TEAL-1400). They used to be multiplied by `lotSz`, which is the order step and not a contract's value.
 
 An edit refused because its target already ended (51503 on amend-order, 51291 "The bot doesn't
 exist or has already stopped" on amend-algos) is `Rejected` with `ErrorCause::OrderGone` when the
