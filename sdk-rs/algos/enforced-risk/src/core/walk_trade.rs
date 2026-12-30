@@ -1856,7 +1856,9 @@ pub(crate) fn walk_trade(
             continue;
         }
         if is_entry_leg {
-            if prices_entry_stop(book, entry_side, &entry_stops, order, overridden_size) {
+            if stop_override
+                .is_some_and(|to| prices_entry_stop(book, entry_side, &entry_stops, order, to))
+            {
                 override_stop_priced = true;
             }
             continue;

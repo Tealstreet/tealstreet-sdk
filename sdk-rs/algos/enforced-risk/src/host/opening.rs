@@ -11,7 +11,7 @@ use super::state::{
     AutoStopState, HostPosition, holds_one_whole_stop, is_full_stop, is_loss_stop_for,
     stop_trigger_of, takes_whole_stop_alone,
 };
-use crate::attached_legs::is_working_opening_row;
+use crate::attached_legs::{is_waiting_entry_leg, is_working_opening_row};
 use crate::core::auto_stop::{auto_stop_add_floor, auto_stop_entry_bound, auto_stop_entry_prices};
 use crate::core::exposure::valid_price;
 use crate::currency::native_position_size;
@@ -502,6 +502,33 @@ fn with_reserved_stops_shown(state: &AutoStopState, book: &Book, account: &str) 
     })
 }
 
+/// TS: withoutOwnEntryStops, `None` where it changes nothing. The book without the stop rows of auto stop loss's own
+/// resting entries. Only for the reason of an add already refused: no add is ever admitted on it.
+fn without_own_entry_stops(state: &AutoStopState, book: &Book, account: &str) -> Option<Book> {
+    let entries: Vec<_> = book
+        .orders
+        .iter()
+        .filter(|order| {
+            order.status != OrderStatus::Canceling && state.is_own_entry(order, account)
+        })
+        .collect();
+    let orders: Vec<_> = book
+        .orders
+        .iter()
+        .filter(|order| {
+            order.order_type != OrderType::StopLoss
+                || !entries
+                    .iter()
+                    .any(|entry| is_waiting_entry_leg(order, std::slice::from_ref(*entry)))
+        })
+        .cloned()
+        .collect();
+    (orders.len() != book.orders.len()).then(|| Book {
+        orders,
+        ..book.clone()
+    })
+}
+
 /// TS: decideEnforcedRiskOpening, for a send and a preview alike: with auto stop loss's stops where
 /// they go once the order is sent (TEAL-1049). The README names what a host that sends on it must
 /// add. TS default: `autoStopLoss` false. `positions` are the book's
@@ -546,10 +573,11 @@ pub fn decide_enforced_risk_opening(
     if attached.is_empty() {
         return decided;
     }
-    let (if_movable, moved_to) = match with_reserved_stops_shown(state, as_read, options.account) {
+    let shown = with_reserved_stops_shown(state, as_read, options.account);
+    let (if_movable, moved_to) = match &shown {
         Some(shown) => decide_opening(
             state,
-            &shown,
+            shown,
             candidate,
             mode,
             auto_stop_loss,
@@ -559,32 +587,58 @@ pub fn decide_enforced_risk_opening(
         ),
         None => (decided.clone(), moved_to),
     };
-    if !matches!(
-        if_movable,
-        OpeningDecision::Decision {
-            outcome: Outcome::Sent(_),
-            ..
-        }
-    ) {
-        return if_movable;
-    }
+    let sends = |decision: &OpeningDecision| {
+        matches!(
+            decision,
+            OpeningDecision::Decision {
+                outcome: Outcome::Sent(_),
+                ..
+            }
+        )
+    };
     let market = &as_read.ctx.market;
-    let stays_behind = |at: f64| {
-        moved_to.is_some_and(|to| {
-            let looser = match side {
-                PositionSide::Long => at < to,
-                PositionSide::Short => at > to,
-            };
-            looser && !same_price(Some(at), to, market)
+    let some_stay_behind = |to: Option<f64>| {
+        to.is_some_and(|to| {
+            attached.iter().any(|&at| {
+                let looser = match side {
+                    PositionSide::Long => at < to,
+                    PositionSide::Short => at > to,
+                };
+                looser && !same_price(Some(at), to, market)
+            })
         })
     };
-    if !attached.into_iter().any(stays_behind) {
-        return decided;
-    }
     let reason = AutoStopRefusalReason::from(held_by);
-    OpeningDecision::Refuse {
+    let held = || OpeningDecision::Refuse {
         reason,
         message: auto_stop_refusal(reason, &market.symbol, side, None, true),
+    };
+    if !sends(&if_movable) {
+        // refused either way: this only picks the reason (TEAL-1404)
+        let book = shown.as_ref().unwrap_or(as_read);
+        let Some(bare) = without_own_entry_stops(state, book, options.account) else {
+            return if_movable;
+        };
+        let (if_rows_moved, to) = decide_opening(
+            state,
+            &bare,
+            candidate,
+            mode,
+            auto_stop_loss,
+            options,
+            positions,
+            now,
+        );
+        return if sends(&if_rows_moved) && some_stay_behind(to) {
+            held()
+        } else {
+            if_movable
+        };
+    }
+    if some_stay_behind(moved_to) {
+        held()
+    } else {
+        decided
     }
 }
 

@@ -264,6 +264,33 @@ fn it_counts_once_while_it_is_being_edited() {
 }
 
 #[test]
+fn with_a_limit_of_its_own_it_is_priced_there_and_can_still_move_nearer() {
+    for side in [PositionSide::Long, PositionSide::Short] {
+        let own = stop(
+            side,
+            json!({"id":"own","price":at(side, 60.0),"amount":0,"remaining":0}),
+        );
+        let limited = json!({"extra":{"conditionalOrderPrice":at(side, 80.0)}});
+        let rows = vec![entry(side, json!({})), stop(side, limited), own.clone()];
+        let priced = entry(side, json!({"stopLoss":at(side, 80.0)}));
+        assert_eq!(
+            loss(side, rows.clone(), true),
+            loss(side, vec![priced, own], true)
+        );
+        let book = book(side, rows, true, None, 1000.0);
+        for (to, passes) in [(91.0, true), (85.0, true), (75.0, false)] {
+            let edit = edit(side, &json!("e__stop_loss"), to);
+            let decision = decide_stop_edit(&book, side, &edit, AmendMode::Refuse);
+            assert_eq!(
+                matches!(decision, StopEditDecision::Allow(_)),
+                passes,
+                "{side:?} to {to}"
+            );
+        }
+    }
+}
+
+#[test]
 fn it_is_no_proof_that_it_follows_a_bigger_size() {
     for side in [PositionSide::Long, PositionSide::Short] {
         let mut unread = entry(side, json!({}));

@@ -162,7 +162,8 @@ pub(crate) fn waiting_entry_stops(book: &Book) -> Vec<Rc<Order>> {
         .collect()
 }
 
-/// TS: listedStopOf. The farthest of `stops` that is `entry`'s own; one being edited counts at both its prices.
+/// TS: listedStopOf. The farthest of `stops` that is `entry`'s own, at its limit where that exits worse; one being
+/// edited counts at both its prices.
 pub(crate) fn listed_stop_of(
     side: PositionSide,
     entry: &Rc<Order>,
@@ -176,31 +177,47 @@ pub(crate) fn listed_stop_of(
             let to = edited
                 .filter(|edited| edited.order_id == stop.id)
                 .and_then(|edited| valid_or_undefined(Some(edited.price)));
-            farther_of(side, far, farther_of(side, Some(stop.price), to))
+            let limit = stop
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.conditional_order_price);
+            let exit = farther_of(side, Some(stop.price), valid_or_undefined(limit));
+            farther_of(side, far, farther_of(side, exit, to))
         })
 }
 
 /// TS: pricesEntryStop. Whether an edit of `stop`, one of a waiting entry's `stops`, is priced through that entry, so
-/// it is counted once. Not at a size below its entry's, nor with a limit of its own.
+/// it is counted once. Not at a size below its entry's, nor moved farther past its own limit, where it would never fill.
 pub(crate) fn prices_entry_stop(
     book: &Book,
     entry_side: OrderSide,
     stops: &[Rc<Order>],
     stop: &Rc<Order>,
-    native_size: Option<StopSize>,
+    to: &StopOverride,
 ) -> bool {
+    if !stops.iter().any(|row| Rc::ptr_eq(row, stop)) {
+        return false;
+    }
+    let past = |a: f64, b: f64| {
+        if entry_side == OrderSide::Buy {
+            a < b
+        } else {
+            a > b
+        }
+    };
     let limit = stop
         .extra
         .as_ref()
-        .and_then(|extra| extra.conditional_order_price);
-    if !stops.iter().any(|row| Rc::ptr_eq(row, stop)) || valid_price(limit) {
+        .and_then(|extra| extra.conditional_order_price)
+        .filter(|limit| valid_price(Some(*limit)));
+    if past(to.price, stop.price) && limit.is_some_and(|limit| past(to.price, limit)) {
         return false;
     }
     let entry = book.orders.iter().find(|row| {
         is_working_opening_order(row, entry_side, book.leg_of.as_ref())
             && is_waiting_entry_leg(stop, std::slice::from_ref(*row))
     });
-    entry.is_some_and(|entry| match native_size {
+    entry.is_some_and(|entry| match to.native_size {
         Some(StopSize::Native(size)) => size >= (book.native_remaining)(entry) - EPSILON,
         _ => true,
     })

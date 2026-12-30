@@ -94,6 +94,22 @@ describe.each([PositionSide.Long, PositionSide.Short])('a waiting entry’s stop
     });
   });
 
+  it('with a limit of its own is priced at it, and can still be moved nearer', () => {
+    const limited = leg({ extra: { conditionalOrderPrice: at(59_600) } });
+    const rows = [entry(), limited, whole];
+    expect(loss(rows)).toBeCloseTo(loss([entry({ stopLoss: at(59_600) }), whole]) as number, 9);
+    const move = (to: number) =>
+      decideStopEdit(
+        book(rows, true, undefined, 1_000),
+        side,
+        { orderId: limited.id, fromPrice: at(59_700), toPrice: at(to) },
+        'refuse',
+      ).kind;
+    expect(move(59_750)).toBe('allow');
+    expect(move(59_650)).toBe('allow');
+    expect(move(59_550)).toBe('refuse');
+  });
+
   it('is no proof that it follows a bigger size', () => {
     const rows = [entry({ stopLoss: undefined }), leg({ parentId: undefined })];
     const amend = (toNativeSize: number, toPrice = at(59_900)) =>

@@ -889,8 +889,7 @@ pub(crate) fn exact_venue_worlds(
             return None;
         }
         if is_entry_leg {
-            let native_size = own.and_then(|own| own.native_size);
-            if prices_entry_stop(book, entry_side, &entry_stops, order, native_size) {
+            if own.is_some_and(|to| prices_entry_stop(book, entry_side, &entry_stops, order, to)) {
                 overridden = true;
             }
             continue;

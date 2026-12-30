@@ -465,7 +465,7 @@ const waitingEntryStops = (book: EnforcedRiskBook): Order[] =>
       validPrice(order.price) &&
       isWaitingEntryLeg(order, book.orders),
   );
-/** The farthest of `stops` that is `entry`'s own; one being edited counts at both its prices. */
+/** The farthest of `stops` that is `entry`'s own, at its limit where that exits worse; one being edited counts at both its prices. */
 const listedStopOf = (
   side: PositionSide,
   entry: Order,
@@ -475,25 +475,31 @@ const listedStopOf = (
   stops.reduce<number | undefined>((far, stop) => {
     if (!isWaitingEntryLeg(stop, [entry])) return far;
     const to = edited?.orderId === stop.id ? validOrUndefined(edited.price) : undefined;
-    return fartherOf(side, far, fartherOf(side, stop.price, to));
+    const exit = fartherOf(side, stop.price, validOrUndefined(stop.extra?.conditionalOrderPrice));
+    return fartherOf(side, far, fartherOf(side, exit, to));
   }, undefined);
 /**
  * Whether an edit of `stop`, one of a waiting entry's `stops`, is priced through that entry (`listedStopOf`), so it is
- * counted once, never as a stop of the position's too. Not at a size below its entry's, nor with a limit of its own.
+ * counted once, never as a stop of the position's too. Not at a size below its entry's, nor moved farther past its own
+ * limit, where it would never fill.
  */
 const pricesEntryStop = (
   book: EnforcedRiskBook,
   entrySide: OrderSide,
   stops: readonly Order[],
   stop: Order,
-  nativeSize: EnforcedRiskStopSize | undefined,
+  to: { readonly price: number; readonly nativeSize?: EnforcedRiskStopSize },
 ): boolean => {
-  if (!stops.includes(stop) || validPrice(stop.extra?.conditionalOrderPrice)) return false;
+  if (!stops.includes(stop)) return false;
+  const limit = stop.extra?.conditionalOrderPrice;
+  const isLong = entrySide === OrderSide.Buy;
+  const isFarther = isLong ? to.price < stop.price : to.price > stop.price;
+  if (isFarther && validPrice(limit) && (isLong ? limit > to.price : limit < to.price)) return false;
   const entry = book.orders.find(
     (row) => isWorkingOpeningOrder(row, entrySide, book.legOf) && isWaitingEntryLeg(stop, [row]),
   );
   if (entry === undefined) return false;
-  return typeof nativeSize !== 'number' || nativeSize >= book.nativeRemaining(entry) - EPSILON;
+  return typeof to.nativeSize !== 'number' || to.nativeSize >= book.nativeRemaining(entry) - EPSILON;
 };
 /** Quanto PnL divides by the BTC price; without one every loss reads as zero. */
 const conversionReady = ({ market, btcPrice }: RiskCurrencyContext) => !market.info?.isQuanto || validPrice(btcPrice);
@@ -1174,7 +1180,7 @@ const walkTrade = (
       continue;
     }
     if (isEntryLeg) {
-      if (pricesEntryStop(book, entrySide, entryStops, order, overriddenSize)) overrideStopPriced = true;
+      if (override && pricesEntryStop(book, entrySide, entryStops, order, override)) overrideStopPriced = true;
       continue;
     }
     // At or past the market a stop fires at once: before anything on the walk, at the market (TEAL-495). Dropping it
@@ -6129,7 +6135,7 @@ const exactVenueWorlds = (
     const ownTrigger = own ? own.price : order.price;
     if (!validPrice(ownTrigger)) return undefined;
     if (isEntryLeg) {
-      if (pricesEntryStop(book, entrySide, entryStops, order, own?.nativeSize)) overridden = true;
+      if (own && pricesEntryStop(book, entrySide, entryStops, order, own)) overridden = true;
       continue;
     }
     // past the market a stop fires at once, first, at the market (TEAL-495); a take profit there is no stop
