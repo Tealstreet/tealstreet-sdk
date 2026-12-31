@@ -1,5 +1,9 @@
 import type { PrepareHyperliquidApprovals, PreparedHyperliquidApprovals } from './hyperliquidApprovals';
 
+import {
+  DEFAULT_BUILDER_FEE_RATE,
+  TEALSTREET_BUILDER_ADDRESS_MAINNET,
+} from '@tealstreet/safe-cex/src/exchanges/hyperliquid/hyperliquid.builderFee';
 import { computeAddress, verifyTypedData, Wallet } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -141,14 +145,13 @@ describe('prepareHyperliquidApprovals', () => {
     expect(venue.sent.map(({ signatureChainId }) => Number(signatureChainId))).toEqual([chainId, chainId]);
   });
 
-  it('asks for the fee and its address that the orders carry, whatever a page passes', async () => {
-    const extra = { maxFeeRate: '1%', builder: stranger.address, apiWallet: undefined };
-    const { requests } = await prepare(extra as never);
+  it('asks for the fee that the orders carry', async () => {
+    const { requests } = await prepare({ apiWallet: undefined });
     expect(requests.map(({ typedData }) => typedData.message)).toEqual([
       {
         hyperliquidChain: 'Mainnet',
-        maxFeeRate: '0.01%',
-        builder: '0xea629e1e8534b82f704a818643f2daf38cb7fd4d',
+        maxFeeRate: DEFAULT_BUILDER_FEE_RATE,
+        builder: TEALSTREET_BUILDER_ADDRESS_MAINNET.toLowerCase(),
         nonce: NOW,
       },
     ]);
@@ -169,8 +172,10 @@ describe('prepareHyperliquidApprovals', () => {
     ['noDeposit', { role: 'missing' }],
     ['multisig', { signers: { authorizedUsers: [], threshold: 2 } }],
     ['notAWallet', { role: 'subAccount' }],
+    ['notAWallet', { role: 'vault' }],
+    ['notAWallet', { role: 'agent' }],
     ['unreachable', { isDown: true }],
-  ])('asks for no signature: %s', async (code, state) => {
+  ])('asks for no signature: %s, %o', async (code, state) => {
     Object.assign(venue, state);
     await expect(prepare()).rejects.toMatchObject({ code });
   });

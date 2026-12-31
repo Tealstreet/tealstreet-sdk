@@ -94,21 +94,6 @@ export function createCosignedClient({ venues, ...options }: CosignedClientOptio
 export type { CosignedVenue, ExchangeOptions, RemovedAlgosReport };
 export type { ConnectionProblem } from '../../src/cosigned/accessTokens';
 export { TokenRefusedError } from '../../src/cosigned/accessTokens';
-export type {
-  ApprovedHyperliquid,
-  HyperliquidApiWallet,
-  HyperliquidApprovalErrorCode,
-  HyperliquidApprovalRequest,
-  HyperliquidApprovals,
-  HyperliquidTypedData,
-  PreparedHyperliquidApprovals,
-  PrepareHyperliquidApprovals,
-} from '../../src/cosigned/hyperliquidApprovals';
-export {
-  HyperliquidApprovalError,
-  prepareHyperliquidApprovals,
-  readHyperliquidApprovals,
-} from '../../src/cosigned/hyperliquidApprovals';
 export type { HostSignRefusalReport } from '../../src/cosigned/signRefusal';
 export { ExchangeError };
 export { OrderSide, OrderStatus, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';

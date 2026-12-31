@@ -148,6 +148,8 @@ node --import tsx npm/test-sleep.mts                          # an order whose a
   package without Hyperliquid needs another source.
 - **It offers `hyperliquid` only**, one account for perps and spot (`enableSpotMarkets: true`). `hyperliquidspot`
   is not in its `ExchangeName` and is refused at run time (`requireOffered` in `npm/src/index.ts`).
+- **What only one venue has goes into its own subpath:** `npm/src/hyperliquid.ts` is part of `/hyperliquid`, and
+  `build.mjs` adds the venue itself. The build fails if that subpath loads the engine at once.
 - **Adding a venue:** add its names to `ExchangeName` in `npm/src/index.ts`, its wasm family to `VENUES`
   in `npm/build.mjs`, a row to the README's venue table, and a live test. Each is its own import, so an
   app's build holds only the venues it uses; every packaged venue is still downloaded by `npm install`.

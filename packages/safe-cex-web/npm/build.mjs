@@ -2,7 +2,16 @@
 // Writes dist/package (what npm packs) and dist/*.tgz. Only --release makes one npm would accept.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { builtinModules } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +31,8 @@ const ROOT = path.resolve(HERE, '../../..');
 const DIST = path.join(HERE, 'dist');
 const OUT = path.join(DIST, 'package');
 const METAFILE = path.join(DIST, 'metafile.json');
+/** Venues with more to offer than their engine: `src/<family>.ts` goes into their subpath too. */
+const WITH_EXTRAS = VENUES.filter((family) => existsSync(path.join(HERE, `src/${family}.ts`)));
 const SDK = 'Tealstreet/tealstreet-sdk';
 const { values: args } = parseArgs({
   options: { 'newest-wasm': { type: 'boolean', default: false }, release: { type: 'string' } },
@@ -61,7 +72,8 @@ async function wasmRelease() {
   });
   const guard = 'sdk-rs/harness/beta-wasm-release-guard.mjs';
   const tag = run('node', [guard, 'published', SDK, fingerprint]).trim();
-  if (!tag) throw new Error(`No wasm release matches this checkout (${fingerprint}). Wait for it, or test --newest-wasm`);
+  if (!tag)
+    throw new Error(`No wasm release matches this checkout (${fingerprint}). Wait for it, or test --newest-wasm`);
   return tag;
 }
 
@@ -113,7 +125,7 @@ const packaging = {
 async function bundle() {
   const { metafile } = await build({
     absWorkingDir: HERE,
-    entryPoints: ['src/index.ts'],
+    entryPoints: ['index', ...WITH_EXTRAS].map((name) => `src/${name}.ts`),
     outdir: OUT,
     chunkNames: 'chunks/[name]-[hash]',
     bundle: true,
@@ -133,10 +145,26 @@ async function bundle() {
     .flatMap(({ imports }) => imports)
     .find(({ path: name, external }) => external || builtinModules.includes(name));
   if (builtin) throw new Error(`The bundle still imports ${builtin.path}`);
+  for (const family of WITH_EXTRAS) checkNoEngine(metafile, `${family}.js`);
   writeFileSync(METAFILE, JSON.stringify(metafile));
 }
 
-function types() {
+/** Every exchange class builds on it, so it stands for the engine's code. */
+const ENGINE = 'safe-cex/src/exchanges/base.ts';
+
+/** A page may import a venue long before it needs the engine, so nothing that loads at once may hold it. */
+function checkNoEngine({ outputs }, entry) {
+  const holdsEngine = (name) => Object.keys(outputs[name].inputs).some((input) => input.endsWith(ENGINE));
+  if (!Object.keys(outputs).some(holdsEngine))
+    throw new Error(`${ENGINE} is not in the bundle: name the engine's file here`);
+  const loaded = new Set([Object.keys(outputs).find((name) => path.basename(name) === entry)]);
+  // A set also visits what is added on the way.
+  for (const name of loaded)
+    for (const { path: next, kind } of outputs[name].imports) if (kind === 'import-statement') loaded.add(next);
+  if ([...loaded].some(holdsEngine)) throw new Error(`${entry} loads the engine at once`);
+}
+
+function types(name) {
   run('node_modules/.bin/dts-bundle-generator', [
     '--silent',
     '--no-check',
@@ -145,12 +173,12 @@ function types() {
     '--external-inlines=axios',
     '--external-inlines=tiny-emitter',
     `--project=${path.join(HERE, 'tsconfig.json')}`,
-    `--out-file=${path.join(OUT, 'index.d.ts')}`,
-    path.join(HERE, 'src/index.ts'),
+    `--out-file=${path.join(OUT, `${name}.d.ts`)}`,
+    path.join(HERE, `src/${name}.ts`),
   ]);
   // A renamed re-export comes out as an alias of itself, a page has no Node types, and
   // our ticket numbers mean nothing outside.
-  const file = path.join(OUT, 'index.d.ts');
+  const file = path.join(OUT, `${name}.d.ts`);
   const text = readFileSync(file, 'utf8')
     .replace(/^type (\S+) = \1;\n/gm, '')
     .replaceAll('NodeJS.Timeout', 'ReturnType<typeof setTimeout>')
@@ -158,13 +186,14 @@ function types() {
   writeFileSync(file, text);
 }
 
+/** Added to what `src/<family>.ts` exports, if the venue has that. */
 function venueEntries() {
   for (const family of VENUES) {
-    writeFileSync(
+    appendFileSync(
       path.join(OUT, `${family}.js`),
       `export const ${family} = { family: '${family}', load: () => import('./wasm/${family}/safe_cex_wasm.js') };\n`,
     );
-    writeFileSync(
+    appendFileSync(
       path.join(OUT, `${family}.d.ts`),
       `import type { CosignedVenue } from './index.js';\n\nexport declare const ${family}: CosignedVenue;\n`,
     );
@@ -199,11 +228,14 @@ rmSync(DIST, { recursive: true, force: true });
 mkdirSync(OUT, { recursive: true });
 const tag = await wasmRelease();
 await Promise.all([fetchWasm(tag), bundle()]);
-types();
+for (const name of ['index', ...WITH_EXTRAS]) types(name);
 venueEntries();
 manifest(tag);
 licences();
 run('npm', ['pack', '--silent', `--pack-destination=${DIST}`, OUT]);
-const tarball = path.join(DIST, readdirSync(DIST).find((name) => name.endsWith('.tgz')));
+const tarball = path.join(
+  DIST,
+  readdirSync(DIST).find((name) => name.endsWith('.tgz')),
+);
 checkPack(tarball, VENUES, args.release);
 console.log(`wasm: ${tag}\n${tarball}`);

@@ -263,7 +263,7 @@ wallet signs two messages: the approval of that API wallet, and that of the buil
 carries. Signing costs nothing.
 
 ```ts
-import { prepareHyperliquidApprovals } from '@tealstreet/cosigned-client';
+import { prepareHyperliquidApprovals } from '@tealstreet/cosigned-client/hyperliquid';
 
 const [account] = await wallet.request({ method: 'eth_requestAccounts' });
 const prepared = await prepareHyperliquidApprovals({
@@ -295,7 +295,9 @@ const { options } = await prepared.submit(signatures);
 - The fee and the address it goes to are fixed. The visitor's text can read the rate from
   `typedData.message.maxFeeRate`.
 - After `validUntil`, at most 180 days ahead, Hyperliquid refuses the key.
-- `readHyperliquidApprovals(account)` says what is approved now, without a wallet.
+- `readHyperliquidApprovals(account)` says what is approved now, without a wallet. `feeApproved` means at least
+  the fee that this client's orders carry.
+- None of this loads the engine: that still comes with the first account.
 
 If the visitor declines, that is the wallet's own error (`code` 4001), and nothing was sent. The two
 functions fail with a `HyperliquidApprovalError`, whose `code` says why:
@@ -314,8 +316,10 @@ functions fail with a `HyperliquidApprovalError`, whose `code` says why:
 | `unclear`             | it isn't known whether an approval arrived; call `submit` again with the same signatures |
 | `unreachable`         | Hyperliquid did not answer; nothing was sent                                             |
 
-An API wallet that is replaced stops working at once, and the new one takes over its name. Ask the visitor
-first: another app or device may use it.
+Hyperliquid allows an account three API wallets with a name, so with two apps on two devices somebody reaches
+that. After `noFreeApiWallet` or `nameTaken`, show the names in the error's `apiWallets` and let the visitor choose
+the one to replace. Its key stops working at once, and the new one takes over its name. Ask first: another app or
+device may use it. This client never touches the API wallet without a name.
 
 ## Venues
 
