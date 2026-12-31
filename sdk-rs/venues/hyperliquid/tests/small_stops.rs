@@ -105,12 +105,12 @@ fn a_partial_stop_under_ten_dollars_is_refused_before_sending() {
         ),
         (
             "stop that covers half of what a market entry makes",
-            0.04,
-            json!([market(0.04), stop(0.04)]),
+            0.1,
+            json!([market(0.1), stop(0.1)]),
             "stop loss",
-            "$3.20",
+            "$8.00",
             "$11.12",
-            "",
+            "0.139 BTC ($11.12)",
         ),
         (
             "all but a limit that closes the rest and may rest",
@@ -219,9 +219,9 @@ fn a_stop_scoped_to_its_order_keeps_its_size_and_so_its_minimum() {
         ("all of it", 0.04, json!([scoped(0.04)]), "$3.20"),
         (
             "all of it once the market entry fills",
-            0.04,
-            json!([market(0.04), scoped(0.08)]),
-            "$6.40",
+            0.02,
+            json!([market(0.1), scoped(0.12)]),
+            "$9.60",
         ),
     ] {
         let sent = place(&mut holding(held), orders);
@@ -543,6 +543,45 @@ fn each_kind_of_partial_stop_has_its_own_minimum() {
     }
 }
 
+/// An entry goes out rounded down (TEAL-1400), and its stop is worth what that size is worth.
+#[test]
+fn the_stop_of_an_entry_is_judged_at_the_size_that_is_sent() {
+    // At 80 a partial stop needs 0.139: 0.138999 is sent as 0.13899, not as the nearest 0.139.
+    let sent = place(
+        &mut holding(2.),
+        json!([entry("BTC-PERP", 0.138999, 95., 80.)]),
+    );
+    assert!(!sent.write);
+    let refusal = sent.refusal.expect("a stop too small to be carried out");
+    assert!(refusal.message.contains("worth $11.11"), "{refusal:?}");
+    let sent = place(
+        &mut holding(2.),
+        json!([entry("BTC-PERP", 0.139009, 95., 80.)]),
+    );
+    assert!(sent.write, "{:?}", sent.refusal);
+}
+
+/// A batch without its too small entry (TEAL-1400) is held to the minimum of a partial stop as any other.
+#[test]
+fn a_batch_sent_in_part_keeps_the_minimum_of_a_partial_stop() {
+    let close =
+        json!({"symbol":"BTC-PERP","type":"market","side":"sell","amount":1,"reduceOnly":true});
+    let nothing =
+        json!({"symbol":"ETH-PERP","type":"limit","side":"buy","amount":0.00001,"price":150});
+    for (size, is_sent) in [(0.04, false), (0.5, true)] {
+        let sent = place(&mut holding(2.), json!([close, nothing, stop(size)]));
+        assert_eq!(sent.write, is_sent, "{size}: {:?}", sent.refusal);
+        if let Some(refusal) = sent.refusal {
+            assert_eq!(refusal.outcome, Some(Outcome::NotSent));
+            assert!(
+                refusal.message.contains("so it wasn't sent."),
+                "{refusal:?}"
+            );
+            assert!(refusal.message.contains("worth $3.20"), "{refusal:?}");
+        }
+    }
+}
+
 #[test]
 fn auto_stop_losss_own_partial_stop_under_the_minimum_closes_the_whole_position() {
     let mut order = stop(0.04);
@@ -594,6 +633,15 @@ fn told_once_grown_to(size: &str) -> LogEvent {
     assert_eq!(events.len(), 1);
     hold(&mut engine, socket, "3", 4000);
     assert!(told(&mut engine).is_empty(), "once");
+    // it stands, with today's advice, while the stop is too small, and not once it covers all
+    let standing = engine.standing_notices();
+    assert_eq!(standing.len(), 1);
+    assert!(standing[0].message.contains("The smallest size"));
+    hold(&mut engine, socket, "0.04", 5000);
+    assert!(engine.standing_notices().is_empty());
+    hold(&mut engine, socket, "3", 6000);
+    assert!(told(&mut engine).is_empty(), "still once");
+    assert_eq!(engine.standing_notices().len(), 1);
     assert_eq!(engine.store().order("9").unwrap().remaining, 0.04);
     events.into_iter().next().unwrap()
 }

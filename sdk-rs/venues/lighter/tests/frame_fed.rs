@@ -1086,9 +1086,11 @@ fn a_refused_entry_refuses_stops_whose_rows_lag() {
     }
 }
 
-/// Cancel all during the confirmation waits for the group's end, proven or not.
+/// Cancel all during the confirmation is held, not refused. The order that already rested is
+/// cancelled as soon as Lighter's queue is free, whether or not the group was proven; the engine
+/// then sends the cancel-all, or ends it as not confirmed.
 #[test]
-fn cancel_all_waits_for_the_group_and_runs_once_it_ends() {
+fn cancel_all_beside_a_group_cancels_the_resting_order_once_the_group_ends() {
     for proven in [true, false] {
         let (mut e, mut timers) = fed();
         let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
@@ -1105,32 +1107,28 @@ fn cancel_all_waits_for_the_group_and_runs_once_it_ends() {
             .collect();
         let (mut out, now) = settle(&mut e, &mut timers, &sent, &rows, TX_QUEUED);
         out.extend(run(&mut e, &mut timers, now + 200.0));
+        let group = terminal(&out, 5);
+        assert_eq!(
+            matches!(group, Some(Notice::CommandDone { .. })),
+            proven,
+            "{out:?}"
+        );
+        assert!(terminal(&out, 9).is_none(), "{proven}: {out:?}");
+        let mut cancels = http(&out);
+        assert_eq!(cancels.len(), 1, "{proven}: {out:?}");
         if !proven {
-            // A held cancel settles on the engine's next event, here the source's next frame.
-            e.apply_frame(now + 200.0, &source_frame(), true).unwrap();
-            out.extend(run(&mut e, &mut timers, now + 200.0));
-        }
-        let cancels = http(&out);
-        if proven {
-            assert!(
-                matches!(terminal(&out, 5), Some(Notice::CommandDone { .. })),
-                "{out:?}"
-            );
-            // Several cancels start from a fresh nonce (TEAL-1303).
-            assert_eq!(cancels.len(), 1, "{out:?}");
+            // An unproven write leaves the nonce unknown.
             assert!(cancels[0].url.contains("/api/v1/nextNonce?"), "{out:?}");
             let now = now + 200.0;
             reply_at(&mut e, now, &cancels[0], 200, r#"{"code":200,"nonce":11}"#);
-            let sent = http(&run(&mut e, &mut timers, now));
-            assert_eq!(sent.len(), 1, "{sent:?}");
-            assert!(sent[0].body.as_deref().unwrap().contains("tx_type=15"));
-        } else {
-            assert!(
-                !matches!(terminal(&out, 9), Some(Notice::CommandFailed { .. })),
-                "{out:?}"
-            );
-            assert!(!cancels.is_empty(), "{out:?}");
+            cancels = http(&run(&mut e, &mut timers, now));
+            assert_eq!(cancels.len(), 1, "{cancels:?}");
         }
+        let body = cancels[0].body.as_deref().unwrap();
+        assert!(
+            body.contains("tx_type=15") && body.contains("%22Index%22%3A42%2C"),
+            "{proven}: {body}"
+        );
     }
 }
 

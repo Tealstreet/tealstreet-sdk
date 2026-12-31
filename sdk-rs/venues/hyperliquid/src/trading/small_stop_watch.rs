@@ -1,18 +1,21 @@
 //! TEAL-1424: a stop that covered the whole position can become a partial one Hyperliquid refuses when
 //! it fires, once the position grows; and one sent while the position list was out of date was never
 //! checked. Each is told once. The trader's order is never changed or cancelled here.
+use super::cover::is_separate_id;
 use super::small_stop::{Shortfall, is_auto_stop_id, is_known, stop_word};
 use super::*;
-use safe_cex_engine::Store;
-use std::collections::{HashMap, HashSet};
+use safe_cex_engine::{LogEvent, Store};
+use std::collections::HashMap;
 
-/// Auto SL puts a whole-position stop in place of its own small one; only one left behind is told.
+/// Auto SL puts a whole-position stop in place of its own small one, and a filled part's separate stop
+/// is replaced by a larger one; only one left behind is told.
 const AUTO_STOP_GRACE_MS: f64 = 30_000.;
 
 #[derive(Default)]
 pub(crate) struct SmallStopWatch {
-    told: HashSet<String>,
-    /// Auto SL's own small stops, and when each was first seen as one.
+    /// Each stop told, and its notice while it still is too small.
+    told: HashMap<String, Option<LogEvent>>,
+    /// Small stops that Tealstreet replaces itself, and when each was first seen as one.
     own_since: HashMap<String, f64>,
     timer: Option<TimerId>,
 }
@@ -36,6 +39,13 @@ fn position_it_splits(store: &Store, order: &Order) -> Option<f64> {
     (order.remaining < held * (1. - 1e-9)).then_some(held)
 }
 
+impl SmallStopWatch {
+    /// The notices already told whose stop, as last judged, still is too small.
+    pub(crate) fn standing(&self) -> Vec<LogEvent> {
+        self.told.values().flatten().cloned().collect()
+    }
+}
+
 impl Hyperliquid {
     pub(crate) fn small_stop_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
         if self.account.small_stops.timer == Some(timer) {
@@ -54,7 +64,7 @@ impl Hyperliquid {
             let Some(held) = position_it_splits(cx.store, order) else {
                 continue;
             };
-            if self.waits_for_entry(cx.store, order) {
+            if self.waits_for_entry(cx.store, order) || self.handles_stop(order) {
                 continue;
             }
             let short = Shortfall::of(
@@ -73,13 +83,13 @@ impl Hyperliquid {
         watch
             .own_since
             .retain(|id, _| found.iter().any(|(order, ..)| order.id == *id));
-        watch.told.retain(|id| cx.store.order(id).is_some());
+        watch.told.retain(|id, _| cx.store.order(id).is_some());
+        watch.told.values_mut().for_each(|notice| *notice = None);
         let mut next: Option<f64> = None;
         for (order, short, held) in found {
-            if watch.told.contains(&order.id) {
-                continue;
-            }
-            if is_auto_stop_id(order.client_order_id.as_deref()) {
+            let is_told = watch.told.contains_key(&order.id);
+            let own_id = order.client_order_id.as_deref();
+            if !is_told && (is_auto_stop_id(own_id) || is_separate_id(own_id)) {
                 let since = *watch.own_since.entry(order.id.clone()).or_insert(cx.now);
                 let left = since + AUTO_STOP_GRACE_MS - cx.now;
                 if left > 0. {
@@ -87,7 +97,7 @@ impl Hyperliquid {
                     continue;
                 }
             }
-            watch.told.insert(order.id.clone());
+            let id = order.id.clone();
             let message = format!(
                 "Your {} {} at {} closes only part of your position and is worth {}. Hyperliquid can refuse it when it fires. {}",
                 order.symbol,
@@ -108,7 +118,21 @@ impl Hyperliquid {
                 fields.push(("smallestWorth", short.smallest_worth.into()));
                 fields.push(("base", short.base.into()));
             }
-            cx.event(Level::Warn, code::STOP_TOO_SMALL, message, fields);
+            let notice = LogEvent {
+                level: Level::Warn,
+                code: code::STOP_TOO_SMALL,
+                message,
+                fields,
+            };
+            if !is_told {
+                cx.event(
+                    notice.level,
+                    notice.code,
+                    notice.message.clone(),
+                    notice.fields.clone(),
+                );
+            }
+            watch.told.insert(id, Some(notice));
         }
         if let Some(left) = next
             && watch.timer.is_none()

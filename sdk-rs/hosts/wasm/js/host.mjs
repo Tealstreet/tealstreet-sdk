@@ -162,7 +162,7 @@ const commandTimeout = (value) => {
   }
   return value;
 };
-const WRITE_COMMANDS = new Set(['placeOrders', 'cancelOrders', 'cancelOrdersWithSymbols', 'cancelVisibleOrder', 'amendOrder',
+const WRITE_COMMANDS = new Set(['placeOrders', 'cancelOrders', 'cancelOrdersWithSymbols', 'cancelVisibleOrder', 'coverFilledPart', 'amendOrder',
   'amendOrderWithSymbol', 'cancelSymbolOrders', 'setLeverage', 'setMarginType', 'setPositionMode', 'setStpMode',
   'setAccountTier', 'scheduleCancel']);
 export const writeCommandOf = (value) => typeof value === 'string' && WRITE_COMMANDS.has(value) ? value : undefined;
@@ -525,6 +525,9 @@ const engineUnusable = (error) => !(error instanceof Error)
 
 /** By number, as `safe_cex_engine::restart_state::Refusal`. */
 const RESTART_REFUSALS = [undefined, 'account', 'version', 'malformed', 'tooLarge', 'lostEvidence'];
+
+/** Events that only say something about their command's orders, and the property of the answer that carries them. */
+const ANSWER_ROWS = { 'order.size_rounded': 'roundedSizes', 'order.size_sent': 'sentSizes' };
 
 export class EngineHost {
   constructor(engine, transport, handlers = {}, options = {}) {
@@ -2026,13 +2029,22 @@ export class EngineHost {
             operation: fields.historyOperation, kind: fields.historyFailureKind, venueCode: fields.historyVenueCode,
           }) : undefined;
         }
+        // TEAL-1400: the answer to a placement or an amend says which sizes were cut to the venue's step.
+        // The event's own text is the engine's, in English, so it goes to the log and to no listener.
+        // And what an order sized in coins or dollars went out as.
+        const key = Object.hasOwn(ANSWER_ROWS, code) ? ANSWER_ROWS[code] : undefined;
+        const logged = key !== undefined;
+        if (logged && pending) {
+          const { command: _command, ...row } = fields;
+          ((pending.answerRows ??= {})[key] ??= []).push(row);
+        }
         const event = { level, code, message, fields };
         let callbackFailure;
-        try { pending?.onEvent?.(event); }
+        try { if (!logged) pending?.onEvent?.(event); }
         catch (cause) { callbackFailure = new CommandDiagnosticCallbackError(cause); }
-        const handler = this.handlers.onEvent ? 'onEvent' : 'onLog';
+        const handler = this.handlers.onEvent && !logged ? 'onEvent' : 'onLog';
         try {
-          if (this.handlers.onEvent) this.handlers.onEvent(event);
+          if (handler === 'onEvent') this.handlers.onEvent(event);
           else if (level !== 'debug') this.handlers.onLog?.(level === 'warn' ? 'warning' : level, message);
         } catch (cause) { callbackFailure ??= new HostObserverCallbackError(cause, handler, code); }
         // A broken observer cannot skip a later native completion.
@@ -2117,6 +2129,9 @@ export class EngineHost {
             if (typeof pending.incomplete === 'string') Object.defineProperty(result, 'incompleteReason', { value: pending.incomplete, writable: true, configurable: true });
             if (pending.historyFailure) Object.defineProperty(result, 'historyFailure', { value: pending.historyFailure, writable: true, configurable: true });
           }
+          const ids = Array.isArray(result) ? result : result?.orderIds;
+          for (const [key, value] of Object.entries(pending.answerRows ?? {}))
+            if (Array.isArray(ids)) Object.defineProperty(ids, key, { value, writable: true, configurable: true });
           // A soft-shape read (OKX candles) answers [] after its request failed; say so, and whether it was transient.
           if (pending.firstCommandError !== undefined && Array.isArray(result)) {
             const kind = transientReadKind(pending.firstCommandError);

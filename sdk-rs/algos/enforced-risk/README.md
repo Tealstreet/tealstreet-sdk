@@ -53,6 +53,23 @@ seeded general books and small books with stop-limits, tied prices and partial c
 short of it, beside an entry they already left beyond (TEAL-493). `tests/amends.rs` keeps
 their functional contracts independent of the temporary oracle.
 
+A bigger order needs its own stop to grow with it. A stop on a row of its own counts at its own size, unless the row is
+part of the order itself (`follows_its_entry`), and then only while nothing of the order has filled:
+
+| Exchange | Order not filled yet | Partly filled |
+| --- | --- | --- |
+| Bybit (USDT perpetuals, order and position scope) | follows, checked on the exchange | follows too, checked on the exchange: allowed with `stopFollowsPartFill` |
+| Bitget Unified | follows, checked on the exchange | follows too, checked on the exchange: allowed with `stopFollowsPartFill` |
+| Bitget Classic | allowed, not checked on the exchange: its stop is on the order itself, as on Unified | not allowed |
+| ApeX, BloFin | follows, checked on the exchange | not allowed |
+| Phemex | its stop, listed at size 0, is the whole position's, checked on the exchange | the same: allowed with `stopFollowsPartFill` |
+| Weex | not allowed, not checked on the exchange | not allowed |
+
+A bigger order also has to pass with its stop row read as any other stop.
+
+The rows alone do not tell these exchanges apart, so a partly filled order takes the strictest answer unless the host,
+which knows the exchange and account mode, sets `stopFollowsPartFill` on the edit.
+
 Same-size closer edits also ask the exact venue listing about independent resting
 reservations at one known set of terms. Beside an immediate stop, indivisible at-once
 fills are interleaved with stops at the reference, preserving each world's relative
@@ -97,6 +114,17 @@ whether the position holds a lot, it counts beside it: twice puts the stop too n
   order's fill comes, a read asked for after it lands, or the side closes. Time never ends that. The resident asks the
   exchange itself where it has such a read; elsewhere the engine's own next dated read proves it. Not covered: an equal
   order from elsewhere whose position update comes after our fill, which looks exactly like our own.
+  **An inverse fill without a price keeps its size (TEAL-1448).** A stand-in price sizes it (`fill_native_size`; TS
+  `fillNativeSize`), and its price stays 0. As the size is not certain, the side counts as unread until a positions read
+  asked for after the fill, which also drops the stand-in's size for the row's own. With no price at all nothing counts
+  for it, so the exchange is asked at once, whatever an earlier read waits for. The CLI's ledger does the same; on an
+  exchange it can't ask for a fresh read (KuCoin, MEXC), the engine's own dated reads confirm it, whichever way the
+  position went: `positionsRequestedAt` in the wasm host's `health()`, compared with the fill's time on the same clock
+  (`engineTime()`), never `Date.now()`. That date is up to one poll old, so it takes the second poll after the fill.
+  **An opening order in the CLI waits until the last fill's size is confirmed (TEAL-1450)**, 2 s at most
+  (`awaitCliFillSizes`). After that the stand-in's size counts, and a fill nothing sized refuses the opening; a
+  refusal or a cut then says the size is not confirmed yet. Closes, cancels, stops and take profits never wait, sent
+  reduce-only or not.
 - **The CLI** keeps the ledger itself, so it passes no `LandedFills`. Its gate opens a send's fill journal from the position
   the store proves (`reserve_from_proven`), and its Auto SL reads the same ledger. It holds a loosening more simply than
   the web and the box: any fill it hears holds it until the position moves by it, a read asked for after it lands, or the

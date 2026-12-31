@@ -4007,6 +4007,8 @@ checksum = "04d056b875a9d2e6cb9a61d127afee9ac5999b9f87bcb32079d1318e505be714"
 name = "safe-cex-algo-grid"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "miniz_oxide 0.8.9",
  "safe-cex-algos",
  "safe-cex-engine",
  "serde",
@@ -4186,6 +4188,7 @@ dependencies = [
  "safe-cex-chaser",
  "safe-cex-enforced-risk",
  "safe-cex-engine",
+ "safe-cex-num",
  "safe-cex-position-math",
  "serde_json",
  "tokio",
@@ -4481,10 +4484,13 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "regex",
  "rmp-serde",
+ "safe-cex-algo-grid",
+ "safe-cex-algos",
  "safe-cex-crypto",
  "safe-cex-engine",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

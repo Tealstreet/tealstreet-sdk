@@ -1026,8 +1026,8 @@ fn order_of(amount: f64) -> safe_cex_engine::model::PlaceOrderOpts {
 
 #[test]
 // TS: packages/safe-cex/src/__tests__/reference/binance/binance.exchange.ts:1830-1844.
-// Independent rounding emits 10.6 for this 10.5 intent; retain that exact legacy sequence.
-fn a_quantity_rounding_to_zero_is_refused_and_a_split_uses_ts_lots() {
+// The legacy rounding sent 10.6 for this order of 10.5; the lots now add up to it (TEAL-1400).
+fn a_quantity_rounding_to_zero_is_refused_and_a_split_adds_up() {
     let mut h = ready(Variant::UsdM);
     let mut markets = h.engine.store().markets().to_vec();
     let at = markets.iter().position(|m| m.symbol == "BTCUSDT").unwrap();
@@ -1074,14 +1074,14 @@ fn a_quantity_rounding_to_zero_is_refused_and_a_split_uses_ts_lots() {
             r#"[{"orderId":1},{"orderId":2},{"orderId":3},{"orderId":4}]"#,
         );
     }
-    assert_eq!(sizes, ["2.7", "2.7", "2.7", "2.5"]);
+    assert_eq!(sizes, ["2.7", "2.7", "2.6", "2.5"]);
     assert_eq!(
         sizes
             .iter()
             .map(|value| value.parse::<f64>().unwrap() * 10.0)
             .sum::<f64>()
             / 10.0,
-        10.6
+        10.5
     );
     assert!(h.result(71).unwrap().is_ok());
 }
@@ -1092,6 +1092,8 @@ fn an_amend_below_the_value_minimum_is_refused_before_the_cancel() {
     let mut h = ready(Variant::PortfolioMargin);
     let mut order = h.engine.store().order("maker").unwrap().clone();
     order.reduce_only = false;
+    // Worth 0.10 at the new price.
+    (order.amount, order.remaining, order.filled) = (1.0, 1.0, 0.0);
     h.engine.store_mut().upsert_order(order);
     h.requests.clear();
     h.event(Event::Command(Command::AmendOrder {

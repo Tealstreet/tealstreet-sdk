@@ -23,6 +23,7 @@ const ATTACHED_STOP_ON_RESTING: Readonly<Partial<Record<ExchangeName, RestingKin
   // 2026-12-09: DOGEUSDT 120@0.0438 + 130@0.0457 left two TP/SL rows, slQty 120 and 130.
   bitunix: { limit: true, trigger: false },
   // 2026-12-09: DOGE-USDT 0.2@0.04381 + 0.1@0.04573 left two tpsl orders. Split lots each carry the legs.
+  // The stop exists only once the entry has filled whole (2026-12-27, TEAL-1292), as on Hyperliquid above.
   blofin: { limit: true, trigger: false },
   // 2026-12-09: DOGEUSDTM 2@0.04374 + 1@0.04566 left two stop orders.
   kucoin: { limit: true, trigger: false },

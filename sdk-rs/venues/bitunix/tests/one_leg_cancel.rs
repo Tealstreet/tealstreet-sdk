@@ -326,7 +326,7 @@ fn the_edits_push_does_not_list_the_removed_leg_again() {
     assert_eq!(c.status(SL), OrderStatus::Open);
 }
 
-/// The stop's own cancel is refused until the first removal settles, then ends the whole order.
+/// The stop's own cancel waits until the first removal settles, then ends the whole order.
 #[test]
 fn cancelling_the_other_leg_too_ends_the_order_once_the_first_settled() {
     let mut c = cancel(false, TP);
@@ -344,14 +344,14 @@ fn cancelling_the_other_leg_too_ends_the_order_once_the_first_settled() {
     };
     let held = stop(&mut c, 2);
     assert!(!held.iter().any(|a| matches!(a, Action::Http(_))));
-    assert!(held.iter().any(|a| matches!(
-        a,
-        Action::Notice(Notice::CommandFailed { command: 2, error })
-            if error.outcome == Some(Outcome::NotSent)
-    )));
+    assert!(
+        !held
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { .. })))
+    );
     reply(&mut c.e, first.id, &after(TP));
-    assert!(result(&prepared_now(&mut c.e)).is_ok());
-    let sent = stop(&mut c, 3);
+    let sent = prepared_now(&mut c.e);
+    assert!(result(&sent).is_ok());
     assert!(sent.iter().any(|a| matches!(
         a,
         Action::Http(r) if r.method == Method::Post && r.url.ends_with("/tpsl/cancel_order")
@@ -433,14 +433,22 @@ fn a_leg_is_not_removed_while_the_other_is_being_moved() {
         );
         let actions = prepared_now(&mut e);
         assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        let error = result(&actions).expect_err("the stop is still moving");
-        assert_eq!(error.outcome, Some(Outcome::NotSent));
-        let words = if placed {
-            "still being changed"
-        } else {
-            "already in flight"
-        };
-        assert!(error.message.contains(words), "{}", error.message);
         assert_eq!(e.store().order(TP).unwrap().status, OrderStatus::Open);
+        // An edit holds the cancel back until its answer; a placement refuses it.
+        let ended = actions.iter().any(|a| {
+            matches!(
+                a,
+                Action::Notice(
+                    Notice::CommandDone { command: 1, .. }
+                        | Notice::CommandFailed { command: 1, .. }
+                )
+            )
+        });
+        assert_eq!(ended, placed, "{actions:?}");
+        if placed {
+            let error = result(&actions).expect_err("the stop is still moving");
+            assert_eq!(error.outcome, Some(Outcome::NotSent));
+            assert!(error.message.contains("still being changed"), "{error:?}");
+        }
     }
 }

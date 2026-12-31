@@ -77,6 +77,10 @@ impl Custody {
     pub(super) fn owner(&self) -> safe_cex_engine::request_context::Owner {
         self.preflight.owner()
     }
+    /// The answered write not settled yet.
+    pub(super) fn answered(&self) -> Option<Context> {
+        self.context.clone()
+    }
     pub(super) fn parked(&self) -> bool {
         self.wait.is_some()
     }
@@ -99,6 +103,7 @@ impl Hyperliquid {
     }
     pub(super) fn enqueue_trade(&mut self, cx: &mut Cx<'_, Pending>, mut job: Job) {
         self.trading.last_write = cx.now;
+        self.trading.looked_at = cx.now;
         if self.trading.queue.len() >= 256 {
             cx.refuse_command(
                 Operation::Mutation,
@@ -106,11 +111,16 @@ impl Hyperliquid {
             );
             return;
         }
+        if let Some(error) = self.setup_refusal() {
+            cx.refuse_command(Operation::Mutation, job.amend_error(error));
+            return;
+        }
         let selected = self.credentials.select(CredentialRole::Mutation);
         let authority = match selected {
             Ok((selection, identity)) if !self.options.public_data_only => {
                 if let Err(error) = identity.verified_signing_address() {
-                    cx.refuse_command(Operation::Mutation, job.amend_error(error.venue_error()));
+                    let error = self.signing_refusal(error.venue_error(), job.changes_setting());
+                    cx.refuse_command(Operation::Mutation, job.amend_error(error));
                     return;
                 }
                 selection.authority(identity)
@@ -132,7 +142,8 @@ impl Hyperliquid {
                 algorithm: Algorithm::Secp256k1Digest,
             }],
         ) {
-            cx.refuse_command(Operation::Mutation, job.amend_error(error.venue_error()));
+            let error = self.signing_refusal(error.venue_error(), job.changes_setting());
+            cx.refuse_command(Operation::Mutation, job.amend_error(error));
             return;
         }
         let remaining = match cx.command_wait() {
@@ -159,7 +170,8 @@ impl Hyperliquid {
         let ready = self.trading.active.is_none()
             && self.trading.beside.is_empty()
             && self.trading.queue.is_empty()
-            && !self.setting_holds(&job, std::iter::empty());
+            && !self.setting_holds(&job, std::iter::empty())
+            && !(job.grid && self.gap_left(cx.now) > 0.);
         let intent_timer = cx.set_timer(f64::from(remaining));
         if !ready && let Err(error) = cx.park_preflight_for(&preflight, None) {
             cx.clear_timer(intent_timer);
@@ -178,7 +190,7 @@ impl Hyperliquid {
             wait: None,
             settled: false,
         });
-        self.trading.queue.push_back(job);
+        self.queue_trade(job);
         self.pump_trades(cx);
     }
     pub(crate) fn trade_preflight_ready(&mut self, cx: &mut Cx<'_, Pending>, owner: &Preflight) {
@@ -186,7 +198,8 @@ impl Hyperliquid {
             (job.custody.as_ref()).is_some_and(|c| c.preflight.owner() == owner.owner())
         });
         if self.trading.active.is_none() && self.trading.beside.is_empty() {
-            self.trading.active = self.take_next_trade();
+            // Not `take_next_trade`: a grid's write must not leave the queue before its gap is over.
+            self.trading.active = self.next_trade(cx);
         }
         let Some(custody) = self
             .trading
@@ -316,6 +329,7 @@ impl Hyperliquid {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         context: &Context,
+        bound: f64,
     ) -> Result<(), VenueError> {
         let custody = self
             .trading
@@ -326,8 +340,8 @@ impl Hyperliquid {
         let (Some(plan), Some(slot)) = (&custody.plan, &custody.slot) else {
             return Err(safe_cex_engine::request_context::Error::State.venue_error());
         };
-        // The amend's own bound ends first; the engine's only backs it up.
-        let bound = AMEND_READ_MS as u32 + 1_000;
+        // The caller's own bound ends first; the engine's only backs it up.
+        let bound = bound as u32 + 1_000;
         let wait = cx
             .serial_plan_settle_wait(plan, slot, context, bound)
             .map_err(|e| e.venue_error())?;
@@ -372,12 +386,16 @@ impl Hyperliquid {
         let mut candidates = Vec::new();
         // A stop that may leave before an order queued ahead of it may join past it as well, or
         // the stops behind that order would still leave one at a time (`take_next_trade`).
-        let stops = class & STOPS != 0 && self.trading.beside.is_empty();
+        let stops = class & STOPS != 0;
         let held = self.held_jobs();
         let mut passed: Vec<usize> = Vec::new();
         for (index, queued) in self.trading.queue.iter().enumerate() {
             // Beside a write without an answer, only what may pass it joins.
             if !self.may_join_beside(cx.store, queued) {
+                if stops {
+                    passed.push(index);
+                    continue;
+                }
                 break;
             }
             // Taken in queue order, so everything before this one is already in the batch.
@@ -513,13 +531,14 @@ impl Hyperliquid {
         action: &Action,
         effect: Effect,
     ) -> Result<(), VenueError> {
+        let setting = effect.changes_setting();
         let (_, identity, claim) = self
             .credentials
             .select_with_nonce(
                 CredentialRole::Mutation,
                 &safe_cex_engine::nonce::HYPERLIQUID_AGENT,
             )
-            .map_err(|e| e.sign_error().venue_error())?;
+            .map_err(|e| self.signing_refusal(e.sign_error().venue_error(), setting))?;
         let recipe = sign::dispatch::Exchange::new(
             identity,
             claim,
@@ -528,7 +547,7 @@ impl Hyperliquid {
             self.options.vault.clone().filter(|vault| !vault.is_empty()),
             self.options.testnet,
         )
-        .map_err(|e| e.venue_error())?;
+        .map_err(|e| self.signing_refusal(e.venue_error(), setting))?;
         let url = recipe.url().to_owned();
         let authority = self
             .credentials
@@ -891,7 +910,8 @@ impl Hyperliquid {
             }
         }
         // With others still under way, `resume_after_retirement` looks on in the next turn.
-        if self.trading.active.is_none() && self.trading.beside.is_empty() {
+        // So it does with a grid's write, which stays queued until it can leave.
+        if self.trading.active.is_none() && self.trading.beside.is_empty() && !self.grid_next() {
             self.trading.active = self.take_next_trade();
         }
         // An amend waiting on its own read is woken by that read, not by another command's end.
@@ -1128,6 +1148,7 @@ impl Hyperliquid {
             return;
         }
         self.restore_cancel(cx, &request.effect);
+        error = self.signing_refusal(error, request.effect.changes_setting());
         if error.outcome.is_none()
             && matches!(error.kind, Some(ErrorKind::Network | ErrorKind::Timeout))
         {

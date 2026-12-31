@@ -150,19 +150,32 @@ export const assertCertified = async ({ api, repo, sha, sleep = pause }) => {
   throw new Error(`no Rust SDK master push run for ${sha} with ${REQUIRED_JOB} success; refusing to publish uncertified source`);
 };
 
-/** The tag of a published beta release whose pin carries `fingerprint`, or undefined. */
+const RELEASES_PER_PAGE = 100;
+
+/**
+ * The tag of the newest published beta release whose pin carries `fingerprint`, or undefined. Every
+ * page is read: a day can bring more than 30 releases, and a commit may be packed days later.
+ */
 export const publishedFingerprint = async ({ api, repo, fingerprint, fetchImpl = fetch }) => {
-  const { status, json } = await api('GET', `/repos/${repo}/releases?per_page=30`);
-  if (status !== 200) throw new Error(`release listing returned HTTP ${status}`);
-  for (const release of json ?? []) {
-    if (release.draft || !/^rust-beta-wasm-[0-9a-f]{11}$/.test(release.tag_name ?? '')) continue;
-    const asset = release.assets?.find((candidate) => candidate.name === 'rust-beta-wasm.pin.json');
-    if (!asset) continue;
-    const response = await fetchText(asset.browser_download_url, { redirect: 'follow' }, { fetchImpl });
-    if (!response.ok) throw new Error(`${release.tag_name} pin returned HTTP ${response.status}`);
-    if (JSON.parse(response.text).inputs?.fingerprint === fingerprint) return release.tag_name;
+  for (let page = 1; ; page += 1) {
+    const { status, json } = await api('GET', `/repos/${repo}/releases?per_page=${RELEASES_PER_PAGE}&page=${page}`);
+    if (status !== 200) throw new Error(`release listing returned HTTP ${status}`);
+    const pins = (json ?? []).flatMap((release) => {
+      if (release.draft || !/^rust-beta-wasm-[0-9a-f]{11}$/.test(release.tag_name ?? '')) return [];
+      const asset = release.assets?.find((candidate) => candidate.name === 'rust-beta-wasm.pin.json');
+      if (!asset) return [];
+      const response = fetchText(asset.browser_download_url, { redirect: 'follow' }, { fetchImpl });
+      // Read below in order; one behind a match is never awaited, so its failure is no crash.
+      response.catch(() => {});
+      return [{ tag: release.tag_name, response }];
+    });
+    for (const { tag, response } of pins) {
+      const { ok, status: pinStatus, text } = await response;
+      if (!ok) throw new Error(`${tag} pin returned HTTP ${pinStatus}`);
+      if (JSON.parse(text).inputs?.fingerprint === fingerprint) return tag;
+    }
+    if ((json ?? []).length < RELEASES_PER_PAGE) return undefined;
   }
-  return undefined;
 };
 
 /**

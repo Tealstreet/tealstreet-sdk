@@ -183,8 +183,9 @@ a new `tpslId`, with no client id. `sourceOrderId`, on the census and the
 `standalone`, as Orderly's do: Auto SL knows the stop of an entry it sent and places
 no second one, while the stop stays the position's own, with its own edit and cancel.
 OKX needs no such link, as its legs are separate orders under client ids derived from
-the entry's. A row with no `sourceOrderId` names no entry and is never matched to one by
-price or size: Auto SL then treats the stop as the trader's. TS published neither field.
+the entry's. A row with no `sourceOrderId` is never matched to an entry by
+price or size: Auto SL then treats the stop as the trader's. One that carries an `orderId` instead (not documented,
+never seen live) names that order as `parentId`, without `standalone`. TS published neither field.
 
 PARITY-EXCEPTION (AGT-46): TS refused reduce-only triggers; the port sends them
 on order-algo with the documented string `reduceOnly: "true"` and lists reduce-only
@@ -384,6 +385,59 @@ An id with no row, acknowledgement or routable copy is refused NotSent and never
 guessed onto a symbol: "Open orders are still loading" while the store's orders are
 unloaded, otherwise "isn’t among your open orders". BloFin does not answer
 `CancelOrdersWithSymbols`, so a named cancel is refused before planning.
+
+## Cancelling a partly filled entry (TEAL-1292)
+
+BloFin has no working stop for a partly filled entry, and cancelling the rest drops the stop it was placed
+with (live 2026-12-27; `docs/plans/callers/teal-478-attached-stop-scope.md`). After a whole fill it lists one
+stop for the entry's size, a new order naming its entry. So `CancelOrders` gives the filled part a stop first.
+The engine's `cover` module (`sdk-rs/engine/src/cover.rs`) decides and words it, as for Hyperliquid;
+`src/trading/cover.rs` holds BloFin's reads and writes, all on the cancel's own Plan:
+
+1. Orders that need nothing go at once. A limit entry whose row carries a stop, or whose row or source this client does not
+   have, is read first: `orders-pending` for its instrument, and, when something has filled, `orders-tpsl-pending` and
+   `account/positions`. An entry that list leaves out is read by its own ID (`order-detail`): 0.2 s after a fill the list was still
+   empty (live 2026-12-27), so absence proves nothing. The larger of the read and streamed fills counts.
+2. The filled part gets one sized reduce-only `order-tpsl` at the attached stop's price, with that stop's
+   margin mode, position side, trigger source and execution price, never larger than what is held and not
+   already covered by a sized stop at least as near. A whole-position stop on that list is enough wherever it
+   stands: BloFin's carry no owner, so it may be auto stop loss's own.
+3. The entry is cancelled only once `orders-tpsl-pending` shows that stop by its ID.
+4. `order-detail` then says how the entry ended. More fills during the cancel get their own stop. An entry
+   that filled whole (its cancel then answers "gone", or is accepted) keeps BloFin's own stop, and the separate one is cancelled once
+   BloFin lists a stop naming that entry (`sourceOrderId`). Until then both stay and the trader is told; the filled part never has none.
+
+Each read is asked again every 500 ms, ten times at most, also when the call itself failed; other BloFin commands wait behind it. A stop that is
+refused, unconfirmed or never listed, or a read with no answer, **holds that cancel**: the error contains
+`CANCEL_HELD`, the other orders still go, and an unknown stop is never sent again. `CancelOrdersWithoutStop` is the
+trader's "cancel anyway". A stop named beside its entry, and a symbol cancel, give the stop up. An entry cancelled in part
+elsewhere raises one warning when its filled part is held with no stop. Pins: `tests/filled_part_stop.rs`.
+
+### While the entry still rests
+
+`CoverFilledPart { id }` (`coverFilledPart`) places the same stop without cancelling the entry. It is safe to
+repeat: each call reads the entry, its stops, their history and the position, and places at most one stop for what
+is not covered yet. The engine never sends it by itself: the holder of the account's Auto SL lease asks
+`filledPartsDue` when one is due (rules in the Hyperliquid README's section of this name) and sends it. That is the
+hosted resident or the web page.
+
+- Its `clientOrderId` is the 16-character default BrokerID, `f9`, a hash of the entry's ID and a random rest. Any
+  client can tell from BloFin's own rows what the filled part was given.
+- One the trader cancelled (`orders-tpsl-history`, the newest 100 of the instrument, asked at most once a minute per
+  entry, and at once when one of ours leaves the list) still counts as given, so none is put back. A definite refusal does not
+  count. One whose answer was lost follows the Hyperliquid README's rule: it counts until both lists miss it twice, 60 s
+  apart. BloFin refuses a request signed longer ago (152405), and a full page of 100 may leave a stop out.
+- One of ours that **fired** is looked at again: it can meet the rest of the trader's own order, which counts as
+  filled while the position stays. What it left open gets one more stop, once, and only while the price has not
+  reached it; otherwise the trader is told what is still open without a stop.
+- A whole-position stop on the list means nothing is placed.
+- Once the entry has filled whole and BloFin lists its own stop (`sourceOrderId`), the separate ones are cancelled.
+
+### Editing an attached leg of a partly filled entry
+
+BloFin cannot make that edit in place, so the entry is cancelled and placed again for the rest, and its stop now
+covers only the rest. The filled part first gets a stop at the edited price, listed before anything is cancelled;
+a separate stop it already has moves there instead. If that fails, the edit is not sent and the error says so.
 
 ## A cancel that finds its order already gone (TEAL-1279)
 

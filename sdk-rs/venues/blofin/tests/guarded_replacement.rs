@@ -396,6 +396,7 @@ fn a_carried_move_whose_last_crosses_before_the_send_cancels_nothing() {
     move_stop_without_send(&mut h, at);
     set_prices(&mut h, 56010.0, 55990.0);
     h.collect();
+    h.cover_reads();
     nothing_cancelled(&h);
     let error = failure(&h).expect("the move is refused at the send");
     assert!(error.message.contains("last price"), "{}", error.message);
@@ -532,6 +533,7 @@ fn a_carried_leg_copy_reads_as_masters_last() {
     set_prices(&mut h, 55990.0, 56010.0);
     move_stop_without_send(&mut h, at);
     h.collect();
+    h.cover_reads();
     assert!(
         h.pending
             .iter()
@@ -611,6 +613,7 @@ fn a_stale_crossed_or_changed_entry_at_the_final_send_cancels_nothing() {
                 h.collect();
             }
         }
+        h.cover_reads();
         assert!(
             !h.pending.iter().any(|r| r.url.contains("cancel")),
             "{case}: {:?}",
@@ -627,7 +630,7 @@ fn a_stale_crossed_or_changed_entry_at_the_final_send_cancels_nothing() {
 }
 
 #[test]
-fn a_cancel_of_the_stop_while_it_is_replaced_is_refused_visibly() {
+fn a_cancel_of_the_stop_while_it_is_replaced_waits_and_takes_the_put_back() {
     let mut h = Harness::new();
     partly_filled(&mut h);
     edit_stop(&mut h, 56000.0);
@@ -640,20 +643,30 @@ fn a_cancel_of_the_stop_while_it_is_replaced_is_refused_visibly() {
         }),
     );
     h.collect();
-    assert!(
-        h.failures
-            .iter()
-            .any(|e| e.message.contains("already in flight")),
-        "the cancel waits out the edit, visibly"
-    );
+    let cancels = |h: &Harness| {
+        (h.pending.iter())
+            .filter(|r| r.url.ends_with("/cancel-batch-orders"))
+            .count()
+    };
+    assert!(h.failures.is_empty(), "{:?}", h.failures);
+    assert_eq!(cancels(&h), 0, "the cancel waits out the edit");
     h.respond_batch(replacement, REFUSED);
-    assert_eq!(
-        h.pending
-            .iter()
-            .filter(|r| r.url.ends_with("/batch-orders"))
-            .count(),
-        1,
-        "one put-back"
+    let restore = h.take("batch-orders");
+    assert_eq!(cancels(&h), 0, "and the put-back");
+    let client = body(&restore)[0]["clientOrderId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.respond(
+        restore,
+        &format!(r#"{{"code":"0","data":[{{"orderId":"13","clientOrderId":"{client}","code":"0","msg":null}}]}}"#),
+    );
+    h.collect();
+    let cancel = h.take("cancel-batch-orders");
+    assert!(
+        cancel.body.as_deref().unwrap().contains("\"13\""),
+        "{:?}",
+        cancel.body
     );
 }
 
@@ -885,10 +898,10 @@ fn partially_accepted_split_replacement_never_puts_back_the_old_remainder() {
     edit_stop(&mut h, 56000.0);
     let replacement = to_replacement(&mut h);
     let rows = body(&replacement);
-    // TS:2199-2220 rounds (6 - 1) / 2 to 3 and appends remainder 1.
+    // (6 - 1) in two lots, then the remainder of 1: together the 6 being replaced.
     assert_eq!(rows.as_array().unwrap().len(), 3);
     assert_eq!(rows[0]["size"], "3");
-    assert_eq!(rows[1]["size"], "3");
+    assert_eq!(rows[1]["size"], "2");
     assert_eq!(rows[2]["size"], "1");
     h.respond_batch(replacement, r#"{"code":"2","data":[{"orderId":"100","code":"0"},{"orderId":"0","code":"103003","msg":"refused"},{"orderId":"0","code":"103003","msg":"refused"}]}"#);
     let error = failure(&h).expect("partial replacement");

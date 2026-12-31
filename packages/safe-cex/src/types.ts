@@ -32,6 +32,7 @@ export type { DisplayedMargin } from './generated/DisplayedMargin';
 import type { OHLCVFrameRejection, OrderBookFrameRejection } from './exchanges/base';
 import type { ExchangeErrorKind } from './commandOutcome';
 import type { Candle } from './generated/Candle';
+import type { SavedGrid } from './delegatedGridActions';
 import type { OrderBook } from './utils/bookSizes';
 export type { Candle, OrderBook };
 export type { OrderBookOrders, SizedOrderBook, SizedOrderBookOrders } from './utils/bookSizes';
@@ -204,6 +205,22 @@ export { OrderRejectReason } from './generated/OrderRejectReason';
 export { OrderStopScope } from './generated/OrderStopScope';
 export type { Order } from './generated/Order';
 export type { PlaceOrderOpts } from './generated/PlaceOrderOpts';
+
+/**
+ * An order's size in the trader's own unit (TEAL-1400): coins (`base`) on a linear market, dollars (`quote`) on an
+ * inverse one, or the whole position for an order that closes it. The engine turns it into the exchange's unit, never
+ * larger than entered. **No caller sends it yet;** see "Orders sized in coins or dollars" in `sdk-rs/README.md`.
+ */
+export type OrderSize =
+  | { readonly unit: 'base' | 'quote'; readonly value: number }
+  | { readonly unit: 'position' };
+
+/** An order with a `size` instead of an `amount`: the engine refuses one that has both. */
+export type SizedOrderOpts = Omit<import('./generated/PlaceOrderOpts').PlaceOrderOpts, 'amount'> & {
+  readonly size: OrderSize;
+  readonly amount?: never;
+};
+
 export type { AttachedStopScope } from './generated/AttachedStopScope';
 export type { UpdateOrderOpts } from './generated/UpdateOrderOpts';
 
@@ -351,9 +368,38 @@ export type ActiveGrid = {
   readonly status: 'running' | 'paused' | 'stopping' | 'stopped';
   readonly reason: GridStopReason | null;
   readonly detail: string;
+  readonly lower: number;
+  readonly upper: number;
+  readonly spacing: 'arithmetic' | 'geometric';
+  readonly size: number;
+  readonly levelSize: number;
+  readonly maxLoss: number;
+  readonly stopPrice: number;
+  readonly reanchor: boolean;
+  readonly onDuration: 'keep' | 'close';
+  readonly durationMs: number | null;
+  readonly startedAt: number;
+  readonly levels: ActiveGridLevel[];
+  /** What the grid itself holds, in base units. */
+  readonly inventory: number;
+  /** The part of it that has no stop. */
+  readonly unprotectedSize: number;
+  readonly averageEntry: number | null;
+  /** After fees. */
+  readonly realizedPnl: number;
+  readonly unrealizedPnl: number | null;
   readonly [field: string]: unknown;
   /** What `grid:state` needs to restore it. Not for display. */
-  readonly saved?: unknown;
+  readonly saved?: SavedGrid;
+};
+
+export type ActiveGridLevel = {
+  readonly open: number;
+  readonly close: number;
+  readonly state: 'unknown' | 'resting' | 'holding' | 'waiting';
+  readonly filled: number;
+  readonly closed: number;
+  readonly unprotected: boolean;
 };
 
 export type GridStopReason =
@@ -370,7 +416,9 @@ export type GridStopReason =
   | 'serverRestart'
   | 'ownerMoved'
   | 'noClient48h'
-  | 'proxyTokenExpired';
+  | 'proxyTokenExpired'
+  /** A saved copy can't be trusted, or the account no longer allows it. */
+  | 'restoreRefused';
 
 export type ActiveTWAP = TwapOptions & TwapState & Pick<TwapInstance, 'id'> & { symbol: string };
 

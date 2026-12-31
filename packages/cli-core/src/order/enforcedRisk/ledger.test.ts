@@ -31,10 +31,11 @@ let ops: {
 /** What the fake crate leaves in the ledger: `holdUnlisted` reserves each row that left, `currentList` lets go. */
 let sends: { sendId: string; symbol: string; side: string; venueOrderIds: string[]; clientIds: string[] }[] = [];
 let refuseSteps: string | undefined;
+let hedged = false;
 
 vi.mock('./policy', () => ({
   EMPTY_RESERVATIONS: { sends: [], journals: [] },
-  isHedgedTrade: () => false,
+  isHedgedTrade: () => hedged,
   isWorkingOpeningRow: (row: Order) => row.status === 'open',
   legPositions: (positions: readonly Position[]) => {
     const net = positions.reduce((sum, p) => sum + p.contracts, 0);
@@ -76,6 +77,7 @@ beforeEach(() => {
   ops = [];
   sends = [];
   refuseSteps = undefined;
+  hedged = false;
   readPositions = vi.fn(async () => ({ open: [], skipped: [] }));
   exchange = {
     name: 'binance',
@@ -98,6 +100,126 @@ afterEach(() => {
   onCliCountsProven(undefined);
   resetCliLedgers();
   vi.useRealTimers();
+});
+
+describe('a fill that states no price (TEAL-1448)', () => {
+  const row = { id: 'v1', symbol: MARKET.symbol, side: OrderSide.Buy, status: 'open', price: 60_000 } as Order;
+  const fillOf = (amount: number) =>
+    noteCliFill(ACCOUNT, exchange, {
+      symbol: MARKET.symbol,
+      side: OrderSide.Buy,
+      price: 0,
+      amount,
+      orderId: 'v1',
+    } as unknown as OrderFillEvent);
+  const recorded = () =>
+    ops.filter((op) => op.op === 'recordFill').map((op) => (op as never as { event: object }).event);
+  /** The store of a venue whose fills come in coins, on an inverse market of 100 USD a contract. */
+  const inverse = (name: string, store: object = {}) => {
+    exchange = {
+      ...exchange,
+      name,
+      store: {
+        orders: [],
+        loaded: exchange.store!.loaded,
+        markets: [{ ...MARKET, contractSize: 100, isInverse: true }],
+        get positions() {
+          return [{ symbol: MARKET.symbol, contracts }];
+        },
+        ...store,
+      },
+    } as unknown as ExchangeLike;
+    trackCliExchange(ACCOUNT, exchange);
+  };
+  const venues = ['okx', 'kucoin', 'blofin', 'mexc'];
+
+  it.each(venues)('keeps its size on an inverse %s market until the position is read', async (name) => {
+    inverse(name, { orders: [row], tickers: [{ symbol: MARKET.symbol, mark: 50_000, last: 40_000 }] });
+    // the row leaves with its fill, and still sizes it
+    exchange.store!.orders = [];
+    fillOf(1_000 / 60_000);
+    expect(recorded()).toEqual([expect.objectContaining({ nativeSize: expect.closeTo(10, 9), price: 0 })]);
+    contracts = 11;
+    expect(unproven()).toEqual([MARKET.symbol]); // a move does not prove a size that is not certain
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(readPositions).toHaveBeenCalledTimes(1);
+    expect(unproven()).toEqual([]);
+  });
+
+  it.each([
+    [{ mark: 50_000, last: 40_000 }, 50_000],
+    [{ mark: 0, last: 40_000 }, 40_000],
+  ])('is sized by %o where no row says a price', (ticker, by) => {
+    inverse('okx', { tickers: [{ symbol: MARKET.symbol, ...ticker }] });
+    fillOf(1_000 / by);
+    expect(recorded()).toEqual([expect.objectContaining({ nativeSize: expect.closeTo(10, 9), price: 0 })]);
+  });
+
+  it.each(venues)('has the position read at once on %s where nothing sizes it', async (name) => {
+    inverse(name);
+    fillOf(1);
+    expect(recorded()).toEqual([expect.objectContaining({ nativeSize: 0, price: 0 })]);
+    expect(unproven()).toEqual([MARKET.symbol]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(readPositions).toHaveBeenCalledTimes(1);
+    expect(unproven()).toEqual([]);
+  });
+
+  it('reads once for several fills nothing sizes, one that has a stand-in first', async () => {
+    inverse('okx', { orders: [row] });
+    fillOf(1);
+    exchange.store!.orders = [];
+    await vi.advanceTimersByTimeAsync(10);
+    fillOf(1);
+    fillOf(1);
+    expect(readPositions).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(readPositions).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['kucoin', 'mexc'].flatMap((name) => [0, -5_000, 5_000].map((ahead) => [name, ahead] as const)))(
+    'is settled on %s by a read asked for after it, the engine clock %i ms ahead',
+    (name, ahead) => {
+      let readAt: number | undefined;
+      inverse(name, { tickers: [{ symbol: MARKET.symbol, mark: 50_000, last: 50_000 }] });
+      Object.assign(exchange, {
+        capabilities: {},
+        engineTime: () => Date.now() + ahead,
+        getHealth: () => ({ positionsRequestedAt: readAt }),
+      });
+      fillOf(1_000 / 50_000);
+      const heardAt = Date.now();
+      const heard = heardAt + ahead;
+      for (const [size, asked, open] of [
+        [11, undefined, true],
+        [0.5, heard - 5, true],
+        [0.5, heard, true],
+        [0.5, heard + 5, false],
+      ] as const) {
+        contracts = size;
+        readAt = asked;
+        expect(unproven()).toEqual(open ? [MARKET.symbol] : []);
+      }
+      // the ledger's own times stay on this process's clock
+      expect(ops).toContainEqual(expect.objectContaining({ op: 'currentList', read: true, held: [], asOf: heardAt }));
+    },
+  );
+
+  it('books a hedge close on its own side though its order leaves with it', () => {
+    hedged = true;
+    exchange.store!.orders = [{ ...row, reduceOnly: true }];
+    trackCliExchange(ACCOUNT, exchange);
+    exchange.store!.orders = [];
+    fillOf(2);
+    expect(recorded()).toEqual([expect.objectContaining({ leg: 'short', nativeSize: 2 })]);
+  });
+
+  it('counts in full on a linear market, which needs no price', () => {
+    fillOf(2);
+    expect(recorded()).toEqual([expect.objectContaining({ nativeSize: 2, price: 0 })]);
+    contracts = 3;
+    expect(unproven()).toEqual([]);
+  });
 });
 
 describe('a counted order that leaves the list', () => {

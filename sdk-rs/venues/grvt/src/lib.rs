@@ -919,6 +919,9 @@ impl Grvt {
     }
 }
 impl Venue for Grvt {
+    fn runs_own_cancel_all(&self) -> bool {
+        true
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
         Some(matches!(
@@ -1745,14 +1748,18 @@ impl Venue for Grvt {
             | Command::FetchOptionChains { .. }
             | Command::FetchAccountGreeks { .. } => Self::unsupported_command(cx, Operation::Read),
             // Only AmendOrderWithSymbol and SetStpMode reach here. The rest went to `trade_command`
-            // above (CancelOrdersWithSymbols and CancelOrdersWithoutStop as CancelOrders); this match is exhaustive.
+            // above (CancelOrdersWithSymbols and CancelOrdersWithoutStop as CancelOrders), the sized ones
+            // as the plain command the engine made of them; this match is exhaustive.
             Command::CancelOrdersWithSymbols { .. }
+            | Command::PlaceSizedOrders { .. }
+            | Command::AmendOrderSize { .. }
             | Command::CancelVisibleOrder { .. }
             | Command::AmendOrderWithSymbol { .. }
             | Command::SetStpMode { .. }
             | Command::PlaceOrders { .. }
             | Command::CancelOrders { .. }
             | Command::CancelOrdersWithoutStop { .. }
+            | Command::CoverFilledPart { .. }
             | Command::AmendOrder { .. }
             | Command::CancelSymbolOrders { .. }
             | Command::SetLeverage { .. }

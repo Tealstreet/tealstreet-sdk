@@ -523,32 +523,13 @@ fn split_quantities(
     if maximum < step {
         return Err("Bitunix maximum quantity is smaller than one native unit".into());
     }
-    // Legacy bitunix.exchange.ts:2292-2302 rounds equal lots plus a remainder.
-    let lots = if amount > maximum {
-        (amount / maximum).ceil()
-    } else {
-        1.0
-    };
-    if lots > 10_000.0 {
-        return Err("Bitunix order exceeds split limit".into());
-    }
-    let rest = if amount > maximum {
-        num::adjust(amount % maximum, step)
-    } else {
-        0.0
-    };
-    let lot_size = num::adjust((amount - rest) / lots, step);
-    // Retain TS's rounded lots even when rounding crosses the maximum.
-    let quantity = |value: f64| -> Result<f64, String> {
-        if !value.is_finite() || value < minimum || value <= 0.0 {
-            return Err("Bitunix split quantity is outside native lot limits".into());
-        }
-        Ok(value)
-    };
-    // The finite integral count is bounded above before conversion.
-    let mut sizes = vec![quantity(lot_size)?; lots as usize];
-    if rest != 0.0 {
-        sizes.push(quantity(rest)?);
+    let sizes = num::split_lots(amount, maximum, minimum, step, 10_000)
+        .ok_or("Bitunix order exceeds split limit")?;
+    if sizes
+        .iter()
+        .any(|value| !value.is_finite() || *value < minimum || *value <= 0.0)
+    {
+        return Err("Bitunix split quantity is outside native lot limits".into());
     }
     Ok(sizes)
 }
@@ -4119,7 +4100,7 @@ impl BitunixFutures {
                     .account
                     .filled
                     .get(parent)
-                    .is_some_and(|(filled, _)| row.trade_qty.0 < *filled)
+                    .is_some_and(|filled| row.trade_qty.0 < *filled)
             {
                 return Err(unread("The filled total is stale or invalid".into()));
             }
@@ -4677,24 +4658,19 @@ mod split_tests {
     use super::split_quantities;
 
     #[test]
-    fn ts_equal_lots_keep_input_checks_and_the_equal_lot_count_bound() {
-        let rounded_above_max = split_quantities(1.9, 0.1, 0.1, 0.95).unwrap();
-        assert_eq!(rounded_above_max, [1.0, 1.0]);
-        assert_eq!(rounded_above_max.iter().sum::<f64>(), 2.0);
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 1.9 of requested 2); kept for exact TS parity per Sam's decision
+    fn lots_add_up_and_keep_input_checks_and_the_lot_count_bound() {
+        let off_step_maximum = split_quantities(1.9, 0.1, 0.1, 0.95).unwrap();
+        assert_eq!(off_step_maximum, [0.6, 0.6, 0.6, 0.1]);
         let awkward = split_quantities(2.0, 0.1, 0.1, 0.95).unwrap();
-        assert_eq!(awkward, [0.6, 0.6, 0.6, 0.1]);
-        assert!((awkward.iter().sum::<f64>() - 1.9).abs() < 1e-12);
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 0.9 of requested 1); kept for exact TS parity per Sam's decision
+        assert_eq!(awkward, [0.6, 0.6, 0.6, 0.2]);
         let tenths = split_quantities(1.0, 0.1, 0.1, 0.3).unwrap();
-        assert_eq!(tenths, [0.2, 0.2, 0.2, 0.2, 0.1]);
-        assert!((tenths.iter().sum::<f64>() - 0.9).abs() < 1e-12);
-        assert!(split_quantities(1.25, 0.25, 0.5, 1.0).is_err());
+        assert_eq!(tenths, [0.3, 0.2, 0.2, 0.2, 0.1]);
+        // The remainder of 0.25 is below the minimum, so it joins the other lots.
+        assert_eq!(split_quantities(1.25, 0.25, 0.5, 1.0).unwrap(), [0.75, 0.5]);
         let with_remainder = split_quantities(9_999.5, 0.1, 0.1, 1.0).unwrap();
-        let mut expected = vec![1.0; 10_000];
-        expected.push(0.5);
-        assert_eq!(with_remainder, expected);
-        assert_eq!(with_remainder.iter().sum::<f64>(), 10_000.5);
+        assert_eq!(with_remainder.len(), 10_001);
+        let tenths: f64 = with_remainder.iter().map(|lot| (lot * 10.0).round()).sum();
+        assert_eq!(tenths, 99_995.0);
         let exact = split_quantities(10_000.0, 0.1, 0.1, 1.0).unwrap();
         assert_eq!(exact, vec![1.0; 10_000]);
         assert_eq!(exact.iter().sum::<f64>(), 10_000.0);

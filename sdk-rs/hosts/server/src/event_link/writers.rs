@@ -34,7 +34,7 @@ struct Said {
 pub(crate) enum Page {
     /// Nothing lately: the link is down, or the hub does not answer.
     Unheard,
-    /// No page says it places Auto SL stops.
+    /// No page says it places the stops asked about.
     Free,
     /// One does, for this long unless it renews its lease.
     Places(Duration),
@@ -86,7 +86,7 @@ impl Writers {
         }
     }
 
-    fn page(&self, by: u64, key: &Key, now: Instant) -> Page {
+    fn page(&self, by: u64, key: &Key, kind: StopCover, now: Instant) -> Page {
         let state = self.state();
         let said = state.said.get(key).filter(|said| said.by == by);
         let Some((page, at)) = said.and_then(|said| said.heard.as_ref()) else {
@@ -94,7 +94,7 @@ impl Writers {
         };
         let age = now.duration_since(*at);
         let left = Duration::from_millis(page.expires_in_ms).saturating_sub(age);
-        if page.covers.contains(&StopCover::AutoStop) {
+        if page.covers.contains(&kind) {
             if left.is_zero() {
                 Page::Unheard
             } else {
@@ -168,6 +168,8 @@ pub(crate) struct CoverTeller {
     by: u64,
     /// The lease and the kinds said, none of them while it asks.
     said: Option<(String, Vec<StopCover>)>,
+    /// What it asks about while it places none: a page that places these is left to it.
+    asked: StopCover,
 }
 
 impl CoverTeller {
@@ -178,19 +180,28 @@ impl CoverTeller {
             owner: owner.to_owned(),
             by: NEXT.fetch_add(1, Ordering::Relaxed),
             said: None,
+            asked: StopCover::AutoStop,
         }
     }
 
     /// Says which stops the resident places for the account its pages know as `lease`. True when
-    /// it said none until now: a page that could not see the resident may have been writing.
+    /// it names one it did not until now: a page that could not see the resident may have been writing.
     pub(crate) fn says(&mut self, lease: Option<&str>, covers: &[StopCover]) -> bool {
         let lease = lease.filter(|_| !covers.is_empty());
         self.tell(lease.map(|lease| (lease.to_owned(), covers.to_vec())))
     }
 
-    /// Says the resident cannot place its stops now, and asks which ones a page places.
-    pub(crate) fn asks(&mut self, lease: Option<&str>) {
+    /// Says the resident cannot place its stops now, and asks whether a page places `kind`.
+    pub(crate) fn asks(&mut self, lease: Option<&str>, kind: StopCover) {
+        self.asked = kind;
         self.tell(lease.map(|lease| (lease.to_owned(), Vec::new())));
+    }
+
+    /// The same about the first kind it says it places now.
+    pub(crate) fn asks_for_its_own(&mut self, lease: Option<&str>) {
+        let own = self.said.as_ref().and_then(|(_, covers)| covers.first());
+        let kind = own.copied().unwrap_or(self.asked);
+        self.asks(lease, kind);
     }
 
     /// Whether it says it places any.
@@ -206,14 +217,21 @@ impl CoverTeller {
             return Page::Unheard;
         };
         let key = (self.owner.clone(), lease.clone());
-        self.outbox.writers.page(self.by, &key, Instant::now())
+        self.outbox
+            .writers
+            .page(self.by, &key, self.asked, Instant::now())
     }
 
     fn tell(&mut self, says: Option<(String, Vec<StopCover>)>) -> bool {
         if says == self.said {
             return false;
         }
-        let covered = self.covers_any();
+        let named = |said: &Option<(String, Vec<StopCover>)>| {
+            said.as_ref()
+                .map(|(_, covers)| covers.clone())
+                .unwrap_or_default()
+        };
+        let before = named(&self.said);
         let was = std::mem::replace(&mut self.said, says.clone());
         let key = |lease: String| (self.owner.clone(), lease);
         let moved = |lease: &String| says.as_ref().is_none_or(|(now, _)| now != lease);
@@ -224,7 +242,7 @@ impl CoverTeller {
             self.outbox.writers.say(self.by, key(lease), Some(covers));
         }
         self.outbox.wake.notify_one();
-        !covered && self.covers_any()
+        named(&self.said).iter().any(|kind| !before.contains(kind))
     }
 }
 
@@ -283,7 +301,10 @@ mod tests {
         // a new link hears everything
         outbox.reconnected();
         assert_eq!(told(&outbox, later), both);
-        assert!(!one.says(Some("one"), &[AutoStop, FilledPart]), "no start");
+        assert!(
+            one.says(Some("one"), &[AutoStop, FilledPart]),
+            "a page may have been writing the added kind"
+        );
         assert_eq!(
             told(&outbox, later),
             [named("one", &[AutoStop, FilledPart])]
@@ -328,7 +349,7 @@ mod tests {
         teller.says(Some("one"), &[AutoStop]);
         page(&[AutoStop], 8_000);
         assert_eq!(teller.page(), Page::Unheard, "it did not ask");
-        teller.asks(Some("one"));
+        teller.asks(Some("one"), AutoStop);
         assert!(!teller.covers_any());
         let frames = outbox.writers_due(Instant::now());
         let [BoxFrame::Writers { writers }] = frames.as_slice() else {
@@ -346,11 +367,31 @@ mod tests {
         assert_eq!(teller.page(), Page::Unheard, "its hold ran out");
         page(&[AutoStop], 8_000);
         assert!(teller.says(Some("one"), &[AutoStop]), "it starts again");
-        teller.asks(Some("one"));
+        teller.asks(Some("one"), AutoStop);
         assert_eq!(teller.page(), Page::Unheard, "an old answer is not kept");
         teller.says(None, &[]);
         assert_eq!(told(&outbox, Instant::now()), [named("one", &[])]);
         assert!(outbox.asked_pages().is_empty());
+    }
+
+    /// With Auto SL off a resident places filled parts' stops alone, and so may a page.
+    #[test]
+    fn one_that_places_filled_parts_alone_asks_about_those() {
+        let outbox = Outbox::new("box-1");
+        let mut teller = CoverTeller::new(outbox.clone(), OWNER);
+        assert!(teller.says(Some("one"), &[FilledPart]));
+        teller.asks_for_its_own(Some("one"));
+        let page = StopPage {
+            owner: OWNER.to_owned(),
+            lease: "one".to_owned(),
+            covers: vec![FilledPart],
+            expires_in_ms: 8_000,
+        };
+        outbox.hear_pages(vec![page], Instant::now());
+        assert!(matches!(teller.page(), Page::Places(_)));
+        assert!(teller.says(Some("one"), &[AutoStop, FilledPart]));
+        teller.asks_for_its_own(Some("one"));
+        assert_eq!(teller.page(), Page::Unheard, "an old answer is not kept");
     }
 
     #[test]

@@ -165,7 +165,7 @@ export class SpikeEngineHost {
  *   `{op:'positionsGap', account}` when it goes out of date, `{op:'holdUnlisted', account, trade, before, held, at}`
  *   (`before` is `trade` with the rows seen last; `held` the send ids earlier calls added) for rows that left it, and
  *   `{op:'currentList', account, symbol, asOf, positions, held}` once it is current, `asOf` the last time it was
- *   before. Output `{state}` | `{error: {code, message}}`.
+ *   before. With `read`, `positions` were asked for after `asOf` with no gap between. Output `{state}` | `{error: {code, message}}`.
  * - `legPositions` — `{positions, symbol, market}` → `{legs: {long, short, net}}`, a leg `null` where
  *   a row's size cannot be read.
  * - `isHedgedTrade` — `{positions, symbol, ledger: Reservations | null, accountHedged}` → boolean: the
