@@ -704,3 +704,22 @@ fn a_cancel_all_names_only_its_orders_when_a_stop_was_placed_meanwhile() {
         safe_cex_engine::error::KEPT_AFTER_CANCEL_ALL
     );
 }
+
+/// A stop without an answer may be there, so the requests for the whole symbol do not go out.
+#[test]
+fn a_cancel_all_beside_a_stop_that_timed_out_spares_it() {
+    let (mut h, stop) = cancel_all_beside_a_stop();
+    h.event(Event::HttpFailed {
+        request: stop.id,
+        error: "timed out",
+    });
+    for path in ["/fapi/v1/allOpenOrders", "/fapi/v1/algoOpenOrders"] {
+        assert!(!h.has_request(path), "{path}");
+    }
+    let error = failure(&h);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(
+        error.message,
+        safe_cex_engine::error::UNCERTAIN_AFTER_CANCEL_ALL
+    );
+}

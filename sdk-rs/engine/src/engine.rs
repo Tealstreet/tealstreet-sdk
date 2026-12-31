@@ -12517,6 +12517,92 @@ mod streaming_tests {
         }
     }
 
+    /// A stop beside the cancel-all that never had an answer may be there, so no request for the whole
+    /// symbol goes out.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_beside_a_stop_without_an_answer_spares_it() {
+        for scoped in [true, false] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.scoped = scoped;
+            place(
+                &mut engine,
+                1,
+                r#""type":"stop_market","side":"sell","reduceOnly":true"#,
+            );
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine).last().unwrap(), "c2:1");
+            answer(&mut engine, 2, "ok");
+            answer(&mut engine, 1, "unknown");
+            assert_eq!(ended(&mut engine).last(), Some(&(2, "Unknown".into())));
+            assert!(sent(&mut engine).is_empty(), "scoped {scoped}");
+        }
+    }
+
+    /// A stop placed while the symbol's own cancel-all is on its way may have been taken by it.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_stop_placed_beside_a_symbol_wide_request_is_not_told_as_open() {
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        for (during, over, end) in [
+            (true, false, "Unknown"),
+            (true, true, "done"),
+            (false, false, "partial"),
+        ] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.scoped = false;
+            place(&mut engine, 1, r#""type":"limit","side":"buy""#);
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine).last().unwrap(), "s2:A");
+            if !during {
+                answer(&mut engine, 2, "ok");
+                sent(&mut engine);
+            }
+            place(&mut engine, 3, stop);
+            answer(&mut engine, 3, "now 9");
+            if during {
+                answer(&mut engine, 2, "ok");
+            }
+            list(&mut engine, "9", stop);
+            if over {
+                end_row(&mut engine, "9");
+            }
+            answer(&mut engine, 1, "refused");
+            let ends = ended(&mut engine);
+            assert_eq!(
+                ends.last(),
+                Some(&(2, end.into())),
+                "during {during}, over {over}"
+            );
+        }
+    }
+
+    /// An opening order that arrived beside the last request for the whole symbol may have missed it.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn an_order_opened_beside_the_last_symbol_wide_request_is_cancelled_too() {
+        let mut engine = with_orders(&["1"]);
+        engine.venue.scoped = false;
+        place(
+            &mut engine,
+            1,
+            r#""type":"stop_market","side":"sell","reduceOnly":true"#,
+        );
+        cancel_all(&mut engine, 2);
+        assert_eq!(sent(&mut engine).last().unwrap(), "c2:1");
+        answer(&mut engine, 2, "ok");
+        answer(&mut engine, 1, "refused");
+        ended(&mut engine);
+        assert_eq!(sent(&mut engine), ["s2:A"]);
+        place(&mut engine, 3, r#""type":"limit","side":"buy""#);
+        answer(&mut engine, 3, "now 9");
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(3, "done".into())]);
+        assert_eq!(sent(&mut engine).last().unwrap(), "c2:9");
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "done".into())]);
+    }
+
     /// The resting orders do not wait for a placement under way.
     #[cfg(feature = "cancel-split")]
     #[test]

@@ -860,9 +860,11 @@ fn cancel_by_symbol_leaves_a_stop_still_being_placed_and_reaches_it_later() {
     assert!(h.e.store().order("s-1").is_none());
 }
 
-/// An order rests and a stop is still being placed when the whole symbol is cancelled: the order
-/// goes by ID at once. Returns the stop's request.
-fn cancel_all_beside_a_stop(h: &mut Harness) -> HttpRequest {
+const NEW_STOP: &str = r#"{"symbol":"ETHUSDC","type":"stop_market","side":"sell","amount":0.5,"triggerPrice":2800,"reduceOnly":true}"#;
+
+/// An order rests and `new`, a stop or closing order, is still being placed when the whole symbol is
+/// cancelled: the order goes by ID at once. Returns the new one's request.
+fn cancel_all_beside(h: &mut Harness, new: &str) -> HttpRequest {
     h.command(Command::PlaceOrders {
         command: 1,
         orders: vec![opts(serde_json::json!({
@@ -872,9 +874,7 @@ fn cancel_all_beside_a_stop(h: &mut Harness) -> HttpRequest {
     h.reply("/private/order", PLACED);
     h.command(Command::PlaceOrders {
         command: 2,
-        orders: vec![opts(serde_json::json!({
-            "symbol":"ETHUSDC","type":"stop_market","side":"sell","amount":0.5,"triggerPrice":2800,"reduceOnly":true
-        }))],
+        orders: vec![serde_json::from_str(new).unwrap()],
     });
     let stop = h.take("/private/order");
     h.command(Command::CancelSymbolOrders {
@@ -892,7 +892,7 @@ fn cancelled() -> String {
 #[test]
 fn cancel_by_symbol_reaches_an_order_that_is_not_listed_yet() {
     let mut h = Harness::new();
-    let stop = cancel_all_beside_a_stop(&mut h);
+    let stop = cancel_all_beside(&mut h, NEW_STOP);
     let row = h.e.store().order("o-7").unwrap().clone();
     h.answer(
         &stop,
@@ -928,7 +928,7 @@ fn cancel_by_symbol_reaches_an_order_that_is_not_listed_yet() {
 #[test]
 fn cancel_by_symbol_names_only_its_orders_when_a_stop_was_placed_meanwhile() {
     let mut h = Harness::new();
-    let stop = cancel_all_beside_a_stop(&mut h);
+    let stop = cancel_all_beside(&mut h, NEW_STOP);
     h.answer(
         &stop,
         200,
@@ -940,6 +940,33 @@ fn cancel_by_symbol_names_only_its_orders_when_a_stop_was_placed_meanwhile() {
     assert_eq!(
         h.failed(3).unwrap().message,
         safe_cex_engine::error::KEPT_AFTER_CANCEL_ALL
+    );
+}
+
+/// A closing order without an answer may be there, so the request for the whole instrument does not
+/// go out.
+#[test]
+fn cancel_by_symbol_beside_a_closing_order_that_timed_out_spares_it() {
+    let mut h = Harness::new();
+    let close = r#"{"symbol":"ETHUSDC","type":"limit","side":"sell","amount":0.5,"price":2990,"reduceOnly":true,"timeInForce":"ImmediateOrCancel"}"#;
+    let request = cancel_all_beside(&mut h, close).id;
+    h.e.handle(
+        NOW,
+        Event::HttpFailed {
+            request,
+            error: "timed out",
+        },
+    );
+    h.collect();
+    assert_eq!(h.failed(2).unwrap().outcome, Some(Outcome::Unknown));
+    h.reply("/private/cancel", &cancelled());
+    let whole = |r: &HttpRequest| r.url.ends_with("/private/cancel_by_instrument");
+    assert!(!h.requests.iter().any(whole));
+    let error = h.failed(3).unwrap();
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(
+        error.message,
+        safe_cex_engine::error::UNCERTAIN_AFTER_CANCEL_ALL
     );
 }
 
