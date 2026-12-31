@@ -6,6 +6,8 @@ publish.workspace = true
 description = "The dynamic grid strategy: pure planning, and the runtime that trades a plan through an account port"
 
 [dependencies]
+base64.workspace = true
+miniz_oxide = "0.8"
 safe-cex-algos = { path = "../runtime", default-features = false }
 safe-cex-engine.workspace = true
 serde.workspace = true
