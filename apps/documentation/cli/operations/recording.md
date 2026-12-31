@@ -121,11 +121,11 @@ by `--levels` at write time. `timestamp` is milliseconds since epoch.
 
 `size_unit` says what the sizes in that row mean:
 
-| `size_unit` | Meaning                                                                                                                                                                   |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `coins`     | Coins. Every new row for OKX, MEXC and Bitrue.                                                                                                                            |
-| `exchange`  | The size as the exchange sends it: coins on most exchanges, contracts on some.                                                                                            |
-| `NULL`      | Recorded before this column existed. MEXC and Bitrue rows are in coins. OKX rows can be off by a fixed factor on many markets, so don't combine them with newer OKX rows. |
+| `size_unit` | Meaning                                                                                                                                                                                                                                                                   |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `coins`     | Coins. Every new row for OKX, MEXC and Bitrue.                                                                                                                                                                                                                            |
+| `exchange`  | The size as the exchange sends it: coins on most exchanges, contracts on some.                                                                                                                                                                                            |
+| `NULL`      | Recorded before this column existed. MEXC and Bitrue rows are in coins if a released CLI (0.10.31 or older) wrote them; a build from source may have written contracts. OKX rows can be off by a fixed factor on many markets, so don't combine them with newer OKX rows. |
 
 The CLI adds the column to an existing database the first time it opens it.
 Rows that are already there stay as they are.
