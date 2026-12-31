@@ -79,6 +79,22 @@ struct Exchange {
     cancels: Cancels,
     /// The orders of each cancel action that arrived.
     cancelled: Vec<Vec<u64>>,
+    /// The next placement works, but its answer is lost and nothing ever shows its order.
+    secret: bool,
+    /// That order.
+    kept: Option<u64>,
+    /// The time it gives can't be right, so no stop gets an expiry.
+    wrong_clock: bool,
+    /// How much longer the next placement takes to arrive.
+    late: Option<f64>,
+    /// The body of every placement as it left, also of one that never arrived.
+    placements: Vec<Value>,
+    /// The client IDs that a cancel named.
+    by_client_id: Vec<Value>,
+    /// How many writes came after their expiry.
+    expired: usize,
+    /// It refuses every placement: the account is out of requests.
+    out_of_requests: bool,
 }
 
 impl Exchange {
@@ -140,6 +156,9 @@ impl Exchange {
                 self.cancel(now, ids.collect())
             }),
             "cancelByCloid" => ("cancel", {
+                let named = action["cancels"].as_array().unwrap().iter();
+                self.by_client_id
+                    .extend(named.map(|cancel| cancel["cloid"].clone()));
                 let ids = action["cancels"].as_array().unwrap().iter();
                 let find = |cancel: &Value| {
                     let mut rows = self.rows.iter().rev();
@@ -213,7 +232,8 @@ impl Exchange {
                     .iter()
                     .rev()
                     .find(|(oid, row)| asked["oid"] == json!(oid) || asked["oid"] == row.cloid);
-                let shown = |oid: u64| self.hides.is_none_or(|from| oid < from);
+                let shown =
+                    |oid: u64| self.hides.is_none_or(|from| oid < from) && self.kept != Some(oid);
                 let Some((oid, row)) = found.filter(|(oid, _)| shown(**oid)) else {
                     return json!({"status":"unknownOid"});
                 };
@@ -226,7 +246,8 @@ impl Exchange {
                     "statusTimestamp":now}})
             }
             "frontendOpenOrders" => {
-                let shown = |oid: u64| self.hides.is_none_or(|from| oid < from);
+                let shown =
+                    |oid: u64| self.hides.is_none_or(|from| oid < from) && self.kept != Some(oid);
                 let open = self.rows.iter().filter(|(_, row)| row.status == "open");
                 open.filter(|(oid, _)| shown(**oid))
                     .map(|(oid, _)| self.wire(*oid))
@@ -256,7 +277,8 @@ impl Exchange {
         } else {
             vec![position]
         };
-        json!({"assetPositions":positions,"time":now,
+        let time = now + if self.wrong_clock { 1e6 } else { 0. };
+        json!({"assetPositions":positions,"time":time,
             "marginSummary":{"accountValue":"100000","totalMarginUsed":"0"}})
     }
     /// `size` of a level fills.
@@ -383,6 +405,21 @@ impl Account {
             Due::Arrives(request) => {
                 let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
                 let mut exchange = self.exchange.borrow_mut();
+                // How Hyperliquid words these refusals is not documented (assumed: as other errors).
+                let refused = |text: &str| json!({"status":"err","response":text});
+                if body["expiresAfter"].as_f64().is_some_and(|at| now() > at) {
+                    exchange.expired += 1;
+                    let answer = refused("assumed: the request has expired");
+                    self.later(self.trip, Due::Answer(request, answer));
+                    return;
+                }
+                if body["action"]["type"] == "order" && exchange.out_of_requests {
+                    let answer = refused(
+                        "Too many cumulative requests sent (10001 > 10000) for cumulative volume traded $0.",
+                    );
+                    self.later(self.trip, Due::Answer(request, answer));
+                    return;
+                }
                 if body["action"]["type"] == "order" && exchange.lose > 0 {
                     exchange.lose -= 1;
                     return;
@@ -390,6 +427,13 @@ impl Account {
                 let kind = body["action"]["type"].as_str().unwrap_or_default();
                 let cancels = kind.starts_with("cancel").then_some(exchange.cancels);
                 if cancels == Some(Cancels::Vanish) {
+                    return;
+                }
+                if kind == "order" && std::mem::take(&mut exchange.secret) {
+                    let oid = 1_000 + exchange.rows.len() as u64;
+                    exchange.kept = Some(oid);
+                    exchange.write(now(), &body["action"]);
+                    exchange.frames.clear();
                     return;
                 }
                 let answer = if request.url.ends_with("/exchange") {
@@ -441,10 +485,18 @@ impl Account {
                     self.due.borrow_mut().retain(|(_, due)| kept(due));
                 }
                 Action::Http(request) => {
+                    let mut extra = 0.;
                     if request.url.ends_with("/exchange") {
                         self.left.borrow_mut().push(now());
+                        let body = request.body.as_deref().unwrap();
+                        let body: Value = serde_json::from_str(body).unwrap();
+                        if body["action"]["type"] == "order" {
+                            let mut exchange = self.exchange.borrow_mut();
+                            exchange.placements.push(body);
+                            extra = exchange.late.take().unwrap_or(0.);
+                        }
                     }
-                    self.later(self.trip, Due::Arrives(request));
+                    self.later(self.trip + extra, Due::Arrives(request));
                 }
                 Action::WsSend { text, .. } if text.contains("ping") => {
                     self.later(2. * self.trip, Due::Frame(json!({"channel":"pong"})));
@@ -648,19 +700,17 @@ async fn fifty_levels(trip: f64, parts: &[f64], every: u64, lose: bool) -> (f64,
     tokio::time::sleep(Duration::from_secs(180)).await;
     let state = factory.active_grids().pop().expect("the grid runs");
     let warnings = account.warnings.borrow();
-    // A stop that never got an answer has no order ID, so nothing can prove that it isn't there. The
-    // grid covers everything with another one, but stays paused (lead, 2026-12-31).
-    let status = if lose { "paused" } else { "running" };
-    assert_eq!(state["status"], status, "{warnings:?}");
+    // One that never arrived has expired, so the grid didn't have to pause for it. Before stops had
+    // an expiry it stayed paused for good here (lead, 2026-12-31).
+    assert_eq!(state["status"], "running", "{warnings:?}");
     assert_eq!(state["unprotectedSize"], 0.0);
     let exchange = account.exchange.borrow();
     assert_eq!(exchange.bare, [], "part of it never got a stop");
     let filled: f64 = parts.iter().sum();
     assert!((exchange.position - filled * LEVELS as f64).abs() < 1e-6);
     let close = |row: &&Row| row.status == "open" && row.trigger.is_none() && row.reduces;
-    // A pause cancels the closing orders.
-    let closes = if lose { 0 } else { LEVELS };
-    assert_eq!(exchange.rows.values().filter(close).count(), closes);
+    assert_eq!(exchange.rows.values().filter(close).count(), LEVELS);
+    only_shared_stops_expire(&exchange.placements);
     let left = account.left.borrow();
     let nearest = left.windows(2).map(|pair| pair[1] - pair[0]);
     let nearest = nearest.fold(f64::MAX, f64::min);
@@ -668,6 +718,15 @@ async fn fifty_levels(trip: f64, parts: &[f64], every: u64, lose: bool) -> (f64,
     assert!(nearest > 333.99, "{nearest} ms between two writes");
     run.abort();
     (exchange.longest, exchange.most_open)
+}
+
+/// Every other order leaves as it always did.
+fn only_shared_stops_expire(placements: &[Value]) {
+    for body in placements {
+        let orders = body["action"]["orders"].as_array().unwrap();
+        let stop = orders.len() == 1 && orders[0]["t"]["trigger"]["tpsl"] == "sl";
+        assert_eq!(body.get("expiresAfter").is_some(), stop, "{body}");
+    }
 }
 
 /// A server that stops with a grid of fifty levels in each of `coins` coins, one level filled.
@@ -887,4 +946,92 @@ async fn an_accepted_fourth_stop_is_not_shown_yet() {
             executor::set_current(old);
         })
         .await;
+}
+
+/// One level of a running grid fills for a part, after `setup`. `check` looks 200 s later.
+async fn after_a_part_fill(setup: fn(&mut Exchange), check: fn(&Exchange, &Value, &[String])) {
+    LocalSet::new()
+        .run_until(async {
+            let clock = Clock(tokio::time::Instant::now());
+            let old = executor::set_current(Some(Rc::new(clock)));
+            let (account, factory, run) = grids(50., 1).await;
+            setup(&mut account.exchange.borrow_mut());
+            account.exchange.borrow_mut().placements.clear();
+            account.fill(&account.levels()[..1], 0.5);
+            tokio::time::sleep(Duration::from_secs(200)).await;
+            let state = factory.active_grids().pop().expect("the grid runs");
+            let warnings = account.warnings.borrow();
+            check(&account.exchange.borrow(), &state, &warnings);
+            run.abort();
+            executor::set_current(old);
+        })
+        .await;
+}
+
+fn open_stops(exchange: &Exchange) -> usize {
+    let own = |row: &&Row| row.trigger.is_some() && row.of.is_none() && row.status == "open";
+    exchange.rows.values().filter(own).count()
+}
+
+/// Twelve seconds on the way. Hyperliquid refuses it, so it can't rest beside the one that followed.
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_arrives_after_its_expiry_is_refused() {
+    let setup = |exchange: &mut Exchange| exchange.late = Some(12_000.);
+    after_a_part_fill(setup, |exchange, state, warnings| {
+        assert_eq!(exchange.expired, 1);
+        assert_eq!(open_stops(exchange), 1);
+        assert_eq!(state["status"], "running", "{warnings:?}");
+        assert_eq!(state["unprotectedSize"], 0.0);
+    })
+    .await;
+}
+
+/// Eight seconds on the way: it is accepted, and one of the two goes.
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_arrives_late_but_before_its_expiry_rests() {
+    let setup = |exchange: &mut Exchange| exchange.late = Some(8_000.);
+    after_a_part_fill(setup, |exchange, state, warnings| {
+        assert_eq!(exchange.expired, 0);
+        assert_eq!(open_stops(exchange), 1);
+        let own = |row: &&Row| row.trigger.is_some() && row.of.is_none();
+        assert_eq!(exchange.rows.values().filter(own).count(), 2);
+        assert_eq!(state["status"], "running", "{warnings:?}");
+        assert_eq!(state["unprotectedSize"], 0.0);
+    })
+    .await;
+}
+
+/// It rests, though nothing ever said so, and it has no expiry. Once its command has ended the
+/// cancel by its client ID takes it away.
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_nothing_shows_goes_by_its_client_id() {
+    let setup = |exchange: &mut Exchange| (exchange.secret, exchange.wrong_clock) = (true, true);
+    after_a_part_fill(setup, |exchange, state, warnings| {
+        let expires = |body: &Value| body.get("expiresAfter").is_some();
+        assert!(!exchange.placements.iter().any(expires));
+        let hidden = &exchange.rows[&exchange.kept.unwrap()];
+        assert_eq!(
+            exchange.by_client_id,
+            std::slice::from_ref(&hidden.cloid),
+            "{warnings:?}"
+        );
+        assert_eq!(hidden.status, "canceled");
+        assert_eq!(open_stops(exchange), 1);
+        assert_eq!(state["unprotectedSize"], 0.0);
+    })
+    .await;
+}
+
+/// A write that comes late costs five requests, so none expires once the account is out of them.
+#[tokio::test(start_paused = true)]
+async fn no_stop_expires_once_the_account_is_out_of_requests() {
+    let setup = |exchange: &mut Exchange| exchange.out_of_requests = true;
+    after_a_part_fill(setup, |exchange, _, warnings| {
+        let expires = |body: &Value| body.get("expiresAfter").is_some();
+        let stops: Vec<bool> = exchange.placements.iter().map(expires).collect();
+        assert!(stops.len() > 1, "{warnings:?}");
+        assert!(stops[0], "nothing had said so yet");
+        assert!(stops[1..].iter().all(|expires| !expires), "{stops:?}");
+    })
+    .await;
 }

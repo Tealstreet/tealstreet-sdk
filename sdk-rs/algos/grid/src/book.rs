@@ -82,6 +82,10 @@ const SHOW_READS: usize = 4;
 /// A missing stop that leaves no room for another is cancelled by its ID after this long. The next
 /// one goes once that is answered (lead, 2026-12-31).
 const MISSING_MS: f64 = 120_000.0;
+/// The exchange must refuse a shared stop that arrives this long after it was sent, or later.
+const STOP_LIFE_MS: f64 = 10_000.0;
+/// How far past that the exchange's own time must be before a stop nothing shows is dead.
+const EXPIRY_MARGIN_MS: f64 = 5_000.0;
 /// What the grids of one account may send at once and then each second, below the 128 and 16
 /// that the server allows a user (`venue_budget.rs`), so that a cancel by hand still gets through.
 const WRITE_BURST: f64 = 112.0;
@@ -210,6 +214,20 @@ struct Order {
     /// When a missing stop is cancelled by its ID, whatever else happens.
     #[serde(skip)]
     prove_at: Option<f64>,
+    /// The exchange's time after which it must refuse this stop. Gone once the stop was there: from
+    /// then on it proves nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<f64>,
+    /// When it was first known that the exchange is past that and the margin, on our clock. No look-up
+    /// was on its way then, so what comes later was also asked for later.
+    #[serde(skip)]
+    expired_at: Option<f64>,
+    /// When the next read goes that can prove it dead.
+    #[serde(skip)]
+    proof_at: Option<f64>,
+    /// Its placement command has ended, so it can't leave any more. Not known after a restart.
+    #[serde(skip)]
+    command_ended: bool,
     /// No such list came in time, and the user knows.
     #[serde(skip)]
     unproven: bool,
@@ -365,6 +383,11 @@ pub(crate) struct View<'a> {
     /// When the last complete list of the account's open orders was asked for.
     pub orders_read_at: Option<f64>,
     pub writes: &'a Allowance,
+    /// The exchange's time now, to choose an expiry from. `None` if it isn't known well enough, or if
+    /// the account is out of requests: a write that arrives late costs five.
+    pub exchange_now: Option<f64>,
+    /// The latest time that the exchange itself gave, 0 before the first.
+    pub exchange_said: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -589,9 +612,22 @@ impl Order {
         self.state != State::Ended
     }
 
-    /// Nothing but its cancel can prove its end, and that takes an ID.
+    /// The exchange never gave it an ID. Only its expiry or a cancel by its client ID can prove its
+    /// end, and each only once it can't arrive any more.
     fn is_nameless(&self) -> bool {
         self.state == State::Missing && self.id.is_none()
+    }
+
+    /// Whether a missing stop without an ID can be cancelled by its client ID, and "it has ended"
+    /// proves that. Before its expiry has passed, or before its command has ended if it has none, it
+    /// could still arrive after that answer. While an open order has the client ID it is not certain
+    /// which one is meant: an edit by the trader makes a second one (lead, 2026-12-31).
+    fn goes_by_client_id(&self, listed: Option<bool>) -> bool {
+        let settled = match self.expires_at {
+            Some(_) => self.expired_at.is_some(),
+            None => self.command_ended,
+        };
+        self.is_nameless() && self.cancel == Cancel::No && listed == Some(false) && settled
     }
 
     /// Whether the open orders have it: by its ID, or by its client ID while just one order has
@@ -781,6 +817,7 @@ impl GridBook {
             order.check_at = None;
             order.cancel = Cancel::No;
             order.asked_at = now;
+            order.proof_at = order.expires_at.map(|_| now);
             // A missing stop stays one, with its place in the count.
             match order.state {
                 State::Ended => {}
@@ -906,6 +943,8 @@ impl GridBook {
                     missed_at: None,
                     first_missed_at: None,
                     prove_at: (order.state == State::Missing).then_some(now + MISSING_MS),
+                    expired_at: None,
+                    proof_at: order.expires_at.map(|_| now),
                     unproven: false,
                     ..order.clone()
                 })
@@ -1317,6 +1356,7 @@ impl GridBook {
             Placed::Accepted { id, stop, reason } => {
                 let order = self.order(key);
                 order.state = State::Live;
+                order.expires_at = None;
                 order.check_at = None;
                 // A stop for the whole position is answered with its client ID, which no
                 // fill or row carries. A read gives the real one.
@@ -1440,6 +1480,10 @@ impl GridBook {
             missed_at: None,
             first_missed_at: None,
             prove_at: None,
+            expires_at: None,
+            expired_at: None,
+            proof_at: None,
+            command_ended: false,
             unproven: false,
         });
         self.levels[index].attached = Some(key);
@@ -1651,7 +1695,11 @@ impl GridBook {
             return;
         }
         order.cancel = Cancel::Answered;
+        let nameless = order.is_nameless();
         self.ended(key, now);
+        if nameless {
+            self.nameless_settled();
+        }
         // What it filled first is still to be booked.
         self.check(key, now, true);
         if outcome != CancelOutcome::Confirmed {
@@ -2040,6 +2088,11 @@ impl GridBook {
             if order.state == State::Ended {
                 continue;
             }
+            if self.is_expired(key, view) {
+                self.never_placed(key, view.now);
+                continue;
+            }
+            let order = &self.orders[&key];
             let listed = order.listed(view);
             // The exchange accepted it, but its look-ups found nothing. What the open orders hold
             // still covers. Without that a fresh list decides.
@@ -2057,6 +2110,10 @@ impl GridBook {
             // One without an answer counts too once its look-ups have found nothing.
             let doubtful = order.state == State::Missing
                 || (order.state == State::Unknown && order.list_after.is_some());
+            if order.goes_by_client_id(listed) && self.must_prove(key, view) {
+                self.cancel_by_client_id(key);
+                continue;
+            }
             if doubtful
                 && order.cancel == Cancel::No
                 && order.id.is_some()
@@ -2105,6 +2162,7 @@ impl GridBook {
                 self.guard.stops_dropped = 0;
                 let order = self.order(key);
                 order.state = State::Live;
+                order.expires_at = None;
                 order.shown = true;
                 order.list_after = None;
                 order.unproven = false;
@@ -2135,6 +2193,71 @@ impl GridBook {
             if late && !std::mem::replace(&mut self.order(key).unproven, true) {
                 self.stop_unproven(not_shown);
             }
+        }
+    }
+
+    /// Whether a stop that the exchange never named can't be there, nor come later. It was to be
+    /// refused after its expiry, the exchange's own time is well past that, and neither a list nor a
+    /// look-up asked for since then has it (lead, 2026-12-31).
+    fn is_expired(&mut self, key: Key, view: &View<'_>) -> bool {
+        let reading_positions = self.reading_positions;
+        let order = self.order(key);
+        let open = order.unanswered() || order.state == State::Missing;
+        let Some(expires_at) = order.expires_at.filter(|_| open && order.id.is_none()) else {
+            return false;
+        };
+        let due = order.proof_at.is_none_or(|at| view.now >= at);
+        let Some(passed) = order.expired_at else {
+            if view.exchange_said >= expires_at + EXPIRY_MARGIN_MS {
+                if !order.reading {
+                    order.expired_at = Some(view.now);
+                    order.proof_at = None;
+                    return self.is_expired(key, view);
+                }
+                return false;
+            }
+            // The answer to a read of the positions says what time it is there.
+            if due {
+                order.proof_at = Some(view.now + SHOW_MS);
+                if !reading_positions {
+                    self.read_positions();
+                }
+            }
+            return false;
+        };
+        let since = |at: Option<f64>| at.is_some_and(|at| at > passed);
+        let listed = order.listed(view);
+        if listed == Some(false) && since(view.orders_read_at) && since(order.missed_at) {
+            return true;
+        }
+        if due {
+            order.proof_at = Some(view.now + LIST_MS);
+            if !order.reading {
+                order.check_at = Some(view.now);
+            }
+            self.read_orders(key, view.now);
+        }
+        false
+    }
+
+    fn never_placed(&mut self, key: Key, now: f64) {
+        let nameless = self.orders[&key].is_nameless();
+        self.ended(key, now);
+        // Should it have closed something after all, the position says so before another one goes.
+        self.stop_triggered();
+        if nameless {
+            self.nameless_settled();
+        }
+    }
+
+    /// The trader decides whether the grid goes on: it paused for this (lead, 2026-12-31).
+    fn nameless_settled(&mut self) {
+        let paused = self.mode == Mode::Paused && self.reason == Some(StopReason::StopUnconfirmed);
+        if paused && !self.any(Order::is_nameless) {
+            self.tell(
+                "The stop we couldn’t confirm is no longer on the exchange. You can resume the grid"
+                    .into(),
+            );
         }
     }
 
@@ -2190,8 +2313,8 @@ impl GridBook {
                 self.order(later).stands_in |= later > key;
             }
         }
-        // Nothing can prove its end before the exchange has named it, so the grid waits for that,
-        // also beside another stop (lead, 2026-12-31).
+        // Until the exchange names it, or its end is proven without that, the grid waits, also
+        // beside another stop (lead, 2026-12-31).
         let nameless = self.orders[&key].id.is_none();
         let told = self.mode == Mode::Paused && self.reason == Some(StopReason::StopUnconfirmed);
         if nameless && !told {
@@ -2232,6 +2355,7 @@ impl GridBook {
     fn back(&mut self, key: Key, now: f64) {
         let order = self.order(key);
         order.state = State::Live;
+        order.expires_at = None;
         order.prove_at = None;
         order.unproven = false;
         order.shown = true;
@@ -3656,6 +3780,23 @@ impl GridBook {
         self.effects.push(Effect::Cancel { key, id, reduces });
     }
 
+    fn cancel_by_client_id(&mut self, key: Key) {
+        let order = self.order(key);
+        let Some(id) = order.client_id.clone() else {
+            return;
+        };
+        order.cancel = Cancel::Sent;
+        self.effects.push(Effect::Cancel {
+            key,
+            id,
+            reduces: true,
+        });
+    }
+
+    pub(crate) fn command_ended(&mut self, key: Key) {
+        self.order(key).command_ended = true;
+    }
+
     /// Removes the stops of a level that holds nothing, then frees it to open again.
     fn clear(&mut self, index: usize, live: f64, now: f64) {
         if self.uncertain {
@@ -4120,6 +4261,11 @@ impl GridBook {
             // What it is for has no stop yet, so the venue lets it wait for less long.
             client_id = safe_cex_engine::client_order_id::first_stop_id(&client_id);
         }
+        // Then a lost command can't place it later. Without the exchange's own time it gets none.
+        let expires_at = (view.exchange_now.filter(|_| stop)).map(|at| (at + STOP_LIFE_MS).ceil());
+        if let Some(at) = expires_at {
+            safe_cex_engine::client_order_id::set_expiry(&client_id, at as u64);
+        }
         // A stop worth less than the minimum can be accepted and then refused when it fires,
         // so only one for the whole position is sure to work (contract, section 12).
         let whole = stop && self.too_small(amount);
@@ -4184,6 +4330,10 @@ impl GridBook {
             missed_at: None,
             first_missed_at: None,
             prove_at: None,
+            expires_at,
+            expired_at: None,
+            proof_at: expires_at.map(|_| view.now + STOP_LIFE_MS + EXPIRY_MARGIN_MS),
+            command_ended: false,
             unproven: false,
         });
         self.effects.push(Effect::Place {
@@ -4203,7 +4353,7 @@ impl GridBook {
             let missing = self.orders.values();
             let missing = missing
                 .filter(|order| order.state == State::Missing && order.cancel == Cancel::No)
-                .flat_map(|order| [Some(order.next_list()), order.prove_at]);
+                .flat_map(|order| [Some(order.next_list()), order.prove_at, order.proof_at]);
             return checks
                 .chain(missing.flatten())
                 .filter(|at| *at > now)
@@ -4228,6 +4378,7 @@ impl GridBook {
                     Some(stop.asked_at + STOP_NOTICE_MS),
                     listed,
                     late,
+                    stop.proof_at,
                 ]
             });
         let duration = self

@@ -166,6 +166,10 @@ pub struct Sim {
     pub saved_first: Cell<bool>,
     /// The next cancelled order fills just before its cancel arrives, with no news of it.
     pub fills_before_cancel: Cell<bool>,
+    /// How far the exchange's clock is ahead of ours. `None`: it never says what time it is.
+    pub clock_ahead: Cell<Option<f64>>,
+    /// Every cancel that named a client ID instead of an order ID.
+    pub cancelled_by_client_id: RefCell<Vec<String>>,
 }
 
 fn error(outcome: Outcome, kind: Option<ErrorKind>, cause: Option<ErrorCause>) -> VenueError {
@@ -376,6 +380,21 @@ impl Sim {
         Some(Err(failed))
     }
 
+    /// Nothing says which order it was, or whether there ever was one.
+    fn cancel_by_client_id(&self, client_id: &str) -> Option<Result<String, VenueError>> {
+        let named = client_id.to_owned();
+        self.cancelled_by_client_id.borrow_mut().push(named);
+        let rows = self.rows.borrow();
+        let mut open = rows.iter().filter(|(_, row)| row.open);
+        let found = open.find(|(_, row)| row.client_id == client_id);
+        let id = found.map(|(id, _)| *id);
+        drop(rows);
+        match id {
+            Some(id) => self.cancel(id),
+            None => Some(Err(closed_unconfirmed(SYMBOL, "gone", false))),
+        }
+    }
+
     /// `None` never answers.
     fn cancel(&self, id: u64) -> Option<Result<String, VenueError>> {
         let of = self.rows.borrow()[&id].kind;
@@ -553,6 +572,29 @@ impl Sim {
             ..Change::default()
         });
         id
+    }
+
+    /// The exchange says what time it is, as each read of the positions does.
+    pub fn tells_time(&self) {
+        if let Some(ahead) = self.clock_ahead.get() {
+            let now = executor::now_ms();
+            let mut store = self.store.borrow_mut();
+            store.exchange_time.see(now + ahead, now);
+        }
+    }
+
+    /// The expiry of the `nth` stop that was sent, on the exchange's clock.
+    pub fn expiry(&self, nth: usize) -> Option<f64> {
+        let sent = self.sent.borrow();
+        let mut stops = sent.iter().filter(|order| kind(order) == Kind::Stop);
+        let id = stops.nth(nth).unwrap().client_order_id.clone().unwrap();
+        safe_cex_engine::client_order_id::expiry(&id).map(|at| at as f64)
+    }
+
+    /// The exchange stopped accepting the account's writes, as its answer to one said.
+    pub fn out_of_requests(&self) {
+        let now = executor::now_ms();
+        self.store.borrow_mut().exchange_time.requests_refused_at = Some(now);
     }
 
     /// The `nth` stop that was sent arrives only now. Its command still has no answer.
@@ -903,7 +945,10 @@ impl AccountPort for Sim {
             } => {
                 assert!(orders.iter().all(|order| order.symbol == SYMBOL));
                 self.cancels.borrow_mut().push(orders.len());
-                self.cancel_all(orders.iter().map(|order| order.id.parse().unwrap()))
+                match orders.as_slice() {
+                    [one] if one.id.starts_with("0x") => self.cancel_by_client_id(&one.id),
+                    _ => self.cancel_all(orders.iter().map(|order| order.id.parse().unwrap())),
+                }
             }
             Command::Query {
                 query:
@@ -929,7 +974,10 @@ impl AccountPort for Sim {
             Command::Venue {
                 action: VenueAction::ReadPositions,
                 ..
-            } => Some(Ok("null".into())),
+            } => {
+                self.tells_time();
+                Some(Ok("null".into()))
+            }
             Command::Venue {
                 action: VenueAction::RefreshOrders { symbols: None },
                 ..

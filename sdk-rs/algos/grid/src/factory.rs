@@ -35,6 +35,10 @@ pub const CANCEL_ANSWER_MS: u64 = 8_000;
 /// only refuses a command that starts late: nothing ends one that is already on its way.
 /// Longer than that wait, so a slow answer is still used.
 pub const ANSWER_MS: u64 = safe_cex_engine::DEFAULT_COMMAND_WAIT_MS as u64 + 10_000;
+/// How long after the exchange refused a write because the account was out of requests its stops go
+/// without an expiry. How many are left is not known before that (`userRateLimit` is never read).
+#[cfg(not(target_arch = "wasm32"))]
+const REQUESTS_BACK_MS: f64 = 3_600_000.0;
 /// How often a shutdown looks whether its cancels are answered.
 const SETTLE_POLL_MS: u64 = 25;
 /// How many ended grids are remembered. A client can name any ID, so there is a limit.
@@ -937,8 +941,19 @@ impl Inner {
                 .sum();
             (quote, live)
         };
+        let now = self.cx.now_ms();
+        #[cfg(not(target_arch = "wasm32"))]
+        let (exchange_now, exchange_said) = {
+            let time = self.cx.port.store().exchange_time;
+            let refused = |at| now - at < REQUESTS_BACK_MS;
+            let spent = time.requests_refused_at.is_some_and(refused);
+            let estimate = time.estimate(now).filter(|_| !spent);
+            (estimate, time.at)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (exchange_now, exchange_said) = (None, 0.0);
         let view = View {
-            now: self.cx.now_ms(),
+            now,
             quote,
             live,
             context: &|| self.host.context(&symbol),
@@ -952,6 +967,8 @@ impl Inner {
             },
             orders_read_at: self.cx.port.store().account_orders_read_at,
             writes: &self.writes,
+            exchange_now,
+            exchange_said,
         };
         Some(act(grid, &view))
     }
@@ -1279,19 +1296,22 @@ impl Inner {
         let (inner, id) = (self.clone(), id.to_owned());
         self.cx.spawn(async move {
             // By client ID, as a newer copy may have taken the order over since.
-            let settle = |result, late: bool| {
+            let settle = |result, late: bool, ended: bool| {
                 inner.settle(&id, None, |grid, now| {
                     if let Some(key) = grid.key_of(&client_id) {
+                        if ended {
+                            grid.command_ended(key);
+                        }
                         grid.placed(key, answer::placed(result), late, now);
                     }
                 });
             };
             match executor::timeout(ANSWER_MS, &mut answer).await {
-                Ok(result) => settle(result, false),
+                Ok(result) => settle(result, false, true),
                 Err(_) => {
                     let error = VenueError::new("the exchange did not answer");
-                    settle(Err(error.outcome(Outcome::Unknown)), false);
-                    settle(answer.await, true);
+                    settle(Err(error.outcome(Outcome::Unknown)), false, false);
+                    settle(answer.await, true, true);
                 }
             }
         });
