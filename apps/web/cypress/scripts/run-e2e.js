@@ -18,23 +18,7 @@
 const { spawn } = require('child_process');
 const path = require('path');
 
-// Valid test names (must match the test names in spec.cy.ts)
-const VALID_TESTS = [
-  'all',
-  'load-balance',
-  'place-market-orders',
-  'place-limit-orders',
-  'position-flip',
-  'partial-closes',
-  'position-mode',
-  'reduce-orders',
-  'hedge-mode',
-  'bracket-orders',
-  'margin-slider',
-  'stop-orders',
-  'bad-api-key',
-  'add-api-key',
-];
+const { VALID_TESTS } = require('../config/scenarios.js');
 
 // Read valid exchanges from exchanges.js (single source of truth)
 const exchangeConfigs = require('../config/exchanges.js');

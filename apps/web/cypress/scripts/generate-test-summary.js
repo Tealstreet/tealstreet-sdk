@@ -10,17 +10,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const testNames = [
-  'Load Balance',
-  'Place Market Orders',
-  'Place Limit Orders with GTC, Post',
-  'Test Position Mode, Margin Type and Leverage',
-  'Test reduce orders and opening position',
-  'Test Hedge Mode Behavior',
-  'Place Bracket Orders',
-  'Test Margin Slider',
-  'Place stop orders with partial, full close, all trigger types'
-];
+const { TEST_NAMES: testNames } = require('../config/scenarios.js');
 
 function parseLogFile(filePath, exchange) {
   const content = fs.readFileSync(filePath, 'utf8');

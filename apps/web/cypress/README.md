@@ -76,6 +76,10 @@ Or pass any full URL: `--url https://custom.example.com`
 
 | Test                  | Description                                                            |
 | --------------------- | ---------------------------------------------------------------------- |
+| `bad-api-key`         | Invalid key feedback and bounded reconnects                            |
+| `add-api-key`         | Good and bad credentials through the account form                      |
+| `position-flip`       | Flip through zero on supported exchanges                               |
+| `partial-closes`      | Close a position in thirds on supported exchanges                      |
 | `load-balance`        | Account loading and balance checks                                     |
 | `place-market-orders` | Market order placement and fill verification                           |
 | `place-limit-orders`  | Limit order placement with GTC, Post-Only, cancel+replace editing      |

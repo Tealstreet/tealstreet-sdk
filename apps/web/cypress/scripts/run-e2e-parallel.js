@@ -96,18 +96,7 @@ function resolveUrl(input) {
   return input;
 }
 
-// Test names (must match test names in spec.cy.ts)
-const TEST_NAMES = [
-  'Load Balance',
-  'Place Market Orders',
-  'Place Limit Orders with GTC, Post',
-  'Test Position Mode, Margin Type and Leverage',
-  'Test reduce orders and opening position',
-  'Test Hedge Mode Behavior',
-  'Place Bracket Orders',
-  'Test Margin Slider',
-  'Place stop orders with partial, full close, all trigger types',
-];
+const { TEST_NAMES, VALID_TESTS } = require('../config/scenarios.js');
 
 // Parse command line arguments
 const args = process.argv.slice(2);
@@ -180,6 +169,11 @@ for (let i = 0; i < args.length; i++) {
   } else if (arg === '--record') {
     record = true;
   }
+}
+
+if (testList.split(',').some((key) => !VALID_TESTS.includes(key.trim()))) {
+  console.error('Invalid test selection. Available tests:', VALID_TESTS.join(', '));
+  process.exit(1);
 }
 
 // Validate exchanges

@@ -29,6 +29,8 @@ on:
           - all
           - load-balance
           - place-market-orders
+          - position-flip
+          - partial-closes
           - place-limit-orders
           - position-mode
           - reduce-orders
