@@ -93,6 +93,8 @@ What the code settles where the contract leaves room:
     looked up, and then a fresh list of the open orders decides (`RefreshOrders`): it is there, or it
     is sent again. A list proves nothing before the command has ended, as the stop could still leave
     until then. That can take the 130 s an answer may take, the 15 s of look-ups and the list.
+  - The trader is told once a stop has been unconfirmed for 5 s, with the size, and once more with the
+    result (`tell_waiting`; lead, 2026-12-31).
   - Only when no list comes within 8 s (`LIST_MS`) does the grid pause (`stopUnconfirmed`) and say how
     much of the position may have no stop. It keeps asking, and a list that comes later still leads to
     a stop.
@@ -131,11 +133,11 @@ What the code settles where the contract leaves room:
     and can't be resumed. A look-up counts only while at most one open order has that client ID, as an
     edit by the user makes a second one. If it says that the order ended, it gives only the ID: the
     cancel is the proof.
+    So one stop command that is lost on its way pauses the grid for good: nothing ever names that
+    stop. The position keeps its stop, but the pause cancels the closing orders like any other.
   - **A grid stop that the trader edited belongs to the trader from then on.** So before the grid takes
     an order ID over it compares side, size and trigger price with what it sent (`whose`), the price
     to within half a tick, as the exchange may round it. If they differ it neither counts nor cancels that order, says so and stays paused.
-    So one stop command that is lost on its way pauses the grid for good: nothing ever names that
-    stop. The position keeps its stop, but the pause cancels the closing orders like any other.
   - *After the grid has ended* it is remembered (`leaving` in `factory.rs`) and treated the same. That
     doesn't hold up a new grid on the market. It goes on while the account is let go, and a shutdown
     waits up to 8 s for a cancel, but not for a stop without an ID. After a freeze nothing is sent, as
@@ -158,6 +160,14 @@ What the code settles where the contract leaves room:
   the server's 128 writes at once and 16 a second: a stop refused over that limit would get its
   fills closed. Moving closing orders, and enlarging a stop that already covers, leave one command
   free for each level (`may_tidy`).
+- **Many cancelled levels are settled by two shared reads, not one look-up each** (lead,
+  2026-12-31): accounts share the exchange's request limit. A fresh list of the open orders proves
+  them gone, then one read of their fills says what they bought (`Effect::ReadFills`, a window from
+  the oldest one's placement). What those don't settle within 2 s, and up to four levels at a time,
+  is looked up alone, never more than four at once. The list of fills could be behind, so a level
+  it settled is kept for 3 s: a fill that arrives then still gets its stop, and the grid can't be
+  edited or reopen that level until it is over. Levels taken from a saved copy have no known
+  placement time and are looked up alone.
 - **An order whose cancel is never answered is cancelled again only after a look-up finds it
   open.** For a closing order, or a stop another one covers for, the grid pauses and says so after
   three in a row (`LOST_CANCELS`); any other pauses it at the first. It is told once, and later
@@ -249,10 +259,26 @@ shares the position, the grid reads that one once more (`look_again`), as the tw
 close part of theirs. If the level's own turns up, now or later, the shared one gets smaller or goes.
 
 **Leaving and joining a server.** `GridFactory::shutdown` pauses every grid, which cancels its
-levels and keeps the position and its stops, and waits at most 8 seconds for all of them
-together. That limit is for the whole shutdown. Otherwise each cancel has 8 seconds to answer from the
-moment it leaves the server (`AccountPort::cancel_own_orders`, `sent`), because it can wait behind
-others: on Hyperliquid the cancels of 50 levels take about 17 seconds to leave. A state frame carries `saved`, which the client sends back in `grid:state`. It is
+levels and keeps the position, its stops and its closing orders (`GridBook::leave`; those can only
+reduce it, and any other pause does cancel them). It waits at most 8 seconds for all grids together.
+Otherwise a cancel has 8 seconds to answer from the moment it leaves the server
+(`AccountPort::cancel_own_orders`, `sent`), because it can wait behind others.
+
+- **One command cancels all of a grid's levels**, the nearest to the market first
+  (`levels_to_cancel`; lead, 2026-12-31). Hyperliquid takes it as one action. One command for each
+  level would leave 334 ms apart, so fifty would need about 17 seconds.
+- **Each order has its own result** (`answer::cancelled`). A level that failed says nothing about the
+  others. A lost answer is one message to the trader, not one for each level (`cancels_answered`).
+- **Levels to cancel again wait 250 ms for each other** (`CANCEL_AGAIN_MS`), so that they share a
+  command too. One that never left, as when the trader is cancelling a level at that moment, is tried
+  again up to eight times before it counts as unknown (`UNSENT_CANCELS`).
+- **Measured on the real Hyperliquid engine**, 150 ms away (`venues/hyperliquid/tests/grid_stops.rs`):
+  the last of 50 levels closes after 0.2 s and the last of 150, in three coins, after 0.8 s. With the
+  answers lost they close as fast, and the server is sure of it after 1.7 and 2.3 s. When the trader
+  is cancelling one of the 50, the last closes after 2.1 s. When no cancel arrives at all, the server
+  says after 8 s that the levels may still be open, and the restored grid cancels them.
+
+A state frame carries `saved`, which the client sends back in `grid:state`. It is
 `{revision, packed}`: the copy itself is compressed (`pack.rs`), because a message holds 64 KB and
 a busy grid of 50 levels, with every stop and closing order it has replaced, is far larger. A
 restored grid is always paused and trusts none of it: every order is read again, what still

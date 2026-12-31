@@ -829,6 +829,10 @@ A venue with the engine feature `cancel-split` that answers `Venue::splits_cance
 cancel of several orders in parts (`engine/src/cancel_split.rs`), one after another under the
 same command ID. The caller still hears one terminal, with every order's result in its own order.
 
+- A part of which nothing could leave is tried again one order at a time, as the refusal may be about
+  any one of them. Hyperliquid tries halves (`Venue::halves_unsent_cancels`), as fifty cancels in one
+  coin would each wait for the one before. BloFin must not: it cancels a take profit alone by editing
+  the pair, which keeps the stop, while a shared cancel takes both off and puts the stop back.
 - Every order that can still be cancelled gets its cancel. An order missing from the open orders
   list, or refused by the exchange, stops no other. A row a list read dropped still counts as
   known through its kept copy (`Store::last_known_order`).
@@ -1001,12 +1005,21 @@ venue closes the whole position whatever the size (Binance USD-M and COIN-M, Bin
 stop, or on a plain `close` order where `Venue::closes_whole_without_size` says so (MEXC). On any other
 order, 0 is refused too. Code that sizes a stop itself must send its real size
 and never a 0 it got by rounding: the engine cannot tell that from the sign.
-An opening order below the venue minimum refuses its whole batch, its stops and take profits too: they belong
-together. The message names the smallest size. When the batch also holds a plain limit or market close that stands on
-its own, the closes and stops that do are sent and nothing else is (`engine/src/held_openings.rs`): the answer is then
-an error whose `elements` say what became of each order. No order names its entry, so one that closes what an unsent
-order would open (same market, opposite side) counts as its exit and stays with it; a plain market close never does. A batch of closing orders only keeps the older rule: with any
-sendable row, it goes to the venue.
+An opening order below the venue's minimum size or value refuses every order on its market, its stops and take
+profits too: they belong together. Orders on other markets go out. The message names the smallest size. When its
+market also has a plain limit or market close that stands on its own, the closes and stops that do are sent too. When
+only part of a batch is sent (`engine/src/held_openings.rs`), the answer is an error whose `elements` always say what
+became of each order: `notSent` for those left out, and `unknown` for a sent one the venue's answer does not tell apart
+(no answer, or another number of IDs than orders). No order names its entry, so one that closes what an unsent order would open (same market, opposite
+side) counts as its exit and stays with it; a plain market close never does. A batch of closing orders only keeps the
+older rule: with any sendable row, it goes to the venue.
+
+**The minimum value** (`OrderMinimum::value`, checked in `engine/src/order_worth.rs`) refuses only what the venue would
+surely refuse: an order worth less at every price the venue may use, so at the highest of mark, last, mid and index for
+a market order. A market price counts only while it is fresh (`protective_amend::fresh_reference`, mark or last). Left to
+the venue: an order whose worth needs a price that is unknown or not fresh, one that only reduces or could close a
+position, every sell on Spot, an option, and a market whose minimum is documented but not measured (`value_refuses`). The
+size the message names is enough for every opening order on that market, at the lowest price each may be valued at.
 
 ## Independent cascade cleanup (TEAL-362)
 
