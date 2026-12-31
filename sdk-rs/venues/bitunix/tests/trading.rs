@@ -557,27 +557,26 @@ fn an_empty_cancellation_list_remains_a_successful_noop() {
 }
 
 #[test]
-fn nonmultiple_ts_equal_lots_pin_fractional_sum() {
-    assert_ts_allocated_writes(
+fn nonmultiple_lots_pin_fractional_sum() {
+    assert_allocated_writes(
         250.0,
         100.0,
         0.001,
-        &["66.667", "66.667", "66.667", "50"],
-        250.001,
+        &["66.667", "66.667", "66.666", "50"],
+        250.0,
     );
 }
 #[test]
-fn nonmultiple_ts_equal_lots_pin_integer_sum() {
-    assert_ts_allocated_writes(250.0, 100.0, 1.0, &["67", "67", "67", "50"], 251.0);
+fn nonmultiple_lots_pin_integer_sum() {
+    assert_allocated_writes(250.0, 100.0, 1.0, &["67", "67", "66", "50"], 250.0);
 }
 #[test]
-// KNOWN-ISSUE: legacy TS under-allocates (sum 0.9 of requested 1); kept for exact TS parity per Sam's decision
-fn nonmultiple_ts_equal_lots_pin_tenth_step_sum() {
-    assert_ts_allocated_writes(1.0, 0.3, 0.1, &["0.2", "0.2", "0.2", "0.2", "0.1"], 0.9);
+fn nonmultiple_lots_pin_tenth_step_sum() {
+    assert_allocated_writes(1.0, 0.3, 0.1, &["0.3", "0.2", "0.2", "0.2", "0.1"], 1.0);
 }
 #[test]
-fn nonmultiple_ts_equal_lots_pin_quarter_step_sum() {
-    assert_ts_allocated_writes(0.75, 0.5, 0.25, &["0.25", "0.25", "0.25"], 0.75);
+fn nonmultiple_lots_pin_quarter_step_sum() {
+    assert_allocated_writes(0.75, 0.5, 0.25, &["0.25", "0.25", "0.25"], 0.75);
 }
 
 #[test]
@@ -586,11 +585,11 @@ fn invalid_later_split_prevents_every_earlier_plain_or_protection_write() {
         let (mut e, _) = startup();
         let mut markets = e.store().markets().to_vec();
         markets[0].precision.amount = 0.25;
-        markets[0].limits.amount.min = 0.5;
+        markets[0].limits.amount.min = 0.75;
         markets[0].limits.amount.max = 1.0;
         e.store_mut().set_markets(markets);
         let mut first = order("");
-        first.amount = 0.5;
+        first.amount = 0.75;
         if protection {
             first.kind = safe_cex_engine::model::OrderType::StopLoss;
         }
@@ -3064,7 +3063,7 @@ fn replacement_timeout_retains_original_refusal_kind_but_uses_attempt_cause() {
 }
 
 // Legacy allocation: packages/safe-cex/src/__tests__/reference/bitunix/bitunix.exchange.ts:2219,2292-2302.
-fn assert_ts_allocated_writes(amount: f64, maximum: f64, step: f64, expected: &[&str], sum: f64) {
+fn assert_allocated_writes(amount: f64, maximum: f64, step: f64, expected: &[&str], sum: f64) {
     let (mut e, _) = startup();
     let mut markets = e.store().markets().to_vec();
     markets[0].precision.amount = step;
@@ -3152,41 +3151,38 @@ fn assert_ts_allocated_writes(amount: f64, maximum: f64, step: f64, expected: &[
 }
 
 #[test]
-// KNOWN-ISSUE: legacy TS under-allocates (sum 25 of requested 26); kept for exact TS parity per Sam's decision
-fn alloc_ts_26_5_1() {
-    assert_ts_allocated_writes(26.0, 5.0, 1.0, &["4", "4", "4", "4", "4", "4", "1"], 25.0);
+fn alloc_26_5_1() {
+    assert_allocated_writes(26.0, 5.0, 1.0, &["5", "4", "4", "4", "4", "4", "1"], 26.0);
 }
 #[test]
-// KNOWN-ISSUE: legacy TS under-allocates (sum 10 of requested 11); kept for exact TS parity per Sam's decision
-fn alloc_ts_11_5_1() {
-    assert_ts_allocated_writes(11.0, 5.0, 1.0, &["3", "3", "3", "1"], 10.0);
+fn alloc_11_5_1() {
+    assert_allocated_writes(11.0, 5.0, 1.0, &["4", "3", "3", "1"], 11.0);
 }
 #[test]
-// KNOWN-ISSUE: legacy TS under-allocates (sum 11 of requested 12); kept for exact TS parity per Sam's decision
-fn alloc_ts_12_5_1() {
-    assert_ts_allocated_writes(12.0, 5.0, 1.0, &["3", "3", "3", "2"], 11.0);
+fn alloc_12_5_1() {
+    assert_allocated_writes(12.0, 5.0, 1.0, &["4", "3", "3", "2"], 12.0);
 }
 #[test]
-fn alloc_ts_10_5_1() {
-    assert_ts_allocated_writes(10.0, 5.0, 1.0, &["5", "5"], 10.0);
+fn alloc_10_5_1() {
+    assert_allocated_writes(10.0, 5.0, 1.0, &["5", "5"], 10.0);
 }
 #[test]
-fn alloc_ts_7_3_half_step() {
-    assert_ts_allocated_writes(7.0, 3.0, 0.5, &["2", "2", "2", "1"], 7.0);
+fn alloc_7_3_half_step() {
+    assert_allocated_writes(7.0, 3.0, 0.5, &["2", "2", "2", "1"], 7.0);
 }
 #[test]
-fn alloc_ts_fractional_thousandth_step() {
-    assert_ts_allocated_writes(
+fn alloc_fractional_thousandth_step() {
+    assert_allocated_writes(
         1.0005,
         0.3,
         0.001,
-        &["0.225", "0.225", "0.225", "0.225", "0.101"],
-        1.001,
+        &["0.225", "0.225", "0.225", "0.225", "0.1"],
+        1.0,
     );
 }
 #[test]
-fn alloc_ts_at_maximum_control() {
-    assert_ts_allocated_writes(5.0, 5.0, 1.0, &["5"], 5.0);
+fn alloc_at_maximum_control() {
+    assert_allocated_writes(5.0, 5.0, 1.0, &["5"], 5.0);
 }
 
 #[test]
@@ -3271,21 +3267,18 @@ fn unknown_second_chunk_reports_accepted_ids_current_clients_and_withheld_tail()
 }
 
 #[test]
-// KNOWN-ISSUE: legacy TS rounds above-max lots (sum 2 of requested 1.9); kept for exact TS parity per Sam's decision
-fn alloc_ts_rounded_lots_above_maximum() {
-    assert_ts_allocated_writes(1.9, 0.95, 0.1, &["1", "1"], 2.0);
+fn alloc_off_step_maximum_stays_within_it() {
+    assert_allocated_writes(1.9, 0.95, 0.1, &["0.6", "0.6", "0.6", "0.1"], 1.9);
 }
 
 #[test]
-// KNOWN-ISSUE: legacy TS rounds above-max lots (sum 6 of requested 5); kept for exact TS parity per Sam's decision
-fn alloc_ts_rounded_whole_unit_lots_above_maximum() {
-    assert_ts_allocated_writes(5.0, 2.5, 1.0, &["3", "3"], 6.0);
+fn alloc_whole_unit_off_step_maximum_stays_within_it() {
+    assert_allocated_writes(5.0, 2.5, 1.0, &["2", "1", "1", "1"], 5.0);
 }
 
 #[test]
-// KNOWN-ISSUE: legacy TS under-allocates (sum 1.9 of requested 2); kept for exact TS parity per Sam's decision
-fn alloc_ts_rounded_lots_adjacent_underallocation_control() {
-    assert_ts_allocated_writes(2.0, 0.95, 0.1, &["0.6", "0.6", "0.6", "0.1"], 1.9);
+fn alloc_off_step_maximum_adds_up() {
+    assert_allocated_writes(2.0, 0.95, 0.1, &["0.6", "0.6", "0.6", "0.2"], 2.0);
 }
 
 // AGT-115, live on Bitunix 2026-11-21: a stop_market with legs became a position TP/SL

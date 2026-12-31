@@ -19,7 +19,7 @@ use crate::ledger::Ledger;
 use crate::outcome::*;
 use crate::plan::{
     Fees, GridParams, GridPlan, GridSide, MAX_GRID_LEVELS, MIN_GRID_LEVELS, Margin, MarketRules,
-    PlanContext, Quote, StartRefusal, Terms, plan, stop_fill_price,
+    PlanContext, Quote, Spacing, StartRefusal, Terms, plan, stop_fill_price,
 };
 use crate::reanchor::{Reanchor, ReanchorInput, moved, reanchor};
 use crate::rounding::{Round, steps, to_step};
@@ -38,6 +38,12 @@ const POST_ONLY_RETRY_MS: f64 = 1_000.0;
 pub(crate) const RESTORE_STOPS_MS: f64 = 30_000.0;
 const KEPT_ENDED_ORDERS: usize = 512;
 const KEPT_STRAY_FILLS: usize = 256;
+/// A closing order rests at least this long before a larger one takes its place, so that a level
+/// filling in many small parts doesn't cancel it for each of them.
+const CLOSE_RESTS_MS: f64 = 2_000.0;
+/// Between two closing orders replaced anywhere in the grid. Each takes a cancel, a read and a
+/// new order, and the server allows a user 16 writes and 8 reads a second.
+const CLOSE_PACE_MS: f64 = 500.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Role {
@@ -133,6 +139,8 @@ struct Level {
     close_due: bool,
     close_retries: u32,
     cancel_closes: bool,
+    #[serde(skip)]
+    close_rests_until: f64,
     /// The user knows that part of this fill has no stop.
     told_bare: bool,
     /// The client ID its stop was sent with, in case no list ever shows it.
@@ -226,6 +234,7 @@ pub(crate) struct GridBook {
     detail: String,
     started_at: f64,
     paced_until: f64,
+    closes_paced_until: f64,
     /// Fills may have been missed: place only protection until the venue is read again.
     uncertain: bool,
     mismatch_since: Option<f64>,
@@ -268,14 +277,14 @@ pub(crate) struct GridBook {
 /// section 9). It comes back from the client, so [`GridBook::restore`] checks it.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Saved {
+pub(crate) struct Saved {
     params: GridParams,
     settings: Settings,
     start: GridPlan,
     plan: GridPlan,
     start_terms: Terms,
     plan_terms: Terms,
-    revision: u32,
+    pub(crate) revision: u32,
     /// Sticky, so another server doesn't take up what this one refused.
     copy_refused: Option<String>,
     moved_at: Option<f64>,
@@ -291,11 +300,6 @@ struct Saved {
 
 /// What the trader reads when a copy is refused, after the reason.
 const REFUSED: &str = "so it can’t resume. Its stops stay and its open levels are cancelled. Stop it and start a new grid";
-
-/// What a client's copy says about which of two is the newer. `None` when it can't be read.
-pub(crate) fn revision(saved: &Value) -> Option<u64> {
-    saved["revision"].as_u64()
-}
 
 impl Saved {
     /// Works both plans out again from the parameters. Margin and minimum sizes are left to
@@ -427,6 +431,7 @@ impl GridBook {
             detail: String::new(),
             started_at: now,
             paced_until: 0.0,
+            closes_paced_until: 0.0,
             uncertain: false,
             mismatch_since: None,
             shared: false,
@@ -495,16 +500,14 @@ impl GridBook {
     pub(crate) fn restore(
         id: String,
         symbol: String,
-        saved: Value,
+        saved: Option<Saved>,
         terms: Terms,
         marker: &str,
         now: f64,
     ) -> Result<Self, String> {
-        let unreadable = || "The saved grid couldn’t be read".to_owned();
-        let saved: Saved = serde_json::from_value(saved).map_err(|_| unreadable())?;
-        if !saved.is_sound(marker) {
-            return Err(unreadable());
-        }
+        let saved = saved
+            .filter(|saved| saved.is_sound(marker))
+            .ok_or("The saved grid couldn’t be read")?;
         let adds_up = saved.adds_up(terms);
         let mut grid = Self::new(
             id,
@@ -748,7 +751,7 @@ impl GridBook {
         });
         fits.map_err(|refusal: StartRefusal| {
             let message = format!(
-                "Your account no longer allows this grid ({refusal:?}), so it can’t resume. Its stops stay and its open levels are cancelled"
+                "Your account no longer allows this grid, so it can’t resume. {refusal} Its stops stay and its open levels are cancelled"
             );
             if self.mode == Mode::Paused && self.detail != message {
                 self.halt(StopReason::RestoreRefused, message.clone());
@@ -1039,6 +1042,10 @@ impl GridBook {
                     self.forget(key);
                 }
                 match role {
+                    // It may rest or have filled. It is looked up first, and only if that finds
+                    // nothing does the grid pause and say so. No other goes out meanwhile.
+                    Role::Close(_)
+                        if placement == Placement::Unknown && self.mode == Mode::Running => {}
                     Role::Open(index) | Role::Close(index) => {
                         self.level_failed(index, role, placement, &reason, now)
                     }
@@ -1241,6 +1248,14 @@ impl GridBook {
         }
         order.cancel = Cancel::Lost;
         self.check(key, now, false);
+        // One that makes room for a larger closing order is looked up first. The grid pauses
+        // only if that finds nothing, and places no other meanwhile.
+        if let Role::Close(index) = role
+            && self.mode == Mode::Running
+            && !self.levels[index].cancel_closes
+        {
+            return;
+        }
         self.cancel_unconfirmed(role);
     }
 
@@ -1852,7 +1867,11 @@ impl GridBook {
             if self.closing() {
                 self.close_all(view);
             } else if self.mode == Mode::Running && !self.uncertain {
-                for index in 0..self.levels.len() {
+                // The one that has waited longest goes first, so that none is left behind.
+                let mut waiting: Vec<usize> = (0..self.levels.len()).collect();
+                let since = |index: &usize| self.levels[*index].close_rests_until;
+                waiting.sort_by(|a, b| since(a).total_cmp(&since(b)));
+                for index in waiting {
                     self.place_close(index, view);
                 }
                 self.move_range(view);
@@ -2397,6 +2416,11 @@ impl GridBook {
         }
     }
 
+    /// Keeps one closing order per level, for everything the level holds. When the level has
+    /// bought more, that order goes first, and the next is placed only once it is proven gone
+    /// and its fills are booked, so the two never close more than was bought. It is not resized
+    /// in place: on Hyperliquid that makes a new order under the same client ID, and a look-up
+    /// from another server can find the old one (README, "Running").
     fn place_close(&mut self, index: usize, view: &View<'_>) {
         let level = &self.levels[index];
         if view.now < level.retry_at || level.cancel_closes {
@@ -2409,8 +2433,10 @@ impl GridBook {
                 .map(|order| order.amount - order.filled)
                 .sum()
         };
-        let wanted = level.filled - level.closed - resting(&level.closes) - resting(&level.markets);
-        if wanted < self.market.amount_step / 2.0 {
+        let half = self.market.amount_step / 2.0;
+        let rests = resting(&level.closes);
+        let wanted = level.filled - level.closed - resting(&level.markets);
+        if wanted - rests < half {
             return;
         }
         let taken: f64 = self
@@ -2419,21 +2445,44 @@ impl GridBook {
             .map(|level| resting(&level.closes) + resting(&level.markets))
             .sum();
         let price = self.plan.levels[index].close;
-        let size = self.closable(wanted, view.live - taken);
+        let size = self.closable(wanted, view.live - (taken - rests));
         let least = self.least(price);
         // What is still to fill must not end up too small to close on its own.
         let rest = match self.level_state(index) {
             LevelState::Ended => 0.0,
             _ => self.plan.level_size - level.filled,
         };
-        let strands = rest > self.market.amount_step / 2.0
+        let strands = rest > half
             && steps(rest, self.market.amount_step, Round::Nearest)
                 < steps(least, self.market.amount_step, Round::Nearest);
-        if size < least || strands {
+        if size < least || strands || size - rests < half {
+            return;
+        }
+        // A copy from an older server can hold several. One without an answer may still rest.
+        let open: Vec<Key> = level
+            .closes
+            .iter()
+            .filter(|key| self.orders[key].state != State::Ended)
+            .copied()
+            .collect();
+        if !open.is_empty() {
+            let cancels = |key: &Key| {
+                let order = &self.orders[key];
+                order.state == State::Live && order.cancel == Cancel::No
+            };
+            let due = view.now >= level.close_rests_until.max(self.closes_paced_until);
+            if due && open.iter().any(cancels) {
+                self.closes_paced_until = view.now + CLOSE_PACE_MS;
+                for key in open {
+                    self.cancel(key);
+                }
+            }
             return;
         }
         let key = self.send(Role::Close(index), price, size, view);
-        self.levels[index].closes.push(key);
+        let level = &mut self.levels[index];
+        level.closes.push(key);
+        level.close_rests_until = view.now + CLOSE_RESTS_MS;
     }
 
     /// Opens one level at a time, nearest the market first: the next waits until this one's
@@ -2529,7 +2578,7 @@ impl GridBook {
                 "At this price a level would be smaller than the exchange accepts".into(),
             ),
             Reanchor::Stay(crate::StayReason::Refused(refusal)) => {
-                let refusal = format!("{refusal:?}");
+                let refusal = refusal.to_string();
                 if self.move_refused.as_ref() != Some(&refusal) {
                     self.tell(format!("The grid kept its range: {refusal}"));
                     self.move_refused = Some(refusal);
@@ -2732,7 +2781,7 @@ impl GridBook {
         let levels = self
             .levels
             .iter()
-            .flat_map(|level| [level.retry_at, level.protect_at]);
+            .flat_map(|level| [level.retry_at, level.protect_at, level.close_rests_until]);
         let duration = self
             .settings
             .duration_ms
@@ -2742,6 +2791,7 @@ impl GridBook {
             .chain(levels)
             .chain([
                 self.paced_until,
+                self.closes_paced_until,
                 self.close_retry_at,
                 self.read_positions_at,
             ])
@@ -2807,8 +2857,11 @@ impl GridBook {
             "detail": self.detail,
             "lower": self.params.lower,
             "upper": self.params.upper,
+            "spacing": match self.params.spacing { Spacing::Arithmetic => "arithmetic", Spacing::Geometric => "geometric" },
             "size": self.params.size,
+            "levelSize": self.plan.level_size,
             "maxLoss": self.params.max_loss,
+            "startedAt": self.started_at,
             "reanchor": self.settings.reanchor,
             "onDuration": match self.settings.on_duration { OnDuration::Keep => "keep", OnDuration::Close => "close" },
             "durationMs": self.settings.duration_ms,

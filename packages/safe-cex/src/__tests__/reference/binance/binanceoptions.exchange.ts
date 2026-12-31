@@ -33,11 +33,11 @@ import { patternClientOrderIdRule } from '../../../exchanges/clientOrderId';
 import { FrameStore } from '../../../store/frameStore';
 import { LogSeverity, OrderStatus, OrderType } from '../../../types';
 import { loop } from '../../../utils/loop';
-import { adjust } from '../../../utils/safe-math';
 import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { ambiguousChainError, buildOptionChain, optionChains } from '../bybit/bybit.options';
+import { orderSize } from '../orderSizes';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs } from '../stopEntryLegs';
 import { createAPI } from './binanceoptions.api';
 import {
@@ -45,12 +45,12 @@ import {
   mapBinanceAccountGreeks,
   mapBinanceOptionBalance,
   mapBinanceOptionCandle,
+  mapBinanceOptionChainTicker,
   mapBinanceOptionFill,
   mapBinanceOptionHistoricalOrder,
   mapBinanceOptionMarket,
   mapBinanceOptionOrder,
   mapBinanceOptionPosition,
-  mapBinanceOptionChainTicker,
   mapBinanceOptionTicker,
   optionContractsByUnderlying,
 } from './binanceoptions.mappers';
@@ -294,7 +294,7 @@ export class BinanceOptionsExchange extends BaseExchange {
       if (opts[field] !== undefined) this.rejectPreflight(`Binance options do not support ${field} (${opts.symbol})`);
     }
     if (!opts.price) this.rejectPreflight(`A Binance option order needs a price (${opts.symbol})`);
-    const amount = adjust(opts.amount, market.precision.amount);
+    const amount = orderSize(opts, market.precision.amount);
     if (!(amount > 0)) this.rejectPreflight(`${opts.amount} rounds to nothing on ${opts.symbol}`);
     if (market.limits.amount.max > 0 && amount > market.limits.amount.max) {
       this.rejectPreflight(

@@ -414,7 +414,7 @@ fn max(symbol: &str, args: &[String], store: &Value) -> Result<String, String> {
         store,
         market,
         last,
-        n(&market["precision"], "amount"),
+        crate::placement::lot_step(store, market),
     )?;
     Ok(format!(
         "{symbol}\n  Free balance: {}\n  Leverage:     {leverage}x ({})\n  Max notional: ${notional:.2}\n  Max contracts: {amount}",

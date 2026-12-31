@@ -79,6 +79,15 @@ An order marked `close` only ever reduces a position (TEAL-1370). On every marke
 engine sets `reduceOnly` on it before any lock, fence or venue sees it, so an adapter reads `reduce_only`
 alone: one-way mode sends the flag, hedge mode names the held side.
 
+An order that can open or grow a position is never sent larger than entered (TEAL-1400): the engine rounds its size
+down to the venue's step, for a placement and an amend's new size, and the lots of a split order add up to exactly the
+order. Orders that only reduce keep their size; on Spot only a stop, take profit or trailing stop that sells is one. An adapter states its step in the order's own unit in
+`Venue::order_minimum` and splits with `num::split_lots`; Bitrue is the one exception. Rule:
+[`sdk-rs/README.md`](sdk-rs/README.md#opening-orders-are-never-larger-than-entered-teal-1400).
+A size that rounds to 0 refuses the whole command `NotSent`, whatever its flags, except a `close` stop where
+`Venue::close_stops_ignore_size` holds. Only a typed 0 on a stop, take
+profit or trailing stop (on MEXC also on a plain `close` order) means the whole position; never send a 0 that came from rounding.
+
 The capability `refusesRestingEntryLegs` (TEAL-1181, extension word bit 1) says the venue cannot tie
 a stop-loss or take-profit to a limit that may rest. The engine refuses such an order whole, `NotSent`,
 before any venue sees it. Binance Spot and Kraken Spot report it too (TEAL-1285); without

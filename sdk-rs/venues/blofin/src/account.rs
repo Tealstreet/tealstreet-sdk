@@ -1210,9 +1210,12 @@ impl Blofin {
             }];
         }
         if !o.tpsl_id.is_empty() {
-            // The filled entry's own leg, now the position's: named by its entry, but standalone.
-            let entry = (!matches!(o.source_order_id.as_ref(), "" | "0"))
-                .then(|| o.source_order_id.to_string());
+            // The filled entry's own leg, now the position's: named by its entry, but standalone. One that carries
+            // an order id instead (undocumented) is that order's own: the position's only once that is gone.
+            let named = |id: &str| (!matches!(id, "" | "0")).then(|| id.to_string());
+            let source = named(&o.source_order_id);
+            let standalone = source.is_some();
+            let entry = source.or_else(|| named(&o.order_id));
             return [
                 (OrderType::TakeProfit, o.tp_trigger_price.0, "take_profit"),
                 (OrderType::StopLoss, o.sl_trigger_price.0, "stop_loss"),
@@ -1240,7 +1243,7 @@ impl Blofin {
                     sl_trigger_type: (kind == OrderType::StopLoss)
                         .then_some(sl_trigger_type)
                         .flatten(),
-                    stop_scope: entry.is_some().then_some(StopScope::Standalone),
+                    stop_scope: standalone.then_some(StopScope::Standalone),
                     ..base.extra.clone().unwrap_or_default()
                 }),
                 ..base.clone()

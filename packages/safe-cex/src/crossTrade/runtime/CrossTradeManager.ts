@@ -297,7 +297,14 @@ export class CrossTradeManager {
         if (!copierWeightRatio) return;
 
         const sizeDiff = masterSizeInCopierBase * copierWeightRatio - copierSizeInBase;
-        const sizeDiffNative = convertFromBaseSizeToNative(sizeDiff, copierMarket, referencePrice, copierExchangeName);
+        const sizeDiffNative = convertFromBaseSizeToNative(
+          sizeDiff,
+          copierMarket,
+          referencePrice,
+          copierExchangeName,
+          // Growing the copy opens; a reduction keeps the nearest step.
+          sizeDiff > 0 ? 'down' : 'nearest',
+        );
 
         if (
           Number.isFinite(sizeDiffNative) &&
@@ -448,6 +455,7 @@ export class CrossTradeManager {
           copierMarket,
           referencePrice,
           copierExchangeName,
+          'down',
         );
         if (!Number.isFinite(copierSizeNative) || copierSizeNative <= 0) return;
 

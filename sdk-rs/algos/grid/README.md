@@ -80,6 +80,23 @@ What the code settles where the contract leaves room:
   ended" as a success, so the answer alone hides a fill.
 - **A close is the smallest of what is wanted, what the grid holds and the live position**,
   rounded down to whole lots, so it can never take a lot that is not there.
+- **Each level has at most one closing order** (`place_close`; lead, 2026-12-30). When the level
+  has bought more, the grid cancels that order, reads what it filled, and places one for all the
+  level still holds only once it is proven gone. Without an answer it is looked up first, and
+  nothing else is placed meanwhile. A part too small for its own order joins the resting one. An
+  order rests at least 2 s (`CLOSE_RESTS_MS`) before a larger one replaces it. The level's stop
+  stays throughout. It is not resized in place: Hyperliquid makes that a new order with the same
+  client ID, and after a restart a look-up can find the old, cancelled one (Hyperliquid README,
+  "Client IDs"), so a second closing order would follow. An older copy can hold several for one
+  level; they count together, and all must be gone before another is placed.
+  The whole grid replaces at most one every 500 ms (`CLOSE_PACE_MS`), the longest waiting first,
+  as the server allows a user 16 writes and 8 reads a second. It is never post-only, so one past
+  its price fills at once. If a new one gets no answer it is looked up before the grid pauses. One
+  that is never found is not sent again, as it could still arrive: the grid pauses and says so.
+- **The saved copy leaves before the order it names** (`run` publishes first). It is not
+  confirmed by the browser, so `unknown_orders` still catches a copy that never arrived.
+- **A closing order the copy does not know keeps a restored grid from resuming**, as an unknown
+  level does (`unknown_orders`).
 - **While fills may be missing** (a reconnect), only protection is placed, and the loss
   check waits: the venue's stops are the protection until every order is read.
 - **A position that does not match pauses the grid** after 5 s and a fresh read. The grid
@@ -134,7 +151,9 @@ one is cancelled (`replace_whole`).
 
 **Leaving and joining a server.** `GridFactory::shutdown` pauses every grid, which cancels its
 levels and keeps the position and its stops, and waits at most 8 seconds for all of them
-together. A state frame carries `saved`, which the client sends back in `grid:state`. A
+together. A state frame carries `saved`, which the client sends back in `grid:state`. It is
+`{revision, packed}`: the copy itself is compressed (`pack.rs`), because a message holds 64 KB and
+a busy grid of 50 levels, with every stop and closing order it has replaced, is far larger. A
 restored grid is always paused and trusts none of it: every order is read again, what still
 rests is cancelled, and a position it cannot account for shows `positionMismatch`. A part fill
 had no working stop while no server ran, so the grid first reads every level and gets a live
@@ -176,6 +195,11 @@ them, or if the grid ends first, the trader is told.
 **A device keeps the copy with the higher `saved.revision` of each grid ID, and never lets a frame
 with a lower one overwrite it.** While an older copy waits or is refused, its frames go to every
 device, the one with the newer copy too. No client saves copies yet; the one that will must do this.
+
+**An ended grid does not come back** (`Inner::ended`). The factory remembers the last 1,000 grids
+that ended here or that a device says were stopped, and refuses a copy or a start with that ID. A
+server restart, an account that is unloaded, or a move to another server forgets them: until something durable remembers them,
+an older copy can still bring back a grid that was stopped before that.
 
 A stop or a shutdown in the first 30 seconds of a restore also waits for the stops of part fills
 before it cancels a level, so a shutdown can end with levels still resting.
