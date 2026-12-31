@@ -110,6 +110,66 @@ pub fn requests(e: &mut TestEngine) -> Vec<HttpRequest> {
         })
         .collect()
 }
+/// Fills after an order's first wait for their trades. Runs that look-up, heard of by `now`, answers it
+/// with `trades` (order, amount, price; oldest first) and returns the fills' sides, prices and amounts.
+pub fn settled_fills(
+    e: &mut TestEngine,
+    now: f64,
+    trades: &[(&str, &str, &str)],
+) -> Vec<(u32, f64, f64)> {
+    // As Bitunix lists them: newest first, in whole seconds, with IDs that say nothing.
+    let rows: Vec<_> = (trades.iter().enumerate().rev())
+        .map(|(n, (order, quantity, price))| {
+            format!(
+                r#"{{"tradeId":"{}","orderId":"{order}","symbol":"BTCUSDT","qty":"{quantity}","price":"{price}","ctime":"{}"}}"#,
+                (n + 3) * 7_919 % 101,
+                1_700_000_000_000 + n * 1_000
+            )
+        })
+        .collect();
+    let body = format!(
+        r#"{{"code":0,"data":{{"total":"{}","tradeList":[{}]}}}}"#,
+        rows.len(),
+        rows.join(",")
+    );
+    let at = now + 500.0;
+    let mut timers = Vec::new();
+    for action in safe_cex_engine::test_support::prepared_actions(e, now) {
+        match action {
+            Action::SetTimer { timer, at_ms } if at_ms <= at => timers.push(timer),
+            Action::ClearTimer { timer } => timers.retain(|known| *known != timer),
+            _ => {}
+        }
+    }
+    for timer in timers {
+        e.handle(at, Event::TimerFired { timer });
+        for action in safe_cex_engine::test_support::prepared_actions(e, at) {
+            let Action::Http(request) = action else {
+                continue;
+            };
+            if request.url.contains("/trade/get_history_trades") {
+                let response = Response {
+                    status: 200,
+                    headers: "",
+                    body: &body,
+                };
+                e.handle(
+                    at,
+                    Event::HttpResponse {
+                        request: request.id,
+                        response,
+                    },
+                );
+            }
+        }
+    }
+    let frame = e.take_frame(at).unwrap_or_default();
+    let fills = safe_cex_engine::wire::fills(frame).unwrap_or_default();
+    fills
+        .iter()
+        .map(|fill| (fill.side as u32, fill.price, fill.amount))
+        .collect()
+}
 pub fn startup() -> (TestEngine, SocketId) {
     let e = engine(Options {
         key: Some("replay-key".into()),
