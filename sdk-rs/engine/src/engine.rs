@@ -12598,6 +12598,28 @@ mod streaming_tests {
         assert_eq!(ended(&mut engine), [(2, "done".into())]);
     }
 
+    /// An opening order accepted while the last request by ID runs is cancelled before the whole ends.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_takes_an_order_that_opened_during_its_last_request() {
+        let mut engine = with_orders(&["1", "2"]);
+        amend(&mut engine, 1, "1");
+        cancel_all(&mut engine, 2);
+        answer(&mut engine, 2, "ok");
+        place(&mut engine, 3, r#""type":"limit","side":"buy""#);
+        answer(&mut engine, 3, "now 9");
+        answer(&mut engine, 1, "now 1");
+        assert_eq!(ended(&mut engine).len(), 2);
+        assert_eq!(sent(&mut engine).last().unwrap(), "c2:1,9");
+        place(&mut engine, 4, r#""type":"limit","side":"buy""#);
+        answer(&mut engine, 4, "now 10");
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine).len(), 1);
+        assert_eq!(sent(&mut engine).last().unwrap(), "c2:10");
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "done".into())]);
+    }
+
     /// Where the coin's own cancel would name a cancelled order whose row is late, only what is left
     /// goes, by ID.
     #[cfg(feature = "cancel-split")]
