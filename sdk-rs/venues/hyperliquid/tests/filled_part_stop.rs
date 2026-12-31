@@ -3,6 +3,7 @@
 mod support;
 use safe_cex_engine::error::{CANCEL_HELD, ErrorCause};
 use safe_cex_engine::log::code::STOP_TOO_SMALL;
+use safe_cex_engine::model::OrderStatus;
 use safe_cex_engine::request_context::{Error, HttpAction, Prepared};
 use safe_cex_engine::write_plan::ElementResult;
 use safe_cex_engine::{
@@ -1087,10 +1088,16 @@ fn a_late_fill_moves_a_small_whole_position_to_one_stop_and_no_warning_comes_bet
         seen.extend(run.answer(&place, &RESTING.replace("50", "51")));
         let shown = run.show(&stop(51, "80", "0.3", &all));
         assert_eq!(cancelled_ids(&writes(&shown)[0]), [50], "only now");
-        assert!(said(&shown).contains("0.3 filled. A separate stop at 80 covers"));
-        seen.extend(run.answer(&writes(&shown)[0], CANCELLED));
-        assert!(done(&seen), "{seen:?}");
+        // Told with the answer to that cancel, when nothing is left to go wrong.
+        let ended = run.answer(&writes(&shown)[0], CANCELLED);
+        assert!(done(&ended), "{ended:?}");
+        let told = said(&ended);
+        assert!(
+            told.contains("0.3 filled. A separate stop at 80 covers"),
+            "{told}"
+        );
         seen.extend(shown);
+        seen.extend(ended);
         assert_eq!(outgrown(&seen), 0);
     }
 }
@@ -1690,6 +1697,34 @@ fn a_filled_part_that_is_the_whole_position_needs_no_minimum() {
     let held = STATE.replace(r#""szi":"2""#, r#""szi":"0.1""#);
     let actions = run.answer(&state, &held);
     run.separate(&actions, "0.1");
+}
+
+/// It keeps its size, so what the trader adds later is not covered, and makes it a partial stop.
+#[test]
+fn a_cancels_stop_for_the_whole_position_is_told_once_the_trader_adds_to_it() {
+    let mut run = started();
+    hold(&mut run, "0.13");
+    let actions = run.cancel(&["9"]);
+    let actions = run.judge(&actions, &filled("2.87", &[]), "0.13");
+    let (place, cloid) = run.separate(&actions, "0.13");
+    run.answer(&place, RESTING);
+    let shown = run.show(&stop(50, "80", "0.13", &cloid));
+    let actions = run.answer(&writes(&shown)[0], CANCELLED);
+    let last = read(&actions, "orderStatus").unwrap();
+    assert!(done(&run.answer(&last, &ended("canceled", "2.87"))));
+    assert_eq!(outgrown(&run.later(31_000.)), 0, "it closes everything");
+
+    assert_eq!(outgrown(&hold(&mut run, "0.5")), 0, "a larger one may come");
+    let told = run.later(31_000.);
+    assert_eq!(outgrown(&told), 1);
+    let text = "closes only part of your position and is worth $10.40";
+    let is_text = |a: &Action| matches!(a, Action::Notice(Notice::Event(event)) if event.message.contains(text));
+    assert!(told.iter().any(is_text), "{told:?}");
+    let resting = run.e.store().order("50").unwrap();
+    assert_eq!(
+        (resting.remaining, resting.status),
+        (0.13, OrderStatus::Open)
+    );
 }
 
 #[test]
