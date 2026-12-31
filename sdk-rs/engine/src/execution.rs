@@ -1697,10 +1697,9 @@ mod tests {
         assert_eq!(
             Cursor::seed(10.0, Some(0.0))
                 .unwrap()
-                .direct_suffix(20.0, 100.0)
-                .unwrap()
-                .value(),
-            Some(1000.0)
+                .direct_suffix(20.0, 100.0),
+            Err(Rejection::Unpriced),
+            "a zero quote is a missing one"
         );
         for invalid in [0.0, -1.0, 11.0, f64::INFINITY, f64::NAN] {
             assert!(QuantityInterval::suffix(10.0, invalid, rounding).is_err());
@@ -1755,9 +1754,10 @@ mod tests {
             None
         );
         assert_eq!(delivered.enrich_quote(delivered), None);
-        let explicit_zero = Cursor::seed(10.0, Some(0.0)).unwrap();
-        assert_eq!(explicit_zero.enrich_quote(correction), None);
-        assert_eq!(delivered.enrich_quote(explicit_zero), Some(explicit_zero));
+        // A zero quote is a missing one: it can be filled in, and fills nothing in.
+        let zero = Cursor::seed(10.0, Some(0.0)).unwrap();
+        assert_eq!(zero.enrich_quote(correction), Some(correction));
+        assert_eq!(delivered.enrich_quote(zero), None);
         assert_eq!(
             Cursor::default()
                 .enrich_quote(Cursor::seed(0.0, Some(0.0)).unwrap())

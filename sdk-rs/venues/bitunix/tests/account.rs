@@ -1,7 +1,7 @@
 //! Documented account/position/order/TPSL envelopes and repository Bitunix contracts.
 mod support;
 use safe_cex_engine::model::{MarginType, OrderSide, OrderStatus};
-use safe_cex_engine::{Action, Event, Notice};
+use safe_cex_engine::{Action, Event, Notice, SocketId};
 use support::*;
 
 fn observed_fills(e: &mut TestEngine) -> Vec<(u32, f64, f64)> {
