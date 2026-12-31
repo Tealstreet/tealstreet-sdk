@@ -19,6 +19,8 @@ pub(super) enum SettingRead {
         read: AmendRead,
         timer: TimerId,
         again: Option<TimerId>,
+        /// The wait before the next try. It doubles, so it also tells that an answer was doubted.
+        wait: f64,
     },
     /// The change is complete, with what the account had then.
     Known { at: f64 },
@@ -131,6 +133,7 @@ impl Hyperliquid {
             read,
             timer: cx.set_timer(AMEND_READ_MS),
             again: None,
+            wait: AGAIN_MS,
         });
         // A read that fails here ends the change; the caller looks at the queue next.
         self.trading.setting_asking = true;
@@ -161,20 +164,26 @@ impl Hyperliquid {
         else {
             return;
         };
-        let Some(SettingRead::Reading { timer, again, .. }) = job.setting_read.as_mut() else {
+        let Some(SettingRead::Reading {
+            timer, again, wait, ..
+        }) = job.setting_read.as_mut()
+        else {
             return;
         };
         let known = cx.store.setting(symbol).map(|own| {
             let isolated = own.margin_type == Some(MarginType::Isolated);
             (own.leverage, isolated)
         });
-        if self
-            .account
-            .setting_changed_within(symbol, cx.now, FRESH_MS)
-            && known != Some(row)
-            && cx.now + AGAIN_MS < asked.deadline
-        {
-            *again = Some(cx.set_timer(AGAIN_MS));
+        // Once doubted, only an answer that shows the confirmed change ends the doubt.
+        let doubted =
+            *wait > AGAIN_MS || (self.account).setting_changed_within(symbol, cx.now, FRESH_MS);
+        if doubted && known != Some(row) {
+            if cx.now + *wait < asked.deadline {
+                *again = Some(cx.set_timer(*wait));
+                *wait *= 2.;
+            } else {
+                self.refuse_unread_change(cx, index, Some(ErrorKind::Timeout));
+            }
             return;
         }
         if *margin {

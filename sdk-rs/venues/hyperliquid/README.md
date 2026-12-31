@@ -62,7 +62,9 @@ and is never sent. The read goes out when nothing before the change can hold it 
 the change waits in the queue: everything passes it that would pass a sent one, and only orders that could open
 its coin wait. No answer in 5 s, a failed read or an unreadable one ends the change `NotSent`
 (`CHANGE_NOT_SENT`), and those orders then go out, since nothing changed. An answer that disagrees with a change
-confirmed less than 2 s ago is asked for again after 300 ms, because HL's reads can lag its writes; one older than
+confirmed less than 2 s ago is asked for again after 300 ms, then after twice as long each time, because HL's reads
+can lag its writes. From then on only an answer that shows the confirmed change counts: without one by the limit the
+change ends `NotSent` too. An answer older than
 2 s when the change's turn comes is read again. No read goes out for a change that is refused anyway, or for the
 leverage of an isolated-only market. A page without its account's address looks that up first (`userRole`).
 Builder-exchange (HIP-3) markets have no `activeAssetData` feed, but the read answers for them (checked 2026-12-31

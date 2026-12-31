@@ -796,6 +796,39 @@ fn a_read_older_than_the_change_before_it_is_asked_again() {
     }
 }
 
+/// An answer that never shows the confirmed change is not sent on, however long that takes.
+#[test]
+fn a_change_is_not_sent_while_the_reads_disagree_with_a_confirmed_one() {
+    let old = r#"{"coin":"BTC","leverage":{"type":"cross","value":10}}"#;
+    for mut run in [Run::own(), Run::page()] {
+        run.margin(1, true);
+        run.answer(0, OK);
+        run.account = None;
+        run.leverage(2, 5.);
+        let mut asked = 0;
+        while run.result(2).is_none() {
+            if let Some(at) = run.reads.iter().position(reads_setting) {
+                let read = run.reads.remove(at);
+                run.answer_read(&read, 200, old);
+                asked += 1;
+            }
+            run.until(run.now + 50.);
+            assert!(run.now <= 7_100., "it ends by its limit");
+        }
+        assert!(
+            run.now > 4_000.,
+            "it goes on after the first 2 s: {}",
+            run.now
+        );
+        assert!((3..=6).contains(&asked), "{asked}");
+        let error = run.result(2).unwrap().as_ref().unwrap_err().clone();
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        assert_eq!(error.message, NOT_SENT);
+        run.until(20_000.);
+        assert_eq!(run.sent(), ["leverage 10 isolated"]);
+    }
+}
+
 /// What is refused in any case asks nothing.
 #[test]
 fn a_change_that_cannot_be_sent_reads_nothing() {
