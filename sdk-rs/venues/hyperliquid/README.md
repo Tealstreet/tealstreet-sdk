@@ -792,7 +792,8 @@ the 10% and the margin are read from `safe_cex_engine::order_minimum::HYPERLIQUI
   has outgrown, one sent while the list was out of date and one placed elsewhere are each told once
   (`order.stop_too_small`, with the amounts as fields), with the size that works. It never changes an order, and judges
   nothing until the position list is current. Auto SL's own is told only if it is still there after 30 s, since Auto SL
-  puts a whole-position stop in its place. So an entry's stop is fine while that entry is the whole position, and an
+  puts a whole-position stop in its place. A hosted account replays the notice (`Venue::standing_notices`) to a client
+  that joins while the stop still is too small, until one client has heard it. So an entry's stop is fine while that entry is the whole position, and an
   add that makes it a small part is told.
 - The stop for an entry's filled part (`trading/cover.rs`) is still placed from $10 at its trigger: one that may be
   refused beats none.

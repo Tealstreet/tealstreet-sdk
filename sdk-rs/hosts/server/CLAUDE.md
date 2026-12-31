@@ -23,6 +23,11 @@ native host replays them to every client that joins after they were told, right 
 snapshot, so a client that was away still learns which orders hold Auto SL. `orders.readable`
 clears one; a client rebuilds its set from a join's replay.
 
+A notice in `Engine::standing_notices` (a resting stop too small, TEAL-1424) is replayed to every client that joins
+while its cause stands, until one client proves it: the session pings right after it, and the Pong ends the replay
+(`AccountHandle::notice_heard`). What a socket was told lives in its `out::Delivery`, across snapshots, so no socket is
+told twice. A suspended phone's open socket is no proof, and the algo host never counts as a listener.
+
 Read the repository root `AGENTS.md` and this directory's `DESIGN.md` before
 changing server behavior. Validate scoped Rust changes with
 `cargo test -p safe-cex-exchange-server` and
