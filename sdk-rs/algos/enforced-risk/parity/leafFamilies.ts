@@ -33,6 +33,7 @@ import {
   attachesStopOnResting,
   entryStopRefusedOn,
   marketEntryStopLimit,
+  partialStopMinimum,
   placesRealStopWhileFlat,
 } from '../../../../packages/script-api-core/src/order/enforcedRiskPlannedStopVenues';
 import {
@@ -360,6 +361,7 @@ export const LEAF_FAMILIES: Record<string, Family> = {
         attachesStopOnResting: attachesStopOnResting(venue, conditional),
         attachedStopHeldBy: attachedStopHeldBy(venue) ?? null,
         entryStopRefused: entryStopRefusedOn(venue, market),
+        partialStopMinimum: partialStopMinimum(venue) ?? null,
         marketEntryStopLimit: marketEntryStopLimit(venue, market),
         realStopWhileFlat: placesRealStopWhileFlat(venue),
       };

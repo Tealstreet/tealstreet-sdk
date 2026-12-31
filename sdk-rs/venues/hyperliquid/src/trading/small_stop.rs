@@ -1,31 +1,118 @@
-//! TEAL-1298: Hyperliquid accepts a stop or take profit worth under $10 and refuses it only when
-//! it fires, unless it closes the whole position (live 2026-12-27).
+//! TEAL-1298, TEAL-1424: a partial stop must still be worth $10 when it fires. Hyperliquid accepts a
+//! smaller one and refuses it only then, at the market price of that moment, whatever its trigger
+//! (live 2026-12-31). One that closes the whole position has no minimum. The $10.10 is $10 and a small
+//! margin, because the exchange values the order at the market price.
+//!
+//! | Stop                  | Side | Fires when price | Worth when it fires | Needed at the trigger |
+//! | --------------------- | ---- | ---------------- | ------------------- | --------------------- |
+//! | stop loss, long       | sell | falls to it      | the trigger or less | $11.12                |
+//! | take profit, long     | sell | rises to it      | the trigger or more | $10.10                |
+//! | stop loss, short      | buy  | rises to it      | the trigger or more | $10.10                |
+//! | take profit, short    | buy  | falls to it      | the trigger or less | $11.12                |
 use super::*;
 use safe_cex_engine::Store;
+use safe_cex_engine::order_minimum::HYPERLIQUID_PARTIAL_STOP;
+use safe_cex_engine::order_worth::round_up;
 
 /// The client ID namespace of Auto SL's own stops: `AUTO_STOP_CLOID_PREFIX` in enforced-risk.
 const AUTO_STOP_PREFIX: &str = "0x74736173";
 
+/// What a partial stop must be worth at its trigger price (the table above).
+fn needed_worth(kind: OrderType, side: OrderSide) -> f64 {
+    let fires_on_a_fall = (kind == OrderType::TakeProfit) == (side == OrderSide::Buy);
+    HYPERLIQUID_PARTIAL_STOP.at_trigger(fires_on_a_fall)
+}
+
+/// A sized stop worth less than a partial one needs, whether or not it is partial.
+pub(super) struct Shortfall {
+    pub(super) worth: f64,
+    needed: f64,
+    pub(super) smallest: f64,
+    /// What `smallest` is worth.
+    pub(super) smallest_worth: f64,
+    pub(super) base: String,
+}
+
+impl Shortfall {
+    pub(super) fn of(
+        store: &Store,
+        symbol: &str,
+        kind: OrderType,
+        side: OrderSide,
+        amount: f64,
+        trigger: f64,
+    ) -> Option<Self> {
+        let market = store.market(symbol)?;
+        let step = market.precision.amount;
+        let (size, price) = as_sent(amount, trigger, step)?;
+        let (worth, needed) = (size * price, needed_worth(kind, side));
+        if worth <= 0. || worth >= needed * (1. - 1e-9) {
+            return None;
+        }
+        let smallest = round_up(needed / price, step);
+        Some(Self {
+            worth,
+            needed,
+            smallest,
+            smallest_worth: smallest * price,
+            base: market.base.clone(),
+        })
+    }
+
+    pub(super) fn worth(&self) -> String {
+        format!("${:.2}", (self.worth * 100. + 1e-6).floor() / 100.)
+    }
+
+    /// Whether a size below the `held` position would do. If none would, only closing all of it does.
+    pub(super) fn fits_in(&self, held: f64) -> bool {
+        self.smallest < held * (1. - 1e-9)
+    }
+
+    /// What to do about a stop that closes part of `held`.
+    pub(super) fn advice(&self, held: f64) -> String {
+        if self.fits_in(held) {
+            format!(
+                "{} Make it larger, or have it close the whole position.",
+                self.what_works()
+            )
+        } else {
+            "Have it close the whole position.".to_owned()
+        }
+    }
+
+    fn what_works(&self) -> String {
+        format!(
+            "The smallest size that works here is {} {} (${:.2}).",
+            num::format(self.smallest),
+            self.base,
+            (self.smallest_worth * 100. + 1e-6).floor() / 100.
+        )
+    }
+}
+
 pub(super) struct SmallStop {
     kind: OrderType,
-    worth: f64,
-    /// False when the position list is unknown or out of date.
-    is_part: bool,
+    short: Shortfall,
+    /// What it closes part of; `None` when the position list is unknown or out of date.
+    held: Option<f64>,
 }
 
 impl SmallStop {
     pub(super) fn refusal(&self, after: &str) -> String {
-        if !self.is_part {
-            return format!(
-                "Your position list is out of date, and this {} is worth ${:.2}. Hyperliquid refuses one under ${MIN_ORDER_VALUE} unless it closes the whole position, so {after}. Try again in a moment.",
-                stop_word(self.kind),
-                (self.worth * 100.).floor() / 100.
-            );
-        }
-        format!(
-            "Hyperliquid needs a {} that closes part of a position to be worth at least ${MIN_ORDER_VALUE} at its trigger price. This one is worth ${:.2}, so {after}. Make it larger, or have it close the whole position.",
+        let (word, worth, needed) = (
             stop_word(self.kind),
-            (self.worth * 100.).floor() / 100.
+            self.short.worth(),
+            format!("${:.2}", self.short.needed),
+        );
+        let Some(held) = self.held else {
+            let what_works = self.short.what_works();
+            return format!(
+                "Your position list is out of date, and this {word} is worth {worth}. Hyperliquid refuses one under {needed} unless it closes the whole position, so {after}. {what_works} Try again in a moment."
+            );
+        };
+        let advice = self.short.advice(held);
+        format!(
+            "Hyperliquid needs a {word} that closes part of a position to be worth at least {needed} at its trigger price. This one is worth {worth}, so {after}. {advice}"
         )
     }
 }
@@ -85,7 +172,8 @@ pub(super) fn no_size(store: &Store, order: &PlaceOrderOpts) -> Option<String> {
 }
 
 /// Takes the size away from the stops of `orders` that close the whole position, which is how
-/// Hyperliquid is told. Decided once, when the command arrives.
+/// Hyperliquid is told. Decided once, when the command arrives. Auto SL's own partial stop under the
+/// minimum becomes a whole one too: it is never refused, and this one has no minimum.
 pub(super) fn mark_whole(store: &Store, orders: &mut [PlaceOrderOpts]) {
     for index in 0..orders.len() {
         let order = &orders[index];
@@ -105,7 +193,11 @@ pub(super) fn mark_whole(store: &Store, orders: &mut [PlaceOrderOpts]) {
             continue;
         }
         let whole = closable(store, orders, &order.symbol, order.side, step);
-        if closes_whole(order, num::adjust(order.amount, step), whole) {
+        let is_small_own = is_auto_stop(order)
+            && order.attached_stop_scope != Some(AttachedStopScope::Order)
+            && whole > 0.
+            && shortfall(store, order, order.kind, order.side, order.price).is_some();
+        if is_small_own || closes_whole(order, num::adjust(order.amount, step), whole) {
             orders[index].amount = 0.;
         }
     }
@@ -119,7 +211,7 @@ fn closes_whole(order: &PlaceOrderOpts, size: f64, closable: f64) -> bool {
     !is_scoped && closable > 0. && size >= closable * (1. - 1e-9)
 }
 
-fn is_known(store: &Store) -> bool {
+pub(super) fn is_known(store: &Store) -> bool {
     store.positions_complete() && !store.loaded().positions_stale
 }
 
@@ -128,7 +220,22 @@ fn holds_closable(store: &Store, order: &PlaceOrderOpts, step: f64) -> bool {
 }
 
 fn is_auto_stop(order: &PlaceOrderOpts) -> bool {
-    (order.client_order_id.as_deref()).is_some_and(|id| id.starts_with(AUTO_STOP_PREFIX))
+    is_auto_stop_id(order.client_order_id.as_deref())
+}
+
+pub(super) fn is_auto_stop_id(client_order_id: Option<&str>) -> bool {
+    client_order_id.is_some_and(|id| id.starts_with(AUTO_STOP_PREFIX))
+}
+
+/// `order`'s shortfall as a stop of `kind` on `side` at `trigger`: its own, or a leg it carries.
+fn shortfall(
+    store: &Store,
+    order: &PlaceOrderOpts,
+    kind: OrderType,
+    side: OrderSide,
+    trigger: Option<f64>,
+) -> Option<Shortfall> {
+    Shortfall::of(store, &order.symbol, kind, side, order.amount, trigger?)
 }
 
 /// A stop about to be moved that Hyperliquid would refuse when it fires; `old` is its trigger price
@@ -145,19 +252,26 @@ pub(super) fn small_move(
     if is_auto_stop(order) && keeps_cover(order, old) {
         return None;
     }
-    let step = store.market(&order.symbol)?.precision.amount;
-    worth_too_little(order.amount, order.price?, step).map(|worth| SmallStop {
+    shortfall(store, order, order.kind, order.side, order.price).map(|short| SmallStop {
         kind: order.kind,
-        worth,
-        is_part: false,
+        short,
+        held: None,
     })
 }
 
-/// What a sized stop is worth at its trigger price, both as sent, when that is under the minimum.
-pub(super) fn worth_too_little(amount: f64, trigger: f64, step: f64) -> Option<f64> {
+/// The size and trigger price of a stop as sent.
+fn as_sent(amount: f64, trigger: f64, step: f64) -> Option<(f64, f64)> {
     let price: f64 = price_wire(trigger, step, false).ok()?.parse().ok()?;
-    let worth = num::adjust(amount, step) * price;
-    (worth > 0. && worth < MIN_ORDER_VALUE).then_some(worth)
+    Some((num::adjust(amount, step), price))
+}
+
+/// Whether the stop for an entry's filled part is worth under $10 at its trigger, so it is told
+/// instead of placed. One just above may still be refused, but it beats none.
+pub(super) fn is_hopeless(amount: f64, trigger: f64, step: f64) -> bool {
+    as_sent(amount, trigger, step).is_some_and(|(size, price)| {
+        let worth = size * price;
+        worth > 0. && worth < MIN_ORDER_VALUE
+    })
 }
 
 fn keeps_cover(order: &PlaceOrderOpts, (old_price, old_size): (f64, f64)) -> bool {
@@ -186,7 +300,7 @@ pub(super) fn small_stop(store: &Store, orders: &[PlaceOrderOpts]) -> Option<Sma
         let step = market.precision.amount;
         let size = num::adjust(order.amount, step);
         let small = |kind: OrderType, side: OrderSide, price: Option<f64>| {
-            let worth = worth_too_little(order.amount, price?, step)?;
+            let short = shortfall(store, order, kind, side, price)?;
             // A limit that closes may rest, so it never makes a stop whole; one that adds can make
             // it a part.
             let whole = closable(store, orders, &order.symbol, side, step)
@@ -194,8 +308,8 @@ pub(super) fn small_stop(store: &Store, orders: &[PlaceOrderOpts]) -> Option<Sma
             let is_part = whole > 0. && !closes_whole(order, size, whole);
             is_part.then_some(SmallStop {
                 kind,
-                worth,
-                is_part,
+                short,
+                held: Some(whole),
             })
         };
         match order.kind {

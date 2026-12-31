@@ -27,6 +27,39 @@ pub struct OrderMinimum {
     pub value_binds_reduces: bool,
 }
 
+/// What a stop that closes part of a position must be worth, where the venue tests that only as the stop
+/// fires, at the market price of that moment (TEAL-1424). One that closes all of it has no minimum.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PartialStopMinimum {
+    /// The venue's minimum order value, in quote currency.
+    pub value: f64,
+    /// How far past its trigger a fired stop's limit rests, as a part of the trigger price.
+    pub limit_distance: f64,
+    /// A small margin, as a part of the minimum, because the exchange values the order at the market price.
+    pub margin: f64,
+}
+
+/// Measured live 2026-12-31.
+pub const HYPERLIQUID_PARTIAL_STOP: PartialStopMinimum = PartialStopMinimum {
+    value: 10.0,
+    limit_distance: 0.1,
+    margin: 0.01,
+};
+
+impl PartialStopMinimum {
+    /// The value needed at the trigger price, in whole cents. A stop that fires as price falls to its
+    /// trigger is worth less by then, so it needs enough left at the end of its range.
+    pub fn at_trigger(&self, fires_on_a_fall: bool) -> f64 {
+        let needed = if fires_on_a_fall {
+            self.value / (1.0 - self.limit_distance)
+        } else {
+            self.value * (1.0 + self.margin)
+        };
+        // less float noise, which would cost a whole cent
+        (needed * 100.0 - 1e-6).ceil() / 100.0
+    }
+}
+
 impl OrderMinimum {
     /// The market's step and `limits.amount.min` as they are. Inverse amounts are contracts.
     pub fn of_market(market: &Market) -> Self {

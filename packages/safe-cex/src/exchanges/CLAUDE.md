@@ -1632,6 +1632,15 @@ value (`qty / value` on inverse, where value is coin); BloFin derives cumulative
 value from `filledSize × averagePrice`. A replayed frame emits nothing, and a
 worker restart reports an already-part-filled order's total once.
 
+**A price worked out from running totals goes through one rounding rule (TEAL-1438):**
+`derived_price` in `sdk-rs/engine/src/execution.rs`, and `derivedPrice` in `utils/incrementalFills` for the
+TypeScript reference. Subtracting two large totals keeps their whole binary error, so a fixed 15 digits printed
+60321.6999999996; the rule keeps only the digits the totals can support. BloFin, Bitunix, HyroTrader,
+Coinbase, Bitrue (no last price) and Orderly (no execution price) reach it through `Cursor` or `PricedInterval`;
+Weex calls it with its fill value and size. Never divide a value by a quantity in a venue, and never pass a price
+the venue reported. A venue that truncates its own average loses more than this can restore, so messages still
+round to the market's step.
+
 **`fillEventUnits.ts` lists the venues whose event is VERIFIED** — one
 execution, in `native` (placement) or `base` units. A venue absent there emits a
 terminal total (BingX, ApeX, Coinbase), two events per execution (Lighter),

@@ -154,7 +154,8 @@ fn widen(range: Option<(f64, f64)>, price: f64) -> Option<(f64, f64)> {
     }))
 }
 
-fn round_up(size: f64, step: f64) -> f64 {
+/// `size` in whole steps, never fewer than it needs.
+pub fn round_up(size: f64, step: f64) -> f64 {
     let nearest = crate::num::adjust(size, step);
     if nearest >= size * (1.0 - 1e-9) {
         nearest

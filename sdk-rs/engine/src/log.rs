@@ -241,6 +241,9 @@ pub mod code {
     /// `symbol`, `unit` (`base` or `quote`), `sent` and, unless it is the whole position,
     /// `entered` (TEAL-1400). Part of the command's answer, like `ORDER_SIZE_ROUNDED`.
     pub const ORDER_SIZE_SENT: &str = "order.size_sent";
+    /// A resting stop now closes only part of the position and is worth too little to be carried out
+    /// when it fires. Hosts show it to the user. `smallestSize` is absent when only the whole position works.
+    pub const STOP_TOO_SMALL: &str = "order.stop_too_small";
     /// One leg of a multi-order command (bracket, close, replace) failed.
     pub const CHILD_LEG_FAILED: &str = "child_leg.failed";
     /// Existing orders were cancelled or replaced as part of a command.
