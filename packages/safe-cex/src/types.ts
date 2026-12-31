@@ -204,6 +204,22 @@ export { OrderRejectReason } from './generated/OrderRejectReason';
 export { OrderStopScope } from './generated/OrderStopScope';
 export type { Order } from './generated/Order';
 export type { PlaceOrderOpts } from './generated/PlaceOrderOpts';
+
+/**
+ * An order's size in the trader's own unit (TEAL-1400): coins (`base`) on a linear market, dollars (`quote`) on an
+ * inverse one, or the whole position for an order that closes it. The engine turns it into the exchange's unit, never
+ * larger than entered. **No caller sends it yet;** see "Orders sized in coins or dollars" in `sdk-rs/README.md`.
+ */
+export type OrderSize =
+  | { readonly unit: 'base' | 'quote'; readonly value: number }
+  | { readonly unit: 'position' };
+
+/** An order with a `size` instead of an `amount`: the engine refuses one that has both. */
+export type SizedOrderOpts = Omit<import('./generated/PlaceOrderOpts').PlaceOrderOpts, 'amount'> & {
+  readonly size: OrderSize;
+  readonly amount?: never;
+};
+
 export type { AttachedStopScope } from './generated/AttachedStopScope';
 export type { UpdateOrderOpts } from './generated/UpdateOrderOpts';
 
