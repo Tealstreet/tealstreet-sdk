@@ -237,6 +237,10 @@ pub mod code {
     /// `symbol`, and `entered` and `rounded` in order-amount units (TEAL-1400). Hosts put it on
     /// the command's answer, so it passes every log level.
     pub const ORDER_SIZE_ROUNDED: &str = "order.size_rounded";
+    /// What an order sized in coins or dollars goes out as, with its `command`, `index` in it,
+    /// `symbol`, `unit` (`base` or `quote`), `sent` and, unless it is the whole position,
+    /// `entered` (TEAL-1400). Part of the command's answer, like `ORDER_SIZE_ROUNDED`.
+    pub const ORDER_SIZE_SENT: &str = "order.size_sent";
     /// A resting stop now closes only part of the position and is worth too little to be carried out
     /// when it fires. Hosts show it to the user. `smallestSize` is absent when only the whole position works.
     pub const STOP_TOO_SMALL: &str = "order.stop_too_small";

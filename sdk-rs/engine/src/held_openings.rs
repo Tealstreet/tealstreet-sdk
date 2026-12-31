@@ -82,6 +82,18 @@ impl Held {
         }
     }
 
+    /// Where the orders at `places` are once those not sent are gone.
+    pub(crate) fn places_left(&self, places: &[usize]) -> Vec<usize> {
+        let sent = places.iter().filter(|place| !self.holds(**place));
+        sent.map(|place| place - self.unsent.iter().filter(|unsent| *unsent < place).count())
+            .collect()
+    }
+
+    /// Whether the caller's order at `index` was not sent.
+    pub(crate) fn holds(&self, index: usize) -> bool {
+        self.unsent.contains(&index)
+    }
+
     fn answer(self, result: Result<String, VenueError>) -> VenueError {
         let Self {
             reason,
@@ -183,6 +195,17 @@ mod tests {
         rows.iter()
             .map(|row| matches!(row.result, ElementResult::Placed { .. }))
             .collect()
+    }
+
+    #[test]
+    fn a_sized_order_keeps_its_place_once_others_are_left_out() {
+        let (held, _) = held();
+        assert_eq!(
+            held.0[0].places_left(&[0, 1, 3]),
+            [0, 1],
+            "1 and 2 are gone"
+        );
+        assert_eq!(held.0[0].places_left(&[2]), [0_usize; 0]);
     }
 
     #[test]
