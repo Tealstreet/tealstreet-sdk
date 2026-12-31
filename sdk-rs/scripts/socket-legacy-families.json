@@ -2,7 +2,6 @@
   "temporaryFeature": "managed-sockets",
   "sourceRoots": {
     "bitget": "venues/bitget/src/",
-    "bitrue": "venues/bitrue/src/",
     "coinbase": "venues/coinbase/src/",
     "cryptocom": "venues/cryptocom/src/",
     "grvt": "venues/grvt/src/",

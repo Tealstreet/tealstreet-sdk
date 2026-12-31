@@ -46,6 +46,8 @@ const setup = () => {
   });
   return { exchange, sockets };
 };
+const BTC = 'market_e_btcusdt_kline_60min';
+const DOGE = 'market_e_dogeusdt_kline_60min';
 const answer = (channel: string) => ({ data: JSON.stringify({ event_rep: 'rep', channel, data: [], status: 'ok' }) });
 
 beforeEach(() => vi.useFakeTimers());
@@ -76,11 +78,11 @@ describe('Bitrue candle history', () => {
     sockets[0].fire('open');
     expect(sockets).toHaveLength(1);
     expect(sockets[0].requests()).toHaveLength(2);
-    sockets[0].fire('message', answer('market_e_btcusdt_kline_60min'));
+    sockets[0].fire('message', answer(BTC));
     await reads[0];
     expect(sockets[0].requests()).toHaveLength(3);
-    sockets[0].fire('message', answer('market_e_btcusdt_kline_60min'));
-    sockets[0].fire('message', answer('market_e_dogeusdt_kline_60min'));
+    sockets[0].fire('message', answer(BTC));
+    sockets[0].fire('message', answer(DOGE));
     await Promise.all(reads);
 
     expect(sockets[0].close).not.toHaveBeenCalled();
@@ -89,20 +91,109 @@ describe('Bitrue candle history', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('fails a read after 5 seconds with the reason, and the next one opens a new connection', async () => {
+  it('fails the reads of a connection that never opens, and waits before the next dial', async () => {
     const { exchange, sockets } = setup();
-    const unopened = exchange.fetchOHLCV({ symbol: 'E-BTC-USDT', interval: '1h' });
-    const failed = expect(unopened).rejects.toThrow('did not open within 5 seconds');
+    const unopened = expect(exchange.fetchOHLCV({ symbol: 'E-BTC-USDT', interval: '1h' })).rejects.toThrow(
+      'did not open',
+    );
     vi.advanceTimersByTime(5_000);
-    await failed;
+    await unopened;
     expect(sockets[0].close).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
 
-    const unanswered = exchange.fetchOHLCV({ symbol: 'E-BTC-USDT', interval: '1h' });
-    const silent = expect(unanswered).rejects.toThrow('did not answer the history request within 5 seconds');
+    const read = exchange.fetchOHLCV({ symbol: 'E-BTC-USDT', interval: '1h' });
+    vi.advanceTimersByTime(999);
+    expect(sockets).toHaveLength(1);
+    vi.advanceTimersByTime(1);
     expect(sockets).toHaveLength(2);
     sockets[1].fire('open');
+    sockets[1].fire('message', answer(BTC));
+    await read;
+  });
+
+  it('answers 30 reads queued on one channel, though the last waits longer than 5 seconds', async () => {
+    const { exchange, sockets } = setup();
+    const reads = Array.from({ length: 30 }, () => exchange.fetchOHLCV({ symbol: 'E-BTC-USDT', interval: '1h' }));
+    sockets[0].fire('open');
+    for (let sent = 1; sent <= 30; sent++) {
+      expect(sockets[0].requests()).toHaveLength(sent);
+      vi.advanceTimersByTime(400);
+      sockets[0].fire('message', answer(BTC));
+      await Promise.resolve();
+    }
+    expect(await Promise.all(reads)).toHaveLength(30);
+    expect(sockets).toHaveLength(1);
+  });
+
+  it('a timeout fails only its own read, and the next on that channel gets a new connection', async () => {
+    const { exchange, sockets } = setup();
+    const first = expect(exchange.fetchOHLCV({ symbol: 'E-BTC-USDT', interval: '1h' })).rejects.toThrow(
+      'did not answer the history request within 5 seconds',
+    );
+    sockets[0].fire('open');
+    vi.advanceTimersByTime(4_000);
+    const doge = exchange.fetchOHLCV({ symbol: 'E-DOGE-USDT', interval: '1h' });
+    const next = exchange.fetchOHLCV({ symbol: 'E-BTC-USDT', interval: '1h' });
+    vi.advanceTimersByTime(1_000);
+    await first;
+    expect(sockets[0].close).not.toHaveBeenCalled();
+    sockets[0].fire('message', answer(DOGE));
+    await doge;
+    expect(sockets[0].close).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1_000);
+    sockets[1].fire('open');
+    expect(sockets[1].requests()).toEqual([expect.objectContaining({ channel: BTC })]);
+    sockets[1].fire('message', answer(BTC));
+    await next;
+  });
+
+  it('a late answer frees its channel without answering the next read', async () => {
+    const { exchange, sockets } = setup();
+    const first = expect(exchange.fetchOHLCV({ symbol: 'E-BTC-USDT', interval: '1h' })).rejects.toThrow('5 seconds');
+    sockets[0].fire('open');
     vi.advanceTimersByTime(5_000);
-    await silent;
-    expect(vi.getTimerCount()).toBe(0);
+    await first;
+    sockets[0].fire('message', { data: RECORDED });
+    await Promise.resolve();
+    const next = exchange.fetchOHLCV({ symbol: 'E-BTC-USDT', interval: '1h' });
+    expect(sockets[0].requests()).toHaveLength(2);
+    sockets[0].fire('message', answer(BTC));
+    expect(await next).toEqual([]);
+    expect(sockets).toHaveLength(1);
+  });
+
+  it('gives up on a read that waits 30 seconds behind others', async () => {
+    const { exchange, sockets } = setup();
+    const read = () => exchange.fetchOHLCV({ symbol: 'E-BTC-USDT', interval: '1h' });
+    const slow = Array.from({ length: 7 }, read);
+    sockets[0].fire('open');
+    const last = expect(read()).rejects.toThrow('waited 30 seconds without being sent');
+    for (const answered of slow.slice(0, 6)) {
+      vi.advanceTimersByTime(4_900);
+      sockets[0].fire('message', answer(BTC));
+      await answered;
+    }
+    vi.advanceTimersByTime(600);
+    await last;
+    sockets[0].fire('message', answer(BTC));
+    await slow[6];
+  });
+
+  it('names the reason for a bad range, an answer without data and a disposed exchange', async () => {
+    const { exchange, sockets } = setup();
+    const read = (range = {}) => exchange.fetchOHLCV({ symbol: 'E-BTC-USDT', interval: '1h', ...range });
+    await expect(read({ from: 2, to: 1 })).rejects.toThrow('Invalid candle range');
+    await expect(read({ to: NaN })).rejects.toThrow('Invalid candle range');
+    expect(sockets).toHaveLength(0);
+
+    const empty = expect(read()).rejects.toThrow('Missing Bitrue candle data');
+    sockets[0].fire('open');
+    sockets[0].fire('message', { data: JSON.stringify({ event_rep: 'rep', channel: BTC, status: 'ok' }) });
+    await empty;
+
+    const asked = expect(read()).rejects.toThrow('Bitrue was disposed');
+    exchange.dispose();
+    await asked;
+    await expect(read()).rejects.toThrow('Bitrue was disposed');
   });
 });

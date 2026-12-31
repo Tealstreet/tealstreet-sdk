@@ -1,21 +1,30 @@
 //! Candle and trade history. Bitrue answers both only over its WebSocket, so these reads use a
 //! connection of their own: hosts keep the public feed closed (the candle server) or shared (hosted
 //! accounts), and a rejected history request drops the connection it came in on. One connection
-//! serves every read of the engine. It opens with the first and closes once idle.
+//! serves every read of the engine. The first read opens it, and it closes once idle.
 use super::*;
+use safe_cex_engine::socket_lifecycle::RetireReason;
+use std::collections::VecDeque;
 
-const READ_TIMEOUT_MS: f64 = 5_000.0;
+/// How long Bitrue has to answer a request, from when it was sent.
+const ANSWER_TIMEOUT_MS: f64 = 5_000.0;
+/// How long a read may wait to be sent: for the connection, or behind others on its channel.
+const WAIT_LIMIT_MS: f64 = 30_000.0;
 const IDLE_CLOSE_MS: f64 = 30_000.0;
-const MAX_WAITING: usize = 32;
+const MAX_READS: usize = 32;
 const MAX_ROWS: u32 = 300;
 
 #[derive(Default)]
 pub(crate) struct Reads {
     socket: Option<SocketId>,
     open: bool,
+    /// Channels whose last request got no answer. Answers carry no request ID, so a late one would
+    /// pass for the next on its channel: it needs that late answer, or a new connection, first.
+    silent: HashSet<String>,
     idle: Option<TimerId>,
-    /// Answers name only their channel, so each channel has one request out at a time: its first.
-    queues: HashMap<String, Vec<SocketRead>>,
+    waiting: HashMap<String, VecDeque<SocketRead>>,
+    /// The one request each channel has out.
+    asked: HashMap<String, SocketRead>,
 }
 enum SocketReadKind {
     Candles {
@@ -32,6 +41,7 @@ struct SocketRead {
     symbol: String,
     kind: SocketReadKind,
     timer: TimerId,
+    deadline: f64,
 }
 
 impl Bitrue {
@@ -39,7 +49,7 @@ impl Bitrue {
         Policy {
             operation: Operation::Read,
             credential: None,
-            timeout_ms: READ_TIMEOUT_MS as u32,
+            timeout_ms: (WAIT_LIMIT_MS + ANSWER_TIMEOUT_MS) as u32,
             pacing: None,
             retry: RetryPolicy::Never,
         }
@@ -95,7 +105,8 @@ impl Bitrue {
             let _ = cx.fail_context(&context, "Unknown Bitrue market");
             return;
         };
-        if self.reads.queues.values().map(Vec::len).sum::<usize>() >= MAX_WAITING {
+        let waiting: usize = self.reads.waiting.values().map(VecDeque::len).sum();
+        if waiting + self.reads.asked.len() >= MAX_READS {
             let _ = cx.fail_context(&context, "Too many Bitrue history requests are waiting");
             return;
         }
@@ -103,56 +114,77 @@ impl Bitrue {
             cx.clear_timer(idle);
         }
         let channel = topic(&symbol, suffix);
-        let queue = self.reads.queues.entry(channel.clone()).or_default();
-        queue.push(SocketRead {
+        let queue = self.reads.waiting.entry(channel).or_default();
+        queue.push_back(SocketRead {
             context,
             symbol,
             kind,
-            timer: cx.set_timer(READ_TIMEOUT_MS),
+            timer: cx.set_timer(WAIT_LIMIT_MS),
+            deadline: cx.now + WAIT_LIMIT_MS,
         });
-        let first = queue.len() == 1;
-        if self.reads.socket.is_none() {
-            self.open_reads(cx);
-        } else if first && self.reads.open {
-            self.send_first(cx, &channel);
-        }
+        self.dial_reads(cx);
+        self.advance_reads(cx);
     }
-    fn open_reads(&mut self, cx: &mut Cx<'_, Pending>) {
-        // Not the public role, which hosts keep closed on engines without a feed of their own.
-        let spec = safe_cex_engine::SocketSpec::new(PUBLIC).channel(SocketChannel::Business);
-        let socket = cx.connect(spec);
-        if socket.0 == 0 {
-            self.fail_reads(cx, "Bitrue history is not available on this connection");
-            return;
+    /// Opens the connection when a read waits for one. Refused during the engine's backoff,
+    /// which calls this again when it ends.
+    pub(crate) fn dial_reads(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.reads.socket.is_none()
+            && !self.reads.waiting.is_empty()
+            && let Some(feeds) = self.feeds
+            && let Ok(epoch) = cx.connect_socket(feeds.history, PUBLIC)
+        {
+            self.reads.socket = Some(epoch.socket());
         }
-        self.reads.socket = Some(socket);
     }
     fn close_reads(&mut self, cx: &mut Cx<'_, Pending>) {
-        if let Some(socket) = self.reads.socket.take() {
-            cx.close(socket);
-        }
-        self.reads.open = false;
-    }
-    fn fail_reads(&mut self, cx: &mut Cx<'_, Pending>, reason: &str) {
-        for read in self.reads.queues.drain().flat_map(|(_, queue)| queue) {
-            cx.clear_timer(read.timer);
-            let _ = cx.fail_context(&read.context, reason);
+        if let Some(feeds) = self.feeds {
+            cx.retire_socket(feeds.history, RetireReason::Closed);
         }
     }
-    fn send_first(&self, cx: &mut Cx<'_, Pending>, channel: &str) {
-        let (Some(socket), Some(read)) = (
-            self.reads.socket,
-            self.reads
-                .queues
-                .get(channel)
-                .and_then(|queue| queue.first()),
-        ) else {
+    /// Sends what can be sent. With nothing out, it then replaces a connection a waiting read
+    /// cannot use, or starts the idle time of one with nothing left to do.
+    fn advance_reads(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !self.reads.open {
+            return;
+        }
+        let Reads {
+            silent, waiting, ..
+        } = &self.reads;
+        let blocked = silent.iter().any(|channel| waiting.contains_key(channel));
+        if !blocked {
+            for channel in waiting.keys().cloned().collect::<Vec<_>>() {
+                self.send_next(cx, &channel);
+            }
+        }
+        if !self.reads.asked.is_empty() {
+            return;
+        }
+        if blocked {
+            self.close_reads(cx);
+        } else if self.reads.waiting.is_empty() && self.reads.idle.is_none() {
+            self.reads.idle = Some(cx.set_timer(IDLE_CLOSE_MS));
+        }
+    }
+    fn send_next(&mut self, cx: &mut Cx<'_, Pending>, channel: &str) {
+        let Some(socket) = self.reads.socket else {
+            return;
+        };
+        if self.reads.asked.contains_key(channel) {
+            return;
+        }
+        let Some(queue) = self.reads.waiting.get_mut(channel) else {
             return;
         };
         // An expired read stays first until its own timer reports it.
-        if cx.validate_http_context(&read.context).is_err() {
+        let Some(mut read) = queue.pop_front_if(|read| cx.now < read.deadline) else {
             return;
+        };
+        if queue.is_empty() {
+            self.reads.waiting.remove(channel);
         }
+        cx.clear_timer(read.timer);
+        read.timer = cx.set_timer(ANSWER_TIMEOUT_MS);
+        read.deadline = cx.now + ANSWER_TIMEOUT_MS;
         let (end_idx, page_size, top) = match read.kind {
             SocketReadKind::Candles { to, limit, .. } => {
                 (to.map(|v| (v / 1000.0).floor() as u64), Some(limit), None)
@@ -169,6 +201,7 @@ impl Bitrue {
                 top,
             },
         };
+        self.reads.asked.insert(channel.to_owned(), read);
         cx.send(
             socket,
             ControlFrame::subscription(serde_json::to_string(&request).unwrap()),
@@ -179,21 +212,32 @@ impl Bitrue {
             return false;
         }
         self.reads.open = true;
-        for channel in self.reads.queues.keys().cloned().collect::<Vec<_>>() {
-            self.send_first(cx, &channel);
-        }
+        self.advance_reads(cx);
         true
     }
     pub(crate) fn reads_closed(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId) -> bool {
         if self.reads.socket != Some(socket) {
             return false;
         }
+        let opened = std::mem::take(&mut self.reads.open);
         self.reads.socket = None;
-        self.reads.open = false;
+        self.reads.silent.clear();
         if let Some(idle) = self.reads.idle.take() {
             cx.clear_timer(idle);
         }
-        self.fail_reads(cx, "Bitrue closed the history connection before answering");
+        for (_, read) in self.reads.asked.drain() {
+            cx.clear_timer(read.timer);
+            let reason = "Bitrue closed the history connection before answering";
+            let _ = cx.fail_context(&read.context, reason);
+        }
+        // Reads not sent yet go out on the next connection, unless this one never opened.
+        if !opened {
+            for read in self.reads.waiting.drain().flat_map(|(_, queue)| queue) {
+                cx.clear_timer(read.timer);
+                let _ =
+                    cx.fail_context(&read.context, "The Bitrue history connection did not open");
+            }
+        }
         true
     }
     pub(crate) fn reads_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
@@ -202,25 +246,30 @@ impl Bitrue {
             self.close_reads(cx);
             return true;
         }
-        let mut queues = self.reads.queues.values_mut();
-        let Some(read) = queues.find_map(|queue| {
+        let asked = self.reads.asked.iter().find(|(_, r)| r.timer == timer);
+        if let Some(channel) = asked.map(|(channel, _)| channel.clone()) {
+            let read = self.reads.asked.remove(&channel).unwrap();
+            let reason = "Bitrue did not answer the history request within 5 seconds";
+            let _ = cx.fail_context(&read.context, reason);
+            self.reads.silent.insert(channel);
+            self.advance_reads(cx);
+            return true;
+        }
+        let waiting = self.reads.waiting.iter().find_map(|(channel, queue)| {
             let at = queue.iter().position(|read| read.timer == timer)?;
-            Some(queue.remove(at))
-        }) else {
+            Some((channel.clone(), at))
+        });
+        let Some((channel, at)) = waiting else {
             return false;
         };
-        let reason = if self.reads.open {
-            "Bitrue did not answer the history request within 5 seconds"
-        } else {
-            "The Bitrue history connection did not open within 5 seconds"
-        };
+        let queue = self.reads.waiting.get_mut(&channel).unwrap();
+        let read = queue.remove(at).unwrap();
+        if queue.is_empty() {
+            self.reads.waiting.remove(&channel);
+        }
+        let reason = "The Bitrue history request waited 30 seconds without being sent";
         let _ = cx.fail_context(&read.context, reason);
-        // A late answer would pass for the next one on its channel, so the connection goes too.
-        self.close_reads(cx);
-        self.fail_reads(
-            cx,
-            "The Bitrue history connection closed: an earlier request got no answer",
-        );
+        self.advance_reads(cx);
         true
     }
     pub(crate) fn reads_message(
@@ -241,22 +290,21 @@ impl Bitrue {
         true
     }
     fn reply(&mut self, cx: &mut Cx<'_, Pending>, message: &Message<'_>, text: &str) {
-        let Some(queue) = self.reads.queues.get_mut(message.channel.as_ref()) else {
-            return;
-        };
-        let Some(read) = queue.first() else {
+        let channel = message.channel.as_ref();
+        let Some(read) = self.reads.asked.get(channel) else {
+            if self.reads.silent.remove(channel) {
+                self.advance_reads(cx);
+            }
             return;
         };
         if !message.cb_id.is_empty() && message.cb_id != format!("engine-{}", read.timer.0) {
             return;
         }
-        if cx.validate_http_context(&read.context).is_err() {
+        // Too late: the timer that is due reports it.
+        if cx.now >= read.deadline || cx.validate_http_context(&read.context).is_err() {
             return;
         }
-        let read = queue.remove(0);
-        if queue.is_empty() {
-            self.reads.queues.remove(message.channel.as_ref());
-        }
+        let read = self.reads.asked.remove(channel).unwrap();
         cx.clear_timer(read.timer);
         let multiplier = cx
             .store
@@ -278,11 +326,7 @@ impl Bitrue {
                 let _ = cx.fail_context(&read.context, error);
             }
         };
-        if self.reads.queues.is_empty() {
-            self.reads.idle = Some(cx.set_timer(IDLE_CLOSE_MS));
-        } else {
-            self.send_first(cx, &message.channel);
-        }
+        self.advance_reads(cx);
     }
 }
 fn candle_result(

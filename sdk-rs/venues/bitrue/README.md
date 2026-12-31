@@ -22,10 +22,16 @@ parameter and returns the newest 300 rows, so it cannot page back. The reads use
 connection of their own (`src/reads.rs`) because hosts keep the public feed closed
 (the candle server) or shared (hosted accounts):
 
-- One connection per engine, opened by the first read and closed after 30 s idle.
-  There is no reconnect: a dropped connection fails its reads, and the next one dials.
+- One connection per engine, opened by the first read and closed after 30 s idle. It is an
+  engine-managed connection like the price and account streams (`src/sockets.rs`), so a new one
+  waits for the backoff: 1 s, doubling to 10 s, starting over after 30 s connected.
 - An answer names only its channel, with no request ID. So each channel has one request out at
-  a time, and a read unanswered after 5 s closes the connection, failing what waits on it.
+  a time, and Bitrue has 5 s to answer from when it was sent. A read waits at most 30 s to be sent.
+- A timeout fails only its own read. A late answer would pass for the next on that channel, so the
+  channel is asked again only after that late answer, or on a new connection, which is made
+  once the other channels have their answers.
+- A dropped connection fails the reads it was asked; the ones not sent yet go out on the next. One
+  that never opened fails them all.
 - `endIdx` is the last candle's time in seconds, as a JSON number. Bitrue drops the
   connection when it is a string. It is ignored without `pageSize`.
 - `tests/fixtures/candle-history.json` is a recorded answer; the TypeScript reference

@@ -7,17 +7,32 @@ import { BaseWebSocket } from '../../../exchanges/base.ws';
 import { readBlob } from '../../../utils/readBlob';
 import { BASE_WS_URL } from './bitrue.types';
 
-const READ_TIMEOUT_MS = 5_000;
+/** How long Bitrue has to answer a request, from when it was sent. */
+const ANSWER_TIMEOUT_MS = 5_000;
+/** How long a read may wait to be sent: for the connection, or behind others on its channel. */
+const WAIT_LIMIT_MS = 30_000;
+const CONNECT_TIMEOUT_MS = 5_000;
 const IDLE_CLOSE_MS = 30_000;
-const MAX_WAITING = 32;
+const MAX_READS = 32;
+const REDIAL_MS = 1_000;
+const REDIAL_CAP_MS = 10_000;
+/** A connection up this long starts the redial delay over. */
+const STABLE_MS = 30_000;
 
 /** `endIdx` is in seconds and must be a number: Bitrue drops the connection on a string. */
 type HistoryParams = { endIdx?: number; pageSize?: number };
+type Timer = ReturnType<typeof setTimeout>;
 type Read = {
   params: HistoryParams;
   resolve: (reply: Record<string, any>) => void;
   reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  timer: Timer;
+};
+/** A timer that never keeps the process alive. */
+const after = (ms: number, run: () => void): Timer => {
+  const timer = setTimeout(run, ms);
+  (timer as { unref?: () => void }).unref?.();
+  return timer;
 };
 
 /**
@@ -26,47 +41,62 @@ type Read = {
  * has one request out at a time.
  */
 export class BitrueHistoryWebsocket extends BaseWebSocket<BitrueExchange> {
-  private queues = new Map<string, Read[]>();
-  private idleTimer: ReturnType<typeof setTimeout> | undefined;
-  private isOpen = false;
+  private waiting = new Map<string, Read[]>();
+  /** The one request each channel has out. */
+  private asked = new Map<string, Read>();
+  /** Channels whose last request got no answer: a late one would pass for the next on its channel. */
+  private silent = new Set<string>();
+  private connectTimer: Timer | undefined;
+  private idleTimer: Timer | undefined;
+  private redialTimer: Timer | undefined;
+  private openedAt: number | undefined;
+  private failures = 0;
+  private dialNotBefore = 0;
 
   request = (channel: string, params: HistoryParams) =>
     new Promise<Record<string, any>>((resolve, reject) => {
-      const waiting = [...this.queues.values()].reduce((sum, queue) => sum + queue.length, 0);
-      if (this.isDisposed || waiting >= MAX_WAITING) {
+      const reads = [...this.waiting.values()].reduce((sum, queue) => sum + queue.length, this.asked.size);
+      if (this.isDisposed) {
+        reject(new Error('Bitrue was disposed'));
+        return;
+      }
+      if (reads >= MAX_READS) {
         reject(new Error('Too many Bitrue history requests are waiting'));
         return;
       }
       clearTimeout(this.idleTimer);
-      const timer = setTimeout(
-        () =>
-          this.fail(
-            this.isOpen
-              ? 'Bitrue did not answer the history request within 5 seconds'
-              : 'The Bitrue history connection did not open within 5 seconds',
-          ),
-        READ_TIMEOUT_MS,
-      );
-      const queue = [...(this.queues.get(channel) ?? []), { params, resolve, reject, timer }];
-      this.queues.set(channel, queue);
-      if (!this.ws) this.open();
-      else if (this.isOpen && queue.length === 1) this.sendFirst(channel);
+      this.idleTimer = undefined;
+      const read: Read = { params, resolve, reject, timer: after(WAIT_LIMIT_MS, () => this.expire(channel, read)) };
+      this.waiting.set(channel, [...(this.waiting.get(channel) ?? []), read]);
+      this.dial();
+      this.advance();
     });
 
   dispose() {
-    this.fail('Bitrue was disposed');
+    clearTimeout(this.redialTimer);
+    this.close('Bitrue was disposed', 'Bitrue was disposed');
   }
 
-  private open() {
+  /** Opens the connection when a read waits for one, no sooner than the redial delay allows. */
+  private dial() {
+    if (this.ws || !this.waiting.size) return;
+    clearTimeout(this.redialTimer);
+    const delay = this.dialNotBefore - Date.now();
+    if (delay > 0) {
+      this.redialTimer = after(delay, () => this.dial());
+      return;
+    }
     const ws = this.createWebsocket(BASE_WS_URL.public + '?requestId=' + nanoid());
     this.ws = ws;
+    this.connectTimer = after(CONNECT_TIMEOUT_MS, () => this.close());
     ws.addEventListener('open', () => {
       if (this.ws !== ws) return;
-      this.isOpen = true;
-      for (const channel of this.queues.keys()) this.sendFirst(channel);
+      clearTimeout(this.connectTimer);
+      this.openedAt = Date.now();
+      this.advance();
     });
     ws.addEventListener('close', () => {
-      if (this.ws === ws) this.fail('Bitrue closed the history connection before answering');
+      if (this.ws === ws) this.close();
     });
     ws.addEventListener('message', async ({ data }: MessageEvent) => {
       const json = jsonParse(data instanceof Blob ? await readBlob(data) : data);
@@ -80,31 +110,85 @@ export class BitrueHistoryWebsocket extends BaseWebSocket<BitrueExchange> {
     });
   }
 
-  private sendFirst(channel: string) {
-    const params = this.queues.get(channel)?.[0]?.params;
-    if (params) this.ws?.send(JSON.stringify({ event: 'req', params: { channel, cb_id: nanoid(), ...params } }));
+  /**
+   * Sends what can be sent. With nothing out, it then replaces a connection a waiting read cannot
+   * use, or starts the idle time of one with nothing left to do.
+   */
+  private advance() {
+    if (this.openedAt === undefined) return;
+    const blocked = [...this.silent].some((channel) => this.waiting.has(channel));
+    if (!blocked) for (const channel of [...this.waiting.keys()]) this.sendNext(channel);
+    if (this.asked.size) return;
+    if (blocked) this.close();
+    else if (!this.idleTimer) this.idleTimer = after(IDLE_CLOSE_MS, () => this.close());
+  }
+
+  private sendNext(channel: string) {
+    const [read, ...rest] = this.waiting.get(channel) ?? [];
+    if (!read || this.asked.has(channel)) return;
+    this.keepWaiting(channel, rest);
+    clearTimeout(read.timer);
+    read.timer = after(ANSWER_TIMEOUT_MS, () => {
+      this.asked.delete(channel);
+      this.silent.add(channel);
+      read.reject(new Error('Bitrue did not answer the history request within 5 seconds'));
+      this.advance();
+    });
+    this.asked.set(channel, read);
+    this.ws?.send(JSON.stringify({ event: 'req', params: { channel, cb_id: nanoid(), ...read.params } }));
+  }
+
+  private keepWaiting(channel: string, reads: Read[]) {
+    if (reads.length) this.waiting.set(channel, reads);
+    else this.waiting.delete(channel);
+  }
+
+  private expire(channel: string, expired: Read) {
+    this.keepWaiting(
+      channel,
+      (this.waiting.get(channel) ?? []).filter((read) => read !== expired),
+    );
+    expired.reject(new Error('The Bitrue history request waited 30 seconds without being sent'));
+    this.advance();
   }
 
   private reply(json: Record<string, any>) {
-    const [read, ...rest] = this.queues.get(json.channel) ?? [];
-    if (!read) return;
-    clearTimeout(read.timer);
-    if (rest.length) this.queues.set(json.channel, rest);
-    else this.queues.delete(json.channel);
-    read.resolve(json);
-    if (this.queues.size) this.sendFirst(json.channel);
-    else this.idleTimer = setTimeout(() => this.fail('Bitrue history is idle'), IDLE_CLOSE_MS);
+    const read = this.asked.get(json.channel);
+    if (read) {
+      clearTimeout(read.timer);
+      this.asked.delete(json.channel);
+      read.resolve(json);
+    } else if (!this.silent.delete(json.channel)) {
+      return;
+    }
+    this.advance();
   }
 
-  /** Closes the connection and fails what still waits: a late reply would pass for its channel's next one. */
-  private fail(reason: string) {
+  /** Reads not sent yet go out on the next connection, unless this one never opened. */
+  private close(reason = 'Bitrue closed the history connection before answering', unsent?: string) {
+    const { ws, openedAt } = this;
+    clearTimeout(this.connectTimer);
     clearTimeout(this.idleTimer);
-    const reads = [...this.queues.values()].flat();
-    this.queues.clear();
-    const ws = this.ws;
+    this.idleTimer = undefined;
     this.ws = undefined;
-    this.isOpen = false;
-    ws?.close();
+    this.openedAt = undefined;
+    this.silent.clear();
+    if (ws) {
+      if (openedAt !== undefined && Date.now() - openedAt >= STABLE_MS) this.failures = 0;
+      this.dialNotBefore = Date.now() + Math.min(REDIAL_MS * 2 ** this.failures, REDIAL_CAP_MS);
+      this.failures += 1;
+      ws.close();
+    }
+    this.failAll([...this.asked.values()], reason);
+    this.asked.clear();
+    if (unsent || openedAt === undefined) {
+      this.failAll([...this.waiting.values()].flat(), unsent ?? 'The Bitrue history connection did not open');
+      this.waiting.clear();
+    }
+    this.dial();
+  }
+
+  private failAll(reads: Read[], reason: string) {
     for (const { timer, reject } of reads) {
       clearTimeout(timer);
       reject(new Error(reason));

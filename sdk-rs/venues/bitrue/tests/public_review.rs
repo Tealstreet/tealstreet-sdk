@@ -239,7 +239,7 @@ fn different_candle_windows_do_not_share_the_first_response() {
     assert!(!result.contains("1704067200"));
 }
 #[test]
-fn timed_out_reads_close_the_socket_and_late_responses_cannot_resolve_a_new_read() {
+fn a_channel_that_timed_out_is_asked_again_only_on_a_new_connection() {
     let (mut e, _) = boot();
     let socket = support::open_history(&mut e, 2.0);
     candles(&mut e, 2.0, 1, None);
@@ -256,18 +256,26 @@ fn timed_out_reads_close_the_socket_and_late_responses_cannot_resolve_a_new_read
     let done = completions(&actions);
     assert_eq!(done[0].0, 1);
     assert!(done[0].1.is_err());
+    candles(&mut e, 5003.0, 2, None);
+    let actions: Vec<_> = drain(&mut e, 5003.0).collect();
+    assert!(requests(&actions).is_empty());
     assert!(
         actions
             .iter()
             .any(|a| matches!(a,Action::WsClose{socket:s}if *s==socket))
     );
-    candles(&mut e, 6003.0, 2, None);
+    let redial = actions.iter().find_map(|a| match a {
+        Action::SetTimer { timer, at_ms } if (5753.0..=6003.0).contains(at_ms) => Some(*timer),
+        _ => None,
+    });
+    let timer = redial.expect("one backoff");
+    e.handle(6003.0, Event::TimerFired { timer });
     let next = drain(&mut e, 6003.0)
         .find_map(|a| match a {
             Action::WsConnect { socket, .. } => Some(socket),
             _ => None,
         })
-        .expect("the next read opens a new connection");
+        .expect("the waiting read opens a new connection");
     e.handle(6003.0, Event::WsOpened { socket: next });
     let sent: Vec<_> = drain(&mut e, 6003.0).collect();
     let cb = requests(&sent).remove(0).params.cb_id;

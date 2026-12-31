@@ -5,6 +5,7 @@ mod codes;
 mod history;
 mod reads;
 pub mod sign;
+mod sockets;
 mod trading;
 mod wire;
 use safe_cex_engine::Level;
@@ -20,11 +21,8 @@ use safe_cex_engine::selected_read::{
     AdmittedRead, ReadLeg, ReadLegPolicy, ReadPolicy, ReadRequest, ReadRole, SelectedRead,
 };
 use safe_cex_engine::signing::Identity;
-use safe_cex_engine::socket::{Config, Supervisor, Tick};
 use safe_cex_engine::time;
-use safe_cex_engine::{
-    Command, Cx, Method, PublicFeedPolicy, Response, SocketChannel, SocketId, TimerId, Venue,
-};
+use safe_cex_engine::{Command, Cx, Method, Response, SocketId, TimerId, Venue};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use wire::{CandleWire, Contract, ContractKey, Message, Payload};
@@ -119,24 +117,10 @@ pub struct ContractInfo {
     pub min_order_money: f64,
     pub max_limit_volume: f64,
 }
+#[derive(Default)]
 struct Connection {
     socket: Option<SocketId>,
     open: bool,
-    supervisor: Supervisor,
-}
-impl Default for Connection {
-    fn default() -> Self {
-        Self {
-            socket: None,
-            open: false,
-            supervisor: Supervisor::new(Config {
-                idle_timeout_ms: 20_000.0,
-                ping_interval_ms: None,
-                backoff_base_ms: 1_000.0,
-                ..Config::default()
-            }),
-        }
-    }
 }
 #[derive(Default)]
 struct DepthState {
@@ -157,6 +141,7 @@ pub struct Bitrue {
     account: account::Account,
     trading: trading::Trading,
     contracts: HashMap<String, ContractInfo>,
+    feeds: Option<sockets::Feeds>,
     public: Connection,
     channels: HashMap<String, Channel>,
     books: HashMap<String, DepthState>,
@@ -261,6 +246,7 @@ impl Bitrue {
             account: account::Account::default(),
             trading: trading::Trading::default(),
             contracts: HashMap::new(),
+            feeds: None,
             public: Connection::default(),
             channels: HashMap::new(),
             books: HashMap::new(),
@@ -655,14 +641,13 @@ impl Bitrue {
             },
         );
     }
-    fn connect(&mut self, cx: &mut Cx<'_, Pending>) {
-        // Suppressed public feeds never open; supervising them would only churn retries.
-        if cx.public_feed_policy() == PublicFeedPolicy::Direct {
-            self.public.supervisor.connecting(cx);
+    fn open_public(&mut self, cx: &mut Cx<'_, Pending>) {
+        // Refused while the host keeps the public feed closed.
+        if let Some(feeds) = self.feeds
+            && let Ok(epoch) = cx.connect_socket(feeds.public, PUBLIC)
+        {
+            self.public.socket = Some(epoch.socket());
         }
-        self.public.socket = Some(
-            cx.connect(safe_cex_engine::SocketSpec::new(PUBLIC).channel(SocketChannel::Public)),
-        );
     }
     fn subscription(
         &self,
@@ -733,6 +718,16 @@ impl Venue for Bitrue {
 
     fn display_name(&self) -> Option<&str> {
         Some("Bitrue")
+    }
+    fn managed_sockets() -> bool {
+        true
+    }
+    fn on_socket_event(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        event: safe_cex_engine::socket_lifecycle::LifecycleEvent,
+    ) -> Result<(), safe_cex_engine::socket_lifecycle::SocketError> {
+        self.socket_event(cx, event)
     }
     fn guard_pending_placements(&self) -> bool {
         true
@@ -832,6 +827,14 @@ impl Venue for Bitrue {
             );
             return;
         }
+        if let Err(error) = self.register_feeds(cx) {
+            cx.notice(
+                Level::Error,
+                code::STREAM_UNAVAILABLE,
+                format!("Bitrue connections are unavailable: {error:?}"),
+            );
+            return;
+        }
         self.markets(cx);
     }
     fn on_open(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId) {
@@ -842,7 +845,6 @@ impl Venue for Bitrue {
             return;
         }
         self.public.open = true;
-        self.public.supervisor.opened(cx);
         let markets: Vec<_> = cx
             .store
             .markets()
@@ -882,7 +884,6 @@ impl Venue for Bitrue {
         let Ok(message) = serde_json::from_str::<Message<'_>>(text) else {
             return;
         };
-        self.public.supervisor.received(cx.now);
         if answer_ping(cx, socket, &message) {
             return;
         }
@@ -983,7 +984,6 @@ impl Venue for Bitrue {
             }
             cx.book_changed(symbol);
         }
-        self.public.supervisor.retry(cx);
     }
     fn on_item(&mut self, cx: &mut Cx<'_, Pending>, pending: &mut Pending, item: &str) {
         match &mut pending.job {
@@ -1133,7 +1133,7 @@ impl Venue for Bitrue {
                     .collect();
                 cx.store.set_markets(rows);
                 cx.store.set_tickers(tickers);
-                self.connect(cx);
+                self.open_public(cx);
                 for command in std::mem::take(&mut self.deferred) {
                     self.on_command(cx, command);
                 }
@@ -1267,21 +1267,6 @@ impl Venue for Bitrue {
         if self.startup_retry.on_timer(timer).is_some() {
             self.markets(cx);
             return;
-        }
-        match self.public.supervisor.on_timer(cx, timer) {
-            Tick::Reconnect => {
-                self.connect(cx);
-                return;
-            }
-            Tick::TimedOut(_) => {
-                if let Some(socket) = self.public.socket {
-                    cx.close(socket);
-                    self.on_close(cx, socket, 1006);
-                }
-                return;
-            }
-            Tick::Handled | Tick::Ping => return,
-            Tick::Unhandled => {}
         }
         let fallback = self
             .books

@@ -1127,12 +1127,15 @@ export class BitrueExchange extends BaseExchange {
 
   fetchOHLCV = async (opts: OHLCVOptions) => {
     const { from = -Infinity, to } = opts;
+    const badDate = (date?: number) => date !== undefined && !Number.isFinite(date);
+    if (badDate(opts.from) || badDate(to) || from > (to ?? Infinity)) throw new Error('Invalid candle range');
     const limit = Math.min(Math.max(opts.limit ?? 300, 1), 300);
     const reply = await this.historyWebsocket.request(
       this.publicWebsocket.formatKlineTopic(opts.symbol, opts.interval),
       { pageSize: limit, ...(to === undefined ? {} : { endIdx: Math.floor(to / 1000) }) },
     );
     if (reply.status && reply.status !== 'ok') throw new Error('Bitrue candle request rejected');
+    if (!reply.data) throw new Error('Missing Bitrue candle data');
     return this.publicWebsocket
       .mapKline(reply.data, opts.symbol)
       .filter(({ timestamp }) => timestamp * 1000 >= from && timestamp * 1000 <= (to ?? Infinity))
