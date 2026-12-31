@@ -271,7 +271,11 @@ impl Bitrue {
         order.created = order.created.or(seen.created);
     }
     /// An order this client placed: all it fills is new, whenever a list first shows it.
+    /// Bitrue answers a stop with an ID it does not list it under, so its list row starts it.
     pub(crate) fn placed(&mut self, now: f64, symbol: &str, mut order: Seen) {
+        if order.conditional {
+            return;
+        }
         order.created = Some(now);
         self.track_order(now, symbol, &order, Old::Filled(0.0));
         self.account.placed(&order.id);

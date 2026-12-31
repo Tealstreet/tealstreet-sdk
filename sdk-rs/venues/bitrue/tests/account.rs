@@ -22,6 +22,8 @@ struct Harness {
     opening_read: bool,
     /// It also reads the first market's orders again, whose list went out before it.
     opening_orders: bool,
+    /// Requests with this in their path stay unanswered.
+    held: Option<&'static str>,
     /// When the simulated stream last pinged.
     pinged: f64,
     reopened: i32,
@@ -54,6 +56,7 @@ impl Harness {
             private: SocketId(0),
             opening_read: true,
             opening_orders: true,
+            held: None,
             pinged: 0.0,
             reopened: 0,
             now: 0.0,
@@ -2150,8 +2153,10 @@ mod gap {
             self.pinged = self.pinged.max(self.now);
             let mut asked = Vec::new();
             loop {
-                while !self.pending.is_empty() {
-                    let request = self.pending.remove(0);
+                let held = self.held;
+                let answers = |r: &HttpRequest| !held.is_some_and(|path| r.url.contains(path));
+                while let Some(at) = self.pending.iter().position(answers) {
+                    let request = self.pending.remove(at);
                     let url = request.url.to_string();
                     let btc = url.contains("E-BTC-USDT");
                     let answer = [
@@ -2173,7 +2178,7 @@ mod gap {
                     }
                 }
                 self.open_new_stream();
-                if !self.pending.is_empty() {
+                if self.pending.iter().any(answers) {
                     continue;
                 }
                 let cleared: Vec<_> = (self.actions.iter())
@@ -2725,6 +2730,49 @@ mod gap {
     }
 
     #[test]
+    fn a_placed_stop_is_followed_by_the_id_it_is_listed_under() {
+        let mut h = resting();
+        h.e.store_mut().update_setting("E-BTC-USDT", |setting| {
+            setting.leverage = 20.0;
+            setting.margin_type = Some(MarginType::Cross);
+        });
+        let listed = ORDER.replace(
+            "}]}",
+            &format!("}},{}", stop("NEW").split_once('[').unwrap().1),
+        );
+        let venue = Venue {
+            list: listed,
+            account: POSITION,
+            write: r#"{"code":"0","data":{"orderId":"unreliable-stop-id"}}"#,
+            ..Venue::default()
+        };
+        h.e.store_mut()
+            .set_tickers(vec![safe_cex_engine::model::Ticker {
+                id: "E-BTC-USDT".into(),
+                symbol: "E-BTC-USDT".into(),
+                last: 100.0,
+                mark: 100.0,
+                ..Default::default()
+            }]);
+        let orders = r#"[{"symbol":"E-BTC-USDT","type":"stop_market","side":"sell","amount":100,"price":90,"reduceOnly":true}]"#;
+        h.run(5_000.0, &venue);
+        h.command(Command::PlaceOrders {
+            command: 7,
+            orders: serde_json::from_str(orders).unwrap(),
+        });
+        let asked = h.run(120_000.0, &venue);
+        let failed = h.actions.iter().find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(error.legacy_text()),
+            _ => None,
+        });
+        assert_eq!(failed, None);
+        assert!(asked.iter().any(|url| url.ends_with("/v2/order")), "placed");
+        assert!(!asked.iter().any(|url| url.contains("/v2/order?")));
+        assert!(h.not_known().is_empty());
+        assert_eq!(h.e.store().orders().len(), 2);
+    }
+
+    #[test]
     fn a_cancelled_stop_is_cancelled_and_nothing_else() {
         let mut h = with_stop();
         let venue = Venue {
@@ -2878,6 +2926,59 @@ mod gap {
         h.run(120_000.0, &venue);
         assert!(h.announced().is_empty());
         assert_eq!(h.not_known().len(), 1);
+    }
+
+    #[test]
+    fn a_reconnect_while_a_read_is_out_changes_nothing() {
+        for path in ["/openOrders", "/v2/order?", "/myTrades"] {
+            let mut h = resting();
+            h.drop_stream();
+            let venue = Venue {
+                order: row("FILLED", 100),
+                trades: trades(&[(4, 101), (6, 103)]),
+                ..Venue::default()
+            };
+            h.held = Some(path);
+            h.run(6_000.0, &venue);
+            assert!(h.announced().is_empty(), "{path}");
+            h.drop_stream();
+            h.run(6_000.0, &venue);
+            // The list that was out was made before the order filled.
+            if path == "/openOrders" {
+                h.reply("/openOrders", ORDER);
+            }
+            h.held = None;
+            h.run(30_000.0, &venue);
+            assert_eq!(h.announced(), [(101.0, 40.0), (103.0, 60.0)], "{path}");
+            assert!(h.not_known().is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn many_orders_that_end_at_once_share_their_trades_and_the_pace() {
+        let ids: Vec<_> = (0..30).map(|i| format!("{}", 500_100 + i)).collect();
+        let rows: Vec<_> = ids
+            .iter()
+            .map(|id| format!(r#"{{"orderId":{id},"type":"LIMIT","side":"BUY","status":"NEW","action":"OPEN","price":100,"origQty":10,"executedQty":0,"transactTime":1}}"#))
+            .collect();
+        let mut h = Harness::new();
+        h.reply("/account", EMPTY);
+        let list = format!(r#"{{"code":"0","data":[{}]}}"#, rows.join(","));
+        h.reply("/openOrders", &list);
+        h.run(1_000.0, &Venue::listing(list));
+        h.drop_stream();
+        let book = (ids.iter().enumerate())
+            .map(|(i, id)| trade(i + 1, id, "BUY", 1, 100, DAY + i as u64))
+            .collect();
+        let venue = Venue {
+            book,
+            ..Venue::default()
+        };
+        let asked = h.run(20_000.0, &venue);
+        assert_eq!(h.announced().len(), 30);
+        let count = |path: &str| asked.iter().filter(|url| url.contains(path)).count();
+        assert_eq!(count("/v2/order?"), 30);
+        assert!(count("/myTrades") <= 12, "{}", count("/myTrades"));
     }
 
     #[test]

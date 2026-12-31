@@ -39,24 +39,44 @@ connection of their own (`src/reads.rs`) because hosts keep the public feed clos
 
 ## Fills and order ends (TEAL-1447)
 
-`src/settle.rs` gives every order a known end and announces every fill once:
+`src/settle.rs` gives every order a known end and announces every fill once.
 
-- An order that leaves the open orders without an event is looked up after 2 s: `GET /fapi/v2/order`
-  for its status, then `GET /fapi/v2/myTrades` when any of it filled. A part fill that a list shows
-  first is priced from `myTrades` too.
-- Trades go through the delivered-interval ledger the stream uses (`Account::execution`), in the
-  same arithmetic. An amount both report is announced once, whichever comes first.
-- What an order filled before its market's first list is old and is never announced.
-- Bitrue has served trade quantities in contracts and in coins. A trade counts only when its price
-  and quote amount prove the unit, and an order's trades only when they add up to its filled amount.
-- Five answers that settle nothing (about 30 s) report the order as not known, once, as
-  `order.partially_filled`, which hosts show. A limit or an outage does not count as an answer.
-- While the account stream is down, the 2 s account poll also reads the open orders of up to two
-  markets with an order or a position, and of one other market, in turn: at most 90 a minute.
-- Look-ups share the order reads' lane, one at a time and 200 ms apart: at most 300 a minute
-  together. Bitrue publishes no number for its futures limit.
+**What is announced, and at what price.** Look-ups and the stream write one ledger of announced
+quantity (`Account::execution`), so an amount both report is announced once and never again at a
+better price. The stream's own exact prices are announced at once. A fill without one waits for its
+trades (`GET /fapi/v2/myTrades`), and gets the order's average, or no price, if they are not found.
 
-The answers are built from Bitrue's documentation; none was recorded from a live account.
+- Trades count only when the list is complete and they add up to the order's filled amount in coins.
+  Bitrue has served quantities in contracts and in coins; price and quote amount prove which.
+- A page of 1,000 may be cut off at either end, so the time before and after it is read too, up to
+  10 pages. A list still cut off then never counts.
+- What an order filled before the session is old. Its trades' times say which part that is.
+
+**How an order ended.** One that leaves the open orders without an event is looked up after 2 s
+(`GET /fapi/v2/order`).
+
+- Answered as open, or shown by a list or an event, it is open: nothing is reported.
+- A stop's or take profit's `executedQty` is its size. Cancelled means cancelled. One that fired is
+  settled by the trades of the order it became, if exactly one unknown order fits its side and size.
+- After a reconnect the trades of markets with an order or a position are searched for orders that
+  were never seen.
+- Five answers that settle nothing (about 30 s), or 15 minutes of failures, report the order once as
+  not known, as `order.partially_filled`, which hosts show.
+
+**Requests.** Order reads and look-ups share one lane: one at a time, 200 ms apart, so at most 300 a
+minute together with 30 account reads beside them. After a 429, 418, 403 or `-1003` the lane and the
+account poll stop for 5 s, doubling to 60 s, or for `Retry-After`. Bitrue publishes no number for its
+futures limit. An account without a stream, for good (REST-only signers) or for now, reads its open
+orders with the account poll:
+
+| | order reads a minute |
+| --- | --- |
+| nothing open | 6 |
+| margin locked by an order not seen yet | 30 |
+| one market with an order or a position | 60 |
+| two or more | 90 |
+
+The answers follow Bitrue's documentation; none was recorded from a live account.
 
 ## Standalone signing codecs
 
