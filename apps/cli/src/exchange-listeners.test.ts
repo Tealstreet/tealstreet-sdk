@@ -110,6 +110,14 @@ describe('setupExchangeListeners', () => {
     }
   });
 
+  it('prints a fill amount without binary noise', () => {
+    const emitter = new EventEmitter();
+    const context = listenerContext();
+    setupExchangeListeners({ emitter }, context, 'account-a');
+    emitter.emit('fill', { id: 'f', side: OrderSide.Buy, amount: 0.3 - 0.2, symbol: 'BTCUSDT', price: 100 });
+    expect(context.recordFill).toHaveBeenCalledExactlyOnceWith('f', 'Bought 0.1 BTCUSDT @ $100');
+  });
+
   it('prints each fill once after switching A → B → A', () => {
     const exchangeA = { emitter: new EventEmitter() };
     const exchangeB = { emitter: new EventEmitter() };
