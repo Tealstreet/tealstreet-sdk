@@ -17,12 +17,14 @@ import type {
 
 import type {
   AccountInfo,
+  BatchOrderResult,
   CancelFilter,
   ClosePositionOpts,
   ClosePositionResult,
   CombinedBalance,
   HistoricalPosition,
   PlaceOrderOptions,
+  PlaceOrderResult,
   PrintKind,
   ReducedOrderCut,
   RunCommandResult,
@@ -259,21 +261,37 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     },
   });
 
-  /** Settles an admission's reservation with the send's own outcome, success or failure. */
-  const settled = async <T extends readonly string[] | undefined>(
-    send: () => Promise<T>,
+  /**
+   * Settles an admission's reservation with the send's own outcome, success or failure. A failed send throws its own
+   * error whatever settling does; a settling error then only goes into `note`, for the observer.
+   */
+  const settled = async (
+    send: () => Promise<readonly string[] | undefined>,
     settle: ((outcome: { ids?: readonly string[]; error?: unknown }) => void) | undefined,
-  ): Promise<T> => {
-    let ids: T;
+    note: { settlingError?: string },
+  ): Promise<{
+    readonly orderIds: readonly string[];
+    readonly settling?: Pick<HostWriteEvent, 'error' | 'failure'>;
+  }> => {
+    let ids: readonly string[] | undefined;
     try {
       ids = await send();
     } catch (error) {
-      settle?.({ error });
+      try {
+        settle?.({ error });
+      } catch (settlingError) {
+        note.settlingError = messageOf(settlingError);
+      }
       throw error;
     }
-    // outside the try: a settle that throws must not settle again or report the sent order as failed
-    settle?.({ ids: ids ?? [] });
-    return ids;
+    const orderIds = Object.freeze((ids ?? []).slice());
+    try {
+      settle?.({ ids: orderIds });
+    } catch (error) {
+      // The order was accepted, and stays so: the observer is told of this beside its IDs.
+      return { orderIds, settling: { error: messageOf(error), failure: error } };
+    }
+    return { orderIds };
   };
 
   /** The write log names what was sent, not what was asked for. */
@@ -307,6 +325,21 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
   ): void => {
     host.onWrite?.({ method, account, summary, ok, ...extra });
   };
+
+  /** What the observer is told of orders sent one by one, when a part of them failed. */
+  const partFailure = (
+    results: readonly BatchOrderResult[],
+    failure: { readonly error: unknown; readonly settlingError?: string } | undefined,
+  ): Partial<HostWriteEvent> =>
+    failure
+      ? {
+          error: messageOf(failure.error),
+          failure: failure.error,
+          ...(failure.settlingError !== undefined && { settlingError: failure.settlingError }),
+          results,
+          ...(results.some((row) => row.parts.some((part) => part.outcome === 'unknown')) && { outcome: 'unknown' }),
+        }
+      : {};
 
   const summarizeBalance = (accounts: readonly string[] | undefined): CombinedBalance => {
     // `accounts ?? streaming` and not `accounts?.length ? … : streaming` — an
@@ -503,71 +536,54 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       const placeOrder = requireMethod(exchange, 'placeOrder', account);
       const cuts: ReducedOrderCut[] = [];
       const summary = `placeOrder ${opts.symbol} ${opts.side} ${opts.amount}`;
+      const note: { settlingError?: string } = {};
+      let isObserved = false;
+      /** Tells the observer first: an order whose only part failed then throws what that part threw. */
+      const answer = ({ result, failure }: Awaited<ReturnType<typeof acknowledged>>): PlaceOrderResult => {
+        const { parts } = result.results[0];
+        const isAccepted = parts.every((part) => part.outcome === 'accepted');
+        observe('placeOrder', account, sizedSummary(summary, undefined, cuts), isAccepted, {
+          orderIds: result.orderIds,
+          ...partFailure(result.results, failure),
+        });
+        isObserved = true;
+        if (failure && parts.length === 1 && !isAccepted) throw failure.error;
+        return {
+          orderIds: result.orderIds,
+          parts,
+          ...(result.sizing?.[0] ? { sizing: result.sizing[0] } : {}),
+          ...(cuts[0] ? { cut: cuts[0] } : {}),
+        };
+      };
       try {
         const policy = host.openingOrderPolicy?.(account);
-        if (policy) {
-          const { result, failure } = await acknowledged([opts], account, exchange, cuts, placeOrder, policy);
-          const parts = result.results[0].parts;
-          if (failure && parts.length === 1 && parts[0].outcome !== 'accepted') throw failure.error;
-          observe(
-            'placeOrder',
-            account,
-            sizedSummary(summary, undefined, cuts),
-            parts.every((part) => part.outcome === 'accepted'),
-            {
-              orderIds: result.orderIds,
-              ...(failure ? { error: messageOf(failure.error) } : {}),
-            },
-          );
-          return {
-            orderIds: result.orderIds,
-            parts,
-            ...(result.sizing?.[0] ? { sizing: result.sizing[0] } : {}),
-            ...(cuts[0] ? { cut: cuts[0] } : {}),
-          };
-        }
+        if (policy) return answer(await acknowledged([opts], account, exchange, cuts, placeOrder, policy));
         const order = toSafeCexPlaceOrder(opts, account);
         const clamped = clampReduceOnly(order, account, requireMarket(opts.symbol, account), cuts);
         const { admitted, refusal } = readAdmission(account, [clamped]);
         if (admitted?.beforeSend || refusal) {
           // Clamped again as it is sent: from the size asked, or resting orders would be taken off twice.
           cuts.length = 0;
-          const { result, failure } = await acknowledged(
-            [order],
-            account,
-            exchange,
-            cuts,
-            placeOrder,
-            refusal ? refusalPolicy(refusal.error, exchange, account) : undefined,
-            admitted,
+          return answer(
+            await acknowledged(
+              [order],
+              account,
+              exchange,
+              cuts,
+              placeOrder,
+              refusal ? refusalPolicy(refusal.error, exchange, account) : undefined,
+              admitted,
+            ),
           );
-          const parts = result.results[0].parts;
-          if (failure && parts.length === 1 && parts[0].outcome !== 'accepted') throw failure.error;
-          observe(
-            'placeOrder',
-            account,
-            sizedSummary(summary, undefined, cuts),
-            parts.every((part) => part.outcome === 'accepted'),
-            {
-              orderIds: result.orderIds,
-              ...(failure ? { error: messageOf(failure.error) } : {}),
-            },
-          );
-          return {
-            orderIds: result.orderIds,
-            parts,
-            ...(result.sizing?.[0] ? { sizing: result.sizing[0] } : {}),
-            ...(cuts[0] ? { cut: cuts[0] } : {}),
-          };
         }
         const settle = admitted?.reserve();
-        const ids = await settled(() => placeOrder(admitted?.orders[0] ?? clamped), settle);
-        const orderIds = Object.freeze((ids ?? []).slice());
-        observe('placeOrder', account, sizedSummary(summary, admitted, cuts), true, { orderIds });
+        const { orderIds, settling } = await settled(() => placeOrder(admitted?.orders[0] ?? clamped), settle, note);
+        observe('placeOrder', account, sizedSummary(summary, admitted, cuts), true, { orderIds, ...settling });
         const sizing = admitted?.sizing?.[0];
         return { orderIds, ...(sizing ? { sizing } : {}), ...(cuts[0] ? { cut: cuts[0] } : {}) };
       } catch (error) {
-        observe('placeOrder', account, summary, false, { error: messageOf(error) });
+        if (!isObserved)
+          observe('placeOrder', account, summary, false, { error: messageOf(error), failure: error, ...note });
         throw error;
       }
     },
@@ -577,6 +593,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       const placeOrders = requireMethod(exchange, 'placeOrders', account);
       const cuts: ReducedOrderCut[] = [];
       const summary = `placeOrders ${orders.length}x ${orders[0]?.symbol ?? ''}`.trim();
+      const note: { settlingError?: string } = {};
       try {
         const policy = host.openingOrderPolicy?.(account);
         if (policy) {
@@ -595,7 +612,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
             result.results.every((row) => row.parts.every((part) => part.outcome === 'accepted')),
             {
               orderIds: result.orderIds,
-              ...(failure ? { error: messageOf(failure.error) } : {}),
+              ...partFailure(result.results, failure),
             },
           );
           return cuts.length > 0 ? { ...result, cuts } : result;
@@ -626,15 +643,18 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
             result.results.every((row) => row.parts.every((part) => part.outcome === 'accepted')),
             {
               orderIds: result.orderIds,
-              ...(failure ? { error: messageOf(failure.error) } : {}),
+              ...partFailure(result.results, failure),
             },
           );
           return cuts.length > 0 ? { ...result, cuts } : result;
         }
         const settle = admitted?.reserve();
-        const ids = await settled(() => placeOrders(admitted ? [...admitted.orders] : payload), settle);
-        const orderIds = Object.freeze((ids ?? []).slice());
-        observe('placeOrders', account, sizedSummary(summary, admitted, cuts), true, { orderIds });
+        const { orderIds, settling } = await settled(
+          () => placeOrders(admitted ? [...admitted.orders] : payload),
+          settle,
+          note,
+        );
+        observe('placeOrders', account, sizedSummary(summary, admitted, cuts), true, { orderIds, ...settling });
         return {
           orderIds,
           ...(admitted?.sizing?.length ? { sizing: admitted.sizing } : {}),
@@ -644,6 +664,8 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         const partial = ScriptBatchOrderError.from(error);
         observe('placeOrders', account, summary, false, {
           error: messageOf(error),
+          failure: error,
+          ...note,
           ...(partial && {
             partialOrderIds: partial.partialOrderIds,
             ...(partial.outcome !== undefined && { outcome: partial.outcome }),

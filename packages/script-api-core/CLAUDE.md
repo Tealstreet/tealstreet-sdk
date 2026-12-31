@@ -251,7 +251,8 @@ before editing:
   stays uncertain for mixed/split or multi-ID native receipts until fresh venue evidence;
   only one ID per original opening proves the shared mapping. Empty receipts stay unknown. The settlement also
   carries `results` (`HostAdmissionOutcome`: every original order's parts), so a host can settle each opening on its
-  own receipt (the CLI does). The
+  own receipt (the CLI does). A settlement that throws never changes the answer to an accepted order: on every path the
+  call returns its IDs, and `onWrite` gets `ok: true` with the settling error beside them. The
   per-opening policy supplies independent settlement. Without either acknowledgement
   contract, native payloads, dispatch timing and receipts remain unchanged.
   Cancels never consult the policy. Hosts without the mode (mobile) omit it. The standalone CLI's commands gate
