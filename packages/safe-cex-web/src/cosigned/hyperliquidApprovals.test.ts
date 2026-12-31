@@ -237,7 +237,7 @@ describe('submit', () => {
     expect(venue.sent).toEqual([]);
   });
 
-  it("passes Hyperliquid's words on, and can be tried again", async () => {
+  it("passes Hyperliquid's words on, and never sends refused signatures again", async () => {
     const prepared = await prepare();
     const signatures = await sign(prepared);
     venue.refusal = 'Too many agents.';
@@ -246,9 +246,12 @@ describe('submit', () => {
       message: 'Hyperliquid refused: Too many agents.',
     });
     venue.refusal = undefined;
-    // The same nonce counts as used here, so what was taken before is never sent again.
     venue.sent = [];
-    await settled(prepared.submit(signatures));
+    // The test network counts a refused nonce as used.
+    await expect(prepared.submit(signatures)).rejects.toMatchObject({ code: 'refused' });
+    expect(venue.sent).toEqual([]);
+    const again = await prepare();
+    await settled(again.submit(await sign(again)));
     expect(venue.sent).toHaveLength(2);
   });
 
