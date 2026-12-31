@@ -37,6 +37,47 @@ connection of their own (`src/reads.rs`) because hosts keep the public feed clos
 - `tests/fixtures/candle-history.json` is a recorded answer; the TypeScript reference
   (`bitrue.ws-history.ts`) is tested on the same file.
 
+## Fills and order ends (TEAL-1447)
+
+`src/settle.rs` gives every order a known end and announces every fill once.
+
+**What is announced, and at what price.** Look-ups and the stream write one ledger of announced
+quantity (`Account::execution`), so an amount both report is announced once and never again at a
+better price. The stream's own exact prices are announced at once. A fill without one waits for its
+trades (`GET /fapi/v2/myTrades`), and gets the order's average, or no price, if they are not found.
+
+- Trades count only when the list is complete and they add up to the order's filled amount in coins.
+  Bitrue has served quantities in contracts and in coins; price and quote amount prove which.
+- A page of 1,000 may be cut off at either end, so the time before and after it is read too, up to
+  10 pages. A list still cut off then never counts.
+- What an order filled before the session is old. Its trades' times say which part that is.
+
+**How an order ended.** One that leaves the open orders without an event is looked up after 2 s
+(`GET /fapi/v2/order`).
+
+- Answered as open, or shown by a list or an event, it is open: nothing is reported.
+- A stop's or take profit's `executedQty` is its size. Cancelled means cancelled. One that fired is
+  settled by the trades of the order it became, if exactly one unknown order fits its side and size.
+- After a reconnect the trades of markets with an order or a position are searched for orders that
+  were never seen.
+- Five answers that settle nothing (about 30 s), or 15 minutes of failures, report the order once as
+  not known, as `order.partially_filled`, which hosts show.
+
+**Requests.** Order reads and look-ups share one lane: one at a time, 200 ms apart, so at most 300 a
+minute together with 30 account reads beside them. After a 429, 418, 403 or `-1003` the lane and the
+account poll stop for 5 s, doubling to 60 s, or for `Retry-After`. Bitrue publishes no number for its
+futures limit. An account without a stream, for good (REST-only signers) or for now, reads its open
+orders with the account poll:
+
+| | order reads a minute |
+| --- | --- |
+| nothing open | 6 |
+| margin locked by an order not seen yet | 30 |
+| one market with an order or a position | 60 |
+| two or more | 90 |
+
+The answers follow Bitrue's documentation; none was recorded from a live account.
+
 ## Standalone signing codecs
 
 Bitrue futures uses HMAC-SHA256, rendered as lowercase hex, over the exact
