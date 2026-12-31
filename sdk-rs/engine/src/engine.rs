@@ -6089,12 +6089,6 @@ pub trait Venue {
         }
     }
 
-    /// Whether a Spot order that only reduces is rounded down too, for a venue that refuses a
-    /// sell above the balance. `shouldRoundSizeDown` in TypeScript is the same rule.
-    fn rounds_spot_closes_down(&self) -> bool {
-        false
-    }
-
     /// Whether a typed size of 0 on a plain order marked `close` closes the whole position
     /// here. The engine refuses it elsewhere (TEAL-1400).
     fn closes_whole_without_size(&self) -> bool {
@@ -8108,7 +8102,6 @@ impl<V: Venue> Engine<V> {
         let rules = crate::order_size::Rules {
             minimum: &|market, kind| venue.order_minimum(market, kind),
             sizes: venue.size_rules(),
-            spot_closes_down: venue.rounds_spot_closes_down(),
             quantity_units: capabilities.quantity_units as u32,
         };
         settle_size(
@@ -8926,11 +8919,11 @@ impl<V: Venue> Engine<V> {
                 }
                 let minimum =
                     |market: &crate::model::Market, kind| self.venue.order_minimum(market, kind);
-                let (sized, mut told) = match sized {
-                    Some(Ok(settled)) => (settled.sized, Some(settled.told)),
-                    // An edit that had to wait comes back as a plain command.
-                    _ if cx.io.core.untold_sizes.waits(command.completion_id()) => (vec![0], None),
-                    _ => (Vec::new(), None),
+                // One that had to wait comes back as a plain command.
+                let mut settled = sized.and_then(Result::ok);
+                let sized = match &settled {
+                    Some(settled) => settled.sized.clone(),
+                    None => (cx.io.core.untold_sizes.sized(command.completion_id())).to_vec(),
                 };
                 let size_rules = crate::order_minimum::SizeRules {
                     in_coins: &sized,
@@ -8944,8 +8937,9 @@ impl<V: Venue> Engine<V> {
                 );
                 let mut held = match checked {
                     Ok((held, rounded)) => {
-                        if let (Some(held), Some(told)) = (&held, &mut told) {
-                            told.retain(|size| !held.holds(size.index));
+                        if let (Some(held), Some(settled)) = (&held, &mut settled) {
+                            settled.told.retain(|size| !held.holds(size.index));
+                            settled.sized = held.places_left(&settled.sized);
                         }
                         let core = &mut cx.io.core;
                         tell_rounded_sizes(
@@ -8985,11 +8979,10 @@ impl<V: Venue> Engine<V> {
                 let unchecked = !guarded;
                 #[cfg(not(feature = "order-locks"))]
                 let unchecked = true;
-                let id = command.completion_id();
                 if unchecked {
                     cx.io.core.held_openings.keep(held.take());
-                    if let Some(told) = told.take() {
-                        cx.io.core.untold_sizes.keep(id, told);
+                    if let Some(settled) = settled.take() {
+                        cx.io.core.untold_sizes.keep(settled);
                     }
                 }
                 #[cfg(feature = "order-locks")]
@@ -9013,8 +9006,8 @@ impl<V: Venue> Engine<V> {
                         return;
                     }
                     cx.io.core.held_openings.keep(held.take());
-                    if let Some(told) = told.take() {
-                        cx.io.core.untold_sizes.keep(id, told);
+                    if let Some(settled) = settled.take() {
+                        cx.io.core.untold_sizes.keep(settled);
                     }
                     if cx
                         .io
@@ -11282,13 +11275,7 @@ fn auth_kind(kind: &str) -> Option<ErrorKind> {
 }
 
 /// What the sized orders of a command go out as, or why it can't be sent.
-type SettledSizes = Result<Settled, VenueError>;
-
-struct Settled {
-    /// The places in the command of the orders that named a size.
-    sized: Vec<usize>,
-    told: Vec<crate::order_size::SentSize>,
-}
+type SettledSizes = Result<crate::order_size::Settled, VenueError>;
 
 /// Turns a sized command into the plain one it means, or says why it can't be sent. What the sizes
 /// go out as is told when the venue gets the command (`UntoldSizes`); a placement's are noted later,
@@ -11310,12 +11297,22 @@ fn settle_size(
         _ => vec![0],
     };
     let settled = rules.plain(store, command, by_symbol)?;
-    Some(settled.map(|(plain, mut told)| {
+    Some(settled.map(|(plain, told)| {
         *command = plain;
+        let mut settled = crate::order_size::Settled {
+            command: command.completion_id().unwrap_or_default(),
+            sized,
+            told,
+        };
         if !matches!(command, Command::PlaceOrders { .. }) {
-            untold.keep(command.completion_id(), std::mem::take(&mut told));
+            // An edit may have to wait before the engine looks at it any further.
+            untold.keep(crate::order_size::Settled {
+                sized: settled.sized.clone(),
+                told: std::mem::take(&mut settled.told),
+                ..settled
+            });
         }
-        Settled { sized, told }
+        settled
     }))
 }
 

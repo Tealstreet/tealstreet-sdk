@@ -916,9 +916,10 @@ engine reads the command. **Nothing sends it yet.**
 - `size: {"unit": "position"}`: the whole position, on a stop, take profit, trailing stop, reduce-only or `close`
   order. The engine uses the position's exact count and refuses when it does not know it.
 
-An opening order's value is rounded down to the venue's step. An order that only reduces goes to the nearest step, so a
-stop or close is never cut short; Hyperliquid Spot rounds that down too (`Venue::rounds_spot_closes_down`). This is
-the rule of `sendableOrderSize`. A size too small to send is judged by the rule plain amounts have (next section), and
+An opening order's value is rounded down to the venue's step. An order that only reduces a position goes to the nearest
+step, so a stop or close is never cut short. **On Spot everything rounds down**, stops and take profits too: there is no
+position to leave open, and an order may never ask for more than was entered. When nothing is left, the order is refused
+with the smallest step. A size too small to send is judged by the rule plain amounts have (next section), and
 the refusal names coins or dollars; a plain amount beside it keeps its own unit. `size` and `amount` together do not decode. An edit
 of an order the store has not seen may be of a stop or of an opening order, so off Spot it is refused where the two
 rules give different sizes.

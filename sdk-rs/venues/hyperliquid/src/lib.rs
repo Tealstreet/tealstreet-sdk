@@ -1485,9 +1485,6 @@ impl Venue for Hyperliquid {
     fn display_name(&self) -> Option<&str> {
         Some("Hyperliquid")
     }
-    fn rounds_spot_closes_down(&self) -> bool {
-        true
-    }
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(trading::engine_unknown_telemetry)
     }
