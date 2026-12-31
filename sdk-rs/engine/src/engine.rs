@@ -13172,6 +13172,60 @@ mod streaming_tests {
         }
     }
 
+    /// An order that was listed and then filled, or was cancelled elsewhere, is no longer asked for,
+    /// also where the exchange does not report its end. Hosts take the actions after every event.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_does_not_ask_for_an_order_that_was_listed_and_ended() {
+        use crate::model::OrderStatus;
+        let limit = r#""type":"limit","side":"buy""#;
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        let event = |engine: &mut Engine<StreamVenue>| {
+            let (socket, text) = (SocketId(1), "x");
+            engine.handle(1., Event::WsMessage { socket, text });
+            ended(engine);
+        };
+        for end in [Some(OrderStatus::Closed), Some(OrderStatus::Canceled), None] {
+            // Alone, or beside a stop that is still being placed, so by ID.
+            for beside in [false, true] {
+                let case = format!("{end:?}, beside {beside}");
+                let mut engine = with_orders(&["1"]);
+                engine.venue.scoped = false;
+                place(&mut engine, 1, limit);
+                answer(&mut engine, 1, "now 8");
+                event(&mut engine);
+                list(&mut engine, "8", limit);
+                event(&mut engine);
+                match end {
+                    Some(status) => {
+                        engine.store.update_order("8", |row| row.status = status);
+                    }
+                    None => engine.store.remove_orders(&["8"]),
+                }
+                event(&mut engine);
+                engine.store.remove_orders(&["8"]);
+                event(&mut engine);
+                if beside {
+                    place(&mut engine, 3, stop);
+                }
+                sent(&mut engine);
+                cancel_all(&mut engine, 2);
+                let first = if beside { "c2:1" } else { "s2:A" };
+                assert_eq!(sent(&mut engine), [first], "{case}");
+                answer(&mut engine, 2, "ok");
+                if beside {
+                    // Nothing is left to spare, so the coin's own request goes last.
+                    answer(&mut engine, 3, "refused");
+                    ended(&mut engine);
+                    assert_eq!(sent(&mut engine), ["s2:A"], "{case}");
+                    answer(&mut engine, 2, "ok");
+                }
+                assert_eq!(ended(&mut engine), [(2, "done".into())], "{case}");
+                assert!(sent(&mut engine).is_empty(), "{case}");
+            }
+        }
+    }
+
     /// The exchange may say that an order ended before or after it answers for it, or while the
     /// cancel-all runs. A removed row alone says nothing of the kind.
     #[cfg(feature = "cancel-split")]
