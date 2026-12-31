@@ -12660,7 +12660,7 @@ mod streaming_tests {
         place(
             &mut engine,
             3,
-            r#""type":"stop_loss","side":"sell","reduceOnly":true"#,
+            r#""type":"stop_market","side":"sell","reduceOnly":true"#,
         );
         answer(&mut engine, 3, "now 9");
         answer(&mut engine, 1, "now 1");
