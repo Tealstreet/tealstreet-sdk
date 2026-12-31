@@ -2500,8 +2500,11 @@ impl BitunixFutures {
                     }
                     if !tpsl {
                         let previous = self.account.filled.get(raw).copied().unwrap_or((0.0, None));
+                        // An average without its own quantity cannot value the one known before.
+                        let stated = cumulative.is_some();
                         let cumulative = cumulative.unwrap_or(previous.0);
-                        if cumulative > 0.0
+                        if stated
+                            && cumulative > 0.0
                             && cumulative == previous.0
                             && previous.1.is_none()
                             && o.average_price.0 > 0.0

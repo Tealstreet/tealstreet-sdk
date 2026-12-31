@@ -250,6 +250,29 @@ fn a_value_stated_after_the_order_list_makes_the_next_fill_exact() {
 }
 
 #[test]
+fn an_average_without_its_quantity_does_not_value_the_earlier_part() {
+    let (mut e, s) = startup();
+    e.take_frame(0.0);
+    for fields in [
+        r#""averagePrice":"200""#,
+        r#""dealAmount":"2","averagePrice":"150""#,
+    ] {
+        event(
+            &mut e,
+            s,
+            &format!(
+                r#"{{"ch":"order","data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","side":"SELL",{fields}}}}}"#
+            ),
+        );
+    }
+    assert_eq!(
+        observed_fills(&mut e),
+        [(OrderSide::Sell as u32, 150.0, 1.0)],
+        "the order's average, not 100: 200 said nothing about the first contract"
+    );
+}
+
+#[test]
 fn partial_metadata_recovery_keeps_the_highest_deferred_execution_pending() {
     let (mut e, s) = startup();
     e.take_frame(0.0);
