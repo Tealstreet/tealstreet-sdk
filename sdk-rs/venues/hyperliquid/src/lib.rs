@@ -1485,9 +1485,6 @@ impl Venue for Hyperliquid {
     fn display_name(&self) -> Option<&str> {
         Some("Hyperliquid")
     }
-    fn rounds_spot_closes_down(&self) -> bool {
-        true
-    }
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(trading::engine_unknown_telemetry)
     }
@@ -2368,6 +2365,9 @@ impl Venue for Hyperliquid {
     ) {
         self.discard_history_owner(owner);
         self.account.fresh_positions.retired(owner);
+    }
+    fn standing_notices(&self) -> Vec<safe_cex_engine::LogEvent> {
+        self.account.small_stops.standing()
     }
     fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
         self.settle_retired_setting(cx);

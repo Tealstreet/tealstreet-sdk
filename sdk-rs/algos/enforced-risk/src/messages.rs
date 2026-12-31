@@ -142,6 +142,11 @@ pub struct EntryStopRepairParams {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StopCoversLessParams {
+    pub smallest: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpeningAmendCappedParams {
     pub adjusted: AmendAdjusted,
@@ -286,6 +291,7 @@ pub enum MessageInfo {
     OpeningAmendOver(EmptyParams),
     OpeningAmendOrderNotFound(EmptyParams),
     OpeningAmendNotOpening(EmptyParams),
+    OpeningAmendStopSize(EmptyParams),
     OpeningRefused(OpeningRefusedParams),
     StopEditRefused(StopEditRefusedParams),
     StopCloseWarning(EntriesParams),
@@ -294,6 +300,7 @@ pub enum MessageInfo {
     StopEntriesStranded(StopEntriesStrandedParams),
     StopLoweringExceedsMaxLoss(StopLoweringExceedsMaxLossParams),
     StopPriceExceedsMaxLoss(FarthestParams),
+    StopCoversLess(StopCoversLessParams),
     StopSizeExceedsMaxLoss(SmallestParams),
     StopNewPriceUnreadable(EmptyParams),
     StopCurrentPriceUnreadable(EmptyParams),
