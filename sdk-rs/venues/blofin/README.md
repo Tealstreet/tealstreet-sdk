@@ -406,7 +406,7 @@ The engine's `cover` module (`sdk-rs/engine/src/cover.rs`) decides and words it,
    that filled whole (its cancel then answers "gone", or is accepted) keeps BloFin's own stop, and the separate one is cancelled once
    BloFin lists a stop naming that entry (`sourceOrderId`). Until then both stay and the trader is told; the filled part never has none.
 
-Each read is asked again every 500 ms, ten times at most; other BloFin commands wait behind it. A stop that is
+Each read is asked again every 500 ms, ten times at most, also when the call itself failed; other BloFin commands wait behind it. A stop that is
 refused, unconfirmed or never listed, or a read with no answer, **holds that cancel**: the error contains
 `CANCEL_HELD`, the other orders still go, and an unknown stop is never sent again. `CancelOrdersWithoutStop` is the
 trader's "cancel anyway". A stop named beside its entry, and a symbol cancel, give the stop up. An entry cancelled in part

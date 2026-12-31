@@ -1077,7 +1077,7 @@ fn an_entry_whose_cancel_was_never_sent_gets_no_second_stop() {
     assert_eq!(results(&error), ["notSent", "applied"]);
     let covered = "A separate stop at 80 covers the 1 that had filled";
     assert!(error.message.contains(covered), "{}", error.message);
-    assert!(error.message.contains("may still be open"));
+    assert!(error.message.contains("so it is still open"));
 }
 
 /// The same with a filled part too small for a stop: told once, with one result per order.
@@ -1095,7 +1095,7 @@ fn a_small_part_whose_cancel_was_never_sent_is_told_once() {
     assert_eq!(results(&error), ["notSent", "applied"]);
     let bare = "The 0.1 that had filled is too small for a stop on Hyperliquid, so it has no stop";
     assert_eq!(error.message.matches(bare).count(), 1, "{}", error.message);
-    assert!(error.message.contains("may still be open"));
+    assert!(error.message.contains("so it is still open"));
 }
 
 /// An unclear answer about one order leaves the entry its turn, with its stop first (TEAL-1306).
