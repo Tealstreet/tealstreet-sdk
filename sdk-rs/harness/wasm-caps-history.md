@@ -7,28 +7,19 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-## 2026-12-31 — #4996 raises combined again, measured together with what master gained meanwhile
+## 2026-12-31 — #4977 raises combined and ApeX after a merge of master
 
-The combined row of #4977 below was measured on master `2c5ffbc7`. Since then master itself grew by 158442 B, to
-[24777570 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52913641946) at `a389e3ae`: the ApeX edit that keeps a stop
-(#4984), waiting orders with a stop (#4959), orders that are never larger than entered (#4978) and smaller changes. A cancel
-beside other commands and its follow-up here (TEAL-1426) add 144039 B to that. CI measured `0379fa3c` at the size below,
-52745 B over. The cap is rule 17 on it: plus the 131072 B reserve, rounded up to a KiB.
-
-| module | measured B | cap before | cap after |
-| --- | ---: | ---: | ---: |
-| combined | [24921609](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52914431071/job/163821063323) | 24868864 | 25053184 |
-
-## 2026-12-31 — #4996 raises ApeX for the edit that keeps a stop, together with a cancel beside other commands
-
-Two changes meet in this module. #4984 (TEAL-1431), the ApeX edit that keeps the stop of the part that filled, took master from
-2858693 B to [2911411 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52908938336), 52718 B. The rest, 100254 B, is
-the code of the two entries below (TEAL-1426), of which 558 B came with this change. CI measured `4795b624` at the size
-below, 31825 B over. The cap is rule 17 on it: plus the 131072 B reserve, rounded up to a KiB.
+The rows of #4977 below were measured on master `2c5ffbc7`. With `c223ff7f` merged in, CI measured `20c0c9b0` at the sizes below.
+Since `2c5ffbc7` master itself gained 158442 B in combined and 63434 B in ApeX, most of both from the ApeX edit that keeps
+a stop (#4984) and from orders that are never larger than entered (#4978), and measures
+[24777570 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52913641946) and 2922127 B. A cancel beside other commands (TEAL-1426) adds
+136430 B and 100407 B to that. The sizes were 45136 B and 32454 B over. The caps are rule 17 on them: plus the
+131072 B reserve, rounded up to a KiB.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| apexomni | [3011665](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52911220564/job/163812765874) | 2979840 | 3143680 |
+| combined | [24914000](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52917184292/job/163828805492) | 24868864 | 25046016 |
+| apexomni | [3022534](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52917184292/job/163828806393) | 2990080 | 3153920 |
 
 ## 2026-12-31 — #4977 raises KuCoin Spot and WOO for a cancel beside other commands
 
