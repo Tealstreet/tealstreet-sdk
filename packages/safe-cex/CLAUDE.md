@@ -534,6 +534,8 @@ sliced install with **no dependency hoisting and no leaked DOM lib** (see
 4. **Not there yet** (the change that fixes one of these updates this list):
    - The web order book, DOM, depth chart and chart heatmaps, and the phone's DOM, still convert book sizes
      themselves.
+   - Scripts, modules and CLI recordings read `amount` through `toScriptBook` (`src/utils/scriptBook.ts`): coins on
+     OKX, MEXC and Bitrue, the exchange's own unit everywhere else. Convert there once, never in a caller.
    - Order placing, edits and closes still take the exchange's own unit, so the order forms and other callers still
      convert. Until safe-cex takes a coin size, convert with the shared helpers in `src/utils/sizing.ts`, never by
      hand.
