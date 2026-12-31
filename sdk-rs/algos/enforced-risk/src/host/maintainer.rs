@@ -6327,8 +6327,13 @@ impl SidePass {
             // but the one a whole stop was placed for goes on to its cancel, unless that one never showed (TEAL-1205)
             let maintainer = &*ctx.maintainer;
             let unseen = maintainer.unseen_replacements.get(&pending_key);
-            let going_on = unseen.is_some_and(|unseen| !unseen.missed)
-                || maintainer.replaced_pending_cancel.contains(&pending_key);
+            let going_on = unseen.is_some_and(|unseen| {
+                !unseen.missed
+                    || is_full_stop(&stop)
+                        && self
+                            .shown_replacement(ctx, &stop, unseen, &plan, price)
+                            .is_some()
+            }) || maintainer.replaced_pending_cancel.contains(&pending_key);
             if !gathers || !going_on {
                 return Ok(None);
             }

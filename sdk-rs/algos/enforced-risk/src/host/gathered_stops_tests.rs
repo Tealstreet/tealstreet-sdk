@@ -555,3 +555,16 @@ fn a_new_host_holds_the_nearer_of_two_whole_stops_before_it_loosens() {
         assert_eq!(wrote(&world), ["cancel 2"]);
     }
 }
+
+/// Its wait is over by then, and the old one is still what it was sent for: no extra that settles first.
+#[test]
+fn an_old_whole_stop_goes_at_once_when_its_replacement_shows_late() {
+    for mut world in worlds() {
+        world.set_orders(vec![stop("a", 57_000.0)]);
+        run(&mut world, 60_000.0);
+        assert_eq!(wrote(&world), [PLACED]);
+        list_whole(&mut world);
+        world.pass();
+        assert_eq!(wrote(&world), [PLACED, "cancel a"]);
+    }
+}
