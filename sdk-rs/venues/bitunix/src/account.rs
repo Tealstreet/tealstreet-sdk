@@ -2378,7 +2378,7 @@ impl BitunixFutures {
                         .store
                         .order(raw)
                         .filter(|row| row.symbol == o.symbol.as_ref())
-                        .map(|row| (row.side, row.price));
+                        .map(|row| (row.side, row.price > 0.0));
                     if !stale_timestamp {
                         for n in self.account.native.values_mut().filter(|n| n.raw_id == raw) {
                             if let Some(p) = o.tp_price {
@@ -2558,25 +2558,31 @@ impl BitunixFutures {
                             } else {
                                 None
                             };
-                            let price = if o.price.0 == 0.0 {
-                                execution_parent.map(|(_, price)| price)
-                            } else {
-                                Some(o.price.0)
-                            }
-                            .filter(|price| price.is_finite() && *price > 0.0);
+                            // Without an average nothing prices it, least of all the order's own price.
+                            // A market order waits for the event that does.
+                            let limit =
+                                o.price.0 > 0.0 || execution_parent.is_some_and(|(_, limit)| limit);
                             let prepared = Cursor::seed(previous.0, previous.1)
                                 .and_then(|cursor| {
-                                    cursor.prepare_average(
-                                        cumulative,
-                                        (o.average_price.0 > 0.0).then_some(o.average_price.0),
-                                        price,
-                                        Arithmetic::Binary,
-                                    )
+                                    let average =
+                                        (o.average_price.0 > 0.0).then_some(o.average_price.0);
+                                    match average {
+                                        Some(_) => cursor.prepare_average(
+                                            cumulative,
+                                            average,
+                                            None,
+                                            Arithmetic::Binary,
+                                        ),
+                                        None if !limit => Ok(None),
+                                        None => cursor
+                                            .announce(cumulative, None, Arithmetic::Binary)
+                                            .map(Some),
+                                    }
                                 })
                                 .and_then(|prepared| {
                                     prepared
                                         .map(|prepared| {
-                                            prepared.rounded(ExecutionRounding::Significant15)
+                                            prepared.scaled(1.0, ExecutionRounding::Significant15)
                                         })
                                         .transpose()
                                 })

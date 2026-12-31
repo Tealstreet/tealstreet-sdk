@@ -876,6 +876,65 @@ Only a venue that refuses with `notSent` before anything went out may turn it on
 that way is tried again order by order. Binance, BingX, Bitget, BloFin, Bybit, Derive, Hyperliquid
 and OKX have it.
 
+## A cancel beside other commands on the same orders (TEAL-1426)
+
+With `cancel-split`, a cancel is never refused because another command has one of its orders. This
+holds whether or not the venue `splits_cancels`; where it doesn't, the free orders stay one request.
+
+- **An order that is already being cancelled** isn't sent again: the new cancel gets that result.
+  `Venue::cancel_asked_again` lets a venue move a cancel that still waits in its own queue to where
+  the new one would stand.
+- **An order that is being changed** is cancelled once that change is answered, under the ID it has
+  then. A cancel follows its own order only: an edit of another order of its bracket never renames
+  it. A stop-loss or take-profit finds its entry by its row's parent, and by its ID only where no row
+  names one: an edit that gave the entry another ID may have moved it along. The cancel is done only
+  when the edit named the order it left and the one it replaced is gone; else it ends `unknown`.
+- **`CancelSymbolOrders`** remembers the orders open when it began and the commands under way then.
+  `cancel_split::Sweep` is the one record of that, also for one that goes out as it came and for
+  `CancelAccountOrders`. Where the venue locks its orders, the free ones are cancelled by ID at once
+  and the rest once those commands have answered. The symbol-wide request is used for that only when
+  nothing was placed on the symbol meanwhile and nothing is unlisted that it would miss; else the
+  rest goes by ID. It also goes by ID while a row still lists an order that is already cancelled,
+  unless the venue declares `Venue::symbol_cancel_passes_cancelled`: then its cancel of a symbol is the
+  exchange's own request, or its own list leaves such an order out or goes on past it.
+- **No order that is confirmed cancelled is asked for again**, whatever its row still says: an answer to
+  its first request, or to a cancel beside it or begun since, takes it out. One whose cancel had no
+  answer isn't asked for again by ID either: its row ends it, or the cancel-all ends `unknown`. A refused
+  one is asked for once more, and so is one that a cancel by ID did not reach before it stopped
+  (`partial.order_ids` names those it cancelled). The order it stopped at then goes last.
+- Once some orders were cancelled, a refused or unsent rest never makes the whole refused: it is done if
+  their rows show the rest ended, else `unknown`, and says how many orders may still be open.
+- **An opening order placed or still being placed while it runs is cancelled too. A stop, take-profit
+  or closing order placed or still being placed then stays**, whoever placed it, and the cancel-all
+  says so (`KEPT_AFTER_CANCEL_ALL`, no outcome: the others are cancelled). The symbol-wide request
+  isn't sent once something new was placed, nor beside a stop or closing order that had no answer.
+- An order placed while a symbol-wide request is on its way may have missed it. An opening one is then
+  cancelled by ID, and a stop or closing one that isn't known to have ended makes the cancel-all `unknown`.
+- A command without an answer, one of those or one that began since, ends the cancel-all `unknown`
+  (`UNCERTAIN_AFTER_CANCEL_ALL`), as does an earlier order that is still unconfirmed. An accepted one
+  that named no order does so too, unless a complete order list asked for after that answer shows what
+  it left (`Cx::orders_reconciled`).
+- Where the venue doesn't lock its orders, the symbol-wide request goes first, and by ID what the
+  commands under way leave after it. What was placed before that request left is covered by it. Beside
+  a stop or closing order still being placed, which it could catch, it goes by ID from the start.
+- Where a request found an order already gone, that order's proof ends the request, not the whole: the rest
+  is still cancelled, and the caller hears one result.
+- An edit that names its symbol belongs to that symbol, also when its order has no row. An order that a
+  command on several symbols named is asked for by ID only once its row shows the symbol; until then it
+  counts as unconfirmed, unless the symbol-wide request reached it. The same goes for a command with
+  opening and closing orders, until the row shows which one it is.
+- A cancel by ID that names no symbol, of an order without a row, waits for a symbol's cancel under way
+  and then goes out itself: that answer says nothing about it.
+- **Not covered:** an opening order placed after a cancel-all that had nothing beside it went out, or by
+  another client after the last request by ID was made. It counts as placed after the cancel-all.
+- TxFlow names a new order only from its own rows and takes an ended one out, so one it named that has no
+  row has ended. That is why it does not declare `symbol_cancel_misses_unseen`.
+- A cancel that waits asks for its host's send authority again when its turn comes.
+- Two changes to one order still exclude each other.
+
+Orderly, GRVT and Polymarket have neither feature: their cancel-all goes straight out. No venue builds
+with `order-locks` alone; there a cancel-all still waits for placements, and reports nothing beside.
+
 ## Opening orders are never larger than entered (TEAL-1400)
 
 Before any venue sees it, the engine rounds the size of every order that can open or grow a position DOWN to the
@@ -934,7 +993,8 @@ rules give different sizes.
   `entered`, which is absent for the whole position. A dollar value on a linear market is left to the reader, which
   knows the price. It is told when the venue gets the command, so not for an order or edit the engine refuses or
   leaves out, nor for a stop whose size the venue ignores. A sized order gets no `order.size_rounded`, which counts
-  the venue's units.
+  the venue's units. The caller reads it off the answer with `sentSizesOf(answer)` (safe-cex); it travels like
+  `roundedSizes`, so the event itself goes no further than the log, and an older app ignores the extra field.
 - **An older engine or server refuses a sized order**, because `amount` is missing. `hosts/native` refuses both
   commands until its audits, fences and own-placement records read them.
 - **Refused:** options, which are counted in contracts, and venues whose step is not known to be in the order's unit
@@ -954,12 +1014,21 @@ venue closes the whole position whatever the size (Binance USD-M and COIN-M, Bin
 stop, or on a plain `close` order where `Venue::closes_whole_without_size` says so (MEXC). On any other
 order, 0 is refused too. Code that sizes a stop itself must send its real size
 and never a 0 it got by rounding: the engine cannot tell that from the sign.
-An opening order below the venue minimum refuses its whole batch, its stops and take profits too: they belong
-together. The message names the smallest size. When the batch also holds a plain limit or market close that stands on
-its own, the closes and stops that do are sent and nothing else is (`engine/src/held_openings.rs`): the answer is then
-an error whose `elements` say what became of each order. No order names its entry, so one that closes what an unsent
-order would open (same market, opposite side) counts as its exit and stays with it; a plain market close never does. A batch of closing orders only keeps the older rule: with any
-sendable row, it goes to the venue.
+An opening order below the venue's minimum size or value refuses every order on its market, its stops and take
+profits too: they belong together. Orders on other markets go out. The message names the smallest size. When its
+market also has a plain limit or market close that stands on its own, the closes and stops that do are sent too. When
+only part of a batch is sent (`engine/src/held_openings.rs`), the answer is an error whose `elements` always say what
+became of each order: `notSent` for those left out, and `unknown` for a sent one the venue's answer does not tell apart
+(no answer, or another number of IDs than orders). No order names its entry, so one that closes what an unsent order would open (same market, opposite
+side) counts as its exit and stays with it; a plain market close never does. A batch of closing orders only keeps the
+older rule: with any sendable row, it goes to the venue.
+
+**The minimum value** (`OrderMinimum::value`, checked in `engine/src/order_worth.rs`) refuses only what the venue would
+surely refuse: an order worth less at every price the venue may use, so at the highest of mark, last, mid and index for
+a market order. A market price counts only while it is fresh (`protective_amend::fresh_reference`, mark or last). Left to
+the venue: an order whose worth needs a price that is unknown or not fresh, one that only reduces or could close a
+position, every sell on Spot, an option, and a market whose minimum is documented but not measured (`value_refuses`). The
+size the message names is enough for every opening order on that market, at the lowest price each may be valued at.
 
 ## Independent cascade cleanup (TEAL-362)
 

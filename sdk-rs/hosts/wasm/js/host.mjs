@@ -526,6 +526,9 @@ const engineUnusable = (error) => !(error instanceof Error)
 /** By number, as `safe_cex_engine::restart_state::Refusal`. */
 const RESTART_REFUSALS = [undefined, 'account', 'version', 'malformed', 'tooLarge', 'lostEvidence'];
 
+/** Events that only say something about their command's orders, and the property of the answer that carries them. */
+const ANSWER_ROWS = { 'order.size_rounded': 'roundedSizes', 'order.size_sent': 'sentSizes' };
+
 export class EngineHost {
   constructor(engine, transport, handlers = {}, options = {}) {
     this.commandTimeoutMs = commandTimeout(options.commandTimeoutMs === undefined ? DEFAULT_COMMAND_TIMEOUT_MS : options.commandTimeoutMs);
@@ -2028,10 +2031,12 @@ export class EngineHost {
         }
         // TEAL-1400: the answer to a placement or an amend says which sizes were cut to the venue's step.
         // The event's own text is the engine's, in English, so it goes to the log and to no listener.
-        const logged = code === 'order.size_rounded';
+        // And what an order sized in coins or dollars went out as.
+        const key = Object.hasOwn(ANSWER_ROWS, code) ? ANSWER_ROWS[code] : undefined;
+        const logged = key !== undefined;
         if (logged && pending) {
-          const { index, symbol, entered, rounded } = fields;
-          (pending.roundedSizes ??= []).push({ index, symbol, entered, rounded });
+          const { command: _command, ...row } = fields;
+          ((pending.answerRows ??= {})[key] ??= []).push(row);
         }
         const event = { level, code, message, fields };
         let callbackFailure;
@@ -2124,11 +2129,9 @@ export class EngineHost {
             if (typeof pending.incomplete === 'string') Object.defineProperty(result, 'incompleteReason', { value: pending.incomplete, writable: true, configurable: true });
             if (pending.historyFailure) Object.defineProperty(result, 'historyFailure', { value: pending.historyFailure, writable: true, configurable: true });
           }
-          if (pending.roundedSizes) {
-            const ids = Array.isArray(result) ? result : result?.orderIds;
-            if (Array.isArray(ids))
-              Object.defineProperty(ids, 'roundedSizes', { value: pending.roundedSizes, writable: true, configurable: true });
-          }
+          const ids = Array.isArray(result) ? result : result?.orderIds;
+          for (const [key, value] of Object.entries(pending.answerRows ?? {}))
+            if (Array.isArray(ids)) Object.defineProperty(ids, key, { value, writable: true, configurable: true });
           // A soft-shape read (OKX candles) answers [] after its request failed; say so, and whether it was transient.
           if (pending.firstCommandError !== undefined && Array.isArray(result)) {
             const kind = transientReadKind(pending.firstCommandError);

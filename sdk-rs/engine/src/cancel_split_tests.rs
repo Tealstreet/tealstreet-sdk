@@ -29,6 +29,30 @@ fn row(id: &str, symbol: &str, kind: OrderType) -> Order {
     }
 }
 
+/// `Splits::begin` with no other command in the way.
+fn begin(
+    splits: &mut Splits,
+    command: &Command,
+    store: &Store,
+    fenced: bool,
+    (halts_unclear, halves): (bool, bool),
+    group: impl Fn(&Order) -> CancelGroup,
+    family: impl Fn(&str, Option<&Order>) -> Option<String>,
+) -> Option<Command> {
+    let shape = Shape {
+        fenced,
+        halts_unclear,
+        halves,
+        parts: true,
+        passes_cancelled: true,
+        needs_row: false,
+    };
+    match splits.begin(command, store, shape, |_, _| None, group, family) {
+        Begun::Part(first) => Some(first),
+        _ => None,
+    }
+}
+
 struct Rig {
     splits: Splits,
     store: Store,
@@ -56,17 +80,15 @@ impl Rig {
         let asked: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
         store.set_orders(rows);
         let mut splits = Splits::default();
-        let first = splits.begin(
+        let first = begin(
+            &mut splits,
             &Command::CancelOrders {
                 command: COMMAND,
                 ids: asked,
             },
             &store,
             false,
-            SplitRules {
-                halts_unclear,
-                halves,
-            },
+            (halts_unclear, halves),
             |_| CancelGroup {
                 key: 1,
                 max,
@@ -84,10 +106,16 @@ impl Rig {
 
     /// The venue ends the part it has; the next one, or the caller's own terminal.
     fn end(&mut self, result: Result<String, VenueError>) -> Option<Result<String, VenueError>> {
-        match self.splits.terminal(COMMAND, result) {
+        match self
+            .splits
+            .terminal(COMMAND, result, &self.store, &OrderLocks::default())
+        {
             Terminal::Ends(result) => Some(result),
             Terminal::Held => {
-                let next = self.splits.next(&self.store).expect("a further part");
+                let next = self.splits.next(&self.store, &OrderLocks::default());
+                let Some(Next::Send(next)) = next else {
+                    panic!("a further part")
+                };
                 self.splits.dispatched();
                 self.part = named(&next);
                 None
@@ -360,7 +388,8 @@ fn unlisted(rows: Vec<Order>, asked: &[(&str, &str)]) -> Rig {
         id: (*id).into(),
         symbol: (*symbol).into(),
     };
-    let first = splits.begin(
+    let first = begin(
+        &mut splits,
         &Command::CancelOrdersWithSymbols {
             command: COMMAND,
             orders: asked.iter().map(order).collect(),
@@ -368,7 +397,7 @@ fn unlisted(rows: Vec<Order>, asked: &[(&str, &str)]) -> Rig {
         },
         &store,
         false,
-        SplitRules::default(),
+        (false, false),
         |_| CancelGroup {
             key: 1,
             max: 20,
@@ -444,7 +473,10 @@ fn a_possible_entry_found_gone_keeps_the_stop() {
     let mut own = unlisted(rows, &[("9", "BTCUSDT"), ("1-s", "BTCUSDT")]);
     assert_eq!(own.part, ["9"]);
     assert!(own.splits.prove(COMMAND));
-    let Proven::Part(Terminal::Ends(end)) = own.splits.proven(COMMAND, Ok("[]".into())) else {
+    let Proven::Part(Terminal::Ends(end)) =
+        own.splits
+            .proven(COMMAND, Ok("[]".into()), &own.store, &OrderLocks::default())
+    else {
         panic!("nothing more to send")
     };
     assert_eq!(ends(&end), "yn");
@@ -605,19 +637,23 @@ fn cancel_anyway_stays_so_in_every_part() {
     };
     let mut splits = Splits::default();
     let own = |_: &str, row: Option<&Order>| row.map(|order| order.id.clone());
-    let first = splits.begin(
+    let first = begin(
+        &mut splits,
         &command,
         &store,
         false,
-        SplitRules::default(),
+        (false, false),
         |_| CancelGroup::ALONE,
         own,
     );
     let anyway = |part: Option<Command>, id: &str| matches!(part, Some(Command::CancelOrdersWithoutStop { ids, .. }) if ids == [id]);
     assert!(anyway(first, "1"));
-    let end = splits.terminal(COMMAND, Ok("[]".into()));
+    let end = splits.terminal(COMMAND, Ok("[]".into()), &store, &OrderLocks::default());
     assert!(matches!(end, Terminal::Held));
-    assert!(anyway(splits.next(&store), "2"));
+    let Some(Next::Send(next)) = splits.next(&store, &OrderLocks::default()) else {
+        panic!("the second one")
+    };
+    assert!(anyway(Some(next), "2"));
 }
 
 /// Two open orders with one client ID: that is why nothing was sent, not a missing order.
@@ -634,11 +670,12 @@ fn a_client_id_two_orders_share_is_not_told_as_missing() {
     };
     let mut splits = Splits::default();
     let family = |_: &str, row: Option<&Order>| row.map(|order| order.id.clone());
-    let first = splits.begin(
+    let first = begin(
+        &mut splits,
         &command,
         &store,
         false,
-        SplitRules::default(),
+        (false, false),
         |_| CancelGroup::ALONE,
         family,
     );
@@ -678,6 +715,293 @@ fn a_stop_kept_for_a_part_filled_entry_is_told_in_the_apps_words() {
     };
     let message = end.unwrap_err().message;
     assert_eq!(message, text);
+}
+
+/// A venue may queue a cancel-all behind a placement. What that placed before the cancel-all left
+/// is covered; what it placed later, or an order the venue has not listed, is not (TEAL-1409).
+#[test]
+fn a_whole_cancel_covers_what_was_placed_before_it_left() {
+    let place = Command::PlaceOrders {
+        command: 1,
+        orders: vec![
+            serde_json::from_str(
+                r#"{"symbol":"A","type":"limit","side":"buy","price":1,"amount":1}"#,
+            )
+            .unwrap(),
+        ],
+    };
+    let named = || Ok(r#"["9"]"#.to_owned());
+    for (left, answered_first, misses, done) in [
+        (true, true, false, true),
+        (true, false, false, false),
+        (true, true, true, false),
+        (false, true, false, false),
+    ] {
+        let (mut splits, store) = (Splits::default(), Store::default());
+        let locks = OrderLocks::default();
+        splits.admitted(&place, &store);
+        splits.begin_whole(2, "", &store, &locks, misses);
+        assert_eq!(splits.unsent(), [2]);
+        if answered_first {
+            splits.ended(1, &[], &named(), &store, &locks);
+        }
+        if left {
+            splits.sent(2);
+        }
+        splits.ended(1, &[], &named(), &store, &locks);
+        let Terminal::Ends(end) = splits.terminal(2, Ok("[]".into()), &store, &locks) else {
+            panic!("nothing follows it");
+        };
+        let case = format!("left {left}, answered first {answered_first}, misses {misses}");
+        assert_eq!(end.is_ok(), done, "{case}");
+        assert!(splits.unsent().is_empty(), "{case}");
+    }
+}
+
+/// An account-wide cancel can't wait, so an order it ran beside must be known to have ended.
+#[test]
+fn an_account_cancel_reports_an_order_still_being_confirmed() {
+    let locks = OrderLocks::default();
+    type Case = (
+        Option<Result<&'static str, Outcome>>,
+        Option<OrderStatus>,
+        bool,
+    );
+    let answers: [Case; 8] = [
+        (None, None, false),
+        (Some(Err(Outcome::Unknown)), None, false),
+        (Some(Err(Outcome::Rejected)), None, true),
+        (Some(Ok("[]")), None, false),
+        (Some(Ok(r#"["9"]"#)), None, false),
+        (Some(Ok(r#"["9"]"#)), Some(OrderStatus::Open), false),
+        (Some(Ok(r#"["9"]"#)), Some(OrderStatus::Canceled), true),
+        (Some(Ok(r#""9""#)), Some(OrderStatus::Closed), true),
+    ];
+    for (answer, status, done) in answers {
+        let (mut splits, mut store) = (Splits::default(), Store::default());
+        let edit = Command::AmendOrder {
+            command: 1,
+            id: "9".into(),
+            price: Some(1.),
+            amount: None,
+        };
+        splits.admitted(&edit, &store);
+        splits.begin_whole(2, "", &store, &locks, false);
+        splits.sent(2);
+        if let Some(status) = status {
+            let mut own = row("9", "A", OrderType::Limit);
+            own.status = status;
+            store.set_orders(vec![own]);
+        }
+        if let Some(answer) = answer {
+            let answer = answer
+                .map(str::to_owned)
+                .map_err(|outcome| VenueError::new("No").outcome(outcome));
+            splits.ended(1, &[], &answer, &store, &locks);
+        }
+        let end = splits.terminal(2, Ok("[]".into()), &store, &locks);
+        let Terminal::Ends(end) = end else {
+            panic!("nothing follows it");
+        };
+        assert_eq!(end.is_ok(), done, "{answer:?}, {status:?}");
+    }
+}
+
+/// Where the coin's own cancel is made from the order rows, a row that still shows a cancelled order
+/// would ask for it again, so the rest goes by ID if nothing can stop that halfway.
+#[test]
+fn the_last_request_of_a_cancel_all_never_asks_again_through_a_late_row() {
+    for (misses, parts, passes_cancelled) in [
+        (true, true, false),
+        (true, false, false),
+        (false, false, false),
+        (true, true, true),
+        (false, false, true),
+    ] {
+        let by_id = !passes_cancelled;
+        let mut store = Store::default();
+        store.set_orders(["1", "2"].map(|id| row(id, "A", OrderType::Limit)).into());
+        let (mut splits, mut locks) = (Splits::default(), OrderLocks::default());
+        let edit = Command::AmendOrder {
+            command: 1,
+            id: "1".into(),
+            price: Some(1.),
+            amount: None,
+        };
+        locks.acquire(&edit, &store).unwrap();
+        splits.admitted(&edit, &store);
+        let all = Command::CancelSymbolOrders {
+            command: 2,
+            symbol: "A".into(),
+        };
+        let shape = Shape {
+            fenced: false,
+            halts_unclear: false,
+            halves: false,
+            parts,
+            passes_cancelled,
+            needs_row: false,
+        };
+        let first = splits.begin_all(&all, &store, &locks, true, &shape, misses);
+        assert!(matches!(first, Begun::Part(Command::CancelOrders { ids, .. }) if ids == ["2"]));
+        let held = splits.terminal(2, Ok("[]".into()), &store, &locks);
+        assert!(matches!(held, Terminal::Held));
+        splits.ended(1, &["1".into()], &Ok(r#"["1"]"#.into()), &store, &locks);
+        locks.finish(1, false);
+        let Some(Next::Send(last)) = splits.next(&store, &locks) else {
+            panic!("order 1 is left");
+        };
+        match last {
+            Command::CancelOrders { ids, .. } => assert!(by_id && ids == ["1"]),
+            Command::CancelSymbolOrders { .. } => assert!(!by_id),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// A venue's cancel by ID that stops partway names what it cancelled. The rest gets one more turn,
+/// the one it stopped at last, and only what is open after that is not confirmed.
+#[test]
+fn a_cancel_all_asks_once_more_for_what_a_cancel_that_stopped_did_not_reach() {
+    let partway = |done: &[&str]| {
+        let ids: Vec<String> = done.iter().map(|id| (*id).to_owned()).collect();
+        let error = VenueError::new("Unknown order").outcome(Outcome::Unknown);
+        Err(error.partial_ids(&ids))
+    };
+    for (last, left) in [
+        (Ok("[]".to_owned()), 0),
+        (partway(&["1", "4"]), 1),
+        (partway(&["1"]), 2),
+    ] {
+        let mut store = Store::default();
+        let rows = ["1", "2", "3", "4"].map(|id| row(id, "A", OrderType::Limit));
+        store.set_orders(rows.into());
+        let (mut splits, mut locks) = (Splits::default(), OrderLocks::default());
+        let edit = Command::AmendOrder {
+            command: 1,
+            id: "1".into(),
+            price: Some(1.),
+            amount: None,
+        };
+        locks.acquire(&edit, &store).unwrap();
+        splits.admitted(&edit, &store);
+        let all = Command::CancelSymbolOrders {
+            command: 2,
+            symbol: "A".into(),
+        };
+        let shape = Shape {
+            fenced: false,
+            halts_unclear: false,
+            halves: false,
+            parts: false,
+            passes_cancelled: false,
+            needs_row: false,
+        };
+        let first = splits.begin_all(&all, &store, &locks, true, &shape, false);
+        assert!(
+            matches!(first, Begun::Part(Command::CancelOrders { ids, .. }) if ids == ["2", "3", "4"])
+        );
+        let held = splits.terminal(2, partway(&["2"]), &store, &locks);
+        assert!(matches!(held, Terminal::Held));
+        splits.ended(1, &["1".into()], &Ok(r#"["1"]"#.into()), &store, &locks);
+        locks.finish(1, false);
+        let Some(Next::Send(Command::CancelOrders { ids, .. })) = splits.next(&store, &locks)
+        else {
+            panic!("three are left");
+        };
+        assert_eq!(ids, ["1", "4", "3"]);
+        let end = match splits.terminal(2, last, &store, &locks) {
+            Terminal::Ends(end) => end,
+            Terminal::Held => panic!("each was asked for twice"),
+        };
+        match left {
+            0 => assert!(end.is_ok()),
+            _ => {
+                let error = end.unwrap_err();
+                let theirs = match left {
+                    1 => "your A order, so it".to_owned(),
+                    _ => format!("{left} of your A orders, so they"),
+                };
+                assert_eq!(error.outcome, Some(Outcome::Unknown));
+                assert_eq!(
+                    error.message,
+                    format!(
+                        "We couldn’t confirm the cancel of {theirs} may still be open. Check your open orders and fills before trying again."
+                    )
+                );
+            }
+        }
+    }
+}
+
+/// A cancel that stops while another order of it is still being changed says that one was not sent.
+#[test]
+fn an_order_still_being_changed_when_a_cancel_stops_is_not_told_as_cancelled() {
+    let mut store = Store::default();
+    store.set_orders(limits(&["a", "b"]));
+    let (mut splits, locks) = (Splits::default(), OrderLocks::default());
+    let cancel = Command::CancelOrders {
+        command: COMMAND,
+        ids: vec!["a".into(), "b".into()],
+    };
+    let shape = Shape {
+        fenced: false,
+        halts_unclear: false,
+        halves: false,
+        parts: true,
+        passes_cancelled: true,
+        needs_row: false,
+    };
+    let edit = |id: &str, _: &str| {
+        (id == "a").then_some(Busy {
+            command: 1,
+            cancels: false,
+        })
+    };
+    let group = |_: &Order| CancelGroup::ALONE;
+    let begun = splits.begin(&cancel, &store, shape, edit, group, |_, _| None);
+    assert!(matches!(begun, Begun::Part(first) if named(&first) == ["b"]));
+    let limit = VenueError::new("Slow down")
+        .kind(ErrorKind::RateLimited)
+        .outcome(Outcome::NotSent);
+    let Terminal::Ends(Err(error)) = splits.terminal(COMMAND, Err(limit), &store, &locks) else {
+        panic!("it stops with the reason");
+    };
+    let rows = error.elements.expect("one result for each order").0;
+    assert_eq!(rows.len(), 2);
+    let unsent = |row: &ElementOutcome| matches!(row.result, ElementResult::NotSent { .. });
+    assert!(rows.iter().all(unsent));
+}
+
+/// An edit that names its symbol keeps out of another symbol's cancel-all, also without a row.
+#[test]
+fn a_cancel_all_leaves_an_edit_on_another_symbol_alone() {
+    let mut store = Store::default();
+    store.set_orders(vec![row("1", "A", OrderType::Limit)]);
+    let (mut splits, locks) = (Splits::default(), OrderLocks::default());
+    let edit = Command::AmendOrderWithSymbol {
+        command: 1,
+        id: "9".into(),
+        symbol: "B".into(),
+        price: Some(1.),
+        amount: None,
+    };
+    splits.admitted(&edit, &store);
+    let all = Command::CancelSymbolOrders {
+        command: 2,
+        symbol: "A".into(),
+    };
+    let shape = Shape {
+        fenced: false,
+        halts_unclear: false,
+        halves: false,
+        parts: false,
+        passes_cancelled: true,
+        needs_row: false,
+    };
+    let begun = splits.begin_all(&all, &store, &locks, true, &shape, false);
+    assert!(matches!(begun, Begun::Whole));
+    assert_eq!(splits.sweeps[0].covers, ["1"]);
 }
 
 /// Where the venue asks for halves, one order that something else is cancelling is found

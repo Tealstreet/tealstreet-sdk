@@ -611,6 +611,7 @@ fn a_deferred_cancel_all_keeps_its_own_receipt_through_the_lock() {
             text: "fail:1000",
         },
     );
+    e.drain_actions().for_each(drop);
     assert_eq!(observed(&e, 2), [Some(Wait::Expired)]);
     assert_eq!(deadline(&e, 2), None, "its own terminal cleared it");
 }

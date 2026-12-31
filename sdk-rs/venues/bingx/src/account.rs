@@ -2161,7 +2161,8 @@ impl Account {
             } else if native.avg_price > 0.0 {
                 native.avg_price
             } else {
-                native.price
+                // 0 states none, and a negative one is refused.
+                native.last_price.min(native.avg_price)
             };
             let Ok(progress) = ObservedProgress::new(previous, native.filled) else {
                 self.protection_evidence
@@ -2170,6 +2171,9 @@ impl Account {
                 return;
             };
             let Ok(prepared) = progress.prepare_capped(last, price) else {
+                if price < 0.0 {
+                    cx.fill_price_refused(id, &symbol);
+                }
                 self.protection_evidence
                     .entry(id.to_owned())
                     .or_insert(false);
@@ -2984,7 +2988,7 @@ mod tests {
     ) -> String {
         let cumulative = cumulative.map_or(String::new(), |n| format!(r#","z":"{n}""#));
         format!(
-            r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"i":"{id}","t":"{trade}","s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"{status}","q":"2","l":"{last}","L":"0","ap":"0","p":"{price}"{cumulative}}}}}"#
+            r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"i":"{id}","t":"{trade}","s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"{status}","q":"2","l":"{last}","L":"0","ap":"{price}","p":"120"{cumulative}}}}}"#
         )
     }
 
@@ -3010,39 +3014,47 @@ mod tests {
     }
 
     #[test]
-    fn cumulative_zero_selected_price_does_not_emit_fill() {
+    fn a_fill_without_a_price_of_its_own_is_not_known_and_never_the_orders_price() {
         let mut engine = cumulative_engine();
-        let event = execution_event("123", "bad", Some(0.5), 0.5, 0.0, "PARTIALLY_FILLED");
-        assert_eq!(deliver_execution(&mut engine, 2.0, &event), None);
+        let event = execution_event("123", "none", Some(0.5), 0.5, 0.0, "PARTIALLY_FILLED");
+        assert_eq!(
+            deliver_execution(&mut engine, 2.0, &event),
+            Some((0.0, 0.5))
+        );
+        // Announced once: a price that comes later does not announce it again.
+        let priced = execution_event("123", "none", Some(0.5), 0.5, 99.0, "PARTIALLY_FILLED");
+        assert_eq!(deliver_execution(&mut engine, 3.0, &priced), None);
+        let next = execution_event("123", "next", Some(0.75), 0.25, 98.0, "PARTIALLY_FILLED");
+        assert_eq!(
+            deliver_execution(&mut engine, 4.0, &next),
+            Some((98.0, 0.25))
+        );
     }
 
     #[test]
-    fn cumulative_negative_selected_price_does_not_emit_fill() {
+    fn a_negative_price_is_refused_out_loud_and_its_correction_announced_once() {
         let mut engine = cumulative_engine();
-        let event = execution_event("123", "bad", Some(0.5), 0.5, -1.0, "PARTIALLY_FILLED");
-        assert_eq!(deliver_execution(&mut engine, 2.0, &event), None);
-    }
-
-    #[test]
-    fn cumulative_invalid_price_retains_corrected_trade_and_healthy_peer() {
-        let mut engine = cumulative_engine();
-        let invalid = execution_event("123", "retry", Some(0.5), 0.5, 0.0, "PARTIALLY_FILLED");
-        // Deliberately drain without asserting, so original source reaches the recovery check.
-        deliver_execution(&mut engine, 2.0, &invalid);
+        let event =
+            |price| execution_event("123", "bad", Some(0.5), 0.5, price, "PARTIALLY_FILLED");
+        assert_eq!(deliver_execution(&mut engine, 2.0, &event(-1.0)), None);
+        let said =
+            |action: &safe_cex_engine::Action| format!("{action:?}").contains("fill of order 123");
+        assert_eq!(engine.drain_actions().filter(said).count(), 1);
         let peer = execution_event("124", "peer", Some(0.25), 0.25, 60.0, "PARTIALLY_FILLED");
         assert_eq!(
             deliver_execution(&mut engine, 3.0, &peer),
             Some((60.0, 0.25))
         );
-        let corrected = execution_event("123", "retry", Some(0.5), 0.5, 100.0, "PARTIALLY_FILLED");
+        let corrected = event(100.0);
         assert_eq!(
             deliver_execution(&mut engine, 4.0, &corrected),
             Some((100.0, 0.5))
         );
+        assert_eq!(deliver_execution(&mut engine, 5.0, &corrected), None);
     }
 
     #[test]
-    fn cumulative_invalid_terminal_price_retains_stored_partial() {
+    fn a_last_fill_without_a_price_still_ends_the_order() {
         let mut engine = cumulative_engine();
         let partial = execution_event(
             "123",
@@ -3056,13 +3068,13 @@ mod tests {
             deliver_execution(&mut engine, 2.0, &partial),
             Some((100.0, 0.25))
         );
-        let before = engine.store().order("123").unwrap().clone();
-        let invalid = execution_event("123", "terminal", Some(2.0), 1.75, 0.0, "FILLED");
-        deliver_execution(&mut engine, 3.0, &invalid);
+        let last = execution_event("123", "terminal", Some(2.0), 1.75, 0.0, "FILLED");
+        assert_eq!(
+            deliver_execution(&mut engine, 3.0, &last),
+            Some((0.0, 1.75))
+        );
         let after = engine.store().order("123").unwrap();
-        assert_eq!(after.filled, before.filled);
-        assert_eq!(after.status, before.status);
-        assert_eq!(after.last_update, before.last_update);
+        assert_eq!((after.filled, after.status), (2.0, OrderStatus::Closed));
     }
 
     #[test]

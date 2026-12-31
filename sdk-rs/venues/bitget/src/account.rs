@@ -2981,14 +2981,11 @@ impl BitgetFutures {
             raw.filled_qty,
             raw.acc_fill_sz,
         ]);
-        let price = first(&[
-            raw.fill_price,
-            raw.price_avg,
-            raw.avg_price,
-            raw.price,
-            raw.px,
-        ])
-        .unwrap_or(order.price);
+        // The first that is stated: 0 states none, and a negative one makes the report invalid.
+        let prices = [raw.fill_price, raw.price_avg, raw.avg_price].map(|n| n.0.unwrap_or(0.0));
+        let invalid = prices.into_iter().find(|price| *price < 0.0);
+        let stated = prices.into_iter().find(|price| *price > 0.0);
+        let price = invalid.or(stated).unwrap_or(0.0);
         let report = if let Some(amount) = raw.base_volume.0 {
             Report::Last {
                 amount,
@@ -3001,7 +2998,7 @@ impl BitgetFutures {
                 price: CumulativePrice::Direct(price),
             }
         };
-        let Ok(Some(prepared)) = previous.prepare(report, Arithmetic::Binary) else {
+        let Ok(Some(prepared)) = previous.prepare_unpriced(report, Arithmetic::Binary) else {
             return;
         };
         let execution = first_text(&[&raw.trade_id.text(), &raw.exec_id.text()]).to_owned();

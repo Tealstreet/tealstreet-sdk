@@ -229,8 +229,6 @@ struct Job {
     grid: bool,
     /// When it was asked for.
     asked_at: f64,
-    /// A grid's cancel that the trader asked for as well, so its answer is for both.
-    shared_cancel: bool,
     /// The command's success answer when it is not the placed order IDs. Only the
     /// background referral write sets it, and its failure reports no Unknown outcome.
     result: Option<&'static str>,
@@ -721,10 +719,7 @@ impl Hyperliquid {
                 }
                 if !self.spot {
                     small_stop::mark_whole(cx.store, &mut orders);
-                    let minimum = |market: &Market, kind| {
-                        safe_cex_engine::Venue::order_minimum(self, market, kind)
-                    };
-                    if let Some(reason) = small_order::refusal(cx.store, &orders, minimum) {
+                    if let Some(reason) = small_order::refusal(cx.store, &orders) {
                         let error = safe_cex_engine::order_minimum::refused(reason);
                         cx.refuse_command(Operation::Mutation, error);
                         return;
@@ -1065,7 +1060,6 @@ impl Hyperliquid {
                 batch: None,
                 grid,
                 asked_at: cx.now,
-                shared_cancel: false,
                 result: None,
             },
         );

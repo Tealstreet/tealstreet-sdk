@@ -47654,7 +47654,7 @@
     },
     {
       "venue": "bitrue",
-      "tapeSha256": "e6c4a76d230a7b2418c20700c60671ae588b875515c4a6832498209dc4a6291f",
+      "tapeSha256": "f7b7ff3f1a319d64456a63a148b65fc35ce1d3d0d88185e62c3806ab0a53cca2",
       "tape": "sdk-rs/harness/tapes/bitrue-private.jsonl",
       "diagnostics": [
         {

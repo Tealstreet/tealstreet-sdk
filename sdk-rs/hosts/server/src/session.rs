@@ -74,6 +74,8 @@ struct Pending {
     incomplete: Option<Box<HistoryCompleteness>>,
     /// Opening sizes the engine cut to the venue's step, for the answer (TEAL-1400).
     rounded_sizes: Vec<Value>,
+    /// What orders sized in coins or dollars went out as, for the answer (TEAL-1400).
+    sent_sizes: Vec<Value>,
     /// Order-affecting commands are logged with their result when they settle.
     audit: Option<Audit>,
     /// Tells the account's resident Auto SL how the whole orders this placed ended.
@@ -3485,6 +3487,7 @@ impl Session {
             group: group.clone(),
             incomplete: None,
             rounded_sizes: Vec::new(),
+            sent_sizes: Vec::new(),
             audit: None,
             whole_orders: None,
             legs: Default::default(),
@@ -4037,6 +4040,9 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
             if !pending.rounded_sizes.is_empty() {
                 data["roundedSizes"] = Value::Array(pending.rounded_sizes);
             }
+            if !pending.sent_sizes.is_empty() {
+                data["sentSizes"] = Value::Array(pending.sent_sizes);
+            }
             data
         }
         Err(detail) => json!({"requestId": pending.request_id, "success": false, "result": detail}),
@@ -4381,17 +4387,23 @@ fn notice_to_msg(
             )));
         }
     }
-    if kind == "event" && notice["code"] == safe_cex_engine::log::code::ORDER_SIZE_ROUNDED {
-        let fields = &notice["fields"];
-        if let Some(id) = history_completeness::command_owner(&fields["command"])
+    let is_rounded = notice["code"] == safe_cex_engine::log::code::ORDER_SIZE_ROUNDED;
+    if kind == "event"
+        && (is_rounded || notice["code"] == safe_cex_engine::log::code::ORDER_SIZE_SENT)
+    {
+        let mut row = notice["fields"].clone();
+        let owner = row
+            .as_object_mut()
+            .and_then(|row| row.remove("command"))
+            .and_then(|command| history_completeness::command_owner(&command));
+        if let Some(id) = owner
             && let Some(waiting) = pending.lock().unwrap().get_mut(&id)
         {
-            waiting.rounded_sizes.push(json!({
-                "index": fields["index"],
-                "symbol": fields["symbol"],
-                "entered": fields["entered"],
-                "rounded": fields["rounded"],
-            }));
+            if is_rounded {
+                waiting.rounded_sizes.push(row);
+            } else {
+                waiting.sent_sizes.push(row);
+            }
         }
         // The answer carries it; the event itself is a log line, in English, and stays here.
         return;
@@ -8484,6 +8496,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 rounded_sizes: Vec::new(),
+                sent_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
                 legs: Default::default(),
@@ -8512,7 +8525,7 @@ mod tests {
     }
 
     #[test]
-    fn a_placement_answers_with_the_sizes_that_were_rounded() {
+    fn a_placement_answers_with_the_sizes_that_were_rounded_and_sent() {
         let (out, mut sent, _) = Out::channel(16);
         let pending = Arc::new(Mutex::new(HashMap::new()));
         pending.lock().unwrap().insert(
@@ -8524,6 +8537,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 rounded_sizes: Vec::new(),
+                sent_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
                 legs: Default::default(),
@@ -8532,7 +8546,10 @@ mod tests {
         let event = json!({"type":"event","level":"info","code":"order.size_rounded","message":"cut",
             "fields":{"command":4,"index":1,"symbol":"DOGEUSDT","entered":1.5,"rounded":1.0}});
         notice_to_msg(&out, "acct", &event, &pending);
-        assert!(sent.try_recv().is_err(), "the event is not sent to clients");
+        let event = json!({"type":"event","level":"info","code":"order.size_sent","message":"sent",
+            "fields":{"command":4,"index":0,"symbol":"BTCUSD","unit":"quote","sent":500.0}});
+        notice_to_msg(&out, "acct", &event, &pending);
+        assert!(sent.try_recv().is_err(), "neither event is sent to clients");
         notice_to_msg(
             &out,
             "acct",
@@ -8543,7 +8560,8 @@ mod tests {
         assert_eq!(
             reply["d"]["data"],
             json!({"requestId":"r4","success":true,"result":["a","b"],
-                "roundedSizes":[{"index":1,"symbol":"DOGEUSDT","entered":1.5,"rounded":1.0}]})
+                "roundedSizes":[{"index":1,"symbol":"DOGEUSDT","entered":1.5,"rounded":1.0}],
+                "sentSizes":[{"index":0,"symbol":"BTCUSD","unit":"quote","sent":500.0}]})
         );
     }
 
@@ -8560,6 +8578,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 rounded_sizes: Vec::new(),
+                sent_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
                 legs: Default::default(),
@@ -8639,6 +8658,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 rounded_sizes: Vec::new(),
+                sent_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
                 legs: Default::default(),
@@ -8669,6 +8689,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 rounded_sizes: Vec::new(),
+                sent_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
                 legs: Default::default(),
@@ -8737,6 +8758,7 @@ mod tests {
                     group: None,
                     incomplete: None,
                     rounded_sizes: Vec::new(),
+                    sent_sizes: Vec::new(),
                     audit: None,
                     whole_orders: watch,
                     legs: Default::default(),
@@ -8772,6 +8794,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 rounded_sizes: Vec::new(),
+                sent_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
                 legs: Default::default(),

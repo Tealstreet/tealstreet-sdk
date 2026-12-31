@@ -87,14 +87,14 @@ export const createEvidenceReads = ({ hasWork, plan }: EvidenceReadsHost) => {
     arm(account, loop, Math.max(FIRST_MS, until - Date.now()));
   };
 
-  /** The same for new evidence, without waiting out the longer turn of a loop whose reads succeed. */
-  const soon = (account: string): void => {
+  /** The same for new evidence, `within` this long: not waiting out the longer turn of a loop whose reads succeed. */
+  const soon = (account: string, within: number = FIRST_MS): void => {
+    start(account);
     const loop = loops.get(account);
-    if (!loop) return start(account);
-    if (failing.has(account)) return;
+    if (!loop || failing.has(account)) return;
     loop.attempt = 0;
     // no timer: a read is running, and the next one follows it after the first wait
-    if (loop.timer !== undefined && loop.dueAt > Date.now() + FIRST_MS) arm(account, loop, FIRST_MS);
+    if (loop.timer !== undefined && loop.dueAt > Date.now() + within) arm(account, loop, within);
   };
 
   /** Forgets one account, or every one. */

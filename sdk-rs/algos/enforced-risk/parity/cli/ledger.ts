@@ -10,7 +10,7 @@ import type {
   ReservationLeg,
 } from '@tealstreet/script-api-core/src/order/enforcedRiskReservations';
 
-import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
+import { fillNativeSize } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
 import { OrderSide, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { nativePositionSize } from '@tealstreet/safe-cex/src/utils/nativePositionSize';
 import { isWorkingOpeningRow } from '@tealstreet/script-api-core/src/order/enforcedRiskAttachedLegs';
@@ -181,13 +181,12 @@ const marketOf = (exchange: ExchangeLike, symbol: string) => exchange.store?.mar
  * verified as one execution in known units record none (`fillEventUnits`).
  */
 export const noteCliFill = (account: string, exchange: ExchangeLike, fill: OrderFillEvent): void => {
-  const units = fillEventUnits(exchange.name);
   const market = marketOf(exchange, fill.symbol);
-  if (!units || !market || !(fill.amount > 0) || !(fill.price > 0)) return;
-  const contractSize = market.contractSize || 1;
-  const nativeSize =
-    units === 'native' ? fill.amount : (market.isInverse ? fill.amount * fill.price : fill.amount) / contractSize;
-  if (!Number.isFinite(nativeSize) || nativeSize <= 0) return;
+  if (!market) return;
+  const order = exchange.store?.orders?.find((o) => o.id === fill.orderId);
+  const ticker = exchange.store?.tickers?.find((t) => t.symbol === fill.symbol);
+  const nativeSize = fillNativeSize(exchange.name, market, fill, [order?.price, ticker?.mark, ticker?.last])?.size;
+  if (nativeSize === undefined) return;
   const { legs } = provenLegs(exchange, fill.symbol, market);
   const hedged = isHedgedTrade(account, exchange, fill.symbol);
   let leg: ReservationLeg = 'net';

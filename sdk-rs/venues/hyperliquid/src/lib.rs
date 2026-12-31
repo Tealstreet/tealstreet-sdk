@@ -1473,6 +1473,7 @@ impl Venue for Hyperliquid {
     ) -> safe_cex_engine::order_minimum::OrderMinimum {
         safe_cex_engine::order_minimum::OrderMinimum {
             value: trading::MIN_ORDER_VALUE,
+            value_refuses: market.is_spot != Some(true),
             value_binds_reduces: true,
             ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
         }
@@ -1531,13 +1532,13 @@ impl Venue for Hyperliquid {
         true
     }
 
-    fn share_cancel(
+    fn cancel_asked_again(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         running: CommandId,
         asked: &Command,
-    ) -> bool {
-        Hyperliquid::share_cancel(self, cx, running, asked)
+    ) {
+        self.hurry_cancel(cx, running, asked);
     }
 
     /// A whole-position stop: the new one is listed before the old one goes
