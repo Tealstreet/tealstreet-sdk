@@ -3,7 +3,7 @@ import type { Market, OrderFillEvent } from '../../types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { FrameStore } from '../../store/frameStore';
-import { createIncrementalFills } from '../../utils/incrementalFills';
+import { createIncrementalFills, derivedPrice } from '../../utils/incrementalFills';
 import { nativeFixture } from '../cutover/nativeFixture';
 import { AsterDEXExchange } from '../reference/asterdex/asterdex.exchange';
 import { BybitExchange } from '../reference/bybit/bybit.exchange';
@@ -33,8 +33,8 @@ afterEach(() => {
 describe('createIncrementalFills', () => {
   it('turns cumulative fills into executions and ignores replays', () => {
     const executed = createIncrementalFills();
-    expect(executed('o1', 1, 100)).toEqual({ qty: 1, value: 100 });
-    expect(executed('o1', 3, 330)).toEqual({ qty: 2, value: 230 });
+    expect(executed('o1', 1, 100)).toMatchObject({ qty: 1, value: 100 });
+    expect(executed('o1', 3, 330)).toMatchObject({ qty: 2, value: 230 });
     expect(executed('o1', 3, 330)).toEqual({ qty: 0 });
     expect(executed('o1', 2, 200)).toEqual({ qty: 0 });
     expect(executed('o2', 5)).toEqual({ qty: 5 });
@@ -43,9 +43,36 @@ describe('createIncrementalFills', () => {
   it('subtracts running totals without float noise, even far apart in size', () => {
     const executed = createIncrementalFills();
     executed('big', 100000, 1);
-    expect(executed('big', 100000.1, 1.001)).toEqual({ qty: 0.1, value: 0.001 });
+    expect(executed('big', 100000.1, 1.001)).toMatchObject({ qty: 0.1, value: 0.001 });
     executed('val', 1, 123456.788);
-    expect(executed('val', 2, 123456.789)).toEqual({ qty: 1, value: 0.001 });
+    expect(executed('val', 2, 123456.789)).toMatchObject({ qty: 1, value: 0.001 });
+  });
+
+  // The Rust engine's execution.rs pins the same table.
+  const suffixPrice = (lots: number, average: number, last: number, price: number) => {
+    const executed = createIncrementalFills();
+    const total = lots + last;
+    const running = (lots * average + last * price) / total;
+    executed('o', lots, lots * average);
+    const fill = executed('o', total, total * running);
+    return derivedPrice(fill.value!, fill.qty, fill.relativeError);
+  };
+
+  it.each([
+    [60321.413256789, 60321.7],
+    [0.0000123399871, 0.00001234],
+    [1.23456789, 1.2345],
+    [98765.4321, 98765],
+  ])('derives a clean price from running averages: %d, then %d', (average, price) => {
+    for (const lots of [1, 20, 57, 111, 400, 9_999, 1_000_000])
+      for (const last of [1, 2, 3, 4]) expect(suffixPrice(lots, average, last, price)).toBe(price);
+  });
+
+  it('keeps a real average between two price steps', () => {
+    const real = 60321.7 + 0.1 / 3;
+    for (const lots of [1, 57, 400])
+      expect(Math.abs(suffixPrice(lots, 60321.413256789, 3, real) - real)).toBeLessThan(1e-7);
+    expect(suffixPrice(57, 60321.413256789, 3, 60321.700001)).toBe(60321.700001);
   });
 
   it('forgets the oldest orders past its bound', () => {

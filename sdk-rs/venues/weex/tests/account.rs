@@ -274,6 +274,23 @@ fn websocket_terminal_orders_and_positions_reject_stale_reads_and_events() {
     assert!(e.store().positions().is_empty());
 }
 #[test]
+fn a_fill_priced_from_its_value_has_no_binary_noise() {
+    let (mut e, actions) = started(true);
+    let socket = private_socket(&actions);
+    e.handle(NOW, Event::WsOpened { socket });
+    // 361.9302 / 0.006 is 60321.700000000004 in binary.
+    let text = r#"{"e":"fill","d":[{"id":"1","orderId":"42","symbol":"BTCUSDT","orderSide":"BUY","fillSize":"0.006","fillValue":"361.9302"}]}"#;
+    e.handle(NOW, Event::WsMessage { socket, text });
+    let frame = e.take_market_frame(NOW).unwrap();
+    let (_, fills) = safe_cex_engine::wire::sections(frame)
+        .find(|(kind, _)| *kind == safe_cex_engine::wire::section::FILLS)
+        .unwrap();
+    // One row: its price follows the count, one 12-byte id row, and the padding.
+    let price = f64::from_le_bytes(fills[16..24].try_into().unwrap());
+    assert_eq!(price, 60321.7);
+}
+
+#[test]
 fn fills_are_per_execution_and_duplicates_are_suppressed() {
     let (mut e, actions) = started(true);
     let socket = private_socket(&actions);
