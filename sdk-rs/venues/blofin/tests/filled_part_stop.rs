@@ -532,7 +532,12 @@ fn a_refused_cancel_says_the_entry_is_still_open_and_its_separate_stop_stays() {
         "{}",
         error.message
     );
-    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    // The order itself was refused; the stop placed before is named beside it, never as unknown.
+    assert_eq!(error.outcome, None);
+    assert_eq!(error.partial.as_ref().unwrap().order_ids, ["50"]);
+    let rows = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(rows[0]["status"], "notSent", "{rows}");
     assert!(
         error.message.contains("A separate stop at 55000"),
         "{}",
