@@ -53,6 +53,25 @@ describe('createEvidenceReads', () => {
     expect(times).toHaveLength(2);
   });
 
+  it('reads for new evidence as soon as asked, also right after a read that was already running', async () => {
+    reads.soon('a', 1);
+    let finish = () => {};
+    answer = () => new Promise<void>((resolve) => (finish = resolve));
+    await pass(1);
+    expect(times).toEqual([1]);
+    reads.soon('a', 1);
+    await pass(100);
+    expect(times).toEqual([1]); // one at a time
+    finish();
+    await pass(1);
+    expect(times).toEqual([1, 102]);
+    finish();
+    await pass(2_900);
+    expect(times).toHaveLength(2); // and the usual wait after that
+    await pass(100);
+    expect(times).toHaveLength(3);
+  });
+
   it('new evidence brings a later turn forward and never pushes an earlier one back', async () => {
     reads.start('a');
     await pass(13_000);

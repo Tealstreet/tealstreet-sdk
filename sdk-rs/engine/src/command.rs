@@ -10,6 +10,7 @@ use crate::model::CancelOrderRef;
 #[cfg(feature = "command-asterdex")]
 use crate::model::StpMode;
 use crate::model::{Interval, PlaceOrderOpts, PositionSide};
+use crate::order_size::{OrderSize, SizedOrder};
 #[cfg(feature = "command-ticker-interest")]
 use crate::ticker_interest::TickerInterest;
 use crate::{Command, Query, SubscriptionTopic};
@@ -73,10 +74,23 @@ enum CommandIn {
         command: u32,
         orders: Vec<PlaceOrderOpts>,
     },
+    PlaceSizedOrders {
+        command: u32,
+        orders: Vec<SizedOrder>,
+    },
     CancelOrders {
         command: u32,
         ids: Vec<String>,
         without_stop: bool,
+    },
+    #[cfg(feature = "command-cover-filled-part")]
+    CoverFilledPart {
+        command: u32,
+        id: String,
+    },
+    #[cfg(feature = "command-cover-filled-part")]
+    FilledPartsDue {
+        command: u32,
     },
     CancelVisibleOrder {
         command: u32,
@@ -92,6 +106,13 @@ enum CommandIn {
         id: String,
         price: Option<f64>,
         amount: Option<f64>,
+    },
+    AmendOrderSize {
+        command: u32,
+        id: String,
+        symbol: String,
+        size: OrderSize,
+        price: Option<f64>,
     },
     #[cfg(feature = "command-kucoinspot")]
     AmendOrderWithSymbol {
@@ -267,10 +288,15 @@ enum Op {
     RepairSubscription,
     PlaceOrders,
     CancelOrders,
+    #[cfg(feature = "command-cover-filled-part")]
+    CoverFilledPart,
+    #[cfg(feature = "command-cover-filled-part")]
+    FilledPartsDue,
     CancelVisibleOrder,
     #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
     CancelOrdersWithSymbols,
     AmendOrder,
+    AmendOrderSize,
     #[cfg(feature = "command-kucoinspot")]
     AmendOrderWithSymbol,
     CancelSymbolOrders,
@@ -415,6 +441,21 @@ struct CancelOrdersIn {
     without_stop: bool,
 }
 
+#[cfg(feature = "command-cover-filled-part")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::CoverFilledPart with 2 elements")]
+struct CoverFilledPartIn {
+    command: u32,
+    id: String,
+}
+
+#[cfg(feature = "command-cover-filled-part")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::FilledPartsDue with 1 element")]
+struct FilledPartsDueIn {
+    command: u32,
+}
+
 #[derive(Deserialize)]
 #[serde(expecting = "struct variant CommandIn::CancelVisibleOrder with 2 elements")]
 struct CancelVisibleOrderIn {
@@ -439,6 +480,24 @@ struct AmendOrderIn {
     price: Option<f64>,
     #[serde(default)]
     amount: Option<f64>,
+}
+
+/// A command of its own: `amendOrder` ignores a field it does not know, so an older engine
+/// would change the price and leave the size as it was.
+#[derive(Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "struct variant CommandIn::AmendOrderSize with 5 elements"
+)]
+struct AmendOrderSizeIn {
+    #[serde(rename = "op")]
+    _op: serde::de::IgnoredAny,
+    command: u32,
+    id: String,
+    symbol: String,
+    size: OrderSize,
+    #[serde(default)]
+    price: Option<f64>,
 }
 
 #[cfg(feature = "command-kucoinspot")]
@@ -792,6 +851,10 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let RepairSubscriptionIn { topic } = payload(json)?;
             CommandIn::RepairSubscription { topic }
         }
+        Op::PlaceOrders if json.contains("\"size\"") => {
+            let (command, orders) = crate::order_size::decode_orders(json)?;
+            CommandIn::PlaceSizedOrders { command, orders }
+        }
         Op::PlaceOrders => {
             let PlaceOrdersIn { command, orders } = payload(json)?;
             CommandIn::PlaceOrders { command, orders }
@@ -807,6 +870,16 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
                 ids,
                 without_stop,
             }
+        }
+        #[cfg(feature = "command-cover-filled-part")]
+        Op::CoverFilledPart => {
+            let CoverFilledPartIn { command, id } = payload(json)?;
+            CommandIn::CoverFilledPart { command, id }
+        }
+        #[cfg(feature = "command-cover-filled-part")]
+        Op::FilledPartsDue => {
+            let FilledPartsDueIn { command } = payload(json)?;
+            CommandIn::FilledPartsDue { command }
         }
         Op::CancelVisibleOrder => {
             let CancelVisibleOrderIn { command, order } = payload(json)?;
@@ -829,6 +902,23 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
                 id,
                 price,
                 amount,
+            }
+        }
+        Op::AmendOrderSize => {
+            let AmendOrderSizeIn {
+                command,
+                id,
+                symbol,
+                size,
+                price,
+                ..
+            } = payload(json)?;
+            CommandIn::AmendOrderSize {
+                command,
+                id,
+                symbol,
+                size,
+                price,
             }
         }
         #[cfg(feature = "command-kucoinspot")]
@@ -1155,6 +1245,22 @@ impl From<CommandIn> for Command {
             }
             CommandIn::RepairSubscription { topic } => Self::RepairSubscription(topic),
             CommandIn::PlaceOrders { command, orders } => Self::PlaceOrders { command, orders },
+            CommandIn::PlaceSizedOrders { command, orders } => {
+                Self::PlaceSizedOrders { command, orders }
+            }
+            CommandIn::AmendOrderSize {
+                command,
+                id,
+                symbol,
+                size,
+                price,
+            } => Self::AmendOrderSize {
+                command,
+                id,
+                symbol,
+                size,
+                price,
+            },
             CommandIn::CancelOrders {
                 command,
                 ids,
@@ -1163,6 +1269,13 @@ impl From<CommandIn> for Command {
             CommandIn::CancelOrders { command, ids, .. } => {
                 Self::CancelOrdersWithoutStop { command, ids }
             }
+            #[cfg(feature = "command-cover-filled-part")]
+            CommandIn::CoverFilledPart { command, id } => Self::CoverFilledPart { command, id },
+            #[cfg(feature = "command-cover-filled-part")]
+            CommandIn::FilledPartsDue { command } => Self::Venue {
+                command,
+                action: crate::VenueAction::FilledPartsDue,
+            },
             #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
             CommandIn::CancelOrdersWithSymbols { command, orders } => {
                 Self::CancelOrdersWithSymbols {

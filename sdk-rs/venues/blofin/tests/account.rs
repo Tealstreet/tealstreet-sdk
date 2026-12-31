@@ -281,8 +281,9 @@ fn corrected_clock_then_frozen_sleep_preserves_proven_live_order_suffix() {
         } else {
             true_start + 150.
         };
-        // An unpriceable observation must not consume proven live quantity as
-        // a historical floor when the clock has moved past its updateTime.
+        // An unpriceable observation must not consume proven live quantity as a
+        // historical floor when the clock has moved past its updateTime: it is a
+        // live fill, announced once without a price.
         let unpriceable = startup_execution(
             "proven-live",
             2,
@@ -299,6 +300,30 @@ fn corrected_clock_then_frozen_sleep_preserves_proven_live_order_suffix() {
             },
         );
         h.collect();
+        assert_eq!(
+            h.e.take_frame(START + 200.)
+                .map(executions)
+                .unwrap_or_default(),
+            [(0., 0.001)],
+            "sleep={sleep}, fill_after_capture={fill_after_capture}"
+        );
+        // The same quantity priced late announces nothing, but starts the next fill.
+        let late = startup_execution(
+            "proven-live",
+            2,
+            60000,
+            true_start + 1.,
+            updated,
+            "partially_filled",
+        );
+        h.handle(
+            START + 200.,
+            Event::WsMessage {
+                socket: h.private,
+                text: &late,
+            },
+        );
+        h.collect();
         assert!(
             h.e.take_frame(START + 200.)
                 .map(executions)
@@ -307,8 +332,8 @@ fn corrected_clock_then_frozen_sleep_preserves_proven_live_order_suffix() {
         );
         let suffix = startup_execution(
             "proven-live",
-            2,
-            60000,
+            3,
+            60100,
             true_start + 1.,
             updated,
             "partially_filled",
@@ -325,7 +350,7 @@ fn corrected_clock_then_frozen_sleep_preserves_proven_live_order_suffix() {
             h.e.take_frame(START + 200.)
                 .map(executions)
                 .unwrap_or_default(),
-            [(60000., 0.001)],
+            [(60300., 0.001)],
             "sleep={sleep}, fill_after_capture={fill_after_capture}"
         );
         h.handle(
@@ -1685,9 +1710,10 @@ fn startup_missing_quote_basis_does_not_invent_a_suffix_price() {
     assert!(executions(h.e.take_frame(START + 2.0).unwrap()).is_empty());
     startup_reply_at(&mut h, "orders-pending", &startup_orders(4, 0), START + 3.0);
     finish_startup_orders(&mut h, START + 4.0);
-    assert!(
-        h.e.take_frame(START + 4.0)
-            .is_none_or(|f| executions(f).is_empty())
+    assert_eq!(
+        executions(h.e.take_frame(START + 4.0).unwrap()),
+        [(120.0, 0.002)],
+        "the order's own average, never the whole value over the new part"
     );
     let live = startup_execution(
         "123",
@@ -1919,7 +1945,7 @@ fn first_old_order_after_empty_startup_census_never_assumes_a_zero_prefix() {
 }
 
 #[test]
-fn post_ready_missing_quote_gap_is_visible_and_later_proven_suffix_continues_once() {
+fn a_fill_after_a_missing_quote_is_announced_at_the_average_and_the_next_is_exact() {
     const START: f64 = 1_700_000_000_000.0;
     let mut h = Harness::new_at(START);
     h.open_private();
@@ -1943,11 +1969,11 @@ fn post_ready_missing_quote_gap_is_visible_and_later_proven_suffix_continues_onc
         },
     );
     h.collect();
-    assert!(
-        h.e.take_frame(START + 4.0)
-            .is_none_or(|f| executions(f).is_empty())
+    // Four filled before at an unknown value: the two new ones take the order's average.
+    assert_eq!(
+        executions(h.e.take_frame(START + 4.0).unwrap()),
+        [(120.0, 0.002)]
     );
-    assert!(h.actions.iter().any(|a|matches!(a,Action::Notice(safe_cex_engine::Notice::Event(event)) if event.level == safe_cex_engine::Level::Error && event.message.contains("execution price unavailable for order 123")&& event.message.contains("missing cumulative quote baseline"))));
     h.handle(
         START + 5.0,
         Event::WsMessage {
@@ -2045,7 +2071,7 @@ fn explicit_unfilled_socket_order_proves_zero_prefix_without_creation_time() {
 }
 
 #[test]
-fn unpriceable_live_quote_preserves_the_proven_basis_visibly_and_next_quote_recovers() {
+fn a_live_fill_its_quote_cannot_price_is_still_announced_once() {
     const START: f64 = 1_700_000_000_000.0;
     for (known_average, invalid_average) in [(100, 0), (100, 50), (150, 100)] {
         let mut h = Harness::new_at(START);
@@ -2076,8 +2102,35 @@ fn unpriceable_live_quote_preserves_the_proven_basis_visibly_and_next_quote_reco
             },
         );
         h.collect();
+        // It filled, so it is announced; an average below the earlier fills is no price.
+        assert_eq!(
+            executions(h.e.take_frame(START + 4.0).unwrap()),
+            [(0.0, 0.002)]
+        );
+        // The row again, an amend at the same filled size, and an order read at it.
+        let amended = invalid.replace(r#""price":"100""#, r#""price":"101""#);
+        for repeat in [&invalid, &amended] {
+            h.handle(
+                START + 4.5,
+                Event::WsMessage {
+                    socket: h.private,
+                    text: repeat,
+                },
+            );
+            h.collect();
+        }
+        h.handle(START + 10_000.0, Event::TimerFired { timer: h.tick });
+        h.collect();
+        h.reply("orders-pending", &startup_orders(6, invalid_average));
+        for path in [
+            "orders-pending",
+            "orders-tpsl-pending",
+            "orders-algo-pending",
+        ] {
+            h.reply(path, r#"{"code":"0","data":[]}"#);
+        }
         assert!(
-            h.e.take_frame(START + 4.0)
+            h.e.take_frame(START + 10_000.0)
                 .is_none_or(|frame| executions(frame).is_empty())
         );
         assert!(h.actions.iter().any(|action| matches!(action, Action::Notice(safe_cex_engine::Notice::Event(event)) if event.level == safe_cex_engine::Level::Error && event.message.contains("execution price unavailable for order 123"))), "invalid average {invalid_average} must visibly reject the current quote and preserve the proven basis");
@@ -2086,11 +2139,11 @@ fn unpriceable_live_quote_preserves_the_proven_basis_visibly_and_next_quote_reco
             8,
             130,
             START - 100.0,
-            START + 5.0,
+            START + 10_005.0,
             "partially_filled",
         );
         h.handle(
-            START + 6.0,
+            START + 10_006.0,
             Event::WsMessage {
                 socket: h.private,
                 text: &seed,
@@ -2098,12 +2151,12 @@ fn unpriceable_live_quote_preserves_the_proven_basis_visibly_and_next_quote_reco
         );
         h.collect();
         assert_eq!(
-            executions(h.e.take_frame(START + 6.0).unwrap()),
-            [(260.0 - f64::from(known_average), 0.004)],
-            "the next valid quote recovers the interval from the last proven prefix"
+            executions(h.e.take_frame(START + 10_006.0).unwrap()),
+            [(130.0, 0.002)],
+            "no repeat makes the refused or missing total a start to subtract from"
         );
-        let suffix = startup_execution("123", 10, 140, START - 100.0, START + 7.0, "filled");
-        for now in [START + 8.0, START + 9.0] {
+        let suffix = startup_execution("123", 10, 140, START - 100.0, START + 10_007.0, "filled");
+        for now in [START + 10_008.0, START + 10_009.0] {
             h.handle(
                 now,
                 Event::WsMessage {
@@ -2114,7 +2167,7 @@ fn unpriceable_live_quote_preserves_the_proven_basis_visibly_and_next_quote_reco
             h.collect();
         }
         assert_eq!(
-            executions(h.e.take_frame(START + 9.0).unwrap()),
+            executions(h.e.take_frame(START + 10_009.0).unwrap()),
             [(180.0, 0.002)]
         );
     }
@@ -2158,8 +2211,8 @@ fn decreasing_quote_cannot_price_the_next_execution_from_the_rejected_value() {
             .unwrap_or_default();
     assert_eq!(
         fills,
-        [(160.0, 0.004)],
-        "the valid quote must recover the full interval from the last proven prefix"
+        [(0.0, 0.002), (130.0, 0.002)],
+        "both are announced, and neither is priced from the total that went down"
     );
 }
 
@@ -2289,12 +2342,11 @@ fn unpriceable_pre_session_quote_advances_only_the_quiet_historical_quantity_flo
             },
         );
         h.collect();
-        assert!(
-            h.e.take_frame(START + 5.0)
-                .is_none_or(|frame| executions(frame).is_empty()),
-            "a missing historical quote cannot replay historical quantity4..6 as live"
+        assert_eq!(
+            executions(h.e.take_frame(START + 5.0).unwrap()),
+            [(130.0, 0.002)],
+            "only 6..8 is new: historical quantity 4..6 is never announced as live"
         );
-        assert!(h.actions.iter().any(|action| matches!(action, Action::Notice(safe_cex_engine::Notice::Event(event)) if event.level == safe_cex_engine::Level::Error && event.message.contains("missing cumulative quote baseline"))));
         let suffix = startup_execution("123", 10, 140, START - 100.0, START + 6.0, "filled");
         for now in [START + 7.0, START + 8.0] {
             h.handle(
@@ -2622,6 +2674,9 @@ fn kept_attached_tpsl_leg_is_not_duplicated_by_its_parent() {
     };
     poll_lists(&mut h, 10_000.0, POSITION, parent, tpsl);
     assert_eq!(legs(&h), ["T1__take_profit"]);
+    let leg = h.e.store().order("T1__take_profit").unwrap();
+    assert_eq!(leg.parent_id.as_deref(), Some("X"));
+    assert_eq!(leg.extra.as_ref().and_then(|extra| extra.stop_scope), None);
     let bad = tpsl.replace("\"size\":\"1\"", "\"filledSize\":null");
     let logs = poll_lists(&mut h, 20_000.0, POSITION, parent, &bad);
     assert!(
@@ -2765,31 +2820,31 @@ fn known_live_prefix_for_price_overflow() -> Harness {
 }
 
 #[test]
-fn incremental_price_overflow_emits_no_invalid_financial_receipt() {
+fn incremental_price_overflow_never_reaches_the_announced_fill() {
     let mut h = known_live_prefix_for_price_overflow();
     // The cumulative quote is finite (1.5e308), but /0.5 overflows.
     h.ws(&prefix_overflow_event("1.5", "1e308"));
     let fills = h.e.take_frame(1.0).map(executions).unwrap_or_default();
-    assert!(
-        fills.is_empty(),
-        "invalid incremental price must be rejected before delivery: {fills:?}"
-    );
+    assert_eq!(fills, [(0.0, 0.0005)], "it filled, and nothing prices it");
 }
 
 #[test]
-fn incremental_price_overflow_keeps_the_same_quantity_correction_eligible() {
+fn a_correction_after_an_incremental_price_overflow_announces_nothing_again() {
     let mut h = known_live_prefix_for_price_overflow();
     h.ws(&prefix_overflow_event("1.5", "1e308"));
-    // Drain any old-code invalid receipt to isolate consumed eligibility.
     h.e.take_frame(1.0);
     let corrected = prefix_overflow_event("1.5", "100");
     h.ws(&corrected);
     h.ws(&corrected);
     let fills = h.e.take_frame(1.0).map(executions).unwrap_or_default();
+    assert_eq!(fills, [], "the same quantity was already announced");
+    for (quantity, average) in [("2", "110"), ("2.5", "120")] {
+        h.ws(&prefix_overflow_event(quantity, average));
+    }
     assert_eq!(
-        fills,
-        [(298.0, 0.0005)],
-        "corrected suffix uses the last proven q1/value1 exactly once"
+        executions(h.e.take_frame(1.0).unwrap()),
+        [(110.0, 0.0005), (160.0, 0.0005)],
+        "the average until two totals fit again, then their difference"
     );
 }
 

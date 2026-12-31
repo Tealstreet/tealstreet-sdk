@@ -1586,6 +1586,8 @@ pub struct CommandWrites {
 struct StreamedWrites {
     reconciling_leg: Option<u64>,
     refusals_complete: bool,
+    /// Its reads found nothing to write (`Cx::done_unwritten_plan`).
+    unwritten: bool,
     ids: Vec<String>,
     settled: usize,
     refused: usize,
@@ -2940,7 +2942,8 @@ impl CommandWrites {
             }
             sent = true;
         }
-        if !sent || (refused && !stream.refusals_complete) {
+        let unwritten = stream.unwritten && self.attempts.is_empty();
+        if !(sent || unwritten) || (refused && !stream.refusals_complete) {
             return Err(Error::State);
         }
         Ok(())
@@ -2957,6 +2960,13 @@ impl CommandWrites {
             ..StreamedWrites::default()
         }));
         self
+    }
+
+    /// The Plan's reads found nothing to write, so success claims no write.
+    pub(crate) fn allow_unwritten(&mut self) {
+        if let Some(stream) = &mut self.stream {
+            stream.unwritten = true;
+        }
     }
 
     /// One decoded acceptance may hold a pending identity while its serial

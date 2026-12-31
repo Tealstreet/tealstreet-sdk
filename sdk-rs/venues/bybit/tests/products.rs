@@ -495,7 +495,7 @@ fn category_snapshots_and_private_rows_preserve_siblings_and_native_inverse_sizi
     let request = h.take("/v5/order/create-batch");
     let body = request.body.unwrap();
     assert!(body.contains("\"category\":\"inverse\""));
-    assert!(body.contains("\"qty\":\"43\""));
+    assert!(body.contains("\"qty\":\"42\""));
 }
 
 #[test]

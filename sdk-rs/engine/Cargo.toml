@@ -68,6 +68,8 @@ command-schedule-cancel = []
 # Hyperliquid's once-per-start referral code: its op decoder and the silent
 # terminal of a write no user asked for.
 command-referrer = []
+# A partly filled entry's separate stop: venues with `attached_stop_starts_when_whole`.
+command-cover-filled-part = []
 book-deltas = []
 command-order-book = []
 command-asterdex = ["command-order-book"]

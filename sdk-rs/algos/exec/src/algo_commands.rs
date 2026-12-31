@@ -90,10 +90,7 @@ fn size(
         .ok_or_else(|| format!("Market not found for {symbol}"))?;
     tradfi_preflight(store, market)?;
     let last = n(priced(store, symbol), "last");
-    let lot = market["precision"]["amount"]
-        .as_f64()
-        .filter(|n| *n != 0.)
-        .unwrap_or(1e-8);
+    let lot = crate::placement::lot_step(store, market);
     let amount = Placement::sized(symbol, side, text, reduce).size(store, market, last, lot)?;
     if amount <= 0. || !amount.is_finite() {
         return Err("Size resolved to zero — algorithm not started".into());

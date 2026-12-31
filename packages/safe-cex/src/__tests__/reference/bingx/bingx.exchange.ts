@@ -9,7 +9,6 @@ import chunk from 'lodash/chunk';
 import flatten from 'lodash/flatten';
 import groupBy from 'lodash/groupBy';
 import omit from 'lodash/omit';
-import times from 'lodash/times';
 import { forEachSeries, mapSeries } from 'p-iteration';
 
 import { BaseExchange } from '../../../exchanges/base';
@@ -50,6 +49,7 @@ import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize, splitLots } from '../orderSizes';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, replacing } from '../stopEntryLegs';
 import { createAPI, FETCH_POSITIONS_RESPONSE } from './bingx.api';
 import {
@@ -1623,7 +1623,7 @@ export class BingxExchange extends BaseExchange {
     const pPrice = market.precision.price;
 
     const pAmount = market.precision.amount;
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount);
     const wantsFullPositionStop = isStopOrTP && (opts.close || !amount);
 
     // We use price only for limit orders
@@ -1681,10 +1681,7 @@ export class BingxExchange extends BaseExchange {
       }),
     });
 
-    const lots = amount > maxSize ? Math.ceil(amount / maxSize) : 1;
-    const rest = amount > maxSize ? adjust(amount % maxSize, pAmount) : 0;
-
-    const lotSize = adjust((amount - rest) / lots, pAmount);
+    const { lots, rest } = splitLots(amount, maxSize, 0, pAmount);
 
     const isOrdinaryOrder = opts.type === OrderType.Market || opts.type === OrderType.Limit;
     const withClientOrderId = (payload: Record<string, any>) =>
@@ -1692,7 +1689,7 @@ export class BingxExchange extends BaseExchange {
 
     const payloads: Array<Record<string, any>> = wantsFullPositionStop
       ? [req]
-      : times(lots, () =>
+      : lots.map((lotSize) =>
           withClientOrderId({
             ...req,
             quantity: lotSize,

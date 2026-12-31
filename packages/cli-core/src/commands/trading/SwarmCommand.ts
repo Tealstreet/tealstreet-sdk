@@ -2,6 +2,7 @@ import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { prepareCliOrder } from '../../order/prepareCliOrder';
 import { OrderSide, OrderType, type PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+import { roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestMultiple';
 import { adjust } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { nativeAmountRules } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
@@ -227,27 +228,15 @@ export class SwarmCommand extends TradingBaseCommand {
     return { ...this.successWithData({ orderIds }), ...(errorDetails && { errorDetails }) };
   }
 
-  /** Split `total` into `count` slices, snapped to `precision`. */
+  /** Split `total` into `count` slices of whole `precision` steps that never add up to more than `total`. */
   protected distribute(total: number, count: number, irregular: boolean, precision: number): number[] {
-    if (!irregular) {
-      const equal = total / count;
-      const sliced = Array(count)
-        .fill(0)
-        .map(() => adjust(equal, precision));
-      // Last slice absorbs the rounding remainder so the sum lands on total.
-      const sum = sliced.reduce((a, b) => a + b, 0);
-      const delta = adjust(total - sum, precision);
-      sliced[sliced.length - 1] = adjust(sliced[sliced.length - 1] + delta, precision);
-      return sliced;
-    }
-    // Irregular: random weights in [0.5, 1.5], then renormalise.
-    const weights = Array.from({ length: count }, () => this.randomMultiplier());
-    const wSum = weights.reduce((a, b) => a + b, 0);
-    const sliced = weights.map((w) => adjust((w / wSum) * total, precision));
-    // Re-balance the last slice to absorb the rounding sum drift.
-    const sum = sliced.reduce((a, b) => a + b, 0);
-    const delta = adjust(total - sum, precision);
-    sliced[sliced.length - 1] = adjust(sliced[sliced.length - 1] + delta, precision);
-    return sliced;
+    // Whole steps, so no slice rounds up. Irregular: random weights in [0.5, 1.5].
+    const steps = Math.round(roundToNearestMultipleDown(total, precision) / precision);
+    const weights = Array.from({ length: count }, () => (irregular ? this.randomMultiplier() : 1));
+    const weight = weights.reduce((a, b) => a + b, 0);
+    const slices = weights.map((w) => Math.floor((w / weight) * steps));
+    // The steps left over go one each to the first slices.
+    const left = steps - slices.reduce((a, b) => a + b, 0);
+    return slices.map((slice, index) => adjust((slice + (index < left ? 1 : 0)) * precision, precision));
   }
 }

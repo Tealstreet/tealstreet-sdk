@@ -2,6 +2,7 @@
 //! `orderStatus` keeps an open order's placement size, so the open-orders row sizes the
 //! amend; once the order has ended, its own final status settles any fill in between.
 use super::*;
+use safe_cex_engine::cover::lot_floor;
 
 /// How often an open order missing from the open-orders read is looked up again.
 const LISTING_READS: u8 = 2;
@@ -36,16 +37,6 @@ enum Closing {
     Cancelled,
     /// Modified: this order rests in its place.
     Replaced(Box<Order>),
-}
-
-/// The size on the lot grid that never exceeds `amount`, forgiving float noise.
-pub(super) fn lot_floor(amount: f64, step: f64) -> f64 {
-    let nearest = num::adjust(amount, step);
-    if step > 0. && nearest > amount + step * 1e-6 {
-        num::adjust(nearest - step, step)
-    } else {
-        nearest
-    }
 }
 
 fn may_be_larger(symbol: &str) -> String {
@@ -149,7 +140,7 @@ impl Hyperliquid {
             None => return false,
         });
         job.amend_deadline = Some(cx.now + AMEND_READ_MS);
-        if let Err(error) = self.settle_trade_write(cx, context) {
+        if let Err(error) = self.settle_trade_write(cx, context, AMEND_READ_MS) {
             self.trading
                 .active
                 .as_mut()

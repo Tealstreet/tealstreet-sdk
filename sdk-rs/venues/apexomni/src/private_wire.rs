@@ -208,6 +208,8 @@ pub struct Leg {
     pub trigger_price: Option<f64>,
     #[serde(deserialize_with = "identifier")]
     pub trigger_price_type: String,
+    #[serde(deserialize_with = "identifier")]
+    pub client_order_id: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -266,6 +268,8 @@ pub struct OrderRow<'a> {
     pub reduce_only: bool,
     #[serde(deserialize_with = "flag")]
     pub post_only: bool,
+    #[serde(deserialize_with = "flag")]
+    pub is_position_tpsl: bool,
     pub open_sl_params: Option<Leg>,
     pub open_sl_param: Option<Leg>,
     pub open_tp_params: Option<Leg>,

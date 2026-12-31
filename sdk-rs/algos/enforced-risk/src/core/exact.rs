@@ -8,11 +8,13 @@ use std::rc::Rc;
 use safe_cex_num::{math_max, math_min};
 
 use super::exposure::{
-    LOSS_SIDE_STOP, WORKING_STOP, entry_side_of, is_working_opening_order, resolve_max_loss,
-    taker_fee_of, valid_or_undefined, valid_price, valid_size,
+    LOSS_SIDE_STOP, WORKING_STOP, entry_side_of, farther_of, is_partly_stopped,
+    is_working_opening_order, listed_size_of, listed_stop_of, prices_entry_stop, resolve_max_loss,
+    taker_fee_of, valid_or_undefined, valid_price, valid_size, waiting_entry_stops,
 };
 use super::small_stop::{is_small, minimum_of};
 use super::{EPSILON, LOSS_EPSILON, SidePosition, StopOverride};
+use crate::attached_legs::is_waiting_entry_leg;
 use crate::currency::{pnl_in_risk_currency, position_value_in_risk_currency};
 use crate::settings::EnforcedPolicy;
 use crate::types::{Book, Leg, Order, OrderStopScope, OrderType, PositionSide, StopSize};
@@ -832,6 +834,7 @@ pub(crate) fn exact_venue_worlds(
     let mut optional = 0usize;
     let mut overridden = false;
     let mut fires_at_once = false;
+    let entry_stops = waiting_entry_stops(book);
     for order in &book.orders {
         if order.side == entry_side {
             if !is_working_opening_order(order, entry_side, book.leg_of.as_ref()) {
@@ -858,6 +861,11 @@ pub(crate) fn exact_venue_worlds(
             }
             let reserved = book.bracket_stop_of.as_ref().and_then(|of| of(order));
             let row_stop = valid_or_undefined(order.stop_loss);
+            let listed = listed_stop_of(side, order, &entry_stops, stop_override);
+            let listed_size = listed_size_of(book, order, &entry_stops, stop_override);
+            if is_partly_stopped(listed_size, size) {
+                return None;
+            }
             // the venue holds one bracket the gate can name, or surely none
             let bracket = match reserved {
                 Some(None) => {
@@ -866,10 +874,7 @@ pub(crate) fn exact_venue_worlds(
                     }
                     None
                 }
-                None => {
-                    row_stop?;
-                    row_stop
-                }
+                None => Some(row_stop.or(listed)?),
                 Some(Some(reserved)) => {
                     if !valid_price(Some(reserved)) || row_stop.is_some_and(|row| row != reserved) {
                         return None;
@@ -884,6 +889,9 @@ pub(crate) fn exact_venue_worlds(
                 .and_then(|of| of(order))
                 .is_some_and(|known| known.iter().any(|stop| Some(*stop) != bracket))
             {
+                return None;
+            }
+            if bracket.is_some() && farther_of(side, bracket, listed) != bracket {
                 return None;
             }
             if bracket.is_some_and(|bracket| !after(bracket, order.price)) {
@@ -905,6 +913,11 @@ pub(crate) fn exact_venue_worlds(
             continue;
         }
         let own = stop_override.filter(|own| own.order_id == order.id);
+        // as in the walk (TEAL-1404)
+        let is_entry_leg = is_waiting_entry_leg(order, &book.orders);
+        if is_entry_leg && own.is_none() {
+            continue;
+        }
         let full = match own.and_then(|own| own.native_size) {
             None => order.close == Some(true) || order.amount == 0.0,
             Some(size) => size == StopSize::Whole,
@@ -915,6 +928,12 @@ pub(crate) fn exact_venue_worlds(
         let own_trigger = own.map_or(order.price, |own| own.price);
         if !valid_price(Some(own_trigger)) {
             return None;
+        }
+        if is_entry_leg {
+            if own.is_some_and(|to| prices_entry_stop(book, entry_side, &entry_stops, order, to)) {
+                overridden = true;
+            }
+            continue;
         }
         // past the market a stop fires at once, first, at the market (TEAL-495); a take profit there is no stop
         let fires_now = !after(own_trigger, reference);

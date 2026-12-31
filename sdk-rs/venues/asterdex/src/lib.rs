@@ -984,17 +984,18 @@ impl Venue for AsterDex {
         true
     }
 
-    /// The market's MIN_NOTIONAL filter.
+    /// The market's MIN_NOTIONAL filter, and MARKET_LOT_SIZE's own step for market orders.
     fn order_minimum(
         &self,
         market: &safe_cex_engine::model::Market,
-        _kind: safe_cex_engine::model::OrderType,
+        kind: safe_cex_engine::model::OrderType,
     ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        let rule = self.market_rules.get(&market.symbol);
         safe_cex_engine::order_minimum::OrderMinimum {
-            value: self
-                .market_rules
-                .get(&market.symbol)
-                .map_or(0.0, |rule| rule.min_notional),
+            value: rule.map_or(0.0, |rule| rule.min_notional),
+            step: rule
+                .filter(|_| kind == safe_cex_engine::model::OrderType::Market)
+                .map_or(market.precision.amount, |rule| rule.market_lot.step),
             ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
         }
     }

@@ -903,7 +903,7 @@ fn legacy_ts_above_max_create_is_one_payload_and_surfaces_venue_refusal() {
         (12., 5., 1., "12"),
         (10., 5., 1., "10"),
         (7., 3., 0.5, "7"),
-        (1.0005, 0.3, 0.001, "1.001"),
+        (1.0005, 0.3, 0.001, "1"),
     ] {
         let mut s = Session::new("DEFAULT", false).ready();
         s.e.store_mut().update_markets(|market| {
@@ -1958,7 +1958,7 @@ fn cancel_symbol_does_not_claim_success_for_unknown_placement_identity() {
         },
     );
     assert!(s.done(230).is_err());
-    assert!(s.done(231).unwrap_err().contains("unresolved"));
+    assert!(s.done(231).unwrap_err().contains("may still be open"));
 }
 #[test]
 fn external_partial_close_reserves_execution_until_position_repair() {

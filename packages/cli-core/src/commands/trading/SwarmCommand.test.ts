@@ -160,6 +160,36 @@ class DeterministicSwarm extends SwarmCommand {
   }
 }
 
+// TEAL-1400: the slices together are never more than the entered size.
+describe('SwarmCommand — slices', () => {
+  class Slices extends DeterministicSwarm {
+    of(total: number, count: number, irregular: boolean, precision: number): number[] {
+      return this.distribute(total, count, irregular, precision);
+    }
+  }
+
+  it('adds up to the entered size, rounded down to a step', () => {
+    const wrong: string[] = [];
+    for (const precision of [0.001, 0.1, 1, 10]) {
+      for (const count of [1, 2, 3, 7, 10]) {
+        for (const steps of [10, 10.4, 10.9, 11, 26, 100.5, 999.99]) {
+          for (const irregular of [false, true]) {
+            const slices = new Slices().of(steps * precision, count, irregular, precision);
+            const sum = slices.reduce((a, b) => a + Math.round(b / precision), 0);
+            if (sum !== Math.floor(steps)) wrong.push(`${steps} x ${precision} by ${count}: ${slices.join(' ')}`);
+          }
+        }
+      }
+    }
+    expect(wrong).toEqual([]);
+  });
+
+  it('spreads the steps left over instead of growing the last slice', () => {
+    expect(new Slices().of(11, 3, false, 1)).toEqual([4, 4, 3]);
+    expect(new Slices().of(11.9, 3, false, 1)).toEqual([4, 4, 3]);
+  });
+});
+
 describe('SwarmCommand — argument parsing', () => {
   let cmd: SwarmCommand;
   beforeEach(() => {

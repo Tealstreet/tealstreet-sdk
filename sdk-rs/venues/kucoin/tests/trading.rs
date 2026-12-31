@@ -506,9 +506,8 @@ fn late_batch_format_failure_sends_no_writes() {
     let mut h = Harness::new();
     let mut second = order();
     second.client_order_id = None;
-    second.amount = 0.1; // Rounds to zero; above-max sizes are sent for TS parity.
+    second.amount = 0.1; // Nothing is left of it; above-max sizes are sent for TS parity.
     place(&mut h, vec![order(), second]);
-    h.metadata(false, "CROSS");
     assert!(!h.has("/api/v1/orders"));
     assert!(h.done(1).is_err());
 }

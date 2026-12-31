@@ -181,10 +181,14 @@ const genOrders = (rng: Rng, scene: Scene, side: PositionSide, anchor: number): 
       out.push(childOnly ? { ...entry, stopLoss: undefined } : entry);
       if (leg) {
         const drift = rng.chance(0.25);
+        // Bybit clones the entry; BloFin and Bitrue mark the leg reduce-only, KuCoin and Bitunix name no parent, Phemex
+        // lists it at size 0 (TEAL-1404)
+        const shape = rng.pick(['bybit', 'bybit', 'blofin', 'kucoin', 'bitunix', 'phemex']);
+        const named = shape !== 'kucoin' && shape !== 'bitunix';
         out.push(
           order(scene, {
-            id: `${entry.id}__stop_loss`,
-            parentId: entry.id,
+            id: `${entry.id}__${shape === 'bitunix' ? 'sl' : 'stop_loss'}`,
+            ...(named ? { parentId: entry.id } : {}),
             type: rng.chance(0.08) ? OrderType.TakeProfit : OrderType.StopLoss,
             side: exitSide(side),
             price: rng.chance(0.08)
@@ -192,8 +196,8 @@ const genOrders = (rng: Rng, scene: Scene, side: PositionSide, anchor: number): 
               : drift
                 ? priceAt(scene, anchor, rng.range(1, 12), lossSign(side))
                 : entry.stopLoss,
-            amount,
-            reduceOnly: false,
+            amount: shape === 'phemex' ? 0 : amount,
+            reduceOnly: shape !== 'bybit' && shape !== 'phemex',
             status: rng.chance(0.15) ? rng.pick(STATUSES) : OrderStatus.Open,
             ...(rng.chance(0.05) ? { symbol: 'OTHER' } : {}),
           }),

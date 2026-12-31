@@ -85,6 +85,7 @@ import { adjust, subtract } from '../../../utils/safe-math';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize, splitLots } from '../orderSizes';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -2514,7 +2515,7 @@ export class LighterExchange extends BaseExchange {
     const priceDecimals = getLighterPriceDecimals(market);
     const { minBaseAmount, minQuoteAmount } = getLighterOrderMinimums(market);
 
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount);
     const price = opts.price ? adjust(opts.price, pPrice) : null;
     const isConditionalOrderType = opts.type === OrderType.StopLoss || opts.type === OrderType.TakeProfit;
     const isMarketOrderType = opts.type === OrderType.Market || opts.type === OrderType.TrailingStopLoss;
@@ -2589,24 +2590,9 @@ export class LighterExchange extends BaseExchange {
       LogSeverity.Info,
     );
 
-    const lots = amount > maxSize ? Math.ceil(amount / maxSize) : 1;
-    const rest = amount > maxSize ? adjust(amount % maxSize, pAmount) : 0;
-    const lotSize = adjust((amount - rest) / lots, pAmount);
-
-    const lotAmounts = Array.from({ length: lots }, () => lotSize);
-    if (rest > 0) {
-      lotAmounts.push(rest);
-    }
+    const { lots, rest } = splitLots(amount, maxSize, isMarketOrderType ? 0 : minBaseAmount, pAmount);
+    const lotAmounts = rest > 0 ? [...lots, rest] : lots;
     if (!isMarketOrderType) {
-      // Avoid sending a tiny trailing lot that exchange would reject.
-      if (lotAmounts.length > 1 && minBaseAmount > 0) {
-        const lastAmount = lotAmounts[lotAmounts.length - 1];
-        if (lastAmount < minBaseAmount) {
-          lotAmounts[lotAmounts.length - 2] = adjust(lotAmounts[lotAmounts.length - 2] + lastAmount, pAmount);
-          lotAmounts.pop();
-        }
-      }
-
       for (const lotAmount of lotAmounts) {
         const reasons = this.getOrderMinimumViolationReasons(lotAmount, executionPrice, minBaseAmount, minQuoteAmount);
         if (reasons) {

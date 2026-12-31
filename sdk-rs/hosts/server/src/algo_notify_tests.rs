@@ -101,6 +101,33 @@ fn store(orders: Vec<Order>) -> AlgoStore {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_fill_without_a_price_is_counted_and_gives_no_average() {
+    let average = |prices: [f64; 2]| {
+        let (tap, notifier) = tap(true, false);
+        for price in prices {
+            let part = Fill {
+                price,
+                ..fill("part", 0.5)
+            };
+            tap.record_fills(&[part], &store(Vec::new()));
+        }
+        let average = {
+            let pending = tap.fills.borrow();
+            let merged = pending.values().next().unwrap();
+            assert_eq!(merged.filled, 1.0);
+            merged.average_price()
+        };
+        tap.flush_fills(&store(Vec::new()), true);
+        assert_eq!(sent(&notifier).len(), 1);
+        average
+    };
+    assert_eq!(average([100.0, 110.0]), Some(105.0));
+    // Not 50: the missing price is unknown, not zero.
+    assert_eq!(average([100.0, 0.0]), None);
+    assert_eq!(average([0.0, 0.0]), None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn fills_aggregate_per_order_after_a_quiet_window_and_report_final_state() {
     let (tap, notifier) = tap(true, false);
     // Recorded after the frame applied; the venue kept the closed row.

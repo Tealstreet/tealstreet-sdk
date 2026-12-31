@@ -202,7 +202,7 @@ fn legacy_above_max_sends_one_rounded_payload_and_surfaces_native_refusal() {
         (10.0, 5.0, 1.0, "10"),
         (7.0, 3.0, 0.5, "7"),
         (0.0264, 0.005, 0.001, "0.026"),
-        (5.6, 5.0, 1.0, "6"),
+        (5.6, 5.0, 1.0, "5"),
     ] {
         for (kind, native) in [
             (OrderType::Limit, "lmt"),
@@ -211,6 +211,13 @@ fn legacy_above_max_sends_one_rounded_payload_and_surfaces_native_refusal() {
             (OrderType::TakeProfit, "take_profit"),
             (OrderType::TrailingStopLoss, "trailing_stop"),
         ] {
+            // A stop keeps the nearest step; an opening order rounds down (TEAL-1400).
+            let opening = matches!(kind, OrderType::Limit | OrderType::Market);
+            let expected = if amount == 5.6 && !opening {
+                "6"
+            } else {
+                expected
+            };
             let (mut e, _) = ready();
             e.store_mut().update_markets(|market| {
                 market.precision.amount = step;

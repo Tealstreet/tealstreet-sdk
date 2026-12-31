@@ -1006,6 +1006,18 @@ describe('Blofin contract scaling regression', () => {
       [0.0002, 82244.2],
     ]);
 
+    // Announced even when nothing prices it: no average, then one below what filled before, which its repeat keeps.
+    fills.length = 0;
+    exchange.privateWebsocket.handleOrderTopic(frame('partially_filled', '2', ''));
+    exchange.privateWebsocket.handleOrderTopic(frame('partially_filled', '3', '100'));
+    exchange.privateWebsocket.handleOrderTopic(frame('partially_filled', '3', '100'));
+    exchange.privateWebsocket.handleOrderTopic(frame('partially_filled', '4', '82300'));
+    expect(fills.map((fill) => [fill.amount, fill.price])).toEqual([
+      [0.0008, 0],
+      [0.001, 0],
+      [0.001, 82300],
+    ]);
+
     vi.clearAllTimers();
     vi.useRealTimers();
   });

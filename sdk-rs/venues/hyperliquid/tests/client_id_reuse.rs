@@ -127,7 +127,7 @@ fn an_unknown_placement_holds_its_client_id_on_another_symbol() {
     let (mut e, _) = ready("disabled");
     unknown_placement(&mut e);
     let eth: PlaceOrderOpts = serde_json::from_value(json!({
-        "symbol":"ETH-PERP","type":"limit","side":"buy","price":1,"amount":1,"clientOrderId":CLOID
+        "symbol":"ETH-PERP","type":"limit","side":"buy","price":1,"amount":20,"clientOrderId":CLOID
     }))
     .unwrap();
     place(&mut e, 8, vec![eth]);
@@ -401,7 +401,7 @@ fn a_repeated_terminal_frame_for_an_old_order_keeps_a_newer_placements_hold() {
     reply(&mut e, &second[0], 503, "unavailable");
     fire_timers(&mut e);
     let eth: PlaceOrderOpts = serde_json::from_value(json!({
-        "symbol":"ETH-PERP","type":"limit","side":"buy","price":1,"amount":1,"clientOrderId":CLOID
+        "symbol":"ETH-PERP","type":"limit","side":"buy","price":1,"amount":20,"clientOrderId":CLOID
     }))
     .unwrap();
     place(&mut e, 8, vec![eth]);

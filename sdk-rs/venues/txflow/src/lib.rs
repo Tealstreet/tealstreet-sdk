@@ -840,6 +840,10 @@ impl Venue for TxFlow {
     fn cancel_needs_stored_order(&self) -> bool {
         true
     }
+    /// Its list leaves out the orders its own cancels ended (`Trading::cancelled`).
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
 
     fn guard_order_mutations(&self) -> bool {
         true

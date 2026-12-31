@@ -169,10 +169,7 @@ fn scale(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation, Str
     let last = Some(n(priced(store, &target), "last"))
         .filter(|n| *n != 0.)
         .ok_or_else(|| format!("Current price is not available for ticker {target}, try again."))?;
-    let lot = market["precision"]["amount"]
-        .as_f64()
-        .filter(|n| *n != 0.)
-        .unwrap_or(1e-8);
+    let lot = crate::placement::lot_step(store, market);
     let side = if args[1] == "buy" { "buy" } else { "sell" };
     let total = Placement::sized(&target, side, &args[2], reduce).size(store, market, last, lot)?;
     let a = price(&args[6], last)?;

@@ -6,7 +6,6 @@ import rateLimit from 'axios-rate-limit';
 import dayjs from 'dayjs';
 import chunk from 'lodash/chunk';
 import groupBy from 'lodash/groupBy';
-import times from 'lodash/times';
 import uniqBy from 'lodash/uniqBy';
 import { forEachSeries } from 'p-iteration';
 
@@ -61,6 +60,7 @@ import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { inverseUnrealizedPnlInQuote } from '../inverseUnrealizedPnl';
+import { orderSize, splitLots } from '../orderSizes';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, replacing } from '../stopEntryLegs';
 import { createAPI, createPublicAPI } from './binanceinverse.api';
 import { BinanceInversePrivateWebsocket } from './binanceinverse.ws-private';
@@ -941,7 +941,7 @@ export class BinanceInverseExchange extends BaseExchange {
     const pSide = this.getOrderPositionSide(opts);
     const pPrice = market.precision.price;
     const pAmount = market.precision.amount;
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount);
     const price = opts.price && opts.type !== OrderType.Market ? adjust(opts.price, pPrice) : undefined;
     const reduceOnly = !this.store.options.isHedged && opts.reduceOnly;
     const timeInForce = opts.timeInForce
@@ -1009,7 +1009,7 @@ export class BinanceInverseExchange extends BaseExchange {
   ) => {
     const market = this.store.marketsBySymbol[opts.symbol];
     const pPrice = market.precision.price;
-    const amount = adjust(opts.amount, market.precision.amount);
+    const amount = orderSize(opts, market.precision.amount);
     const side = opts.side === OrderSide.Buy ? OrderSide.Sell : OrderSide.Buy;
     const positionSide = this.getOrderPositionSide({ ...opts, side, type, reduceOnly: true });
     return omitUndefined({
@@ -1036,10 +1036,12 @@ export class BinanceInverseExchange extends BaseExchange {
     if (!amount || req.closePosition) return [req];
     const maxSize = market.limits.amount.max;
     if (!Number.isFinite(maxSize) || amount <= maxSize) return [req];
-    const lots = Math.ceil(amount / maxSize);
-    const rest = adjust(amount % maxSize, market.precision.amount);
-    const lotSize = adjust((amount - rest) / lots, market.precision.amount);
-    const payloads = times(lots, () => ({ ...req, quantity: `${lotSize}`, newClientOrderId: 'x-s3vFFRQp' + uuid() }));
+    const { lots, rest } = splitLots(amount, maxSize, 0, market.precision.amount);
+    const payloads = lots.map((lotSize) => ({
+      ...req,
+      quantity: `${lotSize}`,
+      newClientOrderId: 'x-s3vFFRQp' + uuid(),
+    }));
     if (rest) payloads.push({ ...req, quantity: `${rest}`, newClientOrderId: 'x-s3vFFRQp' + uuid() });
     return payloads;
   };

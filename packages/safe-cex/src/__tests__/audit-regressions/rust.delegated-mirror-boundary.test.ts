@@ -41,6 +41,8 @@ const writes: Record<string, unknown[]> = {
   changeStpMode: ['EXPIRE_TAKER'],
   changeAccountTier: ['premium'],
   scheduleCancel: [undefined],
+  filledPartsDue: [],
+  coverFilledPart: ['synthetic-order'],
 };
 const exchanges: RustEngineExchange[] = [];
 afterEach(() => exchanges.splice(0).forEach((exchange) => exchange.dispose()));

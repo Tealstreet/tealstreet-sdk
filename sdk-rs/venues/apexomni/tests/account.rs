@@ -1791,3 +1791,38 @@ fn an_uncarried_market_leaves_the_carried_ones_covered_and_an_unnamed_one_does_n
         assert!(e.store().order("stop").is_none(), "never claimed");
     }
 }
+
+/// `isPositionTpsl` rows belong to the stream; an order list without one does not remove it.
+#[test]
+fn the_stop_of_a_filled_order_stays_listed() {
+    let leg = |status: &str, flag: bool| {
+        format!(
+            r#"{{"id":"leg","symbol":"BTC-USDT","side":"SELL","type":"STOP_MARKET","status":"{status}","size":"2","price":"49750","triggerPrice":"50000","triggerPriceType":"INDEX","reduceOnly":true,"isPositionTpsl":{flag},"cumSuccessFillSize":"0"}}"#
+        )
+    };
+    let listed = |e: &TestEngine| {
+        e.store()
+            .order("leg")
+            .is_some_and(|order| order.status == OrderStatus::Open && order.amount == 2.0)
+    };
+    let read_empty = |e: &mut TestEngine, now: f64| {
+        let read = orders_request(ask_for_cover(e, now));
+        response(e, &read, now + 1.0, r#"{"data":[]}"#);
+    };
+    for (flag, kept) in [(true, true), (false, false)] {
+        let (mut e, socket) = ready();
+        let rows = format!(r#"{{"orders":[{}]}}"#, leg("UNTRIGGERED", flag));
+        ws(&mut e, socket, 100.0, &frame("delta", &rows));
+        assert!(listed(&e));
+        read_empty(&mut e, 2000.0);
+        assert_eq!(listed(&e), kept, "isPositionTpsl {flag}");
+        if !kept {
+            continue;
+        }
+        // Its own end removes it, and no later list brings it back.
+        let rows = format!(r#"{{"orders":[{}]}}"#, leg("CANCELED", flag));
+        ws(&mut e, socket, 3000.0, &frame("delta", &rows));
+        read_empty(&mut e, 5000.0);
+        assert!(!listed(&e));
+    }
+}

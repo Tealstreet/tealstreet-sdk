@@ -9,7 +9,6 @@ import flatten from 'lodash/flatten';
 import groupBy from 'lodash/groupBy';
 import omit from 'lodash/omit';
 import partition from 'lodash/partition';
-import times from 'lodash/times';
 import uniqBy from 'lodash/uniqBy';
 import { mapSeries } from 'p-iteration';
 
@@ -75,6 +74,7 @@ import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize, splitLots } from '../orderSizes';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -2274,7 +2274,7 @@ export class BitgetExchange extends BaseExchange {
       ? inverseObj(TIME_IN_FORCE)[opts.timeInForce]
       : inverseObj(TIME_IN_FORCE)[OrderTimeInForce.GoodTillCancel];
 
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount);
 
     const req = omitUndefined({
       symbol: market.symbol,
@@ -2294,12 +2294,9 @@ export class BitgetExchange extends BaseExchange {
     // market can carry limits.amount.max === 0) made lots = ceil(amount / 0) =
     // Infinity, and lodash `times(Infinity)` returns [] — so formatCreateOrder
     // produced ZERO payloads and the order silently never POSTed.
-    const shouldSplit = maxSize > 0 && amount > maxSize;
-    const lots = shouldSplit ? Math.ceil(amount / maxSize) : 1;
-    const rest = shouldSplit ? adjust(amount % maxSize, pAmount) : 0;
-    const lotSize = adjust((amount - rest) / lots, pAmount);
+    const { lots, rest } = splitLots(amount, maxSize > 0 ? maxSize : amount, market.limits.amount.min, pAmount);
 
-    const payloads: Array<Record<string, any>> = times(lots, () => ({
+    const payloads: Array<Record<string, any>> = lots.map((lotSize) => ({
       ...req,
       size: `${lotSize}`,
     }));
@@ -2341,7 +2338,7 @@ export class BitgetExchange extends BaseExchange {
     const timeInForce = opts.timeInForce
       ? inverseObj(TIME_IN_FORCE)[opts.timeInForce]
       : inverseObj(TIME_IN_FORCE)[OrderTimeInForce.GoodTillCancel];
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount);
 
     const req = omitUndefined({
       category: this.apiUtaCategory,
@@ -2362,12 +2359,9 @@ export class BitgetExchange extends BaseExchange {
       slOrderType: opts.stopLoss ? 'market' : undefined,
     });
 
-    const shouldSplit = maxSize > 0 && amount > maxSize;
-    const lots = shouldSplit ? Math.ceil(amount / maxSize) : 1;
-    const rest = shouldSplit ? adjust(amount % maxSize, pAmount) : 0;
-    const lotSize = adjust((amount - rest) / lots, pAmount);
+    const { lots, rest } = splitLots(amount, maxSize > 0 ? maxSize : amount, market.limits.amount.min, pAmount);
 
-    const payloads: Array<Record<string, any>> = times(lots, () => ({
+    const payloads: Array<Record<string, any>> = lots.map((lotSize) => ({
       ...req,
       qty: `${lotSize}`,
     }));
@@ -2495,7 +2489,7 @@ export class BitgetExchange extends BaseExchange {
 
     if (opts.type === OrderType.TrailingStopLoss && opts.price) {
       const price = adjust(opts.price, market.precision.price);
-      const amount = adjust(opts.amount, market.precision.amount);
+      const amount = orderSize(opts, market.precision.amount);
 
       const ticker = this.store.tickersBySymbol[opts.symbol];
       if (!ticker) throw new Error(`Ticker ${opts.symbol} not found`);
@@ -3587,7 +3581,7 @@ export class BitgetExchange extends BaseExchange {
   private planTypeComparableAmount = (opts: PlaceOrderOpts | Order): number => {
     const market = this.store.marketsBySymbol[opts.symbol];
     if (!market?.precision?.amount) return opts.amount;
-    return adjust(opts.amount, market.precision.amount);
+    return orderSize(opts, market.precision.amount);
   };
 
   // `adjust` rounds to NEAREST, so it can land above the position it is meant to

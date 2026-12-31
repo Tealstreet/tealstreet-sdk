@@ -256,7 +256,8 @@ export interface EngineHandlers {
   onCommandProgress?(event: CommandProgress): void;
   /** Structured events at or above the engine's `logLevel` option, plus semantic
    * history.incomplete markers and the ws.public_unavailable / ws.public_recovered
-   * pair regardless of level; Info+ also reach `onLog` when this is absent. */
+   * pair regardless of level; Info+ also reach `onLog` when this is absent. `order.size_rounded`
+   * and `order.size_sent` only ever reach `onLog`: the answer carries their sizes. */
   onEvent?(event: EngineEvent): void;
   /** A socket opened, received its first frame, or closed; never per frame. */
   onSocketChange?(): void;
@@ -567,6 +568,8 @@ export interface EngineHealth {
   rowsSkipped: number;
   /** Engine clock of the newest private-socket frame; null before the first. */
   lastPrivateMessage: number | null;
+  /** Engine clock when the last read that proved the positions was asked for; null while none has. */
+  positionsRequestedAt?: number | null;
 }
 
 /** Optional SDK helpers declared by the venue before asynchronous engine startup. */

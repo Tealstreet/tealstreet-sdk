@@ -13,8 +13,11 @@ use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+pub(crate) const GRIDS_NEED_DELEGATED: &str =
+    "Grids need Delegated mode, so they can trade while your browser is closed";
 /// Hyperliquid's limit on one account's open orders before volume raises it.
 const OPEN_ORDERS: usize = 1_000;
 /// Hyperliquid refuses a price with more significant digits, whole numbers apart.
@@ -38,8 +41,6 @@ struct Host {
     port: Rc<Port>,
     book: Rc<ChaserBook>,
     twap: Rc<safe_cex_algo_twap::factory::TwapFactory>,
-    /// The operator's switch (contract, section 10).
-    starts: bool,
     /// The leverage and margin mode of markets a grid was planned on.
     settings: RefCell<HashMap<String, MarketSetting>>,
     /// When the venue last reported them. The account's own row is a guess until then.
@@ -53,13 +54,11 @@ impl Grids {
         cx: AlgoCx,
         book: Rc<ChaserBook>,
         twap: Rc<safe_cex_algo_twap::factory::TwapFactory>,
-        starts: bool,
     ) -> Rc<Self> {
         let host = Rc::new(Host {
             port,
             book,
             twap,
-            starts,
             settings: RefCell::default(),
             read: RefCell::default(),
         });
@@ -83,8 +82,11 @@ impl Grids {
     /// Why this account can't take a grid op at all. A stop is always let through.
     pub(super) fn refusal(&self, op: &str) -> Option<&'static str> {
         let port = &self.host.port;
-        (!port.running.server_signs(port.page_signs) && op != "grid:stop")
-            .then_some("Grids need Delegated mode, so they can trade while your browser is closed")
+        op_refusal(
+            op,
+            port.running.server_signs(port.page_signs),
+            self.host.starts(),
+        )
     }
 
     /// Reads the market's leverage from the venue, then answers with a `grid:plan` event.
@@ -184,6 +186,11 @@ impl Grids {
 }
 
 impl Host {
+    /// The operator's switch (contract, section 10).
+    fn starts(&self) -> bool {
+        self.port.running.grid_starts.load(Ordering::Relaxed)
+    }
+
     async fn read_leverage(&self, symbol: &str) -> Result<(), String> {
         let read = self.read.borrow().get(symbol).copied();
         if read.is_none_or(|at| at.elapsed() >= LEVERAGE_FRESH) {
@@ -297,7 +304,20 @@ impl GridHost for Host {
             .active_twaps(&self.port.name)
             .iter()
             .any(|twap| twap["activeMarket"]["symbol"] == symbol && twap["reduceOnly"] != true);
-        start_refusal(self.starts, chase, twap, symbol)
+        start_refusal(self.starts(), chase, twap, symbol)
+    }
+}
+
+/// A restored grid can place stops, so the operator's switch covers a restore as it does a start
+/// (lead, 2026-12-30). A start and a resume ask [`start_refusal`].
+fn op_refusal(op: &str, server_signs: bool, starts: bool) -> Option<&'static str> {
+    match op {
+        "grid:stop" => None,
+        _ if !server_signs => Some(GRIDS_NEED_DELEGATED),
+        "grid:state" if !starts => Some(
+            "Restoring grids is switched off for now. Check your open orders and positions: a part-filled order may have no stop",
+        ),
+        _ => None,
     }
 }
 
