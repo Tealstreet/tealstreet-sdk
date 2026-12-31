@@ -2133,7 +2133,9 @@ mod gap {
         for (case, venue, words) in cases {
             let mut h = resting();
             h.drop_stream();
-            h.run(120_000.0, &venue);
+            h.run(30_000.0, &venue);
+            assert!(h.not_known().is_empty(), "{case}: too soon");
+            h.run(90_000.0, &venue);
             assert!(h.announced().is_empty(), "{case}");
             let [event] = h.not_known()[..] else {
                 panic!("{case}: {:?}", h.not_known());

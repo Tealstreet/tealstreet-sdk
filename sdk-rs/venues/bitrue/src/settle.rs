@@ -307,9 +307,8 @@ impl Bitrue {
             return self.unsettled(cx, id);
         }
         if let Some(owed) = self.owed(id) {
+            owed.due = cx.now + RETRY.delay(owed.failures);
             owed.failures = owed.failures.saturating_add(1);
-            let delay = RETRY.delay(owed.failures);
-            owed.due = cx.now + delay;
         }
         self.settle_done(cx);
     }
@@ -323,7 +322,7 @@ impl Bitrue {
         };
         owed.answers += 1;
         if owed.answers < MAX_ANSWERS {
-            owed.due = cx.now + RETRY.delay(owed.answers);
+            owed.due = cx.now + RETRY.delay(owed.answers - 1);
             return self.settle_done(cx);
         }
         let step = owed.step;
