@@ -531,7 +531,7 @@ pub fn placement_refusal(
             let entries = if count == 1 {
                 "it wasn't sent".to_owned()
             } else {
-                format!("none of the {count} opening orders on {symbol} were sent")
+                format!("none of the {count} opening orders on that market were sent")
             };
             said.push(format!(
                 "{reason} That is the {symbol} order, so {entries}."
@@ -1168,7 +1168,7 @@ mod tests {
             entry(1.0),
         ];
         let reason =
-            format!("{small} none of the 3 opening orders on BTCUSDT were sent.{kept}{hint}");
+            format!("{small} none of the 3 opening orders on that market were sent.{kept}{hint}");
         assert_eq!(placed(&ladder), part(reason, &[0, 2, 3, 4]));
         let alone = [close.clone(), entry(0.005)];
         assert_eq!(
@@ -1255,8 +1255,7 @@ mod tests {
             check(&batch),
             Some(PlacementRefusal::Part {
                 reason: format!(
-                    "{reason} That is the BTCUSDT order, so none of the 3 opening orders on \
-                     BTCUSDT were sent. Use fewer orders or a larger total."
+                    "{reason} That is the BTCUSDT order, so none of the 3 opening orders on that market were sent. Use fewer orders or a larger total."
                 ),
                 unsent: vec![0, 1, 2],
             })
