@@ -83,7 +83,10 @@ command({ op: 'placeOrders', orders: [{ symbol: BTC, side: 'buy', type: 'conditi
 http('POST', '/orders', { id: '4001', client_id: '$client_id' }, payload({ type: 'STOP_LIMIT', price: '55010', trigger_price: '55000' }));
 snapshot([initial]);
 command({ op: 'cancelSymbolOrders', symbol: BTC });
-http('DELETE', `/orders?market=${BTC}`, {}); snapshot([]);
+http('DELETE', `/orders?market=${BTC}`, {});
+// That leaves out an untriggered stop, and no row has shown 4001: Rust cancels it by its ID, TS never does.
+http('DELETE', '/orders/4001', { id: '4001', status: 'QUEUED_FOR_CANCELLATION' }, undefined, undefined, { impl: 'rust' });
+snapshot([]);
 ws('orders.ALL', { ...initial, status: 'CLOSED', cancel_reason: 'USER_CANCELED' });
 command({ op: 'setLeverage', symbol: ETH, leverage: 20 });
 http('POST', `/account/margin/${ETH}`, {}, { leverage: 20, margin_type: 'CROSS' });
