@@ -2206,7 +2206,9 @@ impl GridBook {
         } else if !found.stop {
             // The exchange's own events name neither the kind nor the trigger price.
             Whose::Unclear
-        } else if near(found.price, order.price) {
+        } else if (found.price - order.price).abs() < self.market.price_tick / 2.0 {
+            // The exchange may give the price slightly rounded. An edit moves it by a whole tick
+            // (lead, 2026-12-31).
             Whose::Grids
         } else {
             Whose::Traders

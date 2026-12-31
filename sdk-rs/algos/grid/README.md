@@ -132,8 +132,8 @@ What the code settles where the contract leaves room:
     edit by the user makes a second one. If it says that the order ended, it gives only the ID: the
     cancel is the proof.
   - **A grid stop that the trader edited belongs to the trader from then on.** So before the grid takes
-    an order ID over it compares side, size and trigger price with what it sent (`whose`). If they
-    differ it neither counts nor cancels that order, says so and stays paused.
+    an order ID over it compares side, size and trigger price with what it sent (`whose`), the price
+    to within half a tick, as the exchange may round it. If they differ it neither counts nor cancels that order, says so and stays paused.
     So one stop command that is lost on its way pauses the grid for good: nothing ever names that
     stop. The position keeps its stop, but the pause cancels the closing orders like any other.
   - *After the grid has ended* it is remembered (`leaving` in `factory.rs`) and treated the same. That
