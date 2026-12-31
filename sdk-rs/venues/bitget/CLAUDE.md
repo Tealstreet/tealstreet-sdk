@@ -42,3 +42,8 @@ A UTA whole-position TP/SL moves in place through `modify-strategy-order` with n
 one (TEAL-1158, live 2026-12-24): the order ID, `clientOid` and trigger source are kept, it still follows
 the position, and a refusal (`25590`) leaves it resting. Giving it a size is still cancel and re-place, so
 that replacement gets a generated ID, per the client order ID contract.
+
+A classic order row may have no price of its own for a fill, only the order's average (`priceAvg`), rounded to the price
+step. It prices an order's first fill only, and every later one is "not known" (TEAL-1453, rule in
+packages/safe-cex/src/exchanges/CLAUDE.md). On inverse markets there is a second reason: contracts are worth dollars, so
+an average there is not the total in dollars over the size, and no difference of two averages is a price.
