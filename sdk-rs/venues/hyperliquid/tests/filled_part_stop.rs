@@ -1767,6 +1767,133 @@ fn a_separate_stop_that_landed_late_leaves_one_that_covers_the_part() {
 }
 
 #[test]
+fn the_filled_part_keeps_its_stop() {
+    let mut gone = Vec::new();
+    for reversed in [false, true] {
+        let cloid = kept(&mut started());
+        let mut run = started();
+        let mut both = [twin(50, "1", &cloid), twin(51, "1", &cloid)];
+        if reversed {
+            both.reverse();
+        }
+        let actions = after(&mut run, 1., cover());
+        let actions = past(&mut run, &actions, &filled("2", &both), &[]);
+        gone.push(cancelled_ids(&writes(&actions)[0]));
+        run.answer(&writes(&actions)[0], CANCELLED);
+
+        // The other one goes too, right after or much later.
+        let ended: Vec<_> = both.iter().map(|own| update(own, "canceled", 3.)).collect();
+        let wait = if reversed { 61_000. } else { 1_000. };
+        let actions = after(&mut run, wait, cover());
+        let actions = past(&mut run, &actions, &filled("2", &[]), &ended);
+        if reversed {
+            assert!(
+                done(&actions) && writes(&actions).is_empty(),
+                "the trader's choice"
+            );
+            continue;
+        }
+        let (place, cloid) = run.separate(&actions, "1");
+        run.answer(&place, RESTING);
+        let again = stop(52, "80", "1", &cloid);
+        assert!(done(&run.show(&again)));
+        // It counts like any other: a further fill gets only its own.
+        let actions = after(&mut run, 1., cover());
+        let actions = past(&mut run, &actions, &filled("1.5", &[again]), &ended);
+        run.separate(&actions, "0.5");
+    }
+    assert_eq!(gone[0], gone[1]);
+}
+
+/// One look by a client: the stop it places, if any, and those it cancels.
+fn looks(run: &mut Run, rows: &[Value], history: &[Value]) -> (Option<String>, Vec<u64>) {
+    let actions = after(run, 1., cover());
+    let actions = past(run, &actions, rows, history);
+    let Some(sent) = writes(&actions).first().cloned() else {
+        assert!(done(&actions), "{actions:?}");
+        return (None, Vec::new());
+    };
+    if action(&sent)["type"] == "cancel" {
+        let ids = cancelled_ids(&sent);
+        let ok = vec!["success"; ids.len()];
+        let body = json!({"status":"ok","response":{"type":"cancel","data":{"statuses":ok}}});
+        assert!(done(&run.answer(&sent, &body.to_string())));
+        return (None, ids);
+    }
+    let order = &action(&sent)["orders"][0];
+    let (cloid, size) = (order["c"].as_str().unwrap(), order["s"].as_str().unwrap());
+    run.answer(&sent, RESTING);
+    let shown = run.show(&stop(60, "80", size, cloid));
+    for request in writes(&shown) {
+        let ok = vec!["success"; cancelled_ids(&request).len()];
+        let body = json!({"status":"ok","response":{"type":"cancel","data":{"statuses":ok}}});
+        assert!(done(&run.answer(&request, &body.to_string())));
+        return (Some(cloid.to_owned()), cancelled_ids(&request));
+    }
+    assert!(done(&shown));
+    (Some(cloid.to_owned()), Vec::new())
+}
+
+#[test]
+fn a_client_that_takes_over_ends_with_one_separate_stop() {
+    // The first client's stop is on its way and nowhere to be seen when the second one looks.
+    let first = kept(&mut started());
+    let mut second = started();
+    let (own, gone) = looks(&mut second, &filled("2", &[]), &[]);
+    assert!(gone.is_empty());
+    let both = [
+        stop(50, "80", "1", &first),
+        stop(60, "80", "1", &own.unwrap()),
+    ];
+    let (placed, gone) = looks(&mut second, &filled("2", &both), &[]);
+    assert_eq!((placed, gone.len()), (None, 1));
+
+    // And back again: the first one knows only its own and finds the one that is left.
+    let left = both
+        .iter()
+        .find(|row| row["oid"] != gone[0])
+        .unwrap()
+        .clone();
+    let over = both.iter().find(|row| row["oid"] == gone[0]).unwrap();
+    let ended = [update(over, "canceled", 3.)];
+    let mut back = started();
+    let nothing = (None, Vec::new());
+    let rows = filled("2", std::slice::from_ref(&left));
+    assert_eq!(looks(&mut back, &rows, &ended), nothing);
+    let (more, _) = looks(&mut back, &filled("1.5", &[left]), &ended);
+    assert!(more.is_some(), "a further fill gets its own");
+}
+
+#[test]
+fn a_restart_in_the_middle_of_a_replacement_ends_with_one_separate_stop() {
+    let cloid = kept(&mut started());
+    let two = [twin(50, "1", &cloid), twin(51, "1", &cloid)];
+    let (all, gone) = looks(&mut started(), &filled("1.5", &two), &[]);
+    assert_eq!(gone, [50, 51]);
+    let all = stop(52, "80", "1.5", &all.unwrap());
+
+    // Restarted once the new one is listed, before the old ones went, and between those.
+    for rest in [&two[..], &two[..1]] {
+        let mut rows = rest.to_vec();
+        rows.push(all.clone());
+        let went = two[rest.len()..].iter();
+        let ended: Vec<_> = went.map(|own| update(own, "canceled", 3.)).collect();
+        let (placed, gone) = looks(&mut started(), &filled("1.5", &rows), &ended);
+        assert_eq!(placed, None);
+        assert_eq!(gone.len(), rest.len());
+        assert!(!gone.contains(&52));
+    }
+    // Restarted before it was listed: the second new one replaces the old ones, and one of the two goes.
+    let mut run = started();
+    let (again, gone) = looks(&mut run, &filled("1.5", &two), &[]);
+    assert_eq!(gone, [50, 51]);
+    let both = [all, stop(60, "80", "1.5", &again.unwrap())];
+    let ended: Vec<_> = two.iter().map(|own| update(own, "canceled", 3.)).collect();
+    let (placed, gone) = looks(&mut run, &filled("1.5", &both), &ended);
+    assert_eq!((placed, gone.len()), (None, 1));
+}
+
+#[test]
 fn extra_separate_stops_that_do_not_fit_are_replaced_by_one_that_is_listed_first() {
     let mut run = started();
     let cloid = kept(&mut run);

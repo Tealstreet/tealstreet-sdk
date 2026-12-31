@@ -641,8 +641,10 @@ for what is not covered yet. The engine never sends it by itself. The holder of 
   miss it twice, 60 s apart; `orderStatus` alone never proves it. A full history (2,000 orders) must reach back a minute
   before the send. The part then gets its stop. A cancel, and on BloFin an edit, waits for the same proof.
 - Should it land after all, or two clients have placed one each, ours can add up to more than has filled. The extra
-  ones are cancelled and the trader is told, once those that stay are listed and cover the whole filled part. Where no
-  choice of them fits, one for all of it is listed first. Once the position is closed, by the read and by the stream, all
+  ones are cancelled and the trader is told, once those that stay are listed and cover the whole filled part. One
+  that fits by itself stays alone; else price, size and then the client ID decide, so every client makes the same
+  choice. Where no choice fits, one for all of it is listed first. Should the one that stays go within 60 s of that, the
+  part gets one again, once. Once the position is closed, by the read and by the stream, all
   of ours go. The trader's own stops are never cancelled. A client that takes over sees this from the venue's rows alone
   while the entry rests; it cannot name the entry of a stop that lands after both the entry's end and the handover.
 - One of ours that **fired** is looked at again: it can meet the rest of the trader's own order, which counts as

@@ -154,6 +154,8 @@ struct Known {
     told_open: f64,
     /// What the smaller stops held that a larger one replaced.
     replaced: f64,
+    /// When an extra stop was last taken back here, and another client may have taken the other.
+    trimmed: Option<f64>,
     /// The entry's own attached stop.
     own: String,
     read_at: Option<f64>,
@@ -188,6 +190,11 @@ impl Known {
     /// The venue shows this stop, in whatever state.
     fn seen(&mut self, id: &str) {
         self.unseen.remove(id);
+    }
+    fn fired(&self) -> f64 {
+        let is_fired = |tag: &String| matches!(self.ends.get(tag), Some(End::Fired { .. }));
+        let sizes = self.sizes.iter().filter(|(tag, _)| is_fired(tag));
+        sizes.map(|(_, size)| size).sum()
     }
     /// How much of what was given was for a part that had one already. That is certain once more was
     /// given than has filled. Stops double as a whole, so one that is over counts whole.
@@ -972,6 +979,14 @@ impl Cover {
         known.filled = known.filled.max(part.filled);
         let most = known.filled;
         known.replaced += known.twice(most, step);
+        let looked = self.list.map(|list| list.at);
+        if part.ours.is_empty() && held > 0. && known.unseen.is_empty() {
+            let trimmed = known.trimmed.take().zip(looked);
+            // The one that was to stay went right after: no one meant the part to have none.
+            if trimmed.is_some_and(|(at, now)| now - at <= LAND_MS) {
+                known.replaced = known.sizes.values().sum::<f64>() - known.fired();
+            }
+        }
         let given = known.sizes.values().sum::<f64>() - known.replaced;
         let standing: f64 = part
             .guards
@@ -980,10 +995,7 @@ impl Cover {
             .map(|(size, _)| size)
             .sum();
         part.held = held;
-        let fired: f64 = (known.ends.iter())
-            .filter(|(_, end)| matches!(end, End::Fired { .. }))
-            .filter_map(|(tag, _)| known.sizes.get(tag))
-            .sum();
+        let fired = known.fired();
         let need = match held > 0. {
             true => (most - (fired - sure - seen).max(0.)).max(0.),
             false => 0.,
@@ -1004,6 +1016,9 @@ impl Cover {
                     .sum();
                 let mut going = part.clone();
                 part.ours.retain(|(id, ..)| !leaving.contains(id));
+                if !part.ours.is_empty() {
+                    known.trimmed = looked;
+                }
                 going.extra = Some(extra_text(&part, held));
                 going.leaving = leaving;
                 self.whole = Some(going);
@@ -1111,11 +1126,25 @@ impl Cover {
             return None;
         }
         let mut order: Vec<_> = part.ours.iter().collect();
-        // One left at an older price goes first, then the largest that can.
-        order.sort_by(|(.., one, at), (.., other, to)| {
+        // One left at an older price goes first, then the largest that can. The client ID settles the
+        // rest, so that two clients never each take another one.
+        order.sort_by(|(_, tag, one, at), (_, with, other, to)| {
             let exact = |price: &f64| *price == part.stop;
-            exact(at).cmp(&exact(to)).then(other.total_cmp(one))
+            (exact(at).cmp(&exact(to)))
+                .then(other.total_cmp(one))
+                .then(tag.cmp(with))
         });
+        // One that fits by itself, such as after a restart in the middle of a replacement, stays alone.
+        let side = part.entry.side;
+        let fits = |(_, _, size, price): &&&(String, String, f64, f64)| {
+            *price == part.stop
+                && (need - slack..need + step - slack).contains(size)
+                && self.works(*size, *price, part.held, side)
+        };
+        if let Some((one, ..)) = order.iter().rfind(fits) {
+            let others = order.iter().map(|(id, ..)| id).filter(|id| *id != one);
+            return Some(Extra::Go(others.cloned().collect()));
+        }
         let (mut left, mut leaving, mut stays) = (listed, Vec::new(), Vec::new());
         for (id, _, size, price) in order {
             if left - size >= need - slack {
@@ -1125,7 +1154,6 @@ impl Cover {
                 stays.push((*size, *price));
             }
         }
-        let side = part.entry.side;
         let works = (stays.iter()).all(|(size, price)| self.works(*size, *price, part.held, side));
         if works && left - need < step - slack {
             return Some(Extra::Go(leaving));
