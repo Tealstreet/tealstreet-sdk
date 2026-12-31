@@ -205,6 +205,8 @@ struct Order {
     /// When a look-up last said that there is no such order. A failed one says nothing.
     #[serde(skip)]
     missed_at: Option<f64>,
+    /// When the first of those look-ups was answered since one last found it.
+    first_missed_at: Option<f64>,
     /// When a missing stop is cancelled by its ID, whatever else happens.
     #[serde(skip)]
     prove_at: Option<f64>,
@@ -902,6 +904,7 @@ impl GridBook {
                     asked_at: now,
                     list_after: None,
                     missed_at: None,
+                    first_missed_at: None,
                     prove_at: (order.state == State::Missing).then_some(now + MISSING_MS),
                     unproven: false,
                     ..order.clone()
@@ -1435,6 +1438,7 @@ impl GridBook {
             listed_at: 0.0,
             lists: 0,
             missed_at: None,
+            first_missed_at: None,
             prove_at: None,
             unproven: false,
         });
@@ -1775,6 +1779,7 @@ impl GridBook {
             nothing => {
                 if nothing == Looked::Missing {
                     order.missed_at = Some(now);
+                    order.first_missed_at.get_or_insert(now);
                 }
                 // While a list decides, a look-up goes with each of them.
                 let listing = order.list_after.is_some() && order.cancel == Cancel::No;
@@ -1900,6 +1905,7 @@ impl GridBook {
                 order.check_at = None;
                 order.checks = 0;
                 order.missed_at = None;
+                order.first_missed_at = None;
                 order.prove_at = None;
                 if !order.not_shown() {
                     order.list_after = None;
@@ -2111,7 +2117,9 @@ impl GridBook {
             // A list can lag behind the order, and so can a look-up. Both must miss it, the list
             // asked for last (lead, 2026-12-31).
             let late = view.now >= after + LIST_MS;
-            let missed = order.missed_at.zip(view.orders_read_at);
+            // The first miss, not the last: a look-up that goes with each list and is answered
+            // before it would otherwise always be the newer one.
+            let missed = order.first_missed_at.zip(view.orders_read_at);
             let gone = fresh && missing && missed.is_some_and(|(missed, asked)| asked > missed);
             if gone && (late || !not_shown) {
                 self.missing(key, MISSING_MS, view.now);
@@ -2210,6 +2218,11 @@ impl GridBook {
             || (self.flat() && !self.uncertain);
         let missing = self.orders[&key].state == State::Missing;
         let due = self.orders[&key].prove_at.is_some_and(|at| view.now >= at);
+        // One that was refused before it left is answered at once. Without a pause it would be sent
+        // again and again.
+        if missing && !due && self.orders[&key].lost_cancels > 0 {
+            return false;
+        }
         // The one sent in its place has to be shown first.
         let replaced = self.bare_of(true) == Some(0.0) && !self.taking_over();
         unwanted || (missing && (due || replaced))
@@ -4169,6 +4182,7 @@ impl GridBook {
             listed_at: 0.0,
             lists: 0,
             missed_at: None,
+            first_missed_at: None,
             prove_at: None,
             unproven: false,
         });
