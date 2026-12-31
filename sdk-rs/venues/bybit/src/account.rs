@@ -4,7 +4,9 @@
 use crate::sign::Query;
 use crate::venue_state::category_code;
 use crate::wire::*;
-use crate::{BybitLinear, Category, Channel, Pending, Rest, Then, venue_error};
+use crate::{
+    BybitLinear, Category, Channel, Pending, Rest, Then, is_bare_server_error, venue_error,
+};
 use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::{RowAdmission, RowRepeat, RowReports, row_skipped};
@@ -20,7 +22,7 @@ use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::{Cx, ErrorKind, Fill, Response, SocketId, Store, TimerId, VenueError, num};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// Account info that got no answer is read again after this wait, doubling to the cap.
+/// Account info that got no answer, or a bare 5xx, is read again after this wait, doubling to the cap.
 const ACCOUNT_INFO_RETRY_MIN_MS: f64 = 5_000.0;
 /// Code-less auth refusals in a row after which the stream is reported at error,
 /// as the key's only for unrecognised words: a private stream is never silent.
@@ -2112,23 +2114,6 @@ impl BybitLinear {
         self.account.margin_type.unwrap_or(MarginType::Cross)
     }
 
-    /// Reads made on an assumed mode went to the wrong wallet and settle coins.
-    fn account_mode_corrected(&mut self, cx: &mut Cx<'_, Pending>) {
-        let margin = self.margin_type();
-        cx.store.update_positions(|p| p.margin_type = Some(margin));
-        let category = self.category;
-        for other in self.categories() {
-            self.select_category(other);
-            self.account.wallet_follow_up |= self.account.wallet_in_flight;
-            self.account.orders_follow_up |= self.account.orders.is_some();
-            self.account.positions_follow_up |= self.account.positions.is_some();
-            self.fetch_wallet(cx);
-            self.fetch_orders(cx);
-            self.fetch_positions(cx);
-        }
-        self.select_category(category);
-    }
-
     pub(crate) fn request_account_info(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.variant.is_hyro() {
             self.account.margin_type = Some(MarginType::Cross);
@@ -2140,6 +2125,13 @@ impl BybitLinear {
             Rest::get("/v5/account/info", Query::new()).signed(),
             Then::Account(Request::AccountInfo),
         );
+    }
+
+    fn set_account_unread(&mut self, unread: bool) {
+        self.startup.account_unread = unread;
+        for state in &mut self.products {
+            state.startup.account_unread = unread;
+        }
     }
 
     pub(crate) fn try_start_account(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -3715,8 +3707,6 @@ impl BybitLinear {
                 }
             }
             Request::AccountInfo => {
-                let assumed = (self.account.classic, self.margin_type());
-                let reread = self.account.info_retry_ms > 0.0;
                 match outcome {
                     Ok(body) => {
                         if let Ok(info) = serde_json::from_str::<AccountInfoEnvelope>(body)
@@ -3746,22 +3736,26 @@ impl BybitLinear {
                             // Public data still loads; the private failure is an Error.
                             // No answer is not a refusal, and markets may still be loading.
                             None => {
-                                let lost = response.is_err();
-                                if lost {
-                                    let told = reread;
+                                if response.as_ref().map_or(true, is_bare_server_error) {
+                                    // Nothing of the account loads until its margin mode and
+                                    // type are read: an assumed one names the wrong wallet.
                                     let wait = (self.account.info_retry_ms * 2.0).clamp(
                                         ACCOUNT_INFO_RETRY_MIN_MS,
                                         ACCOUNT_INFO_RETRY_MAX_MS,
                                     );
                                     self.account.info_retry_ms = wait;
                                     self.account.info_retry_timer = Some(cx.set_timer(wait));
-                                    if told {
-                                        return;
-                                    }
+                                    self.set_account_unread(true);
+                                    let text =
+                                        format!("Bybit could not read this account: {message}");
+                                    cx.notice_error(
+                                        Level::Error,
+                                        code::REQUEST_FAILED,
+                                        &failed(text),
+                                    );
+                                    return;
                                 }
-                                let text = if lost {
-                                    format!("Bybit could not read this account: {message}")
-                                } else if cx.store.loaded().markets {
+                                let text = if cx.store.loaded().markets {
                                     format!(
                                         "Bybit market data is ready, but the private API was rejected ({message}) — trading is unavailable"
                                     )
@@ -3775,6 +3769,8 @@ impl BybitLinear {
                         }
                     }
                 }
+                self.account.info_retry_ms = 0.0;
+                self.set_account_unread(false);
                 self.startup.account_info = true;
                 let classic = self.account.classic;
                 let margin_type = self.account.margin_type;
@@ -3789,12 +3785,6 @@ impl BybitLinear {
                     self.try_start_account(cx);
                 }
                 self.select_category(category);
-                if reread && self.account.info_retry_timer.is_none() {
-                    self.account.info_retry_ms = 0.0;
-                    if assumed != (classic, self.margin_type()) {
-                        self.account_mode_corrected(cx);
-                    }
-                }
             }
             Request::Orders {
                 generation,

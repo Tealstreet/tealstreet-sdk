@@ -8,6 +8,8 @@ use safe_cex_engine::request_context::Context;
 use safe_cex_engine::{Cx, ErrorKind, Outcome, Response, VenueError};
 use serde::{Deserialize, Serialize};
 
+const UNREAD: &str = "Bybit could not read this account yet. Try again in a moment.";
+
 pub struct Read {
     context: Context,
     symbol: String,
@@ -131,6 +133,10 @@ impl BybitLinear {
             let _ = cx.fail_context(&context, refused(message, kind));
             return;
         }
+        if self.startup.account_unread {
+            let _ = cx.fail_context(&context, refused(UNREAD.into(), ErrorKind::Network));
+            return;
+        }
         if self.variant.is_spot() || self.category == Category::Option {
             let message = format!("Bybit has no leverage setting for {symbol}");
             let _ = cx.fail_context(&context, refused(message, ErrorKind::InvalidInput));
@@ -170,6 +176,11 @@ impl BybitLinear {
                 return;
             }
         };
+        if self.startup.account_unread {
+            let error = VenueError::new(UNREAD).kind(ErrorKind::Network);
+            let _ = cx.fail_context(&read.context, error);
+            return;
+        }
         let margin_type = self.margin_type();
         // A leverage write since this read was sent owns the setting; report it.
         let (buy, sell) = if self.account.settings_version == read.settings_version {

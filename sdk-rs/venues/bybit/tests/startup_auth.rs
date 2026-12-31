@@ -612,7 +612,7 @@ fn a_relay_timeout_on_account_info_says_so_and_claims_no_refusal() {
 
 const CLASSIC_ISOLATED: &str = r#"{"retCode":0,"retMsg":"OK","result":{"marginMode":"ISOLATED_MARGIN","unifiedMarginStatus":1}}"#;
 
-/// Started on an assumed mode because the account info read got no answer.
+/// The account info read got no answer, so its margin mode and type are unknown.
 fn started_after_a_relay_timeout() -> Harness {
     let mut h = private();
     h.respond("/v5/account/fee-rate", 200, support::FEE_RATES);
@@ -625,54 +625,101 @@ fn started_after_a_relay_timeout() -> Harness {
     h
 }
 
+/// The same start, with Bybit's servers answering an error that gives no reason.
+fn started_after_a_server_error(body: &str) -> Harness {
+    let mut h = private();
+    h.respond("/v5/account/fee-rate", 200, support::FEE_RATES);
+    h.load_public();
+    h.respond("/v5/account/info", 503, body);
+    h
+}
+
+const ACCOUNT_READS: [&str; 3] = [
+    "/v5/account/wallet-balance",
+    "/v5/order/realtime",
+    "/v5/position/list",
+];
+
+fn unread_notices(h: &Harness) -> usize {
+    errors(h)
+        .iter()
+        .filter(|(_, message)| message.contains("Bybit could not read this account"))
+        .count()
+}
+
+/// An assumed mode reads the wrong wallet and settle coins, so nothing is read until it is known.
 #[test]
-fn account_info_lost_to_a_relay_timeout_is_read_again_and_corrects_the_mode() {
-    let mut h = started_after_a_relay_timeout();
-    let unified = h.take("/v5/account/wallet-balance");
-    assert!(
-        unified.url.contains("accountType=UNIFIED"),
-        "{}",
-        unified.url
-    );
-    h.reply(
-        unified.id,
-        200,
-        r#"{"retCode":0,"retMsg":"OK","result":{"list":[]}}"#,
-    );
-    assert!(!h.has_request("/v5/account/info"));
+fn nothing_of_the_account_loads_before_its_mode_is_read() {
+    for mut h in [
+        started_after_a_relay_timeout(),
+        started_after_a_server_error("Service Unavailable"),
+        started_after_a_server_error(r#"{"retCode":0,"retMsg":""}"#),
+    ] {
+        for path in ACCOUNT_READS {
+            assert!(!h.has_request(path), "{path}: {:?}", h.paths());
+        }
+        assert!(!h.has_request("/v5/account/info"));
+        h.advance(5_000.0);
+        for path in ACCOUNT_READS {
+            assert!(!h.has_request(path), "{path}: {:?}", h.paths());
+        }
+        h.respond("/v5/account/info", 200, CLASSIC_ISOLATED);
+        let wallet = h.take("/v5/account/wallet-balance");
+        assert!(
+            wallet.url.contains("accountType=CONTRACT"),
+            "{}",
+            wallet.url
+        );
+        let positions = h.take("/v5/position/list");
+        assert!(
+            positions.url.contains("settleCoin=USDT"),
+            "{}",
+            positions.url
+        );
+        h.advance(120_000.0);
+        assert!(!h.has_request("/v5/account/info"), "{:?}", h.paths());
+        assert_eq!(unread_notices(&h), 1);
+    }
+}
+
+/// A leverage read answers with the account's margin mode, so it waits for a known one too.
+#[test]
+fn a_leverage_read_is_refused_while_the_account_mode_is_unknown() {
+    let mut h = started_after_a_server_error("Service Unavailable");
+    let read = |command| safe_cex_engine::Command::FetchLeverage {
+        command,
+        symbol: "BTCUSDT".into(),
+    };
+    h.command(read(94));
+    let Some(Err(error)) = h.result(94) else {
+        panic!("the read must be refused: {:?}", h.result(94));
+    };
+    assert!(error.contains("could not read this account yet"), "{error}");
+    assert!(!h.has_request("/v5/position/list"), "{:?}", h.paths());
     h.advance(5_000.0);
-    assert!(h.has_request("/v5/account/info"), "{:?}", h.paths());
     h.respond("/v5/account/info", 200, CLASSIC_ISOLATED);
-    // The tick's read went out on the assumed mode just before the answer came.
-    let assumed = h.take("/v5/account/wallet-balance");
-    assert!(
-        assumed.url.contains("accountType=UNIFIED"),
-        "{}",
-        assumed.url
-    );
-    h.reply(
-        assumed.id,
-        200,
-        r#"{"retCode":0,"retMsg":"OK","result":{"list":[]}}"#,
-    );
-    let wallet = h.take("/v5/account/wallet-balance");
-    assert!(
-        wallet.url.contains("accountType=CONTRACT"),
-        "{}",
-        wallet.url
-    );
-    let mut coins = Vec::new();
-    while h.has_request("/v5/position/list") {
-        let read = h.take("/v5/position/list");
-        coins.push(read.url.clone());
-        h.reply(
-            read.id,
-            200,
-            r#"{"retCode":0,"retMsg":"OK","result":{"list":[],"nextPageCursor":""}}"#,
+    h.command(read(95));
+    assert!(h.result(95).is_none(), "{:?}", h.result(95));
+}
+
+#[test]
+fn every_failed_account_read_says_so_until_one_is_answered() {
+    let mut h = started_after_a_server_error("Service Unavailable");
+    for (tries, wait) in [(1, 5_000.0), (2, 10_000.0), (3, 20_000.0)] {
+        assert_eq!(unread_notices(&h), tries);
+        h.advance(wait);
+        h.respond("/v5/account/info", 502, "Bad Gateway");
+    }
+    assert_eq!(unread_notices(&h), 4);
+    for false_claim in ["rejected", "trading is unavailable"] {
+        assert!(
+            errors(&h)
+                .iter()
+                .all(|(_, message)| !message.contains(false_claim)),
+            "{:?}",
+            errors(&h)
         );
     }
-    let last = coins.last().expect("positions read");
-    assert!(last.contains("settleCoin=USDT"), "{coins:?}");
 }
 
 #[test]
@@ -688,20 +735,29 @@ fn account_info_read_again_keeps_trying_until_answered() {
     assert!(h.has_request("/v5/account/info"), "{:?}", h.paths());
 }
 
+// These three used a bare 503 until TEAL-1463. A 5xx without a reason refuses nothing, so it is now read again like no
+// answer; a 4xx, or a reason Bybit names, still ends the read.
+const REFUSED_ACCOUNT_INFO: [(u16, &str); 2] = [
+    (400, "Bad Request"),
+    (503, r#"{"retCode":10016,"retMsg":"Server error"}"#),
+];
+
 #[test]
 fn an_answered_account_info_failure_is_not_read_again() {
-    let mut h = private();
-    h.respond("/v5/account/fee-rate", 200, support::FEE_RATES);
-    h.respond("/v5/account/info", 503, "Service Unavailable");
-    h.advance(60_000.0);
-    assert!(!h.has_request("/v5/account/info"), "{:?}", h.paths());
+    for (status, body) in REFUSED_ACCOUNT_INFO {
+        let mut h = private();
+        h.respond("/v5/account/fee-rate", 200, support::FEE_RATES);
+        h.respond("/v5/account/info", status, body);
+        h.advance(60_000.0);
+        assert!(!h.has_request("/v5/account/info"), "{:?}", h.paths());
+    }
 }
 
 #[test]
 fn a_refused_account_info_does_not_call_market_data_ready_while_markets_are_out() {
     let mut h = private();
     h.respond("/v5/account/fee-rate", 200, support::FEE_RATES);
-    h.respond("/v5/account/info", 503, "Service Unavailable");
+    h.respond("/v5/account/info", 400, "Bad Request");
     assert!(
         errors(&h)
             .iter()
@@ -715,7 +771,7 @@ fn a_refused_account_info_does_not_call_market_data_ready_while_markets_are_out(
 fn any_other_account_info_failure_is_an_error_not_a_warning() {
     let mut h = private();
     h.respond("/v5/account/fee-rate", 200, support::FEE_RATES);
-    h.respond("/v5/account/info", 503, "Service Unavailable");
+    h.respond("/v5/account/info", 400, "Bad Request");
     assert!(h.startup_failures.is_empty());
     assert!(
         errors(&h)

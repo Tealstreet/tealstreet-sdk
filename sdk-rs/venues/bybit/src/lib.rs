@@ -377,6 +377,8 @@ struct Startup {
     fees_in_flight: bool,
     tickers_in_flight: bool,
     account_info: bool,
+    /// The last account info read failed, so its margin mode and type are unknown.
+    account_unread: bool,
     option_tickers_pending: HashSet<String>,
     option_tickers: HashMap<String, Vec<Ticker>>,
     backoff: safe_cex_engine::startup::Backoff<()>,
@@ -627,6 +629,15 @@ pub(crate) fn venue_error(response: &Response<'_>) -> Option<(i64, String)> {
             format!("HTTP {}", response.status),
         )),
     }
+}
+
+/// A 5xx with no reason from Bybit: its servers failed, which refuses nothing.
+pub(crate) fn is_bare_server_error(response: &Response<'_>) -> bool {
+    (500..600).contains(&response.status)
+        && serde_json::from_str::<Status>(response.body)
+            .ok()
+            .and_then(|status| status.ret_code)
+            .is_none_or(|code| code == 0)
 }
 
 pub(crate) fn venue_rate_limit_pause_ms(response: &Response<'_>, now: f64) -> f64 {

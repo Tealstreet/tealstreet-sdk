@@ -228,6 +228,15 @@ restart of the account or the shared public feed:
   options but no other rows still lists options. A
   `refreshMarkets` arriving mid-walk supersedes it and lists every category.
 
+## The account's margin mode and type at start (TEAL-1463)
+
+`/v5/account/info` comes first, because the wallet and settle coins to read depend on it.
+No answer, or a 5xx in which Bybit names no reason, leaves both unknown: the read is made
+again after 5 s, doubling to 60 s, and each failed one says "Bybit could not read this
+account". Until one is answered nothing of the account loads (private feed, wallet, orders,
+positions) and a leverage read is refused, so nothing runs on an assumed mode. A refused key
+ends the start. Any other refusal is final and the account starts on cross margin and UNIFIED.
+
 ## Market list on a slow link (TEAL-119)
 
 Startup keeps every finished Trading page of the instrument list. A page with no answer
