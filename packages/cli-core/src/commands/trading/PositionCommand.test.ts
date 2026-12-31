@@ -38,3 +38,13 @@ it('a bare base prefers the held market, a written quote never takes another quo
   expect(await shown('btc')).toContain('BTCPERP  LONG');
   expect(await shown('BTCUSDT')).toContain('No open position for BTCUSDT');
 });
+
+it('p shows a cheap coin with its digits before its market has loaded', async () => {
+  const position = { symbol: 'XUSDT', side: PositionSide.Long, contracts: 5, entryPrice: 0.00001234, notional: 1, unrealizedPnl: 0 };
+  const store = { markets: [], positions: [position as unknown as Position], tickers: [{ symbol: 'XUSDT', mark: 0.0000125 }], orders: [] };
+  const print = vi.fn();
+  const adapter = { print } as unknown as CLIPlatformAdapter;
+  const exchange = { store } as unknown as ExchangeLike;
+  await new PositionCommand().execute({ raw: 'p', args: { _: ['p'] }, symbol: 'XUSDT', exchange, adapter });
+  expect(print.mock.calls.flat(2).join('\n')).toContain('Entry:  $0.00001234 → $0.00001250');
+});
