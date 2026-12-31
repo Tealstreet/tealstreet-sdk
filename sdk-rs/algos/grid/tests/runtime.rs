@@ -5195,6 +5195,26 @@ async fn a_stop_the_trader_edited_is_theirs() {
     }
 }
 
+/// The exchange gives the trigger price rounded. Within half a tick it is still the grid's own stop,
+/// which goes like any other, and a whole tick away it is one that the trader edited.
+#[tokio::test(start_paused = true)]
+async fn a_stop_whose_price_the_exchange_rounded_is_still_the_grids() {
+    for (ticks, own) in [(0.4, true), (-0.4, true), (1.0, false), (-1.0, false)] {
+        run(async {
+            let (grid, first) = with_a_nameless_stop().await;
+            grid.sim.rows.borrow_mut().get_mut(&first).unwrap().price += ticks * 0.1;
+            grid.sim.hidden.set(None);
+            grid.sim.unfound.set(None);
+            wait(10_000).await;
+            assert_eq!(cancels(&grid), usize::from(own), "{ticks}");
+            assert_eq!(grid.sim.told("so it is yours now"), !own, "{ticks}");
+            let resumed = grid.op("grid:resume", json!({"id": "g"}));
+            assert_eq!(resumed.is_ok(), own, "{ticks}");
+        })
+        .await;
+    }
+}
+
 /// A restart doesn't begin the two minutes of a missing stop again (lead, 2026-12-31).
 #[tokio::test(start_paused = true)]
 async fn a_restart_does_not_give_a_missing_stop_more_time() {
