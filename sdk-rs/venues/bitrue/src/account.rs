@@ -240,6 +240,8 @@ pub struct Account {
     quotes: HashMap<String, (f64, f64)>,
     execution_fills: HashMap<String, f64>,
     execution_quotes: HashMap<String, (f64, f64)>,
+    /// Orders whose latest total was refused; see `Account::believes`.
+    refused_totals: HashMap<String, RefusedTotal>,
     execution_intervals: HashMap<String, IntervalHistory>,
     /// Each joined FetchLeverage owner's own Read root, completed from the
     /// shared Background snapshot.
@@ -482,7 +484,40 @@ fn trigger(value: f64) -> Option<StopTriggerType> {
         _ => None,
     }
 }
+/// A total at `quantity` that was not above the last one trusted, `(quantity, value)`.
+struct RefusedTotal {
+    quantity: f64,
+    trusted: (f64, f64),
+}
 impl Account {
+    /// Whether an order's total value can be right. Every reader of a total asks here,
+    /// from the stream or an order read: one that fell below the last trusted total is
+    /// refused, and stays refused however often it is repeated, until more has filled
+    /// and the total is above the trusted one again.
+    fn believes(&mut self, id: &str, quantity: f64, value: f64) -> bool {
+        let refused = self.refused_totals.get(id);
+        let trusted = match refused {
+            Some(refused) => Some(refused.trusted),
+            None => [self.execution_quotes.get(id), self.quotes.get(id)]
+                .into_iter()
+                .flatten()
+                .copied()
+                .max_by(|a, b| a.0.total_cmp(&b.0)),
+        };
+        let repeated = refused.is_some_and(|refused| refused.quantity == quantity);
+        if let Some(trusted) = trusted
+            && (repeated || quantity > trusted.0 && value <= trusted.1)
+        {
+            let quantity = refused.map_or(quantity, |refused| refused.quantity.max(quantity));
+            self.refused_totals
+                .insert(id.to_owned(), RefusedTotal { quantity, trusted });
+            return false;
+        }
+        if refused.is_some_and(|refused| quantity > refused.quantity) {
+            self.refused_totals.remove(id);
+        }
+        true
+    }
     fn execution(
         &mut self,
         id: &str,
@@ -519,6 +554,7 @@ impl Account {
                 self.quotes.remove(&old);
                 self.execution_fills.remove(&old);
                 self.execution_quotes.remove(&old);
+                self.refused_totals.remove(&old);
                 self.execution_intervals.remove(&old);
             }
         }
@@ -1140,35 +1176,40 @@ impl Bitrue {
             .max(existing.as_ref().map_or(0.0, |o| o.amount))
             .max(watermark.amount)
             .max(filled);
-        // REST progress describes order state, not executions already delivered to the caller.
-        let reported = self
-            .account
-            .execution_fills
-            .get(&id)
-            .copied()
-            .unwrap_or(0.0);
-        // Beyond a blind REST interval, only the new suffix has an execution-price proof.
-        let Ok(observed) = ObservedProgress::new(previous, Some(filled)) else {
-            return;
-        };
-        let Ok(execution_previous) = observed.delivery_start(reported) else {
-            return;
+        if filled == 0.0 {
+            // Seen before anything filled: from here on every contract is new.
+            self.account
+                .execution_fills
+                .entry(id.clone())
+                .or_insert(0.0);
+        }
+        // What was already announced, where this order's start is proven. REST progress
+        // describes order state, so quantity it showed first is still to be announced.
+        let announced = self.account.execution_fills.get(&id).copied();
+        let start = match announced {
+            Some(announced) => announced,
+            // Its start is unknown: only what this row itself proves can be new.
+            None => {
+                let Ok(observed) = ObservedProgress::new(previous, Some(filled)) else {
+                    return;
+                };
+                let Ok(start) = observed.delivery_start(0.0) else {
+                    return;
+                };
+                start
+            }
         };
         // The value at the delivered endpoint, else the order's own at the same quantity.
         let known = |quotes: &HashMap<String, (f64, f64)>| {
             quotes
                 .get(&id)
-                .filter(|(qty, _)| *qty == execution_previous)
+                .filter(|(qty, _)| *qty == start)
                 .map(|(_, value)| *value)
         };
-        let prior_quote = if execution_previous > reported {
-            None
-        } else {
-            known(&self.account.execution_quotes)
-        }
-        .or_else(|| known(&self.account.quotes));
-        let basis = Cursor::seed(execution_previous, prior_quote).ok();
-        let suffix = QuantityInterval::new(execution_previous, filled).ok();
+        let prior_quote =
+            known(&self.account.execution_quotes).or_else(|| known(&self.account.quotes));
+        let basis = Cursor::seed(start, prior_quote).ok();
+        let suffix = QuantityInterval::new(start, filled).ok();
         // Retain presence separately: a rejected last quantity is not missing evidence.
         let last_quantity = row
             .l
@@ -1189,43 +1230,55 @@ impl Bitrue {
         } else {
             None
         };
-        let proof = if row.execution_price.0 > 0.0 && last_quantity.is_some() {
-            last_quantity.and_then(Result::ok).and_then(|last| {
-                QuantityInterval::suffix(filled, last, EXECUTION_ROUNDING)
-                    .and_then(|interval| {
-                        PricedInterval::uniform(interval, row.execution_price.0, EXECUTION_ROUNDING)
-                    })
-                    .ok()
-            })
-        } else if covers_suffix {
-            basis
-                .zip(quote)
-                .and_then(|(from, to)| PricedInterval::quotes(from, to, EXECUTION_ROUNDING).ok())
-        } else {
-            None
-        };
+        let quote = quote.filter(|quote| {
+            quote
+                .value()
+                .is_none_or(|value| self.account.believes(&id, filled, value))
+        });
+        let trade = row.x == "TRADE";
+        // Growth a terminal row shows first may have no trade row of its own to follow.
+        let announces = trade || announced.is_some() && terminal(status);
         let mut delivery_known = false;
-        let mut contradicted = false;
-        if row.x == "TRADE" {
-            let quoted = || {
-                let (from, to) = basis.zip(quote)?;
-                PricedInterval::quotes(from, to, EXECUTION_ROUNDING).ok()
+        if announces {
+            // This execution at its own price, then whatever filled before it unannounced.
+            let last = last_quantity
+                .and_then(Result::ok)
+                .filter(|_| trade && row.execution_price.0 > 0.0);
+            let proof = last.and_then(|last| {
+                let interval = QuantityInterval::suffix(filled, last, EXECUTION_ROUNDING).ok()?;
+                PricedInterval::uniform(interval, row.execution_price.0, EXECUTION_ROUNDING).ok()
+            });
+            let priced = proof.and_then(|proof| self.account.execution(&id, proof).ok());
+            let (end, total) = match last.filter(|_| priced.is_some()) {
+                Some(last) => (
+                    EXECUTION_ROUNDING.subtract(filled, last),
+                    quote
+                        .and_then(Cursor::value)
+                        .map(|total| total - last * row.execution_price.0),
+                ),
+                None => (filled, quote.and_then(Cursor::value)),
             };
-            let mut delivery = [proof, quoted()]
-                .into_iter()
+            let rest = (announced.is_some() || priced.is_none())
+                .then(|| QuantityInterval::new(start, end).ok())
                 .flatten()
-                .find_map(|proof| self.account.execution(&id, proof).ok());
-            if delivery.is_none()
-                && let Some(interval) = suffix
-            {
-                // It filled, whatever its price: announce it at the order's average, or without one.
-                let average = quote.map(|_| row.ap.0);
-                let announced = PricedInterval::announced(interval, average, EXECUTION_ROUNDING);
-                delivery = self.account.execution(&id, announced).ok();
-                contradicted = quote.is_some() && basis.and_then(Cursor::value).is_some();
-            }
-            delivery_known = delivery.is_some();
-            if let Some(delivery) = delivery.flatten() {
+                .and_then(|interval| {
+                    let to = total.and_then(|total| Cursor::seed(end, Some(total)).ok());
+                    let exact = basis
+                        .zip(to)
+                        .and_then(|(from, to)| {
+                            PricedInterval::quotes(from, to, EXECUTION_ROUNDING).ok()
+                        })
+                        .and_then(|proof| self.account.execution(&id, proof).ok());
+                    // It filled, whatever its price: at the order's average, or without one.
+                    exact.or_else(|| {
+                        let average = quote.map(|_| row.ap.0);
+                        let proof =
+                            PricedInterval::announced(interval, average, EXECUTION_ROUNDING);
+                        self.account.execution(&id, proof).ok()
+                    })
+                });
+            delivery_known = priced.is_some() || rest.is_some();
+            for delivery in [rest, priced].into_iter().flatten().flatten() {
                 cx.fill(Fill {
                     id: None,
                     order_id: id.clone(),
@@ -1248,25 +1301,20 @@ impl Bitrue {
                 .execution_quotes
                 .insert(id.clone(), (anchor.quantity(), value));
         }
-        if row.x == "TRADE"
-            && delivery_known
-            && !contradicted
-            && filled >= execution_previous
+        if delivery_known
+            && filled >= start
             && let Some(value) = quote.and_then(Cursor::value)
         {
             self.account
                 .execution_quotes
                 .insert(id.clone(), (filled, value));
         }
-        if row.x == "TRADE" && delivery_known {
+        if delivery_known {
             self.account
                 .execution_fills
-                .insert(id.clone(), filled.max(execution_previous));
+                .insert(id.clone(), filled.max(start));
         }
-        if contradicted {
-            // A total below the one before it: trust neither as the next fill's start.
-            self.account.quotes.remove(&id);
-        } else if filled >= previous
+        if filled >= previous
             && let Some(value) = quote.and_then(Cursor::value)
         {
             self.account.quotes.insert(id.clone(), (filled, value));
@@ -2237,21 +2285,29 @@ impl Bitrue {
                     }
                     continue;
                 }
+                let quote = quotes
+                    .get(&row.id)
+                    .filter(|value| self.account.believes(&row.id, row.filled, **value));
                 if self.account.initial_orders.contains(symbol) {
                     self.account
                         .execution_fills
                         .entry(row.id.clone())
                         .or_insert(row.filled);
-                    if let Some(value) = quotes.get(&row.id) {
+                    if let Some(value) = quote {
                         self.account
                             .execution_quotes
                             .entry(row.id.clone())
                             .or_insert((row.filled, *value));
                     }
+                } else if row.filled == 0.0 {
+                    self.account
+                        .execution_fills
+                        .entry(row.id.clone())
+                        .or_insert(0.0);
                 }
                 self.account
                     .progress(&row.id, row.filled, row.amount, row.last_update);
-                if let Some(value) = quotes.get(&row.id) {
+                if let Some(value) = quote {
                     self.account
                         .quotes
                         .insert(row.id.clone(), (row.filled, *value));

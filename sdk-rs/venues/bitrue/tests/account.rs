@@ -623,13 +623,14 @@ fn a_fill_priced_from_running_averages_has_no_binary_noise() {
 }
 
 #[test]
-fn rest_progress_reseeds_the_quote_basis_before_an_average_only_execution() {
+fn quantity_an_order_read_showed_first_is_announced_with_the_next_execution() {
     let mut h = Harness::new();
     h.seed();
     h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"1","ap":"100"}}"#);
     h.reply("/openOrders", r#"{"code":"0","data":[{"orderId":2334151155877155281,"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":100,"origQty":100,"executedQty":30,"avgPrice":110}]}"#);
     h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"4","ap":"115"}}"#);
-    assert_eq!(h.fills(), vec![(100.0, 10.0), (130.0, 10.0)]);
+    // 4 * 115 - 1 * 100: the order read showed two of these three first, and announced none.
+    assert_eq!(h.fills(), vec![(100.0, 10.0), (120.0, 30.0)]);
 }
 
 #[test]
@@ -776,7 +777,7 @@ fn rest_ahead_of_delayed_stream_execution_does_not_consume_the_fill() {
 }
 
 #[test]
-fn native_last_execution_quantity_never_reprices_a_rest_gap_and_late_intervals_deliver_once() {
+fn a_gap_an_order_read_showed_is_priced_by_the_totals_and_late_rows_add_nothing() {
     let mut h = Harness::new();
     h.seed();
     let event = |z, last, price| {
@@ -792,17 +793,13 @@ fn native_last_execution_quantity_never_reprices_a_rest_gap_and_late_intervals_d
     h.ws(&event(3, 1, 120));
     assert_eq!(
         h.fills(),
-        [(120.0, 10.0)],
-        "L cannot price the missing middle execution"
+        [(110.0, 10.0), (120.0, 10.0)],
+        "L prices its own quantity, and 3 * 110 - 100 - 120 the one before it"
     );
     h.ws(&event(2, 1, 110));
     h.ws(&event(2, 1, 110));
     h.ws(&event(1, 1, 100));
-    assert_eq!(
-        h.fills(),
-        [(110.0, 10.0)],
-        "a late execution owns its unreported interval exactly once"
-    );
+    assert!(h.fills().is_empty(), "announced exactly once");
     assert_eq!(h.e.store().orders()[0].filled, 30.0);
     h.ws(&event(4, 1, 130));
     assert_eq!(h.fills(), [(130.0, 10.0)]);
@@ -828,28 +825,101 @@ fn an_unusable_last_quantity_still_announces_the_fill_once() {
 
 #[test]
 fn a_fill_whose_earlier_value_is_unknown_takes_the_average_and_the_next_is_exact() {
-    let mut h = Harness::new();
-    h.reply("/account", EMPTY);
-    // Three of ten filled before this session, listed without an average.
-    h.reply("/openOrders", r#"{"code":"0","data":[{"orderId":2334151155877155281,"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":200,"origQty":100,"executedQty":30}]}"#);
-    let event = |z: u32, average: &str| {
-        format!(
-            r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"{z}","ap":"{average}"}}}}"#
-        )
-    };
-    h.ws(&event(4, "110"));
-    h.ws(&event(4, "110"));
+    let mut h = part_filled_without_an_average();
+    h.ws(&averaged("TRADE", 4, "110"));
+    h.ws(&averaged("TRADE", 4, "110"));
     assert_eq!(h.fills(), [(110.0, 10.0)]);
     // 5 * 112 - 4 * 110
-    h.ws(&event(5, "112"));
+    h.ws(&averaged("TRADE", 5, "112"));
     assert_eq!(h.fills(), [(120.0, 10.0)]);
-    // A total that goes down contradicts the one before it: neither prices a fill.
-    h.ws(&event(6, "50"));
-    assert_eq!(h.fills(), [(50.0, 10.0)]);
-    h.ws(&event(7, "100"));
+}
+
+#[test]
+fn a_total_that_went_down_stays_refused_however_it_is_repeated() {
+    let read = |average: u32| {
+        format!(
+            r#"{{"code":"0","data":[{{"orderId":2334151155877155281,"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":200,"origQty":100,"executedQty":60,"avgPrice":{average}}}]}}"#
+        )
+    };
+    for repeat in ["trade", "amend", "read", "corrected"] {
+        let mut h = part_filled_without_an_average();
+        h.ws(&averaged("TRADE", 5, "112"));
+        assert_eq!(h.fills(), [(112.0, 20.0)]);
+        // 6 * 50 is less than the 5 * 112 before it, so 50 is no price either.
+        h.ws(&averaged("TRADE", 6, "50"));
+        assert_eq!(h.fills(), [(0.0, 10.0)]);
+        match repeat {
+            "trade" => h.ws(&averaged("TRADE", 6, "50")),
+            "amend" => h.ws(&averaged("NEW", 6, "50")),
+            "read" => h.reply("/openOrders", &read(50)),
+            _ => h.reply("/openOrders", &read(400)),
+        }
+        assert!(h.fills().is_empty(), "{repeat}");
+        h.ws(&averaged("TRADE", 7, "100"));
+        assert_eq!(h.fills(), [(100.0, 10.0)], "{repeat}");
+        // Both ends are trusted again: 8 * 101 - 7 * 100.
+        h.ws(&averaged("TRADE", 8, "101"));
+        assert_eq!(h.fills(), [(108.0, 10.0)], "{repeat}");
+    }
+}
+
+#[test]
+fn every_part_of_an_order_is_announced_once_whatever_shows_it_first() {
+    let last = |z: u32, average: u32, price: u32| {
+        format!(
+            r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"{z}","l":"1","L":"{price}","ap":"{average}"}}}}"#
+        )
+    };
+    // The frame for z=2 is lost: (3 * 110 - 100 - 120) / 1 prices it.
+    let mut h = Harness::new();
+    h.seed();
+    h.ws(&last(1, 100, 100));
     assert_eq!(h.fills(), [(100.0, 10.0)]);
-    h.ws(&event(8, "101"));
-    assert_eq!(h.fills(), [(108.0, 10.0)]);
+    h.ws(&last(3, 110, 120));
+    assert_eq!(h.fills(), [(110.0, 10.0), (120.0, 10.0)]);
+    h.ws(&last(2, 105, 110));
+    assert!(h.fills().is_empty(), "late, and already announced");
+
+    // Another kind of update shows z=5 first; the next trade announces both.
+    h.ws(&averaged("AMENDMENT", 5, "116"));
+    assert!(h.fills().is_empty());
+    // 6 * 118 - 3 * 110 - 130 over the two before it.
+    h.ws(&last(6, 118, 130));
+    assert_eq!(h.fills(), [(124.0, 20.0), (130.0, 10.0)]);
+
+    // An order read shows z=8 first, and its own update never comes.
+    h.reply("/openOrders", r#"{"code":"0","data":[{"orderId":2334151155877155281,"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":200,"origQty":100,"executedQty":80,"avgPrice":120}]}"#);
+    assert!(h.fills().is_empty());
+    // The end of the order shows the ninth: 9 * 122 - 6 * 118 over three.
+    let end = averaged("CANCEL", 9, "122").replace("PART_FILLED", "CANCELED");
+    h.ws(&end);
+    h.ws(&end);
+    h.ws(&last(9, 122, 131));
+    assert_eq!(h.fills(), [(130.0, 30.0)]);
+}
+
+#[test]
+fn an_order_whose_start_is_unknown_announces_only_what_its_row_proves() {
+    let mut h = Harness::new();
+    h.reply("/account", EMPTY);
+    h.reply("/openOrders", r#"{"code":"0","data":[]}"#);
+    // Two contracts may have filled before this session.
+    h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":77,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"3","l":"1","L":"120","ap":"110"}}"#);
+    assert_eq!(h.fills(), [(120.0, 10.0)]);
+}
+
+/// Three of ten filled before this session, listed without an average.
+fn part_filled_without_an_average() -> Harness {
+    let mut h = Harness::new();
+    h.reply("/account", EMPTY);
+    h.reply("/openOrders", r#"{"code":"0","data":[{"orderId":2334151155877155281,"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":200,"origQty":100,"executedQty":30}]}"#);
+    h
+}
+
+fn averaged(kind: &str, z: u32, average: &str) -> String {
+    format!(
+        r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"{kind}","X":"PART_FILLED","q":"100","z":"{z}","ap":"{average}"}}}}"#
+    )
 }
 
 #[test]

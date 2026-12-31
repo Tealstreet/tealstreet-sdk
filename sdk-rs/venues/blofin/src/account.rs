@@ -170,7 +170,7 @@ pub(crate) fn near(got: f64, want: f64) -> bool {
 #[derive(Clone, Copy)]
 struct ExecutionPrefix {
     // Liveness does not imply that a cumulative quantity has been observed.
-    baseline: Option<(f64, Option<f64>)>,
+    baseline: Option<Cursor>,
     // An accepted authenticated live order retains this provenance across
     // later clock corrections, independently of whether it has filled yet.
     live: bool,
@@ -255,7 +255,7 @@ pub(crate) enum StartupRead {
     Mode,
 }
 impl Account {
-    fn execution_baseline(&self, id: &str) -> Option<(f64, Option<f64>)> {
+    fn execution_baseline(&self, id: &str) -> Option<Cursor> {
         self.fills.get(id).and_then(|prefix| prefix.baseline)
     }
     fn execution_is_live(&self, id: &str) -> bool {
@@ -292,26 +292,23 @@ impl Account {
         )
     }
     fn execution_progress(&mut self, id: &str, qty: f64, value: Option<f64>) {
-        if !matches!(
-            execution_prefix(self.execution_baseline(id), qty, value),
-            Ok(true)
-        ) {
-            return;
+        if let Ok(Some(next)) = execution_prefix(self.execution_baseline(id), qty, value) {
+            self.store_execution_prefix(id, next);
         }
-        self.store_execution_prefix(id, qty, value);
     }
-    fn historical_execution_floor(&mut self, id: &str, qty: f64) {
-        if qty.is_finite() && qty > self.execution_baseline(id).map_or(0.0, |prefix| prefix.0) {
+    fn historical_execution_floor(&mut self, id: &str, qty: f64, refused: bool) {
+        let previous = self.execution_baseline(id).unwrap_or_default();
+        if qty.is_finite() && qty > previous.quantity() {
             // Unpriceable pre-session quantity is history, never a live suffix.
-            self.store_execution_prefix(id, qty, None);
+            self.store_execution_prefix(id, previous.unpriced_at(qty, refused));
         }
     }
-    fn store_execution_prefix(&mut self, id: &str, qty: f64, value: Option<f64>) {
+    fn store_execution_prefix(&mut self, id: &str, baseline: Cursor) {
         let live = self.execution_is_live(id);
         self.store_execution_record(
             id,
             ExecutionPrefix {
-                baseline: Some((qty, value)),
+                baseline: Some(baseline),
                 live,
             },
         );
@@ -430,8 +427,8 @@ impl Blofin {
         value: Option<f64>,
     ) {
         match execution_prefix(self.account.execution_baseline(id), qty, value) {
-            Ok(true) => self.account.execution_progress(id, qty, value),
-            Ok(false) => {}
+            Ok(Some(_)) => self.account.execution_progress(id, qty, value),
+            Ok(None) => {}
             Err(error) => cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {id}: {error}; retained proven execution baseline")),
         }
     }
@@ -694,7 +691,7 @@ impl Blofin {
     pub(crate) fn filled_native(&self, id: &str) -> f64 {
         self.account
             .execution_baseline(id)
-            .map_or(0.0, |value| value.0)
+            .map_or(0.0, Cursor::quantity)
     }
     pub(crate) fn signed(&self) -> bool {
         !self.options.public_data_only && self.options.identities.primary.is_some()
@@ -2886,7 +2883,7 @@ impl Blofin {
         let known_prefix = self.account.execution_baseline(id.as_ref()).is_some();
         if qty > 0.0 && (row.average_price.0 <= 0.0 || !value.is_finite() || value <= 0.0) {
             if !proven_live && updated > 0.0 && updated < session_started {
-                self.account.historical_execution_floor(id, qty);
+                self.account.historical_execution_floor(id, qty, false);
                 return;
             }
             // Which part is new is provable without a price, so that part is still announced.
@@ -2945,15 +2942,13 @@ impl Blofin {
                     .filter(|queued| queued.fill.order_id == id.as_ref())
                     .fold(
                         self.account.execution_baseline(id.as_ref()),
-                        |prefix, queued| {
-                            if matches!(
-                                execution_prefix(prefix, queued.qty, Some(queued.value)),
-                                Ok(true)
-                            ) {
-                                Some((queued.qty, Some(queued.value)))
-                            } else {
-                                prefix
-                            }
+                        |prefix, queued| match execution_prefix(
+                            prefix,
+                            queued.qty,
+                            Some(queued.value),
+                        ) {
+                            Ok(Some(next)) => Some(next),
+                            _ => prefix,
                         },
                     );
                 if let Err(error) = execution_prefix(prefix, qty, Some(execution.value)) {
@@ -2968,7 +2963,7 @@ impl Blofin {
                     let previous = self
                         .account
                         .execution_baseline(&old.fill.order_id)
-                        .map_or(0.0, |p| p.0);
+                        .map_or(0.0, Cursor::quantity);
                     if old.qty > previous {
                         self.seed_execution_prefix(
                             cx,
@@ -3009,10 +3004,10 @@ impl Blofin {
             {
                 let previous = unknown
                     .get(&execution.fill.order_id)
-                    .map(|&(qty, value)| (qty, Some(value)));
+                    .and_then(|&(qty, value)| Cursor::seed(qty, Some(value)).ok());
                 match execution_prefix(previous, execution.qty, Some(execution.value)) {
-                    Ok(true) => { unknown.insert(execution.fill.order_id.clone(), (execution.qty, execution.value)); }
-                    Ok(false) => {}
+                    Ok(Some(_)) => { unknown.insert(execution.fill.order_id.clone(), (execution.qty, execution.value)); }
+                    Ok(None) => {}
                     Err(error) => cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {}: {error}; retained proven execution baseline", execution.fill.order_id)),
                 }
             }
@@ -3062,9 +3057,10 @@ impl Blofin {
         let previous = self
             .account
             .execution_baseline(&fill.order_id)
-            .unwrap_or((0.0, Some(0.0)));
-        if qty <= previous.0 {
-            if qty == previous.0 && previous.1.is_none() {
+            .unwrap_or_default();
+        if qty <= previous.quantity() {
+            // A repeat may state the value this quantity lacked, unless it was refused.
+            if qty > 0.0 && qty == previous.quantity() && previous.value().is_none() {
                 self.account
                     .execution_progress(&fill.order_id, qty, Some(value));
             }
@@ -3079,31 +3075,28 @@ impl Blofin {
                 Ok(_) => self
                     .account
                     .execution_progress(&fill.order_id, qty, Some(value)),
-                Err(_) => self.account.historical_execution_floor(&fill.order_id, qty),
+                Err(_) => self
+                    .account
+                    .historical_execution_floor(&fill.order_id, qty, true),
             }
             return;
         }
         let scaled =
             |prepared: Prepared| prepared.scaled(contract, ExecutionRounding::ScaledSignificant15);
-        let cursor = Cursor::seed(previous.0, previous.1);
-        let exact = cursor.and_then(|cursor| {
-            cursor
-                .prepare(
-                    Report::Cumulative {
-                        quantity: qty,
-                        price: CumulativePrice::Value {
-                            cumulative: Some(value),
-                            fallback: None,
-                        },
-                    },
-                    Arithmetic::DecimalCapped20,
-                )?
-                .ok_or(Rejection::Unpriced)
-                .and_then(scaled)
-        });
+        let report = Report::Cumulative {
+            quantity: qty,
+            price: CumulativePrice::Value {
+                cumulative: Some(value),
+                fallback: None,
+            },
+        };
+        let exact = previous
+            .prepare(report, Arithmetic::DecimalCapped20)
+            .and_then(|prepared| prepared.ok_or(Rejection::Unpriced))
+            .and_then(scaled);
         let average = Some(fill.price);
         let prepared = exact.or_else(|_| {
-            cursor?
+            previous
                 .announce(qty, average, Arithmetic::DecimalCapped20)
                 .and_then(scaled)
         });
@@ -3111,17 +3104,16 @@ impl Blofin {
             cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {}: invalid incremental execution output; retained proven execution baseline", fill.order_id));
             return;
         };
-        if exact.is_err() && (value <= 0.0 || cursor.is_ok_and(|cursor| cursor.value().is_some())) {
-            let shown = if prepared.price() > 0.0 {
-                "announced at the order's average"
+        if prepared.price() <= 0.0 {
+            let cause = if value > 0.0 {
+                "the order's average does not fit its earlier fills"
             } else {
-                "announced without a price"
+                "no average was sent"
             };
-            cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {}: the order's average does not fit its earlier fills; {shown}", fill.order_id));
+            cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {}: {cause}; announced without a price", fill.order_id));
         }
-        let next = prepared.next();
         self.account
-            .store_execution_prefix(&fill.order_id, next.quantity(), next.value());
+            .store_execution_prefix(&fill.order_id, prepared.next());
         // Provenance belongs to the bounded prefix, so it survives updates but
         // cannot outlive eviction or a replacement source's state.
         self.account.observe_live_order(&fill.order_id);
@@ -3195,17 +3187,12 @@ pub(crate) fn clean(n: f64) -> f64 {
     num::significant15_scaled(n)
 }
 fn execution_prefix(
-    previous: Option<(f64, Option<f64>)>,
+    previous: Option<Cursor>,
     qty: f64,
     value: Option<f64>,
-) -> Result<bool, &'static str> {
-    let previous = previous
-        .map(|(quantity, value)| Cursor::seed(quantity, value))
-        .transpose()
-        .map_err(|_| "invalid cumulative quote value")?;
-    Cursor::prepare_prefix(previous, qty, value, Arithmetic::DecimalCapped20)
-        .map(|next| next.is_some())
-        .map_err(|error| match error {
+) -> Result<Option<Cursor>, &'static str> {
+    Cursor::prepare_prefix(previous, qty, value, Arithmetic::DecimalCapped20).map_err(|error| {
+        match error {
             Rejection::InvalidQuantity | Rejection::InvalidValue => {
                 "invalid cumulative quote value"
             }
@@ -3213,7 +3200,8 @@ fn execution_prefix(
             Rejection::ValueRegressed
             | Rejection::QuantityRegressed
             | Rejection::NonFiniteArithmetic => "nonpositive cumulative quote interval",
-        })
+        }
+    })
 }
 
 /// A typed cause for a failing positions read: a refused key, a stale
