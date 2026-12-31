@@ -126,6 +126,8 @@ What the code settles where the contract leaves room:
     and can't be resumed. A look-up counts only while at most one open order has that client ID, as an
     edit by the user makes a second one. If it says that the order ended, it gives only the ID: the
     cancel is the proof.
+    So one stop command that is lost on its way pauses the grid for good: nothing ever names that
+    stop. The position keeps its stop, but the pause cancels the closing orders like any other.
   - *After the grid has ended* it is remembered (`leaving` in `factory.rs`) and treated the same. That
     holds up neither a new grid on the market nor a shutdown. A restart of the server forgets it, as
     clients keep no copy of a grid that ended; the user was told when it ended.
