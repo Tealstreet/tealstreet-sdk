@@ -515,35 +515,33 @@ fn a_cancel_made_elsewhere_says_the_filled_part_has_no_stop() {
     assert!(!run.said().contains("has no stop"), "{}", run.said());
 }
 
+/// BloFin refuses a cancel as a whole, with no order rows (both seen live 2026-12-31), or by its row.
 #[test]
 fn a_refused_cancel_says_the_entry_is_still_open_and_its_separate_stop_stays() {
-    let mut run = started();
-    run.judged();
-    run.placed("50");
-    run.listed("50");
-    let (request, _) = run.cancels();
-    run.h.respond(
-        request,
+    for refusal in [
+        r#"{"code":"152409","msg":"Signature verification failed"}"#,
+        r#"{"code":"152006","msg":"Batch orders can be placed for up to 20 at once."}"#,
         r#"{"code":"1","msg":"","data":[{"orderId":"13","code":"152406","msg":"No permission"}]}"#,
-    );
-    let error = run.failure().expect("the cancel failed");
-    assert!(
-        error.message.contains("so it is still open"),
-        "{}",
-        error.message
-    );
-    // The order itself was refused; the stop placed before is named beside it, never as unknown.
-    assert_eq!(error.outcome, None);
-    assert_eq!(error.partial.as_ref().unwrap().order_ids, ["50"]);
-    let rows = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
-    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
-    assert_eq!(rows[0]["status"], "notSent", "{rows}");
-    assert!(
-        error.message.contains("A separate stop at 55000"),
-        "{}",
-        error.message
-    );
-    assert_eq!(run.posts(), 2);
+    ] {
+        let mut run = started();
+        run.judged();
+        run.placed("50");
+        run.listed("50");
+        let (request, _) = run.cancels();
+        run.h.respond(request, refusal);
+        let error = run.failure().expect("the cancel failed");
+        for text in ["so it is still open", "A separate stop at 55000"] {
+            assert!(error.message.contains(text), "{refusal}: {}", error.message);
+        }
+        // The order's own result is a refusal. The stop accepted before it is named beside it, so the
+        // command as a whole is neither refused nor unknown.
+        let rows = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1, "{refusal}: {rows}");
+        assert_eq!(rows[0]["status"], "notSent", "{refusal}: {rows}");
+        assert_eq!(error.outcome, None, "{refusal}");
+        assert_eq!(error.partial.unwrap().order_ids, ["50"], "{refusal}");
+        assert_eq!(run.posts(), 2, "{refusal}");
+    }
 }
 
 #[test]
