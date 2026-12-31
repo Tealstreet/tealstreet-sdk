@@ -3,8 +3,8 @@
 //! A cancel needs nothing here: Bitunix then lists the entry's own stop for what had filled.
 use super::*;
 use safe_cex_engine::cover::{
-    self as engine_cover, Attached, End, Failed, Guard, Next, Past, Proof, Purpose, Rules, Stage,
-    Stops,
+    self as engine_cover, Attached, End, Failed, Guard, Looked, Next, Past, Proof, Purpose, Rules,
+    Stage, Stops,
 };
 use safe_cex_engine::log::code;
 
@@ -18,6 +18,8 @@ const RULES: Rules = Rules {
 const READS: u8 = 10;
 const READ_PAUSE_MS: f64 = 500.;
 const MARKS_KEPT: usize = 1024;
+/// The most rows Bitunix puts on one page.
+const PAGE: usize = 100;
 
 /// Bitunix takes no client ID on a TP/SL order, so which stops are ours is known by their order IDs, for as long as
 /// this client runs.
@@ -37,10 +39,14 @@ pub(super) enum KeepRead {
 }
 
 pub(super) struct Keep {
-    plan: engine_cover::Cover,
+    pub(super) plan: engine_cover::Cover,
     entry: Order,
     /// Account lists read so far: positions, orders, TP/SL.
     lists: u8,
+    /// Whether the last of them may leave rows out.
+    is_full: bool,
+    /// When the stops, or their history, were last asked for.
+    asked: f64,
     judged: bool,
     /// The mark of the stop being placed.
     mark: Option<String>,
@@ -86,11 +92,28 @@ impl Keep {
             Failed::End(error) => error,
             // One entry: what is left to say is why it has no stop.
             Failed::Cancel(_) | Failed::GoOn => {
-                match self.plan.next(store, stops, |_| Err(String::new())) {
+                match self
+                    .plan
+                    .next(store, stops, 0., |_| Err(error.message.clone()))
+                {
                     Next::Held(told) => told,
                     _ => error,
                 }
             }
+        }
+    }
+}
+
+impl TradingState {
+    pub(crate) fn keeps(&self, command: u32) -> bool {
+        self.live
+            .get(&command)
+            .is_some_and(|live| live.keep.is_some())
+    }
+    /// How many rows the account list just read for this command had.
+    pub(crate) fn keep_read(&mut self, command: u32, rows: usize) {
+        if let Some(keep) = (self.live.get_mut(&command)).and_then(|live| live.keep.as_mut()) {
+            keep.is_full = rows >= PAGE;
         }
     }
 }
@@ -123,6 +146,8 @@ impl BitunixFutures {
             plan: engine_cover::Cover::new(RULES, Purpose::Keep, Vec::new(), Vec::new()),
             entry,
             lists: 0,
+            is_full: false,
+            asked: cx.now,
             judged: false,
             mark: None,
             placed: None,
@@ -139,7 +164,17 @@ impl BitunixFutures {
         keep.lists += 1;
         match keep.lists {
             1 => self.read_axis_for(cx, Axis::Orders, Some(command)),
-            2 => self.read_axis_for(cx, Axis::Tpsl, Some(command)),
+            2 if keep.is_full && cx.store.order(&keep.entry.id).is_none() => {
+                // A full list without the entry does not say that it has ended.
+                keep.plan.entries.push(keep.entry.clone());
+                keep.plan.unread();
+                keep.judged = true;
+                self.advance(cx, command);
+            }
+            2 => {
+                keep.asked = cx.now;
+                self.read_axis_for(cx, Axis::Tpsl, Some(command));
+            }
             _ => {
                 self.judge_keep(cx, command);
                 self.advance(cx, command);
@@ -176,6 +211,7 @@ impl BitunixFutures {
             return;
         };
         let id = keep.entry.id.clone();
+        keep.plan.list = Looked::list(keep.asked, keep.is_full);
         let rests =
             |order: &&Order| matches!(order.status, OrderStatus::Open | OrderStatus::Updating);
         if let Some(entry) = cx.store.order(&id).filter(rests).cloned() {
@@ -195,18 +231,16 @@ impl BitunixFutures {
             keep.plan.judge(entry, filled, attached, guards);
         } else {
             // Ended: Bitunix's own stop is sized to what had filled, also after a cancel.
-            let filled = (self.account.filled.get(&id)).map_or(0., |(filled, _)| *filled);
+            let filled = self.account.filled.get(&id).copied().unwrap_or(0.);
             keep.entry.amount = filled.max(keep.entry.filled);
             let guards = self.guards(cx, &keep.entry);
             let stops = &mut self.trading.separate.stops;
-            (keep.plan).filled_whole(keep.entry.clone(), &guards, stops);
+            (keep.plan).filled_whole(keep.entry.clone(), guards, stops);
         }
-        let marks = &self.trading.separate.marks;
-        let known = marks.values().any(|mark| RULES.marks(Some(mark), &id));
-        let wants = keep
-            .plan
-            .wants_history(&self.trading.separate.stops, cx.now);
-        if wants && known {
+        let stops = &self.trading.separate.stops;
+        // The history names no owner, so it only says how stops this client sent have ended.
+        if stops.has_any(&id) && keep.plan.wants_history(stops, cx.now) {
+            keep.asked = cx.now;
             let step = Keep::read_step(&keep.entry.symbol, KeepRead::History, 0.);
             if let Some(live) = self.trading.live.get_mut(&command) {
                 live.job.steps.push_back(step);
@@ -266,7 +300,7 @@ impl BitunixFutures {
             Ok(vec![Keep::read_step(&keep.entry.symbol, read, 0.)])
         } else {
             let stops = &mut self.trading.separate.stops;
-            let next = keep.plan.next(cx.store, stops, |_| {
+            let next = keep.plan.next(cx.store, stops, cx.now, |_| {
                 let id = safe_cex_crypto::uuid::uuid_with_entropy(|bytes| cx.fill_entropy(bytes))?;
                 Ok(id.replace('-', ""))
             });
@@ -352,10 +386,13 @@ impl BitunixFutures {
         let mut again = None;
         let answered = match &read {
             KeepRead::History => match data.and_then(history_rows) {
-                Some((_, rows)) => {
+                Some((total, rows)) => {
                     let past = self.past_stops(&rows);
+                    let is_full = rows.len() >= PAGE || total > rows.len() as f64;
+                    let times = rows.iter().map(|row| crate::wire::time_ms(&row.ctime));
+                    let looked = Looked::past(keep.asked, is_full, times);
                     let stops = &mut self.trading.separate.stops;
-                    keep.plan.history(&past, stops, cx.now);
+                    keep.plan.history(&past, looked, stops, cx.now);
                     self.measure_keep(cx, &mut keep);
                     true
                 }
@@ -370,7 +407,8 @@ impl BitunixFutures {
                 });
                 if listed {
                     keep.placed = None;
-                    keep.plan.shown(cx.store);
+                    let stops = &mut self.trading.separate.stops;
+                    keep.plan.shown(cx.store, stops);
                 } else if *reads > 1 {
                     let read = KeepRead::Placed {
                         id: id.clone(),
@@ -413,7 +451,7 @@ impl BitunixFutures {
     }
 }
 
-fn tell(cx: &mut Cx<'_, Pending>, plan: &mut engine_cover::Cover) {
+pub(super) fn tell(cx: &mut Cx<'_, Pending>, plan: &mut engine_cover::Cover) {
     for (level, text) in plan.take_said() {
         cx.notice(level, code::ORDER_PARTIALLY_FILLED, text);
     }

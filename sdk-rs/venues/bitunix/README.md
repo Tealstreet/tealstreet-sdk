@@ -199,7 +199,7 @@ and [`get_pending_tp_sl_order`](https://www.bitunix.com/api-docs/futures/tp_sl/g
 return at most 100 rows and page only by `skip`. The TP/SL list has no cursor, total or stated
 order, so nothing shows that it held still between two pages, and one symbol can hold more than
 100 orders. Such an account would never get a cover, and an uncertain-order hold would then last
-until a reload. Both lists default to 10 rows, and the account polls send no `limit`.
+until a reload. Both lists default to 10 rows, and the account polls send no `limit`; only `CoverFilledPart` asks for 100.
 
 ## A stop for the filled part (TEAL-1292)
 
@@ -210,8 +210,11 @@ pending list, asked ten times at most, 500 ms apart. When it is due and who send
 README, "While the entry still rests".
 
 - **Not tested live:** 20 small orders on 2026-12-31 filled whole or not at all, never in part.
-- A stop of ours that is gone is looked up in the TP/SL history: one the trader cancelled is not put back.
+- The rules for a stop that was refused, lost or cancelled, and for one too many, are the shared ones (Hyperliquid README, same
+  section). A stop of ours that is gone is looked up in the TP/SL history, at most once a minute per entry.
 - Once the entry has ended, whole or cancelled in part, and its own stop is listed for the filled size, ours is cancelled.
-- **Known limit:** Bitunix takes no client ID on a TP/SL order, so ours are known only while this client runs. After a
-  reload a listed one still counts as cover, but one the trader cancelled can be placed again, and one whose entry ended
-  meanwhile stays beside Bitunix's own. Both only reduce the position.
+- These reads ask both lists for 100 rows, the most Bitunix gives. A full page proves nothing about what it leaves out: an
+  entry missing from it has not ended, and a lost stop missing from it may still be open.
+- **Known limit:** Bitunix takes no client ID on a TP/SL order, so ours are known by order ID and only while this client
+  runs. After a reload, or when the answer naming one was lost, a listed one still counts as cover, but one the trader
+  cancelled can be placed again, and one whose entry ended meanwhile stays beside Bitunix's own. Both only reduce the position.

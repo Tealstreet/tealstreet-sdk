@@ -2165,6 +2165,7 @@ impl BitunixFutures {
         };
         if let Some(keep) = &mut live.keep {
             error = keep.failed(error, cx.store, &mut self.trading.separate);
+            cover::tell(cx, &mut keep.plan);
         }
         Self::cleanup(cx, &live.job);
         self.reread_held(cx);

@@ -776,6 +776,9 @@ impl BitunixFutures {
         };
         let params = if axis == Axis::Balance {
             Params::default().str("marginCoin", "USDT")
+        } else if axis.order_slot().is_some() && after.is_some_and(|id| self.trading.keeps(id)) {
+            // Bitunix lists only 10 rows unless asked for more.
+            Params::default().str("limit", "100")
         } else {
             Params::default()
         };

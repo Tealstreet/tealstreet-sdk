@@ -876,6 +876,7 @@ impl Venue for BitunixFutures {
             Pending::Private(mut read) => {
                 self.order_overlap(&mut read);
                 let after = read.after;
+                let rows = read.order_accepted.len();
                 let success = (200..300).contains(&response.status)
                     && recovery::success(&response)
                     && !read.invalid
@@ -893,6 +894,7 @@ impl Venue for BitunixFutures {
                 let custody = read.custody.take();
                 self.account_response(cx, read, response);
                 if let Some(command) = after {
+                    self.trading.keep_read(command, rows);
                     self.prepared(cx, command, success, custody);
                 }
                 return;
