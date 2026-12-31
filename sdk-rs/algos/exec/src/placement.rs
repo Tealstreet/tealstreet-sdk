@@ -156,7 +156,16 @@ pub(crate) fn adjust(value: f64, step: f64) -> f64 {
 }
 /// `value` rounded down to a multiple of `step`, as every opening order is (TEAL-1400).
 pub(crate) fn floor(value: f64, step: f64) -> f64 {
-    safe_cex_engine::num::floor_to_step(value, step)
+    safe_cex_num::order::floor_to_step(value, step)
+}
+/// The step of an order's amount. MEXC states it in coins while its orders count contracts.
+pub(crate) fn lot_step(store: &Value, market: &Value) -> f64 {
+    let step = positive(n(&market["precision"], "amount"), 1e-8);
+    if store["venue"] == "mexc" {
+        step / positive(n(market, "contractSize"), 1.)
+    } else {
+        step
+    }
 }
 pub(crate) fn native_position(position: &Value, market: &Value) -> Result<f64, String> {
     safe_cex_position_math::native_position_size(
@@ -256,7 +265,7 @@ impl Placement {
         {
             return Err("Account connection is degraded (private data stream is stale) — refusing to open or increase exposure. Wait for reconnect (run `health`); close / cancel / reduce-only orders stay allowed.".into());
         }
-        let lot = positive(n(&market["precision"], "amount"), 1e-8);
+        let lot = lot_step(store, market);
         let amount = self.size(store, market, last, lot)?;
         if amount <= 0. || !amount.is_finite() {
             return Err(format!(
@@ -475,7 +484,7 @@ pub(crate) fn prepare_order_and_cut(
         .ok_or_else(|| format!("Market not found for {symbol}"))?;
     let ticker = priced(store, &symbol);
     tradfi_preflight(store, market)?;
-    let lot = positive(n(&market["precision"], "amount"), 1e-8);
+    let lot = lot_step(store, market);
     let tick = positive(n(&market["precision"], "price"), 0.01);
     let amount = n(&order, "amount");
     let infinity = amount == 0.
@@ -496,19 +505,15 @@ pub(crate) fn prepare_order_and_cut(
             Some("hyperliquid" | "hyperliquidspot")
         )
         && !reduce_market;
-    let quotient = amount / lot;
-    let closest = js_round(quotient);
-    let mut rounded = if down {
-        clean(
-            (if (quotient - closest).abs() <= quotient.abs().max(1.) * 1e-12 {
-                closest
-            } else {
-                quotient.floor()
-            }) * lot,
-        )
-    } else {
-        nearest(amount, lot)
-    };
+    let reduces = safe_cex_position_math::can_only_reduce(
+        order["reduceOnly"] == true || order["close"] == true,
+        matches!(
+            order["type"].as_str(),
+            Some("stop_market" | "take_profit_market" | "trailing_stop_market")
+        ),
+        market["isSpot"] == true && order["side"] == "buy",
+    );
+    let mut rounded = safe_cex_num::order::sendable_size(amount, lot, reduces, down);
     if rounded <= 0. && reduce_market {
         // Raw only to close a whole leftover, and only a current list proves it is whole (TEAL-1044).
         if amount > 0. && store["loaded"]["positionsStale"] == true {

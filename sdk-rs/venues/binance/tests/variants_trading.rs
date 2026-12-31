@@ -746,11 +746,6 @@ fn inverse_full_stop_requires_zero_input_or_an_explicit_close_intent() {
         stop.price = Some(90.0);
         stop.close = close;
         place(&mut h, vec![stop]);
-        if amount == 0.1 {
-            // Under one contract nothing is left of the size, whatever `close` says.
-            assert!(h.requests.is_empty(), "{:?}", h.requests);
-            continue;
-        }
         let cancel = h.take("/dapi/v1/order");
         assert_eq!(cancel.method, safe_cex_engine::Method::Delete);
         h.reply(cancel.id, 200, "", r#"{"symbol":"BTCUSD_PERP","orderId":999,"status":"CANCELED","origQty":"0","executedQty":"0"}"#);

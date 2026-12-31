@@ -528,13 +528,12 @@ fn an_order_below_the_minimum_is_refused_but_a_split_tail_is_left_to_the_venue()
 
 #[test]
 fn legacy_grouped_late_native_refusal_keeps_the_accepted_prefix() {
-    // TS:2240-2250 sends the first chunk before a later native refusal. The engine's
-    // minimum gate refuses only a command whose every row is below it, so BloFin
-    // reports this row's own refusal after the valid rows.
+    // TS:2240-2250 sends the first chunk before a later native refusal. Until TEAL-1400 the
+    // last row could be below the minimum; the engine now refuses such a batch.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: blofin | trading.rs:890 grouped-batch-chunking
     let mut h = harness(4.0, 5.0, 1.0);
     let mut rows = vec![order(4.0); 20];
-    rows.push(order(3.0));
+    rows.push(order(5.0));
     place(&mut h, json!(rows));
     accept_batch(&mut h, 100);
     next_batch(&mut h);

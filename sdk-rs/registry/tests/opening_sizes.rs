@@ -236,7 +236,12 @@ impl Visit for Nothing<'_> {
                         command += 1;
                         let place = Command::PlaceOrders { command, orders };
                         let reason = refused_unsent(&mut engine, place, &of);
-                        assert!(reason.starts_with("Order size "), "{of}: {reason}");
+                        // There the size of a close stop counts for nothing, and only the missing
+                        // key stops it.
+                        let ignored = close
+                            && matches!(kind, "stop_market" | "take_profit_market")
+                            && ["binance", "binanceinverse", "bingx"].contains(&name);
+                        assert_ne!(reason.starts_with("Order size "), ignored, "{of}: {reason}");
                     }
                 }
             }

@@ -6,6 +6,7 @@ import { floorToStep, roundCloseSize, roundMarketOrderSize as roundMarketOrderSi
 import { exchangeMetadata, getExchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { OrderSide, OrderType as OrderTypes, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { venueUsesBaseAmountRails } from '@tealstreet/safe-cex/src/utils/nativeAmountRules';
+import { type ReducingOrder, onlyReduces } from '@tealstreet/safe-cex/src/utils/onlyReduces';
 import { DEFAULT_PRICE_PRECISION } from '@tealstreet/utils/src/currency/currencyUtils';
 import { assertNativeReduceAmount, nativeAmountRules } from './nativeAmountRules';
 import { nativePositionSize } from './positionSizing';
@@ -135,13 +136,11 @@ export const roundMarketOrderSize = (
  */
 export const sendableOrderSize = (
   rawSize: number,
-  order: Pick<PlaceOrderOpts, 'type' | 'reduceOnly' | 'close'>,
+  order: ReducingOrder & Pick<PlaceOrderOpts, 'side'>,
   market: Market,
   exchangeName?: string,
-): number => {
-  const reduces = order.reduceOnly || order.close || isStopLikeOrderType(order.type);
-  return (reduces ? roundOrderSize : roundOpeningSizeDown)(rawSize, market, exchangeName);
-};
+): number =>
+  (onlyReduces(order, market.isSpot) ? roundOrderSize : roundOpeningSizeDown)(rawSize, market, exchangeName);
 
 /** A store's positions, with whether the list is current. */
 export interface ListedPositions {

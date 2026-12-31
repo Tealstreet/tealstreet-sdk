@@ -540,6 +540,11 @@ describe('place_stop_loss', () => {
       expect(result.commands[0].preview).toMatch(/ordinary spot buy/);
     });
 
+    it('rounds down like other buys', () => {
+      expect(resolve(buy(0.015)).commands[0].args).toMatchObject([{ amount: 0.01 }, 'binance-main']);
+      expect(resolve(buy(0.006)).rejections[0].reason).toMatch(/rounds to zero/);
+    });
+
     it('keeps the limits of an ordinary buy', () => {
       expect(resolve(buy(40)).rejections[0].reason).toMatch(/fat-finger/);
       expect(resolve(buy(6_000), { fatFingerNotional: 0 }).rejections[0].reason).toMatch(/maximum/);

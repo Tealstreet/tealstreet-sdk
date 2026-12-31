@@ -541,7 +541,7 @@ export class CryptocomExchange extends BaseExchange {
 
       // Quantity is valid for both MARKET sides. `notional` is a MARKET BUY
       // by-cost alternative only and cannot safely represent SELL/close flows.
-      orderRequest.quantity = orderSizeAsEntered(opts, market.precision.amount).toString();
+      orderRequest.quantity = orderSizeAsEntered(opts, market.precision.amount, market.isSpot).toString();
       if (!isTrigger && opts.type !== OrderType.Market && opts.price) {
         orderRequest.price = opts.price.toString();
       }
@@ -613,10 +613,11 @@ export class CryptocomExchange extends BaseExchange {
   updateOrder = async (opts: UpdateOrderOpts): Promise<string[]> => {
     try {
       const isTrigger = opts.order.type === OrderType.StopLoss || opts.order.type === OrderType.TakeProfit;
-      const step = this.store.marketsBySymbol[opts.order.symbol]?.precision.amount ?? 0;
+      const market = this.store.marketsBySymbol[opts.order.symbol];
+      const step = market?.precision.amount ?? 0;
       const amount =
         'amount' in opts.update
-          ? orderSizeAsEntered({ ...opts.order, amount: opts.update.amount }, step)
+          ? orderSizeAsEntered({ ...opts.order, amount: opts.update.amount }, step, market?.isSpot)
           : opts.order.amount;
       const updateParams = {
         order_id: opts.order.id,

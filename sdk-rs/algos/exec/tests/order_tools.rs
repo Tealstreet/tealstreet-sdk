@@ -219,3 +219,69 @@ fn scale_on_an_option_market_refuses_before_any_send() {
         result(&p)
     );
 }
+fn amounts(command: &str, store: impl FnOnce(&mut Value)) -> Result<Vec<f64>, String> {
+    let mut p = port();
+    store(&mut p.store);
+    Exec::default().handle(&req(command), &mut p);
+    match p.calls.first() {
+        Some((_, _, args)) => Ok(args[0]
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| vec![args[0].clone()])
+            .iter()
+            .map(|order| order["amount"].as_f64().unwrap())
+            .collect()),
+        None => Err(result(&p)["error"].to_string()),
+    }
+}
+/// The same rows as `ScaleCommand.test.ts`.
+#[test]
+fn scaled_orders_never_add_up_to_more_than_the_size_entered() {
+    // 11 steps over 3 rows.
+    let rows = amounts("scale buy $550 into 3 from 49000 to 51000", |_| {}).unwrap();
+    assert_eq!(rows, [0.003, 0.003, 0.003]);
+    for count in [2, 3, 4, 5, 7] {
+        let command = format!("scale buy $983 into {count} from 49000 to 51000");
+        let rows = amounts(&command, |_| {}).unwrap();
+        assert_eq!(rows.len(), count);
+        assert!(
+            rows.iter().sum::<f64>() <= 983. / 50000.,
+            "{count}: {rows:?}"
+        );
+    }
+    // One that only reduces keeps the nearest step: 11 steps of a position over 3 rows.
+    let long = |store: &mut Value| {
+        store["positions"] = json!([{"symbol":"BTCUSDT","side":"long","contracts":0.011}]);
+    };
+    let rows = amounts("scale sell 100% into 3 from 51000 to 52000 reduce", long).unwrap();
+    assert_eq!(rows, [0.004, 0.004, 0.004]);
+}
+#[test]
+fn a_spot_buy_stop_is_sized_down_and_a_protective_stop_to_the_nearest_step() {
+    let spot = |store: &mut Value| store["markets"][0]["isSpot"] = json!(true);
+    let short = |store: &mut Value| {
+        store["positions"] = json!([{"symbol":"BTCUSDT","side":"short","contracts":1}]);
+    };
+    // One and a half steps, a little over.
+    let stop = "stop buy $76 at 51000";
+    assert_eq!(amounts(stop, spot).unwrap(), [0.001]);
+    assert_eq!(amounts(stop, short).unwrap(), [0.002]);
+}
+/// MEXC states its step in coins, while an order counts contracts of `contractSize` coins.
+#[test]
+fn a_mexc_order_is_sized_in_contracts() {
+    let mexc = |contract: f64| {
+        move |store: &mut Value| {
+            store["venue"] = json!("mexc");
+            store["markets"][0]["contractSize"] = json!(contract);
+            store["markets"][0]["precision"]["amount"] = json!(contract);
+            store["tickers"][0]["last"] = json!(1);
+        }
+    };
+    let buy = |size: &str, contract| amounts(&format!("buy {size}"), mexc(contract));
+    assert_eq!(buy("$59", 10.).unwrap(), [5.]);
+    assert_eq!(buy("$59", 0.0001).unwrap(), [590_000.]);
+    assert!(buy("$9", 10.).is_err());
+    let rows = amounts("scale buy $119 into 3 from 0.5 to 1", mexc(10.)).unwrap();
+    assert_eq!(rows, [3., 3., 3.]);
+}

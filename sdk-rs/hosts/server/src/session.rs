@@ -4364,6 +4364,8 @@ fn notice_to_msg(
                 "rounded": fields["rounded"],
             }));
         }
+        // The answer carries it; the event itself is a log line, in English, and stays here.
+        return;
     }
     let command = notice["command"]
         .as_u64()
@@ -8342,7 +8344,7 @@ mod tests {
         let event = json!({"type":"event","level":"info","code":"order.size_rounded","message":"cut",
             "fields":{"command":4,"index":1,"symbol":"DOGEUSDT","entered":1.5,"rounded":1.0}});
         notice_to_msg(&out, "acct", &event, &pending);
-        sent.try_recv().unwrap();
+        assert!(sent.try_recv().is_err(), "the event is not sent to clients");
         notice_to_msg(
             &out,
             "acct",

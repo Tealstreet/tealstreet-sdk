@@ -878,8 +878,12 @@ Before any venue sees it, the engine rounds the size of every order that can ope
 step in `Venue::order_minimum`, for a placement and for an amend's new size (`order_minimum::round_openings_down`,
 `round_amend_down`). Under one step, or under the minimum after rounding, it is refused with the minimum-size message.
 
-- **What keeps its size:** `reduceOnly`, `close`, stop-loss, take-profit and trailing orders, a linked pair of exits,
-  and size 0. Rounding one of those down could leave part of a position open or unprotected.
+- **What keeps its size:** an order that can only reduce, and size 0. Rounding one of those down could leave part of a
+  position open or unprotected. `can_only_reduce` (`position-math`; TypeScript `canOnlyReduce` in `packages/math`) is the
+  one rule for it, used by the checks and the rounding alike: `reduceOnly`, `close`, and stop-loss, take-profit and
+  trailing orders or a linked pair of them. Spot buy stops are rounded down like other buys.
+- **Scaled orders never add up to more than the size entered:** the hosted CLI (`algos/exec`) sizes every row with
+  `safe_cex_num::order::sendable_size`, never a rule of its own.
 - **A size on a step goes on bit for bit**, float noise included (`num::on_step`, relative 1e-12, the same as the TS
   `roundToNearestMultipleDown`). So a full close sent as a plain order keeps the exact count.
 - **An amend of an order the store has not seen** may be of a stop, so its size is left alone, except on Spot, which
@@ -893,9 +897,9 @@ step in `Venue::order_minimum`, for a placement and for an amend's new size (`or
   (safe-cex); an order not listed went out as entered. It crosses the worker and the exchange server beside
   `completeness`. It comes from the engine event `order.size_rounded`, which passes every log level. DELEGATED receipts
   do not carry it. A form can know the size beforehand from `sendableOrderSize` (`script-api-core`); a caller that
-  already rounded gets no entry, because nothing was cut.
+  already rounded gets no entry, because nothing was cut. The server keeps the event itself; clients get only the answer.
 - **Opt-out:** `Venue::rounds_openings_down` is off for Bitrue only, whose step is in coins while its orders go out
-  in contracts and whose order units were never measured live (TEAL-1113). Its lots keep the legacy allocation.
+  in contracts and whose order units were never measured live (TEAL-1113). Its size check and lots stay as they were.
 
 A new venue must state its step in the order's own unit in `order_minimum` and split through `split_lots`.
 
@@ -904,12 +908,16 @@ A new venue must state its step in the order's own unit in `order_minimum` and s
 Many venues read a stop or take profit of size 0 as the whole position. The engine
 (`engine/src/order_minimum.rs`) therefore refuses a placement or an amend `notSent`, before any
 venue sees it, when a size rounds to 0 at the venue's step, or is negative or not finite. This holds for
-every order kind, whatever `reduceOnly` or `close` says, and one such row refuses its whole batch.
+every order kind, whatever `reduceOnly` or `close` says, and one such row refuses its whole batch. The one
+exception is a stop loss or take profit marked `close` where `Venue::close_stops_ignore_size` says that the
+venue closes the whole position whatever the size (Binance USD-M and COIN-M, BingX).
 **Size 0 has one meaning:** the caller typed it for the whole position, on a stop, take profit or trailing
 stop, or on a plain `close` order where `Venue::closes_whole_without_size` says so (MEXC). On any other
 order, 0 is refused too. Code that sizes a stop itself must send its real size
 and never a 0 it got by rounding: the engine cannot tell that from the sign.
-Other rows below the venue minimum keep the older rule: a batch with any sendable row goes to the venue.
+An opening row below the venue minimum also refuses its whole batch, so a scaled order never goes out in part; the
+message names the smallest size and says to use fewer orders or a larger total. A batch that also closes a position
+is not held up by it, and stops and closes keep the older rule: with any sendable row, the batch goes to the venue.
 
 ## Independent cascade cleanup (TEAL-362)
 

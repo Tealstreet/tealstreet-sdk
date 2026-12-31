@@ -469,7 +469,7 @@ export class KucoinSpotExchange extends BaseExchange {
     const market = this.store.marketsBySymbol[opts.symbol];
     if (!market) throw new Error(`Market ${opts.symbol} not found`);
 
-    const amount = orderSize(opts, market.precision.amount);
+    const amount = orderSize(opts, market.precision.amount, market.isSpot);
     const price = opts.price && opts.type === OrderType.Limit ? adjust(opts.price, market.precision.price) : undefined;
 
     const timeInForce =

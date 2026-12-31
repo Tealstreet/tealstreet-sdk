@@ -6052,6 +6052,12 @@ pub trait Venue {
         false
     }
 
+    /// Whether a stop loss or take profit marked `close` closes the whole position here whatever
+    /// its size says, so that a size too small to send does not refuse it.
+    fn close_stops_ignore_size(&self) -> bool {
+        false
+    }
+
     /// What this venue answers beyond the common commands; the engine gates
     /// option and symbol-routed commands from it.
     fn capabilities(&self) -> Capabilities {
@@ -8832,14 +8838,19 @@ impl<V: Venue> Engine<V> {
                 }
                 let minimum =
                     |market: &crate::model::Market, kind| self.venue.order_minimum(market, kind);
+                let size_rules = crate::order_minimum::SizeRules {
+                    rounds_down: self.venue.rounds_openings_down(),
+                    sizeless_close: self.venue.closes_whole_without_size(),
+                    close_stops_ignore_size: self.venue.close_stops_ignore_size(),
+                    venue: self.venue.display_name(),
+                };
                 let below_minimum = match &command {
                     Command::PlaceOrders { command, orders } => {
                         crate::order_minimum::placement_refusal(
                             cx.store,
                             orders,
                             minimum,
-                            self.venue.closes_whole_without_size(),
-                            self.venue.display_name(),
+                            &size_rules,
                         )
                         .map(|reason| (*command, reason))
                     }
@@ -8854,7 +8865,7 @@ impl<V: Venue> Engine<V> {
                         None,
                         *amount,
                         minimum,
-                        self.venue.display_name(),
+                        &size_rules,
                     )
                     .map(|reason| (*command, reason)),
                     Command::AmendOrderWithSymbol {
@@ -8869,7 +8880,7 @@ impl<V: Venue> Engine<V> {
                         Some(symbol),
                         *amount,
                         minimum,
-                        self.venue.display_name(),
+                        &size_rules,
                     )
                     .map(|reason| (*command, reason)),
                     _ => None,
@@ -8879,7 +8890,7 @@ impl<V: Venue> Engine<V> {
                     return;
                 }
                 // TEAL-1400: after the refusals, which name the size as entered.
-                if self.venue.rounds_openings_down() {
+                if size_rules.rounds_down {
                     let rounded = match &mut command {
                         Command::PlaceOrders { orders, .. } => {
                             crate::order_minimum::round_openings_down(cx.store, orders, minimum)
@@ -8891,7 +8902,6 @@ impl<V: Venue> Engine<V> {
                             .into_iter()
                             .collect()
                         }
-                        #[cfg(feature = "command-kucoinspot")]
                         Command::AmendOrderWithSymbol {
                             id, symbol, amount, ..
                         } => crate::order_minimum::round_amend_down(

@@ -542,7 +542,7 @@ export class BinanceSpotExchange extends BaseExchange {
     const pPrice = market.precision.price;
 
     const pAmount = market.precision.amount;
-    const amount = orderSize(opts, pAmount);
+    const amount = orderSize(opts, pAmount, market.isSpot);
 
     if (!Number.isFinite(amount) || amount <= 0) {
       const message = `Binance Spot orders require an explicit quantity greater than zero for ${opts.symbol}`;

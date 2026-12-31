@@ -1786,7 +1786,7 @@ export class CoinbaseExchange extends BaseExchange {
     const pPrice = market.precision.price;
     const pAmount = market.precision.amount;
 
-    const amount = orderSize(opts, pAmount);
+    const amount = orderSize(opts, pAmount, market.isSpot);
     //
     // // We use price only for limit orders
     // // Market order should not define price

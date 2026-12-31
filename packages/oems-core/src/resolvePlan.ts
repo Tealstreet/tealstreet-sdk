@@ -8,6 +8,7 @@ import {
   venueUsesBaseAmountRails,
 } from '@tealstreet/script-api-core/src/order/orderPricing';
 import { sameNativeAmount } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
+import { canOnlyReduce } from '@tealstreet/math/src/canOnlyReduce';
 import { isSpotBuy } from '@tealstreet/script-api-core/src/order/spotBuy';
 
 const nativeAmountProblem = (
@@ -867,7 +868,8 @@ const resolveStop = (
     out.reasons.push(amountProblem);
     return out;
   }
-  const amount = roundToStep(step.amount, market.amountStep);
+  // A Spot buy opens like any other, so it rounds down; a stop that protects is never cut short (TEAL-1400).
+  const amount = (canOnlyReduce(false, true, spotBuy) ? roundToStep : floorToStep)(step.amount, market.amountStep);
   if (!(amount > 0)) {
     out.reasons.push(`${trim(step.amount)} ${step.symbol} rounds to zero at this market's lot step`);
     return out;
@@ -973,7 +975,11 @@ const resolveAmend = (
 
   // As the host sends it: a new size on an opening order rounds down, so an edit can't make it larger than
   // entered (TEAL-1400). A stop or a reducing order takes the nearest step.
-  const reduces = order.reduceOnly || order.closesPosition || /stop|profit/.test(order.type);
+  const reduces = canOnlyReduce(
+    order.reduceOnly || !!order.closesPosition,
+    /stop|profit/.test(order.type),
+    isSpotBuy(market, order.side),
+  );
   const toLots = reduces ? roundToStep : floorToStep;
   const amountProblem = hasAmount ? nativeAmountProblem(context, market, step.amount, order) : undefined;
   if (amountProblem) {

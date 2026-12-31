@@ -363,7 +363,7 @@ export class KrakenSpotExchange extends BaseExchange {
         ordertype = 'trailing-stop';
       }
 
-      const volume = orderSize(opts, market.precision.amount);
+      const volume = orderSize(opts, market.precision.amount, market.isSpot);
       const clOrdId = createKrakenSpotClientOrderId();
 
       if (!KRAKEN_SPOT_CL_ORD_ID_PATTERN.test(clOrdId)) {

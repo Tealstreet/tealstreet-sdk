@@ -63,10 +63,7 @@ pub(crate) fn prepare(
         return Err(safe_cex_algos::option_refusal("Swarm", &target));
     }
     let last = n(priced(store, &target), "last");
-    let lot = market["precision"]["amount"]
-        .as_f64()
-        .filter(|n| *n != 0.)
-        .unwrap_or(1e-8);
+    let lot = crate::placement::lot_step(store, market);
     let sized = if reduce && size.ends_with('%') {
         format!("{size}pos")
     } else {

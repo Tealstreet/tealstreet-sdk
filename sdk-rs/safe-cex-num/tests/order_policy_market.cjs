@@ -30,8 +30,13 @@ for(const type of ['market','limit','conditional','stop_market','take_profit_mar
  const opts={symbol:'BTC',type,side:'buy',amount,reduceOnly,price:123.456,stopLoss:101.234,takeProfit:203.456,triggerPrice:98.765,clientOrderId:'native-client',extension:{tag:'keep-me'}};
  const context={market:base,exchangeName};capture('prepareOrder',{opts,context},()=>prep.prepareOrder(opts,context));
 }
-for(const type of ['market','limit','conditional','stop_market','take_profit_market','trailing_stop_market'])for(const raw of [0,-0,0.03,0.29999999,0.3,0.35])for(const exchangeName of ['bybit','hyperliquid'])for(const isSpot of [false,true])for(const reduceOnly of [false,true])for(const close of [false,true]){
- const order={symbol:'BTC',type,side:'sell',amount:raw,reduceOnly,close},market={...base,isSpot};
+for(const type of ['market','limit','conditional','stop_market','take_profit_market','trailing_stop_market'])for(const raw of [0,-0,0.03,0.29999999,0.3,0.35])for(const exchangeName of ['bybit','hyperliquid'])for(const isSpot of [false,true])for(const reduceOnly of [false,true])for(const close of [false,true])for(const side of ['buy','sell']){
+ const order={symbol:'BTC',type,side,amount:raw,reduceOnly,close},market={...base,isSpot};
+ capture('sendableOrderSize',{raw,order,market,exchangeName},()=>pricing.sendableOrderSize(raw,order,market,exchangeName));
+}
+// A linked stop loss and take profit; with a trigger of its own it is an ordinary order.
+for(const raw of [0,-0,0.03,0.29999999,0.3,0.35])for(const exchangeName of ['bybit','hyperliquid'])for(const isSpot of [false,true])for(const trigger of [{},{triggerPrice:100}]){
+ const order={symbol:'BTC',type:'conditional',side:'sell',amount:raw,stopLoss:90,takeProfit:110,...trigger},market={...base,isSpot};
  capture('sendableOrderSize',{raw,order,market,exchangeName},()=>pricing.sendableOrderSize(raw,order,market,exchangeName));
 }
 for(const field of ['price','stopLoss','takeProfit','triggerPrice'])for(const value of [undefined,0,-0,-1,NaN,Infinity]){
