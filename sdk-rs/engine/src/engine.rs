@@ -8847,14 +8847,16 @@ impl<V: Venue> Engine<V> {
                     close_stops_ignore_size: self.venue.close_stops_ignore_size(),
                     venue: self.venue.display_name(),
                 };
+                let mut held = None;
                 let below_minimum = match &mut command {
                     Command::PlaceOrders { command, orders } => {
                         use crate::order_minimum::{PlacementRefusal, placement_refusal};
                         match placement_refusal(cx.store, orders, minimum, &size_rules) {
                             Some(PlacementRefusal::Whole(reason)) => Some((*command, reason)),
-                            Some(PlacementRefusal::Openings { reason, openings }) => {
-                                let held = &mut cx.io.core.held_openings;
-                                held.hold(*command, orders, reason, openings);
+                            Some(PlacementRefusal::Part { reason, unsent }) => {
+                                held = Some(crate::held_openings::Held::take(
+                                    *command, orders, reason, unsent,
+                                ));
                                 None
                             }
                             None => None,
@@ -8955,6 +8957,14 @@ impl<V: Venue> Engine<V> {
                 #[cfg(feature = "order-locks")]
                 let guarded = self.venue.guard_order_mutations()
                     || self.venue.guards_order_mutation(cx.store, &command);
+                // Kept only once this command is known not to repeat a live one's ID.
+                #[cfg(feature = "order-locks")]
+                let unchecked = !guarded;
+                #[cfg(not(feature = "order-locks"))]
+                let unchecked = true;
+                if unchecked {
+                    cx.io.core.held_openings.keep(held.take());
+                }
                 #[cfg(feature = "order-locks")]
                 if guarded {
                     let id = match &command {
@@ -8975,6 +8985,7 @@ impl<V: Venue> Engine<V> {
                         );
                         return;
                     }
+                    cx.io.core.held_openings.keep(held.take());
                     if cx
                         .io
                         .core
@@ -12285,6 +12296,36 @@ mod streaming_tests {
         complete_held(&mut engine, 2, false);
         engine.handle(0., Event::Command(held_place(5, "A")));
         assert_eq!(engine.venue.commands.len(), 4);
+    }
+
+    #[cfg(feature = "order-locks")]
+    #[test]
+    fn a_resent_batch_leaves_nothing_behind_of_the_orders_it_would_not_send() {
+        let mut engine = frame_engine();
+        let market: crate::model::Market = serde_json::from_value(serde_json::json!({
+            "id": "A", "symbol": "A", "base": "A", "quote": "USD", "active": true,
+            "precision": {"amount": 1, "price": 1},
+            "limits": {"amount": {"min": 2, "max": 100}, "leverage": {"min": 1, "max": 10}}
+        }))
+        .unwrap();
+        engine.store.set_markets(vec![market]);
+        let batch = || {
+            let orders = serde_json::json!([
+                {"symbol": "A", "type": "market", "side": "sell", "amount": 5, "reduceOnly": true},
+                {"symbol": "A", "type": "limit", "side": "buy", "amount": 1, "price": 100}
+            ]);
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: serde_json::from_value(orders).unwrap(),
+            })
+        };
+        engine.handle(0., batch());
+        assert_eq!(engine.io.core.held_openings.len(), 1);
+        engine.handle(0., batch());
+        assert_eq!(engine.venue.commands.len(), 1, "the live command goes on");
+        assert_eq!(engine.io.core.held_openings.len(), 1);
+        complete_held(&mut engine, 1, false);
+        assert_eq!(engine.io.core.held_openings.len(), 0);
     }
 
     #[cfg(feature = "order-locks")]

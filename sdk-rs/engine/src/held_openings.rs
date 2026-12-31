@@ -1,6 +1,6 @@
-//! The opening orders of a batch that also closes a position, when one of them is below the
-//! market's minimum (TEAL-1400): the rest goes to the venue, and the command's answer says which
-//! orders were not sent.
+//! Orders left out of a batch that also closes a position, when one of its opening orders is below
+//! the market's minimum (TEAL-1400): the rest goes to the venue, and the command's answer says
+//! which orders were not sent.
 use crate::CommandId;
 use crate::error::{ErrorKind, Outcome, VenueError};
 use crate::model::{OrderType, PlaceOrderOpts};
@@ -9,54 +9,24 @@ use crate::write_plan::{Element, ElementOutcome, ElementOutcomes, ElementResult,
 #[derive(Default)]
 pub(crate) struct HeldOpenings(Vec<Held>);
 
-struct Held {
+pub(crate) struct Held {
     command: CommandId,
     /// Why the orders were not sent, as the caller reads it.
     reason: String,
     /// Every order of the batch in the caller's order.
     elements: Vec<Element>,
     /// The places of those not sent, ascending.
-    openings: Vec<usize>,
+    unsent: Vec<usize>,
 }
 
 impl HeldOpenings {
-    /// Takes `openings` out of `orders` until the command ends.
-    #[inline(never)]
-    pub(crate) fn hold(
-        &mut self,
-        command: CommandId,
-        orders: &mut Vec<PlaceOrderOpts>,
-        reason: String,
-        openings: Vec<usize>,
-    ) {
-        let elements = orders
-            .iter()
-            .enumerate()
-            .map(|(index, order)| Element {
-                index,
-                client_order_id: order.client_order_id.clone(),
-                role: Some(if openings.contains(&index) {
-                    LegRole::Entry
-                } else {
-                    match order.kind {
-                        OrderType::StopLoss => LegRole::StopLoss,
-                        OrderType::TakeProfit => LegRole::TakeProfit,
-                        _ => LegRole::Other,
-                    }
-                }),
-            })
-            .collect();
-        let mut index = 0;
-        orders.retain(|_| {
-            index += 1;
-            !openings.contains(&(index - 1))
-        });
-        self.0.push(Held {
-            command,
-            reason,
-            elements,
-            openings,
-        });
+    pub(crate) fn keep(&mut self, held: Option<Held>) {
+        self.0.extend(held);
+    }
+
+    #[cfg(all(test, feature = "order-locks"))]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
     }
 
     /// The answer the caller gets for `command`: its own, unless some of its orders were held.
@@ -74,17 +44,53 @@ impl HeldOpenings {
 }
 
 impl Held {
+    /// Takes `unsent` out of `orders`.
+    #[inline(never)]
+    pub(crate) fn take(
+        command: CommandId,
+        orders: &mut Vec<PlaceOrderOpts>,
+        reason: String,
+        unsent: Vec<usize>,
+    ) -> Self {
+        let elements = orders
+            .iter()
+            .enumerate()
+            .map(|(index, order)| Element {
+                index,
+                client_order_id: order.client_order_id.clone(),
+                role: Some(match order.kind {
+                    OrderType::StopLoss => LegRole::StopLoss,
+                    OrderType::TakeProfit => LegRole::TakeProfit,
+                    OrderType::TrailingStopLoss => LegRole::Other,
+                    _ if order.reduce_only == Some(true) || order.close == Some(true) => {
+                        LegRole::Other
+                    }
+                    _ => LegRole::Entry,
+                }),
+            })
+            .collect();
+        let mut index = 0;
+        orders.retain(|_| {
+            index += 1;
+            !unsent.contains(&(index - 1))
+        });
+        Self {
+            command,
+            reason,
+            elements,
+            unsent,
+        }
+    }
+
     fn answer(self, result: Result<String, VenueError>) -> VenueError {
         let Self {
             reason,
             elements,
-            openings,
+            unsent,
             ..
         } = self;
         let total = elements.len();
-        let sent: Vec<usize> = (0..total)
-            .filter(|index| !openings.contains(index))
-            .collect();
+        let sent: Vec<usize> = (0..total).filter(|index| !unsent.contains(index)).collect();
         // What became of each order that was sent, where the venue's answer tells them apart.
         let (mut error, outcomes): (VenueError, Option<Vec<ElementResult>>) = match result {
             Ok(answer) => {
@@ -99,7 +105,7 @@ impl Held {
                 };
                 let error = VenueError::new(format!("{reason} The other orders were sent."))
                     .kind(ErrorKind::InvalidInput)
-                    .partial(&ids, total, openings[0]);
+                    .partial(&ids, total, unsent[0]);
                 (error, outcomes)
             }
             Err(mut error) => {
@@ -126,7 +132,7 @@ impl Held {
             let rows = elements
                 .into_iter()
                 .map(|element| {
-                    let result = if openings.contains(&element.index) {
+                    let result = if unsent.contains(&element.index) {
                         None
                     } else {
                         outcomes.next()
@@ -162,7 +168,12 @@ mod tests {
             .map(order)
             .to_vec();
         let mut held = HeldOpenings::default();
-        held.hold(7, &mut orders, "Too small.".into(), vec![1, 2]);
+        held.keep(Some(Held::take(
+            7,
+            &mut orders,
+            "Too small.".into(),
+            vec![1, 2],
+        )));
         (held, orders)
     }
 

@@ -997,8 +997,8 @@ fn refusal(engine: &mut Engine<Okx>, rows: Vec<Value>) -> String {
 #[test]
 fn a_batch_that_also_closes_sends_the_close_and_names_the_orders_it_left_out() {
     use safe_cex_engine::write_plan::ElementResult;
-    let mut close = limit(5.);
-    (close["side"], close["reduceOnly"]) = (json!("sell"), json!(true));
+    let close =
+        json!({"symbol":"BTCUSDT","type":"market","side":"sell","amount":5,"reduceOnly":true});
     let mut engine = ready(instrument());
     let output = submit(&mut engine, vec![limit(4.), close, limit(1.)]);
     let mut transport = ScriptedTransport::default();

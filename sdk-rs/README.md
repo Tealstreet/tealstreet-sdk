@@ -917,9 +917,10 @@ stop, or on a plain `close` order where `Venue::closes_whole_without_size` says 
 order, 0 is refused too. Code that sizes a stop itself must send its real size
 and never a 0 it got by rounding: the engine cannot tell that from the sign.
 An opening order below the venue minimum refuses its whole batch, its stops and take profits too: they belong
-together. The message names the smallest size. When the batch also closes a position by a plain limit or market order,
-the closes and stops are sent and none of the opening orders is (`engine/src/held_openings.rs`): the answer is then an
-error whose `elements` say what became of each order. A batch of closing orders only keeps the older rule: with any
+together. The message names the smallest size. When the batch also holds a plain limit or market close that stands on
+its own, the closes and stops that do are sent and nothing else is (`engine/src/held_openings.rs`): the answer is then
+an error whose `elements` say what became of each order. No order names its entry, so one that closes what an unsent
+order would open (same market, opposite side) counts as its exit and stays with it; a plain market close never does. A batch of closing orders only keeps the older rule: with any
 sendable row, it goes to the venue.
 
 ## Independent cascade cleanup (TEAL-362)
