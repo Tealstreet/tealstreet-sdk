@@ -930,7 +930,8 @@ rules give different sizes.
   `entered`, which is absent for the whole position. A dollar value on a linear market is left to the reader, which
   knows the price. It is told when the venue gets the command, so not for an order or edit the engine refuses or
   leaves out, nor for a stop whose size the venue ignores. A sized order gets no `order.size_rounded`, which counts
-  the venue's units.
+  the venue's units. The caller reads it off the answer with `sentSizesOf(answer)` (safe-cex); it travels like
+  `roundedSizes`, so the event itself goes no further than the log, and an older app ignores the extra field.
 - **An older engine or server refuses a sized order**, because `amount` is missing. `hosts/native` refuses both
   commands until its audits, fences and own-placement records read them.
 - **Refused:** options, which are counted in contracts, and venues whose step is not known to be in the order's unit
@@ -950,12 +951,21 @@ venue closes the whole position whatever the size (Binance USD-M and COIN-M, Bin
 stop, or on a plain `close` order where `Venue::closes_whole_without_size` says so (MEXC). On any other
 order, 0 is refused too. Code that sizes a stop itself must send its real size
 and never a 0 it got by rounding: the engine cannot tell that from the sign.
-An opening order below the venue minimum refuses its whole batch, its stops and take profits too: they belong
-together. The message names the smallest size. When the batch also holds a plain limit or market close that stands on
-its own, the closes and stops that do are sent and nothing else is (`engine/src/held_openings.rs`): the answer is then
-an error whose `elements` say what became of each order. No order names its entry, so one that closes what an unsent
-order would open (same market, opposite side) counts as its exit and stays with it; a plain market close never does. A batch of closing orders only keeps the older rule: with any
-sendable row, it goes to the venue.
+An opening order below the venue's minimum size or value refuses every order on its market, its stops and take
+profits too: they belong together. Orders on other markets go out. The message names the smallest size. When its
+market also has a plain limit or market close that stands on its own, the closes and stops that do are sent too. When
+only part of a batch is sent (`engine/src/held_openings.rs`), the answer is an error whose `elements` always say what
+became of each order: `notSent` for those left out, and `unknown` for a sent one the venue's answer does not tell apart
+(no answer, or another number of IDs than orders). No order names its entry, so one that closes what an unsent order would open (same market, opposite
+side) counts as its exit and stays with it; a plain market close never does. A batch of closing orders only keeps the
+older rule: with any sendable row, it goes to the venue.
+
+**The minimum value** (`OrderMinimum::value`, checked in `engine/src/order_worth.rs`) refuses only what the venue would
+surely refuse: an order worth less at every price the venue may use, so at the highest of mark, last, mid and index for
+a market order. A market price counts only while it is fresh (`protective_amend::fresh_reference`, mark or last). Left to
+the venue: an order whose worth needs a price that is unknown or not fresh, one that only reduces or could close a
+position, every sell on Spot, an option, and a market whose minimum is documented but not measured (`value_refuses`). The
+size the message names is enough for every opening order on that market, at the lowest price each may be valued at.
 
 ## Independent cascade cleanup (TEAL-362)
 

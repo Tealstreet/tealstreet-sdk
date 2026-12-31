@@ -7,6 +7,18 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-31 — #5000 raises bitrue for order ends and fills read from Bitrue
+
+Bitrue looks up how an order ended and reads its trades when the account stream did not report them (TEAL-1447). The growth is
+all in the Bitrue venue: the look-ups with their timers, the pages of trades, and the pause after a limit. CI measured
+`5f04d80a` at the size below, 23000 B over. The cap is rule 17 on that: plus the 131072 B reserve, rounded up to a KiB. The
+combined cap stays: the same run measured [24885318 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52942253151/job/163911470187),
+under its 24936448.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitrue | [2833880](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52942253151/job/163911471380) | 2810880 | 2965504 |
+
 ## 2026-12-31 — #4973 raises combined for a trader's action that goes before a grid's writes
 
 On Hyperliquid a trader's own action now leaves before every write of a grid that has not left yet. The growth is 27376 B:

@@ -4484,10 +4484,13 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "regex",
  "rmp-serde",
+ "safe-cex-algo-grid",
+ "safe-cex-algos",
  "safe-cex-crypto",
  "safe-cex-engine",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

@@ -231,7 +231,7 @@ pub mod code {
     /// The account's order stream is subscribed (`Cx::order_stream_live`).
     pub const ORDER_STREAM_LIVE: &str = "orders.stream_live";
     /// An order was carried out only in part: a market order's rest was cancelled, or a stop does
-    /// not cover its whole size. Hosts show it to the user.
+    /// not cover its whole size. Also one whose fill cannot be confirmed. Hosts show it to the user.
     pub const ORDER_PARTIALLY_FILLED: &str = "order.partially_filled";
     /// Part of an order filled while the rest keeps resting, and nothing covers that part yet.
     /// Hosts show it to the user. Once per order, with `orderId` and `symbol`.

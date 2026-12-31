@@ -1469,6 +1469,7 @@ impl Venue for Hyperliquid {
     ) -> safe_cex_engine::order_minimum::OrderMinimum {
         safe_cex_engine::order_minimum::OrderMinimum {
             value: trading::MIN_ORDER_VALUE,
+            value_refuses: market.is_spot != Some(true),
             value_binds_reduces: true,
             ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
         }
