@@ -5,6 +5,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_with_limit};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 /// The most that all the copies of one message may unpack to, so that a client can't have the
@@ -24,8 +25,9 @@ pub fn pack(saved: &Value) -> Value {
 pub struct TooLarge;
 
 /// `Ok(None)` for anything [`pack`] did not write. `left` is what the message may still unpack
-/// to, and is lowered by what this copy took.
-pub fn unpack(saved: &Value, left: &mut usize) -> Result<Option<Value>, TooLarge> {
+/// to, and is lowered by what this copy took. It is read straight into `T`, so what it takes in
+/// memory stays in proportion to that. The caller compares its revision with the outer one.
+pub fn unpack<T: DeserializeOwned>(saved: &Value, left: &mut usize) -> Result<Option<T>, TooLarge> {
     let packed = saved["packed"].as_str();
     let Some(bytes) = packed.and_then(|packed| STANDARD.decode(packed).ok()) else {
         return Ok(None);
@@ -36,9 +38,7 @@ pub fn unpack(saved: &Value, left: &mut usize) -> Result<Option<Value>, TooLarge
         Err(_) => return Ok(None),
     };
     *left -= text.len();
-    let copy = serde_json::from_slice(&text).ok();
-    // The device chose this copy by the revision it could read.
-    Ok(copy.filter(|copy: &Value| copy["revision"] == saved["revision"]))
+    Ok(serde_json::from_slice(&text).ok())
 }
 
 #[cfg(test)]
@@ -50,13 +50,9 @@ mod tests {
         let copy = json!({"revision": 3, "orders": [[1, {"price": 0.1, "filled": 1.0}]]});
         let packed = pack(&copy);
         assert_eq!(packed["revision"], 3);
-        let read = |saved: &Value| unpack(saved, &mut UNPACKED_MAX.clone());
+        let read = |saved: &Value| unpack::<Value>(saved, &mut UNPACKED_MAX.clone());
         assert_eq!(read(&packed), Ok(Some(copy.clone())));
-        for (field, value) in [
-            ("revision", json!(4)),
-            ("packed", json!("not a copy")),
-            ("packed", Value::Null),
-        ] {
+        for (field, value) in [("packed", json!("not a copy")), ("packed", Value::Null)] {
             let mut changed = packed.clone();
             changed[field] = value;
             assert_eq!(read(&changed), Ok(None), "{field}");
@@ -69,7 +65,7 @@ mod tests {
         let packed = pack(&json!({"revision": 1, "detail": "a".repeat(UNPACKED_MAX / 2)}));
         assert!(packed.to_string().len() < 64 * 1024);
         let mut left = UNPACKED_MAX;
-        assert!(unpack(&packed, &mut left).unwrap().is_some());
-        assert_eq!(unpack(&packed, &mut left), Err(TooLarge));
+        assert!(unpack::<Value>(&packed, &mut left).unwrap().is_some());
+        assert_eq!(unpack::<Value>(&packed, &mut left), Err(TooLarge));
     }
 }

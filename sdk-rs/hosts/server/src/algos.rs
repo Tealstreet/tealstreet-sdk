@@ -195,6 +195,8 @@ pub struct Running {
     grids: Mutex<Vec<GridJob>>,
     /// Why the account is going, for the grids it pauses.
     grid_stop: OnceLock<crate::accounts::Disposal>,
+    /// The operator's switch for grids, from `TEALSTREET_GRID_STARTS`. Only tests change it.
+    pub(crate) grid_starts: AtomicBool,
     /// Bumped whenever an account's count falls, so drained sockets recheck.
     ended: Arc<tokio::sync::watch::Sender<u64>>,
     user: OnceLock<Arc<crate::user_drain::User>>,
@@ -246,6 +248,8 @@ impl Running {
             twaps: AtomicUsize::new(0),
             grids: Mutex::default(),
             grid_stop: OnceLock::new(),
+            // Checked at startup; a value that cannot be read never lets a grid start.
+            grid_starts: AtomicBool::new(crate::config::grid_starts_from_env().unwrap_or(false)),
             ended,
             user: OnceLock::new(),
             work: Mutex::default(),
@@ -2827,9 +2831,6 @@ pub(crate) async fn run_with_identity(
         tapped(tealstreet_events::v1::AlgoType::Grid),
         book.clone(),
         twap.clone(),
-        // Checked at startup; a value that cannot be read never lets a grid start.
-        // It is off by default, and the grid tests need it on.
-        cfg!(test) || crate::config::grid_starts_from_env().unwrap_or(false),
     );
     let (sweep_handle, nuked_grids) = (handle.clone(), grids.clone());
     let exec = Rc::new(
@@ -3284,8 +3285,9 @@ pub(crate) async fn run_with_identity(
                     let amend_refusal = match &dispatched {
                         Some(Err(error)) if matches!(op.as_str(), "chaser:amend" | "twap:amend")
                             // A grid op checks everything before it sends anything; only a
-                            // restore can refuse one row and take another.
-                            || op.starts_with("grid:") && op != "grid:state"
+                            // restore can refuse one row and take another, and then says so.
+                            || op.starts_with("grid:")
+                                && !error.starts_with(safe_cex_algo_grid::factory::SOME_REFUSED)
                             || is_option_start_refusal(&op, &data, error) => Some(error.clone()),
                         _ => None,
                     };

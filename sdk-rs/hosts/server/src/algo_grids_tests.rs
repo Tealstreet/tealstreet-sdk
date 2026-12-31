@@ -318,6 +318,7 @@ impl Account {
         };
         let users = crate::user_drain::Users::default();
         let running = Arc::new(Running::default());
+        running.grid_starts.store(true, Ordering::Relaxed);
         running.attach(users.get("u"));
         let owner = Arc::new(crate::twap_owner::Binding::new("u"));
         let notes = crate::event_link::Outbox::new("box");
@@ -374,12 +375,36 @@ impl Account {
     }
 
     fn op(&self, op: &str, data: Value) {
+        self.send(op, data, None);
+    }
+
+    /// Sends a typed action, and returns what its receipt says.
+    async fn outcome(&self, op: &str, data: Value) -> Value {
+        let (out, mut sent, _) = crate::out::Out::channel(4);
+        let hex = format!("{:012x}", crate::accounts::now_ms());
+        let id = format!("{}-{}-7101-8101-010101010101", &hex[..8], &hex[8..]);
+        let now = std::time::Instant::now();
+        let deadline = crate::order_actions::ActionDeadline::new(&id, 0., now).unwrap();
+        let receipt = crate::order_actions::NukeReceipt::new(
+            out,
+            "acct".into(),
+            json!(id),
+            1,
+            deadline,
+            None,
+        );
+        self.send(op, data, Some(Box::new(receipt.with_kind("algo"))));
+        let text = tokio::time::timeout(Duration::from_secs(5), sent.recv()).await;
+        serde_json::from_str::<Value>(&text.unwrap().unwrap()).unwrap()["d"].take()
+    }
+
+    fn send(&self, op: &str, data: Value, action: Option<Box<crate::order_actions::NukeReceipt>>) {
         let input = AlgoInput::Op {
             op: op.into(),
             data: data.to_string(),
             origin: "socket:1".into(),
             twap_owner: self.owner.snapshot(),
-            action: None,
+            action,
             signing: None,
         };
         self.inbox.send(input).unwrap();
@@ -691,6 +716,7 @@ async fn a_grid_op_sent_before_a_switch_to_delegated_does_nothing_after_it() {
         };
         let link = safe_cex_remote_signer::SignerLink::new(0, Arc::new(|_| false));
         let running = Arc::new(Running::default());
+        running.grid_starts.store(true, Ordering::Relaxed);
         let delegated = Arc::new(AtomicBool::new(false));
         let ours = delegated.clone();
         running.set_resident_signer(
@@ -812,6 +838,48 @@ fn the_operator_switch_refuses_a_restore_and_never_a_stop() {
             assert_eq!(refused.is_none(), *op == "grid:stop", "{op}");
         }
     }
+}
+
+/// What keeps traders out until step 7, on the account's own path.
+#[tokio::test]
+async fn with_the_switch_off_only_a_stop_gets_through() {
+    run(async {
+        let account = Account::new().await;
+        let switch = |on| account.running.grid_starts.store(on, Ordering::Relaxed);
+        switch(false);
+        let first = start(account.plan().await["plan"].clone());
+        let refused = account.outcome("grid:start", first).await;
+        assert!(refused.to_string().contains("switched off"), "{refused}");
+        assert_eq!(account.script.count("place"), 0);
+        switch(true);
+        account.started().await;
+        account.op("grid:pause", json!({"id": "g"}));
+        let paused = account.row("paused").await;
+        switch(false);
+        let placed = account.script.count("place");
+        for (op, data) in [
+            ("grid:resume", json!({"id": "g"})),
+            ("grid:state", json!([paused])),
+        ] {
+            let refused = account.outcome(op, data).await;
+            // Nothing happened, so it is not left as unknown.
+            assert_eq!(refused["outcome"], "refused", "{op}: {refused}");
+            assert_eq!(refused["error"]["outcome"], "notSent", "{op}: {refused}");
+            assert!(refused.to_string().contains("switched off"), "{refused}");
+        }
+        assert_eq!(account.row("paused").await["id"], "g");
+        assert_eq!(account.script.count("place"), placed);
+        // With the switch on, a restore that took up nothing it can prove stays unknown.
+        switch(true);
+        let mut broken = paused.clone();
+        (broken["id"], broken["saved"]) = (json!("other"), Value::Null);
+        let refused = account.outcome("grid:state", json!([broken])).await;
+        assert_eq!(refused["error"]["outcome"], "unknown", "{refused}");
+        switch(false);
+        account.op("grid:stop", json!({"id": "g"}));
+        account.heard("grid:complete").await;
+    })
+    .await;
 }
 
 #[tokio::test]
