@@ -13,7 +13,8 @@ A cancel of a partly filled order now places the filled part's stop first on Blo
 module (TEAL-1292). Master `f7a52fd5` measures
 [25030312 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52977806203/job/164029774034), 15704 B under its cap; #4804
 adds 68889 B. CI measured `c76be3bb`, which has that master merged in, at the size below, 53185 B over. The cap is rule 17 on
-that: plus the 131072 B reserve, rounded up to a KiB. The family caps stay.
+that: plus the 131072 B reserve, rounded up to a KiB. #5005 raised the cap to 25161728
+meanwhile, and the higher one stays. The family caps are the bot's from #5005.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
