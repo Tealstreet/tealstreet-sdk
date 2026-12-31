@@ -2987,8 +2987,6 @@ impl BitgetFutures {
         let [own, averages @ ..] = prices;
         let price = invalid.unwrap_or(own);
         let average = averages.into_iter().find(|price| *price > 0.0);
-        // Contracts worth dollars do not average in dollars: there it prices a first fill only.
-        let average = average.filter(|_| !self.inverse() || previous.quantity() == 0.0);
         let report = if let Some(amount) = raw.base_volume.0 {
             Report::Last {
                 amount,
@@ -3004,7 +3002,7 @@ impl BitgetFutures {
         let Ok(Some(prepared)) = previous.prepare_unpriced(report, Arithmetic::Binary) else {
             return;
         };
-        let prepared = previous.with_average(prepared, cumulative, average, Arithmetic::Binary);
+        let prepared = previous.with_average(prepared, cumulative, average);
         let execution = first_text(&[&raw.trade_id.text(), &raw.exec_id.text()]).to_owned();
         let key = if execution.is_empty() {
             format!(
@@ -3020,14 +3018,16 @@ impl BitgetFutures {
         if !self.remember_execution(key) {
             return;
         }
-        cx.fill(Fill {
+        let fill = Fill {
             id: (raw.base_volume.0.is_some() && !execution.is_empty()).then_some(execution),
             order_id: order.id.clone(),
             symbol: order.symbol.clone(),
             side: order.side,
             price: prepared.price(),
             amount: prepared.amount(),
-        });
+        };
+        let limit = order.limit_price().filter(|_| own == 0.0);
+        cx.fill(cx.within_limit(fill, limit));
         self.account
             .filled
             .insert(order.id.clone(), (prepared.next(), cx.now));

@@ -4,7 +4,6 @@ import { parseRequestJson } from './request-json.mjs';
 import { fixBlofinAccount, fixWeexConditionals, fixPhemexAccount, fixLighterFills, fixLighterCommands, fixKrakenOutput } from './known-ts-fixes.mjs';
 import { fixCoinbase } from './known-ts-fixes-coinbase.mjs';
 import { fixOrderly } from './known-ts-fixes-orderly.mjs';
-import { fixBitrue } from './known-ts-fixes-bitrue.mjs';
 import { fixBinanceSpotFills, fixBinanceFilledStatus } from './binance-protocol.mjs';
 import { fixPositionMargins } from './margin-expectation.mjs';
 import { replayVenueOf, ORDERLY_BROKERS } from './venues.mjs';
@@ -320,7 +319,7 @@ const KNOWN_TS_FIXES = {
   // Fresh TS private rows now retain native/cached TIF and default to GTC,
   // matching REST and client-ID lookup without normalizing command results.
   // Rust rejects malformed candle timestamps instead of returning partial history.
-  bitrue(ts) {
+  bitrue() {
     // Rust refuses zero/non-finite ticker-derived position losses; per-currency
     // UPnL is sumOpenRealizedAmount exactly as TS publishes it. Confirmed
     // leverage survives flat/empty account metadata; TS clears that rail and
@@ -331,9 +330,7 @@ const KNOWN_TS_FIXES = {
     // Cancellation continues after failures, including child fallbacks after a
     // failed parent, and reports each failed ID. TS stops subsequent chunks.
     // TS assigns a cumulative gap to the last native L and drops an older l/L
-    // execution. Only the exact private fixture and exact legacy TS fills may be
-    // corrected; the independent l/L table never reads or changes Rust output.
-    fixBitrue(ts, tapeRecords);
+    // execution, where Rust looks the missing one up. The private tape has no gap.
   },
   bitget: {
     // Each correction is covered by documented-payload Rust tests. Normal
