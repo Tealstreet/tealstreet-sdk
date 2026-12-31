@@ -743,12 +743,12 @@ fn a_whole_cancel_covers_what_was_placed_before_it_left() {
         splits.begin_whole(2, "", &store, &locks, misses);
         assert_eq!(splits.unsent(), [2]);
         if answered_first {
-            splits.ended(1, &[], &named(), &store, &locks);
+            splits.ended(1, &[], &named(), &store, &locks, 0.);
         }
         if left {
             splits.sent(2);
         }
-        splits.ended(1, &[], &named(), &store, &locks);
+        splits.ended(1, &[], &named(), &store, &locks, 0.);
         let Terminal::Ends(end) = splits.terminal(2, Ok("[]".into()), &store, &locks) else {
             panic!("nothing follows it");
         };
@@ -797,7 +797,7 @@ fn an_account_cancel_reports_an_order_still_being_confirmed() {
             let answer = answer
                 .map(str::to_owned)
                 .map_err(|outcome| VenueError::new("No").outcome(outcome));
-            splits.ended(1, &[], &answer, &store, &locks);
+            splits.ended(1, &[], &answer, &store, &locks, 0.);
         }
         let end = splits.terminal(2, Ok("[]".into()), &store, &locks);
         let Terminal::Ends(end) = end else {
@@ -842,11 +842,11 @@ fn the_last_request_of_a_cancel_all_never_asks_again_through_a_late_row() {
             passes_cancelled,
             needs_row: false,
         };
-        let first = splits.begin_all(&all, &store, &locks, true, &shape, misses);
+        let first = splits.begin_all(&all, &store, &locks, true, &shape, misses, 0.);
         assert!(matches!(first, Begun::Part(Command::CancelOrders { ids, .. }) if ids == ["2"]));
         let held = splits.terminal(2, Ok("[]".into()), &store, &locks);
         assert!(matches!(held, Terminal::Held));
-        splits.ended(1, &["1".into()], &Ok(r#"["1"]"#.into()), &store, &locks);
+        splits.ended(1, &["1".into()], &Ok(r#"["1"]"#.into()), &store, &locks, 0.);
         locks.finish(1, false);
         let Some(Next::Send(last)) = splits.next(&store, &locks) else {
             panic!("order 1 is left");
@@ -897,13 +897,13 @@ fn a_cancel_all_asks_once_more_for_what_a_cancel_that_stopped_did_not_reach() {
             passes_cancelled: false,
             needs_row: false,
         };
-        let first = splits.begin_all(&all, &store, &locks, true, &shape, false);
+        let first = splits.begin_all(&all, &store, &locks, true, &shape, false, 0.);
         assert!(
             matches!(first, Begun::Part(Command::CancelOrders { ids, .. }) if ids == ["2", "3", "4"])
         );
         let held = splits.terminal(2, partway(&["2"]), &store, &locks);
         assert!(matches!(held, Terminal::Held));
-        splits.ended(1, &["1".into()], &Ok(r#"["1"]"#.into()), &store, &locks);
+        splits.ended(1, &["1".into()], &Ok(r#"["1"]"#.into()), &store, &locks, 0.);
         locks.finish(1, false);
         let Some(Next::Send(Command::CancelOrders { ids, .. })) = splits.next(&store, &locks)
         else {
@@ -999,7 +999,7 @@ fn a_cancel_all_leaves_an_edit_on_another_symbol_alone() {
         passes_cancelled: true,
         needs_row: false,
     };
-    let begun = splits.begin_all(&all, &store, &locks, true, &shape, false);
+    let begun = splits.begin_all(&all, &store, &locks, true, &shape, false, 0.);
     assert!(matches!(begun, Begun::Whole));
     assert_eq!(splits.sweeps[0].covers, ["1"]);
 }
