@@ -825,10 +825,11 @@ fn the_filled_part_keeps_its_stop() {
         looked(&mut run, "4", &[], Some(&ended));
         if wait > 60_000. {
             assert!(run.done(), "{:?}", run.failure());
-            let text = "4 of your BTCUSDT order has filled and has no stop. Place a stop for 4.";
+            let text =
+                "0.004 of your BTCUSDT order has filled and has no stop. Place a stop for 0.004.";
             assert_eq!(run.said(), text);
             keep(&mut run);
-            looked(&mut run, "4", &[], Some(&ended));
+            looked(&mut run, "4", &[], None);
             assert!(run.done() && run.said().is_empty(), "once");
             continue;
         }
@@ -853,6 +854,9 @@ fn the_filled_part_beside_a_smaller_position_waits_for_the_history() {
     for end in ["effective", "canceled", "canceled late", "none"] {
         let mut run = resting();
         let client = kept(&mut run);
+        let rows: Value = serde_json::from_str(&position("10")).unwrap();
+        let frame = json!({"arg":{"channel":"positions"},"data":rows["data"]});
+        run.h.ws(&frame.to_string());
         let both = [ours("50", "4", &client), twin("51", &client)];
         keep(&mut run);
         looked(&mut run, "4", &both, None);
@@ -863,7 +867,7 @@ fn the_filled_part_beside_a_smaller_position_waits_for_the_history() {
         let posts = run.posts();
 
         // The trader closes 6 of 10, and the history says nothing of the other one yet.
-        let look = |run: &mut Run, wait: f64, history: &[Value]| {
+        let look = |run: &mut Run, wait: f64, history: Option<&[Value]>| {
             run.h.now += wait;
             run.h.failures.clear();
             keep(run);
@@ -872,10 +876,12 @@ fn the_filled_part_beside_a_smaller_position_waits_for_the_history() {
                 &list(&[entry("13", "4", "partially_filled")]),
             );
             run.read("orders-tpsl-pending?", &list(&[]));
-            run.read("orders-tpsl-history?", &list(history));
+            if let Some(rows) = history {
+                run.read("orders-tpsl-history?", &list(rows));
+            }
             run.read("account/positions?", &position("4"));
         };
-        look(&mut run, 1_000., &[]);
+        look(&mut run, 1_000., Some(&[]));
         assert_eq!(run.failure().unwrap().outcome, Some(Outcome::NotSent));
         assert!(run.said().is_empty());
 
@@ -891,14 +897,19 @@ fn the_filled_part_beside_a_smaller_position_waits_for_the_history() {
                 own
             })
             .collect();
-        look(&mut run, if is_late { 61_000. } else { 5_000. }, &history);
+        look(
+            &mut run,
+            if is_late { 61_000. } else { 5_000. },
+            Some(&history),
+        );
         if end == "canceled" {
             assert_eq!(run.placed("52")["size"], "4");
             continue;
         }
         assert!(run.done(), "{end}: {:?}", run.failure());
         assert_eq!(run.said().contains("has no stop"), is_late, "{end}");
-        look(&mut run, 1_000., &history);
+        let again = (end == "none").then_some(&history[..]);
+        look(&mut run, 1_000., again);
         assert!(run.done() && run.said().is_empty(), "{end}: once");
         assert_eq!(run.posts(), posts, "{end}");
     }
