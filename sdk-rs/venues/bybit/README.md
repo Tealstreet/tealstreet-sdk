@@ -231,11 +231,15 @@ restart of the account or the shared public feed:
 ## The account's margin mode and type at start (TEAL-1463)
 
 `/v5/account/info` comes first, because the wallet and settle coins to read depend on it.
-No answer, or a 5xx in which Bybit names no reason, leaves both unknown: the read is made
-again after 5 s, doubling to 60 s, and each failed one says "Bybit could not read this
-account". Until one is answered nothing of the account loads (private feed, wallet, orders,
-positions) and a leverage read is refused, so nothing runs on an assumed mode. A refused key
-ends the start. Any other refusal is final and the account starts on cross margin and UNIFIED.
+No answer, a 5xx in which Bybit names no reason, or Bybit's own 10000 (server timeout) and
+10016 (server error) leave both unknown: the read is made again after 5 s, doubling to 60 s.
+"Bybit could not read this account" is said once per outage, and again when no answer turns
+into a server error or back. Until one is answered nothing of the account loads (private feed,
+wallet, orders, positions), so the notice says that rows may be missing. Orders and cancels are
+still sent: they carry neither the mode nor the type. A leverage answer names the margin mode,
+so during the first read it waits for it, 5 s at most, and after a failed one it is refused.
+A refused key ends the start. Any other refusal is final and the account starts on cross margin
+and UNIFIED.
 
 ## Market list on a slow link (TEAL-119)
 

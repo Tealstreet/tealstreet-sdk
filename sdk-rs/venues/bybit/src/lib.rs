@@ -359,6 +359,17 @@ impl TradingPages {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum AccountRead {
+    /// Answered, or this engine never asks: frame-fed, public, and Hyro, which has one mode.
+    #[default]
+    Settled,
+    /// The first read is on its way.
+    Reading,
+    /// The last read got no usable answer, and another one follows.
+    Unread,
+}
+
 /// The lists startup waits for before markets and tickers go into the store.
 #[derive(Default)]
 struct Startup {
@@ -377,8 +388,10 @@ struct Startup {
     fees_in_flight: bool,
     tickers_in_flight: bool,
     account_info: bool,
-    /// The last account info read failed, so its margin mode and type are unknown.
-    account_unread: bool,
+    /// Whether the account's margin mode and type have been read.
+    account_read: AccountRead,
+    /// Leverage answers waiting for the account's margin mode.
+    held_leverage: Vec<leverage::Held>,
     option_tickers_pending: HashSet<String>,
     option_tickers: HashMap<String, Vec<Ticker>>,
     backoff: safe_cex_engine::startup::Backoff<()>,
@@ -631,13 +644,18 @@ pub(crate) fn venue_error(response: &Response<'_>) -> Option<(i64, String)> {
     }
 }
 
-/// A 5xx with no reason from Bybit: its servers failed, which refuses nothing.
-pub(crate) fn is_bare_server_error(response: &Response<'_>) -> bool {
-    (500..600).contains(&response.status)
-        && serde_json::from_str::<Status>(response.body)
-            .ok()
-            .and_then(|status| status.ret_code)
-            .is_none_or(|code| code == 0)
+/// Bybit's servers failed, which refuses nothing: a 5xx that names no reason, or Bybit's own
+/// 10000 (server timeout) and 10016 (server error) under any status.
+/// https://bybit-exchange.github.io/docs/v5/error
+pub(crate) fn is_server_error(response: &Response<'_>) -> bool {
+    match serde_json::from_str::<Status>(response.body)
+        .ok()
+        .and_then(|status| status.ret_code)
+    {
+        Some(10000 | 10016) => true,
+        None | Some(0) => (500..600).contains(&response.status),
+        Some(_) => false,
+    }
 }
 
 pub(crate) fn venue_rate_limit_pause_ms(response: &Response<'_>, now: f64) -> f64 {

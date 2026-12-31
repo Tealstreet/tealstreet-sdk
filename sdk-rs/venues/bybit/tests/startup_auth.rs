@@ -654,6 +654,8 @@ fn nothing_of_the_account_loads_before_its_mode_is_read() {
         started_after_a_relay_timeout(),
         started_after_a_server_error("Service Unavailable"),
         started_after_a_server_error(r#"{"retCode":0,"retMsg":""}"#),
+        started_after_a_server_error(r#"{"retCode":10000,"retMsg":"Server Timeout"}"#),
+        started_after_a_server_error(r#"{"retCode":10016,"retMsg":"Server error"}"#),
     ] {
         for path in ACCOUNT_READS {
             assert!(!h.has_request(path), "{path}: {:?}", h.paths());
@@ -702,15 +704,95 @@ fn a_leverage_read_is_refused_while_the_account_mode_is_unknown() {
     assert!(h.result(95).is_none(), "{:?}", h.result(95));
 }
 
+const LEVERAGE: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"symbol":"BTCUSDT","side":"","size":"0","positionIdx":0,"leverage":"50","avgPrice":"0"}],"nextPageCursor":"","category":"linear"}}"#;
+
+/// Every normal start: the leverage answer comes while the first account read is on its way.
+fn leverage_answered_before_the_account() -> Harness {
+    let mut h = private();
+    h.respond("/v5/account/fee-rate", 200, support::FEE_RATES);
+    h.load_public();
+    h.command(safe_cex_engine::Command::FetchLeverage {
+        command: 94,
+        symbol: "BTCUSDT".into(),
+    });
+    h.respond("/v5/position/list", 200, LEVERAGE);
+    assert!(h.result(94).is_none(), "{:?}", h.result(94));
+    let setting = h.engine.store().setting("BTCUSDT");
+    assert!(setting.is_none_or(|setting| setting.leverage != 50.0));
+    h
+}
+
 #[test]
-fn every_failed_account_read_says_so_until_one_is_answered() {
-    let mut h = started_after_a_server_error("Service Unavailable");
-    for (tries, wait) in [(1, 5_000.0), (2, 10_000.0), (3, 20_000.0)] {
-        assert_eq!(unread_notices(&h), tries);
-        h.advance(wait);
-        h.respond("/v5/account/info", 502, "Bad Gateway");
+fn a_leverage_answer_waits_for_the_accounts_own_margin_mode() {
+    for (account, mode) in [
+        (support::ACCOUNT_INFO, "cross"),
+        (CLASSIC_ISOLATED, "isolated"),
+    ] {
+        let mut h = leverage_answered_before_the_account();
+        h.respond("/v5/account/info", 200, account);
+        let Some(Ok(result)) = h.result(94) else {
+            panic!("answered with the account: {:?}", h.result(94));
+        };
+        let fetched: serde_json::Value = serde_json::from_str(result).unwrap();
+        assert_eq!(fetched["marginType"], mode);
+        assert_eq!(fetched["buyLeverage"], 50.0);
+        assert_eq!(h.engine.store().setting("BTCUSDT").unwrap().leverage, 50.0);
     }
-    assert_eq!(unread_notices(&h), 4);
+}
+
+#[test]
+fn a_held_leverage_answer_is_refused_when_the_account_read_fails_or_is_slow() {
+    let mut failed = leverage_answered_before_the_account();
+    failed.respond("/v5/account/info", 503, "Service Unavailable");
+    let mut slow = leverage_answered_before_the_account();
+    slow.advance(4_999.0);
+    assert!(slow.result(94).is_none(), "{:?}", slow.result(94));
+    slow.advance(1.0);
+    for h in [failed, slow] {
+        let Some(Err(error)) = h.result(94) else {
+            panic!("refused: {:?}", h.result(94));
+        };
+        assert!(error.contains("could not read this account yet"), "{error}");
+    }
+}
+
+/// One notice per outage: again only when no answer turns into a server error, or back.
+#[test]
+fn an_outage_is_told_once_until_its_kind_changes() {
+    let mut h = started_after_a_server_error("Service Unavailable");
+    let mut wait = 5_000.0;
+    let mut fail = |h: &mut Harness, answer: Option<(u16, &str)>| {
+        h.advance(wait);
+        wait = (wait * 2.0_f64).min(60_000.0);
+        let request = h.take("/v5/account/info").id;
+        match answer {
+            Some((status, body)) => h.reply(request, status, body),
+            None => h.event(Event::HttpFailed {
+                request,
+                error: "Relay or network request timed out",
+            }),
+        }
+    };
+    fail(&mut h, Some((502, "Bad Gateway")));
+    fail(
+        &mut h,
+        Some((200, r#"{"retCode":10016,"retMsg":"Server error"}"#)),
+    );
+    assert_eq!(unread_notices(&h), 1);
+    fail(&mut h, None);
+    fail(&mut h, None);
+    assert_eq!(unread_notices(&h), 2);
+    fail(&mut h, Some((503, "Service Unavailable")));
+    assert_eq!(unread_notices(&h), 3);
+    assert!(
+        errors(&h)
+            .iter()
+            .filter(|(_, message)| message.contains("Bybit could not read this account"))
+            .all(|(_, message)| message
+                .ends_with("Your positions and open orders may be missing until this works.")),
+        "{:?}",
+        errors(&h)
+    );
     for false_claim in ["rejected", "trading is unavailable"] {
         assert!(
             errors(&h)
@@ -735,11 +817,14 @@ fn account_info_read_again_keeps_trying_until_answered() {
     assert!(h.has_request("/v5/account/info"), "{:?}", h.paths());
 }
 
-// These three used a bare 503 until TEAL-1463. A 5xx without a reason refuses nothing, so it is now read again like no
-// answer; a 4xx, or a reason Bybit names, still ends the read.
+// These three used a bare 503 until TEAL-1463. A server error refuses nothing, so a 5xx without a reason and Bybit's own
+// 10000 and 10016 are now read again like no answer; a 4xx, or a refusal Bybit names, still ends the read.
 const REFUSED_ACCOUNT_INFO: [(u16, &str); 2] = [
     (400, "Bad Request"),
-    (503, r#"{"retCode":10016,"retMsg":"Server error"}"#),
+    (
+        503,
+        r#"{"retCode":10005,"retMsg":"Permission denied, please check your API key permissions."}"#,
+    ),
 ];
 
 #[test]

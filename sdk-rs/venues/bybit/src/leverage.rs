@@ -2,13 +2,22 @@
 //! with no position, unlike the settle-coin lists the account snapshot reads:
 //! a flat row has `size` 0 and `side` "", and `leverage` "" under portfolio margin.
 use crate::wire::PositionRow;
-use crate::{BybitLinear, Category, Pending, Rest, Then, sign::Query, signing_rejection};
+use crate::{
+    AccountRead, BybitLinear, Category, Pending, Rest, Then, sign::Query, signing_rejection,
+};
 use safe_cex_engine::model::{MarginType, PositionMode};
 use safe_cex_engine::request_context::Context;
-use safe_cex_engine::{Cx, ErrorKind, Outcome, Response, VenueError};
+use safe_cex_engine::{Cx, ErrorKind, Outcome, Response, TimerId, VenueError};
 use serde::{Deserialize, Serialize};
 
 const UNREAD: &str = "Bybit could not read this account yet. Try again in a moment.";
+/// The longest an answer waits for the account's margin mode before it is refused.
+const HOLD_MS: f64 = 5_000.0;
+
+/// The refusal of a leverage read whose account's margin mode is unknown.
+pub(crate) fn unread() -> VenueError {
+    VenueError::new(UNREAD).kind(ErrorKind::Network)
+}
 
 pub struct Read {
     context: Context,
@@ -37,6 +46,13 @@ struct Rails {
     buy: f64,
     sell: f64,
     hedged: bool,
+}
+
+/// An answer that came before the account's margin mode, which it must name.
+pub(crate) struct Held {
+    read: Read,
+    rails: Rails,
+    timer: TimerId,
 }
 
 #[derive(Serialize)]
@@ -133,8 +149,8 @@ impl BybitLinear {
             let _ = cx.fail_context(&context, refused(message, kind));
             return;
         }
-        if self.startup.account_unread {
-            let _ = cx.fail_context(&context, refused(UNREAD.into(), ErrorKind::Network));
+        if self.startup.account_read == AccountRead::Unread {
+            let _ = cx.fail_context(&context, unread().outcome(Outcome::NotSent));
             return;
         }
         if self.variant.is_spot() || self.category == Category::Option {
@@ -160,7 +176,7 @@ impl BybitLinear {
     }
 
     pub(crate) fn leverage_response(
-        &self,
+        &mut self,
         cx: &mut Cx<'_, Pending>,
         read: Read,
         response: Result<Response<'_>, VenueError>,
@@ -176,11 +192,56 @@ impl BybitLinear {
                 return;
             }
         };
-        if self.startup.account_unread {
-            let error = VenueError::new(UNREAD).kind(ErrorKind::Network);
-            let _ = cx.fail_context(&read.context, error);
-            return;
+        match self.startup.account_read {
+            AccountRead::Settled => self.answer_leverage(cx, &read, rails),
+            AccountRead::Reading => {
+                let timer = cx.set_timer(HOLD_MS);
+                self.startup.held_leverage.push(Held { read, rails, timer });
+            }
+            AccountRead::Unread => {
+                let _ = cx.fail_context(&read.context, unread());
+            }
         }
+    }
+
+    /// The account read ended: `Ok` answers every held read, with the mode known by now.
+    pub(crate) fn release_leverage(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: Result<(), VenueError>,
+    ) {
+        let category = self.category;
+        for other in self.categories() {
+            self.select_category(other);
+            for held in std::mem::take(&mut self.startup.held_leverage) {
+                cx.clear_timer(held.timer);
+                match &read {
+                    Ok(()) => self.answer_leverage(cx, &held.read, held.rails),
+                    Err(error) => {
+                        let _ = cx.fail_context(&held.read.context, error.clone());
+                    }
+                }
+            }
+        }
+        self.select_category(category);
+    }
+
+    /// A slow account read must not keep the trader waiting: the held read is refused.
+    pub(crate) fn expire_held_leverage(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        timer: TimerId,
+    ) -> bool {
+        let held = &mut self.startup.held_leverage;
+        let Some(at) = held.iter().position(|held| held.timer == timer) else {
+            return false;
+        };
+        let held = held.remove(at);
+        let _ = cx.fail_context(&held.read.context, unread());
+        true
+    }
+
+    fn answer_leverage(&self, cx: &mut Cx<'_, Pending>, read: &Read, rails: Rails) {
         let margin_type = self.margin_type();
         // A leverage write since this read was sent owns the setting; report it.
         let (buy, sell) = if self.account.settings_version == read.settings_version {
