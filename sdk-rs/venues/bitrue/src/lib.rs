@@ -390,6 +390,7 @@ impl Bitrue {
                     self.issue_public(cx, pending)
                 }
             }
+            Job::Account(account::Request::Clock { .. }) => self.issue_public(cx, pending),
             Job::Account(account::Request::Orders { primary: true, .. }) => {
                 let selected = SelectedRead::select(
                     &self.slots(),

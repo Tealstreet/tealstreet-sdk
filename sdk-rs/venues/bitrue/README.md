@@ -50,7 +50,9 @@ trades (`GET /fapi/v2/myTrades`), and gets the order's average, or no price, if 
   Bitrue has served quantities in contracts and in coins; price and quote amount prove which.
 - A page of 1,000 may be cut off at either end, so the time before and after it is read too, up to
   10 pages. A list still cut off then never counts.
-- What an order filled before the session is old. Its trades' times say which part that is.
+- What an order filled before the session is old. Its trades' times say which part that is, and they are
+  Bitrue's, so the start is put on Bitrue's clock first (`GET /fapi/v1/time`, unsigned, once at login).
+  Trades wait for that read; after five failures, about 30 s, this computer's clock has to do.
 
 **How an order ended.** One that leaves the open orders without an event is looked up after 2 s
 (`GET /fapi/v2/order`).
@@ -60,6 +62,9 @@ trades (`GET /fapi/v2/myTrades`), and gets the order's average, or no price, if 
   settled by the trades of the order it became, if exactly one unknown order fits its side and size.
 - After a reconnect the trades of markets with an order or a position are searched for orders that
   were never seen.
+- Without a stream, for good or for more than 30 s, a market's trades are searched whenever an account
+  read shows its position changed, from the read before. A position opened and closed again between two
+  reads, 2 s apart, is not noticed.
 - Five answers that settle nothing (about 30 s), or 15 minutes of failures, report the order once as
   not known, as `order.partially_filled`, which hosts show.
 

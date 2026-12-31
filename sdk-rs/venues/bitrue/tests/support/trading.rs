@@ -49,6 +49,14 @@ impl Harness {
         h.collect();
         let request = h.take(Method::Get, "/fapi/v1/contracts");
         h.reply(request, CONTRACT);
+        let clock = |r: &HttpRequest| r.url.ends_with("/fapi/v1/time");
+        if let Some(index) = h.requests.iter().position(clock) {
+            let request = h.requests.remove(index);
+            h.reply(
+                request,
+                r#"{"serverTime":100,"timezone":"China Standard Time"}"#,
+            );
+        }
         h.e.store_mut().update_setting("E-BTC-USDT", |setting| {
             *setting = MarketSetting {
                 leverage: 20.0,
@@ -69,12 +77,11 @@ impl Harness {
     /// instant: venue completions deferred out of a delivery run one tick later.
     pub fn collect(&mut self) {
         loop {
-            let armed = self.timers.len();
+            let armed: Vec<_> = self.timers.iter().map(|(timer, _)| *timer).collect();
             self.collect_once();
             let now = self.now;
-            let due: Vec<_> = self.timers[armed..]
-                .iter()
-                .filter(|(_, at)| *at <= now)
+            let due: Vec<_> = (self.timers.iter())
+                .filter(|(timer, at)| *at <= now && !armed.contains(timer))
                 .map(|(timer, _)| *timer)
                 .collect();
             if due.is_empty() {
@@ -109,6 +116,7 @@ impl Harness {
                 }
                 Action::Notice(n) => self.notices.push(n),
                 Action::SetTimer { timer, at_ms } => self.timers.push((timer, at_ms)),
+                Action::ClearTimer { timer } => self.timers.retain(|(armed, _)| *armed != timer),
                 Action::WsConnect { socket, url, .. } => self.sockets.push((socket, url)),
                 _ => {}
             }

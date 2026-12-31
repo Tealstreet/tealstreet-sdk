@@ -104,6 +104,9 @@ http('GET', '/fapi/v2/leverageBracket?contractName=E-ETH-USDT', ok({
     { bracket: 2, initialLeverage: 50, qtyCap: 250000, qtyFloor: 50000, maintMarginRatio: 0.005, cum: 50 },
   ],
 }));
+// Rust alone reads Bitrue's clock, to tell fills of this session from older ones (TEAL-1447).
+records.push({ t: 0, type: 'http', impl: 'rust', method: 'GET', status: 200, url: `${REST}/fapi/v1/time`,
+  body: JSON.stringify({ serverTime: 1700000000000, timezone: 'China Standard Time' }) });
 // Rust alone searches a held market's trades for orders it never saw, once the stream is open (TEAL-1447).
 records.push({ t: 0, type: 'http', impl: 'rust', method: 'GET', status: 200, body: JSON.stringify(ok([])),
   url: `${REST}/fapi/v2/myTrades?contractName=E-BTC-USDT&limit=1000&startTime=1700000000000` });
