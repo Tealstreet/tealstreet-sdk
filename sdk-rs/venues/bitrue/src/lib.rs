@@ -4,6 +4,7 @@ mod account;
 mod codes;
 mod history;
 mod reads;
+mod settle;
 pub mod sign;
 mod sockets;
 mod trading;
