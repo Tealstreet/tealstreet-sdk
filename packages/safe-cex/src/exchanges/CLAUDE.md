@@ -1629,8 +1629,12 @@ provisional positions), so a running total counts every partial again. Bybit
 (linear, inverse, spot), Bitrue and BloFin report running totals and convert
 through `utils/incrementalFills`. Bybit prices each execution from its traded
 value (`qty / value` on inverse, where value is coin); BloFin derives cumulative
-value from `filledSize × averagePrice`. A replayed frame emits nothing, and a
-worker restart reports an already-part-filled order's total once.
+value from `filledSize × averagePrice`. A replayed frame emits nothing.
+
+**The first sight of an order sets where its fills start (TEAL-1440).** What it had already filled may be older
+than the session, so Bitrue, BloFin and Bitunix announce none of it unless something proves the order new: it was
+seen unfilled, this client placed it, or its creation time is inside the session. Where the frame states its own last
+quantity (Bitrue `l`), that much is new.
 
 **A price worked out from running totals goes through one rounding rule (TEAL-1438):**
 `derived_price` in `sdk-rs/engine/src/execution.rs`, and `derivedPrice` in `utils/incrementalFills` for the

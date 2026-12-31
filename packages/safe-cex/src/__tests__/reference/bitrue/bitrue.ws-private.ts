@@ -213,6 +213,12 @@ export class BitruePrivateWebsocket extends BaseWebSocket<BitrueExchange> {
           ? start + (rawFilled - counted) * Number(update.L)
           : undefined;
     if (`${update.x || ''}`.toUpperCase() === 'TRADE') {
+      const last = Number(update.l);
+      if (!watermark && !existing) {
+        // First seen here, so what it had filled may be older than the session: only this execution is new.
+        const seen = last > 0 && last <= rawFilled ? cleanFloat(rawFilled - last) : rawFilled;
+        this.incrementalFills(id, seen, seen === rawFilled ? stated : undefined);
+      }
       // A REST snapshot may already include fills that a delayed stream repeats.
       this.incrementalFills(id, counted, start);
       const execution = this.incrementalFills(id, rawFilled, cumulativeValue);

@@ -954,6 +954,48 @@ fn an_order_whose_start_is_unknown_announces_only_what_its_row_proves() {
     assert_eq!(h.fills(), [(120.0, 10.0)]);
 }
 
+#[test]
+fn a_first_sighting_announces_nothing_that_may_be_older_than_the_session() {
+    let read = |id: &str| {
+        format!(
+            r#"{{"code":"0","data":[{{"orderId":{id},"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":200,"origQty":100,"executedQty":30,"avgPrice":110}}]}}"#
+        )
+    };
+    let id = "2334151155877155281";
+    // The stream shows it before the first order read, or a later read does.
+    for early in [true, false] {
+        for fields in ["", r#","l":"0","L":"120""#, r#","l":"9","L":"120""#] {
+            let mut h = Harness::new();
+            h.reply("/account", EMPTY);
+            if !early {
+                h.reply("/openOrders", r#"{"code":"0","data":[]}"#);
+                // Another order's trade has the list read again.
+                h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":5,"S":"BUY","o":"LIMIT","x":"TRADE","X":"FILLED","q":"10","z":"1","l":"1","L":"90"}}"#);
+                assert_eq!(h.fills(), [(90.0, 10.0)]);
+                h.reply("/openOrders", &read(id));
+                assert_eq!(h.e.store().order(id).unwrap().filled, 30.0);
+            }
+            let row = averaged("TRADE", 3, "110")
+                .replace(r#""ap":"110""#, &format!(r#""ap":"110"{fields}"#));
+            h.ws(&row);
+            h.ws(&row);
+            assert!(h.fills().is_empty(), "early={early} {fields}");
+            if early {
+                h.reply("/openOrders", &read(id));
+                h.ws(&row);
+                assert!(h.fills().is_empty(), "early={early} {fields}");
+            }
+            // It is the starting point: 4 * 115 - 3 * 110.
+            h.ws(&averaged("TRADE", 4, "115"));
+            assert_eq!(h.fills(), [(130.0, 10.0)], "early={early} {fields}");
+        }
+    }
+    // A usable last quantity without its price: only that much, at the average.
+    let mut h = Harness::new();
+    h.ws(&averaged("TRADE", 3, "110").replace(r#""ap""#, r#""l":"1","ap""#));
+    assert_eq!(h.fills(), [(110.0, 10.0)]);
+}
+
 /// Three of ten filled before this session, listed without an average.
 fn part_filled_without_an_average() -> Harness {
     let mut h = Harness::new();

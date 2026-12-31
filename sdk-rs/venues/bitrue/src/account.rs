@@ -6,8 +6,8 @@ use safe_cex_engine::Level;
 use safe_cex_engine::backoff::Backoff;
 use safe_cex_engine::coverage::SnapshotBuilder;
 use safe_cex_engine::execution::{
-    Cursor, ExecutionRounding, IntervalDelivery, IntervalHistory, ObservedProgress, PricedInterval,
-    QuantityInterval, Rejection, scaled_quantity,
+    Cursor, ExecutionRounding, IntervalDelivery, IntervalHistory, PricedInterval, QuantityInterval,
+    Rejection, scaled_quantity,
 };
 use safe_cex_engine::fence::StaleGuard;
 use safe_cex_engine::json::ArrayAt;
@@ -534,6 +534,11 @@ impl Account {
             }
         };
         Ok(history.prepare(proof)?.commit())
+    }
+    /// This client placed the order, so nothing in it filled before the session.
+    pub(crate) fn placed(&mut self, id: &str) {
+        self.progress(id, 0.0, 0.0, 0.0);
+        self.execution_fills.entry(id.to_owned()).or_insert(0.0);
     }
     fn progress(&mut self, id: &str, filled: f64, amount: f64, time: f64) {
         if !self.progress.contains_key(id) {
@@ -1190,22 +1195,29 @@ impl Bitrue {
                 .entry(id.clone())
                 .or_insert(0.0);
         }
+        let trade = row.x == "TRADE";
+        // Retain presence separately: a rejected last quantity is not missing evidence.
+        let last_quantity = row
+            .l
+            .map(|quantity| scaled_quantity(quantity.0, scale, EXECUTION_ROUNDING));
         // What was already announced, where this order's start is proven. REST progress
         // describes order state, so quantity it showed first is still to be announced.
         let announced = self.account.execution_fills.get(&id).copied();
-        let start = match announced {
-            Some(announced) => announced,
-            // Its start is unknown: only what this row itself proves can be new.
-            None => {
-                let Ok(observed) = ObservedProgress::new(previous, Some(filled)) else {
-                    return;
-                };
-                let Ok(start) = observed.delivery_start(0.0) else {
-                    return;
-                };
-                start
-            }
-        };
+        let start = announced.unwrap_or_else(|| {
+            // Its start is unknown, and what it had filled may be older than the session:
+            // new is what this execution itself states, and any growth since it was first seen.
+            let seen = if previous > 0.0 {
+                previous.min(filled)
+            } else {
+                filled
+            };
+            last_quantity
+                .and_then(Result::ok)
+                .filter(|last| trade && *last > 0.0 && *last <= filled)
+                .map_or(seen, |last| {
+                    seen.min(EXECUTION_ROUNDING.subtract(filled, last))
+                })
+        });
         // The value at the delivered endpoint, else the order's own at the same quantity.
         let known = |quotes: &HashMap<String, (f64, f64)>| {
             quotes
@@ -1217,10 +1229,6 @@ impl Bitrue {
             known(&self.account.execution_quotes).or_else(|| known(&self.account.quotes));
         let basis = Cursor::seed(start, prior_quote).ok();
         let suffix = QuantityInterval::new(start, filled).ok();
-        // Retain presence separately: a rejected last quantity is not missing evidence.
-        let last_quantity = row
-            .l
-            .map(|quantity| scaled_quantity(quantity.0, scale, EXECUTION_ROUNDING));
         let covers_suffix = match last_quantity {
             Some(Ok(last)) => {
                 last > 0.0
@@ -1242,9 +1250,8 @@ impl Bitrue {
                 .value()
                 .is_none_or(|value| self.account.believes(&id, filled, value))
         });
-        let trade = row.x == "TRADE";
         // Growth a terminal row shows first may have no trade row of its own to follow.
-        let announces = trade || announced.is_some() && terminal(status);
+        let announces = trade || terminal(status);
         let mut delivery_known = false;
         if announces {
             // This execution at its own price, then whatever filled before it unannounced.
@@ -1265,25 +1272,21 @@ impl Bitrue {
                 ),
                 None => (filled, quote.and_then(Cursor::value)),
             };
-            let rest = (announced.is_some() || priced.is_none())
-                .then(|| QuantityInterval::new(start, end).ok())
-                .flatten()
-                .and_then(|interval| {
-                    let to = total.and_then(|total| Cursor::seed(end, Some(total)).ok());
-                    let exact = basis
-                        .zip(to)
-                        .and_then(|(from, to)| {
-                            PricedInterval::quotes(from, to, EXECUTION_ROUNDING).ok()
-                        })
-                        .and_then(|proof| self.account.execution(&id, proof).ok());
-                    // It filled, whatever its price: at the order's average, or without one.
-                    exact.or_else(|| {
-                        let average = quote.map(|_| row.ap.0);
-                        let proof =
-                            PricedInterval::announced(interval, average, EXECUTION_ROUNDING);
-                        self.account.execution(&id, proof).ok()
+            let rest = QuantityInterval::new(start, end).ok().and_then(|interval| {
+                let to = total.and_then(|total| Cursor::seed(end, Some(total)).ok());
+                let exact = basis
+                    .zip(to)
+                    .and_then(|(from, to)| {
+                        PricedInterval::quotes(from, to, EXECUTION_ROUNDING).ok()
                     })
-                });
+                    .and_then(|proof| self.account.execution(&id, proof).ok());
+                // It filled, whatever its price: at the order's average, or without one.
+                exact.or_else(|| {
+                    let average = quote.map(|_| row.ap.0);
+                    let proof = PricedInterval::announced(interval, average, EXECUTION_ROUNDING);
+                    self.account.execution(&id, proof).ok()
+                })
+            });
             delivery_known = priced.is_some() || rest.is_some();
             for delivery in [rest, priced].into_iter().flatten().flatten() {
                 cx.fill(Fill {
@@ -1320,6 +1323,11 @@ impl Bitrue {
             self.account
                 .execution_fills
                 .insert(id.clone(), filled.max(start));
+        } else if trade && announced.is_none() {
+            // Nothing in it is provably new, so it is where the next one starts.
+            self.account
+                .execution_fills
+                .insert(id.clone(), filled.max(previous));
         }
         if filled >= previous
             && let Some(value) = quote.and_then(Cursor::value)
