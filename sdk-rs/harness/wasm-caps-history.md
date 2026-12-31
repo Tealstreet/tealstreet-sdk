@@ -7,6 +7,19 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-31 — #4977 raises Bitrue and Kraken after another merge of master
+
+With master `1b64b665` merged in, CI measured `5aa5e186` at the sizes below. That master measures
+[2789054 B and 3101112 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52940459020); Bitrue's managed connections (#4992) and
+coin-sized orders (#4982) are the larger part of what both gained since #4986 set their caps. A cancel beside other commands
+(TEAL-1426) adds 73690 B and 98410 B to that. The sizes were 51864 B and 6690 B over. The caps are rule 17 on them: plus the
+131072 B reserve, rounded up to a KiB. Combined measured 24958347 B in the same run, under its cap, and stays, as do the other families.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitrue | [2862744](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52941429504/job/163908752117) | 2810880 | 2994176 |
+| kraken | [3199522](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52941429504/job/163908752247) | 3192832 | 3331072 |
+
 ## 2026-12-31 — #4977 raises combined and ApeX after a merge of master
 
 The rows of #4977 below were measured on master `2c5ffbc7`. With `c223ff7f` merged in, CI measured `20c0c9b0` at the sizes below.
