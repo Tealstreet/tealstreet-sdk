@@ -17,6 +17,7 @@ import type {
 
 import type {
   AccountInfo,
+  BatchOrderResult,
   CancelFilter,
   ClosePositionOpts,
   ClosePositionResult,
@@ -308,6 +309,20 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     host.onWrite?.({ method, account, summary, ok, ...extra });
   };
 
+  /** What the observer is told of orders sent one by one, when a part of them failed. */
+  const partFailure = (
+    results: readonly BatchOrderResult[],
+    failure: { readonly error: unknown } | undefined,
+  ): Partial<HostWriteEvent> =>
+    failure
+      ? {
+          error: messageOf(failure.error),
+          failure: failure.error,
+          results,
+          ...(results.some((row) => row.parts.some((part) => part.outcome === 'unknown')) && { outcome: 'unknown' }),
+        }
+      : {};
+
   const summarizeBalance = (accounts: readonly string[] | undefined): CombinedBalance => {
     // `accounts ?? streaming` and not `accounts?.length ? … : streaming` — an
     // explicitly empty list means "no accounts", not "all of them". The three
@@ -516,7 +531,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
             parts.every((part) => part.outcome === 'accepted'),
             {
               orderIds: result.orderIds,
-              ...(failure ? { error: messageOf(failure.error) } : {}),
+              ...partFailure(result.results, failure),
             },
           );
           return {
@@ -550,7 +565,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
             parts.every((part) => part.outcome === 'accepted'),
             {
               orderIds: result.orderIds,
-              ...(failure ? { error: messageOf(failure.error) } : {}),
+              ...partFailure(result.results, failure),
             },
           );
           return {
@@ -567,7 +582,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         const sizing = admitted?.sizing?.[0];
         return { orderIds, ...(sizing ? { sizing } : {}), ...(cuts[0] ? { cut: cuts[0] } : {}) };
       } catch (error) {
-        observe('placeOrder', account, summary, false, { error: messageOf(error) });
+        observe('placeOrder', account, summary, false, { error: messageOf(error), failure: error });
         throw error;
       }
     },
@@ -595,7 +610,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
             result.results.every((row) => row.parts.every((part) => part.outcome === 'accepted')),
             {
               orderIds: result.orderIds,
-              ...(failure ? { error: messageOf(failure.error) } : {}),
+              ...partFailure(result.results, failure),
             },
           );
           return cuts.length > 0 ? { ...result, cuts } : result;
@@ -626,7 +641,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
             result.results.every((row) => row.parts.every((part) => part.outcome === 'accepted')),
             {
               orderIds: result.orderIds,
-              ...(failure ? { error: messageOf(failure.error) } : {}),
+              ...partFailure(result.results, failure),
             },
           );
           return cuts.length > 0 ? { ...result, cuts } : result;
@@ -644,6 +659,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         const partial = ScriptBatchOrderError.from(error);
         observe('placeOrders', account, summary, false, {
           error: messageOf(error),
+          failure: error,
           ...(partial && {
             partialOrderIds: partial.partialOrderIds,
             ...(partial.outcome !== undefined && { outcome: partial.outcome }),

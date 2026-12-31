@@ -621,6 +621,30 @@ describe('acknowledged program dispatch', () => {
     expect(result.orderIds).toEqual(['known-child', 'venue-1']);
   });
 
+  it('tells the observer what the write threw, each order’s result, and an unconfirmed part behind a refused one', async () => {
+    const refused = Object.assign(new Error('Too small'), { outcome: 'notSent' });
+    const lost = Object.assign(new Error('Timed out'), { outcome: 'unknown' });
+    for (const [errors, outcome] of [
+      [[refused, lost], 'unknown'],
+      [[refused, refused], undefined],
+    ] as const) {
+      const f = fixture({ reduceOnlyMarket: () => true, admit: (orders) => orders.map((order) => allowed(order)) });
+      const onWrite = vi.fn();
+      for (const error of errors) f.exchange.placeOrders.mockRejectedValueOnce(error);
+      const result = await createCoreAdapter({ ...f.host, onWrite }).placeOrders([limit(), limit(3), limit(4)], 'main');
+      expect(onWrite).toHaveBeenCalledOnce();
+      const event = onWrite.mock.calls[0][0];
+      expect(event).toMatchObject({ ok: false, error: 'Too small', orderIds: ['venue-1'], results: result.results });
+      expect(event.failure).toBe(refused);
+      expect(event.outcome).toBe(outcome);
+      expect(event.results.map((row: { parts: OrderPartResult[] }) => row.parts[0].outcome)).toEqual([
+        'notSent',
+        outcome ?? 'notSent',
+        'accepted',
+      ]);
+    }
+  });
+
   it('owner replacement withholds openings without discarding an earlier close receipt', async () => {
     const ack = deferred();
     const f = fixture(policy((orders) => orders.map((order) => allowed(order, () => ack.promise))));

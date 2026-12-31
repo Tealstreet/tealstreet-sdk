@@ -104,6 +104,10 @@ export interface HostWriteEvent {
   readonly ok: boolean;
   readonly orderIds?: readonly string[];
   readonly error?: string;
+  /** What this write threw, beside its text in `error`: what became of each order can be on it (`elements`). */
+  readonly failure?: unknown;
+  /** Every order's own result, where the orders were sent one by one. Then `outcome` is `unknown` if any part's is. */
+  readonly results?: readonly BatchOrderResult[];
   /** SDK-reported IDs on a failed batch; an `unknown` outcome remains uncertain. */
   readonly partialOrderIds?: readonly string[];
   readonly outcome?: CommandOutcome;
