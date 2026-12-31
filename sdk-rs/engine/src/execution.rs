@@ -167,7 +167,9 @@ impl Cursor {
         let value = finite(average.unwrap_or(0.0) * quantity)?;
         let growth = arithmetic.subtract(quantity, self.quantity)?.max(0.0);
         let amount = last.unwrap_or(growth);
-        let observation = (quantity > self.quantity)
+        // A report at the same quantity can state the value an earlier one left out.
+        let repairs = quantity == self.quantity && self.value.is_none() && value > 0.0;
+        let observation = (quantity > self.quantity || repairs)
             .then(|| Self::seed(quantity, average.filter(|n| *n > 0.0).map(|_| value)))
             .transpose()?;
         if amount == 0.0 {
@@ -193,11 +195,12 @@ impl Cursor {
             && next.value.is_none()
             && direct.is_some()
             && matches!(arithmetic, Arithmetic::Binary)
-            && amount == growth
+            && growth > 0.0
+            && (amount - growth).abs() <= f64::EPSILON * (self.quantity + quantity)
         {
-            // A priced last event proves the whole new interval only when it
-            // exactly covers growth. Overflow/unavailable prefix must not turn
-            // a valid direct execution into a rejected execution.
+            // A priced last event proves the whole new interval only when it covers
+            // growth: 0.3 - 0.2 is 0.1, but not in binary. Overflow/unavailable prefix
+            // must not turn a valid direct execution into a rejected execution.
             if let Ok(inferred) = self.direct_suffix(quantity, price) {
                 next = inferred;
             }
@@ -873,7 +876,7 @@ mod tests {
         for (cursor, quantity, last) in [
             (Cursor::default(), 10.0, 1.0),
             (Cursor::seed(1.0, None).unwrap(), 2.0, 1.0),
-            (Cursor::seed(0.2, Some(20.0)).unwrap(), 0.3, 0.1),
+            (Cursor::seed(0.2, Some(20.0)).unwrap(), 0.3, 0.09),
         ] {
             let result = cursor
                 .prepare_observed_average(
@@ -887,6 +890,20 @@ mod tests {
             assert_eq!(result.observation().unwrap().value(), None);
             assert_eq!(result.delivery().unwrap().next().value(), None);
         }
+        // 0.3 - 0.2 is the reported 0.1 apart from binary noise, so 20 + 0.1 * 100 is known.
+        let covered = Cursor::seed(0.2, Some(20.0))
+            .unwrap()
+            .prepare_observed_average(0.3, Some(0.1), None, Some(100.0), Arithmetic::Binary)
+            .unwrap()
+            .delivery()
+            .unwrap()
+            .next();
+        let after = covered
+            .prepare_observed_average(0.4, None, Some(101.0), None, Arithmetic::Binary)
+            .unwrap()
+            .delivery()
+            .unwrap();
+        assert_eq!(after.price(), 104.0);
         let quiet = Cursor::default()
             .prepare_observed_average(1.0, Some(0.0), None, Some(100.0), Arithmetic::Binary)
             .unwrap();
@@ -1360,6 +1377,20 @@ mod tests {
                 .unwrap();
             assert_eq!(next.price(), 112.0);
         }
+        // The value can also arrive in a report that fills nothing: (11 * 101 - 10 * 100) / 1.
+        let repaired = Cursor::seed(10.0, None)
+            .unwrap()
+            .prepare_observed_average(10.0, None, Some(100.0), None, Arithmetic::Binary)
+            .unwrap();
+        assert!(repaired.delivery().is_none());
+        let exact = repaired
+            .observation()
+            .unwrap()
+            .prepare_observed_average(11.0, None, Some(101.0), None, Arithmetic::Binary)
+            .unwrap()
+            .delivery()
+            .unwrap();
+        assert_eq!(exact.price(), 111.0);
         // The first report after a restart names only the last part of what it totals.
         let restarted = Cursor::default()
             .prepare_observed_average(11.0, Some(1.0), Some(100.0), None, Arithmetic::Binary)

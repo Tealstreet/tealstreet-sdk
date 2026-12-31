@@ -1708,7 +1708,9 @@ impl BitunixFutures {
                 continue;
             }
             let previous = self.account.filled.entry(id).or_insert(baseline);
-            if baseline.0 > previous.0 {
+            let states_value =
+                baseline.0 == previous.0 && previous.1.is_none() && baseline.1.is_some();
+            if baseline.0 > previous.0 || states_value {
                 *previous = baseline;
             }
         }
@@ -2499,6 +2501,17 @@ impl BitunixFutures {
                     if !tpsl {
                         let previous = self.account.filled.get(raw).copied().unwrap_or((0.0, None));
                         let cumulative = cumulative.unwrap_or(previous.0);
+                        if cumulative > 0.0
+                            && cumulative == previous.0
+                            && previous.1.is_none()
+                            && o.average_price.0 > 0.0
+                        {
+                            // Nothing new filled, but the value the order list left out is known now.
+                            self.account.filled.insert(
+                                raw.to_owned(),
+                                (cumulative, Some(cumulative * o.average_price.0)),
+                            );
+                        }
                         if cumulative > previous.0 {
                             let side = if o.side.eq_ignore_ascii_case("BUY") {
                                 Some(OrderSide::Buy)

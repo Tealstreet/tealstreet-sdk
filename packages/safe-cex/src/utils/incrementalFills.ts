@@ -48,8 +48,9 @@ const subtractDecimals = (a: number, b: number): number => {
  * Turns a venue's CUMULATIVE per-order fill (filled so far, and optionally the
  * traded value so far) into what THIS frame executed. A replayed or older frame
  * yields nothing. `value` is set only when both ends of this execution's traded
- * value are known; without it, price the fill at the order's average. Starts empty, so after a restart the first frame of an order
- * that was already partly filled reports everything filled so far, once.
+ * value are known; without it, price the fill at the order's average. Starts
+ * empty, so after a restart the first frame of an order that was already partly
+ * filled reports everything filled so far, once.
  */
 export const createIncrementalFills = (maxOrders = 500) => {
   const seen = new Map<string, { qty: number; value?: number }>();
@@ -57,11 +58,13 @@ export const createIncrementalFills = (maxOrders = 500) => {
   return (orderId: string, cumulativeQty: number, cumulativeValue?: number): IncrementalFill => {
     const previous = seen.get(orderId) ?? { qty: 0, value: 0 };
     const qty = subtractDecimals(cumulativeQty, previous.qty);
+    // Nothing fills for free: a zero value is a missing one, and leaves the next report without a start to subtract.
+    const total = cumulativeValue !== undefined && cumulativeValue > 0 ? cumulativeValue : undefined;
+    // A report that fills nothing can still state the value an earlier one left out.
+    if (qty === 0 && previous.value === undefined && total !== undefined) previous.value = total;
     if (!(qty > 0)) return { qty: 0 };
 
     seen.delete(orderId);
-    // Nothing fills for free: a zero value is a missing one, and leaves the next report without a start to subtract.
-    const total = cumulativeValue !== undefined && cumulativeValue > 0 ? cumulativeValue : undefined;
     seen.set(orderId, { qty: cumulativeQty, value: total });
     for (const id of seen.keys()) {
       if (seen.size <= maxOrders) break;

@@ -193,9 +193,10 @@ fn blind_gap_does_not_extrapolate_direct_last_over_missing_history() {
             &mut engine,
             socket,
             2,
-            r#""totalExecutedQuantity":11,"averageExecutedPrice":100"#
+            r#""totalExecutedQuantity":11,"averageExecutedPrice":101"#
         ),
-        [(100.0, 1.0)]
+        [(101.0, 1.0)],
+        "not 111, which would price all ten earlier units at the last one's 100"
     );
 }
 
@@ -225,9 +226,10 @@ fn duplicate_higher_endpoint_observes_but_cannot_infer_undelivered_quote() {
             &mut engine,
             socket,
             3,
-            r#""totalExecutedQuantity":3,"averageExecutedPrice":100,"tradeId":8"#
+            r#""totalExecutedQuantity":3,"averageExecutedPrice":110,"tradeId":8"#
         ),
-        [(100.0, 1.0)]
+        [(110.0, 1.0)],
+        "not 130: a repeated trade does not price the second unit"
     );
 }
 
@@ -248,9 +250,10 @@ fn quiet_missing_quote_cannot_infer_undelivered_interval() {
             &mut engine,
             socket,
             2,
-            r#""totalExecutedQuantity":2,"averageExecutedPrice":100"#
+            r#""totalExecutedQuantity":2,"averageExecutedPrice":110"#
         ),
-        [(100.0, 1.0)]
+        [(110.0, 1.0)],
+        "one unit only, and not 120: the quiet report's price says nothing about the first unit"
     );
 }
 
@@ -384,7 +387,7 @@ fn direct_price_keeps_forward_unused_regressing_average() {
 }
 
 #[test]
-fn exact_binary_growth_does_not_use_epsilon_to_infer_quote() {
+fn a_last_quantity_equal_to_growth_but_for_binary_noise_prices_it() {
     let (mut engine, socket) = fresh();
     assert_eq!(
         report(
@@ -410,14 +413,15 @@ fn exact_binary_growth_does_not_use_epsilon_to_infer_quote() {
             &mut engine,
             socket,
             3,
-            r#""totalExecutedQuantity":0.4,"averageExecutedPrice":100"#
+            r#""totalExecutedQuantity":0.4,"averageExecutedPrice":101"#
         ),
-        [(100.0, amount)]
+        [(104.0, amount)],
+        "(0.4 * 101 - 0.2 * 100 - 0.1 * 100) / 0.1"
     );
 }
 
 #[test]
-fn equal_endpoint_average_cannot_repair_an_unobserved_quote() {
+fn an_average_at_the_same_quantity_supplies_the_missing_quote() {
     let (mut engine, socket) = fresh();
     assert_eq!(
         report(
@@ -442,9 +446,10 @@ fn equal_endpoint_average_cannot_repair_an_unobserved_quote() {
             &mut engine,
             socket,
             3,
-            r#""totalExecutedQuantity":11,"averageExecutedPrice":100"#
+            r#""totalExecutedQuantity":11,"averageExecutedPrice":101"#
         ),
-        [(100.0, 1.0)]
+        [(111.0, 1.0)],
+        "11 * 101 - 10 * 100, both stated by the venue"
     );
 }
 

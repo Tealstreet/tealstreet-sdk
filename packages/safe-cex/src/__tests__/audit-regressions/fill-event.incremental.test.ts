@@ -86,6 +86,13 @@ describe('createIncrementalFills', () => {
     }
   });
 
+  it('takes a missing value from a later report of the same amount', () => {
+    const executed = createIncrementalFills();
+    executed('o', 10);
+    expect(executed('o', 10, 1000)).toEqual({ qty: 0 });
+    expect(executed('o', 11, 1111)).toMatchObject({ qty: 1, value: 111 });
+  });
+
   it('forgets the oldest orders past its bound', () => {
     const executed = createIncrementalFills(2);
     executed('a', 1);

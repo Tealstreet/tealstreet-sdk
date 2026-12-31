@@ -214,6 +214,42 @@ fn a_part_filled_order_read_without_an_average_never_misprices_the_next_fill() {
 }
 
 #[test]
+fn a_value_stated_after_the_order_list_makes_the_next_fill_exact() {
+    // From a stream update that fills nothing, or from a later read that has the average.
+    for stream in [true, false] {
+        let (mut e, s) = startup();
+        e.take_frame(0.0);
+        let update = |deal: u32, average: u32| {
+            format!(
+                r#"{{"ch":"order","data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","side":"SELL","dealAmount":"{deal}","averagePrice":"{average}"}}}}"#
+            )
+        };
+        if stream {
+            event(&mut e, s, &update(1, 120));
+        } else {
+            event(
+                &mut e,
+                s,
+                r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one"}}"#,
+            );
+            reconcile_order_snapshot(
+                &mut e,
+                1100.0,
+                r#"{"code":0,"data":{"orderList":[{"symbol":"BTCUSDT","orderId":"one","side":"SELL","orderType":"LIMIT","qty":"3","price":"100","tradeQty":"1","avgPrice":"120"}]}}"#,
+            );
+        }
+        assert!(observed_fills(&mut e).is_empty());
+        event(&mut e, s, &update(2, 150));
+        assert_eq!(
+            observed_fills(&mut e),
+            // 2 * 150 - 1 * 120
+            [(OrderSide::Sell as u32, 180.0, 1.0)],
+            "stream {stream}"
+        );
+    }
+}
+
+#[test]
 fn partial_metadata_recovery_keeps_the_highest_deferred_execution_pending() {
     let (mut e, s) = startup();
     e.take_frame(0.0);
@@ -1027,7 +1063,7 @@ fn incremental_fills_use_rest_baseline_and_dedupe_repeated_updates() {
             assert_eq!(
                 f64::from_le_bytes(payload[16..24].try_into().unwrap()),
                 150.0,
-                "REST lists no average for the first contract, so the order's own prices the second"
+                "the open-order list states no average, and the order's price is only its limit"
             );
             assert_eq!(f64::from_le_bytes(payload[24..32].try_into().unwrap()), 1.0);
             found += 1;
