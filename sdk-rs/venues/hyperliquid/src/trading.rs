@@ -675,10 +675,7 @@ impl Hyperliquid {
                 }
                 if !self.spot {
                     small_stop::mark_whole(cx.store, &mut orders);
-                    let minimum = |market: &Market, kind| {
-                        safe_cex_engine::Venue::order_minimum(self, market, kind)
-                    };
-                    if let Some(reason) = small_order::refusal(cx.store, &orders, minimum) {
+                    if let Some(reason) = small_order::refusal(cx.store, &orders) {
                         let error = safe_cex_engine::order_minimum::refused(reason);
                         cx.refuse_command(Operation::Mutation, error);
                         return;

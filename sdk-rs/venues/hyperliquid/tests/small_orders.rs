@@ -197,17 +197,15 @@ fn a_spot_order_is_left_to_hyperliquid() {
 }
 
 #[test]
-fn a_batch_is_refused_only_when_every_order_is_too_small() {
+fn one_order_that_is_too_small_refuses_its_ladder() {
     let small = eth("limit", "buy", 0.05, Some(150.));
-    let smaller = eth("limit", "buy", 0.01, Some(140.));
-    let refusal = place(&mut account(), json!([small, smaller])).expect("all too small");
-    assert_eq!(
-        refusal.message,
-        "This order is worth $7.50, and Hyperliquid's minimum is $10. The smallest size that works here is 0.0667 ETH. All 2 orders are too small, so none were sent."
-    );
     let enough = eth("limit", "buy", 1., Some(150.));
     for batch in [json!([small, enough]), json!([enough, small])] {
-        assert!(place(&mut account(), batch).is_none());
+        let refusal = place(&mut account(), batch).expect("one is too small");
+        assert_eq!(
+            refusal.message,
+            "This order is worth $7.50, and Hyperliquid's minimum is $10. The smallest size that works here is 0.0667 ETH. That is the ETH-PERP order, so none of the 2 orders were sent. Use fewer orders or a larger total."
+        );
     }
 }
 

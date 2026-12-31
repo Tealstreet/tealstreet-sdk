@@ -782,8 +782,9 @@ separate, and refuses it only when it fires (`minTradeNtlRejected`). The positio
 
 ## New orders under $10
 
-Hyperliquid refuses a new order worth under $10. `trading/small_order.rs` refuses it first, `notSent`,
-and names a size that works. Rounding to the size step alone can put a $10 order there. This check is
+Hyperliquid refuses a new order worth under $10. The engine refuses it first, `notSent`, and names a size
+that works (`engine/src/order_worth.rs`, the rule of every exchange that publishes a minimum value);
+`trading/small_order.rs` does the same for stop entries and edits. Rounding to the size step alone can put a $10 order there. This check is
 Rust-only: `packages/safe-cex` has no Hyperliquid order placement of its own.
 
 - An order that crosses the book is valued at the market, not at its limit. Live 2026-12-28 on BTC, sent
@@ -794,6 +795,8 @@ Rust-only: `packages/safe-cex` has no Hyperliquid order placement of its own.
   last, mid and oracle decides, and the size named is enough at the lowest.
 - A stop entry (a trigger that is not reduce-only) counts at its trigger price, when placed and when
   edited alike.
-- Left to HL: reduce-only orders, an order that could close a position (`small_stop::may_close`, which
-  also covers a position list that is incomplete or stale), spot, and a batch with one order HL may take.
+- One limit or market entry that is too small refuses every order on its market. A batch of stop entries is
+  refused only when all are too small.
+- Left to HL: reduce-only orders, an order that could close a position (also when the position list is
+  incomplete or stale), and spot, whose minimum is documented but was not measured.
 - An entry that passes can still be refused by the small-stop check above for the stop sent with it.

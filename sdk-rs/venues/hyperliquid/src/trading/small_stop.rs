@@ -127,12 +127,6 @@ fn holds_closable(store: &Store, order: &PlaceOrderOpts, step: f64) -> bool {
     closable(store, &[], &order.symbol, order.side, step) > 0.
 }
 
-/// Whether `order` could close a position, seen or not: Hyperliquid lets one under $10 close a
-/// whole one.
-pub(super) fn may_close(store: &Store, order: &PlaceOrderOpts, step: f64) -> bool {
-    !is_known(store) || holds_closable(store, order, step)
-}
-
 fn is_auto_stop(order: &PlaceOrderOpts) -> bool {
     (order.client_order_id.as_deref()).is_some_and(|id| id.starts_with(AUTO_STOP_PREFIX))
 }
