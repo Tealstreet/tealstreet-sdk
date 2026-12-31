@@ -316,6 +316,8 @@ functions fail with a `HyperliquidApprovalError`, whose `code` says why:
 | `unclear`             | it isn't known whether an approval arrived; call `submit` again with the same signatures |
 | `unreachable`         | Hyperliquid did not answer; nothing was sent                                             |
 
+After `noDeposit` or `refused`, prepare again: the old signatures count only once.
+
 Hyperliquid allows an account three API wallets with a name, so with two apps on two devices somebody reaches
 that. After `noFreeApiWallet` or `nameTaken`, show the names in the error's `apiWallets` and let the visitor choose
 the one to replace. Its key stops working at once, and the new one takes over its name. Ask first: another app or

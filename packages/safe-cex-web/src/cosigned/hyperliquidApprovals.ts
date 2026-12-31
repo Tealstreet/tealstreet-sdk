@@ -84,7 +84,7 @@ export interface PreparedHyperliquidApprovals {
   /**
    * Sends the signatures, and resolves once Hyperliquid shows that all approvals work. While one is missing or from
    * another account, it sends nothing. After an `unclear` error, call it again with the same ones: it first
-   * asks what is approved, and sends only the rest.
+   * asks what is approved, and sends only the rest. After a refusal, prepare new messages.
    */
   submit(signatures: { fee?: string; apiWallet?: string }): Promise<ApprovedHyperliquid>;
 }
@@ -249,6 +249,9 @@ export async function prepareHyperliquidApprovals({
     return { kind, approval, context, data: approvalTypedData(approval, context), wasSent: false };
   });
 
+  /** Hyperliquid may count the nonce of a refused approval as used, so these signatures are worth nothing after one. */
+  let refusal: HyperliquidApprovalError | undefined;
+
   const isApproved = async (kind: HyperliquidApprovalRequest['kind']) => {
     if (kind === 'fee') return isFeeApproved(user);
     const { role: found, data } = await roleOf(key);
@@ -299,10 +302,10 @@ export async function prepareHyperliquidApprovals({
     );
     if (answer?.status === 'err' && !wasSent) {
       const words = String(answer.response);
-      step.wasSent = false;
-      if (words.startsWith('Must deposit'))
-        throw new HyperliquidApprovalError('noDeposit', 'This account has no money at Hyperliquid yet. Deposit first.');
-      throw new HyperliquidApprovalError('refused', `Hyperliquid refused: ${words}`);
+      refusal = words.startsWith('Must deposit')
+        ? new HyperliquidApprovalError('noDeposit', 'This account has no money at Hyperliquid yet. Deposit first.')
+        : new HyperliquidApprovalError('refused', `Hyperliquid refused: ${words}`);
+      throw refusal;
     }
     if (await shows(step.kind)) return;
     throw new HyperliquidApprovalError(
@@ -328,6 +331,7 @@ export async function prepareHyperliquidApprovals({
       },
     })),
     async submit(signatures) {
+      if (refusal) throw refusal;
       // All of them first: one approval alone is of no use to anybody.
       const read = steps.map((step) => [step, readSignature(step, signatures[step.kind])] as const);
       for (const [step, signature] of read) await send(step, signature);
