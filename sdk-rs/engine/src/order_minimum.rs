@@ -992,7 +992,7 @@ mod tests {
         let good = row("BTCUSDT", "limit", 1.0, false);
         for kind in ["stop_market", "take_profit_market"] {
             let close = row("BTCUSDT", kind, 0.0003, true);
-            assert_eq!(check(&[close.clone()]), None, "{kind}");
+            assert_eq!(check(std::slice::from_ref(&close)), None, "{kind}");
             assert_eq!(check(&[good.clone(), close.clone()]), None, "{kind}");
             assert!(placement(&[close]).is_some(), "{kind}: where it counts");
             assert!(check(&[row("BTCUSDT", kind, 0.0003, false)]).is_some());
