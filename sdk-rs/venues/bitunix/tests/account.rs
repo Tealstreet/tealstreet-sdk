@@ -1026,7 +1026,8 @@ fn incremental_fills_use_rest_baseline_and_dedupe_repeated_updates() {
             assert_eq!(u32::from_le_bytes(payload[..4].try_into().unwrap()), 1);
             assert_eq!(
                 f64::from_le_bytes(payload[16..24].try_into().unwrap()),
-                200.0
+                150.0,
+                "REST lists no average for the first contract, so the order's own prices the second"
             );
             assert_eq!(f64::from_le_bytes(payload[24..32].try_into().unwrap()), 1.0);
             found += 1;
@@ -1144,15 +1145,20 @@ fn candle_interest_reads_symbol_leverage_and_margin_mode_once() {
 fn live_fill_price_and_amount_drop_binary_noise() {
     let (mut e, s) = startup();
     e.take_frame(0.0);
-    // REST baseline is 1 @ 100; (1.4 * 1000.1 - 100) / (1.4 - 1) is 3250.3500000000004 / 0.3999999999999999 raw.
-    event(
-        &mut e,
-        s,
-        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","side":"Sell","qty":"3","dealAmount":"1.4","averagePrice":"1000.1"}}"#,
-    );
+    // The amounts are 1.2 - 1 and 1.4 - 1.2; the second price is (1.4 * 1000.1 - 1.2 * 100) / 0.2.
+    for (deal, average) in [("1.2", "100"), ("1.4", "1000.1")] {
+        event(
+            &mut e,
+            s,
+            &format!(
+                r#"{{"ch":"order","data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","side":"Sell","qty":"3","dealAmount":"{deal}","averagePrice":"{average}"}}}}"#
+            ),
+        );
+    }
+    let side = OrderSide::Sell as u32;
     assert_eq!(
         observed_fills(&mut e),
-        [(OrderSide::Sell as u32, 3250.35, 0.4)]
+        [(side, 100.0, 0.2), (side, 6400.7, 0.2)]
     );
 }
 

@@ -250,7 +250,7 @@ fn quiet_missing_quote_cannot_infer_undelivered_interval() {
             2,
             r#""totalExecutedQuantity":2,"averageExecutedPrice":100"#
         ),
-        [(200.0, 1.0)]
+        [(100.0, 1.0)]
     );
 }
 
