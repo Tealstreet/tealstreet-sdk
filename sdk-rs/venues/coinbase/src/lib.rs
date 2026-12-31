@@ -4,6 +4,7 @@ mod account_wire;
 pub mod drb;
 pub mod drb_auth;
 mod drb_linkage;
+mod fresh_read;
 mod history;
 #[cfg(test)]
 #[path = "../tests/support/hosted_parity.rs"]
@@ -15,6 +16,7 @@ mod rest;
 pub mod sign;
 mod trading;
 mod trading_drb;
+mod unknown_outcome;
 mod wire;
 
 use safe_cex_engine::book::Book;
@@ -76,6 +78,7 @@ pub struct Coinbase {
     pub(crate) read_disabled: bool,
     rest: rest::Rest,
     pub(crate) account: account::Account,
+    pub(crate) reads: fresh_read::Reads,
     pub(crate) trading: trading::Trading,
     pub(crate) trading_drb: trading_drb::Trading,
     pub(crate) history: history::History,
@@ -133,6 +136,7 @@ impl Coinbase {
             read_disabled: false,
             rest: rest::Rest::default(),
             account: account::Account::new(),
+            reads: fresh_read::Reads::default(),
             trading: trading::Trading::default(),
             trading_drb: trading_drb::Trading::default(),
             history: history::History::default(),
@@ -228,6 +232,32 @@ impl Coinbase {
 }
 
 impl Venue for Coinbase {
+    fn display_name(&self) -> Option<&str> {
+        Some("Coinbase")
+    }
+    // An INTX perp without `min_quantity` falls back to its dollar `min_notional_value`
+    // (public.rs), which is no quantity: INTX is held to the step. CFM futures count contracts.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        use safe_cex_engine::order_minimum::OrderMinimum;
+        if market.symbol.ends_with("-INTX") {
+            OrderMinimum {
+                amount: 0.0,
+                ..OrderMinimum::of_market(market)
+            }
+        } else if market.is_expiring == Some(true) {
+            OrderMinimum::of_contract_market(market)
+        } else {
+            OrderMinimum::of_market(market)
+        }
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_outcome::project)
+    }
+
     fn http_plans() -> bool {
         false
     }
@@ -255,13 +285,13 @@ impl Venue for Coinbase {
         _command: safe_cex_engine::CommandId,
         action: safe_cex_engine::VenueAction,
     ) {
-        if matches!(action, safe_cex_engine::VenueAction::CancelAccountOrders) {
-            self.drb_cancel_account(cx);
-        } else {
-            cx.refuse_command(
+        match action {
+            safe_cex_engine::VenueAction::CancelAccountOrders => self.drb_cancel_account(cx),
+            safe_cex_engine::VenueAction::ReadPositions => self.read_positions(cx),
+            _ => cx.refuse_command(
                 safe_cex_engine::request_context::Operation::Read,
                 "This action is not supported on Coinbase",
-            );
+            ),
         }
     }
     fn on_http_preparation_failed(
@@ -279,7 +309,7 @@ impl Venue for Coinbase {
                 &error.message,
                 error.kind.unwrap_or(safe_cex_engine::ErrorKind::Network),
             ),
-            pending => self.on_request_failed(cx, pending, &error.message),
+            pending => self.on_sign_error(cx, pending, error),
         }
     }
     fn session_bearer(&self, generation: u64) -> safe_cex_engine::request_context::SessionBearer {
@@ -290,9 +320,10 @@ impl Venue for Coinbase {
     }
     fn read_root_retired(
         &mut self,
-        _: safe_cex_engine::request_context::Owner,
+        owner: safe_cex_engine::request_context::Owner,
         pending: Vec<Pending>,
     ) {
+        self.reads.retired(owner);
         self.drb_private_retired(pending);
     }
     fn guard_order_mutations(&self) -> bool {
@@ -300,6 +331,20 @@ impl Venue for Coinbase {
     }
 
     type Pending = Pending;
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Trading(request) => Some(request.command()),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        Some(match pending {
+            Pending::Trading(_) | Pending::TradingDrb(_) => true,
+            Pending::PrivateDrb(request) => self.drb_authentication_request(request),
+            _ => false,
+        })
+    }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match pending {
@@ -331,6 +376,7 @@ impl Venue for Coinbase {
             account: safe_cex_engine::AccountLookup::AfterLoad,
             leverage_query: safe_cex_engine::LeverageQuery::OnRead,
             nuke_account_cancel: self.drb_authenticated(),
+            fresh_positions: !self.options.spot_only,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -398,8 +444,11 @@ impl Venue for Coinbase {
         }
     }
     fn on_sign_error(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {
-        cx.with_startup_request_failure(pending, error, |cx, pending, error| {
-            self.fail_unsent(cx, pending, &error.message);
+        cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
+            Pending::Public(request) => self.public_failed(cx, request, error),
+            Pending::Trading(request) => self.trading_unsent(cx, request, error),
+            Pending::History(request) => self.history_unsent(cx, request, error),
+            pending => self.fail_unsent(cx, pending, &error.message),
         });
     }
     fn on_http_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {
@@ -429,6 +478,9 @@ impl Venue for Coinbase {
         {
             self.private_on_timer(cx, timer);
         }
+    }
+    fn refresh_uncovered_orders(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.private_refresh_orders(cx);
     }
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
         if let Command::FetchAccount { .. } = command {

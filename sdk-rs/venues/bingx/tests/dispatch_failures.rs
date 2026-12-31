@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Actual pending owners receive closed provider failures, never fake HTTP failures.
 use safe_cex_engine::model::*;
 use safe_cex_engine::signing::{Provider, SignError, SignFuture, SignRequest, SignResult, Signer};
@@ -33,6 +34,7 @@ struct Harness {
     timers: Vec<(safe_cex_engine::TimerId, f64)>,
     now: f64,
     progress: Vec<safe_cex_engine::model::OrderIdentityReceipt>,
+    unknown_events: Vec<safe_cex_engine::LogEvent>,
 }
 impl Harness {
     fn new() -> Self {
@@ -43,10 +45,12 @@ impl Harness {
         }
         .build();
         let mut engine = safe_cex_engine::test_support::seeded_engine(venue);
+        engine.set_signer(Some(local.clone())).unwrap();
+        engine.store_mut().set_markets(vec![market()]);
+        support::read_one_way(&mut engine, 1_000.);
         engine
             .set_signer(Some(std::sync::Arc::new(Parked(local.clone()))))
             .unwrap();
-        engine.store_mut().set_markets(vec![market()]);
         engine.store_mut().set_tickers(vec![Ticker {
             id: "BTC-USDT".into(),
             symbol: "BTCUSDT".into(),
@@ -66,6 +70,7 @@ impl Harness {
             timers: vec![],
             now: 1_000.,
             progress: vec![],
+            unknown_events: vec![],
         }
     }
     fn event(&mut self, event: Event<'_>) {
@@ -135,6 +140,9 @@ impl Harness {
                 Action::Notice(Notice::AccountAuth { .. }) => {
                     panic!("provider refusal is not venue auth evidence")
                 }
+                Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                    self.unknown_events.push(event)
+                }
                 _ => (),
             }
             for action in self
@@ -150,6 +158,16 @@ impl Harness {
     }
     fn command(&mut self, command: Command) {
         self.event(Event::Command(command));
+    }
+    /// The required order read may be waiting for its signature beside a cancel.
+    fn refuse_all(&mut self) {
+        while !self.signs.is_empty() {
+            let (attempt, _) = self.signs.remove(0);
+            self.event(Event::Signed {
+                attempt,
+                result: Err(SignError::Refused),
+            });
+        }
     }
     fn refuse(&mut self, error: SignError) {
         assert_eq!(self.signs.len(), 1);
@@ -318,6 +336,26 @@ fn assert_unsent_write_refusal(error: &VenueError) {
         if error.as_ref() == &expected));
     assert_eq!(actual, expected);
 }
+/// Only the journal makes this placement Unknown; the engine reports it once,
+/// naming the released write and its reply status.
+#[test]
+fn signature_retry_provider_refusal_reports_the_released_write_once() {
+    let mut h = Harness::new();
+    h.place(1);
+    h.release();
+    let released = h.http[0].id;
+    h.reply(r#"{"code":100001,"msg":"Signature verification failed"}"#);
+    assert!(h.unknown_events.is_empty());
+    h.refuse(SignError::Refused);
+    assert_eq!(h.error().outcome, Some(Outcome::Unknown));
+    assert_eq!(h.unknown_events.len(), 1, "{:?}", h.unknown_events);
+    let fields = &h.unknown_events[0].fields;
+    assert!(
+        fields.contains(&("request", released.0.to_string().into())),
+        "{fields:?}"
+    );
+    assert!(fields.contains(&("status", 200u16.into())), "{fields:?}");
+}
 #[test]
 fn signature_retry_provider_refusal_keeps_prior_sent_unknown() {
     let mut h = Harness::new();
@@ -378,7 +416,7 @@ fn cancellation_sent_evidence_survives_refusal_in_either_order() {
         h.release();
         h.reply(r#"{"code":80014,"msg":"invalid cancellation"}"#);
         if !provider_first {
-            h.refuse(SignError::Refused);
+            h.refuse_all();
         }
         assert_ne!(h.error().outcome, Some(Outcome::NotSent));
     }
@@ -415,21 +453,22 @@ fn unclassified_native_response_after_or_before_unsent_cancel_is_unknown() {
                     "upstream unavailable"
                 },
             );
-            if !provider_first {
-                assert!(
-                    h.preparing
-                        .values()
-                        .all(|request| request.method == safe_cex_engine::Method::Get),
-                    "Unknown must not prepare a later cancellation"
-                );
+            // An unclear answer about one order doesn't hold back the other's cancel, a rate limit does.
+            let next = h
+                .preparing
+                .values()
+                .filter(|request| request.method != safe_cex_engine::Method::Get)
+                .count();
+            assert_eq!(next, usize::from(!provider_first && status != 429));
+            if next == 1 {
+                h.refuse_all();
             }
             assert_eq!(
                 h.error().outcome,
                 Some(Outcome::Unknown),
                 "status {status}, provider first {provider_first}"
             );
-            const ENGINE_UNKNOWN_TEXT: &str = "The outcome is unknown. Check Open Orders";
-            assert!(h.error().message.contains(ENGINE_UNKNOWN_TEXT));
+            assert!(h.error().message.contains("We couldn’t confirm"));
         }
     }
 }
@@ -537,6 +576,8 @@ fn market() -> Market {
         is_spot: None,
         is_perpetual: Some(true),
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }
@@ -563,4 +604,91 @@ fn order(id: &str) -> Order {
         stop_loss: None,
         extra: None,
     }
+}
+
+/// TEAL-179: a CancelOrders covering a linked bracket entry runs as one serial Plan.
+/// When a call can't be signed and the command ends early, every cancel it never
+/// attempted comes back not cancelled, with the cause, in its row and its text.
+#[test]
+fn a_cascade_ended_by_an_unsigned_call_reports_every_unattempted_cancel() {
+    use safe_cex_engine::write_plan::ElementResult;
+    const LINKED: &str = "tslk0123456789abcdef0123456789abcdefeb";
+    let start = || {
+        let mut h = Harness::new();
+        let linked = Order {
+            client_order_id: Some(LINKED.into()),
+            ..order("one")
+        };
+        h.engine.store_mut().set_orders(vec![linked, order("two")]);
+        h.command(Command::CancelOrders {
+            command: 42,
+            ids: vec!["one".into(), "two".into()],
+        });
+        assert_eq!(h.signs.len(), 1, "a cascade cancels one call at a time");
+        h
+    };
+    let unattempted = |error: &VenueError| {
+        assert!(
+            error.message.contains("Not cancelled") && error.message.contains(": two"),
+            "{}",
+            error.message
+        );
+        let elements = error.elements.as_ref().expect("both cancel outcomes");
+        assert_eq!(elements.len(), 2);
+        assert!(
+            matches!(&elements[1].result, ElementResult::NotSent { error: Some(e) }
+                if e.message.contains("Not attempted")
+                    && e.message.contains(&SignError::Refused.venue_error().message)),
+            "{:?}",
+            elements[1].result
+        );
+    };
+
+    // The entry's own cancel is never signed.
+    let mut h = start();
+    h.refuse(SignError::Refused);
+    let error = h.error().clone();
+    unattempted(&error);
+    assert!(matches!(
+        &error.elements.as_ref().unwrap()[0].result,
+        ElementResult::NotSent { error: Some(_) }
+    ));
+
+    // Codex FINDINGS on 507bf193: an engine-sealed 503 on the entry cancel
+    // still reports the later cancel as not attempted, with the cause.
+    let mut h = start();
+    h.release();
+    h.reply_status(503, "upstream unavailable");
+    let error = h.error().clone();
+    assert!(
+        error.message.contains("Not cancelled") && error.message.contains(": two"),
+        "{}",
+        error.message
+    );
+    let elements = error.elements.as_ref().expect("both cancel outcomes");
+    assert!(
+        matches!(&elements[1].result, ElementResult::NotSent { error: Some(e) }
+            if e.message.contains("Not attempted")),
+        "{:?}",
+        elements[1].result
+    );
+
+    // The entry is cancelled, so is "two", then the read of the symbol's open
+    // orders for the entry's legs (no order IDs held here) can't be signed.
+    let mut h = start();
+    h.release();
+    h.reply(&format!(
+        r#"{{"code":0,"data":{{"order":{{"symbol":"BTC-USDT","orderId":"one","side":"BUY","positionSide":"BOTH","type":"LIMIT","executedQty":"0","status":"CANCELLED","time":1000,"updateTime":900000,"clientOrderId":"{LINKED}"}}}}}}"#
+    ));
+    h.release();
+    h.reply(r#"{"code":0,"data":{"order":{"symbol":"BTC-USDT","orderId":"two","side":"BUY","positionSide":"BOTH","type":"LIMIT","executedQty":"0","status":"CANCELLED","time":1000,"updateTime":900000,"clientOrderId":"plain"}}}"#);
+    h.refuse(SignError::Refused);
+    let error = h.error().clone();
+    assert!(
+        error.message.contains(
+            "Entry one was cancelled, but any stop-loss or take-profit placed with it may still be open"
+        ) && error.message.contains("weren’t checked"),
+        "{}",
+        error.message
+    );
 }

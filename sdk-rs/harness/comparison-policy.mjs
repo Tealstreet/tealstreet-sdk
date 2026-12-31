@@ -51,7 +51,7 @@ export const captureRustFill = (rows, i) => ({
 const tsExecutionId = (fill, venue) => {
   if (fill.id === undefined || fill.id === null || String(fill.id).trim() === '') return null;
   // These handlers emit the native transaction/trade id unconditionally.
-  if (['hyperliquid', 'hyperliquidspot', 'grvt'].includes(venue)) return fill.id;
+  if (['hyperliquid', 'hyperliquidspot', 'grvt', 'derive'].includes(venue)) return fill.id;
   // These handlers fall back to an order id (or a synthetic notification id)
   // when no trade id exists. Only a distinct id alongside an order id proves
   // native execution identity; unknown/ambiguous absence remains null.
@@ -120,7 +120,10 @@ export function normalizeAccount(account, venue, impl, venueName = venue.rust) {
     amount: o.amount ?? null,
     filled: o.filled ?? null,
     ...((venue.inverseNativeAmounts || venue.coinNativeAmounts) ? { remainingNative: o.extra?.remainingNative ?? (venue.coinNativeAmounts && impl === 'ts' ? o.remaining : null) ?? null } : {}),
-    ...(comparesField(venueName, 'clientOrderId') && o.type === 'limit' ? { timeInForce: o.timeInForce ?? null } : {}),
+    // Orderly compares optional absence across types; other venues keep their
+    // established limit-only field scope. Every compared TIF value stays exact.
+    ...(comparesField(venueName, 'clientOrderId') && (o.type === 'limit' || venue.compareAllOrderTimeInForce)
+      ? { timeInForce: o.timeInForce ?? null } : {}),
     remaining: o.remaining ?? null,
     reduceOnly: Boolean(o.reduceOnly),
     close: Boolean(o.close),
@@ -135,7 +138,7 @@ export function normalizeAccount(account, venue, impl, venueName = venue.rust) {
     entryPrice: p.entryPrice ?? null,
     contracts: p.contracts ?? null,
     notional: p.notional ?? null,
-    ...((venue.inverseNativeAmounts || venue.coinNativeAmounts) ? { contractsNative: p.extra?.contractsNative ?? p.info?.contractsNative ?? null, unrealizedPnlNative: p.extra?.unrealizedPnlNative ?? (venue.coinNativeAmounts ? p.unrealizedPnl : null) ?? null } : {}),
+    ...((venue.inverseNativeAmounts || venue.coinNativeAmounts) ? { contractsNative: p.extra?.contractsNative ?? p.info?.contractsNative ?? null, unrealizedPnlNative: p.extra?.unrealizedPnlNative ?? null } : {}),
     leverage: p.leverage ?? null,
     unrealizedPnl: p.unrealizedPnl ?? null,
     realizedPnl: finiteOrNull(p.realizedPnl),

@@ -5,13 +5,16 @@ use crate::account::{Axis, NativeOrder};
 use crate::sign::Params;
 use crate::wire::Str;
 use crate::{BitunixFutures, Pending, codes, error};
-use safe_cex_engine::classify::{self, BatchItem, Intent, Native, NativeCode, Released, WriteFact};
+use safe_cex_engine::classify::{
+    self, BatchItem, Intent, Native, NativeCode, Released, SatisfiedIntent, Verdict, WriteFact,
+};
 use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::plan::{CallAuth, SerialCall, SerialPolicy, Slot};
 use safe_cex_engine::request_context::{
-    Context, Credential, HttpOwnerRetirement, Operation, Plan, Policy, Preflight, PreflightPolicy,
-    PreflightPurpose, ReconciliationData, RetryPolicy, WriteResult,
+    Context, Credential, HttpOwnerRetirement, Operation, PendingCancel, PendingPlacement, Plan,
+    Policy, Preflight, PreflightPolicy, PreflightPurpose, ReconciliationData, RetryPolicy,
+    WriteResult,
 };
 use safe_cex_engine::signing::Identity as SigningIdentity;
 use safe_cex_engine::text::JoinWith;
@@ -23,9 +26,11 @@ const PLACE: &str = "/api/v1/futures/trade/place_order";
 const BATCH: &str = "/api/v1/futures/trade/batch_order";
 const TPSL: &str = "/api/v1/futures/tpsl/place_order";
 const FULL_TPSL: &str = "/api/v1/futures/tpsl/position/place_order";
+pub(crate) const ORDER_DETAIL: &str = "/api/v1/futures/trade/get_order_detail";
 const CANCEL: &str = "/api/v1/futures/trade/cancel_orders";
 const CANCEL_ALL: &str = "/api/v1/futures/trade/cancel_all_orders";
 const CANCEL_TPSL: &str = "/api/v1/futures/tpsl/cancel_order";
+pub(crate) const TPSL_HISTORY: &str = "/api/v1/futures/tpsl/get_history_orders";
 const AMEND: &str = "/api/v1/futures/trade/modify_order";
 const AMEND_TPSL: &str = "/api/v1/futures/tpsl/modify_order";
 const AMEND_FULL: &str = "/api/v1/futures/tpsl/position/modify_order";
@@ -47,7 +52,7 @@ fn unknown_inventory_row(
     cx.event(
         safe_cex_engine::Level::Warn,
         "command.unknown_inventory",
-        "The outcome is unknown. Check Open Orders",
+        "We couldn’t confirm this change. Check your open orders before trying again.",
         fields,
     );
 }
@@ -55,6 +60,11 @@ fn unknown_inventory_row(
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Payload {
+    #[serde(skip)]
+    closing_side: Option<OrderSide>,
+    /// Its other leg comes from an order not proven to be the position's own.
+    #[serde(skip)]
+    copies_unproven: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     symbol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,6 +107,9 @@ struct Payload {
     sl_order_price: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sl_qty: Option<String>,
+    /// An entry placed again: the stop loss and take profit it had before, at their old prices.
+    #[serde(skip)]
+    had: (Option<f64>, Option<f64>),
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -140,16 +153,40 @@ enum Call {
         batch: bool,
     },
     Cancel {
+        protection_order_id: Option<String>,
+        protection_position: Option<String>,
         ids: Vec<String>,
+        /// Kept attached legs the native cancel of their entry also ends. They are never
+        /// sent or counted as answer rows; they end, or stay, with the entry (AGT-71).
+        covered: Vec<String>,
         require_ack: bool,
+        /// The leg that stays when the write edits only `ids` out of a two-leg TP/SL.
+        kept: Option<OrderType>,
     },
     /// Reaches orders the store has not seen; their rows follow from the stream.
     CancelSymbol {
         symbol: String,
     },
+    ReconcilePositionProtection {
+        receipt: Box<PendingPlacement>,
+        target: Box<PositionProtection>,
+    },
     ReconcileReplacement {
         parent: String,
         payload: Box<Payload>,
+        /// The edit this replacement carries out: its order id and attached leg.
+        amend: Option<(String, Option<&'static str>)>,
+    },
+    /// A TP/SL cancel's receipt, proven only by its exact row: CANCELED in history (TEAL-919),
+    /// or still listed with the `kept` leg and without the other (TEAL-1104).
+    ConfirmProtectionCancel {
+        receipt: Box<PendingCancel>,
+        symbol: String,
+        order_id: String,
+        ids: Vec<String>,
+        kept: Option<OrderType>,
+        /// Reads left after this one: Bitunix can list a change late.
+        rereads: u8,
     },
     Amend {
         id: String,
@@ -170,6 +207,7 @@ enum Call {
     },
 }
 struct Step {
+    protection: Option<Box<PositionProtection>>,
     path: &'static str,
     body: String,
     call: Call,
@@ -177,10 +215,28 @@ struct Step {
 }
 impl Step {
     fn read(&self) -> bool {
-        matches!(self.call, Call::ReconcileReplacement { .. })
+        matches!(
+            self.call,
+            Call::ReconcileReplacement { .. }
+                | Call::ReconcilePositionProtection { .. }
+                | Call::ConfirmProtectionCancel { .. }
+        )
+    }
+    /// What the trader is told when the read of a cancelled entry fails.
+    fn unread_replacement(&self) -> Option<VenueError> {
+        let Call::ReconcileReplacement { payload, amend, .. } = &self.call else {
+            return None;
+        };
+        Some(Unplaced::Unread.error(payload, payload.removed_leg(amend.is_some())))
     }
     fn single_place(&self) -> bool {
         matches!(self.call, Call::Place { batch: false, .. })
+    }
+    fn batch_place(&self) -> bool {
+        matches!(self.call, Call::Place { batch: true, .. })
+    }
+    fn cancels(&self) -> bool {
+        matches!(self.call, Call::Cancel { .. })
     }
     fn report_unknown(&self, cx: &mut Cx<'_, Pending>, command: u32, scope: &'static str) {
         let mut report = |identity| {
@@ -192,8 +248,8 @@ impl Step {
                     report(Some(("clientOrderId", id.as_str())));
                 }
             }
-            Call::Cancel { ids, .. } if !ids.is_empty() => {
-                for id in ids {
+            Call::Cancel { ids, covered, .. } if !ids.is_empty() => {
+                for id in ids.iter().chain(covered) {
                     report(Some(("targetOrderId", id.as_str())));
                 }
             }
@@ -217,10 +273,11 @@ struct Job {
     recover: Option<Vec<PlaceOrderOpts>>,
     created: Vec<String>,
     cancel_report: Option<CancelReport>,
-    /// The leg re-placed after its two-leg TP/SL was cancelled: id, symbol, side and kind.
-    kept: Option<(String, String, OrderSide, OrderType)>,
-    /// The kept leg's placement went out, so a failure leaves the position without it.
-    kept_sent: bool,
+    /// The symbol of an unfilled entry being placed again without the stop loss it had.
+    unstopped: Option<String>,
+    /// Position identity and evidence of another in-flight write on that slot.
+    active_position: Option<PositionWrite>,
+    protection_cancel_positions: HashSet<String>,
 }
 struct CancelReport {
     targets: Vec<String>,
@@ -239,6 +296,7 @@ impl CancelReport {
                     .map(|(index, _)| Element {
                         index,
                         client_order_id: None,
+                        role: None,
                     })
                     .collect(),
             ),
@@ -270,6 +328,7 @@ struct Live {
     plan: Option<Plan>,
     /// The delivered call the next one continues from.
     current: Option<(Slot, Context)>,
+    telemetry_request: Option<safe_cex_engine::RequestId>,
     job: Job,
     prepare: Option<Prepare>,
     /// The settings scope this job holds (per symbol, or the account's mode).
@@ -280,6 +339,8 @@ struct Live {
     failure: Option<VenueError>,
     /// Native text that follows the journal's selected error.
     note: Option<String>,
+    /// The symbol of a cancelled entry whose replacement is being placed.
+    replacing: Option<String>,
     /// A settings write is released without a definitive answer yet.
     settings_released: bool,
     /// An amend job: its fallback replacement is fenced as a placement.
@@ -287,6 +348,7 @@ struct Live {
 }
 #[derive(Default)]
 pub struct TradingState {
+    pub(crate) gone: crate::gone_order::GoneTargets,
     live: HashMap<u32, Live>,
     settings: HashSet<String>,
     /// Settings scopes whose change may still execute: held until a read
@@ -327,8 +389,37 @@ impl TradingState {
 fn text<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).expect("finite request fields")
 }
+/// Unproven until the engine settles it; stands only when the command fails on its own.
+fn gone_element() -> ElementResult {
+    ElementResult::Unknown {
+        error: Box::new(safe_cex_engine::error::closed_unconfirmed(
+            "",
+            safe_cex_engine::error::GONE_ORDER_TEXT,
+            false,
+        )),
+    }
+}
 fn empty_list() -> &'static serde_json::value::RawValue {
     serde_json::from_str("[]").expect("literal empty array")
+}
+/// A history page's `total` and rows, through the shared list and order-row decoders; one
+/// unreadable row proves nothing.
+pub(crate) fn history_rows(data: &str) -> Option<(f64, Vec<crate::wire::OrderRow<'_>>)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct History<'a> {
+        #[serde(default)]
+        total: crate::wire::Num,
+        #[serde(borrow, alias = "tradeList")]
+        order_list: &'a serde_json::value::RawValue,
+    }
+    let history = serde_json::from_str::<History<'_>>(data).ok()?;
+    let rows = ack_rows(history.order_list).ok()?;
+    let rows: Option<Vec<_>> = rows
+        .iter()
+        .map(|raw| serde_json::from_str(raw.get()).ok())
+        .collect();
+    Some((history.total.0, rows?))
 }
 fn ack_rows(
     raw: &serde_json::value::RawValue,
@@ -361,7 +452,10 @@ fn ack_identity(raw: &str, allow_client: bool) -> Result<(Option<String>, bool),
         serde_json::from_str::<Option<Str<'_>>>(raw.get())
             .map(|id| id.map_or_else(String::new, |id| id.into_owned()))
     };
-    let order = text(row.order_id);
+    #[derive(Deserialize)]
+    struct NativeId<'a>(#[serde(borrow, deserialize_with = "crate::wire::text")] Str<'a>);
+    let order =
+        serde_json::from_str::<NativeId<'_>>(row.order_id.get()).map(|id| id.0.into_owned());
     let client = text(row.client_id);
     let malformed = order.is_err()
         || client.is_err()
@@ -378,6 +472,13 @@ fn ack_identity(raw: &str, allow_client: bool) -> Result<(Option<String>, bool),
     });
     Ok((id, malformed))
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AmendAck<'a> {
+    #[serde(borrow, default, alias = "id", deserialize_with = "crate::wire::text")]
+    order_id: Str<'a>,
+}
+
 fn stop(t: Option<StopTriggerType>) -> &'static str {
     if t == Some(StopTriggerType::MarkPrice) {
         "MARK_PRICE"
@@ -422,34 +523,28 @@ fn split_quantities(
     if maximum < step {
         return Err("Bitunix maximum quantity is smaller than one native unit".into());
     }
-    // Legacy bitunix.exchange.ts:2292-2302 rounds equal lots plus a remainder.
-    let lots = if amount > maximum {
-        (amount / maximum).ceil()
-    } else {
-        1.0
-    };
-    if lots > 10_000.0 {
-        return Err("Bitunix order exceeds split limit".into());
-    }
-    let rest = if amount > maximum {
-        num::adjust(amount % maximum, step)
-    } else {
-        0.0
-    };
-    let lot_size = num::adjust((amount - rest) / lots, step);
-    // Retain TS's rounded lots even when rounding crosses the maximum.
-    let quantity = |value: f64| -> Result<f64, String> {
-        if !value.is_finite() || value < minimum || value <= 0.0 {
-            return Err("Bitunix split quantity is outside native lot limits".into());
-        }
-        Ok(value)
-    };
-    // The finite integral count is bounded above before conversion.
-    let mut sizes = vec![quantity(lot_size)?; lots as usize];
-    if rest != 0.0 {
-        sizes.push(quantity(rest)?);
+    let sizes = num::split_lots(amount, maximum, minimum, step, 10_000)
+        .ok_or("Bitunix order exceeds split limit")?;
+    if sizes
+        .iter()
+        .any(|value| !value.is_finite() || *value < minimum || *value <= 0.0)
+    {
+        return Err("Bitunix split quantity is outside native lot limits".into());
     }
     Ok(sizes)
+}
+
+fn unknown_failure_text(message: &str) -> String {
+    if message.contains("Check your open orders") || message.contains("Check Open Orders") {
+        return message.to_owned();
+    }
+    if message.is_empty() {
+        "We couldn’t confirm this change. Check your open orders before trying again.".into()
+    } else {
+        format!(
+            "{message}. We couldn’t confirm this change. Check your open orders before trying again."
+        )
+    }
 }
 
 impl BitunixFutures {
@@ -466,6 +561,14 @@ impl BitunixFutures {
         self.end(cx, command, error::not_sent(error, ErrorKind::InvalidInput));
     }
     fn preflight(&self, cx: &Cx<'_, Pending>, orders: &[PlaceOrderOpts]) -> Result<(), String> {
+        // AGT-115: a stop-type entry becomes a position TP/SL order that never carries
+        // the attached legs; refuse the whole command rather than drop them.
+        if orders
+            .iter()
+            .any(PlaceOrderOpts::stop_entry_with_attached_legs)
+        {
+            return Err(safe_cex_engine::model::stop_entry_legs_refusal("Bitunix"));
+        }
         let mut ids = HashSet::new();
         for o in orders {
             if o.stp_mode.is_some() {
@@ -567,12 +670,14 @@ impl BitunixFutures {
                 preflight,
                 plan: None,
                 current: None,
+                telemetry_request: None,
                 job: Job::default(),
                 prepare: None,
                 settings: None,
                 waiting: None,
                 failure: None,
                 note: None,
+                replacing: None,
                 settings_released: false,
                 amend: matches!(command, Command::AmendOrder { .. }),
             },
@@ -629,6 +734,7 @@ impl BitunixFutures {
                             ..Default::default()
                         };
                         job.steps.push_back(Step {
+                            protection: None,
                             path: CANCEL_ALL,
                             body: text(&payload),
                             call: Call::CancelSymbol {
@@ -661,6 +767,7 @@ impl BitunixFutures {
                 }
                 Ok(Job {
                     steps: VecDeque::from([Step {
+                        protection: None,
                         path: "/api/v1/futures/account/change_leverage",
                         body: text(&Body {
                             margin_coin: "USDT",
@@ -688,6 +795,7 @@ impl BitunixFutures {
                 } else {
                     Ok(Job {
                         steps: VecDeque::from([Step {
+                            protection: None,
                             path: "/api/v1/futures/account/change_margin_mode",
                             body: text(&Body {
                                 symbol: &symbol,
@@ -707,6 +815,7 @@ impl BitunixFutures {
                 } else {
                     Ok(Job {
                         steps: VecDeque::from([Step {
+                            protection: None,
                             path: "/api/v1/futures/account/change_position_mode",
                             body: format!(
                                 r#"{{"positionMode":"{}"}}"#,
@@ -858,6 +967,7 @@ impl BitunixFutures {
             let position_id = self.resolve_position(cx, o, true)?;
             let full = o.amount == 0.0;
             p.position_id = Some(position_id.clone());
+            p.closing_side = Some(o.side);
             let price = num::format(positive(
                 num::adjust(o.price.unwrap_or(0.0), m.precision.price),
                 "TP/SL price",
@@ -882,18 +992,20 @@ impl BitunixFutures {
                 }
             }
             if full {
+                let proven = self.account.native.values().any(|n| {
+                    n.full_position && n.untyped_size.is_none() && n.position_id == position_id
+                });
                 for row in cx.store.orders().iter().filter(|r| {
                     r.symbol == o.symbol && r.status == OrderStatus::Open && r.kind != o.kind
                 }) {
-                    if self
-                        .account
-                        .native
-                        .get(&row.id)
-                        // Only the position's own full leg pairs; a partial stop keeps its size.
-                        .is_some_and(|n| {
-                            !n.attached && n.full_position && n.position_id == position_id
-                        })
-                    {
+                    // Only the position's own full leg pairs; a partial stop keeps its size.
+                    if let Some(n) = self.account.native.get(&row.id).filter(|n| {
+                        !n.attached
+                            && n.full_position
+                            && n.position_id == position_id
+                            && (n.untyped_size.is_none() || !proven)
+                    }) {
+                        p.copies_unproven |= n.untyped_size.is_some();
                         if row.kind == OrderType::StopLoss {
                             p.sl_price = Some(num::format(row.price));
                             p.sl_stop_type = Some(stop(row.trigger_type));
@@ -999,6 +1111,20 @@ impl BitunixFutures {
                     }
                 }
             }
+            // A sized order's leg must not become whole; with both legs requested, none is copied.
+            for (_, p) in plan.iter().filter(|(_, p)| p.copies_unproven) {
+                let asked = |kind| {
+                    orders.iter().any(|o| {
+                        o.kind == kind
+                            && o.amount == 0.0
+                            && Some(o.side) == p.closing_side
+                            && Some(&o.symbol) == p.symbol.as_ref()
+                    })
+                };
+                if !asked(OrderType::StopLoss) || !asked(OrderType::TakeProfit) {
+                    return Err(unproven_whole(p.symbol.as_deref().unwrap_or_default()));
+                }
+            }
             let mut job = Job::default();
             if orders.len() == 1 && !retried {
                 job.recover = Some(orders.clone());
@@ -1006,6 +1132,11 @@ impl BitunixFutures {
             for path in [FULL_TPSL, TPSL] {
                 for (_, p) in plan.iter().filter(|(kind, _)| *kind == path) {
                     job.steps.push_back(Step {
+                        protection: if path == FULL_TPSL {
+                            PositionProtection::from_payload(p, None)
+                        } else {
+                            None
+                        },
                         path,
                         body: text(p),
                         call: Call::Place {
@@ -1056,6 +1187,7 @@ impl BitunixFutures {
                         text(&chunk[0])
                     };
                     job.steps.push_back(Step {
+                        protection: None,
                         path: if batch { BATCH } else { PLACE },
                         body,
                         call: Call::Place { clients, batch },
@@ -1124,29 +1256,57 @@ impl BitunixFutures {
         let mut seen = HashSet::new();
         let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
         let mut replacements = vec![];
-        let mut kept_steps = vec![];
         for id in ids {
-            let o = cx.store.order(id).ok_or_else(|| {
-                format!("Bitunix order {id} not found; cancellation requires a reconciled order")
-            })?;
+            let Some(o) = cx.store.order(id) else {
+                let Some(copy) = routable_lost_order(cx.store, id) else {
+                    // A kept attached leg rides its entry's one cancel when the entry is asked too.
+                    if kept_leg_entry(cx.store, id).is_some_and(|entry| {
+                        selected.contains(entry) && self.regular_entry(cx.store, entry)
+                    }) {
+                        continue;
+                    }
+                    return Err(unreconciled_cancel(cx.store, id));
+                };
+                if seen.insert(copy.id.clone()) {
+                    if let Some((_, rows)) = regular.iter_mut().find(|(s, _)| s == &copy.symbol) {
+                        rows.push(copy.id.clone());
+                    } else {
+                        regular.push((copy.symbol.clone(), vec![copy.id.clone()]));
+                    }
+                }
+                continue;
+            };
             let n = self
                 .account
                 .native
                 .get(id)
                 .ok_or_else(|| format!("Bitunix order {id} is not reconciled"))?;
+            // A listed leg of a kept entry asked too rides that entry's cancel.
+            if n.attached
+                && cx.store.order(&n.raw_id).is_none()
+                && selected.contains(n.raw_id.as_str())
+                && routable_lost_order(cx.store, &n.raw_id).is_some()
+            {
+                continue;
+            }
             if !seen.insert(n.raw_id.clone()) {
                 continue;
             }
+            let mut replaced = false;
             if n.attached {
                 let parent = cx
                     .store
                     .order(&n.raw_id)
                     .ok_or("Bitunix attached parent missing")?;
+                if parent.filled > 0.0 && !selected.contains(parent.id.as_str()) {
+                    return Err(part_filled_leg(parent, o.kind));
+                }
                 let keep_tp =
                     n.tp.is_some() && !selected.contains(format!("{}__tp", parent.id).as_str());
                 let keep_sl =
                     n.sl.is_some() && !selected.contains(format!("{}__sl", parent.id).as_str());
-                if !selected.contains(parent.id.as_str()) && (keep_tp || keep_sl) {
+                // Only a cancel of the entry itself ends it: without its legs it is placed again.
+                if !selected.contains(parent.id.as_str()) {
                     let mut metadata = n.clone();
                     if !keep_tp {
                         metadata.tp = None;
@@ -1156,70 +1316,65 @@ impl BitunixFutures {
                         metadata.sl = None;
                         metadata.sl_execution.clear();
                     }
-                    if let Some(p) = self.replacement(cx, parent, &metadata)? {
-                        replacements.push((parent.id.clone(), p));
-                    }
+                    let mut p = (self.replacement(cx, parent, &metadata)?)
+                        .ok_or("Bitunix entry cannot be placed again")?;
+                    p.had = (n.sl, n.tp);
+                    replacements.push((parent.id.clone(), p));
+                    replaced = true;
                 }
             }
             let standalone =
                 matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit) && !n.attached;
-            let affected: Vec<_> = cx
+            let mut affected: Vec<_> = cx
                 .store
                 .orders()
                 .iter()
-                .filter(|r| {
-                    r.id == n.raw_id
-                        || self
-                            .account
-                            .native
-                            .get(&r.id)
-                            .is_some_and(|m| m.raw_id == n.raw_id)
-                })
+                .filter(|row| self.account.native_order_id(&row.id, standalone) == n.raw_id)
                 .map(|r| r.id.clone())
                 .collect();
             if standalone {
-                let p = Payload {
-                    symbol: Some(o.symbol.clone()),
-                    order_id: Some(n.raw_id.clone()),
-                    ..Default::default()
-                };
-                job.steps.push_back(Step {
-                    path: CANCEL_TPSL,
-                    body: text(&p),
-                    call: Call::Cancel {
-                        ids: affected.clone(),
-                        require_ack: false,
-                    },
-                    delay: 0.0,
-                });
-                // One order carries both legs, and no write drops just one: the
-                // cancel takes both, so the leg the caller kept goes back at its size.
-                for kept in cx.store.orders().iter().filter(|r| {
+                // One order holds both legs: a leg the caller keeps never leaves the venue, the
+                // other is edited out (TEAL-1104).
+                let kept = cx.store.orders().iter().find(|r| {
                     affected.contains(&r.id)
                         && !selected.contains(r.id.as_str())
                         && r.status == OrderStatus::Open
                         && matches!(r.kind, OrderType::StopLoss | OrderType::TakeProfit)
-                }) {
-                    let (path, p) = self.kept_leg(cx, kept)?;
-                    job.kept = Some((kept.id.clone(), kept.symbol.clone(), kept.side, kept.kind));
-                    kept_steps.push(Step {
-                        path,
-                        body: text(&p),
-                        call: Call::Place {
-                            clients: Vec::new(),
-                            batch: false,
-                        },
-                        delay: 0.0,
-                    });
-                }
-            } else {
+                });
+                let (path, p) = if let Some(kept) = kept {
+                    affected.retain(|id| *id != kept.id);
+                    self.without_other_leg(kept)?
+                } else {
+                    let p = Payload {
+                        symbol: Some(o.symbol.clone()),
+                        order_id: Some(n.raw_id.clone()),
+                        ..Default::default()
+                    };
+                    (CANCEL_TPSL, p)
+                };
+                job.steps.push_back(Step {
+                    protection: None,
+                    path,
+                    body: text(&p),
+                    call: Call::Cancel {
+                        protection_order_id: Some(n.raw_id.clone()),
+                        protection_position: (n.full_position && !n.position_id.is_empty())
+                            .then(|| n.position_id.clone()),
+                        ids: affected.clone(),
+                        covered: Vec::new(),
+                        require_ack: false,
+                        kept: kept.map(|r| r.kind),
+                    },
+                    delay: 0.0,
+                });
+            } else if !replaced {
                 if let Some((_, rows)) = regular.iter_mut().find(|(s, _)| s == &o.symbol) {
                     rows.push(n.raw_id.clone());
                 } else {
                     regular.push((o.symbol.clone(), vec![n.raw_id.clone()]));
                 }
             }
-            for id in affected_ids(cx, n) {
+            for id in affected {
                 if let Some(row) = cx.store.order(&id) {
                     job.optimistic.push(id);
                     job.restore.push(row.status);
@@ -1227,92 +1382,126 @@ impl BitunixFutures {
             }
         }
         for (symbol, ids) in regular {
-            let affected: Vec<_> = ids
-                .iter()
-                .flat_map(|id| {
-                    cx.store
-                        .orders()
-                        .iter()
-                        .filter(|o| {
-                            o.id == *id
-                                || self
-                                    .account
-                                    .native
-                                    .get(&o.id)
-                                    .is_some_and(|n| n.raw_id == *id)
-                        })
-                        .map(|o| o.id.clone())
-                })
-                .collect();
-            job.steps.push_back(Step {
-                path: CANCEL,
-                body: text(&Cancel {
-                    symbol: &symbol,
-                    order_list: ids.iter().map(|id| Identity { order_id: id }).collect(),
-                }),
-                call: Call::Cancel {
-                    ids: affected,
-                    require_ack: true,
-                },
-                delay: 0.0,
-            });
+            job.steps.push_back(self.cancel_entries(cx, &symbol, &ids));
         }
-        job.steps.extend(kept_steps);
+        // One entry at a time: if one is not placed again, the next is still untouched.
         for (parent, p) in replacements {
+            let symbol = p.symbol.as_deref().unwrap_or_default();
+            job.steps
+                .push_back(self.cancel_entries(cx, symbol, std::slice::from_ref(&parent)));
             job.steps.push_back(Step {
-                path: "/api/v1/futures/trade/get_order_detail",
+                protection: None,
+                path: ORDER_DETAIL,
                 body: String::new(),
                 call: Call::ReconcileReplacement {
                     parent,
                     payload: Box::new(p),
+                    amend: None,
                 },
                 delay: 0.0,
             });
         }
         Ok(job)
     }
-    /// The surviving leg of a two-leg TP/SL as its own placement, without the other leg.
-    fn kept_leg(
-        &self,
-        cx: &Cx<'_, Pending>,
-        kept: &Order,
-    ) -> Result<(&'static str, Payload), String> {
-        let o = PlaceOrderOpts {
-            symbol: kept.symbol.clone(),
-            kind: kept.kind,
-            side: kept.side,
-            amount: kept.amount.max(0.0),
-            price: Some(kept.price),
-            trigger_price: None,
-            reduce_only: Some(true),
-            trigger_type: kept.trigger_type,
-            sl_trigger_type: kept.trigger_type,
-            tp_trigger_type: kept.trigger_type,
-            max_slippage_pct: None,
-            stop_loss: None,
-            take_profit: None,
-            time_in_force: None,
-            client_order_id: None,
-            close: None,
-            stp_mode: None,
-            bybit_bbo: None,
-            bybit_slippage_tolerance_ticks: None,
-            implied_volatility: None,
-        };
-        let (path, mut p) = self
-            .payloads(cx, &o)?
-            .into_iter()
-            .next()
-            .ok_or("Bitunix kept TP/SL leg has no placement")?;
-        // A full leg pairs with the store's other full leg, which is the one being cancelled.
-        if kept.kind == OrderType::StopLoss {
-            (p.tp_price, p.tp_stop_type, p.tp_qty) = (None, None, None);
-            (p.tp_order_type, p.tp_order_price) = (None, None);
-        } else {
-            (p.sl_price, p.sl_stop_type, p.sl_qty) = (None, None, None);
-            (p.sl_order_type, p.sl_order_price) = (None, None);
+    /// One native cancel of entries on `symbol`, with every row that ends with them.
+    fn cancel_entries(&self, cx: &Cx<'_, Pending>, symbol: &str, ids: &[String]) -> Step {
+        let mut affected: Vec<_> = ids
+            .iter()
+            .flat_map(|id| {
+                cx.store
+                    .orders()
+                    .iter()
+                    .filter(|o| {
+                        o.id == *id
+                            || self
+                                .account
+                                .native
+                                .get(&o.id)
+                                .is_some_and(|n| n.raw_id == *id)
+                    })
+                    .map(|o| o.id.clone())
+            })
+            .collect();
+        affected.extend(
+            ids.iter()
+                .filter_map(|id| routable_lost_order(cx.store, id))
+                .map(|o| o.id.clone()),
+        );
+        let covered = ids.iter().flat_map(|id| kept_legs(cx.store, id)).collect();
+        Step {
+            protection: None,
+            path: CANCEL,
+            body: text(&Cancel {
+                symbol,
+                order_list: ids.iter().map(|id| Identity { order_id: id }).collect(),
+            }),
+            call: Call::Cancel {
+                protection_order_id: None,
+                protection_position: None,
+                ids: affected,
+                covered,
+                require_ack: true,
+                kept: None,
+            },
+            delay: 0.0,
         }
-        Ok((path, p))
+    }
+    /// The edit that leaves a two-leg TP/SL with only its `kept` leg, unchanged.
+    fn without_other_leg(&self, kept: &Order) -> Result<(&'static str, Payload), String> {
+        let n = self
+            .account
+            .native
+            .get(&kept.id)
+            .ok_or("Bitunix order identity not reconciled")?;
+        // The edit restates the kept price, so it would undo a whole placement still in flight.
+        // The engine's order lock already holds back a second change to this order.
+        if self.trading.live.values().any(|live| {
+            live.job
+                .active_position
+                .as_ref()
+                .is_some_and(|active| active.position_id == n.position_id)
+        }) {
+            return Err(format!(
+                "Your {} TP/SL is still being changed, so nothing was cancelled. Try again in a moment.",
+                kept.symbol
+            ));
+        }
+        let mut p = Payload::default();
+        // Two unproven orders could each be the position's own: name this one by its ID.
+        let full = (n.full_position || kept.amount == 0.0) && !self.rivals_unproven(n);
+        if full {
+            if n.position_id.is_empty() {
+                return Err("Missing positionId for Bitunix full-position TP/SL".into());
+            }
+            p.symbol = Some(kept.symbol.clone());
+            p.position_id = Some(n.position_id.clone());
+        } else {
+            p.order_id = Some(n.raw_id.clone());
+        }
+        let tp = kept.kind == OrderType::TakeProfit;
+        append_protection(
+            &mut p,
+            tp,
+            positive(kept.price, "TP/SL price")?,
+            kept.trigger_type,
+            if tp {
+                (&n.tp_execution, n.tp_limit)
+            } else {
+                (&n.sl_execution, n.sl_limit)
+            },
+            (!full).then_some(n.untyped_size.unwrap_or(kept.amount)),
+            !full,
+        )?;
+        Ok((if full { AMEND_FULL } else { AMEND_TPSL }, p))
+    }
+    /// Whether `entry` is cancelled by `/trade/cancel_orders`: a placed plain row or its
+    /// routable kept copy.
+    fn regular_entry(&self, store: &safe_cex_engine::Store, entry: &str) -> bool {
+        routable_lost_order(store, entry).is_some()
+            || store.order(entry).is_some_and(|o| {
+                matches!(o.kind, OrderType::Limit | OrderType::Market)
+                    && self.account.native.get(entry).is_some_and(|n| !n.attached)
+            })
     }
     fn replacement(
         &self,
@@ -1344,6 +1533,8 @@ impl BitunixFutures {
             sl_trigger_type: n.sl_stop,
             client_order_id: None,
             close: None,
+            attached_stop_scope: None,
+            replaces_order_id: None,
         };
         Ok(self.payloads(cx, &o)?.into_iter().next().map(|(_, p)| p))
     }
@@ -1377,7 +1568,9 @@ impl BitunixFutures {
         } else {
             None
         };
-        let full = n.full_position || o.amount == 0.0;
+        // The position endpoint names no order, so an unproven one is edited by its own ID and
+        // size: exact for both kinds, and a whole one stays whole (live 2026-12-23).
+        let full = n.untyped_size.is_none() && (n.full_position || o.amount == 0.0);
         // A LIMIT-executed TP/SL rests its limit at the old trigger: moving the trigger alone
         // would leave a stop that fires and then rests unfilled.
         if let Some(leg) = leg
@@ -1395,7 +1588,7 @@ impl BitunixFutures {
                 if leg == "tp" { "take profit" } else { "stop" }
             ));
         }
-        if (attached || full) && amount.is_some() {
+        if (attached || full || n.untyped_size.is_some()) && amount.is_some() {
             return Err(
                 "Bitunix full-position or attached TP/SL quantity cannot be amended".into(),
             );
@@ -1469,7 +1662,8 @@ impl BitunixFutures {
                                 amount.unwrap_or(row.amount)
                             } else {
                                 row.amount
-                            },
+                            }
+                            .max(meta.untyped_size.unwrap_or(0.0)),
                             m.precision.amount,
                         ),
                         "TP/SL quantity",
@@ -1550,9 +1744,9 @@ impl BitunixFutures {
                     return Err("Bitunix attached amend requires trigger price".into());
                 }
                 if let Ok(Some(mut replace)) = self.replacement(cx, parent, n) {
-                    replace.qty = p.qty.clone();
                     replace.tp_price = p.tp_price.clone();
                     replace.sl_price = p.sl_price.clone();
+                    replace.had = (n.sl, n.tp);
                     fallback = Some(Box::new(replace));
                 }
             }
@@ -1560,6 +1754,12 @@ impl BitunixFutures {
         };
         Ok(Job {
             steps: VecDeque::from([Step {
+                protection: if path == AMEND_FULL && n.full_position {
+                    p.closing_side = Some(o.side);
+                    PositionProtection::from_payload(&p, Some((&n.raw_id, id)))
+                } else {
+                    None
+                },
                 path,
                 body: text(&p),
                 call: Call::Amend {
@@ -1593,8 +1793,12 @@ impl BitunixFutures {
                 let policy = SerialPolicy {
                     credential: Some(credential),
                     pacing: None,
-                    // Native fails a refused job; it never completes `done []`.
-                    refusals_complete: false,
+                    // A symbol sweep may skip a definitively absent protection.
+                    refusals_complete: live
+                        .job
+                        .steps
+                        .iter()
+                        .any(|step| matches!(step.call, Call::CancelSymbol { .. })),
                 };
                 let (plan, slot) = cx
                     .admit_serial_plan(&live.preflight, next, policy)
@@ -1620,19 +1824,14 @@ impl BitunixFutures {
         let Some(mut step) = live.job.steps.pop_front() else {
             return self.finish(cx, command);
         };
-        if let Some((id, ..)) = &live.job.kept
-            && matches!(step.call, Call::Place { .. })
-        {
-            // A leg that filled while its sibling was cancelled has nothing left to protect.
-            if cx
-                .store
-                .order(id)
-                .is_some_and(|o| o.status == OrderStatus::Closed)
-            {
-                live.job.kept = None;
-                return self.advance(cx, command);
+        if let Some(plan) = &live.plan {
+            // The engine ends an unproven reply itself, with these words.
+            if step.path != PLACE && live.replacing.take().is_some() {
+                let _ = cx.present_plan_failure(plan, safe_cex_engine::UNKNOWN_OUTCOME_TEXT);
+            } else if let Some(symbol) = &live.replacing {
+                let gone = safe_cex_engine::error::order_gone_text(symbol, true);
+                let _ = cx.present_plan_failure(plan, gone);
             }
-            live.job.kept_sent = true;
         }
         // Native's gap between batch chunks: the Plan timer issues the call.
         if step.delay > 0.0
@@ -1690,7 +1889,7 @@ impl BitunixFutures {
         cx: &mut Cx<'_, Pending>,
         command: u32,
         slot: Slot,
-        step: Step,
+        mut step: Step,
         resent: bool,
     ) {
         let Some(live) = self.trading.live.get(&command) else {
@@ -1737,9 +1936,23 @@ impl BitunixFutures {
             }
         }
         let (method, params, body) = match &step.call {
+            Call::ReconcilePositionProtection { target, .. } => (
+                Method::Get,
+                Params::default()
+                    .str("symbol", &target.symbol)
+                    .str("positionId", &target.position_id)
+                    .str("limit", "100"),
+                None,
+            ),
             Call::ReconcileReplacement { parent, .. } => {
                 (Method::Get, Params::default().str("orderId", parent), None)
             }
+            // Both the history and the pending list are read by symbol.
+            Call::ConfirmProtectionCancel { symbol, .. } => (
+                Method::Get,
+                Params::default().str("symbol", symbol).str("limit", "100"),
+                None,
+            ),
             _ => (Method::Post, Params::default(), Some(step.body.clone())),
         };
         if !step.read() {
@@ -1766,6 +1979,53 @@ impl BitunixFutures {
         {
             live.settings_released = true;
         }
+        if let Some(target) = &mut step.protection {
+            self.capture_protection_baseline(cx, target);
+        }
+        let cancel_position = match &step.call {
+            Call::Cancel {
+                protection_position,
+                ..
+            } => protection_position.as_deref(),
+            _ => None,
+        };
+        if !resent
+            && let Some(position) = cancel_position.or_else(|| {
+                step.protection
+                    .as_ref()
+                    .map(|target| target.position_id.as_str())
+            })
+        {
+            let mut overlapping = false;
+            for (other, live) in &mut self.trading.live {
+                if *other == command {
+                    continue;
+                }
+                overlapping |= live.job.protection_cancel_positions.contains(position);
+                if let Some(active) = &mut live.job.active_position
+                    && active.position_id == position
+                {
+                    active.overlap = true;
+                    overlapping = true;
+                }
+            }
+            let job = &mut self.trading.live.get_mut(&command).expect("live job").job;
+            if let Some(target) = &step.protection {
+                job.active_position = Some(PositionWrite {
+                    position_id: target.position_id.clone(),
+                    symbol: target.symbol.clone(),
+                    sparse_updates: HashSet::new(),
+                    expected_id: target.expected_id().map(str::to_owned),
+                    previous_expected_id: None,
+                    overlap: overlapping,
+                    private_conflict: false,
+                    awaiting_readback: false,
+                    witness: None,
+                });
+            } else {
+                job.protection_cancel_positions.insert(position.to_owned());
+            }
+        }
         let pending = Pending::Trade(Request {
             command,
             step,
@@ -1773,11 +2033,18 @@ impl BitunixFutures {
             context: context.clone(),
             resent,
         });
-        if let Err((pending, reason)) =
-            cx.request_signed_managed(context, None, method, url, body, Box::new(recipe), pending)
-            && let Pending::Trade(request) = pending
+        match cx.request_signed_managed(context, None, method, url, body, Box::new(recipe), pending)
         {
-            self.trade_error(cx, request, reason.venue_error());
+            Ok(id) => {
+                if let Some(live) = self.trading.live.get_mut(&command) {
+                    live.telemetry_request = Some(id);
+                }
+            }
+            Err((pending, reason)) => {
+                if let Pending::Trade(request) = pending {
+                    self.trade_error(cx, request, reason.venue_error());
+                }
+            }
         }
     }
     /// Restores the job's optimistic rows: Creating removed, Canceling reopened.
@@ -1841,26 +2108,6 @@ impl BitunixFutures {
         }
         self.reread_held(cx);
     }
-    /// Fails the job under its owner; the journal projects the outcome.
-    /// Names the lost leg once its re-place went out and failed.
-    fn kept_gone(&mut self, command: u32, error: &mut VenueError) {
-        let Some(job) = self
-            .trading
-            .live
-            .get_mut(&command)
-            .map(|live| &mut live.job)
-        else {
-            return;
-        };
-        if !job.kept_sent {
-            return;
-        }
-        if let Some((_, symbol, side, kind)) = job.kept.take() {
-            let unknown = error.outcome == Some(Outcome::Unknown);
-            let gone = safe_cex_engine::error::stop_gone_text(&symbol, side, kind, unknown);
-            error.message = format!("{gone}: {}", error.message);
-        }
-    }
     // This observes existing identities only; the engine journal owns outcomes.
     fn report_unknown(&self, cx: &mut Cx<'_, Pending>, request: &Request) {
         let Some(live) = self.trading.live.get(&request.command) else {
@@ -1876,17 +2123,18 @@ impl BitunixFutures {
             step.report_unknown(cx, request.command, "withheld");
         }
     }
+    /// Fails the job under its owner; the journal projects the outcome.
     fn end(&mut self, cx: &mut Cx<'_, Pending>, command: u32, mut error: VenueError) {
-        self.kept_gone(command, &mut error);
-        if error.outcome == Some(Outcome::Unknown) {
-            error.message = if error.message.is_empty() {
-                "The outcome is unknown. Check Open Orders".into()
-            } else {
-                format!(
-                    "{}. The outcome is unknown. Check Open Orders",
-                    error.message
-                )
-            };
+        let unknown = error.outcome == Some(Outcome::Unknown);
+        let replacing = (self.trading.live.get_mut(&command))
+            .and_then(|live| live.replacing.take())
+            .map(|symbol| safe_cex_engine::error::order_gone_text(&symbol, unknown));
+        // The entry is gone, so these words describe it better than the first leg's refusal.
+        if let Some(gone) = &replacing {
+            error.message = safe_cex_engine::error::with_detail(gone, &error.message);
+            error.presents = true;
+        } else if unknown {
+            error.message = unknown_failure_text(&error.message);
             error.presents = true;
         }
         let Some(live) = self.take_live(command) else {
@@ -1983,6 +2231,22 @@ impl BitunixFutures {
         self.account.reask = false;
         self.account.reconcile = false;
     }
+    pub(crate) fn capture_cancel_prefix(
+        &self,
+        request: &Request,
+        evidence: &mut safe_cex_engine::request_context::UnprovenEvidence,
+    ) {
+        if request.step.path == CANCEL_ALL
+            && let Some(report) = self
+                .trading
+                .live
+                .get(&request.command)
+                .and_then(|live| live.job.cancel_report.as_ref())
+        {
+            evidence.write_plan(&report.journal);
+        }
+    }
+
     fn cancel_failure(&mut self, request: &Request, error: &VenueError) {
         let Some(report) = self
             .trading
@@ -1993,7 +2257,7 @@ impl BitunixFutures {
             return;
         };
         let ids = match &request.step.call {
-            Call::Cancel { ids, .. } => ids.clone(),
+            Call::Cancel { ids, covered, .. } => ids.iter().chain(covered).cloned().collect(),
             Call::CancelSymbol { .. } => report.targets.clone(),
             _ => return,
         };
@@ -2035,7 +2299,8 @@ impl BitunixFutures {
         if let Some(live) = self.trading.live.get_mut(&command) {
             live.current = Some((request.slot.clone(), request.context.clone()));
         }
-        // TS fallback checks the cancellation code, then places the prepared replacement.
+        // The cancel's answer says nothing about fills, and Bitunix also accepts the cancel of
+        // a filled order: the replacement waits for a read of what was left (TEAL-1166).
         let symbol = p.symbol.clone().unwrap_or_default();
         let ids: Vec<_> = cx
             .store
@@ -2053,54 +2318,36 @@ impl BitunixFutures {
             .collect();
         if let Some(live) = self.trading.live.get_mut(&command) {
             live.job.steps.push_front(Step {
-                path: PLACE,
-                body: text(p),
-                call: Call::Amend {
-                    id: id.clone(),
+                protection: None,
+                path: ORDER_DETAIL,
+                body: String::new(),
+                call: Call::ReconcileReplacement {
                     parent: parent.clone(),
-                    leg: *leg,
-                    fallback: None,
+                    payload: p.clone(),
+                    amend: Some((id.clone(), *leg)),
                 },
                 delay: 0.0,
             });
             live.job.steps.push_front(Step {
+                protection: None,
                 path: CANCEL,
                 body: text(&Cancel {
                     symbol: &symbol,
                     order_list: vec![Identity { order_id: parent }],
                 }),
                 call: Call::Cancel {
+                    protection_order_id: None,
+                    protection_position: None,
                     ids,
+                    covered: Vec::new(),
                     require_ack: true,
+                    kept: None,
                 },
                 delay: 0.0,
             });
         }
         self.advance(cx, command);
         true
-    }
-    fn failure_continues(&mut self, request: &Request, cancel_resolved: bool) -> bool {
-        let Some(live) = self.trading.live.get_mut(&request.command) else {
-            return false;
-        };
-        let cancel = cancel_resolved && matches!(request.step.call, Call::Cancel { .. });
-        if cancel {
-            // TS cancelOrders ignores resolved native refusal bodies before rebuilding.
-            for step in &mut live.job.steps {
-                if let Call::ReconcileReplacement { payload, .. } = &step.call {
-                    *step = Step {
-                        path: PLACE,
-                        body: text(payload),
-                        call: Call::Place {
-                            clients: payload.client_id.clone().into_iter().collect(),
-                            batch: false,
-                        },
-                        delay: 0.0,
-                    };
-                }
-            }
-        }
-        cancel || matches!(request.step.call, Call::Place { batch: true, .. })
     }
     /// A call failed in transport; a released write is Unknown.
     pub(crate) fn trade_failed(
@@ -2112,6 +2359,10 @@ impl BitunixFutures {
         let write = !request.step.read();
         if let Some(plan) = self.trading.plan(request.command).cloned() {
             let _ = cx.finish_plan_failed_call(&plan, &request.slot, &request.context);
+        }
+        if let Some(error) = request.step.unread_replacement() {
+            unplaced_cause(cx, message);
+            return self.end(cx, request.command, error);
         }
         // A lost in-job read leaves earlier facts selected; its text follows.
         if !write && let Some(live) = self.trading.live.get_mut(&request.command) {
@@ -2128,14 +2379,15 @@ impl BitunixFutures {
         request: Request,
         mut error: VenueError,
     ) {
-        self.kept_gone(request.command, &mut error);
         self.cancel_failure(&request, &error);
         // Never released: a settings scope ends with the job.
         if let Some(live) = self.trading.live.get_mut(&request.command) {
             live.settings_released = false;
         }
-        // An unreleased call the engine already stopped leaves it the terminal.
-        if let Some(plan) = self.trading.plan(request.command).cloned()
+        // An unreleased call the engine already stopped leaves it the terminal. The read of a
+        // cancelled entry wrote nothing to stop: its own words end the job below.
+        if request.step.unread_replacement().is_none()
+            && let Some(plan) = self.trading.plan(request.command).cloned()
             && cx
                 .finish_plan_failed_call(&plan, &request.slot, &request.context)
                 .is_err()
@@ -2144,6 +2396,10 @@ impl BitunixFutures {
                 Self::cleanup(cx, &live.job);
             }
             return self.debounce(cx, Axis::Orders);
+        }
+        if let Some(unplaced) = request.step.unread_replacement() {
+            unplaced_cause(cx, &error.message);
+            error = unplaced;
         }
         self.end(cx, request.command, error);
     }
@@ -2160,6 +2416,12 @@ impl BitunixFutures {
         if cx.validate_plan_delivery(&plan, &request.context).is_err() {
             return;
         }
+        if matches!(request.step.call, Call::ReconcilePositionProtection { .. }) {
+            return self.position_protection_answer(cx, request, response);
+        }
+        if matches!(request.step.call, Call::ConfirmProtectionCancel { .. }) {
+            return self.protection_cancel_answer(cx, request, response);
+        }
         if request.step.read() {
             return self.replacement_answer(cx, request, response);
         }
@@ -2170,21 +2432,73 @@ impl BitunixFutures {
         // Fence before parsing: a partial ACK can apply accepted effects and
         // then stop on a rejected or malformed sibling.
         cx.store.invalidate_order_snapshots();
-        let data = match error::response_data(&response, true) {
-            Ok(data) => data,
-            // A stale TP/SL: filled or canceled already. The reconcile below settles which.
-            Err(error)
-                if request.step.path == CANCEL_TPSL
-                    && error.venue_code.as_deref() == Some("20007") =>
+        let (data, skipped_cancel) =
+            match error::response_data(&response, true) {
+                Ok(data) => (data, None),
+                // A symbol sweep can skip an already absent row, with no sibling to recreate.
+                Err(error)
+                    if request.step.path == CANCEL_TPSL
+                        && (200..300).contains(&response.status)
+                        && error.venue_code.as_deref() == Some("20007")
+                        && self.trading.live.get(&command).is_some_and(|live| {
+                            live.job
+                                .steps
+                                .iter()
+                                .any(|step| matches!(step.call, Call::CancelSymbol { .. }))
+                                && !live.job.steps.iter().any(|step| {
+                                    matches!(step.call, Call::ReconcileReplacement { .. })
+                                })
+                        }) =>
+                {
+                    ("null", Some(error.message))
+                }
+                // Its documented answer carries only the code, which already read 0 here.
+                Err(_) if request.step.path == CANCEL_ALL && error::empty_success(&response) => {
+                    ("null", None)
+                }
+                Err(error) if self.target_gone(&request, &response, &error) => {
+                    return self.cancel_gone(cx, request, &response, error);
+                }
+                Err(error) => return self.write_refused(cx, request, &response, error),
+            };
+        if (request.step.path == FULL_TPSL || request.step.path == AMEND_FULL)
+            && !request.step.cancels()
+        {
+            let object = data.trim_start().starts_with('{');
+            let numeric_success = response.body.trim_start().starts_with('{')
+                && serde_json::from_str::<NumericSuccess>(response.body)
+                    .is_ok_and(|ack| ack.code == 0);
+            if object
+                && numeric_success
+                && serde_json::from_str::<NullProtectionAck>(data).is_ok()
+                && request.step.protection.is_some()
             {
-                "null"
+                return self.reconcile_position_protection(cx, request);
             }
-            // Its documented answer carries only the code, which already read 0 here.
-            Err(error) if request.step.path == CANCEL_ALL && error.message == error::NO_DATA => {
-                "null"
+            let proven_native_id = object
+                && match &request.step.call {
+                    Call::Amend { parent, .. } => serde_json::from_str::<AmendAck<'_>>(data)
+                        .is_ok_and(|ack| {
+                            !ack.order_id.trim().is_empty() && ack.order_id.as_ref() == parent
+                        }),
+                    _ => ack_identity(data, false)
+                        .is_ok_and(|(id, malformed)| id.is_some() && !malformed),
+                };
+            if !proven_native_id {
+                return self.write_refused(
+                    cx,
+                    request,
+                    &response,
+                    error::malformed("Unproven Bitunix position TP/SL acknowledgement", true),
+                );
             }
-            Err(error) => return self.write_refused(cx, request, &response, error),
-        };
+        }
+        if skipped_cancel.is_some()
+            && let Call::Cancel { ids, .. } = &request.step.call
+        {
+            let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+            self.note_gone(cx, &request, &ids);
+        }
         let accepted = match &request.step.call {
             Call::Place {
                 clients,
@@ -2194,7 +2508,31 @@ impl BitunixFutures {
                 clients,
                 batch: true,
             } => self.batch_answer(cx, &request, data, clients.len()),
-            Call::Cancel { ids, .. } => self.cancel_answer(cx, &request, &response, data, ids),
+            Call::Cancel { .. } if skipped_cancel.is_some() => cx
+                .classify_write(
+                    &request.context,
+                    &codes::BITUNIX,
+                    Some(&Native {
+                        code: NativeCode::Int(20007),
+                        message: "",
+                    }),
+                    skipped_cancel.expect("skipped cancel message"),
+                )
+                .and_then(|fact| {
+                    cx.http_write_fact(
+                        &request.context,
+                        WriteFact::Failed {
+                            fact,
+                            known_effects: false,
+                        },
+                        Some(safe_cex_engine::request_context::RejectionReports::tolerated_serial_refusal()),
+                    )
+                })
+                .map(drop)
+                .map_err(|_| None),
+            Call::Cancel { ids, covered, .. } => {
+                self.cancel_answer(cx, &request, &response, data, ids, covered)
+            }
             Call::CancelSymbol { symbol } => {
                 let ids: Vec<_> = cx
                     .store
@@ -2203,7 +2541,7 @@ impl BitunixFutures {
                     .filter(|o| o.symbol == *symbol)
                     .map(|o| o.id.clone())
                     .collect();
-                self.cancel_answer(cx, &request, &response, data, &ids)
+                self.cancel_answer(cx, &request, &response, data, &ids, &[])
             }
             Call::Amend {
                 id, parent, leg, ..
@@ -2245,14 +2583,13 @@ impl BitunixFutures {
                 self.debounce(cx, Axis::Positions);
                 Ok(())
             }
-            Call::ReconcileReplacement { .. } => unreachable!("a Read call"),
+            Call::ReconcileReplacement { .. }
+            | Call::ReconcilePositionProtection { .. }
+            | Call::ConfirmProtectionCancel { .. } => unreachable!("a Read call"),
         };
         // Settings writes record their acceptance here; order writes did above.
         if accepted.is_ok()
-            && matches!(
-                request.step.call,
-                Call::Leverage { .. } | Call::Margin { .. } | Call::Mode { .. }
-            )
+            && request.step.setting()
             && cx
                 .http_write_fact(
                     &request.context,
@@ -2275,6 +2612,7 @@ impl BitunixFutures {
         match accepted {
             Ok(()) => {
                 if let Some(live) = self.trading.live.get_mut(&command) {
+                    live.job.active_position = None;
                     live.current = Some((request.slot, request.context));
                 }
                 self.advance(cx, command);
@@ -2283,8 +2621,15 @@ impl BitunixFutures {
                 if error.outcome == Some(Outcome::Unknown) {
                     self.report_unknown(cx, &request);
                 }
-                let continues = error.outcome != Some(Outcome::Unknown)
-                    && self.failure_continues(&request, (200..300).contains(&response.status));
+                self.native_unknown(
+                    cx,
+                    &request,
+                    response.status,
+                    &error,
+                    error.outcome == Some(Outcome::Unknown),
+                );
+                let continues =
+                    error.outcome != Some(Outcome::Unknown) && request.step.batch_place();
                 if let Some(live) = self.trading.live.get_mut(&command) {
                     live.current = Some((request.slot, request.context));
                 }
@@ -2318,20 +2663,22 @@ impl BitunixFutures {
             .as_deref()
             .filter(|_| (200..300).contains(&response.status))
             .and_then(|code| code.parse::<i64>().ok());
-        let native = code.map(|code| Native {
-            code: NativeCode::Int(code),
-            message: "",
-        });
         let mut error = error;
-        self.kept_gone(command, &mut error);
         let mut refused = false;
         // Live: a batch answered 20003 with its orders resting. Only 10007's signature refusal,
         // which the venue resends past, proves a batch sent nothing.
-        let batch_unproven = matches!(request.step.call, Call::Place { batch: true, .. })
-            && code.is_some_and(|code| code != 10007);
+        let batch_unproven = request.step.batch_place() && code.is_some_and(|code| code != 10007);
         if batch_unproven {
             error = error.outcome(Outcome::Unknown);
         }
+        let native = code.map(|code| Native {
+            code: NativeCode::Int(code),
+            message: if request.step.path == CANCEL_ALL {
+                error.venue_message.as_ref().map_or("", AsRef::as_ref)
+            } else {
+                ""
+            },
+        });
         let classified = if batch_unproven {
             Err(())
         } else {
@@ -2343,26 +2690,37 @@ impl BitunixFutures {
             )
             .map_err(|_| ())
         };
-        let grant = match classified {
+        let (grant, unknown) = match classified {
             Ok(fact) => {
+                let cause = error
+                    .cause_code
+                    .or_else(|| safe_cex_engine::ErrorCause::unproven_write_http(response.status));
+                let fact = fact.with_unknown_cause(cause);
                 refused = fact.verdict().is_refusal();
-                cx.http_write_fact(
-                    &request.context,
-                    WriteFact::Failed {
-                        fact,
-                        known_effects: false,
-                    },
-                    None,
+                let unknown = fact.error().outcome == Some(Outcome::Unknown);
+                (
+                    cx.http_write_fact(
+                        &request.context,
+                        WriteFact::Failed {
+                            fact,
+                            known_effects: false,
+                        },
+                        None,
+                    ),
+                    unknown,
                 )
             }
-            Err(_) => cx
-                .http_write_unproven(&request.context, error.message.clone())
-                .map(|()| None),
+            Err(_) => (
+                cx.http_write_unproven(&request.context, error.message.clone())
+                    .map(|()| None),
+                true,
+            ),
         };
         let grant = match grant {
             Ok(grant) => grant,
             Err(_) => return,
         };
+        self.native_unknown(cx, &request, response.status, &error, unknown);
         // A proven refusal settles a settings write; a resend re-releases it.
         if refused
             && grant.is_none()
@@ -2426,14 +2784,7 @@ impl BitunixFutures {
         if refused && self.amend_fallback(cx, &request, &message) {
             return;
         }
-        let cancel_resolved = (200..300).contains(&response.status)
-            && (self
-                .trading
-                .live
-                .get(&command)
-                .is_some_and(|live| !live.amend)
-                || (error.venue_code.is_none() && error.message == error::NO_DATA));
-        if refused && self.failure_continues(&request, cancel_resolved) {
+        if refused && request.step.batch_place() {
             if let Some(live) = self.trading.live.get_mut(&command) {
                 live.failure.get_or_insert(error);
             }
@@ -2445,10 +2796,44 @@ impl BitunixFutures {
         self.end(cx, command, error);
     }
     /// The same call bytes under the resend Context, re-signed.
+    fn capture_protection_baseline(&self, cx: &Cx<'_, Pending>, target: &mut PositionProtection) {
+        target.already_matched = false;
+        target.baseline_id = None;
+        let mut unique = None;
+        let mut multiple = false;
+        for (id, row) in &self.account.native {
+            if row.position_id != target.position_id
+                || row.attached
+                || !row.full_position
+                || !cx.store.order(id).is_some_and(|order| {
+                    matches!(order.status, OrderStatus::Open | OrderStatus::Updating)
+                })
+                || self.account.terminal.contains_key(&row.raw_id)
+                || target
+                    .original_id
+                    .as_ref()
+                    .is_some_and(|id| id != &row.raw_id)
+            {
+                continue;
+            }
+            multiple |= unique.is_some_and(|id| id != row.raw_id.as_str());
+            unique = Some(row.raw_id.as_str());
+            target.already_matched |= target.matches_triggers(
+                row.tp,
+                row.tp_stop.map(stop_value).unwrap_or_default(),
+                row.sl,
+                row.sl_stop.map(stop_value).unwrap_or_default(),
+            );
+        }
+        if !multiple {
+            target.baseline_id = unique.map(str::to_owned);
+        }
+    }
+
     fn issue_resent(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
         let Request {
             command,
-            step,
+            mut step,
             slot,
             context,
             ..
@@ -2467,6 +2852,20 @@ impl BitunixFutures {
             body.clone(),
             self.options.testnet,
         );
+        if let Some(target) = &mut step.protection {
+            self.capture_protection_baseline(cx, target);
+            if let Some(live) = self.trading.live.get_mut(&command) {
+                live.telemetry_request = None;
+                if let Some(active) = &mut live.job.active_position {
+                    active.witness = None;
+                    active.private_conflict = false;
+                    active.sparse_updates.clear();
+                    active.previous_expected_id = active.expected_id.take();
+                    active.expected_id = target.expected_id().map(str::to_owned);
+                    active.awaiting_readback = false;
+                }
+            }
+        }
         let pending = Pending::Trade(Request {
             command,
             step,
@@ -2474,7 +2873,7 @@ impl BitunixFutures {
             context: context.clone(),
             resent: true,
         });
-        if let Err((pending, reason)) = cx.request_signed_managed(
+        match cx.request_signed_managed(
             context,
             None,
             Method::Post,
@@ -2482,9 +2881,38 @@ impl BitunixFutures {
             body,
             Box::new(recipe),
             pending,
-        ) && let Pending::Trade(request) = pending
+        ) {
+            Ok(id) => {
+                if let Some(live) = self.trading.live.get_mut(&command) {
+                    live.telemetry_request = Some(id);
+                }
+            }
+            Err((pending, reason)) => {
+                if let Pending::Trade(request) = pending {
+                    self.trade_error(cx, request, reason.venue_error());
+                }
+            }
+        }
+    }
+    fn native_unknown(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+        status: u16,
+        error: &VenueError,
+        unknown: bool,
+    ) {
+        // Engine-sealed statuses (408/429/5xx) never reach the venue; every
+        // status that does, 3xx and other 4xx included, is reported here.
+        if unknown
+            && let Some(id) = self
+                .trading
+                .live
+                .get(&request.command)
+                .and_then(|live| live.telemetry_request)
         {
-            self.trade_error(cx, request, reason.venue_error());
+            let event = crate::unknown_outcome::project(request.command, id, Some(status), error);
+            cx.event(event.level, event.code, event.message, event.fields);
         }
     }
     /// Records an accepted or unproven write fact; `Err(None)` means the
@@ -2500,10 +2928,22 @@ impl BitunixFutures {
                 .map(drop)
                 .map_err(|_| None),
             // A 2xx that does not prove the write is Unknown.
-            Err(message) => match cx.http_write_unproven(&request.context, message.clone()) {
-                Ok(()) => Err(Some(error::malformed(message, true))),
-                Err(_) => Err(None),
-            },
+            Err(message) => {
+                let error = error::malformed(message, true);
+                let fact = safe_cex_engine::classify::unproven_reply(error.message.clone())
+                    .with_unknown_cause(error.cause_code);
+                match cx.http_write_fact(
+                    &request.context,
+                    WriteFact::Failed {
+                        fact,
+                        known_effects: false,
+                    },
+                    None,
+                ) {
+                    Ok(_) => Err(Some(error)),
+                    Err(_) => Err(None),
+                }
+            }
         }
     }
     fn place_answer(
@@ -2520,19 +2960,27 @@ impl BitunixFutures {
                 .first()
                 .cloned()
                 .ok_or_else(|| "Bitunix place response has no order ID".to_owned()),
-            Ok((_, true)) => Err("Malformed Bitunix order acknowledgement".to_owned()),
+            Ok((_, true)) => Err("Bitunix’s order reply couldn’t be read".to_owned()),
             Err(error) => Err(error),
         };
+        if let Ok(id) = &accepted
+            && request.step.path == FULL_TPSL
+        {
+            self.account.full_position_ids.insert(id.clone());
+        }
         if let (Ok(id), Some(live)) = (&accepted, self.trading.live.get_mut(&request.command)) {
             live.job.ids.push(id.clone());
         }
         let result = Self::record(cx, request, accepted.map(|id| vec![id]));
         if result.is_ok()
-            && let Some(live) = self.trading.live.get_mut(&request.command)
-            && live.job.kept_sent
+            && let Some(symbol) = (self.trading.live.get_mut(&request.command))
+                .and_then(|live| live.job.unstopped.take())
         {
-            live.job.kept = None;
-            live.job.kept_sent = false;
+            cx.notice(
+                safe_cex_engine::log::Level::Warn,
+                safe_cex_engine::log::code::SETTING_CAUTION,
+                format!("Your {symbol} order was placed again without a stop loss."),
+            );
         }
         result
     }
@@ -2562,7 +3010,11 @@ impl BitunixFutures {
             error_code: Option<error::Code>,
         }
         let Ok(rows) = serde_json::from_str::<BatchResult<'_>>(data) else {
-            return Self::record(cx, request, Err("Malformed Bitunix batch response".into()));
+            return Self::record(
+                cx,
+                request,
+                Err("Bitunix’s batch reply couldn’t be read".into()),
+            );
         };
         let (successes, mut malformed) = match ack_rows(rows.success_list) {
             Ok(rows) => (rows, false),
@@ -2644,6 +3096,298 @@ impl BitunixFutures {
             Err(_) => Err(None),
         }
     }
+    /// This cancel only removes: no later step of its command places anything.
+    fn only_removes(&self, command: u32) -> bool {
+        self.trading.live.get(&command).is_some_and(|live| {
+            !live.amend
+                && live.job.steps.iter().all(|step| {
+                    matches!(step.call, Call::Cancel { .. } | Call::CancelSymbol { .. })
+                })
+        })
+    }
+    /// Bitunix's own cancel, as when the position closes, also ends the order. A command that
+    /// places something afterwards still needs the requested one.
+    fn cancel_proven(&self, command: u32, status: &str) -> bool {
+        status == "CANCELED" || status == "SYSTEM_CANCELED" && self.only_removes(command)
+    }
+    fn cancel_codes(&self, command: u32) -> &'static classify::CodeTable {
+        if self.only_removes(command) {
+            &codes::BITUNIX_CANCEL
+        } else {
+            &codes::BITUNIX
+        }
+    }
+    /// The whole reply says "order not found" for a cancel of one native order.
+    /// Not for a leg removed by an edit: the leg it meant to keep is gone too.
+    fn target_gone(&self, request: &Request, response: &Response<'_>, error: &VenueError) -> bool {
+        let Call::Cancel {
+            ids,
+            protection_order_id,
+            kept: None,
+            ..
+        } = &request.step.call
+        else {
+            return false;
+        };
+        let native: HashSet<_> = ids
+            .iter()
+            .map(|id| self.account.native_order_id(id, false))
+            .collect();
+        (200..300).contains(&response.status)
+            && error
+                .venue_code
+                .as_deref()
+                .and_then(|code| code.parse().ok())
+                == Some(codes::NOT_FOUND)
+            && (protection_order_id.is_some() || native.len() == 1)
+            && self.only_removes(request.command)
+    }
+    /// Ends the command's cancel of an order Bitunix no longer has. The rows keep their status
+    /// for the order read that follows: 20007 does not say how the order ended.
+    fn cancel_gone(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        response: &Response<'_>,
+        error: VenueError,
+    ) {
+        let fact = match cx.classify_write(
+            &request.context,
+            &codes::BITUNIX_CANCEL,
+            Some(&Native {
+                code: NativeCode::Int(codes::NOT_FOUND),
+                message: "",
+            }),
+            error.message.clone(),
+        ) {
+            Ok(fact) if fact.verdict() == Verdict::Satisfied(SatisfiedIntent::Cancel) => fact,
+            _ => return self.write_refused(cx, request, response, error),
+        };
+        let Call::Cancel { ids, covered, .. } = &request.step.call else {
+            return;
+        };
+        let recorded = cx.http_write_fact(
+            &request.context,
+            WriteFact::Failed {
+                fact,
+                known_effects: false,
+            },
+            None,
+        );
+        if recorded.is_err() {
+            return;
+        }
+        let targets: Vec<_> = ids.iter().chain(covered).map(String::as_str).collect();
+        self.note_gone(cx, &request, &targets);
+        cx.store.forget_lost_orders(&targets);
+        self.account.generations[2] += 1;
+        self.debounce(cx, Axis::Orders);
+        let command = request.command;
+        if let Some(live) = self.trading.live.get_mut(&command) {
+            live.current = Some((request.slot, request.context));
+        }
+        self.advance(cx, command);
+    }
+    /// Bitunix no longer has these, which does not say how they ended: the engine settles
+    /// each one the caller named. Call before their rows go.
+    fn note_gone(&mut self, cx: &mut Cx<'_, Pending>, request: &Request, ids: &[&str]) {
+        let tpsl = match &request.step.call {
+            Call::Cancel {
+                protection_order_id,
+                ..
+            } => protection_order_id.as_deref(),
+            _ => None,
+        };
+        let live = self.trading.live.get_mut(&request.command);
+        let mut report = live.and_then(|live| live.job.cancel_report.as_mut());
+        let mut named = Vec::new();
+        for id in ids {
+            if let Some(report) = &mut report {
+                if !report.targets.iter().any(|target| target == id) {
+                    continue;
+                }
+                report.record(id, gone_element());
+            }
+            named.push(*id);
+        }
+        for id in named {
+            self.cancel_found_gone(cx, request.command, id, tpsl);
+        }
+    }
+    fn unproven_cancel(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+        message: &str,
+    ) -> Result<(), Option<VenueError>> {
+        self.cancel_failure(request, &error::malformed(message, true));
+        Self::record(cx, request, Err(message.into()))
+    }
+
+    fn confirm_protection_cancel(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+        target: &str,
+        ids: &[String],
+        kept: Option<OrderType>,
+    ) -> Result<(), Option<VenueError>> {
+        const UNCONFIRMED: &str =
+            "Bitunix acknowledged the cancellation request but didn’t confirm the cancellation";
+        let symbol = ids
+            .iter()
+            .find_map(|id| cx.store.order(id))
+            .map(|row| row.symbol.clone())
+            .filter(|symbol| !symbol.is_empty());
+        let Some(symbol) = symbol else {
+            return self.unproven_cancel(cx, request, UNCONFIRMED);
+        };
+        let Ok(receipt) = cx.http_pending_cancel(&request.context) else {
+            return self.unproven_cancel(cx, request, UNCONFIRMED);
+        };
+        // Unknown until the read proves it; a proof records Applied over this.
+        self.cancel_failure(request, &error::malformed(UNCONFIRMED, true));
+        if let Some(live) = self.trading.live.get_mut(&request.command) {
+            live.job.steps.push_front(Step {
+                protection: None,
+                path: if kept.is_some() {
+                    crate::account::TPSL
+                } else {
+                    TPSL_HISTORY
+                },
+                body: String::new(),
+                call: Call::ConfirmProtectionCancel {
+                    receipt: Box::new(receipt),
+                    symbol,
+                    order_id: target.to_owned(),
+                    ids: ids.to_vec(),
+                    kept,
+                    rereads: 3,
+                },
+                delay: 0.0,
+            });
+        }
+        Ok(())
+    }
+
+    /// Positive-only (TEAL-808): the one row with this exact ID and symbol reads CANCELED in
+    /// history, or is listed with only its kept leg. Anything else is read again, since the
+    /// venue can list a change late (TEAL-1104), then stays Unknown; the write never resends.
+    fn protection_cancel_answer(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        response: Response<'_>,
+    ) {
+        let command = request.command;
+        let Call::ConfirmProtectionCancel {
+            receipt,
+            symbol,
+            order_id,
+            ids,
+            kept,
+            rereads,
+        } = request.step.call
+        else {
+            return;
+        };
+        let rows = error::response_data(&response, false)
+            .ok()
+            .and_then(|data| {
+                if kept.is_some() {
+                    serde_json::from_str(data).ok()
+                } else {
+                    history_rows(data).map(|(_, rows)| rows)
+                }
+            });
+        let listed = rows.is_some_and(|rows| {
+            let mut rows = rows.iter().filter(|row| row.order_id == order_id.as_str());
+            rows.next().is_some_and(|row| {
+                row.symbol == symbol.as_str()
+                    && match kept {
+                        None => self.cancel_proven(command, &row.order_status),
+                        Some(OrderType::StopLoss) => {
+                            row.sl_price.is_some() && row.tp_price.is_none()
+                        }
+                        Some(_) => row.tp_price.is_some() && row.sl_price.is_none(),
+                    }
+            }) && rows.next().is_none()
+        });
+        // The kept leg's own cancel can end the whole order meanwhile.
+        let canceled = listed
+            || kept.is_some()
+                && ids.iter().all(|id| {
+                    cx.store
+                        .order(id)
+                        .is_some_and(|row| row.status == OrderStatus::Canceled)
+                });
+        let Some(live) = self.trading.live.get_mut(&command) else {
+            return;
+        };
+        live.current = Some((request.slot, request.context));
+        if !canceled && rereads > 0 {
+            live.job.steps.push_front(Step {
+                protection: None,
+                path: request.step.path,
+                body: String::new(),
+                call: Call::ConfirmProtectionCancel {
+                    receipt,
+                    symbol,
+                    order_id,
+                    ids,
+                    kept,
+                    rereads: rereads - 1,
+                },
+                delay: 500.0,
+            });
+            return self.advance(cx, command);
+        }
+        if !canceled || cx.confirm_pending_cancel(*receipt).is_err() {
+            return self.end(
+                cx,
+                command,
+                error::malformed(
+                    match kept {
+                        None => "Bitunix acknowledged the cancellation request but didn’t confirm the cancellation",
+                        Some(OrderType::StopLoss) => "Bitunix didn’t confirm that your take profit was removed. The request kept your stop",
+                        Some(_) => "Bitunix didn’t confirm that your stop was removed. The request kept your take profit",
+                    },
+                    true,
+                ),
+            );
+        }
+        if let Some(report) = live.job.cancel_report.as_mut() {
+            for id in &ids {
+                report.record(
+                    id,
+                    ElementResult::Applied {
+                        effect: AppliedEffect::Cancel,
+                        target_order_id: Some(id.clone()),
+                        position_key: None,
+                    },
+                );
+            }
+        }
+        if kept.is_none() {
+            self.account.terminal.insert(order_id.clone(), cx.now);
+            self.account.full_position_ids.remove(&order_id);
+        }
+        // A list read issued before the edit cannot bring the removed leg back.
+        self.account.generations[Axis::Tpsl.index()] += 1;
+        cx.store.invalidate_order_snapshots();
+        for id in &ids {
+            cx.store.update_order(id, |row| {
+                if !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                    row.status = OrderStatus::Canceled;
+                }
+            });
+        }
+        cx.store
+            .forget_lost_orders(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        self.debounce(cx, Axis::Orders);
+        self.advance(cx, command);
+    }
+
     fn cancel_answer(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -2651,10 +3395,16 @@ impl BitunixFutures {
         response: &Response<'_>,
         data: &str,
         ids: &[String],
+        covered: &[String],
     ) -> Result<(), Option<VenueError>> {
-        let (require_ack, sweep) = match &request.step.call {
-            Call::Cancel { require_ack, .. } => (*require_ack, false),
-            Call::CancelSymbol { .. } => (false, true),
+        let (require_ack, sweep, protection_id, kept) = match &request.step.call {
+            Call::Cancel {
+                require_ack,
+                protection_order_id,
+                kept,
+                ..
+            } => (*require_ack, false, protection_order_id.as_deref(), *kept),
+            Call::CancelSymbol { .. } => (false, true, None, None),
             _ => unreachable!("cancellation response"),
         };
         #[derive(Deserialize, Default)]
@@ -2668,33 +3418,65 @@ impl BitunixFutures {
             error_code: Option<error::Code>,
         }
         #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Canceled<'a> {
             #[serde(borrow, default = "empty_list")]
             success_list: &'a serde_json::value::RawValue,
             #[serde(borrow, default = "empty_list")]
             failure_list: &'a serde_json::value::RawValue,
         }
-        let ack = if data.trim() == "null" {
-            Ok(Canceled {
+        // Live: `{"orderId":"…","clientId":null}`. TP/SL orders take no caller ID.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct CancelReceipt<'a> {
+            #[serde(borrow, deserialize_with = "crate::wire::text")]
+            order_id: Str<'a>,
+            #[serde(default, rename = "clientId")]
+            _client_id: Option<()>,
+        }
+        if let Some(target) = protection_id
+            && data.trim_start().starts_with('{')
+            && (serde_json::from_str::<CancelReceipt<'_>>(data)
+                .is_ok_and(|receipt| receipt.order_id == target)
+                || kept.is_some() && serde_json::from_str::<NullProtectionAck>(data).is_ok())
+        {
+            // The receipt only acknowledges the request; a read must prove it.
+            return self.confirm_protection_cancel(cx, request, target, ids, kept);
+        }
+        if kept.is_some() {
+            return self.unproven_cancel(
+                cx,
+                request,
+                "Bitunix’s TP/SL edit reply couldn’t be read",
+            );
+        }
+        let ack = match data.trim() {
+            "null" => Some(Canceled {
                 success_list: empty_list(),
                 failure_list: empty_list(),
-            })
-        } else {
-            serde_json::from_str::<Canceled<'_>>(data)
+            }),
+            body if body.starts_with('{') => serde_json::from_str::<Canceled<'_>>(body).ok(),
+            _ => None,
         };
-        let Ok(ack) = ack else {
-            return Self::record(cx, request, Err("Malformed Bitunix cancellation".into()));
+        let Some(ack) = ack else {
+            return self.unproven_cancel(
+                cx,
+                request,
+                "Bitunix’s cancellation reply couldn’t be read",
+            );
         };
         let raw_ids: Vec<_> = ids
             .iter()
             .map(|id| {
                 self.account
-                    .native
-                    .get(id)
-                    .map_or(id.as_str(), |n| n.raw_id.as_str())
+                    .native_order_id(id, protection_id.is_some())
                     .to_owned()
             })
+            .collect();
+        // Kept attached legs answer under their entry's native order (AGT-71).
+        let covered_raw: Vec<_> = covered
+            .iter()
+            .map(|id| id.split_once("__").map_or(id.as_str(), |(entry, _)| entry))
             .collect();
         let (successes, rows_valid) = match ack_rows(ack.success_list) {
             Ok(rows) => (rows, true),
@@ -2704,32 +3486,128 @@ impl BitunixFutures {
             Ok(rows) => (rows, true),
             Err(_) => (Vec::new(), false),
         };
+        let mut contradictory_successes = HashSet::new();
         let echoed: Vec<String> = successes
             .iter()
-            .filter_map(|raw| match ack_identity(raw.get(), false) {
-                Ok((Some(id), false)) if serde_json::from_str::<Item<'_>>(raw.get()).is_ok() => {
-                    Some(id)
+            .filter_map(|raw| {
+                let (id, client) = ack_identity(raw.get(), false).ok()?;
+                let row = serde_json::from_str::<Item<'_>>(raw.get()).ok()?;
+                if client {
+                    return None;
                 }
-                _ => None,
+                let id = id?;
+                if row.error_code.is_some_and(|code| code.0 != 0) {
+                    contradictory_successes.insert(id.clone());
+                }
+                Some(id)
             })
             .collect();
         let succeeded: HashSet<&String> = echoed.iter().collect();
         let failures: Vec<_> = rejected
             .iter()
+            .filter(|raw| raw.get().trim_start().starts_with('{'))
             .filter_map(|raw| serde_json::from_str::<Item<'_>>(raw.get()).ok())
             .collect();
         let malformed = !rows_valid
             || !failures_valid
             || successes.len() != succeeded.len()
             || failures.len() != rejected.len();
+        if let Some(raw) = protection_id {
+            let attributed = successes.len() + rejected.len() <= 1
+                && echoed.iter().all(|id| id == raw)
+                && failures
+                    .iter()
+                    .all(|failure| failure.order_id.as_ref() == raw);
+            if malformed || !contradictory_successes.is_empty() || !attributed {
+                return self.unproven_cancel(
+                    cx,
+                    request,
+                    "Bitunix didn’t confirm the requested cancellation",
+                );
+            }
+        }
         // Native: a clean code-0 answer cancels every target unless an ACK is
         // required; otherwise only the echoed IDs are proven. A sweep's targets are its rows.
-        let clean = !require_ack && !malformed && rejected.is_empty();
+        let clean = !require_ack
+            && !malformed
+            && rejected.is_empty()
+            && (!sweep || contradictory_successes.is_empty())
+            && protection_id.is_none_or(|raw| {
+                successes.is_empty() || succeeded.iter().any(|id| id.as_str() == raw)
+            });
         let all = clean && !sweep;
+        // A target's answer is evidence only from a well-formed reply that answers it exactly
+        // once; a contradictory or malformed reply proves nothing, so its kept copies stay.
+        // A failure row without an order identity could be any target's answer.
+        let attributed = failures.iter().all(|f| !f.order_id.is_empty());
+        let sole_answer = |raw: &str| {
+            let echoed = succeeded.iter().any(|id| id.as_str() == raw);
+            let mut failed = failures.iter().filter(|f| f.order_id == raw);
+            let answer = match (echoed, failed.next()) {
+                (true, None) => Ok(()),
+                (false, Some(f)) => Err(f.error_code),
+                _ => return None,
+            };
+            (!malformed
+                && attributed
+                && !contradictory_successes.contains(raw)
+                && failed.next().is_none())
+            .then_some(answer)
+        };
+        // Several display legs can share one native target. Preserve request order
+        // for error selection while requiring one attributable answer per target.
+        let mut seen_targets = HashSet::new();
+        let targets: Vec<_> = raw_ids
+            .iter()
+            .filter(|raw| seen_targets.insert(raw.as_str()))
+            .collect();
+        let ordinary = protection_id.is_none() && !sweep;
+        // An amend fallback needs affirmative cancellation before its replacement.
+        let amend_fallback_refusal = !failures.is_empty()
+            && self
+                .trading
+                .live
+                .get(&request.command)
+                .is_some_and(|live| live.amend);
+        let unproven_cancel_batch = ordinary
+            && !(clean && successes.is_empty())
+            && (echoed.len() + failures.len() != targets.len()
+                || targets.iter().any(|raw| sole_answer(raw).is_none())
+                || amend_fallback_refusal);
+        let accepted =
+            |raw: &str| !unproven_cancel_batch && (all || matches!(sole_answer(raw), Some(Ok(()))));
+        // Absent at Bitunix: the target's sole answer is `20007`.
+        let not_found =
+            |raw: &str| matches!(sole_answer(raw), Some(Err(Some(code))) if code.0 == 20007);
+        if let Some(raw) = protection_id.filter(|raw| accepted(raw)) {
+            self.account.terminal.insert(raw.to_owned(), cx.now);
+            self.account.full_position_ids.remove(raw);
+        }
         let mut canceled = Vec::new();
         for (id, raw) in ids.iter().zip(&raw_ids) {
-            if all || succeeded.contains(raw) {
+            if protection_id.is_some_and(|requested| requested != raw) {
+                continue;
+            }
+            if sweep
+                && accepted(raw)
+                && self
+                    .account
+                    .native
+                    .get(id)
+                    .is_some_and(|meta| meta.full_position)
+            {
+                self.account.terminal.insert(raw.clone(), cx.now);
+                self.account.full_position_ids.remove(raw);
+            }
+            let proven = accepted(raw);
+            let legacy_live_echo = protection_id.is_none()
+                && !sweep
+                && succeeded.contains(raw)
+                && cx.store.order(id).is_some();
+            if proven {
                 canceled.push(id.clone());
+            }
+            if proven || legacy_live_echo {
                 cx.store.update_order(id, |row| {
                     if !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled) {
                         row.status = OrderStatus::Canceled;
@@ -2737,13 +3615,59 @@ impl BitunixFutures {
                 });
             }
         }
+        if unproven_cancel_batch {
+            return self.unproven_cancel(
+                cx,
+                request,
+                "Bitunix didn’t confirm the requested cancellation",
+            );
+        }
+        // A covered leg ends with its entry, also as a row a CREATE restored before the reply.
+        let mut canceled_covered = Vec::new();
+        for (id, raw) in covered.iter().zip(&covered_raw) {
+            if accepted(raw) {
+                canceled_covered.push(id.clone());
+                cx.store.update_order(id, |row| {
+                    if !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                        row.status = OrderStatus::Canceled;
+                    }
+                });
+            }
+        }
+        let reported: Vec<(&String, &str)> = ids
+            .iter()
+            .zip(raw_ids.iter().map(String::as_str))
+            .chain(covered.iter().zip(covered_raw.iter().copied()))
+            .collect();
+        // Cancelled or absent at Bitunix: a dropped row's kept copy ends; a census relists it if live.
+        let ended: Vec<&str> = reported
+            .iter()
+            .filter(|(_, raw)| {
+                protection_id.is_none_or(|requested| requested == *raw)
+                    && (accepted(raw) || not_found(raw))
+            })
+            .map(|(id, _)| id.as_str())
+            .collect();
+        let gone: Vec<&str> = reported
+            .iter()
+            .filter(|(_, raw)| not_found(raw))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        self.note_gone(cx, request, &gone);
+        cx.store.forget_lost_orders(&ended);
         if let Some(report) = self
             .trading
             .live
             .get_mut(&request.command)
             .and_then(|live| live.job.cancel_report.as_mut())
         {
-            for id in &canceled {
+            // Only trustworthy evidence reports Applied; an untrusted echo stays Unknown below.
+            let applied = ids
+                .iter()
+                .zip(&raw_ids)
+                .filter(|(id, raw)| canceled.contains(id) && accepted(raw))
+                .map(|(id, _)| id);
+            for id in applied.chain(&canceled_covered) {
                 report.record(
                     id,
                     ElementResult::Applied {
@@ -2754,89 +3678,77 @@ impl BitunixFutures {
                 );
             }
         }
-        if clean {
-            return Self::record(cx, request, Ok(canceled));
-        }
         fn native<'a>(f: &'a Item<'_>) -> Native<'a> {
             Native {
                 code: NativeCode::Int(f.error_code.map_or(0, |code| code.0)),
                 message: f.error_msg.as_ref(),
             }
         }
-        let accepted: Vec<_> = if sweep {
-            echoed.iter().map(String::as_str).collect()
-        } else {
-            ids.iter()
-                .zip(&raw_ids)
-                .filter(|(id, _)| canceled.contains(id))
-                .map(|(_, raw)| raw.as_str())
-                .collect()
-        };
-        let mut items: Vec<_> = accepted
-            .iter()
-            .map(|id| BatchItem::Accepted(id))
-            .chain(failures.iter().map(|f| BatchItem::Native(native(f))))
-            .collect();
-        // Match native identities before changing reporting order. Unattributed
-        // or malformed replies retain the existing batch classification policy.
-        let correlated = !sweep
-            && !malformed
-            && items.len() == ids.len()
-            && failures.iter().all(|failure| {
-                !failure.order_id.is_empty()
-                    && raw_ids.iter().any(|raw| raw == failure.order_id.as_ref())
-                    && !succeeded.iter().any(|id| id.as_str() == failure.order_id)
-                    && failures
-                        .iter()
-                        .filter(|other| other.order_id == failure.order_id)
-                        .count()
-                        == 1
-            })
-            && raw_ids.iter().all(|raw| {
-                succeeded.contains(raw)
-                    || failures
-                        .iter()
-                        .any(|failure| failure.order_id == raw.as_str())
-            });
-        if correlated {
-            items = raw_ids
+        if clean {
+            return Self::record(cx, request, Ok(Vec::new()));
+        }
+        let table = self.cancel_codes(request.command);
+        let mut items: Vec<_> = if ordinary {
+            targets
                 .iter()
                 .map(|raw| {
-                    if succeeded.contains(raw) {
+                    if accepted(raw) {
                         BatchItem::Accepted(raw.as_str())
                     } else {
                         let failure = failures
                             .iter()
                             .find(|f| f.order_id == raw.as_str())
-                            .expect("correlated cancellation failure");
+                            .expect("attributed cancellation failure");
                         BatchItem::Native(native(failure))
                     }
                 })
-                .collect();
-        }
+                .collect()
+        } else {
+            echoed
+                .iter()
+                .map(String::as_str)
+                .filter(|raw| accepted(raw))
+                .map(BatchItem::Accepted)
+                .chain(
+                    failures
+                        .iter()
+                        .filter(|f| matches!(sole_answer(f.order_id.as_ref()), Some(Err(_))))
+                        .map(|f| BatchItem::Native(native(f))),
+                )
+                .collect()
+        };
         if let Some(report) = self
             .trading
             .live
             .get_mut(&request.command)
             .and_then(|live| live.job.cancel_report.as_mut())
         {
-            for (id, raw) in ids.iter().zip(&raw_ids) {
-                if canceled.contains(id) {
+            for (id, raw) in &reported {
+                if (canceled.contains(id) && accepted(raw)) || canceled_covered.contains(id) {
                     continue;
                 }
-                let error =
-                    if let Some(failure) = failures.iter().find(|f| f.order_id == raw.as_str()) {
-                        let native = native(failure);
-                        classify::error(
-                            codes::BITUNIX.verdict(&native, Intent::Cancel),
-                            Intent::Cancel,
-                            Released::Response(response),
-                            Some(&native),
-                            native.message,
-                        )
-                    } else {
-                        error::malformed("Unacknowledged Bitunix cancellation", true)
-                    };
+                // An echo this reply cannot vouch for leaves the cancel Unknown, never Rejected.
+                let error = if succeeded.iter().any(|echo| echo.as_str() == *raw) {
+                    error::malformed("Unconfirmed Bitunix cancellation echo", true)
+                } else if let Some(failure) = failures.iter().find(|f| {
+                    f.order_id == *raw && (!sweep || matches!(sole_answer(raw), Some(Err(_))))
+                }) {
+                    let native = native(failure);
+                    let verdict = table.verdict(&native, Intent::Cancel);
+                    if matches!(verdict, Verdict::Satisfied(_)) {
+                        report.record(id, gone_element());
+                        continue;
+                    }
+                    classify::error(
+                        verdict,
+                        Intent::Cancel,
+                        Released::Response(response),
+                        Some(&native),
+                        native.message,
+                    )
+                } else {
+                    error::malformed("Unacknowledged Bitunix cancellation", true)
+                };
                 let result = if error.outcome == Some(Outcome::Unknown) {
                     ElementResult::Unknown {
                         error: Box::new(error),
@@ -2849,11 +3761,16 @@ impl BitunixFutures {
                 report.record(id, result);
             }
         }
-        if malformed {
+        if malformed || (sweep && items.len() != echoed.len() + failures.len()) {
             items.push(BatchItem::Accepted(""));
         }
-        // A sweep has no caller list to count against: its rows are the answer.
-        let expected = if sweep { items.len() } else { ids.len() };
+        let expected = if protection_id.is_some() {
+            1
+        } else if sweep {
+            items.len()
+        } else {
+            targets.len()
+        };
         let message = failures
             .iter()
             .map(|f| {
@@ -2868,18 +3785,12 @@ impl BitunixFutures {
             "Bitunix cancellation not acknowledged for every order; replacement was not placed"
                 .to_owned()
         } else if message.is_empty() {
-            "Malformed Bitunix cancellation acknowledgement".to_owned()
+            "Bitunix didn’t confirm the requested cancellation".to_owned()
         } else {
             message.join_with("; ")
         };
-        match cx.http_write_applied_batch(
-            &request.context,
-            &codes::BITUNIX,
-            expected,
-            &items,
-            message,
-            None,
-        ) {
+        match cx.http_write_applied_batch(&request.context, table, expected, &items, message, None)
+        {
             Ok(WriteResult::Accepted { .. }) => Ok(()),
             Ok(
                 WriteResult::Rejected(error)
@@ -2888,20 +3799,14 @@ impl BitunixFutures {
                 | WriteResult::Failed(error),
             ) => {
                 if error.outcome == Some(Outcome::Unknown) {
-                    const UNKNOWN: &str = "The outcome is unknown. Check Open Orders";
+                    const UNKNOWN: &str = "We couldn’t confirm this change. Check your open orders before trying again.";
                     if let Some(live) = self.trading.live.get_mut(&request.command) {
                         live.note = Some(match live.note.take() {
                             Some(note) => format!("{note}; {UNKNOWN}"),
                             None => UNKNOWN.to_owned(),
                         });
                     }
-                    let command = request.command;
-                    cx.event(
-                        safe_cex_engine::Level::Warn,
-                        "order.outcome_unknown",
-                        UNKNOWN,
-                        vec![("command", command.into())],
-                    );
+                    // `native_unknown` reports this once with the closed NX projection.
                 }
                 Err(Some(error))
             }
@@ -2917,13 +3822,7 @@ impl BitunixFutures {
         parent: &str,
         leg: Option<&'static str>,
     ) -> Result<(), Option<VenueError>> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Ack<'a> {
-            #[serde(borrow, default, alias = "id", deserialize_with = "crate::wire::text")]
-            order_id: Str<'a>,
-        }
-        let accepted = match serde_json::from_str::<Ack<'_>>(data) {
+        let accepted = match serde_json::from_str::<AmendAck<'_>>(data) {
             Ok(ack) => {
                 let raw = if ack.order_id.is_empty() {
                     parent
@@ -2945,8 +3844,201 @@ impl BitunixFutures {
         }
         Self::record(cx, request, accepted.map(|id| vec![id]))
     }
-    /// An ordinary cancellation rebuild reconciles its canceled parent before
-    /// re-placing the remainder. The TS amend fallback has no extra Read.
+    fn reconcile_position_protection(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
+        let command = request.command;
+        let Some(target) = request.step.protection else {
+            return;
+        };
+        let Ok(receipt) = cx.http_pending_placement(&request.context) else {
+            return self.end(
+                cx,
+                command,
+                error::malformed("Bitunix protection identity could not be retained", true),
+            );
+        };
+        let Some(live) = self.trading.live.get_mut(&command) else {
+            return;
+        };
+        if let Some(active) = &mut live.job.active_position {
+            active.awaiting_readback = true;
+        }
+        live.current = Some((request.slot, request.context));
+        live.job.steps.push_front(Step {
+            protection: None,
+            path: crate::account::TPSL,
+            body: String::new(),
+            call: Call::ReconcilePositionProtection {
+                receipt: Box::new(receipt),
+                target,
+            },
+            delay: 0.0,
+        });
+        self.advance(cx, command);
+    }
+
+    pub(crate) fn retire_protection_witnesses(&mut self) {
+        for live in self.trading.live.values_mut() {
+            if let Some(active) = &mut live.job.active_position {
+                active.witness = None;
+            }
+        }
+    }
+
+    /// Only an explicit, live private full-position update can corroborate a typeless list row.
+    pub(crate) fn observe_position_protection(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        row: &crate::wire::OrderRow<'_>,
+    ) {
+        for live in self.trading.live.values_mut() {
+            let Some(active) = live.job.active_position.as_mut() else {
+                continue;
+            };
+            let raw = row.order_id.as_ref();
+            let trusted_id = active.expected_id.as_deref() == Some(raw)
+                || active.previous_expected_id.as_deref() == Some(raw);
+            let follows_release = active.awaiting_readback
+                || live
+                    .telemetry_request
+                    .is_some_and(|id| cx.http_was_released(id));
+            if follows_release
+                && !raw.is_empty()
+                && row.event == "UPDATE"
+                && (row.symbol.is_empty() || row.position_id.is_empty())
+                && (row.symbol.is_empty() || active.symbol == row.symbol.as_ref())
+                && (row.position_id.is_empty() || active.position_id == row.position_id.as_ref())
+            {
+                if active.sparse_updates.len() < 16 {
+                    active.sparse_updates.insert(raw.to_owned());
+                } else if !active.sparse_updates.contains(raw) {
+                    active.private_conflict = true;
+                }
+                continue;
+            }
+            if active.position_id != row.position_id.as_ref()
+                && !trusted_id
+                && !active
+                    .witness
+                    .as_ref()
+                    .is_some_and(|witness| witness.id == row.order_id.as_ref())
+            {
+                continue;
+            }
+            if follows_release
+                && active.position_id == row.position_id.as_ref()
+                && !row.symbol.is_empty()
+                && active
+                    .previous_expected_id
+                    .as_deref()
+                    .is_none_or(|id| id != raw || active.expected_id.as_deref() == Some(raw))
+                && row.kind.eq_ignore_ascii_case("POSITION_TPSL")
+                && row.order_status.eq_ignore_ascii_case("NEW")
+                && matches!(row.event.as_ref(), "CREATE" | "UPDATE")
+                && !row.order_id.trim().is_empty()
+            {
+                let witness = ProtectionWitness {
+                    id: row.order_id.to_string(),
+                    created: row.event == "CREATE",
+                    symbol: row.symbol.to_string(),
+                    side: row.side.to_ascii_uppercase(),
+                    tp: row.tp_price.map(|n| n.0),
+                    sl: row.sl_price.map(|n| n.0),
+                    tp_stop: row.tp_stop_type.to_string(),
+                    sl_stop: row.sl_stop_type.to_string(),
+                };
+                active.private_conflict |= match &active.witness {
+                    Some(previous) => previous != &witness,
+                    None => witness.created && self.account.full_position_ids.contains(&witness.id),
+                };
+                active.witness = Some(witness);
+            } else {
+                // A newer conflicting private update can outrank the pending list.
+                active.private_conflict = true;
+            }
+        }
+    }
+
+    fn position_protection_answer(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        response: Response<'_>,
+    ) {
+        let command = request.command;
+        let Call::ReconcilePositionProtection { receipt, target } = request.step.call else {
+            return;
+        };
+        let Some(live) = self.trading.live.get_mut(&command) else {
+            return;
+        };
+        live.current = Some((request.slot, request.context));
+        let active = live.job.active_position.take();
+        let row = active
+            .as_ref()
+            .filter(|active| !active.overlap && !active.private_conflict)
+            .and_then(|active| {
+                let body = error::response_data(&response, false).ok()?;
+                let row = target.unique_row(body, active.witness.as_ref())?;
+                let raw = row.order_id.as_ref();
+                let terminal = self.account.terminal.contains_key(raw)
+                    || cx.store.orders().iter().any(|order| {
+                        matches!(order.status, OrderStatus::Canceled | OrderStatus::Closed)
+                            && self.account.native_order_id(&order.id, true) == raw
+                    });
+                let lost_baseline = active.previous_expected_id.as_deref() == Some(raw)
+                    && active.expected_id.as_deref() != Some(raw);
+                (!terminal && !lost_baseline && !active.sparse_updates.contains(raw)).then_some(row)
+            });
+        if let Some(mut row) = row {
+            let raw = row.order_id.to_string();
+            let id = format!("{raw}{}", target.suffix);
+            if cx
+                .resolve_placement_identity(*receipt, vec![id.clone()])
+                .is_ok()
+            {
+                live.job.ids.push(id);
+                row.kind = Str::Borrowed("POSITION_TPSL");
+                row.order_status = Str::Borrowed("NEW");
+                // Stale snapshots cannot undo the just-proven baseline before the next edit.
+                self.account.generations[Axis::Tpsl.index()] += 1;
+                cx.store.invalidate_order_snapshots();
+                let (rows, native) = self.map_orders(cx, &row, true, false);
+                let stale: Vec<_> = self
+                    .account
+                    .native
+                    .iter()
+                    .filter(|(id, meta)| {
+                        meta.raw_id == raw && !rows.iter().any(|row| &row.id == *id)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                cx.store
+                    .remove_orders(&stale.iter().map(String::as_str).collect::<Vec<_>>());
+                for id in stale {
+                    self.account.native.remove(&id);
+                }
+                for mut row in rows {
+                    row.side = target.side;
+                    cx.store.upsert_order(row);
+                }
+                self.remember_full_positions(&native);
+                self.account.native.extend(native);
+                self.debounce(cx, Axis::Tpsl);
+                return self.advance(cx, command);
+            }
+        }
+        self.end(
+            cx,
+            command,
+            error::malformed(
+                "Bitunix position TP/SL could not be uniquely identified",
+                true,
+            ),
+        );
+    }
+
+    /// A cancellation rebuild or a refused attached edit reconciles its canceled
+    /// parent before re-placing the remainder.
     fn replacement_answer(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -2954,11 +4046,21 @@ impl BitunixFutures {
         response: Response<'_>,
     ) {
         let command = request.command;
-        let Call::ReconcileReplacement { parent, payload } = &request.step.call else {
+        let Call::ReconcileReplacement {
+            parent,
+            payload,
+            amend,
+        } = &request.step.call
+        else {
             return;
         };
+        let symbol = payload.symbol.as_deref().unwrap_or_default();
+        let removed = payload.removed_leg(amend.is_some());
+        let mut part_filled = None;
+        let mut unstopped = None;
         let result = (|| {
-            let body = error::response_data(&response, false).map_err(|e| e.message)?;
+            let unread = |cause: String| (Unplaced::Unread, cause);
+            let body = error::response_data(&response, false).map_err(|e| unread(e.message))?;
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
             struct FinalOrder<'a> {
@@ -2971,24 +4073,26 @@ impl BitunixFutures {
                 qty: crate::wire::StrictNum,
                 trade_qty: crate::wire::StrictNum,
             }
-            let row: FinalOrder<'_> = serde_json::from_str(body).map_err(|e| e.to_string())?;
-            if row.order_id != parent.as_str()
-                || row.symbol != payload.symbol.as_deref().unwrap_or("")
-            {
-                return Err("Bitunix canceled order identity is not reconciled".to_owned());
+            let row: FinalOrder<'_> =
+                serde_json::from_str(body).map_err(|e| unread(e.to_string()))?;
+            if row.order_id != parent.as_str() || row.symbol != symbol {
+                return Err(unread("The read answered for another order".into()));
             }
             let status = row.status.to_ascii_uppercase();
-            if !matches!(status.as_str(), "CANCELED" | "CANCELLED" | "FILLED") {
-                return Err("Bitunix cancel not final; replacement was not placed".into());
+            match status.as_str() {
+                // Live 2026-12-24: an entry cancelled after a partial fill.
+                "CANCELED" | "CANCELLED" | "PART_FILLED_CANCELED" => {}
+                "FILLED" => return Err((Unplaced::Filled, status)),
+                "SYSTEM_CANCELED" | "EXPIRED" | "REJECTED" | "FAILED" => {
+                    return Err((Unplaced::Ended, status));
+                }
+                "INIT" | "NEW" | "NEW_" | "PART_FILLED" => {
+                    return Err((Unplaced::Working, status));
+                }
+                _ => return Err(unread(format!("Unknown order status {status}"))),
             }
-            let m = cx
-                .store
-                .market(&row.symbol)
-                .ok_or("Bitunix market missing")?;
-            // The parent filled before its cancel: its TP/SL went live with the old triggers.
-            if status == "FILLED" {
-                return Err(filled_before_edit(&row.symbol));
-            }
+            let m = (cx.store.market(&row.symbol))
+                .ok_or_else(|| unread("Bitunix market missing".into()))?;
             if row.qty.0 <= 0.0
                 || row.trade_qty.0 < 0.0
                 || row.trade_qty.0 > row.qty.0
@@ -2996,47 +4100,271 @@ impl BitunixFutures {
                     .account
                     .filled
                     .get(parent)
-                    .is_some_and(|(filled, _)| row.trade_qty.0 < *filled)
+                    .is_some_and(|filled| row.trade_qty.0 < *filled)
             {
-                return Err("Bitunix canceled fill total is stale or invalid".into());
+                return Err(unread("The filled total is stale or invalid".into()));
             }
-            let remaining = num::adjust(row.qty.0 - row.trade_qty.0, m.precision.amount);
-            if !remaining.is_finite() || remaining < 0.0 {
-                return Err("Bitunix canceled quantity is not reconciled".into());
+            let remaining = unfilled(row.qty.0, row.trade_qty.0, m.precision.amount);
+            if !remaining.is_finite() {
+                return Err(unread("The unfilled rest is invalid".into()));
             }
-            if remaining == 0.0 {
-                return Err(filled_before_edit(&row.symbol));
+            let left = num::decimal_subtract(row.qty.0, row.trade_qty.0);
+            if left <= 0.0 {
+                return Err((Unplaced::Filled, status));
+            }
+            let minimum = (self.minima.get(&*row.symbol).copied())
+                .unwrap_or(m.limits.amount.min)
+                .max(m.precision.amount);
+            if remaining < minimum {
+                return Err((
+                    Unplaced::TooSmall {
+                        filled: row.trade_qty.0,
+                        qty: row.qty.0,
+                        left,
+                        minimum,
+                    },
+                    status,
+                ));
+            }
+            if row.trade_qty.0 > 0.0 {
+                part_filled = Some(payload.filled_part(row.trade_qty.0, row.qty.0, removed));
+            } else if removed.is_some() && payload.had.0.is_some() && payload.sl_price.is_none() {
+                unstopped = payload.symbol.clone();
             }
             let mut p = (**payload).clone();
             p.qty = Some(num::format(remaining));
             Ok(Some(Step {
+                protection: None,
                 path: PLACE,
                 body: text(&p),
-                call: Call::Place {
-                    clients: p.client_id.into_iter().collect(),
-                    batch: false,
+                call: match amend {
+                    Some((id, leg)) => Call::Amend {
+                        id: id.clone(),
+                        parent: parent.clone(),
+                        leg: *leg,
+                        fallback: None,
+                    },
+                    None => Call::Place {
+                        clients: p.client_id.into_iter().collect(),
+                        batch: false,
+                    },
                 },
                 delay: 0.0,
             }))
         })();
+        let result = result.map_err(|(why, cause)| {
+            unplaced_cause(cx, &cause);
+            why.error(payload, removed)
+        });
+        // Said even if placing the rest then fails: the filled part is on the position either way.
+        if let Some(message) = part_filled {
+            cx.notice(
+                safe_cex_engine::log::Level::Warn,
+                safe_cex_engine::log::code::ORDER_PARTIALLY_FILLED,
+                message,
+            );
+        }
         let Some(live) = self.trading.live.get_mut(&command) else {
             return;
         };
         live.current = Some((request.slot, request.context));
+        live.job.unstopped = unstopped;
         match result {
             Ok(replacement) => {
                 if let Some(step) = replacement {
+                    live.replacing = payload.symbol.clone();
                     live.job.steps.push_front(step);
                 }
                 self.advance(cx, command);
             }
-            Err(message) => {
-                // A filled parent says why the edit was not applied, not the first leg's refusal.
-                let mut error = VenueError::new(message.clone());
-                error.presents = message.contains(FILLED_BEFORE_EDIT);
-                self.end(cx, command, error)
-            }
+            Err(error) => self.end(cx, command, error),
         }
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NullProtectionAck {
+    #[serde(rename = "orderId")]
+    _order_id: (),
+    #[serde(rename = "clientId")]
+    _client_id: (),
+}
+
+#[derive(Deserialize)]
+struct NumericSuccess {
+    code: u8,
+}
+
+struct PositionWrite {
+    position_id: String,
+    symbol: String,
+    sparse_updates: HashSet<String>,
+    expected_id: Option<String>,
+    previous_expected_id: Option<String>,
+    overlap: bool,
+    private_conflict: bool,
+    awaiting_readback: bool,
+    witness: Option<ProtectionWitness>,
+}
+
+#[derive(PartialEq)]
+struct ProtectionWitness {
+    id: String,
+    created: bool,
+    symbol: String,
+    side: String,
+    tp: Option<f64>,
+    sl: Option<f64>,
+    tp_stop: String,
+    sl_stop: String,
+}
+
+struct PositionProtection {
+    symbol: String,
+    position_id: String,
+    tp: Option<(f64, &'static str)>,
+    sl: Option<(f64, &'static str)>,
+    side: OrderSide,
+    original_id: Option<String>,
+    baseline_id: Option<String>,
+    suffix: String,
+    already_matched: bool,
+}
+
+fn stop_value(value: StopTriggerType) -> &'static str {
+    stop(Some(value))
+}
+
+impl PositionProtection {
+    fn from_payload(payload: &Payload, original: Option<(&str, &str)>) -> Option<Box<Self>> {
+        let leg = |price: Option<&str>, trigger: Option<&'static str>| {
+            Some((price?.parse().ok()?, trigger?))
+        };
+        Some(Box::new(Self {
+            symbol: payload.symbol.clone()?,
+            position_id: payload.position_id.clone()?,
+            tp: leg(payload.tp_price.as_deref(), payload.tp_stop_type),
+            sl: leg(payload.sl_price.as_deref(), payload.sl_stop_type),
+            side: payload.closing_side?,
+            original_id: original.map(|(raw, _)| raw.to_owned()),
+            baseline_id: None,
+            suffix: original
+                .and_then(|(raw, id)| id.strip_prefix(raw))
+                .unwrap_or_default()
+                .to_owned(),
+            already_matched: false,
+        }))
+    }
+
+    fn expected_id(&self) -> Option<&str> {
+        self.original_id.as_deref().or(self.baseline_id.as_deref())
+    }
+
+    fn matches_triggers(
+        &self,
+        tp: Option<f64>,
+        tp_stop: &str,
+        sl: Option<f64>,
+        sl_stop: &str,
+    ) -> bool {
+        let leg = |wanted: Option<(f64, &str)>, actual: Option<f64>, trigger: &str| match wanted {
+            Some((price, stop)) => {
+                let trigger = if trigger.eq_ignore_ascii_case("Last") {
+                    "LAST_PRICE"
+                } else if trigger.eq_ignore_ascii_case("Mark") {
+                    "MARK_PRICE"
+                } else {
+                    trigger
+                };
+                actual == Some(price) && stop.eq_ignore_ascii_case(trigger)
+            }
+            None => actual.is_none(),
+        };
+        leg(self.tp, tp, tp_stop) && leg(self.sl, sl, sl_stop)
+    }
+
+    fn unique_row<'a>(
+        &self,
+        body: &'a str,
+        witness: Option<&ProtectionWitness>,
+    ) -> Option<crate::wire::OrderRow<'a>> {
+        if self.already_matched {
+            return None;
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PendingProtection<'a> {
+            #[serde(flatten, borrow)]
+            row: crate::wire::OrderRow<'a>,
+            qty: Option<crate::wire::StrictNum>,
+            tp_qty: Option<crate::wire::StrictNum>,
+            sl_qty: Option<crate::wire::StrictNum>,
+        }
+        let mut rows: Vec<PendingProtection<'_>> = serde_json::from_str(body).ok()?;
+        if rows.len() >= 100 {
+            return None;
+        }
+        let side = if self.side == OrderSide::Buy {
+            "BUY"
+        } else {
+            "SELL"
+        };
+        let mut matches = rows.iter().enumerate().filter(|(_, candidate)| {
+            let row = &candidate.row;
+            let explicit = row.kind.eq_ignore_ascii_case("POSITION_TPSL")
+                && row.side.eq_ignore_ascii_case(side)
+                && (row.order_status.eq_ignore_ascii_case("NEW")
+                    || row.order_status.eq_ignore_ascii_case("OPEN"))
+                && [&candidate.qty, &candidate.tp_qty, &candidate.sl_qty]
+                    .into_iter()
+                    .all(|qty| qty.as_ref().is_none_or(|qty| qty.0 == 0.0));
+            let agrees_with_private = witness.is_none_or(|witness| {
+                witness.id == row.order_id.as_ref()
+                    && witness.symbol == self.symbol
+                    && witness.side == side
+                    && if witness.created {
+                        self.expected_id().is_none()
+                    } else {
+                        self.baseline_id.as_deref() == Some(witness.id.as_str())
+                    }
+                    && self.matches_triggers(
+                        witness.tp,
+                        &witness.tp_stop,
+                        witness.sl,
+                        // The push omits only a lone stop's MARK trigger; the list row must state it (TEAL-1144).
+                        if witness.tp.is_none() && witness.sl_stop.is_empty() {
+                            "MARK_PRICE"
+                        } else {
+                            &witness.sl_stop
+                        },
+                    )
+            });
+            let corroborated = witness.is_some()
+                && row.kind.is_empty()
+                && (row.side.is_empty() || row.side.eq_ignore_ascii_case(side))
+                && (row.order_status.is_empty() || row.order_status.eq_ignore_ascii_case("NEW"));
+            row.symbol == self.symbol.as_str()
+                && row.position_id == self.position_id.as_str()
+                && !row.order_id.trim().is_empty()
+                && self.expected_id().is_none_or(|id| row.order_id == id)
+                && agrees_with_private
+                && (explicit || corroborated)
+                && self.matches_triggers(
+                    row.tp_price.map(|n| n.0),
+                    &row.tp_stop_type,
+                    row.sl_price.map(|n| n.0),
+                    &row.sl_stop_type,
+                )
+        });
+        let (index, candidate) = matches.next()?;
+        if matches.next().is_some()
+            || rows.iter().enumerate().any(|(other_index, other)| {
+                other_index != index && other.row.order_id == candidate.row.order_id
+            })
+        {
+            return None;
+        }
+        Some(rows.swap_remove(index).row)
     }
 }
 fn serial(step: &Step) -> SerialCall {
@@ -3048,7 +4376,14 @@ fn serial(step: &Step) -> SerialCall {
         } else {
             Operation::Mutation
         },
-        timeout_ms: CALL_MS,
+        timeout_ms: if matches!(
+            step.call,
+            Call::ReconcilePositionProtection { .. } | Call::ConfirmProtectionCancel { .. }
+        ) {
+            5_000
+        } else {
+            CALL_MS
+        },
         // A write's one 10007 RefusedResend.
         attempts: if read { 1 } else { 2 },
         pacing: None,
@@ -3063,18 +4398,215 @@ fn local_mutation_policy() -> Policy {
         retry: RetryPolicy::Never,
     }
 }
-fn affected_ids(cx: &Cx<'_, Pending>, n: &NativeOrder) -> Vec<String> {
-    cx.store
-        .orders()
-        .iter()
-        .filter(|o| o.id == n.raw_id || o.id.starts_with(&format!("{}__", n.raw_id)))
-        .map(|o| o.id.clone())
+/// A row a snapshot dropped may still rest (AGT-394, TEAL-289). Only a placed plain limit
+/// or market copy proves its route: its row id is its native id. A placement still creating
+/// has a placeholder id; a TP/SL leg needs metadata the copy lacks (AGT-71).
+fn routable_lost_order<'s>(store: &'s safe_cex_engine::Store, id: &str) -> Option<&'s Order> {
+    store.lost_order(id).filter(|o| {
+        matches!(o.kind, OrderType::Limit | OrderType::Market)
+            && o.status != OrderStatus::Creating
+            && o.parent_id.is_none()
+            && !o.id.contains("__")
+    })
+}
+/// The entry whose kept attached leg `id` is. Bitunix derives an attached leg's row as
+/// `{entry}__tp`/`{entry}__sl` (a position TP/SL leg has three parts); the copy must be
+/// that leg's kind, reduce-only, on its entry's symbol (AGT-71).
+fn kept_leg_entry<'s>(store: &safe_cex_engine::Store, id: &'s str) -> Option<&'s str> {
+    let copy = store.lost_order(id)?;
+    let (entry, leg) = id.split_once("__")?;
+    let kind = match leg {
+        "tp" => OrderType::TakeProfit,
+        "sl" => OrderType::StopLoss,
+        _ => return None,
+    };
+    let parent = store.order(entry).or_else(|| store.lost_order(entry))?;
+    (!entry.is_empty()
+        && copy.kind == kind
+        && copy.reduce_only
+        && copy.parent_id.is_none()
+        && copy.symbol == parent.symbol
+        && matches!(parent.kind, OrderType::Limit | OrderType::Market))
+    .then_some(entry)
+}
+/// The kept attached legs that end with `entry`'s native cancel.
+fn kept_legs(store: &safe_cex_engine::Store, entry: &str) -> Vec<String> {
+    ["tp", "sl"]
+        .map(|leg| format!("{entry}__{leg}"))
+        .into_iter()
+        .filter(|id| kept_leg_entry(store, id) == Some(entry))
         .collect()
 }
-const FILLED_BEFORE_EDIT: &str = "order filled before its";
-/// An ordinary cancellation rebuild whose parent filled before replacement.
-fn filled_before_edit(symbol: &str) -> String {
-    format!("Your {symbol} {FILLED_BEFORE_EDIT} edit; the edit was not applied")
+/// Why a write that would place an unproven TP/SL's leg again is refused unsent. An edit's own
+/// push names the order's type, so moving a leg settles it.
+fn unproven_whole(symbol: &str) -> String {
+    format!(
+        "Bitunix doesn’t say whether your {symbol} TP/SL covers the whole position, so nothing was changed. Move its stop or take profit and try again, or cancel both."
+    )
+}
+/// Why a cancel of `id` with no row or routable kept copy is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
+    }
+}
+/// Before anything is sent: only the position can drop a leg of what already filled.
+fn part_filled_leg(parent: &Order, kind: OrderType) -> String {
+    format!(
+        "{} of {} of your {} order has filled, so its {} was not cancelled. Bitunix puts it on the position once the order finishes or is cancelled. Cancel it on the position then.",
+        num::format(parent.filled),
+        num::format(parent.amount),
+        parent.symbol,
+        if kind == OrderType::TakeProfit {
+            "take profit"
+        } else {
+            "stop loss"
+        }
+    )
+}
+const BOTH_LEGS: &str = "stop loss and take profit";
+/// "was" or "were", "is" or "are": after one leg's name, or both.
+fn verb(leg: &str, one: &'static str, both: &'static str) -> &'static str {
+    if leg == BOTH_LEGS { both } else { one }
+}
+impl Payload {
+    /// What a cancel took off the entry placed again; none for an edit.
+    fn removed_leg(&self, edit: bool) -> Option<&'static str> {
+        let sl = self.had.0.is_some() && self.sl_price.is_none();
+        let tp = self.had.1.is_some() && self.tp_price.is_none();
+        match (edit, sl, tp) {
+            (true, ..) => None,
+            (false, true, true) => Some(BOTH_LEGS),
+            (false, false, true) => Some("take profit"),
+            (false, _, false) => Some("stop loss"),
+        }
+    }
+    /// The stop loss and take profit Bitunix put on the filled part (live 2026-12-24).
+    fn old_legs(&self) -> String {
+        [("stop loss", self.had.0), ("take profit", self.had.1)]
+            .into_iter()
+            .filter_map(|(leg, price)| Some(format!("{leg} at {}", num::format(price?))))
+            .collect::<Vec<_>>()
+            .join(" and ")
+    }
+    fn filled_part(&self, filled: f64, qty: f64, removed: Option<&str>) -> String {
+        let (filled, qty) = (num::format(filled), num::format(qty));
+        let symbol = self.symbol.as_deref().unwrap_or_default();
+        let old = self.old_legs();
+        match removed {
+            None => format!(
+                "{filled} of {qty} of your {symbol} order had filled before this edit. That part keeps its old {old}; the edit covers only the rest. Check your position."
+            ),
+            Some(leg) => format!(
+                "{filled} of {qty} of your {symbol} order had filled before its {leg} {} cancelled. That part still has its {old}; only the rest goes without the {leg}. Check your position.",
+                verb(leg, "was", "were")
+            ),
+        }
+    }
+}
+/// Why the rest of an entry cancelled for an edit, or to drop a leg, was not placed again.
+enum Unplaced {
+    /// It filled first: any TP/SL it had went live at the old prices.
+    Filled,
+    /// What had not filled is under the smallest order Bitunix takes.
+    TooSmall {
+        filled: f64,
+        qty: f64,
+        left: f64,
+        minimum: f64,
+    },
+    /// Its cancel is not final yet.
+    Working,
+    /// Bitunix ended it, not our cancel.
+    Ended,
+    /// How much of it filled is not known.
+    Unread,
+}
+impl Unplaced {
+    fn error(self, entry: &Payload, removed: Option<&str>) -> VenueError {
+        let symbol = entry.symbol.as_deref().unwrap_or_default();
+        let mut error = VenueError::new(match (self, removed) {
+            (Self::Filled, None) => format!(
+                "Your {symbol} order filled before its edit; the edit was not applied. Any stop loss or take profit it had stays at its old price. Check your position."
+            ),
+            (Self::Filled, Some(leg)) => format!(
+                "Your {symbol} order filled before its {leg} {} cancelled, so the {leg} {} still active. Check your position.",
+                verb(leg, "was", "were"),
+                verb(leg, "is", "are")
+            ),
+            (
+                Self::TooSmall {
+                    filled,
+                    qty,
+                    left,
+                    minimum,
+                },
+                removed,
+            ) => format!(
+                "{} of {} of your {symbol} order had filled before {}. The remaining {} was not placed again because Bitunix’s smallest order is {}. The filled part {} {}. Check your position.",
+                num::format(filled),
+                num::format(qty),
+                removed.map_or("this edit".into(), |leg| format!(
+                    "its {leg} {} cancelled",
+                    verb(leg, "was", "were")
+                )),
+                num::format(left),
+                num::format(minimum),
+                if removed.is_none() {
+                    "keeps its old"
+                } else {
+                    "still has its"
+                },
+                entry.old_legs()
+            ),
+            (Self::Working, None) => format!(
+                "Bitunix hasn’t finished cancelling your {symbol} order for this edit, so the edit was not applied and nothing was placed. The order may still be open. Check your open orders and position before trying again."
+            ),
+            (Self::Working, Some(leg)) => format!(
+                "Bitunix hasn’t finished cancelling your {symbol} order to remove its {leg}, so nothing was placed. The order may still be open. Check your open orders and position before trying again."
+            ),
+            (Self::Ended, None) => format!(
+                "Bitunix ended your {symbol} order before its edit, so the edit was not applied and nothing was placed again. Check your position before trying again."
+            ),
+            (Self::Ended, Some(leg)) => format!(
+                "Bitunix ended your {symbol} order before its {leg} {} cancelled, so nothing was placed again. Check your position before trying again.",
+                verb(leg, "was", "were")
+            ),
+            (Self::Unread, None) => format!(
+                "Bitunix didn’t confirm how much of your {symbol} order filled before it was cancelled for this edit, so the rest was not placed again. Check your open orders and position before trying again."
+            ),
+            (Self::Unread, Some(leg)) => format!(
+                "Bitunix didn’t confirm how much of your {symbol} order filled before it was cancelled to remove its {leg}, so the rest was not placed again. Check your open orders and position before trying again."
+            ),
+        });
+        // The cancel landed, so these words describe it better than the first leg's refusal.
+        error.presents = true;
+        error
+    }
+}
+/// Diagnostics only: the cause can be parser text.
+fn unplaced_cause(cx: &mut Cx<'_, Pending>, cause: &str) {
+    cx.notice(
+        safe_cex_engine::log::Level::Debug,
+        safe_cex_engine::log::code::REQUEST_FAILED,
+        format!("Bitunix cancelled entry was not placed again: {cause}"),
+    );
+}
+/// What had not filled, down to a whole size step: never more than was asked for.
+fn unfilled(qty: f64, filled: f64, step: f64) -> f64 {
+    let rest = num::decimal_subtract(qty, filled);
+    let near = num::adjust(rest, step);
+    if near > rest {
+        num::adjust(near - step, step)
+    } else {
+        near
+    }
 }
 
 fn append_protection(
@@ -3120,29 +4652,25 @@ fn append_protection(
     Ok(())
 }
 
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod split_tests {
     use super::split_quantities;
 
     #[test]
-    fn ts_equal_lots_keep_input_checks_and_the_equal_lot_count_bound() {
-        let rounded_above_max = split_quantities(1.9, 0.1, 0.1, 0.95).unwrap();
-        assert_eq!(rounded_above_max, [1.0, 1.0]);
-        assert_eq!(rounded_above_max.iter().sum::<f64>(), 2.0);
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 1.9 of requested 2); kept for exact TS parity per Sam's decision
+    fn lots_add_up_and_keep_input_checks_and_the_lot_count_bound() {
+        let off_step_maximum = split_quantities(1.9, 0.1, 0.1, 0.95).unwrap();
+        assert_eq!(off_step_maximum, [0.6, 0.6, 0.6, 0.1]);
         let awkward = split_quantities(2.0, 0.1, 0.1, 0.95).unwrap();
-        assert_eq!(awkward, [0.6, 0.6, 0.6, 0.1]);
-        assert!((awkward.iter().sum::<f64>() - 1.9).abs() < 1e-12);
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 0.9 of requested 1); kept for exact TS parity per Sam's decision
+        assert_eq!(awkward, [0.6, 0.6, 0.6, 0.2]);
         let tenths = split_quantities(1.0, 0.1, 0.1, 0.3).unwrap();
-        assert_eq!(tenths, [0.2, 0.2, 0.2, 0.2, 0.1]);
-        assert!((tenths.iter().sum::<f64>() - 0.9).abs() < 1e-12);
-        assert!(split_quantities(1.25, 0.25, 0.5, 1.0).is_err());
+        assert_eq!(tenths, [0.3, 0.2, 0.2, 0.2, 0.1]);
+        // The remainder of 0.25 is below the minimum, so it joins the other lots.
+        assert_eq!(split_quantities(1.25, 0.25, 0.5, 1.0).unwrap(), [0.75, 0.5]);
         let with_remainder = split_quantities(9_999.5, 0.1, 0.1, 1.0).unwrap();
-        let mut expected = vec![1.0; 10_000];
-        expected.push(0.5);
-        assert_eq!(with_remainder, expected);
-        assert_eq!(with_remainder.iter().sum::<f64>(), 10_000.5);
+        assert_eq!(with_remainder.len(), 10_001);
+        let tenths: f64 = with_remainder.iter().map(|lot| (lot * 10.0).round()).sum();
+        assert_eq!(tenths, 99_995.0);
         let exact = split_quantities(10_000.0, 0.1, 0.1, 1.0).unwrap();
         assert_eq!(exact, vec![1.0; 10_000]);
         assert_eq!(exact.iter().sum::<f64>(), 10_000.0);
@@ -3160,16 +4688,18 @@ mod serial_auth_tests {
     #[test]
     fn serial_reads_and_writes_keep_the_declared_preflight_credential_policy() {
         let step = |path: &'static str, call: Call| Step {
+            protection: None,
             path,
             body: String::new(),
             call,
             delay: 0.0,
         };
         let read = step(
-            "/api/v1/futures/trade/get_order_detail",
+            ORDER_DETAIL,
             Call::ReconcileReplacement {
                 parent: "one".into(),
                 payload: Box::default(),
+                amend: None,
             },
         );
         let write = step(
@@ -3221,5 +4751,26 @@ mod real_ack_tests {
             ack_identity(r#"{"orderId":null,"clientId":null}"#, true).unwrap(),
             (None, false)
         );
+    }
+}
+
+// Rule 5 (#3726): preserve current and retained guidance in inner write formatting.
+#[cfg(test)]
+mod notification_guard_tests {
+    use super::*;
+    #[test]
+    fn guided_inner_write_text_stays_unchanged() {
+        for message in [
+            "The exchange reply didn’t confirm this change. Check your open orders before trying again.",
+            "This change is unknown. Check Open Orders",
+        ] {
+            assert_eq!(unknown_failure_text(message), message);
+        }
+    }
+    #[test]
+    fn unguided_inner_write_text_keeps_one_action() {
+        let message = unknown_failure_text("lost write");
+        assert!(message.contains("lost write"));
+        assert_eq!(message.matches("Check your open orders").count(), 1);
     }
 }

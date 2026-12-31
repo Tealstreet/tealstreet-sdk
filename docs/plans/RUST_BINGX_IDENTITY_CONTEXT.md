@@ -50,9 +50,9 @@ are retained controls, not changed by this checkpoint.
   Identity carries no account-auth evidence scope and must not publish account
   state, trigger reconciliation or mark auth health.
 - GET URL/query/body remain native. Empty params become `timestamp=<integer>`
-  plus the native HMAC signature at dispatch. Unsigned Prepare headers remain
-  ordered X-SOURCE-KEY: Tealstreet then Content-Type:
-  application/json, charset=utf-8. Provider presents/signs exactly the selected
+  plus the native HMAC signature at dispatch. Unsigned Prepare headers are
+  X-SOURCE-KEY: Tealstreet alone; a bodyless request declares no Content-Type
+  (TEALSTREET-NEXT-EK1). Provider presents/signs exactly the selected
   opaque refs. Native dispatch recipe remains unchanged.
 - One original 20,000ms Read root, one attempt, RetryPolicy::Never. In particular
   100001/signature rejection never retries identity. No Plan/session/new deadline

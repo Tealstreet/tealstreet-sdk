@@ -170,6 +170,9 @@ mod tests {
                         match event {
                             HostEvent::HttpEnd(_) => return Ok(()),
                             HostEvent::HttpFailed(_, error) => return Err(error),
+                            HostEvent::HttpNotSent(_, refusal) => {
+                                return Err(refusal.message().to_owned());
+                            }
                             _ => {}
                         }
                     }

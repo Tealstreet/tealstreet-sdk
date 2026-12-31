@@ -2,13 +2,14 @@ import type { EngineEvent, Transport } from '@tealstreet/safe-cex-wasm/host';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-// These tests pin today's secondary read-key behaviour (secondaryReadKeys.ts bypasses it).
-vi.mock('../secondaryReadKeys', () => ({ SECONDARY_READ_KEYS_ENABLED: true }));
-
 import { setTunnelEgressUrls } from '@tealstreet/http-over-websocket/src/tunnelEndpoints';
+import { directTransport } from './direct';
 import { createEngineTransport } from './engine';
 import { SignedPublicProxyRefusal } from './publicProxyGuard';
 import { tealstreetTransport } from './tealstreet/tealstreetTransport';
+
+// These tests pin today's secondary read-key behaviour (secondaryReadKeys.ts bypasses it).
+vi.mock('../secondaryReadKeys', () => ({ SECONDARY_READ_KEYS_ENABLED: true }));
 
 const tunnels = vi.hoisted(
   () =>
@@ -143,6 +144,41 @@ describe('engine through the real HOW package', () => {
     expect(response.status).toBe(429);
     expect(response.headers).toBe('retry-after: 2');
     expect(new TextDecoder().decode(response.body as Uint8Array)).toBe(responseBody);
+  });
+
+  it('sends directly what an adapter does not carry, through every request path', async () => {
+    const raw = rawTransport();
+    const direct = vi.fn(async (_: Parameters<Transport['request']>[0]) => ({ status: 200, body: new Uint8Array() }));
+    raw.request = direct as unknown as Transport['request'];
+    raw.prepareHttp = (request) => ({
+      bind: () => ({ ready: () => true, dispatch: () => direct(request), cancel() {} }),
+    });
+    const restAdapter: typeof tealstreetTransport.restAdapter = (context) =>
+      Object.assign(tealstreetTransport.restAdapter(context)!, {
+        carries: ({ url }: { url: string }) => url.endsWith('/exchange'),
+      });
+    const route = createEngineTransport(
+      'hyperliquid',
+      { key: 'fixture-key', secret: 'fixture-secret', transport: { ...directTransport, restAdapter } },
+      raw,
+    );
+    const { sent } = tunnelState(SINGAPORE_HOW_EGRESS);
+    const post = (path: string, body: string) => ({
+      ...{ request: 1, method: 'POST', headers: { 'Content-Type': 'application/json' } },
+      ...{ url: `https://api.hyperliquid.xyz${path}`, body },
+    });
+    await route.request(post('/info', '{"type":"exchangeStatus"}'));
+    for (const intent of ['public', 'primary'] as const) {
+      const request = post('/info', '{"type":"exchangeStatus"}');
+      const prepared = await route.prepareHttp!({ ...request, intent });
+      await prepared.bind(request).dispatch();
+    }
+    expect(sent).toHaveLength(0);
+    expect(direct).toHaveBeenCalledTimes(3);
+    expect(direct.mock.calls.map(([{ url }]) => url)).toEqual(Array(3).fill('https://api.hyperliquid.xyz/info'));
+    await route.request(post('/exchange', '{"action":{"type":"order"}}'));
+    expect(sent).toHaveLength(1);
+    expect(direct).toHaveBeenCalledTimes(3);
   });
 
   it('times Hyperliquid tunnel writes per request and reads per window', async () => {

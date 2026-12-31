@@ -1,4 +1,5 @@
 //! Account reconciliation is split by state domain; failed or stale reads never clear it.
+use crate::request::nonce_refusal;
 use crate::sign::Query;
 use crate::{AsterDex, Pending};
 use safe_cex_engine::ControlFrame;
@@ -73,8 +74,11 @@ pub struct AccountState {
     pub terminal: HashMap<String, (f64, Order)>,
     canceled_ids: HashMap<String, f64>,
     native_order_times: HashMap<String, f64>,
-    balances: HashMap<String, (f64, f64)>,
     known_assets: HashSet<String>,
+    /// Each currency's PnL in the last full `/account` read.
+    read_pnl: HashMap<String, f64>,
+    /// The last position list had no row skipped, so the stored positions are all of them.
+    positions_clean: bool,
     currencies: HashMap<String, Balance>,
     mode: ModeLoad,
     mode_timer: Option<TimerId>,
@@ -91,6 +95,18 @@ enum ModeLoad {
     Unrequested,
     Loading,
     Known,
+    SignatureRejected,
+}
+
+const SIGNATURE_REJECTED: &str = "Aster API key signature rejected: re-create the key (V3)";
+pub(crate) const V1_ROUTE_RETIRED: &str = "Aster no longer serves V1 API key order routes: create an Aster V3 API wallet key and update this account";
+
+fn signature_rejected(code: i64, message: &str) -> bool {
+    code == -1022
+        || code == -1000
+            && message
+                .trim()
+                .eq_ignore_ascii_case("Signature check failed")
 }
 
 impl AccountState {
@@ -135,18 +151,30 @@ pub enum Request {
         rows: SnapshotBuilder<String, Order>,
     },
 }
+impl Request {
+    fn is_orders(&self) -> bool {
+        matches!(self, Self::Orders { .. })
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OrderRow<'a> {
     #[serde(flatten, borrow)]
     pub row: OpenOrder<'a>,
-    #[serde(default = "new_status", borrow)]
-    pub status: Cow<'a, str>,
+    /// Absent from some rows; the store reads it as `NEW`, the cascade as no state.
+    /// An explicit `null` is malformed.
+    #[serde(default, deserialize_with = "present_status")]
+    pub status: Option<Cow<'a, str>>,
     #[serde(default)]
     pub time: f64,
     #[serde(default, borrow)]
     pub position_side: Option<Cow<'a, str>>,
+}
+fn present_status<'de, 'a, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Cow<'a, str>>, D::Error> {
+    String::deserialize(deserializer).map(|status| Some(Cow::Owned(status)))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,9 +185,6 @@ struct ProtectionFlags {
     reduce_only: Option<bool>,
     #[serde(alias = "cp")]
     close_position: Option<bool>,
-}
-fn new_status<'a>() -> Cow<'a, str> {
-    Cow::Borrowed("NEW")
 }
 
 #[derive(Deserialize)]
@@ -193,6 +218,23 @@ struct RestAsset<'a> {
     asset: Cow<'a, str>,
     #[serde(default, borrow)]
     wallet_balance: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    available_balance: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    initial_margin: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    unrealized_profit: Option<Cow<'a, str>>,
+}
+impl RestAsset<'_> {
+    fn balance(&self) -> Option<Balance> {
+        let number = |text: &Option<Cow<'_, str>>| parse_decimal(text.as_deref()?);
+        Some(Balance {
+            total: number(&self.wallet_balance)?,
+            free: number(&self.available_balance)?,
+            used: number(&self.initial_margin)?,
+            upnl: number(&self.unrealized_profit)?,
+        })
+    }
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -289,8 +331,12 @@ fn reject_position(
         if stored { Level::Warn } else { Level::Error },
         format!("Aster skipped malformed position row {label}"),
     );
+    let missing = match cx.store.market(symbol) {
+        Some(_) => "",
+        None => symbol,
+    };
     for id in ids {
-        rows.reject(Some(id));
+        rows.reject_in(Some(id), missing);
     }
 }
 /// Logs a skipped position once per `key` until it maps again; polls would otherwise repeat it.
@@ -310,6 +356,13 @@ fn hedge_side(text: Option<&str>) -> Option<PositionSide> {
         _ => None,
     }
 }
+/// The hedge leg a row names (TEAL-487): Aster never marks a hedge closer reduce-only.
+fn leg_extra(position_side: Option<PositionSide>) -> Option<OrderExtra> {
+    position_side.map(|side| OrderExtra {
+        position_side: Some(side),
+        ..OrderExtra::default()
+    })
+}
 fn status(text: &str) -> Option<OrderStatus> {
     Some(match text {
         "NEW" | "PARTIALLY_FILLED" => OrderStatus::Open,
@@ -328,6 +381,12 @@ fn trigger(kind: OrderType, text: Option<&str>) -> Option<StopTriggerType> {
         _ => None,
     }
 }
+/// `openOrders` without a symbol lists the whole account in one answer, stops included.
+const ORDERS_READ: safe_cex_engine::order_read_cover::OrderReadScope<'static> =
+    safe_cex_engine::order_read_cover::OrderReadScope::Account {
+        key: "openOrders",
+        account: &["openOrders"],
+    };
 pub(crate) fn order_from_wire(row: &OrderRow<'_>) -> Option<Order> {
     let o = &row.row;
     let kind = order_type(&o.kind)?;
@@ -341,7 +400,7 @@ pub(crate) fn order_from_wire(row: &OrderRow<'_>) -> Option<Order> {
     Some(Order {
         id: o.order_id.to_string(),
         parent_id: None,
-        status: status(&row.status)?,
+        status: status(row.status.as_deref().unwrap_or("NEW"))?,
         symbol: o.symbol.to_string(),
         kind,
         side: order_side(&o.side),
@@ -361,7 +420,7 @@ pub(crate) fn order_from_wire(row: &OrderRow<'_>) -> Option<Order> {
         trigger_type: trigger(kind, o.working_type.as_deref()),
         take_profit: None,
         stop_loss: None,
-        extra: None,
+        extra: leg_extra(hedge_side(row.position_side.as_deref())),
     })
 }
 pub(crate) fn venue_error(response: &Response<'_>) -> Option<(i64, String)> {
@@ -423,6 +482,9 @@ impl AsterDex {
         self.account.tick = Some(cx.set_poll_timer(3_000.0));
     }
     fn request_mode(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.mode == ModeLoad::SignatureRejected {
+            return;
+        }
         let path = self.path("positionSide/dual");
         self.signed(
             cx,
@@ -437,7 +499,10 @@ impl AsterDex {
     }
     /// Placements are refused until the startup position-mode read lands.
     pub(crate) fn position_mode_pending(&self) -> bool {
-        self.account.mode == ModeLoad::Loading
+        matches!(
+            self.account.mode,
+            ModeLoad::Loading | ModeLoad::SignatureRejected
+        )
     }
     fn remember_protection(
         &mut self,
@@ -673,6 +738,10 @@ impl AsterDex {
         );
     }
     pub(crate) fn mark_order_canceled(&mut self, cx: &mut Cx<'_, Pending>, id: &str) {
+        // Aster already reported it ended: nothing provisional for a revive to undo.
+        if self.account.terminal.contains_key(id) && !self.account.canceled_ids.contains_key(id) {
+            return;
+        }
         self.account.order_revision += 1;
         self.account.canceled_ids.insert(id.into(), cx.now);
         if cx
@@ -690,6 +759,27 @@ impl AsterDex {
                 .insert(id.into(), (cx.now, order.clone()));
             cx.store.upsert_order(order);
         }
+    }
+    /// An order this client marked cancelled that Aster later reports live: stream
+    /// frames and snapshots reach it again, and it shows open until they do. Returns
+    /// whether this client had marked it cancelled.
+    pub(crate) fn revive_order(&mut self, cx: &mut Cx<'_, Pending>, id: &str) -> bool {
+        if self.account.canceled_ids.remove(id).is_none() {
+            return false;
+        }
+        self.account.order_revision += 1;
+        self.account.terminal.remove(id);
+        if let Some(mut order) = cx
+            .store
+            .order(id)
+            .filter(|o| o.status == OrderStatus::Canceled)
+            .cloned()
+        {
+            order.status = OrderStatus::Open;
+            order.last_update = cx.now;
+            cx.store.upsert_order(order);
+        }
+        true
     }
     pub(crate) fn on_account_item(
         &mut self,
@@ -743,6 +833,7 @@ impl AsterDex {
                 }
             }
             Request::Positions { rows, settings, .. } => {
+                cx.store.invalidate_positions();
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
                 struct Identity<'a> {
@@ -807,6 +898,9 @@ impl AsterDex {
                     },
                 ));
                 if amount == 0.0 {
+                    if parse_decimal(&r.notional) != Some(0.0) {
+                        rows.reject(None);
+                    }
                     return;
                 }
                 let values = [
@@ -866,22 +960,59 @@ impl AsterDex {
         request: Request,
         response: Result<Response<'_>, &str>,
     ) {
+        let nonce_error = self.account.read_error.clone().filter(|error| {
+            error.kind == Some(ErrorKind::Rejected)
+                && error.venue_code.as_deref() == Some("-1000")
+                && error.venue_message.as_deref().is_some_and(nonce_refusal)
+        });
+        let mut terminal_signature = nonce_error.is_some();
+        let mut signature_reported = false;
         let error = match &response {
-            Ok(r) => venue_error(r).map(|(code, m)| {
-                // Aster's whitelist refusal does not always carry a key code; its words do.
-                if matches!(code, -2014 | -2015)
-                    || safe_cex_engine::error::ip_whitelist_text(&m, None)
-                        .is_some_and(|(_, named)| named)
-                {
-                    cx.startup_read_refused(
-                        &safe_cex_engine::VenueError::new(m.clone())
-                            .kind(safe_cex_engine::ErrorKind::AuthInvalid)
-                            .venue_code(code.to_string())
-                            .venue_message(m.clone()),
-                    );
+            Ok(r) => match venue_error(r) {
+                Some((code, m)) => {
+                    if signature_rejected(code, &m) {
+                        terminal_signature = true;
+                        match &request {
+                            Request::ListenKey { .. } | Request::Keepalive { .. } => {}
+                            _ => {
+                                signature_reported = cx.startup_read_refused(
+                                    &VenueError::new(SIGNATURE_REJECTED)
+                                        .kind(ErrorKind::AuthInvalid)
+                                        .venue_code(code.to_string())
+                                        .venue_message(m),
+                                );
+                            }
+                        }
+                        Some(SIGNATURE_REJECTED.into())
+                    } else {
+                        // Aster removed only its V1 order routes (HTML 404, no envelope): the
+                        // orders read can never load, so end startup with the cause. V1 balance,
+                        // position and settings routes still serve, so their 404s keep retrying.
+                        let retired = code == 0
+                            && r.status == 404
+                            && self.version == crate::sign::Version::V1
+                            && request.is_orders();
+                        // Aster's whitelist refusal does not always carry a key code; its words do.
+                        if retired
+                            || matches!(code, -2014 | -2015)
+                            || safe_cex_engine::error::ip_whitelist_text(&m, None)
+                                .is_some_and(|(_, named)| named)
+                        {
+                            cx.startup_read_refused(&if retired {
+                                safe_cex_engine::VenueError::new(V1_ROUTE_RETIRED)
+                                    .kind(safe_cex_engine::ErrorKind::AuthInvalid)
+                            } else {
+                                safe_cex_engine::VenueError::new(m.clone())
+                                    .kind(safe_cex_engine::ErrorKind::AuthInvalid)
+                                    .venue_code(code.to_string())
+                                    .venue_message(m.clone())
+                            });
+                        }
+                        Some(m)
+                    }
                 }
-                m
-            }),
+                None => None,
+            },
             Err(e) => Some((*e).into()),
         };
         let body = response.as_ref().map_or("", |r| r.body);
@@ -987,7 +1118,9 @@ impl AsterDex {
                 }
             }
             Request::Mode { version } => {
-                if version != self.account.mode_version {
+                if version != self.account.mode_version
+                    || self.account.mode == ModeLoad::SignatureRejected
+                {
                     return;
                 }
                 if valid
@@ -996,6 +1129,20 @@ impl AsterDex {
                 {
                     cx.store.set_hedged(value);
                     self.mode_known(cx);
+                } else if terminal_signature {
+                    self.account.mode = ModeLoad::SignatureRejected;
+                    if let Some(timer) = self.account.mode_timer.take() {
+                        cx.clear_timer(timer);
+                    }
+                    if !signature_reported {
+                        cx.notice_error(
+                            Level::Error,
+                            code::REQUEST_FAILED,
+                            &nonce_error.unwrap_or_else(|| {
+                                VenueError::new(SIGNATURE_REJECTED).kind(ErrorKind::AuthInvalid)
+                            }),
+                        );
+                    }
                 } else {
                     let delay = cx.jittered(
                         Backoff::new(1_000.0, 5, f64::INFINITY).delay(self.account.mode_failures),
@@ -1004,7 +1151,7 @@ impl AsterDex {
                     let reason = error.as_deref().unwrap_or("unrecognized dualSidePosition");
                     cx.retried_failure("asterdex.account:778",
                         format!(
-                            "Aster position mode read failed ({reason}); order placement is held until it loads, retrying in {:.1}s",
+                            "Aster’s position mode couldn’t be loaded ({reason}); trying again in {:.1}s. Orders will be available once it loads.",
                             delay / 1_000.0
                         ));
                     if self.account.mode_timer.is_none() {
@@ -1047,12 +1194,14 @@ impl AsterDex {
                                 })
                                 .map(|a| a.asset.to_string()),
                         );
-                        cx.store.set_balance(Balance {
+                        let root = Balance {
                             total,
                             free,
                             used: initial + open,
                             upnl,
-                        });
+                        };
+                        cx.store.set_balance(root.clone());
+                        self.on_full_balance(cx, root, &r.assets);
                     }
                 }
                 if version != self.account.balance_version && self.account.balance_timer.is_none() {
@@ -1069,18 +1218,21 @@ impl AsterDex {
                 self.account.last_positions = cx.now;
                 if valid && version == self.account.position_version {
                     let rejected = rows.rejected() != 0;
+                    let missing = rows.unproven().to_vec();
+                    self.account.positions_clean = !rejected;
                     if !rejected {
                         self.account.skip_logged.clear();
                     }
                     // A skipped row cannot prove its leg flat; keep what the store knows.
                     let rows = rows.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                     cx.store.set_positions(rows);
+                    cx.store.reconcile_positions_except(true, &missing);
                     for (symbol, setting) in settings {
                         cx.store.update_setting(&symbol, |s| *s = setting);
                     }
                     if rejected {
                         let error = VenueError::new("Aster positions: a row could not be mapped");
-                        self.account.fresh_positions.failed(cx, 0, read, &error);
+                        self.account.fresh_positions.unmapped(cx, 0, read, &error);
                     } else {
                         self.account.fresh_positions.committed(cx, 0, read, &[]);
                     }
@@ -1116,9 +1268,35 @@ impl AsterDex {
                         if self.account.orders_timer.is_none() {
                             self.account.orders_timer = Some(cx.set_timer(1_000.0));
                         }
+                    } else if !cx
+                        .orders_read_refusals(ORDERS_READ, |_| true, rows.rows())
+                        .is_some_and(|refused| refused.is_empty())
+                    {
+                        // A row changed after this read went out: read again rather than
+                        // apply native order state for half a list.
+                        if self.account.orders_timer.is_none() {
+                            self.account.orders_timer = Some(cx.set_timer(1_000.0));
+                        }
                     } else {
                         // Only a clean snapshot can prove an uncertain placement absent.
                         let unproven = rows.unproven().to_vec();
+                        // Aster still lists an order this client holds as ended, so the list and
+                        // the store disagree about that market and neither proves its absences.
+                        let mut cover_unproven = unproven.clone();
+                        // The cover never speaks for a market this client does not carry.
+                        cover_unproven.retain(|symbol| {
+                            symbol.is_empty() || cx.store.market(symbol).is_some()
+                        });
+                        cover_unproven.extend(
+                            rows.rows()
+                                .iter()
+                                .filter(|order| {
+                                    order.status == OrderStatus::Open
+                                        && (self.account.canceled_ids.contains_key(&order.id)
+                                            || self.account.terminal.contains_key(&order.id))
+                                })
+                                .map(|order| order.symbol.clone()),
+                        );
                         let mut rows =
                             rows.commit(cx.store.orders().iter().cloned(), |o| o.id.clone());
                         self.account
@@ -1161,7 +1339,8 @@ impl AsterDex {
                             rows.iter()
                                 .any(|o| &o.id == id && o.status == OrderStatus::Open)
                         });
-                        cx.store.set_orders(rows);
+                        let _ = cx.commit_orders_read(ORDERS_READ, |_| true, rows, &cover_unproven);
+                        cx.store.set_orders_loaded();
                         cx.orders_reconciled_except(&unproven, u64::MAX);
                     }
                 }
@@ -1171,11 +1350,16 @@ impl AsterDex {
             }
         }
         if let Some(error) = error {
-            cx.notice(
-                Level::Warn,
-                code::REQUEST_FAILED,
-                format!("Aster account read: {error}"),
-            );
+            if let Some(mut typed) = self.account.read_error.clone() {
+                typed.message = format!("Aster account read: {error}");
+                cx.notice_error(Level::Warn, code::REQUEST_FAILED, &typed);
+            } else {
+                cx.notice(
+                    Level::Warn,
+                    code::REQUEST_FAILED,
+                    format!("Aster account read: {error}"),
+                );
+            }
         }
     }
     fn mode_known(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -1391,6 +1575,8 @@ impl AsterDex {
                 self.on_legacy_balance(cx, text);
             }
             Some("ACCOUNT_UPDATE") => {
+                cx.store.invalidate_positions();
+                self.account.position_version += 1;
                 cx.record_socket_topic(&["private"]);
                 self.on_account_event(cx, text);
             }
@@ -1445,9 +1631,11 @@ impl AsterDex {
         }
         let head = serde_json::from_str::<TradeHead>(text).ok();
         let position_side = head.as_ref().and_then(|h| hedge_side(h.o.ps.as_deref()));
+        // A non-trade update carries `t = 0`; it is no execution identity.
         let execution = head
             .and_then(|h| h.o.t)
-            .or_else(|| serde_json::from_str::<TradeIdentity>(text).ok()?.t);
+            .or_else(|| serde_json::from_str::<TradeIdentity>(text).ok()?.t)
+            .filter(|t| *t > 0);
         let fill = matches!(o.status.as_ref(), "PARTIALLY_FILLED" | "FILLED")
             .then(|| {
                 let qty =
@@ -1474,7 +1662,7 @@ impl AsterDex {
                     }
                 }
                 cx.fill(Fill {
-                    id: None,
+                    id: Some(execution.to_string()),
                     order_id: id.clone(),
                     symbol: o.s.to_string(),
                     side: order_side(&o.side),
@@ -1581,7 +1769,7 @@ impl AsterDex {
             trigger_type: trigger(kind, o.wt.as_deref()),
             take_profit: None,
             stop_loss: None,
-            extra: None,
+            extra: leg_extra(position_side),
         };
         #[derive(Deserialize)]
         struct ProtectionEvent {
@@ -1601,11 +1789,13 @@ impl AsterDex {
                 stop_price: o.sp.clone(),
                 orig_qty: o.q.clone(),
                 executed_qty: o.z.clone(),
+                status: None,
                 reduce_only: o.reduce_only,
                 close_position: o.close_position,
                 working_type: o.wt.clone(),
                 time_in_force: o.f.clone(),
                 client_order_id: o.c.clone(),
+                order_list_id: None,
                 position_side: o.ps.clone(),
                 price_rate: None,
                 activate_price: None,
@@ -1616,6 +1806,8 @@ impl AsterDex {
             cx.store.upsert_order(order.clone());
         }
         if status != OrderStatus::Open {
+            // Aster's own terminal frame supersedes this client's provisional cancel.
+            self.account.canceled_ids.remove(&id);
             self.account.terminal.insert(id.clone(), (cx.now, order));
         }
         if let Some(t) = self.account.orders_timer.take() {
@@ -1656,8 +1848,6 @@ impl AsterDex {
         }
         self.account.last_event = event.time;
         self.account.balance_version += 1;
-        let mut delta = 0.0;
-        let mut asset_deltas = HashMap::<String, f64>::new();
         let mut positions = cx.store.positions().to_vec();
         if !event.a.positions.is_empty() {
             self.account.position_version += 1;
@@ -1672,21 +1862,6 @@ impl AsterDex {
             };
             let id = position_id(&p.s, side, mode);
             let previous = positions.iter().find(|old| old.id == id).cloned();
-            let change =
-                num::parse(&p.up) - previous.as_ref().map_or(0.0, |old| old.unrealized_pnl);
-            let asset = self
-                .account
-                .currencies
-                .keys()
-                .find(|a| p.s.ends_with(a.as_str()))
-                .cloned()
-                .or_else(|| p.s.ends_with("USDT").then(|| "USDT".to_string()));
-            if let Some(asset) = asset {
-                *asset_deltas.entry(asset).or_default() += change;
-            }
-            if p.s.ends_with("USDT") {
-                delta += change;
-            }
             positions.retain(|old| {
                 if mode == PositionMode::Oneway {
                     old.symbol != p.s
@@ -1724,35 +1899,102 @@ impl AsterDex {
             }
         }
         cx.store.set_positions(positions);
-        let multi = event.a.balances.iter().any(|b| b.a != "USDT")
-            || self.account.balances.keys().any(|a| a != "USDT")
-            || self.account.known_assets.iter().any(|a| a != "USDT");
-        let mut root = cx.store.balance().clone();
-        for b in event.a.balances {
-            let total = num::parse(&b.wb);
-            let free = num::parse(&b.cw);
-            self.account.balances.insert(b.a.to_string(), (total, free));
-            let bucket = self.account.currencies.entry(b.a.to_string()).or_default();
-            bucket.total = total;
-            bucket.free = free;
-            bucket.used = total - free;
-            bucket.upnl += asset_deltas.get(b.a.as_ref()).copied().unwrap_or(0.0);
-            if b.a == "USDT" && !multi {
-                root.total = total;
-                root.free = free;
-                root.used = total - free;
-            }
-        }
-        if !multi {
-            root.upnl += delta;
-            cx.store.set_balance(root);
-        }
-        self.commit_currencies(cx);
-        if multi && self.account.balance_timer.is_none() {
+        let wallets = event.a.balances.iter().map(|b| {
+            let (total, free) = (num::parse(&b.wb), num::parse(&b.cw));
+            (&*b.a, total, free, total - free)
+        });
+        let (multi, unread) = self.on_pushed_wallets(cx, wallets);
+        if (multi || unread) && self.account.balance_timer.is_none() {
             self.account.balance_timer = Some(cx.set_timer(1_000.0));
         }
         if self.account.positions_timer.is_none() {
             self.account.positions_timer = Some(cx.set_timer(1_000.0));
+        }
+    }
+    /// Any collateral besides USDT: the account's total is then no one currency's.
+    fn multi_asset(&self) -> bool {
+        let pushed = self.account.currencies.keys();
+        pushed
+            .chain(&self.account.known_assets)
+            .any(|a| a != "USDT")
+    }
+    /// The whole PnL of the positions settled in `asset`: the stored ones when they are all of
+    /// them, else the last full read's.
+    fn asset_pnl(&self, cx: &Cx<'_, Pending>, asset: &str) -> f64 {
+        if !self.account.positions_clean {
+            return self.account.read_pnl.get(asset).copied().unwrap_or(0.0);
+        }
+        let settled = |symbol: &str| match cx.store.market(symbol) {
+            Some(market) => market.quote == asset,
+            None => symbol.ends_with(asset),
+        };
+        let positions = cx.store.positions().iter();
+        positions
+            .filter(|p| settled(&p.symbol))
+            .map(|p| p.unrealized_pnl)
+            .sum()
+    }
+    /// Applies pushed `(asset, total, free, used)` wallets, then every listed currency's PnL: a
+    /// push may move a position whose wallet it leaves out. Says whether the account holds other
+    /// collateral, and whether its balance is still unread; both need the full read.
+    fn on_pushed_wallets<'a>(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        wallets: impl Iterator<Item = (&'a str, f64, f64, f64)>,
+    ) -> (bool, bool) {
+        let mut usdt = None;
+        for (asset, total, free, used) in wallets {
+            let row = self.account.currencies.entry(asset.to_owned()).or_default();
+            (row.total, row.free, row.used) = (total, free, used);
+            if asset == "USDT" {
+                usdt = Some((total, free, used));
+            }
+        }
+        let assets: Vec<_> = self.account.currencies.keys().cloned().collect();
+        for asset in assets {
+            let upnl = self.asset_pnl(cx, &asset);
+            self.account.currencies.entry(asset).or_default().upnl = upnl;
+        }
+        let (multi, unread) = (self.multi_asset(), !cx.store.loaded().balance);
+        // Only what changed: the first balance is the full read's (TEAL-1133).
+        if !multi && !unread {
+            let mut root = cx.store.balance().clone();
+            if let Some((total, free, used)) = usdt {
+                (root.total, root.free, root.used) = (total, free, used);
+            }
+            root.upnl = self.asset_pnl(cx, "USDT");
+            cx.store.set_balance(root);
+        }
+        self.commit_currencies(cx);
+        (multi, unread)
+    }
+    /// A full read refreshes the currencies pushes have listed; it lists none itself.
+    fn on_full_balance(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        root: Balance,
+        assets: &[RestAsset<'_>],
+    ) {
+        self.account.read_pnl.clear();
+        for asset in assets {
+            let Some(balance) = asset.balance() else {
+                continue;
+            };
+            let name = asset.asset.to_string();
+            self.account.read_pnl.insert(name.clone(), balance.upnl);
+            if let Some(row) = self.account.currencies.get_mut(&name) {
+                *row = balance;
+            }
+        }
+        // A USDT-only account's row is the account's own balance.
+        if !self.multi_asset() {
+            self.account.read_pnl.insert("USDT".into(), root.upnl);
+            if let Some(row) = self.account.currencies.get_mut("USDT") {
+                *row = root;
+            }
+        }
+        if !self.account.currencies.is_empty() {
+            self.commit_currencies(cx);
         }
     }
     fn commit_currencies(&self, cx: &mut Cx<'_, Pending>) {
@@ -1781,31 +2023,12 @@ impl AsterDex {
             return;
         }
         self.account.balance_version += 1;
-        for b in event.balances {
-            let free = num::parse(&b.f);
-            let used = num::parse(&b.l);
-            let total = free + used;
-            self.account.balances.insert(b.a.to_string(), (total, free));
-            let bucket = self.account.currencies.entry(b.a.to_string()).or_default();
-            bucket.total = total;
-            bucket.free = free;
-            bucket.used = used;
-        }
-        self.commit_currencies(cx);
-        let multi = self
-            .account
-            .balances
-            .keys()
-            .chain(self.account.known_assets.iter())
-            .any(|a| a != "USDT");
-        if !multi && let Some((total, free)) = self.account.balances.get("USDT") {
-            let mut balance = cx.store.balance().clone();
-            balance.total = *total;
-            balance.free = *free;
-            balance.used = total - free;
-            cx.store.set_balance(balance);
-        }
-        if multi && self.account.balance_timer.is_none() {
+        let wallets = event.balances.iter().map(|b| {
+            let (free, used) = (num::parse(&b.f), num::parse(&b.l));
+            (&*b.a, free + used, free, used)
+        });
+        let (multi, unread) = self.on_pushed_wallets(cx, wallets);
+        if (multi || unread) && self.account.balance_timer.is_none() {
             self.account.balance_timer = Some(cx.set_timer(1000.0));
         }
     }

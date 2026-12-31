@@ -2,9 +2,11 @@
 import type { OrderRejectReason } from "./OrderRejectReason";
 import type { OrderSide } from "./OrderSide";
 import type { OrderStatus } from "./OrderStatus";
+import type { OrderStopScope } from "./OrderStopScope";
 import type { OrderStopTriggerType } from "./OrderStopTriggerType";
 import type { OrderTimeInForce } from "./OrderTimeInForce";
 import type { OrderType } from "./OrderType";
+import type { PositionSide } from "./PositionSide";
 export type Order = {
     readonly id: string;
     readonly parentId?: string;
@@ -12,6 +14,11 @@ export type Order = {
     readonly symbol: string;
     readonly type: OrderType;
     readonly side: OrderSide;
+    /**
+     * The hedge leg the order targets, only where the venue's own row names one. Absent on a
+     * one-way row or when the venue does not say.
+     */
+    readonly positionSide?: PositionSide;
     readonly price: number;
     readonly amount: number;
     readonly filled: number;
@@ -28,6 +35,7 @@ export type Order = {
     readonly takeProfit?: number;
     readonly stopLoss?: number;
     readonly extra?: {
+        readonly stopScope?: OrderStopScope;
         readonly remainingNative?: number;
         readonly filledInPlacementUnits?: number;
         readonly remainingNotional?: number;

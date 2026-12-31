@@ -274,11 +274,23 @@ impl OrderRow<'_> {
     pub fn version(&self) -> u64 {
         self.transact_time_ns.max(self.action_time_ns)
     }
+    /// A native replace's first row: the replaced version, Canceled, of an order that
+    /// keeps its id and is `ReAdded` next (live, TEAL-212). It never ends the order.
+    pub fn replaced_out(&self) -> bool {
+        self.exec_status == "ReplaceToCanceled"
+    }
+    /// A refused replace reports the same id as Rejected/`ReplaceRejected` while the order rests
+    /// on, unchanged (live). A row still in a live status is the order itself.
+    pub fn replace_refused(&self) -> bool {
+        self.exec_status == "ReplaceRejected" && self.status.eq_ignore_ascii_case("rejected")
+    }
     pub fn terminal(&self) -> bool {
-        matches!(
-            self.status.to_ascii_lowercase().as_str(),
-            "filled" | "canceled" | "cancelled" | "rejected" | "deactivated" | "expired"
-        )
+        !self.replaced_out()
+            && !self.replace_refused()
+            && matches!(
+                self.status.to_ascii_lowercase().as_str(),
+                "filled" | "canceled" | "cancelled" | "rejected" | "deactivated" | "expired"
+            )
     }
     pub fn status(&self) -> Option<OrderStatus> {
         match self.status.to_ascii_lowercase().as_str() {
@@ -349,9 +361,13 @@ impl OrderRow<'_> {
         {
             return None;
         }
+        // Phemex sends leaves 0 until a trigger order fires; its whole size is still to go.
+        let leaves = self
+            .leaves()
+            .filter(|_| !self.status.eq_ignore_ascii_case("untriggered"));
         let filled = self
             .cumulative()
-            .or_else(|| self.leaves().map(|leaves| (amount - leaves).max(0.)))
+            .or_else(|| leaves.map(|leaves| (amount - leaves).max(0.)))
             .unwrap_or(self.exec_qty);
         if amount < 0.
             || filled < 0.
@@ -362,7 +378,7 @@ impl OrderRow<'_> {
         {
             return None;
         }
-        let remaining = self.leaves().unwrap_or((amount - filled).max(0.));
+        let remaining = leaves.unwrap_or((amount - filled).max(0.));
         let reduce_only = self.reduce_only
             || self.exec_inst.contains("ReduceOnly")
             || self.exec_inst.contains("CloseOnTrigger");
@@ -371,6 +387,17 @@ impl OrderRow<'_> {
         } else {
             self.price_rp
         };
+        let mut extra = OrderExtra::default();
+        if matches!(self.kind.as_ref(), "StopLimit" | "LimitIfTouched") {
+            extra.conditional_order_price = Some(self.price_rp);
+        }
+        // A terminal limit's cumulative fill is usable for sizing another order.
+        // Leaves and individual execution quantities cannot prove that total.
+        if kind == OrderType::Limit && self.terminal() {
+            extra.filled_in_placement_units = self
+                .cumulative()
+                .filter(|qty| *qty <= amount && (status != OrderStatus::Closed || *qty == amount));
+        }
         let primary = Order {
             id: self.order_id.to_string(),
             parent_id: None,
@@ -408,14 +435,19 @@ impl OrderRow<'_> {
             },
             take_profit: (self.take_profit_rp > 0.).then_some(self.take_profit_rp),
             stop_loss: (self.stop_loss_rp > 0.).then_some(self.stop_loss_rp),
-            extra: matches!(self.kind.as_ref(), "StopLimit" | "LimitIfTouched").then_some(
-                OrderExtra {
-                    conditional_order_price: Some(self.price_rp),
-                    ..OrderExtra::default()
-                },
-            ),
+            extra: (extra != OrderExtra::default()).then_some(extra),
         };
         let mut orders = vec![primary];
+        // The hedge leg the row names, its bracket legs' too (TEAL-487): hedged rows read
+        // `reduceOnly` false. One-way rows name `Merged`.
+        let leg = match self.pos_side.as_ref() {
+            "Long" => Some(PositionSide::Long),
+            "Short" => Some(PositionSide::Short),
+            _ => None,
+        };
+        if leg.is_some() {
+            orders[0].extra.get_or_insert_default().position_side = leg;
+        }
         for (suffix, kind, price, source) in [
             (
                 "stop_loss",
@@ -439,10 +471,32 @@ impl OrderRow<'_> {
                 child.price = price;
                 child.amount = 0.;
                 child.filled = 0.;
+                if let Some(extra) = &mut child.extra {
+                    extra.filled_in_placement_units = None;
+                }
+                child.extra = child.extra.filter(|extra| *extra != OrderExtra::default());
                 child.trigger_type = trigger(source);
                 orders.push(child);
             }
         }
         Some(orders)
     }
+}
+
+pub(crate) fn record_final_limit_fill(order: &mut Order, status: OrderStatus, qty: f64) -> bool {
+    if order.kind != OrderType::Limit
+        || !(order.filled..=order.amount).contains(&qty)
+        || status == OrderStatus::Closed && qty != order.amount
+        || order.status == OrderStatus::Closed && status != OrderStatus::Closed
+    {
+        return false;
+    }
+    order.status = status;
+    order.filled = qty;
+    order.remaining = order.amount - qty;
+    order
+        .extra
+        .get_or_insert_with(Default::default)
+        .filled_in_placement_units = Some(qty);
+    true
 }

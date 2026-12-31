@@ -26,10 +26,12 @@ const startMockTunnel = async () => {
       const json = JSON.parse(text);
       if (json.type === 'rpc.auth') {
         socket.send(
-          json.token === 'good-token'
+          json.token !== 'stale-token'
             ? JSON.stringify({ type: 'rpc.auth', status: 'success' })
             : JSON.stringify({ type: 'rpc.auth', error: 'ExpiredSignature' }),
         );
+        // A token about to end is accepted, then the tunnel asks for the next one.
+        if (json.token === 'ending-token') socket.send(JSON.stringify({ type: 'rpc.auth', error: 'ExpiredSignature' }));
       } else if (json.type === 'rpc.relay') {
         if (json.upstream.includes('/v5/private')) {
           relayed = true;
@@ -204,6 +206,16 @@ describe('RelayWebSocket', () => {
     expect(messages).toEqual([]);
     expect(events.filter((e) => e === 'close')).toHaveLength(1);
     expect(() => ws.send('x')).toThrow();
+  });
+
+  it('opens when the tunnel asks for a renewal during the handshake', async () => {
+    token = 'ending-token';
+    const ws = new RelayWebSocket(relayUrlFor(tunnel.url, 'wss://stream.bybit.com/v5/private'));
+    const { events, messages } = collect(ws);
+    await waitFor(() => events.length > 0);
+    expect(events).toEqual(['open']);
+    expect(messages).toEqual([]);
+    ws.close();
   });
 
   it('fails closed when the proxy token is rejected', async () => {

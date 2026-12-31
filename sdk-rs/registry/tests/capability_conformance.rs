@@ -39,6 +39,8 @@ impl Visit for BookProbe<'_> {
             is_spot: None,
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }]);
@@ -124,7 +126,9 @@ fn every_compiled_advertised_rest_book_handler_dispatches_with_valid_fixture_sta
             assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Unsupported));
             assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
         }
-        let mut options = serde_json::json!({ "publicDataOnly": true, "testnet": true });
+        // OKX Spot refuses the flag: its demo is the separate okxdemospot venue.
+        let mut options =
+            serde_json::json!({ "publicDataOnly": true, "testnet": name != "okxspot" });
         if name == "hyrotrader" {
             options["endpoints"] = serde_json::json!({
                 "rest": "https://hyro.test", "publicWs": "wss://hyro.test/public", "privateWs": "wss://hyro.test/private",

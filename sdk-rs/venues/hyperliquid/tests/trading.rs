@@ -1,5 +1,7 @@
+// Rule 5 (#3726): display pins follow the new copy; outcome and no-send guards remain.
 //! Command contract cases derived from the official exchange endpoint shapes.
 mod support;
+use safe_cex_engine::engine::Query;
 use safe_cex_engine::model::PlaceOrderOpts;
 use safe_cex_engine::{Action, Command, Engine, Event, HttpRequest, Notice, Response};
 use safe_cex_venue_hyperliquid::Hyperliquid;
@@ -29,12 +31,20 @@ fn dispatched_ambiguity_covers_ordinary_and_protective_writes() {
             r#"{"status":"err","response":"User or API Wallet does not exist."}"#,
         ),
     ] {
-        for operation in ["create", "cancel", "amend", "amend-replacement", "setting"] {
+        for operation in [
+            "create",
+            "cancel",
+            "amend",
+            "amend-replacement",
+            "modify",
+            "setting",
+        ] {
             for protective in [false, true] {
-                if protective && matches!(operation, "setting" | "amend-replacement") {
+                if protective && matches!(operation, "setting" | "amend-replacement" | "modify") {
                     continue;
                 }
                 let (mut e, socket) = ready("disabled");
+                subscribe_amend_quote(&mut e, socket, 1900.);
                 let row = serde_json::json!({"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,"cloid":CLOID,"side":"A","limitPx":"95","origSz":"1","sz":"1","reduceOnly":protective,"orderType":if protective {"Stop Market"} else {"Limit"},"triggerPx":if protective {"80"} else {"0"}},"status":"open"}]});
                 message(&mut e, socket, 1900.0, &row.to_string());
                 prepared_now(&mut e);
@@ -49,10 +59,18 @@ fn dispatched_ambiguity_covers_ordinary_and_protective_writes() {
                         command: 1,
                         ids: vec!["9".into()],
                     },
+                    // A sell limit moved below the 100 mid may execute: cancel-then-replace.
                     "amend" | "amend-replacement" => Command::AmendOrder {
                         command: 1,
                         id: "9".into(),
-                        price: Some(if protective { 75.0 } else { 110.0 }),
+                        price: Some(if protective { 75.0 } else { 90.0 }),
+                        amount: None,
+                    },
+                    // Moved further from the mid: one native batchModify.
+                    "modify" => Command::AmendOrder {
+                        command: 1,
+                        id: "9".into(),
+                        price: Some(110.0),
                         amount: None,
                     },
                     _ => Command::SetLeverage {
@@ -75,6 +93,9 @@ fn dispatched_ambiguity_covers_ordinary_and_protective_writes() {
                     assert_eq!(body(&request)["action"]["type"], "order");
                 }
                 assert!(request.url.ends_with("/exchange"));
+                if operation == "modify" {
+                    assert_eq!(body(&request)["action"]["type"], "batchModify");
+                }
                 reply(&mut e, &request, status, text);
                 let actions = prepared_now(&mut e);
                 let errors: Vec<_> = actions
@@ -92,7 +113,13 @@ fn dispatched_ambiguity_covers_ordinary_and_protective_writes() {
                 let error = errors[0];
                 assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
                 assert_eq!(error.protection, None);
-                assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+                // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+                let standard = if operation == "setting" {
+                    SETTING_UNKNOWN_TEXT
+                } else {
+                    ENGINE_UNKNOWN_TEXT
+                };
+                assert!(error.message.contains(standard), "{error:?}");
                 assert!(!error.message.contains("refused"), "{error:?}");
                 assert!(!error.message.contains("no stop"), "{error:?}");
                 assert!(
@@ -142,7 +169,19 @@ fn all_actual_bracket_cloids_are_receipted_before_the_signed_write() {
         assert_eq!(receipt.identity, wire["c"].as_str().unwrap());
     }
     assert_eq!(receipts[0].identity, CLOID);
-    assert_ne!(receipts[1].identity, receipts[2].identity);
+    for receipt in receipts.iter().skip(1) {
+        assert!(receipt.identity.starts_with(&CLOID[..10]));
+        assert_ne!(receipt.identity, CLOID);
+        assert_eq!(receipt.identity.len(), 34);
+    }
+    assert_eq!(
+        receipts
+            .iter()
+            .map(|r| r.identity.as_bytes().last())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3
+    );
 }
 /// codex-mxb4mq's P1: mark, last and index disagree by over 25%, so the TP-to-SL
 /// projection does not run; a sell take profit moved below the mark already fires,
@@ -293,6 +332,177 @@ fn bybit_controls_reject_the_whole_batch_before_any_write() {
 }
 
 #[test]
+fn a_position_stop_is_sent_reduce_only_even_unasked() {
+    // TEAL-486: a positionTpsl order closes the position, so `r` says so on the wire.
+    let (mut e, _) = ready("disabled");
+    e.handle(
+        2000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts(
+                r#"{"symbol":"BTC-PERP","type":"stop_market","side":"sell","price":80,"amount":0}"#,
+            )],
+        }),
+    );
+    let b = body(&write(&mut e));
+    assert_eq!(b["action"]["grouping"], "positionTpsl");
+    assert_eq!(b["action"]["orders"][0]["s"], "0");
+    assert_eq!(b["action"]["orders"][0]["r"], true);
+}
+
+/// A stop for the whole position would also close what the trader adds to it later.
+#[test]
+fn a_stop_scoped_to_its_order_keeps_its_size() {
+    for (scope, grouping, size) in [("position", "positionTpsl", "0"), ("order", "na", "2")] {
+        let (mut e, _) = ready("disabled");
+        e.handle(
+            2000.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts(&format!(
+                    r#"{{"symbol":"BTC-PERP","type":"stop_market","side":"sell","price":80,"amount":2,"reduceOnly":true,"attachedStopScope":"{scope}"}}"#
+                ))],
+            }),
+        );
+        let b = body(&write(&mut e));
+        assert_eq!(b["action"]["grouping"], grouping, "{scope}");
+        assert_eq!(b["action"]["orders"][0]["s"], size, "{scope}");
+        assert_eq!(b["action"]["orders"][0]["r"], true, "{scope}");
+    }
+}
+
+/// A stop never shares an action with another order, whatever its scope, so the entry's
+/// look-up cannot name one sent beside it.
+#[test]
+fn a_stop_asked_for_beside_an_entry_goes_alone_and_is_not_named_as_its_own() {
+    let (mut e, _) = ready("disabled");
+    e.handle(
+        2000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![
+                opts(&format!(
+                    r#"{{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1,"clientOrderId":"{CLOID}"}}"#
+                )),
+                // As large as the position, which only a stop scoped to its order may be here.
+                opts(
+                    r#"{"symbol":"BTC-PERP","type":"stop_market","side":"sell","price":80,"amount":2,"reduceOnly":true,"attachedStopScope":"order","clientOrderId":"0x00000000000000000000000000000002"}"#,
+                ),
+            ],
+        }),
+    );
+    for (oid, size) in [(9, "1"), (10, "2")] {
+        let r = write(&mut e);
+        let action = &body(&r)["action"];
+        assert_eq!(action["orders"].as_array().unwrap().len(), 1, "{action}");
+        assert_eq!(
+            (&action["grouping"], &action["orders"][0]["s"]),
+            (&"na".into(), &size.into())
+        );
+        reply(
+            &mut e,
+            &r,
+            200,
+            &format!(
+                r#"{{"status":"ok","response":{{"type":"order","data":{{"statuses":[{{"resting":{{"oid":{oid}}}}}]}}}}}}"#
+            ),
+        );
+    }
+    let answer = look_up(&mut e);
+    assert_eq!(answer["order"]["id"], "9");
+    assert!(answer.get("attachedStopClientId").is_none(), "{answer}");
+}
+
+/// What a look-up of `CLOID` answers.
+fn look_up(e: &mut Engine<Hyperliquid>) -> Value {
+    e.handle(
+        2100.0,
+        Event::Command(Command::Query {
+            command: 2,
+            query: Query::OrderByClientId {
+                symbol: "BTC-PERP".into(),
+                client_order_id: CLOID.into(),
+            },
+        }),
+    );
+    prepared_now(e)
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandDone {
+                command: 2, result, ..
+            }) => Some(serde_json::from_str::<Value>(&result).unwrap()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// The open orders may never list the stop, so the entry's look-up says what to look for.
+#[test]
+fn a_look_up_names_the_stop_sent_with_an_entry_until_a_list_does() {
+    let (mut e, _) = ready("disabled");
+    e.handle(
+        2000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts(&format!(
+                r#"{{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1,"stopLoss":80,"takeProfit":120,"clientOrderId":"{CLOID}"}}"#
+            ))],
+        }),
+    );
+    let r = write(&mut e);
+    let b = body(&r);
+    reply(
+        &mut e,
+        &r,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":9}},"waitingForFill","waitingForFill"]}}}"#,
+    );
+    let answer = look_up(&mut e);
+    assert_eq!(answer["order"]["id"], "9");
+    assert_eq!(b["action"]["orders"][1]["t"]["trigger"]["tpsl"], "sl");
+    assert_eq!(
+        answer["attachedStopClientId"],
+        b["action"]["orders"][1]["c"]
+    );
+}
+
+/// A refused entry frees its client ID, so the next one under it may have no stop.
+#[test]
+fn a_look_up_never_names_the_stop_of_an_earlier_entry_with_the_same_id() {
+    let (mut e, _) = ready("disabled");
+    for (at, stop, status) in [
+        (
+            2000.0,
+            r#","stopLoss":80"#,
+            r#"{"error":"Insufficient margin to place order. asset=0"}"#,
+        ),
+        (2050.0, "", r#"{"resting":{"oid":9}}"#),
+    ] {
+        e.handle(
+            at,
+            Event::Command(Command::PlaceOrders {
+                command: at as _,
+                orders: vec![opts(&format!(
+                    r#"{{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1{stop},"clientOrderId":"{CLOID}"}}"#
+                ))],
+            }),
+        );
+        let r = write(&mut e);
+        reply(
+            &mut e,
+            &r,
+            200,
+            &format!(
+                r#"{{"status":"ok","response":{{"type":"order","data":{{"statuses":[{status}]}}}}}}"#
+            ),
+        );
+    }
+    let answer = look_up(&mut e);
+    assert_eq!(answer["order"]["id"], "9");
+    assert!(answer.get("attachedStopClientId").is_none(), "{answer}");
+}
+
+#[test]
 fn full_position_stop_without_oid_is_an_accepted_setting() {
     let (mut e, _) = ready("disabled");
     e.handle(2000.0,Event::Command(Command::PlaceOrders{command:1,orders:vec![opts(&format!(r#"{{"symbol":"BTC-PERP","type":"stop_market","side":"sell","price":80,"amount":2,"reduceOnly":true,"clientOrderId":"{CLOID}"}}"#))]}));
@@ -437,6 +647,7 @@ fn amend_cancels_then_replaces_with_fresh_cloid_and_tp_to_sl_only() {
 #[test]
 fn malformed_cancel_ack_stops_replacement_and_keeps_original() {
     let (mut e, s) = ready("disabled");
+    subscribe_amend_quote(&mut e, s, 1900.);
     message(
         &mut e,
         s,
@@ -508,9 +719,12 @@ fn queued_leverage_uses_margin_mode_from_preceding_command() {
     assert_eq!(b["action"]["leverage"], 5);
     assert!(!second.body.as_ref().unwrap().contains("5.0"));
 }
+// TEAL-950: the (50, approved 30) row used to place without a builder; every
+// configured pair now rides the order and Hyperliquid enforces the approved rate.
+// An explicit 0 is a rate too, never the 1 bp default (TEAL-927).
 #[test]
-fn configured_builder_pair_requires_the_configured_approval_rate() {
-    for (fee, expected) in [(30, true), (50, false)] {
+fn configured_builder_pair_rides_every_order_whatever_the_approved_rate() {
+    for fee in [0, 30, 50] {
         let (mut e, _) = ready_custom(
             "disabled",
             false,
@@ -531,11 +745,129 @@ fn configured_builder_pair_requires_the_configured_approval_rate() {
         );
         let r = write(&mut e);
         let b = body(&r);
-        assert_eq!(!b["action"]["builder"].is_null(), expected);
-        if expected {
-            assert_eq!(b["action"]["builder"]["f"], fee);
-        }
+        assert_eq!(b["action"]["builder"]["f"], fee, "{b}");
     }
+}
+
+/// TEAL-950: an account with no current approval (added before the add-account
+/// gate, revoked later, or never approved from the CLI) still carries the builder,
+/// so Hyperliquid refuses the order instead of filling it fee-free.
+#[test]
+fn an_account_without_a_current_approval_still_carries_the_builder() {
+    // "0": never approved or revoked; "5": approved below the 1 bp rate; "x": unreadable.
+    for approval in ["0", "5", "x"] {
+        let (mut e, _) = ready_custom("disabled", false, None, approval);
+        e.handle(
+            2000.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts(
+                    r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
+                )],
+            }),
+        );
+        // `write` advances only 334 ms: no placement waits on an approval read.
+        let b = body(&write(&mut e));
+        assert_eq!(b["action"]["builder"]["f"], 10, "{approval}: {b}");
+        assert_eq!(
+            b["action"]["builder"]["b"], "0xea629e1e8534b82f704a818643f2daf38cb7fd4d",
+            "{approval}"
+        );
+    }
+}
+
+/// Mainnet reply, 2026-12-21, for an order naming a builder the user has not approved.
+#[test]
+fn the_venue_refusing_an_unapproved_builder_fails_the_order_with_its_text() {
+    let (mut e, _) = ready_custom("disabled", false, None, "0");
+    e.handle(
+        2000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts(
+                r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
+            )],
+        }),
+    );
+    let r = write(&mut e);
+    reply(
+        &mut e,
+        &r,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Builder fee has not been approved."}]}}}"#,
+    );
+    let [error] = failures(&mut e).try_into().unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert!(
+        error.message.contains("Builder fee has not been approved."),
+        "{}",
+        error.message
+    );
+}
+
+/// Off case: `bracket_honors_caller_id_and_mints_unique_leg_ids` (default builder, `f` 10).
+#[test]
+fn a_builder_fee_exempt_account_places_without_a_builder_or_an_approval_read() {
+    let (mut e, _) = ready_builder_fee_exempt();
+    e.handle(2000.0,Event::Command(Command::PlaceOrders{command:1,orders:vec![opts(r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":2,"stopLoss":80,"takeProfit":120}"#)]}));
+    // `write` advances only 334 ms: a placement parked on the 8 s approval wait never arrives.
+    let r = write(&mut e);
+    let b = body(&r);
+    assert_eq!(b["action"]["grouping"], "normalTpsl");
+    assert!(b["action"].get("builder").is_none(), "{b}");
+}
+
+#[test]
+fn builder_fee_exemption_omits_the_builder_on_taker_orders_and_restores_it_when_off() {
+    for exempt in [false, true] {
+        let (mut e, _) = if exempt {
+            ready_builder_fee_exempt()
+        } else {
+            ready("disabled")
+        };
+        e.handle(
+            2000.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts(
+                    r#"{"symbol":"BTC-PERP","type":"market","side":"buy","amount":1}"#,
+                )],
+            }),
+        );
+        let request = write(&mut e);
+        let action = &body(&request)["action"];
+        assert_eq!(
+            action["orders"][0]["p"], "105",
+            "marketable buy above the 100 mid"
+        );
+        assert_eq!(action.get("builder").is_none(), exempt, "{action}");
+    }
+}
+
+#[test]
+fn a_builder_fee_exempt_placement_past_the_recheck_interval_reads_no_approval() {
+    let (mut e, _) = ready_builder_fee_exempt();
+    e.handle(
+        70_000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts(
+                r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
+            )],
+        }),
+    );
+    let actions = fire_timers(&mut e);
+    assert!(
+        !actions.iter().any(
+            |a| matches!(a, Action::Http(r) if r.url.ends_with("/info") && kind(r) == "maxBuilderFee")
+        ),
+        "{actions:?}"
+    );
+    assert!(
+        body(action_write(&actions))["action"]
+            .get("builder")
+            .is_none()
+    );
 }
 
 #[test]
@@ -606,7 +938,7 @@ fn uncertain_margin_write_blocks_dependent_settings_until_fresh_account_state() 
         assert!(
             actions
                 .iter()
-                .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, error }) if error.legacy_text().contains("settings are uncertain")))
+                .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, error }) if error.legacy_text().contains("settings update hasn’t been confirmed")))
         );
         message(
             &mut e,
@@ -624,7 +956,7 @@ fn uncertain_margin_write_blocks_dependent_settings_until_fresh_account_state() 
         );
         assert!(
             e.drain_plain()
-                .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 3, ref error }) if error.legacy_text().contains("settings are uncertain")))
+                .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 3, ref error }) if error.legacy_text().contains("settings update hasn’t been confirmed")))
         );
 
         let fresh = STATE.replace("cross", "isolated").replace("1000}", "3500}");
@@ -741,6 +1073,7 @@ fn missing_installed_signer_refuses_cancel_without_changing_order_status() {
                 "frontendOpenOrders" => {
                     r#"[{"coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","tif":"Gtc"}]"#
                 }
+                "referral" => r#"{"referredBy":null}"#,
                 other => panic!("unexpected read {other}"),
             };
             reply(&mut e, &request, 200, fixture);
@@ -801,6 +1134,8 @@ fn action_write(actions: &[Action]) -> &HttpRequest {
         })
         .unwrap()
 }
+/// A resting buy at 90. These cases amend it to 105, above the 100 mid, where it may
+/// execute, so they exercise cancel-then-replace; `native_amend.rs` covers the modify.
 fn open_order(e: &mut Engine<Hyperliquid>, socket: safe_cex_engine::SocketId, now: f64) {
     message(
         e,
@@ -817,11 +1152,11 @@ fn queued_amend_reserves_source_and_rechecks_terminal_order_before_cancel() {
         open_order(&mut e, socket, 1900.0);
         e.handle(
             2000.0,
-            Event::Command(Command::SetLeverage {
+            Event::Command(Command::PlaceOrders {
                 command: 1,
-                symbol: "ETH-PERP".into(),
-                leverage: 5.0,
-                side: None,
+                orders: vec![opts(
+                    r#"{"symbol":"ETH-PERP","type":"limit","side":"buy","price":190,"amount":1}"#,
+                )],
             }),
         );
         let earlier = write(&mut e);
@@ -830,7 +1165,7 @@ fn queued_amend_reserves_source_and_rechecks_terminal_order_before_cancel() {
             Event::Command(Command::AmendOrder {
                 command: 2,
                 id: "9".into(),
-                price: Some(85.0),
+                price: Some(105.0),
                 amount: None,
             }),
         );
@@ -860,7 +1195,7 @@ fn queued_amend_reserves_source_and_rechecks_terminal_order_before_cancel() {
             &mut e,
             &earlier,
             2004.0,
-            r#"{"status":"ok","response":{"type":"default"}}"#,
+            r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":77}}]}}}"#,
         );
         let actions = fire_timers(&mut e);
         if terminal_before_cancel {
@@ -892,7 +1227,7 @@ fn queued_amend_reserves_source_and_rechecks_terminal_order_before_cancel() {
             );
             let actions = fire_timers(&mut e);
             let replacement = action_write(&actions);
-            assert_eq!(body(replacement)["action"]["orders"][0]["p"], "85");
+            assert_eq!(body(replacement)["action"]["orders"][0]["p"], "105");
             reply_at(
                 &mut e,
                 replacement,
@@ -1013,13 +1348,15 @@ fn unlisted_settings_error_fences_the_next_queued_command() {
             _ => None,
         })
         .collect::<Vec<_>>();
+    // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+    assert!(error.message.contains(SETTING_UNKNOWN_TEXT), "{error:?}");
     assert_unknown_publication(&serde_json::to_value(error).expect("error"), &events, 1);
     assert!(
         !actions
             .iter()
             .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
     );
-    assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, error }) if error.legacy_text().contains("settings are uncertain"))));
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, error }) if error.legacy_text().contains("settings update hasn’t been confirmed"))));
     assert!(actions.iter().any(|a| matches!(a, Action::Http(r) if kind(r) == "activeAssetData" || kind(r) == "clearinghouseState")));
 }
 
@@ -1068,7 +1405,7 @@ fn uncertain_flat_settings_ignore_untimed_stream_until_targeted_rest_recovers() 
     );
     assert!(
         e.drain_plain()
-            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, ref error }) if error.legacy_text().contains("settings are uncertain")))
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, ref error }) if error.legacy_text().contains("settings update hasn’t been confirmed")))
     );
     reply_at(
         &mut e,
@@ -1145,7 +1482,7 @@ fn terminal_cancel_miss_allows_amend_and_regular_cancel_as_ts() {
                 Command::AmendOrder {
                     command: 1,
                     id: "9".into(),
-                    price: Some(85.0),
+                    price: Some(105.0),
                     amount: None,
                 }
             } else {
@@ -1166,6 +1503,24 @@ fn terminal_cancel_miss_allows_amend_and_regular_cancel_as_ts() {
                 })
                 .collect();
             assert_eq!(writes.len(), usize::from(amend));
+            if !amend {
+                // The order's own final status proves the cancel (TEAL-1262).
+                assert!(!actions.iter().any(|a| matches!(
+                    a,
+                    Action::Notice(
+                        Notice::CommandDone { command: 1, .. }
+                            | Notice::CommandFailed { command: 1, .. }
+                    )
+                )));
+                let read = cancel_after_fill::status_read(&actions).expect("its final status");
+                support::answer_final(&mut e, &read, "canceled", 1., 1.);
+                actions = fire_timers(&mut e);
+                assert!(
+                    !actions
+                        .iter()
+                        .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
+                );
+            }
             if let Some(replacement) = writes.first() {
                 let body: serde_json::Value =
                     serde_json::from_str(replacement.body.as_deref().unwrap()).unwrap();
@@ -1197,8 +1552,19 @@ fn terminal_cancel_miss_allows_amend_and_regular_cancel_as_ts() {
     }
 }
 
+fn find_final(e: &mut Engine<Hyperliquid>) -> safe_cex_engine::HttpRequest {
+    prepared_now(e)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if kind(&r) == "orderStatus" => Some(r),
+            _ => None,
+        })
+        .expect("the ended order's final status is read")
+}
+
 #[test]
 fn filled_source_aborts_inflight_amend_but_own_cancel_frame_allows_replacement() {
+    support::answer_final_by_hand();
     for terminal in ["filled", "canceled"] {
         let (mut e, socket) = ready("disabled");
         open_order(&mut e, socket, 1900.0);
@@ -1207,7 +1573,7 @@ fn filled_source_aborts_inflight_amend_but_own_cancel_frame_allows_replacement()
             Event::Command(Command::AmendOrder {
                 command: 1,
                 id: "9".into(),
-                price: Some(85.0),
+                price: Some(105.0),
                 amount: None,
             }),
         );
@@ -1226,6 +1592,9 @@ fn filled_source_aborts_inflight_amend_but_own_cancel_frame_allows_replacement()
             2002.0,
             r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
         );
+        let read = find_final(&mut e);
+        let open = if terminal == "filled" { 0. } else { 1. };
+        support::answer_final(&mut e, &read, terminal, 1., open);
         let actions = fire_timers(&mut e);
         if terminal == "filled" {
             assert!(
@@ -1235,10 +1604,10 @@ fn filled_source_aborts_inflight_amend_but_own_cancel_frame_allows_replacement()
             );
             assert!(actions.iter().any(|a| matches!(a,
                 Action::Notice(Notice::CommandFailed { command: 1, error })
-                if error.legacy_text().contains("source was filled"))));
+                if error.legacy_text().contains("had already filled before it could be changed"))));
         } else {
             let replacement = action_write(&actions);
-            assert_eq!(body(replacement)["action"]["orders"][0]["p"], "85");
+            assert_eq!(body(replacement)["action"]["orders"][0]["p"], "105");
         }
     }
 }
@@ -1252,7 +1621,7 @@ fn delayed_source_fill_after_replacement_dispatch_preserves_confirmed_replacemen
         Event::Command(Command::AmendOrder {
             command: 1,
             id: "9".into(),
-            price: Some(85.0),
+            price: Some(105.0),
             amount: None,
         }),
     );
@@ -1321,57 +1690,53 @@ fn same_signer_engines_and_vaults_share_one_action_nonce_sequence() {
     assert!(second > first);
 }
 
+// The mixed batch moved to `cancel_several.rs`, `a_missing_order_in_any_place_blocks_no_other`:
+// a missing order no longer keeps the others from being cancelled (TEAL-1306, c9a416a864).
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
+fn cancellation_missing_from_store_errors_before_any_write() {
     use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
     use safe_cex_engine::{Action, Notice};
-    for mixed in [false, true] {
-        let (mut e, _) = ready("disabled");
-        e.store_mut().set_orders(vec![Order {
-            id: "123".into(),
-            parent_id: None,
-            status: OrderStatus::Open,
-            symbol: "BTC-PERP".into(),
-            kind: OrderType::Limit,
-            side: OrderSide::Buy,
-            price: 90.0,
-            amount: 1.0,
-            filled: 0.0,
-            remaining: 1.0,
-            reduce_only: false,
-            close: None,
-            client_order_id: None,
-            time_in_force: None,
-            last_update: 0.0,
-            trigger_type: None,
-            take_profit: None,
-            stop_loss: None,
-            extra: None,
-        }]);
-        e.drain_plain().for_each(drop);
-        e.handle(
-            2000.0,
-            Event::Command(Command::CancelOrders {
-                command: 991,
-                ids: if mixed {
-                    vec!["123".into(), "456".into()]
-                } else {
-                    vec!["456".into()]
-                },
-            }),
-        );
-        let actions = e.drain_plain().collect::<Vec<_>>();
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(
-            actions.iter().any(|a| matches!(
-                a,
-                Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.legacy_text().contains("456") && error.legacy_text().contains("not found")
-            )),
-            "missing cancellation error: {actions:?}"
-        );
-        assert_eq!(e.store().order("123").unwrap().status, OrderStatus::Open);
-    }
+    let (mut e, _) = ready("disabled");
+    e.store_mut().set_orders(vec![Order {
+        id: "123".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTC-PERP".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 90.0,
+        amount: 1.0,
+        filled: 0.0,
+        remaining: 1.0,
+        reduce_only: false,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.0,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }]);
+    e.drain_plain().for_each(drop);
+    e.handle(
+        2000.0,
+        Event::Command(Command::CancelOrders {
+            command: 991,
+            ids: vec!["456".into()],
+        }),
+    );
+    let actions = e.drain_plain().collect::<Vec<_>>();
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Notice(Notice::CommandFailed { command: 991, error })
+                if error.legacy_text().contains("456") && error.legacy_text().contains("isn’t among your open orders")
+        )),
+        "missing cancellation error: {actions:?}"
+    );
+    assert_eq!(e.store().order("123").unwrap().status, OrderStatus::Open);
 }
 #[test]
 fn flat_isolated_only_hip3_leverage_write_is_isolated_like_ts() {
@@ -1454,6 +1819,11 @@ fn flat_hip3_margin_change_uses_a_leverage_within_the_market_maximum() {
 #[test]
 fn cross_on_an_isolated_only_market_is_rejected_before_signing() {
     let (mut e, _) = ready_with_dex("disabled", true);
+    // The market carries the flag the margin toggle reads to hide cross.
+    assert_eq!(
+        e.store().market("XYZ|FOO-PERP").unwrap().isolated_only,
+        Some(true)
+    );
     e.handle(
         2000.0,
         Event::Command(Command::SetMarginType {
@@ -1522,7 +1892,8 @@ fn write_failures_are_classified_without_changing_their_text() {
             error.message
         );
     }
-    // The second order is refused after the first rested: nothing to claim.
+    // The second order is refused beside the first, which rested: nothing to claim. Both
+    // share one action since feat/hyperliquid-batched-placements, so one reply carries both.
     let (mut e, _) = ready("disabled");
     e.handle(
         2000.,
@@ -1536,16 +1907,7 @@ fn write_failures_are_classified_without_changing_their_text() {
         &mut e,
         &r,
         200,
-        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":1}}]}}}"#,
-    );
-    let timer = pace_timer(&mut e);
-    e.handle(3000., Event::TimerFired { timer });
-    let r = write(&mut e);
-    reply(
-        &mut e,
-        &r,
-        200,
-        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Order price too far"}]}}}"#,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":1}},{"error":"Order price too far"}]}}}"#,
     );
     let [error] = failures(&mut e).try_into().unwrap();
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
@@ -1610,16 +1972,67 @@ fn perp_zero_bracket_prices_disable_only_the_requested_child() {
     }
 }
 
+// AGT-117: a market entry was sent alone (`na`) and its legs dropped while the receipt said
+// placed. It now carries them under `normalTpsl` like a limit entry: the same wire that was
+// accepted live on 2026-11-21 (DOGE, filled parent then two `waitingForTrigger` legs).
+#[test]
+fn market_entry_attaches_its_legs_under_normal_tpsl() {
+    for (side, parent_p, leg_side) in [("buy", "105", false), ("sell", "95", true)] {
+        let (mut e, _) = ready("disabled");
+        e.handle(2000., Event::Command(Command::PlaceOrders { command: 91, orders: vec![opts(&format!(r#"{{"symbol":"BTC-PERP","type":"market","side":"{side}","amount":2,"stopLoss":80,"takeProfit":120,"clientOrderId":"{CLOID}"}}"#))] }));
+        let payload = body(&write(&mut e));
+        assert_eq!(payload["action"]["grouping"], "normalTpsl", "{side}");
+        let wires = payload["action"]["orders"].as_array().unwrap();
+        assert_eq!(wires.len(), 3, "{side}");
+        assert_eq!(wires[0]["c"], CLOID);
+        assert_eq!(wires[0]["p"], parent_p);
+        assert_eq!(wires[0]["t"]["limit"]["tif"], "Ioc");
+        assert_eq!(wires[0]["r"], false);
+        for (wire, (kind, trigger)) in wires[1..].iter().zip([("sl", "80"), ("tp", "120")]) {
+            assert_eq!(wire["a"], wires[0]["a"]);
+            assert_eq!(wire["b"], leg_side, "{side} {kind}");
+            assert_eq!(wire["p"], parent_p, "{side} {kind}");
+            assert_eq!(wire["s"], wires[0]["s"], "{side} {kind}");
+            assert_eq!(wire["r"], true, "{side} {kind}");
+            assert_eq!(wire["t"]["trigger"]["isMarket"], true);
+            assert_eq!(wire["t"]["trigger"]["tpsl"], kind);
+            assert_eq!(wire["t"]["trigger"]["triggerPx"], trigger);
+            assert_ne!(wire["c"], wires[0]["c"]);
+        }
+        assert_ne!(wires[1]["c"], wires[2]["c"]);
+    }
+    for (stop, take, children) in [
+        ("0", "0", Vec::<&str>::new()),
+        ("null", "120", vec!["tp"]),
+        ("80", "0", vec!["sl"]),
+    ] {
+        let (mut e, _) = ready("disabled");
+        e.handle(2000., Event::Command(Command::PlaceOrders { command: 91, orders: vec![opts(&format!(r#"{{"symbol":"BTC-PERP","type":"market","side":"buy","amount":2,"stopLoss":{stop},"takeProfit":{take}}}"#))] }));
+        let payload = body(&write(&mut e));
+        let wires = payload["action"]["orders"].as_array().unwrap();
+        assert_eq!(wires.len(), 1 + children.len(), "sl {stop} tp {take}");
+        let grouping = if children.is_empty() {
+            "na"
+        } else {
+            "normalTpsl"
+        };
+        assert_eq!(payload["action"]["grouping"], grouping);
+        for (wire, kind) in wires.iter().skip(1).zip(children) {
+            assert_eq!(wire["t"]["trigger"]["tpsl"], kind);
+        }
+    }
+}
+
 #[test]
 fn schedule_control_shares_ordinary_write_queue_and_nonce_without_settings_mutation() {
     let (mut e, _) = ready("disabled");
     e.handle(
         2000.0,
-        Event::Command(Command::SetLeverage {
+        Event::Command(Command::PlaceOrders {
             command: 71,
-            symbol: "BTC-PERP".into(),
-            leverage: 5.0,
-            side: None,
+            orders: vec![opts(
+                r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
+            )],
         }),
     );
     let first = write(&mut e);
@@ -1637,7 +2050,7 @@ fn schedule_control_shares_ordinary_write_queue_and_nonce_without_settings_mutat
         &mut e,
         &first,
         200,
-        r#"{"status":"ok","response":{"type":"default"}}"#,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":77}}]}}}"#,
     );
     let control = write(&mut e);
     let control_body = body(&control);
@@ -1756,7 +2169,7 @@ fn settings_engine_seal_joins_old_read_but_only_a_post_write_read_recovers() {
             .iter()
             .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
     );
-    assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 103, error }) if error.legacy_text().contains("settings are uncertain"))));
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 103, error }) if error.legacy_text().contains("settings update hasn’t been confirmed"))));
     reply_at(
         &mut e,
         &reads[0],
@@ -1809,7 +2222,7 @@ fn a_take_profit_limit_is_read_and_moved_as_a_take_profit() {
         s,
         2000.0,
         &format!(
-            r#"{{"channel":"orderUpdates","data":[{{"order":{{"coin":"BTC","oid":9,"cloid":"{CLOID}","side":"B","limitPx":"80","origSz":"2","sz":"2","reduceOnly":true,"orderType":"Take Profit Limit","triggerPx":"87"}},"status":"open"}}]}}"#
+            r#"{{"channel":"orderUpdates","data":[{{"order":{{"coin":"BTC","oid":9,"cloid":"{CLOID}","side":"B","limitPx":"80","origSz":"2","sz":"2","reduceOnly":true,"children":[],"isPositionTpsl":false,"orderType":"Take Profit Limit","triggerPx":"87"}},"status":"open"}}]}}"#
         ),
     );
     assert_eq!(
@@ -1838,7 +2251,7 @@ fn a_take_profit_limit_is_read_and_moved_as_a_take_profit() {
         read,
         200,
         &format!(
-            r#"{{"status":"order","order":{{"order":{{"coin":"BTC","oid":9,"cloid":"{CLOID}","side":"B","limitPx":"80","origSz":"2","sz":"2","reduceOnly":true,"orderType":"Take Profit Limit","triggerPx":"87"}},"status":"open"}}}}"#
+            r#"{{"status":"order","order":{{"order":{{"coin":"BTC","oid":9,"cloid":"{CLOID}","side":"B","limitPx":"80","origSz":"2","sz":"2","reduceOnly":true,"children":[],"isPositionTpsl":false,"orderType":"Take Profit Limit","triggerPx":"87"}},"status":"open"}}}}"#
         ),
     );
     let cancel = write(&mut e);
@@ -2011,3 +2424,66 @@ fn review_recheck_changed_price_hl_observation_working_control() {
         "fresh last100 must refuse immediately firing sell SL110, {actions:?}"
     );
 }
+
+fn cancel_named(e: &mut Engine<Hyperliquid>, id: &str, own_orders: bool) -> Vec<Action> {
+    e.drain_plain().for_each(drop);
+    e.handle(
+        2000.0,
+        Event::Command(Command::CancelOrdersWithSymbols {
+            command: 1,
+            orders: vec![safe_cex_engine::model::CancelOrderRef {
+                id: id.into(),
+                symbol: "BTC-PERP".into(),
+            }],
+            own_orders,
+        }),
+    );
+    fire_timers(e)
+}
+
+/// Perps read "Order was never placed, already canceled, or filled" as already gone.
+/// Only an algo naming its own order proves the asset (TEAL-25): any other caller's
+/// wrong symbol would read as cancelled, so a rowless id is refused before sending.
+#[test]
+fn a_rowless_perp_id_another_caller_names_is_refused_unsent() {
+    let (mut e, _) = ready("disabled");
+    let actions = cancel_named(&mut e, "77", false);
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::Http(_))),
+        "{actions:?}"
+    );
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 1, error }) => Some(error),
+            _ => None,
+        })
+        .expect("a refusal");
+    assert!(
+        error
+            .message
+            .contains("Order 77 isn’t among your open orders"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+}
+
+/// An algo's own lost perp order is still cancelled by its id and named asset.
+#[test]
+fn a_rowless_perp_id_an_algo_names_is_cancelled_on_its_asset() {
+    let (mut e, _) = ready("disabled");
+    let actions = cancel_named(&mut e, "77", true);
+    let cancel = action_write(&actions);
+    assert_eq!(body(cancel)["action"]["type"], "cancel");
+    assert_eq!(
+        body(cancel)["action"]["cancels"][0],
+        serde_json::json!({"a":0,"o":77})
+    );
+}
+#[path = "trading/cancel_after_fill.rs"]
+mod cancel_after_fill;
+#[path = "trading/cancel_several.rs"]
+mod cancel_several;
+#[path = "trading/lost_row_cancel.rs"]
+mod lost_row_cancel;

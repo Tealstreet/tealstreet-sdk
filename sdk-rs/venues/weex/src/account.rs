@@ -6,6 +6,7 @@ use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::backoff::Backoff;
 use safe_cex_engine::credential_selection::CredentialRole;
+use safe_cex_engine::execution::derived_price;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
@@ -55,6 +56,8 @@ pub struct Request {
 struct Skipped {
     ids: Vec<String>,
     unidentified: bool,
+    /// Symbols of position rows on no listed market; "" is any other one skipped.
+    missing: Vec<String>,
 }
 /// WEEX's documented key refusals, on a read answer.
 pub(crate) fn key_refusal(body: &str) -> Option<safe_cex_engine::VenueError> {
@@ -77,9 +80,14 @@ pub(crate) fn key_refusal(body: &str) -> Option<safe_cex_engine::VenueError> {
         Code::Text(text) => text.parse().ok()?,
     };
     matches!(code, 40006 | 40009 | 40012 | 40014 | 40018).then(|| {
-        safe_cex_engine::VenueError::new(format!("WEEX refused the API key: {}", evidence.msg))
-            .kind(safe_cex_engine::ErrorKind::AuthInvalid)
-            .venue_code(code.to_string())
+        safe_cex_engine::VenueError::new(format!(
+            "WEEX refused the API key{}",
+            safe_cex_engine::diagnostic::bracketed(&safe_cex_engine::diagnostic::venue_reason(
+                &evidence.msg
+            ))
+        ))
+        .kind(safe_cex_engine::ErrorKind::AuthInvalid)
+        .venue_code(code.to_string())
     })
 }
 impl Skipped {
@@ -89,6 +97,7 @@ impl Skipped {
     fn extend(&mut self, other: Skipped) {
         self.ids.extend(other.ids);
         self.unidentified |= other.unidentified;
+        self.missing.extend(other.missing);
     }
     fn is_empty(&self) -> bool {
         !self.unidentified && self.ids.is_empty()
@@ -159,10 +168,16 @@ impl StagedPosition {
                 .unwrap_or(1.0);
         }
         if !self.mode {
-            p.position_mode = Some(if config.map_or(store.hedged(), |c| c.hedged) {
-                PositionMode::Hedged
-            } else {
-                PositionMode::Oneway
+            // The store reads one-way until the account's mode arrives, so before that it proves nothing.
+            let hedged = config
+                .map(|c| c.hedged)
+                .or_else(|| account.mode_known.then(|| store.hedged()));
+            p.position_mode = hedged.map(|hedged| {
+                if hedged {
+                    PositionMode::Hedged
+                } else {
+                    PositionMode::Oneway
+                }
             });
         }
         p.id = if p.position_mode == Some(PositionMode::Hedged) {
@@ -201,6 +216,7 @@ pub struct State {
     order_parts: u8,
     orders_failed: bool,
     pub configs: HashMap<String, Config>,
+    mode_known: bool,
     settings_failures: u32,
     settings_retry_at: f64,
     tombstones: HashMap<String, f64>,
@@ -267,6 +283,19 @@ impl State {
                 .is_none_or(|id| !self.tombstones.contains_key(id)))
         .then_some(order)
     }
+}
+/// The symbol of a position row on no listed market, else "".
+fn missing_position(item: &str, store: &Store) -> String {
+    #[derive(Deserialize)]
+    struct Row<'a> {
+        #[serde(borrow)]
+        symbol: crate::wire::Str<'a>,
+    }
+    serde_json::from_str::<Row<'_>>(item)
+        .ok()
+        .filter(|row| store.market(&row.symbol).is_none())
+        .map(|row| row.symbol.into_owned())
+        .unwrap_or_default()
 }
 /// The store ID a malformed row would have produced, when it can be known.
 fn row_identity(kind: Kind, item: &str, account: &State, store: &Store) -> Option<String> {
@@ -568,6 +597,9 @@ impl WeexFutures {
         request: &mut Request,
         item: &str,
     ) -> bool {
+        if matches!(request.kind, Kind::Positions) {
+            cx.store.invalidate_positions();
+        }
         if !self.account_delivery_current(cx, request) {
             return true;
         }
@@ -611,6 +643,10 @@ impl WeexFutures {
             Kind::Metadata => return false,
         };
         if parsed.is_none() {
+            if matches!(request.kind, Kind::Positions) {
+                let missing = missing_position(item, cx.store);
+                request.skipped.missing.push(missing);
+            }
             // Balance and config rows need no identity: a malformed USDT row
             // fails the read, and a skipped config keeps its previous entry.
             match (
@@ -721,6 +757,7 @@ impl WeexFutures {
                     return;
                 };
                 cx.store.set_hedged(row.dual_side_position);
+                self.account.mode_known = true;
                 cx.store
                     .update_markets(|market| market.is_read_only = Some(!row.can_trade));
             }
@@ -882,7 +919,7 @@ impl WeexFutures {
                         {
                             cx.store.position(&p.id).cloned()
                         } else {
-                            (p.contracts != 0.0).then_some(p)
+                            (p.contracts != 0.0 || p.notional != 0.0).then_some(p)
                         }
                     })
                     .collect();
@@ -904,6 +941,8 @@ impl WeexFutures {
                         .collect::<Vec<_>>(),
                 );
                 cx.store.set_positions(positions);
+                cx.store
+                    .reconcile_positions_except(!self.account.failed, &skipped.missing);
             }
             if self.account.failed {
                 self.account.failures += 1;
@@ -955,6 +994,15 @@ impl WeexFutures {
             #[serde(borrow, default)]
             d: Option<&'a RawValue>,
         }
+        #[derive(Deserialize)]
+        struct PositionTopic<'a> {
+            e: &'a str,
+        }
+        if serde_json::from_str::<PositionTopic<'_>>(text).is_ok_and(|event| event.e == "positions")
+        {
+            cx.store.invalidate_positions();
+            self.account.revision += 1;
+        }
         let Ok(event) = serde_json::from_str::<Event<'_>>(text) else {
             return true;
         };
@@ -983,7 +1031,6 @@ impl WeexFutures {
         cx.record_socket_topic(&[event.e]);
         match event.e {
             "positions" => {
-                self.account.revision += 1;
                 if let Ok(rows) = serde_json::from_str::<Vec<PositionRow<'_>>>(data.get()) {
                     for row in rows {
                         if let Some(position) = StagedPosition::new(&row, cx.store)
@@ -1045,6 +1092,10 @@ impl WeexFutures {
             "fill" => {
                 if let Ok(rows) = serde_json::from_str::<Vec<FillRow<'_>>>(data.get()) {
                     for row in rows {
+                        let (value, size) = (row.fill_value, row.fill_size);
+                        let Ok(price) = derived_price(value, value, size, size) else {
+                            continue;
+                        };
                         if row.id.is_empty()
                             || row.order_id.is_empty()
                             || row.symbol.is_empty()
@@ -1067,11 +1118,11 @@ impl WeexFutures {
                         if let Some(side) = side(&row.order_side) {
                             cx.fill_with_financials(
                                 Fill {
-                                    id: None,
+                                    id: Some(row.id.to_string()),
                                     order_id: row.order_id.to_string(),
                                     symbol: row.symbol.to_string(),
                                     side,
-                                    price: row.fill_value / row.fill_size,
+                                    price,
                                     amount: row.fill_size,
                                 },
                                 FillFinancials {
@@ -1250,6 +1301,18 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_key_refusal_shows_the_cleaned_reason() {
+        let body = r#"{"code":"40009","msg":"sign error\nfor https://example.test/x?made=up"}"#;
+        assert_eq!(
+            key_refusal(body).unwrap().message,
+            "WEEX refused the API key (sign error for https://example.test/x?[redacted])"
+        );
+        assert_eq!(
+            key_refusal(r#"{"code":"40009","msg":""}"#).unwrap().message,
+            "WEEX refused the API key"
+        );
+    }
     #[test]
     fn bounded_terminal_memory_keeps_ws_floor_but_accepts_old_authoritative_active_rows() {
         let mut state = State::new();

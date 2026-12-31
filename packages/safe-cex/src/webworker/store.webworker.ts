@@ -1,7 +1,8 @@
 import { setConnectionVisibility } from '@tealstreet/http-over-websocket/src/connectionDiagnostics';
 import { ExchangeName } from '../types';
-import { diagnosticConsole, redactDiagnosticData } from '../utils/diagnosticRedaction';
+import { diagnosticConsole } from '../utils/diagnosticRedaction';
 import { setTickIntervalMultipliers } from '../utils/tickIntervalOverride';
+import { syncTimePushTimeMs } from '../utils/syncTimePush';
 import { virtualClock } from '../utils/virtualClock';
 import { setWsDiagnosticsEnabled } from '../utils/wsDiagnostics';
 import { ExchangeWorker } from './ExchangeWorker';
@@ -15,7 +16,7 @@ import {
 } from './perfFixture';
 import { StoreWorkerPayload, WorkerConfig } from './StoreWorkerPayload';
 import { TelegramWorker } from './TelgramWorker';
-import { serializeWorkerErrorForSentry } from './workerErrorSerialization';
+import { redactWorkerError, serializeWorkerErrorForSentry } from './workerErrorSerialization';
 import { isWorkerMessage, isWorkerRecord } from './workerMessage';
 
 export const anonymousExchangeWorkers: { [key: string]: ExchangeWorker } = {};
@@ -188,7 +189,7 @@ const start = (ctx: Worker, shared = false) => {
   let hasLoggedInstanceMismatch = false;
   const _originalPostMessage = !shared
     ? ctx.postMessage.bind(ctx)
-    : (msg: any) => {
+    : (msg: unknown) => {
         // For shared workers, postMessage is handled differently
         if (portKey) {
           broadcastWithThrottle(portKey, msg);
@@ -277,9 +278,9 @@ const start = (ctx: Worker, shared = false) => {
     let ctxWrapper = new Proxy(ctx, {
       get(target, prop, receiver) {
         if (prop === 'postMessage') {
-          return function (msg: any, transfer?: Transferable[]) {
+          return function (msg: unknown, transfer?: Transferable[]) {
             recordOutboundFrame(msg);
-            return transfer ? (target as any).postMessage(msg, transfer) : (target as any).postMessage(msg);
+            return transfer ? target.postMessage(msg, transfer) : target.postMessage(msg);
           };
         }
         return Reflect.get(target, prop, receiver);
@@ -313,7 +314,7 @@ const start = (ctx: Worker, shared = false) => {
           ctx.postMessage({ op: 'start-status', data: false });
           ctx.postMessage({
             op: 'warning',
-            data: ['Rust engine recovery is in progress; account commands are temporarily unavailable.'],
+            data: ['The account is reconnecting and trading is temporarily unavailable. Wait for it to reconnect before making changes.'],
           });
           return;
         } else if (existingWorker.exchange?.isDisposed) {
@@ -371,20 +372,10 @@ const start = (ctx: Worker, shared = false) => {
       anonymousExchangeWorkers[exchangeName] = exchangeWorker;
     }
 
-    // Seed the worker store with the main-thread's serialized state BEFORE
-    // starting the exchange. The exchange's fetchMarkets() will then populate
-    // markets/tickers on top. Seeding AFTER start() would race and could wipe
-    // freshly-loaded markets when the main-thread store is empty (cold load,
-    // no IndexedDB cache, default-demo, etc.).
-    // A fresh worker runs no algos: chase and TWAP rows in the seed belong to
-    // algos that died with the worker before it, and would show as running.
-    const { activeChasers: _deadChasers, activeTWAPs: _deadTwaps, ...seed } = payload.data.store ?? {};
-    exchangeWorker.store.update(seed);
-
     failedWorker = undefined;
     const started = await exchangeWorker.start();
     if (!started) {
-      if (exchangeWorker.retryTimedOutStart()) {
+      if (exchangeWorker.isRouteHeld || exchangeWorker.retryTimedOutStart()) {
         exchangeWorker.onStartRetrySucceeded = () => startTelegramWorker(exchangeWorker, payload);
         return;
       }
@@ -466,10 +457,8 @@ const start = (ctx: Worker, shared = false) => {
     // result out to every local exchange worker. This keeps the request rate
     // per tab, rather than per open account.
     if (payload?.op === 'sync-time') {
-      const timeMs = payload.data?.timeMs;
-      if (typeof timeMs === 'number' && Number.isFinite(timeMs)) {
-        virtualClock.syncFromServerTime(timeMs);
-      }
+      const timeMs = syncTimePushTimeMs(payload.data, { firstSync: !virtualClock.hasTimeSync() });
+      if (timeMs !== undefined) virtualClock.syncFromServerTime(timeMs);
       return;
     }
 
@@ -600,7 +589,6 @@ const start = (ctx: Worker, shared = false) => {
         }
         break;
       default:
-        // case 'store':
         // case 'dispose':
         // case 'subscribeOHLCV':
         // case 'subscribeOrderBook':
@@ -650,7 +638,7 @@ if (typeof self !== 'undefined' && !self.document) {
             : 'unknown context';
 
       // Extract additional context from enhanced errors
-      const extra: any = {
+      const extra: Record<string, unknown> = {
         originalMessage: message,
         errorType: serializedError.name,
         context: context,
@@ -666,8 +654,8 @@ if (typeof self !== 'undefined' && !self.document) {
         if (error.originalError) extra.originalErrorMessage = error.originalError?.message;
       }
 
-      const postMessage = (input: unknown) => {
-        const msg = redactDiagnosticData(input);
+      const postMessage = (input: Parameters<typeof redactWorkerError>[0]) => {
+        const msg = redactWorkerError(input);
         if (!shared) {
           (self as any).postMessage(msg);
         } else {
@@ -725,7 +713,7 @@ if (typeof self !== 'undefined' && !self.document) {
             ? `exchange: ${exchangeNames.join(',')}`
             : 'unknown context';
 
-      const extra: any = {
+      const extra: Record<string, unknown> = {
         originalMessage: message,
         errorType: reason?.name || 'UnhandledRejection',
         context,
@@ -737,8 +725,8 @@ if (typeof self !== 'undefined' && !self.document) {
         if (reason.messagePreview) extra.messagePreview = reason.messagePreview;
       }
 
-      const postMessage = (input: unknown) => {
-        const msg = redactDiagnosticData(input);
+      const postMessage = (input: Parameters<typeof redactWorkerError>[0]) => {
+        const msg = redactWorkerError(input);
         if (!shared) {
           (self as any).postMessage(msg);
         } else {

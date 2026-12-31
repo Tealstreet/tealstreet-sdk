@@ -20,6 +20,66 @@ const alignTimestamp = (timestamp: number, interval: Timeframe): number =>
   getCandleStartTime(interval, timestamp / 1000) * 1000;
 
 describe('CandleCache', () => {
+  it.each([
+    { fromMs: NaN },
+    { toMs: NaN },
+    { fromMs: Infinity },
+    { toMs: -Infinity },
+    { limit: NaN },
+    { limit: Infinity },
+    { limit: 0 },
+    { limit: -1 },
+    { nowMs: NaN },
+    { nowMs: Infinity },
+    { fromMs: undefined as unknown as number },
+    { toMs: undefined as unknown as number },
+    { fromMs: -60_000 },
+    { toMs: -60_000 },
+    { fromMs: 1_700_000_000_002, toMs: 1_700_000_000_001 },
+  ])('skips an invalid range before backend hydration or fetching: %j', async (invalid) => {
+    const backend = new MemoryCandleCacheBackend();
+    const hydrate = vi.spyOn(backend, 'loadAllChunks');
+    const cache = new CandleCache({ backend });
+    const fetcher = vi.fn().mockResolvedValue([]);
+    const result = await cache.fetch({
+      cacheKey: 'hyperliquid-BTCUSDT-1m',
+      interval: '1m',
+      fromMs: 1_700_000_000_000,
+      toMs: 1_700_000_060_000,
+      limit: 2,
+      nowMs: 1_700_000_120_000,
+      fetcher,
+      ...invalid,
+    });
+    expect(result).toEqual([]);
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(hydrate).not.toHaveBeenCalled();
+  });
+
+  it('fetches a single missing candle between cached endpoints with mixed epoch units', async () => {
+    const cache = new CandleCache();
+    const start = alignTimestamp(1_700_000_000_000, '1m');
+    const request = {
+      cacheKey: 'hyperliquid-BTCUSDT-1m',
+      interval: '1m' as const,
+      fromMs: start / 1000,
+      toMs: start + 120_000,
+      limit: 3,
+      nowMs: start + 180_000,
+    };
+    await cache.fetch({
+      ...request,
+      fetcher: vi.fn().mockResolvedValue([createCandle(start), createCandle(start + 120_000)]),
+    });
+    const fetcher = vi.fn().mockResolvedValue([createCandle(start + 60_000)]);
+    const candles = await cache.fetch({ ...request, fetcher });
+    expect(fetcher).toHaveBeenCalledWith({ interval: '1m', from: start + 60_000, to: start + 60_000, limit: 1 });
+    expect(candles.map((candle) => candle.timestamp)).toEqual([start, start + 60_000, start + 120_000]);
+    fetcher.mockClear();
+    await cache.fetch({ ...request, nowMs: start + 90_000, fetcher });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
   it('cleans duplicate candles by timestamp', () => {
     const cleaned = cleanCandles([createCandle(2), createCandle(1), createCandle(1)]);
     expect(cleaned.map((candle) => candle.timestamp)).toEqual([1, 2]);

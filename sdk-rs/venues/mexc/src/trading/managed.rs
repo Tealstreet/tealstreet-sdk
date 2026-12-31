@@ -255,7 +255,7 @@ impl MexcFutures {
             if operation == Operation::Mutation {
                 let edit = job.protection.as_ref().ok_or(Error::State)?;
                 let words = format!(
-                    "The outcome of your {} protection update is unknown. Check Open Orders and your position before replacing protection.",
+                    "Your {} protection update wasn’t confirmed. Check your open orders and position before adding protection.",
                     edit.observed.symbol
                 );
                 cx.present_plan_failure(&plan, words)?;
@@ -290,7 +290,7 @@ impl MexcFutures {
             slot,
             context: context.clone(),
         }));
-        if let Err((Pending::Protective(request), error)) = cx.request_signed_managed(
+        match cx.request_signed_managed(
             context,
             None,
             method,
@@ -299,7 +299,11 @@ impl MexcFutures {
             Box::new(recipe),
             pending,
         ) {
-            self.protective_failed(cx, *request, error.venue_error());
+            Ok(request) => self.note_trading_request(command, request),
+            Err((Pending::Protective(request), error)) => {
+                self.protective_failed(cx, *request, error.venue_error());
+            }
+            Err(_) => {}
         }
     }
     pub(crate) fn protective_response(
@@ -314,6 +318,7 @@ impl MexcFutures {
         {
             return;
         }
+        self.note_trading_response(request.native.command, response.status);
         if request.context.operation() == Operation::Mutation {
             let parsed = Envelope::checked(response.body);
             let message = parsed
@@ -447,8 +452,15 @@ impl MexcFutures {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         request: ManagedRequest,
-        error: VenueError,
+        mut error: VenueError,
     ) {
+        if let Call::ProtectiveRead {
+            after_cancel: true, ..
+        } = &request.native.call
+            && error.outcome == Some(Outcome::NotSent)
+        {
+            error.outcome = Some(Outcome::Unknown);
+        }
         if error.outcome == Some(Outcome::NotSent) {
             // The venue path's composed message for a definite transport
             // refusal on a protective amend; override because the outcome
@@ -522,7 +534,9 @@ impl MexcFutures {
             .get(
                 &job.protection
                     .as_ref()
-                    .ok_or_else(|| not_sent("MEXC protection provenance missing"))?
+                    .ok_or_else(|| {
+                        not_sent("The MEXC protection order’s original details aren’t available")
+                    })?
                     .observed
                     .id,
             )
@@ -532,10 +546,9 @@ impl MexcFutures {
                 "MEXC native protection changed after preparation; stop not changed",
             ));
         }
-        let edit = job
-            .protection
-            .as_ref()
-            .ok_or_else(|| not_sent("MEXC protection provenance missing"))?;
+        let edit = job.protection.as_ref().ok_or_else(|| {
+            not_sent("The MEXC protection order’s original details aren’t available")
+        })?;
         match request.native.call {
             Call::Cancel { .. } | Call::NativeEdit => {
                 protection::guard_at(store, now, utc, &self.references, edit, false)

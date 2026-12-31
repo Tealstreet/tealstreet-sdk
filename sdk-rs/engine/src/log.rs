@@ -170,7 +170,8 @@ pub mod code {
     /// account) wait for the data source's orders read; ask for one
     /// (`refreshAccountOrders`) once `liftAfterMs` has passed.
     pub const ORDERS_HELD: &str = "orders.held";
-    /// Frame-fed: ask `refreshAccountOrders` once for an Unknown cancel;
+    /// Frame-fed: ask `refreshAccountOrders` once, for an Unknown cancel or a venue whose
+    /// write changed rows only a read can show;
     /// `symbols` is comma-separated, empty for the account. This is no fence.
     pub const ORDERS_REFRESH: &str = "orders.refresh";
     /// Frame-fed: the data source never agreed with a held setting; its value now applies.
@@ -194,26 +195,58 @@ pub mod code {
     pub const WS_DISCONNECTED: &str = "ws.disconnected";
     /// A public socket has not opened in 20 s; a browser sees a refused upgrade only as this.
     pub const PUBLIC_FEED_UNAVAILABLE: &str = "ws.public_unavailable";
+    /// A public socket opened after `PUBLIC_FEED_UNAVAILABLE`; hosts can take that notice down.
+    pub const PUBLIC_FEED_RECOVERED: &str = "ws.public_recovered";
     /// A private or user-data stream could not be established or kept alive.
     pub const STREAM_UNAVAILABLE: &str = "stream.unavailable";
     /// A frame or response could not be decoded and was ignored.
     pub const STREAM_MALFORMED: &str = "stream.malformed";
     /// The venue refused a subscription, or one would exceed its limits.
     pub const SUBSCRIPTION_REJECTED: &str = "subscription.rejected";
+    /// This engine has no feed of its own, so it counts no ticker deliveries: a price rule can't run.
+    pub const TICKER_RECEIPTS_UNSUPPORTED: &str = "ticker_receipts.unsupported";
     /// A demanded stream will be subscribed when its existing startup work completes.
     pub const SUBSCRIPTION_DEFERRED: &str = "subscription.deferred";
     /// A repair ran: its topic, whether it resubscribed or reconnected, and the feed's last data.
     pub const SUBSCRIPTION_REPAIRED: &str = "subscription.repaired";
     /// The subscriptions one account's socket holds, against a venue's per-IP cap.
     pub const SUBSCRIPTION_COUNT: &str = "subscription.count";
+    /// A working order the SDK cannot read holds the account's order list stale, so
+    /// order-based protection (Auto SL) waits; once per order, with `orderId` and `symbol`.
+    pub const ORDERS_UNREADABLE: &str = "orders.unreadable";
+    /// An `orders.unreadable` order has ended or become readable; same fields.
+    pub const ORDERS_READABLE: &str = "orders.readable";
     /// A REST read failed; the venue retries on its own schedule.
     pub const REQUEST_FAILED: &str = "request.failed";
     /// Reads are paused after the venue limited them.
     pub const REQUEST_PAUSED: &str = "request.paused";
     /// A price needed for valuation is missing; the previous value is kept.
     pub const VALUATION_UNAVAILABLE: &str = "valuation.unavailable";
-    /// The venue rejected an order write.
+    /// The venue rejected an order write. With an `orderId` field it is the venue's decision
+    /// on that acknowledged order (`Cx::exchange_cancelled`, `Cx::leg_dropped`).
     pub const ORDER_REJECTED: &str = "order.rejected";
+    /// The venue's decision to take the acknowledged order named by `orderId`. Only a venue
+    /// that decides after its placement answer sends it (`Cx::order_accepted`).
+    pub const ORDER_ACCEPTED: &str = "order.accepted";
+    /// The account's order stream is subscribed (`Cx::order_stream_live`).
+    pub const ORDER_STREAM_LIVE: &str = "orders.stream_live";
+    /// An order was carried out only in part: a market order's rest was cancelled, or a stop does
+    /// not cover its whole size. Also one whose fill cannot be confirmed. Hosts show it to the user.
+    pub const ORDER_PARTIALLY_FILLED: &str = "order.partially_filled";
+    /// Part of an order filled while the rest keeps resting, and nothing covers that part yet.
+    /// Hosts show it to the user. Once per order, with `orderId` and `symbol`.
+    pub const ORDER_PART_UNPROTECTED: &str = "order.part_unprotected";
+    /// An opening order's size was cut to the venue's step, with its `command`, `index` in it,
+    /// `symbol`, and `entered` and `rounded` in order-amount units (TEAL-1400). Hosts put it on
+    /// the command's answer, so it passes every log level.
+    pub const ORDER_SIZE_ROUNDED: &str = "order.size_rounded";
+    /// What an order sized in coins or dollars goes out as, with its `command`, `index` in it,
+    /// `symbol`, `unit` (`base` or `quote`), `sent` and, unless it is the whole position,
+    /// `entered` (TEAL-1400). Part of the command's answer, like `ORDER_SIZE_ROUNDED`.
+    pub const ORDER_SIZE_SENT: &str = "order.size_sent";
+    /// A resting stop now closes only part of the position and is worth too little to be carried out
+    /// when it fires. Hosts show it to the user. `smallestSize` is absent when only the whole position works.
+    pub const STOP_TOO_SMALL: &str = "order.stop_too_small";
     /// One leg of a multi-order command (bracket, close, replace) failed.
     pub const CHILD_LEG_FAILED: &str = "child_leg.failed";
     /// Existing orders were cancelled or replaced as part of a command.
@@ -230,6 +263,12 @@ pub mod code {
     pub const STARTUP_PROGRESS: &str = "startup.progress";
     /// A routine account summary, logged at Debug.
     pub const BALANCE_SUMMARY: &str = "balance.summary";
+    /// Hyperliquid refused this start's referral code, logged at Info.
+    pub const REFERRER_UNSET: &str = "referrer.unset";
+    /// An account's referral code was set, logged at Info.
+    pub const REFERRER_SET: &str = "referrer.set";
+    /// This start's referral write has no proven outcome, logged at Info.
+    pub const REFERRER_UNCONFIRMED: &str = "referrer.unconfirmed";
 
     /// The code for a startup refusal, from the error's kind: only a
     /// credential rejection is `auth.rejected`.

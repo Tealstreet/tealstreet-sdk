@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { BitrueExchange } from '../reference/bitrue/bitrue.exchange';
-import { DefaultStore } from '../../store/store.base';
+import { FrameStore } from '../../store/frameStore';
 import { Market, OrderSide, OrderStatus, OrderTimeInForce, OrderType } from '../../types';
+import { applyReferenceFixture } from '../cutover/referenceFixture';
+import { BitrueExchange } from '../reference/bitrue/bitrue.exchange';
 
 const market: Market = {
+  reduceOnlyMarket: false,
   id: 'E-BTC-USDT',
   symbol: 'E-BTC-USDT',
   base: 'BTC',
@@ -17,8 +19,12 @@ const market: Market = {
 };
 const make = () => {
   vi.useFakeTimers();
-  const store = new DefaultStore();
-  store.update({ markets: [market] });
+  const store = new FrameStore();
+  applyReferenceFixture(
+    store,
+    { markets: [market] },
+    store.markets.map((row) => row.symbol),
+  );
   const exchange = new BitrueExchange('bitrue', { key: 'key', secret: 'secret' }, store);
   const fills = vi.fn();
   exchange.on('fill', fills);
@@ -43,8 +49,63 @@ const row = (z: number, status = 'PART_FILLED', extra: Record<string, unknown> =
     ...extra,
   },
 });
+/** An order this session saw before anything filled, so every fill of it is new. */
+const opened = () => {
+  const made = make();
+  made.socket.handleOrderTradeUpdate(row(0, 'NEW', { x: 'NEW', l: undefined, L: undefined, ap: '0' }) as any);
+  return made;
+};
 afterEach(() => vi.useRealTimers());
 describe('Bitrue futures private execution contract', () => {
+  // `l` and `L` are absent, so only the running average prices these.
+  const averaged = (z: number, ap: string | undefined, x = 'TRADE') =>
+    row(z, 'PART_FILLED', { x, ap, l: undefined, L: undefined }) as any;
+  const priced = (fills: ReturnType<typeof make>['fills']) =>
+    fills.mock.calls.map(([fill]) => [fill.price, fill.amount]);
+
+  it('announces nothing that may be older than the session when it first sees an order', () => {
+    const { socket, fills } = make();
+    socket.handleOrderTradeUpdate(averaged(3, '110'));
+    socket.handleOrderTradeUpdate(averaged(3, '110'));
+    expect(fills).not.toHaveBeenCalled();
+    // It is the starting point: 4 * 115 - 3 * 110.
+    socket.handleOrderTradeUpdate(averaged(4, '115'));
+    expect(priced(fills)).toEqual([[130, 10]]);
+
+    const stated = make();
+    stated.socket.handleOrderTradeUpdate(row(3, 'PART_FILLED', { l: '1', L: '120', ap: '110' }) as any);
+    expect(priced(stated.fills)).toEqual([[120, 10]]);
+  });
+
+  it.each(['TRADE', 'NEW'])('never prices a fill from a total that went down, repeated by a %s row', (repeat) => {
+    const { socket, fills } = opened();
+    socket.handleOrderTradeUpdate(averaged(5, '112'));
+    // 6 * 50 is below 5 * 112: no price, never 300 - 560.
+    socket.handleOrderTradeUpdate(averaged(6, '50'));
+    socket.handleOrderTradeUpdate(averaged(6, '50', repeat));
+    socket.handleOrderTradeUpdate(averaged(7, '100'));
+    // Both ends are trusted again: 8 * 101 - 7 * 100.
+    socket.handleOrderTradeUpdate(averaged(8, '101'));
+    expect(priced(fills)).toEqual([
+      [112, 50],
+      [0, 10],
+      [100, 10],
+      [108, 10],
+    ]);
+  });
+
+  it('announces a fill without an average, and the next one at the average', () => {
+    const { socket, fills } = opened();
+    socket.handleOrderTradeUpdate(averaged(1, '100'));
+    socket.handleOrderTradeUpdate(averaged(2, undefined));
+    socket.handleOrderTradeUpdate(averaged(3, '110'));
+    expect(priced(fills)).toEqual([
+      [100, 10],
+      [0, 10],
+      [110, 10],
+    ]);
+  });
+
   it.each([
     ['LIMIT', OrderTimeInForce.GoodTillCancel],
     ['IOC', OrderTimeInForce.ImmediateOrCancel],
@@ -61,7 +122,11 @@ describe('Bitrue futures private execution contract', () => {
         found: true,
         order: { id: '2334151155877155281', timeInForce },
       });
-      store.update({ orders: [{ ...store.orders[0], timeInForce: OrderTimeInForce.GoodTillCancel }] });
+      applyReferenceFixture(
+        store,
+        { orders: [{ ...store.orders[0], timeInForce: OrderTimeInForce.GoodTillCancel }] },
+        store.markets.map((row) => row.symbol),
+      );
       socket.handleOrderTradeUpdate(row(0, 'NEW', { o: type, x: 'NEW', c: 'caller-bitrue-1' }) as any);
       expect(store.orders[0].timeInForce).toBe(timeInForce);
       expect(fetchOrders).not.toHaveBeenCalled();
@@ -72,13 +137,17 @@ describe('Bitrue futures private execution contract', () => {
   it('preserves a known time in force when a private delta omits that metadata', () => {
     const { exchange, socket, store } = make();
     socket.handleOrderTradeUpdate(row(0, 'NEW', { o: 'LIMIT', x: 'NEW' }) as any);
-    store.update({ orders: [{ ...store.orders[0], timeInForce: OrderTimeInForce.PostOnly }] });
+    applyReferenceFixture(
+      store,
+      { orders: [{ ...store.orders[0], timeInForce: OrderTimeInForce.PostOnly }] },
+      store.markets.map((row) => row.symbol),
+    );
     socket.handleOrderTradeUpdate(row(0, 'NEW', { o: 'LIMIT', x: 'NEW' }) as any);
     expect(store.orders[0].timeInForce).toBe(OrderTimeInForce.PostOnly);
     exchange.dispose();
   });
   it('scales native cumulative fills once, uses the execution price and derives remaining from totals', () => {
-    const { socket, store, fills } = make();
+    const { socket, store, fills } = opened();
     socket.handleOrderTradeUpdate(row(2) as any);
     expect(store.orders[0]).toMatchObject({ amount: 100, filled: 20, remaining: 80 });
     socket.handleOrderTradeUpdate(row(4, 'PART_FILLED', { L: '112' }) as any);
@@ -95,7 +164,11 @@ describe('Bitrue futures private execution contract', () => {
     socket.handleOrderTradeUpdate(row(0, 'CANCELED', { x: 'CANCEL' }) as any);
     socket.handleOrderTradeUpdate(row(0, 'NEW', { x: 'NEW' }) as any);
     expect(store.orders[0].status).toBe(OrderStatus.Canceled);
-    store.update({ orders: [] });
+    applyReferenceFixture(
+      store,
+      { orders: [] },
+      store.markets.map((row) => row.symbol),
+    );
     socket.handleOrderTradeUpdate(row(0, 'NEW', { x: 'NEW' }) as any);
     expect(store.orders).toEqual([]);
     socket.handleOrderTradeUpdate(row(10, 'FILLED') as any);
@@ -107,7 +180,7 @@ describe('Bitrue futures private execution contract', () => {
       { ap: '100', L: undefined },
       { ap: '0', L: '100' },
     ]) {
-      const { socket, fills } = make();
+      const { socket, fills } = opened();
       socket.handleOrderTradeUpdate(row(2, 'PART_FILLED', first) as any);
       socket.handleOrderTradeUpdate(row(4, 'PART_FILLED', { ap: '105', L: undefined }) as any);
       expect(fills.mock.calls.map(([fill]) => [fill.price, fill.amount])).toEqual([
@@ -118,23 +191,27 @@ describe('Bitrue futures private execution contract', () => {
   });
   it('does not re-emit executions already included in an authoritative order snapshot', () => {
     const { socket, store, fills } = make();
-    store.update({
-      orders: [
-        {
-          id: '2334151155877155281',
-          symbol: market.symbol,
-          type: OrderType.Limit,
-          side: OrderSide.Buy,
-          status: OrderStatus.Open,
-          price: 100,
-          amount: 100,
-          filled: 40,
-          remaining: 60,
-          reduceOnly: false,
-          lastUpdate: 0,
-        },
-      ],
-    });
+    applyReferenceFixture(
+      store,
+      {
+        orders: [
+          {
+            id: '2334151155877155281',
+            symbol: market.symbol,
+            type: OrderType.Limit,
+            side: OrderSide.Buy,
+            status: OrderStatus.Open,
+            price: 100,
+            amount: 100,
+            filled: 40,
+            remaining: 60,
+            reduceOnly: false,
+            lastUpdate: 0,
+          },
+        ],
+      },
+      store.markets.map((row) => row.symbol),
+    );
     socket.handleOrderTradeUpdate(row(4) as any);
     expect(fills).not.toHaveBeenCalled();
   });
@@ -148,9 +225,13 @@ describe('Bitrue futures private execution contract', () => {
     expect(socket.getWatchdogStaleThresholdMs()).toBe(20000);
   });
   it('reseeds cumulative value when REST advances beyond the last stream execution', () => {
-    const { socket, store, fills } = make();
+    const { socket, store, fills } = opened();
     socket.handleOrderTradeUpdate(row(1, 'PART_FILLED', { ap: '100', L: undefined }) as any);
-    store.update({ orders: [{ ...store.orders[0], filled: 30, remaining: 70, info: { avgPrice: 110 } }] });
+    applyReferenceFixture(
+      store,
+      { orders: [{ ...store.orders[0], filled: 30, remaining: 70, info: { avgPrice: 110 } }] },
+      store.markets.map((row) => row.symbol),
+    );
     socket.handleOrderTradeUpdate(row(4, 'PART_FILLED', { ap: '115', L: undefined }) as any);
     expect(fills.mock.calls.map(([fill]) => [fill.price, fill.amount])).toEqual([
       [100, 10],

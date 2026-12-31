@@ -1,15 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
 import { executeCommand } from './CommandExecutor';
 import { MemoryPreprocessStore } from '../preprocess';
+import { fillCloses } from '../order/fillingExchange.fixtures';
 import type { CLIPlatformAdapter, ExchangeLike } from '../types';
+import type { PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 
 function exchange() {
   const called = (value: unknown) => vi.fn().mockResolvedValue(value);
-  return {
+  const mock = {
     name: 'binance',
     store: {
       markets: [
         {
+          reduceOnlyMarket: false,
+          id: 'BTCUSDT',
           symbol: 'BTCUSDT',
           base: 'BTC',
           quote: 'USDT',
@@ -18,6 +22,8 @@ function exchange() {
           limits: { amount: { min: 0, max: 1e9 } },
         },
         {
+          reduceOnlyMarket: false,
+          id: 'ETHUSDT',
           symbol: 'ETHUSDT',
           base: 'ETH',
           quote: 'USDT',
@@ -77,14 +83,22 @@ function exchange() {
       ],
     },
     emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
-    placeOrder: called(['id']),
     placeOrders: called(['a', 'b']),
     updateOrder: called(undefined),
     cancelOrders: called(undefined),
     cancelSymbolOrders: called(undefined),
     nuke: called(undefined),
     setLeverage: called(undefined),
+    changeMarginType: called(undefined),
   };
+  const exchange = fillCloses(mock, ['listed']);
+  // Lists what it accepts under the id it returns: `be` succeeds only once that id is listed.
+  const place = exchange.placeOrder;
+  exchange.placeOrder = vi.fn(async (order: PlaceOrderOpts) => {
+    exchange.store.orders = [...exchange.store.orders, { ...order, id: 'listed', status: 'open' }] as never;
+    return place(order);
+  });
+  return exchange;
 }
 const WRITES = [
   'placeOrder',
@@ -94,6 +108,7 @@ const WRITES = [
   'cancelSymbolOrders',
   'nuke',
   'setLeverage',
+  'changeMarginType',
 ] as const;
 
 async function run(command: string) {
@@ -145,6 +160,7 @@ describe('order commands refuse tokens parseArgs would drop', () => {
     ['cancel --buys', '--buys'],
     ['x -5', '-5'],
     ['lev -5', '-5'],
+    ['marginmode cross --now', '--now'],
     ['kill --all', '--all'],
   ])('%s', async (command, token) => {
     const { result, writes } = await run(command);
@@ -169,6 +185,7 @@ describe('order commands refuse tokens parseArgs would drop', () => {
     ['scale buy $500 into 5 from 49949.001 to 49749.005', 'placeOrders'],
     ['cancel abc', 'cancelOrders'],
     ['lev 5', 'setLeverage'],
+    ['marginmode cross', 'changeMarginType'],
   ])('%s still works', async (command, write) => {
     const { result, writes } = await run(command);
     expect(result.error ?? '').not.toContain('refusing');

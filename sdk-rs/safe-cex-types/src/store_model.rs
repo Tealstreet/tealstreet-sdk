@@ -185,6 +185,24 @@ pub struct StoreDataLoaded {
     pub markets: bool,
     pub tickers: bool,
     pub positions: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub positions_complete: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub orders_stale: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub positions_stale: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -338,7 +356,35 @@ pub struct StoreData {
     #[serde(rename = "activeTWAPs")]
     #[ts(type = "ActiveTWAP[]")]
     pub active_twaps: Vec<ActiveTWAP>,
+    /// Absent until the account has had a grid.
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[serde(rename = "activeGrids")]
+    #[ts(type = "ActiveGrid[]", optional)]
+    pub active_grids: Option<Value>,
     pub loaded: StoreDataLoaded,
+    /// The only symbols `loaded.ordersStale` is true for, each with a working order the SDK can't
+    /// read. Absent while the list is stale means the whole account (TEAL-992).
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[serde(rename = "ordersStaleSymbols")]
+    pub orders_stale_symbols: Option<Vec<String>>,
+    /// The only symbols, or market ids, whose positions the list can't show: markets the
+    /// SDK doesn't list. Present only while `loaded.positionsComplete` is absent and every other
+    /// listed symbol is proven (TEAL-1258).
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[serde(rename = "positionsCompleteExcept")]
+    pub positions_complete_except: Option<Vec<String>>,
     pub options: StoreOptions,
     #[serde(rename = "updateIds")]
     pub update_ids: StoreUpdateIds,
@@ -370,7 +416,7 @@ pub struct StoreData {
     )]
     #[serde(rename = "socketHealth")]
     #[ts(
-        type = "{ publicHealthy: boolean; privateHealthy: boolean; publicInitialized: boolean; privateInitialized: boolean; publicLastMessage?: number; privateLastMessage?: number; reconnectDiagnostics?: AccountReconnectDiagnostics; publicCloseCode?: number; privateCloseCode?: number; publicCloseCountTotal?: number; privateCloseCountTotal?: number; publicCloseStreak?: number; privateCloseStreak?: number; publicReconnectPaused?: boolean; privateReconnectPaused?: boolean; privateDegradedReason?: string; }",
+        type = "{ publicHealthy: boolean; privateHealthy: boolean; publicInitialized: boolean; privateInitialized: boolean; businessInitialized?: boolean; businessDisconnectCount?: number; publicLastMessage?: number; privateLastMessage?: number; reconnectDiagnostics?: AccountReconnectDiagnostics; publicCloseCode?: number; privateCloseCode?: number; publicCloseCountTotal?: number; privateCloseCountTotal?: number; publicCloseStreak?: number; privateCloseStreak?: number; publicReconnectPaused?: boolean; privateReconnectPaused?: boolean; privateDegradedReason?: string; }",
         optional
     )]
     pub socket_health: Option<crate::retained_json::RetainedJsonInput>,
@@ -406,13 +452,19 @@ pub fn initial_store_data() -> StoreData {
         orders_risk: IndexMap::new(),
         active_chasers: vec![],
         active_twaps: vec![],
+        active_grids: None,
         loaded: StoreDataLoaded {
             balance: false,
             orders: false,
             markets: false,
             tickers: false,
             positions: false,
+            positions_complete: None,
+            orders_stale: None,
+            positions_stale: None,
         },
+        orders_stale_symbols: None,
+        positions_complete_except: None,
         options: StoreOptions { is_hedged: false },
         update_ids: StoreUpdateIds {
             positions: 0.0,
@@ -473,6 +525,24 @@ mod strict_codecs {
         markets: bool,
         tickers: bool,
         positions: bool,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        positions_complete: Option<bool>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        orders_stale: Option<bool>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        positions_stale: Option<bool>,
     }
 
     impl<'de> serde::Deserialize<'de> for super::StoreDataLoaded {
@@ -1159,7 +1229,28 @@ mod strict_codecs {
         active_chasers: Vec<ActiveChaser>,
         #[serde(rename = "activeTWAPs")]
         active_twaps: Vec<ActiveTWAP>,
+        #[serde(
+            default,
+            deserialize_with = "crate::deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[serde(rename = "activeGrids")]
+        active_grids: Option<Value>,
         loaded: StoreDataLoaded,
+        #[serde(
+            default,
+            deserialize_with = "crate::deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[serde(rename = "ordersStaleSymbols")]
+        orders_stale_symbols: Option<Vec<String>>,
+        #[serde(
+            default,
+            deserialize_with = "crate::deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[serde(rename = "positionsCompleteExcept")]
+        positions_complete_except: Option<Vec<String>>,
         options: StoreOptions,
         #[serde(rename = "updateIds")]
         update_ids: StoreUpdateIds,

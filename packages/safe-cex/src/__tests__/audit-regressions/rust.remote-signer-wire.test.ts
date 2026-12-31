@@ -36,7 +36,7 @@ it.each(['bybit', 'bybitinverse', 'bybitspot', 'bybitdemo', 'hyrotrader'] as con
   },
 );
 
-it('Binance Spot emits its exact legacy WS envelope, fixed id and prepared public metadata', async () => {
+it('Binance Spot emits its legacy WS envelope and prepared public metadata under a fresh id', async () => {
   vi.spyOn(virtualClock, 'getCurrentTimeMs').mockReturnValue(NOW);
   const legacy: RemoteSignerRequest[] = []; const actual: RemoteSignerRequest[] = [];
   const parent = { name: 'binancespot', options: { key: identity.publicCredential, remoteSigner: remote(legacy) } };
@@ -50,7 +50,8 @@ it('Binance Spot emits its exact legacy WS envelope, fixed id and prepared publi
     { kind: 'bytes', bytes: Array.from(new TextEncoder().encode(`&recvWindow=5000&timestamp=${NOW}`)) },
   ] };
   await provider(work, { signal: new AbortController().signal });
-  expect(JSON.stringify(actual[0])).toBe(JSON.stringify(legacy[0]));
+  // Several accounts share one signing socket, so a fixed id would mix their replies (TEAL-1098).
+  expect(JSON.stringify(actual[0])).toBe(JSON.stringify({ ...legacy[0], id: 'fixed-wire-id' }));
 });
 
 it('HTTP work cannot acquire WS metadata or a fixed correlation id from advisory context', async () => {
@@ -81,7 +82,7 @@ it.each([
 ] as const)('%s refuses recognized WS grammar with malformed or contradictory prepared metadata', async (exchangeName, text, receipt) => {
   const actual: RemoteSignerRequest[] = [];
   const provider = createRemoteSignerProvider({ exchangeName, identities: { primary: identity }, remoteSigner: remote(actual) });
-  await expect(provider(prepared(text, receipt), { signal: new AbortController().signal })).rejects.toThrow('Remote signing request refused');
+  await expect(provider(prepared(text, receipt), { signal: new AbortController().signal })).rejects.toThrow('This request couldn’t be signed');
   expect(actual).toEqual([]);
 });
 
@@ -102,11 +103,11 @@ it('native Spot WS metadata mismatch and later malformed WS work reject the whol
     { kind: 'credential', key: identity.credential },
     { kind: 'bytes', bytes: Array.from(new TextEncoder().encode(`&recvWindow=5000&timestamp=${NOW + 1}`)) },
   ] });
-  await expect(provider(work, { signal: new AbortController().signal })).rejects.toThrow('Remote signing request refused');
+  await expect(provider(work, { signal: new AbortController().signal })).rejects.toThrow('This request couldn’t be signed');
   expect(actual).toEqual([]);
   const bybit = createRemoteSignerProvider({ exchangeName: 'bybit', identities: { primary: identity }, remoteSigner: remote(actual) });
   const batch = prepared('first-valid-preimage', {});
   batch.operations.push(...prepared('GET/realtimeNaN', {}).operations.slice(1));
-  await expect(bybit(batch, { signal: new AbortController().signal })).rejects.toThrow('Remote signing request refused');
+  await expect(bybit(batch, { signal: new AbortController().signal })).rejects.toThrow('This request couldn’t be signed');
   expect(actual).toEqual([]);
 });

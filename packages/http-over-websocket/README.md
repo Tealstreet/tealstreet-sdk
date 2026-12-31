@@ -23,7 +23,9 @@ Explicit positive finite Axios timeouts, including 20 s, remain authoritative.
 Missing, zero, negative or nonfinite timeouts use the class default. Budgets are
 integers between 1 and 2147483647 ms. Socket/time-sync/auth readiness has a 30 s
 cap inside the request's original deadline. Native/TS preparation and binding
-never renew that deadline. Existing engine startup discovery remains 90 s total
+never renew that deadline. The TypeScript clock starts at preparation entry,
+before binding the host's token provider or setting up the socket; that setup
+also consumes the readiness cap. Existing engine startup discovery remains 90 s total
 (60 s discovery plus a 30 s readiness allowance); explicit venue and Plan call
 windows may impose shorter bounds.
 
@@ -50,3 +52,12 @@ Routine reconnect diagnostics use info output. The CLI retains them in
 remain visible. URL providers are never printed, and resolved URL diagnostics
 omit queries, credentials and fragments. Socket debug output omits outgoing
 frames and protocols.
+
+## Unsupported venue routes
+
+Only the exact relay response error string
+`HTTP request error: The URL is not allowed` produces `UnsupportedVenueRouteError`
+with code `UNSUPPORTED_VENUE_ROUTE` and kind `unsupported`. Similar text, nested
+error objects and transport timeouts retain their ordinary failure types.
+The engine boundary preserves the closed cause without copying provider text.
+This refusal never authorizes replaying a dispatched order.

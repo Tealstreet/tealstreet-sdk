@@ -1,6 +1,10 @@
 //! Concurrent one-shot market slices; account credits are checked before release.
+#[cfg(not(target_arch = "wasm32"))]
+use crate::message_of;
+use crate::outcome::Settled;
 use crate::placement::{Placement, n, prepare_order};
-use crate::{Host, resolve, rows};
+use crate::{Host, priced, resolve, rows};
+use safe_cex_engine::error::UNCONFIRMED_ORDER;
 use serde_json::{Value, json};
 pub(crate) fn prepare(
     symbol: &str,
@@ -54,15 +58,12 @@ pub(crate) fn prepare(
         .iter()
         .find(|m| m["symbol"] == target)
         .ok_or_else(|| format!("Market not found for {target}"))?;
-    let last = rows(store, "tickers")
-        .iter()
-        .find(|t| t["symbol"] == target)
-        .map(|t| n(t, "last"))
-        .unwrap_or(0.);
-    let lot = market["precision"]["amount"]
-        .as_f64()
-        .filter(|n| *n != 0.)
-        .unwrap_or(1e-8);
+    #[cfg(feature = "options")]
+    if market["isOption"] == true {
+        return Err(safe_cex_algos::option_refusal("Swarm", &target));
+    }
+    let last = n(priced(store, &target), "last");
+    let lot = crate::placement::lot_step(store, market);
     let sized = if reduce && size.ends_with('%') {
         format!("{size}pos")
     } else {
@@ -85,14 +86,19 @@ pub(crate) fn prepare(
         });
     }
     let sum = weights.iter().sum::<f64>();
-    let mut slices: Vec<_> = weights
+    // Whole lots that never add up to more than the total (TEAL-1400), as `SwarmCommand.distribute`:
+    // the lots left over go one each to the first slices.
+    let lots = (crate::placement::floor(total, lot) / lot).round();
+    let shares: Vec<f64> = weights.iter().map(|w| (w / sum * lots).floor()).collect();
+    let left = lots - shares.iter().sum::<f64>();
+    let slices: Vec<_> = shares
         .iter()
-        .map(|w| crate::placement::adjust(w / sum * total, lot))
+        .enumerate()
+        .map(|(index, share)| {
+            let extra = f64::from(u8::from((index as f64) < left));
+            crate::placement::adjust((share + extra) * lot, lot)
+        })
         .collect();
-    let sum = slices.iter().sum::<f64>();
-    let delta = crate::placement::adjust(total - sum, lot);
-    let last = slices.len() - 1;
-    slices[last] = crate::placement::adjust(slices[last] + delta, lot);
     if slices.iter().any(|n| *n <= 0.) {
         return Err(format!(
             "swarm: total size too small to split into {count} (precision {lot})"
@@ -100,4 +106,67 @@ pub(crate) fn prepare(
     }
     let orders=slices.into_iter().map(|amount|prepare_order(json!({"symbol":target,"side":side,"type":"market","amount":amount,"reduceOnly":reduce,"timeInForce":"GoodTillCancel"}),store)).collect::<Result<Vec<_>,_>>()?;
     Ok((orders, target, side.into()))
+}
+
+#[inline(never)]
+fn order_ids(ids: &[Value]) -> String {
+    let ids: Vec<_> = ids.iter().filter_map(Value::as_str).collect();
+    if ids.is_empty() {
+        return String::new();
+    }
+    format!(" (order IDs {})", ids.join(", "))
+}
+
+impl Settled {
+    pub fn summary(&self, symbol: &str, side: &str) -> String {
+        let Self {
+            placed,
+            refused,
+            unconfirmed,
+            ..
+        } = self;
+        if *unconfirmed == 0 {
+            return match (placed, refused) {
+                (_, 0) => format!("Swarm placed: {placed} {symbol} {side} order(s)"),
+                (0, _) => "Swarm: all orders failed to place".into(),
+                _ => format!("Swarm partial: {placed} placed, {refused} failed"),
+            };
+        }
+        let head = if *placed > 0 {
+            format!("Swarm partial: {placed} placed{}, ", order_ids(&self.ids))
+        } else {
+            "Swarm: ".into()
+        };
+        let refused = if *refused > 0 {
+            format!("{refused} failed, ")
+        } else {
+            String::new()
+        };
+        let named = order_ids(&self.named);
+        format!(
+            "{head}{refused}{unconfirmed} {symbol} {side} order(s) not confirmed{named}. {UNCONFIRMED_ORDER}"
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn expired_message(&self) -> String {
+        let reason = self.error.as_ref().map(message_of).unwrap_or_default();
+        if self.nothing_sent() {
+            return format!("The swarm orders were not sent. {reason}");
+        }
+        let mut message = format!("The exchange confirmed {} swarm order(s).", self.placed);
+        if self.refused > 0 {
+            message.push_str(&format!(" {} order(s) failed.", self.refused));
+        }
+        if self.unconfirmed > 0 {
+            message.push_str(&format!(
+                " {} order(s) were not confirmed. {UNCONFIRMED_ORDER}",
+                self.unconfirmed
+            ));
+        } else if self.refused > 0 {
+            message.push(' ');
+            message.push_str(reason);
+        }
+        message
+    }
 }

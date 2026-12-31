@@ -1,6 +1,32 @@
-import { FetchedLeverage, PositionMode, PositionSide } from '../../types';
 import { StoreWorkerPayload } from '../StoreWorkerPayload';
+import { isBuilderFeeBps } from '../../exchanges/builderFeeRate';
 import { BaseHandler } from './BaseHandler';
+
+type TickerInterestState = { tickerInterest?: unknown; visibleTickers?: unknown };
+
+/** The arguments of `setTickerInterest` a `ui:state` payload carries, if any. */
+export function tickerInterestOf(
+  data: TickerInterestState | undefined,
+): [interest: string[] | 'all', visible?: string[]] | undefined {
+  const interest = data?.tickerInterest;
+  const symbols = (list: unknown[]) => list.filter((symbol): symbol is string => typeof symbol === 'string');
+  if (Array.isArray(interest)) return [symbols(interest)];
+  if (interest !== 'all') return undefined;
+  return Array.isArray(data?.visibleTickers) ? [interest, symbols(data.visibleTickers)] : [interest];
+}
+
+/** The builder rate a `ui:state` payload carries; undefined when it says nothing about one. */
+export function builderFeeBpsOf(data: { builderFeeBps?: unknown } | undefined): number | null | undefined {
+  const bps = data?.builderFeeBps;
+  return bps === null || isBuilderFeeBps(bps) ? bps : undefined;
+}
+
+/** The tickers a `ui:state` payload wants every delivery of, if it says. */
+export function tickerReceiptsOf(data: { tickerReceipts?: unknown } | undefined): string[] | undefined {
+  const symbols = data?.tickerReceipts;
+  if (!Array.isArray(symbols)) return undefined;
+  return symbols.filter((symbol): symbol is string => typeof symbol === 'string');
+}
 
 export class UiStateHandler extends BaseHandler {
   handle(payload: StoreWorkerPayload): void {
@@ -8,6 +34,10 @@ export class UiStateHandler extends BaseHandler {
       case 'ui:state':
         this.handleActiveSymbolsChange(payload.data);
         this.handleActiveMarginSymbolChange(payload.data);
+        this.handleOptionInterest(payload.data);
+        this.handleTickerInterest(payload.data);
+        this.handleBuilderFee(payload.data);
+        this.handleTickerReceipts(payload.data);
         break;
     }
   }
@@ -23,79 +53,45 @@ export class UiStateHandler extends BaseHandler {
     this._exchange.setActiveTickerSymbols(mergedSymbols);
   }
 
-  private handleActiveMarginSymbolChange(data: any) {
-    // Check if exchange has fetchLeverageOnMarginSymbolChange enabled
-    if (!this._metadata.fetchLeverageOnMarginSymbolChange) {
-      return;
-    }
-
-    const activeMarginSymbol = data?.activeMarginSymbol;
-    const existing = this._exchange.store.fetchedLeverage[activeMarginSymbol];
-    const isFetching = this._exchange.store.fetchedLeverage[activeMarginSymbol]?.isFetching;
-
-    // Only fetch if we don't already have leverage for this symbol and it's not currently being fetched
-    if (activeMarginSymbol && !existing && !isFetching) {
-      const placeholder: FetchedLeverage = { buyLeverage: 0, sellLeverage: 0, isFetching: true };
-      this._exchange.store.update(
-        {
-          fetchedLeverage: {
-            ...this._exchange.store.fetchedLeverage,
-            [activeMarginSymbol]: placeholder,
-          },
-        },
-        true,
-      );
-
-      // A frame may confirm leverage while the fetch is in flight; clear only a still-pending
-      // placeholder (frame recovery may have copied it, so identity cannot be relied on).
-      const clearPlaceholder = () => {
-        const { [activeMarginSymbol]: current, ...rest } = this._exchange.store.fetchedLeverage;
-        if (current?.isFetching) this._exchange.store.update({ fetchedLeverage: rest }, true);
-      };
-
-      this._exchange
-        .fetchLeverageForSymbol(activeMarginSymbol)
-        .then((leverageObj) => {
-          if (leverageObj) {
-            this.updatePositionsWithLeverage(activeMarginSymbol, leverageObj);
-          } else {
-            clearPlaceholder();
-          }
-        })
-        .catch(clearPlaceholder);
-    }
+  /**
+   * `{ tickerInterest, visibleTickers }`: every symbol the page reads, or 'all' while it lists all
+   * markets, with the ones that need a live price meanwhile.
+   */
+  private handleTickerInterest(data: TickerInterestState) {
+    const interest = tickerInterestOf(data);
+    if (interest) this._exchange.setTickerInterest?.(...interest);
   }
 
-  private updatePositionsWithLeverage(symbol: string, leverageObj: FetchedLeverage) {
-    // Find all positions for this symbol
-    const positions = this._exchange.store.positions.filter((pos) => pos.symbol === symbol);
+  private handleBuilderFee(data: { builderFeeBps?: unknown }) {
+    const bps = builderFeeBpsOf(data);
+    if (bps !== undefined) this._exchange.setBuilderFeeBps?.(bps);
+  }
 
-    if (positions.length === 0) {
-      return;
-    }
+  /** `{ tickerReceipts }`: every symbol whose deliveries the page counts. */
+  private handleTickerReceipts(data: { tickerReceipts?: unknown }) {
+    const symbols = tickerReceiptsOf(data);
+    if (symbols) this._exchange.setTickerReceipts?.(symbols);
+  }
 
-    // Update each position with the appropriate leverage
-    const updates: Array<[{ id: string }, { leverage: number }]> = [];
+  /** `{ optionInterest: { viewId, symbols } }`: one chain view's rows; `symbols: []` closes it. */
+  private handleOptionInterest(data: { optionInterest?: { viewId?: unknown; symbols?: unknown } }) {
+    const interest = data?.optionInterest;
+    if (typeof interest?.viewId !== 'string' || !Array.isArray(interest.symbols)) return;
+    const symbols = interest.symbols.filter((symbol): symbol is string => typeof symbol === 'string');
+    this._exchange.setOptionInterest?.(interest.viewId, symbols);
+  }
 
-    positions.forEach((pos) => {
-      let leverage: number;
+  private readonly fetchingLeverage = new Set<string>();
 
-      // If position mode is OneWay, use either buy or sell leverage (they should be the same)
-      if (pos.positionMode === PositionMode.OneWay) {
-        leverage = leverageObj.buyLeverage;
-      } else {
-        // For hedge mode, use the appropriate leverage based on side
-        leverage = pos.side === PositionSide.Long ? leverageObj.buyLeverage : leverageObj.sellLeverage;
-      }
-
-      // Only update if leverage actually changed
-      if (pos.leverage !== leverage) {
-        updates.push([{ id: pos.id }, { leverage }]);
-      }
-    });
-
-    if (updates.length > 0) {
-      this._exchange.store.updatePositions(updates);
-    }
+  private handleActiveMarginSymbolChange(data: { activeMarginSymbol?: string }) {
+    if (!this._metadata.fetchLeverageOnMarginSymbolChange) return;
+    const symbol = data?.activeMarginSymbol;
+    if (!symbol || this._exchange.store.fetchedLeverage[symbol] || this.fetchingLeverage.has(symbol)) return;
+    this.fetchingLeverage.add(symbol);
+    // The native read publishes SETTINGS. Pending UI requests do not fabricate state.
+    void this._exchange
+      .fetchLeverageForSymbol(symbol)
+      .catch(() => undefined)
+      .finally(() => this.fetchingLeverage.delete(symbol));
   }
 }

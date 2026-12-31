@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BaseExchange } from '../../exchanges/base';
 import { BaseWebSocket } from '../../exchanges/base.ws';
 import { ExchangeEmitter } from '../../exchanges/exchangeEmitter';
-import { DefaultStore } from '../../store/store.base';
+import { FrameStore } from '../../store/frameStore';
 import { reportEvent, reportException, setTelemetrySink } from '../../telemetry';
 import { LogSeverity } from '../../types';
 import { diagnosticConsole, diagnosticText, redactDiagnosticData } from '../../utils/diagnosticRedaction';
@@ -24,7 +24,7 @@ const exchange = () => {
   const value = new BaseExchange(
     'bybit',
     { key: '', secret: '', publicDataOnly: true, tuning: { consoleLogging: false } },
-    new DefaultStore(),
+    new FrameStore(),
   );
   exchanges.push(value);
   return value;
@@ -61,8 +61,7 @@ describe.each(credentialKeys)('colon-prefixed %s diagnostics', (key) => {
     expect(direct.message).not.toContain(material);
     expect(direct.stack).toBeTypeOf('string');
     expect(direct.stack).not.toContain(material);
-    expect(Object.keys(direct)).toEqual([]);
-    expect(JSON.stringify(direct)).toBe('{}');
+    expect(JSON.stringify(direct)).not.toContain(material);
   });
 
   it.each(consoleMethods)('never delivers material to the %s console sink', (method) => {
@@ -174,8 +173,7 @@ it('preserves ordinary colon context, Error fields and live-event identity', () 
   expect(safe.name).toBe(original.name);
   expect(safe.message).toBe(original.message);
   expect(safe.stack).toBe(original.stack);
-  expect(JSON.stringify(redactDiagnosticData(new Error('x')))).toBe('{}');
-  expect(Object.keys(redactDiagnosticData(new Error('x')))).toEqual([]);
+  expect(diagnosticText(new Error('x'))).toContain('"message":"x"');
   const emitter = new ExchangeEmitter('bybit');
   const listener = vi.fn();
   const payload = { message: message('token'), reqId: 'request-3436' };

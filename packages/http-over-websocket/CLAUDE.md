@@ -73,7 +73,15 @@ behavior changes, update or delete that snapshot in the same PR.
   `onTunnelFailing`), unsigned public-intent reads move to the HTTP proxy:
   new ones at once, and one still waiting in tunnel readiness abandons that
   preparation (nothing has been sent) and re-prepares on the proxy within its
-  original deadline. Signed requests wait for the outage, as before.
+  original deadline. A tunnel that fails no handshake but is still not ready at
+  the 30 s readiness cap (dial stuck on the 8443 lane, or open without clock sync
+  or auth) moves that public read the same way, logging one warning instead of a
+  relay failure (TEAL-819). That move takes only the fleet's own
+  `/api/exchange_proxy`, never direct or the public CORS proxy, so a Binance
+  public read (which resolves to one of those everywhere else) is rerouted on
+  the fleet route the account's own reads take (TEAL-982, Sentry F2S/F3A: the
+  market list used to fail at the cap with 60 s of its budget left). Signed
+  requests wait for the outage, as before.
 - `ReconnectingWebSocket` handles connection resilience
 - Token-based authentication with expiry checking
 - Latency tracking for tunnel (client↔proxy) and exchange (proxy↔exchange)
@@ -133,6 +141,9 @@ yarn test           # Vitest
   sleep. Each actual open resets clock/token readiness. Bind/ready reject stale
   resources with `HTTP_PREPARATION_STALE` before claim, so the engine re-prepares
   and re-signs within the original deadline; no post-send failure is replayed.
+- An adapter's `reconnect()` replaces only the sockets it owns, for a page that slept and can't tell a dead
+  one. The old socket takes nothing new and gets up to 2 s to deliver answers to requests it already took;
+  one still unanswered fails and is not replayed. The shared module sockets are untouched.
 - `requestBudget.ts` is the TS/Rust HTTP budget reference: discovery/catalogue
   60 s, history pages 30 s, order reads and writes 20 s, other reads 20 s.
   GETs accept closed `requestClass` hints or use exact path components, never
@@ -154,12 +165,18 @@ yarn test           # Vitest
   Successful token/poll settlement rechecks wall time and cancellation before
   accepting the result: after suspension, its microtask can beat an overdue timer.
   Frozen JavaScript cannot reject on time; elapsed diagnostics retain that delay.
+  An expiry that ran at least `FROZEN_EXPIRY_MS` (120 s, twice the minute intensive hidden-tab throttling can delay a timer) after
+  its own deadline also carries `frozenMs`, so callers can tell a frozen page from a relay
+  that did not answer. The deadline itself stays wall-clock: a write is never released late.
 - Socket opening, time sync and authorization share a readiness cap of 30 s,
   bounded by the original request deadline. Exceeding that cap raises
   `TradeTunnelReadinessError`, a timeout subclass; readiness never resets the deadline.
   It carries `readiness` (`stage`: connect / timeSync / authReply, the reconnect
   loop's phase and seconds in it, lane port, tunnel outage), also spelled out in
-  its message. A deadline spent waiting on the proxy token, mid-fetch or between
+  its message. A readiness error whose one dial is still `connecting` after
+  `FROZEN_DIAL_PHASE_SECONDS` (90 s, past the 6 s connect audit plus a minute-long
+  throttle wake) with no tunnel outage also carries `frozenMs`, the dial's age, however
+  late its expiry ran (TEAL-64, TEALSTREET-NEXT-E46). A deadline spent waiting on the proxy token, mid-fetch or between
   polls, is `ProxyTokenUnavailableError` instead. A request waiting on a socket
   whose loop is `retry-scheduled` redials it at once, once per wait and at most
   every 5 s per socket (`redialIfBackingOff`), instead of sitting out a backoff
@@ -167,6 +184,8 @@ yarn test           # Vitest
 - A `Bad` authentication state is connection-scoped. Concurrent Axios requests
   share one refresh/token-send attempt per `HOWWebSocket` through the adapter's
   weak single-flight map, so one bad-token episode emits one `rpc.auth` frame.
+  Each waits 500 ms before refreshing and then re-checks that the state is still
+  `Bad`: a renewal that finished during that wait must not be sent again.
   The single-flight is cleared on both success and failure. Each caller still
   waits under its own complete-request deadline; if it joined an attempt owned
   by a shorter-deadline request, it may elect a new attempt rather than inherit
@@ -175,6 +194,20 @@ yarn test           # Vitest
   adapter's typed `TradeTunnelDisposedError` is also owner-scoped: surviving
   adapters sharing the default HOW connection elect another refresh instead
   of inheriting that disposal.
+- **The tunnel may ask for a new token before the current one ends**, by pushing
+  `rpc.auth` with `ExpiredSignature` on a signed-in socket. While `acceptedToken` is
+  unexpired that is a request to renew (`renewal: 'due'`), not a Bad state:
+  `renewBeforeExpiry` starts at once, with the token lookup that signed the session in
+  (`HOWWebSocket.renew`), and runs once per notice. Requests keep going out on the old token
+  while the new one is fetched; only those that arrive between the new `rpc.auth` and its answer
+  wait. Requests already sent are untouched. A second notice within 30 s of the last renewal
+  means tokens too short-lived to chase: the next request renews, not the notice. If the fetch
+  fails or takes 5 s, or the new token is refused (a refusal ends the session, so the old token
+  is sent again), the old token keeps serving, and the owner's `adapter.renew()` tries again. Once it ends, the next request takes the Bad path above. `RelayWebSocket` and the native relay ignore such a push once signed in, because a relay
+  cannot renew.
+- **`onState` tells an adapter's owner how its own socket is** (`HOWWebSocket.reportState`): `ready` is open,
+  time-synced and signed in, and lasts through a renewal while the old token works; `open` is not signed in,
+  `refused` was turned down. `closed` repeats for each failed dial.
 - TradeTunnel can auto-authenticate backend-whitelisted client IPs by sending an
   unsolicited successful `rpc.auth` frame after connect. The Axios adapter must
   honor an already-`Good` socket before fetching a JWT; otherwise trusted
@@ -260,8 +293,18 @@ Relay failure, readiness, timeout and send-state diagnostics retain only URL
 origin/path; signed queries and outgoing frame bodies/headers are never copied
 into display messages or previews. Original Axios config and signed wire bytes
 remain intact for interceptors and dispatch.
+An exact tunnel allowlist refusal becomes `UnsupportedVenueRouteError`; its
+message includes only the refused URL's hostname so wrapped error reports keep
+the route context. Credentials, port, path, query and fragment stay out of that
+message; absent or invalid URLs retain the generic refusal.
 Diagnostic strings normalize percent/JSON escapes through at most four layers;
-newly exposed secrets or deeper encoding discard the whole string. Nested auth
+newly exposed secrets or deeper encoding discard the whole string.
+An unquoted or structured value after a credential label, or a credential header
+tuple, is ambiguous too, so it is redacted from there to the end. The text before
+it stays only when `isSafeDiagnosticPrefix` passes and a label only when letters-only
+and at most 15 characters; otherwise the whole string goes (TEALSTREET-NEXT-E48).
+Both helpers are exported here for the safe-cex and service-telemetry redactors.
+Decoded text is never emitted beside a redaction. Nested auth
 fields, header tuples and secret-bearing object keys are scrubbed before logging.
 HTML normalization covers decimal/hex entities and quot/apos/lt/gt/amp. Base64
 and base64url tokens are checked for auth names, with four nesting levels,
@@ -278,3 +321,11 @@ no new polling timer or keepalive protocol is introduced.
 Node/Bun WebSocket upgrade refusals with HTTP 401/403 use the same visible auth
 error reporting and Bad auth state as `rpc.auth` failures. Other transport
 failures stay informational; opaque browser errors do not imply an auth refusal.
+
+Managed HOW bindings expose `wasHandedOff()` as diagnostic evidence only. It turns
+true after `send`/`sendPrepared` returns successfully, and stays false when the
+Promise executor rejects before socket acceptance. Charge/refund state is separate.
+
+Managed bound requests expose `handedOffAt()` alongside `wasHandedOff()`. The
+timestamp is sampled immediately after the request frame's socket send, before
+latency probes and diagnostic logging on both prepared and legacy paths; failed socket calls leave it absent. It grants no admission authority.

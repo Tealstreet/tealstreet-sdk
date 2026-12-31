@@ -131,25 +131,25 @@ ingestion-private and is not exposed.
 
 Public market data tools currently include:
 
-| Tool                           | What it returns                                                       |
-| ------------------------------ | --------------------------------------------------------------------- |
-| `list_market_data_sources`     | Publicdata source metadata and exchange health                        |
-| `get_public_tickers`           | A bounded ticker snapshot for one publicdata exchange                 |
-| `get_public_ticker`            | One symbol on one publicdata exchange                                 |
-| `get_top_movers`               | Top 24h percentage movers across publicdata exchanges                 |
-| `get_top_volume`               | Top 24h quote-volume markets across publicdata exchanges              |
-| `get_top_funding`              | Top absolute funding-rate markets across publicdata                   |
-| `get_exchange_proxy_candles`   | Historical candles through data.tealstreet.io's public candle service |
-| `get_safe_cex_markets`         | Safe-cex market metadata through data.tealstreet.io's candle service  |
-| `get_safe_cex_market`          | One safe-cex market by symbol or id through the candle service        |
-| `get_polymarket_events`        | Public Polymarket events with compact market rows                     |
-| `search_polymarket_events`     | Public Polymarket event and tag search                                |
-| `get_polymarket_midpoints`     | Batched public Polymarket CLOB midpoint prices                        |
-| `get_polymarket_order_book`    | Depth-bounded public Polymarket CLOB book levels                      |
-| `get_polymarket_price_history` | Public Polymarket CLOB price-history points                           |
-| `list_market_data_sources`     | Which public market-data sources this runtime can reach               |
-| `list_news_sources`            | Which news sources are available to you                               |
-| `get_recent_news`              | Recent TealNews headlines, filterable by source, handle or symbol     |
+| Tool                           | What it returns                                                   |
+| ------------------------------ | ----------------------------------------------------------------- |
+| `list_market_data_sources`     | Publicdata source metadata and exchange health                    |
+| `get_public_tickers`           | A bounded ticker snapshot for one publicdata exchange             |
+| `get_public_ticker`            | One symbol on one publicdata exchange                             |
+| `get_top_movers`               | Top 24h percentage movers across publicdata exchanges             |
+| `get_top_volume`               | Top 24h quote-volume markets across publicdata exchanges          |
+| `get_top_funding`              | Top absolute funding-rate markets across publicdata               |
+| `get_exchange_proxy_candles`   | Historical candles through Tealstreet's public candle service     |
+| `get_safe_cex_markets`         | Safe-cex market metadata through Tealstreet's candle service      |
+| `get_safe_cex_market`          | One safe-cex market by symbol or id through the candle service    |
+| `get_polymarket_events`        | Public Polymarket events with compact market rows                 |
+| `search_polymarket_events`     | Public Polymarket event and tag search                            |
+| `get_polymarket_midpoints`     | Batched public Polymarket CLOB midpoint prices                    |
+| `get_polymarket_order_book`    | Depth-bounded public Polymarket CLOB book levels                  |
+| `get_polymarket_price_history` | Public Polymarket CLOB price-history points                       |
+| `list_market_data_sources`     | Which public market-data sources this runtime can reach           |
+| `list_news_sources`            | Which news sources are available to you                           |
+| `get_recent_news`              | Recent TealNews headlines, filterable by source, handle or symbol |
 
 The safe-cex market tools use exchange-services'
 `/candles/api/market-data/markets` route and return warnings when a metadata

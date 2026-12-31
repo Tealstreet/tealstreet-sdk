@@ -1226,6 +1226,27 @@ const setNativeSliderValue = (selector: string, value: number, eq = 0) => {
     .trigger('pointerup', { ...pointerEvent, buttons: 0 });
 };
 
+/**
+ * The size sliders are curved, so the input's value is a place on the track, not a percentage. Each one draws its
+ * 0/25/50/75/100% marks where those percentages really are, so read the place from there.
+ */
+const withSizeSliderPosition = (
+  selector: string,
+  percent: 25 | 50 | 75 | 100,
+  eq: number,
+  use: (position: number) => void,
+) => {
+  cy.get(selector)
+    .eq(eq)
+    .find('.percent-slider__mark')
+    .eq(percent / 25)
+    .then(($mark) => {
+      const position = parseFloat($mark[0].style.left);
+      expect(position, `${percent}% mark position`).to.be.within(0, 100);
+      use(position);
+    });
+};
+
 const getTableHeader = (tableElement: JQuery<HTMLElement>) => {
   return tableElement.find('tr')[0];
 };
@@ -4574,11 +4595,14 @@ describe(
           // buy / sell
           [0, 1].forEach((side) => {
             // skip 0 bc it doesnt work with min sizes and rounding
-            [0.25, 0.5, 0.75, 1].forEach((p) => {
-              cy.log(`Setting buy size to ${p * 100}% of available margin`);
-              setNativeSliderValue('[data-testid=margin-slider]', p * 100, side);
-              cy.wait(1000);
-              ensureSliderValueCloseTo('[data-testid=margin-slider]', p * 100, 2, side);
+            ([25, 50, 75, 100] as const).forEach((percent) => {
+              const p = percent / 100;
+              cy.log(`Setting ${side === 0 ? 'buy' : 'sell'} size to ${percent}% of available margin`);
+              withSizeSliderPosition('[data-testid=margin-slider]', percent, side, (position) => {
+                setNativeSliderValue('[data-testid=margin-slider]', position, side);
+                cy.wait(1000);
+                ensureSliderValueCloseTo('[data-testid=margin-slider]', position, 2, side);
+              });
               cy.get('body').then(($body) => {
                 const sizeCellsSelector = resolveQuoteSizeCellSelector($body);
                 // The assertion below compares against a quote-denominated

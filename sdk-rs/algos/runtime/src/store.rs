@@ -1,9 +1,15 @@
 use std::collections::HashMap;
+#[cfg(any(feature = "product-semantics", feature = "ticker-interest"))]
+use std::collections::HashSet;
 
 use safe_cex_engine::model::{
     Balance, CoinBalance, InstrumentClassification, Loaded, Market, Order, Position, Ticker,
     UpdateIds,
 };
+use safe_cex_engine::order_minimum::OrderMinimums;
+use safe_cex_engine::store::positions_cover;
+
+use crate::projection::EngineRead;
 
 /// The account state an algo reads, decoded from engine frames by the port.
 /// It is a copy: an algo never mutates the engine's store.
@@ -12,7 +18,21 @@ pub struct AlgoStore {
     /// The venue name, for the few venue-specific rules ported from TS.
     pub venue: String,
     pub orders: Vec<Order>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub filled_stop_groups:
+        Option<std::sync::Arc<std::collections::VecDeque<safe_cex_engine::model::FilledStopGroup>>>,
     pub positions: Vec<Position>,
+    /// The engine's `Store::unified_account`: a known Bitget UTA account.
+    pub unified_account: bool,
+    /// The engine's `Store::positions_requested_at`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub positions_requested_at: Option<f64>,
+    /// The engine's `Store::positions_undated`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub positions_undated: u64,
+    /// The engine's `Store::positions_complete_except`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub positions_except: Vec<Box<str>>,
     pub tickers: HashMap<String, Ticker>,
     pub markets: HashMap<String, Market>,
     pub update_ids: UpdateIds,
@@ -21,12 +41,49 @@ pub struct AlgoStore {
     pub private_socket: PrivateSocketHealth,
     /// Per-coin holdings (TS `balance.coins`); `None` until a frame carries them.
     pub coins: Option<Vec<CoinBalance>>,
+    /// Per-currency balances (TS `balance.currencies`); `None` until the venue reports them. Only
+    /// the native server's Auto SL resident reads them here (TEAL-1091).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub currency_balances: Option<Vec<safe_cex_engine::model::CurrencyBalance>>,
     /// The frame status section's loaded flags; `None` until one arrives.
     pub loaded: Option<Loaded>,
+    /// The engine's `Store::orders_stale_symbols`: empty while `loaded.orders_stale` means the
+    /// whole account. Only the native server's Auto SL resident reads it (TEAL-992).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub orders_stale_symbols: Vec<Box<str>>,
+    /// Account-wide order read coverage, on the engine's wall clock.
+    pub account_orders_read_at: Option<f64>,
+    /// The causal order reads `orders` hold the cover of (`Store::orders_read_covers`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub orders_read_covers: Vec<safe_cex_engine::model::OrdersReadCover>,
     /// Native instrument labels by symbol (TS `market.info` classification),
     /// for the TradFi placement guard. `None` until the venue sends the
     /// section; a symbol absent from a present map has no labels.
     pub instrument_classifications: Option<HashMap<String, InstrumentClassification>>,
+    /// The venue's minimum order per market symbol, for limit and market orders:
+    /// `limits.amount.min` alone mixes units on contract venues (OKX, BloFin, MEXC).
+    pub order_minimums: HashMap<String, OrderMinimums>,
+    /// Symbols whose derivative terms name a call or a put (engine
+    /// `Store::is_option_market`). Only the option families (`product-semantics`)
+    /// carry it, so no other venue's wasm links the option code (TEAL-426).
+    #[cfg(feature = "product-semantics")]
+    pub option_symbols: HashSet<String>,
+    /// Symbols whose price may be old because nothing streams them
+    /// (engine `Venue::stale_tickers`).
+    #[cfg(feature = "ticker-interest")]
+    pub stale_tickers: HashSet<String>,
+    /// How far `projection` has read the engine store into this copy.
+    pub engine_read: Option<EngineRead>,
+}
+
+/// TEAL-426 (Sam, 2026-12-09): chase, TWAP and scaled orders refuse option
+/// symbols. `algo` names it as users read it ("Chase", "TWAP"). A host that
+/// settles a receipt on it compares the whole text for the requested symbol.
+#[cfg(feature = "product-semantics")]
+pub fn option_refusal(algo: &str, symbol: &str) -> String {
+    format!(
+        "{algo} isn’t available for options: {symbol} is an option market. Place a limit order instead."
+    )
 }
 
 /// The private socket's health as the TS `store.socketHealth` reports it.
@@ -43,5 +100,61 @@ pub struct PrivateSocketHealth {
 impl AlgoStore {
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
+    }
+
+    /// The order list is stale for the whole account, not only for `orders_stale_symbols`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn orders_stale_everywhere(&self) -> bool {
+        self.loaded.is_some_and(|loaded| loaded.orders_stale)
+            && self.orders_stale_symbols.is_empty()
+    }
+
+    /// Whether the order list may miss an order on `symbol`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn orders_stale_for(&self, symbol: &str) -> bool {
+        self.loaded.is_some_and(|loaded| loaded.orders_stale)
+            && (self.orders_stale_symbols.is_empty()
+                || self
+                    .orders_stale_symbols
+                    .iter()
+                    .any(|stale| **stale == *symbol))
+    }
+
+    /// The engine's `Store::positions_complete_except`; the wasm hosts' store carries none.
+    pub fn positions_except(&self) -> &[Box<str>] {
+        #[cfg(not(target_arch = "wasm32"))]
+        return &self.positions_except;
+        #[cfg(target_arch = "wasm32")]
+        &[]
+    }
+
+    /// The engine's `Store::positions_complete_for`: whether `symbol` with no row holds no position.
+    /// `loaded.positions_stale` still says whether the list is current.
+    pub fn positions_complete_for(&self, symbol: &str) -> bool {
+        self.loaded.is_some_and(|loaded| {
+            let (complete, except) = (loaded.positions_complete, self.positions_except());
+            loaded.positions && positions_cover(complete, except, self.markets.get(symbol))
+        })
+    }
+
+    /// The stored price may be old: read it again (`AlgoCx::fresh_price`) before trading on it.
+    pub fn is_stale(&self, _symbol: &str) -> bool {
+        #[cfg(feature = "ticker-interest")]
+        return self.stale_tickers.contains(_symbol);
+        #[cfg(not(feature = "ticker-interest"))]
+        false
+    }
+
+    pub fn any_stale(&self) -> bool {
+        #[cfg(feature = "ticker-interest")]
+        return !self.stale_tickers.is_empty();
+        #[cfg(not(feature = "ticker-interest"))]
+        false
+    }
+
+    /// The symbol is an option market: nuke, chase and TWAP treat it differently.
+    #[cfg(feature = "product-semantics")]
+    pub fn is_option(&self, symbol: &str) -> bool {
+        self.option_symbols.contains(symbol)
     }
 }

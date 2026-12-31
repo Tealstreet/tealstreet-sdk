@@ -8,6 +8,7 @@ mod public_context;
 mod public_trades;
 pub mod sign;
 mod trading;
+mod unknown_outcome;
 mod wire;
 use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
@@ -47,6 +48,10 @@ pub enum Pending {
     Signing(Box<Pending>, Context),
     Account(account::Request),
     Trade(trading::Request),
+    GoneOrder {
+        token: u64,
+        id: String,
+    },
     History(Box<history::Request>),
     PublicTrades(Box<public_trades::Request>, Context),
     Markets {
@@ -71,6 +76,30 @@ pub enum Pending {
         page: CandlePage,
     },
 }
+fn public_read_message(pending: &Pending, status: u16, reason: &'static str) -> String {
+    let endpoint = match pending {
+        Pending::Markets { .. } => "instruments",
+        Pending::Tickers { .. } => "tickers",
+        Pending::Candles { .. } => "candles",
+        _ => "other",
+    };
+    format!("Kraken public read failed: endpoint={endpoint} http_status={status} reason={reason}")
+}
+
+fn public_response_message(
+    pending: &Pending,
+    response: Response<'_>,
+    fallback: &'static str,
+) -> String {
+    let reason =
+        if matches!(pending, Pending::Candles { .. }) && (200..300).contains(&response.status) {
+            fallback
+        } else {
+            public_response_rejection(response).unwrap_or(fallback)
+        };
+    public_read_message(pending, response.status, reason)
+}
+
 /// Kraken serves at most 2000 bars from `from`; later pages resume after the last bar.
 #[derive(Clone, Copy)]
 pub struct CandlePage {
@@ -118,6 +147,8 @@ pub struct Kraken {
     ticker_symbols: Vec<String>,
     ticker_revision: u64,
     ticker_sources: HashMap<String, u64>,
+    /// Symbols whose `last` is a trade print: the REST read fills a missing one with the mark.
+    traded_last: HashSet<String>,
     ticker_received: HashMap<String, f64>,
     ticker_in_flight: bool,
     markets_in_flight: bool,
@@ -159,6 +190,7 @@ impl Kraken {
             ticker_symbols: vec![],
             ticker_revision: 0,
             ticker_sources: HashMap::new(),
+            traded_last: HashSet::new(),
             ticker_received: HashMap::new(),
             ticker_in_flight: false,
             markets_in_flight: false,
@@ -297,11 +329,6 @@ impl Kraken {
                 return;
             }
         }
-        let scale = cx
-            .store
-            .market(symbol)
-            .and_then(|m| m.contract_size)
-            .unwrap_or(1.0);
         if snapshot {
             if state.sequence.is_some_and(|seq| row.seq <= seq) {
                 return;
@@ -319,7 +346,7 @@ impl Kraken {
             state.book.clear();
             for (side, levels) in [(BookSide::Bids, bids), (BookSide::Asks, asks)] {
                 for level in levels {
-                    state.book.apply(side, level.price, level.qty * scale);
+                    state.book.apply(side, level.price, level.qty);
                 }
             }
         } else {
@@ -331,7 +358,7 @@ impl Kraken {
             if row.price <= 0.0 || row.qty < 0.0 {
                 return;
             }
-            state.book.apply(side, row.price, row.qty * scale);
+            state.book.apply(side, row.price, row.qty);
         }
         state.sequence = Some(row.seq);
         state.last_received = cx.now;
@@ -559,6 +586,21 @@ fn resolution(interval: Interval) -> Option<&'static str> {
     matches!(interval, M1 | M5 | M15 | M30 | H1 | H4 | H12 | D1 | W1).then(|| interval.as_str())
 }
 impl Venue for Kraken {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        match pending {
+            Pending::Signing(pending, _) => self.http_budget_write_owned(pending),
+            Pending::Trade(request) => Some(request.budget_write_owned()),
+            _ => Some(false),
+        }
+    }
+    fn display_name(&self) -> Option<&str> {
+        Some("Kraken")
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_outcome::telemetry)
+    }
+
     fn unproven_http_evidence(
         &self,
         pending: &Pending,
@@ -618,7 +660,13 @@ impl Venue for Kraken {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
+    /// Every edit is one `editorder`.
+    fn moves_stop_in_place(
+        &self,
+        _store: &safe_cex_engine::Store,
+        _order: &safe_cex_engine::model::Order,
+        _amount: Option<f64>,
+    ) -> bool {
         true
     }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
@@ -639,6 +687,13 @@ impl Venue for Kraken {
     }
 
     type Pending = Pending;
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Signing(pending, _) => self.http_write_command(pending),
+            Pending::Trade(request) if request.budget_write_owned() => self.trading.command(),
+            _ => None,
+        }
+    }
     fn on_signing_receipt(
         &mut self,
         target: safe_cex_engine::SigningTarget<'_, Pending>,
@@ -661,7 +716,17 @@ impl Venue for Kraken {
         }
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
             Pending::Trade(request) => self.trading_sign_failed(cx, request, error),
-            pending => self.on_request_failed(cx, pending, &error.message),
+            Pending::History(request)
+                if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent) =>
+            {
+                self.history_refused(cx, *request, error)
+            }
+            pending => {
+                let previous = self.account.read_error.replace(error.clone());
+                self.on_request_failed(cx, pending, &error.message);
+                self.account.read_error = previous;
+            }
         });
     }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
@@ -675,12 +740,20 @@ impl Venue for Kraken {
         }
     }
 
+    fn last_is_trade(&self, _: &safe_cex_engine::Store, symbol: &str) -> bool {
+        self.traded_last.contains(symbol)
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             position_history: safe_cex_engine::PositionHistory::FillsAccount,
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
             fresh_positions: true,
+            // `prepare_order` sends reduceOnly on every shape; "Any order which increases an existing
+            // position will be rejected" (futures send-order) and "it cannot increase or open new
+            // positions" (futures websocket open_orders), docs.kraken.com (TEAL-486).
+            enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -836,6 +909,11 @@ impl Venue for Kraken {
                 self.ticker_revision += 1;
                 self.ticker_sources
                     .insert(msg.product_id.to_string(), self.ticker_revision);
+                if row.last.is_some_and(|last| last > 0.)
+                    && !self.traded_last.contains(msg.product_id.as_ref())
+                {
+                    self.traded_last.insert(msg.product_id.to_string());
+                }
                 cx.store.update_ticker(&msg.product_id, |t| {
                     if let Some(v) = row.bid {
                         t.bid = v
@@ -892,6 +970,7 @@ impl Venue for Kraken {
         self.public.socket = None;
         self.public.open = false;
         self.ticker_received.clear();
+        self.traded_last.clear();
         self.invalidate_books(cx);
     }
     fn on_item(&mut self, cx: &mut Cx<'_, Pending>, pending: &mut Pending, item: &str) {
@@ -914,7 +993,7 @@ impl Venue for Kraken {
             Pending::Account(r) => self.account_item(cx, r, item),
             Pending::History(r) => self.history_item(cx, r, item),
             Pending::PublicTrades(r, child) => self.public_trades_item(cx, r, child, item),
-            Pending::Trade(_) => {}
+            Pending::Trade(_) | Pending::GoneOrder { .. } => {}
             Pending::Markets { rows, .. } => match serde_json::from_str::<Instrument<'_>>(item) {
                 Ok(m) => {
                     if !m.symbol.starts_with("PF_") || m.tradeable == Some(false) {
@@ -966,6 +1045,8 @@ impl Venue for Kraken {
                         is_spot: Some(false),
                         is_perpetual: None,
                         is_read_only: None,
+                        isolated_only: None,
+                        reduce_only_market: true,
                         taker_fee: None,
                         maker_fee: None,
                     });
@@ -1057,6 +1138,14 @@ impl Venue for Kraken {
                 self.trading_http(cx, r, response);
                 return;
             }
+            Pending::GoneOrder { token, id } => {
+                let end = (200..300)
+                    .contains(&response.status)
+                    .then(|| trading::order_end(response.body, &id))
+                    .flatten();
+                cx.gone_order_read(token, end);
+                return;
+            }
             Pending::History(r) => {
                 self.history_http(cx, *r, response);
                 return;
@@ -1085,7 +1174,10 @@ impl Venue for Kraken {
         if !(200..300).contains(&response.status)
             || (!matches!(pending, Pending::Candles { .. }) && !success(response))
         {
-            self.public_failed(cx, pending, "Kraken public read failed");
+            // Report closed facts only; venue bodies and parse errors can contain payload data.
+            // Keep the refusal predicate, including the chart-envelope exemption, unchanged.
+            let message = public_response_message(&pending, response, "unknown");
+            self.public_failed(cx, pending, &message);
             return;
         }
         match pending {
@@ -1155,13 +1247,25 @@ impl Venue for Kraken {
                     return;
                 }
                 self.discovery.succeeded(cx, &true);
+                // A filled-in last equals its mark exactly; read before live fields replace either.
+                let printed: HashSet<String> = rows
+                    .iter()
+                    .filter(|row| row.last.to_bits() != row.mark.to_bits())
+                    .map(|row| row.symbol.clone())
+                    .collect();
                 self.live_tickers.finish(cx.store, &mut rows);
                 if !cx.store.loaded().tickers {
+                    self.traded_last.extend(printed);
                     cx.store.set_tickers(rows);
                 } else {
                     for row in rows {
                         if self.ticker_sources.get(&row.symbol).copied().unwrap_or(0) <= revision {
                             let symbol = row.symbol.clone();
+                            if printed.contains(&symbol) {
+                                self.traded_last.insert(symbol.clone());
+                            } else {
+                                self.traded_last.remove(&symbol);
+                            }
                             cx.store.update_ticker(&symbol, |t| *t = row);
                         }
                     }
@@ -1322,6 +1426,12 @@ impl Venue for Kraken {
         match pending {
             Pending::History(request) => self.history_stream_error(cx, *request, response),
             Pending::Account(request) => self.account_http(cx, request, response),
+            pending @ (Pending::Markets { .. }
+            | Pending::Tickers { .. }
+            | Pending::Candles { .. }) => {
+                let message = public_response_message(&pending, response, "missing_list");
+                self.on_request_failed(cx, pending, &message);
+            }
             pending => self.on_request_failed(
                 cx,
                 pending,
@@ -1331,6 +1441,29 @@ impl Venue for Kraken {
                 ),
             ),
         }
+    }
+
+    fn on_stream_malformed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        pending: Pending,
+        status: u16,
+        _headers: &str,
+        error: &str,
+    ) {
+        let message = if matches!(
+            pending,
+            Pending::Markets { .. } | Pending::Tickers { .. } | Pending::Candles { .. }
+        ) {
+            public_read_message(&pending, status, "malformed_json")
+        } else {
+            error.to_owned()
+        };
+        self.on_http_failed(
+            cx,
+            pending,
+            safe_cex_engine::VenueError::new(message).kind(safe_cex_engine::ErrorKind::Internal),
+        );
     }
 
     fn on_http_preparation_failed(
@@ -1397,6 +1530,22 @@ impl Venue for Kraken {
             }
         }
     }
+    /// Futures only: spot's own cancel answers never say an order was already gone.
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        let token = read.token;
+        let form = sign::form(&[("orderIds", read.id.clone())]);
+        let pending = Pending::GoneOrder { token, id: read.id };
+        if self
+            .signed_request(cx, Method::Post, trading::ORDER_STATUS, form, pending)
+            .is_err()
+        {
+            cx.gone_order_read(token, None);
+        }
+    }
     fn on_request_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
         match pending {
             Pending::Signing(pending, context) => {
@@ -1405,6 +1554,7 @@ impl Venue for Kraken {
             }
             Pending::Account(r) => self.account_failed(cx, r, error),
             Pending::Trade(r) => self.trading_failed(cx, r, error),
+            Pending::GoneOrder { token, .. } => cx.gone_order_read(token, None),
             Pending::History(r) => self.history_failed(cx, *r, error),
             Pending::PublicTrades(r, child) => {
                 if r.delivery(cx, &child) {

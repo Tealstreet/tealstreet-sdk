@@ -16,7 +16,7 @@ fn full_metadata_native_fields_unified_mobile_and_domains() {
     let table = exchange_metadata();
     let roster: Vec<String> =
         serde_json::from_str(include_str!("fixtures/exchange-metadata-roster.json")).unwrap();
-    assert_eq!(roster.len(), 48);
+    assert_eq!(roster.len(), 52);
     let mut native_names = table.keys().cloned().collect::<Vec<_>>();
     native_names.sort();
     assert_eq!(native_names, roster);
@@ -111,13 +111,22 @@ fn bingx_spot_metadata_and_symbol_conversion_stay_separate_and_disabled() {
     assert!(!metadata.enabled_in_dev);
     assert_eq!(metadata.enable_in_preview, Some(false));
     assert_eq!(
-        safe_cex_types::symbol_converter::to_binance("BTCUSDT", &spot),
+        safe_cex_symbols::to_binance("BTCUSDT", "bingxspot"),
         "BTCUSDT"
     );
     assert_eq!(
-        safe_cex_types::symbol_converter::from_binance("BTCUSDT", &spot),
+        safe_cex_symbols::from_binance("BTCUSDT", "bingxspot"),
         "BTCUSDT"
     );
+}
+
+/// `safe-cex-symbols` names venues by string; every name it knows is a real `ExchangeName`.
+#[test]
+fn symbol_venues_are_exchange_names() {
+    for venue in safe_cex_symbols::VENUES {
+        let exchange: ExchangeName = serde_json::from_value(venue.into()).unwrap();
+        assert_eq!(serde_json::to_value(&exchange).unwrap(), venue);
+    }
 }
 
 #[test]
@@ -151,6 +160,7 @@ fn bitget_tpsl_context_matches_live_source_and_keeps_static_metadata_conservativ
                 is_unified: options["isUnified"].as_bool().unwrap(),
                 bitget_account_mode: options["bitgetAccountMode"].as_str(),
                 tpsl_order_path: options["tpslOrderPath"].as_str(),
+                symbol: None,
             },
         )
         .unwrap();
@@ -170,6 +180,38 @@ fn bitget_tpsl_context_matches_live_source_and_keeps_static_metadata_conservativ
 }
 
 #[test]
+fn coinbase_offers_trigger_sources_on_its_usdc_perpetuals_only() {
+    use safe_cex_types::OrderStopTriggerType::{LastPrice, MarkPrice};
+    let of = |exchange, symbol| {
+        get_exchange_metadata_with_options(
+            exchange,
+            ExchangeMetadataOptions {
+                symbol,
+                ..ExchangeMetadataOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    for symbol in ["BTC_USDC-PERPETUAL", "BTC-PERP-INTX"] {
+        let metadata = of("coinbase", Some(symbol));
+        assert_eq!(
+            metadata.supported_tpsl_trigger_types,
+            [LastPrice, MarkPrice]
+        );
+        assert_eq!(metadata.default_sl_trigger_type, Some(LastPrice));
+        assert_eq!(metadata.default_tp_trigger_type, Some(LastPrice));
+    }
+    for (exchange, symbol) in [
+        ("coinbase", None),
+        ("coinbase", Some("BTC-USD")),
+        ("coinbase", Some("BIT-26DEC25-CDE")),
+        ("coinbasespot", Some("BTC-USD")),
+    ] {
+        assert!(of(exchange, symbol).supported_tpsl_trigger_types.is_empty());
+    }
+}
+
+#[test]
 fn bitget_context_does_not_change_other_venues_or_unknown_name_refusals() {
     for exchange in exchange_metadata().keys() {
         if matches!(exchange.as_str(), "bitget" | "bitgetusdc" | "bitgetinverse") {
@@ -182,6 +224,7 @@ fn bitget_context_does_not_change_other_venues_or_unknown_name_refusals() {
                     is_unified,
                     bitget_account_mode: Some("uta"),
                     tpsl_order_path: Some("position"),
+                    symbol: None,
                 },
             )
             .unwrap();

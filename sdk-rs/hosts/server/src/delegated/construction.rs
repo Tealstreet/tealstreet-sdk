@@ -1,7 +1,6 @@
 //! Trusted DELEGATED account construction; socket handover is a separate step.
 use crate::accounts::{engine_options, routing_plan};
 use crate::envelope::InitPayload;
-use safe_cex_engine::signing::Provider;
 use serde_json::json;
 use zeroize::Zeroizing;
 
@@ -37,10 +36,12 @@ impl DelegatedPair {
 
     pub(crate) fn validate(&self, init: &InitPayload) -> Result<(), String> {
         if !crate::delegated::enabled(&init.exchange_name) {
-            return Err("DELEGATED is not enabled for this venue".into());
+            return Err(crate::delegated::held(&init.exchange_name)
+                .unwrap_or("Server trading isn’t available for this exchange")
+                .into());
         }
         if init.public_only == Some(true) || init.account_name.starts_with("__pub_") {
-            return Err("DELEGATED requires a private account".into());
+            return Err("Server trading requires a trading account with API credentials".into());
         }
         if self.key.as_str() != init.key
             || self.key.is_empty()
@@ -57,87 +58,28 @@ impl DelegatedPair {
                     || init.subkey_address.as_deref() != Some(init.key.as_str())
             })
         {
-            return Err("Invalid DELEGATED account setup".into());
+            return Err("The server couldn’t set up this trading account".into());
         }
         Ok(())
     }
 }
 
-/// The account's shared protected provider erasure authority.
-/// Cloning this handle neither serializes nor copies the private material.
-#[derive(Clone)]
-pub struct ResidentCopy {
-    protection: Option<std::sync::Arc<safe_cex_engine::signing::ProtectedProvider>>,
-    #[cfg(test)]
-    test_provider: Option<Provider>,
-    identities: safe_cex_engine::signing::Identities,
-    state: Option<safe_cex_venues::TrustedSignerState>,
-}
+use std::sync::Arc;
+mod resident;
+pub use resident::ResidentCopy;
+
 impl ResidentCopy {
-    #[cfg(test)]
-    pub(crate) fn test_provider(provider: Provider) -> Self {
-        Self {
-            protection: None,
-            test_provider: Some(provider),
-            identities: Default::default(),
-            state: None,
-        }
-    }
-
-    pub(crate) fn identities(&self) -> &safe_cex_engine::signing::Identities {
-        &self.identities
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_provider_with_identities(
-        provider: Provider,
-        identities: safe_cex_engine::signing::Identities,
-    ) -> Self {
-        Self {
-            identities,
-            ..Self::test_provider(provider)
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_protected_provider(
-        protection: safe_cex_engine::signing::ProtectedProvider,
-        identities: safe_cex_engine::signing::Identities,
-    ) -> Self {
-        Self {
-            protection: Some(std::sync::Arc::new(protection)),
-            test_provider: None,
-            identities,
-            state: None,
-        }
-    }
-
-    /// Trusted host ingress, as with a remote account's provider.
-    pub fn provider(&self) -> Provider {
-        #[cfg(test)]
-        if let Some(provider) = &self.test_provider {
-            return provider.clone();
-        }
-        self.protection
-            .as_ref()
-            .expect("canonical protected setup")
-            .provider()
-    }
-
-    /// Retention/disposal authority; all previously issued engine handles refuse.
-    pub fn erase(&self) {
-        if let Some(protection) = &self.protection {
-            protection.erase();
-        }
-    }
-
     pub(crate) fn configure(&self, config: &mut safe_cex_native::ServerConfig) {
         config.trusted_signer_state = self.state.clone();
+        config.trusted_signer_identities = self.trusted_identities.clone();
     }
 
-    pub(crate) fn reconfigure(&self, init: &InitPayload) -> Result<PreparedDelegated, String> {
+    pub(crate) fn reconfigure(
+        self: &Arc<Self>,
+        init: &InitPayload,
+    ) -> Result<PreparedDelegated, String> {
         if !super::enabled(&init.exchange_name) || init.public_only == Some(true) {
-            return Err("DELEGATED settings are not enabled for this account".into());
+            return Err("Server-managed settings aren’t enabled for this account".into());
         }
         let mut options = engine_options(init, false);
         let fields = options.as_object_mut().expect("engine options object");
@@ -159,7 +101,7 @@ impl ResidentCopy {
 pub struct PreparedDelegated {
     pub plan: safe_cex_native::RoutingPlan,
     pub options: String,
-    pub resident: ResidentCopy,
+    pub resident: Arc<ResidentCopy>,
 }
 
 /// Called only after the host has admitted and verified the handover.
@@ -176,7 +118,7 @@ pub fn prepare_delegated(
         drop(Zeroizing::new(key));
     }
     let mut native: safe_cex_venues::EngineOptions = serde_json::from_value(options.clone())
-        .map_err(|_| "Invalid DELEGATED account setup".to_owned())?;
+        .map_err(|_| "The server couldn’t set up this trading account".to_owned())?;
     native.key = Some(match pair.signing_key.as_mut() {
         Some(material) => std::mem::take(&mut **material),
         None => std::mem::take(&mut pair.key),
@@ -192,17 +134,18 @@ pub fn prepare_delegated(
         .map(|value| std::mem::take(&mut **value));
     let (protection, identities) =
         safe_cex_venues::prepare_protected_local_signer_for(&init.exchange_name, &mut native)
-            .map_err(|_| "Invalid DELEGATED account setup".to_owned())?;
+            .map_err(|_| "The server couldn’t set up this trading account".to_owned())?;
     if !protection.memory_locked() {
         crate::delegated_memory::warn_locking_unavailable();
     }
-    if identities
+    let Some(key) = identities
         .primary
         .as_ref()
-        .is_none_or(|identity| identity.signing_ref().is_err())
-    {
-        return Err("Invalid DELEGATED account setup".into());
-    }
+        .and_then(|identity| identity.signing_ref().ok())
+        .cloned()
+    else {
+        return Err("The server couldn’t set up this trading account".into());
+    };
     let state = safe_cex_venues::TrustedSignerState::capture(&init.exchange_name, &native);
     let fields = options.as_object_mut().expect("engine options object");
     fields.remove("passphrase");
@@ -211,16 +154,18 @@ pub fn prepare_delegated(
     fields.insert("publicDataOnly".into(), false.into());
     fields.insert("remoteSigning".into(), false.into());
     fields.insert("payloadSigner".into(), false.into());
+    let mut resident = ResidentCopy::new(protection, identities.clone(), Some(state));
+    crate::accounts::identity::check_sealed_signer(init, &resident.provider(), &key)
+        .map_err(|_| "The server couldn’t set up this trading account".to_owned())?;
+    resident.trusted_identities = Some(safe_cex_native::TrustedSignerIdentities::capture(
+        &init.exchange_name,
+        resident.provider(),
+        identities,
+    ));
     Ok(PreparedDelegated {
         plan,
         options: options.to_string(),
-        resident: ResidentCopy {
-            protection: Some(std::sync::Arc::new(protection)),
-            #[cfg(test)]
-            test_provider: None,
-            identities,
-            state: Some(state),
-        },
+        resident: Arc::new(resident),
     })
 }
 
@@ -244,10 +189,12 @@ fn write_public_options(
     }
 }
 
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn venue_declaration_controls_existing_private_construction() {
         for opted_in in [false, true] {

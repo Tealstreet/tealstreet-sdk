@@ -7,7 +7,7 @@ use safe_cex_venue_bitget::{BitgetFutures, Options as NativeOptions, Product};
 type Options = FixtureOptions;
 
 // Bitget Classic contracts/tickers examples, reduced to the fields we consume.
-pub const CONTRACTS: &str = r#"{"code":"00000","data":[{"symbol":"BTCUSDT","baseCoin":"BTC","quoteCoin":"USDT","symbolStatus":"normal","minTradeUSDT":"5","pricePlace":"1","priceEndStep":"1","sizeMultiplier":"0.001","minTradeNum":"0.001","maxOrderQty":"120","maxLever":"125"}]}"#;
+pub const CONTRACTS: &str = r#"{"code":"00000","data":[{"symbol":"BTCUSDT","baseCoin":"BTC","quoteCoin":"USDT","symbolStatus":"normal","minTradeUSDT":"0.15","pricePlace":"1","priceEndStep":"1","sizeMultiplier":"0.001","minTradeNum":"0.001","maxOrderQty":"120","maxLever":"125"}]}"#;
 pub const TICKERS: &str = r#"{"code":"00000","data":[{"symbol":"BTCUSDT","bidPr":"99.9","askPr":"100.1","lastPr":"100","indexPrice":"99","changeUtc24h":"0.01","baseVolume":"1000","quoteVolume":"100000","fundingRate":"0.0001"}]}"#;
 
 pub struct Harness {
@@ -81,7 +81,10 @@ impl Harness {
         h
     }
     pub fn load_public(&mut self) {
-        self.respond("/contracts", 200, CONTRACTS);
+        self.load_public_with(CONTRACTS);
+    }
+    pub fn load_public_with(&mut self, contracts: &str) {
+        self.respond("/contracts", 200, contracts);
         self.respond("/tickers", 200, TICKERS);
         for (socket, _) in self.sockets.clone() {
             self.event(Event::WsOpened { socket });
@@ -98,6 +101,9 @@ impl Harness {
             match action {
                 Action::ManagedHttp(_) => {
                     panic!("managed HTTP requires the prepared test-driver handshake")
+                }
+                Action::BoundedHttp { .. } => {
+                    panic!("Bitget does not emit independent cleanup HTTP")
                 }
                 Action::RetireAddressSetup { .. } => {
                     panic!("unexpected address setup retirement")
@@ -122,7 +128,13 @@ impl Harness {
                 Action::WsClose { socket } => self.closed.push(socket),
                 Action::SetTimer { timer, at_ms } => self.timers.push((timer, at_ms)),
                 Action::ClearTimer { timer } => self.timers.retain(|(t, _)| *t != timer),
-                Action::Notice(Notice::AccountAuth { .. }) => {}
+                Action::Notice(
+                    Notice::AccountAuth { .. }
+                    | Notice::BackgroundRead { .. }
+                    | Notice::OrderTriggered { .. }
+                    | Notice::OrderNativeId { .. }
+                    | Notice::PlacementNativeId { .. },
+                ) => {}
                 Action::Notice(Notice::CommandProgress { command, receipts }) => {
                     self.progress.push((command, receipts))
                 }
@@ -185,6 +197,20 @@ impl Harness {
             },
         });
     }
+    /// Answers the Classic status read of a regular order a cancel found gone (TEAL-1262).
+    #[allow(dead_code)]
+    pub fn answer_gone(&mut self, id: &str, state: &str, filled: &str) {
+        let read = self.take("/api/v2/mix/order/detail?");
+        assert!(
+            read.url.contains("symbol=BTCUSDT") && read.url.ends_with(&format!("orderId={id}")),
+            "{}",
+            read.url
+        );
+        let row = format!(
+            r#"{{"code":"00000","data":{{"orderId":"{id}","symbol":"BTCUSDT","size":"1","baseVolume":"{filled}","state":"{state}"}}}}"#
+        );
+        self.reply(read.id, 200, &row);
+    }
     pub fn respond(&mut self, path: &str, status: u16, body: &str) {
         let r = self.take(path);
         self.reply(r.id, status, body);
@@ -208,17 +234,23 @@ pub const OPEN_ORDER: &str = r#"{"code":"00000","data":{"entrustedList":[{"order
 
 impl Harness {
     pub fn private_started() -> Self {
+        Self::private_started_with(CONTRACTS)
+    }
+    pub fn private_started_with(contracts: &str) -> Self {
         let mut h = Self::started(Options {
             key: Some("key".into()),
             secret: Some("secret".into()),
             passphrase: Some("pass".into()),
             ..Options::default()
         });
-        h.load_public();
+        h.load_public_with(contracts);
         h
     }
     pub fn classic() -> Self {
-        let mut h = Self::private_started();
+        Self::classic_with(CONTRACTS)
+    }
+    pub fn classic_with(contracts: &str) -> Self {
+        let mut h = Self::private_started_with(contracts);
         h.respond(
             "/account/settings",
             200,
@@ -229,6 +261,10 @@ impl Harness {
         h.orders(OPEN_ORDER);
         h.login();
         h
+    }
+    /// OPEN_ORDER "1" with one of its two lots filled, as the store would hold it.
+    pub fn partly_fill(&mut self) {
+        self.private_message(r#"{"arg":{"channel":"orders"},"action":"snapshot","data":[{"orderId":"1","symbol":"BTCUSDT","size":"2","baseVolume":"1","price":"90","side":"buy","orderType":"limit","status":"partially_filled","clientOid":"caller"}]}"#);
     }
     pub fn orders(&mut self, normal: &str) {
         self.respond("/orders-pending", 200, normal);

@@ -1,6 +1,6 @@
 //! Contract V3 official Account_API and private channel payloads; numeric IDs
 //! deliberately exceed JavaScript's exact integer range.
-use safe_cex_engine::model::{OrderStatus, OrderType};
+use safe_cex_engine::model::{OrderStatus, OrderType, PositionMode};
 use safe_cex_engine::{
     Action, Engine, Event, HttpRequest, Level, Notice, RequestId, Response, SocketId, TimerId,
 };
@@ -273,6 +273,36 @@ fn websocket_terminal_orders_and_positions_reject_stale_reads_and_events() {
     );
     assert!(e.store().positions().is_empty());
 }
+/// The TypeScript reference reads the same file, because no tape covers WEEX fills.
+#[test]
+fn a_fill_priced_from_its_value_has_no_binary_noise() {
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/fill-prices.json")).unwrap();
+    for case in cases {
+        let (mut e, actions) = started(true);
+        let socket = private_socket(&actions);
+        e.handle(NOW, Event::WsOpened { socket });
+        let text = format!(
+            r#"{{"e":"fill","d":[{{"id":"1","orderId":"42","symbol":"BTCUSDT","orderSide":"BUY","fillSize":{},"fillValue":{}}}]}}"#,
+            case["fillSize"], case["fillValue"]
+        );
+        e.handle(
+            NOW,
+            Event::WsMessage {
+                socket,
+                text: &text,
+            },
+        );
+        let frame = e.take_market_frame(NOW).unwrap();
+        let (_, fills) = safe_cex_engine::wire::sections(frame)
+            .find(|(kind, _)| *kind == safe_cex_engine::wire::section::FILLS)
+            .unwrap();
+        // One row: its price follows the count, one 12-byte id row, and the padding.
+        let price = f64::from_le_bytes(fills[16..24].try_into().unwrap());
+        assert_eq!(Some(price), case["price"].as_f64(), "{case}");
+    }
+}
+
 #[test]
 fn fills_are_per_execution_and_duplicates_are_suppressed() {
     let (mut e, actions) = started(true);
@@ -506,6 +536,30 @@ fn truncated_balance_and_missing_position_quantity_preserve_last_good_state() {
         r#"[{"symbol":"BTCUSDT","side":"LONG"}]"#,
     );
     assert_eq!(e.store().positions(), positions);
+}
+
+// WEEX documents `actualPrice` as the execution price once triggered: a market stop has no limit price.
+#[test]
+fn only_a_limit_stop_has_a_conditional_order_price() {
+    for (price, actual, limit) in [
+        ("0", "0", 0.0),
+        ("0", "68850", 0.0),
+        ("68800", "0", 68800.0),
+    ] {
+        for extra in [r#""reduceOnly":true,"planType":"STOP_LOSS","#, ""] {
+            let row = format!(
+                r#"[{{"algoId":812345678901234500,"symbol":"BTCUSDT","side":"SELL","orderType":"STOP_MARKET",{extra}"algoStatus":"UNTRIGGERED","quantity":"0.01","triggerPrice":"68900","price":"{price}","actualPrice":"{actual}","updateTime":1773295700000}}]"#
+            );
+            let (mut e, actions) = started(false);
+            complete(&mut e, &actions, "[]", &row);
+            let order = e.store().order("812345678901234500").unwrap();
+            assert_eq!(
+                order.extra.as_ref().unwrap().conditional_order_price,
+                Some(limit),
+                "{row}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1200,6 +1254,16 @@ fn live_fill_financials_preserve_optional_zero_and_absolute_fee_without_changing
     assert!(value(184).is_nan());
     assert_eq!([value(192), value(200)], [2., 0.]);
     assert!(value(208).is_nan());
+    // AGT-83: equal executions of one order carry their own fill ids.
+    let identities: Vec<_> = safe_cex_engine::wire::fills(frame)
+        .unwrap()
+        .into_iter()
+        .map(|fill| (fill.id, fill.order_id))
+        .collect();
+    assert_eq!(
+        identities,
+        ["f1", "f2", "f3", "f4"].map(|id| (Some(id.to_owned()), "42".to_owned()))
+    );
     assert!(e.take_market_frame(NOW).is_none());
 }
 fn logs(actions: &[Action], level: Level) -> Vec<String> {
@@ -1268,6 +1332,29 @@ fn algo_row_with_only_plan_type_is_imported() {
     assert_eq!(order.kind, OrderType::StopLoss);
     assert_eq!(order.price, 68000.0);
 }
+/// A row names itself a position TP/SL by plan, category or flag. Without the closing mark a
+/// long's own stop would count as a short entry (TEAL-1145).
+#[test]
+fn a_position_stop_without_a_reduce_only_mark_is_listed_as_closing() {
+    let row = |named: &str| {
+        format!(
+            r#"[{{"algoId":812345678901234501,"symbol":"BTCUSDT","side":"SELL","positionSide":"LONG","orderType":"STOP_MARKET",{named}"algoStatus":"UNTRIGGERED","quantity":"0.01","triggerPrice":"68000","updateTime":1773295700000}}]"#
+        )
+    };
+    for (named, closes) in [
+        (r#""planType":"STOP_LOSS","#, true),
+        (r#""algoType":"TPSL","#, true),
+        (r#""positionTpsl":true,"#, true),
+        (r#""algoType":"CONDITIONAL","reduceOnly":true,"#, true),
+        // An opening stop stays an entry.
+        (r#""algoType":"CONDITIONAL","reduceOnly":false,"#, false),
+    ] {
+        let (mut e, actions) = started(false);
+        complete(&mut e, &actions, "[]", &row(named));
+        let order = e.store().order("812345678901234501").unwrap();
+        assert_eq!(order.reduce_only, closes, "{named}");
+    }
+}
 #[test]
 fn malformed_position_row_keeps_the_known_position() {
     let (mut e, actions) = started(false);
@@ -1301,6 +1388,29 @@ fn complete_except_positions(e: &mut Engine<WeexFutures>, actions: &[Action]) {
     );
     response(e, request(actions, "/openOrders"), 200, NORMAL);
     response(e, request(actions, "/openAlgoOrders"), 200, ALGO);
+}
+#[test]
+fn position_mode_is_unknown_until_a_setting_or_the_row_names_it() {
+    let read = |account: (u16, &str), positions: &str| {
+        let (mut e, actions) = started(false);
+        for (path, status, body) in [
+            ("accountConfig", account.0, account.1),
+            ("symbolConfig", 503, "unavailable"),
+            ("/balance", 200, "[]"),
+            ("allPosition", 200, positions),
+            ("/openOrders", 200, "[]"),
+            ("/openAlgoOrders", 200, "[]"),
+        ] {
+            response(&mut e, request(&actions, path), status, body);
+        }
+        e.store().positions()[0].position_mode
+    };
+    let unnamed = POSITIONS.replace("\"separatedMode\":\"COMBINED\",", "");
+    let one_way = (200, r#"{"dualSidePosition":false,"canTrade":true}"#);
+    let failed = (503, "unavailable");
+    assert_eq!(read(failed, &unnamed), None);
+    assert_eq!(read(one_way, &unnamed), Some(PositionMode::Oneway));
+    assert_eq!(read(failed, POSITIONS), Some(PositionMode::Oneway));
 }
 #[test]
 fn failed_settings_read_backs_off_only_settings() {
@@ -1687,4 +1797,200 @@ fn a_skipped_order_with_an_id_is_an_error_only_when_no_stored_copy_is_kept() {
     complete(&mut e, &actions, &normal, ALGO);
     let (drained, _) = drain_then_next_cycle(&mut e);
     assert!(logs(&drained, Level::Error).is_empty());
+}
+
+#[test]
+fn missing_position_data_revokes_completeness_and_fences_an_older_census() {
+    let (mut e, actions) = started(true);
+    let socket = private_socket(&actions);
+    e.handle(NOW, Event::WsOpened { socket });
+    complete(&mut e, &actions, NORMAL, ALGO);
+    assert!(e.store().positions_complete());
+    let pending = next_cycle(&mut e);
+    e.handle(
+        NOW,
+        Event::WsMessage {
+            socket,
+            text: r#"{"e":"positions"}"#,
+        },
+    );
+    assert!(!e.store().positions_complete());
+    complete(&mut e, &pending, NORMAL, ALGO);
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
+fn fresh_rest_omission_cannot_prove_absent_protection() {
+    for websocket_evidence in [false, true] {
+        let (mut e, actions) = started(true);
+        let socket = private_socket(&actions);
+        e.handle(NOW, Event::WsOpened { socket });
+        e.prepared_actions(NOW).for_each(drop);
+        complete(&mut e, &actions, "[]", "[]");
+        if websocket_evidence {
+            e.handle(NOW, Event::WsMessage { socket, text: r#"{"e":"orders","d":[{"id":"702345678901234600","symbol":"BTCUSDT","orderSide":"BUY","type":"LIMIT","status":"NEW","size":"0.02","price":"69500","cumFillSize":"0","setOpenTp":true,"setOpenSl":true,"updatedTime":"1773295700000"}]}"# });
+        }
+        let fresh = next_cycle(&mut e);
+        complete(&mut e, &fresh, NORMAL, "[]");
+        e.handle(
+            NOW + 2001.0,
+            Event::Command(safe_cex_engine::Command::AmendOrder {
+                command: 44,
+                id: "702345678901234600".into(),
+                price: Some(69000.0),
+                amount: None,
+            }),
+        );
+        let actions: Vec<_> = e.prepared_actions(NOW + 2001.0).collect();
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.method != safe_cex_engine::Method::Get))
+        );
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+            if error.outcome == Some(safe_cex_engine::Outcome::NotSent) && error.message.contains("TP/SL"))));
+        assert_eq!(
+            e.store().order("702345678901234600").unwrap().status,
+            OrderStatus::Open
+        );
+    }
+}
+
+/// 120 resting BTCUSDT orders fill a page of 100 and part of a second. WEEX states no order,
+/// total or cursor for its pages, so the source advertises no read covers (TEAL-1006): the ask
+/// is refused, every row stays, and cancel-all still leaves after a lost cancel-and-replace.
+#[test]
+fn an_account_with_120_orders_keeps_them_all_and_can_still_cancel_all() {
+    let row = &NORMAL[1..NORMAL.len() - 1];
+    let page_of = |ids: std::ops::Range<u32>| {
+        let rows: Vec<_> = ids
+            .map(|i| row.replace("702345678901234600", &format!("702345678901{i:06}")))
+            .collect();
+        format!("[{}]", rows.join(","))
+    };
+    let (mut source, actions) = started(false);
+    response(&mut source, request(&actions, "/openAlgoOrders"), 200, "[]");
+    response(
+        &mut source,
+        request(&actions, "/openOrders"),
+        200,
+        &page_of(0..100),
+    );
+    let next: Vec<_> = source.prepared_actions(NOW).collect();
+    response(
+        &mut source,
+        request(&next, "/openOrders"),
+        200,
+        &page_of(100..120),
+    );
+    assert_eq!(source.store().orders().len(), 120);
+    source.handle(
+        NOW,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 900,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec!["BTCUSDT".into()]),
+                token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+            },
+        }),
+    );
+    assert!(source.prepared_actions(NOW).any(|a| matches!(a,
+        Action::Notice(Notice::CommandFailed { command: 900, error })
+            if error.kind == Some(safe_cex_engine::ErrorKind::Unsupported))));
+    assert_eq!(source.store().orders().len(), 120);
+
+    let mut page = support::setup::engine(Options {
+        key: Some("key".into()),
+        secret: Some("secret".into()),
+        passphrase: Some("passphrase".into()),
+        ..Options::default()
+    });
+    page.set_frame_fed().unwrap();
+    page.set_source_clock_offset(Some(0.0));
+    page.start(NOW);
+    page.store_mut()
+        .set_markets(source.store().markets().to_vec());
+    let frame = source.snapshot_frame(NOW).to_vec();
+    page.apply_frame(NOW, &frame, true).unwrap();
+    page.prepared_actions(NOW).for_each(drop);
+    /// Sends the first write of `command`, or the text it was refused with.
+    fn drive(
+        page: &mut Engine<WeexFutures>,
+        now: f64,
+        command: safe_cex_engine::Command,
+    ) -> Result<safe_cex_engine::RequestId, String> {
+        page.handle(now, Event::Command(command));
+        let actions: Vec<_> = page.prepared_actions(now).collect();
+        for action in actions {
+            match action {
+                Action::Http(r) if r.method != safe_cex_engine::Method::Get => return Ok(r.id),
+                Action::Http(r) => panic!("unexpected read {}", r.url),
+                Action::Notice(Notice::CommandFailed { error, .. }) => return Err(error.message),
+                _ => {}
+            }
+        }
+        panic!("neither sent nor refused")
+    }
+    let cancel_all = |command| safe_cex_engine::Command::CancelSymbolOrders {
+        command,
+        symbol: "BTCUSDT".into(),
+    };
+    let resting = page.store().orders()[0].id.clone();
+    let amend = safe_cex_engine::Command::AmendOrder {
+        command: 1,
+        id: resting.clone(),
+        price: Some(69000.0),
+        amount: None,
+    };
+    let cancel = drive(&mut page, NOW, amend).expect("the replace cancels first");
+    page.handle(
+        NOW,
+        Event::HttpResponse {
+            request: cancel,
+            response: safe_cex_engine::Response {
+                status: 200,
+                headers: "",
+                body: &format!(r#"[{{"orderId":"{resting}","success":true}}]"#),
+            },
+        },
+    );
+    let lost = page
+        .prepared_actions(NOW)
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Http(r) if r.method == safe_cex_engine::Method::Post => Some(r.id),
+            _ => None,
+        })
+        .expect("then places");
+    page.handle(
+        NOW,
+        Event::HttpFailed {
+            request: lost,
+            error: "response lost",
+        },
+    );
+    page.prepared_actions(NOW).for_each(drop);
+    drive(&mut page, NOW + 100.0, cancel_all(2)).expect("cancel-all still leaves");
+    let frame = source.snapshot_frame(NOW + 60_000.0).to_vec();
+    page.apply_frame(NOW + 60_000.0, &frame, false).unwrap();
+    assert_eq!(page.store().orders().len(), 120);
+}
+
+/// TEAL-1258: the list says which symbol it misses, and that nothing else is missing.
+#[test]
+fn an_unreadable_position_row_is_named_only_on_an_unlisted_market() {
+    let row = POSITIONS.trim_matches(['[', ']']);
+    let broken = row.replace(r#""size":"0.02""#, r#""size":{}"#);
+    let gone = broken.replace("BTCUSDT", "GONEUSDT");
+    for (rows, missing) in [
+        (format!("[{row},{gone}]"), "GONEUSDT"),
+        (format!("[{gone},{broken}]"), ""),
+        (format!(r#"[{gone},{{"side":"LONG","size":"7"}}]"#), ""),
+    ] {
+        let (mut e, actions) = started(false);
+        response(&mut e, request(&actions, "allPosition"), 200, &rows);
+        complete_except_positions(&mut e, &actions);
+        assert!(e.store().loaded().positions && !e.store().positions_complete());
+        assert_eq!(e.store().positions_complete_except().join(","), missing);
+    }
 }

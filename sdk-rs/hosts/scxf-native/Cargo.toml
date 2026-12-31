@@ -1,0 +1,15 @@
+[package]
+name = "safe-cex-scxf-native"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Decodes SCXF native UI sections to JSON text, with a C ABI for app bindings"
+
+[lib]
+# The mobile binding links the static library; the cdylib serves wasm benchmarks.
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+# No dependencies: tealstreet-mobile's yarn sync carries this crate on its own.
+
+[lints]
+workspace = true

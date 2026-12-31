@@ -30,7 +30,7 @@ export type RemoteSigningPolicy = Readonly<{
   signatureEncoding?: 'hex' | 'base64' | 'hex-base64';
   passphraseHeader?: string;
   wire?: Readonly<{
-    exchangeName: ExchangeName; extraData?: 'bybitExpiry' | 'binanceSpot' | 'secondsTimestamp'; requestId?: string;
+    exchangeName: ExchangeName; extraData?: 'bybitExpiry' | 'binanceSpot' | 'secondsTimestamp';
     /** Signed literal after a seconds login stamp; required by `secondsTimestamp`. */
     secondsSuffix?: Readonly<{ method: string; path: string }>;
   }>;
@@ -74,6 +74,7 @@ export const deriveBridgeConstruction = (name: ExchangeName, options: ExchangeOp
     isolatedBookSubscriptions: policy?.isolatedBookSubscriptions === true,
     dispatchSigning:policy?.dispatchSigning===true,
     // Omitted when undeclared, matching the native record byte for byte.
+    ...(policy?.publicKey === true ? { publicKey: true } : {}),
     ...(policy?.readCredentials === undefined ? {} : { readCredentials: policy.readCredentials }),
     ...(policy?.helpers === undefined ? {} : { helpers: { ...policy.helpers } }),
   };

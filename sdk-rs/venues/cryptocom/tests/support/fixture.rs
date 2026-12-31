@@ -56,6 +56,13 @@ pub fn venue(options: Options) -> Cryptocom {
     Cryptocom::new(setup(options).0)
 }
 pub fn engine(options: Options) -> Engine<Cryptocom> {
+    engine_wrapping(options, |signer| signer)
+}
+/// `engine` with its signer passed through `wrap`, such as a refusing test signer.
+pub fn engine_wrapping(
+    options: Options,
+    wrap: impl FnOnce(safe_cex_engine::signing::Provider) -> safe_cex_engine::signing::Provider,
+) -> Engine<Cryptocom> {
     let (options, signer) = setup(options);
     let ids = safe_cex_engine::signing::Identities {
         primary: options.credentials.clone(),
@@ -63,10 +70,10 @@ pub fn engine(options: Options) -> Engine<Cryptocom> {
     };
     let mut engine = safe_cex_engine::test_support::seeded_engine(Cryptocom::new(options));
     engine
-        .set_signer(Some(Arc::new(super::hosted_parity::Parity {
+        .set_signer(Some(wrap(Arc::new(super::hosted_parity::Parity {
             local: signer,
             ids,
-        })))
+        }))))
         .unwrap();
     engine
 }

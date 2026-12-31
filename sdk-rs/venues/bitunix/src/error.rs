@@ -1,5 +1,5 @@
 //! Classification for Bitunix command writes. Native codes must not default to success.
-use safe_cex_engine::{ErrorKind, Outcome, Response, VenueError};
+use safe_cex_engine::{ErrorCause, ErrorKind, Outcome, Response, VenueError};
 use serde::{Deserialize, Deserializer, de};
 use std::borrow::Cow;
 
@@ -39,7 +39,9 @@ pub(crate) fn not_sent(message: impl Into<String>, kind: ErrorKind) -> VenueErro
 pub(crate) fn transport(message: &str, write: bool) -> VenueError {
     let error = VenueError::new(message).kind(ErrorKind::Network);
     if write {
-        error.outcome(Outcome::Unknown)
+        error
+            .outcome(Outcome::Unknown)
+            .cause_code(ErrorCause::WriteInterrupted)
     } else {
         error
     }
@@ -47,7 +49,9 @@ pub(crate) fn transport(message: &str, write: bool) -> VenueError {
 pub(crate) fn malformed(message: impl Into<String>, write: bool) -> VenueError {
     let error = VenueError::new(message).kind(ErrorKind::Internal);
     if write {
-        error.outcome(Outcome::Unknown)
+        error
+            .outcome(Outcome::Unknown)
+            .cause_code(ErrorCause::WriteDecodeUnproven)
     } else {
         error
     }
@@ -97,7 +101,7 @@ pub(crate) fn native(code: Option<Code>, message: String, write: bool) -> VenueE
     }
     error
 }
-pub(crate) const NO_DATA: &str = "Bitunix response has no data";
+const NO_DATA: &str = "Bitunix response has no data";
 
 pub(crate) fn unproven_evidence(
     response: Response<'_>,
@@ -121,11 +125,23 @@ pub(crate) fn unproven_evidence(
     }
 }
 
+pub(crate) fn empty_success(response: &Response<'_>) -> bool {
+    (200..300).contains(&response.status)
+        && response.body.trim_start().starts_with('{')
+        && serde_json::from_str::<Envelope<'_>>(response.body)
+            .is_ok_and(|envelope| envelope.code.0 == 0 && envelope.data.is_none())
+}
+
 pub(crate) fn response_data<'a>(
     response: &Response<'a>,
     write: bool,
 ) -> Result<&'a str, VenueError> {
-    let parsed = serde_json::from_str::<Envelope<'a>>(response.body);
+    let parsed = response
+        .body
+        .trim_start()
+        .starts_with('{')
+        .then(|| serde_json::from_str::<Envelope<'a>>(response.body).ok())
+        .flatten();
     if !(200..300).contains(&response.status) {
         // Preserve the old native-message/HTTP-message selection, but HTTP owns classification.
         let message = crate::wire::data(response.body)
@@ -141,7 +157,7 @@ pub(crate) fn response_data<'a>(
             _ => ErrorKind::Internal,
         };
         let mut error = VenueError::new(message).kind(kind);
-        if let Ok(envelope) = parsed
+        if let Some(envelope) = parsed
             && envelope.code.0 != 0
         {
             error = error
@@ -157,6 +173,9 @@ pub(crate) fn response_data<'a>(
                 },
             );
         }
+        if error.outcome == Some(Outcome::Unknown) {
+            error.cause_code = ErrorCause::unproven_write_http(response.status);
+        }
         if response.status == 429
             && let Some(ms) = response
                 .header("retry-after")
@@ -168,7 +187,7 @@ pub(crate) fn response_data<'a>(
         }
         return Err(error);
     }
-    let envelope = parsed.map_err(|_| {
+    let envelope = parsed.ok_or_else(|| {
         malformed(
             crate::wire::data(response.body)
                 .err()
@@ -206,6 +225,7 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(error.outcome, Some(Outcome::Unknown));
+            assert_eq!(error.cause_code, Some(ErrorCause::WriteDecodeUnproven));
         }
         for status in [408, 500, 503] {
             let error = response_data(
@@ -218,6 +238,7 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(error.outcome, Some(Outcome::Unknown));
+            assert_eq!(error.cause_code, ErrorCause::unproven_write_http(status));
             assert_ne!(error.kind, Some(ErrorKind::AuthInvalid));
             assert_eq!(error.venue_code.as_deref(), Some("10007"));
             assert_eq!(error.message, "Sign signature error");

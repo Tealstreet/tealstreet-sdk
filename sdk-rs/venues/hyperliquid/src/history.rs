@@ -1,6 +1,8 @@
 //! Rare reads return JSON; no history rows enter the live store.
 use crate::{Hyperliquid, Pending, account::side, wire::*};
-use safe_cex_engine::history::{Completion, HistoryRows, ReadCompletion, ReadCursorHistory};
+use safe_cex_engine::history::{
+    Completion, HistoryRows, IncompleteReason, ReadCompletion, ReadCursorHistory,
+};
 use safe_cex_engine::model::{OrderSide, OrderStatus, OrderType};
 use safe_cex_engine::paging::{CursorPage, CursorStep, CursorWalk, Stall};
 use safe_cex_engine::request_context::{
@@ -38,6 +40,10 @@ pub struct Request {
     newest: f64,
     added: usize,
     raw_count: u32,
+    /// Oldest status time among this page's order rows; `historicalOrders`
+    /// returns only the most recent 2000, so this is how far back the page reaches.
+    /// NaN once any row has no usable time: how far the page reaches is then unknown.
+    oldest_status: f64,
     seen: HashSet<String>,
     valid: bool,
 }
@@ -52,6 +58,20 @@ impl Request {
     }
     pub(crate) fn streamed(&self) -> bool {
         self.kind != Kind::Lookup
+    }
+    /// Fills asked for by order id over a stated window: an algo's cancelled orders, whose fills
+    /// decide what it may place next. No panel asks this way (they read from 0, or by symbol).
+    pub(crate) fn settles_orders(&self) -> bool {
+        self.kind == Kind::Fills
+            && self.from > 0.0
+            && matches!(
+                &self.query,
+                Query::Fills {
+                    order_id: Some(_),
+                    from_ms: Some(_),
+                    ..
+                }
+            )
     }
 }
 #[derive(Serialize)]
@@ -157,6 +177,34 @@ struct PublicTrade<'a> {
     tid: u64,
 }
 impl Hyperliquid {
+    /// `triggered` is a stop that has fired, whose close has neither filled nor been refused yet.
+    fn found(&self, order: &safe_cex_engine::model::Order, triggered: bool) -> String {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Found<'a> {
+            found: bool,
+            order: &'a safe_cex_engine::model::Order,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            triggered: bool,
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            attached: &'a [crate::account::AttachedOrder],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            attached_stop_client_id: Option<&'a str>,
+        }
+        let attached = self.attached_orders(&order.id);
+        let entry = order.client_order_id.as_deref();
+        serde_json::to_string(&Found {
+            found: true,
+            order,
+            triggered,
+            attached,
+            // Only until the list names it.
+            attached_stop_client_id: entry
+                .filter(|_| attached.is_empty())
+                .and_then(|entry| self.attached_stop_client_id(entry)),
+        })
+        .unwrap()
+    }
     pub(crate) fn start_query(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -188,16 +236,8 @@ impl Hyperliquid {
                     return;
                 };
                 let result = if let Some(index) = cached {
-                    #[derive(Serialize)]
-                    struct Found<'a> {
-                        found: bool,
-                        order: &'a safe_cex_engine::model::Order,
-                    }
-                    serde_json::to_string(&Found {
-                        found: true,
-                        order: &cx.store.orders()[index],
-                    })
-                    .unwrap()
+                    let order = &cx.store.orders()[index];
+                    self.found(order, false)
                 } else {
                     "{\"found\":false,\"definitive\":false}".into()
                 };
@@ -223,7 +263,7 @@ impl Hyperliquid {
                 }
                 Query::Fills { .. } | Query::OrderHistory { .. } | Query::Income { .. } => {
                     completion.incomplete(
-                        safe_cex_engine::history::IncompleteReason::NoNativeRead,
+                        IncompleteReason::NoNativeRead,
                         "history is INCOMPLETE: Hyperliquid spot adapter has no native history read",
                     );
                     HistoryRows::<()>::new(completion, |rows| {
@@ -307,6 +347,7 @@ impl Hyperliquid {
             newest: from,
             added: 0,
             raw_count: 0,
+            oldest_status: f64::INFINITY,
             seen: HashSet::new(),
             valid: true,
         };
@@ -405,7 +446,7 @@ impl Hyperliquid {
                     if let Query::Fills {
                         order_id: Some(id), ..
                     } = &read.query
-                        && *id != fill.oid.to_string()
+                        && !names_order(id, fill.oid)
                     {
                         return;
                     }
@@ -508,6 +549,17 @@ impl Hyperliquid {
                     return;
                 };
                 let wire = &row.order;
+                // A status time is never earlier than creation, so creation stands in for a
+                // missing one; with neither, the page's reach is unknown, never "covered".
+                let reached = [row.status_timestamp, wire.timestamp]
+                    .into_iter()
+                    .find(|t| t.is_finite() && *t > 0.0)
+                    .unwrap_or(f64::NAN);
+                read.oldest_status = if reached.is_nan() || read.oldest_status.is_nan() {
+                    f64::NAN
+                } else {
+                    read.oldest_status.min(reached)
+                };
                 if !["A", "B"].contains(&wire.side.as_ref()) || wire.timestamp <= 0.0 {
                     return;
                 }
@@ -545,7 +597,7 @@ impl Hyperliquid {
                         price: (wire.limit_px != 0.0).then_some(wire.limit_px),
                         amount: wire.orig_sz,
                         filled: (wire.orig_sz - wire.sz).max(0.0),
-                        reduce_only: wire.reduce_only,
+                        reduce_only: wire.reduce_only.unwrap_or(false),
                         created_time: wire.timestamp,
                         updated_time: (row.status_timestamp != 0.0).then_some(row.status_timestamp),
                     },
@@ -581,7 +633,7 @@ impl Hyperliquid {
     pub(crate) fn history_response(
         &mut self,
         cx: &mut Cx<'_, Pending>,
-        mut read: Request,
+        read: Request,
         response: Response<'_>,
     ) {
         if !read.valid_delivery(cx) {
@@ -599,6 +651,16 @@ impl Hyperliquid {
             return;
         }
         self.history_weight(cx, read.raw_count, read.streamed());
+        self.history_answer(cx, read, response);
+        // Only now: a next page asked for above keeps the weight this one gave back.
+        self.pump_reads(cx);
+    }
+    fn history_answer(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        mut read: Request,
+        response: Response<'_>,
+    ) {
         if read.kind == Kind::Lookup {
             #[derive(Deserialize)]
             struct Lookup<'a> {
@@ -617,9 +679,10 @@ impl Hyperliquid {
                         return Err("Malformed Hyperliquid order lookup status".into());
                     }
                     let row = row.order.ok_or("Missing lookup order")?;
-                    // A rejection was never placed; an unknown status cannot say either way.
+                    // HL keeps no cloid unique, even among open orders, and answers with the
+                    // latest order: a rejected row can hide an earlier live one (TEAL-43).
                     if row.status == "rejected" || row.status.ends_with("Rejected") {
-                        return Ok("{\"found\":false,\"definitive\":true}".into());
+                        return Ok("{\"found\":false,\"definitive\":false}".into());
                     }
                     let cancelled =
                         row.status.ends_with("anceled") || row.status == "scheduledCancel";
@@ -637,12 +700,7 @@ impl Hyperliquid {
                         } else {
                             OrderStatus::Canceled
                         };
-                        #[derive(Serialize)]
-                        struct Found {
-                            found: bool,
-                            order: safe_cex_engine::model::Order,
-                        }
-                        Ok(serde_json::to_string(&Found { found: true, order }).unwrap())
+                        Ok(self.found(&order, row.status == "triggered"))
                     } else {
                         Ok("{\"found\":false,\"definitive\":false}".into())
                     }
@@ -667,10 +725,22 @@ impl Hyperliquid {
             2000
         };
         let inclusive_gap = ranged && read.added == 0 && read.raw_count >= cap;
+        // A full order page covers the window only when its oldest update is strictly
+        // before the window start: a tie may cut a same-millisecond group, and an undated
+        // row leaves the reach unknown, so both keep the marker (TEALSTREET-NEXT-EKE).
         let gap = if inclusive_gap {
-            Some("Hyperliquid history stalled on a full inclusive page; requested range may be incomplete".to_owned())
-        } else if read.kind == Kind::Orders && read.raw_count >= 2000 {
-            Some("Hyperliquid order history reached its rolling retention limit".to_owned())
+            Some((
+                IncompleteReason::CoverageGap,
+                "Hyperliquid history stalled on a full inclusive page; requested range may be incomplete".to_owned(),
+            ))
+        } else if read.kind == Kind::Orders
+            && read.raw_count >= 2000
+            && (read.oldest_status.is_nan() || read.oldest_status >= read.from)
+        {
+            Some((
+                IncompleteReason::RetentionLimit,
+                "Hyperliquid order history reached its rolling retention limit".to_owned(),
+            ))
         } else {
             None
         };
@@ -678,11 +748,12 @@ impl Hyperliquid {
         // Output filtering must not determine progress or manufacture completeness.
         let more = ranged && read.added > 0;
         let next = more.then(|| format!("{}:{}", read.newest, read.seen.len()));
+        let gapped = gap.is_some();
         let leg = read.leg.as_ref().expect("validated history delivery");
         let Ok(mut page) = read.history.admit(cx, leg) else {
             return;
         };
-        let step = page.advance_with_coverage(
+        let step = page.advance_with_incomplete(
             CursorPage {
                 next,
                 rows: read.raw_count as usize,
@@ -695,8 +766,21 @@ impl Hyperliquid {
             read.cursor = read.newest;
             read.added = 0;
             read.raw_count = 0;
+            read.oldest_status = f64::INFINITY;
             read.leg = None;
             self.history_page(cx, read);
+            return;
+        }
+        if read.settles_orders()
+            && (gapped || matches!(step, CursorStep::Stalled(_)) || read.seen.len() >= FILLS_KEPT)
+        {
+            self.reject_history(
+                cx,
+                read,
+                VenueError::new(
+                    "Hyperliquid cut its list of fills off at its limit, so some may be missing",
+                ),
+            );
             return;
         }
         if read.kind == Kind::IncomeFills && matches!(&read.query, Query::Income { kind: None, .. })
@@ -714,6 +798,7 @@ impl Hyperliquid {
             read.added = 0;
             read.seen.clear();
             read.raw_count = 0;
+            read.oldest_status = f64::INFINITY;
             read.leg = None;
             self.history_page(cx, read);
             return;
@@ -754,10 +839,20 @@ impl Hyperliquid {
     ) {
         if read.kind == Kind::Lookup {
             let _ = cx.fail_context(read.root(), error);
+        } else if read.settles_orders() {
+            // The pages already read would pass for the whole answer.
+            self.reject_history(cx, read, error.into());
         } else {
             self.history_finish(cx, read, Err(error.into()));
         }
     }
+}
+/// Hyperliquid serves only an account's most recent 10,000 fills.
+const FILLS_KEPT: usize = 10_000;
+/// `ids` is one order id or several joined by commas.
+fn names_order(ids: &str, oid: u64) -> bool {
+    let oid = oid.to_string();
+    ids.split(',').any(|id| id == oid)
 }
 fn symbol_matches(query: &Query, symbol: &str) -> bool {
     let wanted = match query {

@@ -41,7 +41,7 @@ fn unknown_inventory_row(
     cx.event(
         safe_cex_engine::Level::Warn,
         "command.unknown_inventory",
-        "The outcome is unknown. Check Open Orders",
+        "We couldn’t confirm this change. Check your open orders before trying again.",
         fields,
     );
 }
@@ -60,7 +60,7 @@ fn local_mutation_policy() -> Policy {
 pub enum Call {
     Place(Option<OrderIdentityReceipt>),
     Amend,
-    Cancel,
+    Cancel(String),
     CancelSymbol,
     LeverageAccount { leverage: f64 },
     Leverage { leverage: f64 },
@@ -118,6 +118,14 @@ struct Job {
     best_effort: bool,
     authority: Option<Authority>,
     identity: Option<Identity>,
+    unknown_reporting: UnknownReporting,
+}
+
+// Reporting follows the existing job owner and never controls dispatch or retries.
+#[derive(Default)]
+struct UnknownReporting {
+    attempt_id: Option<safe_cex_engine::RequestId>,
+    issued: usize,
 }
 #[derive(Default)]
 pub struct Trading {
@@ -287,28 +295,27 @@ impl Cryptocom {
             best_effort: true,
             authority: None,
             identity: None,
+            unknown_reporting: UnknownReporting::default(),
         })
     }
 
     pub(crate) fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
         let (command, plan) = match command {
             Command::PlaceOrders { command, orders } => (command, self.plan_place(cx, orders)),
+            // A row a snapshot dropped may still rest: its kept copy names its symbol and,
+            // by its type, its path, as a listed row's does (AGT-394, TEAL-289).
             Command::CancelOrders { command, ids } => {
-                if let Some(id) = ids.iter().find(|id| cx.store.order(id).is_none()) {
+                let row = |id: &str| cx.store.order(id).or_else(|| cx.store.lost_order(id));
+                if let Some(id) = ids.iter().find(|id| row(id).is_none()) {
                     let Ok(context) = cx.admit_http_command(local_mutation_policy()) else {
                         return;
                     };
-                    let _ = cx.fail_context(
-                        &context,
-                        not_sent(format!(
-                            "Order {id} not found; cancellation requires a reconciled order"
-                        )),
-                    );
+                    let _ = cx.fail_context(&context, not_sent(unreconciled_cancel(cx.store, id)));
                     return;
                 }
                 let mut steps = VecDeque::new();
                 for id in ids {
-                    let order = cx.store.order(&id).expect("cancel preflight");
+                    let order = row(&id).expect("cancel preflight");
                     let mut params = Params::default().text("order_id", &id);
                     if !advanced(order.kind) {
                         params = params.text("instrument_name", &order.symbol);
@@ -320,7 +327,7 @@ impl Cryptocom {
                             "private/cancel-order"
                         },
                         params,
-                        call: Call::Cancel,
+                        call: Call::Cancel(id),
                     });
                 }
                 (
@@ -331,6 +338,7 @@ impl Cryptocom {
                         best_effort: true,
                         authority: None,
                         identity: None,
+                        unknown_reporting: UnknownReporting::default(),
                     }),
                 )
             }
@@ -647,6 +655,7 @@ impl Cryptocom {
         };
         let job = self.trading.jobs.get_mut(&command).unwrap();
         job.steps.pop_front();
+        job.unknown_reporting.issued += 1;
         let identity = job.identity.clone().expect("admitted primary");
         if let Call::Place(Some(receipt)) = &step.call {
             cx.command_progress(command, vec![receipt.clone()]);
@@ -677,7 +686,8 @@ impl Cryptocom {
             request.step.params.clone(),
             &url,
         );
-        if let Err((Pending::Trade(request), error)) = cx.request_signed_managed(
+        let command = request.command;
+        match cx.request_signed_managed(
             request.context().clone(),
             None,
             safe_cex_engine::Method::Post,
@@ -686,7 +696,15 @@ impl Cryptocom {
             Box::new(recipe),
             Pending::Trade(request),
         ) {
-            self.trade_reject(cx, request, error.venue_error());
+            Ok(request) => {
+                if let Some(job) = self.trading.jobs.get_mut(&command) {
+                    job.unknown_reporting.attempt_id = Some(request);
+                }
+            }
+            Err((Pending::Trade(request), error)) => {
+                self.trade_reject(cx, request, error.venue_error());
+            }
+            Err(_) => {}
         }
     }
     pub(crate) fn trade_reject(
@@ -718,7 +736,7 @@ impl Cryptocom {
         };
         let mut error = error;
         error.message = format!(
-            "{}. The outcome is unknown. Check Open Orders",
+            "{}. We couldn’t confirm this change. Check your open orders before trying again.",
             error.message
         );
         error.presents = true;
@@ -946,6 +964,21 @@ impl Cryptocom {
                     Ok(None)
                 }
             }
+            // 1110 REDUCE_ONLY_REJECTED reads as the engine's one reduce-only reason;
+            // the code and venue words still ride the native evidence.
+            Ok(envelope) if envelope.code == 1110 => {
+                Err(safe_cex_engine::error::REDUCE_ONLY_REFUSED.to_owned())
+            }
+            // 43005 POST_ONLY_REJ ends with the engine's post-only reason when it is
+            // definitive; at an ambiguous status it is unproven and keeps its plain text.
+            Ok(envelope)
+                if envelope.code == 43005 && !matches!(response.status, 408 | 429 | 500..) =>
+            {
+                Err(safe_cex_engine::error::post_only_refused_text(&format!(
+                    "Crypto.com API Error {}: {}",
+                    envelope.code, envelope.message
+                )))
+            }
             Ok(envelope) => Err(format!(
                 "Crypto.com API Error {}: {}",
                 envelope.code, envelope.message
@@ -1011,24 +1044,52 @@ impl Cryptocom {
             Err(_) => return,
         }
         if unknown {
+            // Failing the plan below seals it, so this is the job's only native Unknown.
+            let event = self.trading.jobs.get(&request.command).and_then(|job| {
+                let reporting = &job.unknown_reporting;
+                Some(crate::unknown_outcome::event(
+                    request.command,
+                    reporting.attempt_id?,
+                    Some(response.status),
+                    &job.ids,
+                    std::iter::once(reporting.issued.saturating_sub(1)),
+                ))
+            });
             self.report_unknown(cx, &request);
             let mut error = VenueError::new(format!(
-                "{}. The outcome is unknown. Check Open Orders",
+                "{}. We couldn’t confirm this change. Check your open orders before trying again.",
                 diagnostic.as_deref().unwrap_or("Write was not confirmed")
             ))
             .outcome(Outcome::Unknown);
             error.presents = true;
-            let _ = cx.fail_plan(plan, error);
+            if cx.fail_plan(plan, error).is_ok()
+                && let Some(event) = event
+            {
+                cx.event(event.level, event.code, event.message, event.fields);
+            }
             return;
         }
         if let Some(message) = diagnostic {
             let _ = cx.command_error_context(context, message);
         }
+        // 40401 NOT_FOUND answers as it does for a listed row and ends a dropped row's copy.
+        if let Call::Cancel(id) = &request.step.call
+            && matches!(&envelope, Ok(envelope) if envelope.code == 40401)
+        {
+            cx.store.forget_lost_orders(&[id.as_str()]);
+        }
         if accepted {
             match request.step.call {
-                Call::Place(_) | Call::Amend | Call::Cancel | Call::CancelSymbol => {
+                Call::Amend => {
+                    cx.store.invalidate_order_snapshots();
+                    // The ack answers the command and moves no row (TEAL-226).
+                    self.schedule_amend_census(cx);
+                }
+                Call::Cancel(ref id) => {
+                    cx.store.forget_lost_orders(&[id.as_str()]);
                     cx.store.invalidate_order_snapshots()
                 }
+                Call::Place(_) | Call::CancelSymbol => cx.store.invalidate_order_snapshots(),
                 Call::Leverage { leverage } => {
                     let settings: Vec<_> = cx
                         .store
@@ -1053,7 +1114,7 @@ impl Call {
         match self {
             Self::Place(_) => Intent::Place,
             Self::Amend => Intent::Amend,
-            Self::Cancel | Self::CancelSymbol => Intent::Cancel,
+            Self::Cancel(_) | Self::CancelSymbol => Intent::Cancel,
             Self::Leverage { .. } => Intent::Setting,
             Self::LeverageAccount { .. } => Intent::Read,
         }
@@ -1118,9 +1179,11 @@ pub(crate) const ERRORS: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
+        // 43005 POST_ONLY_REJ: the post-only order would match.
+        // https://exchange-docs.crypto.com/exchange/v1/rest-ws/index.html#response-and-reason-codes
         Row {
             key: Key::Int(43005),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::PostOnlyWouldTake),
             only: None,
         },
         Row {
@@ -1165,8 +1228,81 @@ fn single(step: Step) -> Job {
         best_effort: false,
         authority: None,
         identity: None,
+        unknown_reporting: UnknownReporting::default(),
+    }
+}
+/// Why a cancel of `id` with no row or kept copy is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
     }
 }
 fn not_sent(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(Outcome::NotSent)
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn typed_refusals_keep_unknown_statuses_and_codes_untyped() {
+        use safe_cex_engine::classify::{self, Intent, Native, NativeCode, Released};
+        for (code, cause) in [(43005, "POST_ONLY_WOULD_TAKE")] {
+            let native = Native {
+                code: NativeCode::Int(code),
+                message: "localized native text",
+            };
+            for status in [200, 400, 408, 429, 500, 503] {
+                let response = safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body: "",
+                };
+                let fact = classify::fact(
+                    &ERRORS,
+                    Intent::Place,
+                    Released::Response(&response),
+                    Some(&native),
+                    "unchanged text",
+                );
+                let wire = serde_json::to_value(fact.error()).unwrap();
+                if matches!(status, 200 | 400) {
+                    assert_eq!(wire["causeCode"], cause, "code {code}");
+                    assert_eq!(wire["kind"], "rejected");
+                    assert_eq!(wire["outcome"], "rejected");
+                } else {
+                    assert!(wire.get("causeCode").is_none());
+                    assert_eq!(wire["outcome"], "unknown");
+                }
+                assert_eq!(wire["message"], "unchanged text");
+            }
+        }
+        let native = Native {
+            code: NativeCode::Int(99999999),
+            message: "No position Post Only",
+        };
+        let response = safe_cex_engine::Response {
+            status: 200,
+            headers: "",
+            body: "",
+        };
+        assert!(
+            classify::fact(
+                &ERRORS,
+                Intent::Place,
+                Released::Response(&response),
+                Some(&native),
+                "native"
+            )
+            .error()
+            .cause_code
+            .is_none()
+        );
+    }
 }

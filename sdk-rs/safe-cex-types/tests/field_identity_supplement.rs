@@ -39,7 +39,7 @@ fn dynamic_operation_outputs_keep_tuple_identity_without_roundtrip() {
         .iter()
         .find(|row| row["op"] == "parseBinanceSymbol" && row["symbol"] == "BTCUSDT")
         .unwrap();
-    let (base, quote) = safe_cex_types::symbol_converter::parse_binance_symbol("BTCUSDT");
+    let (base, quote) = safe_cex_symbols::parse_binance_symbol("BTCUSDT");
     assert_eq!(
         base,
         row["expected"]["base"].as_str().unwrap(),

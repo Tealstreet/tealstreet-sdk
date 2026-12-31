@@ -110,7 +110,7 @@
           "url": "https://api.prod.paradex.trade/v1/orders"
         },
         {
-          "body": "{\"market\":\"BTC-USD-PERP\",\"side\":\"BUY\",\"type\":\"LIMIT\",\"size\":\"1.5\",\"price\":\"100.1\",\"instruction\":\"GTC\",\"stp\":\"EXPIRE_TAKER\",\"signature\":\"[\\\"1255523924292137933184870623393882345927222422024390091321346416510687591605\\\",\\\"1610084810741936050048283244372202852867022747503524984718595076775884473921\\\"]\",\"signature_timestamp\":1700000000000,\"client_id\":\"ts_pqV3rlMxg4abZkEOJ6Sr\"}",
+          "body": "{\"market\":\"BTC-USD-PERP\",\"side\":\"BUY\",\"type\":\"LIMIT\",\"size\":\"1.5\",\"price\":\"100.1\",\"instruction\":\"IOC\",\"stp\":\"EXPIRE_TAKER\",\"signature\":\"[\\\"1255523924292137933184870623393882345927222422024390091321346416510687591605\\\",\\\"1610084810741936050048283244372202852867022747503524984718595076775884473921\\\"]\",\"signature_timestamp\":1700000000000,\"client_id\":\"ts_pqV3rlMxg4abZkEOJ6Sr\"}",
           "headers": [
             [
               "Authorization",
@@ -313,7 +313,7 @@
           "url": "https://api.prod.paradex.trade/v1/orders"
         },
         {
-          "body": "{\"market\":\"BTC-USD-PERP\",\"side\":\"BUY\",\"type\":\"LIMIT\",\"size\":\"1.5\",\"price\":\"100.1\",\"instruction\":\"GTC\",\"stp\":\"EXPIRE_TAKER\",\"signature\":\"[\\\"1436612191525595205833039221796114458874396971253086237733012102529959276724\\\",\\\"3130202035496146345968402732199914073834172672247441374705390953365540859367\\\"]\",\"signature_timestamp\":1700000000000,\"client_id\":\"ts_pqV3rlMxg4abZkEOJ6Sr\"}",
+          "body": "{\"market\":\"BTC-USD-PERP\",\"side\":\"BUY\",\"type\":\"LIMIT\",\"size\":\"1.5\",\"price\":\"100.1\",\"instruction\":\"IOC\",\"stp\":\"EXPIRE_TAKER\",\"signature\":\"[\\\"1436612191525595205833039221796114458874396971253086237733012102529959276724\\\",\\\"3130202035496146345968402732199914073834172672247441374705390953365540859367\\\"]\",\"signature_timestamp\":1700000000000,\"client_id\":\"ts_pqV3rlMxg4abZkEOJ6Sr\"}",
           "headers": [
             [
               "Authorization",
@@ -516,7 +516,7 @@
           "url": "https://api.testnet.paradex.trade/v1/orders"
         },
         {
-          "body": "{\"market\":\"BTC-USD-PERP\",\"side\":\"BUY\",\"type\":\"LIMIT\",\"size\":\"1.5\",\"price\":\"100.1\",\"instruction\":\"GTC\",\"stp\":\"EXPIRE_TAKER\",\"signature\":\"[\\\"298365731721830691097937399638400758995422703373359523780859517830015156011\\\",\\\"2881740052844683612529756877113161308527163073381003084432673494956150424547\\\"]\",\"signature_timestamp\":1700000000000,\"client_id\":\"ts_pqV3rlMxg4abZkEOJ6Sr\"}",
+          "body": "{\"market\":\"BTC-USD-PERP\",\"side\":\"BUY\",\"type\":\"LIMIT\",\"size\":\"1.5\",\"price\":\"100.1\",\"instruction\":\"IOC\",\"stp\":\"EXPIRE_TAKER\",\"signature\":\"[\\\"298365731721830691097937399638400758995422703373359523780859517830015156011\\\",\\\"2881740052844683612529756877113161308527163073381003084432673494956150424547\\\"]\",\"signature_timestamp\":1700000000000,\"client_id\":\"ts_pqV3rlMxg4abZkEOJ6Sr\"}",
           "headers": [
             [
               "Authorization",
@@ -719,7 +719,7 @@
           "url": "https://api.testnet.paradex.trade/v1/orders"
         },
         {
-          "body": "{\"market\":\"BTC-USD-PERP\",\"side\":\"BUY\",\"type\":\"LIMIT\",\"size\":\"1.5\",\"price\":\"100.1\",\"instruction\":\"GTC\",\"stp\":\"EXPIRE_TAKER\",\"signature\":\"[\\\"294194309953871667842373642894331284455013763118752258433806868354415200488\\\",\\\"2432366460249857683481085626924011985530400793845859915207508053895052931144\\\"]\",\"signature_timestamp\":1700000000000,\"client_id\":\"ts_pqV3rlMxg4abZkEOJ6Sr\"}",
+          "body": "{\"market\":\"BTC-USD-PERP\",\"side\":\"BUY\",\"type\":\"LIMIT\",\"size\":\"1.5\",\"price\":\"100.1\",\"instruction\":\"IOC\",\"stp\":\"EXPIRE_TAKER\",\"signature\":\"[\\\"294194309953871667842373642894331284455013763118752258433806868354415200488\\\",\\\"2432366460249857683481085626924011985530400793845859915207508053895052931144\\\"]\",\"signature_timestamp\":1700000000000,\"client_id\":\"ts_pqV3rlMxg4abZkEOJ6Sr\"}",
           "headers": [
             [
               "Authorization",

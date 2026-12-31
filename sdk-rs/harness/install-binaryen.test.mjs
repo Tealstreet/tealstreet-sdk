@@ -91,8 +91,8 @@ test('an unverified download never becomes an installed or cached tool', async t
 
 test('the fixed release and bounded transport retries are shared by every Binaryen consumer', () => {
   assert.match(source, new RegExp(`sha256=${pinned}`));
-  assert.match(source, /--retry 3 --retry-all-errors --retry-delay 2 --retry-max-time 180/);
-  assert.match(source, /--connect-timeout 15 --max-time 60/);
+  assert.match(source, /--retry 3 --retry-all-errors --retry-delay 2 --retry-max-time 600/);
+  assert.match(source, /--connect-timeout 15 --max-time 300/);
   const action = readFileSync(new URL('../../.github/actions/install-binaryen/action.yml', import.meta.url), 'utf8');
   assert.match(action, /actions\/cache@v6/);
   assert.match(action, /runner\.tool_cache.*binaryen-archives/);
@@ -101,7 +101,7 @@ test('the fixed release and bounded transport retries are shared by every Binary
   // Sam 2026-11-17 / bd13e4e4c retired Bitget's CPU job; pin every remaining consumer.
   const consumers = [...workflow.matchAll(/^  ([a-z][\w-]*):\n([\s\S]*?)(?=^  [a-z][\w-]*:\n|$(?![\s\S]))/gm)]
     .filter(match => match[2].includes('uses: ./.github/actions/install-binaryen')).map(match => match[1]);
-  assert.deepEqual(consumers, ['wasm-size-comparison', 'mutation-barrier-size', 'families', 'combined', 'gate']);
+  assert.deepEqual(consumers, ['wasm-size-comparison', 'mutation-barrier-size', 'families', 'combined', 'replay-native-consumers', 'replay-consumers', 'gate']);
   assert.equal(workflow.split('uses: ./.github/actions/install-binaryen').length - 1, consumers.length);
   assert.equal(workflow.split("- '.github/actions/install-binaryen/**'").length - 1, 1);
   assert.doesNotMatch(workflow, /run: bash sdk-rs\/harness\/install-binaryen\.sh/);

@@ -60,7 +60,15 @@ hyrotraderMode?: "demo" | "production",
 /**
  * @ts-mutable
  */
-kucoinBroker?: { partner: string, brokerKey: string, brokerName: string, verify?: boolean, }, }, remoteSigner?: RemoteSigner, transport?: TransportProvider, payloadSigner?: PayloadSigner, hostedMode?: boolean, externalPublicData?: { 
+kucoinBroker?: { partner: string, brokerKey: string, brokerName: string, verify?: boolean, }, 
+/**
+ * @ts-mutable
+ */
+okxBrokerId?: string, 
+/**
+ * @ts-mutable
+ */
+blofinBrokerId?: string, }, remoteSigner?: RemoteSigner, transport?: TransportProvider, payloadSigner?: PayloadSigner, hostedMode?: boolean, externalPublicData?: { 
 /**
  * @ts-mutable
  */
@@ -84,4 +92,13 @@ type: "in-process",
 /**
  * @ts-mutable
  */
-source: PublicDataSource, }, key?: string, secret?: string, publicDataOnly: true, forceAllProxiesOff?: boolean, localSigner?: LocalSignerMetadata, hyperliquidFastBook?: boolean, callerReportsPlacementFailures?: boolean, workerMirror?: boolean, engine?: "rust", publicFeed?: RustPublicFeedPolicy, polymarket?: { marketSlugs?: Array<string>, apiKey?: string, apiSecret?: string, apiPassphrase?: string, signerType?: 0 | 1 | 2 | 3, funderAddress?: string, }, };
+source: PublicDataSource, }, key?: string, secret?: string, publicDataOnly: true, forceAllProxiesOff?: boolean, localSigner?: LocalSignerMetadata, hyperliquidFastBook?: boolean, callerReportsPlacementFailures?: boolean, 
+/**
+ * Placements wait for the venue's own decision where its answer to one is provisional.
+ */
+confirmPlacements?: boolean, 
+/**
+ * The host's own id for this account, never sent anywhere: a new page engine finds the
+ * account's unanswered orders by it.
+ */
+accountId?: string, workerMirror?: boolean, engine?: "rust", publicFeed?: RustPublicFeedPolicy, polymarket?: { marketSlugs?: Array<string>, apiKey?: string, apiSecret?: string, apiPassphrase?: string, signerType?: 0 | 1 | 2 | 3, funderAddress?: string, }, };

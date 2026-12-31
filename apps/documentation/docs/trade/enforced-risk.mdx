@@ -1,0 +1,74 @@
+---
+title: Enforced Risk
+description: Set the most you are willing to lose on one trade. Tealstreet sizes your orders to fit it and can place the stop loss for you.
+sidebar_position: 11
+hide_title: false
+draft: false
+hide_table_of_contents: false
+---
+
+---
+
+Enforced risk mode limits how much one trade can lose at its stop loss. You set a max loss, and Tealstreet checks every order that opens or adds to a perp or futures position against it before sending it.
+
+Turn it on in **Settings > Trading > Enforced risk mode**. The same setting applies on web and mobile.
+
+:::caution
+The max loss assumes your stop fills near its price. If price gaps past the stop, it fills at a worse price and the trade can lose more than the max.
+:::
+
+---
+
+## An example
+
+Your balance is 10,000 USDT and your max loss is 1%, so one trade may lose 100 USDT. BTC is at 100,000. Fees and the safety buffer make the real sizes slightly smaller than these.
+
+**With your own stop.** You go long with a stop at 98,000, which is 2,000 below your entry. The largest size that fits is 0.05 BTC, because 0.05 x 2,000 = 100. If you enter 0.2 BTC, Tealstreet sizes the order down to about 0.05 BTC and tells you.
+
+**With Auto stop loss.** You buy 0.05 BTC, and Tealstreet places the stop at about 98,000. You buy another 0.05 BTC at the same price. That order is sent right away, and the stop then moves up to about 99,000, where the full 0.1 BTC loses 100 USDT.
+
+**If price gaps.** You hold 0.05 BTC with a stop at 98,000, and price jumps straight to 97,000. The stop fills near 97,000 and you lose about 150 USDT, not 100.
+
+---
+
+## What each setting does
+
+### Enforced risk mode
+
+- An order that is too big for your max loss is sized down to the largest size that fits. If nothing fits, it is not sent, and you are told why.
+- Without Auto stop loss, a new entry needs a stop loss that covers it.
+- Reduce-only orders and closes always go through.
+
+### Max loss per trade
+
+The most one trade may lose at its stops, fees included.
+
+- **%** is a percent of your balance plus unrealized PnL.
+- **$** is a fixed amount in US dollars, counted in the market's quote currency (USD, USDT or USDC).
+
+### Auto stop loss
+
+Tealstreet places a stop loss at your max loss and moves it as you add, reduce or cancel entries.
+
+When you add to a trade, the order is sent at once and the stop moves right after. Until the stop has moved, the trade can be over its max loss for a short time.
+
+**Your own stops are kept.** Auto stop loss never moves or cancels a stop you placed. For a tighter stop, place your own stop loss. On an exchange that allows only one full-position stop, such as Bybit, your full stop is used instead of the automatic one.
+
+Auto stop loss is not available on every exchange. The setting tells you if your current one is not supported.
+
+### Advanced
+
+- **Minimum stop distance (%)**: the closest to price that Auto stop loss may put its stop when you add. An add that would need a closer stop is sized down. The default is 0.5%. In the example above, that allows about 0.2 BTC in total.
+- **Safety buffer (bps)**: the slippage assumed on market entries and stops when sizing your orders. The default is 5 bps, which is 0.05%. A higher buffer gives you smaller sizes.
+- **Per-account max loss**: gives one account its own max loss, or exempts it. All other accounts use the main max loss.
+
+---
+
+## Turning it on and off
+
+| When you                    | What happens to open trades                                                                                                                                                                           |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Turn on enforced risk mode  | Nothing changes on open positions or orders. If a trade is already over your max loss or has no stop, you cannot add to it until that is fixed. You can still reduce or close it.                     |
+| Turn on Auto stop loss      | Open positions get a stop at your max loss, and your own stops stay in place. A position already past its max loss is left alone until it closes. You are shown a list of these and asked to confirm. |
+| Turn off Auto stop loss     | The stops it placed stay on the exchange as ordinary stops. You can move or cancel them.                                                                                                              |
+| Turn off enforced risk mode | Auto stop loss turns off too. All stops stay in place, and new orders are no longer checked.                                                                                                          |

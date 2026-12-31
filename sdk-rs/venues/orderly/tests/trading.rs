@@ -1,6 +1,7 @@
+// Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
 mod support;
 use safe_cex_engine::model::{BybitBbo, PlaceOrderOpts};
-use safe_cex_engine::{Action, Command, Event, Notice};
+use safe_cex_engine::{Action, Command, Event, Notice, Outcome};
 use support::*;
 fn place(e: &mut Driver, command: u32, json: &str) {
     let orders: Vec<PlaceOrderOpts> = serde_json::from_str(json).unwrap();
@@ -24,6 +25,13 @@ fn done(out: Vec<Action>, id: u32) -> Result<String, String> {
         .expect("command completion")
 }
 
+/// TEAL-936: what tells a position's own stop from an entry's, since both name a parent.
+const STANDALONE: Option<safe_cex_engine::model::StopScope> =
+    Some(safe_cex_engine::model::StopScope::Standalone);
+fn stop_scope(e: &Driver, id: &str) -> Option<safe_cex_engine::model::StopScope> {
+    let order = e.store().order(id).unwrap();
+    order.extra.as_ref().and_then(|extra| extra.stop_scope)
+}
 fn body(r: &safe_cex_engine::HttpRequest) -> serde_json::Value {
     serde_json::from_str(r.body.as_deref().unwrap()).unwrap()
 }
@@ -207,9 +215,8 @@ fn bybit_ticks_on_later_batch_item_reject_before_any_read_write_or_mutation() {
 }
 
 #[test]
-fn split_quantities_match_legacy_ts_and_report_partial_acceptance() {
+fn split_quantities_add_up_and_report_partial_acceptance() {
     // TS: packages/safe-cex/src/__tests__/reference/orderly/orderly.exchange.ts:1073-1082.
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 40.999 of requested 41); kept for exact TS parity per Sam's decision
     let (mut e, _) = ready();
     requests(&mut e);
     place(
@@ -218,7 +225,7 @@ fn split_quantities_match_legacy_ts_and_report_partial_acceptance() {
         r#"[{"symbol":"BTCUSDC","type":"market","side":"buy","amount":41}]"#,
     );
     let r = requests(&mut e).pop().unwrap();
-    assert_eq!(body(&r)["order_quantity"], 13.333);
+    assert_eq!(body(&r)["order_quantity"], 13.334);
     reply(
         &mut e,
         &r,
@@ -292,40 +299,45 @@ fn brackets_follow_entry_and_accept_documented_root_id_shape() {
 
 #[test]
 fn replacing_one_stop_preserves_opposite_sibling_once_after_confirmed_cancel() {
-    let (mut e, s) = ready_with(ORDER, ALGO, POSITIONS);
-    requests(&mut e);
-    place(
-        &mut e,
-        1,
-        r#"[{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":1,"price":48000}]"#,
-    );
-    let r = requests(&mut e).pop().unwrap();
-    assert_eq!(r.method, safe_cex_engine::Method::Delete);
-    assert!(r.url.contains("/v1/algo/order?order_id=100"));
-    reply(
-        &mut e,
-        &r,
-        200,
-        r#"{"success":true,"data":{"status":"CANCEL_SENT"}}"#,
-    );
-    assert!(
-        !requests(&mut e)
-            .iter()
-            .any(|r| r.method == safe_cex_engine::Method::Post)
-    );
-    ws(
-        &mut e,
-        s,
-        r#"{"topic":"algoexecutionreportv2","ts":3000,"data":{"algoOrderId":100,"rootAlgoOrderId":100,"symbol":"PERP_BTC_USDC","algoType":"POSITIONAL_TP_SL","algoStatus":"CANCELLED","seq":5}}"#,
-    );
-    let writes: Vec<_> = requests(&mut e)
-        .into_iter()
-        .filter(|r| r.method == safe_cex_engine::Method::Post)
-        .collect();
-    assert_eq!(writes.len(), 1);
-    let b = body(&writes[0]);
-    assert_eq!(b["child_orders"][0]["trigger_price"], "48000");
-    assert_eq!(b["child_orders"][1]["trigger_price"], "55000");
+    // Amount 0 is Auto SL's whole-position stop (TEAL-956); it rebuilds the pair the same way.
+    for amount in [1, 0] {
+        let (mut e, s) = ready_with(ORDER, ALGO, POSITIONS);
+        requests(&mut e);
+        place(
+            &mut e,
+            1,
+            &format!(
+                r#"[{{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":{amount},"price":48000}}]"#
+            ),
+        );
+        let r = requests(&mut e).pop().unwrap();
+        assert_eq!(r.method, safe_cex_engine::Method::Delete);
+        assert!(r.url.contains("/v1/algo/order?order_id=100"));
+        reply(
+            &mut e,
+            &r,
+            200,
+            r#"{"success":true,"data":{"status":"CANCEL_SENT"}}"#,
+        );
+        assert!(
+            !requests(&mut e)
+                .iter()
+                .any(|r| r.method == safe_cex_engine::Method::Post)
+        );
+        ws(
+            &mut e,
+            s,
+            r#"{"topic":"algoexecutionreportv2","ts":3000,"data":{"algoOrderId":100,"rootAlgoOrderId":100,"symbol":"PERP_BTC_USDC","algoType":"POSITIONAL_TP_SL","algoStatus":"CANCELLED","seq":5}}"#,
+        );
+        let writes: Vec<_> = requests(&mut e)
+            .into_iter()
+            .filter(|r| r.method == safe_cex_engine::Method::Post)
+            .collect();
+        assert_eq!(writes.len(), 1);
+        let b = body(&writes[0]);
+        assert_eq!(b["child_orders"][0]["trigger_price"], "48000");
+        assert_eq!(b["child_orders"][1]["trigger_price"], "55000");
+    }
 }
 
 #[test]
@@ -509,6 +521,7 @@ fn queued_second_stop_waits_for_first_pair_then_cancels_it_before_replacement() 
         s,
         r#"{"topic":"algoexecutionreportv2","ts":3000,"data":{"algoOrderId":101,"rootAlgoOrderId":100,"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"NEW","side":"SELL","triggerPrice":49000,"quantity":0,"seq":1}}"#,
     );
+    assert_eq!(stop_scope(&e, "101"), STANDALONE);
     let out = actions(&mut e);
     assert!(out.iter().any(|a| matches!(
         a,
@@ -1096,6 +1109,7 @@ fn child_before_pair_ack_gets_typed_creation_provenance_without_trusting_contrad
         );
         let out = actions(&mut e);
         assert!(done(out.clone(), 1).is_ok());
+        assert_eq!(stop_scope(&e, "101"), STANDALONE);
         if wire_type.is_empty() {
             assert!(out.iter().any(|a| matches!(a, Action::Http(r) if r.method == safe_cex_engine::Method::Delete && r.url.contains("order_id=100"))));
         } else {
@@ -1245,7 +1259,11 @@ fn lost_place_cancel_and_amend_preserve_optimistic_state_and_reconcile_without_r
         );
         let error = done(out, 71).unwrap_err().to_ascii_lowercase();
         assert!(
-            error.contains("unknown") && error.contains("check open orders"),
+            error.contains("confirm")
+                && error
+                    .to_ascii_lowercase()
+                    .replace("check your open orders", "check open orders")
+                    .contains("check open orders"),
             "{error}"
         );
     }
@@ -1314,6 +1332,94 @@ fn app_shaped_standalone_stops_accept_the_same_trigger_and_price() {
             price.to_string()
         );
         assert_eq!(payload["child_orders"][0]["type"], "CLOSE_POSITION");
+    }
+}
+
+/// TEAL-956: Auto SL asks for a whole-position stop with amount 0, and every Orderly
+/// stop is already sent as the position's `CLOSE_POSITION` leg.
+#[test]
+fn whole_position_stops_with_amount_zero_reach_the_venue() {
+    for (kind, native_kind, side, price) in [
+        ("stop_market", "STOP_LOSS", "sell", 48000),
+        ("take_profit_market", "TAKE_PROFIT", "sell", 56000),
+        ("stop_market", "STOP_LOSS", "buy", 54000),
+    ] {
+        let (mut e, _) = ready();
+        requests(&mut e);
+        place(
+            &mut e,
+            94,
+            &format!(
+                r#"[{{"symbol":"BTCUSDC","type":"{kind}","side":"{side}","amount":0,"price":{price},"triggerPrice":{price},"reduceOnly":true,"triggerType":"mark_price"}}]"#
+            ),
+        );
+        let writes = requests(&mut e);
+        assert_eq!(writes.len(), 1, "{kind} {side}");
+        assert!(writes[0].url.ends_with("/v1/algo/order"));
+        let payload = body(&writes[0]);
+        assert_eq!(payload["algo_type"], "POSITIONAL_TP_SL");
+        assert_eq!(
+            payload["margin_mode"],
+            if side == "sell" { "CROSS" } else { "ISOLATED" }
+        );
+        let child = &payload["child_orders"][0];
+        assert_eq!(child["algo_type"], native_kind);
+        assert_eq!(child["type"], "CLOSE_POSITION");
+        assert_eq!(child["side"], side.to_ascii_uppercase());
+        assert_eq!(child["trigger_price"], price.to_string());
+    }
+}
+
+#[test]
+fn whole_position_stop_without_a_position_uses_the_selected_margin_mode() {
+    let flat = r#"{"success":true,"data":{"rows":[],"total_collateral_value":10000,"free_collateral":10000}}"#;
+    let (mut e, _) = ready_with(ORDER, "[]", flat);
+    requests(&mut e);
+    place(
+        &mut e,
+        96,
+        r#"[{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":0,"price":48000,"reduceOnly":true}]"#,
+    );
+    let writes = requests(&mut e);
+    assert_eq!(writes.len(), 1);
+    let payload = body(&writes[0]);
+    assert_eq!(payload["algo_type"], "POSITIONAL_TP_SL");
+    assert_eq!(payload["margin_mode"], "CROSS");
+    assert_eq!(payload["child_orders"][0]["type"], "CLOSE_POSITION");
+}
+
+#[test]
+fn other_sizes_keep_the_amount_check_before_writes() {
+    const ZERO: &str = "Order size 0 for BTCUSDC is not a valid size.";
+    for (order, expected) in [
+        (
+            r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0,"price":50000}"#,
+            ZERO,
+        ),
+        (
+            r#"{"symbol":"BTCUSDC","type":"market","side":"sell","amount":0,"reduceOnly":true}"#,
+            ZERO,
+        ),
+        (
+            r#"{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":-1,"price":48000}"#,
+            "Order size -1 for BTCUSDC is not a valid size.",
+        ),
+        (
+            r#"{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":0.0001,"price":48000}"#,
+            "below Orderly's smallest order step",
+        ),
+        (
+            r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0,"price":50000,"stopLoss":48000}"#,
+            ZERO,
+        ),
+    ] {
+        let (mut e, _) = ready();
+        requests(&mut e);
+        place(&mut e, 95, &format!("[{order}]"));
+        let out = actions(&mut e);
+        assert!(!out.iter().any(|action| matches!(action, Action::Http(_))));
+        let error = done(out, 95).expect_err(order);
+        assert!(error.contains(expected), "{order}: {error}");
     }
 }
 
@@ -1845,7 +1951,11 @@ fn aggregation_normalizes_transport_and_native_unknown_warnings() {
         assert_eq!(error.outcome, Some(Outcome::Unknown));
         let text = error.legacy_text().to_ascii_lowercase();
         assert!(
-            text.contains("unknown") && text.contains("check open orders"),
+            text.contains("confirm")
+                && text
+                    .to_ascii_lowercase()
+                    .replace("check your open orders", "check open orders")
+                    .contains("check open orders"),
             "{error:?}"
         );
         assert!(
@@ -1948,7 +2058,11 @@ fn aggregation_keeps_unknown_warning_for_mixed_family_cancellation() {
             assert_eq!(error.outcome, Some(Outcome::Unknown));
             let text = error.legacy_text().to_ascii_lowercase();
             assert!(
-                text.contains("unknown") && text.contains("check open orders"),
+                text.contains("confirm")
+                    && text
+                        .to_ascii_lowercase()
+                        .replace("check your open orders", "check open orders")
+                        .contains("check open orders"),
                 "first ambiguous={ambiguous_first}, response={status}: {error:?}"
             );
             assert!(!text.contains("refused"), "{text}");
@@ -1991,6 +2105,7 @@ fn assert_dispatched_unknown(
     request: &safe_cex_engine::HttpRequest,
     status: u16,
     body: &str,
+    setting: bool,
 ) {
     use safe_cex_engine::{Method, Outcome};
     assert_ne!(
@@ -2020,10 +2135,14 @@ fn assert_dispatched_unknown(
         "{status} {body}: {error:?}"
     );
     let text = error.legacy_text().to_ascii_lowercase();
-    assert!(
-        text.contains("unknown") && text.contains("check open orders"),
-        "{text}"
-    );
+    // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+    let guidance = if setting {
+        text.contains("check the setting before trying again") && !text.contains("open orders")
+    } else {
+        text.replace("check your open orders", "check open orders")
+            .contains("check open orders")
+    };
+    assert!(text.contains("confirm") && guidance, "{text}");
     assert!(
         !text.contains("refused") && !text.contains("no stop"),
         "{text}"
@@ -2047,7 +2166,8 @@ fn dispatched_ambiguous_ordinary_writes_are_unknown_without_resend() {
             e.handle(2000., Event::Command(command));
             let writes = requests(&mut e);
             assert_eq!(writes.len(), 1, "{operation}: {writes:?}");
-            assert_dispatched_unknown(&mut e, &writes[0], status, body);
+            let setting = matches!(operation, "leverage" | "margin");
+            assert_dispatched_unknown(&mut e, &writes[0], status, body, setting);
         }
     }
 }
@@ -2097,7 +2217,7 @@ fn dispatched_ambiguous_protective_writes_are_unknown_without_put_back() {
                     .collect();
                 assert_eq!(writes.len(), 1);
             }
-            assert_dispatched_unknown(&mut e, &writes[0], status, body);
+            assert_dispatched_unknown(&mut e, &writes[0], status, body, false);
         }
     }
 }
@@ -2156,4 +2276,491 @@ fn lost_and_server_failed_writes_are_unknown_but_rejections_are_not() {
         out.iter()
             .any(|a| matches!(a, Action::Http(r) if r.method == safe_cex_engine::Method::Get))
     );
+}
+
+/// Auto SL's amount-0 stop on a side holding pair 100 (stop 49000, take 55000): the old pair is
+/// cancelled and confirmed gone, and the rebuild's POST is returned unanswered.
+fn rebuild_until_post(
+    e: &mut Driver,
+    s: safe_cex_engine::SocketId,
+) -> safe_cex_engine::HttpRequest {
+    requests(e);
+    place(
+        e,
+        1,
+        r#"[{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":0,"price":48000}]"#,
+    );
+    let cancel = requests(e).pop().unwrap();
+    assert_eq!(cancel.method, safe_cex_engine::Method::Delete);
+    reply(
+        e,
+        &cancel,
+        200,
+        r#"{"success":true,"data":{"status":"CANCEL_SENT"}}"#,
+    );
+    ws(
+        e,
+        s,
+        r#"{"topic":"algoexecutionreportv2","ts":3000,"data":{"algoOrderId":100,"rootAlgoOrderId":100,"symbol":"PERP_BTC_USDC","algoType":"POSITIONAL_TP_SL","algoStatus":"CANCELLED","seq":5}}"#,
+    );
+    let mut posts: Vec<_> = requests(e)
+        .into_iter()
+        .filter(|r| r.method == safe_cex_engine::Method::Post)
+        .collect();
+    assert_eq!(posts.len(), 1);
+    let post = posts.pop().unwrap();
+    assert_eq!(body(&post)["child_orders"][0]["trigger_price"], "48000");
+    post
+}
+
+fn posts(out: &[Action]) -> Vec<&safe_cex_engine::HttpRequest> {
+    out.iter()
+        .filter_map(|a| match a {
+            Action::Http(r) if r.method == safe_cex_engine::Method::Post => Some(r),
+            _ => None,
+        })
+        .collect()
+}
+
+fn events(out: &[Action], code: &str) -> Vec<String> {
+    out.iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::Event(event)) if event.code == code => {
+                Some(event.message.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+const REFUSED: &str = r#"{"success":false,"code":-1103,"message":"trigger price refused"}"#;
+
+/// TEAL-956 hold 1: a refused rebuild puts the cancelled pair back at its own prices, says so,
+/// and still fails the command with the refusal.
+#[test]
+fn a_refused_rebuild_puts_the_previous_pair_back() {
+    let (mut e, s) = ready_with(ORDER, ALGO, POSITIONS);
+    let post = rebuild_until_post(&mut e, s);
+    reply(&mut e, &post, 400, REFUSED);
+    let out = actions(&mut e);
+    let put_back = posts(&out);
+    assert_eq!(
+        put_back.len(),
+        1,
+        "one put-back, never the Auto SL stop again"
+    );
+    let b = body(put_back[0]);
+    assert_eq!(b["algo_type"], "POSITIONAL_TP_SL");
+    assert_eq!(b["margin_mode"], "CROSS");
+    assert_eq!(b["child_orders"][0]["algo_type"], "STOP_LOSS");
+    assert_eq!(b["child_orders"][0]["trigger_price"], "49000");
+    assert_eq!(b["child_orders"][1]["algo_type"], "TAKE_PROFIT");
+    assert_eq!(b["child_orders"][1]["trigger_price"], "55000");
+    let put_back = put_back[0].clone();
+    reply(
+        &mut e,
+        &put_back,
+        200,
+        r#"{"success":true,"data":{"order_id":200}}"#,
+    );
+    for (id, kind, price) in [(201, "STOP_LOSS", 49000), (202, "TAKE_PROFIT", 55000)] {
+        ws(
+            &mut e,
+            s,
+            &format!(
+                r#"{{"topic":"algoexecutionreportv2","ts":3100,"data":{{"algoOrderId":{id},"rootAlgoOrderId":200,"symbol":"PERP_BTC_USDC","algoType":"{kind}","algoStatus":"NEW","type":"CLOSE_POSITION","side":"SELL","triggerPrice":{price},"quantity":0,"reduceOnly":true,"seq":6}}}}"#
+            ),
+        );
+    }
+    let out = actions(&mut e);
+    assert!(posts(&out).is_empty());
+    assert_eq!(
+        events(&out, safe_cex_engine::log::code::ORDERS_REPLACED),
+        vec![
+            "Orderly refused the new order on BTCUSDC, so the previous stop and take profit were put back"
+        ]
+    );
+    // Review B: the side is as it was, so the refusal stays one and Auto SL backs off.
+    let error = failure(&out, 1);
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert!(error.partial.is_none());
+    assert!(error.message.contains("trigger price refused"), "{error:?}");
+    assert_eq!(
+        serde_json::to_value(&error).unwrap(),
+        serde_json::from_str::<serde_json::Value>(REFUSED_REBUILD_PUT_BACK).unwrap(),
+        "the hosted resident's backoff test replays this error"
+    );
+    assert_eq!(e.store().order("201").unwrap().price, 49000.0);
+}
+
+/// The engine error a refused rebuild with a confirmed put-back ends with, as the hosted
+/// resident's backoff test replays it.
+const REFUSED_REBUILD_PUT_BACK: &str = include_str!("data/refused_rebuild_put_back.json");
+
+fn failure(out: &[Action], id: u32) -> safe_cex_engine::VenueError {
+    out.iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command, error }) if *command == id => {
+                Some(error.clone())
+            }
+            _ => None,
+        })
+        .expect("command failure")
+}
+
+/// Review A/B: a side holding only a take profit gets only it back, and the notice says so.
+#[test]
+fn a_refused_rebuild_beside_a_lone_take_profit_puts_back_only_the_take_profit() {
+    let (mut e, s) = ready_with(ORDER, TAKE_PROFIT_ONLY, POSITIONS);
+    let post = rebuild_until_post(&mut e, s);
+    let b = body(&post);
+    assert_eq!(b["child_orders"].as_array().unwrap().len(), 2);
+    reply(&mut e, &post, 400, REFUSED);
+    let out = actions(&mut e);
+    let put_back = posts(&out);
+    assert_eq!(put_back.len(), 1);
+    let b = body(put_back[0]);
+    assert_eq!(b["child_orders"].as_array().unwrap().len(), 1);
+    assert_eq!(b["child_orders"][0]["algo_type"], "TAKE_PROFIT");
+    assert_eq!(b["child_orders"][0]["trigger_price"], "55000");
+    let put_back = put_back[0].clone();
+    reply(
+        &mut e,
+        &put_back,
+        200,
+        r#"{"success":true,"data":{"order_id":200}}"#,
+    );
+    ws(
+        &mut e,
+        s,
+        r#"{"topic":"algoexecutionreportv2","ts":3100,"data":{"algoOrderId":202,"rootAlgoOrderId":200,"symbol":"PERP_BTC_USDC","algoType":"TAKE_PROFIT","algoStatus":"NEW","type":"CLOSE_POSITION","side":"SELL","triggerPrice":55000,"quantity":0,"reduceOnly":true,"seq":6}}"#,
+    );
+    let out = actions(&mut e);
+    assert_eq!(
+        events(&out, safe_cex_engine::log::code::ORDERS_REPLACED),
+        vec!["Orderly refused the new order on BTCUSDC, so the previous take profit was put back"]
+    );
+    assert_eq!(failure(&out, 1).outcome, Some(Outcome::Rejected));
+}
+
+const TAKE_PROFIT_ONLY: &str = r#"[{"algo_order_id":100,"root_algo_order_id":100,"symbol":"PERP_BTC_USDC","algo_type":"POSITIONAL_TP_SL","algo_status":"NEW","margin_mode":"CROSS","child_orders":[{"algo_order_id":102,"root_algo_order_id":100,"algo_type":"TAKE_PROFIT","side":"SELL","algo_status":"NEW","trigger_price":55000,"type":"CLOSE_POSITION","reduce_only":true,"quantity":0}]}]"#;
+
+/// TEAL-956: when the put-back is refused too, the cancelled pair is gone. The notice and the
+/// command's error name both legs, the trader's take profit included. Nothing is sent a third time.
+#[test]
+fn a_refused_put_back_names_the_stop_and_take_profit_it_lost() {
+    let (mut e, s) = ready_with(ORDER, ALGO, POSITIONS);
+    let post = rebuild_until_post(&mut e, s);
+    reply(&mut e, &post, 400, REFUSED);
+    let put_back = posts(&actions(&mut e))[0].clone();
+    reply(&mut e, &put_back, 400, REFUSED);
+    let out = actions(&mut e);
+    assert!(posts(&out).is_empty());
+    let loud = events(&out, safe_cex_engine::log::code::CHILD_LEG_FAILED);
+    assert_eq!(
+        loud,
+        vec![
+            "Orderly could not put back the stop and take profit on BTCUSDC, so it has no stop or take profit. Check open orders"
+        ]
+    );
+    let error = done(out, 1).unwrap_err();
+    assert!(
+        error.contains("so it has no stop or take profit"),
+        "{error}"
+    );
+    assert!(error.contains("trigger price refused"), "{error}");
+}
+
+/// An unanswered put-back may have rested: it is never resent, and the notice says to check.
+#[test]
+fn an_unknown_put_back_is_never_resent() {
+    let (mut e, s) = ready_with(ORDER, ALGO, POSITIONS);
+    let post = rebuild_until_post(&mut e, s);
+    reply(&mut e, &post, 400, REFUSED);
+    let put_back = posts(&actions(&mut e))[0].clone();
+    reply(
+        &mut e,
+        &put_back,
+        503,
+        r#"{"success":false,"message":"busy"}"#,
+    );
+    let out = actions(&mut e);
+    assert!(posts(&out).is_empty());
+    assert_eq!(
+        events(&out, safe_cex_engine::log::code::CHILD_LEG_FAILED),
+        vec![
+            "Orderly could not confirm it put back the stop and take profit on BTCUSDC, so it may have no stop or take profit. Check open orders"
+        ]
+    );
+    let error = done(out, 1).unwrap_err();
+    assert!(error.contains("may have no stop"), "{error}");
+}
+
+/// An unknown rebuild may have placed Auto SL's stop: nothing is put back or resent.
+#[test]
+fn an_unknown_rebuild_puts_nothing_back() {
+    let (mut e, s) = ready_with(ORDER, ALGO, POSITIONS);
+    let post = rebuild_until_post(&mut e, s);
+    reply(&mut e, &post, 503, r#"{"success":false,"message":"busy"}"#);
+    let out = actions(&mut e);
+    assert!(posts(&out).is_empty());
+    assert_eq!(
+        events(&out, safe_cex_engine::log::code::CHILD_LEG_FAILED),
+        vec![
+            "Orderly cancelled the previous stop and take profit on BTCUSDC, and the new order may still be open. Check open orders"
+        ]
+    );
+    assert!(done(out, 1).is_err());
+}
+
+/// Cancelling only the take profit re-posts the surviving stop alone; if that is refused the side
+/// has no stop, and it is said loudly rather than left as a plain cancel failure.
+#[test]
+fn a_refused_survivor_after_a_take_profit_cancel_says_the_side_has_no_stop() {
+    let (mut e, s) = ready_with(ORDER, ALGO, POSITIONS);
+    requests(&mut e);
+    e.handle(
+        2000.0,
+        Event::Command(Command::CancelOrders {
+            command: 1,
+            ids: vec!["102".into()],
+        }),
+    );
+    let cancel = requests(&mut e).pop().unwrap();
+    reply(
+        &mut e,
+        &cancel,
+        200,
+        r#"{"success":true,"data":{"status":"CANCEL_SENT"}}"#,
+    );
+    ws(
+        &mut e,
+        s,
+        r#"{"topic":"algoexecutionreportv2","ts":3000,"data":{"algoOrderId":100,"rootAlgoOrderId":100,"symbol":"PERP_BTC_USDC","algoType":"POSITIONAL_TP_SL","algoStatus":"CANCELLED","seq":5}}"#,
+    );
+    let survivor = posts(&actions(&mut e))[0].clone();
+    let b = body(&survivor);
+    assert_eq!(b["child_orders"].as_array().unwrap().len(), 1);
+    assert_eq!(b["child_orders"][0]["trigger_price"], "49000");
+    reply(&mut e, &survivor, 400, REFUSED);
+    let out = actions(&mut e);
+    assert!(posts(&out).is_empty());
+    assert_eq!(
+        events(&out, safe_cex_engine::log::code::CHILD_LEG_FAILED),
+        vec![
+            "Orderly could not put back the stop on BTCUSDC, so it has no stop. Check open orders"
+        ]
+    );
+    assert!(done(out, 1).unwrap_err().contains("so it has no stop"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_sent() {
+    let (mut e, _) = ready();
+    requests(&mut e);
+    let resting = e.store().orders().len();
+    place(
+        &mut e,
+        41,
+        r#"[{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":1,"price":50000}]"#,
+    );
+    let write = requests(&mut e).pop().unwrap();
+    assert_eq!(e.http_write_commands(write.id), [41]);
+    e.legacy_http_not_sent(
+        2001.,
+        write.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("The command ran out of time."),
+    );
+    let out = actions(&mut e);
+    assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{out:?}");
+    let error = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 41, error }) => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(e.store().orders().len(), resting, "no placeholder row");
+}
+
+/// TEAL-1219: a long scaled order goes out one order at a time, inside the documented limit.
+#[test]
+fn a_long_scaled_order_stays_inside_the_order_limit() {
+    for legs in [100, 340] {
+        let (mut e, _) = ready();
+        let orders = (0..legs)
+            .map(|_| {
+                serde_json::from_str(
+                r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0.01,"price":50000}"#,
+            )
+            .unwrap()
+            })
+            .collect();
+        let ladder = safe_cex_engine::test_support::ladder(&mut e, 2_000., orders, |r, n| {
+            r.url
+                .ends_with("/v1/order")
+                .then(|| format!(r#"{{"success":true,"data":{{"order_id":{}}}}}"#, n + 1))
+        });
+        assert_eq!(ladder.placed(), legs);
+        assert_eq!(ladder.sent.len(), legs);
+        assert!(ladder.most_in(1_000.) <= 10, "{}", ladder.most_in(1_000.));
+    }
+}
+
+fn long_ladder(
+    commands: Vec<(usize, Command)>,
+    between: bool,
+) -> safe_cex_engine::test_support::Interrupted {
+    let (mut e, _) = ready();
+    let order: PlaceOrderOpts = serde_json::from_str(
+        r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0.01,"price":50000}"#,
+    )
+    .unwrap();
+    let orders = vec![order; 200];
+    safe_cex_engine::test_support::interrupted(&mut e, 2_000., orders, commands, between, |r, n| {
+        use safe_cex_engine::Method;
+        let data = match r.method {
+            Method::Post => format!(r#"{{"order_id":{}}}"#, n + 1),
+            Method::Put => r#"{"status":"EDIT_SENT"}"#.into(),
+            Method::Delete if r.url.contains("orders") => r#"{"status":"CANCEL_ALL_SENT"}"#.into(),
+            Method::Delete => r#"{"status":"CANCEL_SENT"}"#.into(),
+            _ => return None,
+        };
+        Some(format!(r#"{{"success":true,"data":{data}}}"#))
+    })
+}
+use safe_cex_engine::test_support::LADDER;
+const STOPPED: &str = "Placed 50 of 200 orders. 150 weren’t sent because you cancelled the orders.";
+
+/// TEAL-1219: a cancel that covers a long scaled order ends it, and does not wait for it.
+#[test]
+fn a_cancel_ends_a_long_scaled_order_at_once() {
+    let by_id = Command::CancelOrders {
+        command: 2,
+        ids: vec!["3".into()],
+    };
+    let symbol = |symbol: &str| Command::CancelSymbolOrders {
+        command: 2,
+        symbol: symbol.into(),
+    };
+    // The last is the nuke: every symbol.
+    let cancels = [by_id, symbol("BTCUSDC"), symbol("")];
+    for (cancel, between) in (cancels.into_iter()).flat_map(|c| [(c.clone(), false), (c, true)]) {
+        let run = long_ladder(vec![(50, cancel)], between);
+        assert_eq!(run.count("Post"), 50);
+        assert!(
+            run.at("Delete") > run.sent[49].0,
+            "after its last order is answered"
+        );
+        run.follows_at_once(50, "Delete");
+        assert_eq!(run.stopped(LADDER), (50, STOPPED));
+        run.succeeded(2);
+    }
+}
+
+/// TEAL-1219: closing positions never waits behind a long scaled order, which goes on after it.
+#[test]
+fn a_close_goes_ahead_of_a_long_scaled_order() {
+    for between in [false, true] {
+        let close = Command::PlaceOrders {
+            command: 2,
+            orders: vec![
+                serde_json::from_str::<PlaceOrderOpts>(
+                    r#"{"symbol":"BTCUSDC","type":"market","side":"sell","amount":0.01}"#,
+                )
+                .unwrap();
+                2
+            ],
+        };
+        let run = long_ladder(vec![(50, close)], between);
+        run.close_goes_first(50, "MARKET");
+        run.succeeded(2);
+        run.succeeded(LADDER);
+    }
+}
+
+/// Twenty closes in one placement are spaced too, and go on by themselves.
+#[test]
+fn a_long_placement_of_market_orders_runs_to_its_end() {
+    let (mut e, _) = ready();
+    let order: PlaceOrderOpts =
+        serde_json::from_str(r#"{"symbol":"BTCUSDC","type":"market","side":"sell","amount":0.01}"#)
+            .unwrap();
+    let ladder = safe_cex_engine::test_support::ladder(&mut e, 2_000., vec![order; 20], |r, n| {
+        (r.url.ends_with("/v1/order"))
+            .then(|| format!(r#"{{"success":true,"data":{{"order_id":{}}}}}"#, n + 1))
+    });
+    assert_eq!(ladder.placed(), 20);
+    assert!(ladder.most_in(1_000.) <= 10, "{}", ladder.most_in(1_000.));
+}
+
+#[test]
+fn an_unrelated_amend_or_cancel_runs_between_two_legs() {
+    for between in [false, true] {
+        let amend = Command::AmendOrder {
+            command: 2,
+            id: "9007199254740993".into(),
+            price: Some(50_001.),
+            amount: None,
+        };
+        let cancel = Command::CancelOrders {
+            command: 3,
+            ids: vec!["9007199254740993".into()],
+        };
+        let run = long_ladder(vec![(50, amend), (60, cancel)], between);
+        run.follows_at_once(50, "Put");
+        run.follows_at_once(60, "Delete");
+        assert!(run.result(2).is_ok() && run.result(3).is_ok());
+        assert_eq!(run.count("Post"), 200);
+        assert!(run.result(LADDER).is_ok());
+    }
+}
+
+/// A position's own stop names its group as parent (TEAL-936), and its edit is still checked: a
+/// trigger the mark is already past, or another symbol's price, is refused unsent (TEAL-1252).
+#[test]
+fn a_standalone_stop_edit_past_the_mark_is_refused_unsent() {
+    let amend = |id: &str, price: f64| {
+        let (mut e, _) = ready_with(ORDER, ALGO, POSITIONS);
+        requests(&mut e);
+        assert_eq!(stop_scope(&e, id), STANDALONE);
+        let mark = e.store().ticker("BTCUSDC").unwrap().mark;
+        assert_eq!(mark, 51_000.0);
+        e.handle(
+            2000.0,
+            Event::Command(Command::AmendOrder {
+                command: 1,
+                id: id.into(),
+                price: Some(price),
+                amount: None,
+            }),
+        );
+        actions(&mut e)
+    };
+    // 101 is the long's stop loss, 102 its take profit.
+    for (id, price) in [
+        ("101", 51_000.0),
+        ("101", 52_000.0),
+        ("101", 5_000.0),
+        ("102", 50_000.0),
+    ] {
+        let out = amend(id, price);
+        assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{price}");
+        let refused = out.iter().any(|a| {
+            matches!(a, Action::Notice(Notice::CommandFailed { command: 1, error })
+                if error.cause_code == Some(safe_cex_engine::ErrorCause::ProtectiveAmendRefused))
+        });
+        assert!(refused, "{id} at {price}");
+    }
+    for (id, price) in [("101", 50_999.0), ("101", 30_000.0), ("102", 51_001.0)] {
+        let out = amend(id, price);
+        assert!(
+            out.iter().any(|a| matches!(a, Action::Http(r)
+                if r.method == safe_cex_engine::Method::Put)),
+            "{id} at {price}"
+        );
+    }
 }

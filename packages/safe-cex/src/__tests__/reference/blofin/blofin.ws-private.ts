@@ -1,3 +1,4 @@
+import type { StoreData } from '../../../generated/StoreData';
 import type { BlofinExchange } from './blofin.exchange';
 
 import createHmac from 'create-hmac';
@@ -8,13 +9,14 @@ import { jsonParse } from '@tealstreet/json-parse/src/jsonParse';
 import { OrderStatus } from '@tealstreet/safe-cex/src/types';
 import { uuid } from '@tealstreet/safe-cex/src/utils/uuid';
 import { ENABLE_RECONNECTING_WEBSOCKET } from '../../../config/config';
+import { BaseWebSocket } from '../../../exchanges/base.ws';
+import { BASE_WS_URL, FETCH_POSITION_RESPONSE } from '../../../exchanges/blofin/blofin.types';
 import { resolveTransportRouting } from '../../../transport/registry';
-import { cleanFloat, createIncrementalFills } from '../../../utils/incrementalFills';
+import { createIncrementalFills, derivedPrice } from '../../../utils/incrementalFills';
 import { roundUSD } from '../../../utils/roundUSD';
 import { multiply, subtract } from '../../../utils/safe-math';
 import { virtualClock } from '../../../utils/virtualClock';
-import { BaseWebSocket } from '../../../exchanges/base.ws';
-import { BASE_WS_URL, FETCH_POSITION_RESPONSE } from '../../../exchanges/blofin/blofin.types';
+import { applyReferenceFixture } from '../../cutover/referenceFixture';
 
 export class BlofinPrivateWebsocket extends BaseWebSocket<BlofinExchange> {
   // BloFin's private stream goes long idle stretches between user events and
@@ -205,27 +207,94 @@ export class BlofinPrivateWebsocket extends BaseWebSocket<BlofinExchange> {
 
       if (orders.length) {
         if (o.state === 'filled') {
-          this.store.markOrdersTerminal(orders, OrderStatus.Closed);
+          (() => {
+            const targets: Array<Pick<StoreData['orders'][number], 'id'>> = orders;
+            const status: StoreData['orders'][number]['status'] = OrderStatus.Closed;
+            return applyReferenceFixture(
+              this.store,
+              {
+                orders: this.store.orders.map((row) =>
+                  targets.some((target) => target.id === row.id) ? { ...row, status } : row,
+                ),
+              },
+              this.store.markets.map((row) => row.symbol),
+            );
+          })();
         }
         if (o.state === 'canceled') {
-          this.store.markOrdersTerminal(orders, OrderStatus.Canceled);
+          (() => {
+            const targets: Array<Pick<StoreData['orders'][number], 'id'>> = orders;
+            const status: StoreData['orders'][number]['status'] = OrderStatus.Canceled;
+            return applyReferenceFixture(
+              this.store,
+              {
+                orders: this.store.orders.map((row) =>
+                  targets.some((target) => target.id === row.id) ? { ...row, status } : row,
+                ),
+              },
+              this.store.markets.map((row) => row.symbol),
+            );
+          })();
         }
         if (o.state === 'effective') {
-          this.store.markOrdersTerminal(orders, OrderStatus.Closed);
+          (() => {
+            const targets: Array<Pick<StoreData['orders'][number], 'id'>> = orders;
+            const status: StoreData['orders'][number]['status'] = OrderStatus.Closed;
+            return applyReferenceFixture(
+              this.store,
+              {
+                orders: this.store.orders.map((row) =>
+                  targets.some((target) => target.id === row.id) ? { ...row, status } : row,
+                ),
+              },
+              this.store.markets.map((row) => row.symbol),
+            );
+          })();
         }
         if (o.state === 'order_failed') {
-          this.store.markOrdersTerminal(orders, OrderStatus.Canceled);
+          (() => {
+            const targets: Array<Pick<StoreData['orders'][number], 'id'>> = orders;
+            const status: StoreData['orders'][number]['status'] = OrderStatus.Canceled;
+            return applyReferenceFixture(
+              this.store,
+              {
+                orders: this.store.orders.map((row) =>
+                  targets.some((target) => target.id === row.id) ? { ...row, status } : row,
+                ),
+              },
+              this.store.markets.map((row) => row.symbol),
+            );
+          })();
         }
 
         if (o.state === 'live' || o.state === 'partially_filled') {
-          this.store.addOrUpdateOrders(
-            orders.filter((order) => {
+          (() => {
+            const incoming: StoreData['orders'] = orders.filter((order) => {
               const existing = latest.get(order.id);
-              if (existing && order.filled < existing.filled) return false;
+              if (
+                existing &&
+                (existing.status === OrderStatus.Closed ||
+                  existing.status === OrderStatus.Canceled ||
+                  order.filled < existing.filled)
+              )
+                return false;
               latest.set(order.id, order);
               return true;
-            }),
-          );
+            });
+            return applyReferenceFixture(
+              this.store,
+              {
+                orders: [
+                  ...this.store.orders.map((row) => {
+                    const change = incoming.find((item) => item.id === row.id);
+                    return change ? { ...row, ...change } : row;
+                  }),
+                  ...incoming.filter((row) => !this.store.orders.some((old) => old.id === row.id)),
+                ],
+              },
+              this.store.markets.map((row) => row.symbol),
+            );
+          })();
         }
 
         if (o.state === 'filled' || o.state === 'partially_filled') {
@@ -235,10 +304,11 @@ export class BlofinPrivateWebsocket extends BaseWebSocket<BlofinExchange> {
           const filledSizeNative = parseFloat(o.filledSize || '0');
           const averagePrice = parseFloat(o.averagePrice);
 
-          if (market && Number.isFinite(filledSizeNative) && Number.isFinite(averagePrice) && averagePrice > 0) {
+          if (market && Number.isFinite(filledSizeNative)) {
             // BloFin sends no per-fill value, but its average is full precision, so
             // filled x average is the running traded value (in contracts x price).
-            const fill = this.incrementalFills(orderId, filledSizeNative, filledSizeNative * averagePrice);
+            const average = averagePrice > 0 ? averagePrice : 0;
+            const fill = this.incrementalFills(orderId, filledSizeNative, filledSizeNative * average);
             if (fill.qty > 0) {
               const rawTimestamp = Number(o.fillTime || o.uTime || o.cTime || Date.now());
               const timestamp =
@@ -248,8 +318,8 @@ export class BlofinPrivateWebsocket extends BaseWebSocket<BlofinExchange> {
                 orderId,
                 side: orders[0].side,
                 symbol: orders[0].symbol,
-                // This execution's own price, not the order's running average.
-                price: fill.value ? cleanFloat(fill.value / fill.qty) : averagePrice,
+                // This execution's own price; else the order's average, or 0 when nothing prices it.
+                price: fill.value ? derivedPrice(fill.value, fill.qty, fill.relativeError) : fill.refused ? 0 : average,
                 amount: multiply(fill.qty, contractSize),
                 timestamp,
               });
@@ -280,13 +350,14 @@ export class BlofinPrivateWebsocket extends BaseWebSocket<BlofinExchange> {
     if (!this.isDisposed) {
       try {
         const orders = await this.parent.fetchOrders();
-        this.store.update({
-          orders,
-          loaded: {
-            ...this.store.loaded,
-            orders: true,
+        applyReferenceFixture(
+          this.store,
+          {
+            orders,
+            loaded: { orders: true },
           },
-        });
+          this.store.markets.map((row) => row.symbol),
+        );
       } catch {
         // Silent failure, will retry on next event or tick
       }
@@ -296,28 +367,43 @@ export class BlofinPrivateWebsocket extends BaseWebSocket<BlofinExchange> {
   handlePositionTopic = ({ data: blofinPositions }: { data: FETCH_POSITION_RESPONSE['data'] }) => {
     // open positions
     const positions = this.parent.mapPositions(blofinPositions);
-    this.store.addOrUpdatePositionsFull(positions);
+    (() => {
+      const incoming: StoreData['positions'] = positions;
+      return applyReferenceFixture(
+        this.store,
+        { positions: incoming.map((row) => ({ ...this.store.positions.find((old) => old.id === row.id), ...row })) },
+        this.store.markets.map((row) => row.symbol),
+      );
+    })();
 
     if (positions.length) {
       const used = roundUSD(sumBy(blofinPositions, (p) => parseFloat(p.maintenanceMargin)));
       const upnl = roundUSD(sumBy(blofinPositions, (p) => parseFloat(p.unrealizedPnl)));
 
-      this.store.update({
-        balance: { ...this.store.balance, used: used || 0, upnl: upnl || 0 },
-      });
+      applyReferenceFixture(
+        this.store,
+        {
+          balance: { ...this.store.balance, used: used || 0, upnl: upnl || 0 },
+        },
+        this.store.markets.map((row) => row.symbol),
+      );
     }
   };
 
   handleAccountTopic = ({ data }: { data: Record<string, any> }) => {
     const totalCollateral = roundUSD(parseFloat(data.totalEquity));
 
-    this.store.update({
-      balance: {
-        ...this.store.balance,
-        free: subtract(totalCollateral, this.store.balance.used),
-        total: subtract(totalCollateral, this.store.balance.upnl),
-        info: data,
+    applyReferenceFixture(
+      this.store,
+      {
+        balance: {
+          ...this.store.balance,
+          free: subtract(totalCollateral, this.store.balance.used),
+          total: subtract(totalCollateral, this.store.balance.upnl),
+          info: data,
+        },
       },
-    });
+      this.store.markets.map((row) => row.symbol),
+    );
   };
 }

@@ -45,6 +45,33 @@ fn response_failure(status: u16, code: &str, message: String) -> VenueError {
     }
 }
 
+/// A non-2xx answer whose body is no JSON envelope (a maintenance HTML 503, an
+/// empty 504) is classified by status like a JSON refusal; only a 2xx body that
+/// fails to parse is a decode failure. The message never quotes the body.
+pub(crate) fn non_json_refusal(response: &Response<'_>) -> Option<VenueError> {
+    if (200..300).contains(&response.status) {
+        return None;
+    }
+    let body = if response.body.trim().is_empty() {
+        "empty body".to_owned()
+    } else {
+        match response
+            .header("content-type")
+            .and_then(|value| value.split(';').next())
+            .map(str::trim)
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= 64
+                    && value.bytes().all(|b| b.is_ascii_graphic())
+            }) {
+            Some(content_type) => format!("non-JSON body, {content_type}"),
+            None => "non-JSON body".to_owned(),
+        }
+    };
+    let message = format!("Kraken history failed: HTTP {} ({body})", response.status);
+    Some(response_failure(response.status, "", message))
+}
+
 const FILLS_PAGE: usize = 100;
 const LEDGER_PAGE: usize = 500;
 const ORDERS_PAGE: usize = 1000;
@@ -1084,20 +1111,15 @@ impl Kraken {
                 HistoryDecodeReason::QuantityNegative,
                 "economics.quantity.negative",
             ))
-        } else if order.quantity == 0.0 && !canceled {
-            Some((
-                HistoryDecodeReason::QuantityZero,
-                "economics.quantity.zeroForActiveOrder",
-            ))
         } else if order.filled < 0.0 {
             Some((
                 HistoryDecodeReason::FilledQuantityNegative,
                 "economics.filled.negative",
             ))
-        } else if order.filled > order.quantity {
+        } else if order.quantity == 0.0 && order.filled == 0.0 && !canceled {
             Some((
-                HistoryDecodeReason::FilledQuantityExceedsQuantity,
-                "economics.filled.exceedsQuantity",
+                HistoryDecodeReason::QuantityZero,
+                "economics.quantity.zeroForActiveOrder",
             ))
         } else if order.timestamp < 0.0 {
             Some((HistoryDecodeReason::Timestamp, "time.timestamp.negative"))
@@ -1115,9 +1137,11 @@ impl Kraken {
         if !request.within(event.timestamp, &symbol) {
             return Ok(());
         }
+        // Kraken's order-event `quantity` is the UNFILLED remainder, not the size:
+        // a full fill reports `quantity: "0"` beside the filled size.
         let status = if canceled {
             OrderStatus::Canceled
-        } else if order.filled == order.quantity {
+        } else if order.quantity == 0.0 {
             OrderStatus::Closed
         } else {
             return Ok(());
@@ -1135,7 +1159,8 @@ impl Kraken {
             kind: order_kind,
             status,
             price: order.limit_price,
-            amount: order.quantity,
+            // Size = remainder + filled, summed at the inputs' decimal precision.
+            amount: safe_cex_engine::num::decimal_subtract(order.quantity, -order.filled),
             filled: order.filled,
             reduce_only: order.reduce_only,
             created_time: order.timestamp,
@@ -1223,7 +1248,10 @@ impl Kraken {
                 return;
             }
             Err(error) => {
-                self.history_failed(cx, request, &format!("invalid envelope: {error}"));
+                match non_json_refusal(&response) {
+                    Some(refusal) => self.history_finish(cx, request, Err(refusal)),
+                    None => self.history_failed(cx, request, &format!("invalid envelope: {error}")),
+                }
                 return;
             }
         };
@@ -1364,6 +1392,14 @@ impl Kraken {
             let rows: Vec<_> = output.into_iter().map(|row| row.data).collect();
             serde_json::to_string(&rows).map_err(|error| VenueError::new(error.to_string()))
         });
+    }
+    pub(crate) fn history_refused(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        error: VenueError,
+    ) {
+        request.history.reject(cx, error);
     }
     pub(crate) fn history_failed(
         &mut self,

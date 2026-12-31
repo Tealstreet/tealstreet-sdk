@@ -2,7 +2,7 @@
 //! with no position, unlike the settle-coin lists the account snapshot reads:
 //! a flat row has `size` 0 and `side` "", and `leverage` "" under portfolio margin.
 use crate::wire::PositionRow;
-use crate::{BybitLinear, Category, Pending, Rest, Then, sign::Query};
+use crate::{BybitLinear, Category, Pending, Rest, Then, sign::Query, signing_rejection};
 use safe_cex_engine::model::{MarginType, PositionMode};
 use safe_cex_engine::request_context::Context;
 use safe_cex_engine::{Cx, ErrorKind, Outcome, Response, VenueError};
@@ -104,7 +104,7 @@ fn parse(response: &Response<'_>, symbol: &str) -> Result<Rails, String> {
         return Err(if body.ret_msg.is_empty() {
             format!("Bybit leverage read code {}", body.ret_code)
         } else {
-            body.ret_msg
+            signing_rejection(body.ret_code, &body.ret_msg).unwrap_or(body.ret_msg)
         });
     }
     let rows = body
@@ -247,6 +247,18 @@ mod tests {
                 sell: 10.0,
                 hedged: true
             })
+        );
+    }
+
+    #[test]
+    fn a_signature_refusal_reads_as_our_own_sentence() {
+        assert_eq!(
+            read(r#"{"retCode":10004,"retMsg":"error sign! origin_string[made-up]"}"#),
+            Err("Bybit request signature rejected (retCode 10004)".into())
+        );
+        assert_eq!(
+            read(r#"{"retCode":10005,"retMsg":"Permission denied"}"#),
+            Err("Permission denied".into())
         );
     }
 

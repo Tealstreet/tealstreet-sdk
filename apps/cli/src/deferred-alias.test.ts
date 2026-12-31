@@ -1,17 +1,16 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync } from 'node:fs';
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
-import { deferred, sessionFixture } from './deferred-test.fixture';
+import { deferred, removeTempConfigRoots, sessionFixture, tempConfigRoot } from './deferred-test.fixture';
 vi.setConfig({ testTimeout: 30_000 });
 vi.mock('./logger', () => ({ logger: { info() {}, warn() {} } }));
 beforeEach(() => {
   vi.resetModules();
   vi.useFakeTimers();
-  const root = mkdtempSync(join(tmpdir(), 'cli-owner-alias-'));
+  const root = tempConfigRoot('cli-owner-alias-');
   vi.stubEnv('TEALSTREET_CONFIG_DIR', root);
   vi.stubEnv('TEALSTREET_CONFIG_FILE', join(root, 'config.json'));
 });
+afterAll(removeTempConfigRoots);
 afterEach(async () => {
   (await import('./alias-sync')).stopAliasSync();
   vi.useRealTimers();

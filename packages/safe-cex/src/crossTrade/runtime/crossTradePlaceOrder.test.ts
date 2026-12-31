@@ -19,6 +19,7 @@ const makeExchange = (activeChasers: any[]): Exchange => {
 
 const makeMarket = (symbol: string): Market =>
   ({
+    reduceOnlyMarket: false,
     symbol,
     base: 'BTC',
     quote: 'USDT',

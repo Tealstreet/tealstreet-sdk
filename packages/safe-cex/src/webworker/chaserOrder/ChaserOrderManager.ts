@@ -1,6 +1,7 @@
 import type { Exchange } from '../../exchanges/base';
 
 import { sleep } from '@tealstreet/sleep/src/sleep';
+import { isErrorReported, isPhemexTradingCapacityRefusal } from '../../commandOutcome';
 import {
   Order,
   OrderFillEvent,
@@ -23,6 +24,7 @@ import {
   CHASER_UNCONFIRMED_ORDER_STOP_REASON,
   ChaserCompleteEvent,
 } from './ChaserOrderOptions';
+import { phemexChaseQuantity, PhemexChaseSettlement, phemexTerminalFill } from './phemexChaseSettlement';
 
 /**
  * A placement refusal a re-priced retry only repeats, as its stop reason: a refused key, or an
@@ -64,6 +66,8 @@ const LOST_PLACEMENT_CHECKS_MS = [1_000, 2_000, 4_000, 8_000];
 
 export class ChaserOrderManager {
   private _chaserOrderInstances: ChaserOrderInstance[] = [];
+  private readonly phemexSettlements = new WeakMap<ChaserOrderInstance, PhemexChaseSettlement>();
+  private readonly phemexCleanups = new Map<ChaserOrderInstance, Promise<void>>();
 
   log(message: string, instance: ChaserOrderInstance) {
     if (instance.exchange.isDisposed) return;
@@ -149,6 +153,7 @@ export class ChaserOrderManager {
       instance.markComplete('Exchange disposed while chase was active');
       return;
     }
+    if (instance.exchange.name === 'phemex') this.phemexSettlements.set(instance, new PhemexChaseSettlement());
     this._chaserOrderInstances.push(instance);
     void this.processInstance(instance).catch((error) => this.handleSupervisorError(instance, error, 'startup'));
   }
@@ -208,7 +213,7 @@ export class ChaserOrderManager {
     if (!ticker || !market) {
       this.log('no market or ticker found', instance);
       instance.markComplete('No market or ticker found');
-      exchange.emitter.emit('error', `Chaser no market or ticker found for ${instance.options.symbol}`);
+      exchange.emitter.emit('error', `Market data for ${instance.options.symbol} isn’t available yet`);
       throw new Error(`No market or ticker found for ${instance.options.symbol}`);
     }
 
@@ -234,8 +239,32 @@ export class ChaserOrderManager {
     return price;
   }
 
+  private placeOrders(instance: ChaserOrderInstance): Promise<string[]> {
+    const phemex = this.phemexSettlements.get(instance);
+    if (!phemex) return this.tryPlaceOrders(instance);
+    const placement = Promise.resolve()
+      .then(() => this.tryPlaceOrders(instance))
+      .then(async (ids) => {
+        // Adopt the acknowledged IDs before releasing the pending placement.
+        if (instance.isStopped) {
+          instance.trackOrderIds(ids);
+          if (this._chaserOrderInstances.includes(instance)) void this.cleanupInstance(instance);
+          await this.settleStoppedOrders(instance, phemex, ids);
+          return [];
+        }
+        instance.currentOrderIds = ids;
+        return ids;
+      })
+      .finally(() => {
+        instance.pendingPlacement = undefined;
+      });
+    instance.pendingPlacement = placement;
+    return placement;
+  }
+
   private async tryPlaceOrders(instance: ChaserOrderInstance, tries = 1): Promise<string[]> {
     const exchange = instance.exchange;
+    const phemex = this.phemexSettlements.get(instance);
     const maxTries = exchange.name === 'binance' ? 20 : 10;
 
     // Bail out on user-cancel BEFORE placing anything. Without these
@@ -251,13 +280,13 @@ export class ChaserOrderManager {
     if (!instance.remainingSize) {
       this.log('size is 0', instance);
       instance.markComplete('No remaining size. User likely cancelled order');
-      exchange.emitter.emit('error', 'Chaser has no remaining size. User likely cancelled order');
+      exchange.emitter.emit('error', 'The chase stopped because no order size remains');
       throw new Error('size is 0');
     }
 
     if (tries >= maxTries) {
       this.log(`failed to place orders after ${maxTries} tries`, instance);
-      exchange.emitter.emit('error', `Chaser failed to place orders after ${maxTries} tries`);
+      exchange.emitter.emit('error', `The chase stopped after ${maxTries} unsuccessful order attempts`);
       instance.markComplete(`Failed to place orders after ${maxTries} tries`);
       this.checkAndMarkIfComplete(instance);
       this.cleanupInstance(instance);
@@ -267,6 +296,15 @@ export class ChaserOrderManager {
     // hack for bybit for 1st order rejection
     instance.freshOrder = tries === 1;
 
+    const amount = phemex ? phemexChaseQuantity(instance) : instance.remainingSize;
+    if (phemex && amount <= 0) {
+      exchange.emitter.emit(
+        'warning',
+        `The chase on ${instance.options.symbol} ended. Its remaining size is below the exchange’s minimum order size.`,
+      );
+      instance.markComplete('No tradable chase remainder');
+      return [];
+    }
     const price = this.findBestPrice(instance);
     this.log(
       `tryPlaceOrders try=${tries} price=${price} size=${instance.remainingSize} tickDist=${instance.minTickDistance}`,
@@ -278,12 +316,13 @@ export class ChaserOrderManager {
       side: instance.options.side,
       type: OrderType.Limit,
       price,
-      amount: instance.remainingSize,
+      amount,
       reduceOnly: instance.options.reduceOnly,
       timeInForce: OrderTimeInForce.PostOnly,
     };
     // Undefined where the venue would refuse a caller id: the chase then behaves as before.
     const clientOrderId = exchange.mintClientOrderId?.(placeOpts);
+    if (phemex) phemex.clientOrderId = clientOrderId;
 
     let orderIds: string[] = [];
     let placementError: unknown;
@@ -292,31 +331,60 @@ export class ChaserOrderManager {
       this.log(`placeOrder returned: ${JSON.stringify(orderIds)}`, instance);
     } catch (e) {
       if (exchange.isDisposed) return [];
+      if (phemex) {
+        const ids = (e as { partialOrderIds?: unknown } | null)?.partialOrderIds;
+        if (Array.isArray(ids)) {
+          orderIds = [...new Set(ids.filter((id): id is string => typeof id === 'string' && id.length > 0))];
+        }
+      }
+      if (isPhemexTradingCapacityRefusal(e)) {
+        if (phemex) phemex.placementRefused = true;
+        if (!instance.isStopped) {
+          if (!isErrorReported(e)) exchange.emitter.emit('warning', e.message);
+          instance.markComplete(e.message);
+          this.checkAndMarkIfComplete(instance);
+          void this.cleanupInstance(instance);
+        }
+        return orderIds;
+      }
       placementError = e;
+      if (phemex && orderIds.length) {
+        phemex.placementUnknown = true;
+        if (isUnknownOutcome(e)) this.stopUnconfirmedPlacement(instance);
+        else if (!instance.isStopped) instance.markComplete('Chase placement only partially confirmed');
+      }
       diagnosticConsole.error(e);
       this.log(`placeOrder exception: ${e}`, instance);
     }
 
     if (exchange.isDisposed) return [];
 
+    const outcome = (placementError as { outcome?: unknown } | undefined)?.outcome;
+    const phemexUnconfirmed = phemex && orderIds.length === 0 && outcome !== 'rejected' && outcome !== 'notSent';
     if (clientOrderId && orderIds.length === 0) {
-      const lost = placementError !== undefined && isUnknownOutcome(placementError);
+      const lost = phemexUnconfirmed || (placementError !== undefined && isUnknownOutcome(placementError));
       // An empty result is checked once: some adapters swallow a lost response
       // into `[]`, but most return it for an ordinary rejection, which retries.
       if (lost || placementError === undefined) {
         const order = await this.findLostPlacement(instance, clientOrderId, lost ? LOST_PLACEMENT_CHECKS_MS : [0]);
         if (exchange.isDisposed) return [];
-        const finished = order?.status === OrderStatus.Closed || order?.status === OrderStatus.Canceled;
+        const terminalFill = phemex ? phemexTerminalFill(order) : undefined;
+        const finished = phemex
+          ? terminalFill !== undefined
+          : order?.status === OrderStatus.Closed || order?.status === OrderStatus.Canceled;
         if (order && !finished) {
           orderIds = [order.id];
         } else if (order) {
           // Filled, or cancelled (a post-only reject) after a partial fill: count it, then retry what is left.
-          instance.setFilledAmount(order.id, placementFilled(order));
+          instance.setFilledAmount(order.id, terminalFill ?? placementFilled(order));
           if (instance.isStopped) return [];
         } else if (lost) {
+          if (phemex) phemex.placementUnknown = true;
           // Placing again could double it. The order may still land, so say where to look —
           // also when a STOP arrived during the lookups, which is no evidence it did not.
-          const message = `Chaser for ${instance.options.symbol} stopped: could not confirm whether its order was placed — check open orders`;
+          const message = phemex
+            ? `The chase order on ${instance.options.symbol} may still be open. Check open orders.`
+            : `Chase for ${instance.options.symbol} was interrupted before its order was confirmed. Check your open orders before starting it again.`;
           this.log(message, instance);
           exchange.emitter.emit('error', message);
           if (!instance.isStopped) {
@@ -329,6 +397,11 @@ export class ChaserOrderManager {
           return [];
         }
       }
+    }
+    if (phemexUnconfirmed && !clientOrderId) {
+      phemex.placementUnknown = true;
+      this.stopUnconfirmedPlacement(instance);
+      return [];
     }
 
     const settled = orderIds.length === 0 ? settledRefusal(placementError) : undefined;
@@ -348,25 +421,16 @@ export class ChaserOrderManager {
     // already read `instance.currentOrderIds` (still empty/stale at
     // this point) and finished — these IDs would otherwise be orphan
     // resting orders the user can't see in the chaser list.
-    if (instance.isStopped && orderIds.length > 0) {
-      this.log(`isStopped after placeOrder; cancelling just-placed ${JSON.stringify(orderIds)}`, instance);
-      for (const orderId of orderIds) {
-        if (exchange.isDisposed) break;
-        try {
-          await exchange.cancelOrders([{ id: orderId, symbol: instance.options.symbol } as Order]);
-        } catch {
-          // already cancelled / filled / never made it — fine
-        }
+    if (orderIds.length > 0) {
+      if (instance.isStopped && !phemex) {
+        await this.cancelLateOrders(instance, orderIds);
+        return [];
       }
-      return [];
+      return orderIds;
     }
 
     if (instance.isStopped) {
       return [];
-    }
-
-    if (orderIds.length > 0) {
-      return orderIds;
     }
 
     instance.minTickDistance++;
@@ -380,6 +444,27 @@ export class ChaserOrderManager {
     }
 
     return this.tryPlaceOrders(instance, tries + 1);
+  }
+
+  private stopUnconfirmedPlacement(instance: ChaserOrderInstance) {
+    instance.exchange.emitter.emit(
+      'warning',
+      `Some ${instance.options.symbol} chase orders may still be open. Phemex could not confirm placement. Check your open orders.`,
+    );
+    if (!instance.isStopped) instance.markComplete(CHASER_UNCONFIRMED_ORDER_STOP_REASON);
+  }
+
+  private async cancelLateOrders(instance: ChaserOrderInstance, orderIds: string[]) {
+    if (!orderIds.length) return;
+    this.log(`isStopped after placeOrder; cancelling just-placed ${JSON.stringify(orderIds)}`, instance);
+    for (const orderId of orderIds) {
+      if (instance.exchange.isDisposed) break;
+      try {
+        await this.cancelChaseOrders(instance, [{ id: orderId, symbol: instance.options.symbol } as Order]);
+      } catch {
+        // Continue settling the other accepted orders.
+      }
+    }
   }
 
   /**
@@ -415,6 +500,7 @@ export class ChaserOrderManager {
 
   private async processInstance(instance: ChaserOrderInstance) {
     const exchange = instance.exchange;
+    const phemex = this.phemexSettlements.get(instance);
 
     this.log(`processInstance starting for ${instance.options.symbol}`, instance);
     const deadPrivateWsReason = await this.waitForBybitDemoPrivateWs(exchange);
@@ -433,9 +519,9 @@ export class ChaserOrderManager {
       return;
     }
 
-    const initialOrderIds = await this.tryPlaceOrders(instance);
+    const initialOrderIds = await this.placeOrders(instance);
     if (exchange.isDisposed) return;
-    instance.currentOrderIds = initialOrderIds;
+    if (!phemex) instance.currentOrderIds = initialOrderIds;
     this.log(`initial orderIds: ${JSON.stringify(instance.currentOrderIds)}`, instance);
     await sleep(1000);
     if (instance.isStopped || exchange.isDisposed) return;
@@ -449,7 +535,9 @@ export class ChaserOrderManager {
       let priceCheckTimeout: ReturnType<typeof setTimeout> | undefined;
       let queuedOrdersTimeout: ReturnType<typeof setTimeout> | undefined;
       let isCleanedUp = false;
-      let onUpdate: ((data: StoreData) => void | Promise<void>) | undefined;
+      let onUpdate:
+        ((data: StoreData, observed?: { orders: boolean; positions: boolean }) => void | Promise<void>) | undefined;
+      let stopObservations: (() => void) | undefined;
       let onFill: ((fill: OrderFillEvent) => void) | undefined;
       // Track whether the current order IDs have appeared in the store. This
       // is intentionally reset after each replace, because new order IDs can
@@ -467,6 +555,7 @@ export class ChaserOrderManager {
         }
 
         isCleanedUp = true;
+        stopObservations?.();
         if (priceCheckTimeout) {
           clearTimeout(priceCheckTimeout);
           priceCheckTimeout = undefined;
@@ -492,7 +581,15 @@ export class ChaserOrderManager {
 
       const applyOrderFillState = async (orders: Order[]) => {
         for (const order of orders) {
-          if (order.status === OrderStatus.Canceled && order.extra?.rejectReason === OrderRejectReason.PostOnly) {
+          if (phemex) {
+            const filled =
+              order.status === OrderStatus.Canceled || order.status === OrderStatus.Closed
+                ? phemexTerminalFill(order)
+                : placementFilled(order);
+            if (filled !== undefined && Number.isFinite(filled) && filled <= order.amount) {
+              instance.setFilledAmount(order.id, filled);
+            }
+          } else if (order.status === OrderStatus.Canceled && order.extra?.rejectReason === OrderRejectReason.PostOnly) {
             continue;
           } else {
             instance.subtractFilledSize(order);
@@ -588,13 +685,31 @@ export class ChaserOrderManager {
             const ordersToCancel = orders.filter(
               (order) => order.status !== OrderStatus.Closed && order.status !== OrderStatus.Canceled,
             );
-            if (ordersToCancel.length > 0) {
+            if (ordersToCancel.length > 0 || phemex) {
               this.log('cancelling orders', instance);
               try {
-                await exchange?.cancelOrders(ordersToCancel);
+                if (phemex) {
+                  const cancel = (orders: Order[]) => this.cancelChaseOrders(instance, orders);
+                  const settled = await phemex.cancel(instance, instance.currentOrderIds, cancel);
+                  if (!settled && !instance.isStopped) instance.markComplete('Failed to confirm cancellation and fills');
+                  // Also stopped when the last fills arrived with the cancel.
+                  if (instance.isStopped) {
+                    await this.cleanupInstance(instance);
+                    return;
+                  }
+                  instance.currentOrderIds = [];
+                } else {
+                  await this.cancelChaseOrders(instance, ordersToCancel);
+                }
                 if (exchange.isDisposed || instance.isStopped || isCleanedUp) return;
               } catch (cancelError: any) {
                 if (exchange.isDisposed || instance.isStopped || isCleanedUp) return;
+                if (isPhemexTradingCapacityRefusal(cancelError)) {
+                  instance.markComplete(cancelError.message);
+                  cleanup();
+                  await this.cleanupInstance(instance);
+                  return;
+                }
                 // For Hyperliquid: "already canceled, or filled" is expected when order was filled
                 // before we could cancel it - check fills via REST to confirm
                 const errorMsg = String(cancelError?.message || cancelError || '');
@@ -604,11 +719,11 @@ export class ChaserOrderManager {
                   errorMsg.includes('never placed');
 
                 if (useFillBasedTracking && isAlreadyFilledOrCanceled) {
-                  this.log(`cancel failed (order may be filled): ${errorMsg}`, instance);
+                  this.log(`Cancellation wasn’t confirmed: ${errorMsg}`, instance);
                   // Don't stop - we'll check fills via REST below
                 } else {
                   cleanup();
-                  exchange?.emitter.emit('error', 'Chaser failed to cancel orders, stopping');
+                  exchange?.emitter.emit('error', 'The chase stopped because its orders couldn’t be cancelled. Check your open orders.');
                   instance.markComplete('Failed to cancel orders');
                   this.log('failed to cancel orders', instance);
                   throw new Error('Failed to cancel orders');
@@ -654,9 +769,9 @@ export class ChaserOrderManager {
               return;
             }
 
-            const orderIds = await this.tryPlaceOrders(instance);
+            const orderIds = await this.placeOrders(instance);
             if (exchange.isDisposed || instance.isStopped || isCleanedUp) return;
-            instance.currentOrderIds = orderIds;
+            if (!phemex) instance.currentOrderIds = orderIds;
             hasSeenOrders = false;
             await sleep(1000);
             if (exchange.isDisposed || instance.isStopped || isCleanedUp) return;
@@ -785,7 +900,7 @@ export class ChaserOrderManager {
         }, wait);
       };
 
-      onUpdate = async (data: StoreData) => {
+      onUpdate = async (data: StoreData, observed) => {
         try {
           if (instance.isStopped) {
             this.log('instance is stopped from outside, unsubbing', instance);
@@ -796,7 +911,8 @@ export class ChaserOrderManager {
           }
 
           const ordersUpdateId = data.updateIds?.orders;
-          const hasOrderUpdate = ordersUpdateId === undefined || ordersUpdateId !== lastOrdersUpdateId;
+          const hasOrderUpdate =
+            observed?.orders ?? (ordersUpdateId === undefined || ordersUpdateId !== lastOrdersUpdateId);
           if (ordersUpdateId !== undefined) {
             lastOrdersUpdateId = ordersUpdateId;
           }
@@ -805,7 +921,8 @@ export class ChaserOrderManager {
           // never arrive. `confirmMissingOrders` stays tied to order updates —
           // a position-only notify is not evidence an order vanished.
           const positionsUpdateId = data.updateIds?.positions;
-          const hasPositionUpdate = positionsUpdateId === undefined || positionsUpdateId !== lastPositionsUpdateId;
+          const hasPositionUpdate =
+            observed?.positions ?? (positionsUpdateId === undefined || positionsUpdateId !== lastPositionsUpdateId);
           if (positionsUpdateId !== undefined) {
             lastPositionsUpdateId = positionsUpdateId;
           }
@@ -864,6 +981,16 @@ export class ChaserOrderManager {
       };
 
       exchange.on('update', onUpdate);
+      // Equal native censuses prove disappearance without incrementing UI mutation IDs.
+      let observations = exchange.store.observationIds;
+      stopObservations = exchange.store.subscribeAccountObservations((ids) => {
+        const observed = {
+          orders: ids.orders !== observations.orders,
+          positions: ids.positions !== observations.positions,
+        };
+        observations = ids;
+        void onUpdate?.(exchange.store.data, observed);
+      });
       // Only subscribe to fill events for exchanges that use fill-based tracking
       if (useFillBasedTracking) {
         exchange.on('fill', onFill);
@@ -903,14 +1030,108 @@ export class ChaserOrderManager {
       this.log(`my order ids ${myOrders.map((order) => `${order.id}:${order.status}`).join(',')}`, instance);
       if (myOrders?.length && myOrders.every((order) => order.status === OrderStatus.Closed)) {
         instance.markComplete();
-        instance.currentOrderIds = [];
+        if (!this.phemexSettlements.has(instance)) instance.currentOrderIds = [];
         return;
       }
     }
   }
 
-  async cleanupInstance(instance: ChaserOrderInstance) {
+  private async cancelChaseOrders(instance: ChaserOrderInstance, orders: Order[]) {
     const exchange = instance.exchange;
+    // An order the store already shows ended needs no cancel, and is never reported possibly open.
+    const notEnded = (candidates: Order[]) => {
+      const ended = new Set(
+        exchange.store.orders
+          .filter((order) => order.status === OrderStatus.Closed || order.status === OrderStatus.Canceled)
+          .map((order) => order.id),
+      );
+      return candidates.filter((order) => !ended.has(order.id));
+    };
+    const pending = notEnded(orders);
+    if (!pending.length || exchange.isDisposed) return;
+    try {
+      await exchange.cancelOrders(pending);
+    } catch (error) {
+      if (!exchange.isDisposed) exchange.syncAccountState?.();
+      const open = notEnded(pending);
+      if (!open.length) throw error;
+      if (isPhemexTradingCapacityRefusal(error)) {
+        if (!exchange.isDisposed) {
+          for (const order of open) this.phemexSettlements.get(instance)?.reportedOpen.add(order.id);
+          exchange.emitter.emit(
+            'warning',
+            `The chase stopped. ${instance.options.symbol} orders ${open.map((order) => order.id).join(', ')} may still be open. Cancel them from your open orders.`,
+          );
+        }
+      } else if (exchange.name === 'phemex' && instance.isStopped && !exchange.isDisposed) {
+        this.warnUnconfirmedCancel(instance, open.map((order) => order.id));
+      }
+      throw error;
+    }
+  }
+
+  private warnUnconfirmedCancel(instance: ChaserOrderInstance, ids: string[]) {
+    for (const id of ids) this.phemexSettlements.get(instance)?.reportedOpen.add(id);
+    instance.exchange.emitter.emit(
+      'warning',
+      `The chase could not confirm cancellation. ${instance.options.symbol} orders ${ids.join(', ')} may still be open. Check your open orders.`,
+    );
+  }
+
+  /** Cancels a stopped Phemex chase's orders, one request each, and reports any it cannot settle. */
+  private async settleStoppedOrders(instance: ChaserOrderInstance, phemex: PhemexChaseSettlement, ids: string[]) {
+    const { exchange, options } = instance;
+    const hasEnded = (id: string) =>
+      exchange.store.orders.some(
+        (order) => order.id === id && (order.status === OrderStatus.Closed || order.status === OrderStatus.Canceled),
+      );
+    const settle = async (id: string) => {
+      // A repricing cancel in flight answers first. Only a refused or unsent cancel is retried.
+      const inFlight = phemex.pendingCancel(id);
+      if (inFlight) await inFlight.catch(() => {});
+      try {
+        if (await phemex.cancel(instance, [id], (orders) => this.cancelChaseOrders(instance, orders))) return;
+      } catch {
+        phemex.cancelUnconfirmed = true;
+        if (exchange.isDisposed || phemex.reportedOpen.has(id)) return;
+        // A repricing cancel that failed before the chase stopped has not named its order yet.
+        if (!hasEnded(id)) {
+          this.warnUnconfirmedCancel(instance, [id]);
+          return;
+        }
+      }
+      phemex.cancelUnconfirmed = true;
+      if (exchange.isDisposed || phemex.stoppedExternally) return;
+      exchange.emitter.emit(
+        'error',
+        hasEnded(id)
+          ? `Couldn’t confirm the final fills of chase order ${id} on ${options.symbol}. Check your position.`
+          : `Couldn’t confirm the cancellation and final fills of chase order ${id} on ${options.symbol}. The order may still be open. Check open orders.`,
+      );
+    };
+    await Promise.all(ids.map(settle));
+  }
+
+  cleanupInstance(instance: ChaserOrderInstance): Promise<void> {
+    if (instance.exchange.name !== 'phemex') return this.cleanupOrders(instance);
+    const existing = this.phemexCleanups.get(instance);
+    if (existing) return existing;
+    let resolveCleanup!: (work: Promise<void>) => void;
+    const cleanup = new Promise<void>((resolve) => {
+      resolveCleanup = resolve;
+    }).finally(() => {
+      this.phemexCleanups.delete(instance);
+    });
+    // Register before cleanup synchronously detaches the chase.
+    this.phemexCleanups.set(instance, cleanup);
+    resolveCleanup(this.cleanupOrders(instance));
+    return cleanup;
+  }
+
+  private async cleanupOrders(instance: ChaserOrderInstance) {
+    const exchange = instance.exchange;
+    const phemex = this.phemexSettlements.get(instance);
+    const placement = instance.pendingPlacement;
     // Claimed on entry: a second, concurrent cleanup finds no ids left to
     // cancel and must not report the fill before the first one's cancel lands.
     const ownsCompletion = instance.claimCompleteEmission();
@@ -932,7 +1153,13 @@ export class ChaserOrderManager {
       this._chaserOrderInstances.splice(index, 1);
     }
 
-    if (instance.currentOrderIds?.length) {
+    if (phemex) {
+      const ids = instance.currentOrderIds;
+      instance.currentOrderIds = [];
+      await this.settleStoppedOrders(instance, phemex, ids);
+      // A kept order's repricing cancel is relinquished, but must answer before a disconnect.
+      await phemex.pendingCancels();
+    } else if (instance.currentOrderIds?.length) {
       // Snapshot the IDs and clear synchronously so an in-flight
       // `updateOrders` that reassigns `currentOrderIds` after our
       // await doesn't leak a fresh order past us. We cancel by ID
@@ -949,7 +1176,7 @@ export class ChaserOrderManager {
             exchange.store.orders.find((o) => o.id === orderId) ||
             ({ id: orderId, symbol: instance.options.symbol } as Order);
           try {
-            await exchange.cancelOrders([order]);
+            await this.cancelChaseOrders(instance, [order]);
           } catch {
             // already cancelled / filled / never placed — fine
           }
@@ -959,6 +1186,7 @@ export class ChaserOrderManager {
       }
     }
 
+    if (placement) await placement.catch((error) => this.log(`Pending chase placement failed: ${error}`, instance));
     if (ownsCompletion) await this.emitComplete(instance);
   }
 
@@ -1029,9 +1257,10 @@ export class ChaserOrderManager {
     return Math.min(instance.options.size, Math.max(0, delta));
   }
 
-  cleanupExchange(exchange: Exchange, reason = 'Exchange disposed while chase was active') {
+  async cleanupExchange(exchange: Exchange, reason = 'Exchange disposed while chase was active') {
     const instances = this._chaserOrderInstances.filter((instance) => instance.exchange === exchange);
-    for (const instance of instances) {
+    const started = instances.map((instance) => {
+      this.noteExternalStop(instance);
       if (!instance.isStopped) {
         instance.markComplete(reason);
         exchange.emitter.emit(
@@ -1039,9 +1268,21 @@ export class ChaserOrderManager {
           `Chaser for ${instance.options.symbol} was stopped because the exchange connection was disposed`,
         );
       }
-      // cleanupInstance detaches and splices synchronously before its first
-      // cancellation await, so callers can dispose the exchange immediately.
-      void this.cleanupInstance(instance);
+      // Detach and splice synchronously, then let callers await the cancellations.
+      return this.cleanupInstance(instance);
+    });
+    for (const [instance, pending] of this.phemexCleanups) {
+      if (instance.exchange !== exchange) continue;
+      this.noteExternalStop(instance);
+      started.push(pending);
+    }
+    if (exchange.name !== 'phemex') {
+      await Promise.all(started);
+      return;
+    }
+    const results = await Promise.allSettled(new Set(started));
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
     }
   }
 
@@ -1054,6 +1295,7 @@ export class ChaserOrderManager {
     const instances = this._chaserOrderInstances.filter((instance) => instance.exchange === exchange);
     const stopped: string[] = [];
     for (const instance of instances) {
+      this.noteExternalStop(instance);
       if (!instance.isStopped) {
         instance.markComplete(reason);
         stopped.push(instance.id);
@@ -1066,10 +1308,26 @@ export class ChaserOrderManager {
   remove(id: string) {
     const instance = this._chaserOrderInstances.find((instance) => instance.id === id);
     if (instance) {
+      this.noteExternalStop(instance);
       instance.markComplete('User cancelled');
       this.checkAndMarkIfComplete(instance);
       this.cleanupInstance(instance);
     }
+  }
+
+  private noteExternalStop(instance: ChaserOrderInstance) {
+    const phemex = this.phemexSettlements.get(instance);
+    if (phemex) phemex.stoppedExternally = true;
+  }
+
+  async settlePhemexSlice(instance: ChaserOrderInstance): Promise<number | undefined> {
+    const phemex = this.phemexSettlements.get(instance);
+    if (!phemex || phemex.stoppedExternally || instance.exchange.isDisposed) return;
+    if (!instance.isStopped) instance.markComplete('Slice timed out');
+    await this.cleanupInstance(instance);
+    if (phemex.stoppedExternally || phemex.placementRefused || phemex.placementUnknown || phemex.cancelUnconfirmed) return;
+    if (instance.exchange.isDisposed) return;
+    return phemexChaseQuantity(instance);
   }
 
   /**
@@ -1080,11 +1338,15 @@ export class ChaserOrderManager {
   removeKeepOrder(id: string) {
     const instance = this._chaserOrderInstances.find((instance) => instance.id === id);
     if (!instance) return;
+    this.noteExternalStop(instance);
     instance.markComplete(CHASER_KEPT_ORDER_STOP_REASON);
-    // Clear currentOrderIds BEFORE the array splice so any concurrent
-    // pass through cleanupInstance won't see them; we deliberately
-    // don't call cleanupInstance here (it would cancel them).
+    // Relinquish the resting IDs before detaching. Phemex still needs
+    // to finish any already submitted placement or cancel before disconnect.
     instance.currentOrderIds = [];
+    if (instance.exchange.name === 'phemex') {
+      void this.cleanupInstance(instance);
+      return;
+    }
     // Detach the supervisor's WS listeners synchronously — same
     // reason as `cleanupInstance` does it. Without this, the
     // listeners stay subscribed until the next `'update'` event

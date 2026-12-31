@@ -37,7 +37,7 @@ fn startup_authenticates_and_loads_account_atomically() {
             .iter()
             .filter(|a| matches!(a,Action::WsSend{text,..}if text.contains("\"subscribe\"")))
             .count(),
-        4
+        5
     );
     h.seed();
     let b = h.e.store().balance();
@@ -78,6 +78,39 @@ fn cumulative_fills_emit_execution_deltas_and_prices_once() {
     assert_eq!(
         h.e.store().orders()[0].status,
         safe_cex_engine::model::OrderStatus::Closed
+    );
+}
+
+#[test]
+fn a_fill_reported_after_a_limit_change_keeps_its_exact_price() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.e.take_frame(0.0);
+    // It bought at 130, and its limit was lowered to 110 before the report.
+    for (limit, qty, average) in [("130", "0.1", "100"), ("110", "0.3", "120")] {
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"10","price":"{limit}","createTime":"1","filledSize":"{qty}","averagePrice":"{average}","state":"partially_filled"}}]}}"#
+        ));
+    }
+    let fills = executions(h.e.take_frame(2.0).unwrap());
+    assert_eq!(fills, [(100.0, 0.0001), (130.0, 0.0002)]);
+}
+
+#[test]
+fn a_fill_priced_from_running_averages_has_no_binary_noise() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.e.take_frame(0.0);
+    for (qty, average) in [("41", "60321.4132"), ("42", "60321.420028571428571429")] {
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"100","price":"60000","createTime":"1","filledSize":"{qty}","averagePrice":"{average}","state":"partially_filled"}}]}}"#
+        ));
+    }
+    assert_eq!(
+        executions(h.e.take_frame(2.0).unwrap()),
+        [(60321.4132, 0.041), (60321.7, 0.001)]
     );
 }
 
@@ -264,8 +297,9 @@ fn corrected_clock_then_frozen_sleep_preserves_proven_live_order_suffix() {
         } else {
             true_start + 150.
         };
-        // An unpriceable observation must not consume proven live quantity as
-        // a historical floor when the clock has moved past its updateTime.
+        // An unpriceable observation must not consume proven live quantity as a
+        // historical floor when the clock has moved past its updateTime: it is a
+        // live fill, announced once without a price.
         let unpriceable = startup_execution(
             "proven-live",
             2,
@@ -282,6 +316,30 @@ fn corrected_clock_then_frozen_sleep_preserves_proven_live_order_suffix() {
             },
         );
         h.collect();
+        assert_eq!(
+            h.e.take_frame(START + 200.)
+                .map(executions)
+                .unwrap_or_default(),
+            [(0., 0.001)],
+            "sleep={sleep}, fill_after_capture={fill_after_capture}"
+        );
+        // The same quantity priced late announces nothing, but starts the next fill.
+        let late = startup_execution(
+            "proven-live",
+            2,
+            60000,
+            true_start + 1.,
+            updated,
+            "partially_filled",
+        );
+        h.handle(
+            START + 200.,
+            Event::WsMessage {
+                socket: h.private,
+                text: &late,
+            },
+        );
+        h.collect();
         assert!(
             h.e.take_frame(START + 200.)
                 .map(executions)
@@ -290,8 +348,8 @@ fn corrected_clock_then_frozen_sleep_preserves_proven_live_order_suffix() {
         );
         let suffix = startup_execution(
             "proven-live",
-            2,
-            60000,
+            3,
+            60100,
             true_start + 1.,
             updated,
             "partially_filled",
@@ -308,7 +366,7 @@ fn corrected_clock_then_frozen_sleep_preserves_proven_live_order_suffix() {
             h.e.take_frame(START + 200.)
                 .map(executions)
                 .unwrap_or_default(),
-            [(60000., 0.001)],
+            [(60300., 0.001)],
             "sleep={sleep}, fill_after_capture={fill_after_capture}"
         );
         h.handle(
@@ -557,14 +615,16 @@ fn position_closure_keeps_settings_and_blank_liquidation_preserves_display() {
 fn stale_balance_snapshot_cannot_overwrite_newer_account_push() {
     let mut h = Harness::new();
     h.open_private();
-    h.modes();
+    h.seed();
+    h.handle(POLL_MS, Event::TimerFired { timer: h.tick });
+    h.collect();
     h.reply("account/positions", r#"{"code":"0","data":[]}"#);
     h.ws(r#"{"arg":{"channel":"account"},"data":{"totalEquity":"1234"}}"#);
     h.reply(
         "balances",
         r#"{"code":"0","data":[{"balance":"10","available":"10","frozen":"0"}]}"#,
     );
-    assert_eq!(h.e.store().balance().total, 1234.0);
+    assert_eq!(h.e.store().balance().total, 1233.5);
 }
 
 #[test]
@@ -583,6 +643,40 @@ fn login_waits_for_valid_global_modes_before_initial_snapshot() {
     );
     assert!(!h.e.store().loaded().positions);
     assert!(h.pending.is_empty());
+}
+/// TEAL-1133: a push carries equity or exposure, never both, so neither loads the balance or
+/// makes the first read's answer stale.
+#[test]
+fn a_push_before_the_first_read_loads_no_balance() {
+    let positions = format!(r#"{{"arg":{{"channel":"positions"}},"data":[{POSITION}]}}"#);
+    let account = r#"{"arg":{"channel":"account"},"data":{"totalEquity":"1234"}}"#;
+    for pushes in [
+        vec![positions.as_str()],
+        vec![account],
+        vec![account, &positions],
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.modes();
+        h.reply(
+            "account/positions",
+            &format!(r#"{{"code":"0","data":[{POSITION}]}}"#),
+        );
+        for push in pushes {
+            h.ws(push);
+            let store = h.e.store();
+            assert!(!store.loaded().balance, "{push}: {:?}", store.balance());
+        }
+        h.reply(
+            "balances",
+            r#"{"code":"0","data":[{"currency":"USDT","balance":"1010","available":"1000","frozen":"10"}]}"#,
+        );
+        let b = h.e.store().balance();
+        assert!(h.e.store().loaded().balance);
+        assert_eq!((b.used, b.total, b.upnl), (0.72, 1010.0, 0.5));
+        h.ws(account);
+        assert_eq!(h.e.store().balance().total, 1233.5);
+    }
 }
 // Live body with a position open: available has dropped by its initial margin.
 #[test]
@@ -658,6 +752,62 @@ fn first_terminal_frames_prevent_later_open_rows_for_normal_and_algo_orders() {
     h.ws(&algo("canceled"));
     h.ws(&algo("live"));
     assert!(h.e.store().orders().is_empty());
+}
+
+/// When an entry fills BloFin replaces its attached leg with a TP/SL order under a new id and no
+/// client id, so `sourceOrderId` is all that says whose it was (TEAL-1252). A row without one is
+/// nobody's: it must never be guessed onto an entry.
+#[test]
+fn a_filled_entrys_stop_names_its_entry_and_stands_alone() {
+    use safe_cex_engine::model::StopScope;
+    let row = |tpsl: &str, link: &str| {
+        format!(
+            r#"{{"instId":"BTC-USDT","tpslId":"{tpsl}","clientOrderId":null,"side":"sell","size":"1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slTriggerPriceType":"mark","slOrderPrice":"-1"{link},"state":"live"}}"#
+        )
+    };
+    let rows = [
+        (row("900", r#","sourceOrderId":"123""#), Some("123")),
+        (row("901", ""), None),
+        (row("902", r#","sourceOrderId":"""#), None),
+        (row("903", r#","sourceOrderId":null"#), None),
+        (row("904", r#","sourceOrderId":"0""#), None),
+    ];
+    let check = |h: &Harness| {
+        for (id, (_, entry)) in (900..).zip(&rows) {
+            let stop = h.e.store().order(&format!("{id}__stop_loss")).unwrap();
+            assert_eq!(stop.parent_id.as_deref(), *entry, "{id}");
+            assert_eq!(
+                stop.extra.as_ref().and_then(|extra| extra.stop_scope),
+                entry.map(|_| StopScope::Standalone),
+                "{id}"
+            );
+            assert!(stop.reduce_only, "{id}");
+        }
+    };
+    let data = rows.each_ref().map(|(row, _)| row.as_str()).join(",");
+
+    let mut stream = Harness::new();
+    stream.open_private();
+    stream.seed();
+    stream.ws(&format!(
+        r#"{{"arg":{{"channel":"orders-algo"}},"data":[{data}]}}"#
+    ));
+    check(&stream);
+
+    let mut census = Harness::new();
+    census.open_private();
+    census.modes();
+    census.reply("account/positions", r#"{"code":"0","data":[]}"#);
+    census.reply("balances", r#"{"code":"0","data":[]}"#);
+    census.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    census.reply(
+        "orders-tpsl-pending",
+        &format!(r#"{{"code":"0","data":[{data}]}}"#),
+    );
+    for path in ["orders-tpsl-pending", "orders-algo-pending"] {
+        census.reply(path, r#"{"code":"0","data":[]}"#);
+    }
+    check(&census);
 }
 
 #[test]
@@ -1576,9 +1726,10 @@ fn startup_missing_quote_basis_does_not_invent_a_suffix_price() {
     assert!(executions(h.e.take_frame(START + 2.0).unwrap()).is_empty());
     startup_reply_at(&mut h, "orders-pending", &startup_orders(4, 0), START + 3.0);
     finish_startup_orders(&mut h, START + 4.0);
-    assert!(
-        h.e.take_frame(START + 4.0)
-            .is_none_or(|f| executions(f).is_empty())
+    assert_eq!(
+        executions(h.e.take_frame(START + 4.0).unwrap()),
+        [(0.0, 0.002)],
+        "neither the order's average nor the whole value over the new part"
     );
     let live = startup_execution(
         "123",
@@ -1810,7 +1961,7 @@ fn first_old_order_after_empty_startup_census_never_assumes_a_zero_prefix() {
 }
 
 #[test]
-fn post_ready_missing_quote_gap_is_visible_and_later_proven_suffix_continues_once() {
+fn a_fill_after_a_missing_quote_is_not_known_and_the_next_is_exact() {
     const START: f64 = 1_700_000_000_000.0;
     let mut h = Harness::new_at(START);
     h.open_private();
@@ -1834,11 +1985,11 @@ fn post_ready_missing_quote_gap_is_visible_and_later_proven_suffix_continues_onc
         },
     );
     h.collect();
-    assert!(
-        h.e.take_frame(START + 4.0)
-            .is_none_or(|f| executions(f).is_empty())
+    // Four filled before at an unknown value, which the average covers too.
+    assert_eq!(
+        executions(h.e.take_frame(START + 4.0).unwrap()),
+        [(0.0, 0.002)]
     );
-    assert!(h.actions.iter().any(|a|matches!(a,Action::Notice(safe_cex_engine::Notice::Event(event)) if event.level == safe_cex_engine::Level::Error && event.message.contains("execution price unavailable for order 123")&& event.message.contains("missing cumulative quote baseline"))));
     h.handle(
         START + 5.0,
         Event::WsMessage {
@@ -1936,7 +2087,7 @@ fn explicit_unfilled_socket_order_proves_zero_prefix_without_creation_time() {
 }
 
 #[test]
-fn unpriceable_live_quote_preserves_the_proven_basis_visibly_and_next_quote_recovers() {
+fn a_live_fill_its_quote_cannot_price_is_still_announced_once() {
     const START: f64 = 1_700_000_000_000.0;
     for (known_average, invalid_average) in [(100, 0), (100, 50), (150, 100)] {
         let mut h = Harness::new_at(START);
@@ -1967,8 +2118,35 @@ fn unpriceable_live_quote_preserves_the_proven_basis_visibly_and_next_quote_reco
             },
         );
         h.collect();
+        // It filled, so it is announced; an average below the earlier fills is no price.
+        assert_eq!(
+            executions(h.e.take_frame(START + 4.0).unwrap()),
+            [(0.0, 0.002)]
+        );
+        // The row again, an amend at the same filled size, and an order read at it.
+        let amended = invalid.replace(r#""price":"100""#, r#""price":"101""#);
+        for repeat in [&invalid, &amended] {
+            h.handle(
+                START + 4.5,
+                Event::WsMessage {
+                    socket: h.private,
+                    text: repeat,
+                },
+            );
+            h.collect();
+        }
+        h.handle(START + 10_000.0, Event::TimerFired { timer: h.tick });
+        h.collect();
+        h.reply("orders-pending", &startup_orders(6, invalid_average));
+        for path in [
+            "orders-pending",
+            "orders-tpsl-pending",
+            "orders-algo-pending",
+        ] {
+            h.reply(path, r#"{"code":"0","data":[]}"#);
+        }
         assert!(
-            h.e.take_frame(START + 4.0)
+            h.e.take_frame(START + 10_000.0)
                 .is_none_or(|frame| executions(frame).is_empty())
         );
         assert!(h.actions.iter().any(|action| matches!(action, Action::Notice(safe_cex_engine::Notice::Event(event)) if event.level == safe_cex_engine::Level::Error && event.message.contains("execution price unavailable for order 123"))), "invalid average {invalid_average} must visibly reject the current quote and preserve the proven basis");
@@ -1977,11 +2155,11 @@ fn unpriceable_live_quote_preserves_the_proven_basis_visibly_and_next_quote_reco
             8,
             130,
             START - 100.0,
-            START + 5.0,
+            START + 10_005.0,
             "partially_filled",
         );
         h.handle(
-            START + 6.0,
+            START + 10_006.0,
             Event::WsMessage {
                 socket: h.private,
                 text: &seed,
@@ -1989,12 +2167,12 @@ fn unpriceable_live_quote_preserves_the_proven_basis_visibly_and_next_quote_reco
         );
         h.collect();
         assert_eq!(
-            executions(h.e.take_frame(START + 6.0).unwrap()),
-            [(260.0 - f64::from(known_average), 0.004)],
-            "the next valid quote recovers the interval from the last proven prefix"
+            executions(h.e.take_frame(START + 10_006.0).unwrap()),
+            [(0.0, 0.002)],
+            "no repeat makes the refused or missing total a start to subtract from"
         );
-        let suffix = startup_execution("123", 10, 140, START - 100.0, START + 7.0, "filled");
-        for now in [START + 8.0, START + 9.0] {
+        let suffix = startup_execution("123", 10, 140, START - 100.0, START + 10_007.0, "filled");
+        for now in [START + 10_008.0, START + 10_009.0] {
             h.handle(
                 now,
                 Event::WsMessage {
@@ -2005,7 +2183,7 @@ fn unpriceable_live_quote_preserves_the_proven_basis_visibly_and_next_quote_reco
             h.collect();
         }
         assert_eq!(
-            executions(h.e.take_frame(START + 9.0).unwrap()),
+            executions(h.e.take_frame(START + 10_009.0).unwrap()),
             [(180.0, 0.002)]
         );
     }
@@ -2049,8 +2227,8 @@ fn decreasing_quote_cannot_price_the_next_execution_from_the_rejected_value() {
             .unwrap_or_default();
     assert_eq!(
         fills,
-        [(160.0, 0.004)],
-        "the valid quote must recover the full interval from the last proven prefix"
+        [(0.0, 0.002), (0.0, 0.002)],
+        "both are announced, and neither is priced from the total that went down"
     );
 }
 
@@ -2180,12 +2358,11 @@ fn unpriceable_pre_session_quote_advances_only_the_quiet_historical_quantity_flo
             },
         );
         h.collect();
-        assert!(
-            h.e.take_frame(START + 5.0)
-                .is_none_or(|frame| executions(frame).is_empty()),
-            "a missing historical quote cannot replay historical quantity4..6 as live"
+        assert_eq!(
+            executions(h.e.take_frame(START + 5.0).unwrap()),
+            [(0.0, 0.002)],
+            "only 6..8 is new: historical quantity 4..6 is never announced as live"
         );
-        assert!(h.actions.iter().any(|action| matches!(action, Action::Notice(safe_cex_engine::Notice::Event(event)) if event.level == safe_cex_engine::Level::Error && event.message.contains("missing cumulative quote baseline"))));
         let suffix = startup_execution("123", 10, 140, START - 100.0, START + 6.0, "filled");
         for now in [START + 7.0, START + 8.0] {
             h.handle(
@@ -2335,6 +2512,8 @@ fn jittered(actual: f64, nominal: f64) -> bool {
 fn auth_failure_ticks_are_jittered_while_healthy_ticks_keep_their_cadence() {
     let mut h = Harness::new();
     h.seed();
+    // Unanswered, so no follow-up read's window lands after the next tick's timer.
+    h.scripts_usdc = true;
     let mut now = 10_000.0;
     let mut tick = h.tick;
     let fire = |h: &mut Harness, timer, now: f64| {
@@ -2511,6 +2690,9 @@ fn kept_attached_tpsl_leg_is_not_duplicated_by_its_parent() {
     };
     poll_lists(&mut h, 10_000.0, POSITION, parent, tpsl);
     assert_eq!(legs(&h), ["T1__take_profit"]);
+    let leg = h.e.store().order("T1__take_profit").unwrap();
+    assert_eq!(leg.parent_id.as_deref(), Some("X"));
+    assert_eq!(leg.extra.as_ref().and_then(|extra| extra.stop_scope), None);
     let bad = tpsl.replace("\"size\":\"1\"", "\"filledSize\":null");
     let logs = poll_lists(&mut h, 20_000.0, POSITION, parent, &bad);
     assert!(
@@ -2654,31 +2836,31 @@ fn known_live_prefix_for_price_overflow() -> Harness {
 }
 
 #[test]
-fn incremental_price_overflow_emits_no_invalid_financial_receipt() {
+fn incremental_price_overflow_never_reaches_the_announced_fill() {
     let mut h = known_live_prefix_for_price_overflow();
     // The cumulative quote is finite (1.5e308), but /0.5 overflows.
     h.ws(&prefix_overflow_event("1.5", "1e308"));
     let fills = h.e.take_frame(1.0).map(executions).unwrap_or_default();
-    assert!(
-        fills.is_empty(),
-        "invalid incremental price must be rejected before delivery: {fills:?}"
-    );
+    assert_eq!(fills, [(0.0, 0.0005)], "it filled, and nothing prices it");
 }
 
 #[test]
-fn incremental_price_overflow_keeps_the_same_quantity_correction_eligible() {
+fn a_correction_after_an_incremental_price_overflow_announces_nothing_again() {
     let mut h = known_live_prefix_for_price_overflow();
     h.ws(&prefix_overflow_event("1.5", "1e308"));
-    // Drain any old-code invalid receipt to isolate consumed eligibility.
     h.e.take_frame(1.0);
     let corrected = prefix_overflow_event("1.5", "100");
     h.ws(&corrected);
     h.ws(&corrected);
     let fills = h.e.take_frame(1.0).map(executions).unwrap_or_default();
+    assert_eq!(fills, [], "the same quantity was already announced");
+    for (quantity, average) in [("2", "110"), ("2.5", "120")] {
+        h.ws(&prefix_overflow_event(quantity, average));
+    }
     assert_eq!(
-        fills,
-        [(298.0, 0.0005)],
-        "corrected suffix uses the last proven q1/value1 exactly once"
+        executions(h.e.take_frame(1.0).unwrap()),
+        [(0.0, 0.0005), (160.0, 0.0005)],
+        "not known until two totals fit again, then their difference"
     );
 }
 
@@ -2744,4 +2926,447 @@ fn refused_startup_read_seeds_only_real_execution_suffixes() {
             .unwrap_or_default()
             .is_empty()
     );
+}
+
+/// A reduce-only row on a flat account; BloFin accepts it, then cancels it without a reason.
+fn reduce_only_event(id: &str, state: &str, created: u64, updated: u64) -> String {
+    format!(
+        r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"{id}","orderType":"limit","side":"sell","size":"200","price":"60200","reduceOnly":"true","createTime":"{created}","updateTime":"{updated}","filledSize":"0","averagePrice":"0","state":"{state}"}}]}}"#
+    )
+}
+
+fn flat_harness() -> Harness {
+    let mut h = Harness::new();
+    h.open_private();
+    h.modes();
+    h.reply("account/positions", r#"{"code":"0","data":[]}"#);
+    h.reply(
+        "balances",
+        r#"{"code":"0","data":[{"currency":"USDT","balance":"11012","available":"11012","frozen":"0"}]}"#,
+    );
+    for path in [
+        "orders-pending",
+        "orders-tpsl-pending",
+        "orders-algo-pending",
+    ] {
+        h.reply(path, r#"{"code":"0","data":[]}"#);
+    }
+    h.actions.clear();
+    h
+}
+
+fn rejections(h: &mut Harness) -> Vec<String> {
+    std::mem::take(&mut h.actions)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == "order.rejected" =>
+            {
+                let reason = ("exchangeCancel", "reduceOnly".into());
+                assert!(event.fields.contains(&reason), "{event:?}");
+                Some(event.message)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn blofin_cancelled(id: &str) -> String {
+    format!(
+        "BloFin cancelled the reduce-only sell BTCUSDT order (ID {id}) seconds after accepting it. \
+         Reduce-only orders are cancelled when there is no position to reduce."
+    )
+}
+
+/// BloFin's cancel names no cause, so none is ever stored.
+fn reason(h: &Harness, id: &str) -> Option<safe_cex_engine::model::RejectReason> {
+    h.e.store()
+        .order(id)
+        .and_then(|order| order.extra.as_ref().and_then(|extra| extra.reject_reason))
+}
+
+fn assert_quiet_cancel(h: &mut Harness, id: &str) {
+    use safe_cex_engine::model::OrderStatus;
+    assert_eq!(
+        h.e.store().order(id).unwrap().status,
+        OrderStatus::Canceled,
+        "{id}"
+    );
+    assert_eq!(reason(h, id), None, "{id}");
+    assert!(rejections(h).is_empty(), "{id}");
+}
+
+// Debbi, 2026-11-30: two reduce-only sells appeared and vanished with no message.
+#[test]
+fn a_reduce_only_order_cancelled_on_arrival_is_announced_once_without_a_cause() {
+    use safe_cex_engine::model::OrderStatus;
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("601", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("601", "canceled", 1_000, 1_040));
+    assert_eq!(
+        h.e.store().order("601").unwrap().status,
+        OrderStatus::Canceled
+    );
+    assert_eq!(reason(&h, "601"), None);
+    assert_eq!(rejections(&mut h), [blofin_cancelled("601")]);
+    h.ws(&reduce_only_event("601", "canceled", 1_000, 1_080));
+    assert!(
+        rejections(&mut h).is_empty(),
+        "a repeated terminal frame must not announce again"
+    );
+}
+
+// Two reduce-only sells cancelled together read as two messages, not one repeated (Debbi had two).
+#[test]
+fn two_reduce_only_cancels_on_one_symbol_are_announced_apart() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("612", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("613", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("612", "canceled", 1_000, 1_040));
+    h.ws(&reduce_only_event("613", "canceled", 1_000, 1_040));
+    assert_eq!(
+        rejections(&mut h),
+        [blofin_cancelled("612"), blofin_cancelled("613")]
+    );
+}
+
+// The terminal set keeps 500 ids; a cancel replayed after it forgot this one finds the stored
+// order already cancelled and stays quiet.
+#[test]
+fn a_cancel_replayed_after_its_id_left_the_terminal_set_stays_quiet() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("614", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("614", "canceled", 1_000, 1_040));
+    assert_eq!(rejections(&mut h), [blofin_cancelled("614")]);
+    for i in 0..501 {
+        let id = format!("9{i:04}");
+        h.ws(&reduce_only_event(&id, "filled", 1_000, 1_000).replace(
+            r#""filledSize":"0","averagePrice":"0""#,
+            r#""filledSize":"200","averagePrice":"60200""#,
+        ));
+    }
+    h.actions.clear();
+    h.ws(&reduce_only_event("614", "canceled", 1_000, 1_040));
+    assert_quiet_cancel(&mut h, "614");
+}
+
+// A cancel for an order this account never saw live announces nothing.
+#[test]
+fn a_reduce_only_cancel_for_an_unseen_order_stays_quiet() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("615", "canceled", 1_000, 1_040));
+    assert!(rejections(&mut h).is_empty());
+}
+
+// The notice states only that BloFin cancelled it, so a close cancelled moments after its
+// position closed is announced too: accurate, though not a refusal (accepted, TEAL 2026-11-30).
+#[test]
+fn a_close_cancelled_moments_after_its_position_closed_is_announced_without_a_cause() {
+    let mut h = flat_harness();
+    h.ws(&format!(
+        r#"{{"arg":{{"channel":"positions"}},"data":[{POSITION}]}}"#
+    ));
+    h.ws(&reduce_only_event("602", "live", 1_000, 1_000));
+    h.ws(r#"{"arg":{"channel":"positions"},"data":[]}"#);
+    h.ws(&reduce_only_event("602", "canceled", 1_000, 1_040));
+    assert_eq!(reason(&h, "602"), None);
+    assert_eq!(rejections(&mut h), [blofin_cancelled("602")]);
+}
+
+// A close order outliving its position long after it rested is housekeeping: no notice.
+#[test]
+fn a_reduce_only_order_cancelled_long_after_it_rested_stays_quiet() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("603", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("603", "canceled", 1_000, 3_600_000));
+    assert_quiet_cancel(&mut h, "603");
+}
+
+// The trader's own cancel is not BloFin cancelling it.
+#[test]
+fn a_reduce_only_order_the_user_cancels_on_arrival_stays_quiet() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("604", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("604", "canceled", 1_000, 1_040).replace(
+        r#""state":"canceled""#,
+        r#""state":"canceled","cancelSource":"user_canceled""#,
+    ));
+    assert_quiet_cancel(&mut h, "604");
+}
+
+// Missing or reversed times cannot place the cancel inside the window.
+#[test]
+fn a_reduce_only_cancel_without_ordered_times_stays_quiet() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("605", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("605", "canceled", 1_000, 1_000).replace(r#","updateTime":"1000""#, ""));
+    assert_quiet_cancel(&mut h, "605");
+    h.ws(&reduce_only_event("606", "live", 2_000, 2_000));
+    h.ws(&reduce_only_event("606", "canceled", 2_000, 1_000));
+    assert_quiet_cancel(&mut h, "606");
+    h.ws(&reduce_only_event("607", "live", 0, 0));
+    h.ws(&reduce_only_event("607", "canceled", 0, 0)
+        .replace(r#","createTime":"0","updateTime":"0""#, ""));
+    assert_quiet_cancel(&mut h, "607");
+}
+
+// Only an explicit zero fill, with no fill seen before, counts as unfilled.
+#[test]
+fn a_reduce_only_cancel_without_proof_of_no_fill_stays_quiet() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("608", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("608", "canceled", 1_000, 1_040).replace(r#""filledSize":"0","#, ""));
+    assert_quiet_cancel(&mut h, "608");
+    h.ws(&reduce_only_event("609", "live", 1_000, 1_000));
+    h.ws(
+        &reduce_only_event("609", "partially_filled", 1_000, 1_020).replace(
+            r#""filledSize":"0","averagePrice":"0""#,
+            r#""filledSize":"50","averagePrice":"60200""#,
+        ),
+    );
+    h.ws(&reduce_only_event("609", "canceled", 1_000, 1_040).replace(r#""filledSize":"0","#, ""));
+    assert!(rejections(&mut h).is_empty());
+    assert_eq!(reason(&h, "609"), None);
+}
+
+// A fill reported without a price leaves no execution baseline, but the stored order still
+// shows it filled; a stale zero-fill cancel after it must not announce.
+#[test]
+fn a_reduce_only_cancel_after_an_unpriced_fill_stays_quiet() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("610", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("610", "partially_filled", 1_000, 1_020)
+        .replace(r#""filledSize":"0""#, r#""filledSize":"50""#));
+    assert!(h.e.store().order("610").unwrap().filled > 0.0);
+    h.ws(&reduce_only_event("610", "canceled", 1_000, 1_040));
+    assert!(rejections(&mut h).is_empty());
+    assert_eq!(reason(&h, "610"), None);
+}
+
+// An ordinary order cancelled quickly says nothing.
+#[test]
+fn a_quick_cancel_of_an_ordinary_order_stays_quiet() {
+    let mut h = flat_harness();
+    let ordinary = |state| {
+        reduce_only_event(
+            "611",
+            state,
+            1_000,
+            if state == "live" { 1_000 } else { 1_040 },
+        )
+        .replace(r#""reduceOnly":"true""#, r#""reduceOnly":"false""#)
+    };
+    h.ws(&ordinary("live"));
+    h.ws(&ordinary("canceled"));
+    assert_quiet_cancel(&mut h, "611");
+}
+
+#[test]
+fn authoritative_position_size_must_be_readable_before_certifying_flat() {
+    for size in [Some("bad"), None, Some("0")] {
+        let mut h = Harness::new();
+        h.modes();
+        let row = match size {
+            Some(size) => {
+                POSITION.replace("\"positions\":\"4\"", &format!("\"positions\":\"{size}\""))
+            }
+            None => POSITION.replace("\"positions\":\"4\",", ""),
+        };
+        h.reply(
+            "account/positions",
+            &format!(r#"{{"code":"0","data":[{row}]}}"#),
+        );
+        if h.pending
+            .iter()
+            .any(|request| request.url.contains("balances"))
+        {
+            h.reply("balances", r#"{"code":"0","data":[{"currency":"USDT","balance":"1010","available":"1000","frozen":"10"}]}"#);
+        }
+        assert_eq!(
+            h.e.store().positions_complete(),
+            size == Some("0"),
+            "{size:?}"
+        );
+    }
+}
+
+/// Each order decision the engine reported: its code, order id and message.
+fn order_decisions(actions: Vec<Action>) -> Vec<(&'static str, String, String)> {
+    use safe_cex_engine::log::{Value, code};
+    actions
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if matches!(event.code, code::ORDER_ACCEPTED | code::ORDER_REJECTED) =>
+            {
+                let id = event.fields.iter().find_map(|(name, value)| match value {
+                    Value::Str(id) if *name == "orderId" => Some(id.to_string()),
+                    _ => None,
+                });
+                Some((
+                    event.code,
+                    id.unwrap_or_default(),
+                    event.message.to_string(),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn every_order_decision_names_the_placed_order() {
+    let accepted = |id: &str| {
+        (
+            "order.accepted",
+            id.to_string(),
+            "Order accepted".to_string(),
+        )
+    };
+    let post_only = |id: &str, state: &str, source: &str| {
+        reduce_only_event(id, state, 1_000, 1_040)
+            .replace("\"reduceOnly\":\"true\"", "\"reduceOnly\":\"false\"")
+            .replace("\"orderType\":\"limit\"", "\"orderType\":\"post_only\"")
+            .replace(
+                "\"averagePrice\"",
+                &format!("\"cancelSource\":\"{source}\",\"averagePrice\""),
+            )
+    };
+    let mut h = flat_harness();
+    let mut decisions = |text: &str| {
+        h.ws(text);
+        order_decisions(std::mem::take(&mut h.actions))
+    };
+    assert_eq!(
+        decisions(&reduce_only_event("701", "live", 1_000, 1_000)),
+        [accepted("701")]
+    );
+    assert_eq!(
+        decisions(&reduce_only_event("701", "canceled", 1_000, 1_040)),
+        [("order.rejected", "701".to_string(), blofin_cancelled("701"))]
+    );
+    assert_eq!(decisions(&post_only("702", "live", "")), [accepted("702")]);
+    let refused = decisions(&post_only("702", "canceled", "system_canceled"));
+    assert_eq!(
+        (refused[0].0, refused[0].1.as_str()),
+        ("order.rejected", "702")
+    );
+    assert!(
+        refused[0]
+            .2
+            .ends_with(safe_cex_engine::error::POST_ONLY_REFUSED)
+    );
+    assert_eq!(decisions(&post_only("703", "live", "")), [accepted("703")]);
+    assert_eq!(
+        decisions(&post_only("703", "canceled", "user_canceled")),
+        []
+    );
+    // A TP/SL order is stored per leg, and placed under its own id.
+    let tpsl = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"704","orderType":"conditional","side":"sell","size":"-1","tpTriggerPrice":"70000","slTriggerPrice":"50000","reduceOnly":"true","state":"live","createTime":"1000","updateTime":"1000"}]}"#;
+    assert_eq!(decisions(tpsl), [accepted("704")]);
+}
+
+const FLAT: &str = r#"{"code":"0","data":[]}"#;
+
+const LOST: &str = r#"{"arg":{"channel":"positions"},"action":1,"data":[]}"#;
+
+/// Fires the re-read a lost position update arms, `delay` from now.
+fn fire_reread(h: &mut Harness, delay: f64) {
+    let due = h.now + delay;
+    let timer = (h.actions.iter())
+        .find_map(|action| match action {
+            Action::SetTimer { timer, at_ms } if *at_ms == due => Some(*timer),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("read again after {delay}"));
+    h.actions.clear();
+    h.handle(due, Event::TimerFired { timer });
+    h.collect();
+}
+
+/// TEAL-1296: a position message the SDK cannot read whole is an update it lost.
+#[test]
+fn a_position_push_that_cannot_be_read_has_the_list_read_again() {
+    for lost in [
+        r#"{"arg":{"channel":"positions"},"action":1,"data":[]}"#,
+        r#"{"arg":{"channel":"positions"},"data":{}}"#,
+        r#"{"arg":{"channel":"positions"},"data":[{"instId":"BTC-USDT","positions":{}}]}"#,
+        r#"{"arg":{"channel":"positions"},"data":[{"positions":{}}]}"#,
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        assert!(h.e.store().positions_complete());
+        h.actions.clear();
+        h.ws(lost);
+        assert!(!h.e.store().positions_complete(), "{lost}");
+        fire_reread(&mut h, 500.0);
+        h.reply("account/positions", FLAT);
+        h.reply("balances", BALANCES);
+        assert!(h.e.store().positions().is_empty() && h.e.store().positions_complete());
+    }
+}
+
+/// TEAL-1296: the read already out cannot answer for the lost update, so another follows it.
+#[test]
+fn a_position_update_lost_while_a_read_is_out_is_read_after_it() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.actions.clear();
+    h.ws(LOST);
+    fire_reread(&mut h, 500.0);
+    let older = h.take("account/positions");
+    h.ws(LOST);
+    fire_reread(&mut h, 1_000.0);
+    assert!(
+        !h.pending
+            .iter()
+            .any(|r| r.url.contains("account/positions")),
+        "one read at a time"
+    );
+    h.respond(older, FLAT);
+    h.reply("balances", BALANCES);
+    assert!(!h.e.store().positions_complete() && !h.e.store().positions().is_empty());
+    let soon = h.now + 500.0;
+    assert!(
+        !(h.actions.iter()).any(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms == soon)),
+        "only the lost update's own growing wait"
+    );
+    fire_reread(&mut h, 1_000.0);
+    h.reply("account/positions", FLAT);
+    h.reply("balances", BALANCES);
+    assert!(h.e.store().positions().is_empty() && h.e.store().positions_complete());
+    h.actions.clear();
+    h.ws(r#"{"arg":{"channel":"positions"},"data":[]}"#);
+    assert!(
+        !(h.actions.iter()).any(|a| matches!(a, Action::SetTimer { .. })),
+        "a push that was read asks for nothing"
+    );
+}
+
+/// TEAL-1296: accounts share an address and its rate limit, so pushes that keep failing are read
+/// after ever longer, up to the regular 10 s, until one can be read.
+#[test]
+fn position_pushes_that_keep_failing_are_read_after_ever_longer() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    for delays in [
+        &[
+            500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 10_000.0, 10_000.0,
+        ][..],
+        &[500.0, 1_000.0],
+    ] {
+        for delay in delays {
+            h.actions.clear();
+            h.ws(LOST);
+            h.ws(LOST);
+            fire_reread(&mut h, *delay);
+            h.reply("account/positions", FLAT);
+            h.reply("balances", BALANCES);
+            assert!(h.e.store().positions_complete());
+        }
+        h.ws(r#"{"arg":{"channel":"positions"},"data":[]}"#);
+    }
 }

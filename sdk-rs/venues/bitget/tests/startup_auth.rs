@@ -194,7 +194,27 @@ fn environment_mismatch_fails_startup() {
     );
     run_for(&mut h, 600_000.);
     assert_eq!(h.startup_failures.len(), 1);
+    assert_eq!(h.startup_failures[0].kind, Some(ErrorKind::AuthInvalid));
+    assert_eq!(h.startup_failures[0].venue_code.as_deref(), Some("40099"));
     assert!(!has(&h, SETTINGS));
+}
+
+/// 40099 is a demo-trading key on live: hosts word and report it by the typed
+/// code (TEAL-814), so the code alone must end startup whatever the text says.
+#[test]
+fn environment_mismatch_is_classified_by_code_not_text() {
+    let mut h = expecting(keyed());
+    h.respond(
+        SETTINGS,
+        400,
+        r#"{"code":"40099","msg":"wrong environment","data":null}"#,
+    );
+    run_for(&mut h, 600_000.);
+    assert!(!has(&h, SETTINGS));
+    assert_eq!(h.startup_failures.len(), 1);
+    assert_eq!(h.startup_failures[0].kind, Some(ErrorKind::AuthInvalid));
+    assert_eq!(h.startup_failures[0].venue_code.as_deref(), Some("40099"));
+    assert_eq!(h.deactivations, 1);
 }
 
 #[test]

@@ -83,6 +83,9 @@ impl Rig {
                     Action::ManagedHttp(_) => {
                         panic!("managed HTTP requires the prepared test-driver handshake")
                     }
+                    Action::BoundedHttp { .. } => {
+                        panic!("unexpected bounded cleanup HTTP in a public-feed fixture")
+                    }
                     Action::RetireAddressSetup { .. } => {
                         panic!("unexpected address setup retirement")
                     }

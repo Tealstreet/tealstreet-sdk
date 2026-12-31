@@ -166,20 +166,11 @@ export class CandleCache {
     limit: number,
     nowMs = Date.now(),
   ): CandleCacheRangeLookup {
-    fromMs = chartCandleStartTime(interval, normalizeEpochToSeconds(fromMs)) * 1000;
-
-    const to = chartCandleStartTime(interval, normalizeEpochToSeconds(toMs));
-    const maxTo = chartCandleStartTime(interval, nowMs / 1000);
-    if (to > maxTo) {
-      // getNumChartCandlesInRange(from, to) is inclusive of both endpoints. We still request
-      // the maxTo boundary candle itself, so only candles strictly past maxTo are clipped.
-      // Previously this passed (to, maxTo) — with from > to the helper short-circuits to
-      // 0, silently disabling the limit cap and over-counting future-clipped candles.
-      limit = limit - (getNumChartCandlesInRange(interval, maxTo, to) - 1);
-      toMs = maxTo * 1000;
-    } else {
-      toMs = to * 1000;
+    const range = this.normalizeRequestRange(interval, fromMs, toMs, limit, nowMs);
+    if (!range) {
+      return { contiguousForwardCandles: [], contiguousBehindCandles: [], from: 0, to: 0, limit: 0 };
     }
+    ({ from: fromMs, to: toMs, limit } = range);
 
     const chunkMap = this.chunkedCandleCache.get(cacheKey);
     if (!chunkMap || chunkMap.size === 0) {
@@ -251,6 +242,7 @@ export class CandleCache {
     const { cacheKey, interval, fetcher, nowMs = Date.now(), usePersistentBackend = true } = request;
     const slotSeconds = slotSecondsFor(interval);
     const normalizedRange = this.normalizeRequestRange(interval, request.fromMs, request.toMs, request.limit, nowMs);
+    if (!normalizedRange) return [];
 
     if (usePersistentBackend && this.backend) {
       await this.ensureBackendStateForRequest(cacheKey, interval, normalizedRange.from, normalizedRange.to);
@@ -351,6 +343,10 @@ export class CandleCache {
 
   async fetchWithExchange(request: CandleCacheExchangeFetchRequest) {
     const { exchange, symbol, useWorker, ...cacheRequest } = request;
+    // A non-finite window has no cache range; the venue's record decides between refusal (Coinbase) and [].
+    if (![request.fromMs, request.toMs, request.limit].every(Number.isFinite)) {
+      return fetchOHLCVWithExchange(request);
+    }
 
     return this.fetch({
       ...cacheRequest,
@@ -375,19 +371,32 @@ export class CandleCache {
   }
 
   private normalizeRequestRange(interval: Timeframe, fromMs: number, toMs: number, limit: number, nowMs = Date.now()) {
+    if (
+      ![fromMs, toMs, limit, nowMs].every(Number.isFinite) ||
+      fromMs < 0 ||
+      toMs < 0 ||
+      nowMs < 0 ||
+      nowMs > 8_640_000_000_000_000 ||
+      !Number.isFinite(slotSecondsFor(interval))
+    )
+      return;
+    const fromSeconds = fromMs > 1_000_000_000_000 ? fromMs / 1000 : fromMs;
+    const toSeconds = toMs > 1_000_000_000_000 ? toMs / 1000 : toMs;
+    if (fromSeconds > toSeconds) return;
+    limit = Math.floor(limit);
     fromMs = chartCandleStartTime(interval, normalizeEpochToSeconds(fromMs)) * 1000;
 
     const to = chartCandleStartTime(interval, normalizeEpochToSeconds(toMs));
     const maxTo = chartCandleStartTime(interval, nowMs / 1000);
     if (to > maxTo) {
-      // See getCachedCandles for the (maxTo, to) ordering rationale: getNumChartCandlesInRange
-      // is inclusive of both endpoints, and maxTo itself remains a requested boundary candle.
       limit = limit - (getNumChartCandlesInRange(interval, maxTo, to) - 1);
       toMs = maxTo * 1000;
     } else {
       toMs = to * 1000;
     }
 
+    if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(toMs) || fromMs < 0 || fromMs > toMs || limit <= 0)
+      return;
     return { from: fromMs, to: toMs, limit };
   }
 

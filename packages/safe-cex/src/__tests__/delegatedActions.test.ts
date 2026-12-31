@@ -5,8 +5,14 @@ import { describe, expect, it } from 'vitest';
 
 import golden from '../../../../sdk-rs/hosts/server/tests/data/delegated-actions-v1.json';
 import fullWrites from '../../../../sdk-rs/hosts/server/tests/data/delegated-full-writes-v1.json';
-import { delegatedActionFingerprint, isDelegatedAction, isDelegatedFullWriteAction } from '../delegatedActions';
-import { DelegatedOutbox } from '../delegatedOutbox';
+import {
+  delegatedActionFingerprint,
+  isDelegatedAction,
+  isDelegatedActionResult,
+  isDelegatedFullWriteAction,
+} from '../delegatedActions';
+import { isDelegatedGridData } from '../delegatedGridActions';
+import { DELEGATED_RECEIPT_MAX_AGE_MS, DelegatedOutbox } from '../delegatedOutbox';
 import { OrderSide, OrderType } from '../types';
 
 const actions: DelegatedAction[] = [
@@ -16,6 +22,8 @@ const actions: DelegatedAction[] = [
   { kind: 'nuke' },
   ...fullWrites.map(({ action }) => action as unknown as DelegatedAction),
 ];
+const gridCase = (op: string) =>
+  fullWrites.find(({ action }) => action.op === op)!.action as unknown as Extract<DelegatedAction, { kind: 'algo' }>;
 function setup(owner = 'alice', rows = new Map<string, DelegatedIntent>()) {
   const writes: string[] = [];
   const timers: (() => void)[] = [];
@@ -57,6 +65,8 @@ function setup(owner = 'alice', rows = new Map<string, DelegatedIntent>()) {
       delegatedOrderActionsV1: true,
       delegatedFullWriteActionsV1: true,
       delegatedFullWriteLedgerV1: true,
+      delegatedGridV1: true,
+      delegatedGridLedgerV1: true,
       delegatedOrderActionLedgerV1: true,
     },
     send(frame) {
@@ -86,6 +96,19 @@ const outcome = (id: string, action: DelegatedAction, seq = 1) => ({
 });
 
 describe('DELEGATED versioned actions', () => {
+  it('names unsupported algo amendment fields before durable enqueue or transmission', async () => {
+    const f = setup();
+    const box = await DelegatedOutbox.open(f.options);
+    box.connect(f.connection);
+    for (const op of ['chaser:amend', 'twap:amend']) {
+      await expect(
+        Reflect.apply(box.enqueueAction, box, [{ kind: 'algo', op, data: { id: 'job', update: { size: 2 } } }]),
+      ).rejects.toThrow('unsupported amend field');
+    }
+    expect(f.rows.size).toBe(0);
+    expect(f.writes).toEqual([]);
+    box.close();
+  });
   it('preserves a typed unsupported v1 outcome across restore without replay or a fabricated notSent proof', async () => {
     const f = setup();
     const box = await DelegatedOutbox.open(f.options);
@@ -164,6 +187,30 @@ describe('DELEGATED versioned actions', () => {
     }
   });
 
+  it('accepts an ID-less applied amend of a protective position setting', async () => {
+    const f = setup();
+    const box = await DelegatedOutbox.open(f.options);
+    const c = box.connect(f.connection);
+    const action: DelegatedAction = {
+      kind: 'amend',
+      order: { id: 'full-stop', symbol: 'BTCUSDT' },
+      update: { price: 48000 },
+    };
+    const id = await box.enqueueAction(action);
+    const reply = outcome(id, action);
+    await box.receive(c, {
+      ...reply,
+      d: { ...reply.d, result: { kind: 'amend', orderIds: [], protectionApplied: true } },
+    });
+    expect(box.entries()[0].state).toBe('applied');
+    box.close();
+    expect(isDelegatedActionResult({ kind: 'amend', orderIds: [] }, 'amend', action)).toBe(false);
+    expect(isDelegatedActionResult({ kind: 'amend', orderIds: ['x'], protectionApplied: true }, 'amend', action)).toBe(
+      false,
+    );
+    expect(isDelegatedActionResult({ kind: 'close', orderIds: [], protectionApplied: true }, 'close')).toBe(false);
+  });
+
   it.each(fullWrites)('pins full-write canonical hash for $method', ({ action, fingerprint }) => {
     expect(isDelegatedFullWriteAction(action as unknown as DelegatedAction)).toBe(true);
     expect(delegatedActionFingerprint('main', golden.key, action as unknown as DelegatedAction, 1)).toBe(fingerprint);
@@ -206,6 +253,83 @@ describe('DELEGATED versioned actions', () => {
       oldBox.close();
     },
   );
+  it.each(['delegatedGridV1', 'delegatedGridLedgerV1', 'delegatedFullWriteActionsV1'] as const)(
+    'holds a grid action back without %s, and only that',
+    async (flag) => {
+      const f = setup();
+      delete f.connection.capabilities[flag];
+      const box = await DelegatedOutbox.open(f.options);
+      box.connect(f.connection);
+      await box.enqueueAction(gridCase('grid:start'));
+      expect(f.writes).toEqual([]);
+      box.close();
+      if (flag === 'delegatedFullWriteActionsV1') return;
+      const other = setup();
+      delete other.connection.capabilities[flag];
+      const otherBox = await DelegatedOutbox.open(other.options);
+      otherBox.connect(other.connection);
+      await otherBox.enqueueAction({ kind: 'algo', op: 'twap:pause', data: 'job' });
+      expect(other.writes).toHaveLength(1);
+      otherBox.close();
+    },
+  );
+  it('takes no added, dropped or mistyped field in any grid payload', () => {
+    const cases = fullWrites.filter(({ action }) => action.op?.startsWith('grid:'));
+    expect(cases).toHaveLength(7);
+    for (const { action } of cases) {
+      const op = action.op;
+      const rows = Array.isArray(action.data);
+      const row = structuredClone(rows ? (action.data as unknown[])[0] : action.data) as Record<string, unknown>;
+      const check = (changed: unknown) => isDelegatedGridData(op, rows ? [changed] : changed);
+      expect(check(row), op).toBe(true);
+      expect(check({ ...row, future: true }), op).toBe(false);
+      for (const field of Object.keys(row)) {
+        expect(check({ ...row, [field]: { future: true } }), `${op}.${field}`).toBe(false);
+        if (['reanchor', 'onDuration', 'durationMs'].includes(field)) continue;
+        const { [field]: _dropped, ...rest } = row;
+        expect(check(rest), `${op} without ${field}`).toBe(false);
+      }
+    }
+  });
+  it('holds grid payloads to the values the server takes', () => {
+    const data = (op: string) => structuredClone(gridCase(op).data) as unknown as Record<string, unknown>;
+    const plan = data('grid:plan');
+    for (const wrong of [
+      { levels: 2.5 },
+      { side: 'neutral' },
+      { spacing: 'other' },
+      { size: -1 },
+      { maxLoss: '200' },
+      { requestId: '' },
+    ]) {
+      expect(isDelegatedGridData('grid:plan', { ...plan, ...wrong })).toBe(false);
+    }
+    const start = data('grid:start');
+    const startPlan = start.plan as Record<string, unknown>;
+    for (const wrong of [{ levels: [] }, { levels: [{ open: 1, close: 2, future: 1 }] }, { stopPrice: null }]) {
+      expect(isDelegatedGridData('grid:start', { ...start, plan: { ...startPlan, ...wrong } })).toBe(false);
+    }
+    expect(isDelegatedGridData('grid:start', { ...start, durationMs: null })).toBe(false);
+    expect(isDelegatedGridData('grid:start', { ...start, onDuration: 'sell' })).toBe(false);
+    const update = data('grid:update');
+    expect(isDelegatedGridData('grid:update', { ...update, durationMs: null })).toBe(true);
+    expect(isDelegatedGridData('grid:update', { id: 'g' })).toBe(false);
+    expect(
+      isDelegatedGridData('grid:update', { ...update, range: { ...(update.range as object), symbol: 'ETH' } }),
+    ).toBe(false);
+    expect(isDelegatedGridData('grid:stop', { id: 'g', close: null })).toBe(false);
+    const [row] = gridCase('grid:state').data as unknown as Record<string, unknown>[];
+    const saved = row.saved as object;
+    for (const wrong of [
+      { status: 'resuming' },
+      { saved: { ...saved, levels: [] } },
+      { saved: { ...saved, revision: -1 } },
+    ]) {
+      expect(isDelegatedGridData('grid:state', [{ ...row, ...wrong }])).toBe(false);
+    }
+    expect(isDelegatedGridData('grid:state', [])).toBe(false);
+    expect(isDelegatedGridData('grid:state', Array(33).fill(row))).toBe(false);
+  });
   it.each([
     {
       kind: 'amend',
@@ -233,7 +357,8 @@ describe('DELEGATED versioned actions', () => {
     const box = await DelegatedOutbox.open(f.options);
     const c = box.connect(f.connection);
     await box.enqueueAction(actions[1]);
-    f.options.clock.now = () => 10_000;
+    // AGT-125: a handed-off intent's deadline is DELEGATED_RECEIPT_MAX_AGE_MS, not the 10 s admission budget.
+    f.options.clock.now = () => DELEGATED_RECEIPT_MAX_AGE_MS;
     f.timers[0]();
     await box.flush(c);
     expect(box.entries()[0]).toMatchObject({ state: 'unknown', cancelPending: false });
@@ -333,6 +458,20 @@ describe('DELEGATED versioned actions', () => {
       expect(f.writes).toHaveLength(1);
       box.close();
     }
+  });
+  it('accepts only the closed attached stop scopes on a placement', () => {
+    // TEAL-644: Auto SL entries ask Bybit for one whole-position stop.
+    const entry = { symbol: 'BTCUSDT', type: 'limit', side: 'buy', amount: 0.001, price: 50000, stopLoss: 49000 };
+    for (const attachedStopScope of ['position', 'order'])
+      expect(isDelegatedAction({ kind: 'place', orders: [{ ...entry, attachedStopScope }] })).toBe(true);
+    for (const attachedStopScope of ['Position', 'full', '', 1, null])
+      expect(isDelegatedAction({ kind: 'place', orders: [{ ...entry, attachedStopScope }] })).toBe(false);
+  });
+  it('takes the order a new stop replaces as a bounded id', () => {
+    const stop = { symbol: 'BTC-CDE', type: 'stop_market', side: 'buy', amount: 2, triggerPrice: 105 };
+    expect(isDelegatedAction({ kind: 'place', orders: [{ ...stop, replacesOrderId: 'old-stop' }] })).toBe(true);
+    for (const replacesOrderId of ['', 1, null, 'x'.repeat(257)])
+      expect(isDelegatedAction({ kind: 'place', orders: [{ ...stop, replacesOrderId }] })).toBe(false);
   });
   it('does not accept a placement receipt, wrong version or another action result', async () => {
     const f = setup();

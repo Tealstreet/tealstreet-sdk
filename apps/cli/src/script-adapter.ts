@@ -9,11 +9,21 @@ import type {
   RunCommandResult,
 } from '@tealstreet/script-api-core';
 
-import { executeCommand, type CLIPlatformAdapter, type CLISession, type ExchangeLike } from '@tealstreet/cli-core';
+import {
+  admitCliOpeningOrders,
+  cliClassifyExposure,
+  executeCommand,
+  installCliEnforcedRiskSettlement,
+  type CLIPlatformAdapter,
+  type CLISession,
+  type ExchangeLike,
+} from '@tealstreet/cli-core';
 
 import { createCoreAdapter } from '@tealstreet/script-api-core';
 
 import type { ExchangeManager } from './exchange-manager';
+import { callOutcome } from '../../../packages/cli-core/src/order/orderOutcome';
+import type { CommandOutcome } from '../../../packages/safe-cex/src/commandOutcome';
 import { recordScriptWrite } from './audit-log';
 import { getScriptOrderbookCache } from './script-orderbook-cache';
 
@@ -60,6 +70,9 @@ const routePrint = (adapter: CLIPlatformAdapter, text: string, kind: PrintKind):
   }
 };
 
+/** What a failed command proves; absent means it may have taken effect. */
+export type HostCommandResult = RunCommandResult & { readonly outcome?: CommandOutcome };
+
 export const createStandaloneHostBindings = (
   exchangeManager: ExchangeManager,
   session: CLISession,
@@ -82,7 +95,10 @@ export const createStandaloneHostBindings = (
   return {
     getExchange: (account): HostExchange | undefined => {
       checkSession();
-      return exchangeManager.getExchange(account) as unknown as HostExchange | undefined;
+      const exchange = exchangeManager.getExchange(account);
+      // before the adapter reads `placeOrder`: a script's size-less stop hands Auto SL's Full slot over at its send
+      if (exchange) installCliEnforcedRiskSettlement(exchange as unknown as ExchangeLike);
+      return exchange as unknown as HostExchange | undefined;
     },
     getStore: (account) => {
       checkSession();
@@ -135,6 +151,15 @@ export const createStandaloneHostBindings = (
       return exchange ? storeOf(exchange).tickers?.find((ticker) => ticker.symbol === symbol) : undefined;
     },
 
+    /** Enforced risk mode (TEAL-471): a script's openings go through the same gate as a command's orders. */
+    admitOpeningOrders: (account, orders) => {
+      checkSession();
+      const exchange = exchangeManager.getExchange(account);
+      return exchange ? admitCliOpeningOrders(exchange, orders) : undefined;
+    },
+    // the close a script sends before its opening is split by the crate, as the gate that admits the opening is
+    classifyExposure: cliClassifyExposure,
+
     /** The audit log. It fires from inside the body's own catch, so a
      *  `closePosition` that throws between legs still records the ids that DID
      *  go live — `rememberOrderLineage` needs them. */
@@ -151,7 +176,7 @@ export const createStandaloneHostBindings = (
       checkSession();
       routePrint(requireAdapter(), text, kind);
     },
-    runCommand: async (command, { account, symbol }): Promise<RunCommandResult> => {
+    runCommand: async (command, { account, symbol }): Promise<HostCommandResult> => {
       checkSession();
       const platform = requireAdapter();
       const exchange = exchangeManager.getExchange(account) ?? null;
@@ -179,6 +204,7 @@ export const createStandaloneHostBindings = (
           // `api.io.print` rather than bundled into this result.
           output: [],
           error: success ? undefined : result.error,
+          ...(result.errorDetails && { outcome: callOutcome(result.errorDetails) }),
         };
       } catch (error) {
         return {

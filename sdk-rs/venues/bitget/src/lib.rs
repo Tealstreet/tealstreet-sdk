@@ -2,6 +2,8 @@
 use safe_cex_engine::ControlFrame;
 mod account;
 mod book;
+mod exchange_cancel;
+mod gone_order;
 mod history;
 mod identity;
 mod leverage;
@@ -9,6 +11,7 @@ mod paths;
 mod protective;
 mod sign;
 mod telemetry;
+mod ticker_interest;
 mod trading;
 mod venue_state;
 mod wire;
@@ -48,8 +51,10 @@ pub struct Options {
 }
 
 pub enum Pending {
+    AuthClock(Context),
     Identity(Context),
     Leverage(leverage::Read),
+    GoneOrder(gone_order::Read),
     History(Box<history::Request>),
     Trade(Box<trading::Request>),
     Account {
@@ -62,6 +67,8 @@ pub enum Pending {
         context: Context,
         rows: Discovered,
     },
+    /// One price an algo is about to trade on (`ticker_interest.rs`).
+    TickerRead(ticker_interest::Read),
     Candles {
         root: Context,
         rows: Vec<Candle>,
@@ -84,6 +91,11 @@ impl Pending {
 pub enum Discovered {
     Markets(Vec<Market>, HashMap<String, (f64, f64)>),
     Tickers(Vec<Ticker>),
+    /// The rows no stream delivers, read again (`ticker_interest.rs`).
+    Refresh {
+        sent_at: f64,
+        rows: Vec<Ticker>,
+    },
 }
 
 const DISCOVERY_HEADERS: &[(&str, &str)] = &[("X-CHANNEL-API-CODE", "Tealstreet")];
@@ -138,18 +150,21 @@ pub struct BitgetFutures {
     options: Options,
     discovery: PublicRetries,
     account: account::Account,
+    auth_clock: Option<account::AuthClock>,
     trading: trading::Trading,
     telemetry: telemetry::Telemetry,
     history: history::History,
     sockets: [Connection; 4],
     ticker_index: Vec<Option<u32>>,
+    /// Which tickers stream (`ticker_interest.rs`).
+    ticker_interest: ticker_interest::State,
     live_tickers: safe_cex_engine::startup::LiveTickers,
     books: HashMap<String, BookState>,
     candles: HashMap<(String, Interval), usize>,
     /// Topics Bitget answered with event:error, by (channel, instId): retries made, pending timer.
     refused_topics: HashMap<(String, String), (u32, Option<TimerId>)>,
-    /// Known missing ticker topics warned once for this engine's lifetime.
-    warned_ticker_refusals: HashSet<String>,
+    /// Exact native missing ticker topics retired for this engine's lifetime.
+    refused_ticker_topics: HashSet<String>,
     /// When an unreadable public message was last logged; at most one per minute.
     public_parse_logged_at: Option<f64>,
     order_caps: HashMap<String, OrderCaps>,
@@ -251,6 +266,13 @@ impl BitgetFutures {
         error: safe_cex_engine::VenueError,
     ) {
         retire_discovery(cx, pending);
+        if let Pending::Discovery {
+            rows: Discovered::Refresh { .. },
+            ..
+        } = pending
+        {
+            return self.ticker_refresh_failed(cx, &error);
+        }
         let tickers = matches!(
             pending,
             Pending::Discovery {
@@ -266,16 +288,18 @@ impl BitgetFutures {
             options,
             discovery: Default::default(),
             account: account::Account::new(),
+            auth_clock: None,
             trading: trading::Trading::default(),
             telemetry: telemetry::Telemetry::default(),
             history: history::History::default(),
             sockets: Default::default(),
             ticker_index: Vec::new(),
+            ticker_interest: Default::default(),
             live_tickers: Default::default(),
             books: HashMap::new(),
             candles: HashMap::new(),
             refused_topics: HashMap::new(),
-            warned_ticker_refusals: HashSet::new(),
+            refused_ticker_topics: HashSet::new(),
             public_parse_logged_at: None,
             order_caps: HashMap::new(),
         }
@@ -484,7 +508,8 @@ impl BitgetFutures {
         socket: SocketId,
         op: &str,
         topics: &[(String, String)],
-    ) {
+    ) -> usize {
+        let mut sent = 0;
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Topic<'a> {
@@ -500,6 +525,12 @@ impl BitgetFutures {
         let mut payload = prefix.clone();
         let overhead = (prefix.len() + 2).max(r#"{"op":"unsubscribe","args":[]}"#.len());
         for (channel, symbol) in topics {
+            if op == "subscribe"
+                && channel == "ticker"
+                && self.refused_ticker_topics.contains(symbol)
+            {
+                continue;
+            }
             let topic = serde_json::to_string(&Topic {
                 inst_type: &product,
                 channel,
@@ -524,6 +555,7 @@ impl BitgetFutures {
                     socket,
                     ControlFrame::subscription(std::mem::replace(&mut payload, prefix.clone())),
                 );
+                sent += 1;
             }
             if payload.len() > prefix.len() {
                 payload.push(',');
@@ -533,7 +565,9 @@ impl BitgetFutures {
         if payload.len() > prefix.len() {
             payload.push_str("]}");
             cx.send(socket, ControlFrame::subscription(payload));
+            sent += 1;
         }
+        sent
     }
 
     fn disconnected(&mut self, cx: &mut Cx<'_, Pending>, index: usize) {
@@ -547,10 +581,14 @@ impl BitgetFutures {
             return;
         }
         connection.supervisor.retry(cx);
+        self.ticker_interest.closed(cx.store, index);
         if index == 0 {
             for state in self.books.values_mut() {
                 state.reset();
             }
+        }
+        if self.tickers_narrowed(cx) {
+            self.sync_ticker_topics(cx);
         }
     }
 
@@ -580,9 +618,8 @@ impl BitgetFutures {
         let Some(native) = message.msg.strip_suffix(" doesn't exist") else {
             return false;
         };
-        if native != symbol
-            && native != format!("instType:{product},channel:ticker,instId:{symbol}")
-        {
+        let topic = format!("instType:{product},channel:ticker,instId:{symbol}");
+        if native != symbol && native != topic && native != format!("{topic},precision:null") {
             return false;
         }
         serde_json::from_str::<Refusal<'_>>(text).is_ok_and(|refusal| {
@@ -593,7 +630,21 @@ impl BitgetFutures {
         })
     }
 
-    fn public_message(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
+    /// Bitget's planned-maintenance notice: retire the socket and redial it
+    /// under the supervisor's backoff. A reconnect that fails still reports.
+    pub(crate) fn planned_reconnect(&mut self, cx: &mut Cx<'_, Pending>, index: usize) {
+        cx.notice(
+            Level::Info,
+            code::WS_DISCONNECTED,
+            "Bitget is upgrading its service; reconnecting",
+        );
+        if let Some(socket) = self.sockets[index].socket {
+            cx.close(socket);
+        }
+        self.disconnected(cx, index);
+    }
+
+    fn public_message(&mut self, cx: &mut Cx<'_, Pending>, socket: usize, text: &str) {
         let message = match serde_json::from_str::<PublicMessage<'_>>(text) {
             Ok(message) => message,
             Err(error) => {
@@ -624,10 +675,26 @@ impl BitgetFutures {
             }
         };
         if message.event == "error" {
+            if wire::planned_reconnect(&message.msg) {
+                return self.planned_reconnect(cx, socket);
+            }
             let topic = (
                 message.arg.channel.to_string(),
                 message.arg.inst_id.to_string(),
             );
+            if self.known_ticker_refusal(cx, &message, text) {
+                if let Some((_, Some(timer))) = self.refused_topics.remove(&topic) {
+                    cx.clear_timer(timer);
+                }
+                if self.refused_ticker_topics.insert(topic.1) {
+                    cx.notice(
+                        Level::Warn,
+                        code::SUBSCRIPTION_REJECTED,
+                        "Bitget ticker subscription refused for a known market",
+                    );
+                }
+                return;
+            }
             let retry = (!topic.0.is_empty() && !topic.1.is_empty())
                 .then(|| {
                     self.refused_topics
@@ -647,25 +714,15 @@ impl BitgetFutures {
                 None if !topic.0.is_empty() => format!("{} {}: not retried", topic.0, topic.1),
                 None => String::new(),
             };
-            if self.known_ticker_refusal(cx, &message, text) {
-                if self.warned_ticker_refusals.insert(topic.1) {
-                    cx.notice(
-                        Level::Warn,
-                        code::SUBSCRIPTION_REJECTED,
-                        "Bitget ticker subscription refused for a known market",
-                    );
-                }
-            } else {
-                cx.notice(
-                    Level::Error,
-                    code::SUBSCRIPTION_REJECTED,
-                    if detail.is_empty() {
-                        format!("Bitget WS: {}", message.msg)
-                    } else {
-                        format!("Bitget WS: {} ({detail})", message.msg)
-                    },
-                );
-            }
+            cx.notice(
+                Level::Error,
+                code::SUBSCRIPTION_REJECTED,
+                if detail.is_empty() {
+                    format!("Bitget WS: {}", message.msg)
+                } else {
+                    format!("Bitget WS: {} ({detail})", message.msg)
+                },
+            );
             return;
         }
         if !self.refused_topics.is_empty()
@@ -714,6 +771,7 @@ impl BitgetFutures {
                     );
                     self.live_tickers
                         .record(cx.store, symbol, row.update_mask());
+                    self.ticker_interest.note_heard(market, socket, symbol);
                 }
             }
             PublicData::Books(rows) => {
@@ -834,6 +892,8 @@ fn market(row: &Contract<'_>) -> Market {
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: true,
         taker_fee: None,
         maker_fee: None,
     }
@@ -880,6 +940,70 @@ fn candle(row: &CandleRow) -> Candle {
 }
 
 impl Venue for BitgetFutures {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        self.shared_cancel(order)
+    }
+
+    /// A placement's remaining legs go on after a stop whose answer is unknown (TEAL-1297).
+    fn independent_write_plans() -> bool {
+        true
+    }
+
+    fn independent_write_expired(
+        &mut self,
+        _cx: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) -> safe_cex_engine::VenueError {
+        self.placement_expired(owner, error)
+    }
+
+    /// `minTradeUSDT`. Coin-margined sizes are not dollar contracts, so it is not applied there.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: if self.inverse() {
+                0.0
+            } else {
+                self.trading
+                    .min_order_value
+                    .get(&market.symbol)
+                    .copied()
+                    .unwrap_or(0.0)
+            },
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
+
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(telemetry::engine_unknown_outcome)
+    }
+
+    fn places_stop_limits(&self) -> bool {
+        true
+    }
+
+    fn display_name(&self) -> Option<&str> {
+        Some("Bitget")
+    }
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn http_release_veto(
         &self,
         store: &safe_cex_engine::Store,
@@ -888,8 +1012,13 @@ impl Venue for BitgetFutures {
     ) -> Result<(), safe_cex_engine::VenueError> {
         self.protective_release_veto(store, pending, release)
     }
+    /// It also cancels the accepted orders it has no row of.
+    fn symbol_cancel_names_accepted(&self) -> bool {
+        true
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             position_history: safe_cex_engine::PositionHistory::FillsAccount,
             cancel_all: safe_cex_engine::CancelAll::EachPlacedSymbol,
             quantity_units: if self.inverse() {
@@ -921,6 +1050,7 @@ impl Venue for BitgetFutures {
     ) {
         match action {
             safe_cex_engine::VenueAction::ReadPositions => self.read_positions(cx),
+            safe_cex_engine::VenueAction::ReadTicker { symbol } => self.read_ticker(cx, symbol),
             safe_cex_engine::VenueAction::RegisterCancelChecks { orders } => {
                 let root = match cx.admit_caller_read_root(None, None) {
                     Ok(root) => root,
@@ -940,6 +1070,16 @@ impl Venue for BitgetFutures {
             }
             _ => safe_cex_engine::unsupported_venue_action(cx, command),
         }
+    }
+    fn stale_tickers(&self, store: &safe_cex_engine::Store, now: f64) -> Vec<String> {
+        self.stale_symbols(store, now)
+    }
+    fn on_ticker_interest(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        interest: safe_cex_engine::ticker_interest::TickerInterest,
+    ) {
+        self.set_ticker_interest(cx, interest);
     }
     fn export_venue_state(&self) -> Option<Vec<u8>> {
         Some(venue_state::encode(
@@ -961,6 +1101,7 @@ impl Venue for BitgetFutures {
         };
         self.account.detected = state.detected;
         self.account.uta = state.uta;
+        self.publish_account_mode(cx);
         self.account.plans = state.plans;
         self.account.trailing = state.trailing;
         self.account.execution_prices = state.execution_prices;
@@ -973,9 +1114,6 @@ impl Venue for BitgetFutures {
     // reconcile_uncertain reads the orders at once; the engine re-asks until a
     // fresh read clears the fence.
     fn fence_uncertain_placements(&self) -> bool {
-        true
-    }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
         true
     }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
@@ -1021,6 +1159,13 @@ impl Venue for BitgetFutures {
     ) {
         self.trading_condition_expired(cx, owner);
     }
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        self.gone_order_get(cx, read);
+    }
     fn on_http_owner_retired_preflight(
         &mut self,
         owner: &safe_cex_engine::request_context::HttpOwnerRetirement,
@@ -1036,6 +1181,10 @@ impl Venue for BitgetFutures {
                 rows: Discovered::Markets(..),
                 ..
             } => S::MARKETS,
+            Pending::Discovery {
+                rows: Discovered::Refresh { .. },
+                ..
+            } => S::NONE,
             Pending::Discovery { .. } => S::TICKERS,
             Pending::Account { request, .. } => request.startup_sections(),
             _ => S::NONE,
@@ -1073,6 +1222,11 @@ impl Venue for BitgetFutures {
         let Some(index) = self.channel(socket) else {
             return;
         };
+        let mut topics = if index == 3 {
+            Vec::new()
+        } else {
+            self.opened_tickers(cx, index)
+        };
         let connection = &mut self.sockets[index];
         connection.open = true;
         connection.ping_at = cx.now;
@@ -1084,14 +1238,6 @@ impl Venue for BitgetFutures {
             return;
         }
         connection.supervisor.opened(cx);
-        let mut topics: Vec<_> = cx
-            .store
-            .markets()
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| i % 3 == index)
-            .map(|(_, m)| ("ticker".to_owned(), m.symbol.clone()))
-            .collect();
         if index == 0 {
             for (symbol, state) in &mut self.books {
                 state.reset();
@@ -1103,7 +1249,8 @@ impl Venue for BitgetFutures {
                     .filter_map(|(s, i)| candle_topic(s.clone(), *i)),
             );
         }
-        self.send_topics(cx, socket, "subscribe", &topics);
+        let sent = self.send_topics(cx, socket, "subscribe", &topics);
+        self.ticker_interest.opened(index, sent, cx.now);
         cx.send(socket, ControlFrame::heartbeat("ping"));
     }
     fn on_message(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId, text: &str) {
@@ -1123,8 +1270,9 @@ impl Venue for BitgetFutures {
         if index == 3 {
             self.private_message(cx, text);
             self.account_mode_event(cx);
+            self.sync_ticker_streams(cx);
         } else {
-            self.public_message(cx, text);
+            self.public_message(cx, index, text);
         }
     }
     #[inline]
@@ -1145,7 +1293,11 @@ impl Venue for BitgetFutures {
     }
     fn on_item(&mut self, cx: &mut Cx<'_, Pending>, pending: &mut Pending, item: &str) {
         match pending {
-            Pending::Identity(_) | Pending::Leverage(_) => {}
+            Pending::AuthClock(_)
+            | Pending::Identity(_)
+            | Pending::Leverage(_)
+            | Pending::GoneOrder(_)
+            | Pending::TickerRead(_) => {}
             Pending::History(request) => self.query_item(cx, request, item),
             Pending::Trade(_) => {}
             Pending::Account {
@@ -1180,6 +1332,13 @@ impl Venue for BitgetFutures {
                                 self.trading
                                     .min_order_value
                                     .insert(row.symbol.to_string(), row.min_trade_usdt.get());
+                                self.trading.price_limits.insert(
+                                    row.symbol.to_string(),
+                                    (
+                                        row.buy_limit_price_ratio.get(),
+                                        row.sell_limit_price_ratio.get(),
+                                    ),
+                                );
                                 let mut mapped = market(&row);
                                 if self.inverse() {
                                     if row.min_lever.get() == 0.0 {
@@ -1230,6 +1389,7 @@ impl Venue for BitgetFutures {
                             Ok(_) | Err(_) => safe_cex_engine::startup::skipped_row(cx),
                         }
                     }
+                    Discovered::Refresh { rows, .. } => rows.extend(self.refreshed_row(cx, item)),
                 }
             }
             Pending::Candles { rows, invalid, .. } => match serde_json::from_str::<CandleRow>(item)
@@ -1241,134 +1401,9 @@ impl Venue for BitgetFutures {
         }
     }
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
-        if let Pending::Identity(root) = pending {
-            self.identity_response(cx, &root, response);
-            return;
-        }
-        if let Pending::Leverage(read) = pending {
-            self.leverage_response(cx, read, response);
-            return;
-        }
-        if let Pending::History(request) = pending {
-            self.query_response(cx, *request, response);
-            return;
-        }
-        if let Pending::Trade(request) = pending {
-            self.trade_response(cx, *request, response);
-            return;
-        }
-        if let Pending::Account {
-            generation,
-            context,
-            request,
-        } = pending
-        {
-            // Publish under live custody, then retire; a stale page only retires.
-            if generation == self.account.generation
-                && cx.validate_background_read_http_delivery(&context).is_ok()
-            {
-                self.account_response(cx, request, response);
-                self.account_mode_event(cx);
-                self.wake_trading(cx);
-            }
-            let _ = cx.finish_http_context(&context);
-            return;
-        }
-        // Contracts and tickers decode and publish only under live custody.
-        if !discovery_delivered(cx, &pending) {
-            retire_discovery(cx, &pending);
-            return;
-        }
-        let valid = serde_json::from_str::<Envelope<IgnoredAny>>(response.body)
-            .map_err(|e| e.to_string())
-            .and_then(Envelope::checked);
-        if valid.is_err() || response.status != 200 {
-            if discovery_context(&pending).is_some() {
-                return self.discovery_failed(cx, &pending, discovery_error(&response));
-            }
-            let error = match valid {
-                Err(error) => error,
-                Ok(_) => format!("Bitget HTTP {}: {}", response.status, response.body),
-            };
-            // A candles read takes the table's kind and native code from the reply.
-            if let Pending::Candles { root, .. } = pending {
-                let _ = cx.fail_context(&root, account::read_error(&response, error));
-                return;
-            }
-            self.on_request_failed(cx, pending, &error);
-            return;
-        }
-        match pending {
-            Pending::Discovery { context, rows } => {
-                let tickers = matches!(rows, Discovered::Tickers(_));
-                let empty = match &rows {
-                    Discovered::Markets(rows, _) => rows.is_empty(),
-                    Discovered::Tickers(rows) => rows.is_empty(),
-                };
-                // A product with no contracts cannot appear by retrying.
-                if empty && !tickers && self.inverse() {
-                    let _ = cx.finish_http_context(&context);
-                    let error =
-                        safe_cex_engine::VenueError::new("Bitget lists no inverse contracts")
-                            .kind(safe_cex_engine::ErrorKind::VenueUnavailable);
-                    cx.notice_error(Level::Error, code::for_startup_error(&error), &error);
-                    cx.startup_failed(error);
-                    return;
-                }
-                if empty {
-                    let _ = cx.finish_http_context(&context);
-                    let message = if tickers {
-                        "Empty Bitget tickers"
-                    } else {
-                        "Empty Bitget catalogue"
-                    };
-                    let error = safe_cex_engine::VenueError::new(message)
-                        .kind(safe_cex_engine::ErrorKind::VenueUnavailable);
-                    return self.public_failed(cx, tickers, error);
-                }
-                match rows {
-                    Discovered::Markets(rows, caps) => {
-                        self.order_caps = caps
-                            .into_iter()
-                            .map(|(symbol, (limit, market))| (symbol, OrderCaps { limit, market }))
-                            .collect();
-                        cx.store.set_markets(rows);
-                    }
-                    Discovered::Tickers(mut rows) => {
-                        for row in &rows {
-                            self.trading_seed_reference(&row.symbol, row.last, cx.now);
-                        }
-                        self.live_tickers.finish(cx.store, &mut rows);
-                        cx.store.set_tickers(rows);
-                    }
-                }
-                self.ticker_index = ticker_index(cx.store);
-                let _ = cx.finish_http_context(&context);
-                if tickers {
-                    self.discovery.succeeded(cx, DiscoveryRead::Tickers);
-                    self.open_feed(cx, 1);
-                    self.open_feed(cx, 2);
-                } else if cx.frame_fed() {
-                    // The page engine loads instruments only; its data source streams.
-                    self.discovery.succeeded(cx, DiscoveryRead::Markets);
-                } else {
-                    self.connect(cx, 0);
-                    self.discovery.succeeded(cx, DiscoveryRead::Markets);
-                    self.discovery_read(cx, true);
-                    self.start_private(cx);
-                }
-            }
-            Pending::Candles {
-                root,
-                rows,
-                invalid: false,
-            } => {
-                if cx.validate_read_http_delivery(&root, &root).is_ok() {
-                    let _ = cx.done_context(&root, serde_json::to_string(&rows).expect("candles"));
-                }
-            }
-            pending => self.on_request_failed(cx, pending, "invalid Bitget REST record"),
-        }
+        self.respond(cx, pending, response);
+        // A read or write answer can open or close a position or order.
+        self.sync_ticker_streams(cx);
     }
     fn on_stream_malformed(
         &mut self,
@@ -1381,6 +1416,8 @@ impl Venue for BitgetFutures {
         if discovery_context(&pending).is_some() {
             let error = safe_cex_engine::startup::public_response_error(status, None, None);
             self.discovery_failed(cx, &pending, error);
+        } else if matches!(pending, Pending::Candles { .. } | Pending::History(_)) {
+            self.on_request_failed(cx, pending, &wire::unreadable(status));
         } else {
             self.on_request_failed(cx, pending, error);
         }
@@ -1436,6 +1473,9 @@ impl Venue for BitgetFutures {
         error: safe_cex_engine::VenueError,
     ) {
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
+            Pending::AuthClock(context) => self.settle_auth_clock(cx, context, None),
+            Pending::TickerRead(read) => self.on_ticker_read(cx, read, None),
+            Pending::GoneOrder(read) => self.gone_order_settled(cx, read, None),
             Pending::Identity(root) | Pending::Candles { root, .. } => {
                 let _ = cx.fail_context(&root, error);
             }
@@ -1450,7 +1490,7 @@ impl Venue for BitgetFutures {
             } => {
                 let _ = cx.finish_http_context(&context);
                 if generation == self.account.generation {
-                    self.account_sign_failed(cx, request, &error.message);
+                    self.account_sign_failed(cx, request, error);
                     self.wake_trading(cx);
                 }
             }
@@ -1473,7 +1513,7 @@ impl Venue for BitgetFutures {
             Pending::Identity(root) if deadline => self.identity_failed(cx, &root, error),
             Pending::Leverage(read) => self.leverage_failed(cx, read, error),
             Pending::History(request) => self.query_http_failed(cx, *request, error),
-            Pending::Trade(request) => self.trade_call_failed(cx, *request, error, true),
+            Pending::Trade(request) => self.trade_http_failed(cx, *request, error),
             pending @ Pending::Discovery { .. } => self.discovery_failed(cx, &pending, error),
             pending => self.on_request_failed(cx, pending, &error.message),
         }
@@ -1489,6 +1529,9 @@ impl Venue for BitgetFutures {
             return;
         }
         match pending {
+            Pending::AuthClock(context) => self.settle_auth_clock(cx, context, None),
+            Pending::TickerRead(read) => self.on_ticker_read(cx, read, None),
+            Pending::GoneOrder(read) => self.gone_order_settled(cx, read, None),
             Pending::History(mut request) => {
                 if request.delivered(cx) {
                     self.query_failed(cx, *request, error);
@@ -1543,7 +1586,24 @@ impl Venue for BitgetFutures {
                 topic.clone()
             })
         {
-            self.subscribe(cx, "subscribe", &[topic]);
+            if topic.0 == "ticker" && self.tickers_narrowed(cx) {
+                self.ticker_interest.retry(&topic.1);
+                self.sync_ticker_topics(cx);
+                return;
+            }
+            let index = if topic.0 == "ticker" {
+                self.ticker_socket(&topic.1)
+            } else {
+                Some(0)
+            };
+            if let Some(connection) = index.map(|index| &self.sockets[index])
+                && let Some(socket) = connection.socket.filter(|_| connection.open)
+            {
+                self.send_topics(cx, socket, "subscribe", &[topic]);
+            }
+            return;
+        }
+        if self.on_ticker_interest_timer(cx, timer) {
             return;
         }
         if let Some(read) = self.discovery.on_timer(timer) {
@@ -1579,6 +1639,172 @@ impl Venue for BitgetFutures {
         }
     }
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
+        self.run_command(cx, command);
+        // Books and candles stream their ticker, and an order can open a new symbol.
+        self.sync_ticker_streams(cx);
+    }
+    fn book(&self, symbol: &str) -> Option<&Book> {
+        self.books.get(symbol).filter(|b| b.synced).map(|b| &b.book)
+    }
+    fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
+        Box::new(self.books.iter().map(|(s, b)| (s.as_str(), &b.book)))
+    }
+}
+
+impl BitgetFutures {
+    fn respond(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
+        if let Pending::AuthClock(context) = pending {
+            return self.settle_auth_clock(cx, context, Some(response));
+        }
+        if let Pending::TickerRead(read) = pending {
+            return self.on_ticker_read(cx, read, Some(&response));
+        }
+        // Only a WS 30014 used to sample Bitget's clock, so REST kept signing on a drifted one
+        // for minutes and the next login expired too (TEALSTREET-NEXT-F6P).
+        if account::expired_request_clock(&response) {
+            self.read_auth_clock(cx);
+        }
+        if let Pending::GoneOrder(read) = pending {
+            return self.gone_order_settled(cx, read, Some(&response));
+        }
+        if let Pending::Identity(root) = pending {
+            self.identity_response(cx, &root, response);
+            return;
+        }
+        if let Pending::Leverage(read) = pending {
+            self.leverage_response(cx, read, response);
+            return;
+        }
+        if let Pending::History(request) = pending {
+            self.query_response(cx, *request, response);
+            return;
+        }
+        if let Pending::Trade(request) = pending {
+            self.trade_response(cx, *request, response);
+            return;
+        }
+        if let Pending::Account {
+            generation,
+            context,
+            request,
+        } = pending
+        {
+            // Publish under live custody, then retire; a stale page only retires.
+            if generation == self.account.generation
+                && cx.validate_background_read_http_delivery(&context).is_ok()
+            {
+                self.account_response(cx, request, response);
+                self.account_mode_event(cx);
+                self.wake_trading(cx);
+            }
+            let _ = cx.finish_http_context(&context);
+            return;
+        }
+        // Contracts and tickers decode and publish only under live custody.
+        if !discovery_delivered(cx, &pending) {
+            retire_discovery(cx, &pending);
+            return;
+        }
+        let valid = serde_json::from_str::<Envelope<IgnoredAny>>(response.body)
+            .map_err(|_| wire::unreadable(response.status))
+            .and_then(Envelope::checked);
+        if valid.is_err() || response.status != 200 {
+            if discovery_context(&pending).is_some() {
+                return self.discovery_failed(cx, &pending, discovery_error(&response));
+            }
+            let error = match valid {
+                Err(error) => error,
+                Ok(_) => format!("Bitget HTTP {}: {}", response.status, response.body),
+            };
+            // A candles read takes the table's kind and native code from the reply.
+            if let Pending::Candles { root, .. } = pending {
+                let _ = cx.fail_context(&root, account::read_error(&response, error));
+                return;
+            }
+            self.on_request_failed(cx, pending, &error);
+            return;
+        }
+        match pending {
+            Pending::Discovery {
+                context,
+                rows: Discovered::Refresh { sent_at, rows },
+            } => {
+                self.on_ticker_refresh(cx, sent_at, rows);
+                let _ = cx.finish_http_context(&context);
+            }
+            Pending::Discovery { context, rows } => {
+                let tickers = matches!(rows, Discovered::Tickers(_));
+                let empty = match &rows {
+                    Discovered::Markets(rows, _) => rows.is_empty(),
+                    Discovered::Tickers(rows) | Discovered::Refresh { rows, .. } => rows.is_empty(),
+                };
+                // A product with no contracts cannot appear by retrying.
+                if empty && !tickers && self.inverse() {
+                    let _ = cx.finish_http_context(&context);
+                    let error =
+                        safe_cex_engine::VenueError::new("Bitget lists no inverse contracts")
+                            .kind(safe_cex_engine::ErrorKind::VenueUnavailable);
+                    cx.notice_error(Level::Error, code::for_startup_error(&error), &error);
+                    cx.startup_failed(error);
+                    return;
+                }
+                if empty {
+                    let _ = cx.finish_http_context(&context);
+                    let message = if tickers {
+                        "Empty Bitget tickers"
+                    } else {
+                        "Empty Bitget catalogue"
+                    };
+                    let error = safe_cex_engine::VenueError::new(message)
+                        .kind(safe_cex_engine::ErrorKind::VenueUnavailable);
+                    return self.public_failed(cx, tickers, error);
+                }
+                match rows {
+                    Discovered::Refresh { .. } => {}
+                    Discovered::Markets(rows, caps) => {
+                        self.order_caps = caps
+                            .into_iter()
+                            .map(|(symbol, (limit, market))| (symbol, OrderCaps { limit, market }))
+                            .collect();
+                        cx.store.set_markets(rows);
+                    }
+                    Discovered::Tickers(mut rows) => {
+                        for row in &rows {
+                            self.trading_seed_reference(&row.symbol, row.last, cx.now);
+                        }
+                        self.live_tickers.finish(cx.store, &mut rows);
+                        cx.store.set_tickers(rows);
+                    }
+                }
+                self.ticker_index = ticker_index(cx.store);
+                let _ = cx.finish_http_context(&context);
+                if tickers {
+                    self.discovery.succeeded(cx, DiscoveryRead::Tickers);
+                    self.open_feed(cx, 1);
+                    self.open_feed(cx, 2);
+                } else if cx.frame_fed() {
+                    // The page engine loads instruments only; its data source streams.
+                    self.discovery.succeeded(cx, DiscoveryRead::Markets);
+                } else {
+                    self.connect(cx, 0);
+                    self.discovery.succeeded(cx, DiscoveryRead::Markets);
+                    self.discovery_read(cx, true);
+                    self.start_private(cx);
+                }
+            }
+            Pending::Candles {
+                root,
+                rows,
+                invalid: false,
+            } => {
+                if cx.validate_read_http_delivery(&root, &root).is_ok() {
+                    let _ = cx.done_context(&root, serde_json::to_string(&rows).expect("candles"));
+                }
+            }
+            pending => self.on_request_failed(cx, pending, "invalid Bitget REST record"),
+        }
+    }
+    fn run_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
         // The engine binds the command when the identity read is admitted.
         if let Command::FetchAccount { .. } = command {
             self.fetch_identity(cx);
@@ -1689,12 +1915,6 @@ impl Venue for BitgetFutures {
             Command::Query { command, query } => self.start_query(cx, command, query),
             trade => self.trade_command(cx, trade),
         }
-    }
-    fn book(&self, symbol: &str) -> Option<&Book> {
-        self.books.get(symbol).filter(|b| b.synced).map(|b| &b.book)
-    }
-    fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
-        Box::new(self.books.iter().map(|(s, b)| (s.as_str(), &b.book)))
     }
 }
 

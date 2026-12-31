@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Official Spot v3 examples; see fixtures/spot/README.md for adaptations.
 use safe_cex_crypto::signer::{LocalIdentity, LocalSetup, LocalSigner, Secret};
 use safe_cex_engine::{
@@ -7,6 +8,8 @@ use safe_cex_venue_bingx::{Options, spot::BingxSpot};
 use serde_json::{Value, json};
 #[path = "spot/parity.rs"]
 mod parity;
+#[path = "spot/silence.rs"]
+mod silence;
 
 const NOW: f64 = 1_702_720_824_000.;
 const MARKETS: &str = include_str!("fixtures/spot/markets.json");
@@ -190,6 +193,7 @@ fn limit_placement_and_cancel_preserve_native_ids_and_client_ids() {
             command: 42,
             orders: serde_json::from_value(json!([{"id":"9007199254740993","symbol":"BTCUSDT"}]))
                 .unwrap(),
+            own_orders: false,
         }),
     );
     let r = request(&collect(&mut e), "/spot/v1/trade/cancel");
@@ -656,7 +660,7 @@ fn unsupported_spot_capability_refuses_the_batch_before_io() {
     let (mut e, _) = seed(true);
     let orders=serde_json::from_value(json!([
         {"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.002,"price":41000,"clientOrderId":"spot_1"},
-        {"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.002,"price":41000,"clientOrderId":"spot_2","reduceOnly":true}
+        {"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.002,"price":41000,"clientOrderId":"spot_2","stopLoss":40000}
     ])).unwrap();
     e.handle(
         NOW,
@@ -671,6 +675,36 @@ fn unsupported_spot_capability_refuses_the_batch_before_io() {
             .any(|a| matches!(a,Action::Http(r)if r.method==Method::Post))
     );
     assert!(a.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed{command:60,error})if error.outcome==Some(Outcome::NotSent))));
+}
+
+#[test]
+fn a_reduce_only_or_close_buy_is_refused_and_the_sell_goes_out_plain() {
+    for flag in ["reduceOnly", "close"] {
+        for kind in ["limit", "market"] {
+            let order = |side: &str| {
+                let mut order = batch_order(0.002, 41000., "spot_flag");
+                order["type"] = kind.into();
+                order["side"] = side.into();
+                order[flag] = true.into();
+                order
+            };
+            let post = |a: &Action| matches!(a, Action::Http(r) if r.method == Method::Post);
+            let (mut e, _) = seed(true);
+            let refused = submit_batch(&mut e, vec![order("buy")]);
+            assert!(!refused.iter().any(post), "{flag} {kind}");
+            assert!(refused.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 70, error })
+                if error.outcome == Some(Outcome::NotSent) && error.message.contains("on a Spot buy"))));
+
+            let sent = submit_batch(&mut e, vec![order("sell")]);
+            let request = request(&sent, "/spot/v1/trade/order");
+            let body = request.body.as_deref().unwrap();
+            assert!(body.contains("SELL"), "{body}");
+            assert!(
+                !body.contains("reduceOnly") && !body.contains("close"),
+                "{body}"
+            );
+        }
+    }
 }
 
 fn batch_order(amount: f64, price: f64, client: &str) -> Value {
@@ -848,6 +882,7 @@ fn lost_write_transport_is_unknown_network_and_never_resends() {
                             json!([{"id":"9007199254740993","symbol":"BTCUSDT"}]),
                         )
                         .unwrap(),
+                        own_orders: false,
                     }),
                 );
                 collect(&mut e)
@@ -881,7 +916,7 @@ fn lost_write_transport_is_unknown_network_and_never_resends() {
         if route == "order" {
             let _reconcile = request(&actions, "/trade/openOrders");
             let second = place(&mut e, "limit", "buy");
-            assert!(second.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 41, error }) if error.outcome == Some(Outcome::NotSent) && error.message == "Placement outcome is uncertain; reconcile before placing or amending")), "{second:?}");
+            assert!(second.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 41, error }) if error.outcome == Some(Outcome::NotSent) && error.message == "An earlier order hasn’t been confirmed. Check your open orders before placing or editing orders.")), "{second:?}");
             assert!(
                 !second
                     .iter()
@@ -895,4 +930,185 @@ fn lost_write_transport_is_unknown_network_and_never_resends() {
         }
         assert!(!collect(&mut e).iter().any(|a| matches!(a, Action::Http(r) if r.method == Method::Post && r.url.contains("/trade/"))));
     }
+}
+
+#[test]
+fn review_b_spot_order_above_min_notional_is_not_refused_by_the_price_derived_min_qty() {
+    let (mut e, _) = seed(true);
+    let orders = serde_json::from_value(
+        json!([{"symbol":"BTCUSDT","type":"limit","side":"sell","amount":0.00015,"price":41000}]),
+    )
+    .unwrap();
+    e.handle(
+        NOW,
+        Event::Command(Command::PlaceOrders {
+            command: 41,
+            orders,
+        }),
+    );
+    let actions = collect(&mut e);
+    let r = request(&actions, "/spot/v1/trade/order"); // panics at @3202ebef: no request
+    let b: Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+    assert_eq!(b["quantity"], 0.00015);
+}
+
+/// TEAL-1219: a long scaled order goes out one order at a time, inside the documented limit.
+#[test]
+fn a_long_scaled_order_stays_inside_the_order_limit() {
+    for legs in [100, 340] {
+        let (mut e, _) = seed(true);
+        let orders = (0..legs)
+            .map(|_| {
+                serde_json::from_value(json!({
+                    "symbol":"BTCUSDT","type":"limit","side":"sell","amount":0.002,"price":41000,
+                }))
+                .unwrap()
+            })
+            .collect();
+        let ladder = safe_cex_engine::test_support::ladder(&mut e, NOW, orders, |r, n| {
+            r.url.contains("/spot/v1/trade/order").then(|| format!(
+                r#"{{"code":0,"data":{{"orderId":{},"symbol":"BTC-USDT","side":"SELL","type":"LIMIT","status":"PENDING"}}}}"#,
+                n + 1
+            ))
+        });
+        assert_eq!(ladder.placed(), legs);
+        assert_eq!(ladder.sent.len(), legs);
+        assert!(ladder.most_in(1_000.) <= 10, "{}", ladder.most_in(1_000.));
+    }
+}
+
+/// TEAL-1219: a read of the balance and open orders after every leg passed BingX's read limit.
+#[test]
+fn a_scaled_order_reads_the_account_once_after_its_last_leg() {
+    for (legs, refused) in [(1, None), (5, None), (5, Some(3)), (5, Some(5))] {
+        let (mut e, _) = seed(true);
+        let orders = (0..legs)
+            .map(|_| {
+                serde_json::from_value(json!({
+                    "symbol":"BTCUSDT","type":"limit","side":"sell","amount":0.002,"price":41000,
+                }))
+                .unwrap()
+            })
+            .collect();
+        let (mut sent, mut read_after) = (0, vec![]);
+        let ladder = safe_cex_engine::test_support::ladder(&mut e, NOW, orders, |r, n| {
+            if r.url.contains("/spot/v1/trade/order") {
+                sent = n + 1;
+                return Some(if refused == Some(sent) {
+                    r#"{"code":100490,"msg":"spot symbol is offline","data":{}}"#.into()
+                } else {
+                    format!(
+                        r#"{{"code":0,"data":{{"orderId":{sent},"symbol":"BTC-USDT","side":"SELL","type":"LIMIT","status":"PENDING"}}}}"#
+                    )
+                });
+            }
+            if r.url.contains("/trade/openOrders") {
+                read_after.push(sent);
+            }
+            None
+        });
+        assert_eq!(ladder.result.is_err(), refused.is_some());
+        // The command can end before its read goes out.
+        for action in collect(&mut e) {
+            if matches!(&action, Action::Http(r) if r.url.contains("/trade/openOrders")) {
+                read_after.push(sent);
+            }
+        }
+        assert_eq!(read_after, [legs], "{legs} {refused:?}");
+    }
+}
+
+use safe_cex_engine::test_support::{LADDER, interrupted};
+fn spot_order(kind: &str) -> safe_cex_engine::model::PlaceOrderOpts {
+    serde_json::from_value(json!({
+        "symbol":"BTCUSDT","type":kind,"side":"sell","amount":0.002,"price":41000,
+    }))
+    .unwrap()
+}
+fn interrupted_ladder(
+    command: safe_cex_engine::Command,
+    between: bool,
+) -> safe_cex_engine::test_support::Interrupted {
+    let (mut e, _) = seed(true);
+    let orders = vec![spot_order("limit"); 200];
+    interrupted(&mut e, NOW, orders, vec![(50, command)], between, |r, n| {
+        if r.url.contains("cancelOpenOrders") {
+            return Some(r#"{"code":0,"data":{"orders":[]}}"#.into());
+        }
+        let kind = if (r.url.clone() + r.body.as_deref().unwrap_or("")).contains("MARKET") {
+            "MARKET"
+        } else {
+            "LIMIT"
+        };
+        r.url.contains("/spot/v1/trade/order").then(|| format!(
+            r#"{{"code":0,"data":{{"orderId":{},"symbol":"BTC-USDT","side":"SELL","type":"{kind}","status":"PENDING"}}}}"#,
+            n + 1
+        ))
+    })
+}
+
+/// TEAL-1219: a symbol's cancel ends a long scaled order at once; only its leg in flight goes first.
+#[test]
+fn a_symbol_cancel_ends_a_long_spot_scaled_order_at_once() {
+    for between in [false, true] {
+        let cancel = safe_cex_engine::Command::CancelSymbolOrders {
+            command: 2,
+            symbol: "BTCUSDT".into(),
+        };
+        let run = interrupted_ladder(cancel, between);
+        let (placed, words) = run.stopped(LADDER);
+        assert_eq!(placed, 50, "{words}");
+        assert!(
+            words.contains("weren’t sent because you cancelled the orders"),
+            "{words}"
+        );
+        let outcome = run.result(LADDER).as_ref().unwrap_err().outcome;
+        assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
+        assert_eq!(run.count("/trade/order"), 50);
+        run.follows_at_once(50, "cancelOpenOrders");
+        run.succeeded(2);
+    }
+}
+
+/// TEAL-1219: closing positions never waits behind a long scaled order, which goes on after it.
+#[test]
+fn a_close_goes_ahead_of_a_long_spot_scaled_order() {
+    for between in [false, true] {
+        let close = safe_cex_engine::Command::PlaceOrders {
+            command: 2,
+            orders: vec![spot_order("market"); 2],
+        };
+        let run = interrupted_ladder(close, between);
+        run.succeeded(2);
+        run.close_goes_first(50, "MARKET");
+        run.succeeded(LADDER);
+    }
+}
+
+/// TEAL-566: a sale over a size cap counts only coins read since the stream's gap.
+#[test]
+fn currency_balances_are_current_again_once_read_after_a_reconnect() {
+    let (mut e, sockets) = seed(true);
+    let private = sockets.iter().find(|(_, url)| url.contains('?')).unwrap().0;
+    e.handle(NOW, Event::WsOpened { socket: private });
+    collect(&mut e);
+    safe_cex_engine::test_support::balances_are_read_again_after_a_reconnect(
+        &mut e,
+        NOW,
+        private,
+        |r| r.url.contains("/account/balance"),
+        |_| None,
+        |r| {
+            let url = &r.url;
+            let path = url.split('?').next().unwrap();
+            let body = if path.ends_with("/account/balance") {
+                BALANCES
+            } else if path.ends_with("/userDataStream") {
+                r#"{"listenKey":"next-session"}"#
+            } else {
+                return None;
+            };
+            Some(body.into())
+        },
+    );
 }

@@ -25,6 +25,21 @@ const CLOCK_ADMISSION_RETRY_MS: f64 = 1_000.0;
 const RESYNC_BOUND_MS: u32 = 25_000;
 const READ_TIMEOUT_MS: u32 = 20_000;
 
+pub(crate) const NONCE_REJECTED: &str =
+    "Aster rejected the request nonce. Check your device clock and API wallet.";
+
+pub(crate) fn nonce_refusal(message: &str) -> bool {
+    matches!(message, "Signature check failed" | "Nonce used")
+        || message.starts_with("Your device time must match the actual time")
+}
+
+fn nonce_error(message: &str) -> VenueError {
+    VenueError::new(NONCE_REJECTED)
+        .kind(ErrorKind::Rejected)
+        .venue_code("-1000")
+        .venue_message(message)
+}
+
 /// A command read's root, carried by its native continuation.
 fn root_of(pending: &Pending) -> Option<Context> {
     match pending {
@@ -314,7 +329,11 @@ impl AsterDex {
         if let Pending::Trade(trade) = &request.pending
             && let Some((plan, slot)) = trade.plan()
         {
-            match cx.plan_leg_context_with_intent(plan, slot, trade.intent()) {
+            let leg = match trade.intent() {
+                Some(intent) => cx.plan_leg_context_with_intent(plan, slot, intent),
+                None => cx.plan_leg_context(plan, slot),
+            };
+            match leg {
                 Ok(leg) => request.read = Some(leg),
                 Err(error) => {
                     self.on_request_failed(cx, request.pending, &error.venue_error().message);
@@ -356,7 +375,10 @@ impl AsterDex {
             (Pending::Trade(trade), Some(slot)) => {
                 let intent = trade.intent();
                 trade.resume(plan.clone(), slot.clone());
-                cx.plan_leg_context_with_intent(plan, &slot, intent)
+                match intent {
+                    Some(intent) => cx.plan_leg_context_with_intent(plan, &slot, intent),
+                    None => cx.plan_leg_context(plan, &slot),
+                }
             }
             _ => Err(safe_cex_engine::request_context::Error::State),
         };
@@ -474,6 +496,10 @@ impl AsterDex {
     ) -> bool {
         let leg = unsent.read.clone().expect("minted at dequeue");
         let method = unsent.method;
+        let command = match &unsent.pending {
+            Pending::Trade(trade) => Some(trade.command()),
+            _ => None,
+        };
         match cx.request_signed_managed(
             leg,
             None,
@@ -483,7 +509,12 @@ impl AsterDex {
             recipe,
             Pending::Signed(unsent),
         ) {
-            Ok(_) => true,
+            Ok(request) => {
+                if let Some(command) = command {
+                    self.record_trade_request(command, request);
+                }
+                true
+            }
             Err((Pending::Signed(unsent), error)) => {
                 self.on_request_failed(cx, unsent.pending, &error.venue_error().message);
                 false
@@ -515,6 +546,11 @@ impl AsterDex {
             let signature = code == Some(-1022.0)
                 && request.version == Version::V1
                 && !request.signature_retried;
+            let nonce =
+                request.version == Version::V3 && code == Some(-1000.0) && nonce_refusal(&message);
+            if nonce && reply.status != 429 && reply.status < 500 {
+                self.begin_clock(cx);
+            }
             let timestamp = code == Some(-1021.0)
                 && message.contains("Timestamp")
                 && !request.timestamp_retried;
@@ -777,6 +813,23 @@ impl AsterDex {
                 .as_ref()
                 .and_then(|error| error.code.as_ref()?.value());
             let message = error.as_ref().map_or("", |error| error.msg.as_str());
+            let nonce = !request.public
+                && request.version == Version::V3
+                && code == Some(-1000.0)
+                && nonce_refusal(message)
+                && response.status != 429
+                && response.status < 500;
+            if nonce && request.timestamp_retried {
+                request.settle(cx);
+                let error = nonce_error(message);
+                if let Pending::Account(crate::account::Request::Balance { .. }) = &request.pending
+                    && !cx.store.loaded().balance
+                {
+                    cx.startup_failed(error.clone());
+                }
+                self.on_read_failed(cx, request.pending, error);
+                return;
+            }
             let signature_rejected = code == Some(-1022.0)
                 || message
                     .to_ascii_lowercase()
@@ -806,8 +859,7 @@ impl AsterDex {
                 );
             }
             if !request.public
-                && code == Some(-1021.0)
-                && message.contains("Timestamp")
+                && (code == Some(-1021.0) && message.contains("Timestamp") || nonce)
                 && !request.timestamp_retried
             {
                 request.timestamp_retried = true;
@@ -1336,6 +1388,82 @@ mod tests {
     }
 
     #[test]
+    fn v3_nonce_refusal_resyncs_once_and_uses_server_time() {
+        for message in ["Signature check failed", "Nonce used"] {
+            let mut h = Harness::new(Method::Get, true);
+            let first = h.requests.remove(0);
+            let refusal = serde_json::json!({"code":-1000,"msg":message}).to_string();
+            h.reply(first.clone(), 400, &refusal);
+            let clock = h.requests.remove(0);
+            assert!(clock.url.ends_with("/time"), "{}", clock.url);
+            h.reply(clock, 200, r#"{"serverTime":1700000120000}"#);
+            let second = h.requests.remove(0);
+            let nonce = |url: &str| {
+                url.split("nonce=")
+                    .nth(1)
+                    .unwrap()
+                    .split('&')
+                    .next()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            assert!(nonce(&second.url) >= 1_700_000_120_000_000);
+            assert_ne!(nonce(&first.url), nonce(&second.url));
+            h.reply(second, 400, &refusal);
+            assert!(h.requests.is_empty(), "one clock recovery only");
+            assert!(
+                h.done
+                    .last()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap_err()
+                    .contains("device clock")
+            );
+        }
+    }
+
+    #[test]
+    fn stale_time_response_cannot_move_v3_clock_or_nonce_into_the_future() {
+        let mut harness = Harness::new(Method::Get, true);
+        let first = harness.requests.remove(0);
+        harness.reply(
+            first,
+            400,
+            r#"{"code":-1000,"msg":"Signature check failed"}"#,
+        );
+        let clock = harness.requests.remove(0);
+        harness.now += 6_000.0;
+        harness.reply(clock, 200, r#"{"serverTime":1700001000000}"#);
+        assert!(
+            harness
+                .engine
+                .venue()
+                .clock_samples
+                .iter()
+                .all(|(_, protocol)| *protocol != 1_700_001_000_000.0)
+        );
+        let fallback = harness.requests.remove(0);
+        assert!(fallback.url.ends_with("/time"));
+        harness.reply(fallback, 200, r#"{"serverTime":1700000006000}"#);
+        let retried = harness.requests.remove(0);
+        let nonce = retried
+            .url
+            .split("nonce=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!(
+            (1_700_000_006_000_000..1_700_001_000_000_000).contains(&nonce),
+            "{nonce}"
+        );
+    }
+
+    #[test]
     fn v1_signature_rejection_resends_once_but_v3_never_does() {
         for v3 in [false, true] {
             let mut h = Harness::new(Method::Get, v3);
@@ -1466,7 +1594,23 @@ mod tests {
                 }
             }
             assert_eq!(h.requests.len(), 1);
-            assert!(h.requests[0].url.contains("timestamp=1700000015000"));
+            if v3 {
+                let url = &h.requests[0].url;
+                let nonce: u64 = url
+                    .split("nonce=")
+                    .nth(1)
+                    .unwrap()
+                    .split('&')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!(nonce >= 1_700_000_015_000_000);
+                assert!(!url.contains("timestamp="));
+                assert!(!url.contains("recvWindow="));
+            } else {
+                assert!(h.requests[0].url.contains("timestamp=1700000015000"));
+            }
         }
     }
 

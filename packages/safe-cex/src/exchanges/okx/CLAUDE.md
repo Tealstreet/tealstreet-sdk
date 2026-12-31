@@ -582,7 +582,7 @@ candle's own close time, so those off-grid bars are not stored while forming.
 
 - **Regular orders**: `clOrdId` = `{BROKER_ID}{uuid}` truncated to 32 chars, plus `tag: BROKER_ID`
 - **Algo orders**: `algoClOrdId` = `{BROKER_ID}{uuid}` truncated to 32 chars, plus `tag: BROKER_ID`
-- **Broker ID**: `e847386590ce4dBC` in `okx.types.ts`
+- **Broker ID**: `4415b2ef965e42BC` in `okx.types.ts`
 
 ### Algo Order ID Suffixes
 
@@ -645,14 +645,15 @@ automatically split by `formatCreateOrder`:
 
 - **SL/TP with zero amount**: Uses `closeFraction: '1'` instead of `sz` (close entire position)
 - **SL/TP execution**: Always uses market price (`slOrdPx: '-1'` or `tpOrdPx: '-1'`)
-- **SL/TP are always `reduceOnly: true`**
+- **SL/TP and trailing stops are always `reduceOnly: true`**
+- **Reduce-only triggers**: hedge mode only, on the `posSide` they close; one-way mode refuses them before sending because OKX answers `51205` (TEAL-1232, `sdk-rs/venues/okx/README.md`)
 - **Trailing stop loss**: Uses `callbackSpread` for distance, `closeFraction: '1'`, empty `activePx` and `callbackRatio`
 
 ### Position Side Logic (`getPositionSide`)
 
 - In **one-way mode** (`PositionMode.OneWay`): Returns `undefined` (omitted from payload)
 - In **hedged mode**: Buy = `'long'`, Sell = `'short'`
-- **Inverted for close orders**: SL, TP, trailing, and reduce-only orders flip the side (Buy becomes `'short'`, Sell becomes `'long'`)
+- **Inverted for close orders**: SL, TP, trailing, and reduce-only orders (triggers included) flip the side (Buy becomes `'short'`, Sell becomes `'long'`)
 
 ## Symbol Format
 
@@ -675,7 +676,7 @@ automatically split by `formatCreateOrder`:
 
 - **Contract size** (`contractSize`): `ctVal` from instrument data (e.g., `0.01` BTC per contract)
 - **Order amounts**: Specified in **contracts** (native units), not base currency
-- **Display conversion**: `contracts * contractSize` converts to base currency amount
+- **Coins**: the adapter converts with `contracts * contractSize`. Screens and scripts must not; some still do ("Not there yet" in `packages/safe-cex/CLAUDE.md`)
 - **Order fills**: Public `Order.filled` is base-sized for display/position math, while `Order.extra.filledInPlacementUnits` keeps cumulative `accFillSz` in native contracts for chaser replacement arithmetic.
 - **Minimum amount**: `BigNumber(minSz).multipliedBy(ctVal)`
 - **Position notional**: Linear contracts use `contractsNative * markPrice * contractSize`; inverse contracts use their quote-denominated contract value
@@ -825,7 +826,7 @@ Fetched from `/api/v5/account/config` (`posMode` field):
 
 ### Margin Type
 
-OKX in this implementation **only supports cross margin** (`marginTypes: [MarginType.Cross]`). Calling `changeMarginType()` emits the error: `"Only cross mode is supported"`. All order and leverage payloads hardcode `mgnMode: 'cross'` or `tdMode: 'cross'`.
+OKX in this implementation **only supports cross margin** (`marginTypes: [MarginType.Cross]`). Calling `changeMarginType()` emits the error: `"Only cross mode is supported"`. Leverage payloads and opening orders hardcode `mgnMode: 'cross'` or `tdMode: 'cross'`. A closing order (stop loss, take profit, trailing stop, or a reduce-only order other than a trigger order) takes `tdMode` from the position it closes, because one opened in OKX's own app can be isolated (TEAL-1313, `sdk-rs/venues/okx/README.md`).
 
 ### Leverage
 
@@ -854,6 +855,7 @@ OKX in this implementation **only supports cross margin** (`marginTypes: [Margin
 - **Leverage**: From position `lever` field, falls back to existing stored position's leverage
 - **Liquidation price**: `liqPx` field (defaults to 0 if missing)
 - **Margin type**: From `mgnMode` field (`cross` or `isolated`)
+- **Size-0 pushes**: OKX also sends one for the flat cross position when a cross entry is placed or cancelled beside an isolated one. The Rust crate closes the held position only when `mgnMode` matches (TEAL-1313)
 - **Position mode**: Derived from `posSide` (`net` = OneWay, otherwise Hedged)
 - **Position ID**: Created via `createPositionId(symbol, side, positionMode)`
 
@@ -898,7 +900,7 @@ OKX in this implementation **only supports cross margin** (`marginTypes: [Margin
 - **Order book filtering**: Bids above last price and asks below last price are filtered out after each update.
 - **Recursive order fetching**: Both regular and algo order fetches use recursive pagination (when exactly 100 results are returned, fetch next page using `after` cursor).
 - **Business WebSocket inheritance**: `OKXBusinessWebsocket` extends `OKXPrivateWebsocket` to reuse `auth()` and `handleOrderTopic()` methods. However, it overrides `connectAndSubscribe`, `onOpen`, `onMessage`, `ping`, `auth`, and `subscribe` -- meaning most of the parent's methods are replaced.
-- **Contract sizes**: Order amounts are in contracts (native size), which are multiplied by `contractSize` (`ctVal`) for display. The `precision.amount` is `lotSz` and `precision.price` is `tickSz`.
+- **Contract sizes**: Order amounts are in contracts (native size), which must be converted to coins with `contractSize` (`ctVal`) only inside the adapter. The order forms still convert today ("Not there yet" in `packages/safe-cex/CLAUDE.md`). The `precision.amount` is `lotSz` and `precision.price` is `tickSz`.
 - **Position mode in one-way mode**: `fetchPositionMetadata` creates two virtual positions (Long + Short) for each symbol in one-way mode so that both sides are represented in the store.
 - **Balance info passthrough**: `formatBalanceUsedAvail` stores the raw `bal` array in `balance.info` so it can be reused in the tick loop without re-fetching.
 - **Partner check**: The `PARTNER` endpoint (`/api/v5/users/partner/if-rebate`) is defined but not called in any code path within this directory.
@@ -980,16 +982,28 @@ BOUNDARY, i.e. within a few window-edge fees rather than a mapping defect.
 
 ## Order history (`/api/v5/trade/orders-history`)
 
-`fetchHistoricalOrders` reads the **7-day** route. Mapper: `okx.order-history.ts`, pure and
-exported. Measured live over 7 days: 255 orders, **58 of which never filled (22.7%)** —
-invisible to fills, executions and closed positions alike.
+The native reader keeps `/api/v5/trade/orders-history` as its first source. For an
+explicit lower bound older than seven days, it then reads
+`/api/v5/trade/orders-history-archive` with the same bounds and merges by native
+`ordId`; a duplicate archive row cannot overwrite the recent source's state.
+Both sources retain the original caller deadline, credential selection and
+100 ms page pacing. Requests without a lower bound retain the recent-only read.
 
-**Do not "improve" this by paging into `/api/v5/trade/orders-history-archive`.** The
-3-month archive returns **filled orders only**, so reaching further back silently drops
-every cancellation — the one population this axis holds that the fills axis does not.
-Verified live on row 13: `state=canceled` returned **0 rows** from the archive and **58**
-from the 7-day route, and a matched 2-day window returned 100/0 filled/canceled from the
-archive against 80/20 from this route. Depth on this axis costs the axis.
+[OKX's recent-order documentation](https://www.okx.com/docs-v5/en/#order-book-trading-trade-get-order-history-last-7-days)
+limits unfilled cancellations to two hours.
+[Its three-month archive](https://www.okx.com/docs-v5/en/#order-book-trading-trade-get-order-history-last-3-months)
+excludes canceled orders without fills. A range starting at or before the two-hour
+boundary when the read completes, or without a lower bound, returns its available
+ordinary orders with an owned `retentionLimit` marker, including empty results.
+Later page failures retain their existing, more specific incomplete reason.
+No archive fallback can reconstruct an expired cancellation or extend the
+three-month source retention.
+
+The retained TypeScript reference mapper is `okx.order-history.ts`. Historical
+measurement over seven days found 255 orders, 58 never filled (22.7%); preserving
+the recent source is necessary to retain that population. The native tests in
+`history_order_retention.rs` cover recent cancellations alongside older archived
+fills, duplicate identity, empty retention gaps and the original read deadline.
 
 Two more details that produce silently wrong data if assumed:
 
@@ -1120,8 +1134,10 @@ Contract: `packages/safe-cex/CLAUDE.md` → "Client order ID contract" (honor ve
 - With secondary GET credentials, cached client-ID hits cannot prove primary
   identity and are bypassed in both TS and Rust. The primary response determines
   success, absence or failure without changing the cached secondary snapshot.
-- Definitive client-ID lookup always uses the primary REST client that placed
-  the order. A secondary read key can belong to another account; its not-found
+- Client-ID lookup always uses the primary REST client that placed
+  the order. `51603` "Order does not exist" is a non-definitive miss: OKX says an
+  accepted order "may not entered matching engine" yet and bounds that only by an
+  `expTime` header we don't send (TEAL-43). A secondary read key can belong to another account; its not-found
   response cannot establish absence from the primary account. Rust also tags
   this request with the explicit primary routing hint.
 
@@ -1145,7 +1161,7 @@ Signed EEA discovery uses account-scoped instruments for both product types.
 Catalogs, tickers, positions, and regular/algo orders stage complete product
 unions before committing. X-Perp dated IDs stay distinct from matching SWAPs.
 Sizes sent to OKX remain contracts; fills and remaining quantities use ctVal,
-while the existing book contract uses lotSz. Inverse base quantities divide
+while book sizes stay contracts (TEAL-1400). Inverse base quantities divide
 quote contract value by the native reference price; position notional remains
 quote value. Position PnL and margin are USD-normalized, while raw coin collateral
 and ledger units remain distinct. Exact native filled/leaves and position counts

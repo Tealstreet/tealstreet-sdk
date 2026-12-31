@@ -2,6 +2,9 @@ import type { AxiosInstance, InternalAxiosRequestConfig } from 'axios';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { FrameStore } from '../store/frameStore';
+import { OrderSide, OrderStatus, OrderTimeInForce, OrderType, PositionSide } from '../types';
+import { nativeFixture } from './cutover/nativeFixture';
 import { createAPI } from './reference/binance/binanceoptions.api';
 import { BinanceOptionsExchange } from './reference/binance/binanceoptions.exchange';
 import {
@@ -10,18 +13,16 @@ import {
   mapBinanceAccountGreeks,
   mapBinanceOptionBalance,
   mapBinanceOptionCandle,
+  mapBinanceOptionChainTicker,
   mapBinanceOptionFill,
   mapBinanceOptionHistoricalOrder,
   mapBinanceOptionMarket,
   mapBinanceOptionOrder,
   mapBinanceOptionPosition,
-  mapBinanceOptionQuote,
   mapBinanceOptionTicker,
   optionContractsByUnderlying,
 } from './reference/binance/binanceoptions.mappers';
 import { ENDPOINTS } from './reference/binance/binanceoptions.types';
-import { DefaultStore } from '../store/store.base';
-import { OrderSide, OrderStatus, OrderTimeInForce, OrderType, PositionSide } from '../types';
 
 // Recorded from eapi.binance.com/eapi/v1/exchangeInfo, /mark and /ticker on 2026-10-20.
 const EXCHANGE_INFO = {
@@ -205,6 +206,7 @@ const dogeMarket = mapBinanceOptionMarket(DOGE_ROW, contracts)!;
 describe('binanceoptions mappers', () => {
   it('maps an exchangeInfo row to an option market named by its base asset', () => {
     expect(btcMarket).toMatchObject({
+      reduceOnlyMarket: false,
       id: BTC,
       symbol: BTC,
       base: 'BTC',
@@ -220,9 +222,13 @@ describe('binanceoptions mappers', () => {
         settlement: 'cash',
         premiumAsset: 'USDT',
         settleAsset: 'USDT',
+        chain: 'BTCUSDT',
+        index: 'BTCUSDT',
+        settlementPrice: null,
       },
       contractSize: 1,
       isExpiring: true,
+      isInverse: false,
     });
     expect(dogeMarket.option).toMatchObject({ underlying: 'DOGE', strike: 0.08 });
   });
@@ -232,25 +238,33 @@ describe('binanceoptions mappers', () => {
     expect(mapBinanceOptionMarket({ ...BTC_ROW, underlying: 'XYZUSDT' }, contracts)).toBeUndefined();
   });
 
-  it('joins mark and ticker into a quote, reading -1 IV as unavailable', () => {
-    expect(mapBinanceOptionQuote(BTC_MARK, BTC_TICKER)).toEqual({
-      symbol: BTC,
-      bid: 3885,
-      ask: 3930,
-      mark: 3845.503,
-      markIv: 0.36,
-      bidIv: 0.36287904,
-      askIv: 0.36615849,
-      underlyingPrice: 81565.34009019,
-      greeks: {
-        delta: 0.44767474,
-        gamma: 0.00003129,
-        vega: 137.16680603,
-        theta: -37.86983988,
-        units: BINANCE_OPTION_GREEK_UNITS,
+  it('joins mark and ticker into a ticker carrying option fields, reading -1 IV as unknown', () => {
+    expect(mapBinanceOptionChainTicker(BTC_MARK, BTC_TICKER)).toEqual({
+      ...mapBinanceOptionTicker(BTC_TICKER, BTC_MARK),
+      option: {
+        markIv: 0.36,
+        bidIv: 0.36287904,
+        askIv: 0.36615849,
+        bidSize: null,
+        askSize: null,
+        underlyingPrice: 81565.34009019,
+        forwardPrice: null,
+        greeks: {
+          delta: 0.44767474,
+          gamma: 0.00003129,
+          vega: 137.16680603,
+          theta: -37.86983988,
+          rho: null,
+          convention: 'bsQuote',
+          units: BINANCE_OPTION_GREEK_UNITS,
+        },
+        minPrice: 770,
+        maxPrice: 6920,
       },
     });
-    expect(mapBinanceOptionQuote(DOGE_MARK, undefined).askIv).toBe(0);
+    const doge = mapBinanceOptionChainTicker(DOGE_MARK, undefined);
+    expect(doge.option).toMatchObject({ askIv: null, underlyingPrice: null, minPrice: null, maxPrice: null });
+    expect(doge).toMatchObject({ bid: 0, ask: 0, mark: 1.4147 });
   });
 
   it('reads the ticker change as a fraction and reports a percentage', () => {
@@ -275,7 +289,15 @@ describe('binanceoptions mappers', () => {
       upnl: -5.00138,
     });
     expect(mapBinanceAccountGreeks(MARGIN_ACCOUNT, contracts)).toEqual([
-      expect.objectContaining({ underlying: 'BTC', delta: -0.05, gamma: -0.002, theta: -0.05, vega: -0.002 }),
+      expect.objectContaining({
+        underlying: 'BTC',
+        delta: -0.05,
+        gamma: -0.002,
+        theta: -0.05,
+        vega: -0.002,
+        rho: null,
+        convention: 'unmeasured',
+      }),
     ]);
   });
 
@@ -387,8 +409,22 @@ describe('binanceoptions mappers', () => {
 });
 
 describe('binanceoptions mapper edge cases', () => {
-  it('leaves greeks off a quote whose mark row has none', () => {
-    expect(mapBinanceOptionQuote({ ...BTC_MARK, delta: '' }, BTC_TICKER)).not.toHaveProperty('greeks');
+  it('reads greeks as null on a mark row with none, and refuses a partial or malformed set as Rust does', () => {
+    const { delta, gamma, vega, theta, ...bare } = BTC_MARK;
+    expect([delta, gamma, vega, theta]).toHaveLength(4);
+    expect(mapBinanceOptionChainTicker(bare, BTC_TICKER).option!.greeks).toBeNull();
+    expect(() => mapBinanceOptionChainTicker({ ...BTC_MARK, delta: '' }, BTC_TICKER)).toThrow(
+      'Incomplete option Greeks',
+    );
+    expect(() => mapBinanceOptionChainTicker({ ...bare, delta: '0.4' }, BTC_TICKER)).toThrow(
+      'Incomplete option Greeks',
+    );
+    expect(() => mapBinanceOptionChainTicker({ ...BTC_MARK, delta: '0.4junk' }, BTC_TICKER)).toThrow(
+      'Incomplete option Greeks',
+    );
+    expect(() => mapBinanceAccountGreeks({ greek: [{ underlying: 'BTCUSDT', delta: '1' }] }, contracts)).toThrow(
+      'Malformed account Greeks',
+    );
   });
 
   it('reads a post-only order as PostOnly', () => {
@@ -405,14 +441,19 @@ const live: BinanceOptionsExchange[] = [];
 afterEach(() => live.splice(0).forEach((e) => e.dispose()));
 
 const create = () => {
-  const store = new DefaultStore();
+  const store = new FrameStore();
   const exchange = new BinanceOptionsExchange(
     'binanceoptions',
     { key: 'k', secret: 's', tuning: { consoleLogging: false } } as any,
     store,
   );
   live.push(exchange);
-  store.update({ markets: [btcMarket, dogeMarket] });
+  store.apply(
+    nativeFixture(
+      { markets: [btcMarket, dogeMarket] },
+      store.markets.map((row) => row.symbol),
+    ),
+  );
   const calls: Array<[string, string, any]> = [];
   const respond = (method: string, url: string, body: any) => {
     calls.push([method, url, body]);
@@ -481,7 +522,12 @@ describe('BinanceOptionsExchange requests', () => {
   it('cancels by orderId, and treats an order Binance no longer has as cancelled', async () => {
     const { exchange, store, calls } = create();
     const order = mapBinanceOptionOrder(OPEN_ORDER, 1);
-    store.update({ orders: [order] });
+    store.apply(
+      nativeFixture(
+        { orders: [order] },
+        store.markets.map((row) => row.symbol),
+      ),
+    );
     (exchange.xhr.delete as any).mockImplementationOnce((url: string, config: any) => {
       calls.push(['delete', url, config.params]);
       return Promise.reject(Object.assign(new Error('Unknown order sent.'), { code: -2011 }));
@@ -495,7 +541,12 @@ describe('BinanceOptionsExchange requests', () => {
   it('refuses an amend it cannot place before cancelling anything', async () => {
     const { exchange, store, calls } = create();
     const order = mapBinanceOptionOrder(OPEN_ORDER, 1);
-    store.update({ orders: [order] });
+    store.apply(
+      nativeFixture(
+        { orders: [order] },
+        store.markets.map((row) => row.symbol),
+      ),
+    );
     await expect(exchange.updateOrder({ order, update: { amount: 250 } })).rejects.toThrow(/above the 200 maximum/);
     expect(calls).toEqual([]);
     expect(store.orders[0].status).not.toBe(OrderStatus.Canceled);
@@ -510,8 +561,25 @@ describe('BinanceOptionsExchange requests', () => {
   it('builds the chain for one underlying from /ticker and /mark', async () => {
     const { exchange } = create();
     const rows = await exchange.fetchOptionChain({ underlying: 'BTC' });
-    expect(rows.map((r) => [r.market.symbol, r.quote.bid, r.quote.markIv])).toEqual([[BTC, 3885, 0.36]]);
-    expect(await exchange.fetchOptionExpiries('DOGE')).toEqual([1792742400000]);
+    expect(rows.map((r) => [r.market.symbol, r.ticker.bid, r.ticker.option?.markIv])).toEqual([[BTC, 3885, 0.36]]);
+    expect(await exchange.fetchOptionChains()).toEqual([
+      {
+        chain: 'BTCUSDT',
+        underlying: 'BTC',
+        index: 'BTCUSDT',
+        premiumAsset: 'USDT',
+        settleAsset: 'USDT',
+        expiries: [1798185600000],
+      },
+      {
+        chain: 'DOGEUSDT',
+        underlying: 'DOGE',
+        index: 'DOGEUSDT',
+        premiumAsset: 'USDT',
+        settleAsset: 'USDT',
+        expiries: [1792742400000],
+      },
+    ]);
   });
 
   it('returns open positions with greeks, leaving out flat rows', async () => {
@@ -535,7 +603,12 @@ describe('BinanceOptionsExchange requests', () => {
   it('keeps an order open when the cancel fails for another reason', async () => {
     const { exchange, store } = create();
     const order = mapBinanceOptionOrder(OPEN_ORDER, 1);
-    store.update({ orders: [order] });
+    store.apply(
+      nativeFixture(
+        { orders: [order] },
+        store.markets.map((row) => row.symbol),
+      ),
+    );
     (exchange.xhr.delete as any).mockRejectedValueOnce(
       Object.assign(new Error('Timestamp outside recvWindow'), { code: -1021 }),
     );
@@ -545,12 +618,17 @@ describe('BinanceOptionsExchange requests', () => {
 
   it("marks only the cancelled symbol's orders cancelled", async () => {
     const { exchange, store } = create();
-    store.update({
-      orders: [
-        mapBinanceOptionOrder(OPEN_ORDER, 1),
-        mapBinanceOptionOrder({ ...OPEN_ORDER, orderId: '2', symbol: DOGE }, 1),
-      ],
-    });
+    store.apply(
+      nativeFixture(
+        {
+          orders: [
+            mapBinanceOptionOrder(OPEN_ORDER, 1),
+            mapBinanceOptionOrder({ ...OPEN_ORDER, orderId: '2', symbol: DOGE }, 1),
+          ],
+        },
+        store.markets.map((row) => row.symbol),
+      ),
+    );
     await exchange.cancelSymbolOrders(BTC);
     expect(store.orders.map((o) => [o.symbol, o.status])).toEqual([
       [BTC, OrderStatus.Canceled],
@@ -561,7 +639,12 @@ describe('BinanceOptionsExchange requests', () => {
   it('amends by cancelling, then placing what is left with the same side, reduce-only and time in force', async () => {
     const { exchange, store, calls } = create();
     const order = mapBinanceOptionOrder({ ...OPEN_ORDER, reduceOnly: true, timeInForce: 'IOC' }, 1);
-    store.update({ orders: [order] });
+    store.apply(
+      nativeFixture(
+        { orders: [order] },
+        store.markets.map((row) => row.symbol),
+      ),
+    );
     await exchange.updateOrder({ order, update: { price: 110 } });
     expect(calls).toEqual([
       ['delete', ENDPOINTS.ORDER, { symbol: BTC, orderId: '4611875134427365000' }],
@@ -607,7 +690,12 @@ describe('BinanceOptionsExchange requests', () => {
     const { exchange, store } = create();
     (exchange.xhr.get as any).mockRejectedValue(new Error('down'));
     expect(await exchange.fetchMarkets()).toBe(store.markets);
-    store.update({ markets: [] });
+    store.apply(
+      nativeFixture(
+        { markets: [] },
+        store.markets.map((row) => row.symbol),
+      ),
+    );
     await expect(exchange.fetchMarkets()).rejects.toThrow('down');
   });
 

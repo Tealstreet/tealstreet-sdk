@@ -10,6 +10,7 @@ use crate::{
 use alloy_primitives::U256;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::SnapshotCoverage;
+use safe_cex_engine::exchange_cancel::CancelReason;
 use safe_cex_engine::fresh_positions::FreshPositions;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
@@ -152,15 +153,31 @@ impl AmendTarget {
     fn same_identity(&self, row: &NativeOrder) -> bool {
         self.market == row.market && self.side == row.side && self.kind == row.kind
     }
+    pub(crate) fn is_trigger(&self) -> bool {
+        self.trigger != "0"
+    }
     fn matches(&self, row: &NativeOrder) -> bool {
         self.same_identity(row)
             && crate::sign::quantum(&row.size).is_ok_and(|n| n == self.size)
-            && Self::quantity(&row.price).is_ok_and(|n| n == self.price)
+            // The venue derives a market trigger's price from its trigger.
+            && (self.kind.ends_with("_MARKET")
+                || Self::quantity(&row.price).is_ok_and(|n| n == self.price))
             && Self::quantity(&row.trigger_price).is_ok_and(|n| n == self.trigger)
     }
 }
+/// What a re-read of an edited trigger shows.
+pub(crate) enum TriggerRead {
+    Applied,
+    /// The row as it stood before the edit, at the same venue version.
+    Unchanged,
+    /// `Unchanged`, after the stream had shown the edit: one of the two is behind.
+    Contradicted,
+    Ended,
+}
 struct AmendFence {
     target: AmendTarget,
+    /// The order's venue version when the edit began.
+    before: f64,
     floor: f64,
     pending: bool,
     sent: bool,
@@ -247,6 +264,9 @@ pub struct Account {
     read_again: bool,
     native: HashMap<String, NativeOrder>,
     amend_fences: HashMap<String, AmendFence>,
+    /// Client ids of stops a running move placed, each with the refusal a row showed. The move
+    /// takes its entry when it finishes and tells the trader.
+    pub(crate) moved_stops: HashMap<String, Option<VenueError>>,
     order_versions: HashMap<String, OrderVersion>,
     order_version_ids: VecDeque<String>,
     terminals: HashSet<String>,
@@ -310,6 +330,7 @@ impl Account {
             read_again: false,
             native: HashMap::new(),
             amend_fences: HashMap::new(),
+            moved_stops: HashMap::new(),
             order_versions: HashMap::new(),
             order_version_ids: VecDeque::new(),
             terminals: HashSet::new(),
@@ -357,6 +378,7 @@ impl Account {
             id.into(),
             AmendFence {
                 target,
+                before: floor,
                 floor,
                 pending: true,
                 sent: false,
@@ -375,6 +397,39 @@ impl Account {
             // A complete Modify response is venue evidence; an id-only ACK is not.
             self.apply_order(cx, row);
         }
+    }
+    pub(crate) fn trigger_read(&self, row: &NativeOrder) -> Option<TriggerRead> {
+        let fence = self.amend_fences.get(&row.id)?;
+        let version = OrderVersion::new(row).ok()?;
+        if !fence.target.same_identity(row) {
+            return None;
+        }
+        if self.stale_order(&row.id, version) {
+            let streamed = (self.native.get(&row.id)).is_some_and(|row| fence.target.matches(row));
+            return (streamed && row.status == "UNTRIGGERED" && version.updated == fence.before)
+                .then_some(TriggerRead::Contradicted);
+        }
+        if row.status != "UNTRIGGERED" {
+            return Some(TriggerRead::Ended);
+        }
+        if fence.target.matches(row) {
+            return Some(TriggerRead::Applied);
+        }
+        self.order_versions
+            .get(&row.id)
+            .is_some_and(|known| known.updated == version.updated)
+            .then_some(TriggerRead::Unchanged)
+    }
+    /// Takes a settled read-back of an edit Paradex dropped as the order's own version, so
+    /// neither the edit nor a row it replaces holds back what the stream shows next.
+    pub(crate) fn apply_dropped_edit(&mut self, cx: &mut Cx<'_, Pending>, row: NativeOrder) {
+        let Ok(version) = OrderVersion::new(&row) else {
+            return;
+        };
+        self.amend_fences.remove(&row.id);
+        self.native.remove(&row.id);
+        self.remember_order(&row.id, version);
+        self.apply_order(cx, row);
     }
     pub(crate) fn finish_amend(&mut self, id: &str, now: f64, rejected: bool) {
         let Some(mut fence) = self.amend_fences.remove(id) else {
@@ -585,7 +640,7 @@ impl Account {
         }
     }
     /// A Background read Context for the account cycle.
-    fn background_context(&mut self, cx: &mut Cx<'_, Pending>) -> Option<Context> {
+    pub(crate) fn background_context(&mut self, cx: &mut Cx<'_, Pending>) -> Option<Context> {
         let context = cx.http_context(
             Scope::Background,
             Policy {
@@ -670,6 +725,10 @@ impl Account {
             headers.push(("PARADEX-PARTNER", "TEALSTREET".into()));
         }
         let url = format!("{}{}", self.rest(), request.path);
+        let correlation = match &request.pending {
+            Pending::Trade(trade) => trade.correlation().cloned(),
+            _ => None,
+        };
         let id = if let Some(at) = request.at {
             cx.request_streamed_body(
                 request.method,
@@ -682,6 +741,10 @@ impl Account {
         } else {
             cx.request(request.method, url, headers, request.body, request.pending)
         };
+        if let Some(correlation) = correlation {
+            // Bind only the opaque physical ID after any JWT wait.
+            correlation.get_or_init(|| id);
+        }
         if let Some(step) = signing {
             sign(cx, id, step);
         }
@@ -711,14 +774,15 @@ impl Account {
         cx.route_request(id, safe_cex_engine::RequestRoute::Direct);
         sign(cx, id, Box::new(signature));
     }
-    fn auth_failed(&mut self, cx: &mut Cx<'_, Pending>, error: &str) {
+    pub(crate) fn auth_failed(&mut self, cx: &mut Cx<'_, Pending>, error: impl Into<VenueError>) {
+        let error = error.into();
         self.auth_in_flight = false;
         self.token = None;
         self.refresh_at = 0.;
         for queued in self.queue.drain(..) {
-            self.failed.push((queued.pending, VenueError::new(error)));
+            self.failed.push((queued.pending, error.clone()));
         }
-        cx.notice(Level::Warn, code::REQUEST_FAILED, error);
+        cx.notice(Level::Warn, code::REQUEST_FAILED, &error.message);
         if self.retry.is_none() {
             self.retry = Some(cx.set_timer(2_000.));
         }
@@ -849,6 +913,7 @@ impl Account {
     /// Events before the last subscribe ack were never delivered, the first open
     /// included. A read still running may predate the stream: repeat it afterwards.
     fn private_ready(&mut self, cx: &mut Cx<'_, Pending>) {
+        cx.order_stream_live();
         self.read_again = true;
         self.account_read_again(cx);
     }
@@ -906,6 +971,24 @@ impl Account {
     pub fn on_message(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId, text: &str) {
         if !self.handles_socket(socket) || !self.open {
             return;
+        }
+        #[derive(Deserialize)]
+        struct PositionTopic<'a> {
+            method: &'a str,
+            #[serde(borrow)]
+            params: PositionChannel<'a>,
+        }
+        #[derive(Deserialize)]
+        struct PositionChannel<'a> {
+            channel: &'a str,
+        }
+        if self.authenticated
+            && serde_json::from_str::<PositionTopic<'_>>(text).is_ok_and(|event| {
+                event.method == "subscription" && event.params.channel == "positions"
+            })
+        {
+            cx.store.invalidate_positions();
+            self.bump_positions();
         }
         let Ok(message) = serde_json::from_str::<Message<'_>>(text) else {
             return;
@@ -1014,6 +1097,10 @@ impl Account {
     pub fn on_binary(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId, bytes: &[u8]) {
         if !self.handles_socket(socket) || !self.open || !self.authenticated {
             return;
+        }
+        if bytes.get(2..4).is_some_and(|id| id == 22u16.to_le_bytes()) {
+            cx.store.invalidate_positions();
+            self.bump_positions();
         }
         let result =
             crate::sbe::Frame::parse(bytes).and_then(|mut frame| self.binary(cx, &mut frame));
@@ -1424,6 +1511,9 @@ impl Account {
         });
     }
     pub fn on_item(&mut self, cx: &mut Cx<'_, Pending>, request: &mut Request, item: &str) {
+        if matches!(request, Request::Positions { .. }) {
+            cx.store.invalidate_positions();
+        }
         let registered = registered_market(
             cx,
             &self.excluded_perps,
@@ -1766,6 +1856,8 @@ impl Account {
                         }
                     }
                     cx.store.set_positions(snapshot);
+                    cx.store
+                        .reconcile_positions_except(coverage.rejected() == 0 && !held, &unlisted);
                     self.update_upnl(cx);
                     if coverage.rejected() != 0 {
                         let error = VenueError::new("Paradex positions: a row could not be mapped");
@@ -2163,13 +2255,28 @@ impl Account {
             }
         }
     }
-    fn apply_order(&mut self, cx: &mut Cx<'_, Pending>, row: NativeOrder) -> bool {
+    pub(crate) fn apply_order(&mut self, cx: &mut Cx<'_, Pending>, row: NativeOrder) -> bool {
         if cx.store.market(&row.market).is_none() {
             return false;
         }
         let (Ok(mut order), Ok(version)) = (map_order(&row), OrderVersion::new(&row)) else {
             return false;
         };
+        // The user's own cancel is not a rejection.
+        let refused = !row.cancel_reason.is_empty() && row.cancel_reason != "USER_CANCELED";
+        // Paradex answers a placement `NEW` and decides afterwards, so the first other row is the
+        // decision. Reported before the guards below: a REST read may already hold this version.
+        let protective = matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit);
+        if row.status != "NEW"
+            // Part of it filling doesn't make a stop that Paradex then closed one that protects.
+            && !(refused && protective)
+            && (order.filled > 0.
+                || order.status != OrderStatus::Canceled
+                || row.cancel_reason == "USER_CANCELED")
+            && (order.filled == 0. || order.status != OrderStatus::Open)
+        {
+            cx.order_accepted(&row.id);
+        }
         if self.terminals.contains(&row.id) && order.status == OrderStatus::Open {
             return false;
         }
@@ -2192,13 +2299,62 @@ impl Account {
         } else {
             self.native.remove(&row.id);
         }
-        // The user's own cancel is not a rejection.
-        if !row.cancel_reason.is_empty() && row.cancel_reason != "USER_CANCELED" {
-            cx.notice(
-                Level::Error,
-                code::ORDER_REJECTED,
-                format!("Paradex order rejected: {}", row.cancel_reason),
-            );
+        // POST_ONLY_WOULD_CROSS: a post-only order would match immediately.
+        // https://docs.paradex.trade/api/prod/orders/new
+        // INVALID_TPSL_TRIGGER_PRICE: accepted, then closed at once; the caller holds a success.
+        if refused {
+            let name = match order.kind {
+                OrderType::TakeProfit => "take profit",
+                OrderType::StopLoss => "stop loss",
+                _ => "order",
+            };
+            let message = if row.cancel_reason == "INVALID_TPSL_TRIGGER_PRICE" {
+                format!(
+                    "Paradex didn’t place your {} {name} at {}: that price is already past the market. Check the trigger price before trying again.",
+                    row.market, row.trigger_price
+                )
+            } else {
+                format!("Paradex {name} rejected: {}", row.cancel_reason)
+            };
+            // Larger than the position, or none is open. After a partial fill some of it did close.
+            let above_position =
+                row.cancel_reason == "REDUCE_ONLY_WILL_INCREASE" && order.filled == 0.;
+            let error = if above_position {
+                VenueError::reduce_only_cancelled(
+                    "Paradex",
+                    order.side,
+                    &order.symbol,
+                    row.cancel_reason.as_str(),
+                )
+            } else if row.cancel_reason == "POST_ONLY_WOULD_CROSS" {
+                VenueError::post_only_refused(message, row.cancel_reason.as_str())
+            } else {
+                VenueError::new(message).venue_message(row.cancel_reason.as_str())
+            };
+            // A trigger already past the market was never an open order, so its own sentence is told
+            // instead of an exchange cancel. A moved stop's refusal is told by its move.
+            let never_placed = |cx: &mut Cx<'_, Pending>, level| {
+                let mut fields = vec![
+                    ("orderId", order.id.as_str().into()),
+                    ("orderType", order.kind.as_str().into()),
+                ];
+                if order.filled > 0. {
+                    fields.push(("filled", order.filled.into()));
+                }
+                cx.event(level, code::ORDER_REJECTED, error.message.clone(), fields);
+            };
+            if let Some(cause) = crate::trading::closed_unplaced(&row)
+                && let Some(refusal) = self.moved_stops.get_mut(&row.client_id)
+            {
+                *refusal = Some(cause);
+                never_placed(cx, Level::Warn);
+            } else if row.cancel_reason == "INVALID_TPSL_TRIGGER_PRICE" {
+                never_placed(cx, Level::Error);
+            } else if above_position {
+                cx.exchange_cancelled(&order, CancelReason::LargerThanPosition, &error);
+            } else {
+                cx.exchange_cancelled_row(Some(&order), &error);
+            }
         }
         cx.store.upsert_order(order);
         if self.repair_orders.is_none() {
@@ -2207,6 +2363,8 @@ impl Account {
         true
     }
     fn position_message(&mut self, cx: &mut Cx<'_, Pending>, text: &str) -> bool {
+        cx.store.invalidate_positions();
+        self.bump_positions();
         let Ok(rows) = raw_rows(text) else {
             return false;
         };
@@ -2263,6 +2421,7 @@ impl Account {
                 cx.store.update_positions(|p| {
                     if p.symbol == symbol {
                         p.contracts = 0.;
+                        p.notional = 0.;
                     }
                 });
             }
@@ -2384,7 +2543,7 @@ impl Account {
             }
         }
         cx.fill(Fill {
-            id: None,
+            id: Some(row.id.into()),
             order_id: row.order_id.into(),
             symbol: row.market.into(),
             side,

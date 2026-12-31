@@ -46,13 +46,13 @@ it('captures the exact BingX preimage with the presented key and no TS venue', a
   expect(input).toEqual(before);
 });
 
-it.each(['GET', 'PUT', 'DELETE', 'POST'])('uses a valid BingX JSON Content-Type for %s', async (method) => {
+it.each(['GET', 'PUT', 'DELETE', 'POST'])('declares a BingX JSON Content-Type only on a POST body (%s)', async (method) => {
   const { hostedSigning, host } = owned(() => 'owned-hex-mac');
   const input: RemoteSignerRequest = { id: 'headers', type: 'http', exchangeName: 'bingx',
     config: { method, baseURL: 'https://fixture.invalid', url: '/private',
       params: { symbol: 'BTC-USDT' }, headers: {} } };
   const out = await signHostedHttp('bingx', { key: '', secret: '' }, true, host, input);
-  expect(out.config?.headers['Content-Type']).toBe(method === 'POST' ? 'application/json' : 'application/json; charset=utf-8');
+  expect(out.config?.headers['Content-Type']).toBe(method === 'POST' ? 'application/json' : undefined);
   expect(out.config?.headers['X-SOURCE-KEY']).toBe('Tealstreet');
   expect(out.config?.headers['X-BX-APIKEY']).toBe('owned-public');
   expect(hostedSigning).toHaveBeenLastCalledWith({ kind: 'http', stampMs: stamp, revision: '3',
@@ -72,7 +72,7 @@ it('leaves the livenet listen key unsigned and refuses a changed provider identi
   await expect(signHostedHttp('bingx', { key: '', secret: '' }, true, host, place())).rejects.toThrow('Signing identity changed');
 });
 
-it.each([place, cancel, amend])('hosted capture preserves legacy signing with corrected Content-Type (%#)', async (request) => {
+it.each([place, cancel, amend])('hosted capture preserves legacy signing with a body-only Content-Type (%#)', async (request) => {
   vi.spyOn(virtualClock, 'getCurrentTimeMs').mockReturnValue(stamp);
   const legacy = await signHttpCapture(createAPI({ key: 'owned-public', secret: 'fixture-material', tealstreetTunnel: false } as ExchangeOptions,
     { name: 'bingx', grafanaEndpointsEvery: [], grafanaEndpointsPeriodic: [], emitter: { emit: () => undefined } } as never), request());
@@ -80,7 +80,7 @@ it.each([place, cancel, amend])('hosted capture preserves legacy signing with co
   const hosted = await signHostedHttp('bingx', { key: '', secret: '' }, true, host, request());
   expect(hosted.config?.headers['X-BX-APIKEY']).toBe(legacy.config?.headers['X-BX-APIKEY']);
   expect(hosted.config?.headers['Content-Type']).toBe(request().config?.method === 'POST'
-    ? legacy.config?.headers['Content-Type'] : 'application/json; charset=utf-8');
+    ? legacy.config?.headers['Content-Type'] : undefined);
   expect(hosted.config?.params).toEqual(legacy.config?.params);
   expect(hosted.config?.data).toBe(legacy.config?.data);
   expect(hosted.config?.url).toBe(legacy.config?.url);

@@ -16,6 +16,8 @@ import {
   writeFileSync,
 } from 'fs';
 import { join } from 'path';
+// The package index loads all of cli-core; tests reload this module per case.
+import { parseArgs } from '@tealstreet/cli-core/src/commands/parseArgs';
 import { logger } from './logger';
 
 /**
@@ -316,6 +318,8 @@ export const AUDIT_WRITE_HEADS = new Set([
   'mv',
   'leverage',
   'lev',
+  'marginmode',
+  'mmode',
   'scale',
   'swarm',
   'chase',
@@ -369,8 +373,10 @@ export function recordWriteOp(
   result: { handled?: boolean; success?: boolean; error?: string; data?: { orderIds?: string[] } },
 ): void {
   if (!result.handled || !isAuditEnabled()) return;
-  const head = command.trim().split(/\s+/)[0]?.toLowerCase() ?? '';
+  const [head = '', mode = ''] = parseArgs(command.trim())._.map((token) => token.toLowerCase());
   if (!AUDIT_WRITE_HEADS.has(head)) return;
+  // `marginmode [SYMBOL]` is a read; only a named mode switches.
+  if ((head === 'marginmode' || head === 'mmode') && mode !== 'cross' && mode !== 'isolated') return;
   const orderIds = result.data?.orderIds;
   if (orderIds?.length) rememberOrderLineage(orderIds, command, account || 'unknown');
   appendAuditEntry({
@@ -407,6 +413,26 @@ export function recordScriptWrite(
     ok: extra.ok !== false,
     ...(extra.orderIds?.length ? { orderIds: extra.orderIds } : {}),
     ...(extra.error ? { error: extra.error } : {}),
+  });
+}
+
+export type SpikeAuditDetail = { ok?: boolean; error?: string; orderIds?: string[] };
+
+/**
+ * Record what a spike rule sent or reported (TEAL-1316), tagged `[spike]`. Its order ids are remembered as a command's
+ * are, so their fills are attributed to the rule. No-op while auditing is off; never throws.
+ */
+export function recordSpikeEvent(account: string, event: string, detail: SpikeAuditDetail = {}): void {
+  if (!isAuditEnabled()) return;
+  const command = `[spike] ${event}`;
+  if (detail.orderIds?.length) rememberOrderLineage(detail.orderIds, command, account);
+  appendAuditEntry({
+    ts: new Date().toISOString(),
+    account,
+    command,
+    ok: detail.ok !== false,
+    ...(detail.orderIds?.length ? { orderIds: detail.orderIds } : {}),
+    ...(detail.error ? { error: detail.error } : {}),
   });
 }
 

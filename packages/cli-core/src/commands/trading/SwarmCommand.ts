@@ -1,10 +1,13 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { prepareCliOrder } from '../../order/prepareCliOrder';
-import { OrderSide, OrderType, OrderTimeInForce, type PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType, type PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+import { roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestMultiple';
 import { adjust } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { nativeAmountRules } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
+import { notSent, settleOrders, swarmSummary } from '../../order/orderOutcome';
+import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
 
 /**
  * `swarm <side> <size> into <count> [reduce] [irregular]` — fire N
@@ -62,7 +65,7 @@ export class SwarmCommand extends TradingBaseCommand {
     let i = 2;
     let symbol = ctx.symbol;
     let explicitSymbol = false;
-    if (args[i]?.includes(',')) return this.error('swarm supports only one symbol per command');
+    if (args[i]?.includes(',') && !this.tokenLooksLikeNonSymbol(args[i])) return this.error('swarm supports only one symbol per command');
     const leading = this.validateSymbols(exchange, args[i] ? [args[i]] : []);
     if (leading.length > 0) {
       symbol = leading[0];
@@ -107,7 +110,11 @@ export class SwarmCommand extends TradingBaseCommand {
         symbol = trailing[0];
         continue;
       }
-      return this.error(this.unknownOrderArgument(a));
+      return this.error(this.unknownOrderArgument(ctx, a));
+    }
+
+    if (isOptionMarket(exchange.store?.markets?.find((market) => market.symbol === symbol))) {
+      return this.error(optionRefusal('Swarm', symbol));
     }
 
     // Health gate — block opening exposure when the private stream is
@@ -128,7 +135,7 @@ export class SwarmCommand extends TradingBaseCommand {
         symbol,
         sizeArg,
         true,
-        undefined,
+        this.sizingSide(exchange, symbol, side, reduceOnly),
         reduceOnly ? 'position' : 'balance',
       );
     } catch (e) {
@@ -160,7 +167,6 @@ export class SwarmCommand extends TradingBaseCommand {
         type: OrderType.Market,
         amount,
         reduceOnly,
-        timeInForce: OrderTimeInForce.GoodTillCancel,
       });
     }
 
@@ -187,15 +193,26 @@ export class SwarmCommand extends TradingBaseCommand {
     // callback it becomes one rejected promise, which is what the comment
     // above asks for — a single bad slice does not stop the rest.
     const results = await Promise.allSettled(
-      orders.map(async (o) => exchange.placeOrder!(prepareCliOrder(exchange, o))),
+      orders.map(async (o) => {
+        let sending = false;
+        try {
+          // prepare before reading `placeOrder`: enforced risk mode wraps it on its first reservation
+          const prepared = prepareCliOrder(exchange, o, this.cutNotice(ctx));
+          sending = true;
+          return await exchange.placeOrder!(prepared);
+        } catch (error) {
+          throw sending ? error : notSent(error);
+        }
+      }),
     );
-    const ok = results.filter((r) => r.status === 'fulfilled').length;
-    const fail = results.length - ok;
+    const settled = settleOrders(results);
+    const { orderIds, placed, unconfirmed, errorDetails } = settled;
+    const summary = swarmSummary(settled, symbol, sideStr);
     // Charge the budget for exactly the slices that placed — sum their
     // own amounts (results is index-aligned with orders), so irregular
     // swarms with unequal slices are charged accurately, not prorated by
     // count. Failed slices consume nothing.
-    if (budgetNotional > 0 && ok > 0) {
+    if (budgetNotional > 0 && placed > 0) {
       let placedAmount = 0;
       results.forEach((r, i) => {
         if (r.status === 'fulfilled') placedAmount += Math.abs(orders[i].amount);
@@ -203,48 +220,23 @@ export class SwarmCommand extends TradingBaseCommand {
       const charged = this.sizeToNotional(exchange, symbol, placedAmount);
       if (charged > 0) ctx.preprocessStore?.addBudgetSpent(charged);
     }
-    // Accumulate IDs from successful slices for the capture path. A
-    // failed slice contributes nothing — partial captures are honest
-    // about what actually landed. Each placeOrder returns string[]
-    // (multi-ID per call rare for swarm, but defensive).
-    const orderIds: string[] = [];
-    for (const r of results) {
-      if (r.status === 'fulfilled' && Array.isArray(r.value)) {
-        orderIds.push(...r.value);
-      }
-    }
-
-    if (fail === 0) {
-      this.printSuccess(ctx, `Swarm placed: ${ok} ${symbol} ${sideStr} order(s)`);
-    } else if (ok > 0) {
-      this.printWarning(ctx, `Swarm partial: ${ok} placed, ${fail} failed`);
-    } else {
-      return this.error('Swarm: all orders failed to place');
-    }
-    return this.successWithData({ orderIds });
+    if (placed === 0 || unconfirmed > 0)
+      return { success: false, error: summary, errorDetails, ...(placed > 0 && { data: { orderIds } }) };
+    if (errorDetails) this.printWarning(ctx, summary);
+    else this.printSuccess(ctx, summary);
+    // `data` carries only the accepted IDs, so a partial capture is honest about what landed.
+    return { ...this.successWithData({ orderIds }), ...(errorDetails && { errorDetails }) };
   }
 
-  /** Split `total` into `count` slices, snapped to `precision`. */
+  /** Split `total` into `count` slices of whole `precision` steps that never add up to more than `total`. */
   protected distribute(total: number, count: number, irregular: boolean, precision: number): number[] {
-    if (!irregular) {
-      const equal = total / count;
-      const sliced = Array(count)
-        .fill(0)
-        .map(() => adjust(equal, precision));
-      // Last slice absorbs the rounding remainder so the sum lands on total.
-      const sum = sliced.reduce((a, b) => a + b, 0);
-      const delta = adjust(total - sum, precision);
-      sliced[sliced.length - 1] = adjust(sliced[sliced.length - 1] + delta, precision);
-      return sliced;
-    }
-    // Irregular: random weights in [0.5, 1.5], then renormalise.
-    const weights = Array.from({ length: count }, () => this.randomMultiplier());
-    const wSum = weights.reduce((a, b) => a + b, 0);
-    const sliced = weights.map((w) => adjust((w / wSum) * total, precision));
-    // Re-balance the last slice to absorb the rounding sum drift.
-    const sum = sliced.reduce((a, b) => a + b, 0);
-    const delta = adjust(total - sum, precision);
-    sliced[sliced.length - 1] = adjust(sliced[sliced.length - 1] + delta, precision);
-    return sliced;
+    // Whole steps, so no slice rounds up. Irregular: random weights in [0.5, 1.5].
+    const steps = Math.round(roundToNearestMultipleDown(total, precision) / precision);
+    const weights = Array.from({ length: count }, () => (irregular ? this.randomMultiplier() : 1));
+    const weight = weights.reduce((a, b) => a + b, 0);
+    const slices = weights.map((w) => Math.floor((w / weight) * steps));
+    // The steps left over go one each to the first slices.
+    const left = steps - slices.reduce((a, b) => a + b, 0);
+    return slices.map((slice, index) => adjust((slice + (index < left ? 1 : 0)) * precision, precision));
   }
 }

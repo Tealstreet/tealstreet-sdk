@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 mod support;
 
 use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
@@ -6,7 +7,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
 use support::managed::*;
 
-const ENGINE_UNKNOWN_TEXT: &str = "The outcome is unknown. Check Open Orders";
+const ENGINE_UNKNOWN_TEXT: &str =
+    "The exchange reply didn’t confirm this change. Check your open orders before trying again.";
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -14,11 +16,20 @@ type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct ScriptedTransport {
     requests: Vec<HttpRequest>,
     responses: VecDeque<(u16, String)>,
+    unknown_events: usize,
 }
 
 impl ScriptedTransport {
     fn poll(&mut self, engine: &mut Driver) -> Vec<Action> {
         let out = actions(engine);
+        self.unknown_events += out
+            .iter()
+            .filter(|action| {
+                matches!(action,
+                    Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown"
+                )
+            })
+            .count();
         for action in &out {
             if let Action::Http(request) = action {
                 self.requests.push(request.clone());
@@ -157,6 +168,7 @@ fn protective_refusal_puts_back_only_after_a_clean_proof() -> Result {
                     Some(safe_cex_engine::error::Protection::Restored)
                 );
                 assert_eq!(transport.requests.len(), 4);
+                assert_eq!(transport.unknown_events, 0);
                 assert_eq!(transport.requests[2].method, Method::Get);
                 assert!(transport.requests[2].url.contains("/api/v1/orders?"));
                 let restore = &transport.requests[3];
@@ -192,7 +204,16 @@ fn protective_refusal_puts_back_only_after_a_clean_proof() -> Result {
             }
             let error = failed(&out)?;
             assert_eq!(error.outcome, Some(Outcome::Unknown));
-            assert!(error.message.contains(ENGINE_UNKNOWN_TEXT));
+            assert!(
+                safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT)
+                    || safe_cex_engine::error::carries_guidance(
+                        &error.message,
+                        "We couldn’t confirm this change. Check your open orders before trying again."
+                    ),
+                "{}",
+                error.message
+            );
+            assert_eq!(transport.unknown_events, 1);
             assert_eq!(error.protection, None);
             assert_eq!(
                 out.iter()
@@ -262,7 +283,9 @@ fn exact_native_max_pair_control() -> Result {
         assert_eq!(rows.len(), 2);
         let mut acknowledgements = vec![];
         for (row_index, row) in rows.iter().enumerate() {
-            assert_eq!(row["quantity"], "1.0");
+            // 0.95 rounds down; the orders of exactly 1 keep their size.
+            let quantity = if pair == row_index { "0.9" } else { "1.0" };
+            assert_eq!(row["quantity"], quantity);
             assert_eq!(row["side"], if row_index == 0 { "Bid" } else { "Ask" });
             if pair == 0 && row_index == 1 {
                 assert_eq!(row["reduceOnly"], true);
@@ -338,11 +361,11 @@ fn valid_bracket_places_each_leg_once() -> Result {
         let row: Value =
             serde_json::from_str(packet.body.as_deref().ok_or("missing bracket body")?)?;
         if index == 0 {
-            assert_eq!(row["quantity"], "0.9");
+            assert_eq!(row["quantity"], "0.8");
             assert_eq!(row["postOnly"], true);
             assert_eq!(row["side"], "Bid");
         } else {
-            assert_eq!(row["triggerQuantity"], "0.9");
+            assert_eq!(row["triggerQuantity"], "0.8");
             assert_eq!(
                 row["triggerPrice"],
                 if index == 1 { "150.00" } else { "130.00" }
@@ -502,11 +525,11 @@ fn rounded_pair_quantities_follow_legacy_ts_without_wire_bound_recheck() -> Resu
     // TS reference/backpack/backpack.exchange.ts:746-779,872-878,1203-1232 rounds after raw bounds.
     // KNOWN-ISSUE: a rounded quantity may be rejected after earlier pairs were placed.
     for (amounts, quantities) in [
-        (vec![0.4, 0.95], vec![vec!["0.4", "1.0"]]),
-        (vec![0.4, 0.5, 0.95], vec![vec!["0.4", "0.5"], vec!["1.0"]]),
+        (vec![0.4, 0.95], vec![vec!["0.4", "0.9"]]),
+        (vec![0.4, 0.5, 0.95], vec![vec!["0.4", "0.5"], vec!["0.9"]]),
         (
             vec![0.4, 0.5, 0.6, 0.95],
-            vec![vec!["0.4", "0.5"], vec!["0.6", "1.0"]],
+            vec![vec!["0.4", "0.5"], vec!["0.6", "0.9"]],
         ),
     ] {
         let mut engine = constrained(0.1, 0.95);
@@ -529,9 +552,9 @@ fn rounded_bracket_quantity_follows_legacy_ts() -> Result {
                 quantities.push(vec!["0.4", "0.5"]);
             }
             orders.push(json!({"symbol":SYMBOL,"type":kind,"side":"buy","amount":0.95,"price":140,"takeProfit":150,"stopLoss":130}));
-            quantities.push(vec!["1.0"]);
+            quantities.push(vec!["0.9"]);
             if kind == "limit" {
-                quantities.extend([vec!["1.0"], vec!["1.0"]]);
+                quantities.extend([vec!["0.9"], vec!["0.9"]]);
             }
             let mut engine = constrained(0.1, 0.95);
             submit(&mut engine, orders)?;
@@ -542,15 +565,12 @@ fn rounded_bracket_quantity_follows_legacy_ts() -> Result {
 }
 
 #[test]
-fn rounded_last_row_below_min_follows_legacy_ts() -> Result {
-    // TS reference/backpack/backpack.exchange.ts:746-779,918-925 formats without rounded bounds.
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 1 of requested 1.04); kept for exact TS parity per Sam's decision
+fn a_row_that_rounds_down_below_the_minimum_refuses_the_batch_unsent() -> Result {
     let mut engine = constrained(0.14, 1.);
     let amounts = [0.4, 0.5, 0.14];
     assert_eq!(amounts.iter().sum::<f64>(), 1.04);
     submit(&mut engine, amounts.into_iter().map(limit).collect())?;
-    let sent_sum = assert_placement_sequence_sum(&mut engine, &[vec!["0.4", "0.5"], vec!["0.1"]])?;
-    assert_eq!(sent_sum, 1.);
+    assert!(requests(&mut engine).is_empty());
     Ok(())
 }
 
@@ -581,5 +601,79 @@ fn rounded_replacement_follows_legacy_cancel_then_place() -> Result {
         200,
         r#"{"id":"123","status":"Cancelled","executedQuantity":"0"}"#,
     );
-    assert_placement_sequence(&mut engine, &[vec!["1.0"]])
+    assert_placement_sequence(&mut engine, &[vec!["0.9"]])
+}
+
+#[test]
+fn guarded_replacement_transport_loss_publishes_once() {
+    let unknown = |out: &[Action]| {
+        out.iter()
+            .filter(|a| {
+                matches!(a,
+        Action::Notice(Notice::Event(e)) if e.code == "order.outcome_unknown")
+            })
+            .count()
+    };
+    let http = |out: &[Action]| {
+        out.iter()
+            .find_map(|a| match a {
+                Action::Http(r) => Some(r.clone()),
+                _ => None,
+            })
+            .expect("http request")
+    };
+    let stop = ORDER
+        .replace("\"orderType\":\"Limit\"", "\"orderType\":\"Market\",\"triggerPrice\":\"130\",\"triggerQuantity\":\"5\",\"reduceOnly\":true")
+        .replace("\"side\":\"Bid\"", "\"side\":\"Ask\"");
+    let (mut engine, _, _) = ready_catalogue(PRICE_CAPPED_MARKETS, &format!("[{stop}]"));
+    engine.store_mut().update_ticker(SYMBOL, |t| {
+        t.last = 140.;
+        t.mark = 140.;
+        t.index = 140.;
+    });
+    engine.handle(
+        2000.,
+        Event::Command(Command::AmendOrder {
+            command: 901,
+            id: "123".into(),
+            price: Some(125.),
+            amount: None,
+        }),
+    );
+    let out = actions(&mut engine);
+    let mut events = unknown(&out);
+    let cancel = http(&out);
+    assert_eq!(cancel.method, Method::Delete);
+    reply(
+        &mut engine,
+        &cancel,
+        200,
+        r#"{"id":"123","status":"Cancelled","executedQuantity":"0"}"#,
+    );
+    let out = actions(&mut engine);
+    events += unknown(&out);
+    let replacement = http(&out);
+    assert_eq!(replacement.method, Method::Post);
+    engine.handle(
+        1000.,
+        Event::HttpFailed {
+            request: replacement.id,
+            error: "connection reset after release",
+        },
+    );
+    let out = actions(&mut engine);
+    events += unknown(&out);
+    let error = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed {
+                command: 901,
+                error,
+            }) => Some(error),
+            _ => None,
+        })
+        .expect("terminal");
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(events, 1);
+    assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
 }

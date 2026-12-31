@@ -14,8 +14,10 @@ use super::*;
 mod apexomni;
 mod asterdex;
 mod coinbase;
+mod derive;
 mod grvt;
 mod kraken;
+mod silent_browser;
 
 type Answer = Box<dyn Fn(&Value) -> Value + Send + Sync>;
 
@@ -213,12 +215,8 @@ async fn blofin_answers_in_hex_base64_and_a_passphrase_alone_refuses() {
     );
 }
 
-#[tokio::test]
-async fn binance_spot_user_data_uses_the_declared_id_and_metadata() {
-    let (link, seen) = device(Box::new(|_| json!({ "wsAuthSignature": "07".repeat(32) })));
-    let (account, options) = account(link, "binancespot", json!({ "key": "AK" }));
-    let (credential, signing, _) = refs(&options);
-    let work = request(
+fn binance_spot_login(credential: KeyRef, signing: KeyRef) -> SignRequest {
+    request(
         vec![Operation::Sign {
             algorithm: Algorithm::HmacSha256,
             key: signing,
@@ -232,15 +230,61 @@ async fn binance_spot_user_data_uses_the_declared_id_and_metadata() {
             stamp_ms: Some(1_700_000_000_000.),
             ..Default::default()
         },
-    );
+    )
+}
+
+#[tokio::test]
+async fn binance_spot_user_data_carries_its_metadata() {
+    let (link, seen) = device(Box::new(|_| json!({ "wsAuthSignature": "07".repeat(32) })));
+    let (account, options) = account(link, "binancespot", json!({ "key": "AK" }));
+    let (credential, signing, _) = refs(&options);
+    let work = binance_spot_login(credential, signing);
     account.provider.sign(work).await.unwrap();
     let sent = seen.lock().unwrap()[0].clone();
-    assert_eq!(sent["id"], "tealstreet-user-data");
     assert_eq!(sent["exchangeName"], "binancespot");
     assert_eq!(
         sent["wsAuth"]["extraData"],
         json!({ "apiKey": "AK", "recvWindow": 5000, "timestamp": 1_700_000_000_000u64 })
     );
+}
+
+/// One browser socket carries every account's requests, and a reply names only its id.
+#[tokio::test]
+async fn two_binance_spot_logins_on_one_socket_each_get_their_own_signature() {
+    let (sender, mut frames) = mpsc::unbounded_channel::<String>();
+    let mut links = Vec::new();
+    let mut logins = Vec::new();
+    for key in ["AK", "BK"] {
+        let sender = sender.clone();
+        let link = SignerLink::new(1, Arc::new(move |frame| sender.send(frame).is_ok()));
+        let (account, options) = account(link.clone(), "binancespot", json!({ "key": key }));
+        let (credential, signing, _) = refs(&options);
+        links.push(link);
+        logins.push(tokio::spawn(async move {
+            let work = binance_spot_login(credential, signing);
+            account.provider.sign(work).await
+        }));
+    }
+    let mut asked = Vec::new();
+    for _ in 0..2 {
+        let frame = frames.recv().await.unwrap();
+        asked.push(serde_json::from_str::<Value>(&frame).unwrap()["d"].clone());
+    }
+    assert_ne!(asked[0]["id"], asked[1]["id"]);
+    // Answer in reverse, trying each link in turn as the session does.
+    asked.sort_by_key(|request| request["wsAuth"]["extraData"]["apiKey"] == "AK");
+    for request in &asked {
+        let byte = if request["wsAuth"]["extraData"]["apiKey"] == "AK" {
+            "0a"
+        } else {
+            "0b"
+        };
+        let reply = json!({ "id": request["id"], "wsAuthSignature": byte.repeat(32) });
+        assert!(links.iter().any(|link| link.resolve(1, reply.clone())));
+    }
+    for (login, byte) in logins.into_iter().zip([0x0a, 0x0b]) {
+        assert_eq!(login.await.unwrap().unwrap().values, vec![vec![byte; 32]]);
+    }
 }
 
 #[tokio::test]
@@ -864,7 +908,7 @@ async fn an_undecodable_answer_counts_toward_the_fatal_streak() {
 }
 
 #[tokio::test]
-async fn a_fixed_request_id_waits_for_the_previous_one() {
+async fn two_identical_binance_spot_logins_are_each_asked_for() {
     let (link, seen) = device(Box::new(|_| json!({ "wsAuthSignature": "07".repeat(32) })));
     let (account, options) = account(link, "binancespot", json!({ "key": "AK" }));
     let (credential, signing, _) = refs(&options);
@@ -1128,4 +1172,46 @@ async fn enabled_bybit_requests_carry_the_public_key_id_and_other_variants_keep_
     }
 }
 
+#[tokio::test]
+async fn canonical_identity_hint_is_additive_to_the_existing_signing_wire() {
+    let mut wires = Vec::new();
+    for hint in [None, Some("canonical-public-id".to_owned())] {
+        let (link, seen) = device(Box::new(
+            |_| json!({"wsAuthSignature":safe_cex_crypto::hex(&MAC)}),
+        ));
+        let options = json!({"key":"pub"}).to_string();
+        let remote = match &hint {
+            None => remote_account(link, "binance", Some("main".into()), &options),
+            Some(_) => remote_account_with_key_id(
+                link,
+                "binance",
+                Some("main".into()),
+                &options,
+                hint.clone(),
+            ),
+        }
+        .unwrap();
+        let options: Value = serde_json::from_str(&remote.options_json).unwrap();
+        let (_, signing, _) = refs(&options);
+        let result = remote
+            .provider
+            .sign(request(
+                vec![Operation::Sign {
+                    algorithm: Algorithm::HmacSha256,
+                    key: signing,
+                    payload: vec![bytes("synthetic-public-read")],
+                }],
+                Default::default(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result.values, [MAC.to_vec()]);
+        let mut wire = seen.lock().unwrap()[0].clone();
+        assert_eq!(wire.get("keyId").and_then(Value::as_str), hint.as_deref());
+        wire.as_object_mut().unwrap().remove("keyId");
+        wire.as_object_mut().unwrap().remove("id");
+        wires.push(wire);
+    }
+    assert_eq!(wires[0], wires[1]);
+}
 mod bindings;

@@ -138,14 +138,14 @@ test('staged reads and writes cannot consume future command acknowledgements', (
 
 test('OKX generated broker IDs normalize while broker-prefixed caller IDs remain exact', () => {
   const url = 'https://www.okx.com/api/v5/trade/order';
-  const generated = 'e847386590ce4dBC0000000000000000';
-  const caller = 'e847386590ce4dBC0000000000000001';
+  const generated = '4415b2ef965e42BC0000000000000000';
+  const caller = '4415b2ef965e42BC0000000000000001';
   const options = {
-    generatedBodyId: (key, value) => ['clOrdId', 'algoClOrdId'].includes(key) && value.startsWith('e847386590ce4dBC'),
+    generatedBodyId: (key, value) => ['clOrdId', 'algoClOrdId'].includes(key) && value.startsWith('4415b2ef965e42BC'),
   };
   const ids = new Set([caller]);
   const key = (id) => requestKey('POST', url, { instId: 'BTC-USDT-SWAP', clOrdId: id }, ids, options);
-  assert.equal(key(generated), key('e847386590ce4dBC0000000000000002'));
+  assert.equal(key(generated), key('4415b2ef965e42BC0000000000000002'));
   assert.notEqual(key(generated), key(caller));
   assert.notEqual(key(generated), key('other-exact-id'));
 });

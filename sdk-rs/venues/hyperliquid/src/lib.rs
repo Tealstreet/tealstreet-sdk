@@ -1,7 +1,9 @@
 //! Hyperliquid perpetuals: typed, deterministic state machines without I/O.
 mod account;
 mod candle_read;
+mod exchange_cancel;
 mod history;
+mod setup_problem;
 pub mod sign;
 mod socket_codec;
 mod trading;
@@ -24,6 +26,10 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use wire::*;
 
+pub use setup_problem::{
+    CHANGE_NOT_SENT, INVALID_API_WALLET, INVALID_PRIVATE_KEY, INVALID_VAULT, ORDER_NOT_SENT,
+};
+
 #[derive(Clone, Default)]
 pub struct Options {
     pub testnet: bool,
@@ -33,6 +39,9 @@ pub struct Options {
     pub application_id: Option<String>,
     pub vault: Option<String>,
     pub builder: Option<Builder>,
+    /// Builder-fee exempt: no builder on any action and no `maxBuilderFee` read.
+    /// Set only by the registry from `EngineOptions::builder_fee_exempt`.
+    pub skip_builder_fee: bool,
     /// TS `enableSpotMarkets`: spot pairs, holdings and orders in the perp account.
     pub enable_spot_markets: bool,
     /// Extra fast depth topic per book; callers must budget aggregate per-IP subscriptions.
@@ -46,8 +55,25 @@ pub struct Builder {
     pub f: u32,
 }
 
+impl Builder {
+    /// The builder orders carry when the host names none.
+    pub fn default_for(testnet: bool) -> Self {
+        let wallet = if testnet {
+            "0x76676949EA8f83A3a461AdfefD9a8C35d8e41fba"
+        } else {
+            "0xea629e1e8534B82f704A818643F2DAF38cB7Fd4d"
+        };
+        Self {
+            b: wallet.into(),
+            f: 10,
+        }
+    }
+}
+
 /// Discovery retry key for the merged spot catalogue; no dex is named `@`.
 const SPOT_SCOPE: &str = "@spot";
+/// Discovery retry key for the HIP-3 dex list (`perpDexs`).
+const DEXS_SCOPE: &str = "@perpDexs";
 
 /// TS `resolveSpotDisplayName`: Unit-bridged tokens (`UBTC`, fullName `Unit …`)
 /// display without the `U`, unless another token already owns that name.
@@ -128,10 +154,15 @@ pub struct LeverageRead {
     context: Context,
     symbol: String,
 }
+struct BackgroundRead {
+    account_slot: bool,
+    issuance: Option<u32>,
+}
 pub struct ManagedInfoRead {
     context: Context,
     pending: Pending,
     background: bool,
+    issuance: Option<u32>,
     read_class: safe_cex_engine::HttpReadClass,
 }
 struct InfoSuccessor {
@@ -139,6 +170,7 @@ struct InfoSuccessor {
     pending: Pending,
     streamed: Option<ArrayAt>,
     background: bool,
+    issuance: Option<u32>,
     read_class: safe_cex_engine::HttpReadClass,
 }
 #[derive(Default)]
@@ -169,9 +201,15 @@ struct Ladder {
     depth: [Vec<Level>; 2],
     fast_depth: Option<[Vec<Level>; 2]>,
     depth_time: Option<f64>,
-    spot_depth: [Option<[Vec<Level>; 2]>; 7],
+    spot_depth: [Option<(f64, [Vec<Level>; 2])>; 7],
     bbo: Option<(f64, [Option<Level>; 2])>,
     book: Book,
+}
+/// The newest print behind a watched symbol's `last`.
+struct TradeLast {
+    at: f64,
+    /// It came after the subscription's replay of old prints.
+    live: bool,
 }
 pub struct Hyperliquid {
     repair_boot_sequence: u64,
@@ -204,7 +242,10 @@ pub struct Hyperliquid {
     candle_excluded: HashSet<String>,
     /// Newest trade time per watched symbol whose `last` is now its trade price;
     /// until its first trade, and for every other symbol, `last` is the mid.
-    trade_last: HashMap<String, f64>,
+    trade_last: HashMap<String, TradeLast>,
+    /// Marks this socket's `fastAssetCtxs` diffs sent, per symbol. A later row for
+    /// the symbol omitting `markPx` confirms a stored mark still equal to it.
+    mark_lineage: Option<(SocketId, HashMap<String, f64>)>,
     assets: HashMap<String, u32>,
     isolated_only: HashSet<String>,
     coins: HashMap<String, String>,
@@ -212,6 +253,9 @@ pub struct Hyperliquid {
     dex_names: Vec<String>,
     advanced_scopes: HashSet<String>,
     core_discovery_incomplete: bool,
+    /// Catalogue reads sent and not yet answered. With `startup`'s scheduled
+    /// retries, this is all the discovery that can still resolve a missing row.
+    discovery_reads: u32,
     http_429_count: u32,
     /// Lowercase coins of catalogue rows excluded by design: never published,
     /// and owned exposure on them is hidden rather than freezing the account.
@@ -221,8 +265,21 @@ pub struct Hyperliquid {
     info_successors: VecDeque<InfoSuccessor>,
 }
 impl Hyperliquid {
-    pub fn new(options: Options) -> Self {
+    /// Whether the registry built this account builder-fee exempt (`builderFeeExempt`).
+    pub fn skip_builder_fee(&self) -> bool {
+        self.options.skip_builder_fee
+    }
+    pub fn new(mut options: Options) -> Self {
+        // Spaces around a saved vault are no part of it.
+        if let Some(vault) = &mut options.vault
+            && vault.trim().len() != vault.len()
+        {
+            *vault = vault.trim().into();
+        }
         let spot_markets = options.enable_spot_markets;
+        // An exempt account is settled as builder-refused, so nothing waits on an approval.
+        let mut account = account::Account::default();
+        account.builder_approved = options.skip_builder_fee.then_some(false);
         let credentials = safe_cex_engine::credential_selection::Slots::new(
             options.credentials.clone(),
             None,
@@ -238,7 +295,7 @@ impl Hyperliquid {
             spot_committed: false,
             underlying: HashMap::new(),
             spot_tokens: HashMap::new(),
-            account: account::Account::default(),
+            account,
             trading: trading::Trading::default(),
             credentials,
             connection: Connection::default(),
@@ -251,6 +308,7 @@ impl Hyperliquid {
             candle_complete_scopes: HashSet::new(),
             candle_excluded: HashSet::new(),
             trade_last: HashMap::new(),
+            mark_lineage: None,
             assets: HashMap::new(),
             isolated_only: HashSet::new(),
             coins: HashMap::new(),
@@ -258,6 +316,7 @@ impl Hyperliquid {
             dex_names: Vec::new(),
             advanced_scopes: HashSet::new(),
             core_discovery_incomplete: true,
+            discovery_reads: 0,
             http_429_count: 0,
             excluded: HashSet::new(),
             startup: Default::default(),
@@ -281,6 +340,7 @@ impl Hyperliquid {
         self.spot_meta_attempt(cx, 0);
     }
     fn spot_meta_attempt(&mut self, cx: &mut Cx<'_, Pending>, attempt: u8) {
+        self.discovery_reads += 1;
         self.info(
             cx,
             "{\"type\":\"spotMetaAndAssetCtxs\"}".into(),
@@ -437,7 +497,7 @@ impl Hyperliquid {
         }
         if let Pending::ManagedInfo(read) = pending {
             let _ = cx.finish_http_context(&read.context);
-            self.finish_background_read(cx, read.background);
+            self.finish_background_read(cx, read.background, read.issuance);
         }
         true
     }
@@ -447,7 +507,10 @@ impl Hyperliquid {
             body,
             pending,
             Some(at),
-            false,
+            BackgroundRead {
+                account_slot: false,
+                issuance: None,
+            },
             safe_cex_engine::HttpReadClass::Normal,
         );
     }
@@ -457,15 +520,20 @@ impl Hyperliquid {
         body: String,
         pending: Pending,
         streamed: Option<ArrayAt>,
-        background: bool,
+        background: BackgroundRead,
         read_class: safe_cex_engine::HttpReadClass,
     ) {
+        let BackgroundRead {
+            account_slot: background,
+            issuance,
+        } = background;
         if self.info_completing {
             self.info_successors.push_back(InfoSuccessor {
                 body,
                 pending,
                 streamed,
                 background,
+                issuance,
                 read_class,
             });
             return;
@@ -483,7 +551,7 @@ impl Hyperliquid {
             Ok(context) => context,
             Err(error) => {
                 self.on_request_failed(cx, pending, &error.read_venue_error().message);
-                self.finish_background_read(cx, background);
+                self.finish_background_read(cx, background, issuance);
                 return;
             }
         };
@@ -491,6 +559,7 @@ impl Hyperliquid {
             context: context.clone(),
             pending,
             background,
+            issuance,
             read_class,
         }));
         match cx.request_managed_with_headers(
@@ -522,6 +591,7 @@ impl Hyperliquid {
             #[serde(skip_serializing_if = "str::is_empty")]
             dex: &'a str,
         }
+        self.discovery_reads += 1;
         self.info(
             cx,
             serde_json::to_string(&Read {
@@ -564,6 +634,47 @@ impl Hyperliquid {
             Self::socket_refused(cx, error);
         }
     }
+    fn perp_dexs(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.discovery_reads += 1;
+        self.info(
+            cx,
+            "{\"type\":\"perpDexs\"}".into(),
+            ArrayAt::Root,
+            Pending::Dexs {
+                dexs: Vec::new(),
+                index: 0,
+                valid: true,
+            },
+        );
+    }
+    /// The dex list, first read or retry. A failed or malformed list is retried
+    /// on the startup backoff (AGT-168: once, it was never retried, and every
+    /// HIP-3 row stayed pending for the life of the engine).
+    fn dexs_answered(&mut self, cx: &mut Cx<'_, Pending>, dexs: Vec<(String, u32)>, valid: bool) {
+        self.discovery_reads = self.discovery_reads.saturating_sub(1);
+        self.candle_dex_catalog_complete |= valid;
+        if valid {
+            self.startup.succeeded(cx, &(DEXS_SCOPE.into(), 0));
+        } else {
+            self.startup.failed(cx, (DEXS_SCOPE.into(), 0));
+        }
+        let mut added = false;
+        for (name, offset) in dexs {
+            if !self.dex_names.contains(&name) {
+                self.dex_names.push(name.clone());
+                self.dex_queue.push_back((name, offset));
+                added = true;
+            }
+        }
+        // A dex that a retry adds is read even after the first queue has finished.
+        if added || !self.perps_published {
+            self.next_dex(cx);
+        }
+    }
+    /// Whether a catalogue read is outstanding or scheduled to retry.
+    pub(crate) fn discovery_active(&self) -> bool {
+        self.discovery_reads > 0 || !self.startup.idle()
+    }
     // A context retry must not advance discovery again or open a second session.
     fn advance_scope(&mut self, cx: &mut Cx<'_, Pending>, dex: &str) {
         if !self.advanced_scopes.insert(dex.into()) {
@@ -577,16 +688,7 @@ impl Hyperliquid {
             self.propose_socket_interests(cx);
         }
         if !self.spot && dex.is_empty() {
-            self.info(
-                cx,
-                "{\"type\":\"perpDexs\"}".into(),
-                ArrayAt::Root,
-                Pending::Dexs {
-                    dexs: Vec::new(),
-                    index: 0,
-                    valid: true,
-                },
-            );
+            self.perp_dexs(cx);
         } else {
             self.next_dex(cx);
         }
@@ -691,7 +793,7 @@ impl Hyperliquid {
             .get(&coin.to_ascii_lowercase())
             .map(String::as_str)
     }
-    fn public_frame(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
+    fn public_frame(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId, text: &str) {
         let Ok(frame) = serde_json::from_str::<Envelope>(text) else {
             return;
         };
@@ -722,42 +824,86 @@ impl Hyperliquid {
             }
             "fastAssetCtxs" => {
                 cx.record_socket_topic(&["@fastAssetCtxs|||||||"]);
-                if let Ok(encoded) = serde_json::from_str::<&str>(raw)
-                    && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded)
-                    && let Ok(decoded) =
-                        miniz_oxide::inflate::decompress_to_vec_with_limit(&bytes, 2_000_000)
-                    && let Ok(contexts) = serde_json::from_slice::<HashMap<&str, FastCtx>>(&decoded)
-                {
-                    for (coin, context) in contexts {
-                        if let Some(symbol) = self.symbol(coin) {
-                            let usable =
-                                |v: Option<f64>| v.is_some_and(|v| v.is_finite() && v > 0.0);
-                            let mid_is_last = !self.trade_last.contains_key(symbol);
-                            // The references this context carries, changed or not (bits: last, mark).
-                            let observed = (u16::from(mid_is_last && usable(context.mid_px)) << 2)
-                                | (u16::from(usable(context.mark_px)) << 3);
-                            cx.store.update_ticker(symbol, |t| {
-                                if let Some(mark) =
-                                    context.mark_px.filter(|v| v.is_finite() && *v > 0.0)
-                                {
-                                    t.mark = mark;
+                // A diff this socket could not read may have moved any mark.
+                let lineage = self
+                    .mark_lineage
+                    .take()
+                    .filter(|(owner, _)| *owner == socket)
+                    .map(|(_, lineage)| lineage);
+                let Some(contexts) = serde_json::from_str::<&str>(raw)
+                    .ok()
+                    .and_then(|encoded| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(encoded)
+                            .ok()
+                    })
+                    .and_then(|bytes| {
+                        miniz_oxide::inflate::decompress_to_vec_with_limit(&bytes, 2_000_000).ok()
+                    })
+                else {
+                    return;
+                };
+                let Ok(contexts) = serde_json::from_slice::<HashMap<&str, FastCtx>>(&contexts)
+                else {
+                    return;
+                };
+                let mut lineage = lineage.unwrap_or_default();
+                for (coin, context) in contexts {
+                    if let Some(symbol) = self.symbol(coin) {
+                        let usable = |v: Option<f64>| v.is_some_and(|v| v.is_finite() && v > 0.0);
+                        let mid_is_last = !self.trade_last.contains_key(symbol);
+                        let mark = context
+                            .mark_px
+                            .flatten()
+                            .filter(|v| v.is_finite() && *v > 0.0);
+                        // Diffs omit an unchanged mark; only this socket's own value,
+                        // still the stored one, is confirmed by that omission.
+                        let inherited = match context.mark_px {
+                            Some(_) => {
+                                match mark {
+                                    Some(mark) => lineage.insert(symbol.to_owned(), mark),
+                                    None => lineage.remove(symbol),
+                                };
+                                false
+                            }
+                            None => {
+                                let current = cx.store.ticker(symbol).map(|t| t.mark);
+                                let confirmed = lineage
+                                    .get(symbol)
+                                    .is_some_and(|known| Some(*known) == current);
+                                if !confirmed {
+                                    lineage.remove(symbol);
                                 }
-                                if let Some(mid) =
-                                    context.mid_px.filter(|v| v.is_finite() && *v > 0.0)
-                                {
-                                    if mid_is_last {
-                                        t.last = mid;
-                                    }
-                                    t.mid_price = Some(mid);
+                                confirmed
+                            }
+                        };
+                        // The references this context carries, changed or not (bits: last, mark).
+                        let observed = (u16::from(mid_is_last && usable(context.mid_px)) << 2)
+                            | (u16::from(mark.is_some() || inherited) << 3);
+                        cx.store.update_ticker(symbol, |t| {
+                            if let Some(mark) = mark {
+                                t.mark = mark;
+                            }
+                            if let Some(mid) = context.mid_px.filter(|v| v.is_finite() && *v > 0.0)
+                            {
+                                if mid_is_last {
+                                    t.last = mid;
                                 }
-                            });
-                            cx.store.observe_ticker_fields(symbol, observed);
-                        }
+                                t.mid_price = Some(mid);
+                            }
+                        });
+                        cx.store.observe_ticker_fields(symbol, observed);
                     }
                 }
+                self.mark_lineage = Some((socket, lineage));
             }
             "trades" => {
                 if let Ok(rows) = serde_json::from_str::<Vec<TradeRow>>(raw) {
+                    // A subscription's first message replays old prints: shown, never a new trade.
+                    let live = rows
+                        .first()
+                        .and_then(|row| self.symbol(&row.coin))
+                        .is_some_and(|symbol| self.trade_last.contains_key(symbol));
                     for row in rows {
                         cx.record_socket_topic(&["@trades|", &row.coin, "||||||"]);
                         let Some(symbol) = self.symbol(&row.coin).map(str::to_owned) else {
@@ -770,11 +916,12 @@ impl Hyperliquid {
                             || self
                                 .trade_last
                                 .get(&symbol)
-                                .is_some_and(|at| row.time < *at)
+                                .is_some_and(|known| row.time < known.at)
                         {
                             continue;
                         }
-                        self.trade_last.insert(symbol.clone(), row.time);
+                        let print = TradeLast { at: row.time, live };
+                        self.trade_last.insert(symbol.clone(), print);
                         cx.store.update_ticker(&symbol, |t| t.last = row.px);
                         cx.store.observe_ticker_fields(&symbol, 1 << 2);
                     }
@@ -795,7 +942,15 @@ impl Hyperliquid {
                             return;
                         };
                         let group = spot_depth_tier(&depth.levels, market.precision.price);
-                        ladder.spot_depth[group] = Some(depth.levels);
+                        if !depth.time.is_finite()
+                            || !valid_perp_depth(&depth)
+                            || ladder.spot_depth[group]
+                                .as_ref()
+                                .is_some_and(|(time, _)| depth.time < *time)
+                        {
+                            return;
+                        }
+                        ladder.spot_depth[group] = Some((depth.time, depth.levels));
                         ladder.depth_time = Some(depth.time);
                         for (side, index) in [(BookSide::Bids, 0), (BookSide::Asks, 1)] {
                             let mut levels = Vec::new();
@@ -804,7 +959,7 @@ impl Hyperliquid {
                             } else {
                                 f64::NEG_INFINITY
                             };
-                            for tier in ladder.spot_depth.iter().flatten() {
+                            for (_, tier) in ladder.spot_depth.iter().flatten() {
                                 for l in &tier[index] {
                                     if if index == 0 { l.px < last } else { l.px > last } {
                                         levels.push((l.px, l.sz));
@@ -1112,6 +1267,8 @@ fn market_rows(
             is_spot: None,
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: meta.isolated_only().then_some(true),
+            reduce_only_market: true,
             taker_fee: Some(0.00045),
             maker_fee: Some(0.00015),
         });
@@ -1249,6 +1406,8 @@ fn spot_rows(
             is_spot: Some(true),
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         });
@@ -1286,6 +1445,70 @@ pub(crate) const BUILDER_HOLD: safe_cex_engine::setting_holds::SettingKey =
     safe_cex_engine::setting_holds::SettingKey::Venue("builder", String::new());
 
 impl Venue for Hyperliquid {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn added_fee_rate(&self) -> f64 {
+        if self.options.skip_builder_fee {
+            return 0.0;
+        }
+        // In tenths of a basis point.
+        f64::from(self.builder().f) / 100_000.0
+    }
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    fn splits_cancels() -> bool {
+        true
+    }
+    /// A cancel in one coin waits for the one before it, so fifty alone would take seconds.
+    fn halves_unsent_cancels() -> bool {
+        true
+    }
+    /// One signed action cancels any number of orders and answers for each.
+    fn cancel_group(
+        &self,
+        _order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        safe_cex_engine::cancel_split::CancelGroup {
+            key: 1,
+            max: usize::MAX,
+            one_symbol: false,
+        }
+    }
+
+    /// Hyperliquid's flat minimum order value; metadata does not publish it.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: trading::MIN_ORDER_VALUE,
+            value_refuses: market.is_spot != Some(true),
+            value_binds_reduces: true,
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
+
+    fn on_background_read_admission(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        token: u32,
+        expires_at: f64,
+    ) {
+        self.background_read_admission(cx, token, expires_at);
+    }
+    fn display_name(&self) -> Option<&str> {
+        Some("Hyperliquid")
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(trading::engine_unknown_telemetry)
+    }
+
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn managed_sockets() -> bool {
         true
     }
@@ -1307,6 +1530,11 @@ impl Venue for Hyperliquid {
         true
     }
 
+    /// A full-position trigger is answered with no oid, so its caller holds only its cloid.
+    fn orders_named_by_client_id(&self) -> bool {
+        true
+    }
+
     fn guard_order_mutations(&self) -> bool {
         true
     }
@@ -1314,8 +1542,25 @@ impl Venue for Hyperliquid {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, store: &safe_cex_engine::Store, symbol: &str) -> bool {
-        !self.spot && store.market(symbol).is_none_or(|m| m.is_spot != Some(true))
+
+    fn cancel_asked_again(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        running: CommandId,
+        asked: &Command,
+    ) {
+        self.hurry_cancel(cx, running, asked);
+    }
+
+    /// A whole-position stop: the new one is listed before the old one goes
+    /// (`trading/stop_move.rs`). Sized stops and take profits cancel first.
+    fn moves_stop_in_place(
+        &self,
+        _store: &safe_cex_engine::store::Store,
+        order: &safe_cex_engine::model::Order,
+        amount: Option<f64>,
+    ) -> bool {
+        trading::moves_whole_stop(order, order.kind, amount)
     }
 
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, symbols: Option<&[String]>) {
@@ -1339,6 +1584,10 @@ impl Venue for Hyperliquid {
         }
     }
 
+    /// `last` is the mid until a watched book or chart prints a trade; a replayed one is old.
+    fn last_is_trade(&self, _: &safe_cex_engine::Store, symbol: &str) -> bool {
+        self.trade_last.get(symbol).is_some_and(|print| print.live)
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         // Every cancel names an order id; there is no immediate cancel-all.
         if self.spot {
@@ -1358,6 +1607,14 @@ impl Venue for Hyperliquid {
                 fresh_positions: true,
                 symbol_cancel_misses_unseen: true,
                 order_read_covers: true,
+                // `wires` sends `r` on perp orders and legs; statuses reduceOnlyRejected and
+                // reduceOnlyCanceled (gitbook api/info-endpoint, TEAL-486). Spot has no positions.
+                enforces_reduce_only: true,
+                reduce_only_market: true,
+                // Live 2026-12-27 (TEAL-1267): the mark crossed the trigger of a part-filled
+                // entry's stop and it did not fire; cancelling that entry cancelled it.
+                attached_stop_starts_when_whole: true,
+                referrer: true,
                 ..safe_cex_engine::Capabilities::BASE
             }
         }
@@ -1421,9 +1678,30 @@ impl Venue for Hyperliquid {
             self.unproven_trade_evidence(request, response, evidence);
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        Some(match pending {
+            Pending::ManagedInfo(read) => return self.http_budget_write_owned(&read.pending),
+            Pending::Account(request) => {
+                request.amend_read().is_some()
+                    || matches!(
+                        request,
+                        account::Request::Builder { .. } | account::Request::CancelCheck { .. }
+                    )
+            }
+            Pending::Trade(_) => true,
+            _ => false,
+        })
+    }
     fn http_read_class(&self, pending: &Pending) -> safe_cex_engine::HttpReadClass {
         match pending {
             Pending::ManagedInfo(read) => read.read_class,
+            // The client-ID lookup settles a lost placement: order work (TEAL-797).
+            Pending::History(read) if !read.streamed() => safe_cex_engine::HttpReadClass::Critical,
+            // Ahead of routine history, behind the lookups and checks above (TEAL-1311).
+            Pending::History(read) if read.settles_orders() => {
+                safe_cex_engine::HttpReadClass::Reconciliation
+            }
             Pending::ManagedCandles(_) | Pending::History(_) => {
                 safe_cex_engine::HttpReadClass::Bulk
             }
@@ -1485,6 +1763,7 @@ impl Venue for Hyperliquid {
         if let Some(kind) = self.account.last_failed_private_read_kind {
             fields.push(("lastFailedPrivateReadKind", kind.as_str().into()));
         }
+        self.issuance_startup_fields(&mut fields);
         fields
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -1548,6 +1827,9 @@ impl Venue for Hyperliquid {
                 return;
             }
         };
+        if self.options.skip_builder_fee {
+            return;
+        }
         // A held approval (this engine's own read) wins until the source agrees.
         if cx.setting_held(&BUILDER_HOLD) {
             if source != self.account.builder_approved {
@@ -1556,6 +1838,10 @@ impl Venue for Hyperliquid {
             cx.release_setting(&BUILDER_HOLD);
         }
         self.account.builder_approved = source;
+        // A source confirming the approval answers an amend waiting on its own read.
+        if source == Some(true) && self.trading.builder_waits() {
+            self.builder_result(cx);
+        }
     }
     /// Source side: the venue's existing setting re-reads, never a write.
     fn refresh_settings(&mut self, cx: &mut Cx<'_, Pending>, symbol: Option<&str>) {
@@ -1566,7 +1852,7 @@ impl Venue for Hyperliquid {
             Some(symbol) => self.refresh_uncertain_settings(cx, symbol),
             None => self.refresh_account(cx),
         }
-        self.check_builder(cx);
+        self.check_builder(cx, false);
     }
     fn on_public_feed(&mut self, cx: &mut Cx<'_, Pending>) {
         // Public prices cannot establish a private snapshot or mark it loaded.
@@ -1640,12 +1926,13 @@ impl Venue for Hyperliquid {
             return;
         }
         if cx.public_feed_policy() == PublicFeedPolicy::Direct {
-            self.public_frame(cx, text);
+            self.public_frame(cx, socket, text);
         }
         self.account_frame(cx, text);
         self.live_balance(cx);
         if !socket_codec::public_market_frame(text) {
             self.refresh_asset_scope(cx);
+            self.check_resting_stops(cx);
         }
     }
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
@@ -1703,12 +1990,15 @@ impl Venue for Hyperliquid {
                             next.body,
                             next.pending,
                             next.streamed,
-                            next.background,
+                            BackgroundRead {
+                                account_slot: next.background,
+                                issuance: next.issuance,
+                            },
                             next.read_class,
                         );
                     }
                 }
-                self.finish_background_read(cx, read.background);
+                self.finish_background_read(cx, read.background, read.issuance);
             }
             Pending::SocketRefresh { .. } => {}
             Pending::SpotMeta {
@@ -1720,6 +2010,7 @@ impl Venue for Hyperliquid {
                 stage,
                 ..
             } if !self.spot => {
+                self.discovery_reads = self.discovery_reads.saturating_sub(1);
                 self.merged_spot_meta(
                     cx,
                     meta.filter(|_| valid && stage == 2),
@@ -1753,6 +2044,7 @@ impl Venue for Hyperliquid {
                     );
                     return;
                 }
+                self.discovery_reads = self.discovery_reads.saturating_sub(1);
                 let complete = meta.as_ref().is_some_and(|meta| {
                     meta.universe.iter().all(|row| {
                         row.0.as_ref().is_some_and(|native| {
@@ -1791,10 +2083,12 @@ impl Venue for Hyperliquid {
                     self.builder_result(cx);
                 }
                 self.refresh_asset_scope(cx);
+                self.check_resting_stops(cx);
             }
             Pending::Trade(request) => {
                 self.trade_response(cx, request, Ok(response));
                 self.refresh_asset_scope(cx);
+                self.check_resting_stops(cx);
             }
             Pending::History(request) => self.history_response(cx, *request, response),
             Pending::Meta {
@@ -1826,6 +2120,7 @@ impl Venue for Hyperliquid {
                     );
                     return;
                 }
+                self.discovery_reads = self.discovery_reads.saturating_sub(1);
                 let complete = instruments.iter().all(|row| {
                     row.as_ref().is_some_and(|native| {
                         let id = if dex.is_empty() || native.name.contains(':') {
@@ -1918,12 +2213,7 @@ impl Venue for Hyperliquid {
                     self.advance_scope(cx, &dex);
                 }
             }
-            Pending::Dexs { dexs, valid, .. } => {
-                self.candle_dex_catalog_complete = valid;
-                self.dex_names = dexs.iter().map(|(d, _)| d.clone()).collect();
-                self.dex_queue = dexs.into();
-                self.next_dex(cx);
-            }
+            Pending::Dexs { dexs, valid, .. } => self.dexs_answered(cx, dexs, valid),
             Pending::ManagedCandles(read) => {
                 if read.valid {
                     let _ = cx
@@ -2049,13 +2339,14 @@ impl Venue for Hyperliquid {
             pending,
             Pending::Meta { .. } | Pending::SpotMeta { .. } | Pending::Dexs { .. }
         ) {
+            self.discovery_reads = self.discovery_reads.saturating_sub(1);
             self.private_read_failed(cx, account::PrivateReadKind::Discovery, error);
         }
         match pending {
             Pending::ManagedInfo(read) => {
                 let _ = cx.finish_http_context(&read.context);
                 self.on_request_failed(cx, read.pending, error);
-                self.finish_background_read(cx, read.background);
+                self.finish_background_read(cx, read.background, read.issuance);
             }
             Pending::SocketRefresh { .. } => {}
             Pending::ManagedCandles(read) => {
@@ -2077,7 +2368,12 @@ impl Venue for Hyperliquid {
             }
             Pending::Trade(request) => self.trade_response(cx, request, Err(error)),
             Pending::History(request) => self.history_failed(cx, *request, error),
-            Pending::Dexs { .. } => self.next_dex(cx),
+            Pending::Dexs { .. } => {
+                self.startup.failed(cx, (DEXS_SCOPE.into(), 0));
+                if !self.perps_published && self.dex_queue.is_empty() {
+                    self.next_dex(cx);
+                }
+            }
             Pending::Meta { dex, offset, .. } => {
                 let optional = !dex.is_empty();
                 self.startup.failed(cx, (dex.clone(), offset));
@@ -2095,7 +2391,13 @@ impl Venue for Hyperliquid {
         self.discard_history_owner(owner);
         self.account.fresh_positions.retired(owner);
     }
+    fn standing_notices(&self) -> Vec<safe_cex_engine::LogEvent> {
+        self.account.small_stops.standing()
+    }
     fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.settle_retired_setting(cx);
+        self.resume_after_retirement(cx);
+        self.referrer_sealed(cx);
         self.resume_candle_reads(cx);
     }
     fn on_sign_error(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {
@@ -2133,9 +2435,12 @@ impl Venue for Hyperliquid {
         self.private_snapshot_timer(cx, timer);
         self.account_timer(cx, timer);
         self.trade_timer(cx, timer);
+        self.small_stop_timer(cx, timer);
         if let Some((dex, offset)) = self.startup.on_timer(timer) {
             if self.spot || dex == SPOT_SCOPE {
                 self.spot_meta(cx);
+            } else if dex == DEXS_SCOPE {
+                self.perp_dexs(cx);
             } else {
                 self.meta(cx, dex, offset);
             }
@@ -2152,6 +2457,7 @@ impl Venue for Hyperliquid {
             safe_cex_engine::VenueAction::ScheduleCancel { time_ms } => {
                 self.schedule_cancel(cx, command, time_ms)
             }
+            safe_cex_engine::VenueAction::EnsureReferrer => self.ensure_referrer(cx, command),
             _ => safe_cex_engine::unsupported_venue_action(cx, command),
         }
     }
@@ -2268,7 +2574,7 @@ fn candle_body(
     limit: Option<u32>,
     from_ms: Option<f64>,
     to_ms: Option<f64>,
-) -> Option<String> {
+) -> Option<(String, u32)> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Req<'a> {
@@ -2296,18 +2602,30 @@ fn candle_body(
     {
         return None;
     }
-    Some(
+    let start_time = start.max(0.0).floor() as u64;
+    let end_time = end as u64;
+    Some((
         serde_json::to_string(&Read {
             r#type: "candleSnapshot",
             req: Req {
                 coin,
                 interval: interval.as_str(),
-                start_time: start.max(0.0).floor() as u64,
-                end_time: end as u64,
+                start_time,
+                end_time,
             },
         })
         .unwrap(),
-    )
+        candle_weight(interval, start_time, end_time),
+    ))
+}
+
+/// Hyperliquid charges 20 plus one per 60 candles returned and returns both boundary
+/// candles (1M is a fixed 30-day bucket), so a span holds ceil(span/step)+1. A full reply
+/// was seen past 5,000 rows (5,182), so the cap is 6,000 (120). A flat 104 starved charts.
+fn candle_weight(interval: Interval, start_ms: u64, end_ms: u64) -> u32 {
+    let span = end_ms.saturating_sub(start_ms) as f64;
+    let rows = ((span / interval.ms()).ceil() + 1.0).min(6000.0) as u32;
+    20 + rows.div_ceil(60)
 }
 
 fn supported(interval: Interval) -> bool {
@@ -2320,3 +2638,21 @@ fn supported(interval: Interval) -> bool {
 
 #[cfg(test)]
 mod startup_tests;
+
+#[cfg(test)]
+mod candle_weight_tests {
+    use super::*;
+    // The same cases as hyperliquidInfoBudget.test.ts, so native and host weights agree.
+    #[test]
+    fn candle_weight_matches_the_host_budget() {
+        const H: u64 = 3_600_000;
+        let t = 1_795_000_000_000;
+        assert_eq!(candle_weight(Interval::M1, t - 329 * 60_000, t), 26);
+        assert_eq!(candle_weight(Interval::H4, t - 329 * 4 * H, t), 26);
+        assert_eq!(candle_weight(Interval::D1, t - 330 * 24 * H, t), 26);
+        assert_eq!(candle_weight(Interval::H1, 21 * H / 2, 12 * H), 21);
+        assert_eq!(candle_weight(Interval::M1, t, t), 21);
+        assert_eq!(candle_weight(Interval::M1, 0, t), 120);
+        assert_eq!(candle_weight(Interval::Mo1, 0, 60 * 24 * H), 21);
+    }
+}

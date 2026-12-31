@@ -14,7 +14,26 @@ import type { ConnectionCloseDiagnostic, TimerLatenessBucket } from './connectio
 import { HOWWebSocket } from './HOWWebSocket';
 import { CreateAxiosHttpOverWebsocketAdapterOptions, HOWWebSocketAuthState, LatencyEntry } from './types';
 
+import { startAnswerWait } from './answerWait';
 import { budgetDiagnostic, requestBudgetMs, requestClass, type RequestClass } from './requestBudget';
+
+export class UnsupportedVenueRouteError extends Error {
+  readonly name = 'UnsupportedVenueRouteError';
+  readonly code = 'UNSUPPORTED_VENUE_ROUTE';
+  readonly kind = 'unsupported';
+
+  constructor(refusedUrl?: string) {
+    let host = '';
+    try {
+      host = refusedUrl ? new URL(refusedUrl).hostname : '';
+    } catch {
+      // Keep the generic refusal when there is no valid absolute URL.
+    }
+    super(
+      `this venue route${host ? ` (host: ${host})` : ''} is unsupported by the Tealstreet relay. Change account routing or reconnect after the route is supported.`,
+    );
+  }
+}
 
 const MAX_LOG_STRING_LENGTH = 500;
 const MAX_LOG_ARRAY_LENGTH = 20;
@@ -40,6 +59,8 @@ export class TradeTunnelTimeoutError extends Error {
   readonly requestClass?: RequestClass;
   readonly budgetMs?: number;
   readonly elapsedMs?: number;
+  /** How long the page was frozen (expiry lateness, or a readiness dial's age), so the relay had no chance to answer. */
+  readonly frozenMs?: number;
   readonly config: any;
   readonly method: string;
   readonly tradeTunnelRoute: TradeTunnelRouteContext;
@@ -51,6 +72,7 @@ export class TradeTunnelTimeoutError extends Error {
       requestClass?: RequestClass;
       budgetMs?: number;
       elapsedMs?: number;
+      frozenMs?: number;
       config: any;
       method: string;
       route: TradeTunnelRouteContext;
@@ -62,6 +84,7 @@ export class TradeTunnelTimeoutError extends Error {
     this.requestClass = context.requestClass;
     this.budgetMs = context.budgetMs;
     this.elapsedMs = context.elapsedMs;
+    if (context.frozenMs !== undefined) this.frozenMs = context.frozenMs;
     this.config = context.config;
     this.method = context.method;
     this.tradeTunnelRoute = context.route;
@@ -85,6 +108,19 @@ const READINESS_WAITING_FOR: Record<TradeTunnelReadiness['stage'], string> = {
   authReply: 'the tunnel to accept the proxy token',
 };
 
+// The connect audit retires a dial older than 6 s whenever JS runs, and a throttled tab still wakes
+// about once a minute; a dial connecting longer than both means the page was frozen (TEAL-64).
+export const FROZEN_DIAL_PHASE_SECONDS = 90;
+
+const frozenDialMs = (readiness: TradeTunnelReadiness | undefined) =>
+  readiness?.stage === 'connect' &&
+  readiness.socketPhase === 'connecting' &&
+  !readiness.tunnelOutage &&
+  readiness.socketPhaseSeconds !== undefined &&
+  readiness.socketPhaseSeconds >= FROZEN_DIAL_PHASE_SECONDS
+    ? readiness.socketPhaseSeconds * 1000
+    : undefined;
+
 /** Readiness exhausted its cap; timeout callers retain their existing retry classification. */
 export class TradeTunnelReadinessError extends TradeTunnelTimeoutError {
   readonly readiness?: TradeTunnelReadiness;
@@ -99,6 +135,7 @@ export class TradeTunnelReadinessError extends TradeTunnelTimeoutError {
       requestClass?: RequestClass;
       budgetMs?: number;
       elapsedMs?: number;
+      frozenMs?: number;
     },
     readiness?: TradeTunnelReadiness,
   ) {
@@ -110,7 +147,7 @@ export class TradeTunnelReadinessError extends TradeTunnelTimeoutError {
       readiness
         ? `${message} (waiting for ${READINESS_WAITING_FOR[readiness.stage]}${socket}, lane ${readiness.lanePort}${readiness.tunnelOutage ? ', tunnel unreachable' : ''})`
         : message,
-      context,
+      { ...context, frozenMs: context.frozenMs ?? frozenDialMs(readiness) },
     );
     this.name = 'TradeTunnelReadinessError';
     if (readiness) this.readiness = readiness;
@@ -127,6 +164,10 @@ const proxyTokenMissingBeforeDeadline = (config: any, detail: string, facts: obj
 
 /** The most of a request's deadline spent waiting for the socket to open and authorize. */
 export const READINESS_CAP_MS = 30_000;
+
+// Intensive hidden-tab throttling can fire a timer about a minute late; twice that margin means the
+// page was frozen (a sleeping laptop, a discarded tab), never just throttled.
+export const FROZEN_EXPIRY_MS = 120_000;
 
 export class TradeTunnelDisposedError extends Error {
   constructor(
@@ -362,6 +403,84 @@ const refreshBadAuthOnce = (howWebSocket: HOWWebSocket, refresh: () => Promise<s
   return refreshPromise;
 };
 
+const authFrame = (token: string) => {
+  // Use runtime globals that webpack/SWC don't constant-fold.
+  // `typeof window` is statically replaced in Next.js client bundles
+  // (including worker chunks), so it always evaluated to 'object' and
+  // mis-tagged browser workers as 'frontend'.
+  // `importScripts` is a worker-only global; main thread doesn't have it.
+  // Accessing it via `self` (cast to any) avoids TS needing the webworker lib.
+  const isBrowserWorker = typeof self !== 'undefined' && typeof (self as any).importScripts === 'function';
+  const isNodeOrBunServer =
+    typeof process !== 'undefined' && (Boolean(process.versions?.node) || Boolean((process as any).isBun));
+  const source = isBrowserWorker || isNodeOrBunServer ? 'worker' : 'frontend';
+  return { type: 'rpc.auth', token, source };
+};
+
+/**
+ * The tunnel asks for a new token shortly before the accepted one ends. Renews once on the
+ * same socket; if that fails, the accepted token keeps serving until it ends. Never rejects,
+ * and belongs to no request, so one caller's deadline or cancellation cannot end it.
+ */
+const renewBeforeExpiry = async (howWebSocket: HOWWebSocket, getToken: () => Promise<string>): Promise<string> => {
+  const previous = howWebSocket.acceptedToken;
+  const sendAndWait = async (token: string) => {
+    howWebSocket.sendToken(authFrame(token));
+    const { tokenSentAt } = howWebSocket;
+    while (
+      howWebSocket.authState === HOWWebSocketAuthState.Unknown &&
+      howWebSocket.tokenSentAt === tokenSentAt &&
+      howWebSocket.isOpen &&
+      Date.now() - tokenSentAt < AUTH_REPLY_TIMEOUT_MS
+    )
+      await sleep(25);
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const token = await Promise.race([
+      getToken(),
+      new Promise<string>((resolve) => {
+        timer = setTimeout(() => resolve(''), AUTH_REPLY_TIMEOUT_MS);
+      }),
+    ]);
+    // From its own task: a request that found the session ready is sent before the session changes.
+    await sleep(0);
+    // The socket may have closed, or reached the token's end, during that fetch.
+    const isStillDue = howWebSocket.isRenewalDue() && howWebSocket.acceptedToken === previous;
+    const isNew = token && token !== previous && token !== howWebSocket.refusedToken;
+    if (isStillDue && isNew && !isTokenExpired(token)) {
+      await sendAndWait(token);
+      if (howWebSocket.authState === HOWWebSocketAuthState.Bad) howWebSocket.refusedToken = token;
+      // A refused token ends the session on the tunnel; the previous one opens it again.
+      if (howWebSocket.authState === HOWWebSocketAuthState.Bad && !isTokenExpired(previous))
+        await sendAndWait(previous);
+    }
+  } catch {
+    // Reported below: a failed fetch and a refused token leave the same state.
+  } finally {
+    clearTimeout(timer);
+  }
+  if (howWebSocket.authState === HOWWebSocketAuthState.Good && howWebSocket.acceptedToken === previous) {
+    howWebSocket.renewal = 'failed';
+    console.error('[HOW] Could not renew the proxy token; using the current one until it expires');
+  } else if (howWebSocket.authState !== HOWWebSocketAuthState.Good) {
+    howWebSocket.renewal = undefined;
+    howWebSocket.reportState();
+  }
+  return howWebSocket.acceptedToken;
+};
+
+const renewOnce = (howWebSocket: HOWWebSocket, getToken: () => Promise<string>): Promise<string> =>
+  refreshBadAuthOnce(howWebSocket, () => renewBeforeExpiry(howWebSocket, getToken)).catch(() => '');
+
+/** The tunnel asks once per token, so a renewal that found no newer one is tried again only when told to. */
+const retryRenewal = async (howWebSocket: HOWWebSocket, isNewTokenKnown: boolean): Promise<void> => {
+  if (isNewTokenKnown && howWebSocket.renewal === 'due') await howWebSocket.renew?.();
+  if (howWebSocket.renewal !== 'failed') return;
+  howWebSocket.renewal = 'due';
+  await howWebSocket.renew?.();
+};
+
 function requestPacket(config: InternalAxiosRequestConfig, exact = false) {
   if (exact && (config.params !== undefined || (config.data !== undefined && typeof config.data !== 'string')))
     throw new TradeTunnelPreparationError('HTTP_PREPARATION_UNSUPPORTED');
@@ -416,6 +535,9 @@ function requestPacket(config: InternalAxiosRequestConfig, exact = false) {
 }
 
 export interface BoundTunnelRequest {
+  /** Diagnostic evidence that the socket accepted this request frame. */
+  wasHandedOff?(): boolean;
+  handedOffAt?(): number | undefined;
   ready(): boolean;
   /** Calls raw WebSocket.send synchronously, without route/authentication waits. */
   dispatch(): Promise<AxiosResponse>;
@@ -437,6 +559,12 @@ export type DisposableAxiosAdapter = AxiosAdapter & {
   prepare(config: InternalAxiosRequestConfig): Promise<PreparedTunnelRequest>;
   /** Opaque TS/legacy requests only; never managed engine release proof. */
   prepareLegacy(config: InternalAxiosRequestConfig): Promise<PreparedTunnelRequest>;
+  reconnect(): void;
+  /**
+   * Signs in with a newer token if a renewal the tunnel asked for has failed. With `isNewTokenKnown`, also
+   * straight after one that is still trying.
+   */
+  renew(isNewTokenKnown: boolean): void;
   dispose(): void;
 };
 
@@ -446,7 +574,7 @@ const createAxiosHttpOverWebsocketAdapter = (
   // Support legacy signature: createAxiosHttpOverWebsocketAdapter(customParser)
   const opts: CreateAxiosHttpOverWebsocketAdapterOptions =
     typeof options === 'function' ? { customParser: options } : options || {};
-  const { customParser, region, WebSocket: WebSocketCtor } = opts;
+  const { customParser, region, WebSocket: WebSocketCtor, onState } = opts;
   const ownedSockets = new Map<'JA' | 'SG', HOWWebSocket>();
   let lastSocket: HOWWebSocket | undefined;
   const abort = new AbortController();
@@ -455,6 +583,7 @@ const createAxiosHttpOverWebsocketAdapter = (
   const disposedError = (config: unknown) => new TradeTunnelDisposedError(config, owner);
 
   const prepare = (initialConfig: InternalAxiosRequestConfig, legacy = false): Promise<PreparedTunnelRequest> => {
+    const startedAt = Date.now();
     let config = initialConfig;
     // Bound before any await: token reads below run after the socket and auth waits.
     const getProxyToken = bindProxyToken();
@@ -481,6 +610,7 @@ const createAxiosHttpOverWebsocketAdapter = (
       let owned = ownedSockets.get(selectedRegion);
       if (!owned) {
         owned = new HOWWebSocket(tunnelEgressUrl(selectedRegion === 'JA' ? 'jp' : 'sg'), WebSocketCtor);
+        owned.onState = onState;
         ownedSockets.set(selectedRegion, owned);
       }
       howWebSocket = owned;
@@ -517,24 +647,31 @@ const createAxiosHttpOverWebsocketAdapter = (
         websocketRequest = packet;
         bound = true;
       };
-      const startedAt = Date.now();
       const kind: RequestClass = requestClass(
         websocketRequest.method,
         websocketRequest.url,
         (config as InternalAxiosRequestConfig & { requestClass?: RequestClass }).requestClass,
       );
+      const isWrite = (config as InternalAxiosRequestConfig & { isWrite?: boolean }).isWrite === true;
       const timeoutMs = requestBudgetMs(kind, config.timeout);
       const deadline = startedAt + timeoutMs;
-      const timeoutFacts = () => ({
-        requestClass: kind,
-        budgetMs: timeoutMs,
-        elapsedMs: Math.max(0, Date.now() - startedAt),
-      });
+      // Set once the deadlines exist below; how far past its own deadline an expiry ran.
+      let expiryLateness = () => 0;
+      const timeoutFacts = () => {
+        const late = expiryLateness();
+        return {
+          requestClass: kind,
+          budgetMs: timeoutMs,
+          elapsedMs: Math.max(0, Date.now() - startedAt),
+          ...(late >= FROZEN_EXPIRY_MS ? { frozenMs: Math.floor(late) } : {}),
+        };
+      };
       const timeoutDetail = () => budgetDiagnostic(kind, timeoutMs, Date.now() - startedAt);
       // Socket open, clock sync and authorization are bounded on their own, so a slow
       // reconnect cannot spend the request's time; a long read (discovery) keeps the rest.
-      const readinessDeadline = Math.min(deadline, Date.now() + READINESS_CAP_MS);
+      const readinessDeadline = Math.min(deadline, startedAt + READINESS_CAP_MS);
       let readying = true;
+      expiryLateness = () => Date.now() - (readying ? readinessDeadline : deadline);
       const readinessState = (): TradeTunnelReadiness => {
         const loop = howWebSocket.ws?.loopState;
         return {
@@ -718,18 +855,9 @@ const createAxiosHttpOverWebsocketAdapter = (
             while (!connected() || !howWebSocket.isTimeSynced) {
               await sleepWithinDeadline(25);
             }
-            // Use runtime globals that webpack/SWC don't constant-fold.
-            // `typeof window` is statically replaced in Next.js client bundles
-            // (including worker chunks), so it always evaluated to 'object' and
-            // mis-tagged browser workers as 'frontend'.
-            // `importScripts` is a worker-only global; main thread doesn't have it.
-            // Accessing it via `self` (cast to any) avoids TS needing the webworker lib.
-            const isBrowserWorker = typeof self !== 'undefined' && typeof (self as any).importScripts === 'function';
-            const isNodeOrBunServer =
-              typeof process !== 'undefined' && (Boolean(process.versions?.node) || Boolean((process as any).isBun));
-            const source = isBrowserWorker || isNodeOrBunServer ? 'worker' : 'frontend';
             if (remainingTime() <= 0) throw createTimeoutError();
-            howWebSocket.sendToken({ type: 'rpc.auth', token, source });
+            howWebSocket.sendToken(authFrame(token));
+            howWebSocket.renew = () => renewOnce(howWebSocket, getProxyToken);
           } catch (err: any) {
             if (err?.name === 'WebSocketNotReadyError' && retries < MAX_RETRIES) {
               // WebSocket closed between our check and send, wait for reconnect
@@ -756,6 +884,12 @@ const createAxiosHttpOverWebsocketAdapter = (
           }
         };
         await waitForConnection();
+        if (howWebSocket.isRenewalDue?.()) {
+          const renewed = renewOnce(howWebSocket, getProxyToken);
+          // The current token serves while the new one is fetched; only the tunnel's answer is waited for.
+          // Whatever that leaves, the checks below decide whether the session can send.
+          if (howWebSocket.authState !== HOWWebSocketAuthState.Good) await awaitWithinDeadline(renewed);
+        }
 
         // IP-whitelisted connections are authenticated by TradeTunnel itself,
         // which sends rpc.auth success immediately after the WebSocket opens.
@@ -784,6 +918,8 @@ const createAxiosHttpOverWebsocketAdapter = (
           if (isBad || isUnanswered) {
             if (isBad) {
               await sleepWithinDeadline(500);
+              // Another request may have renewed during that sleep: wait for its answer.
+              if (howWebSocket.authState !== HOWWebSocketAuthState.Bad) continue;
 
               // If token is NOT expired but auth still fails, it means user auth is broken
               // (not just an expired token issue), so increment retries to eventually fail out
@@ -821,6 +957,8 @@ const createAxiosHttpOverWebsocketAdapter = (
           }
         }
 
+        if (remainingTime() <= 0 || Date.now() >= readinessDeadline)
+          throw readinessDeadline < deadline ? createReadinessError() : createTimeoutError();
         readying = false;
         const epoch = howWebSocket.epoch;
         const connection = howWebSocket.ws;
@@ -869,7 +1007,10 @@ const createAxiosHttpOverWebsocketAdapter = (
             // and serialize before claim, then use the same raw send executor.
             const frame = legacy ? undefined : JSON.stringify(framePacket);
             let sent = false;
+            let handedOffAt: number | undefined;
             return {
+              wasHandedOff: () => handedOffAt !== undefined,
+              handedOffAt: () => handedOffAt,
               ready: () => {
                 const remaining = remainingTime();
                 if (!usable()) throw new TradeTunnelPreparationError('HTTP_PREPARATION_STALE');
@@ -886,16 +1027,20 @@ const createAxiosHttpOverWebsocketAdapter = (
                     return;
                   }
                   const onAbort = () => {
-                    clearTimeout(timeoutTimer);
+                    cancelTimeout();
                     howWebSocket.off('sub:' + nonce);
                     removeAbort(onAbort);
                     reject(abortError());
                   };
-                  const timeoutTimer = setTimeout(() => {
-                    removeAbort(onAbort);
-                    howWebSocket.off('sub:' + nonce);
-                    reject(createTimeoutError(routeContext));
-                  }, responseTimeoutMs);
+                  const cancelTimeout = startAnswerWait(
+                    responseTimeoutMs,
+                    () => {
+                      removeAbort(onAbort);
+                      howWebSocket.off('sub:' + nonce);
+                      reject(createTimeoutError(routeContext));
+                    },
+                    () => isWrite,
+                  );
                   addAbort(onAbort);
 
                   howWebSocket.once('sub:' + nonce, async (data: any) => {
@@ -905,10 +1050,13 @@ const createAxiosHttpOverWebsocketAdapter = (
 
                       if (data && typeof data === 'object' && data.error) {
                         // Create a proper Error object with URL context for better Sentry tracking
-                        const tunnelError = new Error(
-                          `${stripDiagnosticUrlQueries(formatTradeTunnelErrorMessage(data.error))} (URL: ${diagnosticUrl(websocketRequest.url)})`,
-                        );
-                        tunnelError.name = 'TradeTunnelError';
+                        const unsupported = data.error === 'HTTP request error: The URL is not allowed';
+                        const tunnelError: Error = unsupported
+                          ? new UnsupportedVenueRouteError(websocketRequest.url)
+                          : new Error(
+                              `${stripDiagnosticUrlQueries(formatTradeTunnelErrorMessage(data.error))} (URL: ${diagnosticUrl(websocketRequest.url)})`,
+                            );
+                        if (!unsupported) tunnelError.name = 'TradeTunnelError';
                         (tunnelError as any).url = diagnosticUrl(websocketRequest.url);
                         (tunnelError as any).method = websocketRequest.method;
                         (tunnelError as any).originalError = data.error;
@@ -932,7 +1080,8 @@ const createAxiosHttpOverWebsocketAdapter = (
                       // Tunnel frames carry only {data, status, headers}, so without this
                       // the response config is empty and per-request suppression flags
                       // are lost.
-                      if (remainingTime() <= 0) throw createTimeoutError(routeContext);
+                      // A write's answer counts however late: it says what the venue did.
+                      if (remainingTime() <= 0 && !isWrite) throw createTimeoutError(routeContext);
                       resolve({ ...data, config });
                     } catch (error) {
                       if (
@@ -951,15 +1100,16 @@ const createAxiosHttpOverWebsocketAdapter = (
                       (tunnelError as any).config = config;
                       reject(tunnelError);
                     } finally {
-                      clearTimeout(timeoutTimer);
+                      cancelTimeout();
                       removeAbort(onAbort);
                     }
                   });
 
                   try {
                     if (remainingTime() <= 0) throw createTimeoutError(routeContext);
-                    if (frame === undefined) howWebSocket.send(framePacket);
-                    else howWebSocket.sendPrepared(frame, websocketRequest.url);
+                    if (frame === undefined) {
+                      handedOffAt = howWebSocket.send(framePacket);
+                    } else handedOffAt = howWebSocket.sendPrepared(frame, websocketRequest.url);
                     // Diagnostics follow the physical API handoff; never sit between claim and send.
                     logTradeTunnelRequest(
                       {
@@ -971,7 +1121,7 @@ const createAxiosHttpOverWebsocketAdapter = (
                       routeContext,
                     );
                   } catch (error) {
-                    clearTimeout(timeoutTimer);
+                    cancelTimeout();
                     removeAbort(onAbort);
                     howWebSocket.off('sub:' + nonce);
                     reject(error);
@@ -991,6 +1141,13 @@ const createAxiosHttpOverWebsocketAdapter = (
     tunnelLatency: () => lastSocket?.tunnelLatency,
     prepare: (config: InternalAxiosRequestConfig) => prepare(config),
     prepareLegacy: (config: InternalAxiosRequestConfig) => prepare(config, true),
+    /** Replaces this adapter's own sockets. A request one already took and nobody answers fails, and is never sent again. */
+    reconnect: () => {
+      for (const socket of ownedSockets.values()) socket.replaceSocket();
+    },
+    renew: (isNewTokenKnown: boolean) => {
+      for (const socket of ownedSockets.values()) void retryRenewal(socket, isNewTokenKnown);
+    },
     dispose: () => {
       if (disposed) return;
       disposed = true;

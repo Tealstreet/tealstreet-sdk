@@ -1,6 +1,7 @@
 import { evaluateLiveVarSource } from './reactiveVars';
 import { resolveTrackedVar } from './trackedVars';
 import type { PreprocessContext } from './types';
+import { ORDER_NUMBER, commaNumberHint, parseOrderNumber, parseSubstitutedNumber } from '../order/orderNumber';
 
 /**
  * Within-token arithmetic — `1*@qtymul`, `$entry-100`, `$ask-$bid`,
@@ -27,11 +28,15 @@ import type { PreprocessContext } from './types';
 // `operand` is a float literal, `$ident`, or `@ident`. The leading
 // operand may carry a unary minus so `-5*@x` works. Operators must
 // have an operand on both sides (no trailing op, no double op).
-const MATH_TOKEN_RE = /^(-?(?:[\d]+(?:\.[\d]+)?|\.[\d]+|\$[a-zA-Z][\w]*|@[a-zA-Z][\w]*))((?:[+\-*/](?:[\d]+(?:\.[\d]+)?|\.[\d]+|\$[a-zA-Z][\w]*|@[a-zA-Z][\w]*))+)$/;
+const OPERAND = String.raw`(?:${ORDER_NUMBER}|\.\d+|\$[a-zA-Z]\w*|@[a-zA-Z]\w*)`;
+const MATH_TOKEN_RE = new RegExp(String.raw`^(-?${OPERAND})((?:[+\-*/]${OPERAND})+)$`);
 
 // Tokenize the operator-chain tail. Each match is one [op, operand]
 // pair. Operand pattern matches MATH_TOKEN_RE's operand alternatives.
-const OP_OPERAND_RE = /([+\-*/])((?:[\d]+(?:\.[\d]+)?|\.[\d]+|\$[a-zA-Z][\w]*|@[a-zA-Z][\w]*))/g;
+const OP_OPERAND_RE = new RegExp(String.raw`([+\-*/])(${OPERAND})`, 'g');
+
+/** Whether a whole token is math this module evaluates. */
+export const isMathToken = (token: string): boolean => MATH_TOKEN_RE.test(token);
 
 export type MathOperandResolver = (operand: string) => number;
 
@@ -55,13 +60,13 @@ export function tryEvalMathToken(
   const tail = m[2];
 
   // Build flat list of [operator, operand] pairs after the first.
-  type Pair = { op: '+' | '-' | '*' | '/'; operand: string };
+  type Pair = { op: string; operand: string };
   const pairs: Pair[] = [];
   // Reset regex lastIndex defensively.
   OP_OPERAND_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = OP_OPERAND_RE.exec(tail)) !== null) {
-    pairs.push({ op: match[1] as Pair['op'], operand: match[2] });
+    pairs.push({ op: match[1], operand: match[2] });
   }
   if (pairs.length === 0) {
     // The MATH_TOKEN_RE guarantees at least one trailing op+operand,
@@ -73,7 +78,7 @@ export function tryEvalMathToken(
   //   pass 1: collapse * and / left-to-right
   //   pass 2: collapse + and - left-to-right
   // Standard precedence, no parens.
-  type Term = { value: number; opAfter: '+' | '-' | '*' | '/' | null };
+  type Term = { value: number; opAfter: string | null };
   const terms: Term[] = [];
   terms.push({
     value: resolveOperand(firstOperand),
@@ -163,9 +168,8 @@ export function buildSubstituteOperandResolver(
 ): MathOperandResolver {
   return (operand: string): number => {
     // Numeric literal (with optional unary minus).
-    if (/^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(operand)) {
-      return parseFloat(operand);
-    }
+    const literal = parseOrderNumber(operand);
+    if (!Number.isNaN(literal)) return literal;
     if (operand.startsWith('$')) {
       if (positionSizeConstants.has(operand)) return resolvePositionSize(operand);
       if (priceAnchorConstants.has(operand)) return resolvePriceAnchor(operand);
@@ -198,9 +202,10 @@ export function buildSubstituteOperandResolver(
       if (raw === undefined) {
         throw new Error(`math: unknown variable @${name}`);
       }
-      const n = parseFloat(raw);
+      const n = parseSubstitutedNumber(raw);
       if (!Number.isFinite(n)) {
-        throw new Error(`math: variable @${name}='${raw}' is not numeric`);
+        const hint = commaNumberHint(raw);
+        throw new Error(`math: variable @${name}='${raw}' is not numeric${hint ? `. ${hint}` : ''}`);
       }
       return n;
     }

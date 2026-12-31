@@ -46,7 +46,7 @@ fn usdm() -> Harness {
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h
 }
 
@@ -71,6 +71,7 @@ fn pm() -> Harness {
         r#"{"dualSidePosition":false}"#,
     );
     h.respond(PM, 200, USDM_RISK);
+    h.respond("/papi/v1/um/symbolConfig", 200, CONFIG);
     h.respond("/papi/v1/balance", 200, PM_BALANCE);
     h.respond("/papi/v1/um/openOrders", 200, "[]");
     h.respond("/papi/v1/um/algo/openAlgoOrders", 200, "[]");
@@ -78,7 +79,7 @@ fn pm() -> Harness {
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h
 }
 
@@ -112,7 +113,7 @@ fn coinm() -> Harness {
     h.respond("/dapi/v1/openAlgoOrders", 200, "[]");
     let private = h.socket("/ws/coin-key").unwrap();
     h.event(Event::WsOpened { socket: private });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h
 }
 
@@ -121,8 +122,8 @@ fn answer(h: &mut Harness, risk_path: &str, risk: &str) {
     while h.has_request(risk_path) {
         h.respond(risk_path, 200, risk);
     }
-    while h.has_request("/fapi/v1/symbolConfig") {
-        h.respond("/fapi/v1/symbolConfig", 200, CONFIG);
+    while h.has_request("symbolConfig") {
+        h.respond("symbolConfig", 200, CONFIG);
     }
 }
 
@@ -176,8 +177,8 @@ fn a_read_in_flight_is_followed_by_a_new_one() {
         assert!(h.has_request(path), "{name}: a read is out");
         let stale = h.take(path);
         let stale_config = h
-            .has_request("/fapi/v1/symbolConfig")
-            .then(|| h.take("/fapi/v1/symbolConfig"));
+            .has_request("symbolConfig")
+            .then(|| h.take("symbolConfig"));
         read(&mut h, 41);
         assert!(!h.has_request(path), "{name}: no second read yet");
         let risk = if path == COIN { COIN_RISK } else { USDM_RISK };
@@ -311,8 +312,14 @@ fn an_owned_row_outside_the_coinm_catalogue_is_named_and_a_flat_one_is_not() {
         h.result(70),
         Some(&Ok(r#"{"skipped":["ETHUSD_250926"],"open":[]}"#.to_owned()))
     );
+    assert_eq!(
+        h.engine.store().positions_complete_except().join(","),
+        "ETHUSD_250926"
+    );
 
-    let flat = unlisted.replace("\"positionAmt\":\"5\"", "\"positionAmt\":\"0\"");
+    let flat = unlisted
+        .replace("\"positionAmt\":\"5\"", "\"positionAmt\":\"0\"")
+        .replace("\"notionalValue\":\"0.05\"", "\"notionalValue\":\"0\"");
     let mut h = coinm();
     read(&mut h, 71);
     answer(&mut h, COIN, &flat);

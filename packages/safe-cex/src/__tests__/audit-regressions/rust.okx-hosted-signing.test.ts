@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest';
 
 import { signHostedHttp } from '../../exchanges/rust/legacySigning';
 
-const aliases = ['okx', 'okxeu', 'okxdemo', 'okxeudemo'] as const;
+const aliases = ['okx', 'okxeu', 'okxdemo', 'okxeudemo', 'okxspot', 'okxdemospot'] as const;
 const stamp = 1_709_209_849_123;
 const timestamp = '2024-02-29T12:30:49.123Z';
 
@@ -19,7 +19,7 @@ it.each(aliases)('%s captures the exact OKX HTTP preimage and trusted passphrase
       params: { note: 'é/+%', ids: ['a b', 'c+d'] }, data: { sz: '0.0100', memo: 'é/+%' },
       headers: { 'X-Transport': 'keep', 'OK-ACCESS-KEY': 'stale', 'OK-ACCESS-PASSPHRASE': 'stale' } } };
   const before = structuredClone(input);
-  const options = { key: '', secret: '', testnet: name.endsWith('demo') } as ExchangeOptions;
+  const options = { key: '', secret: '', testnet: false } as ExchangeOptions;
   const out = await signHostedHttp(name, options, true, host, input);
   expect(hostedSigning.mock.calls).toEqual([
     [{ kind: 'credential' }],
@@ -29,7 +29,7 @@ it.each(aliases)('%s captures the exact OKX HTTP preimage and trusted passphrase
     params: input.config!.params, headers: {
       'Content-Type': 'application/json', 'X-Transport': 'keep', 'OK-ACCESS-KEY': 'owned-public',
       'OK-ACCESS-SIGN': 'owned-base64-mac', 'OK-ACCESS-TIMESTAMP': timestamp, 'OK-ACCESS-PASSPHRASE': 'owned-passphrase',
-      ...(name.endsWith('demo') ? { 'x-simulated-trading': '1' } : {}),
+      ...(name.includes('demo') ? { 'x-simulated-trading': '1' } : {}),
     } });
   expect(input).toEqual(before);
 });

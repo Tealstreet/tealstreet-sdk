@@ -2,8 +2,9 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 import * as construction from '../../exchanges/rust/construction';
 import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
-import { DefaultStore } from '../../store/store.base';
+import { FrameStore } from '../../store/frameStore';
 import { MarginType, PositionMode } from '../../types';
+import { nativeFixture } from '../cutover/nativeFixture';
 import { adoptEngineCapabilities } from '../fixtures/engineCapabilities';
 
 vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
@@ -22,7 +23,7 @@ const build = (name: 'phemex' | 'bybit', enabled: boolean) => {
     ...policy,
     helpers: { resolveLeverageContext: enabled },
   });
-  const store = new DefaultStore();
+  const store = new FrameStore();
   const exchange = new RustEngineExchange(name, { key: '', secret: '' }, store);
   exchanges.push(exchange);
   adoptEngineCapabilities(exchange, { leverageQuery: 'settings' });
@@ -63,7 +64,12 @@ it('uses the declared capability for fresh leverage dispatch, independently of v
 
 it('keeps the default cached path when fresh-context support is undeclared, including on a Phemex name', async () => {
   const { exchange, store, command } = build('phemex', false);
-  store.update({ fetchedLeverage: { ADAUSDT: { buyLeverage: 99, sellLeverage: 99 } } });
+  store.apply(
+    nativeFixture(
+      { fetchedLeverage: { ADAUSDT: { buyLeverage: 99, sellLeverage: 99 } } },
+      store.markets.map((row) => row.symbol),
+    ),
+  );
   await expect(exchange.fetchLeverageForSymbol('ADAUSDT', true)).resolves.toMatchObject({
     buyLeverage: 99,
     sellLeverage: 99,
@@ -71,10 +77,22 @@ it('keeps the default cached path when fresh-context support is undeclared, incl
   expect(command).not.toHaveBeenCalled();
 });
 
-it('the shared construction declaration enables only the Phemex resolver until another venue declares a helper', () => {
+it('the shared construction declaration enables a helper only on the venues that declare it', () => {
   expect(construction.deriveBridgeConstruction('phemex', { key: '', secret: '' }).helpers).toEqual({
     resolveLeverageContext: true,
   });
-  for (const name of ['bybit', 'okx', 'binance'] as const)
+  for (const name of [
+    'bybit',
+    'bybitinverse',
+    'bybitspot',
+    'bybitdemo',
+    'bitget',
+    'bitgetusdc',
+    'bitgetinverse',
+  ] as const)
+    expect(construction.deriveBridgeConstruction(name, { key: '', secret: '' }).helpers).toEqual({
+      tickerInterest: true,
+    });
+  for (const name of ['hyrotrader', 'okx', 'binance'] as const)
     expect(construction.deriveBridgeConstruction(name, { key: '', secret: '' }).helpers).toBeUndefined();
 });

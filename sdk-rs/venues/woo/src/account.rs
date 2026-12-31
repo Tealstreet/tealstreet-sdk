@@ -11,7 +11,7 @@ use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
     Balance, MarginType, Order, OrderExtra, OrderSide, OrderStatus, OrderType, Position,
-    PositionMode, PositionSide, StopTriggerType, TimeInForce,
+    PositionMode, PositionSide, StopScope, StopTriggerType, TimeInForce,
 };
 use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::{
@@ -66,6 +66,8 @@ pub enum Request {
         revision: u64,
         rows: Vec<Position>,
         skipped: Skipped,
+        /// Store symbols of rows on no listed market; "" is any other one skipped.
+        missing: Vec<String>,
         bad: bool,
     },
     Orders {
@@ -82,6 +84,10 @@ pub enum Request {
         command: Option<CommandId>,
         revision: u64,
     },
+}
+/// Tells an omitted field from a present one, null included.
+fn present_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<f64>>, D::Error> {
+    optional_number(d).map(Some)
 }
 /// Rows a snapshot could not map; known ids keep their stored copy, and a row
 /// without an id keeps every stored row of the list.
@@ -183,6 +189,8 @@ struct OrdersJoin {
 pub struct Account {
     /// An algo STOP was skipped because no price existed to classify it.
     stop_awaiting_price: bool,
+    /// An auth refusal no closed reason covers was reported this session (TEAL-192).
+    pub(super) unclassified_auth_reported: bool,
     pub(super) connection: Connection,
     started: bool,
     ready: bool,
@@ -202,7 +210,7 @@ pub struct Account {
     terminal: HashMap<String, (OrderStatus, f64)>,
     fills: HashMap<String, f64>,
     cumulative: HashMap<String, f64>,
-    execution_cumulative: HashMap<String, f64>,
+    delivered: HashMap<String, Cursor>,
     orders_seeded: bool,
     equity: Option<f64>,
     metadata_at: HashMap<String, f64>,
@@ -249,7 +257,7 @@ struct PositionRow<'a> {
 }
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct OrderRow<'a> {
+pub(super) struct OrderRow<'a> {
     #[serde(borrow)]
     symbol: Str<'a>,
     #[serde(deserialize_with = "id")]
@@ -257,7 +265,7 @@ struct OrderRow<'a> {
     #[serde(deserialize_with = "id", rename = "orderId")]
     order_id_camel: String,
     #[serde(deserialize_with = "id", alias = "algoOrderId")]
-    algo_order_id: String,
+    pub(super) algo_order_id: String,
     #[serde(deserialize_with = "id", alias = "rootAlgoOrderId")]
     root_algo_order_id: String,
     #[serde(deserialize_with = "id")]
@@ -265,7 +273,7 @@ struct OrderRow<'a> {
     #[serde(borrow)]
     status: Str<'a>,
     #[serde(borrow, rename = "algoStatus")]
-    algo_status: Str<'a>,
+    pub(super) algo_status: Str<'a>,
     #[serde(borrow)]
     side: Str<'a>,
     #[serde(borrow, rename = "type")]
@@ -273,7 +281,11 @@ struct OrderRow<'a> {
     #[serde(borrow, alias = "orderType")]
     order_type: Str<'a>,
     #[serde(borrow, rename = "algoType")]
-    algo_type: Str<'a>,
+    pub(super) algo_type: Str<'a>,
+    #[serde(rename = "isTriggered")]
+    pub(super) is_triggered: Option<bool>,
+    #[serde(rename = "isActivated")]
+    is_activated: Option<bool>,
     #[serde(deserialize_with = "optional_number")]
     quantity: Option<f64>,
     #[serde(deserialize_with = "optional_number", alias = "orderQuantity")]
@@ -281,23 +293,24 @@ struct OrderRow<'a> {
     #[serde(deserialize_with = "optional_number")]
     executed: Option<f64>,
     #[serde(deserialize_with = "optional_number", rename = "totalExecutedQuantity")]
-    total_executed: Option<f64>,
+    pub(super) total_executed: Option<f64>,
     #[serde(deserialize_with = "optional_number")]
     price: Option<f64>,
     #[serde(deserialize_with = "optional_number", alias = "orderPrice")]
     order_price: Option<f64>,
     #[serde(deserialize_with = "optional_number", rename = "triggerPrice")]
-    trigger_price: Option<f64>,
+    pub(super) trigger_price: Option<f64>,
     #[serde(deserialize_with = "optional_number", rename = "extremePrice")]
     extreme_price: Option<f64>,
     #[serde(deserialize_with = "optional_number", rename = "callbackValue")]
     callback_value: Option<f64>,
     #[serde(borrow, rename = "triggerPriceType")]
-    trigger_price_type: Str<'a>,
+    pub(super) trigger_price_type: Str<'a>,
     #[serde(alias = "reduceOnly")]
     reduce_only: Option<bool>,
-    #[serde(deserialize_with = "optional_number", alias = "clientOrderId")]
-    client_order_id: Option<f64>,
+    /// `None` when the row omits the field; a plain order reports null or 0.
+    #[serde(deserialize_with = "present_number", alias = "clientOrderId")]
+    client_order_id: Option<Option<f64>>,
     #[serde(deserialize_with = "optional_number", rename = "executedPrice")]
     executed_price: Option<f64>,
     #[serde(deserialize_with = "optional_number", rename = "averageExecutedPrice")]
@@ -307,7 +320,13 @@ struct OrderRow<'a> {
     #[serde(deserialize_with = "id", alias = "tradeId")]
     trade_id: String,
     #[serde(borrow, rename = "childOrders")]
-    children: Option<Vec<OrderRow<'a>>>,
+    pub(super) children: Option<Vec<OrderRow<'a>>>,
+}
+impl OrderRow<'_> {
+    /// The leg a whole-position algo lists but doesn't have: an ID and no trigger price.
+    pub(super) fn inactive(&self) -> bool {
+        self.is_activated == Some(false) && self.trigger_price.is_none_or(|p| p <= 0.0)
+    }
 }
 #[derive(Deserialize, Default)]
 struct Page {
@@ -362,7 +381,7 @@ fn side(s: &str) -> Option<OrderSide> {
         _ => None,
     }
 }
-fn terminal(s: &str) -> Option<OrderStatus> {
+pub(super) fn terminal(s: &str) -> Option<OrderStatus> {
     match s {
         "FILLED" => Some(OrderStatus::Closed),
         "CANCELLED" | "CANCELED" | "REJECTED" | "EXPIRED" => Some(OrderStatus::Canceled),
@@ -514,6 +533,7 @@ impl Woo {
             self.account
                 .terminal
                 .insert(row.id.clone(), (row.status, cx.now));
+            self.trading.forget_link(&row.id);
         }
         self.account_stamp(&row.id);
         cx.store.upsert_order(row);
@@ -603,6 +623,7 @@ impl Woo {
             revision: self.account.revision,
             rows: vec![],
             skipped: Skipped::default(),
+            missing: vec![],
             bad: false,
         };
         match self.signed(
@@ -872,18 +893,17 @@ impl Woo {
         if quantity < 0.0 || filled < 0.0 {
             return None;
         }
+        // A root's own id is no parent: clients read any parent as "attached to another order" (TEAL-936).
         let parent_id = if algo {
-            Some(
-                parent
-                    .map(|p| p.root_algo_order_id.as_str())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        (!r.root_algo_order_id.is_empty()).then_some(r.root_algo_order_id.as_str())
-                    })
-                    .or_else(|| old.and_then(|o| o.parent_id.as_deref()))
-                    .unwrap_or(id)
-                    .into(),
-            )
+            parent
+                .map(|p| p.root_algo_order_id.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    (!r.root_algo_order_id.is_empty()).then_some(r.root_algo_order_id.as_str())
+                })
+                .or_else(|| old.and_then(|o| o.parent_id.as_deref()))
+                .filter(|root| *root != id)
+                .map(Into::into)
         } else {
             None
         };
@@ -905,11 +925,18 @@ impl Woo {
         }
         .or_else(|| old.map(|o| o.price))
         .unwrap_or(0.0);
-        let extra = source.map(|s| OrderExtra {
+        let mut extra = source.map(|s| OrderExtra {
             tp_trigger_type: (kind == OrderType::TakeProfit).then_some(s),
             sl_trigger_type: (kind != OrderType::TakeProfit).then_some(s),
             ..Default::default()
         });
+        // A positional TP/SL is the position's own, never an entry's leg, though it names its pair as parent.
+        // The scope is how clients tell the two apart (TEAL-939).
+        if algo && self.account_classification(id, r, parent) {
+            extra
+                .get_or_insert_with(|| old.and_then(|o| o.extra.clone()).unwrap_or_default())
+                .stop_scope = Some(StopScope::Standalone);
+        }
         Some(Order {
             id: id.into(),
             parent_id,
@@ -926,6 +953,7 @@ impl Woo {
             close: None,
             client_order_id: r
                 .client_order_id
+                .flatten()
                 .filter(|n| *n > 0.0)
                 .map(num::format)
                 .or_else(|| old.and_then(|o| o.client_order_id.clone())),
@@ -947,9 +975,16 @@ impl Woo {
         })
     }
     pub(crate) fn account_item(&mut self, cx: &mut Cx<'_, Pending>, req: &mut Request, item: &str) {
+        if matches!(req, Request::Positions { .. }) {
+            cx.store.invalidate_positions();
+        }
         match req {
             Request::Positions {
-                rows, skipped, bad, ..
+                rows,
+                skipped,
+                missing,
+                bad,
+                ..
             } => {
                 let Ok(r) = serde_json::from_str::<PositionRow<'_>>(item) else {
                     match serde_json::from_str::<RowIds<'_>>(item) {
@@ -960,6 +995,8 @@ impl Woo {
                                 return;
                             }
                             if cx.store.market(&symbol).is_none() {
+                                skipped.add(Some(&symbol));
+                                missing.push(symbol.clone());
                                 if self.catalogue_may_list(&ids.symbol) {
                                     *bad = true;
                                 }
@@ -971,8 +1008,12 @@ impl Woo {
                                 |h| position_id(&symbol, holding_side(h), cx.store.hedged()),
                             );
                             skipped.add(Some(&key));
+                            missing.push(String::new());
                         }
-                        _ => skipped.add(None),
+                        _ => {
+                            skipped.add(None);
+                            missing.push(String::new());
+                        }
                     }
                     return;
                 };
@@ -981,6 +1022,8 @@ impl Woo {
                     return;
                 }
                 if cx.store.market(&symbol).is_none() {
+                    skipped.add(Some(&symbol));
+                    missing.push(symbol.clone());
                     // Only exposure that may sit on a skipped catalogue row is ambiguous.
                     if self.catalogue_may_list(&r.symbol) {
                         *bad = true;
@@ -998,6 +1041,7 @@ impl Woo {
                 let hedged = cx.store.hedged();
                 if r.average_open_price <= 0.0 || r.leverage <= 0.0 {
                     skipped.add(Some(&position_id(&symbol, side, hedged)));
+                    missing.push(String::new());
                     return;
                 }
                 // The private response publishes its own mark. Public startup may
@@ -1112,7 +1156,7 @@ impl Woo {
                             leaf.algo_type.as_ref(),
                             "STOP" | "STOP_LOSS" | "TAKE_PROFIT" | "TRAILING_STOP"
                         );
-                    if !relevant {
+                    if !relevant || *algo && leaf.inactive() {
                         continue;
                     }
                     if *algo
@@ -1155,6 +1199,12 @@ impl Woo {
                         continue;
                     }
                     let order = self.account_map_order(cx, leaf, *algo, parent);
+                    if let Some(order) = &order
+                        && !*algo
+                        && leaf.client_order_id.is_some()
+                    {
+                        self.trading.identified(&order.id);
+                    }
                     if order.is_none()
                         && *algo
                         && leaf.algo_type == "STOP"
@@ -1258,6 +1308,7 @@ impl Woo {
                 revision,
                 mut rows,
                 skipped,
+                missing,
                 bad,
             } => {
                 self.account.positions_pending = false;
@@ -1369,6 +1420,9 @@ impl Woo {
                     }
                 }
                 cx.store.set_positions(rows);
+                // A retained optimistic fill is not a venue-confirmed population.
+                cx.store
+                    .reconcile_positions_except(current && retry_symbols.is_empty(), &missing);
                 self.account_balance_pnl(cx);
                 self.account_metadata(cx);
                 if !retry_symbols.is_empty() {
@@ -1515,10 +1569,12 @@ impl Woo {
                         }
                         if !self.account.orders_seeded {
                             for order in &combined {
-                                self.account
-                                    .execution_cumulative
-                                    .entry(order.id.clone())
-                                    .or_insert(order.filled);
+                                if let Ok(seed) = Cursor::seed(order.filled, None) {
+                                    self.account
+                                        .delivered
+                                        .entry(order.id.clone())
+                                        .or_insert(seed);
+                                }
                             }
                             self.account.orders_seeded = true;
                         }
@@ -1644,7 +1700,11 @@ impl Woo {
         let error = error.into();
         match req {
             Request::Info { .. } => self.account.info_pending = false,
-            Request::Positions { .. } => self.account.positions_pending = false,
+            Request::Positions { .. } => {
+                // A failed read cannot keep proving absence.
+                cx.store.invalidate_positions();
+                self.account.positions_pending = false;
+            }
             Request::Orders { generation, .. } => {
                 if self
                     .account
@@ -1764,8 +1824,18 @@ impl Woo {
         algo: bool,
         parent: Option<&OrderRow<'_>>,
     ) {
+        if algo && r.inactive() {
+            return;
+        }
         let status = leaf_status(r, algo, parent);
-        let Some(mut order) = self.account_map_order(cx, r, algo, parent) else {
+        let mapped = self.account_map_order(cx, r, algo, parent);
+        if let Some(order) = &mapped
+            && !algo
+            && r.client_order_id.is_some()
+        {
+            self.trading.identified(&order.id);
+        }
+        let Some(mut order) = mapped else {
             if let Some(status) = terminal(status) {
                 let regular_id = if r.order_id.is_empty() {
                     &r.order_id_camel
@@ -1774,14 +1844,22 @@ impl Woo {
                 };
                 let id = if algo { &r.algo_order_id } else { regular_id };
                 let id = if id.is_empty() { &r.id } else { id };
+                // A fill stands: a late cancel too sparse to read does not turn it into a cancel.
+                let filled = cx
+                    .store
+                    .order(id)
+                    .is_some_and(|o| o.status == OrderStatus::Closed);
                 if !id.is_empty() {
-                    self.account.terminal.insert(id.clone(), (status, cx.now));
-                    self.account_stamp(id);
+                    if !filled {
+                        self.account.terminal.insert(id.clone(), (status, cx.now));
+                        self.account_stamp(id);
+                    }
                     let children: Vec<_> = cx
                         .store
                         .orders()
                         .iter()
-                        .filter(|o| o.parent_id.as_deref() == Some(id.as_str()))
+                        .filter(|o| o.id == *id || o.parent_id.as_deref() == Some(id.as_str()))
+                        .filter(|o| o.status != OrderStatus::Closed)
                         .map(|o| o.id.clone())
                         .collect();
                     for child in children {
@@ -1811,12 +1889,12 @@ impl Woo {
         let cumulative = r.total_executed.or(r.executed);
         let observed = ObservedProgress::new(baseline, cumulative).ok();
         // REST progress describes order state, not executions already delivered to the caller.
-        let execution_baseline = self
+        let delivered = self
             .account
-            .execution_cumulative
+            .delivered
             .get(&order.id)
             .copied()
-            .unwrap_or(0.0);
+            .unwrap_or_default();
         let key = if r.trade_id.is_empty() {
             None
         } else {
@@ -1825,14 +1903,15 @@ impl Woo {
         let fresh = key
             .as_ref()
             .is_none_or(|k| !self.account.fills.contains_key(k));
-        let price = r
-            .executed_price
-            .or(r.average_executed_price)
-            .unwrap_or(order.price);
+        let price = r.executed_price.unwrap_or(0.0);
         let prepared =
             if fresh && matches!(status, "FILLED" | "PARTIAL_FILLED" | "PARTIALLY_FILLED") {
                 observed.and_then(|observed| {
-                    let delivered = Cursor::seed(execution_baseline, None).ok()?;
+                    // One that is sent and invalid waits for a correction; one left out is not known.
+                    let sent = r.executed_price.or(r.average_executed_price);
+                    if sent.is_some_and(|price| price <= 0.0) {
+                        return None;
+                    }
                     observed
                         .prepare(delivered, key.as_ref().and(r.executed_quantity), price)
                         .ok()
@@ -1862,21 +1941,28 @@ impl Woo {
             if let Some(key) = key {
                 self.account.fills.insert(key, cx.now);
             }
-            let delivery = prepared.delivery();
+            let delivery =
+                delivered.with_average(prepared.delivery(), cumulative, r.average_executed_price);
             self.account
-                .execution_cumulative
-                .insert(order.id.clone(), delivery.next().quantity());
+                .delivered
+                .insert(order.id.clone(), delivery.next());
+            let limit = order.limit_price().filter(|_| price == 0.0);
             let fill = Fill {
-                id: None,
+                // Without `executedQuantity` the delivery is a cumulative delta that can span
+                // several executions, so it has no single execution identity.
+                id: (!r.trade_id.is_empty() && r.executed_quantity.is_some())
+                    .then(|| r.trade_id.clone()),
                 order_id: order.id,
                 symbol: order.symbol,
                 side: order.side,
                 price: delivery.price(),
                 amount: delivery.amount(),
             };
+            let fill = cx.within_limit(fill, limit);
             // REST may already include an execution whose stream report arrived late.
             let position_amount = prepared.position_amount();
-            if position_amount > 0.0 {
+            // Without a price it cannot move an entry: the venue's own position does.
+            if position_amount > 0.0 && fill.price > 0.0 {
                 self.account_optimistic_fill(cx, &fill, position_amount);
             } else {
                 self.account.refresh_attempt = 0;
@@ -1982,9 +2068,7 @@ impl Woo {
             self.account
                 .cumulative
                 .retain(|id, _| retained.contains(id));
-            self.account
-                .execution_cumulative
-                .retain(|id, _| retained.contains(id));
+            self.account.delivered.retain(|id, _| retained.contains(id));
             self.account.algos.retain(|id, _| retained.contains(id));
             self.account.versions.retain(|key, _| {
                 key.starts_with('$') || cx.store.market(key).is_some() || retained.contains(key)

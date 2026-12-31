@@ -38,6 +38,9 @@ const TAGS: &[&str] = &[
     "target",
     "startup_unloaded",
     "startup_refused",
+    "route",
+    "endpoint_class",
+    "cause",
     "user_id",
 ];
 const EXTRAS: &[&str] = &["user_tag", "suppressed_since_last_event"];
@@ -147,163 +150,11 @@ impl Throttle {
     }
 }
 
-/// Key names whose value is a credential, whatever follows them.
-const SENSITIVE_KEYS: &[&str] = &[
-    "authorization",
-    "cookie",
-    "secret",
-    "passphrase",
-    "password",
-    "privatekey",
-    "private_key",
-    "apikey",
-    "api_key",
-    "api-key",
-    "apisecret",
-    "proxykey",
-    "proxytoken",
-    "token",
-    "mnemonic",
-    "seed",
-    "signature",
-];
 const MAX_TEXT: usize = 512;
 
-fn sensitive_key(word: &str) -> bool {
-    let word = word.to_ascii_lowercase();
-    SENSITIVE_KEYS.iter().any(|key| word.contains(key))
-}
-
-fn key_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+')
-}
-
-/// 32+ characters of unbroken base64/hex is a key or a JWT segment, not prose.
-/// A run with `/` is redacted whole only when it mixes cases and digits, so a
-/// file path stays readable.
-fn redact_run(run: &str, out: &mut String) {
-    let mixed = run.chars().any(|c| c.is_ascii_lowercase())
-        && run.chars().any(|c| c.is_ascii_uppercase())
-        && run.chars().any(|c| c.is_ascii_digit());
-    if run.contains('/') && run.len() >= 32 && mixed {
-        out.push_str("[redacted]");
-        return;
-    }
-    for (i, segment) in run.split('/').enumerate() {
-        if i > 0 {
-            out.push('/');
-        }
-        let body = segment.trim_end_matches('=');
-        if body.len() >= 32 && body.chars().all(key_char) {
-            out.push_str("[redacted]");
-        } else {
-            out.push_str(segment);
-        }
-    }
-}
-
-/// Everything after a URL's path (query and fragment) is dropped: a signed
-/// venue request carries its key and signature there.
-fn strip_query(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = ["https://", "http://", "wss://", "ws://"]
-        .iter()
-        .filter_map(|scheme| rest.find(scheme))
-        .min()
-    {
-        out.push_str(&rest[..at]);
-        let url = &rest[at..];
-        let end = url
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | ']' | ','))
-            .unwrap_or(url.len());
-        let (url, after) = url.split_at(end);
-        match url.find(['?', '#']) {
-            Some(query) => {
-                out.push_str(&url[..query]);
-                out.push_str("?[redacted]");
-            }
-            None => out.push_str(url),
-        }
-        rest = after;
-    }
-    out.push_str(rest);
-    out
-}
-
-fn word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
-}
-
-/// A value runs to whitespace or a delimiter.
-fn value_len(text: &str) -> usize {
-    text.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '&' | ',' | ';' | '}'))
-        .unwrap_or(text.len())
-}
-
-fn blank_len(text: &str) -> usize {
-    text.find(|c: char| !matches!(c, ' ' | '\t'))
-        .unwrap_or(text.len())
-}
-
-/// A credential named by its key (`api_key = …`, `"secret": "…"`,
-/// `Authorization:\tBearer …`) loses its value. Quotes, spaces and tabs may
-/// surround the `=` or `:`; an auth scheme word needs no separator.
-fn redact_named(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(word_char) {
-        let end = rest[start..]
-            .find(|c: char| !word_char(c))
-            .map_or(rest.len(), |len| start + len);
-        out.push_str(&rest[..end]);
-        let named = sensitive_key(&rest[start..end]);
-        rest = &rest[end..];
-        if !named {
-            continue;
-        }
-        let gap = rest
-            .find(|c: char| !matches!(c, '=' | ':' | '"' | '\'' | ' ' | '\t'))
-            .unwrap_or(rest.len());
-        let after = &rest[gap..];
-        let scheme_len = value_len(after);
-        let scheme =
-            ["bearer", "basic"].contains(&after[..scheme_len].to_ascii_lowercase().as_str());
-        if !scheme && !rest[..gap].contains(['=', ':']) {
-            continue;
-        }
-        out.push_str(&rest[..gap]);
-        rest = after;
-        if scheme {
-            let spaced = scheme_len + blank_len(&rest[scheme_len..]);
-            out.push_str(&rest[..spaced]);
-            rest = &rest[spaced..];
-        }
-        let value = value_len(rest);
-        if value > 0 {
-            out.push_str("[redacted]");
-            rest = &rest[value..];
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Scrubs diagnostic text; the captured authentication subject is separate.
+/// Shared native diagnostic policy, with the existing telemetry text bound.
 pub fn scrub(text: &str) -> String {
-    let text = redact_named(&strip_query(text));
-    let mut out = String::with_capacity(text.len());
-    let mut run = String::new();
-    for c in text.chars() {
-        if key_char(c) || c == '/' || c == '=' {
-            run.push(c);
-            continue;
-        }
-        redact_run(&run, &mut out);
-        run.clear();
-        out.push(c);
-    }
-    redact_run(&run, &mut out);
+    let mut out = safe_cex_engine::diagnostic::scrub(text);
     if out.len() > MAX_TEXT {
         let mut cut = MAX_TEXT;
         while !out.is_char_boundary(cut) {
@@ -435,15 +286,22 @@ impl sentry::Integration for PanicCapture {
     }
 
     fn setup(&self, _: &mut sentry::ClientOptions) {
-        static HOOK: std::sync::Once = std::sync::Once::new();
-        HOOK.call_once(|| {
-            let next = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                sentry::Hub::with_active(|hub| hub.capture_event(panic_event(info)));
-                next(info);
-            }));
-        });
+        install_panic_hook();
     }
+}
+
+fn install_panic_hook() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            sentry::Hub::with_active(|hub| hub.capture_event(panic_event(info)));
+            let location = info
+                .location()
+                .map(|at| format!("{}:{}", at.file(), at.line()))
+                .unwrap_or_default();
+            eprintln!("panic at {location}");
+        }));
+    });
 }
 
 fn panic_event(info: &std::panic::PanicHookInfo<'_>) -> Event<'static> {
@@ -461,9 +319,16 @@ fn panic_event(info: &std::panic::PanicHookInfo<'_>) -> Event<'static> {
 }
 
 /// The throttle key: an explicit fingerprint, else the exception (a panic) or message.
+/// A transport failure keeps its target in the key, so each venue host and route
+/// still sends its own sample per window now that they share one issue.
 fn throttle_key(event: &Event<'static>) -> String {
-    let explicit: Vec<&str> = event.fingerprint.iter().map(|part| part.as_ref()).collect();
+    let mut explicit: Vec<&str> = event.fingerprint.iter().map(|part| part.as_ref()).collect();
     if explicit != ["{{ default }}"] {
+        if event.tags.contains_key("cause")
+            && let Some(target) = event.tags.get("target")
+        {
+            explicit.push(target);
+        }
         return explicit.join("|");
     }
     let detail = match event.exception.values.first() {
@@ -516,6 +381,7 @@ pub fn client_options(dsn: &str, identity: Identity) -> Option<sentry::ClientOpt
 /// every capture is a no-op. Keep the guard for the process's life: dropping it
 /// at shutdown is the only flush, bounded to two seconds.
 pub fn init_from_env() -> Option<sentry::ClientInitGuard> {
+    install_panic_hook();
     let dsn = std::env::var("EXCHANGE_SERVER_SENTRY_DSN")
         .ok()
         .filter(|dsn| !dsn.trim().is_empty())?;
@@ -549,6 +415,10 @@ pub struct Report<'a> {
     /// not loaded, never which read failed.
     pub startup_unloaded: Option<&'static str>,
     pub startup_refused: Option<bool>,
+    /// A transport failure's closed route mode, request class and cause class.
+    pub route: Option<&'static str>,
+    pub endpoint_class: Option<&'static str>,
+    pub cause: Option<&'static str>,
     pub running_jobs: Option<usize>,
     pub paused_jobs: Option<usize>,
     pub pending_work: Option<usize>,
@@ -564,6 +434,9 @@ impl Report<'_> {
             ("error_kind", self.error_kind),
             ("venue_code", self.venue_code),
             ("startup_unloaded", self.startup_unloaded),
+            ("route", self.route),
+            ("endpoint_class", self.endpoint_class),
+            ("cause", self.cause),
             (
                 "startup_refused",
                 self.startup_refused
@@ -587,15 +460,32 @@ impl Report<'_> {
                 extra.insert(key.into(), count.into());
             }
         }
-        // One issue per condition and target, not per venue message.
-        let fingerprint: Vec<String> = [Some(self.kind), self.target, self.error_kind]
+        // A transport failure groups by condition, route mode (a request) or
+        // host (a socket open) and closed cause: venue and request class are
+        // tags, so one tunnel outage is one issue whose venue split is visible.
+        // Other conditions group by condition, target and error kind.
+        let parts = match self.cause {
+            Some(cause) => [Some(self.kind), self.route.or(self.target), Some(cause)],
+            None => [Some(self.kind), self.target, self.error_kind],
+        };
+        let fingerprint: Vec<String> = parts
             .into_iter()
             .flatten()
             .map(|part| scrub(part).chars().take(120).collect())
             .collect();
+        // Transport churn the engine retries is a warning; our own proxy refusing
+        // our authorization is a defect.
+        let level = match self.cause {
+            Some(cause) if cause != "proxy_auth" => Level::Warning,
+            _ => Level::Error,
+        };
+        let message = match (self.cause, self.route.or(self.target)) {
+            (Some(cause), Some(via)) => format!("{}: {cause} ({via})", self.summary),
+            _ => self.summary.to_owned(),
+        };
         Event {
-            level: Level::Error,
-            message: Some(self.summary.to_owned()),
+            level,
+            message: Some(message),
             fingerprint: fingerprint
                 .into_iter()
                 .map(Into::into)
@@ -663,6 +553,9 @@ fn from_native<'a>(report: &safe_cex_native::report::ErrorReport<'a>) -> Report<
         venue_code: report.venue_code,
         startup_unloaded: report.startup_unloaded,
         startup_refused: report.startup_refused,
+        route: report.route,
+        endpoint_class: report.endpoint_class,
+        cause: report.cause,
         running_jobs: None,
         paused_jobs: None,
         pending_work: None,
@@ -1030,6 +923,9 @@ mod tests {
                     venue_code: None,
                     startup_unloaded: None,
                     startup_refused: None,
+                    route: None,
+                    endpoint_class: None,
+                    cause: None,
                 }));
             });
             assert_eq!(
@@ -1357,6 +1253,11 @@ mod tests {
                 "target",
                 "startup_unloaded",
                 "startup_refused",
+                // Transport grouping: closed values from report.rs/transport.rs
+                // classifiers (route mode, request class, cause), never text.
+                "route",
+                "endpoint_class",
+                "cause",
                 "user_id",
             ]
         );
@@ -1383,6 +1284,9 @@ mod tests {
                 venue: None,
                 startup_unloaded: Some("balance"),
                 startup_refused: Some(true),
+                route: None,
+                endpoint_class: None,
+                cause: None,
             })
             .event();
             for (key, value) in [
@@ -1517,6 +1421,30 @@ mod tests {
         assert_eq!(FLUSHES.load(Ordering::SeqCst), 0);
     }
 
+    fn transport_report(
+        kind: safe_cex_native::report::ErrorKind,
+        venue: Option<&'static str>,
+        target: &'static str,
+        route: Option<&'static str>,
+        cause: &'static str,
+    ) -> Event<'static> {
+        from_native(&safe_cex_native::report::ErrorReport {
+            kind,
+            user: None,
+            label: None,
+            target: Some(target),
+            error_kind: None,
+            venue_code: None,
+            venue,
+            startup_unloaded: None,
+            startup_refused: None,
+            route,
+            endpoint_class: route.map(|_| "orderRead"),
+            cause: Some(cause),
+        })
+        .event()
+    }
+
     #[test]
     fn transport_reports_carry_their_venue_and_route_but_no_url() {
         use safe_cex_native::report::{ErrorKind, ErrorReport};
@@ -1525,20 +1453,13 @@ mod tests {
                 (Some("bybitdemo"), "api-demo.bybit.com direct"),
                 (None, "ws.okx.com"),
             ] {
-                sentry::capture_event(
-                    from_native(&ErrorReport {
-                        kind: ErrorKind::RequestFailed,
-                        user: None,
-                        label: None,
-                        target: Some(target),
-                        error_kind: None,
-                        venue_code: None,
-                        venue,
-                        startup_unloaded: None,
-                        startup_refused: None,
-                    })
-                    .event(),
-                );
+                sentry::capture_event(transport_report(
+                    ErrorKind::RequestFailed,
+                    venue,
+                    target,
+                    Some("direct"),
+                    "timeout",
+                ));
             }
         });
         let tags = |event: &Event<'static>| {
@@ -1551,7 +1472,10 @@ mod tests {
         assert_eq!(
             tags(&events[0]),
             [
+                ("cause".to_owned(), "timeout".to_owned()),
+                ("endpoint_class".to_owned(), "orderRead".to_owned()),
                 ("kind".to_owned(), "transport.request_failed".to_owned()),
+                ("route".to_owned(), "direct".to_owned()),
                 ("service".to_owned(), "exchange-server".to_owned()),
                 ("target".to_owned(), "api-demo.bybit.com direct".to_owned()),
                 ("venue".to_owned(), "bybitdemo".to_owned()),
@@ -1569,8 +1493,84 @@ mod tests {
             venue: None,
             startup_unloaded: None,
             startup_refused: None,
+            route: None,
+            endpoint_class: None,
+            cause: None,
         });
         assert_eq!(start.venue, Some("kraken"));
         assert_eq!(start.user_tag.as_deref(), Some("a1b2c3"));
+    }
+
+    /// EXCHANGE-SERVER-A7/AA/AD/AC/B2/AX/AP were one tunnel condition split by
+    /// venue host. The fingerprint now holds no host, URL or error text for a
+    /// request; each target still sends its own throttled sample.
+    #[test]
+    fn transport_failures_group_by_route_and_cause_not_by_venue_host() {
+        use safe_cex_native::report::ErrorKind;
+        let events = captured(Identity::default(), || {
+            for (venue, target) in [
+                (Some("bybit"), "api.bybit.com via HTTP tunnel"),
+                (Some("bitget"), "api.bitget.com via HTTP tunnel"),
+                (Some("bitget"), "api.bitget.com via HTTP tunnel"),
+            ] {
+                sentry::capture_event(transport_report(
+                    ErrorKind::RequestFailed,
+                    venue,
+                    target,
+                    Some("tunnel"),
+                    "tunnel_closed",
+                ));
+            }
+            sentry::capture_event(transport_report(
+                ErrorKind::RequestFailed,
+                Some("okx"),
+                "www.okx.com via proxies.tyo.tealstreet.io",
+                Some("proxy"),
+                "proxy_auth",
+            ));
+            sentry::capture_event(transport_report(
+                ErrorKind::SocketOpenFailed,
+                None,
+                "wss.woox.io",
+                None,
+                "http_5xx",
+            ));
+        });
+        // The repeated bitget target is throttled; bybit's is not.
+        assert_eq!(events.len(), 4);
+        let fingerprint = |event: &Event<'static>| {
+            event
+                .fingerprint
+                .iter()
+                .map(|part| part.to_string())
+                .collect::<Vec<_>>()
+        };
+        for event in &events[..2] {
+            assert_eq!(
+                fingerprint(event),
+                ["transport.request_failed", "tunnel", "tunnel_closed"]
+            );
+            assert_eq!(event.level, Level::Warning);
+        }
+        assert_eq!(
+            events[0].message.as_deref(),
+            Some("venue request failed in transport: tunnel_closed (tunnel)")
+        );
+        assert_eq!(events[0].tags["venue"], "bybit");
+        assert_eq!(events[1].tags["venue"], "bitget");
+        assert_eq!(
+            fingerprint(&events[2]),
+            ["transport.request_failed", "proxy", "proxy_auth"]
+        );
+        assert_eq!(events[2].level, Level::Error);
+        assert_eq!(
+            fingerprint(&events[3]),
+            ["transport.socket_open_failed", "wss.woox.io", "http_5xx"]
+        );
+        assert_eq!(events[3].level, Level::Warning);
+        assert_eq!(
+            events[3].message.as_deref(),
+            Some("venue, relay or tunnel socket did not open: http_5xx (wss.woox.io)")
+        );
     }
 }

@@ -123,6 +123,7 @@ impl BybitLinear {
                 command,
                 stage: Stage::Idle,
                 protection: None,
+                priced: Vec::new(),
                 hyro: Some(HyroCall {
                     key: key.clone(),
                     proven,
@@ -504,7 +505,7 @@ impl BybitLinear {
         );
         let Ok((plan, execution, founder)) = admitted else {
             let error =
-                internal("Bybit trading plan admission was refused").outcome(Outcome::NotSent);
+                internal("Bybit couldn’t prepare this order change").outcome(Outcome::NotSent);
             let _ = cx.fail_preflight(&entry.preflight, error);
             return;
         };
@@ -526,6 +527,8 @@ impl BybitLinear {
             unlisted_read: None,
             unlisted_landed: None,
             unlisted_scopes: Vec::new(),
+            clears: Vec::new(),
+            close: None,
             ids: Vec::new(),
             error: None,
         }));

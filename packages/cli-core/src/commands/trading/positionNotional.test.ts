@@ -1,6 +1,7 @@
+import { FrameStore } from '../../../../safe-cex/src/store/frameStore';
+import { nativeFixture } from '../../../../safe-cex/src/__tests__/cutover/nativeFixture';
 import { describe, expect, it, vi } from 'vitest';
 
-import { DefaultStore } from '@tealstreet/safe-cex/src/store/store.base';
 import { PositionSide, type Position } from '@tealstreet/safe-cex/src/types';
 
 import type { CLIPlatformAdapter, ExchangeLike } from '../../types';
@@ -14,6 +15,7 @@ import {
   formatMultiAccountPositionsTable,
   formatPositionsTable,
 } from './MonitorCommand';
+import { formatMultiAccountSpotTable } from './SpotCommand';
 
 function fixture(notional: number | null) {
   const position: Position = JSON.parse(
@@ -29,11 +31,16 @@ function fixture(notional: number | null) {
       liquidationPrice: null,
     }),
   );
-  const store = new DefaultStore();
-  store.update({
-    positions: [position],
-    balance: { ...store.balance, total: 1000, free: 1000, used: 0 },
-  });
+  const store = new FrameStore();
+  store.apply(
+    nativeFixture(
+      {
+        positions: [position],
+        balance: { ...store.balance, total: 1000, free: 1000, used: 0 },
+      },
+      store.markets.map((row) => row.symbol),
+    ),
+  );
   const exchange: ExchangeLike = {
     name: 'kraken',
     store,
@@ -62,7 +69,42 @@ function fixture(notional: number | null) {
   return { store, exchange, adapter, print };
 }
 
+const demoFixture = () => ({ ...fixture(250).exchange, name: 'paper' });
+
 const plain = (value: string) => value.replace(/\x1b\[[0-9;]*m/g, '');
+
+describe('totals across accounts with the demo account on', () => {
+  const real = { accountName: 'Main', exchange: fixture(250).exchange };
+  const demo = { accountName: 'Practice', exchange: demoFixture() };
+
+  it('keeps the demo row but leaves it out of the margin total', () => {
+    const total = (output: string) => plain(output).split('\n').find((line) => line.includes('TOTAL'));
+    const both = formatMultiAccountMarginTable([real, demo]);
+    expect(plain(both)).toContain('Practice');
+    expect(plain(both)).toContain('Demo account not included in the total');
+    expect(total(both)).toBe(total(formatMultiAccountMarginTable([real])));
+    expect(plain(formatMultiAccountMarginTable([demo]))).not.toContain('not included');
+  });
+
+  it('leaves it out of the positions total', () => {
+    const footer = (output: string) => /Total uPnL \((.*)\): (\S+)/.exec(plain(output))?.slice(1);
+    const [, alone] = footer(formatMultiAccountPositionsTable([real])) ?? [];
+    expect(footer(formatMultiAccountPositionsTable([real, demo]))).toEqual(['demo not included', alone]);
+  });
+
+  it('leaves it out of the spot total', () => {
+    const holding = (name: string, notional: number) =>
+      ({ name, store: { balance: { coins: { BTC: { base: 'BTC', amount: 1, notional } } } } }) as unknown as ExchangeLike;
+    const output = plain(
+      formatMultiAccountSpotTable([
+        { accountName: 'Main', exchange: holding('bybit', 111) },
+        { accountName: 'Practice', exchange: holding('paper', 222) },
+      ]),
+    );
+    expect(output.split('\n').find((line) => line.includes('TOTAL'))).toContain('111');
+    expect(output).toContain('Demo account not included in the total');
+  });
+});
 
 describe('position notional across JSON consumers', () => {
   describe.each([
@@ -87,9 +129,14 @@ describe('position notional across JSON consumers', () => {
   ])('$name', ({ name, render }) => {
     it.each([null, NaN, Infinity, -Infinity])('shows %s as unknown rather than a partial total or zero', (notional) => {
       const { store, exchange } = fixture(notional);
-      store.update({
-        positions: [...store.positions, { ...store.positions[0], id: 'known', symbol: 'ETHUSDT', notional: 250 }],
-      });
+      store.apply(
+        nativeFixture(
+          {
+            positions: [...store.positions, { ...store.positions[0], id: 'known', symbol: 'ETHUSDT', notional: 250 }],
+          },
+          store.markets.map((row) => row.symbol),
+        ),
+      );
       const output = plain(render(exchange));
       expect(output).toContain('—');
       expect(output).not.toMatch(/NaN|Infinity/);
@@ -144,9 +191,14 @@ describe('position notional across JSON consumers', () => {
     'refuses the %s sizing token when a required position notional is unknown',
     (token) => {
       const { store, exchange } = fixture(NaN);
-      store.update({
-        positions: [...store.positions, { ...store.positions[0], id: 'short', side: PositionSide.Short }],
-      });
+      store.apply(
+        nativeFixture(
+          {
+            positions: [...store.positions, { ...store.positions[0], id: 'short', side: PositionSide.Short }],
+          },
+          store.markets.map((row) => row.symbol),
+        ),
+      );
       expect(() =>
         preprocessSegment(`buy ${token}`, {
           exchange,
@@ -168,7 +220,12 @@ describe('position notional across JSON consumers', () => {
     ]) {
       expect(preprocessSegment(`buy ${token}`, ctx)).toBe(`buy ${value}`);
     }
-    store.update({ positions: [] });
+    store.apply(
+      nativeFixture(
+        { positions: [] },
+        store.markets.map((row) => row.symbol),
+      ),
+    );
     expect(preprocessSegment('buy $totallongusd', ctx)).toBe('buy 0');
   });
 });

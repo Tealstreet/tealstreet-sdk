@@ -162,6 +162,8 @@ impl Instrument<'_> {
             is_spot: None,
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: true,
             taker_fee: None,
             maker_fee: None,
         })
@@ -192,18 +194,10 @@ pub struct TickerRow<'a> {
     pub volume: Option<Number>,
     #[serde(default)]
     pub turnover: Option<Number>,
-    #[serde(default, rename = "volumeOf24h")]
-    pub volume_of_24h: Option<Number>,
-    #[serde(default, rename = "volume24h")]
-    pub volume_24h: Option<Number>,
-    #[serde(default, rename = "turnoverOf24h")]
-    pub turnover_of_24h: Option<Number>,
-    #[serde(default, rename = "turnover24h")]
-    pub turnover_24h: Option<Number>,
-    #[serde(default)]
-    pub size: Number,
 }
 impl TickerRow<'_> {
+    /// An `allTickers` row. It has no 24h volume or turnover (`size` is the last trade alone), so
+    /// both stay 0 until the snapshot channel, which opens after this read, sends them.
     pub fn ticker(&self, symbol: String) -> Ticker {
         Ticker {
             id: self.symbol.into(),
@@ -213,16 +207,6 @@ impl TickerRow<'_> {
             last: self.price.0,
             mark: self.mark_price.unwrap_or(self.price).0,
             index: self.index_price.unwrap_or(self.price).0,
-            volume: self
-                .volume_of_24h
-                .or(self.volume_24h)
-                .unwrap_or(self.size)
-                .0,
-            quote_volume: self
-                .turnover_of_24h
-                .or(self.turnover_24h)
-                .unwrap_or_default()
-                .0,
             ..Default::default()
         }
     }
@@ -283,6 +267,9 @@ pub(crate) const FUTURES_RATE_CODES: &[&str] = &["200002", "429000"];
 #[cfg(feature = "spot")]
 pub(crate) const SPOT_RATE_CODES: &[&str] = &["429000"];
 
+pub(crate) const UNCONFIRMED_WRITE: &str =
+    "KuCoin didn’t confirm this change. Check your open orders before trying again.";
+
 /// Legacy ordinary writes must weaken ambiguous evidence before job settlement.
 /// Reads keep the native refusal classification used by startup and recovery.
 pub(crate) fn dispatched_write_failure(
@@ -324,9 +311,22 @@ pub(crate) fn dispatched_write_failure(
         error.outcome = Some(Outcome::Unknown);
     }
     if error.outcome == Some(Outcome::Unknown) {
-        error.message = "KuCoin write outcome is unknown. Check Open Orders".into();
+        error.message = UNCONFIRMED_WRITE.into();
     }
     error
+}
+
+/// A KuCoin common error refusing the key itself, from the codes [`write_failure`] classifies:
+/// the key does not exist (400003), its passphrase is wrong (400004) or it lacks the permission
+/// (400007). 400001 (a header missing) and 400005 (signature) can be our own request, 400002
+/// resyncs the clock first, and 400006 takes the IP whitelist's own path.
+pub(crate) fn key_refusal_kind(code: &str) -> Option<safe_cex_engine::ErrorKind> {
+    use safe_cex_engine::ErrorKind;
+    match code {
+        "400003" | "400004" => Some(ErrorKind::AuthInvalid),
+        "400007" => Some(ErrorKind::AuthPermission),
+        _ => None,
+    }
 }
 
 /// A failed private write answer. 408/5xx, transport loss (status 0) and

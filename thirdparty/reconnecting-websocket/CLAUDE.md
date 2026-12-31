@@ -18,6 +18,11 @@ Vendored auto-reconnecting WebSocket wrapper. Used as the WS transport for sever
 - **Explicit `WebSocket` transport**: when callers provide it with headers,
   treat it as the header-capable connection path even if the global runtime
   marker is absent or unreliable (as in renderer-like hosts).
+- **Send queue**: frames sent while not OPEN are held for the next open and
+  flushed before `onopen` runs. The default cap is 1000; `send()` returns false
+  for a frame it drops. A caller whose open re-sends its own state (the
+  exchange-server worker) passes `maxEnqueuedMessages: 0`, so no stale frame,
+  order commands included, crosses onto a new connection.
 - **`reconnectsAtOnce`**: a close the predicate answers true for resets the
   retry count before reconnecting, so that one reconnect has no backoff wait;
   later failures back off as usual. The exchange-server worker uses it for a

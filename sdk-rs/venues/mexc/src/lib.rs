@@ -8,6 +8,7 @@ mod identity;
 mod private_read;
 mod sign;
 mod trading;
+mod unknown_outcome;
 mod wire;
 use safe_cex_engine::Level;
 use safe_cex_engine::backoff::Backoff;
@@ -68,7 +69,6 @@ pub enum Pending {
     },
     BookQuery {
         context: Context,
-        size: f64,
         limit: usize,
     },
     Candles {
@@ -78,6 +78,23 @@ pub enum Pending {
 }
 
 impl Pending {
+    fn http_class(&self) -> &'static str {
+        match self {
+            Self::Private { pending, .. } => pending.http_class(),
+            Self::Clock(_) => "clock",
+            Self::History(_) => "history",
+            Self::Identity(_) => "identity",
+            Self::Trade(_) => "trade",
+            Self::Protective(_) => "protective",
+            Self::Account(request) => request.http_class(),
+            Self::Markets { .. } => "markets",
+            Self::Tickers { .. } => "tickers",
+            Self::Depth { .. } => "depth",
+            Self::BookQuery { .. } => "orderBook",
+            Self::Candles { .. } => "candles",
+        }
+    }
+
     fn public_context(&self) -> Option<&Context> {
         match self {
             Self::Markets { context, .. }
@@ -519,11 +536,11 @@ impl MexcFutures {
         // deltas apply to the snapshot, and it is per symbol, not a shared retry herd.
         state.retry = Some(cx.set_timer(Backoff::new(250.0, 7, 30_000.0).delay(state.failures)));
     }
-    fn apply_depth(book: &mut Book, depth: &Depth, size: f64) {
+    fn apply_depth(book: &mut Book, depth: &Depth) {
         for (side, rows) in [(BookSide::Bids, &depth.bids), (BookSide::Asks, &depth.asks)] {
             for Level(price, amount, _) in rows {
                 if *price > 0.0 && *amount >= 0.0 {
-                    book.apply(side, *price, *amount * size);
+                    book.apply(side, *price, *amount);
                 }
             }
         }
@@ -538,11 +555,6 @@ impl MexcFutures {
             self.resync(cx, symbol);
             return;
         }
-        let size = cx
-            .store
-            .market(symbol)
-            .and_then(|m| m.contract_size)
-            .unwrap_or(1.0);
         let Some(state) = self.books.get_mut(symbol) else {
             return;
         };
@@ -563,7 +575,7 @@ impl MexcFutures {
             self.resync(cx, symbol);
             return;
         }
-        Self::apply_depth(&mut state.book, &depth, size);
+        Self::apply_depth(&mut state.book, &depth);
         state.version = Some(depth.version);
         state.failures = 0;
         cx.book_changed(symbol);
@@ -657,6 +669,8 @@ impl MexcFutures {
             is_expiring: None,
             is_spot: None,
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: true,
         }))
     }
     fn candle(raw: Kline<'_>) -> Candle {
@@ -737,9 +751,16 @@ impl MexcFutures {
                 self.protective_failed(cx, *request, VenueError::new(error))
             }
             Pending::Trade(request) => {
-                let error = VenueError::new(error).kind(ErrorKind::Network);
+                let band = if let trading::Call::BandRead { symbol, .. } = &request.call {
+                    Some(trading::band_unreadable(symbol))
+                } else {
+                    None
+                };
+                let error =
+                    VenueError::new(band.as_deref().unwrap_or(error)).kind(ErrorKind::Network);
                 // The amend read precedes the replacement, which was never sent.
-                let before_write = matches!(request.call, trading::Call::AmendRead { .. })
+                let before_write = band.is_some()
+                    || matches!(request.call, trading::Call::AmendRead { .. })
                     || if let trading::Call::ProtectiveRead { after_cancel, .. } = &request.call {
                         !*after_cancel
                     } else {
@@ -763,6 +784,23 @@ impl MexcFutures {
 }
 
 impl Venue for MexcFutures {
+    fn display_name(&self) -> Option<&str> {
+        Some("MEXC")
+    }
+    // MEXC orders count contracts (`vol`); the market's step and minimum are scaled to base.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum::scaled_to_contracts(market)
+    }
+    fn closes_whole_without_size(&self) -> bool {
+        true
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_outcome::telemetry)
+    }
     fn repair_subscription(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -787,12 +825,30 @@ impl Venue for MexcFutures {
     fn cancel_needs_stored_order(&self) -> bool {
         true
     }
+    /// Its cancel of a symbol is the exchange's own request.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
 
     fn guard_order_mutations(&self) -> bool {
         true
     }
 
     type Pending = Pending;
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Trade(request) => Some(request.command),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        match pending {
+            Pending::Private { pending, .. } => self.http_budget_write_owned(pending),
+            Pending::Trade(_) => Some(true),
+            _ => Some(false),
+        }
+    }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match pending {
@@ -811,6 +867,7 @@ impl Venue for MexcFutures {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             quantity_units: safe_cex_engine::QuantityUnits::NativePlacement,
             leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
             order_book_query: true,
@@ -977,10 +1034,12 @@ impl Venue for MexcFutures {
             } => match serde_json::from_str::<Contract<'_>>(item) {
                 Ok(raw) => {
                     let unit = raw.vol_unit;
+                    let band = (raw.bid_limit_price_rate, raw.ask_limit_price_rate);
                     let symbol = compact(&raw.symbol);
                     match Self::market(raw) {
                         Ok(Some(m)) => {
                             self.volume_units.insert(m.symbol.clone(), unit);
+                            self.trading.price_limits.insert(m.symbol.clone(), band);
                             rows.push(m);
                         }
                         Ok(None) => {}
@@ -1063,18 +1122,18 @@ impl Venue for MexcFutures {
             self.trade_response(cx, request, response);
             return;
         }
-        if let Pending::BookQuery {
-            context,
-            size,
-            limit,
-        } = pending
-        {
-            self.book_query_response(cx, context, size, limit, response);
+        if let Pending::BookQuery { context, limit } = pending {
+            self.book_query_response(cx, context, limit, response);
             return;
         }
         if matches!(&pending, Pending::Markets { .. } | Pending::Tickers { .. })
             && let Err(error) = Envelope::checked(response.body)
         {
+            let error = if response.status == 425 {
+                http_failure(pending.http_class(), response)
+            } else {
+                error
+            };
             self.failure(cx, pending, &error);
             return;
         }
@@ -1109,7 +1168,8 @@ impl Venue for MexcFutures {
         }
         // Account reads classify their own HTTP failures (a refused key ends startup).
         if response.status != 200 && !matches!(pending, Pending::Account(_)) {
-            self.failure(cx, pending, &format!("MEXC HTTP {}", response.status));
+            let error = http_failure(pending.http_class(), response);
+            self.failure(cx, pending, &error);
             return;
         }
         let background = pending.public_context().cloned();
@@ -1215,13 +1275,8 @@ impl Venue for MexcFutures {
                     self.resync(cx, &symbol);
                     return;
                 };
-                let size = cx
-                    .store
-                    .market(&symbol)
-                    .and_then(|m| m.contract_size)
-                    .unwrap_or(1.0);
                 state.book.clear();
-                Self::apply_depth(&mut state.book, &depth, size);
+                Self::apply_depth(&mut state.book, &depth);
                 state.version = Some(depth.version);
                 let buffer = state.buffering.take().unwrap_or_default();
                 for update in buffer {
@@ -1410,6 +1465,16 @@ impl Venue for MexcFutures {
                 return;
             }
             match pending {
+                Pending::Trade(request) => {
+                    let error = match &request.call {
+                        trading::Call::ProtectiveRead {
+                            after_cancel: true, ..
+                        } => error.outcome(Outcome::Unknown),
+                        _ => error,
+                    };
+                    self.trade_failed(cx, request.command, error)
+                }
+                Pending::History(request) => self.query_failed(cx, request, error),
                 Pending::Candles { context, .. } => {
                     let _ = cx.fail_context(&context, error);
                 }

@@ -21,6 +21,7 @@ import {
   loadConfig,
 } from './config';
 import { isLoggedIn, checkAndRefreshToken, getProxyTokenFromConfig } from './auth';
+import { readBuilderFeeExempt } from './builder-fee-policy';
 // Import original console functions to bypass rate limiting for CLI command output
 import {
   isStdoutReservedForJson,
@@ -40,9 +41,11 @@ import {
   setTokenRefreshFunction,
   setContextualProxyTokenProvider,
 } from '@tealstreet/safe-cex/src/accessToken';
+import { forgetCliExchange } from '@tealstreet/cli-core/src/order/enforcedRisk/ledger';
 import { getExchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
 import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderManager';
+import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { assertBetaVenue } from '@tealstreet/safe-cex/src/exchanges/rust/betaVenues';
 import {
   defaultProxyRegion,
@@ -93,6 +96,12 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
   });
   let getReadlineRef: (() => import('readline').Interface | null) | null = null;
   let isInMonitorRef: (() => boolean) | null = null;
+  const disposed = new WeakSet<ExchangeLike>();
+  const disposeOnce = (exchange: ExchangeLike) => {
+    if (disposed.has(exchange)) return;
+    disposed.add(exchange);
+    exchange.dispose?.();
+  };
 
   // Wire the proxy-token refresh function once, regardless of account flags.
   // Many exchanges (Bitget, KuCoin, etc.) force the HOW tunnel via metadata
@@ -122,8 +131,9 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
       captureBuffer.push(text);
     } else {
       // Under --json, stdout holds only the result document.
-      writeAbovePrompt(() =>
-        (isStdoutReservedForJson() ? originalConsoleError : originalConsoleLog)(terminalText(text)),
+      writeAbovePrompt(
+        () => (isStdoutReservedForJson() ? originalConsoleError : originalConsoleLog)(terminalText(text)),
+        { type: 'info', text: terminalText(text) },
       );
     }
   };
@@ -132,7 +142,7 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
     if (captureBuffer !== null) {
       captureBuffer.push(text);
     } else {
-      writeAbovePrompt(() => originalConsoleError(terminalText(text)));
+      writeAbovePrompt(() => originalConsoleError(terminalText(text)), { type: 'error', text: terminalText(text) });
     }
   };
 
@@ -140,7 +150,7 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
     if (captureBuffer !== null) {
       captureBuffer.push(text);
     } else {
-      writeAbovePrompt(() => originalConsoleWarn(terminalText(text)));
+      writeAbovePrompt(() => originalConsoleWarn(terminalText(text)), { type: 'warning', text: terminalText(text) });
     }
   };
 
@@ -233,6 +243,7 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
     // Exchange management
     async createExchange(account: ExchangeAccountConfig): Promise<ExchangeLike> {
       const ownerEpoch = getStorageEpoch();
+      exchangeManager?.assertCanConnect(account.name);
       // Removed or unsupported venues (saved bitmex, breakoutprop) refuse typed
       // before any transport or login work, so only that account fails.
       assertBetaVenue(account.exchange);
@@ -273,10 +284,14 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
       // Use the shared createExchangeFromAccount which handles all account fields
       // including tealstreetProxy, tealstreetTunnel, proxyRegion, etc.
       const createExchangeFromAccount = await getCreateExchangeFromAccount();
+      // TEAL-571: the server's Builder Fee Opt Out for this login; unknown keeps the fee.
+      const builderFeeExempt = await readBuilderFeeExempt();
       assertStorageSession(ownerEpoch);
-      const exchange = await createExchangeFromAccount(account);
+      exchangeManager?.assertCanConnect(account.name);
+      const exchange = await createExchangeFromAccount(account, { builderFeeExempt, confirmPlacements: true });
       try {
         assertStorageSession(ownerEpoch);
+        exchangeManager?.assertCanConnect(account.name);
       } catch (error) {
         exchange.dispose();
         throw error;
@@ -292,12 +307,8 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
         // cleared once the race settles — left armed it keeps the event loop
         // alive for its full duration after the work is done, which is the
         // class of leak that made one-shot commands hang.
-        let disposed = false;
         const disposeIfStale = () => {
-          if (!disposed && !session.isCurrent()) {
-            disposed = true;
-            exchange.dispose?.();
-          }
+          if (!session.isCurrent()) disposeOnce(exchange);
         };
         const startPromise = (async () => {
           try {
@@ -326,10 +337,30 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
     },
 
     async stopExchange(exchange: ExchangeLike): Promise<void> {
-      chaserOrderManagerInstance.cleanupExchange(exchange as Exchange);
-      if (exchange.dispose) {
-        exchange.dispose();
+      forgetCliExchange(exchange);
+      const phemex = exchange.name === 'phemex';
+      // Admission closes synchronously, before any TWAP timer can fire again.
+      const admissionClosed = phemex ? exchange.stopAcceptingNewOrders?.() : undefined;
+      if (phemex) {
+        for (const twap of twapManager.runningTwaps.values()) {
+          if (twap.exchange === exchange) void twap.terminate();
+        }
       }
+      try {
+        const cleanup = chaserOrderManagerInstance.cleanupExchange(exchange as Exchange);
+        // Dispose only after both settle, so a failure cannot cut chaser cleanup short.
+        if (phemex) {
+          const settled = await Promise.allSettled([admissionClosed, cleanup]);
+          for (const result of settled) if (result.status === 'rejected') throw result.reason;
+        }
+      } finally {
+        disposeOnce(exchange);
+      }
+    },
+
+    async connectAccount(account: ExchangeAccountConfig): Promise<ExchangeLike> {
+      if (!exchangeManager) throw new Error('Exchange manager is not ready');
+      return exchangeManager.enable(account);
     },
 
     // Get exchange by account name

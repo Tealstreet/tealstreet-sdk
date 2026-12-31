@@ -1,1 +1,12 @@
-export { diagnosticConsole, diagnosticText, redactDiagnosticData } from './src/diagnosticRedaction';
+export {
+  createDiagnosticConsole,
+  diagnosticConsole,
+  diagnosticText,
+  redactDiagnosticData,
+  redactDiagnosticDataWithOutcome,
+} from './src/diagnosticRedaction';
+export type {
+  DiagnosticOmission,
+  DiagnosticOmissionReason,
+  DiagnosticRedactionOutcome,
+} from './src/diagnosticRedaction';

@@ -237,7 +237,9 @@ impl KucoinSpot {
         mut error: VenueError,
     ) {
         if error.outcome == Some(Outcome::Unknown) {
-            error.message = "The outcome is unknown. Check Open Orders".into();
+            error.message =
+                "We couldn’t confirm this change. Check your open orders before trying again."
+                    .into();
             error.presents = true;
         }
         if (job.effective || !job.ids.is_empty())
@@ -313,7 +315,9 @@ impl KucoinSpot {
                     .collect::<Result<VecDeque<_>, String>>();
                 (command, out.map(|r| (r, false)))
             }
-            Command::CancelOrdersWithSymbols { command, orders } => {
+            Command::CancelOrdersWithSymbols {
+                command, orders, ..
+            } => {
                 let out = orders
                     .into_iter()
                     .map(|o| Write {
@@ -507,6 +511,7 @@ impl KucoinSpot {
     }
 }
 
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -71,7 +71,7 @@ fn grvt_device_rederives_exact_digest_and_refuses_other_accounts_networks_and_un
         created_ns: 1_700_000_000_000_000_000,
         trigger: None,
     };
-    let frozen = FrozenOrder::new(fields, false).unwrap();
+    let frozen = FrozenOrder::new(fields, false, false).unwrap();
     let text = frozen.statement();
     assert_eq!(
         hosted_digest(text, "9007199254740993", false, 1_700_000_000_000.).unwrap(),
@@ -86,6 +86,46 @@ fn grvt_device_rederives_exact_digest_and_refuses_other_accounts_networks_and_un
         text.replace("\"amount\":\"1001000000\"", "\"amount\":\"01001000000\""),
     ] {
         assert!(hosted_digest(&invalid, "9007199254740993", false, 1_700_000_000_000.).is_err());
+    }
+}
+
+#[test]
+fn an_exempt_grvt_statement_names_itself_and_the_device_derives_the_plain_order() {
+    use safe_cex_engine::model::TimeInForce;
+    use safe_cex_venue_grvt::provider::{FrozenOrder, OrderFields, hosted_digest};
+    let fields = OrderFields {
+        subaccount: "9007199254740993".into(),
+        instrument: "BTC_USDT_Perp".into(),
+        asset_id: [3; 32],
+        base_decimals: 9,
+        amount: "1".into(),
+        limit_price: Some("100".into()),
+        buying: true,
+        time_in_force: TimeInForce::GoodTillCancel,
+        reduce_only: false,
+        nonce: 42,
+        expiration_ns: 1_700_003_600_000_000_000,
+        client_id: "99".into(),
+        created_ns: 1_700_000_000_000_000_000,
+        trigger: None,
+    };
+    let charged = FrozenOrder::new(fields.clone(), false, false).unwrap();
+    let exempt = FrozenOrder::new(fields, false, true).unwrap();
+    // A fee-carrying statement keeps its original text, so older devices still sign it.
+    assert!(!charged.statement().contains("builderFeeExempt"));
+    assert!(exempt.statement().contains(r#""builderFeeExempt":true"#));
+    assert_ne!(exempt.digest(), charged.digest());
+    for frozen in [&charged, &exempt] {
+        assert_eq!(
+            hosted_digest(
+                frozen.statement(),
+                "9007199254740993",
+                false,
+                1_700_000_000_000.
+            )
+            .unwrap(),
+            *frozen.digest()
+        );
     }
 }
 

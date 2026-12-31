@@ -31,16 +31,25 @@ to the server registry (the native server already does this). Integration tests 
 scope and typed engine commands. Network and venue execution are not exercised.
 Payload bounds and bare-chain failure behavior are specified in the caller
 fragment, including the intentional cross-symbol ID-suffix cancellation rule.
+A final `anyway` on a filtered or ID cancel sends `withoutStop: true` (TEAL-1267), as cli-core does.
 
 Buy/sell sizes accept USD prefix/suffix or balance/position percentages and
 convert into native contracts. Price, lot rounding, protective stop, reduce-only
-clamp and instrument preflight follow cli-core's order policy. Comma symbols
+clamp and instrument preflight follow cli-core's order policy. `reduce` with an
+attached `stop` is refused before sizing with the engine's
+`REDUCE_ONLY_LEGS_REFUSAL` copy (AGT-135), as the engine would refuse it (AGT-120). Comma symbols
 issue one engine command at a time, preparing each successor from the current
 store; failures stop that symbol fan-out without retry. An explicit semicolon
 chain continues after failures as in TS, except a failed sleep/wait stops its
 remaining steps so a false condition cannot release a trade.
+On a Spot market a sized `stop buy` is sent as an ordinary buy, never reduce-only,
+and a buy that could only close a position (`stop buy` with no size, `trail`) is
+refused before any call, as cli-core does (TEAL-1255).
 Successful capture data contains only the native returned IDs, including [].
 The account budget now counts every dispatched call, not just @ slices.
+
+On a Spot market `stop sell` needs a size: Spot has no position to cover, so an
+unsized one is refused before any call, as cli-core does (TEAL-1290).
 
 Inject `ExecFactory::with_algos(account_name, chasers, twap)` with the same
 ChaserBook and cloned TwapFactory registered for direct ops. The account name
@@ -74,3 +83,34 @@ result. Prompt preview reads the current snapshot and keeps unknown socket
 telemetry unknown; terminal clear is unavailable. Exchange schemas and prompt
 presets are generated with the help catalog, with a scoped drift check. Legacy
 sequential callers without reqId receive the TS worker's refusal-log fallback.
+
+**A symbol cancel refused unsent still cancels what the store shows (TEAL-935).** OKX refuses
+a symbol-wide cancel NotSent while its order list is stale, since an empty list there proves
+nothing. Before any close, a nuke then cancels by id the open orders the store shows for that
+target. The refusal stays a named failure, so the nuke never reports the symbol cleared.
+
+**A nuke stops grids with the chases.** The host passes how (`ExecFactory::with_grids`), so exec
+does not depend on the grid crate. Both are stopped before any close, and the answer names them in
+`stoppedGrids`, which is left out when there were none.
+
+**Nuke and close-all on options (TEAL-426, Sam 2026-12-09).** An option is a
+symbol in `AlgoStore::option_symbols` (engine derivative products naming a call
+or put), never a guess from its text. Its orders are cancelled first: a nuke
+cancels everything, and close-all cancels every option symbol with a live
+order, an open position or a host placement, positionless ones included, and no
+other symbol. Then each option gets ONE reduce-only ImmediateOrCancel limit at
+the band edge: a long sells at `limits.price.min`, or one price tick without
+it. No venue publishes an upper band, so a short is not sent; nor is anything
+on a venue whose option record lacks IOC, or after a failed cancel of its
+symbol, of all symbols or of the account. Option closes are never retried and
+never sent at market; every option still open after settling is a named
+`option: true` failure saying why. Perp and spot closes, retries and messages
+are unchanged.
+
+**The option code is behind the `options` feature** (here and on
+safe-cex-chaser and safe-cex-algo-twap, which need safe-cex-algos'
+`product-semantics`). Only the option families (Binance, Bybit) and the server
+enable it, so every other venue's wasm links none of it and stays within its
+size cap. Its tests (`tests/nuke_options.rs` and the option cases elsewhere)
+run under the workspace test, where the server unifies the feature on; run a
+single crate with `--features options`.

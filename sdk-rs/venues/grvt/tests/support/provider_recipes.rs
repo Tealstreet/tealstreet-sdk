@@ -254,7 +254,7 @@ fn fixture_with_fields(mode: Mode, testnet: bool, login: bool, material: OrderFi
         let r = CreateOrder::new(
             &identity,
             ADDRESS,
-            Arc::new(FrozenOrder::new(material, testnet).unwrap()),
+            Arc::new(FrozenOrder::new(material, testnet, false).unwrap()),
         )
         .unwrap();
         let url = r.url();
@@ -650,7 +650,7 @@ fn credential_only_primary_cannot_construct_an_order_recipe() {
         .expect("trusted credential-only slot");
     assert!(identity.validate_credential().is_ok());
     assert!(identity.signing_ref().is_err());
-    let order = Arc::new(FrozenOrder::new(fields(), false).unwrap());
+    let order = Arc::new(FrozenOrder::new(fields(), false, false).unwrap());
     assert!(matches!(
         CreateOrder::new(identity, ADDRESS, order),
         Err(SignError::InvalidRequest)

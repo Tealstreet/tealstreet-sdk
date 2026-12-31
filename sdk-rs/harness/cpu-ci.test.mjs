@@ -1,3 +1,4 @@
+import { PHYSICAL_JOB_RELISTS } from './physical-job.mjs';
 import { PUBLIC_REPLAY_PAIRS } from './performance-policy.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -31,7 +32,7 @@ test('paired raw restoration preserves bytes at original paths and refuses escap
 });
 
 test('the global plan binds all complete public rosters and rejects missing/duplicate suites or reused pairs', () => {
-  assert.equal(validatePlannedCases(plan()).suites.length, 31);
+  assert.equal(validatePlannedCases(plan()).suites.length, 36);
   const changes = [p => { p.suites = []; }, p => { p.suites.push(structuredClone(p.suites[0])); },
     p => { p.suites[0].suite = 'unknown'; }, p => { p.suites[0].cases = []; },
     p => { p.suites[0].cases.push(structuredClone(p.suites[0].cases[0])); },
@@ -75,7 +76,7 @@ test('only Bitget may plan a non-certified oracle refusal without a second measu
   }
 });
 
-test('a recorded Bitget refusal leaves 31 gates usable but never certifies Bitget', async () => {
+test('a recorded Bitget refusal leaves 35 gates usable but never certifies Bitget', async () => {
   const reason = 'NOT-CERTIFIED: Bitget TS oracle output changed';
   const { results, certificates } = await certifySuites(GATE_SUITES, async suite => {
     if (suite === 'bitget') throw new Error(reason);
@@ -201,26 +202,89 @@ test('run 40518541502: the physical producer is re-listed until GitHub records i
     const sleeps = [], reader = { getRun: async () => run, listJobs: async () => listings.length > 1 ? listings.shift() : listings[0] };
     return { sleeps, context: { runId: 7, reader, sleep: async ms => { sleeps.push(ms); } } };
   };
-  for (const listings of [[[row(0)], [row(null)], [row(40)]], [[], [row(40)]]]) {
+  for (const listings of [[[row(0)], [row(null)], [row(40)]], [[], [row(40)]], [...Array.from({ length: 7 }, () => [row(0)]), [row(40)]]]) {
     const x = physical(...listings), { job } = await currentPhysical(x.context, name);
     assert.equal(job.runner_id, 40); assert.deepEqual(x.sleeps, Array(listings.length - 1).fill(10_000));
   }
   const unassigned = physical([row(0)]);
   await assert.rejects(currentPhysical(unassigned.context, name),
-    /missing unique original physical job; candidates \[\{"id":30,"name":"Rust \/ replay measurement \(bitget\)","run_attempt":1,"runner_id":0,"status":"in_progress"\}\]/);
-  assert.equal(unassigned.sleeps.length, 6);
+    /CPU certification: GitHub runner metadata lagged: job 30 still reports no runner_id after 5 minutes; a re-run cannot pass this step \(attempt-1 rule\); push a fresh commit\. missing unique original physical job; candidates \[\{"id":30,"name":"Rust \/ replay measurement \(bitget\)","run_attempt":1,"runner_id":0,"status":"in_progress"\}\]/);
+  assert.equal(unassigned.sleeps.length, PHYSICAL_JOB_RELISTS);
   const absent = physical([]);
-  await assert.rejects(currentPhysical(absent.context, name), /candidates \[\]/);
-  assert.equal(absent.sleeps.length, 6);
+  await assert.rejects(currentPhysical(absent.context, name), /^Error: CPU certification: missing unique original physical job; candidates \[\]$/);
+  assert.equal(absent.sleeps.length, PHYSICAL_JOB_RELISTS);
   for (const listing of [[row(40), row(41)], [{ ...row(40), run_attempt: 2 }]]) {
     const x = physical(listing);
-    await assert.rejects(currentPhysical(x.context, name), /missing unique original physical job/);
+    await assert.rejects(currentPhysical(x.context, name), /^Error: CPU certification: missing unique original physical job/);
     assert.equal(x.sleeps.length, 0);
   }
 });
 
+// The real command, with GitHub's replies stubbed. A run that passes the attempt check stops at
+// the next read, so nothing is measured.
+function prepareAs(attempt, attemptOneJobs) {
+  const stub = `globalThis.fetch = async url => {
+    if (String(url).includes('/attempts/1/jobs?')) return new Response(${JSON.stringify(attemptOneJobs.body)}, { status: ${attemptOneJobs.status ?? 200} });
+    return new Response('past the attempt check', { status: 418 });
+  };`;
+  return spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(stub)}`,
+    'sdk-rs/harness/cpu-ci.mjs', '--command', 'prepare', '--suite', 'bitget', '--out', 'unused'], {
+    encoding: 'utf8', env: { ...process.env, GITHUB_ACTIONS: 'true', GITHUB_RUN_ID: '46495966022', GITHUB_RUN_ATTEMPT: attempt,
+      GITHUB_TOKEN: 'fixture', GITHUB_REPOSITORY: 'Tealstreet/tealstreet-sdk' },
+  });
+}
+const jobs = (...rows) => ({ body: JSON.stringify({ total_count: rows.length, jobs: rows }) });
+const pastAttemptCheck = /GitHub evidence unavailable \(418\)/;
+const RERUN = 'a re-run cannot pass this step \\(attempt-1 rule\\); push a fresh commit';
+
+test('TEAL-1206: a run that only waited for approval measures as attempt 2', () => {
+  // The exact reply for run 51659695830 attempt 1, which ended as action_required.
+  const child = prepareAs('2', { body: '{"total_count":0,"jobs":[]}' });
+  assert.equal(child.status, 1);
+  assert.match(child.stderr, pastAttemptCheck);
+  assert.doesNotMatch(child.stderr, /attempt-1 rule/);
+});
+
+test('TEAL-47: a re-run attempt is refused with the fresh-commit recovery', () => {
+  const waited = jobs();
+  const cases = [
+    ['2', jobs({ id: 1, conclusion: 'failure', runner_id: 5 })],
+    // Any listed job counts as a run, also one that was skipped and never had a runner.
+    ['2', jobs({ id: 1, conclusion: 'skipped', runner_id: null })],
+    // Attempt 3 re-runs attempt 2, whatever attempt 1 was.
+    ['3', waited], ['', waited],
+  ];
+  for (const [attempt, attemptOne] of cases) {
+    const child = prepareAs(attempt, attemptOne);
+    assert.equal(child.status, 1);
+    assert.match(child.stderr, new RegExp(`CPU certification: requires original Actions attempt1, not attempt ${attempt || 'missing'}; ${RERUN}`));
+    assert.doesNotMatch(child.stderr, pastAttemptCheck);
+  }
+  assert.match(prepareAs('1', { status: 404, body: '' }).stderr, pastAttemptCheck, 'attempt 1 needs no job list');
+});
+
+test('TEAL-1206: attempt 2 is refused when the job list of attempt 1 cannot be read', () => {
+  for (const reply of [{ status: 404, body: '{"message":"Not Found"}' }, { status: 403, body: '{}' }, { body: '' }, { body: '{}' },
+    { body: '{"total_count":3,"jobs":[]}' }, { body: '{"total_count":0}' }]) {
+    const child = prepareAs('2', reply);
+    assert.equal(child.status, 1);
+    assert.match(child.stderr, new RegExp(`not attempt 2; attempt 1's job list can't be read \\(.+\\); ${RERUN}`), JSON.stringify(reply));
+    assert.doesNotMatch(child.stderr, pastAttemptCheck);
+  }
+});
+
+test('TEAL-1206: the physical job must be from the measurable attempt', async () => {
+  const name = 'Rust / replay measurement (bitget)';
+  const context = (attempt, runAttempt, jobAttempt) => ({ runId: 7, attempt, sleep: async () => {}, reader: {
+    getRun: async () => ({ id: 7, run_attempt: runAttempt }),
+    listJobs: async () => [{ id: 30, name, run_attempt: jobAttempt, runner_id: 40, status: 'in_progress' }] } });
+  assert.equal((await currentPhysical(context(2, 2, 2), name)).job.id, 30);
+  for (const [attempt, run, job] of [[1, 2, 2], [2, 3, 2], [2, 2, 1], [2, 1, 1]])
+    await assert.rejects(currentPhysical(context(attempt, run, job), name), /missing unique original physical job/);
+});
+
 test('the CPU public roster includes generated public tapes and no private case', () => {
-  const binance = publicCases('binance').map((item) => `${item.venue} ${item.tape}`);
+  const binance = ['binance', 'binancespot', 'binanceinverse', 'binancepm', 'binanceoptions'].flatMap(publicCases).map((item) => `${item.venue} ${item.tape}`);
   assert.ok(binance.includes('binanceoptions sdk-rs/harness/tapes/binanceoptions.jsonl'));
   assert.ok(binance.includes('binance sdk-rs/harness/fixtures/binance-public.jsonl.gz'));
   assert.ok(binance.every((item) => !item.endsWith('-private.jsonl')));

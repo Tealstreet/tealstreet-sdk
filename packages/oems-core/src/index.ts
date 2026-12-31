@@ -8,6 +8,8 @@ export type {
   OemsAccountRef,
   OemsBalanceRef,
   OemsContext,
+  OemsEnforcedRiskBudget,
+  OemsRiskSideBudget,
   OemsMarketRef,
   OemsOrderAddress,
   OemsOrderRef,
@@ -38,7 +40,7 @@ export { OEMS_PLAN_SCHEMA, OEMS_PLAN_SCHEMA_NAME, OEMS_PLAN_SCHEMA_VERSION } fro
 
 export { OemsPlanError, parseOemsPlan } from './parsePlan';
 
-export { resolveOemsPlan } from './resolvePlan';
+export { OEMS_OPTION_REFUSAL, resolveOemsPlan } from './resolvePlan';
 export type { OemsCommand, OemsOverride, OemsRejection, OemsResolution, ResolveOptions } from './resolvePlan';
 
 // The rounding arithmetic is NOT re-exported. It lives in
@@ -68,3 +70,5 @@ export type { ReadCallRejection, ReadCallResolution, ReadCallSchema, ResolvedRea
 
 export { buildOemsPrompt, OEMS_MAX_HOPS, OEMS_PROMPT_VERSION } from './prompt';
 export type { BuiltOemsPrompt, OemsPromptInput, OemsReadResult, OemsTranscriptTurn } from './prompt';
+
+export { OemsContextError, parseOemsEnforcedRiskBudget } from './enforcedRiskContext';

@@ -1,3 +1,14 @@
+# Native frame cutover
+
+`ExchangeWorker` forwards native SCXF frames in every mode and sends native
+snapshot bytes to late subscribers. There is no `op: store`, serialized seed,
+mutable-store postprocessing, ticker delta side channel or derived payload.
+`FrameStore` owns the decoded generated state. UI leverage reads track in-flight
+requests outside account state and wait for native SETTINGS frames. Book delivery
+does not rewrite ticker values. Engine recovery replaces the frame store and
+establishes a new native snapshot baseline. The historical bridge notes below
+are superseded wherever they describe the removed mutable store transport.
+
 # CLAUDE.md — safe-cex/src/webworker
 
 The worker that runs an exchange instance off the main thread and
@@ -66,6 +77,10 @@ main-thread caller emits the one `write.timing` event. See
 The browser main thread owns public time polling. It synchronizes once per
 tab, then sends the `sync-time` payload with the measured epoch milliseconds
 to every local worker; `store.webworker.ts` applies it before exchange routing.
+Senders stamp `sentAtMs` (`utils/syncTimePush.ts`) and the receiver ages the
+reading by its queue time, since a throttled tab once delivered it 12 s late
+(F7T). A negative age counts as 0. A push over 60 s old is dropped once the
+worker has a clock; the first one is applied aged, since startup waits on it.
 Do not make each exchange worker call the public endpoint: one tab may have
 many accounts, and foreground/page-show handling already forces a fresh
 main-thread sync after sleep.
@@ -329,6 +344,16 @@ web controller's `startup_failed` latch stops only its own automatic reloads, no
 this; a successful load clears it. Every request after a failed start is answered
 `notSent` (`failedWorker`), because the page's own timer is 121 s.
 
+**A Rust start's 120 s count from the last NEW read that finished** (TEAL-119,
+`transport/readProgress.ts`), so a slow link that keeps loading keeps its engine. Only a
+2xx body read to its end counts, and each read counts once: a poll that repeats, or a
+retry signed again, is not progress. All attempts together end at 10 minutes
+(`RUST_START_CAP_MS`) in the final error, and no attempt starts without 120 s left. A dead
+link therefore gets four attempts and the final error at about 550 s.
+
+Both start messages carry a `code` beside `forceToast`: `start.retrying` on each retry
+warning, `start.gave_up` on the final error. The web matches these exact strings.
+
 **The `try` deliberately spans the WHOLE of `start()`, not just
 `_exchange.start()`.** Half of startup runs before the exchange exists — the
 registry lookup, the dynamic `loader()` chunk fetch, the constructor,
@@ -366,9 +391,11 @@ phase tag and never ship it. Counts from this tag are a floor, not a census.
   postMessaging `{op: '<event>', data: [...args]}` for a fixed
   set (`error`, `warning`, `log`, `exec-log`, `exec-result`,
   `chaser:complete`, `grafana-info`, `grafana-error`, `grafana-pws`, `grafana-pws-sub`,
-  `grafana-http-request`, `grafana-http-response`, `ws-diagnostic`). The latter
-  carries one sanitized `WsDiagnosticEvent` object and remains default-off via
-  `__workerConfig.wsDiagnosticsEnabled`. Adding a new
+  `grafana-http-request`, `grafana-http-response`, `ws-diagnostic`,
+  `host-diagnostic`). `ws-diagnostic` carries one sanitized `WsDiagnosticEvent`
+  object and remains default-off via `__workerConfig.wsDiagnosticsEnabled`.
+  `host-diagnostic` carries the wasm host's closed `host.observer_failed` record;
+  it is deliberately not `error`, which the page toasts. Adding a new
   bridged event requires adding it both to the worker-side
   forwarder in `_setupExchangeEventListeners` and the main-side
   `workerListener` switch in `exchangeAccountController.ts`, plus
@@ -558,7 +585,8 @@ exchange server. A runtime without Web Locks gets a no-op lock.
 The Rust TWAP persists a slice as `state.inFlight` (its size and, for market and
 limit slices, the `clientOrderId` sent on the order) before its order goes out,
 and clears it when it is counted. A restore settles it before resuming: found by
-client id counts it; a definitive miss puts the size back; anything else (an
+client id counts it; a definitive miss (no venue gives one since TEAL-43) puts
+the size back; anything else (an
 uncertain lookup, a chaser slice, a venue without client ids) counts it with an
 error toast, because placing it again could double it.
 
@@ -616,11 +644,19 @@ the page is visible is not counted as a hidden callback.
 
 ## Protection-loss telemetry
 
-`workerErrorProtectionTags` derives only `worker_error_unprotected: true` from the
-closed native `protection: 'unprotected'` fact before diagnostic Error cloning.
+`workerErrorProtectionTags` derives `worker_error_unprotected: true` from the
+closed native `protection: 'unprotected'` fact, `worker_error_restored: true` from
+`protection: 'restored'`, and `worker_error_partial: true` from
+non-empty `partialOrderIds`/`partialOrderCount` or an `elements` entry that is `placed` or
+`applied` (a write that partly landed, so the host never files it as a plain venue refusal;
+TEAL-288), before diagnostic Error cloning. A journal of only Unknown/NotSent elements is not
+partial: a lone lost amend stays `outcome: unknown` without the tag (TEAL-807). Bybit's one
+`setLeverage` call writes both rails (TEAL-809). When both the aggregate and its sole `notSent`
+row record `rejected` with code 110013 and no partial or protection evidence, the worker emits
+`worker_error_leverage_no_effect: true`, the affirmative proof that nothing changed.
 BaseExchange and direct worker error reporting attach it to plain metadata;
 custom Error properties disappear during `postMessage` structured cloning.
-Hosts may preserve this fixed safety fact through privacy projection; the SDK
+Hosts may preserve these fixed safety facts through privacy projection; the SDK
 does not decide host reporting policy or add a telemetry client.
 
 ## Closed history diagnostics
@@ -631,3 +667,11 @@ does not decide host reporting policy or add a telemetry client.
 `history_reason`, including when message text is redacted. Unknown causes,
 invalid pairs and extra row/request fields are dropped; the diagnostic packet
 still passes through the existing redactor and the web Sentry sanitizer.
+
+## Closed BingX write diagnostics
+
+`bingxWriteShape` crosses host/command/worker boundaries only after closed enum,
+parameter-name and numeric-bound validation. The original error keeps its existing
+classification and reporting policy. Existing typed error tags carry endpoint,
+method, parameter-name chunks, ID class/digit count, target kind, symbol format
+and observed/unobserved replacement provenance. No request/row values are copied.

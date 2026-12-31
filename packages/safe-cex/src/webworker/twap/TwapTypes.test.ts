@@ -8,6 +8,7 @@ import { TwapStatus } from './TwapStatus';
 
 describe('Twap Types', () => {
   const mockMarket: Market = {
+    reduceOnlyMarket: false,
     symbol: 'BTCUSDT',
     id: 'btcusdt',
     base: 'BTC',

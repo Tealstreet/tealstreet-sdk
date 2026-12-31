@@ -2,7 +2,7 @@
 //! ```compile_fail
 //! use safe_cex_types::order::strict_codecs::WireOrder;
 //! ```
-use crate::{ModelField, deserialize_present};
+use crate::{ModelField, PositionSide, deserialize_present};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -69,6 +69,28 @@ pub enum OrderStopTriggerType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+pub enum OrderStopScope {
+    #[serde(rename = "position")]
+    Position,
+    #[serde(rename = "standalone")]
+    Standalone,
+}
+
+/// Which quantity an entry's attached stop-loss/take-profit covers once the entry fills.
+/// `position` asks for one whole-position stop the fill replaces; `order` covers only
+/// the filled order. Bybit linear/inverse acts on it (TEAL-644). On a standalone Hyperliquid
+/// stop, `order` keeps the size as sent, where a reduce-only stop at least as large as the
+/// position otherwise covers the whole position. Every other venue ignores it.
+/// @ts-union
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+pub enum AttachedStopScope {
+    #[serde(rename = "position")]
+    Position,
+    #[serde(rename = "order")]
+    Order,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 pub enum OrderRejectReason {
     #[serde(rename = "PostOnly")]
     PostOnly,
@@ -82,6 +104,12 @@ pub enum OrderRejectReason {
 #[serde(rename_all = "camelCase")]
 #[ts(optional_fields)]
 pub struct OrderExtra {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stop_scope: Option<OrderStopScope>,
     #[serde(
         default,
         deserialize_with = "deserialize_present",
@@ -152,6 +180,10 @@ pub struct Order {
     pub r#type: ModelField<OrderType>,
     #[ts(as = "OrderSide")]
     pub side: ModelField<OrderSide>,
+    /// The hedge leg the order targets, only where the venue's own row names one. Absent on a
+    /// one-way row or when the venue does not say.
+    #[ts(as = "Option<PositionSide>")]
+    pub position_side: ModelField<PositionSide>,
     #[ts(as = "f64")]
     pub price: ModelField<f64>,
     pub amount: f64,
@@ -272,6 +304,23 @@ pub struct PlaceOrderOpts {
         skip_serializing_if = "Option::is_none"
     )]
     pub implied_volatility: Option<f64>,
+    /// Ask for the attached stop to cover the whole position rather than this order.
+    /// Absent keeps the venue's default (TEAL-644).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attached_stop_scope: Option<AttachedStopScope>,
+    /// The resting stop this one replaces, by order id. Coinbase leaves it out of its reduce-only
+    /// size check (TEAL-1122). On a linked pair it names the resting stop or take profit that
+    /// becomes one side, where `linksRestingExits` (TEAL-1285). Other venues ignore it.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub replaces_order_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -323,13 +372,15 @@ pub struct UpdateOrderOpts {
 impl serde::Serialize for Order {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct(crate::model_field::MODEL_RECORD, 22)?;
+        let mut state = serializer.serialize_struct(crate::model_field::MODEL_RECORD, 23)?;
         state.serialize_field("id", &self.id)?;
         self.parent_id.serialize_field(&mut state, "parentId")?;
         self.status.serialize_field(&mut state, "status")?;
         state.serialize_field("symbol", &self.symbol)?;
         self.r#type.serialize_field(&mut state, "type")?;
         self.side.serialize_field(&mut state, "side")?;
+        self.position_side
+            .serialize_field(&mut state, "positionSide")?;
         self.price.serialize_field(&mut state, "price")?;
         state.serialize_field("amount", &self.amount)?;
         state.serialize_field("filled", &self.filled)?;
@@ -496,9 +547,51 @@ mod strict_codecs {
     }
 
     #[derive(serde::Deserialize)]
+    #[serde(remote = "super::AttachedStopScope")]
+    enum WireAttachedStopScope {
+        #[serde(rename = "position")]
+        Position,
+        #[serde(rename = "order")]
+        Order,
+    }
+
+    impl<'de> serde::Deserialize<'de> for super::AttachedStopScope {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let value = String::deserialize(deserializer)?;
+            WireAttachedStopScope::deserialize(
+                serde::de::value::StringDeserializer::<D::Error>::new(value),
+            )
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(remote = "super::OrderStopScope")]
+    enum WireOrderStopScope {
+        #[serde(rename = "position")]
+        Position,
+        #[serde(rename = "standalone")]
+        Standalone,
+    }
+
+    impl<'de> serde::Deserialize<'de> for super::OrderStopScope {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let value = String::deserialize(deserializer)?;
+            WireOrderStopScope::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(
+                value,
+            ))
+        }
+    }
+
+    #[derive(serde::Deserialize)]
     #[serde(remote = "super::OrderExtra")]
     #[serde(rename_all = "camelCase")]
     struct WireOrderExtra {
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        stop_scope: Option<OrderStopScope>,
         #[serde(
             default,
             deserialize_with = "deserialize_present",
@@ -575,6 +668,8 @@ mod strict_codecs {
         r#type: ModelField<OrderType>,
         #[serde(default)]
         side: ModelField<OrderSide>,
+        #[serde(default)]
+        position_side: ModelField<PositionSide>,
         #[serde(default)]
         price: ModelField<f64>,
         amount: f64,
@@ -719,6 +814,18 @@ mod strict_codecs {
             skip_serializing_if = "Option::is_none"
         )]
         implied_volatility: Option<f64>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        attached_stop_scope: Option<AttachedStopScope>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        replaces_order_id: Option<String>,
     }
 
     impl<'de> serde::Deserialize<'de> for super::PlaceOrderOpts {
@@ -981,6 +1088,30 @@ mod strict_codecs {
                         .unwrap()
                         .to_owned(),
                 ],
+            );
+            crate::strict_decode::tests::string_union::<OrderStopScope>(
+                "OrderStopScope",
+                WireOrderStopScope::deserialize(serde::de::value::StringDeserializer::<
+                    crate::strict_decode::tests::Inventory,
+                >::new(
+                    "__unknown_inventory__".into()
+                ))
+                .err()
+                .unwrap()
+                .0,
+                vec!["position".into(), "standalone".into()],
+            );
+            crate::strict_decode::tests::string_union::<AttachedStopScope>(
+                "AttachedStopScope",
+                WireAttachedStopScope::deserialize(serde::de::value::StringDeserializer::<
+                    crate::strict_decode::tests::Inventory,
+                >::new(
+                    "__unknown_inventory__".into()
+                ))
+                .err()
+                .unwrap()
+                .0,
+                vec!["position".into(), "order".into()],
             );
             crate::strict_decode::tests::record::<OrderExtra>("OrderExtra");
             crate::strict_decode::tests::record::<Order>("Order");

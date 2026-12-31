@@ -1,8 +1,12 @@
-import { deserializeCommandError, serializeCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { prepareCliOrders } from '../../order/prepareCliOrder';
-import { OrderSide, OrderTimeInForce, OrderType, PlaceOrderOpts, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { BUY_SELL_MODIFIERS, buySellSymbolSlots } from '../../order/orderTokens';
+import { OrderSide, OrderTimeInForce, OrderType, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+
+/** The Rust engine's `REDUCE_ONLY_LEGS_REFUSAL` (sdk-rs/engine/src/model.rs), word for word. */
+export const REDUCE_ONLY_LEGS_REFUSAL =
+  "A stop-loss or take-profit can't be attached to a reduce-only order. Place it as its own order.";
 
 /**
  * Base class for buy/sell commands
@@ -27,7 +31,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
       return this.error('Exchange does not support placing orders');
     }
 
-    this.assertUnambiguousOrderModifiers(ctx, 1, ['reduce', 'po', 'best', 'at', 'stop', 'tp'], {
+    this.assertUnambiguousOrderModifiers(ctx, 1, BUY_SELL_MODIFIERS, {
       at: 1,
       stop: 1,
       tp: 1,
@@ -45,13 +49,17 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
     const unknownSymbol = this.findUnknownSymbolToken(ctx);
     if (unknownSymbol) {
       return this.error(
-        `${this.unknownOrderArgument(unknownSymbol)} Unknown symbol "${unknownSymbol}". Use a valid market symbol, or omit it to trade the focused symbol (${ctx.symbol}).`,
+        this.unknownSymbolArgument(ctx, unknownSymbol),
       );
     }
 
     const args = this.getRawArgs(ctx);
     if (args.includes('po') && !args.includes('at') && !args.includes('best')) {
       return this.error('po requires a limit order: use at PRICE or best. Nothing was sent.');
+    }
+    // AGT-135: the engine refuses a reduce-only order carrying legs (AGT-120); say so first.
+    if (args.includes('reduce') && (args.includes('stop') || args.includes('tp'))) {
+      return this.error(REDUCE_ONLY_LEGS_REFUSAL);
     }
     const leadingSymbol = this.validateSymbols(exchange, args[1]?.split(',') || []).length > 0;
     const consumed = leadingSymbol ? [1, 2] : [1];
@@ -65,7 +73,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
     const invalid = this.refuseUnknownOrderArgs(ctx, consumed, {
       allowSymbol: !leadingSymbol,
       symbolLists: true,
-      symbolAfter: args.includes('at') && !args.includes('best') ? args.indexOf('at') + 1 : 1,
+      symbolAfter: 1,
     });
     if (invalid) {
       if (/^\d+(?:\.\d+)?$/.test(args.find((_, index) => ![0, ...consumed].includes(index)) ?? '')) {
@@ -108,7 +116,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
     if (!ticker?.last) {
       throw new Error(`Current price not available for ${symbol}`);
     }
-    return parseFloat(this.processPrice(arg, ticker.last));
+    return Number(this.processPrice(arg, ticker.last));
   }
 
   /** Reject unknown explicit symbols before constructing fan-out orders.
@@ -117,7 +125,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
     const exchange = ctx.exchange;
     if (!exchange) return undefined;
     const args = this.getRawArgs(ctx);
-    const KEYWORDS = new Set(['reduce', 'po', 'best', 'at', 'stop', 'tp']);
+    const KEYWORDS = new Set<string>(BUY_SELL_MODIFIERS);
     for (let i = 1; i < args.length; i++) {
       const tok = args[i];
       if (!tok) continue;
@@ -164,11 +172,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
 
     // Check for symbol at end: "buy $100 SYMBOL" or "buy $100 reduce SYMBOL"
     let trailingSymbols: string[] = [];
-    for (let i = args.length - 1; i >= 2; i--) {
-      if (args[i] === 'reduce' || args[i] === 'po' || args[i] === 'stop' || args[i] === 'tp' || args[i] === 'best')
-        continue;
-      // Skip the price token immediately after `stop`
-      if (i > 0 && (args[i - 1] === 'stop' || args[i - 1] === 'tp')) continue;
+    for (const i of buySellSymbolSlots(args)) {
       trailingSymbols = this.validateSymbols(exchange, args[i].split(','));
       if (trailingSymbols.length > 0) break;
     }
@@ -225,11 +229,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
       possibleSymbols.push(...symbolsAtStart);
       sizeArgIndex = 2;
     } else {
-      // Look for trailing symbol; skip best/reduce/stop and the price after stop.
-      for (let i = args.length - 1; i >= 2; i--) {
-        if (args[i] === 'reduce' || args[i] === 'po' || args[i] === 'best' || args[i] === 'stop' || args[i] === 'tp')
-          continue;
-        if (i > 0 && (args[i - 1] === 'stop' || args[i - 1] === 'tp')) continue;
+      for (const i of buySellSymbolSlots(args)) {
         const t = this.validateSymbols(exchange, args[i].split(','));
         if (t.length > 0) {
           possibleSymbols.push(...t);
@@ -281,19 +281,10 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
       possibleSymbols.push(...symbolsAtStart);
       sizeArgIndex = 2;
     } else {
-      // Check for symbol at end: "buy $100 at 50000 SYMBOL"
-      //
-      // `stop` and the price after it are skipped for the same reason the
-      // market and `best` paths skip them, and this path did not: without it
-      // `buy 100$ at 0.051124 stop 0.049570` walks back to the literal token
-      // `stop`, and `resolveMarketSymbol` prefix-matches `STOP` against any
-      // base a venue happens to list — so the whole bracket routes to a market
-      // the user never named.
-      const atIndex = this.findArgIndex(args, 'at');
-      for (let i = args.length - 1; i > atIndex + 1; i--) {
-        if (args[i] === 'reduce' || args[i] === 'po' || args[i] === 'best' || args[i] === 'stop' || args[i] === 'tp')
-          continue;
-        if (i > 0 && (args[i - 1] === 'stop' || args[i - 1] === 'tp')) continue;
+      // "buy $100 SYMBOL at 50000" or "buy $100 at 50000 SYMBOL". Modifiers and their
+      // prices are never a market: `buy 100$ at 0.051124 stop 0.049570` once
+      // prefix-matched the literal `stop` to a listed STOP base.
+      for (const i of buySellSymbolSlots(args)) {
         const trailingSymbols = this.validateSymbols(exchange, args[i].split(','));
         if (trailingSymbols.length > 0) {
           possibleSymbols.push(...trailingSymbols);
@@ -326,7 +317,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
           sym,
           args[sizeArgIndex],
           reduceOnly,
-          parseFloat(this.processPrice(price, currentPrice)),
+          Number(this.processPrice(price, currentPrice)),
           stopLoss,
           postOnly,
         ),
@@ -355,57 +346,19 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
       amount: this.parseSizeForEntry(ctx.exchange!, symbol, sizeArg, reduceOnly, price),
       reduceOnly,
       ...(price !== undefined ? { price } : {}),
-      timeInForce: postOnly ? OrderTimeInForce.PostOnly : OrderTimeInForce.GoodTillCancel,
+      // a market order never rests, and Derive refuses one that says how long to
+      ...(price !== undefined
+        ? { timeInForce: postOnly ? OrderTimeInForce.PostOnly : OrderTimeInForce.GoodTillCancel }
+        : {}),
       ...(stopLoss !== undefined ? { stopLoss } : {}),
       ...(takeProfit !== undefined ? { takeProfit } : {}),
     };
   }
 
   private async submitOrders(ctx: CommandContext, orders: PlaceOrderOpts[]): Promise<string[]> {
-    const exchange = ctx.exchange;
-    if (!exchange) throw new Error('Not connected to exchange');
-    const placeOrder = exchange.placeOrder;
-    if (typeof placeOrder !== 'function') throw new Error('Exchange does not support placing orders');
-    const prepared = prepareCliOrders(exchange, orders);
-    const notionals = new Map<PlaceOrderOpts, number>();
-    let pendingNotional = 0;
-    for (const order of prepared) {
-      if (order.reduceOnly) continue;
-      const blocked = this.healthGate(ctx);
-      if (blocked) throw new Error(blocked);
-      this.enforceFatfinger(ctx, order.symbol, order.amount);
-      const notional = this.checkBudget(ctx, exchange, order.symbol, order.amount, order.price, pendingNotional);
-      notionals.set(order, notional);
-      pendingNotional += notional;
-    }
-
-    const ids: string[] = [];
-    let accepted = 0;
-    for (const order of prepared) {
-      try {
-        if (!order.reduceOnly) {
-          const blocked = this.healthGate(ctx);
-          if (blocked) throw new Error(blocked);
-        }
-        ids.push(...((await placeOrder.call(exchange, order)) ?? []));
-      } catch (error) {
-        if (accepted === 0) throw error;
-        const details = serializeCommandError(error);
-        // Keep native Unknown/client-ID attribution and any inner partial batch.
-        // Earlier accepted legs also forbid retrying this whole command.
-        throw deserializeCommandError({
-          ...details,
-          partialOrderIds: [...ids, ...(details.partialOrderIds ?? [])],
-          partialOrderCount:
-            Math.max(accepted, ids.length) +
-            Math.max(details.partialOrderCount ?? 0, details.partialOrderIds?.length ?? 0),
-        });
-      }
-      accepted++;
-      const notional = notionals.get(order) ?? 0;
-      if (notional > 0) ctx.preprocessStore?.addBudgetSpent(notional);
-    }
-    return ids;
+    if (!ctx.exchange) throw new Error('Not connected to exchange');
+    if (typeof ctx.exchange.placeOrder !== 'function') throw new Error('Exchange does not support placing orders');
+    return this.submitPreparedOrders(ctx, prepareCliOrders(ctx.exchange, orders, this.cutNotice(ctx)));
   }
 
   /** Buy/sell are entry commands per Phase 0 decision 1, so a bare `%`
@@ -422,17 +375,12 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
     reduceOnly = false,
     price?: number,
   ): number {
-    // A reduce-only order closes the OPPOSITE side — a buy reduces a
-    // short, a sell reduces a long. Pass that PositionSide so a bare `%`
-    // sizes off the correct leg on hedged accounts (no-op on one-way
-    // accounts, which only have a single leg per symbol).
-    const reduceSide = reduceOnly ? (this.side === OrderSide.Buy ? PositionSide.Short : PositionSide.Long) : undefined;
     const amount = this.parseSizeAndConvertIfUsd(
       exchange,
       symbol,
       size,
       true,
-      reduceSide,
+      this.sizingSide(exchange, symbol, this.side, reduceOnly),
       reduceOnly ? 'position' : 'balance',
       price,
     );

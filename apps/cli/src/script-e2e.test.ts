@@ -80,6 +80,8 @@ const buildStubAdapter = (
   const placeOrderCalls: unknown[] = [];
   const runCommandCalls: { command: string; opts: unknown }[] = [];
   return {
+    // This file-loader fixture has immutable account owners.
+    captureAccountOwners: () => () => undefined,
     getActiveAccount: () => overrides.activeAccount ?? 'mybybit',
     getActiveAccounts: () => [overrides.activeAccount ?? 'mybybit'],
     getActiveSymbol: () => 'BTCUSDT',
@@ -115,7 +117,8 @@ const buildStubAdapter = (
     placeOrders: async () => ({ orderIds: [] }),
     cancelOrder: async () => {},
     cancelOrders: async () => ({ canceled: 0 }),
-    updateOrder: async () => {},
+    updateOrder: async () => ({}),
+    amendEntryStop: async () => {},
     closePosition: async () => ({ orderIds: [] }),
     setLeverage: async () => {},
     setPositionMode: async () => {},

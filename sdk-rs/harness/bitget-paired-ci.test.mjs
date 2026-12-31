@@ -1,8 +1,12 @@
+import { PHYSICAL_JOB_RELISTS } from './physical-job.mjs';
 import assert from 'node:assert/strict';
 import test, { mock } from 'node:test';
 import { BITGET_CUMULATIVE_ANCHOR } from './bitget-paired-steady.mjs';
 import { familyComparisonAuthority } from './cpu-family-identity.mjs';
 import { RETIRED_RUST_LANDING_TIP, selectBitgetPair } from './bitget-paired-ci.mjs';
+import { isolateGitEnvironment } from './git-fixture-isolation.mjs';
+
+isolateGitEnvironment();
 
 const A = 'a'.repeat(40), B = 'b'.repeat(40), H = 'c'.repeat(40), TREE = 'd'.repeat(40);
 function fixture() {
@@ -310,7 +314,7 @@ test('run 40518541502: the paired producer is re-listed until GitHub lists it wi
   const unassigned = await relisted(p => [{ ...p, runner_id: 0, status: 'in_progress' }]);
   await assert.rejects(unassigned.result,
     /missing\/duplicate paired physical producer; candidates \[\{"id":30,"name":"Rust \/ Bitget counterbalanced steady CPU","run_attempt":1,"runner_id":0,"status":"in_progress"\}\]/);
-  assert.equal(unassigned.sleeps.length, 6);
+  assert.equal(unassigned.sleeps.length, PHYSICAL_JOB_RELISTS);
   const duplicate = await relisted(p => [p, p]);
   await assert.rejects(duplicate.result, /missing\/duplicate paired physical producer/);
   assert.equal(duplicate.sleeps.length, 0);

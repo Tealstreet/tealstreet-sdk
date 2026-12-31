@@ -1,4 +1,5 @@
 import { formatPrice } from '@tealstreet/utils/src/formatting/formatPrice';
+import { demoNamesOutsideTotal } from '@tealstreet/safe-cex/src/accounts/demoTotals';
 import { OrderStatus, OrderType, PositionSide, type Position, type Order } from '@tealstreet/safe-cex/src/types';
 import {
   calculatePositionAccountLeverage,
@@ -15,6 +16,7 @@ import {
   separatorRow,
   renderTable,
 } from '../../table';
+import { displayPriceStep } from '../../utils/marketPrecision';
 
 const formatKnown = (value: number | null, render: (value: number) => string): string =>
   value !== null && Number.isFinite(value) ? render(value) : '—';
@@ -26,6 +28,12 @@ export type AccountExchange = {
   accountName: string;
   exchange: ExchangeLike;
 };
+
+export const DEMO_NOT_INCLUDED = 'Demo account not included in the total';
+
+/** Demo accounts a total across `accounts` leaves out. */
+export const demoOutsideTotal = (accounts: AccountExchange[]): ReadonlySet<string> =>
+  demoNamesOutsideTotal(accounts.map(({ accountName, exchange }) => ({ name: accountName, exchange: exchange.name })));
 
 /**
  * Format order type for display
@@ -74,8 +82,8 @@ export function formatPositionsTable(exchange: Pick<ExchangeLike, 'store'>): str
   for (const pos of positions) {
     const ticker = exchange.store?.tickers?.find((t) => t.symbol === pos.symbol);
     const market = exchange.store?.markets?.find((m) => m.symbol === pos.symbol);
-    const pricePrecision = market?.precision?.price;
     const markPrice = ticker?.mark ?? ticker?.last ?? 0;
+    const pricePrecision = displayPriceStep(market, pos.entryPrice, markPrice);
     const sideStyle: TextStyle = pos.side === PositionSide.Long ? 'green' : 'red';
     const side = pos.side === PositionSide.Long ? 'LONG' : 'SHORT';
     const pnlStyle: TextStyle = pos.unrealizedPnl >= 0 ? 'green' : 'red';
@@ -137,7 +145,7 @@ export function formatOrdersTable(exchange: Pick<ExchangeLike, 'store'>): string
 
   for (const order of orders) {
     const market = exchange.store?.markets?.find((m) => m.symbol === order.symbol);
-    const pricePrecision = market?.precision?.price;
+    const pricePrecision = displayPriceStep(market, order.price, order.takeProfit, order.stopLoss);
     const sideStyle: TextStyle = order.side === 'buy' ? 'green' : 'red';
     const side = order.side === 'buy' ? 'BUY' : 'SELL';
     const type = formatOrderTypeLabel(order.type);
@@ -281,6 +289,7 @@ export function formatMultiAccountPositionsTable(accounts: AccountExchange[]): s
     rows: [],
   };
 
+  const outside = demoOutsideTotal(accounts);
   let totalPnl = 0;
   let currentAccount = '';
 
@@ -293,8 +302,8 @@ export function formatMultiAccountPositionsTable(accounts: AccountExchange[]): s
 
     const ticker = exchange.store?.tickers?.find((t) => t.symbol === pos.symbol);
     const market = exchange.store?.markets?.find((m) => m.symbol === pos.symbol);
-    const pricePrecision = market?.precision?.price;
     const markPrice = ticker?.mark ?? ticker?.last ?? 0;
+    const pricePrecision = displayPriceStep(market, pos.entryPrice, markPrice);
     const sideStyle: TextStyle = pos.side === PositionSide.Long ? 'green' : 'red';
     const side = pos.side === PositionSide.Long ? 'LONG' : 'SHORT';
     const pnlStyle: TextStyle = pos.unrealizedPnl >= 0 ? 'green' : 'red';
@@ -306,7 +315,7 @@ export function formatMultiAccountPositionsTable(accounts: AccountExchange[]): s
     const levStyle: TextStyle = accountLev === null ? 'dim' : accountLev > 5 ? 'yellow' : 'cyan';
     const levStr = `${formatKnown(accountLev, (value) => value.toFixed(2))}/${pos.leverage}x`;
 
-    totalPnl += pos.unrealizedPnl;
+    if (!outside.has(accountName)) totalPnl += pos.unrealizedPnl;
 
     const pnlStr = `${pnlSign}${formatPrice(pos.unrealizedPnl)} (${pnlPercent === null ? '—' : `${pnlSign}${pnlPercent.toFixed(1)}%`})`;
     tableData.rows.push({
@@ -325,7 +334,7 @@ export function formatMultiAccountPositionsTable(accounts: AccountExchange[]): s
 
   const totalPnlStyle: TextStyle = totalPnl >= 0 ? 'green' : 'red';
   const totalSign = totalPnl >= 0 ? '+' : '';
-  tableData.footer = `Total uPnL (all accounts): ${totalSign}${formatPrice(totalPnl)}`;
+  tableData.footer = `Total uPnL (${outside.size > 0 ? 'demo not included' : 'all accounts'}): ${totalSign}${formatPrice(totalPnl)}`;
   tableData.footerStyle = totalPnlStyle;
 
   return renderTable(tableData);
@@ -385,7 +394,7 @@ export function formatMultiAccountOrdersTable(accounts: AccountExchange[]): stri
     currentAccount = accountName;
 
     const market = exchange.store?.markets?.find((m) => m.symbol === order.symbol);
-    const pricePrecision = market?.precision?.price;
+    const pricePrecision = displayPriceStep(market, order.price, order.takeProfit, order.stopLoss);
     const sideStyle: TextStyle = order.side === 'buy' ? 'green' : 'red';
     const side = order.side === 'buy' ? 'BUY' : 'SELL';
     const type = formatOrderTypeLabel(order.type);
@@ -431,6 +440,7 @@ export function formatMultiAccountMarginTable(accounts: AccountExchange[]): stri
     rows: [],
   };
 
+  const outside = demoOutsideTotal(accounts);
   let grandTotalBalance = 0;
   let grandTotalPnl = 0;
   const accountNotionals: Array<{ notional: number | null }> = [];
@@ -445,9 +455,11 @@ export function formatMultiAccountMarginTable(accounts: AccountExchange[]): stri
       totalUnrealizedPnl += pos.unrealizedPnl;
     }
 
-    grandTotalBalance += balance?.total ?? 0;
-    grandTotalPnl += totalUnrealizedPnl;
-    accountNotionals.push({ notional: totalNotional });
+    if (!outside.has(accountName)) {
+      grandTotalBalance += balance?.total ?? 0;
+      grandTotalPnl += totalUnrealizedPnl;
+      accountNotionals.push({ notional: totalNotional });
+    }
 
     const freeMargin = balance?.free ?? (balance?.total ?? 0) - (balance?.used ?? 0);
     const accountLev = calculatePositionAccountLeverage(totalNotional, balance?.total ?? 0);
@@ -487,6 +499,7 @@ export function formatMultiAccountMarginTable(accounts: AccountExchange[]): stri
       cell(grandPnlSign + formatPrice(grandTotalPnl), grandPnlStyle),
     ],
   });
+  if (outside.size > 0) tableData.footer = DEMO_NOT_INCLUDED;
 
   return renderTable(tableData);
 }

@@ -135,6 +135,44 @@ fn inverse_positions_fetch_each_coin_atomically_and_preserve_native_pnl() {
     assert_eq!((rows[1].contracts, rows[1].notional), (0.1332, 333.0));
     assert_eq!(rows[0].unrealized_pnl, 0.01);
     assert_eq!(rows[0].realized_pnl, Some(0.17));
+    // AGT-391: published PnL is quote-valued at mark; the coin stays native.
+    let store = h.engine.store();
+    assert_eq!(store.public_unrealized_pnl(0), Some(500.0));
+    assert_eq!(store.position_output_extras(0).unwrap()[1], Some(0.01));
+}
+
+#[test]
+fn inverse_public_pnl_follows_mark_without_changing_native_pnl() {
+    let mut h = started(TICKERS);
+    positions(
+        &mut h,
+        position("BTCUSD", "1000", "25000", "100"),
+        position("ETHUSD", "333", "2000", "100"),
+    );
+    let mut tickers = h.engine.store().tickers().to_vec();
+    let ticker = tickers.iter_mut().find(|t| t.symbol == "BTCUSD").unwrap();
+    ticker.mark = 60_000.0;
+    ticker.last = 90_000.0;
+    h.engine.store_mut().set_tickers(tickers);
+    for (native, quote) in [(0.01, 600.0), (-0.01, -600.0), (0.0, 0.0)] {
+        h.engine.store_mut().update_positions(|p| {
+            if p.symbol == "BTCUSD" {
+                p.unrealized_pnl = native;
+            }
+        });
+        let store = h.engine.store();
+        let index = store
+            .positions()
+            .iter()
+            .position(|p| p.symbol == "BTCUSD")
+            .unwrap();
+        assert_eq!(store.public_unrealized_pnl(index), Some(quote));
+        assert_eq!(store.public_positions()[index].unrealized_pnl, quote);
+        assert_eq!(
+            store.position_output_extras(index).unwrap()[1],
+            Some(native)
+        );
+    }
 }
 
 #[test]
@@ -205,6 +243,23 @@ fn inverse_position_row_mark_sizes_coin_quantity_before_any_ticker_loads() {
 }
 
 #[test]
+fn an_inverse_average_prices_the_first_fill_only() {
+    let mut h = ready();
+    h.login();
+    h.engine.take_frame(h.now);
+    for (total, average, price) in [("100", "49000", 49000.0), ("200", "49500", 0.0)] {
+        let mut row = order("averaged", "50000");
+        row["tradeId"] = json!(total);
+        row["accBaseVolume"] = json!(total);
+        row["priceAvg"] = json!(average);
+        ws_order(&mut h, row);
+        let fills = wire::fills(h.engine.take_frame(h.now).unwrap()).unwrap();
+        let fills: Vec<_> = fills.iter().map(|f| (f.price, f.amount)).collect();
+        assert_eq!(fills, [(price, 100.0)], "{total}");
+    }
+}
+
+#[test]
 fn inverse_orders_convert_only_remaining_and_keep_native_extra_and_fill_units() {
     let mut h = ready();
     h.login();
@@ -212,6 +267,7 @@ fn inverse_orders_convert_only_remaining_and_keep_native_extra_and_fill_units() 
     let mut row = order("native-fill", "50000");
     row["tradeId"] = json!("exec-1");
     row["priceAvg"] = json!("49000");
+    row["accBaseVolume"] = json!("100");
     ws_order(&mut h, row.clone());
     ws_order(&mut h, row);
     let o = h.engine.store().order("native-fill").unwrap();
@@ -593,6 +649,55 @@ fn explicit_inverse_trailing_size_does_not_require_position_notional() {
         assert_eq!(payload["planType"], "track_plan");
         assert_eq!(payload["size"], "5");
     }
+}
+
+/// Coin-margined sizes are USD contracts: the position's notional plus the entry.
+#[test]
+fn an_inverse_stop_covers_the_position_and_its_entry_in_contracts() {
+    let mut h = ready();
+    h.engine.store_mut().update_positions(|p| {
+        if p.symbol == "BTCUSD" {
+            p.notional = 1000.0;
+        }
+    });
+    h.requests.clear();
+    h.command(Command::PlaceOrders {
+        command: 94,
+        orders: [
+            json!({"symbol":"BTCUSD","type":"market","side":"buy","amount":20}),
+            json!({"symbol":"BTCUSD","type":"stop_market","side":"sell","amount":5000,"price":48000}),
+        ]
+        .map(|order| serde_json::from_value(order).unwrap())
+        .into(),
+    });
+    let entry = h.take("/batch-place-order");
+    h.reply(
+        entry.id,
+        200,
+        r#"{"code":"00000","data":{"successList":[{"orderId":"entry"}],"failureList":[]}}"#,
+    );
+    let size = |body: Option<String>| {
+        serde_json::from_str::<Value>(&body.unwrap()).unwrap()["size"].clone()
+    };
+    let stop = h.take("/place-tpsl-order");
+    assert_eq!(size(stop.body), "1020");
+    h.reply(
+        stop.id,
+        400,
+        r#"{"code":"25225","msg":"Insufficient available quantity in position","data":null}"#,
+    );
+    let smaller = h.take("/place-tpsl-order");
+    assert_eq!(size(smaller.body), "1000");
+    h.reply(
+        smaller.id,
+        200,
+        r#"{"code":"00000","data":{"orderId":"stop"}}"#,
+    );
+    assert!(
+        h.done
+            .iter()
+            .any(|(id, result)| *id == 94 && result.is_ok())
+    );
 }
 
 #[test]

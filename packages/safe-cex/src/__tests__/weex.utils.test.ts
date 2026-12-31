@@ -1,14 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { WeexExchange } from './reference/weex/weex.exchange';
-import {
-  normalizeMarket,
-  normalizePosition,
-  normalizePublicTrade,
-  normalizeTicker,
-  normalizeTimestampToMs,
-} from './reference/weex/weex.utils';
-import { DefaultStore } from '../store/store.base';
+import { FrameStore } from '../store/frameStore';
 import {
   MarginType,
   OrderSide,
@@ -18,6 +10,15 @@ import {
   PositionMode,
   PositionSide,
 } from '../types';
+import { nativeFixture } from './cutover/nativeFixture';
+import { WeexExchange } from './reference/weex/weex.exchange';
+import {
+  normalizeMarket,
+  normalizePosition,
+  normalizePublicTrade,
+  normalizeTicker,
+  normalizeTimestampToMs,
+} from './reference/weex/weex.utils';
 
 const rawMarket = {
   symbol: 'BTCUSDT',
@@ -45,6 +46,7 @@ describe('WEEX normalizers', () => {
     const market = normalizeMarket(rawMarket);
 
     expect(market).toMatchObject({
+      reduceOnlyMarket: true,
       id: 'BTCUSDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -55,7 +57,7 @@ describe('WEEX normalizers', () => {
         amount: { min: 0.0001, max: 1200 },
         leverage: { min: 1, max: 400 },
       },
-      contractSize: 0.0001,
+      contractSize: 1,
       makerFee: 0.0002,
       takerFee: 0.0008,
     });
@@ -155,9 +157,14 @@ describe('WEEX normalizers', () => {
 
 describe('WEEX order payload formatting', () => {
   const createExchange = () => {
-    const store = new DefaultStore();
+    const store = new FrameStore();
     const exchange = new WeexExchange('weex', { key: '', secret: '', passphrase: '', publicDataOnly: true }, store);
-    store.update({ markets: [normalizeMarket(rawMarket)] });
+    store.apply(
+      nativeFixture(
+        { markets: [normalizeMarket(rawMarket)] },
+        store.markets.map((row) => row.symbol),
+      ),
+    );
     return exchange;
   };
 
@@ -178,7 +185,7 @@ describe('WEEX order payload formatting', () => {
       positionSide: 'LONG',
       type: 'LIMIT',
       timeInForce: 'GTC',
-      quantity: '0.1235',
+      quantity: '0.1234',
       price: '78123.5',
     });
     expect(payload.newClientOrderId).toMatch(/^ts/);

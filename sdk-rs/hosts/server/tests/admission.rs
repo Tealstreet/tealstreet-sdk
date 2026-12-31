@@ -42,6 +42,7 @@ fn connection_bound_one_use_and_freshness() {
     .unwrap();
     assert!(!wrong_connection.verify(11, 1001, &signature));
     assert!(!wrong_connection.verify(10, 1001, &signature));
+    // 999: the issuer allows no future skew; only the device's prepare does (TEAL-842).
     for now in [999, 16_001, u64::MAX] {
         let mut expired = LocalProof::issue(10, "one", [2; 32], key(), 1000).unwrap();
         let signature =

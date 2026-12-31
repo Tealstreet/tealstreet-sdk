@@ -1,6 +1,6 @@
 import type { Axios } from 'axios';
 import type { ManipulateType } from 'dayjs';
-import type { Store } from '../../../store/store.interface';
+import type { StoreData } from '../../../generated/StoreData';
 import type { ExchangeName } from '../../../types';
 
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -16,6 +16,9 @@ import qs from 'qs';
 import * as sdk from 'zklink-web-sdk-alpha';
 
 import { sleep } from '@tealstreet/sleep/src/sleep';
+import { BaseExchange } from '../../../exchanges/base';
+import { patternClientOrderIdRule } from '../../../exchanges/clientOrderId';
+import { FrameStore } from '../../../store/frameStore';
 import {
   Balance,
   Candle,
@@ -48,9 +51,12 @@ import { mergeUpdatesUsingLastUpdate } from '../../../utils/mergeUpdatesUsingLas
 import { omitUndefined } from '../../../utils/omitUndefined';
 import { adjust, subtract } from '../../../utils/safe-math';
 import { virtualClock } from '../../../utils/virtualClock';
-import { BaseExchange } from '../../../exchanges/base';
-import { patternClientOrderIdRule } from '../../../exchanges/clientOrderId';
+import { nativeLiquidationPrice } from '../../cutover/nativePosition';
+import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize } from '../orderSizes';
+import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, replacing } from '../stopEntryLegs';
 import { createAPI } from './apexomni.api';
+import { provenRefusal, SeparateLegs } from './apexomni.separateLegs';
 import {
   BROKER_ID,
   ENDPOINTS,
@@ -155,7 +161,7 @@ export class ApexOmniExchange extends BaseExchange {
     return this.unifiedMarginStatus === 1 ? 'CONTRACT' : 'UNIFIED';
   }
 
-  constructor(exchangeName: ExchangeName, opts: ExchangeOptions, store: Store) {
+  constructor(exchangeName: ExchangeName, opts: ExchangeOptions, store: FrameStore) {
     super(exchangeName, opts, store);
 
     this.xhr = rateLimit(createAPI(opts, this), { maxRPS: 5 });
@@ -212,25 +218,29 @@ export class ApexOmniExchange extends BaseExchange {
         this.fetchMarkets().then((markets) => {
           if (this.isDisposed) return [];
           this.log(`Loaded ${markets.length} ApeX Pro markets`);
-          this.store.update({
-            markets,
-            tickers: markets.map((market) => ({
-              id: market.id,
-              symbol: market.symbol,
-              bid: 0,
-              ask: 0,
-              last: 0,
-              volume: 0,
-              quoteVolume: 0,
-              mark: 0,
-              index: 0,
-              percentage: 0,
-              openInterest: 0,
-              fundingRate: 0,
-              fundingTime: 0,
-            })),
-            loaded: { ...this.store.loaded, markets: true, tickers: true },
-          });
+          applyReferenceFixture(
+            this.store,
+            {
+              markets,
+              tickers: markets.map((market) => ({
+                id: market.id,
+                symbol: market.symbol,
+                bid: 0,
+                ask: 0,
+                last: 0,
+                volume: 0,
+                quoteVolume: 0,
+                mark: 0,
+                index: 0,
+                percentage: 0,
+                openInterest: 0,
+                fundingRate: 0,
+                fundingTime: 0,
+              })),
+              loaded: { markets: true, tickers: true },
+            },
+            this.store.markets.map((row) => row.symbol),
+          );
           return markets;
         }),
       ]);
@@ -246,33 +256,61 @@ export class ApexOmniExchange extends BaseExchange {
     // start ticking live data
     // balance, tickers, positions
     if (publicDataOnly) {
-      this.store.update({
-        loaded: { ...this.store.loaded, balance: true, positions: true, orders: true },
-      });
+      applyReferenceFixture(
+        this.store,
+        {
+          loaded: { balance: true, positions: true, orders: true },
+        },
+        this.store.markets.map((row) => row.symbol),
+      );
       return;
     }
 
-    this.store.update({ options: { ...this.store.options, isHedged: true } });
+    applyReferenceFixture(
+      this.store,
+      { options: { ...this.store.options, isHedged: true } },
+      this.store.markets.map((row) => row.symbol),
+    );
     this.privateWebsocket.connectAndSubscribe();
 
     try {
       const [, balance] = await Promise.all([
         this.fetchPositions().then((positions) => {
           if (this.isDisposed) return [];
-          this.store.addOrUpdatePositionsFull(positions);
-          this.store.update({
-            loaded: { ...this.store.loaded, positions: true, orders: true },
-          });
+          (() => {
+            const incoming: StoreData['positions'] = positions;
+            return applyReferenceFixture(
+              this.store,
+              {
+                positions: incoming.map((row) => ({
+                  ...this.store.positions.find((old) => old.id === row.id),
+                  ...row,
+                })),
+              },
+              this.store.markets.map((row) => row.symbol),
+            );
+          })();
+          applyReferenceFixture(
+            this.store,
+            {
+              loaded: { positions: true, orders: true },
+            },
+            this.store.markets.map((row) => row.symbol),
+          );
           return positions;
         }),
         this.fetchRawBalance(),
       ]);
 
       if (this.isDisposed) return;
-      this.store.update({
-        balance,
-        loaded: { ...this.store.loaded, balance: true },
-      });
+      applyReferenceFixture(
+        this.store,
+        {
+          balance,
+          loaded: { balance: true },
+        },
+        this.store.markets.map((row) => row.symbol),
+      );
     } catch (err: any) {
       this.emitAndLogError(err);
     }
@@ -297,20 +335,44 @@ export class ApexOmniExchange extends BaseExchange {
           : fetchedPositions;
 
       // Update positions - note this is now safe because we're also fetching orders
-      this.store.addOrUpdatePositionsFull(positions);
-      this.store.addOrUpdateOrdersFull(fetchedOrders);
+      (() => {
+        const incoming: StoreData['positions'] = positions;
+        return applyReferenceFixture(
+          this.store,
+          {
+            positions: incoming.map((row) => ({ ...this.store.positions.find((old) => old.id === row.id), ...row })),
+          },
+          this.store.markets.map((row) => row.symbol),
+        );
+      })();
+      (() => {
+        const incoming: StoreData['orders'] = fetchedOrders;
+        return applyReferenceFixture(
+          this.store,
+          { orders: incoming.map((row) => ({ ...this.store.orders.find((old) => old.id === row.id), ...row })) },
+          this.store.markets.map((row) => row.symbol),
+        );
+      })();
 
-      this.store.update({
-        loaded: { ...this.store.loaded, positions: true, orders: true },
-      });
+      applyReferenceFixture(
+        this.store,
+        {
+          loaded: { positions: true, orders: true },
+        },
+        this.store.markets.map((row) => row.symbol),
+      );
 
       const balance = await this.fetchBalance();
 
       if (this.isDisposed) return;
-      this.store.update({
-        balance,
-        loaded: { ...this.store.loaded, balance: true },
-      });
+      applyReferenceFixture(
+        this.store,
+        {
+          balance,
+          loaded: { balance: true },
+        },
+        this.store.markets.map((row) => row.symbol),
+      );
     } catch (err: any) {
       this.emitAndLogError(err);
     }
@@ -403,16 +465,22 @@ export class ApexOmniExchange extends BaseExchange {
       .filter((p: Position | null): p is Position => p !== null);
 
     if (!this.store.zkLinkConfig?.l2Key) {
-      this.store.updateZkLinkConfig({
-        ...this.store.zkLinkConfig,
-        l2Key: data.data.l2key,
-        ethereumAddress: data.data.ethereumAddress,
-        id: data.data.id,
-        spotAccount: data.data.spotAccount,
-        spotWallets: data.data.spotWallets,
-        contractAccount: data.data.contractAccount,
-        contractWallets: data.data.contractWallets,
-      });
+      applyReferenceFixture(
+        this.store,
+        {
+          zkLinkConfig: {
+            ...this.store.zkLinkConfig,
+            l2Key: data.data.l2key,
+            ethereumAddress: data.data.ethereumAddress,
+            id: data.data.id,
+            spotAccount: data.data.spotAccount,
+            spotWallets: data.data.spotWallets,
+            contractAccount: data.data.contractAccount,
+            contractWallets: data.data.contractWallets,
+          },
+        },
+        this.store.markets.map((row) => row.symbol),
+      );
     }
 
     // data.data.accounts?.forEach((account: any) => {
@@ -434,7 +502,7 @@ export class ApexOmniExchange extends BaseExchange {
           unrealizedPnl: 0,
           contracts: 0,
           leverage: 1 / +m.info?.initialMarginRate || 10,
-          liquidationPrice: 0,
+          liquidationPrice: null,
           positionMode: PositionMode.Hedged,
           marginType: MarginType.Cross,
         },
@@ -447,7 +515,7 @@ export class ApexOmniExchange extends BaseExchange {
           unrealizedPnl: 0,
           contracts: 0,
           leverage: 1 / +m.info?.initialMarginRate || 10,
-          liquidationPrice: 0,
+          liquidationPrice: null,
           positionMode: PositionMode.Hedged,
           marginType: MarginType.Cross,
         },
@@ -481,8 +549,13 @@ export class ApexOmniExchange extends BaseExchange {
     });
 
     const mappedOrders = filteredOrders.flatMap((order: any) => this.mapOrder(order));
+    // The stream owns `isPositionTpsl` rows; a list without one does not remove it.
+    const listed = new Set(mappedOrders.map((order: Order) => order.id));
+    const unlisted = this.store.orders.filter(
+      (order) => this.positionLegs.has(order.id) && !listed.has(order.id) && order.status === OrderStatus.Open,
+    );
 
-    return mappedOrders;
+    return [...mappedOrders, ...unlisted];
   };
 
   private normalizeApexSymbolKey = (value: unknown) =>
@@ -1069,10 +1142,16 @@ export class ApexOmniExchange extends BaseExchange {
       },
     } = await this.xhr.get<Record<string, any>>(ENDPOINTS.SYMBOLS);
 
-    this.store.updateZkLinkConfig({
-      ...this.store.zkLinkConfig,
-      contractConfig,
-    });
+    applyReferenceFixture(
+      this.store,
+      {
+        zkLinkConfig: {
+          ...this.store.zkLinkConfig,
+          contractConfig,
+        },
+      },
+      this.store.markets.map((row) => row.symbol),
+    );
     // {
     //   "baselinePositionValue": "50000",
     //   "crossId": 30002,
@@ -1160,6 +1239,7 @@ export class ApexOmniExchange extends BaseExchange {
       .filter((market: Record<string, any>) => market.enableTrade)
       .map((market: any) => {
         return {
+          reduceOnlyMarket: true,
           // old id isn't unique with expiring usdc futs
           // id: `${market.baseCoin}/${market.quoteCoin}:${market.settleCoin}`,
           id: market.symbol,
@@ -1313,7 +1393,17 @@ export class ApexOmniExchange extends BaseExchange {
     tpTriggerPrice: 70000
     tpTriggerPriceType: INDEX
    */
-  placeOrder = async (opts: PlaceOrderOpts) => {
+  // AGT-120: the inherited batch places one by one, so refuse a reduce-only order with legs first.
+  placeOrders = async (orders: PlaceOrderOpts[]) => {
+    if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
+    this.assertCallerClientOrderIds(orders);
+    const orderIds = await mapSeries(orders, (order) => this.placeOrder(order));
+    return orderIds.flat();
+  };
+
+  placeOrder = async (opts: PlaceOrderOpts, entry?: string, sent?: (clientOrderId: string, size: number) => void) => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     // Resolved before SDK init and signing: the ID is hashed into the signed nonce.
     const callerClientOrderId = this.resolveCallerClientOrderId(opts);
     const market = this.store.marketsBySymbol[opts.symbol];
@@ -1326,7 +1416,7 @@ export class ApexOmniExchange extends BaseExchange {
     const pPrice = market.precision.price;
     const pAmount = market.precision.amount;
 
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount);
     if (
       !Number.isFinite(amount) ||
       amount <= 0 ||
@@ -1399,7 +1489,11 @@ export class ApexOmniExchange extends BaseExchange {
       executionPrice = `${pPrice}`;
     }
 
-    const mappedOrderType = inverseObj(ORDER_TYPE)[type];
+    const mappedOrderType = entry
+      ? type === OrderType.StopLoss
+        ? 'STOP_MARKET'
+        : 'TAKE_PROFIT_MARKET'
+      : inverseObj(ORDER_TYPE)[type];
     const mappedSide = inverseObj(ORDER_SIDE)[opts.side];
 
     // For TP/SL orders, triggerPrice comes from either opts.triggerPrice or opts.price
@@ -1446,7 +1540,8 @@ export class ApexOmniExchange extends BaseExchange {
     const contracts: readonly unknown[] = contractConfig.perpetualContract;
 
     const responses = await mapSeries(payloads, async (p, index) => {
-      const clientOrderId = callerClientOrderId ?? generateApeXRandomClientId(String(this.store.zkLinkConfig?.id));
+      const clientOrderId =
+        callerClientOrderId ?? generateApeXRandomClientId(entry ?? String(this.store.zkLinkConfig?.id));
       const expirationIsoTimestamp = (virtualClock.getCurrentTimeMs() + 30 * 24 * 60 * 60 * 1000) as any;
 
       // if (!this.store.starkConfig) {
@@ -1614,6 +1709,7 @@ export class ApexOmniExchange extends BaseExchange {
         },
       });
 
+      sent?.(clientOrderId, Number(p.size));
       const { data } = await this.unlimitedXHR.post(ENDPOINTS.CREATE_ORDER, stringifiedParams, {
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
@@ -1644,7 +1740,29 @@ export class ApexOmniExchange extends BaseExchange {
     Set<(quantity: number, terminal: boolean, fill: boolean, timestamp?: number) => void>
   >();
 
+  /** Live stops and take profits marked `isPositionTpsl`, kept from the stream. */
+  positionLegs = new Set<string>();
+  /** When the stream last sent an order's row. */
+  streamedAt = new Map<string, number>();
+  /** The client ids a live entry's own legs carry once ApeX makes orders of them. */
+  private legClients = new Map<string, { [OrderType.StopLoss]?: string; [OrderType.TakeProfit]?: string }>();
+  separateLegs = new SeparateLegs(this);
+
+  private noteLegClients = (row: Record<string, any>) => {
+    const id = String(row.id);
+    if (['FILLED', 'EXPIRED', 'CANCELED'].includes(row.status)) {
+      this.legClients.delete(id);
+      return;
+    }
+    const stop = (v(row, 'openSlParams') || v(row, 'openSlParam'))?.clientOrderId;
+    const profit = (v(row, 'openTpParams') || v(row, 'openTpParam'))?.clientOrderId;
+    if (stop || profit) this.legClients.set(id, { [OrderType.StopLoss]: stop, [OrderType.TakeProfit]: profit });
+  };
+
   noteAmendOrderProgress = (id: string, filled: number, terminal: boolean, updatedAt?: unknown) => {
+    this.streamedAt.delete(id);
+    this.streamedAt.set(id, virtualClock.getCurrentTimeMs());
+    if (this.streamedAt.size > 4096) this.streamedAt.delete(this.streamedAt.keys().next().value!);
     if (!id || !Number.isFinite(filled) || filled < 0) return;
     const timestamp = this.normalizeExecutionTimestampToMilliseconds(updatedAt) ?? virtualClock.getCurrentTimeMs();
     this.amendmentObservers.get(id)?.forEach((observe) => observe(filled, terminal, false, timestamp));
@@ -1709,6 +1827,7 @@ export class ApexOmniExchange extends BaseExchange {
     let reportedAt = started;
     let overflow = false;
     let terminal = false;
+    let cancelling = false;
     const observe = (quantity: number, closed: boolean, execution: boolean, timestamp?: number) => {
       if (execution && (timestamp === undefined || timestamp < started)) return;
       if (execution) {
@@ -1733,18 +1852,46 @@ export class ApexOmniExchange extends BaseExchange {
     observers.add(observe);
     this.amendmentObservers.set(baseOrderId, observers);
     try {
-      await this.cancelOrders([baseOrder]);
+      const own = this.legClients.get(baseOrderId) ?? {};
+      await this.separateLegs.beforeCancel(baseOrder, newOrder);
+      let filledWhole = false;
+      cancelling = true;
+      try {
+        await this.cancelOrders([baseOrder]);
+      } catch (error) {
+        // ApeX refused: the order had filled, or it stands and so do its separate legs.
+        const reason = provenRefusal(error);
+        if (reason === undefined) throw error;
+        const seen = await this.separateLegs.lookAt(baseOrderId);
+        const state = seen?.state;
+        // The stream may lag what the read tells.
+        filled = Math.max(filled, seen?.filled ?? 0);
+        if (state === 'resting') this.separateLegs.tellStays(baseOrderId);
+        if (state === 'resting' || state === undefined) throw error;
+        filledWhole = state === 'fired';
+        if (filledWhole) filled = totalAmount;
+      }
       const latest = this.store.orders.find((stored) => stored.id === baseOrderId);
       if (latest) {
         filled = Math.max(filled, latest.filled);
         terminal ||= latest.status === OrderStatus.Closed || latest.remaining <= 0;
       }
       if (overflow) throw new Error('ApeX Omni amendment exceeded the observed fill limit');
+      const late = subtract(filled, baselineFilled);
+      if (filled >= totalAmount) {
+        const rest = subtract(filled, baselineFilled);
+        await this.separateLegs.settle(baseOrder, newOrder, own, rest);
+        return [];
+      }
+      if (late > 0) await this.separateLegs.late(baseOrder, newOrder, late, filled);
       if (terminal || filled >= totalAmount) return [];
       if (explicitAmount === undefined) newOrder.amount = Math.max(0, baselineRemaining - (filled - baselineFilled));
       if (newOrder.amount <= 0) return [];
-      return await this.placeOrder(newOrder);
+      return await replacing(this, () => this.placeOrder(newOrder));
     } finally {
+      // However it ends: what filled has its stop, or a message names it.
+      if (cancelling) this.separateLegs.tellUncovered(baseOrderId, newOrder, filled);
+      this.separateLegs.done(baseOrderId);
       observers.delete(observe);
       if (observers.size === 0) this.amendmentObservers.delete(baseOrderId);
     }
@@ -1790,7 +1937,14 @@ export class ApexOmniExchange extends BaseExchange {
     });
 
     // Immediately remove all cancelled orders from the store
-    this.store.removeOrders(allOrderIdsToRemove.map((id) => ({ id })));
+    (() => {
+      const removed: Array<Pick<StoreData['orders'][number], 'id'>> = allOrderIdsToRemove.map((id) => ({ id }));
+      return applyReferenceFixture(
+        this.store,
+        { orders: this.store.orders.filter((row) => !removed.some((target) => target.id === row.id)) },
+        this.store.markets.map((row) => row.symbol),
+      );
+    })();
 
     // group into lots of 10
     const lots = chunk(ordersToCancel, 10);
@@ -1857,7 +2011,22 @@ export class ApexOmniExchange extends BaseExchange {
     let foundPositions = this.store.positions.filter((p) => p.symbol === symbol);
     if (foundPositions.length === 0) {
       const fetchedPositions = await this.fetchPositions();
-      this.store.addOrUpdatePositions(fetchedPositions);
+      (() => {
+        const incoming: StoreData['positions'] = fetchedPositions;
+        return applyReferenceFixture(
+          this.store,
+          {
+            positions: [
+              ...this.store.positions.map((row) => {
+                const change = incoming.find((item) => item.id === row.id);
+                return change ? { ...row, ...change } : row;
+              }),
+              ...incoming.filter((row) => !this.store.positions.some((old) => old.id === row.id)),
+            ],
+          },
+          this.store.markets.map((row) => row.symbol),
+        );
+      })();
       foundPositions = fetchedPositions.filter((p) => p.symbol === symbol);
     }
     const position = foundPositions[0];
@@ -1969,7 +2138,7 @@ export class ApexOmniExchange extends BaseExchange {
       unrealizedPnl,
       realizedPnl: parseFloat(v(p, 'curRealisedPnl') ?? v(p, 'realizedPnl') ?? 0),
       contracts,
-      liquidationPrice: parseFloat(v(p, 'liqPrice') || 0),
+      liquidationPrice: nativeLiquidationPrice(parseFloat(v(p, 'liqPrice') || 0)),
       positionMode: PositionMode.Hedged,
       marginType: MarginType.Cross,
       info: p,
@@ -1985,7 +2154,7 @@ export class ApexOmniExchange extends BaseExchange {
       !Number.isFinite(position.leverage) ||
       !Number.isFinite(position.unrealizedPnl) ||
       !Number.isFinite(position.realizedPnl) ||
-      !Number.isFinite(position.liquidationPrice)
+      (position.liquidationPrice !== null && !Number.isFinite(position.liquidationPrice))
     ) {
       throw new Error(`ApeX position snapshot carried invalid quantities for ${market.symbol}`);
     }
@@ -2072,6 +2241,7 @@ export class ApexOmniExchange extends BaseExchange {
   // "remainingSize": "0.001",
   // "status": "OPEN"
   mapOrder(o: Record<string, any>) {
+    this.noteLegClients(o);
     if (
       typeof o.symbol !== 'string' ||
       !o.symbol.trim() ||

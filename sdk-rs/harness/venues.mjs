@@ -1,5 +1,6 @@
 // How the harness drives each venue: the TS exchange class it replays
 // against, and the name the Rust engine is built with.
+import { readFileSync } from 'node:fs';
 import { createHash, createHmac, createPrivateKey, createPublicKey, verify } from 'node:crypto';
 import {
   COINBASE_REPLAY,
@@ -98,6 +99,10 @@ const lighter = (name) => {
     validateMatchedRequest: (record, request) => verifier?.matched(record, request),
     commandResult: (result, command, index) => verifier?.commandResult(result, command, index) ?? result,
     frameText: (text) => verifier?.echoCreated(text) ?? text,
+    // Placement proof reads name the client indexes this replay minted: the key
+    // omits them and validateMatchedRequest checks them against the command's creations.
+    responseText: (text) => verifier?.echoCreated(text) ?? text,
+    generatedQueryId: (name) => name === 'client_order_indexes',
     compareFillPrices: true,
     compareWriteOrder: true,
   };
@@ -277,6 +282,7 @@ const orderly = (alias) => {
     virtualPrivateClock: true,
     waitForAllStageWrites: true,
     orderlyProtocol: true,
+    compareAllOrderTimeInForce: true,
     subscriptionGenerations: true,
     publicTickers: (records) => {
       const seed = records.find((r) => r.type === 'http' && new URL(r.url).pathname === '/v1/public/info');
@@ -527,29 +533,52 @@ const verifyBackpack = ({ method, url, headers, body, now = Date.now() }) => {
   return verify(null, Buffer.from(payload), backpackPublic, Buffer.from(h['x-signature'] ?? '', 'base64'));
 };
 
-const okx = (name) => ({
+const okx = (name, spot = name.endsWith('spot'), demo = name === 'okxdemospot' || name.endsWith('demo')) => ({
   rust: name,
   virtualPrivateClock: true,
   requestKey: typedRequest,
-  ts: {
+  ts: spot ? undefined : {
     module: `${root}/okx/${name.startsWith('okxeu') ? 'okxeu' : 'okx'}.exchange.ts`,
     className: name.startsWith('okxeu') ? 'OKXEUExchange' : 'OKXExchange',
     name,
   },
-  options: { testnet: name.endsWith('demo') },
+  options: { testnet: demo },
+  async initializeReplay(impl, _options, { isPrivate }) {
+    if (!isPrivate || impl !== 'ts') return;
+    // Private tapes pin Date.now; the frozen signer otherwise constructs a
+    // wall-clock Date through dayjs and diverges from the same checked clock.
+    const { virtualClock } = await import('../../packages/safe-cex/src/utils/virtualClock.ts');
+    const { default: dayjs } = await import('dayjs');
+    virtualClock.getCurrentTime = () => dayjs.utc(Date.now());
+  },
   compareBalanceCurrencies: true,
   validateRequest({ method, url, body, headers }) {
     // Independent V5 HTTP proof before matching can erase clocks/aliases.
     const parsed = new URL(url), h = Object.fromEntries((Array.isArray(headers) ? headers : Object.entries(headers ?? {}))
       .map(([key, value]) => [key.toLowerCase(), String(value)]));
-    const host = name.startsWith('okxeu') ? 'eea.okx.com' : name.endsWith('demo') ? 'openapi.okx.com' : 'www.okx.com';
+    const host = name.startsWith('okxeu') ? 'eea.okx.com' : demo ? 'openapi.okx.com' : 'www.okx.com';
     if (parsed.protocol !== 'https:' || parsed.hostname !== host) throw new Error('Invalid OKX native HTTP host');
+    if (spot) {
+      const product = parsed.searchParams.get('instType');
+      const scoped = /\/(instruments|tickers|orders-pending|orders-algo-pending|orders-history(?:-archive)?|fills(?:-history)?)$/.test(parsed.pathname);
+      if ((scoped || product) && product !== 'SPOT') throw new Error('Invalid OKX Spot instrument type');
+      if (/^\/api\/v5\/account\/(positions|account-position-risk|leverage-info)$/.test(parsed.pathname))
+        throw new Error('Position read on OKX Spot');
+    }
     const aliases = new Set(['c', 'clientOrderId', 'clientAlgoId', 'newClientOrderId', 'requestId', 'category', 'symbol']);
     for (const key of parsed.searchParams.keys()) if (aliases.has(key)) throw new Error(`Foreign OKX query alias ${key}`);
     if (ArrayBuffer.isView(body) || body instanceof ArrayBuffer) body = new TextDecoder().decode(body);
     const raw = body == null ? '' : typeof body === 'string' ? body : JSON.stringify(body);
     if (raw) {
       const rows = parseRequestJson(raw);
+      if (spot && /\/trade\/(?:batch-orders|order-algo)$/.test(parsed.pathname)) {
+        for (const row of Array.isArray(rows) ? rows : [rows]) {
+          if (row.tdMode !== 'cash' || row.posSide !== undefined || row.reduceOnly !== undefined)
+            throw new Error('Invalid OKX Spot cash placement');
+          if (row.ordType === 'market' && row.tgtCcy !== 'base_ccy')
+            throw new Error('Invalid OKX Spot market size unit');
+        }
+      }
       const visit = (value) => {
         if (Array.isArray(value)) return value.forEach(visit);
         if (!value || typeof value !== 'object') return;
@@ -560,7 +589,7 @@ const okx = (name) => ({
       };
       visit(rows);
     }
-    if (name.endsWith('demo') ? h['x-simulated-trading'] !== '1' : h['x-simulated-trading'] !== undefined)
+    if (demo ? h['x-simulated-trading'] !== '1' : h['x-simulated-trading'] !== undefined)
       throw new Error('Invalid OKX simulated-trading header');
     const privatePath = /^\/api\/v5\/(account|trade)\//.test(parsed.pathname);
     if (!privatePath && !h['ok-access-sign']) return;
@@ -572,7 +601,7 @@ const okx = (name) => ({
     const expected = createHmac('sha256', 'replay-secret').update(`${timestamp}${method.toUpperCase()}${parsed.pathname}${parsed.search}${raw}`).digest('base64');
     if (h['ok-access-sign'] !== expected) throw new Error('Invalid OKX signed HTTP signature');
   },
-  prepareTs(exchange) {
+  prepareTs(exchange, _TapeWebSocket, publishNativeFixture) {
     const fetchMarkets = exchange.fetchMarkets.bind(exchange);
     exchange.fetchMarkets = async () => (await fetchMarkets()).map((market) => {
       if (Number.isFinite(market.limits.amount.max)) return market;
@@ -648,7 +677,7 @@ const okx = (name) => ({
         validatePositions(exchange.store.positions);
         const equity = authoritativeEquity ?? exchange.store.balance.total + exchange.store.balance.upnl;
         positionTopic(message);
-        exchange.store.update({ balance: { ...exchange.store.balance, ...balanceFromRows(equity) } });
+        publishNativeFixture({ balance: { ...exchange.store.balance, ...balanceFromRows(equity) } });
       };
       const accountTopic = exchange.privateWebsocket.handleAccountTopic.bind(exchange.privateWebsocket);
       exchange.privateWebsocket.handleAccountTopic = (message) => {
@@ -661,7 +690,7 @@ const okx = (name) => ({
         if (!values.length) return;
         authoritativeEquity = round(values.reduce((sum, value) => sum + value, 0));
         cachedInfo = exchange.store.balance.info;
-        exchange.store.update({ balance: { ...exchange.store.balance, ...balanceFromRows(authoritativeEquity) } });
+        publishNativeFixture({ balance: { ...exchange.store.balance, ...balanceFromRows(authoritativeEquity) } });
       };
       const formatter = exchange.formatBalanceUsedAvail.bind(exchange);
       exchange.formatBalanceUsedAvail = async (...args) => {
@@ -681,7 +710,7 @@ const okx = (name) => ({
     }
     // KNOWN_TS_FIXES: preserve production paging and mappers, route each native
     // product explicitly instead of the generic histories' hardcoded SWAP.
-    let source;
+    let source, archiveOrders = false;
     const get = exchange.xhr.get.bind(exchange.xhr);
     exchange.xhr.get = (url, config = {}) => {
       if (/\/(orders-history|bills(?:-archive)?)$/.test(url)) {
@@ -690,15 +719,33 @@ const okx = (name) => ({
           instType: market ? exchange.getMarketInstrumentType(market) : source ?? 'SWAP',
         } };
       }
+      if (archiveOrders && url === '/api/v5/trade/orders-history') url += '-archive';
       return get(url, config);
     };
     for (const method of ['fetchHistoricalOrders', 'fetchIncomeHistory']) {
       const original = exchange[method].bind(exchange);
+      const read = async (options) => {
+        if (method !== 'fetchHistoricalOrders' || !Number.isFinite(options.from)
+          || options.from >= Date.now() - 7 * 86_400_000) return original(options);
+        // O4: reuse the frozen mapper and cursor walk for the archive source.
+        // Recent identity wins; neither archive-only fills nor recent unfilled
+        // cancellations may be lost by applying the caller limit per source.
+        const rows = await original({ ...options, limit: undefined });
+        archiveOrders = true;
+        try {
+          const seen = new Set(rows.map((row) => row.id));
+          for (const row of await original({ ...options, limit: undefined })) {
+            if (!seen.has(row.id)) { seen.add(row.id); rows.push(row); }
+          }
+        } finally { archiveOrders = false; }
+        rows.sort((a, b) => b.createdTime - a.createdTime);
+        return options.limit > 0 ? rows.slice(0, options.limit) : rows;
+      };
       exchange[method] = async (options = {}) => {
-        if (!name.startsWith('okxeu') || options.symbol) return original(options);
+        if (!name.startsWith('okxeu') || options.symbol) return read(options);
         const rows = [];
         try {
-          for (source of ['SWAP', 'FUTURES']) rows.push(...await original(options));
+          for (source of ['SWAP', 'FUTURES']) rows.push(...await read(options));
         } finally { source = undefined; }
         const income = method === 'fetchIncomeHistory';
         const unique = [...new Map(rows.map((row) => [income ? row.tranId : row.id, row])).values()]
@@ -734,7 +781,7 @@ const okx = (name) => ({
   isWrite: (method) => method !== 'GET',
   // Caller IDs remain exact, even when the caller chooses a broker-prefixed ID.
   generatedBodyId: (key, value) =>
-    ['clOrdId', 'algoClOrdId'].includes(key) && typeof value === 'string' && value.startsWith('e847386590ce4dBC'),
+    ['clOrdId', 'algoClOrdId'].includes(key) && typeof value === 'string' && value.startsWith('4415b2ef965e42BC'),
   respondToPing: true,
   validateLogin: true,
   compareFillPrices: true,
@@ -844,6 +891,23 @@ function validBitunixSignature(key, nonce, timestamp, sign, query, body) {
 }
 
 export const VENUES = {
+  derive: {
+    rust: 'derive',
+    ts: { module: `${root}/derive/derive.exchange.ts`, className: 'DeriveExchange', name: 'derive' },
+    requestKey: typedRequest,
+    requestBodies: true,
+    matchRequestBody: true,
+    compareSubscriptions: true,
+    recordPublicCorsDirect: true,
+    tsBooksSubscribed: (exchange, count) => exchange.publicWebsocket.bookListeners.size >= count,
+    virtualPrivateClock: true,
+    // Every Derive call is a JSON-RPC POST; only order methods change state.
+    isWrite: (method, url) => method === 'POST' && /\/v3\/private\/(order|replace|cancel)/.test(new URL(url).pathname),
+    // The login frame carries a timestamped signature; the private tape's subaccount accepts it.
+    socketMessage: (message) => (message?.method === 'public/login' ? undefined : message),
+    socketReplies: (_url, message) =>
+      message?.method === 'public/login' ? [JSON.stringify({ id: 'login', result: [9] })] : [],
+  },
   txflow: {
     rust: 'txflow',
     // Agent actions use the fixed testnet domain; an explicit default is wire-equivalent.
@@ -1400,7 +1464,7 @@ export const VENUES = {
         params: ['!ticker@arr', '!markPrice@arr@1s', ...books.map((symbol) => `${symbol.toLowerCase()}@depth20@100ms`)],
       });
     },
-    prepareTsTransport: async (_exchange, adapter) => {
+    prepareTsTransport: async (adapter) => {
       const { default: axios } = await import('axios');
       axios.defaults.adapter = adapter;
       createRequire(import.meta.url)('axios').defaults.adapter = adapter;
@@ -1416,6 +1480,9 @@ export const VENUES = {
     ts: { module: `${root}/woo/woo.exchange.ts`, className: 'WOOXExchange', name: 'woo' },
     privateSocket: '/v2/ws/private/',
     matchRequestBody: true,
+    // TEAL-182: a single-lot bracket's entry carries a minted link ID in the reserved
+    // 16-digit range starting with 8; caller IDs stay exact.
+    generatedQueryId: (key, value) => key === 'client_order_id' && /^8\d{15}$/.test(value),
     tsBooksSubscribed: (exchange, count) =>
       Object.keys(exchange.publicWebsocket.messageHandlers).filter((key) => key.endsWith('@orderbookupdate')).length >=
       count,
@@ -1455,7 +1522,7 @@ export const VENUES = {
         !fields['x-ch-apikey'] &&
         method === 'GET' &&
         parsed.hostname === 'fapi.bitrue.com' &&
-        parsed.pathname === '/fapi/v1/contracts'
+        ['/fapi/v1/contracts', '/fapi/v1/time'].includes(parsed.pathname)
       )
         return;
       if (ArrayBuffer.isView(body) || body instanceof ArrayBuffer) body = new TextDecoder().decode(body);
@@ -1714,6 +1781,19 @@ export const VENUES = {
     isWrite: (method) => method !== 'GET',
     defaultBodyValues: { tpTriggerPriceType: 'last', slTriggerPriceType: 'last', triggerPriceType: 'last' },
     generatedId: (key, value) => key === 'clientOrderId' && value.startsWith('b3cdedc0a20880ba'),
+    // BloFin echoes each placement's clientOrderId; a taped `<sent>` takes the one this replay minted.
+    echoRequest(text, body) {
+      if (!text.includes('"<sent>"')) return text;
+      const sent = parseRequestJson(ArrayBuffer.isView(body) ? new TextDecoder().decode(body) : body);
+      const reply = JSON.parse(text);
+      const rows = Array.isArray(reply.data) ? reply.data : [reply.data];
+      const requests = Array.isArray(sent) ? sent : [sent];
+      if (rows.length !== requests.length) throw new Error('BloFin echo rows must pair with request rows');
+      rows.forEach((row, i) => {
+        if (row?.clientOrderId === '<sent>') row.clientOrderId = requests[i].clientOrderId;
+      });
+      return JSON.stringify(reply);
+    },
   },
   mexc: {
     rust: 'mexc',
@@ -2049,7 +2129,7 @@ export const VENUES = {
   bybitspot: bybit('bybitspot', 'BybitSpotExchange'),
   bybitdemo: bybit('bybitdemo', 'BybitDemoExchange'),
   hyrotrader: bybit('hyrotrader', 'HyrotraderExchange'),
-  ...Object.fromEntries(['okx', 'okxeu', 'okxdemo', 'okxeudemo'].map((name) => [name, okx(name)])),
+  ...Object.fromEntries(['okx', 'okxeu', 'okxdemo', 'okxeudemo', 'okxspot', 'okxdemospot'].map((name) => [name, okx(name)])),
 };
 
 const lookupVenue = (name, replay) => {
@@ -2074,19 +2154,11 @@ export const axiosClients = (exchange) =>
     ...Object.values(value && typeof value === 'object' ? value : {}),
   ]))].filter((value) => value?.defaults && value?.interceptors);
 
-/** Native Hyro callers supply endpoints; the harness uses the same public config as TS. */
+/** Native Hyro callers supply endpoints; the harness records from the same production host as TS. */
 export const configuredOptions = (name) => {
   if (name !== 'hyrotrader') return { ...venueOf(name).options };
-  const env = process.env;
-  const mode = env.NEXT_PUBLIC_HYROTRADER_PROD_REST_URL ? 'PROD' : 'SIMULATOR';
-  const rest = env[`NEXT_PUBLIC_HYROTRADER_${mode}_REST_URL`]?.trim().replace(/\/+$/, '');
-  if (!rest) throw new Error('HyroTrader endpoints are not configured');
-  const ws = rest.replace(/^http/i, 'ws');
-  return {
-    endpoints: {
-      rest,
-      publicWs: env[`NEXT_PUBLIC_HYROTRADER_${mode}_PUBLIC_WS_URL`] || `${ws}/v5/public/linear`,
-      privateWs: env[`NEXT_PUBLIC_HYROTRADER_${mode}_PRIVATE_WS_URL`] || `${ws}/v5/private`,
-    },
-  };
+  const hosts = new URL('../../packages/safe-cex/src/exchanges/bybit/hyrotrader-hosts.json', import.meta.url);
+  const rest = JSON.parse(readFileSync(hosts, 'utf8')).production;
+  const ws = rest.replace('https:', 'wss:');
+  return { endpoints: { rest, publicWs: `${ws}/v5/public/linear`, privateWs: `${ws}/v5/private` } };
 };

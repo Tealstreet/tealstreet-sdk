@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use safe_cex_algos::executor::Instant;
 use safe_cex_algos::{AlgoStore, Scope};
@@ -7,6 +7,21 @@ use safe_cex_engine::error::VenueError;
 use safe_cex_engine::model::{Order, OrderSide, OrderStatus, PositionSide};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+pub struct PhemexWrite<'a> {
+    chase: &'a Chase,
+    units: usize,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+impl Drop for PhemexWrite<'_> {
+    fn drop(&mut self) {
+        let pending = &self.chase.phemex_writes;
+        pending.set(pending.get() - self.units);
+        self.chase.placing_ended.notify_waiters();
+    }
+}
 
 /// `chase ... to <length>`: stop once the live price passes the threshold
 /// in the unfavorable direction (up for buys, down for sells).
@@ -74,7 +89,7 @@ impl ChaserOptions {
 }
 
 /// One `store.activeChasers` row, as the TS `ActiveChaser`.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveChaser {
     pub id: String,
@@ -82,6 +97,7 @@ pub struct ActiveChaser {
     pub size: f64,
     pub side: OrderSide,
     pub max_attempts: f64,
+    #[serde(default)]
     pub reduce_only: bool,
     pub attempts: u32,
     pub is_stopped: bool,
@@ -141,10 +157,28 @@ struct State {
     stop_reason: String,
     current: Vec<String>,
     orders_released: bool,
+    /// The orders it let go: a hosted nuke names them, and never cancels them again.
+    #[cfg(not(target_arch = "wasm32"))]
+    released: Vec<String>,
+    /// Orders that landed once it had let go: never cancelled yet, so a nuke still may.
+    landed: Vec<String>,
+    /// A nuke or disposal is settling this chase, so a halt no longer lets its orders go.
+    taken_over: bool,
     ever: Vec<String>,
+    /// Orders a store row showed filled or cancelled: a later snapshot may drop the row.
+    ended: Vec<String>,
+    /// Each order's size from its row, in placement units, kept after the row drops.
+    row_amounts: HashMap<String, f64>,
     filled_by: HashMap<String, f64>,
     /// Fill events per order: the same fills a row's `filled` reports.
     event_fills: HashMap<String, f64>,
+    fill_ids: HashSet<String>,
+    /// Fills of orders whose placement has not answered yet: (order, fill, amount).
+    early_fills: Vec<(String, Option<String>, f64)>,
+    /// Cancelled orders the venue's own fills list has answered for.
+    fills_read: HashSet<String>,
+    /// The user was told an order's fill could not be read.
+    fills_unread_told: bool,
     /// What each order was placed for, in placement units.
     placed: HashMap<String, f64>,
     remaining: f64,
@@ -155,6 +189,8 @@ struct State {
     cancels_claimed: Vec<String>,
     /// Orders whose stop cancel the venue refused while the store still had them open.
     cancel_refused: Vec<(String, String, VenueError)>,
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    capacity_refused_cancels: HashSet<String>,
     outcome_told: bool,
     /// A stop cancel ended without proof the order is gone.
     order_may_be_open: bool,
@@ -166,6 +202,7 @@ struct State {
 pub struct Chase {
     pub id: String,
     pub options: ChaserOptions,
+    pub amendment: RefCell<crate::ChaserUpdate>,
     pub started_ms: f64,
     pub target_position_contracts: Option<f64>,
     /// The supervisor's tasks. Cleanup never aborts it mid-placement; it exits
@@ -173,8 +210,16 @@ pub struct Chase {
     pub scope: Scope,
     /// The change watcher and timers, disposed first by cleanup.
     pub watch_scope: Scope,
+    /// The hosted nuke that took this chase's orders over.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) cleanup: RefCell<Option<std::rc::Rc<safe_cex_algos::cleanup::NukeCleanup>>>,
+    /// Notes finished orders until the completion is out, past the supervisor's scope.
+    pub end_watch: Scope,
     /// Wakes the supervisor: a change arrived or the chase stopped.
     pub wake: Notify,
+    /// Low bit owns cancel admission. Each pending cancel or cleanup holds two units.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    phemex_writes: Cell<usize>,
     pub dirty: Cell<Dirty>,
     /// A feed rejoin lost fill events; reconcile before the next replacement.
     pub needs_reconcile: Cell<bool>,
@@ -206,6 +251,7 @@ impl Chase {
         options: ChaserOptions,
         store: &AlgoStore,
         scope: Scope,
+        end_watch: Scope,
         started_ms: f64,
     ) -> Self {
         let target_position_contracts = (!options.reduce_only()).then(|| {
@@ -219,11 +265,15 @@ impl Chase {
         });
         let watch_scope = scope.child();
         Self {
+            amendment: RefCell::new(crate::ChaserUpdate::default()),
             id,
             started_ms,
             target_position_contracts,
             scope,
             watch_scope,
+            #[cfg(not(target_arch = "wasm32"))]
+            cleanup: RefCell::new(None),
+            end_watch,
             wake: Notify::new(),
             dirty: Cell::new(Dirty::default()),
             needs_reconcile: Cell::new(false),
@@ -232,6 +282,8 @@ impl Chase {
             tickers_seen: Cell::new(0),
             placing: Cell::new(false),
             placing_ended: Notify::new(),
+            #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+            phemex_writes: Cell::new(0),
             placements: Cell::new(0),
             state: RefCell::new(State {
                 remaining: options.size,
@@ -259,6 +311,33 @@ impl Chase {
         }
     }
 
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub async fn phemex_cancel(&self) -> PhemexWrite<'_> {
+        let mut pending = self.begin_phemex_write();
+        while self.phemex_writes.get() & 1 != 0 {
+            self.placing_ended.notified().await;
+        }
+        self.phemex_writes.set(self.phemex_writes.get() + 1);
+        pending.units += 1;
+        pending
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub fn begin_phemex_write(&self) -> PhemexWrite<'_> {
+        self.phemex_writes.set(self.phemex_writes.get() + 2);
+        PhemexWrite {
+            chase: self,
+            units: 2,
+        }
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub async fn phemex_writes_settled(&self) {
+        while self.phemex_writes.get() != 0 {
+            self.placing_ended.notified().await;
+        }
+    }
+
     pub fn placements(&self) -> u32 {
         self.placements.get()
     }
@@ -278,7 +357,7 @@ impl Chase {
 
     pub fn increment_attempts(&self) {
         let mut state = self.state.borrow_mut();
-        if f64::from(state.attempts) > self.options.max_attempts {
+        if f64::from(state.attempts) > self.max_attempts() {
             state.stopped = true;
             state.stop_reason = "Reached maximum number of attempts".into();
         } else {
@@ -339,11 +418,17 @@ impl Chase {
     }
 
     /// An incremental fill event. Malformed amounts never grow the remainder.
-    pub fn add_fill_amount(&self, order_id: &str, amount: f64) {
+    /// A fill event; one delivered again under the same fill id counts once.
+    pub fn add_fill_amount(&self, order_id: &str, fill_id: Option<&str>, amount: f64) {
         if !amount.is_finite() || amount <= 0.0 {
             return;
         }
         let mut state = self.state.borrow_mut();
+        if let Some(fill_id) = fill_id
+            && !state.fill_ids.insert(fill_id.to_owned())
+        {
+            return;
+        }
         state.last_partial_fill_at = Some(Instant::now());
         let events = state.event_fills.entry(order_id.into()).or_default();
         *events += amount;
@@ -351,6 +436,35 @@ impl Chase {
         let filled = state.filled_by.entry(order_id.into()).or_default();
         *filled = filled.max(events);
         self.finish_if_filled(&mut state, "Fully filled via fill events");
+    }
+
+    /// A fill for an order this chase does not know, seen while its placement is on the wire:
+    /// the venue can report the fill before it answers the placement. [`Self::set_current`]
+    /// counts it if the order proves to be this chase's.
+    pub fn hold_early_fill(&self, order_id: &str, fill_id: Option<&str>, amount: f64) {
+        if self.is_placing() {
+            self.state.borrow_mut().early_fills.push((
+                order_id.to_owned(),
+                fill_id.map(str::to_owned),
+                amount,
+            ));
+        }
+    }
+
+    pub fn note_fills_read(&self, ids: &[String]) {
+        self.state
+            .borrow_mut()
+            .fills_read
+            .extend(ids.iter().cloned());
+    }
+
+    pub fn fills_read(&self, order_id: &str) -> bool {
+        self.state.borrow().fills_read.contains(order_id)
+    }
+
+    /// True the first time, for the caller that tells the user.
+    pub fn claim_fills_unread(&self) -> bool {
+        !std::mem::replace(&mut self.state.borrow_mut().fills_unread_told, true)
     }
 
     /// An absolute fill from REST or the store; only ever raises.
@@ -382,6 +496,23 @@ impl Chase {
         }
     }
 
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub fn record_capacity_refused_cancel(&self, id: &str) -> bool {
+        let mut state = self.state.borrow_mut();
+        state.current.retain(|current| current != id);
+        state.capacity_refused_cancels.insert(id.to_owned())
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub fn capacity_refused_cancel(&self, id: &str) -> bool {
+        self.state.borrow().capacity_refused_cancels.contains(id)
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub fn has_capacity_refused_cancel(&self) -> bool {
+        !self.state.borrow().capacity_refused_cancels.is_empty()
+    }
+
     pub fn note_outcome_told(&self) {
         self.state.borrow_mut().outcome_told = true;
     }
@@ -392,7 +523,7 @@ impl Chase {
 
     pub fn order_may_be_open(&self) -> bool {
         let state = self.state.borrow();
-        state.order_may_be_open || state.placement_unknown
+        state.order_may_be_open || state.placement_unknown || !state.landed.is_empty()
     }
 
     pub fn set_placement_unknown(&self, unknown: bool) {
@@ -417,7 +548,8 @@ impl Chase {
         (size - self.state.borrow().remaining).clamp(0.0, size)
     }
 
-    pub fn set_current(&self, ids: Vec<String>) {
+    /// False when the chase had already let its orders go: these are nobody's to cancel.
+    pub fn set_current(&self, ids: Vec<String>) -> bool {
         self.placements.set(self.placements.get() + 1);
         let mut state = self.state.borrow_mut();
         for id in &ids {
@@ -425,15 +557,71 @@ impl Chase {
                 state.ever.push(id.clone());
             }
         }
-        if !state.orders_released {
+        let early = std::mem::take(&mut state.early_fills);
+        let kept = !state.orders_released;
+        if kept {
             state.current = ids;
         }
+        drop(state);
+        for (order_id, fill_id, amount) in early {
+            if self.placed_order(&order_id) {
+                self.add_fill_amount(&order_id, fill_id.as_deref(), amount);
+            }
+        }
+        kept
     }
 
+    fn placed_order(&self, order_id: &str) -> bool {
+        self.state.borrow().ever.iter().any(|id| id == order_id)
+    }
+
+    /// Orders it holds now are let go; one landing later too, unless [`Self::take_over`].
     pub fn release_orders(&self) {
         let mut state = self.state.borrow_mut();
-        state.orders_released = true;
+        state.orders_released = !state.taken_over;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let released = std::mem::take(&mut state.current);
+            state.released.extend(released);
+        }
+        #[cfg(target_arch = "wasm32")]
         state.current.clear();
+    }
+
+    pub fn set_landed(&self, ids: Vec<String>) {
+        self.state.borrow_mut().landed = ids;
+    }
+
+    pub fn landed(&self) -> Vec<String> {
+        self.state.borrow().landed.clone()
+    }
+
+    /// A nuke takes back the orders that landed after the chase let go, to cancel them.
+    pub fn reclaim_landed(&self) {
+        let mut state = self.state.borrow_mut();
+        let landed = std::mem::take(&mut state.landed);
+        state.current.extend(landed);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_released(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.borrow_mut().released)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn placement_unknown(&self) -> bool {
+        self.state.borrow().placement_unknown
+    }
+
+    /// A nuke or disposal settles this chase, an order still on its way included.
+    pub fn take_over(&self) {
+        let mut state = self.state.borrow_mut();
+        state.taken_over = true;
+        state.orders_released = false;
+    }
+
+    pub fn taken_over(&self) -> bool {
+        self.state.borrow().taken_over
     }
 
     /// True once per order, for the task that will cancel it.
@@ -456,7 +644,10 @@ impl Chase {
     /// The venue now shows this order under its own id.
     pub fn adopt_venue_id(&self, placed: &str, venue_id: &str) {
         let mut state = self.state.borrow_mut();
-        if let Some(id) = state.current.iter_mut().find(|id| *id == placed) {
+        let State {
+            current, landed, ..
+        } = &mut *state;
+        if let Some(id) = current.iter_mut().chain(landed).find(|id| *id == placed) {
             *id = venue_id.to_owned();
         }
         if !state.ever.iter().any(|id| id == venue_id) {
@@ -474,6 +665,49 @@ impl Chase {
 
     pub fn ever(&self) -> Vec<String> {
         self.state.borrow().ever.clone()
+    }
+
+    pub fn note_ended(&self, order_id: &str) {
+        let mut state = self.state.borrow_mut();
+        if !state.ended.iter().any(|id| id == order_id) {
+            state.ended.push(order_id.to_owned());
+        }
+    }
+
+    pub fn note_row_amount(&self, order_id: &str, amount: f64) {
+        self.state
+            .borrow_mut()
+            .row_amounts
+            .insert(order_id.to_owned(), amount);
+    }
+
+    pub fn forget_row_amount(&self, order_id: &str) {
+        self.state.borrow_mut().row_amounts.remove(order_id);
+    }
+
+    /// Fills cover the whole order, sized by its placement rounded to `step` (as the
+    /// venue rests it) or a row in placement units: nothing of it can still rest.
+    /// An order of unknown size is never covered.
+    pub fn fully_filled(&self, order_id: &str, step: Option<f64>) -> bool {
+        let filled = self.filled_by(order_id);
+        let state = self.state.borrow();
+        let rests = match (state.placed.get(order_id), step) {
+            // An opening order is sent rounded down (TEAL-1400), a reduce-only one to the nearest step.
+            (Some(placed), Some(step)) if step.is_finite() && step > 0.0 => {
+                if self.options.reduce_only() {
+                    adjust(*placed, step)
+                } else {
+                    safe_cex_engine::num::floor_to_step(*placed, step)
+                }
+            }
+            (Some(placed), _) => *placed,
+            (None, _) => state.row_amounts.get(order_id).copied().unwrap_or(0.0),
+        };
+        rests > 0.0 && filled >= rests * (1.0 - 1e-9)
+    }
+
+    pub fn seen_ended(&self, order_id: &str) -> bool {
+        self.state.borrow().ended.iter().any(|id| id == order_id)
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -550,7 +784,7 @@ impl Chase {
             symbol: self.options.symbol.clone(),
             size: self.options.size,
             side: self.options.side,
-            max_attempts: self.options.max_attempts,
+            max_attempts: self.max_attempts(),
             reduce_only: self.options.reduce_only(),
             attempts: state.attempts,
             is_stopped: state.stopped,
@@ -559,6 +793,13 @@ impl Chase {
             origin: self.options.origin.clone(),
             twap_id: self.options.twap_id.clone(),
         }
+    }
+
+    pub fn max_attempts(&self) -> f64 {
+        self.amendment
+            .borrow()
+            .max_attempts
+            .unwrap_or(self.options.max_attempts)
     }
 }
 

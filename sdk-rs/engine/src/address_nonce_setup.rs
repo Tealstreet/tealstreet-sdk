@@ -190,6 +190,14 @@ mod enabled {
                 _ => Err(SignError::InvalidRequest),
             }
         }
+        /// Why setup could not read this identity's address, once it has tried. An invalid request
+        /// here means the key itself: setup asks for nothing else.
+        pub fn signing_address_refusal(&self) -> Option<SignError> {
+            match self.address.state.as_deref() {
+                Some(AddressState::Refused(error)) => Some(*error),
+                _ => None,
+            }
+        }
         /// The setup-bound public key for this identity's current signing ref,
         /// at the algorithm's length (32 Stark/Ed25519, 40 Schnorr).
         pub fn verified_setup_public_key(&self, algorithm: Algorithm) -> Result<&[u8], SignError> {
@@ -399,7 +407,7 @@ mod enabled {
                 let id = core.signing.next_id();
                 let timer = TimerId(core.next_id.next_or_fatal());
                 let deadline = now + BOUND_MS;
-                core.timers.insert(timer, ());
+                core.timers.insert(timer, Default::default());
                 core.actions.push(Action::SetTimer {
                     timer,
                     at_ms: deadline,
@@ -547,6 +555,7 @@ mod enabled {
                 if domain.is_some_and(|domain| {
                     *domain != crate::nonce::HYPERLIQUID_AGENT
                         && *domain != crate::nonce::ASTERDEX_V3
+                        && *domain != crate::nonce::DERIVE
                 }) {
                     return Err(SignError::InvalidRequest.venue_error());
                 }
@@ -609,7 +618,7 @@ mod enabled {
             if (!now.is_finite() || now < task.deadline) && !task.retiring {
                 core.timers.remove(&timer);
                 task.timer = TimerId(core.next_id.next_or_fatal());
-                core.timers.insert(task.timer, ());
+                core.timers.insert(task.timer, Default::default());
                 core.actions.push(Action::SetTimer {
                     timer: task.timer,
                     at_ms: task.deadline,

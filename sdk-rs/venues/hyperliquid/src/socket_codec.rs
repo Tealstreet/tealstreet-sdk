@@ -801,6 +801,7 @@ impl Hyperliquid {
             && self.user().is_some()
             && !self.options.public_data_only
         {
+            self.owe_orders_behind_open_reads(cx);
             self.refresh_account(cx);
         }
         self.finish_mode_refresh(cx);
@@ -851,6 +852,7 @@ impl Hyperliquid {
                     ladder.depth_time = None;
                     ladder.fast_depth = None;
                     ladder.depth = Default::default();
+                    ladder.bbo = None;
                     ladder.book.clear();
                 }
             }
@@ -978,6 +980,8 @@ mod repair_readiness_tests {
                 is_spot: None,
                 is_perpetual: None,
                 is_read_only: None,
+                isolated_only: None,
+                reduce_only_market: false,
                 taker_fee: None,
                 maker_fee: None,
             }]);

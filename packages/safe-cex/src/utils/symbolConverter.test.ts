@@ -48,6 +48,7 @@ const ALL_EXCHANGES: ExchangeName[] = [
   'coinbase',
   'coinbasespot',
   'cryptocom',
+  'derive',
   'grvt',
   'hyperliquid',
   'hyperliquidspot',

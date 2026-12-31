@@ -156,6 +156,8 @@ fn opts(id: &str) -> PlaceOrderOpts {
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
+        attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 
@@ -292,6 +294,71 @@ fn history(row: Value, streamed: bool) -> Result<Vec<Value>, String> {
     done(&actions).map(|body| serde_json::from_str(&body).unwrap())
 }
 
+#[test]
+fn tokenized_orders_refresh_requires_an_explicit_symbol_scope() {
+    use safe_cex_engine::{
+        VenueAction,
+        wire::{section, sections},
+    };
+    let (mut e, _) = authenticated("OneWay");
+    let refresh = |command, symbols| Command::Venue {
+        command,
+        action: VenueAction::RefreshOrdersWithToken {
+            symbols,
+            token: format!("01234567-89ab-4def-8123-456789abcdef-{command:012x}"),
+        },
+    };
+    let account = command(&mut e, refresh(1, None));
+    assert!(requests(&account).is_empty());
+    assert!(account.iter().any(|action| matches!(
+        action,
+        Action::Notice(Notice::CommandFailed { command: 1, .. })
+    )));
+
+    let legacy = command(
+        &mut e,
+        Command::Venue {
+            command: 3,
+            action: VenueAction::RefreshOrders { symbols: None },
+        },
+    );
+    assert!(legacy.iter().any(|action| matches!(
+        action,
+        Action::Notice(Notice::CommandDone { command: 3, .. })
+    )));
+    assert!(requests(&legacy).is_empty());
+    for symbols in [vec![], vec![String::new()]] {
+        let legacy = command(
+            &mut e,
+            Command::Venue {
+                command: 4,
+                action: VenueAction::RefreshOrders {
+                    symbols: Some(symbols.clone()),
+                },
+            },
+        );
+        assert!(requests(&legacy).is_empty());
+        assert!(legacy.iter().any(|action| matches!(
+            action,
+            Action::Notice(Notice::CommandDone { command: 4, .. })
+        )));
+        let tokenized = command(&mut e, refresh(5, Some(symbols)));
+        assert!(requests(&tokenized).is_empty());
+        assert!(tokenized.iter().any(|action| matches!(
+            action,
+            Action::Notice(Notice::CommandFailed { command: 5, .. })
+        )));
+    }
+    let symbol = command(&mut e, refresh(2, Some(vec!["BTCUSDT".into()])));
+    let read = requests(&symbol)
+        .into_iter()
+        .find(|request| request.url.contains("/g-orders/activeList"))
+        .expect("symbol census");
+    respond(&mut e, &read, json!({"code":0,"data":{"rows":[]}}));
+    let frame = e.snapshot_frame(3_000.);
+    assert!(sections(frame).any(|(kind, _)| kind == section::ORDERS_READ_TOKEN));
+}
+
 // https://phemex-docs.github.io/#common-order-fields: RPI remains a restricted TIF.
 #[test]
 fn rpi_post_only_survives_private_stream_and_rest_census() {
@@ -356,6 +423,42 @@ fn rpi_post_only_survives_client_id_lookup_without_mutating_store() {
         assert_eq!(result["order"]["id"], "post-only");
         assert_eq!(result["order"]["timeInForce"], "PostOnly", "{native}");
         assert!(e.store().orders().is_empty());
+    }
+}
+
+#[test]
+fn client_id_lookup_distinguishes_explicit_cumulative_fill_from_inferred_fill() {
+    for cumulative in [None, Some("0.05")] {
+        let mut e = engine();
+        let actions = command(
+            &mut e,
+            Command::Query {
+                command: 1,
+                query: safe_cex_engine::Query::OrderByClientId {
+                    symbol: "BTCUSDT".into(),
+                    client_order_id: "caller".into(),
+                },
+            },
+        );
+        let read = requests(&actions).remove(0);
+        let mut row = live_row("maker");
+        row["clOrdID"] = json!("caller");
+        row["transactTimeNs"] = json!(2_000_000_000_u64);
+        row["ordStatus"] = json!("Canceled");
+        row["leavesQty"] = json!("0.05");
+        if let Some(cumulative) = cumulative {
+            row["cumQty"] = json!(cumulative);
+        } else {
+            row.as_object_mut().unwrap().remove("cumQty");
+        }
+        let actions = respond(&mut e, &read, json!([row]));
+        let result: Value = serde_json::from_str(&done(&actions).unwrap()).unwrap();
+        assert_eq!(result["found"], true);
+        assert_eq!(result["order"]["filled"], 0.05);
+        assert_eq!(
+            result["order"]["extra"]["filledInPlacementUnits"].as_f64(),
+            cumulative.map(|_| 0.05)
+        );
     }
 }
 
@@ -462,7 +565,16 @@ fn created_cancel_ack_waits_for_private_finality_without_tombstone() {
 #[test]
 fn created_amend_ack_never_sends_replacement_without_private_finality() {
     let (mut e, socket) = authenticated("OneWay");
-    e.store_mut().upsert_order(order("old"));
+    // A bracketed limit still cancels and re-places; a plain one is replaced natively.
+    let mut parent = order("old");
+    parent.stop_loss = Some(68000.);
+    e.store_mut().upsert_order(parent);
+    let mut sl = order("old__stop_loss");
+    sl.parent_id = Some("old".into());
+    sl.kind = OrderType::StopLoss;
+    sl.trigger_type = Some(StopTriggerType::LastPrice);
+    sl.price = 68000.;
+    e.store_mut().upsert_order(sl);
     let actions = command(
         &mut e,
         Command::AmendOrder {

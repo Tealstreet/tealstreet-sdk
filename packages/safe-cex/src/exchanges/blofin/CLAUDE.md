@@ -220,7 +220,7 @@ Reconnection is handled by `BaseWebSocket`:
 | `funding-rate`     | Funding rate and next funding time                                     | Per instrument (all markets) |
 | `candle<interval>` | OHLCV candlestick updates                                              | Per instrument (on demand)   |
 | `books`            | Full order book with incremental updates (snapshot + update actions)   | Per instrument (on demand)   |
-| `books5`           | Top-5 order book snapshots (used for mid-market price in candle chart) | Per instrument (on demand)   |
+| `books5`           | Top-5 order book snapshots (only the mid-market price in the candle chart) | Per instrument (on demand)   |
 
 Initial all-market ticker/funding subscriptions and incremental
 `markets:changed` additions are serialized into UTF-8-size-aware batches. Every
@@ -362,7 +362,7 @@ Controlled by `USE_NON_BATCH_ENDPOINT_FOR_REDUCE_ONLY` flag (currently `false`, 
 - Calculates number of lots needed: `Math.ceil(amount / maxSize)`
 - Distributes evenly with remainder as a final partial lot
 - Each split gets its own `clientOrderId`
-- When TP/SL is requested, payload includes both legacy top-level trigger fields (`slTriggerPrice` / `tpTriggerPrice`) and an `attachAlgoOrders` compatibility object so BloFin schema variants keep attached protection.
+- A normal order's TP/SL goes in the plain fields only (`slTriggerPrice` / `tpTriggerPrice` and their `*OrderPrice`). Since 2026-12-23 `attachAlgoOrders` on `/trade/order` and `/trade/batch-orders` means split levels, each a stop or a take profit with its own `size`. BloFin refuses an order carrying both forms (`152612`), which stopped every bracket entry until TEAL-1216. Only a trigger order (`order-algo`) still carries both legs in one `attachAlgoOrders` entry. BloFin's docs say the plain fields on `/trade/order` "will be deprecated soon".
 
 ### Combined TP/SL for Position Orders
 
@@ -441,15 +441,13 @@ BloFin's public `Order.filled` remains base quantity. `Order.extra.filledInPlace
 
 ### Book snapshots
 
-`books5` replaces the price range covered by its top levels, preserving only
-levels deeper than that range. Replacing the first N array entries loses sorted
-price order and can duplicate a price after the top of book moves. The Rust
-engine uses the same merge and requires matching `prevSeqId` for full-book
-updates; a gap clears sequence state and requests a fresh snapshot.
+Only `books` writes the order book; it requires matching `prevSeqId`, and a gap
+clears sequence state and requests a fresh snapshot. Why `books5` and the last
+trade never touch it: `sdk-rs/venues/blofin/CLAUDE.md` (TEAL-1384).
 
 ### Order Book Amount Conversion
 
-Order book amounts from WS are contract counts. Keep them in native contracts in `blofin.ws-public.ts`; web orderbook/DOM grouping utilities convert to base or quote exactly once using `contractSize`.
+Order book amounts from WS are contract counts. Keep them in native contracts in `blofin.ws-public.ts`. Screens must use the coin and dollar sizes safe-cex attaches (`amountBase`, `amountQuote`) and must not convert again. Some still convert `amount` themselves: see "Not there yet" in `packages/safe-cex/CLAUDE.md`.
 
 ## Rate Limiting
 
@@ -513,7 +511,7 @@ account and order lifecycle against demo trading.
 6. **TP/SL as combined orders**: When placing a TP or SL on a position with no amount (full position), the code checks for existing opposite algo orders, cancels them, and combines both into a single TP/SL order.
 7. **Position conflict detection**: `mapPositions` detects when isolated and cross positions exist simultaneously for the same symbol and warns the user.
 8. **Throttled order sync**: Private WebSocket order events trigger a debounced (2-second) full order re-fetch to ensure state synchronization.
-9. **Mid-market candle updates**: The `books5` channel is subscribed alongside candle channels to provide faster mid-market price updates for the chart. Uses median of top bid, last candle close, and top ask.
+9. **Mid-market candle updates**: The `books5` channel is subscribed alongside candle channels to provide faster mid-market price updates for the chart. The open candle's close stays between the newest best bid and ask, on candle messages too (TEAL-1401); the rules are in `sdk-rs/venues/blofin/CLAUDE.md`.
 10. **HTTP timeout**: REST timeout is set to 20 seconds (higher than typical) to accommodate batch leverage requests.
 11. **Cache-busting on markets**: `fetchMarkets` appends `?${nanoid()}` to the URL to prevent caching.
 12. **Leverage in isolated+hedged mode**: Must set leverage separately for long and short sides. The two POSTs are fired in **parallel** via `Promise.all` to fit inside the worker-call timeout. After a confirmed success, the store is patched optimistically (positions + `fetchedLeverage`) and the WS `positions` topic delivers the authoritative value shortly after — there is no follow-up `fetchPositions` call. See "Leverage" subsection under "Position & Margin Configuration" for the full design.
@@ -609,6 +607,13 @@ an auth failure — they are real rejections but not credential problems.
   native callers set `Options.broker_attribution` for the same policy. It applies
   to normal, trigger and protective placements, including replacements.
 - Format: `clientOrderId = "${BROKER_ID}${uuid}".slice(0, 32)`
+- **Per-account BrokerID (TEAL-634):** `extra.blofinBrokerId` replaces the default in
+  the payload `brokerId` only, when it is 1-32 ASCII alphanumerics (else the default
+  is sent). The client-order-ID prefix stays `BROKER_ID` for every account, because
+  own-order recognition and ownership tags read it. The page passes it in the engine
+  JSON's `extra`; a hosted server takes it only from the verified proxy token's
+  `blofinBrokerId` claim, never from init fields (`sdk-rs/hosts/server/DESIGN.md`
+  Authentication). Never commit a real BrokerID besides the default.
 
 ## Tealstreet Proxy
 

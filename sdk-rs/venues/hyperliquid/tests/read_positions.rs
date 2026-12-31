@@ -50,9 +50,10 @@ impl H {
             }
         }
     }
+    /// Sent after startup's own instant, which listed the markets.
     fn read(&mut self, command: u32) {
         self.e.handle(
-            1000.0,
+            1001.0,
             Event::Command(Command::Venue {
                 command,
                 action: VenueAction::ReadPositions,
@@ -261,23 +262,35 @@ fn spot_and_a_public_engine_send_nothing() {
 
 const HIDDEN_META: &str = r#"[{"universe":[{"name":"xyz:FOO","szDecimals":2,"maxLeverage":10},{"name":"xyz:OLD","szDecimals":2,"maxLeverage":10}]},[{"midPx":"50","markPx":"50","oraclePx":"50"},{"midPx":null,"markPx":"50","oraclePx":"50"}]]"#;
 
+/// A flat row values zero; nonzero native value beside zero size is unknown exposure.
 fn hidden_row(size: &str) -> String {
+    let value = if size == "0" { "0" } else { "100" };
     format!(
-        r#"{{"assetPositions":[{{"position":{{"coin":"xyz:OLD","szi":"{size}","entryPx":"50","positionValue":"100","unrealizedPnl":"0","marginUsed":"10","leverage":{{"type":"cross","value":10}}}}}}],"time":2000}}"#
+        r#"{{"assetPositions":[{{"position":{{"coin":"xyz:OLD","szi":"{size}","entryPx":"50","positionValue":"{value}","unrealizedPnl":"0","marginUsed":"10","leverage":{{"type":"cross","value":10}}}}}}],"time":2000}}"#
     )
 }
 
 #[test]
 fn an_owned_row_on_a_hidden_coin_is_named_and_a_flat_one_is_not() {
     let mut h = H::new(ready_with_hip3_meta(HIDDEN_META));
-    h.read(70);
-    h.answer(FLAT);
-    let other = h.take(true);
-    h.reply(&other, 200, &hidden_row("2"));
+    let mut read = |command| {
+        h.read(command);
+        h.answer(FLAT);
+        let other = h.take(true);
+        h.reply(&other, 200, &hidden_row("2"));
+    };
+    // Startup's own reads went out before the markets were listed, and count with the first list.
+    read(69);
+    read(70);
     assert_eq!(
         h.result(70)
             .map(|r| r.as_deref().map_err(|e| e.message.as_str())),
         Some(Ok(r#"{"skipped":["xyz:OLD"],"open":[]}"#))
+    );
+    assert_eq!(
+        h.e.store().positions_complete_except().join(","),
+        "xyz:OLD",
+        "one dex misses it, both are read"
     );
 
     let mut h = H::new(ready_with_hip3_meta(HIDDEN_META));

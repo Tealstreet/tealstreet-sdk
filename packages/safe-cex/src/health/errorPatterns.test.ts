@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 import type { ErrorCategory, ErrorPattern } from './errorPatterns';
 
 import { describe, expect, it } from 'vitest';
@@ -5,6 +6,20 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_ERROR_PATTERNS, EXCHANGE_SPECIFIC_PATTERNS, mergePatterns } from './errorPatterns';
 
 describe('errorPatterns', () => {
+  it('classifies the BingX unsent refresh refusal as a warning without hiding partial protection outcomes', () => {
+    const warning = EXCHANGE_SPECIFIC_PATTERNS.bingx.find((entry) => entry.category === 'order_warning')!;
+    const matches = (message: string) =>
+      warning.patterns.some((pattern) =>
+        typeof pattern === 'string' ? message.toLowerCase().includes(pattern.toLowerCase()) : pattern.test(message),
+      );
+    expect(warning.severity).toBe('warning');
+    expect(matches('BingX order protection is unconfirmed; refresh open orders before changing its price')).toBe(true);
+    expect(matches('BingX order protection is unconfirmed; refresh open orders, then retry changing its price')).toBe(
+      true,
+    );
+    expect(matches('Order replaced. Attached protection could not be confirmed; check TP/SL.')).toBe(false);
+    expect(matches('BingX cancelled the entry, but not every stop-loss or take-profit placed with it.')).toBe(false);
+  });
   describe('DEFAULT_ERROR_PATTERNS', () => {
     it('should have patterns for all main categories', () => {
       const categories = DEFAULT_ERROR_PATTERNS.map((p) => p.category);
@@ -84,6 +99,15 @@ describe('errorPatterns', () => {
 
       it('should match unmatched IP API-key allowlist failures', () => {
         const message = 'Unmatched IP, please check your API key';
+        const matches = permissionsPattern.patterns.some((p) =>
+          typeof p === 'string' ? message.toLowerCase().includes(p.toLowerCase()) : p.test(message),
+        );
+        expect(matches).toBe(true);
+      });
+
+      it('should match an inactive venue account (Binance -4109, Bybit)', () => {
+        const message =
+          'Binance user data stream unavailable: [binance] POST /fapi/v1/listenKey failed with 400 : This account is inactive, please activate the account first.';
         const matches = permissionsPattern.patterns.some((p) =>
           typeof p === 'string' ? message.toLowerCase().includes(p.toLowerCase()) : p.test(message),
         );
@@ -346,7 +370,7 @@ describe('engine capacity refusals are not venue rate limits', () => {
   };
 
   it('leaves the Rust engine capacity message unclassified', () => {
-    expect(match('Engine request capacity reached')).toBeNull();
+    expect(match('The account’s request queue is full. Try again shortly.')).toBeNull();
   });
 
   it('documents why the former engine text was replaced', () => {

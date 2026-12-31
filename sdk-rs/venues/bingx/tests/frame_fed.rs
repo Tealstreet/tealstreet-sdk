@@ -138,6 +138,8 @@ fn source_frame_version(version: u8, hedged: bool, with_order: bool) -> Vec<u8> 
         is_spot: None,
         is_perpetual: Some(true),
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }]);
@@ -252,10 +254,16 @@ fn a_frame_fed_start_reads_only_public_contracts_and_opens_no_socket() {
 }
 
 #[test]
-fn a_place_refuses_until_the_mode_is_known_then_sends_only_itself() {
+fn a_place_reads_an_unknown_mode_and_sends_only_itself_once_it_is_known() {
     let mut h = Harness::frame_fed();
     h.load();
     h.place(7);
+    assert_eq!(h.requests.len(), 1, "{:?}", h.paths());
+    let read = h.take("/positionSide/dual");
+    h.event(Event::HttpFailed {
+        request: read.id,
+        error: "connection reset",
+    });
     assert!(
         h.failed
             .iter()
@@ -532,4 +540,372 @@ fn a_real_sources_frames_drive_one_request_writes() {
     }));
     assert_eq!(h.requests.len(), 1, "{:?}", h.paths());
     assert!(h.requests[0].url.contains(ORDER_ID), "{:?}", h.paths());
+}
+
+const RULES: &str = r#"{"code":0,"data":{"buyMinPrice":"0.5","buyMaxPrice":"1.5","sellMinPrice":"0.5","sellMaxPrice":"1.5"}}"#;
+
+/// Answers the reference reads a page engine's price move asks for first.
+fn answer_rules(h: &mut Harness) {
+    while let Some(index) = h.requests.iter().position(|r| {
+        ["/tradingRules", "/quote/premiumIndex", "/quote/ticker"]
+            .iter()
+            .any(|path| r.url.contains(path))
+    }) {
+        let read = h.requests.remove(index);
+        let body = if read.url.contains("/tradingRules") {
+            RULES
+        } else if read.url.contains("/quote/ticker") {
+            r#"{"code":0,"data":{"symbol":"BTC-USDT","lastPrice":"60000","priceChangePercent":"1","volume":"12","quoteVolume":"720000"}}"#
+        } else if read.url.contains("symbol=") {
+            r#"{"code":0,"data":{"symbol":"BTC-USDT","markPrice":"60001","indexPrice":"60002","lastFundingRate":"0.01","nextFundingTime":1700000000000}}"#
+        } else {
+            // The protective reference omits `symbol` to read BingX's list shape.
+            r#"{"code":0,"data":[{"symbol":"BTC-USDT","markPrice":"60001","indexPrice":"60002","lastFundingRate":"0.01","nextFundingTime":1700000000000}]}"#
+        };
+        h.event(Event::HttpResponse {
+            request: read.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body,
+            },
+        });
+    }
+}
+
+/// Answers the source's reads from `SOURCE_REPLIES`, `open_orders` replacing its
+/// open-orders reply, and counts its open-orders reads.
+fn pump_source(source: &mut Engine<Bingx>, now: f64, open_orders: &str) -> usize {
+    let mut reads = 0;
+    loop {
+        let mut answered = false;
+        for action in safe_cex_engine::test_support::prepared_actions(source, now) {
+            let Action::Http(request) = action else {
+                continue;
+            };
+            let body = if request.url.contains("/trade/openOrders") {
+                reads += 1;
+                open_orders
+            } else {
+                SOURCE_REPLIES
+                    .iter()
+                    .find(|(path, _)| request.url.contains(path))
+                    .unwrap_or_else(|| panic!("unscripted source read {}", request.url))
+                    .1
+            };
+            source.handle(
+                now,
+                Event::HttpResponse {
+                    request: request.id,
+                    response: Response {
+                        status: 200,
+                        headers: "",
+                        body,
+                    },
+                },
+            );
+            answered = true;
+        }
+        if !answered {
+            return reads;
+        }
+    }
+}
+
+/// TEALSTREET-NEXT-F51: a streamed replacement has no REST proof that it carries
+/// no TP/SL, so its price is fenced. Its data source reads open orders as soon as
+/// the stream shows it rather than at the next poll, which the host may stretch
+/// far past a user's retry, and the page engine can then move it again.
+#[test]
+fn a_streamed_replacement_is_read_back_before_the_next_poll() {
+    let mut h = Harness::frame_fed();
+    h.load();
+    let (mut source, private) = loaded_source(h.now);
+    let snapshot = source.snapshot_frame(h.now).to_vec();
+    h.engine.apply_frame(h.now, &snapshot, true).unwrap();
+    h.collect();
+    let _ = source.take_frame(h.now);
+
+    h.now += 1.;
+    h.event(Event::Command(Command::AmendOrder {
+        command: 40,
+        id: ORDER_ID.into(),
+        price: Some(59500.),
+        amount: None,
+    }));
+    answer_rules(&mut h);
+    assert!(h.failed.is_empty(), "{:?}", h.failed);
+    let write = h.take("cancelReplace");
+    h.event(Event::HttpResponse {
+        request: write.id,
+        response: Response {
+            status: 200,
+            headers: "",
+            body: r#"{"code":0,"data":{"cancelOrderId":"8389765519993909000","cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"900"}}"#,
+        },
+    });
+
+    // The source streams the cancel and the replacement, then reads it back at once.
+    h.now += 1.;
+    for text in [
+        r#"{"e":"ORDER_TRADE_UPDATE","E":1002,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"CANCELED","q":"0.2","z":"0","p":"59000","ps":"LONG","f":"GTC"}}"#,
+        r#"{"e":"ORDER_TRADE_UPDATE","E":1003,"o":{"i":900,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59500","ps":"LONG","f":"GTC"}}"#,
+    ] {
+        source.handle(
+            h.now,
+            Event::WsMessage {
+                socket: private,
+                text,
+            },
+        );
+    }
+    let reads = pump_source(
+        &mut source,
+        h.now,
+        r#"{"code":0,"data":{"orders":[{"orderId":900,"symbol":"BTC-USDT","type":"LIMIT","side":"BUY","status":"NEW","origQty":"0.2","executedQty":"0","price":"59500","positionSide":"LONG","timeInForce":"GTC"}]}}"#,
+    );
+    assert_eq!(
+        reads, 1,
+        "one open-orders read for the streamed replacement"
+    );
+    let delta = source.take_frame(h.now).expect("delta").to_vec();
+    h.engine.apply_frame(h.now, &delta, false).unwrap();
+    h.collect();
+
+    let failed = h.failed.len();
+    h.now += 1.;
+    h.event(Event::Command(Command::AmendOrder {
+        command: 41,
+        id: "900".into(),
+        price: Some(59600.),
+        amount: None,
+    }));
+    answer_rules(&mut h);
+    assert_eq!(h.failed.len(), failed, "{:?}", h.failed);
+    h.take("cancelReplace");
+}
+
+/// A row REST also cannot prove free of TP/SL stays fenced without another read:
+/// the proof read runs once per newly fenced order, never in a loop.
+#[test]
+fn an_order_rest_cannot_prove_is_read_once() {
+    let (mut source, private) = loaded_source(1000.);
+    source.handle(
+        1001.,
+        Event::WsMessage {
+            socket: private,
+            text: r#"{"e":"ORDER_TRADE_UPDATE","E":1001,"o":{"i":901,"s":"BTC-USDT","o":"STOP_MARKET","S":"SELL","X":"NEW","q":"0.1","z":"0","p":"0","sp":"55000","ps":"LONG","wt":"INDEX_PRICE"}}"#,
+        },
+    );
+    let unprovable = r#"{"code":0,"data":{"orders":[{"orderId":901,"symbol":"BTC-USDT","type":"STOP_MARKET","side":"SELL","status":"NEW","origQty":"0.1","executedQty":"0","price":"0","stopPrice":"55000","positionSide":"LONG","workingType":"INDEX_PRICE","positionID":7,"stopGuaranteed":"false"}]}}"#;
+    assert_eq!(pump_source(&mut source, 1001., unprovable), 1);
+    source.handle(
+        1002.,
+        Event::WsMessage {
+            socket: private,
+            text: r#"{"e":"ORDER_TRADE_UPDATE","E":1002,"o":{"i":901,"s":"BTC-USDT","o":"STOP_MARKET","S":"SELL","X":"NEW","q":"0.1","z":"0","p":"0","sp":"55000","ps":"LONG","wt":"INDEX_PRICE"}}"#,
+        },
+    );
+    assert_eq!(pump_source(&mut source, 1002., unprovable), 0);
+}
+
+/// A full-position stop streams with quantity 0, which REST cannot prove free of
+/// TP/SL either, so it waits for the poll instead of costing a read (the private
+/// tape's final stop 2001).
+#[test]
+fn a_streamed_full_position_stop_costs_no_read() {
+    let (mut source, private) = loaded_source(1000.);
+    source.handle(
+        1001.,
+        Event::WsMessage {
+            socket: private,
+            text: r#"{"e":"ORDER_TRADE_UPDATE","E":1001,"o":{"i":"2001","s":"BTC-USDT","o":"STOP_MARKET","S":"SELL","X":"NEW","q":"0","p":"0","sp":"55000","cp":true,"z":"0","ps":"LONG","wt":"MARK_PRICE"}}"#,
+        },
+    );
+    assert_eq!(pump_source(&mut source, 1001., SOURCE_REPLIES[7].1), 0);
+    assert!(source.store().order("2001").is_some());
+}
+
+/// TEALSTREET-NEXT-F51 (eed6af88): a full-position stop (`closePosition`, quantity
+/// 0) read over REST with BingX's always-present `positionID`/`stopGuaranteed`
+/// must be movable from the page engine, not fenced as unconfirmed forever.
+#[test]
+fn a_rest_read_full_position_stop_can_move() {
+    let mut h = Harness::frame_fed();
+    h.load();
+    let (mut source, private) = loaded_source(h.now);
+    source.handle(
+        h.now,
+        Event::WsMessage {
+            socket: private,
+            text: r#"{"e":"ORDER_TRADE_UPDATE","E":1001,"o":{"i":77,"s":"BTC-USDT","o":"LIMIT","S":"SELL","X":"NEW","q":"0.1","z":"0","p":"61000","ps":"SHORT","f":"GTC"}}"#,
+        },
+    );
+    let reads = pump_source(
+        &mut source,
+        h.now,
+        r#"{"code":0,"data":{"orders":[{"orderId":77,"symbol":"BTC-USDT","type":"LIMIT","side":"SELL","status":"NEW","origQty":"0.1","executedQty":"0","price":"61000","positionSide":"SHORT","timeInForce":"GTC"},{"orderId":901,"symbol":"BTC-USDT","side":"SELL","positionSide":"LONG","type":"STOP_MARKET","origQty":"0","price":"0","executedQty":"0","avgPrice":"0","stopPrice":"55000","status":"NEW","time":1000,"updateTime":1000,"clientOrderId":"","workingType":"MARK_PRICE","closePosition":true,"reduceOnly":false,"positionID":0,"stopGuaranteed":"false","takeProfit":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":""},"stopLoss":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":""}}]}}"#,
+    );
+    let snapshot = source.snapshot_frame(h.now).to_vec();
+    h.engine.apply_frame(h.now, &snapshot, true).unwrap();
+    h.collect();
+    assert!(h.engine.store().order("901").is_some());
+
+    h.now += 1.;
+    h.event(Event::Command(Command::AmendOrder {
+        command: 50,
+        id: "901".into(),
+        price: Some(56000.),
+        amount: None,
+    }));
+    answer_rules(&mut h);
+    assert!(h.failed.is_empty(), "{:?}", h.failed);
+    let cancel = h.take("/trade/order");
+    assert!(cancel.url.contains("901"), "{}", cancel.url);
+    h.event(Event::HttpResponse {
+        request: cancel.id,
+        response: Response {
+            status: 200,
+            headers: "",
+            body: r#"{"code":0,"data":{"order":{"orderId":"901","symbol":"BTC-USDT","side":"SELL","positionSide":"LONG","type":"STOP_MARKET","executedQty":"0","status":"CANCELLED"}}}"#,
+        },
+    });
+    assert!(h.failed.is_empty(), "{:?}", h.failed);
+    let place = h.take("/trade/order");
+    let sent = format!("{} {}", place.url, place.body.unwrap_or_default());
+    assert!(
+        sent.contains("closePosition=true") || sent.contains("\"closePosition\":\"true\""),
+        "{sent}"
+    );
+    // BingX swap requires quantity beside closePosition: the held LONG 0.1.
+    assert!(sent.contains("\"quantity\":0.1"), "{sent}");
+    assert!(
+        sent.contains("stopPrice") && sent.contains("56000"),
+        "{sent}"
+    );
+    // EK1: this pinned the replayed `stopGuaranteed: "false"`. A disabled guarantee is
+    // BingX's default, placement never sends it, and its replay drew 109400.
+    assert!(!sent.contains("stopGuaranteed"), "{sent}");
+    // A provable stop costs no second read on its first REST sighting.
+    assert_eq!(reads, 1);
+}
+
+/// A sent JSON body without the two fields signing adds, so an extra or missing
+/// parameter fails the comparison.
+fn unsigned_body(request: &HttpRequest) -> serde_json::Value {
+    let mut body: serde_json::Value =
+        serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    let fields = body.as_object_mut().unwrap();
+    assert!(fields.remove("timestamp").is_some());
+    assert!(fields.remove("signature").is_some());
+    body
+}
+
+fn take_profit_body(stop_price: u32) -> serde_json::Value {
+    serde_json::json!({
+        "closePosition":"true", "positionSide":"LONG", "quantity":0.1, "side":"SELL",
+        "stopPrice":stop_price, "symbol":"BTC-USDT", "type":"TAKE_PROFIT_MARKET",
+        "workingType":"MARK_PRICE",
+    })
+}
+
+/// TEALSTREET-NEXT-EK1: a full-position take profit read over REST with BingX's
+/// `stopGuaranteed: false` moved by cancel then place. The replacement sends only
+/// what placement sends (no disabled guarantee flag), and a definite refusal of it
+/// puts the original back once, at its old trigger.
+#[test]
+fn a_refused_take_profit_replacement_restores_the_original() {
+    const TP_ROW: &str = r#"{"orderId":905,"symbol":"BTC-USDT","side":"SELL","positionSide":"LONG","type":"TAKE_PROFIT_MARKET","origQty":"0","price":"0","executedQty":"0","avgPrice":"0","stopPrice":"65000","status":"NEW","time":1000,"updateTime":1000,"clientOrderId":"","workingType":"MARK_PRICE","closePosition":true,"reduceOnly":false,"positionID":0,"stopGuaranteed":false,"takeProfit":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":"","stopGuaranteed":""},"stopLoss":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":"","stopGuaranteed":""}}"#;
+    const REFUSED: &str = r#"{"code":109400,"msg":"Invalid parameters, err:The request you constructed does not meet the requirements."}"#;
+    for restore_refused in [false, true] {
+        let mut h = Harness::frame_fed();
+        h.load();
+        let (mut source, private) = loaded_source(h.now);
+        source.handle(
+            h.now,
+            Event::WsMessage {
+                socket: private,
+                text: r#"{"e":"ORDER_TRADE_UPDATE","E":1001,"o":{"i":77,"s":"BTC-USDT","o":"LIMIT","S":"SELL","X":"NEW","q":"0.1","z":"0","p":"61000","ps":"SHORT","f":"GTC"}}"#,
+            },
+        );
+        pump_source(
+            &mut source,
+            h.now,
+            &format!(
+                r#"{{"code":0,"data":{{"orders":[{{"orderId":77,"symbol":"BTC-USDT","type":"LIMIT","side":"SELL","status":"NEW","origQty":"0.1","executedQty":"0","price":"61000","positionSide":"SHORT","timeInForce":"GTC"}},{TP_ROW}]}}}}"#
+            ),
+        );
+        let snapshot = source.snapshot_frame(h.now).to_vec();
+        h.engine.apply_frame(h.now, &snapshot, true).unwrap();
+        h.collect();
+        assert!(h.engine.store().order("905").is_some());
+
+        h.now += 1.;
+        h.event(Event::Command(Command::AmendOrder {
+            command: 51,
+            id: "905".into(),
+            price: Some(66000.),
+            amount: None,
+        }));
+        answer_rules(&mut h);
+        assert!(h.failed.is_empty(), "{:?}", h.failed);
+        let cancel = h.take("/trade/order");
+        h.event(Event::HttpResponse {
+            request: cancel.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: r#"{"code":0,"data":{"order":{"orderId":"905","symbol":"BTC-USDT","side":"SELL","positionSide":"LONG","type":"TAKE_PROFIT_MARKET","executedQty":"0","status":"CANCELLED"}}}"#,
+            },
+        });
+        assert!(h.failed.is_empty(), "{:?}", h.failed);
+        let place = h.take("/trade/order");
+        // Exactly placement's set, and no disabled guarantee flag.
+        assert_eq!(unsigned_body(&place), take_profit_body(66000));
+        h.event(Event::HttpResponse {
+            request: place.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: REFUSED,
+            },
+        });
+        assert!(
+            h.failed.is_empty(),
+            "settled before the put-back: {:?}",
+            h.failed
+        );
+        let restore = h.take("/trade/order");
+        assert_eq!(unsigned_body(&restore), take_profit_body(65000));
+        h.event(Event::HttpResponse {
+            request: restore.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: if restore_refused {
+                    REFUSED
+                } else {
+                    r#"{"code":0,"data":{"order":{"orderId":"906","symbol":"BTC-USDT","side":"SELL","type":"TAKE_PROFIT_MARKET","status":"NEW"}}}"#
+                },
+            },
+        });
+        assert!(h.requests.is_empty(), "{:?}", h.paths());
+        let (_, error) = h
+            .failed
+            .iter()
+            .find(|(id, _)| *id == 51)
+            .unwrap_or_else(|| panic!("no outcome: {:?}", h.failed));
+        if restore_refused {
+            assert!(
+                error.contains("unprotected") && error.contains("putting it back failed too"),
+                "{error}"
+            );
+        } else {
+            assert!(
+                error.contains("Your BTCUSDT take profit is unchanged: its replacement was refused, so the old take profit was put back as a new order")
+                    && error.contains("109400"),
+                "{error}"
+            );
+        }
+    }
 }

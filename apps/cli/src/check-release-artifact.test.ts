@@ -1,12 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 
 const SCANNER = join(__dirname, '..', 'scripts', 'check-release-artifact.cjs');
 const dir = mkdtempSync(join(tmpdir(), 'artifact-scan-'));
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 /** Write a fake binary: NUL-delimited so the scanner's string extractor sees one chunk. */
 const artifact = (name: string, ...chunks: string[]): string => {

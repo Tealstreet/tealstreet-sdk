@@ -7,8 +7,9 @@ use safe_cex_engine::coverage::{RowReports, SnapshotBuilder};
 use safe_cex_engine::credential_selection::{
     CredentialRole, CredentialUnavailable, PrimaryReason, SlotPolicy, Slots,
 };
+use safe_cex_engine::exchange_cancel::CancelReason;
 use safe_cex_engine::execution::{
-    Arithmetic, CumulativePrice, Cursor, ExecutionRounding, Rejection, Report,
+    Arithmetic, CumulativePrice, Cursor, ExecutionRounding, Prepared, Rejection, Report,
 };
 use safe_cex_engine::fresh_positions::FreshPositions;
 use safe_cex_engine::log::code;
@@ -22,7 +23,9 @@ use safe_cex_engine::{Fill, OrderSnapshotToken};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+mod balance;
 mod venue_state;
+use balance::Margin;
 
 /// BloFin counts REST limits per one-minute window, so a 418/429 without
 /// `Retry-After` waits out a whole window before the settings read retries.
@@ -48,6 +51,9 @@ const ORDERS_SCOPE: &str = "orders";
 /// The least wait before the census owed after one the stream outran, so a
 /// busy symbol cannot drive back-to-back census reads.
 const CENSUS_FOLLOW_UP_MS: f64 = 2_000.0;
+/// BloFin refuses an order by cancelling it within seconds of taking it, such as a reduce-only
+/// order with nothing to reduce.
+const CANCEL_NOTICE_WINDOW_MS: f64 = 5_000.0;
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +89,25 @@ pub struct Source {
     pub sl_type: String,
     pub tp_order_price: f64,
     pub sl_order_price: f64,
+    /// Whether the TP and SL types were carried over a row that omitted them: a carried type
+    /// is never read-back proof, as master stored none there (TEAL-755).
+    pub carried: [bool; 2],
+    /// The attached TP and SL levels' native ids; empty where the source did not carry them.
+    pub levels: [String; 2],
+}
+impl Source {
+    /// Drops the leg of `kind` from a row that no longer has it.
+    pub(crate) fn clear_leg(&mut self, kind: OrderType) {
+        if kind == OrderType::TakeProfit {
+            (self.tp, self.tp_order_price) = (0.0, 0.0);
+            self.tp_type.clear();
+            self.carried[0] = false;
+        } else {
+            (self.sl, self.sl_order_price) = (0.0, 0.0);
+            self.sl_type.clear();
+            self.carried[1] = false;
+        }
+    }
 }
 // BloFin reports cumulative quantities/value, not individual execution IDs.
 // Keep early observations until the first complete REST census proves a prefix.
@@ -92,12 +117,60 @@ struct Execution {
     value: f64,
     contract: f64,
     updated: f64,
+    /// The algo or TP/SL ids a plain order names: what triggered it (AGT-196).
+    /// UNVERIFIED: no live BloFin triggered-order sample confirms these ids.
+    /// Native only: a page needs no claim.
+    #[cfg(not(target_arch = "wasm32"))]
+    triggered_by: [String; 2],
+}
+
+/// The (price, amount) a stored row shows before and after proven native edits,
+/// held until a frame shows the latest (TEAL-216). BloFin frames carry no edit
+/// sequence, so a frame still showing a superseded pair predates an edit and must
+/// not move the row back; any other pair is a newer edit made elsewhere.
+pub(crate) struct AmendFence {
+    superseded: Vec<(f64, f64)>,
+    after: (f64, f64),
+}
+impl AmendFence {
+    fn reads(order: &Order, (price, amount): (f64, f64)) -> bool {
+        near(order.price, price) && near(order.amount, amount)
+    }
+    fn predates(&self, order: &Order) -> bool {
+        !self.holds(order) && self.superseded.iter().any(|&pair| Self::reads(order, pair))
+    }
+    fn holds(&self, order: &Order) -> bool {
+        Self::reads(order, self.after)
+    }
+}
+impl Account {
+    /// A proven edit moved `id` from `before` to `after`; an earlier unreconciled
+    /// edit's pairs stay superseded too, so its frames remain stale.
+    pub(crate) fn fence_amend(&mut self, id: &str, before: (f64, f64), after: (f64, f64)) {
+        let fence = self
+            .amend_fences
+            .entry(id.to_owned())
+            .or_insert_with(|| AmendFence {
+                superseded: Vec::new(),
+                after,
+            });
+        for pair in [fence.after, before] {
+            let reads = |(p, a): (f64, f64)| near(p, pair.0) && near(a, pair.1);
+            if !reads(after) && !fence.superseded.iter().any(|&known| reads(known)) {
+                fence.superseded.push(pair);
+            }
+        }
+        fence.after = after;
+    }
+}
+pub(crate) fn near(got: f64, want: f64) -> bool {
+    (got - want).abs() <= want.abs() * 1e-9 + 1e-12
 }
 
 #[derive(Clone, Copy)]
 struct ExecutionPrefix {
     // Liveness does not imply that a cumulative quantity has been observed.
-    baseline: Option<(f64, Option<f64>)>,
+    baseline: Option<Cursor>,
     // An accepted authenticated live order retains this provenance across
     // later clock corrections, independently of whether it has filled yet.
     live: bool,
@@ -109,8 +182,10 @@ pub(crate) struct Account {
     pub connection: Connection,
     pub margin: Option<MarginType>,
     pub mode_loaded: bool,
+    /// Several positions may share a side, and one stream message may hold only one of them.
+    multi_position: bool,
     pub positions_revision: u64,
-    pub balance_revision: u64,
+    balances: balance::Balances,
     pub settings_revision: u64,
     orders_busy: bool,
     startup_started: bool,
@@ -135,11 +210,25 @@ pub(crate) struct Account {
     account_busy: bool,
     /// Numbers every positions read, so `readPositions` can name one it may trust.
     positions_read: u32,
+    /// The latest read asked for before the stream was lost or renewed. What changed in
+    /// between reached neither, so reads up to it prove nothing.
+    positions_gap: u32,
     pub(crate) fresh_positions: FreshPositions,
     fresh_positions_timer: Option<TimerId>,
+    /// A position update was lost and no read since has replaced it.
+    positions_lost: bool,
+    lost_positions_timer: Option<TimerId>,
+    /// Reads sent for lost updates since the last push that could be read.
+    lost_positions_reads: u32,
     /// The typed cause of the read failure being delivered, for its waiters.
     pub(crate) read_error: Option<VenueError>,
     pub sources: HashMap<String, Source>,
+    /// Proven native edits no frame has shown yet, by store id.
+    pub(crate) amend_fences: HashMap<String, AmendFence>,
+    /// Counts writes to `sources`; `source_written` holds each source's latest, so an
+    /// attached-leg proof can tell whether its entry's source moved since planning.
+    pub(crate) source_writes: u64,
+    pub(crate) source_written: HashMap<String, u64>,
     fills: HashMap<String, ExecutionPrefix>,
     fill_order: VecDeque<String>,
     terminal: HashSet<String>,
@@ -166,7 +255,7 @@ pub(crate) enum StartupRead {
     Mode,
 }
 impl Account {
-    fn execution_baseline(&self, id: &str) -> Option<(f64, Option<f64>)> {
+    fn execution_baseline(&self, id: &str) -> Option<Cursor> {
         self.fills.get(id).and_then(|prefix| prefix.baseline)
     }
     fn execution_is_live(&self, id: &str) -> bool {
@@ -203,26 +292,23 @@ impl Account {
         )
     }
     fn execution_progress(&mut self, id: &str, qty: f64, value: Option<f64>) {
-        if !matches!(
-            execution_prefix(self.execution_baseline(id), qty, value),
-            Ok(true)
-        ) {
-            return;
+        if let Ok(Some(next)) = execution_prefix(self.execution_baseline(id), qty, value) {
+            self.store_execution_prefix(id, next);
         }
-        self.store_execution_prefix(id, qty, value);
     }
-    fn historical_execution_floor(&mut self, id: &str, qty: f64) {
-        if qty.is_finite() && qty > self.execution_baseline(id).map_or(0.0, |prefix| prefix.0) {
+    fn historical_execution_floor(&mut self, id: &str, qty: f64, refused: bool) {
+        let previous = self.execution_baseline(id).unwrap_or_default();
+        if qty.is_finite() && qty > previous.quantity() {
             // Unpriceable pre-session quantity is history, never a live suffix.
-            self.store_execution_prefix(id, qty, None);
+            self.store_execution_prefix(id, previous.unpriced_at(qty, refused));
         }
     }
-    fn store_execution_prefix(&mut self, id: &str, qty: f64, value: Option<f64>) {
+    fn store_execution_prefix(&mut self, id: &str, baseline: Cursor) {
         let live = self.execution_is_live(id);
         self.store_execution_record(
             id,
             ExecutionPrefix {
-                baseline: Some((qty, value)),
+                baseline: Some(baseline),
                 live,
             },
         );
@@ -262,6 +348,14 @@ pub struct Leverage {
     positions_revision: u64,
 }
 pub enum Request {
+    /// How an order a cancel found gone ended (`Venue::read_gone_order`).
+    GoneOrder {
+        token: u64,
+        family: u8,
+        id: String,
+        /// The order asked about is a leg attached to `id`.
+        attached: bool,
+    },
     Margin {
         revision: u64,
     },
@@ -270,10 +364,9 @@ pub enum Request {
     },
     Positions {
         positions: SnapshotBuilder<String, Position>,
-        used: f64,
-        upnl: f64,
+        margin: Margin,
         positions_revision: u64,
-        balance_revision: u64,
+        balance_revisions: [u64; 2],
         failed: bool,
         read: u32,
         /// Owned rows on a market the catalogue does not list.
@@ -281,14 +374,18 @@ pub enum Request {
     },
     Balance {
         positions: SnapshotBuilder<String, Position>,
-        used: f64,
-        upnl: f64,
+        margin: Margin,
         wallet: f64,
         positions_revision: u64,
-        balance_revision: u64,
+        balance_revisions: [u64; 2],
         failed: bool,
         read: u32,
         unlisted: Vec<String>,
+    },
+    /// Whether the account is unified: such an account has no separate USDC account.
+    Level,
+    UsdcBalance {
+        revision: u64,
     },
     Orders {
         family: u8,
@@ -308,6 +405,9 @@ pub enum Request {
     },
 }
 impl Request {
+    fn reads_usdc_account(&self) -> bool {
+        matches!(self, Self::Level | Self::UsdcBalance { .. })
+    }
     fn reconciles(&self) -> bool {
         matches!(
             self,
@@ -327,8 +427,8 @@ impl Blofin {
         value: Option<f64>,
     ) {
         match execution_prefix(self.account.execution_baseline(id), qty, value) {
-            Ok(true) => self.account.execution_progress(id, qty, value),
-            Ok(false) => {}
+            Ok(Some(_)) => self.account.execution_progress(id, qty, value),
+            Ok(None) => {}
             Err(error) => cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {id}: {error}; retained proven execution baseline")),
         }
     }
@@ -591,7 +691,7 @@ impl Blofin {
     pub(crate) fn filled_native(&self, id: &str) -> f64 {
         self.account
             .execution_baseline(id)
-            .map_or(0.0, |value| value.0)
+            .map_or(0.0, Cursor::quantity)
     }
     pub(crate) fn signed(&self) -> bool {
         !self.options.public_data_only && self.options.identities.primary.is_some()
@@ -599,7 +699,7 @@ impl Blofin {
     /// One Background read per account leg, signed by the #2084 recipe; the
     /// native revision checks stay the join. A refused selection, admission or
     /// queue settles the leg through `account_failed` before any send.
-    fn private_read(
+    pub(crate) fn private_read(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         path: &str,
@@ -804,10 +904,17 @@ impl Blofin {
     }
     pub(super) fn private_ready(&mut self, cx: &mut Cx<'_, Pending>) {
         self.account.authenticated = true;
+        self.positions_stream_gap(cx);
         if self.account.margin.is_some() && self.account.mode_loaded {
             self.refresh_account(cx);
+            self.refresh_usdc_account(cx, true);
             self.refresh_orders(cx, 1);
         }
+    }
+    /// The stream was lost or starts anew: only a read asked for from here proves the list whole.
+    pub(super) fn positions_stream_gap(&mut self, cx: &mut Cx<'_, Pending>) {
+        cx.store.invalidate_positions();
+        self.account.positions_gap = self.account.positions_read;
     }
     pub(super) fn private_auth_failure(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) {
         if !self.account.authenticated
@@ -828,7 +935,11 @@ impl Blofin {
     }
     pub(crate) fn refresh_account(&mut self, cx: &mut Cx<'_, Pending>) {
         // Frame-fed: positions and balance arrive as frames.
-        if cx.frame_fed() || self.account.account_busy || !self.signed() {
+        if cx.frame_fed()
+            || self.account.account_busy
+            || self.account.startup_rejected
+            || !self.signed()
+        {
             return;
         }
         self.account.account_busy = true;
@@ -838,16 +949,34 @@ impl Blofin {
             "/api/v1/account/positions",
             Request::Positions {
                 positions: SnapshotBuilder::default(),
-                used: 0.0,
-                upnl: 0.0,
+                margin: Margin::default(),
                 positions_revision: self.account.positions_revision,
-                balance_revision: self.account.balance_revision,
+                balance_revisions: self.account.balances.revisions(),
                 failed: false,
                 read: self.account.positions_read,
                 unlisted: Vec::new(),
             },
             true,
         );
+    }
+    /// The USDC account, behind a check that this account has one of its own. Its stream keeps it
+    /// current, so once read it is polled less often than USDT: reads share one limit per address.
+    fn refresh_usdc_account(&mut self, cx: &mut Cx<'_, Pending>, now: bool) {
+        if cx.frame_fed()
+            || self.account.balances.reading
+            || self.account.startup_rejected
+            || !self.signed()
+            || !(now || cx.now >= self.account.balances.due_at)
+        {
+            return;
+        }
+        self.account.balances.reading = true;
+        self.account.balances.due_at = f64::NEG_INFINITY;
+        self.private_read(cx, "/api/v1/account/config", Request::Level, false);
+    }
+    fn usdc_account_settled(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.balances.reading = false;
+        self.account.balances.due_at = cx.now + balance::USDC_POLL_MS;
     }
     /// `readPositions`: wait on the next read. One already out may predate the
     /// close, so it is followed by a new read and never answers.
@@ -872,10 +1001,31 @@ impl Blofin {
     fn read_fresh_positions_again(&mut self, cx: &mut Cx<'_, Pending>, read: u32) {
         if self.account.fresh_positions.predates(0, read) {
             self.refresh_account(cx);
-        } else if self.account.fresh_positions.owed(0)
-            && self.account.fresh_positions_timer.is_none()
-        {
+        } else if self.account.fresh_positions.owed(0) {
+            self.arm_positions_reread(cx);
+        }
+    }
+    /// The list speaks for every listed market it does not name as missing (TEAL-1258).
+    fn positions_proven(cx: &Cx<'_, Pending>) -> bool {
+        cx.store.positions_complete() || !cx.store.positions_complete_except().is_empty()
+    }
+    fn arm_positions_reread(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.fresh_positions_timer.is_none() {
             self.account.fresh_positions_timer = Some(cx.set_timer(FRESH_POSITIONS_RETRY_MS));
+        }
+    }
+    /// The list proves nothing until a read sent after the lost update lands.
+    fn lost_position_update(&mut self, cx: &mut Cx<'_, Pending>) {
+        cx.store.invalidate_positions();
+        self.account.positions_lost = true;
+        self.read_lost_positions(cx);
+    }
+    fn read_lost_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.positions_lost && self.account.lost_positions_timer.is_none() {
+            // Up to the regular read's own pace: accounts on one address share its rate limit.
+            let delay = Backoff::new(FRESH_POSITIONS_RETRY_MS, 5, 10_000.0)
+                .delay(self.account.lost_positions_reads);
+            self.account.lost_positions_timer = Some(cx.set_timer(delay));
         }
     }
     pub(crate) fn reconcile_uncertain_orders(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -897,7 +1047,11 @@ impl Blofin {
     }
     pub(crate) fn refresh_orders(&mut self, cx: &mut Cx<'_, Pending>, attempt: u32) {
         // Frame-fed: the data source's ORDERS frames are the reconcile.
-        if cx.frame_fed() || self.account.orders_busy || !self.signed() {
+        if cx.frame_fed()
+            || self.account.orders_busy
+            || self.account.startup_rejected
+            || !self.signed()
+        {
             return;
         }
         let Some(snapshot) = cx.store.begin_orders_snapshot() else {
@@ -951,6 +1105,19 @@ impl Blofin {
         }
         self.private_read(cx, &path, request, true);
     }
+    fn reported_trigger(primary: &str, attached: Option<&str>) -> Option<StopTriggerType> {
+        match if primary.is_empty() {
+            attached.unwrap_or_default()
+        } else {
+            primary
+        } {
+            "last" => Some(StopTriggerType::LastPrice),
+            "mark" => Some(StopTriggerType::MarkPrice),
+            "index" => Some(StopTriggerType::IndexPrice),
+            _ => None,
+        }
+    }
+
     pub(crate) fn map_orders(&self, cx: &Cx<'_, Pending>, o: &OrderRow<'_>) -> Vec<Order> {
         if !o.inst_type.is_empty() && !o.inst_type.eq_ignore_ascii_case("SWAP") {
             return vec![];
@@ -963,13 +1130,31 @@ impl Blofin {
         } else {
             OrderSide::Buy
         };
-        let amount = clean(o.size.0 * m.contract_size.unwrap_or(1.0));
+        // BloFin sizes whole-position protection -1; it is listed at 0, as it is placed.
+        let whole_position =
+            o.size.0 == -1.0 && (o.order_type == "trigger" || !o.tpsl_id.is_empty());
+        let amount = if whole_position {
+            0.0
+        } else {
+            clean(o.size.0 * m.contract_size.unwrap_or(1.0))
+        };
         let filled = clean(o.filled_size.0 * m.contract_size.unwrap_or(1.0));
         let status = match o.state.as_ref() {
             "filled" | "effective" => OrderStatus::Closed,
             "canceled" | "partially_canceled" | "order_failed" => OrderStatus::Canceled,
             _ => OrderStatus::Open,
         };
+        // A TP/SL leg's source is only its per-leg field: a TP/SL row's generic
+        // `triggerPriceType` read "last" for a mark stop (live, 2026-12-18).
+        let attached = |sl| crate::wire::attached_leg(&o.attach_algo_orders, sl);
+        let tp_trigger_type = Self::reported_trigger(
+            &o.tp_trigger_price_type,
+            attached(false).map(|leg| leg.tp_trigger_price_type.as_ref()),
+        );
+        let sl_trigger_type = Self::reported_trigger(
+            &o.sl_trigger_price_type,
+            attached(true).map(|leg| leg.sl_trigger_price_type.as_ref()),
+        );
         let base = Order {
             id: o.order_id.to_string(),
             parent_id: None,
@@ -996,31 +1181,38 @@ impl Blofin {
             extra: Some(OrderExtra {
                 remaining_native: Some(clean(o.size.0 - o.filled_size.0)),
                 filled_in_placement_units: Some(o.filled_size.0),
-                // The venue accepts a reduce-only with no position, then cancels it silently.
-                reject_reason: (o.state == "canceled"
-                    && o.reduce_only.0
-                    && o.filled_size.0 == 0.0
-                    && !cx.store.positions().iter().any(|p| p.symbol == m.symbol))
-                .then_some(safe_cex_engine::model::RejectReason::ReduceOnly),
+                // BloFin's cancel names no cause, and positions cannot prove one (its
+                // streams are unordered), so no reject reason is inferred.
                 ..OrderExtra::default()
             }),
         };
-        if o.order_type == "trigger"
-            && !o.algo_id.is_empty()
-            && !o.reduce_only.0
-            && o.trigger_price.0 > 0.0
-        {
+        // Reduce-only triggers are Conditional too, keeping `reduce_only`; TP/SL
+        // rows on this channel carry `tpslId` and orderType `conditional`.
+        if o.order_type == "trigger" && !o.algo_id.is_empty() && o.trigger_price.0 > 0.0 {
             return vec![Order {
                 id: o.algo_id.to_string(),
                 kind: OrderType::Conditional,
                 price: o.trigger_price.0,
+                amount,
+                close: whole_position.then_some(true),
                 filled: 0.0,
                 remaining: amount,
                 time_in_force: None,
+                extra: Some(OrderExtra {
+                    tp_trigger_type,
+                    sl_trigger_type,
+                    ..base.extra.clone().unwrap_or_default()
+                }),
                 ..base
             }];
         }
         if !o.tpsl_id.is_empty() {
+            // The filled entry's own leg, now the position's: named by its entry, but standalone. One that carries
+            // an order id instead (undocumented) is that order's own: the position's only once that is gone.
+            let named = |id: &str| (!matches!(id, "" | "0")).then(|| id.to_string());
+            let source = named(&o.source_order_id);
+            let standalone = source.is_some();
+            let entry = source.or_else(|| named(&o.order_id));
             return [
                 (OrderType::TakeProfit, o.tp_trigger_price.0, "take_profit"),
                 (OrderType::StopLoss, o.sl_trigger_price.0, "stop_loss"),
@@ -1029,6 +1221,7 @@ impl Blofin {
             .filter(|(_, p, _)| *p > 0.0)
             .map(|(kind, price, suffix)| Order {
                 id: format!("{}__{suffix}", o.tpsl_id),
+                parent_id: entry.clone(),
                 kind,
                 price,
                 side: if o.order_id.is_empty() {
@@ -1040,6 +1233,16 @@ impl Blofin {
                 filled: 0.0,
                 remaining: amount,
                 time_in_force: None,
+                extra: Some(OrderExtra {
+                    tp_trigger_type: (kind == OrderType::TakeProfit)
+                        .then_some(tp_trigger_type)
+                        .flatten(),
+                    sl_trigger_type: (kind == OrderType::StopLoss)
+                        .then_some(sl_trigger_type)
+                        .flatten(),
+                    stop_scope: standalone.then_some(StopScope::Standalone),
+                    ..base.extra.clone().unwrap_or_default()
+                }),
                 ..base.clone()
             })
             .collect();
@@ -1054,21 +1257,81 @@ impl Blofin {
             } else {
                 OrderType::Limit
             },
+            extra: Some(OrderExtra {
+                tp_trigger_type,
+                sl_trigger_type,
+                ..base.extra.unwrap_or_default()
+            }),
             ..base
         }]
     }
-    fn source(o: &OrderRow<'_>) -> Source {
-        let attached = o.attach_algo_orders.first();
-        let (tp, sl, tp_order_price, sl_order_price, tp_type, sl_type) =
-            attached.map_or((0.0, 0.0, 0.0, 0.0, "", ""), |a| {
-                (
-                    a.tp_trigger_price.0,
-                    a.sl_trigger_price.0,
-                    a.tp_order_price.0,
-                    a.sl_order_price.0,
-                    a.tp_trigger_price_type.as_ref(),
-                    a.sl_trigger_price_type.as_ref(),
-                )
+    /// A row that omits an unchanged leg's source keeps the one reported before (TEAL-755),
+    /// read from that leg's own latest stored row; a genuinely untyped leg stays on BloFin's
+    /// last. Its orders publish the kept source. Every write path normalises an unknown one.
+    fn keep_omitted_sources(&self, orders: &mut [Order], source: &mut Source) {
+        let [tp_carried, sl_carried] = &mut source.carried;
+        for (leg, price, kind, carried) in [
+            (
+                OrderType::TakeProfit,
+                source.tp,
+                &mut source.tp_type,
+                tp_carried,
+            ),
+            (
+                OrderType::StopLoss,
+                source.sl,
+                &mut source.sl_type,
+                sl_carried,
+            ),
+        ] {
+            let prior = orders
+                .iter()
+                .filter(|order| {
+                    order.kind == leg
+                        || !matches!(order.kind, OrderType::TakeProfit | OrderType::StopLoss)
+                })
+                .find_map(|order| self.account.sources.get(&order.id));
+            if let Some(prior) = prior {
+                let (prior_price, prior_kind) = if leg == OrderType::TakeProfit {
+                    (prior.tp, &prior.tp_type)
+                } else {
+                    (prior.sl, &prior.sl_type)
+                };
+                if kind.is_empty() && price > 0.0 && near(price, prior_price) {
+                    kind.clone_from(prior_kind);
+                    *carried = true;
+                }
+            }
+        }
+        let kept = |kind: &str| Self::reported_trigger(kind, None);
+        for order in orders {
+            let extra = order.extra.get_or_insert_with(OrderExtra::default);
+            if order.kind != OrderType::StopLoss && extra.tp_trigger_type.is_none() {
+                extra.tp_trigger_type = kept(&source.tp_type);
+            }
+            if order.kind != OrderType::TakeProfit && extra.sl_trigger_type.is_none() {
+                extra.sl_trigger_type = kept(&source.sl_type);
+            }
+        }
+    }
+    pub(crate) fn source(o: &OrderRow<'_>) -> Source {
+        let [(tp, tp_order_price, tp_type), (sl, sl_order_price, sl_type)] =
+            [false, true].map(|sl| {
+                crate::wire::attached_leg(&o.attach_algo_orders, sl).map_or((0.0, 0.0, ""), |a| {
+                    if sl {
+                        (
+                            a.sl_trigger_price.0,
+                            a.sl_order_price.0,
+                            a.sl_trigger_price_type.as_ref(),
+                        )
+                    } else {
+                        (
+                            a.tp_trigger_price.0,
+                            a.tp_order_price.0,
+                            a.tp_trigger_price_type.as_ref(),
+                        )
+                    }
+                })
             });
         Source {
             execution_baseline: (
@@ -1114,9 +1377,19 @@ impl Blofin {
             } else {
                 sl_order_price
             },
+            carried: [false; 2],
+            levels: [false, true].map(|sl| {
+                crate::wire::attached_level(&o.attach_algo_orders, sl)
+                    .unwrap_or_default()
+                    .to_owned()
+            }),
         }
     }
-    fn map_position(&self, cx: &Cx<'_, Pending>, p: &PositionRow<'_>) -> Option<Position> {
+    pub(crate) fn map_position(
+        &self,
+        cx: &Cx<'_, Pending>,
+        p: &PositionRow<'_>,
+    ) -> Option<Position> {
         if !p.inst_type.is_empty() && !p.inst_type.eq_ignore_ascii_case("SWAP") {
             return None;
         }
@@ -1201,8 +1474,8 @@ impl Blofin {
             last_update: None,
         })
     }
-    fn commit_positions(&mut self, cx: &mut Cx<'_, Pending>, positions: Vec<Position>) {
-        for p in &positions {
+    fn position_settings(&mut self, cx: &mut Cx<'_, Pending>, positions: &[Position]) {
+        for p in positions {
             cx.store.update_setting(&p.symbol, |s| {
                 if p.position_mode == Some(PositionMode::Hedged) {
                     if p.side == PositionSide::Long {
@@ -1244,10 +1517,13 @@ impl Blofin {
                     .update_setting(&symbol, |setting| setting.margin_type = Some(margin));
             }
         }
+    }
+    fn commit_positions(&mut self, cx: &mut Cx<'_, Pending>, positions: Vec<Position>) {
+        self.position_settings(cx, &positions);
         cx.store.set_positions(
             positions
                 .into_iter()
-                .filter(|p| p.contracts > 0.0)
+                .filter(|p| p.contracts != 0.0 || p.notional != 0.0)
                 .collect(),
         );
     }
@@ -1260,14 +1536,25 @@ impl Blofin {
         match request {
             Request::Positions {
                 positions,
-                used,
-                upnl,
+                margin,
                 failed,
                 unlisted,
                 ..
             } => match serde_json::from_str::<PositionRow<'_>>(item) {
                 Ok(p) => {
                     self.account.position_skips.forget(p.inst_id.as_ref());
+                    // Only a row the store cannot hold, and the list does not name as missing, ends
+                    // the proof: any other says nothing against it until its read is committed.
+                    if p.positions.0 != 0.0
+                        && cx.store.market_by_id(&p.inst_id).is_none()
+                        && !cx
+                            .store
+                            .positions_complete_except()
+                            .iter()
+                            .any(|name| **name == *p.inst_id)
+                    {
+                        cx.store.invalidate_positions();
+                    }
                     if (p.inst_type.is_empty() || p.inst_type.eq_ignore_ascii_case("SWAP"))
                         && p.positions.0 != 0.0
                         && cx.store.market_by_id(&p.inst_id).is_none()
@@ -1278,8 +1565,7 @@ impl Blofin {
                             return;
                         }
                         // As the stream does, account totals still cover the native row.
-                        *used += p.maintenance_margin.0;
-                        *upnl += p.unrealized_pnl.0;
+                        margin.add(&p.inst_id, p.maintenance_margin.0, p.unrealized_pnl.0);
                         cx.notice(
                             Level::Warn,
                             code::ROW_SKIPPED,
@@ -1295,12 +1581,18 @@ impl Blofin {
                         unlisted.push(p.inst_id.to_string());
                     }
                     if let Some(position) = self.map_position(cx, &p) {
-                        *used += p.maintenance_margin.0;
-                        *upnl += position.unrealized_pnl;
+                        margin.add(&p.inst_id, p.maintenance_margin.0, position.unrealized_pnl);
                         positions.push(position);
+                    } else if p.positions.0 != 0.0
+                        && (p.inst_type.is_empty() || p.inst_type.eq_ignore_ascii_case("SWAP"))
+                    {
+                        positions.reject(Some(p.inst_id.to_string()));
                     }
                 }
-                Err(_) => self.reject_position(cx, positions, failed, unlisted, item),
+                Err(_) => {
+                    cx.store.invalidate_positions();
+                    self.reject_position(cx, positions, failed, unlisted, item);
+                }
             },
             Request::Balance { wallet, failed, .. } => match serde_json::from_str::<AssetRow>(item)
             {
@@ -1352,8 +1644,9 @@ impl Blofin {
                     if last_cursor.is_empty() {
                         *failed = true;
                     }
-                    let source = Self::source(&o);
-                    let mapped = self.map_orders(cx, &o);
+                    let mut source = Self::source(&o);
+                    let mut mapped = self.map_orders(cx, &o);
+                    self.keep_omitted_sources(&mut mapped, &mut source);
                     let working = !matches!(
                         o.state.as_ref(),
                         "filled" | "effective" | "canceled" | "partially_canceled" | "order_failed"
@@ -1531,6 +1824,8 @@ impl Blofin {
         request: Request,
         response: Response<'_>,
     ) {
+        // These two neither start nor end the backoff the other private reads share.
+        let usdc_account = request.reads_usdc_account();
         if let Err(e) = check(&response) {
             let gate = match request {
                 Request::Margin { .. } => Some(StartupRead::Margin),
@@ -1549,7 +1844,11 @@ impl Blofin {
                 }
                 return;
             }
-            if response.body.contains("152401") || response.body.contains("152406") {
+            if usdc_account {
+                if balance::refused(&response) {
+                    self.account.balances.usdc_refused();
+                }
+            } else if response.body.contains("152401") || response.body.contains("152406") {
                 self.account.auth_failures += 1;
             }
             self.account.read_error = read_refusal(&response, &e);
@@ -1557,8 +1856,19 @@ impl Blofin {
             self.account.read_error = None;
             return;
         }
-        self.account.auth_failures = 0;
+        if !usdc_account {
+            self.account.auth_failures = 0;
+        }
         match request {
+            Request::GoneOrder {
+                token,
+                family,
+                id,
+                attached,
+            } => {
+                let end = crate::gone_order::order_end(response.body, family, &id, attached);
+                cx.gone_order_read(token, end);
+            }
             Request::Margin { revision } => {
                 if let Ok(Data { data: m }) =
                     serde_json::from_str::<Data<ModeRow<'_>>>(response.body)
@@ -1615,6 +1925,7 @@ impl Blofin {
                     }
                     if revision == self.account.settings_revision {
                         cx.store.set_hedged(m.position_mode == "long_short_mode");
+                        self.account.multi_position = m.multi_position();
                         self.account.mode_loaded = true;
                     }
                     self.setting_unsettled(cx, StartupRead::Mode);
@@ -1637,10 +1948,13 @@ impl Blofin {
                 // Used margin and UPnL sum the rows, so the balance waits for a clean read.
                 self.account.account_busy = false;
                 if positions_revision == self.account.positions_revision {
+                    self.account.positions_lost = false;
                     // A rejected row cannot prove its position flat; keep the stored copy.
                     let positions =
                         positions.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                     self.commit_positions(cx, positions);
+                } else {
+                    self.read_lost_positions(cx);
                 }
                 let error = VenueError::new("BloFin positions: a row could not be mapped");
                 self.account.fresh_positions.failed(cx, 0, read, &error);
@@ -1648,10 +1962,9 @@ impl Blofin {
             }
             Request::Positions {
                 positions,
-                used,
-                upnl,
+                margin,
                 positions_revision,
-                balance_revision,
+                balance_revisions,
                 failed: false,
                 read,
                 unlisted,
@@ -1660,11 +1973,10 @@ impl Blofin {
                 "/api/v1/asset/balances?accountType=futures",
                 Request::Balance {
                     positions,
-                    used,
-                    upnl,
+                    margin,
                     wallet: 0.0,
                     positions_revision,
-                    balance_revision,
+                    balance_revisions,
                     failed: false,
                     read,
                     unlisted,
@@ -1673,34 +1985,71 @@ impl Blofin {
             ),
             Request::Balance {
                 positions,
-                used,
-                upnl,
+                margin,
                 wallet,
                 positions_revision,
-                balance_revision,
+                balance_revisions,
                 failed: false,
                 read,
                 unlisted,
             } => {
                 self.account.account_busy = false;
                 if positions_revision == self.account.positions_revision {
+                    self.account.positions_lost = false;
                     self.account.position_skips.clear();
                     self.commit_positions(cx, positions.commit([], |p| p.id.clone()));
-                    self.account
-                        .fresh_positions
-                        .committed(cx, 0, read, &unlisted);
+                    if read > self.account.positions_gap {
+                        cx.store.reconcile_positions_except(true, &unlisted);
+                        self.account
+                            .fresh_positions
+                            .committed(cx, 0, read, &unlisted);
+                    } else {
+                        // Read whole, but too old to prove anything.
+                        cx.store.reconcile_positions(false);
+                        self.refresh_account(cx);
+                    }
+                } else if self.account.positions_lost {
+                    self.read_lost_positions(cx);
+                } else if !Self::positions_proven(cx) {
+                    self.arm_positions_reread(cx);
                 }
                 self.read_fresh_positions_again(cx, read);
-                if balance_revision == self.account.balance_revision {
-                    let used = round_usd(used);
-                    let upnl = round_usd(upnl);
-                    cx.store.set_balance(Balance {
-                        used,
-                        upnl,
-                        free: clean(clean(round_usd(wallet) + upnl) - used),
-                        total: round_usd(wallet),
-                    });
+                self.account
+                    .balances
+                    .futures_read(wallet, margin, balance_revisions);
+                self.account.balances.publish(cx);
+            }
+            Request::Level => match balance::unified(response.body) {
+                Some(unified) => {
+                    self.account.balances.set_unified(unified);
+                    self.account.balances.publish(cx);
+                    if unified {
+                        self.usdc_account_settled(cx);
+                    } else {
+                        self.private_read(
+                            cx,
+                            "/api/v1/asset/balances?accountType=usdc_contract",
+                            Request::UsdcBalance {
+                                revision: self.account.balances.revisions()[balance::USDC],
+                            },
+                            // Whole, not streamed: a refusal has no list, and its code matters.
+                            false,
+                        );
+                    }
                 }
+                None => self.account_failed(cx, Request::Level, "Unknown BloFin account level"),
+            },
+            Request::UsdcBalance { revision } => {
+                let Ok(Data { data: rows }) =
+                    serde_json::from_str::<Data<Vec<AssetRow>>>(response.body)
+                else {
+                    let error = "Malformed BloFin USDC account";
+                    return self.account_failed(cx, Request::UsdcBalance { revision }, error);
+                };
+                let wallet = rows.iter().map(|row| row.balance.0).sum();
+                self.account.balances.usdc_read(wallet, revision);
+                self.account.balances.publish(cx);
+                self.usdc_account_settled(cx);
             }
             Request::Orders {
                 family,
@@ -1895,6 +2244,13 @@ impl Blofin {
                                         .extra
                                         .as_ref()
                                         .and_then(|e| e.remaining_native),
+                                    // Each leg keeps the source its entry reported (TEAL-755).
+                                    tp_trigger_type: (kind == OrderType::TakeProfit)
+                                        .then(|| order.extra.as_ref()?.tp_trigger_type)
+                                        .flatten(),
+                                    sl_trigger_type: (kind == OrderType::StopLoss)
+                                        .then(|| order.extra.as_ref()?.sl_trigger_type)
+                                        .flatten(),
                                     ..OrderExtra::default()
                                 }),
                                 ..order.clone()
@@ -1969,9 +2325,20 @@ impl Blofin {
                                 )
                                 .is_some();
                             if committed {
+                                self.account.source_writes += 1;
+                                let seq = self.account.source_writes;
+                                self.account.source_written =
+                                    next.keys().map(|id| (id.clone(), seq)).collect();
                                 self.account.sources = next;
                                 cx.store.set_orders_loaded();
                                 refused_symbols = refused;
+                                // A fence stands only while its row still reads as proven.
+                                let orders = cx.store.orders();
+                                self.account.amend_fences.retain(|id, fence| {
+                                    orders
+                                        .iter()
+                                        .any(|order| order.id == *id && fence.holds(order))
+                                });
                             }
                             committed
                         }
@@ -2016,6 +2383,7 @@ impl Blofin {
         {
             self.account.startup_started = true;
             self.refresh_account(cx);
+            self.refresh_usdc_account(cx, true);
             self.refresh_orders(cx, 1);
         }
     }
@@ -2046,6 +2414,19 @@ impl Blofin {
                 self.account.fresh_positions.failed(cx, 0, read, &fresh);
                 self.read_fresh_positions_again(cx, read);
             }
+            // Asked again at the next poll; until then the last known balance stands.
+            Request::Level | Request::UsdcBalance { .. } => {
+                self.account.balances.reading = false;
+                if self.account.balances.usdc_missed() {
+                    cx.notice(
+                        Level::Warn,
+                        code::REQUEST_FAILED,
+                        "BloFin's USDC account could not be read, so its balance is not shown",
+                    );
+                }
+                self.account.balances.publish(cx);
+            }
+            Request::GoneOrder { token, .. } => return cx.gone_order_read(token, None),
             Request::Margin { .. } => self.setting_unsettled(cx, StartupRead::Margin),
             Request::Mode { .. } => self.setting_unsettled(cx, StartupRead::Mode),
         }
@@ -2065,8 +2446,29 @@ impl Blofin {
             return;
         }
         let Ok(message) = serde_json::from_str::<Message<'_>>(text) else {
+            #[derive(Deserialize)]
+            struct Topic<'a> {
+                #[serde(borrow)]
+                arg: Channel<'a>,
+            }
+            #[derive(Deserialize)]
+            struct Channel<'a> {
+                channel: &'a str,
+            }
+            // The update is lost, so the list proves nothing until it is read again.
+            if self.account.authenticated
+                && serde_json::from_str::<Topic<'_>>(text)
+                    .is_ok_and(|event| event.arg.channel == "positions")
+            {
+                self.account.positions_revision += 1;
+                self.lost_position_update(cx);
+            }
             return;
         };
+        if message.event == "subscribe" && message.arg.channel == "orders-algo" {
+            // Subscribed last, after `orders`.
+            cx.order_stream_live();
+        }
         if !message.event.is_empty() || !self.account.authenticated {
             return;
         }
@@ -2117,7 +2519,19 @@ impl Blofin {
                         if let Some(qty) = filled {
                             row.filled_size = qty;
                         }
-                        let orders = self.map_orders(cx, &row);
+                        self.note_cut_entry(cx, &row);
+                        let mut orders = self.map_orders(cx, &row);
+                        // One TP/SL order is stored as one row per leg; hosts know it by its own id.
+                        let placed_id = match orders.first() {
+                            Some(order) if order.id.contains("__") => row.tpsl_id.to_string(),
+                            Some(order) => order.id.clone(),
+                            None => String::new(),
+                        };
+                        if orders.first().is_some_and(|order| {
+                            order.status != OrderStatus::Canceled || order.filled > 0.0
+                        }) {
+                            cx.order_accepted(&placed_id);
+                        }
                         if filled.is_some_and(|qty| qty.0 == 0.0)
                             && let Some(order) = orders.first()
                             && matches!(order.kind, OrderType::Limit | OrderType::Market)
@@ -2130,17 +2544,167 @@ impl Blofin {
                         {
                             self.execution(cx, &row, &orders[0], updated.0, created.0);
                         }
-                        let source = Self::source(&row);
-                        for order in orders {
+                        let mut source = Self::source(&row);
+                        self.keep_omitted_sources(&mut orders, &mut source);
+                        // A frame sent before a leg's proven removal still shows it: the
+                        // ended row stays ended, and the kept leg does not name it (TEAL-868).
+                        for order in &orders {
+                            if !row.tpsl_id.is_empty()
+                                && order.status == OrderStatus::Open
+                                && cx.store.order(&order.id).is_some_and(|ended| {
+                                    ended.status == OrderStatus::Canceled
+                                        && near(order.price, ended.price)
+                                })
+                            {
+                                source.clear_leg(order.kind);
+                            }
+                        }
+                        // A row sent before a proven edit keeps no price, size or source;
+                        // only its fill progress, which never runs backwards, is taken.
+                        if orders.iter().any(|order| {
+                            order.status == OrderStatus::Open
+                                && self
+                                    .account
+                                    .amend_fences
+                                    .get(&order.id)
+                                    .is_some_and(|fence| fence.predates(order))
+                        }) {
+                            let filled_native = |o: &Order| {
+                                o.extra.as_ref().and_then(|e| e.filled_in_placement_units)
+                            };
+                            for order in &orders {
+                                let Some(existing) = cx.store.order(&order.id).cloned() else {
+                                    continue;
+                                };
+                                if order.filled <= existing.filled {
+                                    continue;
+                                }
+                                let now = cx.now;
+                                cx.store.update_order(&order.id, |stored| {
+                                    stored.filled = order.filled;
+                                    stored.remaining = clean(stored.amount - order.filled);
+                                    stored.last_update = now;
+                                    let extra =
+                                        stored.extra.get_or_insert_with(OrderExtra::default);
+                                    if let (Some(left), Some(new), Some(old)) = (
+                                        extra.remaining_native,
+                                        filled_native(order),
+                                        filled_native(&existing),
+                                    ) {
+                                        extra.remaining_native = Some(clean(left - (new - old)));
+                                    }
+                                    extra.filled_in_placement_units = filled_native(order);
+                                });
+                            }
+                            continue;
+                        }
+                        for mut order in orders {
                             if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                                self.account.amend_fences.remove(&order.id);
+                                let first_terminal = !self.account.terminal.contains(&order.id);
                                 self.account.remember_terminal(&order.id);
+                                // `effective`: it triggered, and may rest on under the same ID.
+                                if row.state != "effective" {
+                                    cx.order_ended(&order.id);
+                                }
                                 self.account.sources.remove(&order.id);
+                                self.account.source_written.remove(&order.id);
+                                // BloFin accepts a reduce-only order with nothing to reduce and then
+                                // cancels it without a word. Say what happened, once, and claim no
+                                // cause: not the user's cancel, provably unfilled, within seconds.
+                                // Only a stored live order qualifies, so a frame replayed after the
+                                // terminal set forgot its id finds it already cancelled and stays quiet.
+                                let notice = first_terminal
+                                    && row.state == "canceled"
+                                    && row.cancel_source != "user_canceled"
+                                    // Without a source, only a reduce-only cancel is BloFin's own.
+                                    && (order.reduce_only || !row.cancel_source.is_empty())
+                                    && filled.is_some_and(|qty| qty.0 == 0.0)
+                                    && self.filled_native(&order.id) == 0.0
+                                    && cx.store.order(&order.id).is_some_and(|existing| {
+                                        existing.filled == 0.0
+                                            && !matches!(
+                                                existing.status,
+                                                OrderStatus::Closed | OrderStatus::Canceled
+                                            )
+                                    })
+                                    && created.0 > 0.0
+                                    && updated.0 >= created.0
+                                    && updated.0 - created.0 <= CANCEL_NOTICE_WINDOW_MS;
                                 if !cx
                                     .store
                                     .order(&order.id)
                                     .is_some_and(|existing| existing.status == OrderStatus::Closed)
                                 {
-                                    cx.store.set_order_status(&order.id, order.status);
+                                    let timed_whole_stop_cancel = first_terminal
+                                        && matches!(
+                                            row.state.as_ref(),
+                                            "canceled" | "partially_canceled"
+                                        )
+                                        && matches!(row.size.0, 0.0 | -1.0)
+                                        && matches!(row.side.as_ref(), "buy" | "sell")
+                                        && order.kind == OrderType::StopLoss
+                                        && row.order_id.is_empty()
+                                        && !matches!(row.tpsl_id.as_ref(), "" | "0")
+                                        && updated.0.is_finite()
+                                        && updated.0 > 0.0;
+                                    if timed_whole_stop_cancel {
+                                        // Keep the venue time so replayed cancellations cannot clear a newer hold.
+                                        if !cx.store.update_order(&order.id, |stored| {
+                                            stored.status = order.status;
+                                            stored.last_update = updated.0;
+                                        }) {
+                                            order.last_update = updated.0;
+                                            cx.store.upsert_order(order);
+                                            continue;
+                                        }
+                                    } else {
+                                        cx.store.set_order_status(&order.id, order.status);
+                                    }
+                                }
+                                if notice {
+                                    let refused = order;
+                                    let side = match refused.side {
+                                        OrderSide::Buy => "buy",
+                                        OrderSide::Sell => "sell",
+                                    };
+                                    // The id keeps two such cancels from reading as one repeated message.
+                                    let cancelled = |kind: &str| {
+                                        format!(
+                                            "BloFin cancelled the {kind}{side} {} order (ID {placed_id})",
+                                            refused.symbol
+                                        )
+                                    };
+                                    let error = if refused.reduce_only {
+                                        VenueError::new(format!(
+                                            "{} seconds after accepting it. Reduce-only orders are \
+                                             cancelled when there is no position to reduce.",
+                                            cancelled("reduce-only ")
+                                        ))
+                                    } else if refused.time_in_force == Some(TimeInForce::PostOnly) {
+                                        VenueError::post_only_refused(
+                                            cancelled("post-only "),
+                                            row.state.as_ref(),
+                                        )
+                                    } else {
+                                        VenueError::new(format!(
+                                            "{} without filling it.",
+                                            cancelled("")
+                                        ))
+                                    };
+                                    let reason = if refused.reduce_only {
+                                        CancelReason::ReduceOnly
+                                    } else {
+                                        CancelReason::of(&error)
+                                    };
+                                    cx.exchange_cancelled(
+                                        &Order {
+                                            id: placed_id.clone(),
+                                            ..refused
+                                        },
+                                        reason,
+                                        &error.venue_message(row.state.as_ref()),
+                                    );
                                 }
                                 continue;
                             }
@@ -2170,6 +2734,11 @@ impl Blofin {
                                 }
                                 self.account.observe_live_order(&order.id);
                             }
+                            self.account.amend_fences.remove(&order.id);
+                            self.account.source_writes += 1;
+                            self.account
+                                .source_written
+                                .insert(order.id.clone(), self.account.source_writes);
                             self.account
                                 .sources
                                 .insert(order.id.clone(), source.clone());
@@ -2183,27 +2752,40 @@ impl Blofin {
                 }
             }
             "positions" => {
+                self.account.positions_revision += 1;
+                // Measured: every push holds the whole list, though BloFin documents that only
+                // for the first. So a push keeps a proven list proven and never proves one.
+                let mut proven = Self::positions_proven(cx) && !self.account.multi_position;
+                let missing = cx.store.positions_complete_except().to_vec();
                 if let Ok(Data { data: rows }) =
                     serde_json::from_str::<Data<Vec<&serde_json::value::RawValue>>>(text)
                 {
                     let mut positions = Vec::new();
+                    let mut unlisted = HashSet::new();
                     let mut malformed = HashSet::new();
-                    let mut used = 0.0;
-                    let mut upnl = 0.0;
+                    let mut margin = Margin::default();
                     for raw in rows {
                         match serde_json::from_str::<PositionRow<'_>>(raw.get()) {
                             Ok(row) => {
                                 // Account totals cover every native position, including
                                 // instruments outside the tradable market catalog. Sum
                                 // raw PnL before any per-market display rounding.
-                                used += row.maintenance_margin.0;
-                                upnl += row.unrealized_pnl.0;
+                                margin.add(
+                                    &row.inst_id,
+                                    row.maintenance_margin.0,
+                                    row.unrealized_pnl.0,
+                                );
                                 if let Some(position) = self.map_position(cx, &row) {
                                     positions.push(position);
+                                } else if row.positions.0 != 0.0
+                                    && cx.store.market_by_id(&row.inst_id).is_none()
+                                {
+                                    unlisted.insert(row.inst_id.to_string());
                                 }
                             }
                             Err(_) => {
                                 cx.notice(Level::Error, code::ROW_SKIPPED, "Malformed BloFin position row; retaining known position and balance totals");
+                                self.lost_position_update(cx);
                                 #[derive(serde::Deserialize)]
                                 struct Identity<'a> {
                                     #[serde(borrow, rename = "instId")]
@@ -2222,6 +2804,9 @@ impl Blofin {
                             }
                         }
                     }
+                    if malformed.is_empty() {
+                        self.account.lost_positions_reads = 0;
+                    }
                     // Preserve the complete affected symbol, including both hedge legs.
                     positions.retain(|position| !malformed.contains(&position.symbol));
                     positions.extend(
@@ -2231,25 +2816,55 @@ impl Blofin {
                             .filter(|position| malformed.contains(&position.symbol))
                             .cloned(),
                     );
-                    self.account.positions_revision += 1;
-                    self.account.balance_revision += 1;
-                    self.commit_positions(cx, positions);
-                    if malformed.is_empty() {
-                        let mut balance = cx.store.balance().clone();
-                        balance.used = round_usd(used);
-                        balance.upnl = round_usd(upnl);
-                        cx.store.set_balance(balance);
+
+                    proven &= malformed.is_empty();
+                    let same = cx
+                        .store
+                        .positions()
+                        .iter()
+                        .all(|held| positions.iter().any(|p| p.id == held.id))
+                        && missing.iter().all(|name| unlisted.contains(&**name))
+                        && unlisted
+                            .iter()
+                            .all(|id| missing.iter().any(|name| **name == **id));
+                    if proven && same {
+                        // In place: replacing the table would end its proof.
+                        self.position_settings(cx, &positions);
+                        for position in positions {
+                            cx.store.upsert_position(position);
+                        }
+                    } else {
+                        self.commit_positions(cx, positions);
                     }
+                    // No wallet balance here: a first read still out must load it (TEAL-1133).
+                    let balance_read = self.account.balances.positions_heard();
+                    if proven && !same {
+                        // Closed or left out, or on a market not listed: only a read tells.
+                        self.refresh_account(cx);
+                    }
+                    if !balance_read {
+                        return;
+                    }
+                    if malformed.is_empty() {
+                        self.account.balances.positions_pushed(margin);
+                        self.account.balances.publish(cx);
+                    }
+                } else {
+                    self.lost_position_update(cx);
                 }
             }
-            "account" => {
+            // Equity alone, without the margin in use: the first balance is the read's (TEAL-1133).
+            channel @ ("account" | "usdc-account") => {
                 if let Ok(Data { data: row }) = serde_json::from_str::<Data<AccountRow>>(text) {
-                    self.account.balance_revision += 1;
-                    let mut balance = cx.store.balance().clone();
-                    let total = round_usd(row.total_equity.0);
-                    balance.free = clean(total - balance.used);
-                    balance.total = clean(total - balance.upnl);
-                    cx.store.set_balance(balance);
+                    let part = if channel == "account" {
+                        balance::USDT
+                    } else {
+                        balance::USDC
+                    };
+                    self.account
+                        .balances
+                        .equity_pushed(part, row.total_equity.0);
+                    self.account.balances.publish(cx);
                 }
             }
             _ => {}
@@ -2272,14 +2887,20 @@ impl Blofin {
         };
         let proven_live = self.account.execution_is_live(id);
         let qty = row.filled_size.0;
-        let value = qty * row.average_price.0;
+        let mut value = qty * row.average_price.0;
+        let session_order = self.account.execution_order_is_new(cx, created, updated);
+        let known_prefix = self.account.execution_baseline(id.as_ref()).is_some();
         if qty > 0.0 && (row.average_price.0 <= 0.0 || !value.is_finite() || value <= 0.0) {
             if !proven_live && updated > 0.0 && updated < session_started {
-                self.account.historical_execution_floor(id, qty);
-            } else {
-                cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {id}: invalid cumulative quote value; retained proven execution baseline"));
+                self.account.historical_execution_floor(id, qty, false);
+                return;
             }
-            return;
+            // Which part is new is provable without a price, so that part is still announced.
+            if !session_order && !(known_prefix && (proven_live || self.account.orders_seeded)) {
+                cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {id}: invalid cumulative quote value; retained proven execution baseline"));
+                return;
+            }
+            value = 0.0;
         }
         let contract = cx
             .store
@@ -2299,9 +2920,13 @@ impl Blofin {
             value,
             contract,
             updated,
+            #[cfg(not(target_arch = "wasm32"))]
+            triggered_by: if row.order_category.as_ref() == "normal" {
+                [row.algo_id.to_string(), row.tpsl_id.to_string()]
+            } else {
+                Default::default()
+            },
         };
-        let session_order = self.account.execution_order_is_new(cx, created, updated);
-        let known_prefix = self.account.execution_baseline(id.as_ref()).is_some();
         if !(proven_live && known_prefix)
             && !session_order
             && (!self.account.orders_seeded || !known_prefix)
@@ -2326,15 +2951,13 @@ impl Blofin {
                     .filter(|queued| queued.fill.order_id == id.as_ref())
                     .fold(
                         self.account.execution_baseline(id.as_ref()),
-                        |prefix, queued| {
-                            if matches!(
-                                execution_prefix(prefix, queued.qty, Some(queued.value)),
-                                Ok(true)
-                            ) {
-                                Some((queued.qty, Some(queued.value)))
-                            } else {
-                                prefix
-                            }
+                        |prefix, queued| match execution_prefix(
+                            prefix,
+                            queued.qty,
+                            Some(queued.value),
+                        ) {
+                            Ok(Some(next)) => Some(next),
+                            _ => prefix,
                         },
                     );
                 if let Err(error) = execution_prefix(prefix, qty, Some(execution.value)) {
@@ -2349,7 +2972,7 @@ impl Blofin {
                     let previous = self
                         .account
                         .execution_baseline(&old.fill.order_id)
-                        .map_or(0.0, |p| p.0);
+                        .map_or(0.0, Cursor::quantity);
                     if old.qty > previous {
                         self.seed_execution_prefix(
                             cx,
@@ -2390,10 +3013,10 @@ impl Blofin {
             {
                 let previous = unknown
                     .get(&execution.fill.order_id)
-                    .map(|&(qty, value)| (qty, Some(value)));
+                    .and_then(|&(qty, value)| Cursor::seed(qty, Some(value)).ok());
                 match execution_prefix(previous, execution.qty, Some(execution.value)) {
-                    Ok(true) => { unknown.insert(execution.fill.order_id.clone(), (execution.qty, execution.value)); }
-                    Ok(false) => {}
+                    Ok(Some(_)) => { unknown.insert(execution.fill.order_id.clone(), (execution.qty, execution.value)); }
+                    Ok(None) => {}
                     Err(error) => cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {}: {error}; retained proven execution baseline", execution.fill.order_id)),
                 }
             }
@@ -2437,13 +3060,16 @@ impl Blofin {
             value,
             contract,
             updated,
+            #[cfg(not(target_arch = "wasm32"))]
+            triggered_by,
         } = execution;
         let previous = self
             .account
             .execution_baseline(&fill.order_id)
-            .unwrap_or((0.0, Some(0.0)));
-        if qty <= previous.0 {
-            if qty == previous.0 && previous.1.is_none() {
+            .unwrap_or_default();
+        if qty <= previous.quantity() {
+            // A repeat may state the value this quantity lacked, unless it was refused.
+            if qty > 0.0 && qty == previous.quantity() && previous.value().is_none() {
                 self.account
                     .execution_progress(&fill.order_id, qty, Some(value));
             }
@@ -2453,69 +3079,73 @@ impl Blofin {
         let historical = !self.account.execution_is_live(&fill.order_id)
             && updated > 0.0
             && updated < session_started;
-        // Missing historical quote value cannot prove the suffix price. This
-        // observation supplies the quote baseline for subsequent live executions.
-        let Some(previous_value) = previous.1 else {
-            self.account
-                .execution_progress(&fill.order_id, qty, Some(value));
-            if !historical {
-                cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {}: missing cumulative quote baseline; cannot recover execution price; refreshed execution baseline", fill.order_id));
-            }
-            return;
-        };
-        if let Err(error) =
-            execution_prefix(Some((previous.0, Some(previous_value))), qty, Some(value))
-        {
-            if historical {
-                self.account.historical_execution_floor(&fill.order_id, qty);
-            } else {
-                cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {}: {error}; retained proven execution baseline", fill.order_id));
-            }
-            return;
-        }
         if historical {
-            self.account
-                .execution_progress(&fill.order_id, qty, Some(value));
+            match execution_prefix(Some(previous), qty, Some(value)) {
+                Ok(_) => self
+                    .account
+                    .execution_progress(&fill.order_id, qty, Some(value)),
+                Err(_) => self
+                    .account
+                    .historical_execution_floor(&fill.order_id, qty, true),
+            }
             return;
         }
-        let prepared = Cursor::seed(previous.0, Some(previous_value))
-            .and_then(|cursor| {
-                cursor.prepare(
-                    Report::Cumulative {
-                        quantity: qty,
-                        price: CumulativePrice::Value {
-                            cumulative: Some(value),
-                            fallback: None,
-                        },
-                    },
-                    Arithmetic::DecimalCapped20,
-                )
-            })
-            .and_then(|prepared| {
-                prepared
-                    .map(|prepared| {
-                        prepared.scaled(contract, ExecutionRounding::ScaledSignificant15)
-                    })
-                    .transpose()
-            });
-        let Ok(Some(prepared)) = prepared else {
+        let scaled =
+            |prepared: Prepared| prepared.scaled(contract, ExecutionRounding::ScaledSignificant15);
+        let report = Report::Cumulative {
+            quantity: qty,
+            price: CumulativePrice::Value {
+                cumulative: Some(value),
+                fallback: None,
+            },
+        };
+        let exact = previous
+            .prepare(report, Arithmetic::DecimalCapped20)
+            .and_then(|prepared| prepared.ok_or(Rejection::Unpriced))
+            .and_then(scaled);
+        let average = Some(fill.price);
+        let prepared = exact.or_else(|_| {
+            previous
+                .announce(qty, average, Arithmetic::DecimalCapped20)
+                .and_then(scaled)
+        });
+        let Ok(prepared) = prepared else {
             cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {}: invalid incremental execution output; retained proven execution baseline", fill.order_id));
             return;
         };
-        let next = prepared.next();
+        if prepared.price() <= 0.0 {
+            let cause = if value > 0.0 {
+                "the order's average does not say what this part of it cost"
+            } else {
+                "no average was sent"
+            };
+            cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {}: {cause}; announced without a price", fill.order_id));
+        }
         self.account
-            .execution_progress(&fill.order_id, next.quantity(), next.value());
+            .store_execution_prefix(&fill.order_id, prepared.next());
         // Provenance belongs to the bounded prefix, so it survives updates but
         // cannot outlive eviction or a replacement source's state.
         self.account.observe_live_order(&fill.order_id);
         fill.price = prepared.price();
         fill.amount = prepared.amount();
+        #[cfg(not(target_arch = "wasm32"))]
+        let (symbol, order_id) = (fill.symbol.clone(), fill.order_id.clone());
         cx.fill(fill);
+        #[cfg(not(target_arch = "wasm32"))]
+        cx.order_triggered(&symbol, &order_id, triggered_by.iter().map(String::as_str));
     }
     pub(crate) fn account_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
         if self.account.fresh_positions_timer == Some(timer) {
             self.account.fresh_positions_timer = None;
-            if self.account.fresh_positions.owed(0) {
+            if self.account.fresh_positions.owed(0) || !Self::positions_proven(cx) {
+                self.refresh_account(cx);
+            }
+            return true;
+        }
+        if self.account.lost_positions_timer == Some(timer) {
+            self.account.lost_positions_timer = None;
+            if self.account.positions_lost && !self.account.account_busy {
+                self.account.lost_positions_reads += 1;
                 self.refresh_account(cx);
             }
             return true;
@@ -2528,6 +3158,7 @@ impl Blofin {
             self.account.tick = None;
             if self.account.margin.is_some() && self.account.mode_loaded {
                 self.refresh_account(cx);
+                self.refresh_usdc_account(cx, false);
                 self.refresh_orders(cx, 1);
             }
             let not_before_ms = if self.account.auth_failures > 0 {
@@ -2565,17 +3196,12 @@ pub(crate) fn clean(n: f64) -> f64 {
     num::significant15_scaled(n)
 }
 fn execution_prefix(
-    previous: Option<(f64, Option<f64>)>,
+    previous: Option<Cursor>,
     qty: f64,
     value: Option<f64>,
-) -> Result<bool, &'static str> {
-    let previous = previous
-        .map(|(quantity, value)| Cursor::seed(quantity, value))
-        .transpose()
-        .map_err(|_| "invalid cumulative quote value")?;
-    Cursor::prepare_prefix(previous, qty, value, Arithmetic::DecimalCapped20)
-        .map(|next| next.is_some())
-        .map_err(|error| match error {
+) -> Result<Option<Cursor>, &'static str> {
+    Cursor::prepare_prefix(previous, qty, value, Arithmetic::DecimalCapped20).map_err(|error| {
+        match error {
             Rejection::InvalidQuantity | Rejection::InvalidValue => {
                 "invalid cumulative quote value"
             }
@@ -2583,13 +3209,16 @@ fn execution_prefix(
             Rejection::ValueRegressed
             | Rejection::QuantityRegressed
             | Rejection::NonFiniteArithmetic => "nonpositive cumulative quote interval",
-        })
+        }
+    })
 }
 
-/// BloFin key refusals no retry can fix (docs "Error Codes", 1524xx); 152405,
-/// 152407, 152410 (timestamp/nonce) and every other code stay transient.
-/// A typed cause for a failing positions read: a refused key, or a rate limit.
+/// A typed cause for a failing positions read: a refused key, a stale
+/// signature, or a rate limit.
 pub(crate) fn read_refusal(response: &Response<'_>, message: &str) -> Option<VenueError> {
+    if let Some(error) = crate::wire::stale_timestamp(response.body) {
+        return Some(error);
+    }
     #[derive(Deserialize)]
     struct Code<'a> {
         #[serde(borrow)]
@@ -2603,6 +3232,8 @@ pub(crate) fn read_refusal(response: &Response<'_>, message: &str) -> Option<Ven
     Some(VenueError::new(message).kind(kind))
 }
 
+/// BloFin key refusals no retry can fix (docs "Error Codes", 1524xx); 152405,
+/// 152407, 152410 (timestamp/nonce) and every other code stay transient.
 fn key_rejection(code: &str) -> Option<ErrorKind> {
     match code {
         "152401" | "152408" | "152409" => Some(ErrorKind::AuthInvalid),
@@ -2627,9 +3258,11 @@ impl Request {
         use safe_cex_engine::startup::Sections as S;
         match self {
             Self::Balance { .. } => S::BALANCE.union(S::POSITIONS),
+            Self::Level | Self::UsdcBalance { .. } => S::BALANCE,
             Self::Positions { .. } => S::BALANCE.union(S::POSITIONS),
             Self::Orders { .. } => S::ORDERS,
             Self::Margin { .. } | Self::Mode { .. } => S::ACCOUNT,
+            Self::GoneOrder { .. } => S::NONE,
         }
     }
 }

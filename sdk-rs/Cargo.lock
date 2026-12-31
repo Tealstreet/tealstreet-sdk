@@ -4004,6 +4004,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04d056b875a9d2e6cb9a61d127afee9ac5999b9f87bcb32079d1318e505be714"
 
 [[package]]
+name = "safe-cex-algo-grid"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "miniz_oxide 0.8.9",
+ "safe-cex-algos",
+ "safe-cex-engine",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "safe-cex-algo-twap"
 version = "0.1.0"
 dependencies = [
@@ -4020,6 +4033,7 @@ name = "safe-cex-algos"
 version = "0.1.0"
 dependencies = [
  "safe-cex-engine",
+ "serde_json",
  "tokio",
 ]
 
@@ -4096,10 +4110,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "safe-cex-enforced-risk"
+version = "0.1.0"
+dependencies = [
+ "safe-cex-algos",
+ "safe-cex-engine",
+ "safe-cex-num",
+ "safe-cex-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "safe-cex-engine"
 version = "0.1.0"
 dependencies = [
  "safe-cex-position-math",
+ "safe-cex-scxf-native",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4122,21 +4150,28 @@ dependencies = [
  "reqwest",
  "rustls",
  "ryu-js",
+ "safe-cex-algo-grid",
  "safe-cex-algo-twap",
  "safe-cex-algos",
  "safe-cex-chaser",
  "safe-cex-crypto",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
  "safe-cex-exchange-server",
  "safe-cex-exec",
  "safe-cex-native",
+ "safe-cex-position-math",
  "safe-cex-remote-signer",
+ "safe-cex-store-frames",
+ "safe-cex-symbols",
  "safe-cex-venue-backpack",
  "safe-cex-venue-coinbase",
+ "safe-cex-venue-phemex",
  "safe-cex-venues",
  "sentry",
  "serde",
  "serde_json",
+ "tealstreet-events",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "x25519-dalek",
@@ -4151,7 +4186,9 @@ dependencies = [
  "safe-cex-algo-twap",
  "safe-cex-algos",
  "safe-cex-chaser",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
+ "safe-cex-num",
  "safe-cex-position-math",
  "serde_json",
  "tokio",
@@ -4169,7 +4206,9 @@ dependencies = [
  "rustls",
  "safe-cex-crypto",
  "safe-cex-engine",
+ "safe-cex-store-frames",
  "safe-cex-venue-binance",
+ "safe-cex-venue-okx",
  "safe-cex-venues",
  "serde",
  "serde_json",
@@ -4209,6 +4248,8 @@ version = "0.1.0"
 name = "safe-cex-remote-signer"
 version = "0.1.0"
 dependencies = [
+ "alloy-dyn-abi",
+ "alloy-primitives",
  "base64 0.22.1",
  "bs58",
  "getrandom 0.2.17",
@@ -4220,6 +4261,29 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+]
+
+[[package]]
+name = "safe-cex-scxf-native"
+version = "0.1.0"
+
+[[package]]
+name = "safe-cex-store-frames"
+version = "0.1.0"
+dependencies = [
+ "safe-cex-chaser",
+ "safe-cex-crypto",
+ "safe-cex-engine",
+ "safe-cex-venue-lighter",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "safe-cex-symbols"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -4238,6 +4302,7 @@ dependencies = [
  "indexmap 2.14.2",
  "quote 1.0.47",
  "ryu-js",
+ "safe-cex-symbols",
  "serde",
  "serde_json",
  "syn 3.0.9",
@@ -4259,7 +4324,9 @@ dependencies = [
 name = "safe-cex-venue-asterdex"
 version = "0.1.0"
 dependencies = [
+ "alloy-dyn-abi",
  "safe-cex-crypto",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
  "safe-cex-venue-binance",
  "safe-cex-venues",
@@ -4272,6 +4339,7 @@ name = "safe-cex-venue-backpack"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "regex",
  "safe-cex-crypto",
  "safe-cex-engine",
  "safe-cex-venues",
@@ -4295,6 +4363,7 @@ name = "safe-cex-venue-bingx"
 version = "0.1.0"
 dependencies = [
  "safe-cex-crypto",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
  "serde",
  "serde_json",
@@ -4378,12 +4447,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "safe-cex-venue-derive"
+version = "0.1.0"
+dependencies = [
+ "alloy-dyn-abi",
+ "alloy-primitives",
+ "alloy-signer",
+ "alloy-signer-local",
+ "safe-cex-crypto",
+ "safe-cex-engine",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "safe-cex-venue-grvt"
 version = "0.1.0"
 dependencies = [
  "alloy-dyn-abi",
  "alloy-signer",
  "alloy-signer-local",
+ "regex",
  "safe-cex-crypto",
  "safe-cex-engine",
  "safe-cex-venues",
@@ -4398,11 +4482,15 @@ dependencies = [
  "alloy-dyn-abi",
  "base64 0.22.1",
  "miniz_oxide 0.8.9",
+ "regex",
  "rmp-serde",
+ "safe-cex-algo-grid",
+ "safe-cex-algos",
  "safe-cex-crypto",
  "safe-cex-engine",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -4434,6 +4522,7 @@ dependencies = [
 name = "safe-cex-venue-lighter"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "safe-cex-crypto",
  "safe-cex-engine",
  "serde",
@@ -4456,6 +4545,7 @@ name = "safe-cex-venue-okx"
 version = "0.1.0"
 dependencies = [
  "safe-cex-crypto",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
  "serde",
  "serde_json",
@@ -4491,6 +4581,7 @@ name = "safe-cex-venue-phemex"
 version = "0.1.0"
 dependencies = [
  "safe-cex-crypto",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
  "serde",
  "serde_json",
@@ -4503,6 +4594,7 @@ dependencies = [
  "alloy-dyn-abi",
  "alloy-primitives",
  "base64 0.22.1",
+ "regex",
  "safe-cex-crypto",
  "safe-cex-engine",
  "serde",
@@ -4561,6 +4653,7 @@ dependencies = [
  "safe-cex-venue-bybit",
  "safe-cex-venue-coinbase",
  "safe-cex-venue-cryptocom",
+ "safe-cex-venue-derive",
  "safe-cex-venue-grvt",
  "safe-cex-venue-hyperliquid",
  "safe-cex-venue-kraken",
@@ -4590,8 +4683,10 @@ dependencies = [
  "safe-cex-algos",
  "safe-cex-chaser",
  "safe-cex-crypto",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
  "safe-cex-exec",
+ "safe-cex-store-frames",
  "safe-cex-venue-bingx",
  "safe-cex-venues",
  "serde",
@@ -5294,6 +5389,18 @@ name = "target-tuple"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "876fef147edbcbddc8ac5cbbba92c7b86519e314e86638596c09673b2ed01e7f"
+
+[[package]]
+name = "tealstreet-events"
+version = "0.1.0"
+dependencies = [
+ "safe-cex-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tealstreet-events",
+ "ts-rs",
+]
 
 [[package]]
 name = "termcolor"

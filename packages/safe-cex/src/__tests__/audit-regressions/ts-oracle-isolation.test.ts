@@ -35,6 +35,7 @@ const KEPT_VENUE_FILES = [
   'grvt/grvt.builder.ts',
   'grvt/grvt.types.ts',
   'hyperliquid/hyperliquid.agent.ts',
+  'hyperliquid/hyperliquid.approvals.ts',
   'hyperliquid/hyperliquid.builderFee.ts',
   'hyperliquid/hyperliquid.cloid.ts',
   'hyperliquid/hyperliquid.constants.ts',
@@ -55,6 +56,9 @@ const KEPT_VENUE_FILES = [
 // Pure helpers tealstreet-next imports from source, though the SDK runtime does not:
 // the open-orders Bitget attached TP/SL check and the history-audit Kraken mappers.
 const VENUE_DOC_FILES = ['txflow/README.md'];
+
+// Plain data a kept venue file imports; the import walk follows only TypeScript.
+const VENUE_DATA_FILES = ['bybit/hyrotrader-hosts.json'];
 
 const SOURCE_CONSUMER_FILES = ['bitget/bitget.family.ts', 'kraken/kraken.fills.ts', 'kraken/kraken.income.ts'];
 
@@ -193,7 +197,7 @@ describe('the TS venue oracle is unreachable from the SDK runtime', () => {
     const production = venueFiles(walk(EXCHANGES).map((file) => relative(SRC, file))).filter(
       (file) => !file.endsWith('/CLAUDE.md'),
     );
-    expect(production).toEqual([...KEPT_VENUE_FILES, ...SOURCE_CONSUMER_FILES, ...VENUE_DOC_FILES].sort());
+    expect(production).toEqual([...KEPT_VENUE_FILES, ...SOURCE_CONSUMER_FILES, ...VENUE_DOC_FILES, ...VENUE_DATA_FILES].sort());
     expect(production.filter((file) => /\.(?:exchange|ws-private|ws-public)\.ts$/.test(file))).toEqual([]);
   });
 
@@ -233,6 +237,6 @@ describe('the TS venue oracle is unreachable from the SDK runtime', () => {
     const inputs = Object.keys(result.metafile.inputs).map((input) => relative(SRC, resolve(input)));
     expect(inputs.filter((path) => path.startsWith('__tests__/'))).toEqual([]);
     const bundledVenueFiles = venueFiles(inputs);
-    expect(bundledVenueFiles.filter((file) => !KEPT_VENUE_FILES.includes(file))).toEqual([]);
+    expect(bundledVenueFiles.filter((file) => ![...KEPT_VENUE_FILES, ...VENUE_DATA_FILES].includes(file))).toEqual([]);
   }, 60_000);
 });

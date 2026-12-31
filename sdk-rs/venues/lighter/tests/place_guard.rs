@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Lighter opts into `guard_pending_placements` and `fence_uncertain_placements`:
 //! an unproven (Unknown) placement fences its symbol until a complete orders
 //! snapshot requested after that write reconciles it.
@@ -116,7 +117,7 @@ fn assert_place_refused(e: &mut Engine<Lighter>, t: &mut Timers, at: f64, comman
     assert!(
         matches!(&terminals(&out, command)[..], [Notice::CommandFailed { error, .. }]
             if error.outcome == Some(Outcome::NotSent)
-                && error.message == "Placement outcome is uncertain; reconcile before placing or amending"),
+                && error.message == "An earlier order hasn’t been confirmed. Check your open orders before placing or editing orders."),
         "{:?}",
         terminals(&out, command)
     );
@@ -137,16 +138,12 @@ fn assert_place_admitted(e: &mut Engine<Lighter>, t: &mut Timers, at: f64, comma
     );
 }
 
-// Lighter's cancel-all is composed from the local store (one cancel per known id), so
-// it would skip the uncertain order yet report all cancelled; it stays refused
-// (fence_uncertain_cancel_all default) until reconcile. Cancel by id stays admitted.
+// Lighter's cancel-all is composed from the local store (one cancel per known id), so it
+// skips the uncertain order: it cancels what is known and keeps the fence.
 #[test]
-fn cancel_all_after_an_unknown_placement_is_refused_by_the_fence() {
+fn cancel_all_after_an_unknown_placement_cancels_what_is_known() {
     let (mut e, mut t) = ready_eth();
-    assert!(
-        e.store().order("42").is_some(),
-        "a store ETH order would be cancelled"
-    );
+    assert!(e.store().order("42").is_some());
     unknown_placement(&mut e, &mut t);
     e.handle(
         NOW,
@@ -155,18 +152,14 @@ fn cancel_all_after_an_unknown_placement_is_refused_by_the_fence() {
             symbol: "ETH".into(),
         }),
     );
-    let out = drain(&mut e, &mut t);
-    assert!(
-        http(&out).is_empty(),
-        "no cancel is signed or sent: {:?}",
-        http(&out)
-    );
-    assert!(
-        matches!(&terminals(&out, 8)[..], [Notice::CommandFailed { error, .. }]
-            if error.message == "Placement outcome is uncertain; reconcile before cancel-all"),
-        "{:?}",
-        terminals(&out, 8)
-    );
+    let mut out = drain(&mut e, &mut t);
+    assert!(terminals(&out, 8).is_empty(), "{:?}", terminals(&out, 8));
+    if let Some(read) = find(&out, "nextNonce") {
+        reply(&mut e, &read, 200, r#"{"code":200,"nonce":20}"#);
+        out = drain(&mut e, &mut t);
+    }
+    assert!(find(&out, "sendTx").is_some(), "order 42 is cancelled");
+    assert_place_refused(&mut e, &mut t, NOW, 9);
 }
 
 #[test]
@@ -207,20 +200,6 @@ fn a_fresh_complete_snapshot_releases_cancel_all_and_its_cancels_send() {
     // dazzy3: a stuck cancel-all fence is the worst failure on this path.
     let (mut e, mut t) = ready_eth();
     let out = unknown_placement(&mut e, &mut t);
-    e.handle(
-        NOW,
-        Event::Command(Command::CancelSymbolOrders {
-            command: 8,
-            symbol: "ETH".into(),
-        }),
-    );
-    assert!(
-        matches!(
-            &terminals(&drain(&mut e, &mut t), 8)[..],
-            [Notice::CommandFailed { .. }]
-        ),
-        "refused while uncertain"
-    );
     for read in &orders_reads(&out) {
         reply(&mut e, read, 200, OPEN);
     }
@@ -399,7 +378,7 @@ fn a_proven_placement_and_a_later_cancel_all_still_proceed() {
         200,
         r#"{"code":200,"tx_hash":"transaction-hash"}"#,
     );
-    let out = drain(&mut e, &mut t);
+    let out = drain_proven(&mut e, &mut t);
     assert!(
         matches!(&terminals(&out, 7)[..], [Notice::CommandDone { .. }]),
         "a proven placement completes: {:?}",
@@ -433,7 +412,7 @@ fn a_cancel_by_the_returned_index_before_its_row_arrives_is_sent() {
         200,
         r#"{"code":200,"tx_hash":"transaction-hash"}"#,
     );
-    let out = drain(&mut e, &mut t);
+    let out = drain_proven(&mut e, &mut t);
     let [Notice::CommandDone { result, .. }] = &terminals(&out, 7)[..] else {
         panic!("a proven placement completes");
     };

@@ -9,6 +9,8 @@ use support::{Harness, INSTRUMENTS, Options, PRELAUNCH, TICKERS};
 
 /// Startup discovery's bound (the engine's discovery timeout plus readiness allowance).
 const WINDOW: Option<u32> = Some(90_000);
+/// A full Trading page with pages to shrink gives way early (TEAL-119, slow_start.rs).
+const FULL_PAGE_WINDOW: Option<u32> = Some(45_000);
 const DISCOVERY: [&str; 2] = ["/v5/market/instruments-info", "/v5/market/tickers"];
 
 fn public(variant: Variant, rest: &str) -> Options {
@@ -25,7 +27,7 @@ fn public(variant: Variant, rest: &str) -> Options {
 }
 
 /// Every outstanding discovery request carries a managed read window.
-fn assert_managed(h: &Harness) {
+fn assert_managed(h: &Harness, variant: Variant) {
     let pending: Vec<_> = h
         .requests
         .iter()
@@ -33,17 +35,25 @@ fn assert_managed(h: &Harness) {
         .collect();
     assert!(!pending.is_empty(), "discovery is outstanding");
     for request in pending {
-        assert_eq!(request.timeout_ms, WINDOW, "{} is managed", request.url);
-        assert!(
+        let paged = !variant.is_spot()
+            && request.url.contains(DISCOVERY[0])
+            && !request.url.contains("status=PreLaunch");
+        let window = if paged { FULL_PAGE_WINDOW } else { WINDOW };
+        assert_eq!(request.timeout_ms, window, "{} is managed", request.url);
+        // Bybit's broker header stays on every Bybit alias. Hyro no longer sends
+        // it: its CORS allowlist omits X-Referer, so browsers refused these
+        // reads (TEAL-22, fix/hyro-omit-broker-referer).
+        assert_eq!(
             Harness::header(request, "X-Referer").is_some(),
-            "{} keeps the broker header",
+            !variant.is_hyro(),
+            "{} broker header",
             request.url
         );
     }
 }
 
 /// C1: instrument lists (Trading and PreLaunch) and the ticker seed go out on
-/// managed read windows with the broker header, for every alias.
+/// managed read windows, with the broker header on every Bybit alias.
 #[test]
 fn discovery_lists_go_out_on_managed_read_windows() {
     for variant in [
@@ -54,7 +64,7 @@ fn discovery_lists_go_out_on_managed_read_windows() {
         Variant::Hyrotrader,
     ] {
         let h = Harness::started(public(variant, "https://hyro.example"));
-        assert_managed(&h);
+        assert_managed(&h, variant);
     }
 }
 
@@ -102,8 +112,8 @@ fn an_expired_discovery_window_retries_like_transport_loss() {
     let mut h = Harness::started(public(Variant::Linear, ""));
     h.respond("status=PreLaunch", 200, PRELAUNCH);
     let read = h.take("/v5/market/instruments-info");
-    assert_eq!(read.timeout_ms, WINDOW);
-    h.advance(90_001.);
+    assert_eq!(read.timeout_ms, FULL_PAGE_WINDOW);
+    h.advance(45_001.);
     assert!(!h.has_request("/v5/market/instruments-info"));
     h.advance(1_000.);
     assert!(h.has_request("/v5/market/instruments-info"));
@@ -142,7 +152,7 @@ fn a_late_discovery_answer_publishes_no_rows() {
 fn hyro_discovery_uses_its_configured_host_on_managed_windows() {
     let host = "https://hyro-sim.example";
     let h = Harness::started(public(Variant::Hyrotrader, host));
-    assert_managed(&h);
+    assert_managed(&h, Variant::Hyrotrader);
     for request in &h.requests {
         assert!(
             request.url.starts_with(host),
@@ -157,7 +167,7 @@ fn hyro_discovery_uses_its_configured_host_on_managed_windows() {
 #[test]
 fn hyro_filter_and_dedup_survive_managed_discovery() {
     let mut h = Harness::started(public(Variant::Hyrotrader, "https://hyro.example"));
-    assert_managed(&h);
+    assert_managed(&h, Variant::Hyrotrader);
     h.respond(
         "/v5/market/instruments-info?category=linear&limit=1000",
         200,

@@ -4,6 +4,7 @@ use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::SnapshotCoverage;
 use safe_cex_engine::de::number;
+use safe_cex_engine::exchange_cancel::CancelReason;
 use safe_cex_engine::fresh_positions::{self, FreshPositions};
 use safe_cex_engine::history::BackgroundCoverage;
 use safe_cex_engine::log::code;
@@ -119,6 +120,8 @@ pub struct Account {
     pub account_index: Option<u64>,
     pub api_key_index: Option<u8>,
     pub identity: Option<safe_cex_engine::signing::Identity>,
+    /// The identity's API key type, read from what its provider can sign.
+    pub(crate) key_scheme: sign::KeyScheme,
     setting_epochs: HashMap<String, u64>,
     pub records: HashMap<String, Order>,
     lookup_failed: bool,
@@ -139,9 +142,18 @@ pub struct Account {
     position_revision: HashMap<String, u64>,
     position_source: HashMap<String, (f64, bool)>,
     order_source: HashMap<String, f64>,
+    /// The venue time (ms) a proven modify executed at, by order id (TEAL-219).
+    modify_executed: HashMap<String, f64>,
+    /// What orders each order's applied writes against a proven modify (TEAL-219).
+    frame_times: HashMap<String, FrameTimes>,
+    /// Counts applied order writes no venue time orders, so a modify can tell
+    /// whether one landed after it was planned.
+    unordered_writes: u64,
     order_revision: HashMap<String, u64>,
     settings_revision: HashMap<String, u64>,
     suppressed: HashSet<String>,
+    /// Orders the venue showed cancelled, not filled.
+    pub(crate) cancelled: HashSet<String>,
     pub snapshot_inflight: bool,
     snapshot_serial: u64,
     pub(crate) fresh_positions: FreshPositions,
@@ -223,6 +235,14 @@ impl Status<'_> {
     fn valid(&self) -> bool {
         self.code.as_ref().is_none_or(|c| c.0 == "200") && self.success != Some(false)
     }
+
+    /// Lighter's own refusal number.
+    fn number(&self) -> Option<u32> {
+        self.code
+            .as_ref()
+            .and_then(|c| c.0.parse().ok())
+            .filter(|code| *code != 200)
+    }
 }
 #[derive(Deserialize)]
 struct AccountWire<'a> {
@@ -300,6 +320,13 @@ struct PositionWire<'a> {
     timestamp: Option<Num>,
     #[serde(default)]
     transaction_time: Option<Num>,
+}
+/// The latest venue `transaction_time` (ms) among an order's applied writes, and
+/// the `unordered_writes` count at its latest write carrying none.
+#[derive(Default)]
+struct FrameTimes {
+    latest: f64,
+    unordered: u64,
 }
 #[derive(Default, Deserialize)]
 pub(crate) struct OrderWire<'a> {
@@ -507,6 +534,8 @@ fn each_row<'a, T: Deserialize<'a>>(
                     serde_json::from_str(rows.get()).map_err(|e| e.to_string())?,
                     Some(&market),
                 );
+            } else {
+                return Err("Invalid account row collection".into());
             }
         }
         Ok(())
@@ -520,6 +549,13 @@ enum OrderRowError {
 impl OrderRowError {
     fn serde(error: serde_json::Error) -> Self {
         Self::Invalid(error.to_string())
+    }
+}
+fn cancel_reason(order: &Order) -> CancelReason {
+    match order.extra.as_ref().and_then(|extra| extra.reject_reason) {
+        Some(RejectReason::PostOnly) => CancelReason::PostOnly,
+        Some(RejectReason::ReduceOnly) => CancelReason::ReduceOnly,
+        _ => CancelReason::Other,
     }
 }
 /// Native stream rejection with a readable post-only explanation.
@@ -554,11 +590,17 @@ fn rejection_error(raw: &RawValue, order: &Order) -> Option<VenueError> {
     } else {
         return None;
     };
-    // Translate only the native post-only rejection, retaining its typed diagnostics.
+    // Translate only the native post-only and reduce-only rejections, retaining
+    // their typed diagnostics.
+    // canceled-post-only: the native status proves a post-only crossing.
+    // https://apidocs.lighter.xyz/docs/websocket-reference
     Some(if reject_reason == Some(RejectReason::PostOnly) {
-        VenueError::new("Post-only order would execute immediately as taker; not placed.")
-            .kind(ErrorKind::Rejected)
-            .venue_message(native_message)
+        VenueError::post_only_refused(
+            "Post-only order would execute immediately as taker; not placed.",
+            native_message,
+        )
+    } else if reject_reason == Some(RejectReason::ReduceOnly) {
+        VenueError::reduce_only_cancelled("Lighter", order.side, &order.symbol, native_message)
     } else {
         VenueError::new(native_message)
     })
@@ -581,6 +623,24 @@ fn client_order_index(raw: &RawValue) -> Option<String> {
         .and_then(|a| index(&a.0))
         .filter(|n| *n > 0)
         .map(|n| n.to_string())
+}
+/// Whether the row's native status is `expired`, which `OrderStatus::Closed` shares with
+/// `filled`.
+fn row_expired(raw: &RawValue) -> bool {
+    #[derive(Deserialize)]
+    struct Row<'a> {
+        #[serde(default, borrow)]
+        order: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        status: Cow<'a, str>,
+    }
+    let Ok(row) = serde_json::from_str::<Row<'_>>(raw.get()) else {
+        return false;
+    };
+    match row.order {
+        Some(order) => row_expired(order),
+        None => normalized(&row.status) == "EXPIRED",
+    }
 }
 fn index(text: &str) -> Option<u64> {
     let n = text.parse::<u64>().ok()?;
@@ -659,7 +719,7 @@ fn normalized(text: &str) -> String {
     text.to_ascii_uppercase().replace(['-', ' '], "_")
 }
 /// Seconds, milliseconds or microseconds to milliseconds.
-fn venue_millis(time: f64) -> f64 {
+pub(crate) fn venue_millis(time: f64) -> f64 {
     if time >= 100_000_000_000_000.0 {
         time / 1000.0
     } else {
@@ -683,7 +743,7 @@ impl Lighter {
             // The data source owns the account rows, settings and lookup; the
             // account index arrives in VENUE_STATE. Only the own credential loads.
             if !self.options.public_data_only {
-                self.load_credential();
+                self.load_credential(cx);
             }
             return;
         }
@@ -713,15 +773,33 @@ impl Lighter {
             cx.store.set_balance(Balance::default());
             return;
         }
-        self.load_credential();
+        self.load_credential(cx);
         self.next_lookup(cx, self.lookup_candidates());
     }
-    fn load_credential(&mut self) {
+    fn load_credential(&mut self, cx: &Cx<'_, Pending>) {
+        use safe_cex_engine::signing::{Algorithm, KeyUse, Need};
         self.account.identity = self
             .options
             .identity
             .clone()
             .filter(|identity| identity.signing_ref().is_ok());
+        // Setup declares a 64-hex ECDSA key `Secp256k1Digest`; every other
+        // provider (a standard key, remote signer, hosted wallet) signs Schnorr.
+        // A host declaring both cannot tell the key apart, so it stays Schnorr.
+        let supports = |algorithm| {
+            let need = Need {
+                key: KeyUse::Signing,
+                algorithm,
+            };
+            cx.can_sign(safe_cex_engine::CredentialSlot::Primary, &[need])
+                .is_ok()
+        };
+        self.account.key_scheme =
+            if supports(Algorithm::Secp256k1Digest) && !supports(Algorithm::SchnorrDigest) {
+                sign::KeyScheme::Ecdsa
+            } else {
+                sign::KeyScheme::Schnorr
+            };
         self.account.api_key_index = self
             .options
             .api_key_index
@@ -894,7 +972,8 @@ impl Lighter {
             self.account
                 .api_key_index
                 .ok_or("Invalid Lighter API key index")?,
-        )?;
+        )?
+        .with_scheme(self.account.key_scheme);
         Ok(Box::new(sign::FormRecipe(sign::AuthRecipe::new(
             identity,
             account,
@@ -1032,6 +1111,12 @@ impl Lighter {
         self.account.orders_again |= self.account.orders_inflight && !cx.reconcile_reask();
         self.refresh_orders(cx);
     }
+    /// A census that must read the state after a write: one already in flight may
+    /// predate it, so another follows once that settles, answered or failed.
+    pub(crate) fn refresh_orders_after_write(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.orders_again |= self.account.orders_inflight;
+        self.refresh_orders(cx);
+    }
     fn orders_settled(&mut self, cx: &mut Cx<'_, Pending>) {
         self.account.orders_inflight = false;
         if std::mem::take(&mut self.account.orders_again) {
@@ -1073,10 +1158,18 @@ impl Lighter {
             Some(sign::AuthPlacement::Query),
         );
     }
+    pub(crate) fn note_cancelled(&mut self, id: &str) {
+        if self.account.cancelled.len() >= 1_000 {
+            self.account.cancelled.clear();
+        }
+        self.account.cancelled.insert(id.to_owned());
+    }
     pub(crate) fn account_order_terminal(&self, id: &str) -> bool {
         self.account.suppressed.contains(id)
     }
     pub(crate) fn record_cancel(&mut self, id: &str, _now: f64) {
+        self.account.modify_executed.remove(id);
+        self.account.frame_times.remove(id);
         self.protection.originals.remove(id);
         self.protection.complex.remove(id);
         self.account.revision += 1;
@@ -1086,8 +1179,19 @@ impl Lighter {
         self.account.suppressed.insert(id.into());
         self.account.records.remove(id);
     }
-    pub(crate) fn record_modify(&mut self, id: &str) {
-        if let Some(original) = self.protection.originals.remove(id) {
+    /// `captured` is the modify's own original: a venue state that arrived since it was
+    /// sent may have cleared the cache, and the retirement must still block its replay.
+    pub(crate) fn record_modify(
+        &mut self,
+        id: &str,
+        captured: Option<&crate::trading::protection::Original>,
+    ) {
+        if let Some(original) = self
+            .protection
+            .originals
+            .remove(id)
+            .or_else(|| captured.filter(|o| o.observed.id == id).cloned())
+        {
             self.protection
                 .retired_frame_originals
                 .insert(id.into(), original);
@@ -1096,6 +1200,37 @@ impl Lighter {
         self.account
             .order_revision
             .insert(id.into(), self.account.revision);
+    }
+    /// A proven modify of `id` executed at venue time `at` (ms): an order frame
+    /// carrying an earlier venue time was sent before it and is stale (TEAL-219).
+    pub(crate) fn record_modify_executed(&mut self, id: &str, at: f64) {
+        let executed = self.account.modify_executed.entry(id.into()).or_insert(at);
+        *executed = executed.max(at);
+    }
+    /// The `unordered_writes` count a modify planned now is compared against.
+    pub(crate) fn unordered_writes(&self) -> u64 {
+        self.account.unordered_writes
+    }
+    /// Whether a modify executed at venue time `at` (ms), planned at unordered-write
+    /// count `planned`, may move the row: every write since planning is stamped
+    /// before the tx, and none at or after it. An untimed frame or census row since
+    /// planning cannot be ordered, even one back at the planned value.
+    pub(crate) fn modify_movable(&self, id: &str, at: f64, planned: u64) -> bool {
+        self.account
+            .frame_times
+            .get(id)
+            .is_none_or(|times| times.latest < at && times.unordered <= planned)
+    }
+    /// Records an applied write to order `id`, by its venue `transaction_time` (ms).
+    fn note_order_write(&mut self, id: &str, venue_time: Option<f64>) {
+        let times = self.account.frame_times.entry(id.into()).or_default();
+        match venue_time {
+            Some(time) => times.latest = times.latest.max(time),
+            None => {
+                self.account.unordered_writes += 1;
+                times.unordered = self.account.unordered_writes;
+            }
+        }
     }
     pub(crate) fn record_placement(&mut self, order: Order) {
         self.account.revision += 1;
@@ -1385,7 +1520,7 @@ impl Lighter {
             ));
         };
         let contracts = size.0.abs();
-        if contracts == 0.0 {
+        if contracts == 0.0 && wire.position_value.as_ref().is_none_or(|n| n.0 == 0.0) {
             return Some((None, symbol.into(), leverage, margin_type));
         }
         let side = if wire.side.eq_ignore_ascii_case("short")
@@ -1526,6 +1661,7 @@ impl Lighter {
             ..Snapshot::default()
         };
         if let Some(raw) = wire.positions {
+            cx.store.invalidate_positions();
             let mut invalid_limits = false;
             each_row(raw, |row: &RawValue, hint| {
                 let Ok(row) = serde_json::from_str::<PositionWire<'_>>(row.get()) else {
@@ -1544,7 +1680,7 @@ impl Lighter {
                         raw.and_then(|raw| serde_json::from_str::<Num>(raw.get()).ok())
                             .map(|n| n.0)
                     };
-                    let (identity, size, pnl) =
+                    let (identity, _size, pnl) =
                         match serde_json::from_str::<Identity<'_>>(row.get()) {
                             Ok(row) => (
                                 self.position_key(cx, &row.symbol, &row.market_id.0, hint),
@@ -1553,10 +1689,6 @@ impl Lighter {
                             ),
                             Err(_) => (None, None, None),
                         };
-                    // A flat row of a known market is a closure whatever else failed.
-                    if identity.is_some() && size == Some(0.0) {
-                        return;
-                    }
                     cx.notice(
                         Level::Warn,
                         code::ROW_SKIPPED,
@@ -1569,7 +1701,8 @@ impl Lighter {
                     snapshot.coverage.reject(identity);
                     return;
                 };
-                let owned = row.size.as_ref().is_some_and(|n| n.0 != 0.0);
+                let owned = row.size.as_ref().is_some_and(|n| n.0 != 0.0)
+                    || row.position_value.as_ref().is_some_and(|n| n.0 != 0.0);
                 let pnl = row.unrealized_pnl.as_ref().map(|n| n.0);
                 let market_id = if row.market_id.0.is_empty() {
                     hint.unwrap_or_default()
@@ -1599,6 +1732,16 @@ impl Lighter {
                     invalid_limits = true;
                     return;
                 }
+                // Neither name it carries is a market the store lists.
+                let unlisted = [symbol, self.symbol_for_id(market_id)]
+                    .into_iter()
+                    .flatten()
+                    .all(|symbol| cx.store.market(symbol).is_none());
+                let missing = if unlisted {
+                    symbol.unwrap_or(market_id).to_owned()
+                } else {
+                    String::new()
+                };
                 let known = margin(row.margin_mode.as_ref()).is_some()
                     && (row.leverage.as_ref().is_some_and(|n| n.0 > 0.0)
                         || row
@@ -1630,7 +1773,7 @@ impl Lighter {
                         },
                     );
                     snapshot.skipped.push((identity.clone(), pnl));
-                    snapshot.coverage.reject(identity);
+                    snapshot.coverage.reject_in(identity, &missing);
                 }
             })?;
             if invalid_limits {
@@ -1665,9 +1808,12 @@ impl Lighter {
     ) {
         match self.map_order_row(cx, raw, market_hint, true) {
             Ok(order) => {
-                // A snapshot row proves a grouped leg by its own client order index.
+                // A snapshot row proves a grouped leg by its own client order index, once decided.
                 if let Some(order) = &order
                     && let Some(client_index) = client_order_index(raw)
+                    && self.group_leg(&client_index).is_none_or(|shape| {
+                        matches!(crate::trading::leg_decision(raw, shape), Some(Ok(())))
+                    })
                 {
                     census
                         .observed
@@ -1944,6 +2090,8 @@ impl Lighter {
                 remaining_native: Some(remaining),
                 remaining_notional: Some(remaining_notional),
                 reject_reason,
+                // `in-progress` also reads as Open: only this says Lighter is done deciding.
+                taken: crate::trading::taken(&wire.status, protective),
                 ..OrderExtra::default()
             }),
         }))
@@ -2066,6 +2214,10 @@ impl Lighter {
             .collect::<Vec<_>>();
         positions.extend(kept);
         cx.store.set_positions(positions);
+        cx.store.reconcile_positions_except(
+            !held && snapshot.unconfirmed_positions.is_empty() && revision == self.account.revision,
+            snapshot.coverage.unproven(),
+        );
         let mut settings = snapshot
             .settings
             .into_iter()
@@ -2203,6 +2355,9 @@ impl Lighter {
         for (client_index, id, symbol) in census.observed {
             if !refused.contains(&symbol) {
                 self.note_client_order(&client_index, &id);
+                if self.group_leg(&client_index).is_some() {
+                    cx.order_accepted(&client_index);
+                }
                 self.trade_group_observed(cx, &client_index);
             }
         }
@@ -2217,6 +2372,21 @@ impl Lighter {
         {
             self.census_follow_up(cx, census.started);
             return;
+        }
+        // A census row carries no time that orders it against a proven modify.
+        for (order, _) in &census.originals {
+            if !refused.contains(&order.symbol)
+                && self
+                    .account
+                    .order_revision
+                    .get(&order.id)
+                    .copied()
+                    .unwrap_or(0)
+                    <= revision
+                && cx.store.order(&order.id).is_some()
+            {
+                self.note_order_write(&order.id, None);
+            }
         }
         for (order, raw) in census.originals {
             if !refused.contains(&order.symbol)
@@ -2238,6 +2408,12 @@ impl Lighter {
         self.protection
             .complex
             .retain(|id| cx.store.order(id).is_some());
+        self.account
+            .modify_executed
+            .retain(|id, _| cx.store.order(id).is_some());
+        self.account
+            .frame_times
+            .retain(|id, _| cx.store.order(id).is_some());
         cx.store.set_orders_loaded();
         let active = cx
             .store
@@ -2384,17 +2560,14 @@ impl Lighter {
                     let read = serial as u32;
                     if rejected {
                         let error = VenueError::new("Lighter positions: a row could not be mapped");
-                        self.account.fresh_positions.failed(cx, 0, read, &error);
+                        self.account.fresh_positions.unmapped(cx, 0, read, &error);
                     } else if !held {
                         self.account.fresh_positions.committed(cx, 0, read, &[]);
                     }
                 } else {
                     self.trade_account_ready(cx, serial, false);
-                    cx.notice(
-                        Level::Warn,
-                        code::SNAPSHOT_DISCARDED,
-                        "Lighter account snapshot failed; preserving account state",
-                    );
+                    let code = status.as_ref().and_then(Status::number);
+                    snapshot_discarded(cx, response.status, code, ok, "account", "account state");
                     let error = snapshot_read_error(&response, ok);
                     let read = serial as u32;
                     self.account.fresh_positions.failed(cx, 0, read, &error);
@@ -2475,11 +2648,8 @@ impl Lighter {
                 } else {
                     self.account.batch = None;
                     self.orders_settled(cx);
-                    cx.notice(
-                        Level::Warn,
-                        code::SNAPSHOT_DISCARDED,
-                        "Lighter order snapshot failed; preserving all orders",
-                    );
+                    let code = status.as_ref().and_then(Status::number);
+                    snapshot_discarded(cx, response.status, code, ok, "order", "all orders");
                 }
             }
         }
@@ -2616,6 +2786,18 @@ impl Lighter {
         if self.account.connection.stream.socket != Some(socket) {
             return false;
         }
+        #[derive(Deserialize)]
+        struct Topic<'a> {
+            channel: &'a str,
+        }
+        if serde_json::from_str::<Topic<'_>>(text).is_ok_and(|event| {
+            event.channel == "account_all"
+                || event.channel.starts_with("account_all:")
+                || event.channel.starts_with("account_all/")
+        }) {
+            cx.store.invalidate_positions();
+            self.account.revision += 1;
+        }
         let Ok(frame) = serde_json::from_str::<Frame<'_>>(text) else {
             cx.notice(
                 Level::Warn,
@@ -2665,6 +2847,9 @@ impl Lighter {
         if meaningful || frame.kind.starts_with("subscribed") {
             self.account.baselined = true;
         }
+        if frame.kind.starts_with("subscribed") && channel.starts_with("account_all_orders") {
+            cx.order_stream_live();
+        }
         if meaningful {
             self.account.connection.last_payload = Some(cx.now);
             self.account.connection.recovery_started = None;
@@ -2675,10 +2860,25 @@ impl Lighter {
         if let Some(raw) = payload.orders {
             let result = each_row(raw, |row: &RawValue, hint| {
                 if let Ok(Some(mut order)) = self.account_map_order(cx, row, hint) {
-                    if let Some(time) =
-                        event_time(frame.timestamp.as_ref(), frame.transaction_time.as_ref())
-                    {
+                    let frame_time =
+                        event_time(frame.timestamp.as_ref(), frame.transaction_time.as_ref());
+                    if let Some(time) = frame_time {
                         order.last_update = time;
+                    }
+                    // Only the frame's `transaction_time` (the tx that sent it) orders it
+                    // against a proven modify: `updated_at` is whole seconds, a row's own
+                    // time is not shown to advance on every change, and receipt time is local.
+                    let venue_time = frame
+                        .transaction_time
+                        .as_ref()
+                        .map(|n| n.0)
+                        .filter(|&time| time > 0.0)
+                        .map(venue_millis);
+                    if let (Some(time), Some(&executed)) =
+                        (venue_time, self.account.modify_executed.get(&order.id))
+                        && time < executed
+                    {
+                        return;
                     }
                     if self
                         .account
@@ -2691,13 +2891,50 @@ impl Lighter {
                     self.account
                         .order_source
                         .insert(order.id.clone(), order.last_update);
+                    // Only an accepted terminal frame ends the order's records.
                     let client_index = client_order_index(row);
+                    if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                        self.account.modify_executed.remove(&order.id);
+                        self.account.frame_times.remove(&order.id);
+                        // The placement's answer names the client index.
+                        cx.order_ended(client_index.as_deref().unwrap_or(&order.id));
+                    } else {
+                        self.note_order_write(&order.id, venue_time);
+                    }
+                    let group_leg = client_index
+                        .as_deref()
+                        .and_then(|index| Some((index, self.group_leg(index)?)));
+                    let mut proves_leg = true;
+                    if let Some((index, shape)) = group_leg {
+                        // The placement returned the client index, so its decision names that.
+                        match crate::trading::leg_decision(row, shape) {
+                            Some(Ok(())) => cx.order_accepted(index),
+                            Some(Err(error)) if !self.account.suppressed.contains(&order.id) => {
+                                let order = Order {
+                                    id: index.into(),
+                                    ..order.clone()
+                                };
+                                if crate::trading::ended_with_its_entry(&error) {
+                                    cx.leg_dropped(&order, &error);
+                                } else {
+                                    cx.exchange_cancelled(&order, cancel_reason(&order), &error);
+                                }
+                            }
+                            Some(Err(_)) => {}
+                            None => proves_leg = false,
+                        }
+                    }
+                    let group_leg = group_leg.is_some();
+                    if order.status == OrderStatus::Closed && row_expired(row) {
+                        self.note_cancelled(&order.id);
+                    }
                     self.trade_order_observed(
                         cx,
                         &order.id,
                         client_index.as_deref(),
                         order.filled,
                         order.status,
+                        proves_leg,
                     );
                     if self.account.suppressed.contains(&order.id) {
                         return;
@@ -2714,17 +2951,30 @@ impl Lighter {
                         .order_revision
                         .insert(order.id.clone(), self.account.revision);
                     if order.status == OrderStatus::Canceled
+                        && !group_leg
                         && cx.now - order.last_update <= 5_000.0
                         && cx.now - self.account.connection.connected_at > 5_000.0
                         && let Some(error) = rejection_error(row, &order)
                     {
-                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                        cx.exchange_cancelled(&order, cancel_reason(&order), &error);
                     }
                     if matches!(order.status, OrderStatus::Canceled | OrderStatus::Closed) {
                         self.protection.originals.remove(&order.id);
                         self.protection.complex.remove(&order.id);
                         self.account.suppressed.insert(order.id.clone());
                         self.account.records.remove(&order.id);
+                        // The row its answer made, under the client index, ends with it.
+                        if let Some(client) = client_index.as_deref()
+                            && client != order.id
+                            && cx.store.order(client).is_some_and(|own| {
+                                own.client_order_id.is_none()
+                                    && own.symbol == order.symbol
+                                    && own.side == order.side
+                                    && own.amount == order.amount
+                            })
+                        {
+                            cx.store.remove_orders(&[client]);
+                        }
                         if order.status == OrderStatus::Canceled {
                             cx.store.remove_orders(&[&order.id]);
                         } else {
@@ -2741,6 +2991,7 @@ impl Lighter {
             }
         }
         if let Some(raw) = payload.positions {
+            cx.store.invalidate_positions();
             let result = each_row(raw, |wire: PositionWire<'_>, hint| {
                 let time = event_time(
                     wire.updated_at.as_ref().or(wire.timestamp.as_ref()),
@@ -2781,6 +3032,7 @@ impl Lighter {
                         cx.store.update_positions(|p| {
                             if p.symbol == symbol {
                                 p.contracts = 0.0;
+                                p.notional = 0.0;
                             }
                         });
                     }
@@ -2870,7 +3122,7 @@ impl Lighter {
             id: format!("{market}:{execution_id}"),
             timestamp,
             fill: Fill {
-                id: None,
+                id: Some(execution_id.into()),
                 order_id: order.into(),
                 symbol: symbol.into(),
                 side,
@@ -2963,6 +3215,38 @@ impl Lighter {
             Some(sign::AuthPlacement::Header),
         );
     }
+}
+
+/// Lighter's edge sends 405 or 429, usually as a page; its API sends its own codes.
+pub(crate) fn rate_limited(status: u16, venue_code: Option<u32>) -> bool {
+    matches!(status, 405 | 429) || matches!(venue_code, Some(23000 | 23100))
+}
+
+/// Lighter answered a snapshot read with nothing usable: say its HTTP status and why.
+fn snapshot_discarded(
+    cx: &mut Cx<'_, Pending>,
+    status: u16,
+    venue_code: Option<u32>,
+    ok: bool,
+    read: &'static str,
+    kept: &'static str,
+) {
+    let reason = match status {
+        _ if rate_limited(status, venue_code) => "rate limited",
+        200..300 if ok => "unreadable rows",
+        200..300 => "refused in the answer",
+        _ => "HTTP error",
+    };
+    let mut fields = vec![("reason", reason.into()), ("status", status.into())];
+    if let Some(code) = venue_code {
+        fields.push(("venue_code", code.into()));
+    }
+    cx.event(
+        Level::Warn,
+        code::SNAPSHOT_DISCARDED,
+        format!("Lighter {read} snapshot failed ({reason}, HTTP {status}); preserving {kept}"),
+        fields,
+    );
 }
 
 /// The reply's own error for a positions read that cannot answer.

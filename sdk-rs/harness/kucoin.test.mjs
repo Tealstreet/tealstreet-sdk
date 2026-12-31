@@ -145,7 +145,7 @@ const fixtureReads = (records) => {
 
 test('KuCoin read contracts use independent fixture declarations and preserve strict request equality', async () => {
   const records = await contractFixture();
-  assert.equal(records.filter((record) => record.nativeRead).length, 7);
+  assert.equal(records.filter((record) => record.nativeRead).length, 8);
   const { ts, rust } = fixtureReads(records);
   const adjusted = applyKucoinRequestContracts(records, ts, rust);
   assert.deepEqual(adjusted.tsRequests, adjusted.rustRequests);
@@ -176,7 +176,7 @@ test('KuCoin read metadata rejects mutations, unknown reasons, mismatched comman
     const { ts, rust } = fixtureReads(records);
     assert.throws(() => applyKucoinRequestContracts(records, ts, rust), /KuCoin read contract/);
   }
-  for (const reason of ['query', 'cancel-proof', 'position-mode']) {
+  for (const reason of ['query', 'cancel-proof', 'position-mode', 'price-band']) {
     const records = structuredClone(original);
     const row = records.find((record) => record.nativeRead?.reason === reason);
     row.afterCommand = 99;
@@ -227,6 +227,9 @@ test('KuCoin native read reasons cannot be reused for unrelated account or cance
     (rows) => { const row = rows.find((row) => row.nativeRead?.reason === 'cancel-proof'); row.url = row.url.replace('placed-order', 'another-order'); },
     (rows) => { const row = rows.find((row) => row.nativeRead?.reason === 'cancel-proof'); row.body = row.body.replace('"isActive":false', '"isActive":true'); },
     (rows) => { const row = rows.find((row) => row.type === 'http' && row.method === 'DELETE' && row.url.includes('/placed-order?')); row.body = '{"code":"200000","data":{"cancelledOrderIds":[]}}'; },
+    (rows) => { const row = rows.find((row) => row.nativeRead?.reason === 'price-band'); row.nativeRead.command = 1; row.afterCommand = 1; },
+    (rows) => { const row = rows.find((row) => row.nativeRead?.reason === 'price-band'); row.url = row.url.replace('XBTUSDTM', 'ETHUSDTM'); },
+    (rows) => { const row = rows.find((row) => row.nativeRead?.reason === 'price-band'); row.body = row.body.replace('"buyLimit":105', '"buyLimit":95'); },
   ]) {
     const records = structuredClone(original);
     mutate(records);

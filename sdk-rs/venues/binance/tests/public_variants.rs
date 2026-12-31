@@ -57,6 +57,7 @@ fn spot_uses_filter_increments_and_daily_bid_ask_without_futures_requests() {
     let m = &h.engine.store().markets()[0];
     assert_eq!(m.id, "BTC/USDT");
     assert_eq!(m.is_spot, Some(true));
+    assert!(!m.reduce_only_market);
     assert_eq!(m.precision.amount, 0.00001);
     assert_eq!(m.precision.price, 0.01);
     assert_eq!(m.limits.amount.max, 9000.0);
@@ -123,6 +124,7 @@ fn coin_m_uses_contract_status_size_and_base_volume() {
     assert_eq!(m.id, "BTC/USD:BTC");
     assert_eq!(m.contract_size, Some(100.0));
     assert_eq!(m.is_inverse, Some(true));
+    assert!(m.reduce_only_market);
     assert_eq!(m.precision.amount, 1.0);
     assert_eq!(m.limits.amount.max, 120.0);
     let t = &h.engine.store().tickers()[0];
@@ -261,11 +263,12 @@ fn spot_shards_every_symbol_and_reconnects_only_the_closed_shard() {
     let first = ticker_topics(h.sockets[1].0);
     let second = ticker_topics(h.sockets[2].0);
     let third = ticker_topics(h.sockets[3].0);
-    assert_eq!(first.matches("@ticker").count(), 1024);
-    assert_eq!(second.matches("@ticker").count(), 1024);
-    assert_eq!(third.matches("@ticker").count(), 2);
+    // One of the 1,024 streams per connection is kept for BTC's sign of life (TEAL-1312).
+    assert_eq!(first.matches("@ticker").count(), 1023);
+    assert_eq!(second.matches("@ticker").count(), 1023);
+    assert_eq!(third.matches("@ticker").count(), 4);
     assert!(first.contains("coin0usdt@ticker"));
-    assert!(second.contains("coin1024usdt@ticker"));
+    assert!(second.contains("coin1023usdt@ticker"));
     assert!(third.contains("coin2049usdt@ticker"));
     let socket = h.sockets[2].0;
     h.event(Event::WsClosed { socket, code: 1006 });
@@ -276,7 +279,7 @@ fn spot_shards_every_symbol_and_reconnects_only_the_closed_shard() {
         socket: replacement,
     });
     let subscription = &h.sent.last().unwrap().1;
-    assert!(subscription.contains("coin1024usdt@ticker"));
+    assert!(subscription.contains("coin1023usdt@ticker"));
     assert!(!subscription.contains("coin0usdt@ticker"));
 }
 
@@ -502,4 +505,24 @@ fn replaced_book_subscription_ignores_its_old_snapshot_after_the_new_reply() {
         assert_eq!(h.engine.book(symbol).unwrap().best_bid(), Some(101.0));
         assert!(!h.has_request(depth));
     }
+}
+
+#[test]
+fn spot_reads_its_minimum_order_value_from_the_notional_filter() {
+    let mut h = Harness::started(Options {
+        variant: Variant::Spot,
+        public_data_only: true,
+        ..Options::default()
+    });
+    let info = SPOT_INFO.replace(
+        r#""filters":["#,
+        r#""filters":[{"filterType":"NOTIONAL","minNotional":"5.00000000","applyMinToMarket":true,"maxNotional":"9000000.00000000","applyMaxToMarket":false,"avgPriceMins":5},"#,
+    );
+    h.respond("/api/v3/exchangeInfo", 200, &info);
+    h.respond("/api/v3/ticker/24hr", 200, SPOT_DAILY);
+    let market = h.engine.store().market("BTCUSDT").unwrap();
+    let minimum = h
+        .engine
+        .order_minimum(market, safe_cex_engine::model::OrderType::Market);
+    assert_eq!(minimum.value, 5.0);
 }

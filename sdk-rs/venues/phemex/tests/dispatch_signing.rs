@@ -38,9 +38,6 @@ impl Venue for Probe {
     fn guard_order_mutations(&self) -> bool {
         self.venue.guard_order_mutations()
     }
-    fn fence_uncertain_cancel_all(&self) -> bool {
-        self.venue.fence_uncertain_cancel_all()
-    }
     fn capture_http_reconciliation(
         &self,
         pending: &Pending,
@@ -818,6 +815,8 @@ fn opts(id: &str) -> PlaceOrderOpts {
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
+        attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 

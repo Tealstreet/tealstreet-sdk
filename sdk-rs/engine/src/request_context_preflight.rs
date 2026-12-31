@@ -75,12 +75,15 @@ impl ContextRegistry {
         self.commands.insert(
             command,
             CommandOwner {
+                #[cfg(not(target_arch = "wasm32"))]
+                budget_read_only: self.budget_read_only_dispatch,
                 request_class: self.dispatch_request_class(command),
                 generation,
                 phase: CommandPhase::Preflight(State::new(policy)),
                 last_deadline: now,
                 writes: None,
                 engine_unknown: None,
+                independent: None,
                 mutation_declared,
                 pending: 0,
                 deliveries: 0,
@@ -94,6 +97,8 @@ impl ContextRegistry {
                 inherited_uncertain: false,
             },
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        self.bind_authority(command, generation);
         let handle = Preflight::new(&self.issuer, command, generation);
         self.preflight_initial.push(handle.clone());
         handle
@@ -140,6 +145,24 @@ impl ContextRegistry {
             }
             (PreflightPurpose::WriteAfterReads, None) => Err(Error::State),
         }
+    }
+
+    /// A write Preflight holding exactly `attempts` physical attempts, outside
+    /// every delivery, whose failure seal holds once they are discarded.
+    pub(in crate::engine) fn unsent_preflight_sealable(
+        &self,
+        preflight: &Preflight,
+        attempts: usize,
+    ) -> bool {
+        self.preflight_owner(preflight).is_ok_and(|owner| {
+            let CommandPhase::Preflight(state) = &owner.phase else {
+                unreachable!()
+            };
+            state.policy.purpose == PreflightPurpose::WriteAfterReads
+                && owner.pending == attempts
+                && owner.deliveries == 0
+                && state.validate_seal(None, true, 0, 0).is_ok()
+        })
     }
 
     fn inherit_preflight_uncertainty(&mut self, preflight: &Preflight) -> Result<(), Error> {
@@ -191,8 +214,13 @@ impl ContextRegistry {
         self.preflight_ready.retain(|held| held.owner() != owner);
         self.preflight_initial.retain(|held| held.owner() != owner);
         match owner {
-            Owner::Command { id, .. } => {
+            Owner::Command { id, generation } => {
                 self.commands.remove(&id);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.retire_authority(id, generation);
+                // wasm32 hosts give no authority to retire
+                #[cfg(target_arch = "wasm32")]
+                let _ = generation;
             }
             Owner::Execution { generation } => {
                 self.physical.remove(&generation);

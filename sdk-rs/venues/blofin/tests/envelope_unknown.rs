@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[allow(dead_code)]
 mod support;
 
@@ -27,10 +28,7 @@ fn answer(envelope: &str) -> Harness {
             json!({"orderId":(100+index).to_string(),"code":if index==19 {"102014"} else {"0"},"msg":if index==19 {"refused"} else {"success"}})
         })
         .collect::<Vec<_>>();
-    h.reply(
-        "batch-orders",
-        &json!({"code":envelope,"msg":"envelope diagnostic","data":rows}).to_string(),
-    );
+    h.reply_batch(&json!({"code":envelope,"msg":"envelope diagnostic","data":rows}).to_string());
     h
 }
 
@@ -40,7 +38,10 @@ fn unknown_envelopes_keep_the_journal_and_emit_outcome_unknown_once() {
         let h = answer(envelope);
         let error = h.failures.last().expect("uncertain batch failed");
         assert_eq!(error.outcome, Some(Outcome::Unknown));
-        assert_eq!(error.message, "The outcome is unknown. Check Open Orders");
+        assert_eq!(
+            error.message,
+            "We couldn’t confirm this change. Check your open orders before trying again."
+        );
         assert!(
             error
                 .partial
@@ -53,7 +54,7 @@ fn unknown_envelopes_keep_the_journal_and_emit_outcome_unknown_once() {
             rows[..20]
                 .iter()
                 .all(|row| matches!(&row.result, ElementResult::Unknown { error }
-            if error.message == "The outcome is unknown. Check Open Orders"))
+            if error.message == "We couldn’t confirm this change. Check your open orders before trying again."))
         );
         assert!(matches!(
             rows[20].result,
@@ -69,7 +70,7 @@ fn unknown_envelopes_keep_the_journal_and_emit_outcome_unknown_once() {
             .filter(|action| {
                 matches!(action,
                     Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown"
-                        && event.message == "The outcome is unknown. Check Open Orders"
+                        && event.message == "We couldn’t confirm this change. Check your open orders before trying again."
                 && event.fields.iter().any(|(key, value)| *key == "outcome" && value.as_str() == Some("unknown"))
                 )
             })
@@ -109,5 +110,52 @@ fn success_and_aggregate_envelopes_keep_their_row_facts() {
         assert!(!h.actions.iter().any(|action| matches!(action,
             Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown"
         )));
+    }
+}
+
+/// TEAL-1216, captured live 2026-12-26: BloFin refused all eight legs of a scaled order, and
+/// the trader was told they were not confirmed. Its reason must reach every leg.
+#[test]
+fn a_ladder_refused_whole_reports_the_venue_reason_on_every_leg() {
+    const SHAPE: &str =
+        "attachAlgoOrders cannot be used together with take-profit/stop-loss parameters";
+    const LIMIT: &str = "Order failed. The maximum available position amount is 90 coins under current leverage 150x";
+    for (code, reason) in [("152612", SHAPE), ("102087", LIMIT)] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        h.requests.clear();
+        let leg = json!({"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":60000});
+        h.handle(
+            1.0,
+            Event::Command(Command::PlaceOrders {
+                command: 7,
+                orders: serde_json::from_value(json!(vec![leg; 8])).unwrap(),
+            }),
+        );
+        h.collect();
+        if code == "152612" {
+            h.reply(
+                "batch-orders",
+                &json!({"code":code,"msg":reason}).to_string(),
+            );
+        } else {
+            let rows = vec![json!({"orderId":"0","msg":reason,"code":code,"positionId":""}); 8];
+            h.reply_batch(
+                &json!({"code":"1","msg":"All operations failed","data":rows}).to_string(),
+            );
+        }
+        let error = h.failures.last().expect("the ladder was refused");
+        assert_ne!(error.outcome, Some(Outcome::Unknown), "{code}");
+        assert!(error.message.contains(reason), "{}", error.message);
+        let legs = error.elements.as_ref().expect("every leg is answered");
+        assert_eq!(legs.len(), 8);
+        for leg in legs.iter() {
+            assert!(
+                matches!(&leg.result, ElementResult::NotSent { error: Some(error) }
+                    if error.venue_code.as_deref() == Some(code) && error.message.contains(reason)),
+                "{leg:?}"
+            );
+        }
     }
 }

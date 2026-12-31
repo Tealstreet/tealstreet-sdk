@@ -2,8 +2,14 @@ import type { AnyTimeframe } from './types';
 
 import { privateProxyIpsVultrTokyo } from '@tealstreet/proxy-ips-lists/src';
 import {
-  ExchangeName, MarginType, OrderStopTriggerType, OrderTimeInForce, OrderType, PositionMode,
+  ExchangeName,
+  MarginType,
+  OrderStopTriggerType,
+  OrderTimeInForce,
+  OrderType,
+  PositionMode,
 } from '@tealstreet/safe-cex/src/types';
+import calculateUpnlFromLast from './exchange-display-policy.json';
 
 /** Features supported by an exchange - used to skip health checks for unsupported features */
 export type ExchangeFeatures = {
@@ -46,6 +52,8 @@ export type ExchangeMetadata = {
   enabledInDev: boolean;
   /** Whether this exchange is enabled in preview/staging environment */
   enableInPreview?: boolean;
+  /** Override the production flag for the CLI account inventory. */
+  enabledInCli?: boolean;
   /**
    * Hide this exchange from the "add API key" picker while keeping it fully
    * runnable for accounts already saved against it.
@@ -185,8 +193,8 @@ export type ExchangeMetadata = {
   /** Whether to automatically reduce order size if it exceeds position size */
   autoDownSizeReduceOrders: boolean;
   /**
-   * Whether resting close orders (reduce-only limits, sized TP/SL and trigger closes) lock position
-   * size, so only the free part can be closed. Position-level TP/SL (size 0) lock nothing.
+   * Whether resting reduce-only limits lock position size, so only the free part can be closed. Sized
+   * TP/SL lock it too, except on a detected unified Bitget account (`downSizeReduceOrder`).
    */
   reduceOrdersLockPositionSize: boolean;
   /** Whether the exchange supports chaser orders (orders that follow price) */
@@ -391,7 +399,7 @@ const BybitMetadata: ExchangeMetadata = {
   tvMaxGetBarFetches: 20,
   supportsClosedPnLEndpoint: true,
   supportsKlineSeconds: true,
-  alwaysCalculateUnrealizedPnlFromLastPrice: true,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.bybit,
   supportsTPSLCloseAttribute: false,
   latencyDomain: 'api.bybit.com',
   features: {
@@ -435,17 +443,55 @@ const HyrotraderMetadata: ExchangeMetadata = {
   darkLogo: '/static/exchanges/logos/HYROTRADER/logo.svg',
   refLink: undefined,
   refImage: '/static/exchanges/logos/HYROTRADER/full-white.svg',
-  enabled: false,
+  // On in production and preview (Sam, AGT-240, 2026-11-25). Hyro fronts the
+  // production simulator at a TLS hostname with Tealstreet browser CORS.
+  enabled: true,
   enabledInDev: true,
-  // Hyro now fronts the production simulator at a TLS hostname with Tealstreet
-  // browser CORS, so preview can run direct while production stays explicitly dark.
   enableInPreview: true,
   forbidCors: false,
   enforceWsTunnel: false,
   supportsTunnel: false,
   privateProxyIps: [],
   privateProxyRegions: {},
-  latencyDomain: 'sim-tealstreet.hyro.site',
+  latencyDomain: 'sim-bybit.hyro.trade',
+};
+
+// Tealstreet's own paper venue (TEAL-553): a Bybit V5 linear subset served by
+// llt/paper-exchange. The web app mints its demo key, so it never appears in
+// the add-account picker. Only what the paper service implements is offered.
+const PaperMetadata: ExchangeMetadata = {
+  ...BybitMetadata,
+  exchangeName: 'paper' as ExchangeName,
+  prettyName: 'Tealstreet Demo',
+  logo: '/static/images/tealstreet-logo-only.svg',
+  lightLogo: '/static/images/tealstreet-logo-only.svg',
+  darkLogo: '/static/images/tealstreet-logo-only.svg',
+  refLink: undefined,
+  refImage: '/static/images/tealstreet-logo-full.svg',
+  hiddenFromNewAccountPicker: true,
+  enabled: true,
+  enabledInDev: true,
+  enableInPreview: true,
+  supportedOnMobile: true,
+  supportsPublicOnly: false,
+  supportsOptionsToggle: false,
+  supportsInverseToggle: false,
+  supportsTestnet: false,
+  positionModes: [PositionMode.OneWay],
+  hidePositionModeSelector: true,
+  marginTypes: [MarginType.Cross],
+  hideMarginTypeSelector: true,
+  supportsTrailingStopLoss: false,
+  supportsPositionMargin: false,
+  supportsClosedPnLEndpoint: false,
+  // On since TEAL-593: place, amend, fill and cancel were chased end to end on the demo service.
+  supportsChaser: true,
+  forbidCors: false,
+  enforceWsTunnel: false,
+  supportsTunnel: false,
+  privateProxyIps: [],
+  privateProxyRegions: {},
+  latencyDomain: 'paper-tyo.tealstreet.io',
 };
 
 const BybitSpotMetadata: ExchangeMetadata = {
@@ -461,6 +507,9 @@ const BybitSpotMetadata: ExchangeMetadata = {
   // Closed Positions tab, not a generic capability advertisement.
   supportsClosedPnLEndpoint: false,
   supportsOpeningTriggerOrders: false,
+  // Bybit's whole-position and trailing stops belong to a position, and Spot has none.
+  supportsInfinityStops: false,
+  supportsTrailingStopLoss: false,
   forbidCors: true,
   enabled: true,
   enabledInDev: true,
@@ -496,6 +545,9 @@ const BinanceMetadata: ExchangeMetadata = {
   ...defaultMetaData,
   supportsPublicOnly: true,
   exchangeName: 'binance' as ExchangeName,
+  // The engine serves `1s` on Spot only; the default's `true` let the chart offer it here
+  // and every subscription was refused (TEALSTREET-NEXT-E3Z). Inverse/options inherit this.
+  supportsKlineSeconds: false,
   logo: '/static/exchanges/logos/BINANCE/logo.svg',
   lightLogo: '/static/exchanges/logos/BINANCE/light.png',
   darkLogo: '/static/exchanges/logos/BINANCE/dark.png',
@@ -518,7 +570,7 @@ const BinanceMetadata: ExchangeMetadata = {
   supportsPositionMargin: true,
   tickInterval: 500,
   supportsTunnel: true,
-  alwaysCalculateUnrealizedPnlFromLastPrice: true,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.binance,
   supportsTPSLCloseAttribute: true,
   doesNotSupportOpenInterest: true,
   latencyDomain: 'fapi.binance.com',
@@ -554,6 +606,8 @@ const BinancePMMetadata: ExchangeMetadata = {
   ...defaultMetaData,
   supportsPublicOnly: true,
   exchangeName: 'binancepm' as ExchangeName,
+  // `1s` is Spot-only in the engine (TEALSTREET-NEXT-E3Z).
+  supportsKlineSeconds: false,
   logo: '/static/exchanges/logos/BINANCE/logo.svg',
   lightLogo: '/static/exchanges/logos/BINANCE/light.png',
   darkLogo: '/static/exchanges/logos/BINANCE/dark.png',
@@ -580,7 +634,7 @@ const BinancePMMetadata: ExchangeMetadata = {
   marginTypes: [MarginType.Cross],
   // supportsReadOnlyKey: true,
   hideMarginTypeSelector: true,
-  alwaysCalculateUnrealizedPnlFromLastPrice: true,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.binancepm,
   doesNotSupportOpenInterest: true,
   latencyDomain: 'papi.binance.com',
   features: {
@@ -624,7 +678,7 @@ const BinanceOptionsMetadata: ExchangeMetadata = {
   supportsInfinityStops: false,
   supportsTunnel: false,
   supportsTPSLCloseAttribute: false,
-  alwaysCalculateUnrealizedPnlFromLastPrice: false,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.binanceoptions,
   features: {
     kline: true,
     orderbook: false,
@@ -661,7 +715,7 @@ const BitunixMetadata: ExchangeMetadata = {
   tvMaxGetBarFetches: 10,
   supportsReadOnlyKey: false,
   supportsWsRoute: true,
-  alwaysCalculateUnrealizedPnlFromLastPrice: true,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.bitunix,
   forceAccountPositionModeChangeOnExchangeItself: true,
   hideLightweightChartsPopovers: true,
   supportsTunnel: true,
@@ -715,7 +769,7 @@ const WeexMetadata: ExchangeMetadata = {
   marginTypeIsGlobal: false,
   leverageIsGlobal: false,
   supportsFeeRates: true,
-  alwaysCalculateUnrealizedPnlFromLastPrice: true,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.weex,
   doesNotSupportOpenInterest: true,
   latencyDomain: 'api-contract.weex.com',
   features: {
@@ -769,7 +823,7 @@ const MexcMetadata: ExchangeMetadata = {
   leverageIsGlobal: false,
   supportsFeeRates: true,
   fetchLeverageOnMarginSymbolChange: true,
-  alwaysCalculateUnrealizedPnlFromLastPrice: true,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.mexc,
   doesNotSupportOpenInterest: false,
   latencyDomain: 'api.mexc.com',
   features: {
@@ -869,7 +923,7 @@ const BackpackMetadata: ExchangeMetadata = {
   leverageSliderDisabled: false,
   supportsFeeRates: false,
   supportsReadOnlyKey: false,
-  alwaysCalculateUnrealizedPnlFromLastPrice: false,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.backpack,
   features: {
     kline: true,
     orderbook: true,
@@ -908,7 +962,8 @@ const BitgetMetadata: ExchangeMetadata = {
   tvMaxGetBarFetches: 5,
   hasIndependentHedgedLeverageInIsolatedMargin: true,
   autoDownSizeReduceOrders: true,
-  // Sized close plans and reduce-only limits hold position size: "Not enough position is available".
+  // Reduce-only limits hold position size; on Classic, sized close plans do too:
+  // "Not enough position is available".
   reduceOrdersLockPositionSize: true,
   supportsChaser: true,
   supportsPositionMargin: true,
@@ -923,7 +978,7 @@ const BitgetMetadata: ExchangeMetadata = {
   // Classic entry presets have no documented selector or proven default.
   // Account/path-aware callers use getExchangeMetadata for selectable TP/SL.
   supportedTPSLTriggerTypes: [],
-  alwaysCalculateUnrealizedPnlFromLastPrice: true,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.bitget,
   latencyDomain: 'api.bitget.com',
   features: {
     kline: true,
@@ -1022,7 +1077,7 @@ const CryptocomMetadata: ExchangeMetadata = {
   leverageSliderDisabled: false,
   supportsFeeRates: false,
   supportsReadOnlyKey: false,
-  alwaysCalculateUnrealizedPnlFromLastPrice: false,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.cryptocom,
   // Isolated positions require per-order isolation_id/ISOLATED_MARGIN wiring;
   // the legacy change-margin-type endpoint no longer exists in Exchange v1.
   hideMarginTypeSelector: true,
@@ -1185,6 +1240,9 @@ const BlofinMetadata: ExchangeMetadata = {
   darkLogo: '/static/exchanges/logos/BLOFIN/dark.png',
   refLink: 'https://teal.link/blofin',
   refImage: '/static/exchanges/reflinks/blofin/ref.svg',
+  supportedTPSLTriggerTypes: [OrderStopTriggerType.LastPrice, OrderStopTriggerType.MarkPrice],
+  defaultTPTriggerType: OrderStopTriggerType.LastPrice,
+  defaultSLTriggerType: OrderStopTriggerType.MarkPrice,
   requiresPassphrase: true,
   requiresApplicationId: false,
   enabled: true,
@@ -1204,7 +1262,7 @@ const BlofinMetadata: ExchangeMetadata = {
   supportsChaser: true,
   supportsPositionMargin: false,
   supportsPartialStops: true,
-  alwaysCalculateUnrealizedPnlFromLastPrice: true,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.blofin,
   fetchLeverageOnMarginSymbolChange: true,
   latencyDomain: 'openapi.blofin.com',
   features: {
@@ -1282,6 +1340,38 @@ const OkxDemoMetadata: ExchangeMetadata = {
   // OKX Demo uses direct `wspap.okx.com` sockets and authenticates with a
   // post-connect login frame, so it must not inherit Bybit Demo's WS tunnel flag.
   enforceWsTunnel: false,
+};
+
+const OkxSpotMetadata: ExchangeMetadata = {
+  ...OkxMetadata,
+  exchangeName: 'okxspot',
+  prettyName: 'OKX Spot',
+  // Web first (TEAL-756); mobile has not been reviewed for cash orders.
+  supportedOnMobile: false,
+  marginTypes: [],
+  positionModes: [PositionMode.OneWay],
+  hideMarginTypeSelector: true,
+  hidePositionModeSelector: true,
+  positionModeIsGlobal: false,
+  hasEmptyPositions: true,
+  doesNotSupportOpenInterest: true,
+  supportsChaser: false,
+  // There is no position for closeFraction to close: every stop needs a size.
+  supportsInfinityStops: false,
+  supportedTPSLTriggerTypes: [OrderStopTriggerType.LastPrice],
+  defaultSLTriggerType: OrderStopTriggerType.LastPrice,
+  features: { ...OkxMetadata.features, positions: false },
+};
+
+const OkxDemoSpotMetadata: ExchangeMetadata = {
+  ...OkxSpotMetadata,
+  exchangeName: 'okxdemospot',
+  prettyName: 'OKX Demo Spot',
+  supportedOnMobile: OkxDemoMetadata.supportedOnMobile,
+  requiresCors: OkxDemoMetadata.requiresCors,
+  forbidCors: OkxDemoMetadata.forbidCors,
+  latencyDomain: OkxDemoMetadata.latencyDomain,
+  enforceWsTunnel: OkxDemoMetadata.enforceWsTunnel,
 };
 
 const OkxEUDemoMetadata: ExchangeMetadata = {
@@ -1501,7 +1591,20 @@ const WhatMetadata: ExchangeMetadata = {
 };
 
 const hyperliquidCandleIntervals: readonly AnyTimeframe[] = [
-  '1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '8h', '12h', '1d', '3d', '1w', '1M',
+  '1m',
+  '3m',
+  '5m',
+  '15m',
+  '30m',
+  '1h',
+  '2h',
+  '4h',
+  '8h',
+  '12h',
+  '1d',
+  '3d',
+  '1w',
+  '1M',
 ];
 
 const HyperliquidMetadata: ExchangeMetadata = {
@@ -1543,7 +1646,7 @@ const HyperliquidMetadata: ExchangeMetadata = {
   autoDownSizeReduceOrders: true,
   forbidCors: true,
   supportsVault: true,
-  alwaysCalculateUnrealizedPnlFromLastPrice: true,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.hyperliquid,
   supportsTunnel: true,
   enforceWsTunnel: true,
   latencyDomain: 'api.hyperliquid.xyz',
@@ -1564,6 +1667,8 @@ const HyperliquidSpotMetadata: ExchangeMetadata = {
   supportedCandleIntervals: hyperliquidCandleIntervals,
   supportsPublicOnly: true,
   exchangeName: 'hyperliquidspot' as ExchangeName,
+  // A size-0 stop is sent as `positionTpsl`, which Hyperliquid documents only for positions.
+  supportsInfinityStops: false,
   // Superseded by the `hyperliquid` connection's spot toggle. Kept enabled so
   // existing saved accounts keep loading; hidden from the picker so nobody
   // creates a new split account.
@@ -1653,7 +1758,7 @@ const GrvtMetadata: ExchangeMetadata = {
   leverageSliderDisabled: false,
   supportsFeeRates: false,
   supportsReadOnlyKey: false,
-  alwaysCalculateUnrealizedPnlFromLastPrice: true,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.grvt,
   hideMarginTypeSelector: true,
   hidePositionModeSelector: true,
   tvMaxGetBarFetches: 10,
@@ -1673,6 +1778,36 @@ const GrvtMetadata: ExchangeMetadata = {
     orders: true,
     positions: true,
     balance: true,
+  },
+};
+
+const DeriveMetadata: ExchangeMetadata = {
+  ...defaultMetaData,
+  exchangeName: 'derive' as ExchangeName,
+  prettyName: 'Derive',
+  logo: '/static/exchanges/logos/DERIVE/logo.svg',
+  lightLogo: '/static/exchanges/logos/DERIVE/light.png',
+  darkLogo: '/static/exchanges/logos/DERIVE/dark.png',
+  refImage: '',
+  // Owner wallet; the key pair is a registered Derive session key.
+  requiresApplicationId: true,
+  supportsSubaccount: true,
+  enabled: false,
+  enabledInCli: true,
+  enabledInDev: true,
+  enableInPreview: false,
+  supportsTestnet: true,
+  defaultQuote: 'USDC',
+  marginTypes: [MarginType.Cross],
+  positionModes: [PositionMode.OneWay],
+  supportsPartialStops: false,
+  supportsInfinityStops: false,
+  features: {
+    kline: false,
+    orderbook: false,
+    orders: false,
+    positions: false,
+    balance: false,
   },
 };
 
@@ -1869,7 +2004,7 @@ const KucoinMetadata: ExchangeMetadata = {
   tickInterval: 500,
   tvMaxGetBarFetches: 10,
   supportsReadOnlyKey: false,
-  alwaysCalculateUnrealizedPnlFromLastPrice: true,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.kucoin,
   forceAccountPositionModeChangeOnExchangeItself: true,
   hideLightweightChartsPopovers: true,
   enforceWsTunnel: true,
@@ -1891,6 +2026,8 @@ const KucoinSpotMetadata: ExchangeMetadata = {
   enabledInDev: true,
   enableInPreview: true,
   supportsTestnet: false,
+  // `closeOrder` closes a futures position; a Spot stop needs a size.
+  supportsInfinityStops: false,
   supportsTrailingStopLoss: false,
   supportedTPSLTriggerTypes: [OrderStopTriggerType.LastPrice],
   defaultTPTriggerType: OrderStopTriggerType.LastPrice,
@@ -1900,7 +2037,7 @@ const KucoinSpotMetadata: ExchangeMetadata = {
   marginTypes: [MarginType.Isolated],
   hideMarginTypeSelector: true,
   hidePositionModeSelector: true,
-  alwaysCalculateUnrealizedPnlFromLastPrice: false,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.kucoinspot,
   forceAccountPositionModeChangeOnExchangeItself: false,
   doesNotSupportOpenInterest: true,
   latencyDomain: 'api.kucoin.com',
@@ -2025,7 +2162,7 @@ const ParadexMetadata: ExchangeMetadata = {
   tickInterval: 500,
   tvMaxGetBarFetches: 10,
   supportsReadOnlyKey: false,
-  alwaysCalculateUnrealizedPnlFromLastPrice: true,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.paradex,
   // Paradex is a decentralized exchange on Starknet
   supportsPartialStops: true,
   supportsInfinityStops: false, // Paradex requires explicit TP/SL sizes
@@ -2118,7 +2255,7 @@ const AsterDEXMetadata: ExchangeMetadata = {
   supportedTPSLTriggerTypes: [OrderStopTriggerType.MarkPrice, OrderStopTriggerType.LastPrice],
   defaultTPTriggerType: OrderStopTriggerType.MarkPrice,
   defaultSLTriggerType: OrderStopTriggerType.MarkPrice,
-  alwaysCalculateUnrealizedPnlFromLastPrice: true,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.asterdex,
   enforceWsTunnel: true,
   latencyDomain: 'fapi.asterdex.com',
   features: {
@@ -2177,7 +2314,7 @@ const PolymarketMetadata: ExchangeMetadata = {
   klineCallbackResetThreshold: 20,
   disconnectWarningThreshold: 20 * 1000,
   supportsFeeRates: false,
-  alwaysCalculateUnrealizedPnlFromLastPrice: true,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.polymarket,
   privateProxyIps: [], // No proxy needed for Polygon
   latencyDomain: 'clob.polymarket.com',
   features: {
@@ -2240,7 +2377,7 @@ const LighterMetadata: ExchangeMetadata = {
   // Keep warning signal less noisy for normal quiet periods.
   disconnectWarningThreshold: 60 * 1000,
   supportsFeeRates: true,
-  alwaysCalculateUnrealizedPnlFromLastPrice: false,
+  alwaysCalculateUnrealizedPnlFromLastPrice: calculateUpnlFromLast.lighter,
   fetchOHLCVInWorker: true,
   features: {
     kline: true,
@@ -2257,7 +2394,8 @@ const LighterRobinhoodMetadata: ExchangeMetadata = {
   refLink: 'https://lighter.xyz',
   prettyName: 'Lighter Robinhood',
   defaultQuote: 'USDG',
-  enabled: false,
+  // On in production and preview (Sam, AGT-240, 2026-11-25).
+  enabled: true,
   enabledInDev: true,
   enableInPreview: true,
   supportedOnMobile: false,
@@ -2273,6 +2411,7 @@ export const exchangeMetadata: {
   bybit: BybitMetadata,
   bybitdemo: BybitDemoMetadata,
   hyrotrader: HyrotraderMetadata,
+  paper: PaperMetadata,
   bybitspot: BybitSpotMetadata,
   bybitinverse: BybitInverseMetadata,
   binance: BinanceMetadata,
@@ -2288,6 +2427,7 @@ export const exchangeMetadata: {
   mexc: MexcMetadata,
   coinbase: CoinbaseMetadata,
   cryptocom: CryptocomMetadata,
+  derive: DeriveMetadata,
   grvt: GrvtMetadata,
   phemex: PhemexMetadata,
   bingx: BingxMetadata,
@@ -2298,6 +2438,8 @@ export const exchangeMetadata: {
   'lighter-robinhood': LighterRobinhoodMetadata,
   okx: OkxMetadata,
   okxdemo: OkxDemoMetadata,
+  okxspot: OkxSpotMetadata,
+  okxdemospot: OkxDemoSpotMetadata,
   okxeu: OkxEUMetadata,
   okxeudemo: OkxEUDemoMetadata,
   woo: WooMetadata,
@@ -2337,6 +2479,15 @@ export const getExchangeMetadata = (exchange: ExchangeName, opts: Record<string,
   if (!metadata) {
     throw unknownExchangeMetadata(exchange);
   }
+  // Coinbase's USDC perpetuals take a trigger source; its US futures and spot trigger on last only and refuse one.
+  if (exchange === 'coinbase' && /(_USDC-PERPETUAL|-PERP-INTX)$/.test(opts.symbol ?? '')) {
+    return {
+      ...metadata,
+      supportedTPSLTriggerTypes: [OrderStopTriggerType.LastPrice, OrderStopTriggerType.MarkPrice],
+      defaultTPTriggerType: OrderStopTriggerType.LastPrice,
+      defaultSLTriggerType: OrderStopTriggerType.LastPrice,
+    };
+  }
   if (['bitget', 'bitgetusdc', 'bitgetinverse'].includes(exchange)) {
     // The native inverse engine has no UTA route.
     if (exchange === 'bitgetinverse' && opts.bitgetAccountMode === 'uta') return metadata;
@@ -2351,6 +2502,18 @@ export const getExchangeMetadata = (exchange: ExchangeName, opts: Record<string,
     }
   }
   return metadata;
+};
+
+/** Choose the trigger for a protective stop managed by enforced risk. */
+export const resolveEnforcedRiskStopTrigger = (
+  metadata: Pick<ExchangeMetadata, 'supportedTPSLTriggerTypes' | 'defaultSLTriggerType'>,
+  configuredType?: OrderStopTriggerType,
+): OrderStopTriggerType | undefined => {
+  const { supportedTPSLTriggerTypes: supported, defaultSLTriggerType } = metadata;
+  if (supported.includes(OrderStopTriggerType.MarkPrice)) return OrderStopTriggerType.MarkPrice;
+  if (defaultSLTriggerType && supported.includes(defaultSLTriggerType)) return defaultSLTriggerType;
+  if (configuredType && supported.includes(configuredType)) return configuredType;
+  return supported[0];
 };
 
 export const isExchangeSupportedOnMobile = (exchange: string): boolean => {

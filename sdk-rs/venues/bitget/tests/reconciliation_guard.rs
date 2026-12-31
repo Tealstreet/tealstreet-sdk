@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
 mod support;
 use safe_cex_engine::{Command, Event};
 use support::*;
@@ -31,15 +32,8 @@ fn stale_join_cannot_unfence_lost_placement_but_fresh_complete_read_can() {
             .iter()
             .any(|(id, result)| *id == 31 && result.is_err())
     );
-    h.command(Command::CancelSymbolOrders {
-        command: 32,
-        symbol: "BTCUSDT".into(),
-    });
-    assert!(
-        h.done
-            .iter()
-            .any(|(id, result)| *id == 32 && result.is_err())
-    );
+    place(&mut h, 32);
+    assert!(fenced(&h, 32));
     // Even though the last page would be dispatched after failure, this whole join is stale.
     h.reply(
         held_protection.id,
@@ -50,20 +44,23 @@ fn stale_join_cannot_unfence_lost_placement_but_fresh_complete_read_can() {
         h.requests.iter().any(|r| r.url.contains("/orders-pending")),
         "stale join must restart from its normal source"
     );
-    h.command(Command::CancelSymbolOrders {
-        command: 33,
-        symbol: "BTCUSDT".into(),
-    });
-    assert!(
-        h.done
-            .iter()
-            .any(|(id, result)| *id == 33 && result.is_err())
-    );
+    place(&mut h, 33);
+    assert!(fenced(&h, 33));
     h.orders(r#"{"code":"00000","data":{"entrustedList":[]}}"#);
     h.command(Command::CancelSymbolOrders {
         command: 34,
         symbol: "BTCUSDT".into(),
     });
+    // The fresh empty census dropped the fixture's open row; symbol cancel now
+    // reaches that kept copy, and Bitget's "does not exist" for it ends the copy.
+    let cancel = h.take("/batch-cancel-orders");
+    h.reply(
+        cancel.id,
+        200,
+        r#"{"code":"00000","data":{"successList":[],"failureList":[{"orderId":"1","errorCode":"40768","errorMsg":"Order does not exist"}]}}"#,
+    );
+    h.answer_gone("1", "canceled", "0");
+    assert!(h.engine.store().lost_order("1").is_none());
     assert!(
         h.done
             .iter()
@@ -86,12 +83,13 @@ fn place(h: &mut Harness, command: u32) {
 
 /// The command was refused before entry, NotSent, for the uncertain fence.
 fn fenced(h: &Harness, command: u32) -> bool {
-    h.done.iter().any(|(id, result)| {
-        *id == command && result.as_ref().is_err_and(|e| e.contains("uncertain"))
-    }) && h.failures.iter().any(|error| {
-        error.outcome == Some(safe_cex_engine::Outcome::NotSent)
-            && error.legacy_text().contains("uncertain")
-    })
+    h.done
+        .iter()
+        .any(|(id, result)| *id == command && result.as_ref().is_err_and(|e| e.contains("confirm")))
+        && h.failures.iter().any(|error| {
+            error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+                && error.legacy_text().contains("confirm")
+        })
 }
 
 #[test]

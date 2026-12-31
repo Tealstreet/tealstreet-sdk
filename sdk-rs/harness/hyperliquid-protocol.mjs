@@ -34,7 +34,7 @@ const agentInfo = new Set(['userRole']);
 const accountInfo = new Set(['userFees', 'clearinghouseState', 'spotClearinghouseState', 'frontendOpenOrders',
   'openOrders', 'userAbstraction', 'maxBuilderFee', 'userFills', 'userFillsByTime',
   'historicalOrders', 'userFunding', 'userNonFundingLedgerUpdates', 'portfolio',
-  'userRateLimit', 'activeAssetData', 'subAccounts']);
+  'userRateLimit', 'activeAssetData', 'subAccounts', 'referral']);
 
 // Export the primitive separately: official dummy/nonce0 vectors do not widen
 // the live replay action allowlist or bypass freshness checks.

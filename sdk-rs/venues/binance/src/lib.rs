@@ -2,6 +2,7 @@
 use safe_cex_engine::ControlFrame;
 mod account;
 mod candles;
+mod gone_order;
 mod history;
 mod identity;
 mod options;
@@ -12,6 +13,7 @@ mod session;
 mod sign;
 pub use sign::hosted_signing;
 mod trading;
+mod unknown_outcome;
 pub mod wire;
 
 use safe_cex_engine::Level;
@@ -24,9 +26,9 @@ use safe_cex_engine::model::{Candle, Interval, Limits, Market, MinMax, Precision
 use safe_cex_engine::request_context::{Context, Operation};
 use safe_cex_engine::socket::{Config, Timeout};
 use safe_cex_engine::socket_lifecycle::{
-    AuthMode, AuthRecovery, ControlPolicy, EncodedBatch, FeedId, FeedPolicy, Interest,
-    Invalidation, LifecycleEvent, MAX_FRAME_BYTES, RetireReason, SocketCapabilities, SocketError,
-    TrafficPolicy,
+    AuthMode, AuthRecovery, Control, ControlPolicy, DataSilence, EncodedBatch, FeedId, FeedPolicy,
+    Interest, Invalidation, LifecycleEvent, MAX_FRAME_BYTES, RetireReason, SocketCapabilities,
+    SocketError, TrafficPolicy,
 };
 use safe_cex_engine::{
     Command, Cx, PublicFeedPolicy, Response, SocketId, SubscriptionTopic, TimerId, Venue,
@@ -47,6 +49,12 @@ const SILENCE_LIMIT_MS: f64 = 20_000.0;
 /// Spot's native server takes five inbound messages per second, each at most
 /// `SPOT_FRAME_TOPICS` streams and below `SPOT_FRAME_BYTES`.
 const SPOT_SUBSCRIBE_PACE_MS: f64 = 400.0;
+/// Binance takes 1,024 streams per connection; one is kept for `SPOT_LIVENESS_TOPIC`.
+const SPOT_SHARD_MARKETS: usize = 1_023;
+/// Every ticker shard carries BTC's stream, which sends about once a second. A quiet market
+/// sends nothing for minutes, so only this stream tells a dead connection from a quiet one.
+const SPOT_LIVENESS_SYMBOL: &str = "BTCUSDT";
+const SPOT_LIVENESS_TOPIC: &str = "btcusdt@ticker";
 const SPOT_FRAME_TOPICS: usize = 128;
 const SPOT_FRAME_BYTES: usize = 4096;
 /// Envelope, method, request ID and punctuation of a subscribe frame.
@@ -124,6 +132,8 @@ pub enum Pending {
     ExchangeInfo {
         rows: Vec<Market>,
         rejected: bool,
+        /// Each accepted row's PERCENT_PRICE, applied only when the catalogue publishes.
+        bands: Vec<(String, Option<trading::PriceBand>)>,
     },
     Daily,
     BookTickers,
@@ -138,6 +148,8 @@ pub enum Pending {
     },
     Account(account::Request),
     Trade(trading::Request),
+    ModifyRead(Box<trading::ModifyRead>),
+    GoneOrder(gone_order::Request),
     History(Box<history::Request>),
 }
 
@@ -147,6 +159,15 @@ enum Channel {
     Market,
     Private,
     SpotTicker(usize),
+}
+
+/// Whether ticker shard `index` carries BTC's stream only as its sign of life.
+fn borrows_liveness(store: &safe_cex_engine::Store, index: usize) -> bool {
+    store
+        .markets()
+        .iter()
+        .position(|market| market.symbol == SPOT_LIVENESS_SYMBOL)
+        .is_some_and(|position| position / SPOT_SHARD_MARKETS != index)
 }
 
 /// One managed feed; the engine owns its epochs, timers, retries and pacing.
@@ -235,6 +256,8 @@ struct TickerSeed {
     tickers: Vec<Ticker>,
     /// Which sources have reported each market.
     reported: Vec<u8>,
+    /// Each market's REST book-ticker update id (0 when absent).
+    book_update_ids: Vec<u64>,
     /// Which sources have finished.
     finished: u8,
     failed: bool,
@@ -259,6 +282,9 @@ pub struct BinanceFutures {
     private: Connection,
     spot_tickers: Vec<Connection>,
     books: HashMap<String, BookState>,
+    /// PM only: the newest quote update applied per symbol from either book-ticker
+    /// stream. It outlives book subscriptions, whose resubscribe would reset it.
+    quote_update_ids: HashMap<String, u64>,
     /// Removing and re-adding a book must not reuse an in-flight snapshot ID.
     snapshot_generation: u64,
     candles: HashMap<(String, Interval), u32>,
@@ -321,6 +347,7 @@ impl BinanceFutures {
             private: Connection::new(true),
             spot_tickers: Vec::new(),
             books: HashMap::new(),
+            quote_update_ids: HashMap::new(),
             snapshot_generation: 0,
             candles: HashMap::new(),
             ticker_seed: TickerSeed::default(),
@@ -446,6 +473,7 @@ impl BinanceFutures {
     /// a 10 s connect bound and a 500 ms to 30 s backoff.
     fn feed_policy(&self, channel: Channel) -> FeedPolicy {
         let paced = self.is_spot() && channel != Channel::Private;
+        let ticker_shard = matches!(channel, Channel::SpotTicker(_));
         FeedPolicy {
             role: if channel == Channel::Private {
                 safe_cex_engine::SocketChannel::Private
@@ -467,11 +495,19 @@ impl BinanceFutures {
             recovery: AuthRecovery::Reconnect,
             permanent_refusal_group: None,
             traffic: TrafficPolicy::AnyText,
-            controls: ControlPolicy::None,
+            // Probe replies must not count as prices on a watched shard.
+            controls: if ticker_shard {
+                ControlPolicy::Native
+            } else {
+                ControlPolicy::None
+            },
             invalidation: Invalidation::Required,
             subscription_interval_ms: if paced { SPOT_SUBSCRIBE_PACE_MS } else { 0.0 },
             close_floors: &[],
-            data_silence: None,
+            data_silence: ticker_shard.then_some(DataSilence {
+                after_ms: DataSilence::AFTER_MS,
+                streams: &[SPOT_LIVENESS_TOPIC],
+            }),
         }
     }
 
@@ -591,6 +627,7 @@ impl BinanceFutures {
         if channel == Channel::Private {
             self.reset_spot_subscription(cx);
             self.account.resync_orders_on_open = true;
+            self.doubt_cascades(crate::trading::Doubt::Lapse);
         }
         let message = match (reason, close_code) {
             (RetireReason::Closed, Some(code)) => {
@@ -622,19 +659,14 @@ impl BinanceFutures {
                 if self.is_spot() {
                     topics.extend(self.kline_topics());
                 } else {
+                    // Bid and ask are public: a guest account without this
+                    // stream would keep the startup REST quote forever.
+                    topics.push("!bookTicker".to_owned());
                     if self.options.portfolio_margin {
-                        // USD-M's all-market book ticker is sampled every 5s.
-                        // PM needs real-time best quotes, even without a book
-                        // subscription or private account stream.
-                        topics.extend(
-                            cx.store.markets().iter().map(|market| {
-                                format!("{}@bookTicker", market.symbol.to_lowercase())
-                            }),
-                        );
-                    } else {
-                        // Bid and ask are public: a guest account without this
-                        // stream would keep the startup REST quote forever.
-                        topics.push("!bookTicker".to_owned());
+                        // The all-market stream is sampled every 5s; an open book's
+                        // quote streams in real time. Every market's own stream was
+                        // one stale topic per quiet market (AGT-175).
+                        topics.extend(self.books.keys().map(|symbol| quote_topic(symbol)));
                     }
                     if self.shared_public_socket() {
                         topics.push("!ticker@arr".to_owned());
@@ -649,14 +681,19 @@ impl BinanceFutures {
                 topics.push("!markPrice@arr@1s".to_owned());
                 topics.extend(self.kline_topics());
             }
-            Channel::SpotTicker(index) => topics.extend(
-                cx.store
-                    .markets()
-                    .iter()
-                    .skip(index * 1_024)
-                    .take(1_024)
-                    .map(|market| format!("{}@ticker", market.symbol.to_lowercase())),
-            ),
+            Channel::SpotTicker(index) => {
+                topics.extend(
+                    cx.store
+                        .markets()
+                        .iter()
+                        .skip(index * SPOT_SHARD_MARKETS)
+                        .take(SPOT_SHARD_MARKETS)
+                        .map(|market| format!("{}@ticker", market.symbol.to_lowercase())),
+                );
+                if borrows_liveness(cx.store, index) {
+                    topics.push(SPOT_LIVENESS_TOPIC.to_owned());
+                }
+            }
             Channel::Private => {}
         }
         topics.into_iter().map(Interest::from_wire_args).collect()
@@ -706,6 +743,7 @@ impl BinanceFutures {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         markets: Vec<Market>,
+        bands: Vec<(String, Option<trading::PriceBand>)>,
         response: Response<'_>,
         rejected: bool,
     ) {
@@ -721,6 +759,13 @@ impl BinanceFutures {
             self.discovery
                 .failed_after(cx, 0, self.background_paused_until - cx.now);
             return;
+        }
+        // Bands follow the markets they belong to: a failed read leaves both as they were.
+        for (symbol, band) in bands {
+            match band {
+                Some(band) => self.trading.price_band.insert(symbol, band),
+                None => self.trading.price_band.remove(&symbol),
+            };
         }
         let was_loaded = cx.store.loaded().markets;
         let previous_len = cx.store.markets().len();
@@ -765,11 +810,9 @@ impl BinanceFutures {
             self.catalogue_wallet_repair(cx);
             // New markets join their existing shards; later shards connect after the seed.
             if self.is_spot() && previous_len < cx.store.markets().len() {
-                for shard in previous_len / 1_024..self.spot_tickers.len() {
+                for shard in previous_len / SPOT_SHARD_MARKETS..self.spot_tickers.len() {
                     self.sync_interests(cx, Channel::SpotTicker(shard));
                 }
-            } else if self.options.portfolio_margin && previous_len < cx.store.markets().len() {
-                self.sync_interests(cx, Channel::Public);
             }
         }
         if !was_loaded && self.credentials.has_primary() && !self.is_spot() {
@@ -797,6 +840,7 @@ impl BinanceFutures {
                 })
                 .collect(),
             reported: vec![0; cx.store.markets().len()],
+            book_update_ids: vec![0; cx.store.markets().len()],
             finished: 0,
             failed: false,
         };
@@ -884,15 +928,16 @@ impl BinanceFutures {
         let seed = std::mem::take(&mut self.ticker_seed);
         self.ticker_reading = false;
         let refresh = std::mem::take(&mut self.ticker_refresh_pending);
-        let mut tickers: Vec<Ticker> = if seed.failed {
-            Vec::new()
+        let (mut tickers, book_update_ids): (Vec<Ticker>, Vec<u64>) = if seed.failed {
+            Default::default()
         } else {
             seed.tickers
                 .into_iter()
                 .zip(seed.reported)
-                .filter(|(_, reported)| *reported == required)
-                .map(|(ticker, _)| ticker)
-                .collect()
+                .zip(seed.book_update_ids)
+                .filter(|((_, reported), _)| *reported == required)
+                .map(|((ticker, _), id)| (ticker, id))
+                .unzip()
         };
         cx.notice(
             Level::Info,
@@ -902,7 +947,11 @@ impl BinanceFutures {
                 tickers.len().min(cx.store.markets().len())
             ),
         );
+        let rest_quotes: Vec<(f64, f64)> = tickers.iter().map(|t| (t.bid, t.ask)).collect();
         self.live_tickers.finish(cx.store, &mut tickers);
+        if self.options.portfolio_margin {
+            self.reconcile_seeded_quotes(cx, &mut tickers, &rest_quotes, &book_update_ids);
+        }
         cx.store.set_tickers(tickers);
         self.revalue_pending_wallet(cx);
         if !self.credentials.has_primary() {
@@ -914,7 +963,7 @@ impl BinanceFutures {
             self.open_feed(cx, Channel::Public);
         }
         if self.is_spot() {
-            while self.spot_tickers.len() < cx.store.markets().len().div_ceil(1_024) {
+            while self.spot_tickers.len() < cx.store.markets().len().div_ceil(SPOT_SHARD_MARKETS) {
                 let index = self.spot_tickers.len();
                 self.spot_tickers.push(Connection::new(true));
                 self.open_feed(cx, Channel::SpotTicker(index));
@@ -927,14 +976,52 @@ impl BinanceFutures {
         }
     }
 
+    /// PM: the stored quote and its update-id watermark come from one source, so
+    /// a seed never replaces a newer streamed quote and older samples stay rejected.
+    fn reconcile_seeded_quotes(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        tickers: &mut [Ticker],
+        rest_quotes: &[(f64, f64)],
+        book_update_ids: &[u64],
+    ) {
+        for ((ticker, &(bid, ask)), &rest_id) in
+            tickers.iter_mut().zip(rest_quotes).zip(book_update_ids)
+        {
+            let streamed = cx.store.ticker(&ticker.symbol).filter(|_| {
+                self.quote_update_ids
+                    .get(&ticker.symbol)
+                    .is_some_and(|&applied| applied > rest_id)
+            });
+            if let Some(streamed) = streamed {
+                (ticker.bid, ticker.ask) = (streamed.bid, streamed.ask);
+            } else {
+                (ticker.bid, ticker.ask) = (bid, ask);
+                self.quote_update_ids.insert(ticker.symbol.clone(), rest_id);
+            }
+        }
+    }
+
     fn on_public_frame(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
         match event_type(text) {
             Some("bookTicker") | None if self.is_spot() || event_type(text).is_some() => {
                 if let Ok(event) = serde_json::from_str::<BookTickerEvent>(text) {
-                    if !self.is_spot() && !self.options.portfolio_margin {
-                        cx.record_socket_topic(&["!bookTicker"]);
-                    } else {
+                    if self.options.portfolio_margin {
+                        // Both streams carry an open book's symbol; a 5s sample can be older.
+                        match self.quote_update_ids.get_mut(&*event.s) {
+                            Some(applied) if event.u < *applied => return,
+                            Some(applied) => *applied = event.u,
+                            None => {
+                                self.quote_update_ids.insert(event.s.to_string(), event.u);
+                            }
+                        }
+                    }
+                    if self.is_spot()
+                        || (self.options.portfolio_margin && self.books.contains_key(&*event.s))
+                    {
                         cx.record_socket_symbol_topic(&event.s, &["@bookTicker"]);
+                    } else {
+                        cx.record_socket_topic(&["!bookTicker"]);
                     }
                     let (bid, ask) = (num::parse(&event.b), num::parse(&event.a));
                     cx.store.update_ticker(&event.s, |t| {
@@ -1342,6 +1429,8 @@ fn market_from_wire(m: &SymbolInfo<'_>, variant: Variant) -> Market {
         is_spot: spot.then_some(true),
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: !spot,
         taker_fee: None,
         maker_fee: None,
     }
@@ -1349,6 +1438,10 @@ fn market_from_wire(m: &SymbolInfo<'_>, variant: Variant) -> Market {
 
 fn depth_topic(symbol: &str) -> String {
     format!("{}@depth", symbol.to_lowercase())
+}
+
+fn quote_topic(symbol: &str) -> String {
+    format!("{}@bookTicker", symbol.to_lowercase())
 }
 
 fn kline_topic(symbol: &str, interval: Interval) -> String {
@@ -1382,9 +1475,118 @@ fn buffered(event: &DepthEvent<'_>) -> BufferedDepth {
 }
 
 impl Venue for BinanceFutures {
+    /// Spot `exchangeInfo` `rateLimits`: 100 ORDERS in 10 s. Futures place in batches.
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        self.is_spot()
+            .then(|| safe_cex_engine::OrderLimit::per(100, 10_000))
+    }
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
+        match self.options.variant {
+            Variant::UsdM | Variant::PortfolioMargin => {
+                safe_cex_engine::model::TriggerEntries::Conditional {
+                    reduce_only: true,
+                    time_in_force: true,
+                }
+            }
+            _ => safe_cex_engine::model::TriggerEntries::Unsupported,
+        }
+    }
+    /// The request names the symbol alone, and `-2011` (nothing is open) is done as well.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        self.shared_cancel(order)
+    }
+    fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
+        self.bracket_stem(order)
+    }
+
+    fn display_name(&self) -> Option<&str> {
+        Some("Binance")
+    }
+    // `closePosition`. Portfolio Margin sends a sized stop instead.
+    fn close_stops_ignore_size(&self) -> bool {
+        matches!(self.options.variant, Variant::UsdM | Variant::CoinM)
+    }
+    // Futures `limits.amount.min` is max(LOT_SIZE, MARKET_LOT_SIZE) minQty; MARKET_LOT_SIZE
+    // binds market orders only, so other kinds take LOT_SIZE, or the step where it is unknown.
+    // Spot's NOTIONAL has `applyMinToMarket` true on every symbol (live, 2026-12-22): not read.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        let minimum = safe_cex_engine::order_minimum::OrderMinimum {
+            value: self
+                .trading
+                .min_notional
+                .get(&market.symbol)
+                .copied()
+                .unwrap_or(0.0),
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        };
+        if !matches!(
+            self.options.variant,
+            Variant::UsdM | Variant::PortfolioMargin | Variant::CoinM
+        ) || kind == safe_cex_engine::model::OrderType::Market
+        {
+            return minimum;
+        }
+        safe_cex_engine::order_minimum::OrderMinimum {
+            amount: self
+                .trading
+                .lot_minimum
+                .get(&market.symbol)
+                .copied()
+                .unwrap_or(0.0),
+            ..minimum
+        }
+    }
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        self.gone_order_get(cx, read);
+    }
+
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn write_failure_text() -> Option<fn(&VenueError) -> String> {
         Some(trading::terminal_failure_text)
     }
+    fn on_signing_receipt(
+        &mut self,
+        target: safe_cex_engine::SigningTarget<'_, Pending>,
+        _: safe_cex_engine::signing::SignReceipt,
+    ) {
+        if let safe_cex_engine::SigningTarget::Http {
+            request,
+            pending: Pending::Trade(native),
+        } = target
+        {
+            native.telemetry_request = Some(request);
+        }
+    }
+
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_outcome::telemetry)
+    }
+
     fn observe_unproven_http_response(
         &mut self,
         now: f64,
@@ -1423,13 +1625,9 @@ impl Venue for BinanceFutures {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        !self.is_spot()
-    }
-    // Every open-orders census commits its cover (`settle_orders`); options
-    // reads commit none yet.
+    // Every open-orders census commits its cover (`settle_orders`; options in `publish_options`).
     fn refreshes_orders(&self) -> bool {
-        !self.is_options()
+        true
     }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         if self.is_options() {
@@ -1449,8 +1647,29 @@ impl Venue for BinanceFutures {
         }
     }
 
+    fn independent_write_plans() -> bool {
+        true
+    }
+
+    fn independent_write_expired(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) -> safe_cex_engine::VenueError {
+        let safe_cex_engine::request_context::Owner::Command { id, .. } = owner else {
+            return error;
+        };
+        self.take_trade_failure(cx, id, error, None)
+    }
+
     fn discard_unproven_http_command(&mut self, owner: safe_cex_engine::request_context::Owner) {
         self.discard_unproven_trade(owner);
+    }
+
+    fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
+        // Engine-sealed replies bypass venue reducers and frame-fed account refresh.
+        self.reconcile_modifies(cx);
     }
 
     fn capture_http_reconciliation(
@@ -1499,9 +1718,13 @@ impl Venue for BinanceFutures {
                 fresh_positions: true,
                 ..safe_cex_engine::Capabilities::BASE
             },
-            Variant::Spot => safe_cex_engine::Capabilities::NO_HISTORY,
+            Variant::Spot => safe_cex_engine::Capabilities {
+                // The legs are orders of their own, sent without waiting for the fill (TEAL-1285).
+                refuses_resting_entry_legs: true,
+                ..safe_cex_engine::Capabilities::NO_HISTORY
+            },
             Variant::Options => safe_cex_engine::Capabilities {
-                options: true,
+                options: Some(options::OPTION_CAPABILITIES),
                 fill_history: true,
                 order_history: true,
                 income_history: false,
@@ -1517,6 +1740,7 @@ impl Venue for BinanceFutures {
         };
         safe_cex_engine::Capabilities {
             order_read_covers: self.refreshes_orders(),
+            reduce_only_market: !matches!(self.options.variant, Variant::Spot | Variant::Options),
             ..capabilities
         }
     }
@@ -1565,6 +1789,7 @@ impl Venue for BinanceFutures {
             Pending::ExchangeInfo {
                 rows: Vec::new(),
                 rejected: false,
+                bands: Vec::new(),
             },
         );
     }
@@ -1615,6 +1840,12 @@ impl Venue for BinanceFutures {
                     self.on_market_frame(cx, text);
                 }
             }
+            // BTC's own shard publishes it; a borrowed copy only proves this connection alive.
+            Channel::SpotTicker(index)
+                if text.contains(r#""s":"BTCUSDT""#) && borrows_liveness(cx.store, index) =>
+            {
+                cx.record_socket_topic(&[SPOT_LIVENESS_TOPIC]);
+            }
             Channel::Market | Channel::SpotTicker(_) => self.on_market_frame(cx, text),
             Channel::Private => {
                 if event_type(text)
@@ -1624,6 +1855,22 @@ impl Venue for BinanceFutures {
                 }
                 self.on_user_event(cx, text);
             }
+        }
+    }
+
+    /// Only ticker shards decode controls: whatever is not an event there (a probe
+    /// reply, a subscription answer) never proves that prices still arrive.
+    fn socket_control(
+        &self,
+        _: &safe_cex_engine::Store,
+        _: FeedId,
+        _: bool,
+        text: &str,
+    ) -> Control {
+        if event_type(text).is_some() {
+            Control::Other
+        } else {
+            Control::Unwatched
         }
     }
 
@@ -1666,6 +1913,8 @@ impl Venue for BinanceFutures {
                             state.book.clear();
                             state.sync = Sync::Idle;
                         }
+                        // A new socket may restart the venue's update-id sequence.
+                        self.quote_update_ids.clear();
                     }
                     Channel::Private => self.on_private_open(cx),
                     Channel::Market | Channel::SpotTicker(_) => {}
@@ -1794,9 +2043,11 @@ impl Venue for BinanceFutures {
             Pending::Identity(_) | Pending::Options(_) | Pending::OptionsProduct(_) => {
                 unreachable!()
             }
-            Pending::ExchangeInfo { rows, rejected } => {
-                self.on_markets(cx, rows, response, rejected)
-            }
+            Pending::ExchangeInfo {
+                rows,
+                rejected,
+                bands,
+            } => self.on_markets(cx, rows, bands, response, rejected),
             Pending::Daily => self.source_finished(cx, source::DAILY, Ok(response)),
             Pending::BookTickers => self.source_finished(cx, source::BOOK, Ok(response)),
             Pending::PremiumIndex => self.source_finished(cx, source::PREMIUM, Ok(response)),
@@ -1806,6 +2057,11 @@ impl Venue for BinanceFutures {
             Pending::Klines { context, candles } => self.on_klines(cx, context, candles, response),
             Pending::Account(request) => self.on_account_response(cx, request, response),
             Pending::Trade(request) => self.on_trade_response(cx, request, Ok(response)),
+            Pending::ModifyRead(read) => self.modify_readback(cx, *read, Ok(response)),
+            Pending::GoneOrder(request) => {
+                let body = account::venue_error(&response).is_none().then_some(body);
+                self.gone_order_response(cx, request, body);
+            }
             Pending::History(request) => self.on_history_response(cx, *request, response),
         }
     }
@@ -1816,6 +2072,7 @@ impl Venue for BinanceFutures {
             Pending::ExchangeInfo {
                 rows: markets,
                 rejected,
+                bands,
             } => {
                 let Ok(m) = serde_json::from_str::<SymbolInfo>(item) else {
                     *rejected = true;
@@ -1834,7 +2091,7 @@ impl Venue for BinanceFutures {
                     if let Some(notional) = m
                         .filters
                         .iter()
-                        .find(|f| f.filter_type == "MIN_NOTIONAL")
+                        .find(|f| matches!(&*f.filter_type, "MIN_NOTIONAL" | "NOTIONAL"))
                         .and_then(|f| f.notional.as_deref())
                     {
                         self.trading
@@ -1846,6 +2103,22 @@ impl Venue for BinanceFutures {
                         safe_cex_engine::startup::skipped_row(cx);
                         return;
                     }
+                    // Only an accepted row replaces the minimum; one without it clears it.
+                    match m
+                        .filters
+                        .iter()
+                        .find(|f| f.filter_type == "LOT_SIZE")
+                        .and_then(|f| f.min_qty.as_deref())
+                        .map(num::parse)
+                        .filter(|lot| lot.is_finite())
+                    {
+                        Some(lot) => self.trading.lot_minimum.insert(market.symbol.clone(), lot),
+                        None => self.trading.lot_minimum.remove(&market.symbol),
+                    };
+                    bands.push((
+                        market.symbol.clone(),
+                        trading::PriceBand::from_filters(&m.filters, self.is_spot()),
+                    ));
                     markets.push(market);
                 }
             }
@@ -1885,6 +2158,13 @@ impl Venue for BinanceFutures {
                         t.bid = num::parse(&b.bid_price);
                         t.ask = num::parse(&b.ask_price);
                     });
+                    if let Some(id) = cx
+                        .store
+                        .market_index(&b.symbol)
+                        .and_then(|index| self.ticker_seed.book_update_ids.get_mut(index as usize))
+                    {
+                        *id = b.last_update_id;
+                    }
                 }
             }
             Pending::PremiumIndex => {
@@ -1989,6 +2269,8 @@ impl Venue for BinanceFutures {
             Pending::BookTickers => self.source_finished(cx, source::BOOK, Err(error)),
             Pending::PremiumIndex => self.source_finished(cx, source::PREMIUM, Err(error)),
             Pending::Trade(request) => self.on_trade_response(cx, request, Err(error)),
+            Pending::ModifyRead(read) => self.modify_readback(cx, *read, Err(error)),
+            Pending::GoneOrder(request) => self.gone_order_response(cx, request, None),
             Pending::History(request) => self.history_failed(
                 cx,
                 *request,
@@ -2012,6 +2294,7 @@ impl Venue for BinanceFutures {
                     Pending::ExchangeInfo {
                         rows: Vec::new(),
                         rejected: false,
+                        bands: Vec::new(),
                     },
                 ),
                 source::DAILY => {
@@ -2034,6 +2317,9 @@ impl Venue for BinanceFutures {
             return;
         }
 
+        if self.on_trading_timer(cx, timer) {
+            return;
+        }
         for state in self.books.values_mut() {
             if matches!(state.sync, Sync::Cooldown(t) if t == timer) {
                 state.sync = Sync::Idle;

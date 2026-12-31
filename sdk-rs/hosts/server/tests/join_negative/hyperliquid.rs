@@ -98,6 +98,9 @@ impl<const SPOT: bool, const TESTNET: bool> Venue for Hyperliquid<SPOT, TESTNET>
             | "userNonFundingLedgerUpdates"
             | "candleSnapshot" => json!([]),
             "userFees" => json!({"userCrossRate":"0.00045","userAddRate":"0.00015"}),
+            "referral" => {
+                json!({"referredBy":{"referrer":"0x0000000000000000000000000000000000000009","code":"TEALSTREET"}})
+            }
             other => panic!("unhandled native Hyperliquid read: {other}"),
         }
     }
@@ -113,7 +116,8 @@ impl<const SPOT: bool, const TESTNET: bool> Venue for Hyperliquid<SPOT, TESTNET>
     }
 }
 
-#[cfg(test)]
+// Each control builds a resident on the Linux-only protected signer store.
+#[cfg(all(test, target_os = "linux"))]
 mod variant_controls {
     use super::Hyperliquid;
     use crate::join_negative::*;

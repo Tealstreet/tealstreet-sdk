@@ -12,7 +12,8 @@ use safe_cex_engine::signing::{KeyRef, Provider};
 use serde_json::{Map, Value, json};
 
 pub use link::{
-    ECHO_PAD_CAP, EchoSize, Failure, MAX_RESPONSE_FIELD, Outbox, SIGN_TIMEOUT, SignerLink, SocketId,
+    ECHO_PAD_CAP, EchoSize, Failure, MAX_RESPONSE_FIELD, Outbox, SIGN_TIMEOUT, SignerLink,
+    SocketId, StopCancel, TimeoutDiagnostic, TimeoutObserver,
 };
 pub use policy::supports_remote_signing;
 pub use provider::{
@@ -107,6 +108,22 @@ pub fn remote_account(
     account_name: Option<String>,
     engine_options: &str,
 ) -> Result<RemoteAccount, SetupError> {
+    remote_account_with_key_id(link, venue, account_name, engine_options, None)
+}
+
+/// Adds a canonical public credential hint while retaining the existing wire.
+pub fn remote_account_with_key_id(
+    link: Arc<SignerLink>,
+    venue: &str,
+    account_name: Option<String>,
+    engine_options: &str,
+    key_id: Option<String>,
+) -> Result<RemoteAccount, SetupError> {
+    if key_id.as_ref().is_some_and(|key| {
+        key.is_empty() || key.len() > 1_048_576 || key.contains(['\r', '\n', '\0'])
+    }) {
+        return Err(SetupError("Invalid public key identity"));
+    }
     let policy = policy::policy(venue)
         .filter(|policy| policy.enabled)
         .ok_or(SetupError("Remote signing is not supported for this venue"))?;
@@ -318,8 +335,15 @@ pub fn remote_account(
         }),
     );
     let inner = Arc::new(
-        Inner::new(venue.to_owned(), policy, account_name, link, primary)
-            .with_coinbase_binding(coinbase),
+        Inner::new(
+            venue.to_owned(),
+            policy,
+            account_name,
+            link,
+            primary,
+            key_id,
+        )
+        .with_coinbase_binding(coinbase),
     );
     inner
         .bind_public_metadata(&options)
@@ -382,3 +406,5 @@ mod tests;
 
 #[cfg(test)]
 mod join_proof_tests;
+#[cfg(test)]
+mod stop_tests;

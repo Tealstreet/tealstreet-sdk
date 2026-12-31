@@ -555,7 +555,11 @@ impl KucoinSpot {
             .collect::<Vec<_>>();
         cx.store.set_settings(settings);
         cx.store.set_hedged(false);
-        cx.store.set_positions(vec![]);
+        if self.credentials.is_some() {
+            cx.store.set_no_positions();
+        } else {
+            cx.store.set_positions(vec![]);
+        }
     }
     fn balance(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.balance_loading || self.credentials.is_none() {
@@ -701,6 +705,9 @@ impl KucoinSpot {
             sum.total += r.balance.total * p;
         }
         cx.store.set_currency_balances(currencies);
+        if !partial {
+            cx.store.currency_balances_read();
+        }
         let newly_unpriced = unpriced && !self.wallet_valuation_pending;
         self.wallet_valuation_pending = unpriced;
         if unpriced {
@@ -814,9 +821,10 @@ impl KucoinSpot {
         }
         if row.event == "match" {
             let amount = row.match_size.or(row.filled_size).map_or(0.0, |n| n.0);
-            let price = row.match_price.or(row.price).map_or(0.0, |n| n.0);
+            // One that is sent and invalid makes the row malformed; one left out is not known.
+            let price = row.match_price.map_or(0.0, |n| n.0);
             if amount <= 0.0
-                || price <= 0.0
+                || row.match_price.is_some() && price <= 0.0
                 || row.total().is_some_and(|total| exceeds(amount, total))
                 || row
                     .cumulative()
@@ -863,7 +871,7 @@ impl KucoinSpot {
                     },
                 )
             };
-            let delivery = match cursor.prepare(report, Arithmetic::Binary) {
+            let delivery = match cursor.prepare_unpriced(report, Arithmetic::Binary) {
                 Ok(delivery) => delivery,
                 Err(Rejection::QuantityRegressed) => None,
                 Err(_) => return,
@@ -918,6 +926,7 @@ impl KucoinSpot {
                 }
             }
             cx.store.remove_orders(&[&order.id]);
+            cx.order_ended(&order.id);
         } else {
             cx.store.upsert_order(order);
         }
@@ -1069,10 +1078,23 @@ fn candle(text: &str) -> Result<Candle, String> {
 }
 
 impl Venue for KucoinSpot {
+    /// Its cancel of a symbol is the exchange's own request.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
+    fn display_name(&self) -> Option<&str> {
+        Some("KuCoin")
+    }
     fn http_plans() -> bool {
         false
     }
     type Pending = Pending;
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Write(job) => Some(job.command),
+            _ => None,
+        }
+    }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match pending {

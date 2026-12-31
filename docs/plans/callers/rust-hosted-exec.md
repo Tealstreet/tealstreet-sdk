@@ -71,27 +71,70 @@ metadata venue list instead of only Hyperliquid and Woo.
 Global close all/longs/shorts deliberately attempts each independent position
 after another position's failure, including Unknown, matching TS; no physical
 write is retried. Scoped close and protective operations stop on failure.
-Break-even cancels only same-side stop losses, never take-profits, and waits for
-that cancel before replacement. After a confirmed cancel, any replacement
-refusal/Unknown/preparation failure explicitly reports that the position is
-unprotected; this is an intentional native safety message addition, without
-retry. An underwater break-even that becomes a TP warns there is no stop loss.
+
+`close` is one host call, `closePositions` (TEAL-1180; `native/close.rs`, the twin of cli-core's
+`CloseCommand` and `confirmClosed`). Acceptance is not a close: a full close succeeds only once a
+current position list shows the side flat. The proof is nuke's: `readPositions` where the venue
+has it, else the store with `loaded.positionsComplete` and not `loaded.positionsStale` (the engine
+keeps the first through a private-stream gap), so a store emptied by a resync proves nothing. It waits 5 s, up to 10 s for a read still out, and ends early at a hosted action's
+deadline. Otherwise it fails naming what is still open or not confirmed, always Unknown once a
+close was accepted. Derive never completes its list, so its full closes end unconfirmed. A size
+cut by resting close orders is always printed.
+
+What a close covers is proven the same way: a fresh read where the venue has one, never the
+engine's flag there; elsewhere the flag as it was before the send. It asks only when the listed
+rows may not be everything: always for a sweep, for a named symbol with none listed, or with one
+leg outside one-way mode. Listed positions are sent first (a partial close with such a symbol
+reads first, as a second leg makes it ambiguous), and a position the read adds is closed too.
+An out-of-date list makes every named symbol uncertain, and any partial close read first. A partial close the
+read gives no size for (it failed, timed out, left the symbol out, or the venue has none) is `notSent` with
+the reason; `close 100%` still goes. Where the market takes no reduce-only market order (`reduceOnlyMarket`
+false) and the venue has a fresh read, a full close is a plain order an old size could turn into an opening
+one: with an out-of-date list `close`, `close all` and `nuke` read first, and that leg is `notSent` when the read
+fails. A `close` whose side has flipped is `notSent` too; `nuke` closes the new side, as its job is flat. While it
+confirms, a later answer from the exchange replaces a first one that failed. `close 100%` is a full close.
+A failed or unconfirmed `close` stops the steps after it, as the CLI runner does: the result keeps
+the close's error and adds "Chain stopped after a failed step. Not run: …".
+With nothing open it says "No open position on X" and succeeds; unproven, it closes what is
+listed and ends Unknown, naming what may still be open. Failures also reach `error`,
+because a macro button reads no reply.
+
+Break-even never leaves the position without a stop it had (TEAL-1179; `protection::move_stop`,
+the rules of cli-core's `moveStop`). It replaces only this position's own stop losses, never
+take-profits, another side's or market's stops, or one attached to an entry still open. That
+last one is known by its parent, or on Bitunix and KuCoin only by its id (`<entry>__…`): on
+Bitunix cancelling it cancels the entry (TEAL-1183).
+A stop that covers the position is moved with the engine's order edit, because many venues
+hold one such stop; the engine edits in place or puts the old stop back. Otherwise, and always
+on BingX (its edit never puts a stop back, #3828), the new stop goes first and the old ones are
+cancelled only once the venue lists it, within 10 s. Nothing is resent. A refused order fails
+and names the stop still in place. An unanswered one, or one never listed, fails as Unknown
+with every old stop kept. "Stop moved" needs the stop listed at the new price. When break-even
+is beyond the market it can only be a take profit: that is placed, every stop stays, and the
+result says where the stop is or that there is none. An expired hosted action (10 s) cancels
+nothing.
+
 Move requires exactly one open limit matching the real ID prefix and sends
 only a rounded price amend, retaining size/side/reduce-only in the engine.
 
 Protective/close scope tokens fail closed: an unrecognized explicit symbol
 never becomes the focused position. Move and trigger prices require the entire
 numeric token; native deliberately refuses TS parseFloat-prefix inputs such as
-61k, 61,000 or 6100O rather than amending at a truncated price. Unprotected
-break-even replacement errors name the actual symbol and say no stop is in
-place in both the failed exec-result and the existing error notice channel,
-not only the diagnostic exec-log. Duplicate completion cannot repeat the notice.
+61k, 61,000 or 6100O rather than amending at a truncated price. A failed break-even names the
+symbol and what protects the position in both the failed exec-result and the existing error
+notice channel, not only the diagnostic exec-log. Duplicate completion cannot repeat the notice.
 
 Order tools add cancel top/bottom/first/last, limit price ranges and side stops;
 selector keywords cannot be captured by a listed market with the same base.
 Bump issues price-only amendments, catches each independent order failure and
-continues without replay, matching TS; its summary counts successful/failed
-orders. Counts and price amounts are strict whole tokens, unlike TS parseInt /
+continues without replay, matching TS. Bump, `close` and multi-symbol `buy`/`sell`
+answer for every request under swarm's `errorDetails` rule (TEAL-1108): any failure
+fails the command, and its error names what was accepted, refused and unconfirmed.
+A command left `unknown` is also an `error` event, as for swarm below.
+`buy`/`sell` stop at the first failure and return accepted IDs in `data.orderIds`.
+A command refused before any request carries `errorDetails.outcome: "notSent"`.
+A `;` chain with an earlier step that went out never reads `notSent`; an `@` step
+makes the chain's failure `unknown`. Counts and price amounts are strict whole tokens, unlike TS parseInt /
 parseFloat prefixes. Scale prepares every rung before one batch release,
 preserves structured partial IDs/count/index, and never resends a failed batch
 or tail. Native bound: 2–128 scale rungs (8x approved); 0/1/noninteger/oversized
@@ -101,14 +144,20 @@ symbols/modifiers also refuse before any batch is sent.
 Swarm uses concurrent independent native market calls with TS equal/irregular
 weight distribution and last-slice lot remainder. It waits for every slice,
 collects fulfilled native IDs in declaration order, and reports partial versus
-all-failed results without retrying a failed/Unknown slice. Every slice shares
+all-failed results without retrying a failed/Unknown slice. `errorDetails`
+speaks for every slice (TEAL-1082): `notSent` only when each one is proven not
+sent, `unknown` when any is, otherwise `rejected`; `elements` lists each slice
+and `partialOrderIds` the accepted ones. `failedOrderIndex` is the least certain
+failure (the first of equals), not whichever slice failed first. With any slice unknown the swarm is
+`success: false`, keeps `data.orderIds`, names them in its text and is also an
+`error` event (so `errorReported: true`), because a macro button reads no reply. A partial swarm whose other
+slices were all refused stays `success: true` with the same fields. Every slice shares
 the account credit pool. Native bounds (8x approved): 1–32 slices and enough
 free account credits for the entire swarm before any slice is dispatched;
 otherwise the whole swarm refuses. Irregular weights use the host random
 source; native uses OS randomness and refuses before dispatch if unavailable.
 Browser preprocessing budget/fat-finger state remains absent on this hosted
 worker path, as in TS; no synthetic account state is introduced.
-
 
 CLI chase and TWAP use the same injected account ChaserBook/TwapFactory as direct
 ops. The constructor takes the server's trusted account name; no payload account

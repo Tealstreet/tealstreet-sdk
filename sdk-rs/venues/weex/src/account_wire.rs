@@ -113,6 +113,10 @@ pub struct OrderRow<'a> {
     pub position_tpsl: bool,
     #[serde(default)]
     pub close_position: Option<bool>,
+    #[serde(default)]
+    pub set_open_tp: Option<bool>,
+    #[serde(default)]
+    pub set_open_sl: Option<bool>,
     #[serde(borrow, default, alias = "clientAlgoId")]
     pub client_order_id: Str<'a>,
     #[serde(borrow, default)]
@@ -144,6 +148,9 @@ pub struct OrderRow<'a> {
     pub sl_price: Option<f64>,
 }
 impl OrderRow<'_> {
+    fn protection_known(flag: Option<bool>, price: Option<f64>) -> bool {
+        flag == Some(false) || price.is_some_and(|p| p > 0.0 || flag != Some(true))
+    }
     /// Some algo rows carry only `planType`; TS falls back to it as well.
     fn order_type(&self) -> &str {
         if self.kind.is_empty() {
@@ -207,7 +214,8 @@ impl OrderRow<'_> {
             amount,
             filled,
             remaining: (amount - filled).max(0.0),
-            reduce_only: self.reduce_only,
+            // "This endpoint always closes positions": a TP/SL row closes even unmarked (TEAL-1145).
+            reduce_only: self.protective(),
             close: self.close_position,
             client_order_id: (!self.client_order_id.is_empty())
                 .then(|| self.client_order_id.to_string()),
@@ -230,11 +238,15 @@ impl OrderRow<'_> {
             stop_loss: self.sl_trigger_price.filter(|n| *n > 0.0),
             extra: if kind == OrderType::Conditional {
                 Some(OrderExtra {
-                    conditional_order_price: Some(if self.price != 0.0 {
-                        self.price
-                    } else {
-                        self.actual_price
-                    }),
+                    take_profit_known: Self::protection_known(
+                        self.set_open_tp,
+                        self.tp_trigger_price,
+                    ),
+                    stop_loss_known: Self::protection_known(
+                        self.set_open_sl,
+                        self.sl_trigger_price,
+                    ),
+                    conditional_order_price: Some(self.price),
                     ..OrderExtra::default()
                 })
             } else {
@@ -246,9 +258,15 @@ impl OrderRow<'_> {
                 let sl = bracket_trigger(&self.working_type)
                     .or_else(|| bracket_trigger(&self.sl_working_type))
                     .filter(|_| self.sl_trigger_price.is_some_and(|n| n > 0.0));
-                (matches!(kind, OrderType::Limit | OrderType::Market)
-                    && (tp.is_some() || sl.is_some()))
-                .then_some(OrderExtra {
+                matches!(kind, OrderType::Limit | OrderType::Market).then_some(OrderExtra {
+                    take_profit_known: Self::protection_known(
+                        self.set_open_tp,
+                        self.tp_trigger_price,
+                    ),
+                    stop_loss_known: Self::protection_known(
+                        self.set_open_sl,
+                        self.sl_trigger_price,
+                    ),
                     tp_trigger_type: tp,
                     sl_trigger_type: sl,
                     ..OrderExtra::default()
@@ -275,12 +293,11 @@ impl OrderRow<'_> {
         }
         // Algo rows always trigger, even when their order type reads LIMIT/MARKET.
         order.trigger_type = (!self.working_type.is_empty()).then(|| trigger(&self.working_type));
+        // `actualPrice` is the fill price once triggered, never a limit; an amend would send it as one.
         order.extra = Some(OrderExtra {
-            conditional_order_price: Some(if self.price != 0.0 {
-                self.price
-            } else {
-                self.actual_price
-            }),
+            take_profit_known: Self::protection_known(self.set_open_tp, self.tp_trigger_price),
+            stop_loss_known: Self::protection_known(self.set_open_sl, self.sl_trigger_price),
+            conditional_order_price: Some(self.price),
             ..OrderExtra::default()
         });
         // Deliberate TS correction: conditional display/amend price is its

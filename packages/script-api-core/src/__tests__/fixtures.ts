@@ -21,6 +21,7 @@ import type { AccountInfo, HistoricalPosition } from '../api/CoreApi.types';
 import type { MockSeed } from './mockAdapter';
 
 const btc: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',
@@ -31,6 +32,7 @@ const btc: Market = {
 };
 
 const eth: Market = {
+  reduceOnlyMarket: false,
   id: 'ETHUSDT',
   symbol: 'ETHUSDT',
   base: 'ETH',

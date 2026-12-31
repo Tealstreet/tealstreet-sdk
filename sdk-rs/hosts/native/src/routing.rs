@@ -28,7 +28,7 @@ pub enum HttpRouteMode {
     How,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HttpRoute {
     pub mode: HttpRouteMode,
@@ -40,6 +40,12 @@ pub struct HttpRoute {
     pub header_aliases: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel_url: Option<String>,
+}
+
+impl std::fmt::Debug for HttpRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HttpRoute { .. }")
+    }
 }
 
 impl Default for HttpRoute {
@@ -82,7 +88,7 @@ impl HttpRoute {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WsRoute {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +103,12 @@ pub struct WsRoute {
     pub ignored_messages: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_urls: Vec<String>,
+}
+
+impl std::fmt::Debug for WsRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WsRoute { .. }")
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -133,7 +145,7 @@ fn is_get(request: &HttpRequest) -> bool {
 }
 
 /// Serializable output of TS resolution. This host has no venue routing table.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoutingPlan {
     pub http: HttpRoute,
@@ -164,6 +176,12 @@ pub struct RoutingPlan {
     /// Private sockets whose native URL has its own route (Bitget UTA).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub private_ws_routes: Vec<PublicWsRoute>,
+}
+
+impl std::fmt::Debug for RoutingPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RoutingPlan { .. }")
+    }
 }
 
 pub(crate) struct RoutingState {
@@ -489,6 +507,23 @@ pub(crate) struct TunnelMessage {
     data: Option<TunnelResponse>,
 }
 
+impl TunnelMessage {
+    /// An `rpc.auth` that accepts a sign-in, as opposed to a refusal or a request to renew.
+    pub(crate) fn accepts_sign_in(&self) -> bool {
+        self.error.is_none()
+    }
+
+    /// An `rpc.http` the tunnel refused, before forwarding any of it, because the sign-in
+    /// had ended. Only this exact text proves that; the tunnel prefixes every other error.
+    pub(crate) fn refused_for_sign_in(&self) -> bool {
+        self.data
+            .as_ref()
+            .and_then(|data| data.error.as_ref())
+            .and_then(|error| serde_json::from_str::<String>(error.get()).ok())
+            .is_some_and(|error| error == "Unauthorized: Please authenticate first")
+    }
+}
+
 #[derive(Deserialize)]
 struct TunnelResponse {
     #[serde(default)]
@@ -660,64 +695,68 @@ pub(crate) async fn ping(socket: &mut Socket) -> Result<(), String> {
     .await
 }
 
+pub(crate) async fn send_token(socket: &mut Socket, token: &str) -> Result<(), String> {
+    send(
+        socket,
+        &Auth {
+            kind: "rpc.auth",
+            token,
+            source: "worker",
+        },
+    )
+    .await
+}
+
 async fn send_current_token(
     socket: &mut Socket,
     tokens: &ProxyTokenProvider,
-) -> Result<(), String> {
+) -> Result<String, String> {
     loop {
         let token = tokens()
             .await
             .map_err(|_| "Proxy authorization failed".to_owned())?;
         if !token.is_empty() {
-            return send(
-                socket,
-                &Auth {
-                    kind: "rpc.auth",
-                    token: &token,
-                    source: "worker",
-                },
-            )
-            .await;
+            send_token(socket, &token).await?;
+            return Ok(token);
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
-/// HOW waits for the server greeting and honors IP-whitelist authentication.
+/// HOW waits for the server greeting and honors IP-whitelist authentication. Returns the
+/// token it signed in with, if it sent one.
 pub(crate) async fn authenticate_how(
     socket: &mut Socket,
     tokens: &ProxyTokenProvider,
-) -> Result<(), String> {
-    let mut auth_sent = false;
+) -> Result<Option<String>, String> {
+    let mut sent = None;
     let mut rejected = 0;
     loop {
         let (message, _) = receive(socket).await?;
         match message.kind.as_str() {
-            "rpc.auth" if message.error.is_none() => return Ok(()),
+            "rpc.auth" if message.error.is_none() => return Ok(sent),
             "rpc.auth" => {
                 rejected += 1;
                 if rejected > 10 {
                     return Err("tunnel authentication rejected".into());
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                send_current_token(socket, tokens).await?;
-                auth_sent = true;
+                sent = Some(send_current_token(socket, tokens).await?);
             }
-            "serverTime" if !auth_sent => {
+            "serverTime" if sent.is_none() => {
                 // HOW's existing adapter polls at 25 ms; let automatic auth arrive first.
                 tokio::task::yield_now().await;
                 let pending =
                     tokio::time::timeout(Duration::from_millis(25), receive(socket)).await;
                 if let Ok(Ok((message, _))) = pending {
                     if message.kind == "rpc.auth" && message.error.is_none() {
-                        return Ok(());
+                        return Ok(None);
                     }
                     if message.kind == "heartbeat" {
                         ping(socket).await?;
                     }
                 }
-                send_current_token(socket, tokens).await?;
-                auth_sent = true;
+                sent = Some(send_current_token(socket, tokens).await?);
             }
             "heartbeat" => ping(socket).await?,
             _ => {}
@@ -731,15 +770,7 @@ pub(crate) async fn authenticate_relay(
     upstream: &str,
 ) -> Result<(), String> {
     let token = tokens().await?;
-    send(
-        socket,
-        &Auth {
-            kind: "rpc.auth",
-            token: &token,
-            source: "worker",
-        },
-    )
-    .await?;
+    send_token(socket, &token).await?;
     let mut relay_sent = false;
     loop {
         let (message, _) = receive(socket).await?;
@@ -755,7 +786,8 @@ pub(crate) async fn authenticate_relay(
                 .await?;
                 relay_sent = true;
             }
-            "rpc.auth" if message.status.as_deref() != Some("success") => {
+            // Once signed in, an auth error only asks for a renewal.
+            "rpc.auth" if message.status.as_deref() != Some("success") && !relay_sent => {
                 return Err("tunnel authentication rejected".into());
             }
             "rpc.relay" if relay_sent && message.status.as_deref() == Some("open") => return Ok(()),
@@ -814,6 +846,11 @@ pub(crate) fn http_response(
 ) -> Result<(u16, String, Vec<u8>), String> {
     let response = message.data.ok_or("tunnel response missing data")?;
     if let Some(error) = response.error {
+        if serde_json::from_str::<String>(error.get()).ok().as_deref()
+            == Some("HTTP request error: The URL is not allowed")
+        {
+            return Err(safe_cex_engine::error::UNSUPPORTED_VENUE_ROUTE_FAILURE.into());
+        }
         return Err(format!(
             "tunnel request failed: {}",
             tunnel_error_text(&error)
@@ -875,6 +912,40 @@ pub(crate) fn report_response(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_exact_allowlist_refusal_is_terminal() {
+        for (error, terminal) in [
+            (
+                serde_json::json!("HTTP request error: The URL is not allowed"),
+                true,
+            ),
+            (serde_json::json!("The URL is not allowed"), false),
+            (
+                serde_json::json!("HTTP request error: The URL is not allowed: timeout"),
+                false,
+            ),
+            (
+                serde_json::json!({"message": "HTTP request error: The URL is not allowed"}),
+                false,
+            ),
+            (
+                serde_json::json!("HTTP request error: transport timeout"),
+                false,
+            ),
+        ] {
+            let message: TunnelMessage = serde_json::from_value(serde_json::json!({
+                "type": "rpc.http", "data": { "error": error }
+            }))
+            .unwrap();
+            let failure = http_response(message, None).unwrap_err();
+            assert_eq!(
+                failure == "HTTP transport request failed (cause: unsupported-venue-route)",
+                terminal,
+                "{failure}"
+            );
+        }
+    }
+
     #[test]
     fn a_tunnel_error_keeps_its_text() {
         let text = |json: &str| {

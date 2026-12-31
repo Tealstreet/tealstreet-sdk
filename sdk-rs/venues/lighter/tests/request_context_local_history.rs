@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Native local history decisions publish only with genuine Read custody.
 use safe_cex_engine::book::Book;
 use safe_cex_engine::model::{Limits, Market, MinMax, Precision};
@@ -24,9 +25,6 @@ impl Venue for Probe {
     }
     fn guard_order_mutations(&self) -> bool {
         self.venue.guard_order_mutations()
-    }
-    fn fence_uncertain_cancel_all(&self) -> bool {
-        self.venue.fence_uncertain_cancel_all()
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
         self.venue.start(cx)
@@ -142,6 +140,8 @@ fn engine(branch: Local, robinhood: bool, testnet: bool) -> Engine<Probe> {
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }]);
@@ -265,7 +265,7 @@ fn capacity(branch: Local) {
                 &ask(&mut e, NOW, 700, branch),
                 700,
                 ErrorKind::Internal,
-                "Engine request capacity reached",
+                "The account’s request queue is full. Try again shortly.",
             );
             let old = retire(&mut e, NOW + 1.);
             assert_eq!(one(&old, 1).unwrap_err().message, "retired fixture peer");
@@ -281,7 +281,7 @@ fn clock(branch: Local) {
             &ask(&mut e, invalid, 701, branch),
             701,
             ErrorKind::InvalidInput,
-            "Invalid request context",
+            "This request couldn’t be prepared",
         );
         native(&ask(&mut e, NOW, 701, branch), 701, branch);
         assert!(e.take_frame(NOW).is_none());

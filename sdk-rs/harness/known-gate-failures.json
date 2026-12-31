@@ -140,12 +140,27 @@
       "ciHead": "0dd6d7cbbe1",
       "url": "https://github.com/Tealstreet/tealstreet-sdk/actions/runs/41423920329",
       "note": "#2831 makes a Rust symbol cancel also sweep the venue (Kraken cancelallorders, Bitunix cancel_all_orders); TS does not. Both private tapes now answer that sweep with an impl:rust record, so each transport audits only its own writes. Kraken rehashed 2bf4d2df.. -> 8142c148..; Bitunix e8d90eda.. -> fc56199e... The declared paths are unchanged: every failure line is identical locally on the new hashes."
+    },
+    "apexomniZeroBoundSignature20261121": {
+      "note": "AGT-75 removes ApeX's signed-read legacy resend. Live read-only checks showed ApeX accepts the primary signature over a zero time bound and refuses the legacy one, so the private tape now accepts the zero-bound fills read first instead of refusing it and accepting a resend. ApeX rehashed d851f4fb.. -> 8899fbc5..; the declared paths are unchanged."
+    },
+    "okxBrokerCode20261130": {
+      "note": "SDK #3892 moves OKX attribution to broker code 4415b2ef965e42BC, and the OKX private-tape generator now mints that prefix. The four tapes differ from their predecessors only in that string (byte-identical after substituting it). Rehashed okx ee671476.. -> 28514e23.., okxeu c1012ef3.. -> ecf0b37b.., okxdemo 24f0e9b6.. -> cc6fd9a3.., okxeudemo 551bd79f.. -> c51a1bd4..; the declared paths are unchanged."
+    },
+    "okxOrderTopicAcks20261222": {
+      "note": "TEAL-935 (SDK #4482) holds OKX order freshness until each socket's order topics are acknowledged, so the OKX private-tape generator now records those subscribe acknowledgements at the login's time. Each tape differs from its predecessor only by those 3 (6 on EEA) records; every other record, timestamps included, is identical. The added frames move the quarter-point checkpoints, so declared paths were re-keyed by tape record: against base 2a8eb03b38's Rust on the old tapes and this PR's Rust on the new ones, the TS and Rust states are identical at every record both replays sample (22 okx/okxdemo, 30 okxeu/okxeudemo) and the final accounts are identical. Lines at newly sampled records joined the diagnostic that already declares the same path and values; the EEA checkpoint 19 BTC margin lines (an inverse order frame before its cancel) joined TEAL-271, which declares those values on okx. Rehashed okx 4e9c2e6d.. -> e32f2289.., okxeu a84ce9cb.. -> 861830c8.., okxdemo e49ccb56.. -> c3a594d8.., okxeudemo 638679cd.. -> 2165edb7.., okx-legs 4b17e61c.. -> 0838e1f9.. (legs keys unchanged)."
+    },
+    "blofinClientIdEcho20261222": {
+      "note": "TEAL-969 (SDK #4481) requires the exact clientOrderId echo on BloFin placement acknowledgements, and the BloFin private-tape generator now echoes it, as live BloFin did on 2026-12-22. The tape differs from its predecessor only in those echoes. Rehashed blofin 9276017a.. -> 32f9c493..; the declared paths are unchanged."
+    },
+    "blofinUsdcAccount20261229": {
+      "note": "TEAL-1380 also reads BloFin's account level and its separate USDC account, so the BloFin private-tape generator now answers both, with a normal account whose USDC account is empty. The tape differs from its predecessor only by those two HTTP records. Rehashed blofin c88c2527.. -> 2116fece..; the declared paths are unchanged."
     }
   },
   "failures": [
     {
       "venue": "apexomni",
-      "tapeSha256": "d851f4fbe8ee28b264d7e949b44de4bfc50e4dbf755cb3314eef02a177922eaf",
+      "tapeSha256": "8899fbc5cf7240971668e11e7a10333988ff627673317b4299a06fff3c3d81fe",
       "tape": "sdk-rs/harness/tapes/apexomni-private.jsonl",
       "diagnostics": [
         {
@@ -312,7 +327,7 @@
     },
     {
       "venue": "asterdex",
-      "tapeSha256": "7965147f1b644caa4d560a9804c60aeaea1156273011cb4eb496d6c21e184832",
+      "tapeSha256": "640f2c41b533279f49a3cdc91341491e30ed3105f44f80221f2a9b649c2ba644",
       "tape": "sdk-rs/harness/tapes/asterdex-v3-private.jsonl",
       "diagnostics": [
         {
@@ -321,29 +336,22 @@
             "account orders[0].timeInForce",
             "account orders[1].timeInForce",
             "account orders[2].timeInForce",
-            "account orders[3].timeInForce",
             "checkpoint 0 account.orders[0].timeInForce",
             "checkpoint 1 account.orders[0].timeInForce",
             "checkpoint 2 account.orders[0].timeInForce",
             "checkpoint 2 account.orders[1].timeInForce",
             "checkpoint 3 account.orders[0].timeInForce",
-            "checkpoint 3 account.orders[1].timeInForce",
             "checkpoint 4 account.orders[0].timeInForce",
             "checkpoint 4 account.orders[1].timeInForce",
-            "checkpoint 4 account.orders[2].timeInForce",
             "checkpoint 5 account.orders[0].timeInForce",
             "checkpoint 5 account.orders[1].timeInForce",
-            "checkpoint 5 account.orders[2].timeInForce",
             "checkpoint 6 account.orders[0].timeInForce",
             "checkpoint 6 account.orders[1].timeInForce",
-            "checkpoint 6 account.orders[2].timeInForce",
             "checkpoint 7 account.orders[0].timeInForce",
             "checkpoint 7 account.orders[1].timeInForce",
-            "checkpoint 7 account.orders[2].timeInForce",
             "checkpoint 8 account.orders[0].timeInForce",
             "checkpoint 8 account.orders[1].timeInForce",
-            "checkpoint 8 account.orders[2].timeInForce",
-            "checkpoint 8 account.orders[3].timeInForce"
+            "checkpoint 8 account.orders[2].timeInForce"
           ]
         },
         {
@@ -352,43 +360,68 @@
             "account orders[0].clientOrderId",
             "account orders[1].clientOrderId",
             "account orders[2].clientOrderId",
-            "account orders[3].clientOrderId",
             "checkpoint 0 account.orders[0].clientOrderId",
             "checkpoint 1 account.orders[0].clientOrderId",
             "checkpoint 2 account.orders[0].clientOrderId",
             "checkpoint 2 account.orders[1].clientOrderId",
             "checkpoint 3 account.orders[0].clientOrderId",
-            "checkpoint 3 account.orders[1].clientOrderId",
             "checkpoint 4 account.orders[0].clientOrderId",
             "checkpoint 4 account.orders[1].clientOrderId",
-            "checkpoint 4 account.orders[2].clientOrderId",
             "checkpoint 5 account.orders[0].clientOrderId",
             "checkpoint 5 account.orders[1].clientOrderId",
-            "checkpoint 5 account.orders[2].clientOrderId",
             "checkpoint 6 account.orders[0].clientOrderId",
             "checkpoint 6 account.orders[1].clientOrderId",
-            "checkpoint 6 account.orders[2].clientOrderId",
             "checkpoint 7 account.orders[0].clientOrderId",
             "checkpoint 7 account.orders[1].clientOrderId",
-            "checkpoint 7 account.orders[2].clientOrderId",
             "checkpoint 8 account.orders[0].clientOrderId",
             "checkpoint 8 account.orders[1].clientOrderId",
-            "checkpoint 8 account.orders[2].clientOrderId",
-            "checkpoint 8 account.orders[3].clientOrderId"
+            "checkpoint 8 account.orders[2].clientOrderId"
           ]
         },
         {
-          "divergence": "Open-order lifecycle, bracket shape, terminal retention or economic fields differ at this boundary.",
+          "divergence": "AsterDEX V3 amend (Sentry TEALSTREET-NEXT-ENF): Rust modifies order 1002 in place with PUT /fapi/v3/order and keeps its id; the legacy TS reference cancels it and places replacement 1003. The amend result, the moved and replacement rows, and the two impl-tagged amend frames differ; every other record is shared.",
           "keys": [
-            "checkpoint 3 account.orders[1].status",
-            "checkpoint 5 account.orders[2].status"
+            "account orders.length",
+            "account orders[1].price",
+            "account orders[2].amount",
+            "account orders[2].id",
+            "account orders[2].price",
+            "account orders[2].remaining",
+            "account orders[2].status",
+            "account orders[3]",
+            "checkpoint 3 account.orders.length",
+            "checkpoint 3 account.orders[1]",
+            "checkpoint 4 account.orders.length",
+            "checkpoint 4 account.orders[1].price",
+            "checkpoint 4 account.orders[1].status",
+            "checkpoint 4 account.orders[2]",
+            "checkpoint 4 recordIndex",
+            "checkpoint 5 account.orders.length",
+            "checkpoint 5 account.orders[1].price",
+            "checkpoint 5 account.orders[2]",
+            "checkpoint 5 recordIndex",
+            "checkpoint 6 account.orders.length",
+            "checkpoint 6 account.orders[1].price",
+            "checkpoint 6 account.orders[2]",
+            "checkpoint 7 account.orders.length",
+            "checkpoint 7 account.orders[1].price",
+            "checkpoint 7 account.orders[2]",
+            "checkpoint 8 account.orders.length",
+            "checkpoint 8 account.orders[1].price",
+            "checkpoint 8 account.orders[2].amount",
+            "checkpoint 8 account.orders[2].id",
+            "checkpoint 8 account.orders[2].price",
+            "checkpoint 8 account.orders[2].remaining",
+            "checkpoint 8 account.orders[2].status",
+            "checkpoint 8 account.orders[3]",
+            "command results[1].ok[0]"
           ]
         }
       ]
     },
     {
       "venue": "asterdex",
-      "tapeSha256": "9941df213c594643872536d4633d7ed57a1d0b221df103420205a38f384731f3",
+      "tapeSha256": "95e896f61f9b3241aafbad544706d97ec8e2cd34e35f3c70acb3dc0474381d8c",
       "tape": "sdk-rs/harness/tapes/asterdex-private.jsonl",
       "diagnostics": [
         {
@@ -397,7 +430,6 @@
             "account orders[0].timeInForce",
             "account orders[1].timeInForce",
             "account orders[2].timeInForce",
-            "account orders[3].timeInForce",
             "checkpoint 0 account.orders[0].timeInForce",
             "checkpoint 1 account.orders[0].timeInForce",
             "checkpoint 2 account.orders[0].timeInForce",
@@ -406,20 +438,15 @@
             "checkpoint 3 account.orders[1].timeInForce",
             "checkpoint 4 account.orders[0].timeInForce",
             "checkpoint 4 account.orders[1].timeInForce",
-            "checkpoint 4 account.orders[2].timeInForce",
             "checkpoint 5 account.orders[0].timeInForce",
             "checkpoint 5 account.orders[1].timeInForce",
-            "checkpoint 5 account.orders[2].timeInForce",
             "checkpoint 6 account.orders[0].timeInForce",
             "checkpoint 6 account.orders[1].timeInForce",
-            "checkpoint 6 account.orders[2].timeInForce",
             "checkpoint 7 account.orders[0].timeInForce",
             "checkpoint 7 account.orders[1].timeInForce",
-            "checkpoint 7 account.orders[2].timeInForce",
             "checkpoint 8 account.orders[0].timeInForce",
             "checkpoint 8 account.orders[1].timeInForce",
-            "checkpoint 8 account.orders[2].timeInForce",
-            "checkpoint 8 account.orders[3].timeInForce"
+            "checkpoint 8 account.orders[2].timeInForce"
           ]
         },
         {
@@ -428,7 +455,6 @@
             "account orders[0].clientOrderId",
             "account orders[1].clientOrderId",
             "account orders[2].clientOrderId",
-            "account orders[3].clientOrderId",
             "checkpoint 0 account.orders[0].clientOrderId",
             "checkpoint 1 account.orders[0].clientOrderId",
             "checkpoint 2 account.orders[0].clientOrderId",
@@ -437,27 +463,47 @@
             "checkpoint 3 account.orders[1].clientOrderId",
             "checkpoint 4 account.orders[0].clientOrderId",
             "checkpoint 4 account.orders[1].clientOrderId",
-            "checkpoint 4 account.orders[2].clientOrderId",
             "checkpoint 5 account.orders[0].clientOrderId",
             "checkpoint 5 account.orders[1].clientOrderId",
-            "checkpoint 5 account.orders[2].clientOrderId",
             "checkpoint 6 account.orders[0].clientOrderId",
             "checkpoint 6 account.orders[1].clientOrderId",
-            "checkpoint 6 account.orders[2].clientOrderId",
             "checkpoint 7 account.orders[0].clientOrderId",
             "checkpoint 7 account.orders[1].clientOrderId",
-            "checkpoint 7 account.orders[2].clientOrderId",
             "checkpoint 8 account.orders[0].clientOrderId",
             "checkpoint 8 account.orders[1].clientOrderId",
-            "checkpoint 8 account.orders[2].clientOrderId",
-            "checkpoint 8 account.orders[3].clientOrderId"
+            "checkpoint 8 account.orders[2].clientOrderId"
           ]
         },
         {
-          "divergence": "Open-order lifecycle, bracket shape, terminal retention or economic fields differ at this boundary.",
+          "divergence": "AsterDEX V1 amend (TEAL-245): Aster retired the V1 order routes, so Rust refuses the V1 limit amend of 1002 before any write and cancels 1002 at its original price; the legacy TS reference cancels it and places replacement 1003. The amend result, the replacement rows and the impl-tagged amend frames (waits on the Rust side) differ; every other record is shared.",
           "keys": [
-            "checkpoint 3 account.orders[1].status",
-            "checkpoint 5 account.orders[2].status"
+            "account orders.length",
+            "account orders[2].amount",
+            "account orders[2].id",
+            "account orders[2].price",
+            "account orders[2].remaining",
+            "account orders[2].status",
+            "account orders[3]",
+            "checkpoint 4 account.orders.length",
+            "checkpoint 4 account.orders[1].status",
+            "checkpoint 4 account.orders[2]",
+            "checkpoint 4 recordIndex",
+            "checkpoint 5 account.orders.length",
+            "checkpoint 5 account.orders[2]",
+            "checkpoint 5 recordIndex",
+            "checkpoint 6 account.orders.length",
+            "checkpoint 6 account.orders[2]",
+            "checkpoint 7 account.orders.length",
+            "checkpoint 7 account.orders[2]",
+            "checkpoint 8 account.orders.length",
+            "checkpoint 8 account.orders[2].amount",
+            "checkpoint 8 account.orders[2].id",
+            "checkpoint 8 account.orders[2].price",
+            "checkpoint 8 account.orders[2].remaining",
+            "checkpoint 8 account.orders[2].status",
+            "checkpoint 8 account.orders[3]",
+            "command results[1].error",
+            "command results[1].ok"
           ]
         }
       ]
@@ -1053,23 +1099,42 @@
     },
     {
       "venue": "binance",
-      "tapeSha256": "710a58aa511ed26bfe55bad1fef6b67a2544e5a119178560763261675d8862bf",
+      "tapeSha256": "1babd1a669a6a5c6215c8ce7164e52e374bfcb70c8ff1e5ee8c867189e42e4be",
       "tape": "sdk-rs/harness/fixtures/binance-scripted-lifecycle-private.jsonl",
       "diagnostics": [
         {
           "divergence": "Native/caller client ID is missing or differs between the actual TS receiver and Rust frame.",
           "keys": [
             "account orders[0].clientOrderId",
-            "account orders[1].clientOrderId",
             "checkpoint 3 account.orders[0].clientOrderId",
             "checkpoint 4 account.orders[0].clientOrderId",
-            "checkpoint 4 account.orders[1].clientOrderId",
             "checkpoint 5 account.orders[0].clientOrderId",
-            "checkpoint 5 account.orders[1].clientOrderId",
             "checkpoint 6 account.orders[0].clientOrderId",
-            "checkpoint 6 account.orders[1].clientOrderId",
-            "checkpoint 7 account.orders[0].clientOrderId",
-            "checkpoint 7 account.orders[1].clientOrderId"
+            "checkpoint 7 account.orders[0].clientOrderId"
+          ]
+        },
+        {
+          "divergence": "TEAL-30: Rust amends USD-M limit 1001 in place with one native modify; the legacy TS reference cancels it and places replacement 1002. Order rows, prices, statuses, the amend result id and the cancel command's tagged record differ by design.",
+          "keys": [
+            "account orders.length",
+            "account orders[0].price",
+            "account orders[1]",
+            "checkpoint 3 account.orders[0].price",
+            "checkpoint 3 account.orders[0].status",
+            "checkpoint 4 account.orders.length",
+            "checkpoint 4 account.orders[0].price",
+            "checkpoint 4 account.orders[1]",
+            "checkpoint 4 recordIndex",
+            "checkpoint 5 account.orders.length",
+            "checkpoint 5 account.orders[0].price",
+            "checkpoint 5 account.orders[1]",
+            "checkpoint 6 account.orders.length",
+            "checkpoint 6 account.orders[0].price",
+            "checkpoint 6 account.orders[1]",
+            "checkpoint 7 account.orders.length",
+            "checkpoint 7 account.orders[0].price",
+            "checkpoint 7 account.orders[1]",
+            "command results[1].ok[0]"
           ]
         }
       ]
@@ -1307,7 +1372,7 @@
     },
     {
       "venue": "binancepm",
-      "tapeSha256": "a083f2c3b3f81d1aa7bb868ea4423b1988d003df2685f4eb736d57b7ad3d237d",
+      "tapeSha256": "73e3b11bcd8fdc6c4354d089f80d0974a4d4e720df1daa442e75456959ab1ca9",
       "tape": "sdk-rs/harness/tapes/binancepm-private.jsonl",
       "diagnostics": [
         {
@@ -3641,7 +3706,7 @@
     },
     {
       "venue": "bitgetinverse",
-      "tapeSha256": "20bed551d2e369ef2b3e21c9b40f1e4add8c2a0a7c2bf5b36d2c3e04493fa28a",
+      "tapeSha256": "7a97dc30487def6c0f367ddf3560235a72b7b9b787f63c70f4915ded853aa24d",
       "tape": "sdk-rs/harness/tapes/bitgetinverse-private.jsonl",
       "diagnostics": [
         {
@@ -3907,7 +3972,7 @@
     },
     {
       "venue": "blofin",
-      "tapeSha256": "94dd6921a0c3e5f3ac734348ba5a423018cb36ab7f61bdfc42521fe091a3e795",
+      "tapeSha256": "2116fece7d9e5835786f8bab10ade3f940893d0a18578c26ce11d67dcbddb127",
       "tape": "sdk-rs/harness/tapes/blofin-private.jsonl",
       "diagnostics": [
         {
@@ -4020,16 +4085,9 @@
     },
     {
       "venue": "bybit",
-      "tapeSha256": "56798558c75cb19e17c87699cdac6e458702c96fe225fdf77fddf3861208990b",
+      "tapeSha256": "793bd01bc9fde94878ff461785282407d8bcfa16680554b7aa198a3cd891407c",
       "tape": "sdk-rs/harness/tapes/bybit-private.jsonl",
       "diagnostics": [
-        {
-          "divergence": "Execution count/order/size/price differs, including duplicate or average-price TS fills previously repaired only at the end.",
-          "keys": [
-            "checkpoint 1 account.fills.length",
-            "checkpoint 1 account.fills[0]"
-          ]
-        },
         {
           "divergence": "Native/caller client ID is missing or differs between the actual TS receiver and Rust frame.",
           "keys": [
@@ -4038,22 +4096,12 @@
             "account orders[6].clientOrderId",
             "checkpoint 0 account.orders[1].clientOrderId",
             "checkpoint 1 account.orders[1].clientOrderId",
-            "checkpoint 1 account.orders[2].clientOrderId",
-            "checkpoint 2 account.orders[1].clientOrderId",
             "checkpoint 2 account.orders[2].clientOrderId",
-            "checkpoint 2 account.orders[5].clientOrderId",
-            "checkpoint 3 account.orders[1].clientOrderId",
             "checkpoint 3 account.orders[2].clientOrderId",
-            "checkpoint 3 account.orders[5].clientOrderId",
             "checkpoint 4 account.orders[2].clientOrderId",
-            "checkpoint 4 account.orders[3].clientOrderId",
-            "checkpoint 4 account.orders[6].clientOrderId",
             "checkpoint 5 account.orders[2].clientOrderId",
-            "checkpoint 5 account.orders[3].clientOrderId",
-            "checkpoint 5 account.orders[6].clientOrderId",
             "checkpoint 6 account.orders[2].clientOrderId",
             "checkpoint 6 account.orders[3].clientOrderId",
-            "checkpoint 6 account.orders[6].clientOrderId",
             "checkpoint 7 account.orders[2].clientOrderId",
             "checkpoint 7 account.orders[3].clientOrderId",
             "checkpoint 7 account.orders[6].clientOrderId",
@@ -4065,11 +4113,7 @@
         {
           "divergence": "Open-order lifecycle, bracket shape, terminal retention or economic fields differ at this boundary.",
           "keys": [
-            "checkpoint 3 account.orders[5].rejectReason",
-            "checkpoint 4 account.orders[6].rejectReason",
-            "checkpoint 5 account.orders[6].rejectReason",
-            "checkpoint 6 account.orders[0].status",
-            "checkpoint 6 account.orders[6].rejectReason",
+            "checkpoint 4 account.orders[0].status",
             "checkpoint 7 account.orders[1].status",
             "checkpoint 7 account.orders[3].status",
             "checkpoint 7 account.orders[4].status",
@@ -4085,16 +4129,16 @@
             "account orders[5].parentId",
             "checkpoint 0 account.orders[2].parentId",
             "checkpoint 0 account.orders[3].parentId",
+            "checkpoint 1 account.orders[2].parentId",
             "checkpoint 1 account.orders[3].parentId",
-            "checkpoint 1 account.orders[4].parentId",
             "checkpoint 2 account.orders[3].parentId",
             "checkpoint 2 account.orders[4].parentId",
             "checkpoint 3 account.orders[3].parentId",
             "checkpoint 3 account.orders[4].parentId",
+            "checkpoint 4 account.orders[3].parentId",
             "checkpoint 4 account.orders[4].parentId",
-            "checkpoint 4 account.orders[5].parentId",
+            "checkpoint 5 account.orders[3].parentId",
             "checkpoint 5 account.orders[4].parentId",
-            "checkpoint 5 account.orders[5].parentId",
             "checkpoint 6 account.orders[4].parentId",
             "checkpoint 6 account.orders[5].parentId",
             "checkpoint 7 account.orders[4].parentId",
@@ -4132,14 +4176,14 @@
     },
     {
       "venue": "bybitdemo",
-      "tapeSha256": "54fb571d1e33aea9a1f14c235ed45c69c3b2198cb40e82cad27fdfc634bcab14",
+      "tapeSha256": "8a8f049e1a1c31dfbbd4b7b89a6a92eed31f100b479c1a695dbd390cfd8f38aa",
       "tape": "sdk-rs/harness/tapes/bybitdemo-private.jsonl",
       "diagnostics": [
         {
           "divergence": "Execution count/order/size/price differs, including duplicate or average-price TS fills previously repaired only at the end.",
           "keys": [
-            "checkpoint 2 account.fills.length",
-            "checkpoint 2 account.fills[1]"
+            "checkpoint 5 account.fills.length",
+            "checkpoint 5 account.fills[0]"
           ]
         },
         {
@@ -4167,20 +4211,20 @@
     },
     {
       "venue": "bybitinverse",
-      "tapeSha256": "f9253b219a9a58c3bb6ec891ace5540d156a31bef858789e3567dc9fc7afb719",
+      "tapeSha256": "0b122a4401c543bca09614d4379f95d1e44c907fa2b8684efff002b226eb4c55",
       "tape": "sdk-rs/harness/tapes/bybitinverse-private.jsonl",
       "diagnostics": [
         {
           "divergence": "Execution count/order/size/price differs, including duplicate or average-price TS fills previously repaired only at the end.",
           "keys": [
-            "checkpoint 2 account.fills.length",
-            "checkpoint 2 account.fills[1]"
+            "checkpoint 5 account.fills.length",
+            "checkpoint 5 account.fills[0]"
           ]
         },
         {
           "divergence": "Open-order lifecycle, bracket shape, terminal retention or economic fields differ at this boundary.",
           "keys": [
-            "checkpoint 5 account.orders[2].status"
+            "checkpoint 4 account.orders[1].status"
           ]
         },
         {
@@ -4227,20 +4271,13 @@
     },
     {
       "venue": "bybitspot",
-      "tapeSha256": "c0cf53f0f968673ce7878e2728f0623c6821257299e8849c3cbf309a58b312f8",
+      "tapeSha256": "82d065a3c23c310d0cba854f9e590a28e54a3b86a191ecbdecc6e8f7362ee223",
       "tape": "sdk-rs/harness/tapes/bybitspot-private.jsonl",
       "diagnostics": [
         {
-          "divergence": "Execution count/order/size/price differs, including duplicate or average-price TS fills previously repaired only at the end.",
-          "keys": [
-            "checkpoint 2 account.fills.length",
-            "checkpoint 2 account.fills[1]"
-          ]
-        },
-        {
           "divergence": "Open-order lifecycle, bracket shape, terminal retention or economic fields differ at this boundary.",
           "keys": [
-            "checkpoint 5 account.orders[1].status"
+            "checkpoint 2 account.orders[0].status"
           ]
         },
         {
@@ -4269,11 +4306,7 @@
             "checkpoint 5 markets[0].limits.amount.max",
             "checkpoint 5 markets[0].precision.amount",
             "checkpoint 5 markets[1].limits.amount.max",
-            "checkpoint 5 markets[1].precision.amount",
-            "checkpoint 6 markets[0].limits.amount.max",
-            "checkpoint 6 markets[0].precision.amount",
-            "checkpoint 6 markets[1].limits.amount.max",
-            "checkpoint 6 markets[1].precision.amount"
+            "checkpoint 5 markets[1].precision.amount"
           ]
         }
       ]
@@ -16738,7 +16771,7 @@
     },
     {
       "venue": "cryptocom",
-      "tapeSha256": "4f8906f32518d5ef67894073bc93b78897dda4aa6a66cb5e9738b8e41e6894fd",
+      "tapeSha256": "e6d1369234f882d1a9cd34a1660251a409e9ecae16c2d1695a6b825addb2a827",
       "tape": "sdk-rs/harness/tapes/cryptocom-private.jsonl",
       "diagnostics": [
         {
@@ -16746,17 +16779,8 @@
           "keys": [
             "account fills[0].price",
             "account fills[1].price",
-            "checkpoint 1 account.fills.length",
-            "checkpoint 1 account.fills[0]",
-            "checkpoint 2 account.fills.length",
-            "checkpoint 2 account.fills[0]",
-            "checkpoint 2 account.fills[1]",
-            "checkpoint 3 account.fills.length",
-            "checkpoint 3 account.fills[0]",
-            "checkpoint 3 account.fills[1]",
             "checkpoint 4 account.fills.length",
             "checkpoint 4 account.fills[0]",
-            "checkpoint 4 account.fills[1]",
             "checkpoint 5 account.fills.length",
             "checkpoint 5 account.fills[0]",
             "checkpoint 5 account.fills[1]",
@@ -16793,12 +16817,10 @@
             "account orders[2].clientOrderId",
             "checkpoint 0 account.orders[0].clientOrderId",
             "checkpoint 1 account.orders[0].clientOrderId",
-            "checkpoint 1 account.orders[1].clientOrderId",
             "checkpoint 2 account.orders[0].clientOrderId",
             "checkpoint 2 account.orders[1].clientOrderId",
             "checkpoint 3 account.orders[0].clientOrderId",
             "checkpoint 3 account.orders[1].clientOrderId",
-            "checkpoint 3 account.orders[2].clientOrderId",
             "checkpoint 4 account.orders[0].clientOrderId",
             "checkpoint 4 account.orders[1].clientOrderId",
             "checkpoint 4 account.orders[2].clientOrderId",
@@ -16838,28 +16860,6 @@
       "tape": "sdk-rs/harness/tapes/grvt-private.jsonl",
       "diagnostics": [
         {
-          "divergence": "Actual TS execution identity survives its event path; the Rust live-fill frame does not carry the same identity.",
-          "keys": [
-            "account fills[0].executionId",
-            "account fills[1].executionId",
-            "checkpoint 1 account.fills[0].executionId",
-            "checkpoint 2 account.fills[0].executionId",
-            "checkpoint 2 account.fills[1].executionId",
-            "checkpoint 3 account.fills[0].executionId",
-            "checkpoint 3 account.fills[1].executionId",
-            "checkpoint 4 account.fills[0].executionId",
-            "checkpoint 4 account.fills[1].executionId",
-            "checkpoint 5 account.fills[0].executionId",
-            "checkpoint 5 account.fills[1].executionId",
-            "checkpoint 6 account.fills[0].executionId",
-            "checkpoint 6 account.fills[1].executionId",
-            "checkpoint 7 account.fills[0].executionId",
-            "checkpoint 7 account.fills[1].executionId",
-            "checkpoint 8 account.fills[0].executionId",
-            "checkpoint 8 account.fills[1].executionId"
-          ]
-        },
-        {
           "divergence": "Native/caller client ID is missing or differs between the actual TS receiver and Rust frame.",
           "keys": [
             "checkpoint 2 account.orders[1].clientOrderId",
@@ -16883,7 +16883,7 @@
     },
     {
       "venue": "hyperliquid",
-      "tapeSha256": "7b13a769157f3523faf2f64109c8594ffaca9e681561e43b59ae7f426d1aeb2e",
+      "tapeSha256": "ecb4bb13147e746fefe8401f1c2d44ebcc02b21e2410d1f049041575fce78bf5",
       "tape": "sdk-rs/harness/tapes/hyperliquid-private.jsonl",
       "diagnostics": [
         {
@@ -16916,7 +16916,7 @@
     },
     {
       "venue": "hyperliquid",
-      "tapeSha256": "7b2e2323e0e367eaf716b9a80dc458cf6d3f2e00643cc021504dd3e8e7590f46",
+      "tapeSha256": "6c72bb6a05f2415ad55839b1f54caf79dfee0ff3288d9d89c9d090c2d0772d0d",
       "tape": "sdk-rs/harness/tapes/hyperliquid-spot-private.jsonl",
       "diagnostics": [
         {
@@ -16951,19 +16951,13 @@
     },
     {
       "venue": "hyrotrader",
-      "tapeSha256": "d950c8d866bffaa14a08439a36b77174a3c8421155481accfede6dd5cd0b66ac",
+      "tapeSha256": "fda841cb48d50607465f2fcc3e49276600ad9407bc71861edd6bdecb14281976",
       "tape": "sdk-rs/harness/tapes/hyrotrader-private.jsonl",
       "diagnostics": [
         {
-          "divergence": "Native time-in-force is absent or differs in the TS/Rust order views.",
-          "keys": [
-            "checkpoint 3 account.orders[0].timeInForce"
-          ]
-        },
-        {
           "divergence": "Native/caller client ID is missing or differs between the actual TS receiver and Rust frame.",
           "keys": [
-            "checkpoint 3 account.orders[0].clientOrderId"
+            "checkpoint 2 account.orders[0].clientOrderId"
           ]
         },
         {
@@ -35661,7 +35655,7 @@
     },
     {
       "venue": "kucoin",
-      "tapeSha256": "7271b023a3dfbb91dc2a5d8e0223d6fca801e664ac3654bb060d62f37919628b",
+      "tapeSha256": "45adc71fb25ae37e94f52bc25310863d7d369070a3117c519751edc3bcb85a45",
       "tape": "sdk-rs/harness/tapes/kucoin-private.jsonl",
       "diagnostics": [
         {
@@ -35817,7 +35811,7 @@
     },
     {
       "venue": "lighter",
-      "tapeSha256": "d760332065998f88a7573908f19e23f150e13ad4e15f5a1b7262e95e808edb31",
+      "tapeSha256": "6c7bd4e32583926daabf4e796ecb9ce907768ae3d0446b2a9b9acc612658dfac",
       "tape": "sdk-rs/harness/tapes/lighter-testnet-private.jsonl",
       "diagnostics": [
         {
@@ -36676,7 +36670,7 @@
     },
     {
       "venue": "lighter",
-      "tapeSha256": "571163c7038b4a0e7af8d1bf868837f32dffb894e53aa494efdf9b9124f9fd66",
+      "tapeSha256": "1f77bb07a863abb422075ddfb142e4eb6b53a0faa55c33dbf147bbf974c5741c",
       "tape": "sdk-rs/harness/tapes/lighter-private.jsonl",
       "diagnostics": [
         {
@@ -36709,7 +36703,7 @@
     },
     {
       "venue": "lighter-robinhood",
-      "tapeSha256": "9551e40e52319361392bf8634ff47b4a2dc5f1164edcfb1115dad7681d9720cc",
+      "tapeSha256": "49cf85fddb75fd2be3b90e91b5cd331cb4e6fd9ec48587482c341694979bc258",
       "tape": "sdk-rs/harness/tapes/lighter-robinhood-private.jsonl",
       "diagnostics": [
         {
@@ -36742,7 +36736,7 @@
     },
     {
       "venue": "lighter-robinhood",
-      "tapeSha256": "d53b7425944c0284d7d2bc37a9b27a95fce949ad35b0a4ae0576b60251068f8f",
+      "tapeSha256": "b91896d0ed623ffab96974c1e5814a4c9b4320d2d0c4d1d173b12f9fd88f7c1a",
       "tape": "sdk-rs/harness/tapes/lighter-testnet-private.jsonl",
       "diagnostics": [
         {
@@ -39065,7 +39059,20 @@
     },
     {
       "venue": "okx",
-      "tapeSha256": "74a118f8e887d45e9d4dc243cf48cbaf5b3a829fe553b4091073ca30bb7bed1c",
+      "tapeSha256": "0838e1f9e7502608ab30ec7dc3894ddbcf3fb1814f84feb610c1a9abaa05e1f5",
+      "tape": "sdk-rs/harness/tapes/okx-legs-private.jsonl",
+      "diagnostics": [
+        {
+          "divergence": "TEAL-231: the TS reference never joined a lone full-position TP/SL leg to the held algo or deleted one leg of it (it sends order-algo and cancel-algos), so it cannot model amend-algos leg acks or the census they ask for. Rust is replayed alone and must equal the tape expected account (private-tape-okx.mjs --legs-only).",
+          "keys": [
+            "retired TS oracle: Rust replayed alone against the tape expected state"
+          ]
+        }
+      ]
+    },
+    {
+      "venue": "okx",
+      "tapeSha256": "e32f2289562da2bd7aa0a3f8b0fcfce2f30520350f2b46d6168710012f933c3e",
       "tape": "sdk-rs/harness/tapes/okx-private.jsonl",
       "diagnostics": [
         {
@@ -39105,6 +39112,7 @@
             "checkpoint 10 account.orders[6].clientOrderId",
             "checkpoint 10 account.orders[7].clientOrderId",
             "checkpoint 10 account.orders[8].clientOrderId",
+            "checkpoint 10 account.orders[9].clientOrderId",
             "checkpoint 11 account.orders[0].clientOrderId",
             "checkpoint 11 account.orders[1].clientOrderId",
             "checkpoint 11 account.orders[2].clientOrderId",
@@ -39166,7 +39174,6 @@
             "checkpoint 16 account.orders[8].clientOrderId",
             "checkpoint 16 account.orders[9].clientOrderId",
             "checkpoint 17 account.orders[0].clientOrderId",
-            "checkpoint 17 account.orders[10].clientOrderId",
             "checkpoint 17 account.orders[1].clientOrderId",
             "checkpoint 17 account.orders[2].clientOrderId",
             "checkpoint 17 account.orders[3].clientOrderId",
@@ -39205,6 +39212,7 @@
             "checkpoint 2 account.orders[4].clientOrderId",
             "checkpoint 2 account.orders[5].clientOrderId",
             "checkpoint 2 account.orders[6].clientOrderId",
+            "checkpoint 2 account.orders[7].clientOrderId",
             "checkpoint 20 account.orders[0].clientOrderId",
             "checkpoint 20 account.orders[10].clientOrderId",
             "checkpoint 20 account.orders[1].clientOrderId",
@@ -39238,6 +39246,17 @@
             "checkpoint 22 account.orders[7].clientOrderId",
             "checkpoint 22 account.orders[8].clientOrderId",
             "checkpoint 22 account.orders[9].clientOrderId",
+            "checkpoint 23 account.orders[0].clientOrderId",
+            "checkpoint 23 account.orders[10].clientOrderId",
+            "checkpoint 23 account.orders[1].clientOrderId",
+            "checkpoint 23 account.orders[2].clientOrderId",
+            "checkpoint 23 account.orders[3].clientOrderId",
+            "checkpoint 23 account.orders[4].clientOrderId",
+            "checkpoint 23 account.orders[5].clientOrderId",
+            "checkpoint 23 account.orders[6].clientOrderId",
+            "checkpoint 23 account.orders[7].clientOrderId",
+            "checkpoint 23 account.orders[8].clientOrderId",
+            "checkpoint 23 account.orders[9].clientOrderId",
             "checkpoint 3 account.orders[0].clientOrderId",
             "checkpoint 3 account.orders[1].clientOrderId",
             "checkpoint 3 account.orders[2].clientOrderId",
@@ -39254,6 +39273,7 @@
             "checkpoint 4 account.orders[5].clientOrderId",
             "checkpoint 4 account.orders[6].clientOrderId",
             "checkpoint 4 account.orders[7].clientOrderId",
+            "checkpoint 4 account.orders[8].clientOrderId",
             "checkpoint 5 account.orders[0].clientOrderId",
             "checkpoint 5 account.orders[1].clientOrderId",
             "checkpoint 5 account.orders[2].clientOrderId",
@@ -39262,6 +39282,8 @@
             "checkpoint 5 account.orders[5].clientOrderId",
             "checkpoint 5 account.orders[6].clientOrderId",
             "checkpoint 5 account.orders[7].clientOrderId",
+            "checkpoint 5 account.orders[8].clientOrderId",
+            "checkpoint 5 account.orders[9].clientOrderId",
             "checkpoint 6 account.orders[0].clientOrderId",
             "checkpoint 6 account.orders[1].clientOrderId",
             "checkpoint 6 account.orders[2].clientOrderId",
@@ -39271,6 +39293,7 @@
             "checkpoint 6 account.orders[6].clientOrderId",
             "checkpoint 6 account.orders[7].clientOrderId",
             "checkpoint 6 account.orders[8].clientOrderId",
+            "checkpoint 6 account.orders[9].clientOrderId",
             "checkpoint 7 account.orders[0].clientOrderId",
             "checkpoint 7 account.orders[1].clientOrderId",
             "checkpoint 7 account.orders[2].clientOrderId",
@@ -39280,6 +39303,7 @@
             "checkpoint 7 account.orders[6].clientOrderId",
             "checkpoint 7 account.orders[7].clientOrderId",
             "checkpoint 7 account.orders[8].clientOrderId",
+            "checkpoint 7 account.orders[9].clientOrderId",
             "checkpoint 8 account.orders[0].clientOrderId",
             "checkpoint 8 account.orders[1].clientOrderId",
             "checkpoint 8 account.orders[2].clientOrderId",
@@ -39289,6 +39313,7 @@
             "checkpoint 8 account.orders[6].clientOrderId",
             "checkpoint 8 account.orders[7].clientOrderId",
             "checkpoint 8 account.orders[8].clientOrderId",
+            "checkpoint 8 account.orders[9].clientOrderId",
             "checkpoint 9 account.orders[0].clientOrderId",
             "checkpoint 9 account.orders[1].clientOrderId",
             "checkpoint 9 account.orders[2].clientOrderId",
@@ -39297,31 +39322,35 @@
             "checkpoint 9 account.orders[5].clientOrderId",
             "checkpoint 9 account.orders[6].clientOrderId",
             "checkpoint 9 account.orders[7].clientOrderId",
-            "checkpoint 9 account.orders[8].clientOrderId"
+            "checkpoint 9 account.orders[8].clientOrderId",
+            "checkpoint 9 account.orders[9].clientOrderId"
           ]
         },
         {
-          "divergence": "After setLeverage 10 -> 12 at t=10000, native re-derives USDT margin in use at once (200 -> 166.67); TS refreshes positions immediately but re-derives balance only on its next periodic tick, by checkpoint 12.",
+          "divergence": "After setLeverage 10 -> 12 at t=10000, native re-derives USDT margin in use at once (200 -> 166.67); TS refreshes positions immediately but re-derives balance only on its next periodic tick, by checkpoint 13.",
           "keys": [
-            "checkpoint 10 account.balance.currencies.USDT.free",
-            "checkpoint 10 account.balance.currencies.USDT.used",
-            "checkpoint 10 account.balance.free",
-            "checkpoint 10 account.balance.used",
-            "checkpoint 11 account.balance.currencies.USDT.free",
-            "checkpoint 11 account.balance.currencies.USDT.used",
-            "checkpoint 11 account.balance.free",
-            "checkpoint 11 account.balance.used",
-            "checkpoint 9 account.balance.currencies.USDT.free",
-            "checkpoint 9 account.balance.currencies.USDT.used",
-            "checkpoint 9 account.balance.free",
-            "checkpoint 9 account.balance.used"
+            "checkpoint 13 account.balance.currencies.USDT.free",
+            "checkpoint 13 account.balance.currencies.USDT.used",
+            "checkpoint 13 account.balance.free",
+            "checkpoint 13 account.balance.used",
+            "checkpoint 14 account.balance.currencies.USDT.free",
+            "checkpoint 14 account.balance.currencies.USDT.used",
+            "checkpoint 14 account.balance.free",
+            "checkpoint 14 account.balance.used",
+            "checkpoint 15 account.balance.currencies.USDT.free",
+            "checkpoint 15 account.balance.currencies.USDT.used",
+            "checkpoint 15 account.balance.free",
+            "checkpoint 15 account.balance.used",
+            "checkpoint 2 account.balance.currencies.USDT.free",
+            "checkpoint 2 account.balance.currencies.USDT.used",
+            "checkpoint 2 account.balance.free"
           ]
         }
       ]
     },
     {
       "venue": "okxdemo",
-      "tapeSha256": "9185854cc09dbad9b9142b3e5b15812b66813e4e413caa84467bf864807149af",
+      "tapeSha256": "c3a594d839d3d1c6b655cd3721e52b0715b58ff13a6a816ac5261da9a3891956",
       "tape": "sdk-rs/harness/tapes/okxdemo-private.jsonl",
       "diagnostics": [
         {
@@ -39361,6 +39390,7 @@
             "checkpoint 10 account.orders[6].clientOrderId",
             "checkpoint 10 account.orders[7].clientOrderId",
             "checkpoint 10 account.orders[8].clientOrderId",
+            "checkpoint 10 account.orders[9].clientOrderId",
             "checkpoint 11 account.orders[0].clientOrderId",
             "checkpoint 11 account.orders[1].clientOrderId",
             "checkpoint 11 account.orders[2].clientOrderId",
@@ -39422,7 +39452,6 @@
             "checkpoint 16 account.orders[8].clientOrderId",
             "checkpoint 16 account.orders[9].clientOrderId",
             "checkpoint 17 account.orders[0].clientOrderId",
-            "checkpoint 17 account.orders[10].clientOrderId",
             "checkpoint 17 account.orders[1].clientOrderId",
             "checkpoint 17 account.orders[2].clientOrderId",
             "checkpoint 17 account.orders[3].clientOrderId",
@@ -39461,6 +39490,7 @@
             "checkpoint 2 account.orders[4].clientOrderId",
             "checkpoint 2 account.orders[5].clientOrderId",
             "checkpoint 2 account.orders[6].clientOrderId",
+            "checkpoint 2 account.orders[7].clientOrderId",
             "checkpoint 20 account.orders[0].clientOrderId",
             "checkpoint 20 account.orders[10].clientOrderId",
             "checkpoint 20 account.orders[1].clientOrderId",
@@ -39494,6 +39524,17 @@
             "checkpoint 22 account.orders[7].clientOrderId",
             "checkpoint 22 account.orders[8].clientOrderId",
             "checkpoint 22 account.orders[9].clientOrderId",
+            "checkpoint 23 account.orders[0].clientOrderId",
+            "checkpoint 23 account.orders[10].clientOrderId",
+            "checkpoint 23 account.orders[1].clientOrderId",
+            "checkpoint 23 account.orders[2].clientOrderId",
+            "checkpoint 23 account.orders[3].clientOrderId",
+            "checkpoint 23 account.orders[4].clientOrderId",
+            "checkpoint 23 account.orders[5].clientOrderId",
+            "checkpoint 23 account.orders[6].clientOrderId",
+            "checkpoint 23 account.orders[7].clientOrderId",
+            "checkpoint 23 account.orders[8].clientOrderId",
+            "checkpoint 23 account.orders[9].clientOrderId",
             "checkpoint 3 account.orders[0].clientOrderId",
             "checkpoint 3 account.orders[1].clientOrderId",
             "checkpoint 3 account.orders[2].clientOrderId",
@@ -39510,6 +39551,7 @@
             "checkpoint 4 account.orders[5].clientOrderId",
             "checkpoint 4 account.orders[6].clientOrderId",
             "checkpoint 4 account.orders[7].clientOrderId",
+            "checkpoint 4 account.orders[8].clientOrderId",
             "checkpoint 5 account.orders[0].clientOrderId",
             "checkpoint 5 account.orders[1].clientOrderId",
             "checkpoint 5 account.orders[2].clientOrderId",
@@ -39518,6 +39560,8 @@
             "checkpoint 5 account.orders[5].clientOrderId",
             "checkpoint 5 account.orders[6].clientOrderId",
             "checkpoint 5 account.orders[7].clientOrderId",
+            "checkpoint 5 account.orders[8].clientOrderId",
+            "checkpoint 5 account.orders[9].clientOrderId",
             "checkpoint 6 account.orders[0].clientOrderId",
             "checkpoint 6 account.orders[1].clientOrderId",
             "checkpoint 6 account.orders[2].clientOrderId",
@@ -39527,6 +39571,7 @@
             "checkpoint 6 account.orders[6].clientOrderId",
             "checkpoint 6 account.orders[7].clientOrderId",
             "checkpoint 6 account.orders[8].clientOrderId",
+            "checkpoint 6 account.orders[9].clientOrderId",
             "checkpoint 7 account.orders[0].clientOrderId",
             "checkpoint 7 account.orders[1].clientOrderId",
             "checkpoint 7 account.orders[2].clientOrderId",
@@ -39536,6 +39581,7 @@
             "checkpoint 7 account.orders[6].clientOrderId",
             "checkpoint 7 account.orders[7].clientOrderId",
             "checkpoint 7 account.orders[8].clientOrderId",
+            "checkpoint 7 account.orders[9].clientOrderId",
             "checkpoint 8 account.orders[0].clientOrderId",
             "checkpoint 8 account.orders[1].clientOrderId",
             "checkpoint 8 account.orders[2].clientOrderId",
@@ -39545,6 +39591,7 @@
             "checkpoint 8 account.orders[6].clientOrderId",
             "checkpoint 8 account.orders[7].clientOrderId",
             "checkpoint 8 account.orders[8].clientOrderId",
+            "checkpoint 8 account.orders[9].clientOrderId",
             "checkpoint 9 account.orders[0].clientOrderId",
             "checkpoint 9 account.orders[1].clientOrderId",
             "checkpoint 9 account.orders[2].clientOrderId",
@@ -39553,31 +39600,35 @@
             "checkpoint 9 account.orders[5].clientOrderId",
             "checkpoint 9 account.orders[6].clientOrderId",
             "checkpoint 9 account.orders[7].clientOrderId",
-            "checkpoint 9 account.orders[8].clientOrderId"
+            "checkpoint 9 account.orders[8].clientOrderId",
+            "checkpoint 9 account.orders[9].clientOrderId"
           ]
         },
         {
-          "divergence": "After setLeverage 10 -> 12 at t=10000, native re-derives USDT margin in use at once (200 -> 166.67); TS refreshes positions immediately but re-derives balance only on its next periodic tick, by checkpoint 12.",
+          "divergence": "After setLeverage 10 -> 12 at t=10000, native re-derives USDT margin in use at once (200 -> 166.67); TS refreshes positions immediately but re-derives balance only on its next periodic tick, by checkpoint 13.",
           "keys": [
-            "checkpoint 10 account.balance.currencies.USDT.free",
-            "checkpoint 10 account.balance.currencies.USDT.used",
-            "checkpoint 10 account.balance.free",
-            "checkpoint 10 account.balance.used",
-            "checkpoint 11 account.balance.currencies.USDT.free",
-            "checkpoint 11 account.balance.currencies.USDT.used",
-            "checkpoint 11 account.balance.free",
-            "checkpoint 11 account.balance.used",
-            "checkpoint 9 account.balance.currencies.USDT.free",
-            "checkpoint 9 account.balance.currencies.USDT.used",
-            "checkpoint 9 account.balance.free",
-            "checkpoint 9 account.balance.used"
+            "checkpoint 13 account.balance.currencies.USDT.free",
+            "checkpoint 13 account.balance.currencies.USDT.used",
+            "checkpoint 13 account.balance.free",
+            "checkpoint 13 account.balance.used",
+            "checkpoint 14 account.balance.currencies.USDT.free",
+            "checkpoint 14 account.balance.currencies.USDT.used",
+            "checkpoint 14 account.balance.free",
+            "checkpoint 14 account.balance.used",
+            "checkpoint 15 account.balance.currencies.USDT.free",
+            "checkpoint 15 account.balance.currencies.USDT.used",
+            "checkpoint 15 account.balance.free",
+            "checkpoint 15 account.balance.used",
+            "checkpoint 2 account.balance.currencies.USDT.free",
+            "checkpoint 2 account.balance.currencies.USDT.used",
+            "checkpoint 2 account.balance.free"
           ]
         }
       ]
     },
     {
       "venue": "okxeu",
-      "tapeSha256": "16a59dcbb227ea25238e7708803b49c8b87e26ca6863d1de9a7a6dfce3851ea9",
+      "tapeSha256": "861830c811917aae1799233b9080b057444c97b84cc6c389ffc61b12f6e332c2",
       "tape": "sdk-rs/harness/tapes/okxeu-private.jsonl",
       "diagnostics": [
         {
@@ -39615,6 +39666,7 @@
             "checkpoint 1 account.orders[7].clientOrderId",
             "checkpoint 10 account.orders[0].clientOrderId",
             "checkpoint 10 account.orders[10].clientOrderId",
+            "checkpoint 10 account.orders[11].clientOrderId",
             "checkpoint 10 account.orders[1].clientOrderId",
             "checkpoint 10 account.orders[2].clientOrderId",
             "checkpoint 10 account.orders[3].clientOrderId",
@@ -39626,6 +39678,7 @@
             "checkpoint 10 account.orders[9].clientOrderId",
             "checkpoint 11 account.orders[0].clientOrderId",
             "checkpoint 11 account.orders[10].clientOrderId",
+            "checkpoint 11 account.orders[11].clientOrderId",
             "checkpoint 11 account.orders[1].clientOrderId",
             "checkpoint 11 account.orders[2].clientOrderId",
             "checkpoint 11 account.orders[3].clientOrderId",
@@ -39637,6 +39690,7 @@
             "checkpoint 11 account.orders[9].clientOrderId",
             "checkpoint 12 account.orders[0].clientOrderId",
             "checkpoint 12 account.orders[10].clientOrderId",
+            "checkpoint 12 account.orders[11].clientOrderId",
             "checkpoint 12 account.orders[1].clientOrderId",
             "checkpoint 12 account.orders[2].clientOrderId",
             "checkpoint 12 account.orders[3].clientOrderId",
@@ -39648,6 +39702,7 @@
             "checkpoint 12 account.orders[9].clientOrderId",
             "checkpoint 13 account.orders[0].clientOrderId",
             "checkpoint 13 account.orders[10].clientOrderId",
+            "checkpoint 13 account.orders[11].clientOrderId",
             "checkpoint 13 account.orders[1].clientOrderId",
             "checkpoint 13 account.orders[2].clientOrderId",
             "checkpoint 13 account.orders[3].clientOrderId",
@@ -39720,6 +39775,7 @@
             "checkpoint 19 account.orders[0].clientOrderId",
             "checkpoint 19 account.orders[10].clientOrderId",
             "checkpoint 19 account.orders[11].clientOrderId",
+            "checkpoint 19 account.orders[12].clientOrderId",
             "checkpoint 19 account.orders[1].clientOrderId",
             "checkpoint 19 account.orders[2].clientOrderId",
             "checkpoint 19 account.orders[3].clientOrderId",
@@ -39807,6 +39863,7 @@
             "checkpoint 25 account.orders[10].clientOrderId",
             "checkpoint 25 account.orders[11].clientOrderId",
             "checkpoint 25 account.orders[12].clientOrderId",
+            "checkpoint 25 account.orders[13].clientOrderId",
             "checkpoint 25 account.orders[1].clientOrderId",
             "checkpoint 25 account.orders[2].clientOrderId",
             "checkpoint 25 account.orders[3].clientOrderId",
@@ -39881,6 +39938,7 @@
             "checkpoint 3 account.orders[6].clientOrderId",
             "checkpoint 3 account.orders[7].clientOrderId",
             "checkpoint 3 account.orders[8].clientOrderId",
+            "checkpoint 3 account.orders[9].clientOrderId",
             "checkpoint 30 account.orders[0].clientOrderId",
             "checkpoint 30 account.orders[10].clientOrderId",
             "checkpoint 30 account.orders[11].clientOrderId",
@@ -39895,21 +39953,8 @@
             "checkpoint 30 account.orders[7].clientOrderId",
             "checkpoint 30 account.orders[8].clientOrderId",
             "checkpoint 30 account.orders[9].clientOrderId",
-            "checkpoint 31 account.orders[0].clientOrderId",
-            "checkpoint 31 account.orders[10].clientOrderId",
-            "checkpoint 31 account.orders[11].clientOrderId",
-            "checkpoint 31 account.orders[12].clientOrderId",
-            "checkpoint 31 account.orders[13].clientOrderId",
-            "checkpoint 31 account.orders[1].clientOrderId",
-            "checkpoint 31 account.orders[2].clientOrderId",
-            "checkpoint 31 account.orders[3].clientOrderId",
-            "checkpoint 31 account.orders[4].clientOrderId",
-            "checkpoint 31 account.orders[5].clientOrderId",
-            "checkpoint 31 account.orders[6].clientOrderId",
-            "checkpoint 31 account.orders[7].clientOrderId",
-            "checkpoint 31 account.orders[8].clientOrderId",
-            "checkpoint 31 account.orders[9].clientOrderId",
             "checkpoint 4 account.orders[0].clientOrderId",
+            "checkpoint 4 account.orders[10].clientOrderId",
             "checkpoint 4 account.orders[1].clientOrderId",
             "checkpoint 4 account.orders[2].clientOrderId",
             "checkpoint 4 account.orders[3].clientOrderId",
@@ -39918,7 +39963,10 @@
             "checkpoint 4 account.orders[6].clientOrderId",
             "checkpoint 4 account.orders[7].clientOrderId",
             "checkpoint 4 account.orders[8].clientOrderId",
+            "checkpoint 4 account.orders[9].clientOrderId",
             "checkpoint 5 account.orders[0].clientOrderId",
+            "checkpoint 5 account.orders[10].clientOrderId",
+            "checkpoint 5 account.orders[11].clientOrderId",
             "checkpoint 5 account.orders[1].clientOrderId",
             "checkpoint 5 account.orders[2].clientOrderId",
             "checkpoint 5 account.orders[3].clientOrderId",
@@ -39929,6 +39977,8 @@
             "checkpoint 5 account.orders[8].clientOrderId",
             "checkpoint 5 account.orders[9].clientOrderId",
             "checkpoint 6 account.orders[0].clientOrderId",
+            "checkpoint 6 account.orders[10].clientOrderId",
+            "checkpoint 6 account.orders[11].clientOrderId",
             "checkpoint 6 account.orders[1].clientOrderId",
             "checkpoint 6 account.orders[2].clientOrderId",
             "checkpoint 6 account.orders[3].clientOrderId",
@@ -39939,6 +39989,8 @@
             "checkpoint 6 account.orders[8].clientOrderId",
             "checkpoint 6 account.orders[9].clientOrderId",
             "checkpoint 7 account.orders[0].clientOrderId",
+            "checkpoint 7 account.orders[10].clientOrderId",
+            "checkpoint 7 account.orders[11].clientOrderId",
             "checkpoint 7 account.orders[1].clientOrderId",
             "checkpoint 7 account.orders[2].clientOrderId",
             "checkpoint 7 account.orders[3].clientOrderId",
@@ -39949,6 +40001,8 @@
             "checkpoint 7 account.orders[8].clientOrderId",
             "checkpoint 7 account.orders[9].clientOrderId",
             "checkpoint 8 account.orders[0].clientOrderId",
+            "checkpoint 8 account.orders[10].clientOrderId",
+            "checkpoint 8 account.orders[11].clientOrderId",
             "checkpoint 8 account.orders[1].clientOrderId",
             "checkpoint 8 account.orders[2].clientOrderId",
             "checkpoint 8 account.orders[3].clientOrderId",
@@ -39959,6 +40013,8 @@
             "checkpoint 8 account.orders[8].clientOrderId",
             "checkpoint 8 account.orders[9].clientOrderId",
             "checkpoint 9 account.orders[0].clientOrderId",
+            "checkpoint 9 account.orders[10].clientOrderId",
+            "checkpoint 9 account.orders[11].clientOrderId",
             "checkpoint 9 account.orders[1].clientOrderId",
             "checkpoint 9 account.orders[2].clientOrderId",
             "checkpoint 9 account.orders[3].clientOrderId",
@@ -39973,25 +40029,18 @@
         {
           "divergence": "Wallet/available funds/PnL or currency balances differ at this boundary.",
           "keys": [
-            "checkpoint 10 account.balance.currencies.USDT.free",
-            "checkpoint 10 account.balance.currencies.USDT.used",
-            "checkpoint 10 account.balance.free",
-            "checkpoint 10 account.balance.used",
-            "checkpoint 8 account.balance.currencies.USDT.free",
-            "checkpoint 8 account.balance.currencies.USDT.used",
-            "checkpoint 8 account.balance.free",
-            "checkpoint 8 account.balance.used",
-            "checkpoint 9 account.balance.currencies.USDT.free",
-            "checkpoint 9 account.balance.currencies.USDT.used",
-            "checkpoint 9 account.balance.free",
-            "checkpoint 9 account.balance.used"
+            "checkpoint 14 account.balance.currencies.USDT.free",
+            "checkpoint 14 account.balance.currencies.USDT.used",
+            "checkpoint 14 account.balance.free",
+            "checkpoint 14 account.balance.used",
+            "checkpoint 19 account.balance.free"
           ]
         }
       ]
     },
     {
       "venue": "okxeudemo",
-      "tapeSha256": "1e3d0e42eaf44165351a876997b0894d25655d2fa031aabd46c6e5a693a7eb78",
+      "tapeSha256": "2165edb741cb07499e1d0c5a4de9d36c3e3e8840bff5cee632a399be3be68d09",
       "tape": "sdk-rs/harness/tapes/okxeudemo-private.jsonl",
       "diagnostics": [
         {
@@ -40029,6 +40078,7 @@
             "checkpoint 1 account.orders[7].clientOrderId",
             "checkpoint 10 account.orders[0].clientOrderId",
             "checkpoint 10 account.orders[10].clientOrderId",
+            "checkpoint 10 account.orders[11].clientOrderId",
             "checkpoint 10 account.orders[1].clientOrderId",
             "checkpoint 10 account.orders[2].clientOrderId",
             "checkpoint 10 account.orders[3].clientOrderId",
@@ -40040,6 +40090,7 @@
             "checkpoint 10 account.orders[9].clientOrderId",
             "checkpoint 11 account.orders[0].clientOrderId",
             "checkpoint 11 account.orders[10].clientOrderId",
+            "checkpoint 11 account.orders[11].clientOrderId",
             "checkpoint 11 account.orders[1].clientOrderId",
             "checkpoint 11 account.orders[2].clientOrderId",
             "checkpoint 11 account.orders[3].clientOrderId",
@@ -40051,6 +40102,7 @@
             "checkpoint 11 account.orders[9].clientOrderId",
             "checkpoint 12 account.orders[0].clientOrderId",
             "checkpoint 12 account.orders[10].clientOrderId",
+            "checkpoint 12 account.orders[11].clientOrderId",
             "checkpoint 12 account.orders[1].clientOrderId",
             "checkpoint 12 account.orders[2].clientOrderId",
             "checkpoint 12 account.orders[3].clientOrderId",
@@ -40062,6 +40114,7 @@
             "checkpoint 12 account.orders[9].clientOrderId",
             "checkpoint 13 account.orders[0].clientOrderId",
             "checkpoint 13 account.orders[10].clientOrderId",
+            "checkpoint 13 account.orders[11].clientOrderId",
             "checkpoint 13 account.orders[1].clientOrderId",
             "checkpoint 13 account.orders[2].clientOrderId",
             "checkpoint 13 account.orders[3].clientOrderId",
@@ -40134,6 +40187,7 @@
             "checkpoint 19 account.orders[0].clientOrderId",
             "checkpoint 19 account.orders[10].clientOrderId",
             "checkpoint 19 account.orders[11].clientOrderId",
+            "checkpoint 19 account.orders[12].clientOrderId",
             "checkpoint 19 account.orders[1].clientOrderId",
             "checkpoint 19 account.orders[2].clientOrderId",
             "checkpoint 19 account.orders[3].clientOrderId",
@@ -40221,6 +40275,7 @@
             "checkpoint 25 account.orders[10].clientOrderId",
             "checkpoint 25 account.orders[11].clientOrderId",
             "checkpoint 25 account.orders[12].clientOrderId",
+            "checkpoint 25 account.orders[13].clientOrderId",
             "checkpoint 25 account.orders[1].clientOrderId",
             "checkpoint 25 account.orders[2].clientOrderId",
             "checkpoint 25 account.orders[3].clientOrderId",
@@ -40295,6 +40350,7 @@
             "checkpoint 3 account.orders[6].clientOrderId",
             "checkpoint 3 account.orders[7].clientOrderId",
             "checkpoint 3 account.orders[8].clientOrderId",
+            "checkpoint 3 account.orders[9].clientOrderId",
             "checkpoint 30 account.orders[0].clientOrderId",
             "checkpoint 30 account.orders[10].clientOrderId",
             "checkpoint 30 account.orders[11].clientOrderId",
@@ -40309,21 +40365,8 @@
             "checkpoint 30 account.orders[7].clientOrderId",
             "checkpoint 30 account.orders[8].clientOrderId",
             "checkpoint 30 account.orders[9].clientOrderId",
-            "checkpoint 31 account.orders[0].clientOrderId",
-            "checkpoint 31 account.orders[10].clientOrderId",
-            "checkpoint 31 account.orders[11].clientOrderId",
-            "checkpoint 31 account.orders[12].clientOrderId",
-            "checkpoint 31 account.orders[13].clientOrderId",
-            "checkpoint 31 account.orders[1].clientOrderId",
-            "checkpoint 31 account.orders[2].clientOrderId",
-            "checkpoint 31 account.orders[3].clientOrderId",
-            "checkpoint 31 account.orders[4].clientOrderId",
-            "checkpoint 31 account.orders[5].clientOrderId",
-            "checkpoint 31 account.orders[6].clientOrderId",
-            "checkpoint 31 account.orders[7].clientOrderId",
-            "checkpoint 31 account.orders[8].clientOrderId",
-            "checkpoint 31 account.orders[9].clientOrderId",
             "checkpoint 4 account.orders[0].clientOrderId",
+            "checkpoint 4 account.orders[10].clientOrderId",
             "checkpoint 4 account.orders[1].clientOrderId",
             "checkpoint 4 account.orders[2].clientOrderId",
             "checkpoint 4 account.orders[3].clientOrderId",
@@ -40332,7 +40375,10 @@
             "checkpoint 4 account.orders[6].clientOrderId",
             "checkpoint 4 account.orders[7].clientOrderId",
             "checkpoint 4 account.orders[8].clientOrderId",
+            "checkpoint 4 account.orders[9].clientOrderId",
             "checkpoint 5 account.orders[0].clientOrderId",
+            "checkpoint 5 account.orders[10].clientOrderId",
+            "checkpoint 5 account.orders[11].clientOrderId",
             "checkpoint 5 account.orders[1].clientOrderId",
             "checkpoint 5 account.orders[2].clientOrderId",
             "checkpoint 5 account.orders[3].clientOrderId",
@@ -40343,6 +40389,8 @@
             "checkpoint 5 account.orders[8].clientOrderId",
             "checkpoint 5 account.orders[9].clientOrderId",
             "checkpoint 6 account.orders[0].clientOrderId",
+            "checkpoint 6 account.orders[10].clientOrderId",
+            "checkpoint 6 account.orders[11].clientOrderId",
             "checkpoint 6 account.orders[1].clientOrderId",
             "checkpoint 6 account.orders[2].clientOrderId",
             "checkpoint 6 account.orders[3].clientOrderId",
@@ -40353,6 +40401,8 @@
             "checkpoint 6 account.orders[8].clientOrderId",
             "checkpoint 6 account.orders[9].clientOrderId",
             "checkpoint 7 account.orders[0].clientOrderId",
+            "checkpoint 7 account.orders[10].clientOrderId",
+            "checkpoint 7 account.orders[11].clientOrderId",
             "checkpoint 7 account.orders[1].clientOrderId",
             "checkpoint 7 account.orders[2].clientOrderId",
             "checkpoint 7 account.orders[3].clientOrderId",
@@ -40363,6 +40413,8 @@
             "checkpoint 7 account.orders[8].clientOrderId",
             "checkpoint 7 account.orders[9].clientOrderId",
             "checkpoint 8 account.orders[0].clientOrderId",
+            "checkpoint 8 account.orders[10].clientOrderId",
+            "checkpoint 8 account.orders[11].clientOrderId",
             "checkpoint 8 account.orders[1].clientOrderId",
             "checkpoint 8 account.orders[2].clientOrderId",
             "checkpoint 8 account.orders[3].clientOrderId",
@@ -40373,6 +40425,8 @@
             "checkpoint 8 account.orders[8].clientOrderId",
             "checkpoint 8 account.orders[9].clientOrderId",
             "checkpoint 9 account.orders[0].clientOrderId",
+            "checkpoint 9 account.orders[10].clientOrderId",
+            "checkpoint 9 account.orders[11].clientOrderId",
             "checkpoint 9 account.orders[1].clientOrderId",
             "checkpoint 9 account.orders[2].clientOrderId",
             "checkpoint 9 account.orders[3].clientOrderId",
@@ -40387,18 +40441,11 @@
         {
           "divergence": "Wallet/available funds/PnL or currency balances differ at this boundary.",
           "keys": [
-            "checkpoint 10 account.balance.currencies.USDT.free",
-            "checkpoint 10 account.balance.currencies.USDT.used",
-            "checkpoint 10 account.balance.free",
-            "checkpoint 10 account.balance.used",
-            "checkpoint 8 account.balance.currencies.USDT.free",
-            "checkpoint 8 account.balance.currencies.USDT.used",
-            "checkpoint 8 account.balance.free",
-            "checkpoint 8 account.balance.used",
-            "checkpoint 9 account.balance.currencies.USDT.free",
-            "checkpoint 9 account.balance.currencies.USDT.used",
-            "checkpoint 9 account.balance.free",
-            "checkpoint 9 account.balance.used"
+            "checkpoint 14 account.balance.currencies.USDT.free",
+            "checkpoint 14 account.balance.currencies.USDT.used",
+            "checkpoint 14 account.balance.free",
+            "checkpoint 14 account.balance.used",
+            "checkpoint 19 account.balance.free"
           ]
         }
       ]
@@ -42418,7 +42465,7 @@
           ]
         },
         {
-          "divergence": "TS retains canceled caller and batch orders 1001/2001/2002 at checkpoints 10\u201313 while native reconciliation omits them; commands, taped boundaries and write sequences agree.",
+          "divergence": "TS retains canceled caller and batch orders 1001/2001/2002 at checkpoints 10–13 while native reconciliation omits them; commands, taped boundaries and write sequences agree.",
           "keys": [
             "checkpoint 10 account.orders[1]",
             "checkpoint 10 account.orders[2]",
@@ -42608,31 +42655,6 @@
       "tapeSha256": "67aed581084560e2945e51a80a3911090c8dbd1dbb003728d661d1876397520d",
       "tape": "sdk-rs/harness/tapes/weex-private.jsonl",
       "diagnostics": [
-        {
-          "divergence": "Actual TS execution identity survives its event path; the Rust live-fill frame does not carry the same identity.",
-          "keys": [
-            "account fills[0].executionId",
-            "account fills[1].executionId",
-            "checkpoint 1 account.fills[0].executionId",
-            "checkpoint 1 account.fills[1].executionId",
-            "checkpoint 2 account.fills[0].executionId",
-            "checkpoint 2 account.fills[1].executionId",
-            "checkpoint 3 account.fills[0].executionId",
-            "checkpoint 3 account.fills[1].executionId",
-            "checkpoint 4 account.fills[0].executionId",
-            "checkpoint 4 account.fills[1].executionId",
-            "checkpoint 5 account.fills[0].executionId",
-            "checkpoint 5 account.fills[1].executionId",
-            "checkpoint 6 account.fills[0].executionId",
-            "checkpoint 6 account.fills[1].executionId",
-            "checkpoint 7 account.fills[0].executionId",
-            "checkpoint 7 account.fills[1].executionId",
-            "checkpoint 8 account.fills[0].executionId",
-            "checkpoint 8 account.fills[1].executionId",
-            "checkpoint 9 account.fills[0].executionId",
-            "checkpoint 9 account.fills[1].executionId"
-          ]
-        },
         {
           "divergence": "Actual TS execution metadata is present while the native live-fill frame lacks it.",
           "keys": [
@@ -47567,26 +47589,6 @@
       "tape": "sdk-rs/harness/tapes/mexc-private.jsonl",
       "diagnostics": [
         {
-          "divergence": "Actual TS execution identity survives its event path; the Rust live-fill frame does not carry the same identity.",
-          "keys": [
-            "account fills[0].executionId",
-            "checkpoint 1 account.fills[0].executionId",
-            "checkpoint 10 account.fills[0].executionId",
-            "checkpoint 11 account.fills[0].executionId",
-            "checkpoint 12 account.fills[0].executionId",
-            "checkpoint 13 account.fills[0].executionId",
-            "checkpoint 14 account.fills[0].executionId",
-            "checkpoint 2 account.fills[0].executionId",
-            "checkpoint 3 account.fills[0].executionId",
-            "checkpoint 4 account.fills[0].executionId",
-            "checkpoint 5 account.fills[0].executionId",
-            "checkpoint 6 account.fills[0].executionId",
-            "checkpoint 7 account.fills[0].executionId",
-            "checkpoint 8 account.fills[0].executionId",
-            "checkpoint 9 account.fills[0].executionId"
-          ]
-        },
-        {
           "divergence": "Protective trigger reference is absent or differs; attached TP and SL sources are compared independently.",
           "keys": [
             "checkpoint 7 account.orders[2].stopLossTrigger",
@@ -47652,7 +47654,7 @@
     },
     {
       "venue": "bitrue",
-      "tapeSha256": "c898fd3c2ca3f8ed6548ed738bf457d61b418fb191bb9852d0f635bfcba2f1c1",
+      "tapeSha256": "522376009fe108ae1c19e8da9cef9c9bb7ec34e175e762d925d4a487af352cd1",
       "tape": "sdk-rs/harness/tapes/bitrue-private.jsonl",
       "diagnostics": [
         {
@@ -47735,67 +47737,12 @@
           "keys": [
             "checkpoint 2 account.orders[1].timeInForce"
           ]
-        },
-        {
-          "divergence": "Known TS defect (KNOWN_TS_FIXES.bitrue / fixBitrue): TS cumulative-delta fills assign the z=4 gap to the last L and drop the late z=2 execution; Rust keeps the four raw one-contract l/L executions (100/130/120/170). Final state is corrected by the audited fixer; checkpoints compare raw receiver output.",
-          "keys": [
-            "checkpoint 2 account.fills.length",
-            "checkpoint 2 account.fills[1].amount",
-            "checkpoint 2 account.fills[2].amount",
-            "checkpoint 2 account.fills[2].price",
-            "checkpoint 2 account.fills[3]",
-            "checkpoint 3 account.fills.length",
-            "checkpoint 3 account.fills[1].amount",
-            "checkpoint 3 account.fills[2].amount",
-            "checkpoint 3 account.fills[2].price",
-            "checkpoint 3 account.fills[3]",
-            "checkpoint 4 account.fills.length",
-            "checkpoint 4 account.fills[1].amount",
-            "checkpoint 4 account.fills[2].amount",
-            "checkpoint 4 account.fills[2].price",
-            "checkpoint 4 account.fills[3]",
-            "checkpoint 5 account.fills.length",
-            "checkpoint 5 account.fills[1].amount",
-            "checkpoint 5 account.fills[2].amount",
-            "checkpoint 5 account.fills[2].price",
-            "checkpoint 5 account.fills[3]",
-            "checkpoint 6 account.fills.length",
-            "checkpoint 6 account.fills[1].amount",
-            "checkpoint 6 account.fills[2].amount",
-            "checkpoint 6 account.fills[2].price",
-            "checkpoint 6 account.fills[3]",
-            "checkpoint 7 account.fills.length",
-            "checkpoint 7 account.fills[1].amount",
-            "checkpoint 7 account.fills[2].amount",
-            "checkpoint 7 account.fills[2].price",
-            "checkpoint 7 account.fills[3]",
-            "checkpoint 8 account.fills.length",
-            "checkpoint 8 account.fills[1].amount",
-            "checkpoint 8 account.fills[2].amount",
-            "checkpoint 8 account.fills[2].price",
-            "checkpoint 8 account.fills[3]",
-            "checkpoint 9 account.fills.length",
-            "checkpoint 9 account.fills[1].amount",
-            "checkpoint 9 account.fills[2].amount",
-            "checkpoint 9 account.fills[2].price",
-            "checkpoint 9 account.fills[3]",
-            "checkpoint 10 account.fills.length",
-            "checkpoint 10 account.fills[1].amount",
-            "checkpoint 10 account.fills[2].amount",
-            "checkpoint 10 account.fills[2].price",
-            "checkpoint 10 account.fills[3]",
-            "checkpoint 11 account.fills.length",
-            "checkpoint 11 account.fills[1].amount",
-            "checkpoint 11 account.fills[2].amount",
-            "checkpoint 11 account.fills[2].price",
-            "checkpoint 11 account.fills[3]"
-          ]
         }
       ]
     },
     {
       "venue": "paradex",
-      "tapeSha256": "4e5ed76534e50143e3279b6e2aa17eb457019188f0b4fd7f5f308bc8e4024125",
+      "tapeSha256": "8d3828729ce7422f00367441bfdea671f9abb7e967e0090c3bfe8160ff1ee17e",
       "tape": "sdk-rs/harness/tapes/paradex-private.jsonl",
       "diagnostics": [
         {
@@ -47858,97 +47805,9 @@
     },
     {
       "venue": "woo",
-      "tapeSha256": "9d71837d4fc35be11d2b84fccb60c036880aa5d930f7d675469ca7302cbfb687",
+      "tapeSha256": "1aeab98c6555f8d9889f03edb5c8d461255ed1f64f8129bc65d3a5ee692a46a5",
       "tape": "sdk-rs/harness/tapes/woo-private.jsonl",
       "diagnostics": [
-        {
-          "divergence": "Actual TS execution identity survives its event path; the Rust live-fill frame does not carry the same identity.",
-          "keys": [
-            "account fills[0].executionId",
-            "account fills[1].executionId",
-            "account fills[2].executionId",
-            "account fills[3].executionId",
-            "checkpoint 1 account.fills[0].executionId",
-            "checkpoint 1 account.fills[1].executionId",
-            "checkpoint 1 account.fills[2].executionId",
-            "checkpoint 10 account.fills[0].executionId",
-            "checkpoint 10 account.fills[1].executionId",
-            "checkpoint 10 account.fills[2].executionId",
-            "checkpoint 11 account.fills[0].executionId",
-            "checkpoint 11 account.fills[1].executionId",
-            "checkpoint 11 account.fills[2].executionId",
-            "checkpoint 12 account.fills[0].executionId",
-            "checkpoint 12 account.fills[1].executionId",
-            "checkpoint 12 account.fills[2].executionId",
-            "checkpoint 13 account.fills[0].executionId",
-            "checkpoint 13 account.fills[1].executionId",
-            "checkpoint 13 account.fills[2].executionId",
-            "checkpoint 14 account.fills[0].executionId",
-            "checkpoint 14 account.fills[1].executionId",
-            "checkpoint 14 account.fills[2].executionId",
-            "checkpoint 14 account.fills[3].executionId",
-            "checkpoint 15 account.fills[0].executionId",
-            "checkpoint 15 account.fills[1].executionId",
-            "checkpoint 15 account.fills[2].executionId",
-            "checkpoint 15 account.fills[3].executionId",
-            "checkpoint 16 account.fills[0].executionId",
-            "checkpoint 16 account.fills[1].executionId",
-            "checkpoint 16 account.fills[2].executionId",
-            "checkpoint 16 account.fills[3].executionId",
-            "checkpoint 17 account.fills[0].executionId",
-            "checkpoint 17 account.fills[1].executionId",
-            "checkpoint 17 account.fills[2].executionId",
-            "checkpoint 17 account.fills[3].executionId",
-            "checkpoint 18 account.fills[0].executionId",
-            "checkpoint 18 account.fills[1].executionId",
-            "checkpoint 18 account.fills[2].executionId",
-            "checkpoint 18 account.fills[3].executionId",
-            "checkpoint 19 account.fills[0].executionId",
-            "checkpoint 19 account.fills[1].executionId",
-            "checkpoint 19 account.fills[2].executionId",
-            "checkpoint 19 account.fills[3].executionId",
-            "checkpoint 2 account.fills[0].executionId",
-            "checkpoint 2 account.fills[1].executionId",
-            "checkpoint 2 account.fills[2].executionId",
-            "checkpoint 20 account.fills[0].executionId",
-            "checkpoint 20 account.fills[1].executionId",
-            "checkpoint 20 account.fills[2].executionId",
-            "checkpoint 20 account.fills[3].executionId",
-            "checkpoint 21 account.fills[0].executionId",
-            "checkpoint 21 account.fills[1].executionId",
-            "checkpoint 21 account.fills[2].executionId",
-            "checkpoint 21 account.fills[3].executionId",
-            "checkpoint 22 account.fills[0].executionId",
-            "checkpoint 22 account.fills[1].executionId",
-            "checkpoint 22 account.fills[2].executionId",
-            "checkpoint 22 account.fills[3].executionId",
-            "checkpoint 23 account.fills[0].executionId",
-            "checkpoint 23 account.fills[1].executionId",
-            "checkpoint 23 account.fills[2].executionId",
-            "checkpoint 23 account.fills[3].executionId",
-            "checkpoint 3 account.fills[0].executionId",
-            "checkpoint 3 account.fills[1].executionId",
-            "checkpoint 3 account.fills[2].executionId",
-            "checkpoint 4 account.fills[0].executionId",
-            "checkpoint 4 account.fills[1].executionId",
-            "checkpoint 4 account.fills[2].executionId",
-            "checkpoint 5 account.fills[0].executionId",
-            "checkpoint 5 account.fills[1].executionId",
-            "checkpoint 5 account.fills[2].executionId",
-            "checkpoint 6 account.fills[0].executionId",
-            "checkpoint 6 account.fills[1].executionId",
-            "checkpoint 6 account.fills[2].executionId",
-            "checkpoint 7 account.fills[0].executionId",
-            "checkpoint 7 account.fills[1].executionId",
-            "checkpoint 7 account.fills[2].executionId",
-            "checkpoint 8 account.fills[0].executionId",
-            "checkpoint 8 account.fills[1].executionId",
-            "checkpoint 8 account.fills[2].executionId",
-            "checkpoint 9 account.fills[0].executionId",
-            "checkpoint 9 account.fills[1].executionId",
-            "checkpoint 9 account.fills[2].executionId"
-          ]
-        },
         {
           "divergence": "Actual TS execution metadata is present while the native live-fill frame lacks it.",
           "keys": [
@@ -48010,10 +47869,6 @@
             "checkpoint 22 account.fills[1].timestamp",
             "checkpoint 22 account.fills[2].timestamp",
             "checkpoint 22 account.fills[3].timestamp",
-            "checkpoint 23 account.fills[0].timestamp",
-            "checkpoint 23 account.fills[1].timestamp",
-            "checkpoint 23 account.fills[2].timestamp",
-            "checkpoint 23 account.fills[3].timestamp",
             "checkpoint 3 account.fills[0].timestamp",
             "checkpoint 3 account.fills[1].timestamp",
             "checkpoint 3 account.fills[2].timestamp",
@@ -48050,7 +47905,7 @@
             "checkpoint 8 account.orders[2].timeInForce",
             "checkpoint 8 account.orders[6].timeInForce",
             "checkpoint 9 account.orders[2].timeInForce",
-            "checkpoint 9 account.orders[4].timeInForce"
+            "checkpoint 9 account.orders[5].timeInForce"
           ]
         },
         {
@@ -48095,7 +47950,6 @@
             "checkpoint 11 account.orders[1].id",
             "checkpoint 11 account.orders[1].price",
             "checkpoint 11 account.orders[1].remaining",
-            "checkpoint 11 account.orders[2]",
             "checkpoint 11 account.orders[3]",
             "checkpoint 11 account.orders[4]",
             "checkpoint 11 account.orders[5]",
@@ -48157,10 +48011,6 @@
             "checkpoint 21 account.orders[0]",
             "checkpoint 21 account.orders[1]",
             "checkpoint 21 account.orders[2]",
-            "checkpoint 22 account.orders.length",
-            "checkpoint 22 account.orders[0]",
-            "checkpoint 22 account.orders[1]",
-            "checkpoint 22 account.orders[2]",
             "checkpoint 3 account.orders.length",
             "checkpoint 3 account.orders[0].amount",
             "checkpoint 3 account.orders[0].filled",
@@ -48364,23 +48214,31 @@
             "checkpoint 9 account.orders[4].amount",
             "checkpoint 9 account.orders[4].id",
             "checkpoint 9 account.orders[4].price",
-            "checkpoint 9 account.orders[4].reduceOnly",
             "checkpoint 9 account.orders[4].remaining",
-            "checkpoint 9 account.orders[4].side",
             "checkpoint 9 account.orders[4].status",
             "checkpoint 9 account.orders[4].type",
-            "checkpoint 9 account.orders[5]",
             "checkpoint 9 account.orders[6]",
             "checkpoint 9 account.orders[7]",
             "checkpoint 9 account.orders[8]",
-            "checkpoint 9 account.orders[9]"
+            "checkpoint 9 account.orders[9]",
+            "checkpoint 11 account.orders[2].id",
+            "checkpoint 20 account.orders.length",
+            "checkpoint 20 account.orders[0]",
+            "checkpoint 20 account.orders[1]",
+            "checkpoint 20 account.orders[2]",
+            "checkpoint 9 account.orders[5].amount",
+            "checkpoint 9 account.orders[5].id",
+            "checkpoint 9 account.orders[5].price",
+            "checkpoint 9 account.orders[5].reduceOnly",
+            "checkpoint 9 account.orders[5].remaining",
+            "checkpoint 9 account.orders[5].side",
+            "checkpoint 9 account.orders[5].type"
           ]
         },
         {
           "divergence": "TS retains last-reported leverage 10 while Rust has confirmed 20. At checkpoint 14 exposure is empty: the retained PositionSettings still reports 10 until the later refresh. Only leverage differs; symbol, margin type and settings cardinality must agree.",
           "keys": [
-            "checkpoint 13 account.settings[0].leverage",
-            "checkpoint 14 account.settings[0].leverage"
+            "checkpoint 13 account.settings[0].leverage"
           ]
         },
         {
@@ -48418,7 +48276,8 @@
             "checkpoint 8 account.orders[6].parentId",
             "checkpoint 9 account.orders[2].parentId",
             "checkpoint 9 account.orders[3].parentId",
-            "checkpoint 9 account.orders[4].parentId"
+            "checkpoint 9 account.orders[4].parentId",
+            "checkpoint 9 account.orders[5].parentId"
           ]
         },
         {
@@ -48440,14 +48299,20 @@
             "checkpoint 5 account.orders[4].takeProfitTrigger",
             "checkpoint 6 account.orders[2].stopLossTrigger",
             "checkpoint 6 account.orders[2].trigger",
+            "checkpoint 6 account.orders[3].stopLossTrigger",
+            "checkpoint 6 account.orders[3].trigger",
             "checkpoint 6 account.orders[5].stopLossTrigger",
             "checkpoint 6 account.orders[5].trigger",
             "checkpoint 7 account.orders[2].stopLossTrigger",
             "checkpoint 7 account.orders[2].trigger",
+            "checkpoint 7 account.orders[3].stopLossTrigger",
+            "checkpoint 7 account.orders[3].trigger",
             "checkpoint 7 account.orders[6].stopLossTrigger",
             "checkpoint 7 account.orders[6].trigger",
             "checkpoint 8 account.orders[2].stopLossTrigger",
             "checkpoint 8 account.orders[2].trigger",
+            "checkpoint 8 account.orders[3].stopLossTrigger",
+            "checkpoint 8 account.orders[3].trigger",
             "checkpoint 8 account.orders[6].stopLossTrigger",
             "checkpoint 8 account.orders[6].trigger",
             "checkpoint 9 account.orders[2].stopLossTrigger",
@@ -48456,14 +48321,16 @@
             "checkpoint 9 account.orders[3].takeProfitTrigger",
             "checkpoint 9 account.orders[3].trigger",
             "checkpoint 9 account.orders[4].takeProfitTrigger",
-            "checkpoint 9 account.orders[4].trigger"
+            "checkpoint 9 account.orders[4].stopLossTrigger",
+            "checkpoint 9 account.orders[5].stopLossTrigger",
+            "checkpoint 9 account.orders[5].trigger"
           ]
         }
       ]
     },
     {
       "venue": "bitunix",
-      "tapeSha256": "fc56199e65164e1fa3b7181be36423d333b61769786fda41c982816de7af5d7e",
+      "tapeSha256": "28c59f28285ccfb361b24190e257021c9bffeaec72bf688aa0ce02e2a166099f",
       "tape": "sdk-rs/harness/tapes/bitunix-private.jsonl",
       "diagnostics": [
         {

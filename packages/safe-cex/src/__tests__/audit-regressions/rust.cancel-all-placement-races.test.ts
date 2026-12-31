@@ -1,31 +1,63 @@
-vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
-  const { retainedRustPolicy } = await import('../reference/retainedRustPolicy');
-  return retainedRustPolicy(await importOriginal<typeof import('../../exchanges/rust/betaVenues')>());
-});
-
 import type { ExchangeName, Market, Order, PlaceOrderOpts } from '../../types';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
-import { DefaultStore } from '../../store/store.base';
+import { FrameStore } from '../../store/frameStore';
 import { OrderSide, OrderType } from '../../types';
+import { nativeOrder } from '../cutover/nativeOrder';
+import { applyReferenceFixture } from '../cutover/referenceFixture';
 import { adoptEngineCapabilities } from '../fixtures/engineCapabilities';
 
-const names = ['phemex', 'okx', 'okxeu', 'okxdemo', 'okxeudemo', 'asterdex', 'bitget', 'bitgetinverse', 'bitgetusdc', 'blofin', 'bitrue'] as const;
+vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
+  const { retainedRustPolicy } = await import('../reference/retainedRustPolicy');
+  return retainedRustPolicy(await importOriginal<typeof import('../../exchanges/rust/betaVenues')>());
+});
+
+const names = [
+  'phemex',
+  'okx',
+  'okxeu',
+  'okxdemo',
+  'okxeudemo',
+  'asterdex',
+  'bitget',
+  'bitgetinverse',
+  'bitgetusdc',
+  'blofin',
+  'bitrue',
+] as const;
 const market: Market = {
-  id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', active: true,
+  reduceOnlyMarket: false,
+  id: 'BTCUSDT',
+  symbol: 'BTCUSDT',
+  base: 'BTC',
+  quote: 'USDT',
+  active: true,
   precision: { amount: 0.001, price: 0.1 },
   limits: { amount: { min: 0.001, max: 10 }, leverage: { min: 1, max: 100 } },
 };
 const order = (extra: Partial<PlaceOrderOpts> = {}): PlaceOrderOpts => ({
-  symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Limit, amount: 1, price: 100, ...extra,
+  symbol: 'BTCUSDT',
+  side: OrderSide.Buy,
+  type: OrderType.Limit,
+  amount: 1,
+  price: 100,
+  ...extra,
 });
 const running: RustEngineExchange[] = [];
 const setup = (name: ExchangeName) => {
-  const store = new DefaultStore();
-  store.update({ markets: [market] });
-  const exchange = new RustEngineExchange(name, { key: 'fixture', secret: 'fixture', passphrase: 'fixture-presentation' }, store);
+  const store = new FrameStore();
+  applyReferenceFixture(
+    store,
+    { markets: [market] },
+    store.markets.map((row) => row.symbol),
+  );
+  const exchange = new RustEngineExchange(
+    name,
+    { key: 'fixture', secret: 'fixture', passphrase: 'fixture-presentation' },
+    store,
+  );
   const command = vi.fn<(command: Record<string, unknown>) => Promise<unknown>>().mockResolvedValue(['native-order']);
   Object.assign(exchange, { host: { command: (input: Record<string, unknown>) => command(input), dispose: vi.fn() } });
   adoptEngineCapabilities(exchange);
@@ -50,19 +82,77 @@ describe('Rust cancel-all placement scopes', () => {
   it.each(names)('%s dispatches cancel-all while placement is still in flight', async (name) => {
     const { exchange, command } = setup(name);
     let finish!: (ids: string[]) => void;
-    const pending = new Promise<string[]>((resolve) => { finish = resolve; });
-    command.mockImplementation((call) => call.op === 'placeOrders' ? pending : pending.then(() => []));
+    const pending = new Promise<string[]>((resolve) => {
+      finish = resolve;
+    });
+    command.mockImplementation((call) => (call.op === 'placeOrders' ? pending : pending.then(() => [])));
     const placed = exchange.placeOrder(order());
     const canceled = exchange.cancelAllOrders();
     expect(command.mock.calls.map(([call]) => call.op)).toEqual(['placeOrders', 'cancelSymbolOrders']);
     let completed = false;
-    void canceled.then(() => { completed = true; });
+    void canceled.then(() => {
+      completed = true;
+    });
     await Promise.resolve();
     expect(completed).toBe(false);
     finish(['native-order']);
     await expect(placed).resolves.toEqual(['native-order']);
     await canceled;
     expect(completed).toBe(true);
+  });
+
+  // TEAL-1409: an order without an answer may still arrive, so "all cancelled" would be wrong.
+  const unconfirmed = () => {
+    const message = 'An earlier order hasn’t been confirmed and may still be open. Check your open orders.';
+    return Object.assign(new Error(message), { outcome: 'unknown' });
+  };
+
+  it('asks for a coin held since an earlier page, though no order is listed on it', async () => {
+    const { exchange, command } = setup('okx');
+    Object.assign((exchange as any).host, { unansweredOrders: () => 'BTCUSDT,ETHUSDT' });
+    command.mockRejectedValue(unconfirmed());
+    await expect(exchange.cancelAllOrders()).rejects.toMatchObject({
+      outcome: 'unknown',
+      message: unconfirmed().message,
+    });
+    expect(command.mock.calls.map(([call]) => call.symbol)).toEqual(['BTCUSDT', 'ETHUSDT']);
+  });
+
+  it.each([
+    ['holds the whole account', () => ''],
+    [
+      'cannot say what it holds',
+      () => {
+        throw new Error('no answer');
+      },
+    ],
+  ])('is not confirmed when no coin is known and the engine %s', async (_, unansweredOrders) => {
+    const { exchange, command } = setup('okx');
+    Object.assign((exchange as any).host, { unansweredOrders });
+    await expect(exchange.cancelAllOrders()).rejects.toMatchObject({
+      outcome: 'unknown',
+      message: unconfirmed().message,
+    });
+    expect(exchange.emitAndLogError).toHaveBeenCalledOnce();
+    expect(command).not.toHaveBeenCalled();
+    // The orders it does know are still cancelled.
+    await exchange.cancelAllOrders(['BTCUSDT']).catch(() => undefined);
+    expect(command.mock.calls.map(([call]) => call)).toEqual([{ op: 'cancelSymbolOrders', symbol: 'BTCUSDT' }]);
+  });
+
+  it('is done when nothing is held and nothing is open', async () => {
+    const { exchange } = setup('okx');
+    Object.assign((exchange as any).host, { unansweredOrders: () => undefined });
+    await expect(exchange.cancelAllOrders()).resolves.toBeUndefined();
+  });
+
+  it('keeps the outcome unknown beside a coin whose cancel was refused, and names both', async () => {
+    const { exchange, command } = setup('okx');
+    Object.assign((exchange as any).host, { unansweredOrders: () => 'BTCUSDT,ETHUSDT' });
+    command.mockRejectedValueOnce(unconfirmed()).mockRejectedValueOnce(new Error('refused'));
+    const error = await exchange.cancelAllOrders().catch((failure: unknown) => failure);
+    expect(error).toMatchObject({ outcome: 'unknown' });
+    expect(String(error)).toMatch(/cancel-all failed: BTCUSDT: An earlier order.*; ETHUSDT: refused/);
   });
 
   it('retains rejected or uncertain placement scopes conservatively across later cancel-all calls', async () => {
@@ -92,8 +182,9 @@ describe('Rust cancel-all placement scopes', () => {
     await exchange.placeOrder(order());
     expect(store.orders).toEqual([]);
     await expect(exchange.cancelAllOrders()).rejects.toThrow('INVALID: unknown cancellation symbol');
-    expect(command.mock.calls.filter(([call]) => call.op === 'cancelSymbolOrders').map(([call]) => call.symbol))
-      .toEqual(['INVALID', 'BTCUSDT']);
+    expect(
+      command.mock.calls.filter(([call]) => call.op === 'cancelSymbolOrders').map(([call]) => call.symbol),
+    ).toEqual(['INVALID', 'BTCUSDT']);
     // Failed scopes remain retained; a later call cannot silently forget uncertainty.
     await expect(exchange.cancelAllOrders()).rejects.toThrow('INVALID: unknown cancellation symbol');
     expect(command.mock.calls.filter(([call]) => call.op === 'cancelSymbolOrders')).toHaveLength(4);
@@ -112,10 +203,24 @@ describe('Rust cancel-all placement scopes', () => {
 
   it('unions stored and attempted scopes, deduplicates them, and awaits cancellations in order', async () => {
     const { exchange, command, store } = setup('okx');
-    store.update({ orders: [{ id: 'external', symbol: 'ETHUSDT' }, { id: 'existing', symbol: 'BTCUSDT' }] as Order[] });
+    applyReferenceFixture(
+      store,
+      {
+        orders: [
+          nativeOrder({ id: 'external', symbol: 'ETHUSDT' }),
+          nativeOrder({ id: 'existing', symbol: 'BTCUSDT' }),
+        ] as Order[],
+      },
+      store.markets.map((row) => row.symbol),
+    );
     await exchange.placeOrders([order(), order({ symbol: 'SOLUSDT' })]);
     let finish!: () => void;
-    command.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    command.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
     const canceled = exchange.cancelAllOrders();
     expect(command.mock.calls.slice(1).map(([call]) => call.symbol)).toEqual(['ETHUSDT']);
     finish();
@@ -160,10 +265,15 @@ describe('Rust cancel-all placement scopes', () => {
   });
 
   it.each(['kodiakfi', 'mode', 'what', 'woofi'] as const)(
-    '%s cancels every product through its native global endpoint even with an empty store', async (name) => {
+    '%s cancels every product through its native global endpoint even with an empty store',
+    async (name) => {
       const { exchange, command, store } = setup(name);
       await exchange.cancelAllOrders();
-      store.update({ orders: [{ id: 'unrelated', symbol: 'ETHUSDT' }] as Order[] });
+      applyReferenceFixture(
+        store,
+        { orders: [nativeOrder({ id: 'unrelated', symbol: 'ETHUSDT' })] as Order[] },
+        store.markets.map((row) => row.symbol),
+      );
       await exchange.cancelAllOrders();
       expect(command.mock.calls.map(([call]) => call)).toEqual([
         { op: 'cancelSymbolOrders', symbol: '' },
@@ -175,7 +285,9 @@ describe('Rust cancel-all placement scopes', () => {
   it('skips every remaining scope if the account is disposed during cancellation', async () => {
     const { exchange, command } = setup('blofin');
     await exchange.placeOrders([order(), order({ symbol: 'ETHUSDT' })]);
-    command.mockImplementationOnce(async () => { exchange.dispose(); });
+    command.mockImplementationOnce(async () => {
+      exchange.dispose();
+    });
     await exchange.cancelAllOrders();
     expect(command.mock.calls.slice(1).map(([call]) => call.symbol)).toEqual(['BTCUSDT']);
   });

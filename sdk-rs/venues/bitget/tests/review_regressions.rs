@@ -29,7 +29,7 @@ fn hedge_close_cancel_replace_preserves_close_intent_for_both_sides_and_aliases(
                 h.engine.store_mut().set_hedged(true);
                 let mut row = json!({
                     "orderId": "review-close", "symbol": "BTCUSDT", "size": "2",
-                    "baseVolume": "0", "price": "110", "side": venue_side,
+                    "baseVolume": "1", "price": "110", "side": venue_side,
                     "tradeSide": trade_side, "posMode": "hedge_mode",
                     "orderType": "limit", "status": "live"
                 });
@@ -50,7 +50,7 @@ fn hedge_close_cancel_replace_preserves_close_intent_for_both_sides_and_aliases(
                 h.respond(
                     "/modify-order",
                     200,
-                    r#"{"code":"40017","msg":"cannot modify","data":null}"#,
+                    r#"{"code":"40922","msg":"Only work order modifications are allowed","data":null}"#,
                 );
                 h.respond("/batch-cancel-orders", 200, r#"{"code":"00000","data":{"successList":[{"orderId":"review-close"}],"failureList":[]}}"#);
                 let request = h.take("/batch-place-order");

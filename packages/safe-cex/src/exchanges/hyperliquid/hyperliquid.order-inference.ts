@@ -87,5 +87,6 @@ export const inferHyperliquidOrderTypeAndPrice = (
 export const parseHyperliquidOrderTimeInForce = (tif: unknown): OrderTimeInForce | undefined => {
   if (tif === 'Alo') return OrderTimeInForce.PostOnly;
   if (tif === 'Gtc') return OrderTimeInForce.GoodTillCancel;
+  if (tif === 'Ioc') return OrderTimeInForce.ImmediateOrCancel;
   return undefined;
 };

@@ -1,7 +1,7 @@
 use crate::support::FixtureOptions as Options;
 mod support;
 use safe_cex_engine::model::*;
-use safe_cex_engine::{Command, Method};
+use safe_cex_engine::{Command, ErrorKind, Method, Outcome};
 
 use serde_json::{Value, json};
 use support::*;
@@ -148,53 +148,37 @@ fn order(amount: f64, caller: Option<&str>) -> PlaceOrderOpts {
 }
 
 #[test]
-fn zero_lot_row_is_skipped_but_caller_id_contract_still_preflights_entire_batch() {
+fn a_zero_lot_row_refuses_its_batch_with_or_without_a_caller_id() {
     for uta_account in [false, true] {
-        let mut h = if uta_account {
-            uta()
-        } else {
-            Harness::classic()
-        };
-        h.command(Command::PlaceOrders {
-            command: 1,
-            orders: vec![order(0.0001, None), order(0.002, Some("valid"))],
-        });
-        let request = h.take(if uta_account {
-            "/place-order"
-        } else {
-            "/batch-place-order"
-        });
-        let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-        if uta_account {
-            assert_eq!(payload["qty"], "0.002");
-            assert_eq!(payload["clientOid"], "valid");
-        } else {
-            assert_eq!(payload["orderList"].as_array().unwrap().len(), 1);
-            assert_eq!(payload["orderList"][0]["clientOid"], "valid");
-        }
-        h.reply(
-            request.id,
-            200,
-            if uta_account {
-                r#"{"code":"00000","data":{"orderId":"valid-id"}}"#
+        for ids in [[None, Some("valid")], [Some("tiny"), None]] {
+            let mut h = if uta_account {
+                uta()
             } else {
-                r#"{"code":"00000","data":{"successList":[{"orderId":"valid-id"}]}}"#
-            },
-        );
-        assert_eq!(h.done.last().unwrap().1.as_ref().unwrap(), "[\"valid-id\"]");
-        h.command(Command::PlaceOrders {
-            command: 2,
-            orders: vec![order(0.002, None), order(0.0001, Some("cannot-drop"))],
-        });
-        assert!(h.done.last().unwrap().1.is_err());
-        assert!(h.requests.iter().all(|r| r.method == Method::Get));
+                Harness::classic()
+            };
+            h.command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![order(0.0001, ids[0]), order(0.002, ids[1])],
+            });
+            let error = h.done.last().unwrap().1.as_ref().unwrap_err();
+            assert!(
+                error.contains("Order size 0.0001 BTC is below Bitget's minimum"),
+                "{error}"
+            );
+            assert!(h.requests.iter().all(|r| r.method == Method::Get));
+        }
     }
     let mut h = Harness::classic();
     h.command(Command::PlaceOrders {
         command: 1,
         orders: vec![order(0.0, None), order(0.0001, None)],
     });
-    assert_eq!(h.done.last().unwrap().1.as_ref().unwrap(), "[]");
+    // Nothing to send is a refusal, not an empty success.
+    let error = h.done.last().unwrap().1.as_ref().unwrap_err();
+    assert!(
+        error.contains("Order size 0 for BTCUSDT is not a valid size."),
+        "{error}"
+    );
     assert!(h.requests.iter().all(|r| r.method == Method::Get));
 }
 
@@ -279,7 +263,7 @@ fn pending_probe_timeout_fails_queued_commands_without_writes() {
 }
 
 #[test]
-fn sized_stop_downgrade_logs_but_explicit_full_stop_does_not() {
+fn a_sized_stop_keeps_its_size_while_no_position_is_seen() {
     for uta_account in [false, true] {
         for amount in [0.0, 0.5] {
             let mut h = if uta_account {
@@ -331,17 +315,195 @@ fn sized_stop_downgrade_logs_but_explicit_full_stop_does_not() {
             }
             let request = h.take(path);
             let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+            let (mode, size) = if uta_account {
+                ("tpslMode", "qty")
+            } else {
+                ("planType", "size")
+            };
+            let expected = match (uta_account, amount > 0.0) {
+                (true, true) => "partial",
+                (true, false) => "full",
+                (false, true) => "loss_plan",
+                (false, false) => "pos_loss",
+            };
+            assert_eq!(payload[mode], expected);
             assert_eq!(
-                payload[if uta_account { "tpslMode" } else { "planType" }],
-                if uta_account { "full" } else { "pos_loss" }
+                payload.get(size).and_then(Value::as_str),
+                (amount > 0.0).then_some("0.5")
             );
-            assert_eq!(
-                h.logs
-                    .iter()
-                    .filter(|line| line.contains("became a full-position stop"))
-                    .count(),
-                usize::from(amount > 0.0)
-            );
+        }
+    }
+}
+
+/// Answers the account reads a placement makes first.
+fn answer_reads(h: &mut Harness) {
+    while let Some(at) = h.requests.iter().position(|r| {
+        r.method == Method::Get
+            && ["/account/account?", "/account/settings", "position"]
+                .iter()
+                .any(|path| r.url.contains(path))
+    }) {
+        let request = h.requests.remove(at);
+        let answer = if request.url.contains("/account/account?") {
+            r#"{"code":"00000","data":{"posMode":"one_way_mode","marginMode":"crossed","crossedMarginLeverage":"20"}}"#
+        } else if request.url.contains("/account/settings") {
+            r#"{"code":"00000","data":{"holdMode":"hedge_mode"}}"#
+        } else if request.url.contains("/current-position") {
+            r#"{"code":"00000","data":{"list":[]}}"#
+        } else {
+            r#"{"code":"00000","data":[]}"#
+        };
+        h.reply(request.id, 200, answer);
+    }
+}
+
+#[test]
+fn a_typed_stop_size_below_half_a_lot_is_refused_never_a_whole_position_stop() {
+    let stop = |kind: &str, price: f64, amount: f64| json!({"symbol":"BTCUSDT","type":kind,"side":"sell","amount":amount,"price":price});
+    for uta_account in [false, true] {
+        for contracts in [0.0, 2.0] {
+            for (kind, price) in [("stop_market", 80.0), ("take_profit_market", 120.0)] {
+                for with_entry in [false, true] {
+                    // The lot is 0.001: under half of it is refused, from half up it is one lot.
+                    for (amount, sent) in [(0.0004, None), (0.0006, Some("0.001"))] {
+                        let mut h = if uta_account {
+                            uta()
+                        } else {
+                            Harness::classic()
+                        };
+                        h.engine
+                            .store_mut()
+                            .update_positions(|p| p.contracts = contracts);
+                        let mut orders = vec![stop(kind, price, amount)];
+                        if with_entry {
+                            orders.insert(
+                                0,
+                                json!({"symbol":"BTCUSDT","type":"market","side":"buy","amount":2}),
+                            );
+                        }
+                        h.command(Command::PlaceOrders {
+                            command: 1,
+                            orders: orders
+                                .into_iter()
+                                .map(|order| serde_json::from_value(order).unwrap())
+                                .collect(),
+                        });
+                        answer_reads(&mut h);
+                        let case =
+                            format!("{uta_account} {contracts} {kind} {with_entry} {amount}");
+                        let Some(sent) = sent else {
+                            assert!(h.requests.iter().all(|r| r.method == Method::Get), "{case}");
+                            let error = h.failures.last().expect(&case);
+                            let mut expected = "Order size 0.0004 BTC is below Bitget's smallest order step of 0.001 BTC.".to_owned();
+                            if with_entry {
+                                let leg = if kind == "stop_market" {
+                                    "stop loss"
+                                } else {
+                                    "take profit"
+                                };
+                                expected += &format!(
+                                    " That is the BTCUSDT {leg}, so none of the 2 orders were sent."
+                                );
+                            }
+                            assert_eq!(error.message, expected, "{case}");
+                            assert_eq!(error.outcome, Some(Outcome::NotSent), "{case}");
+                            assert_eq!(error.kind, Some(ErrorKind::InvalidInput), "{case}");
+                            continue;
+                        };
+                        if with_entry {
+                            let entry = h.take(if uta_account {
+                                "/place-order"
+                            } else {
+                                "/batch-place-order"
+                            });
+                            h.reply(entry.id, 200, if uta_account {
+                                r#"{"code":"00000","data":{"orderId":"entry"}}"#
+                            } else {
+                                r#"{"code":"00000","data":{"successList":[{"orderId":"entry"}],"failureList":[]}}"#
+                            });
+                        }
+                        let (path, size) = if uta_account {
+                            ("/place-strategy-order", "qty")
+                        } else {
+                            ("/place-tpsl-order", "size")
+                        };
+                        let body = h.take(path).body.unwrap();
+                        let payload: Value = serde_json::from_str(&body).unwrap();
+                        assert_eq!(payload[size], sent, "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Live 2026-12-24 (UTA): a whole-position stop sent right after its entry covers all of it.
+#[test]
+fn a_stop_sent_with_its_entry_never_covers_more_than_its_own_size() {
+    for uta_account in [false, true] {
+        let mut h = if uta_account {
+            uta()
+        } else {
+            Harness::classic()
+        };
+        h.engine.store_mut().update_positions(|p| p.contracts = 0.0);
+        let orders = [
+            json!({"symbol":"BTCUSDT","type":"market","side":"buy","amount":2}),
+            json!({"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0.5,"price":80}),
+            json!({"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":0.5,"price":120}),
+        ]
+        .map(|order| serde_json::from_value(order).unwrap());
+        h.command(Command::PlaceOrders {
+            command: 1,
+            orders: orders.into(),
+        });
+        let (path, mode, size, expected) = if uta_account {
+            (
+                "/place-strategy-order",
+                "tpslMode",
+                "qty",
+                ["partial", "partial"],
+            )
+        } else {
+            (
+                "/place-tpsl-order",
+                "planType",
+                "size",
+                ["loss_plan", "profit_plan"],
+            )
+        };
+        let mut sent = Vec::new();
+        for _ in 0..12 {
+            let Some(at) = h
+                .requests
+                .iter()
+                .position(|r| r.body.is_some() || r.method == Method::Get)
+            else {
+                break;
+            };
+            let request = h.requests.remove(at);
+            let answer = if request.url.contains(path) {
+                sent.push(serde_json::from_str::<Value>(request.body.as_deref().unwrap()).unwrap());
+                r#"{"code":"00000","data":{"orderId":"stop"}}"#
+            } else if request.url.contains("batch-place-order") {
+                r#"{"code":"00000","data":{"successList":[{"orderId":"entry"}],"failureList":[]}}"#
+            } else if request.url.contains("/account/settings") {
+                r#"{"code":"00000","data":{"holdMode":"hedge_mode"}}"#
+            } else if request.url.contains("/account/account?") {
+                r#"{"code":"00000","data":{"posMode":"one_way_mode","marginMode":"crossed","crossedMarginLeverage":"20"}}"#
+            } else if request.url.contains("/current-position") {
+                r#"{"code":"00000","data":{"list":[]}}"#
+            } else if request.url.contains("position") {
+                r#"{"code":"00000","data":[]}"#
+            } else {
+                r#"{"code":"00000","data":{"orderId":"entry"}}"#
+            };
+            h.reply(request.id, 200, answer);
+        }
+        assert_eq!(sent.len(), 2, "{uta_account}: {sent:?}");
+        for (payload, expected) in sent.iter().zip(expected) {
+            assert_eq!(payload[mode], expected, "{payload}");
+            assert_eq!(payload[size], "0.5", "{payload}");
         }
     }
 }
@@ -552,4 +714,63 @@ fn uta_isolated_hedge_margin_write_sends_side_leverage_and_cross_sends_plain() {
     let request = h.take("/set-leverage");
     let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
     assert!(payload.get("leverage").is_some() && payload.get("longLeverage").is_none());
+}
+
+/// TEAL-1165: beside a sendable order, a stop size that rounds to 0 became a
+/// whole-position plan (Classic `pos_loss`, UTA the position's full quantity).
+#[test]
+fn a_tiny_stop_in_a_batch_is_refused_whole_and_never_covers_the_position() {
+    for uta_account in [false, true] {
+        let batch = |amount: f64| {
+            let mut h = if uta_account {
+                uta()
+            } else {
+                Harness::classic()
+            };
+            h.command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![
+                    serde_json::from_value(json!({
+                        "symbol": "BTCUSDT", "type": "stop_market", "side": "sell",
+                        "amount": amount, "price": 80, "reduceOnly": true
+                    }))
+                    .unwrap(),
+                    order(0.002, None),
+                ],
+            });
+            h
+        };
+        let h = batch(0.0001);
+        assert!(h.requests.iter().all(|r| r.method == Method::Get));
+        let failure = h.failures.last().expect("refused");
+        assert_eq!(
+            failure.message,
+            "Order size 0.0001 BTC is below Bitget's smallest order step of 0.001 BTC. \
+             That is the BTCUSDT stop loss, so none of the 2 orders were sent."
+        );
+        assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::NotSent));
+
+        let mut h = batch(0.0);
+        let entry = h.take(if uta_account {
+            "/place-order"
+        } else {
+            "/batch-place-order"
+        });
+        h.reply(
+            entry.id,
+            200,
+            r#"{"code":"00000","data":{"orderId":"1","successList":[{"orderId":"1"}]}}"#,
+        );
+        let stop = h.take(if uta_account {
+            "/place-strategy-order"
+        } else {
+            "/place-tpsl-order"
+        });
+        let body: Value = serde_json::from_str(stop.body.as_deref().unwrap()).unwrap();
+        if uta_account {
+            assert_eq!(body["qty"], "1", "the whole position: {body}");
+        } else {
+            assert_eq!(body["planType"], "pos_loss", "{body}");
+        }
+    }
 }

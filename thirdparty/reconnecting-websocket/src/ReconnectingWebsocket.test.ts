@@ -363,3 +363,57 @@ describe('reconnect diagnostics', () => {
     }
   });
 });
+
+/** Records what reaches the transport, so a test can see what an open flushes. */
+class RecordingWebSocket extends ControllableWebSocket {
+  sent: unknown[] = [];
+  send(data: unknown) {
+    this.sent.push(data);
+  }
+}
+
+describe('ReconnectingWebSocket send queue', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    FakeWebSocket.made = [];
+    ControllableWebSocket.live = [];
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('bounds the frames held while closed by default, and reports each one it drops', async () => {
+    const socket = new ReconnectingWebSocket('wss://example.test/account', undefined, {
+      ...options,
+      WebSocket: RecordingWebSocket,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const accepted: boolean[] = [];
+    for (let i = 0; i < 1001; i++) accepted.push(socket.send(`frame-${i}`));
+    expect(accepted.slice(0, 1000).every(Boolean)).toBe(true);
+    expect(accepted[1000]).toBe(false);
+    const transport = ControllableWebSocket.live[0] as RecordingWebSocket;
+    transport.fire('open');
+    expect(transport.sent).toHaveLength(1000);
+    expect(transport.sent[999]).toBe('frame-999');
+    socket.close();
+  });
+
+  it('holds nothing for the next connection when the cap is zero', async () => {
+    const socket = new ReconnectingWebSocket('wss://example.test/account', undefined, {
+      ...options,
+      WebSocket: RecordingWebSocket,
+      maxEnqueuedMessages: 0,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(socket.send('stale order')).toBe(false);
+    const transport = ControllableWebSocket.live[0] as RecordingWebSocket;
+    transport.fire('open');
+    expect(transport.sent).toEqual([]);
+    transport.readyState = 1;
+    expect(socket.send('fresh')).toBe(true);
+    expect(transport.sent).toEqual(['fresh']);
+    socket.close();
+  });
+});

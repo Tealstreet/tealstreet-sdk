@@ -63,6 +63,13 @@ describe('buildOemsPrompt', () => {
     expect(built.cacheKey).not.toBe(`tealstreet-oems-7-${OEMS_PLAN_SCHEMA_VERSION}${final ? '-final' : ''}`);
   });
 
+  it.each([false, true])('tells the model options are out of reach (final=%s)', (final) => {
+    const built = buildOemsPrompt({ context: context(), transcript: [], message: 'close my calls', final }, 'n');
+    expect(built.instructions).toContain('marked isOption: true is an option');
+    // Version 8 predates the option rule (TEAL-426).
+    expect(OEMS_PROMPT_VERSION).toBeGreaterThan(8);
+  });
+
   it('keys the cache on both versions, so neither can drift alone', () => {
     const { cacheKey } = buildOemsPrompt({ context: context(), transcript: [], message: 'x' }, 'n');
     expect(cacheKey).toBe(`tealstreet-oems-${OEMS_PROMPT_VERSION}-${OEMS_PLAN_SCHEMA_VERSION}`);

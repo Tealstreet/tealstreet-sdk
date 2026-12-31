@@ -234,6 +234,38 @@ fn bad_update_execution_row_is_skipped_alone_and_emits_no_fill() {
     assert_eq!(e.store().order("O-200").unwrap().filled, 0.5);
     assert_eq!(e.take_frame(NOW).map_or(0, support_fill_count), 1);
 }
+// AGT-83: a trade row's exec_id with last_qty is the fill identity; a cumulative delta keeps the order id.
+#[test]
+fn exec_id_is_the_fill_identity_and_equal_partials_stay_distinct() {
+    let (mut e, _, private) = ready(false);
+    let s = private.unwrap();
+    let snapshot = r#"{"channel":"executions","type":"snapshot","data":[{"order_id":"O-100","symbol":"BTC/USD","order_type":"limit","side":"buy","exec_type":"trade","order_qty":2,"cum_qty":0.5,"last_qty":0.5,"avg_price":99,"exec_id":"history","timestamp":"2023-11-14T22:13:20Z"}]}"#;
+    message(&mut e, s, snapshot);
+    let _ = e.take_frame(NOW).unwrap_or(&[]).to_vec();
+    for (cumulative, last, exec, second) in [
+        ("1", r#""last_qty":0.5,"#, "live-1", 21),
+        ("1.5", r#""last_qty":0.5,"#, "live-2", 22),
+        ("2", "", "cumulative", 23),
+    ] {
+        message(
+            &mut e,
+            s,
+            &format!(
+                r#"{{"channel":"executions","type":"update","data":[{{"order_id":"O-100","symbol":"BTC/USD","order_type":"limit","side":"buy","exec_type":"trade","order_qty":2,"cum_qty":{cumulative},{last}"avg_price":99,"exec_id":"{exec}","timestamp":"2023-11-14T22:13:{second}Z"}}]}}"#
+            ),
+        );
+    }
+    let identities: Vec<_> = safe_cex_engine::wire::fills(e.take_frame(NOW).unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|fill| (fill.id, fill.order_id, fill.amount))
+        .collect();
+    // The frame writes the order id where `Fill.id` is None (`fill_output::event_id`).
+    assert_eq!(
+        identities,
+        ["live-1", "live-2", "O-100"].map(|id| (Some(id.to_owned()), "O-100".to_owned(), 0.5))
+    );
+}
 #[test]
 fn snapshot_history_never_emits_and_live_execution_reconnect_duplicates_dedupe() {
     let (mut e, _, private) = ready(false);
@@ -1191,4 +1223,31 @@ fn missing_execution_timestamps_use_protocol_utc_after_a_host_correction() {
         r#"{"channel":"executions","type":"update","data":[{"order_id":"O-100","symbol":"BTC/USD","exec_type":"new","order_type":"limit","side":"buy","order_qty":2,"cum_qty":1.5,"limit_price":90,"timestamp":"2023-11-14T22:13:21Z"}]}"#,
     );
     assert_eq!(e.store().order("O-100").unwrap().price, kept_price);
+}
+
+/// TEAL-566: a sale over a size cap counts only coins read since the stream's gap.
+#[test]
+fn currency_balances_are_current_again_once_read_after_a_reconnect() {
+    let (mut e, _, private) = ready(false);
+    safe_cex_engine::test_support::balances_are_read_again_after_a_reconnect(
+        &mut e,
+        NOW,
+        private.unwrap(),
+        |r| r.url.contains("/Balance"),
+        |sent| {
+            sent.contains(r#""channel":"balances""#)
+                .then(|| r#"{"channel":"balances","type":"snapshot","data":[]}"#.into())
+        },
+        |r| {
+            let url = &r.url;
+            let body = if url.ends_with("/Balance") {
+                BALANCE
+            } else if url.ends_with("GetWebSocketsToken") {
+                r#"{"error":[],"result":{"token":"next-token","expires":900}}"#
+            } else {
+                return None;
+            };
+            Some(body.into())
+        },
+    );
 }

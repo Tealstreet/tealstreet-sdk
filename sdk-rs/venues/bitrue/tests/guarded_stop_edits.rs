@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Stop and take-profit edits Bitrue makes by cancel and replace: the cancel
 //! is checked again at its final claim, proven terminal before the
 //! replacement, and a definitely refused replacement puts the original back once.
@@ -225,8 +226,11 @@ fn a_cancel_never_proven_is_unknown_with_no_replacement() {
         }
         let error = failure(&h);
         assert!(
-            error.message.contains("could not be confirmed")
-                && error.message.contains("Check Open Orders"),
+            error.message.contains("wasn’t confirmed")
+                && error
+                    .message
+                    .replace("Check your open orders", "Check Open Orders")
+                    .contains("Check Open Orders"),
             "lost {lost}: {}",
             error.message
         );
@@ -336,8 +340,11 @@ fn a_put_back_sealed_on_a_5xx_says_its_outcome_is_unknown() {
         h.reply_status(restore, status, "");
         let error = failure(&h);
         assert!(
-            error.message.contains("put-back's outcome is unknown")
-                && error.message.contains("Check Open Orders")
+            error.message.contains("confirm")
+                && error
+                    .message
+                    .replace("Check your open orders", "Check Open Orders")
+                    .contains("Check Open Orders")
                 && !error.message.contains("re-place"),
             "{status}: {}",
             error.message
@@ -503,7 +510,7 @@ fn directly_edited_attached_legs_are_refused_before_cancel() {
 #[test]
 fn ordinary_amend_refusal_wire_and_outcome_match_master() {
     // Recorded before this fix on master 06a9b1326ac, using only synthetic keys.
-    // Ambiguous-status rows reflect #3245's unproven-write rule; all other rows retain master's result.
+    // Ambiguous-status rows reflect #3245's unproven-write rule; TEAL-240's rows are applied below.
     let mut expected: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/ordinary-amend-master.json")).unwrap();
     // Shared HTTP/WS lifecycle diagnostics now omit the transport name. Keep
@@ -511,11 +518,47 @@ fn ordinary_amend_refusal_wire_and_outcome_match_master() {
     for case in expected["cases"].as_array_mut().unwrap() {
         if let Some(message) = case["error"]["message"].as_str()
             && message
-                == "HTTP response does not prove the write outcome. The outcome is unknown. Check Open Orders"
+                == "HTTP response does not prove the write outcome. We couldn’t confirm this change. Check your open orders before trying again."
         {
             case["error"]["message"] = serde_json::json!(
-                "Response does not prove the write outcome. The outcome is unknown. Check Open Orders"
+                "The exchange reply didn’t confirm this change. Check your open orders before trying again."
             );
+        }
+        // TEAL-240: the wire is unchanged. A documented refusal of the
+        // replacement is now a proven decline; an unclear answer stays Unknown
+        // and no longer claims the replacement was declined.
+        let (status, code) = (
+            case["status"].as_u64().unwrap(),
+            case["code"].as_i64().unwrap(),
+        );
+        let error = &mut case["error"];
+        let declined = error["message"]
+            .as_str()
+            .and_then(|m| m.strip_suffix("and its replacement was declined"))
+            .map(str::to_owned);
+        match (status, code) {
+            // TEAL-808 adds closed HTTP-class diagnostics to the terminal Unknown.
+            (429, _) => error["causeCode"] = serde_json::json!("WRITE_HTTP_4XX"),
+            (503, _) => error["causeCode"] = serde_json::json!("WRITE_HTTP_5XX"),
+            (200 | 400, -1111 | -1136 | -1155) => {
+                error["kind"] = serde_json::json!("rejected");
+                error["venueCode"] = serde_json::json!(code.to_string());
+                error.as_object_mut().unwrap().remove("outcome");
+            }
+            (200, -5999 | -1003) => {
+                let unconfirmed = format!(
+                    "{}, but its replacement wasn’t confirmed. Check your open orders before trying again.",
+                    declined.unwrap().trim_end()
+                );
+                error["message"] = serde_json::json!(unconfirmed);
+                error["venueCode"] = serde_json::json!(code.to_string());
+                if code == -1003 {
+                    error["kind"] = serde_json::json!("rateLimited");
+                } else {
+                    error.as_object_mut().unwrap().remove("kind");
+                }
+            }
+            _ => {}
         }
     }
     let mut records = Vec::new();

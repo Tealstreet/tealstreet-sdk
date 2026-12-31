@@ -1,13 +1,19 @@
 import type { ExchangeAccountConfig } from '@tealstreet/cli-core';
 import type { ClientOrderLookup } from '@tealstreet/safe-cex/src/exchanges/clientOrderId';
-import type { ExchangeName, Market, Order, Ticker } from '@tealstreet/safe-cex/src/types';
+import type { ExchangeName, Order, Ticker } from '@tealstreet/safe-cex/src/types';
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { BaseExchange } from '@tealstreet/safe-cex/src/exchanges/base';
-import { DefaultStore } from '@tealstreet/safe-cex/src/store/store.base';
+import { RustEngineExchange } from '@tealstreet/safe-cex/src/exchanges/rust/rust.exchange';
+import { FrameStore } from '@tealstreet/safe-cex/src/store/frameStore';
+import { nativeFixture } from '@tealstreet/safe-cex/src/__tests__/cutover/nativeFixture';
+import { adoptEngineCapabilities } from '@tealstreet/safe-cex/src/__tests__/fixtures/engineCapabilities';
+import { LOADED_FLAG } from '@tealstreet/safe-cex-wasm/wire';
 import { OrderSide, OrderStatus, OrderType } from '@tealstreet/safe-cex/src/types';
 import { ChaserOrderInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderInstance';
 import { chaserOrderManagerInstance as chasers } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderManager';
+import { TwapInstance } from '@tealstreet/safe-cex/src/webworker/twap/TwapInstance';
+import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { ExchangeManager } from './exchange-manager';
 import { setupExchangeListeners } from './exchange-listeners';
 import { createStandalonePlatformAdapter } from './platform-adapter';
@@ -21,7 +27,21 @@ vi.mock('../../../packages/safe-cex/src/health/ExchangeHealthMonitor', () => ({
 
 const account: ExchangeAccountConfig = { name: 'Main', exchange: 'bitget', apiKey: 'fixture', apiSecret: 'fixture' };
 const options = { symbol: 'FILUSDT', size: 1, side: OrderSide.Buy, maxAttempts: 10, delay: 1000 };
-const ticker = (bid: number): Ticker => ({ symbol: 'FILUSDT', bid, ask: bid + 0.001, last: bid }) as Ticker;
+const ticker = (bid: number): Ticker => ({
+  id: 'FILUSDT',
+  symbol: 'FILUSDT',
+  bid,
+  ask: bid + 0.001,
+  last: bid,
+  mark: bid,
+  index: bid,
+  percentage: 0,
+  openInterest: 0,
+  fundingRate: 0,
+  fundingTime: 0,
+  volume: 0,
+  quoteVolume: 0,
+});
 const order = (id = 'A-order', price = 5): Order => ({
   id,
   symbol: 'FILUSDT',
@@ -45,21 +65,36 @@ const deferred = <T>() => {
   return { promise, resolve, reject };
 };
 const exchange = (name: ExchangeName) => {
-  const store = new DefaultStore();
-  store.update({
-    markets: [{ symbol: 'FILUSDT', precision: { price: 0.001, amount: 1 } } as Market],
-    tickers: [ticker(5)],
-  });
+  const store = new FrameStore();
+  store.apply(
+    nativeFixture(
+      {
+        markets: [
+          {
+            reduceOnlyMarket: false,
+            id: 'FILUSDT',
+            symbol: 'FILUSDT',
+            base: 'FIL',
+            quote: 'USDT',
+            active: true,
+            precision: { price: 0.001, amount: 1 },
+            limits: { amount: { min: 1, max: 10000 }, leverage: { min: 1, max: 100 } },
+          },
+        ],
+        tickers: [ticker(5)],
+      },
+      store.markets.map((row) => row.symbol),
+    ),
+  );
   const result = new BaseExchange(name, { key: 'fixture', secret: 'fixture' }, store);
   vi.spyOn(result, 'placeOrder').mockResolvedValueOnce(['A-order']).mockResolvedValue(['A-replacement']);
   vi.spyOn(result, 'cancelOrders').mockResolvedValue();
   return result;
 };
 
-async function session(name: ExchangeName = 'bitget') {
+async function session(name: ExchangeName = 'bitget', a = exchange(name)) {
   selectStorageOwner('deferred-A');
-  const a = exchange(name),
-    b = exchange('bitget');
+  const b = exchange('bitget');
   vi.mocked(b.placeOrder).mockReset().mockResolvedValue(['B-order']);
   const adapter = createStandalonePlatformAdapter();
   const manager = new ExchangeManager({
@@ -92,9 +127,14 @@ async function session(name: ExchangeName = 'bitget') {
   };
   const startResting = async () => {
     await start();
-    a.store.update({ orders: [order()] });
+    a.store.apply(
+      nativeFixture(
+        { orders: [order()] },
+        a.store.markets.map((row) => row.symbol),
+      ),
+    );
     await vi.advanceTimersByTimeAsync(1100);
-    a.emitter.emit('update', a.store);
+    a.emitter.emit('update', a.store.data);
     await vi.advanceTimersByTimeAsync(50);
   };
   const switchToB = async () => {
@@ -167,7 +207,12 @@ it.each(['cancel', 'fills'] as const)('fences active %s success and failure cont
       await s.startResting();
       if (phase === 'cancel') vi.mocked(s.a.cancelOrders).mockImplementationOnce(() => cancel.promise);
       else fills.mockImplementationOnce(() => read.promise);
-      s.a.store.update({ tickers: [ticker(6)] });
+      s.a.store.apply(
+        nativeFixture(
+          { tickers: [ticker(6)] },
+          s.a.store.markets.map((row) => row.symbol),
+        ),
+      );
       await vi.advanceTimersByTimeAsync(50);
       if (phase === 'cancel') expect(fills).not.toHaveBeenCalled();
       else expect(fills).toHaveBeenCalledExactlyOnceWith(['A-order']);
@@ -220,14 +265,19 @@ it.each(['retry', 'lookup-delay', 'lookup-reply', 'private-ws'] as const)('pins 
     if (retire) await s.switchToB();
     if (phase === 'lookup-reply') lookupReply.resolve({ found: true, order: order() });
     if (phase === 'private-ws' && !retire) {
-      s.a.store.update({
-        socketHealth: {
-          publicInitialized: true,
-          publicHealthy: true,
-          privateInitialized: true,
-          privateHealthy: true,
-        },
-      });
+      s.a.store.apply(
+        nativeFixture(
+          {
+            socketHealth: {
+              publicInitialized: true,
+              publicHealthy: true,
+              privateInitialized: true,
+              privateHealthy: true,
+            },
+          },
+          s.a.store.markets.map((row) => row.symbol),
+        ),
+      );
     }
     await vi.advanceTimersByTimeAsync(2100);
     if (retire) {
@@ -251,20 +301,45 @@ it.each(['ticker', 'orders'] as const)('drops a queued %s check when its owner r
     const s = await session();
     await s.startResting();
     if (phase === 'ticker') {
-      s.a.store.update({ tickers: [ticker(5)] });
+      s.a.store.apply(
+        nativeFixture(
+          { tickers: [{ ...ticker(5), volume: 1 }] },
+          s.a.store.markets.map((row) => row.symbol),
+        ),
+      );
       await vi.advanceTimersByTimeAsync(0);
-      s.a.store.update({ tickers: [ticker(6)] });
+      s.a.store.apply(
+        nativeFixture(
+          { tickers: [ticker(6)] },
+          s.a.store.markets.map((row) => row.symbol),
+        ),
+      );
     } else {
       const cancel = deferred<void>();
       vi.mocked(s.a.cancelOrders).mockImplementationOnce(() => cancel.promise);
-      s.a.store.update({ tickers: [ticker(6)] });
+      s.a.store.apply(
+        nativeFixture(
+          { tickers: [ticker(6)] },
+          s.a.store.markets.map((row) => row.symbol),
+        ),
+      );
       await vi.advanceTimersByTimeAsync(50);
       expect(s.old.pendingOrdersUpdate).toBe(true);
-      s.a.store.update({ orders: [{ ...order(), lastUpdate: 1 }], tickers: [ticker(7)] });
+      s.a.store.apply(
+        nativeFixture(
+          { orders: [{ ...order(), lastUpdate: 1 }], tickers: [ticker(7)] },
+          s.a.store.markets.map((row) => row.symbol),
+        ),
+      );
       await vi.advanceTimersByTimeAsync(0);
       cancel.resolve();
       await vi.advanceTimersByTimeAsync(0);
-      s.a.store.update({ orders: [order('A-replacement', 6)] });
+      s.a.store.apply(
+        nativeFixture(
+          { orders: [order('A-replacement', 6)] },
+          s.a.store.markets.map((row) => row.symbol),
+        ),
+      );
       await vi.advanceTimersByTimeAsync(1000);
     }
     const placed = phase === 'ticker' ? 1 : 2;
@@ -286,6 +361,117 @@ it.each(['ticker', 'orders'] as const)('drops a queued %s check when its owner r
     await s.manager.stopAll();
     await vi.runAllTimersAsync();
   }
+});
+
+it.each(['direct', 'after STOP', 'after KEEP'] as const)('surfaces a pending Phemex cancel refusal before disconnect (%s)', async (mode) => {
+  const s = await session('phemex');
+  await s.startResting();
+  const cancel = deferred<void>();
+  vi.mocked(s.a.cancelOrders).mockReturnValueOnce(cancel.promise);
+  const emit = vi.spyOn(s.a.emitter, 'emit');
+  s.a.store.apply(nativeFixture(
+    { tickers: [ticker(6)] },
+    s.a.store.markets.map((row) => row.symbol),
+  ));
+  await vi.advanceTimersByTimeAsync(50);
+  expect(s.a.cancelOrders).toHaveBeenCalledTimes(1);
+  if (mode === 'after STOP') chasers.remove(s.old.id);
+  if (mode === 'after KEEP') chasers.removeKeepOrder(s.old.id);
+  const disconnect = createStandalonePlatformAdapter().stopExchange(s.a);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(s.a.isDisposed).toBe(false);
+  cancel.reject(Object.assign(new Error('Phemex trading is busy'), {
+    kind: 'rateLimited', outcome: 'notSent', causeCode: 'PHEMEX_TRADING_CAPACITY',
+  }));
+  await disconnect;
+  expect(s.a.isDisposed).toBe(true);
+  expect(s.a.cancelOrders).toHaveBeenCalledTimes(1);
+  expect(emit).toHaveBeenCalledWith('warning', expect.stringMatching(/A-order may still be open/));
+});
+
+it('lets STOP cancel the resting Phemex order after an ordinary repricing refusal during disconnect', async () => {
+  const s = await session('phemex');
+  await s.startResting();
+  const repricing = deferred<void>();
+  const cleanup = deferred<void>();
+  vi.mocked(s.a.cancelOrders).mockReturnValueOnce(repricing.promise).mockReturnValueOnce(cleanup.promise);
+  s.a.store.apply(nativeFixture({ tickers: [ticker(6)] }, s.a.store.markets.map((row) => row.symbol)));
+  await vi.advanceTimersByTimeAsync(50);
+  expect(s.a.cancelOrders).toHaveBeenCalledTimes(1);
+  chasers.remove(s.old.id);
+  const disconnect = createStandalonePlatformAdapter().stopExchange(s.a);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(s.a.isDisposed).toBe(false);
+  repricing.reject(Object.assign(new Error('Cancel was not sent'), { outcome: 'notSent', kind: 'invalidInput' }));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(s.a.cancelOrders).toHaveBeenCalledTimes(2);
+  expect(s.a.isDisposed).toBe(false);
+  expect(s.notices).toContainEqual(expect.objectContaining({
+    type: 'warning', message: expect.stringContaining('A-order may still be open'),
+  }));
+  cleanup.resolve();
+  await disconnect;
+  expect(s.a.isDisposed).toBe(true);
+});
+
+it.each([false, true])('finishes canceling a Phemex placement acknowledged during disconnect (partial=%s)', async (partial) => {
+  const s = await session('phemex');
+  const placement = deferred<string[]>();
+  vi.mocked(s.a.placeOrder).mockReset().mockReturnValueOnce(placement.promise);
+  await s.start();
+  const disconnect = createStandalonePlatformAdapter().stopExchange(s.a);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(s.a.isDisposed).toBe(false);
+  if (partial) {
+    placement.reject(Object.assign(new Error('Part of the placement failed'), {
+      outcome: 'unknown', partialOrderIds: ['A-first', 'A-second'],
+    }));
+  } else placement.resolve(['A-first', 'A-second']);
+  await disconnect;
+  expect(vi.mocked(s.a.cancelOrders).mock.calls.map(([orders]) => orders.map(({ id }) => id)))
+    .toEqual([['A-first'], ['A-second']]);
+  if (partial) {
+    expect(s.notices).toContainEqual(expect.objectContaining({
+      type: 'warning', message: expect.stringContaining('orders may still be open'),
+    }));
+  }
+  expect(s.a.isDisposed).toBe(true);
+});
+
+it('blocks a market TWAP slice and direct placement while Phemex disable drains a cancel', async () => {
+  const a = new RustEngineExchange('phemex', { key: 'fixture', secret: 'fixture' }, exchange('phemex').store);
+  const cancel = deferred<string[]>();
+  const command = vi.fn(async (input: { op: string }) =>
+    input.op.startsWith('cancel') ? cancel.promise : ['A-order']);
+  Object.assign(a, { host: { command, flush: vi.fn(), dispose: vi.fn() }, nativeLoaded: LOADED_FLAG.MARKETS });
+  vi.spyOn(a, 'syncAccountState').mockImplementation(() => {});
+  adoptEngineCapabilities(a);
+  const s = await session('phemex', a);
+  await s.startResting();
+  const twap = new TwapInstance(a, { postMessage: vi.fn() }, {
+    accountName: 'Main', activeMarket: a.store.markets[0], size: 2, duration: 0.1,
+    ordersCount: 2, side: OrderSide.Buy, chaserDelay: 1000, reduceOnly: false,
+    randomnessPercentage: 0, useLimitOrders: false, useChaserOrders: false,
+  }, vi.fn());
+  twapManager.add(twap);
+  await twap.start();
+  const disable = s.manager.disable('Main');
+  try {
+    await vi.advanceTimersByTimeAsync(3200);
+    expect(a.isDisposed).toBe(false);
+    expect(command.mock.calls.map(([input]) => input.op)).toEqual(['placeOrders', 'placeOrders', 'cancelOrders']);
+    await expect(a.placeOrder({ symbol: 'FILUSDT', amount: 1, side: OrderSide.Buy, type: OrderType.Market }))
+      .rejects.toMatchObject({ outcome: 'notSent' });
+    await expect(a.updateOrder({ order: order(), update: { price: 4 } }))
+      .rejects.toMatchObject({ outcome: 'notSent' });
+    await expect(s.manager.enable({ ...account, exchange: 'phemex' })).rejects.toThrow('still shutting down');
+  } finally {
+    cancel.resolve([]);
+    await disable;
+    await twap.terminate();
+  }
+  expect(a.isDisposed).toBe(true);
+  expect(await s.manager.enable({ ...account, exchange: 'phemex' })).toBe(s.b);
 });
 
 it.each(['cleanup', 'late-placement'] as const)('fences the multi-ID %s cancel continuation', async (phase) => {

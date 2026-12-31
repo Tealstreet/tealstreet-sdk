@@ -30,7 +30,10 @@ const FAILURE_MUTE_MS = 30_000;
 const UNCERTAIN_HOLD_MS = 15_000;
 const UNCERTAIN_HOLD_MAX_MS = 5 * 60_000;
 const isUncertainRefusal = (error: unknown) =>
-  error instanceof Error && error.message.includes('Placement outcome is uncertain');
+  error instanceof Error &&
+  // Older server/WASM messages must keep the same hold during the wording rollout.
+  (error.message.includes('Placement outcome is uncertain') ||
+    error.message.includes('An earlier order hasn’t been confirmed'));
 
 export type CrossTradePlaceOrderFn = (
   copier: CrossTradeCopier,
@@ -294,7 +297,14 @@ export class CrossTradeManager {
         if (!copierWeightRatio) return;
 
         const sizeDiff = masterSizeInCopierBase * copierWeightRatio - copierSizeInBase;
-        const sizeDiffNative = convertFromBaseSizeToNative(sizeDiff, copierMarket, referencePrice, copierExchangeName);
+        const sizeDiffNative = convertFromBaseSizeToNative(
+          sizeDiff,
+          copierMarket,
+          referencePrice,
+          copierExchangeName,
+          // Growing the copy opens; a reduction keeps the nearest step.
+          sizeDiff > 0 ? 'down' : 'nearest',
+        );
 
         if (
           Number.isFinite(sizeDiffNative) &&
@@ -445,6 +455,7 @@ export class CrossTradeManager {
           copierMarket,
           referencePrice,
           copierExchangeName,
+          'down',
         );
         if (!Number.isFinite(copierSizeNative) || copierSizeNative <= 0) return;
 

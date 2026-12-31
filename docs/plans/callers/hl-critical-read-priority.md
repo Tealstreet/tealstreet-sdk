@@ -4,7 +4,8 @@ Order-prerequisite reads and engine-owned order-fence reconciliation have critic
 priority in native admission and the shared `/info` dispatcher. Native pending
 metadata supplies the closed Normal/Critical/Bulk class through `httpReadClass`;
 request JSON alone cannot promote a caller history lookup. The same orderStatus
-endpoint is critical for amend sizing and bulk for a caller history query.
+endpoint is critical for amend sizing and for the client-ID lookup that settles a lost
+placement, which is chosen by its closed query kind (TEAL-797).
 The host copies the class once at Prepare and keeps it through Bind. It is an
 admission hint, with no signing, delivery or reconciliation authority, and never
 becomes an HTTP header, URL parameter, body field or account identifier.
@@ -16,7 +17,9 @@ FIFO inside each class. Reconciliation shares the reserve, while queued explicit
 fence/amend reads retain first rank. Already physical work is not preempted.
 Native refill is continuous at one weight per 60 ms, rather than a minute reset.
 Candles and caller history are bulk; catalogue, fees and builder reads remain
-normal. Account State/Orders, reconnect snapshots and Role/Mode/Spot prerequisites
+normal, except the approval read an opening amend waits on, which is critical (TEAL-797). A candle read reserves 20 plus one per 60 candles its requested span can
+return (ceil(span/step)+1, at most 6,000 rows = 120), not a flat 104 (AGT-113).
+Account State/Orders, reconnect snapshots and Role/Mode/Spot prerequisites
 use the closed reconciliation class. They keep the three-slot native bound;
 explicit amend reads retain their independent slot behavior. Existing three-slot account limits, including foreground Orders,
 remain in place. Native amend role/status weights are 60/2, matching the host.
@@ -24,7 +27,10 @@ remain in place. Native amend role/status weights are 60/2, matching the host.
 Shared waiters retain 100 ms renewal and a 2 s lease. At most 128 are tracked,
 with normal admission capped at 96 and bulk at 64 so they cannot fill every
 critical queue slot. Weight-blocked preparations retain their FIFO position when
-they reach dispatch. Cancelling one waiter removes only its own lease. The
+they reach dispatch. A shared `candleSnapshot` waiter that has queued 5 s ranks
+ahead of normal reads, never ahead of reconciliation or critical, so queued
+discovery cannot starve a chart read (AGT-299); the native queue is unchanged.
+Cancelling one waiter removes only its own lease. The
 shared 429 pause (Retry-After up to five minutes), generation check, established
 IDB failure behavior and dispatch-only charging/refund rules remain mandatory.
 No `/info` read bypasses a shared pause by changing its class.
@@ -47,9 +53,9 @@ Cold-start correction after d020dff9ccf: the old shared Normal classification
 held financial scopes below the 800 ceiling. The original four-engine fixture
 reproduced at 62.8 s; changing only that ceiling to 1,000 gave 46.8 s. The fix
 preserves both ceilings, classifies financial reads correctly, and delays only
-startup ancillary issuance until pending financial/identity reads settle. A live
-placement can promote the queued startup builder read without changing its
-noncritical class or an issued deadline. Shared rank 0 is explicit critical;
+startup ancillary issuance until pending financial/identity reads settle. A settings
+check can promote the queued startup builder read without changing its noncritical
+class or an issued deadline; an opening amend's promotion makes it critical (TEAL-797). Shared rank 0 is explicit critical;
 rank 1 is financial reconciliation. No class changes HTTP material or authority.
 
 The original fixture also lacked public data and eventually exercised the real

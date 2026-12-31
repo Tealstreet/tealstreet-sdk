@@ -76,6 +76,11 @@ pub async fn sleep_ms(ms: u64) {
     current().sleep(ms as f64).await;
 }
 
+/// A sleep whose deadline is fixed now, not when it is first polled.
+pub fn sleep_from_now(ms: u64) -> LocalFuture<()> {
+    current().sleep(ms as f64)
+}
+
 /// `future`, or `Err(Elapsed)` once `ms` pass first. The future is polled first.
 pub async fn timeout<F: Future>(ms: u64, future: F) -> Result<F::Output, Elapsed> {
     let mut future = std::pin::pin!(future);

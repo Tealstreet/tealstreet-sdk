@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 use super::*;
 use safe_cex_engine::{Outcome, VenueError};
 
@@ -114,6 +115,28 @@ fn beta_mixed_cancel_removes_only_successful_legs_in_either_row_order() {
             } else {
                 ("10", "9")
             };
+            // An already-gone row is unproven when a refused sibling ends the command: never
+            // `applied`, since the order may have filled (TEAL-1262).
+            let row = failed(&actions)
+                .elements
+                .as_ref()
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row.element.index == usize::from(!success_first))
+                })
+                .map(|row| &row.result);
+            use safe_cex_engine::write_plan::ElementResult;
+            if accepted == r#""success""# {
+                assert!(
+                    matches!(row, Some(ElementResult::Applied { target_order_id: Some(id), .. }) if id == cancelled),
+                    "{row:?}"
+                );
+            } else {
+                assert!(
+                    matches!(row, Some(ElementResult::Unknown { .. })),
+                    "{row:?}"
+                );
+            }
             assert!(e.store().order(cancelled).is_none());
             assert_eq!(
                 e.store().order(refused).unwrap().status,
@@ -208,7 +231,10 @@ fn cancel_batch_with_unknown_row_retains_applied_and_unknown_journal() {
                     panic!("unconfirmed cancellation must stay Unknown: {row:?}");
                 };
                 assert_eq!(error.outcome, Some(Outcome::Unknown));
-                assert_eq!(error.message, "The outcome is unknown. Check Open Orders");
+                assert_eq!(
+                    error.message,
+                    "We couldn’t confirm this change. Check your open orders before trying again."
+                );
                 assert_eq!(
                     error.venue_message.as_deref(),
                     Some("unclassified cancel result")
@@ -232,7 +258,10 @@ fn cancel_batch_with_unknown_row_publishes_guidance_and_native_diagnostic() {
     for unknown_index in [1, 0, 2] {
         let actions = unknown_cancel_batch(unknown_index);
         let error = failed(&actions);
-        assert_eq!(error.message, "The outcome is unknown. Check Open Orders");
+        assert_eq!(
+            error.message,
+            "We couldn’t confirm this change. Check your open orders before trying again."
+        );
         assert_eq!(
             error.venue_message.as_deref(),
             Some("unclassified cancel result")
@@ -254,17 +283,14 @@ fn cancel_batch_with_unknown_row_emits_one_independent_correlated_diagnostic() {
             })
             .collect();
         assert_eq!(events.len(), 1, "independent Unknown diagnostic");
-        assert!(
-            events[0]
-                .message
-                .contains("The outcome is unknown. Check Open Orders")
-        );
+        assert!(events[0].message.contains(
+            "We couldn’t confirm this change. Check your open orders before trying again."
+        ));
         assert!(
             events[0]
                 .fields
                 .iter()
-                .any(|(key, value)| *key == "commandId"
-                    && *value == safe_cex_engine::log::Value::Num(81.0))
+                .any(|(key, value)| *key == "command" && value.as_str() == Some("command.81"))
         );
         assert!(
             events[0]
@@ -320,8 +346,13 @@ fn confirmed_cancel_does_not_emit_unknown_guidance_or_diagnostics() {
             })
             .to_string(),
         );
-        let actions = e.drain_plain().collect::<Vec<_>>();
+        let mut actions = e.drain_plain().collect::<Vec<_>>();
         assert!(e.store().order("9").is_none());
+        if status != "success" {
+            let read = cancel_after_fill::status_read(&actions).expect("its final status");
+            support::answer_final(&mut e, &read, "canceled", 1., 1.);
+            actions.extend(e.drain_plain());
+        }
         assert_eq!(
             actions
                 .iter()
@@ -364,11 +395,15 @@ fn beta_all_refused_rows_have_no_partial_ids_or_published_orders() {
 fn beta_prior_accepted_call_then_refusal_keeps_ids_and_unknown() {
     let (mut e, _) = ready("disabled");
     let order = opts(r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#);
+    // A standalone stop keeps the limit in a later write of its own: plain rows on one DEX
+    // share one action since feat/hyperliquid-batched-placements.
+    let stop =
+        opts(r#"{"symbol":"BTC-PERP","type":"stop_market","side":"sell","price":80,"amount":1}"#);
     e.handle(
         2000.,
         Event::Command(Command::PlaceOrders {
             command: 81,
-            orders: vec![order.clone(), order],
+            orders: vec![stop, order],
         }),
     );
     let request = write(&mut e);

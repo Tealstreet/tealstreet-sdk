@@ -13,6 +13,7 @@ export const mapTxFlowMarket = (row: TxFlowInstrument): Market | undefined => {
   const price = txflowNumber(row.priceTick);
   if (amount <= 0 || price <= 0 || row.maxLeverage < 1) return;
   return {
+    reduceOnlyMarket: false,
     id: String(row.index), symbol: row.name, base: row.baseCurrency, quote: row.quoteCurrency,
     active: !row.haltTrading, precision: { amount, price },
     limits: { amount: { min: amount, max: row.maxLimitOrderSize ?? Number.MAX_SAFE_INTEGER }, leverage: { min: 1, max: row.maxLeverage } },

@@ -171,7 +171,7 @@ fn every_spot_rest_request_matches_hosted_signing_and_local_custody() {
         Command::Query { command: 1, query: Query::OrderByClientId { symbol: "BTCUSDT".into(), client_order_id: "spot_1".into() } },
         Command::Query { command: 2, query: Query::Fills { symbol: Some("BTCUSDT".into()), order_id: None, from_ms: None, to_ms: None, limit: Some(10) } },
         Command::PlaceOrders { command: 3, orders: serde_json::from_value(serde_json::json!([{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.002,"price":41000,"clientOrderId":"spot_1"}])).unwrap() },
-        Command::CancelOrdersWithSymbols { command: 4, orders: serde_json::from_value(serde_json::json!([{"id":"9007199254740993","symbol":"BTCUSDT"}])).unwrap() },
+        Command::CancelOrdersWithSymbols { command: 4, orders: serde_json::from_value(serde_json::json!([{"id":"9007199254740993","symbol":"BTCUSDT"}])).unwrap(), own_orders: false },
         Command::CancelSymbolOrders { command: 5, symbol: "BTCUSDT".into() },
     ];
     for command in commands {

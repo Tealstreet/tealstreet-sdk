@@ -16,6 +16,46 @@ loops, and conditionals, see [Workflow](./workflow.md).
 
 ---
 
+## Symbols {#symbols}
+
+Wherever a command takes a symbol, write it the way you think of it. The CLI
+reads it with the same symbol resolver as the web app and picks that market on
+the account you are trading, in the account's own spelling:
+
+| You type                    | On Bybit (USDT and USDC perps) | On Hyperliquid | On Kraken Futures |
+| --------------------------- | ------------------------------ | -------------- | ----------------- |
+| `btc`                       | `BTCUSDT`                      | `BTC-PERP`     | `PF_XBTUSD`       |
+| `BTCUSDT`, `BTC/USDT:USDT`  | `BTCUSDT`                      | refused        | refused           |
+| `BTCUSDC`                   | `BTCPERP`                      | `BTC-PERP`     | refused           |
+| `XBTUSD`, `BTC/USD`         | refused                        | refused        | `PF_XBTUSD`       |
+| `BYBIT:BTCUSDT.P`           | `BTCUSDT`                      | refused        | refused           |
+
+- **An order never goes to a market you did not type.** A quote, venue or
+  product you write must be one the account lists. Otherwise nothing is sent,
+  and the error names the markets you can type instead:
+  `BTCUSDT` on Hyperliquid is refused and offers `BTC-PERP`.
+- **An `EXCHANGE:` prefix names a venue.** `BINANCE:BTCUSDT.P` is refused on a
+  Bybit account; TradingView's ticker without the prefix (`BTCUSDT.P`) works
+  wherever that pair is listed. On Hyperliquid a prefix may also name a builder
+  DEX (`xyz:nvda`).
+- **`.P`, `PERP` and `SWAP` name a perp**, and TradingView's `BYBIT:BTCUSDT`,
+  with no `.P`, names the spot pair.
+- **A bare base takes its USDT market**, or the account's only quote where it
+  lists no USDT one (Hyperliquid, Kraken Futures). A name that fits several
+  markets equally is refused with the choices.
+- **`XBT` is BTC**, and Hyperliquid's `k` prefix is 1000: `1000pepe` and
+  `kpepe` both select `1000PEPEUSDT` on Bybit and `KPEPE-PERP` on Hyperliquid.
+- **A multiplier is its own instrument.** `pepe` never selects `1000PEPEUSDT`,
+  whose price is 1000× PEPE's; type `1000pepe`.
+- **A venue's own market id works too**: on Lighter `symbol 69` focuses `VVV`.
+  Order commands never read a bare number as a symbol; it is a size.
+- **No prefixes, no guesses.** `eth` never selects `ETHFIUSDT`, and a typo such
+  as `BTCUSDX` is refused rather than routed to a nearby market.
+- **`whitelist` and `fatfinger` read more strictly**, because every account
+  shares their lists: see [Fatfinger](./safety.md#fatfinger).
+
+---
+
 ## Trading
 
 ### `buy` / `sell` &nbsp; _(aliases `b`, `s`)_ {#buy-sell}
@@ -34,14 +74,15 @@ optional reduce-only / post-only / bracket stop-loss and take-profit.
 | `buy $100 at +100` / `at 1%` | Limit at relative / percent offset        |
 | `buy $100 at 50000 reduce`   | Reduce-only limit                         |
 | `buy $100 at 50000 po`       | Post-only limit                           |
+| `buy $100 SYMBOL at 50000`   | Limit on a named market (the symbol may also follow the price) |
 | `buy $100 best`              | Limit at best bid (buy) / best ask (sell) |
 | `buy $100 stop 49500`        | Bracketed entry with attached stop loss   |
 | `buy $100 at 50000 stop 49500 tp 51000` | Entry with both attached brackets |
 | `sell $100 at 50000 stop 50500 tp 49000` | Short entry with both brackets |
 
 **Unknown order arguments refuse the entire command before any order is sent.**
-Symbol overrides must be complete market names, base symbols, or supported
-base+quote aliases; an arbitrary prefix never selects a market. Every member
+Symbol overrides are read as described in [Symbols](#symbols); a token that
+names no market is refused, and a prefix never selects one. Every member
 of a buy/sell/chase symbol list must resolve. TWAP and swarm accept one symbol
 per command. Repeated targets are refused after resolving aliases, including
 `BTC,BTCUSDT` when both select the same market. A loaded alias such as `NEXT`
@@ -51,6 +92,16 @@ where they are parsed. Conflicting side selectors such as
 conflicting modifiers and numeric operands with trailing text are refused. `po` requires `at PRICE` or `best`; it cannot be
 applied to a market order.
 
+On OKX an attached stop or target on the wrong side of the price is refused and
+nothing is sent, as long as the CLI has a price from the last five seconds to
+check it against. Without one, the entry can go in and OKX then refuses its stop
+or target. When an entry goes in but its stop or target is refused, on any exchange
+that places them separately, the error says what is open without a stop and
+names the order ID. Do not send the order again. If the position is open, add the
+stop with `stop PRICE`. If the entry is still waiting to fill, `stop` has no
+position to protect: cancel it with `cancel ORDER_ID` and place it again with a
+valid stop.
+
 Use `stop PRICE` for an attached stop loss and `tp PRICE` for an attached
 take-profit on `buy`/`sell` (market, limit, or `best`). Relative prices use the
 current ticker, just like `at`. `sl=PRICE` and `tp=PRICE` are not supported:
@@ -58,6 +109,17 @@ they refuse with a syntax hint. Both brackets go through the existing shared
 order preparation and venue bracket handling; venue restrictions still apply.
 For a take-profit on an existing position, use `stop at PRICE`: above the mark
 for a long, below the mark for a short.
+
+`reduce` cannot be combined with `stop` or `tp`: the legs would outlive the
+position they close, so the command is refused before anything is sent ("A
+stop-loss or take-profit can't be attached to a reduce-only order. Place it as
+its own order."). Place the stop separately with the `stop` command.
+
+On Paradex, a limit order that may rest cannot carry `stop` or `tp`: the exchange
+has no way to tie them to an order that has not filled, so the entry would fill
+without its stop. The whole command is refused before anything is sent, `best`
+and `po` orders included. Place the stop once the entry fills, or use a market
+order, which can still carry both.
 
 **`at` is required for a limit order.** `buy 100$ 50000` is not a limit — there
 is nothing for the price to attach to, so it would be a market order with a
@@ -73,6 +135,8 @@ Source: `packages/cli-core/src/commands/trading/BuyCommand.ts`, `SellCommand.ts`
 ### `stop`
 
 Reduce-only stop loss or take-profit. Decided by trigger price vs mark.
+A trigger on the profit side of the market is a take profit, not a stop, and the
+command says so: on a long, `stop 1%` prints `Placing a take profit order, not a stop`.
 
 `at` is optional — `stop 18500` and `stop at 18500` do the same thing.
 
@@ -82,13 +146,24 @@ Reduce-only stop loss or take-profit. Decided by trigger price vs mark.
 | `stop at 18500`                  | Same, with the optional `at`                 |
 | `stop $entry -1%`                | 1% below entry                               |
 | `stop buy at +100`               | Explicit side (when hedge-mode is ambiguous) |
-| `stop $500 at 1%`                | Partial-size stop                            |
+| `stop $500 at 18500`             | Partial-size stop                            |
 | `stop at 3000 ETHUSDT`           | Symbol override                              |
 | `stop at 18400 trigger 18500`    | **Limit** stop — trigger ≠ limit price       |
 
+On a spot market a `stop sell` needs a size (`stop sell $500 at 18500`), because
+there is no position for it to cover. Without one it is refused.
+
 Bare negative offsets such as `stop -1%` are
-[refused for now](./sizing-and-prices.md#negative-offsets). On Bybit a limit stop
-currently rests as a market stop at the trigger.
+[refused for now](./sizing-and-prices.md#negative-offsets).
+
+A limit stop with no size covers the position's size when you place it and does
+not grow with the position. OKX, Phemex and Bitget hold limit stops; on other
+exchanges the command is refused and nothing is placed.
+
+On a spot market `stop buy` closes nothing, so it is an ordinary buy that waits
+for its trigger, not a reduce-only one: it needs a size (`stop buy $500 at 1%`)
+and follows the same [fatfinger](./safety.md#fatfinger) and
+[budget](./safety.md#budget) limits as `buy`. Without a size it is refused. `stop sell` works as it does elsewhere.
 
 Source: `StopCommand.ts`.
 
@@ -130,16 +205,52 @@ little in. On a SHORT the profitable side is DOWN, so the same buffer is
 `be $entry -3%`; `be +3%` there widens the stop instead of tightening it. A bare
 `be -3%` is [refused for now](./sizing-and-prices.md#negative-offsets).
 
-**It cancels stop losses only — your take-profits are left alone.** Writing this
+**It replaces stop losses only — your take-profits are left alone.** Writing this
 by hand as `cancel stops; stop $entry` does not do the same thing: `cancel
 stops` means "everything that is not a limit or a market", which includes every
-rung of a TP ladder.
+rung of a TP ladder. It also leaves you without a stop if the new one is refused.
 
-**If you are underwater, `be` warns you.** Break-even on a losing position sits
-on the far side of the market, so the order becomes a reduce-only take-profit
-rather than a stop — and the stop it replaced has already been cancelled. The
-command says so plainly when that happens; it does not report "Stop moved" and
-leave you to find out.
+**On accounts the CLI trades itself, `be` never cancels your old stop first.** The rest of
+this section describes those accounts. On accounts our servers run (Hosted), `be` still
+cancels the old stop first, so you can be left without a stop if the new one is refused or
+if you are underwater. Check your stop after `be` there.
+
+A stop that covers the whole position is edited. `be` places the new stop first and then
+removes the old ones when:
+
+- you only have smaller stops;
+- your stop has a limit price; or
+- you trade on BingX, where an edit can lose the stop, or on Derive, which can't edit one.
+
+On Derive the stop covers the size you hold now. If you add to the position, run `be` again.
+If the position closes while `be` runs there, `be` can't confirm that and exits 1.
+
+It removes them only once the exchange's own open orders show the new stop, and only
+then says "Stop moved". `be` exits 1, and names the stops it knows of, when:
+
+- **The new stop is refused.** Your old stop stays.
+- **An edit fails halfway.** Many exchanges edit a stop by cancelling and placing it
+  again. If the old stop can't be put back, `be` says it may be gone. Check your
+  position right away.
+- **The new stop isn't confirmed within about 10 seconds.** Your old stops stay, so you may
+  have both the old and new stop open. `be` counts only a stop it can tell is its own,
+  not a similar one attached to an entry that hasn't filled.
+- **The CLI can't confirm it at all.** On Bitunix, KuCoin, MEXC and WOO, `be` can't prove
+  the new stop is listed, so it keeps your old stops. Check, then cancel them. With no old
+  stops to remove, it exits 0 and says "New stop accepted" instead of "Stop moved".
+
+OKX, Binance and Bitunix hold one whole-position stop. If yours has a limit price, they
+may refuse `be` every time. Replace it with a market stop by hand.
+
+A stop attached to an entry order that hasn't filled is left alone.
+
+**If you are underwater, `be` keeps your stop and adds a take profit.** Break-even on
+a losing position sits on the far side of the market, where an order can only be a
+take profit. `be` places that, leaves your stop where it is, and says which price it
+is at, or that you have no stop loss.
+
+Right after an entry, break-even is almost the market price, so many exchanges
+refuse the order. Run `be` again once the price has moved.
 
 **Fees are not included**, because a live position does not carry them — so
 this is break-even on price, and the round trip still costs you the taker fee.
@@ -188,6 +299,29 @@ Source: `TrailCommand.ts`.
 | `close 50%` / `close $100` | Partial close of focused             |
 | `close longs 50%`          | Partial close of every long globally |
 
+A full close (`close 100%` included) reports success only once the exchange
+shows the position is gone. If part of it is still open, or that isn't confirmed
+yet, the command fails and says so. When your resting close orders reduce the
+size of a close, the command prints the reduced size.
+
+**When nothing is open, `close` says so and exits 0**: "No open position on X", or
+"No open positions" for the global variants. With several symbols, it closes the ones
+that are open and names the rest.
+
+**If a position might be missing from the list, `close` checks before it calls anything
+closed.** That is when the one you name isn't listed, when only one side is listed in hedge
+mode, always for the global variants, and whenever the list is out of date after a dropped
+connection. It closes what is listed first (a partial close checks
+first, and isn't sent if your position can't be read while the list is out of date), asks the exchange again where it can, and closes what that shows too. If the list
+can't be confirmed, `close` says a position may still be open and exits 1, even when it closed
+others.
+
+On exchanges with no reduce-only close, such as Coinbase US futures, every `close` and `nuke`
+checks the position first while the list is out of date. If it can't be read, or is now on the
+other side, `close` isn't sent and says why.
+
+Plain `close` closes both legs in hedge mode.
+
 Global variants (`longs`, `shorts`, `all`, `allpos`) honor the
 [whitelist](./safety.md#whitelist). Source: `CloseCommand.ts`.
 
@@ -200,8 +334,8 @@ Use the filter forms below, optionally followed by one market name
 combinations, leftover arguments, and incomplete market names return an error
 without cancelling orders; `cancel BTCUSDT buys` is refused.
 
-An unfiltered market token must be its full symbol, a supported bare base, or a
-complete base+quote alias (`cancel BTCUSDC` selects `BTC-PERP` on Hyperliquid).
+An unfiltered market token must name a market as described in
+[Symbols](#symbols) (`cancel BTCUSDC` selects `BTC-PERP` on Hyperliquid).
 Filter keywords and arbitrary market prefixes never select cancel-all.
 
 ID suffixes and comma-separated IDs honor an explicit market:
@@ -318,6 +452,9 @@ background task — list with [`chasers`](#chasers), kill with `kill <id>`.
 | `chase cancel`                       | Stop newest active chaser + cancel rest order |
 | `chase cancel keep`                  | Stop chaser but leave the order in book       |
 
+If Phemex refuses a cancel because trading is busy, the CLI shows the affected
+order IDs. Check Open Orders and cancel any that are still resting.
+
 Source: `ChaseCommand.ts`.
 
 ---
@@ -353,9 +490,10 @@ Action ∈ `{market, next}`. `<pct>` ∈ `(0, 100]`.
 | `twap stop <id-prefix>` | Stop by id-prefix |
 | `twap stop all`         | Stop all TWAPs    |
 
-> **Gotcha**: `reduce` is parsed and gates fatfinger checks, but is not yet
-> threaded through to slice placement. Treat `twap … reduce` as a
-> fatfinger-bypass marker, not a hard guarantee per slice.
+`reduce` places every slice reduce-only: market slices, each `twap chase`
+chaser, and the market order for a timed-out chaser's remainder. A reduce TWAP
+therefore cannot overshoot into the other side. It also skips the fatfinger
+check and stays allowed while the private stream is degraded.
 
 Source: `TwapCommand.ts`.
 
@@ -385,11 +523,52 @@ Source: `NukeCommand.ts`.
 | `leverage 10 ETHUSDT` | Set 10x on named symbol           |
 
 `lev` changes leverage only. `lev 50 isolated` and `lev 50 cross` are refused
-before changing leverage; they do not request a margin-mode change. The CLI
-has no combined leverage/margin-mode command. Use `lev <n> [SYMBOL]` and
-configure margin mode separately through the venue-supported controls.
+before changing leverage; they do not request a margin-mode change. Switch
+margin mode with [`marginmode`](#marginmode), then set leverage with
+`lev <n> [SYMBOL]`.
 
 Strings like `-5`, `5x`, `2..5` are rejected loudly. Source: `LeverageCommand.ts`.
+
+---
+
+### `marginmode` &nbsp; _(alias `mmode`)_
+
+| Form                              | Result                                     |
+| --------------------------------- | ------------------------------------------ |
+| `marginmode`                      | Read the focused symbol's margin mode      |
+| `marginmode ETHUSDT`              | Read a named loaded symbol                 |
+| `marginmode isolated`             | Switch the focused symbol to isolated      |
+| `mmode cross ETHUSDT`             | Switch a named symbol to cross             |
+
+The read uses the open position, then the venue's reported setting for a flat
+symbol, then asks the venue. If none of them has a mode, it prints `unknown`
+rather than guessing.
+
+A switch is a write, so it is skipped in simulation mode and recorded by
+`audit`. It is refused before anything is sent when the venue does not offer
+that mode (for example `isolated` on Paradex or OKX), or when the symbol is a
+spot market, which has no margin mode. On a venue that offers only one mode
+(OKX, WOO X, Paradex), asking for that mode sends nothing: the CLI says there
+is nothing to switch, or refuses if the symbol is still reported in the other
+mode. Otherwise the venue
+decides, and a refusal is printed with the venue's reason. Common reasons:
+
+- **An open position or order on the symbol.** Binance, Bybit and Lighter,
+  among others, refuse to switch until it is closed. Close it first.
+- **The venue or account doesn't allow the switch through the API.** Examples
+  are Bitrue, Crypto.com, GRVT, Backpack, Coinbase and Binance portfolio-margin
+  accounts.
+
+On **Bybit and BloFin** the mode applies to the whole account, and the
+confirmation says so. BloFin accepts the switch while positions are open, but
+a symbol with an open position keeps its old mode until that position closes.
+The CLI warns when that can happen. Check a symbol with `marginmode SYMBOL`.
+Lighter's switch applies to one market.
+
+`marginmode` is standalone-only for now. In the web CLI, switch margin mode
+with the position's margin selector instead.
+
+Source: `MarginModeCommand.ts`.
 
 ---
 
@@ -426,7 +605,10 @@ Source: `PositionsCommand.ts`.
 ### `position` &nbsp; _(aliases `p`, `pos`)_
 
 Card-style display for a single position (size, entry → mark, uPnL, liq,
-leverage). `pos btc` accepts fuzzy symbol match. `show` modifier is a no-op.
+leverage). `pos btc` reads the symbol as described in [Symbols](#symbols); a
+bare base prefers a market you hold a position on. A written quote
+means that market, held or not, and is refused where the account does not list it.
+`show` modifier is a no-op.
 Source: `PositionCommand.ts`.
 
 ---
@@ -437,6 +619,8 @@ Source: `PositionCommand.ts`.
 | ---------------- | ------------------------ |
 | `margin` / `bal` | Account margin / balance |
 | `bal --all`      | Multi-account view       |
+
+In every `--all` view the demo account has its own row but is left out of the total.
 
 Source: `MarginCommand.ts`.
 
@@ -489,13 +673,19 @@ Source: `ChartCommand.ts`.
 
 ### `symbol` &nbsp; _(aliases `sym`, `switch`)_
 
-Change the focused symbol: `switch BTCUSDT`. Bare instrument typed at the
-prompt (`BTCUSDT<enter>`) is shorthand for this.
+Change the focused symbol: `switch BTCUSDT`. A symbol typed alone at the
+prompt (`btc<enter>`, `BTCUSDT.P<enter>`) is shorthand for this; a bare
+number never is.
 
-A bare ticker is resolved for you — `sym btc` focuses `BTCUSDT`. The suffix
-picks the settlement currency, so `sym btcusd` focuses the inverse contract
-and `sym btcusdc` the USDC one. A symbol the exchange doesn't list is
-rejected here rather than accepted and failing on your next order.
+A bare ticker is resolved for you — `sym btc` focuses `BTCUSDT`; see
+[Symbols](#symbols) for every form it reads. A written quote picks that
+market when the account lists it, so `sym btcusdc` focuses the USDC one. A
+symbol that names no market is rejected here rather than accepted and failing
+on your next order. If you type it while the account is still connecting, the
+CLI looks it up once the account's markets have loaded. If none fits, it says so
+and goes back to the symbol you had. A command or script you typed before that
+message is not run on the old symbol: it fails, nothing is sent for it, and the
+rest of its line stops. Commands you type afterwards run on the symbol shown.
 
 Source: `SymbolCommand.ts`.
 
@@ -557,7 +747,8 @@ Clear screen.
 
 ### `login`, `logout`, `auth` &nbsp; _(standalone-only)_
 
-OAuth flow. `whoami` shows the current logged-in user. Listens on port 9876
+OAuth flow: the browser page asks you to click **Sign in the CLI** after you
+sign in. `whoami` shows the current logged-in user. Listens on port 9876
 for the OAuth callback.
 
 ### `logs` / `log` / `clearlogs` &nbsp; _(standalone-only)_
@@ -573,7 +764,7 @@ Audit settings belong to the current login. An old chain resuming after a login
 change cannot toggle the new user's audit setting.
 
 Durable, append-only log of **write-ops** (orders / cancels / closes /
-leverage). **Off by default.** When on, each write-op appends a JSON line
+leverage / margin-mode switches). **Off by default.** When on, each write-op appends a JSON line
 to `~/.tealstreet/audit.log` with timestamp, account, the command, and
 the result (ok + order IDs, or the error) — including failed attempts.
 
@@ -608,7 +799,9 @@ Controls the persistent **bottom status footer** — a pinned line at the
 bottom of the terminal, above which your prompt and output live, showing
 always-on live data (connection, account, symbol, balance, PnL, clock,
 …). It updates in place ~once a second and is a glanceable companion to
-the transient top alert bar. **On by default** — `footer off` opts out
+the transient alert bar directly above it. It is hidden inside tmux and GNU
+screen, where pinning would cost your scrollback (see
+[Scrollback](./output.md#scrollback)). **On by default** — `footer off` opts out
 (persisted). The setting + layout live in `~/.tealstreet/config.json`
 (`footer` block — see [config files](../operations/config-files.md)).
 
@@ -673,6 +866,13 @@ Stops monitors, listener, exchanges, then `process.exit(0)`.
 | `account enable --all`           | Start streaming for every account  |
 | `account disable acc1` / `--all` | Stop streaming                     |
 
+Switching to an account that is still connecting, for example right after the
+CLI starts, waits for that connection instead of opening a second one.
+If the connection fails, `account` fails too and a chain stops there.
+
+Disabling a Phemex account stops its scheduled TWAPs and blocks new orders
+while the CLI finishes chaser cleanup. Check any orders named in a warning.
+
 Source: `AccountCommand.ts`.
 
 ### `accounts` &nbsp; _(alias `config`)_
@@ -694,6 +894,11 @@ used by web. Exchange-specific fields include `--passphrase`,
 `--paradex-address`, `--subkey-address`, `--subaccount`,
 `--grvt-signer-address`, `--grvt-trading-account-id`, `--vault`,
 `--tealstreet-tunnel`, and `--tealstreet-ws-route`.
+
+`tealstreet account list` shows the first and last four characters of each
+API key. Paradex and Polymarket store a private key there, so for them it shows
+the account's public address when it has one, and `******` otherwise — never
+any part of the key.
 
 Source: `AccountsCommand.ts`.
 
@@ -765,6 +970,91 @@ Defined in [Safety](./safety.md). Listed here:
 - `budget` — cumulative notional cap (`budget $5000` / `budget off` / `budget reset`)
 - `whitelist` / `unwhitelist`
 
+### `risk` {#risk}
+
+Shows the [enforced risk](./safety.md#enforced-risk-mode) settings the CLI
+applies to your orders: whether the mode is on, the max loss, the slippage
+buffer, whether Auto SL is on, the policy of each saved account (the global
+max loss, its own max loss, or exempt) and how long ago the settings were read.
+Read-only; change the settings in the web app.
+
+| Command       | Does                                    |
+| ------------- | --------------------------------------- |
+| `risk`        | Same as `risk status`                   |
+| `risk status` | Print the settings and how old they are |
+
+### `autosl` {#autosl}
+
+Shows [Auto SL](./safety.md#auto-sl) (automatic stop loss) and lets you turn it
+off. Enable it in Enforced Risk settings in the web or mobile app. After setup,
+the interactive CLI can maintain stops while the app is closed.
+
+| Command         | Does                                                                                                                                                           |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `autosl`        | Same as `autosl status`                                                                                                                                        |
+| `autosl status` | The setting, then per enabled account whether this CLI maintains it, another device does, or it is waiting for the lease, the last stop it placed or moved, and each position Auto SL [is waiting on](./safety.md#auto-sl), for what and since when |
+| `autosl off`    | Turn it off for every device. Stops already placed stay where they are                                                                                         |
+
+Type `autosl off` at the CLI prompt or run `tealstreet autosl off` in your
+shell. If your settings changed on another device since the CLI last read
+them, check `risk status` and try again.
+
+### `spike` {#spike}
+
+[Spike rules](./safety.md#spike-rules) place orders on their own when a price
+moves by a set amount within a set time. They are the same rules as in the web
+app and sync across your devices.
+
+| Command                | Does                                                                                                      |
+| ---------------------- | --------------------------------------------------------------------------------------------------------- |
+| `spike` / `spike list` | Your rules and their state, the last firings and which app fired them, and which accounts this CLI runs   |
+| `spike add …`          | Save a new rule. It starts turned off                                                                     |
+| `spike edit <rule> …`  | Change a rule: type only the parts that change. The rule is turned off                                    |
+| `spike arm <rule>`     | Turn a rule on                                                                                            |
+| `spike disarm <rule>`  | Turn a rule off. What it already started is stopped, and its open limits are cancelled                    |
+| `spike remove <rule>`  | Delete a rule                                                                                             |
+| `spike help`           | Show how to write a rule                                                                                  |
+
+`<rule>` is the rule's name, or the start of its id as `spike list` shows it.
+
+```
+spike add <symbol> move <300|1.5%> in <30s|5m> [up|down] [once|every <5m>]
+          [name <word>] [account <name>] do <action> [then <action>]
+```
+
+| Part             | Meaning                                                                                                   |
+| ---------------- | --------------------------------------------------------------------------------------------------------- |
+| `move 300`       | The price moves by 300 in the quote currency. `move 1.5%` is a percentage                                 |
+| `in 30s`         | Within this time, from `10s` to `15m`                                                                     |
+| `up` / `down`    | Only a rise or only a fall. Without it, both count (`either`)                                             |
+| `once`           | Fires once, then waits until you turn it on again (the default)                                           |
+| `every 5m`       | Fires again after at least this long, `1m` or more. `repeat` means `every 5m`                             |
+| `account <name>` | The account to trade on. Without it, the current one                                                      |
+| `do <action>`    | Up to five actions, separated by `then`. Each waits for the one before it                                 |
+
+| Action                                       | Does                                                                              |
+| -------------------------------------------- | --------------------------------------------------------------------------------- |
+| `close 50% [long\|short]`                    | Close part of the position                                                        |
+| `reduce buy\|sell <size>`                    | A reduce-only order of this size                                                  |
+| `open buy\|sell <size>`                      | Open or add to a position. [Auto SL](#autosl) must be on, so it carries a stop    |
+
+Sizes are in coins. Each action is sent as a market order; add `limit` for a
+limit at the trigger price (`limit 30s` cancels what is left after 30 seconds),
+or `chase` to chase the price, which cannot open a position. An exchange that
+cannot confirm order fills allows one action per rule. A rule saved earlier with
+more does not run there, and `spike list` says so: keep one action, or make a
+separate rule for each.
+
+```bash
+spike add BTC move 1% in 30s down name dip do close 50%
+spike add ETH move 40 in 1m up every 10m do open buy 0.1 then close 100% short
+spike arm dip
+```
+
+In your shell, `tealstreet spike add`, `edit` and `arm` connect to the account
+first; add `-a <account>` for one that is not your default. Rules cannot be
+changed from a webhook or from the web app's command bar.
+
 ---
 
 ## Watch modes &nbsp; _(standalone-only)_
@@ -789,10 +1079,8 @@ quirks.
 ## Listener subsystem &nbsp; _(standalone-only)_
 
 Detailed in [Operations → Listener](../operations/listener.md) and
-[Hooks & webhooks](../operations/hooks-and-webhooks.md). Listed here:
+[Local hooks](../operations/hooks-and-webhooks.md). Listed here:
 
-- `webhook` / `webhook status` / `webhook claim` / `webhook release` — hosted
-  webhooks: who receives them, take them here, give them up
 - `hook` / `hooks` / `hook create` / `hook revoke` / `hook rotate` / `hook show`
 - `clients` / `clients list` / `clients revoke`
 
@@ -852,10 +1140,16 @@ seeded `tsconfig.json` + `types.d.ts`. Full layout in
 
 | Form                                         | Result                                                                                                                                                                                                                                                 |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `script:<name>` &nbsp; (e.g. `script:hello`) | Run the loaded script. The `script:` prefix is required — bare `<name>` is never resolved to a script. Args after the name are parsed and handed to the script as `args`. Composes with `retry N`, `@<x> = `, `set ec`, chain operators, and webhooks. |
+| `script:<name>` &nbsp; (e.g. `script:hello`) | Run the loaded script. The `script:` prefix is required — bare `<name>` is never resolved to a script. Args after the name are parsed and handed to the script as `args`. Composes with [`retry N`](./workflow.md#retry) (idempotent scripts only, and only when nothing was sent), `@<x> = `, `set ec`, chain operators, and webhooks. |
 | `script reload` &nbsp; (or `scripts reload`) | Re-scan `~/.tealstreet/scripts/` and rebuild the in-memory registry. Edits to script files don't auto-reload — run this after saving.                                                                                                                  |
 
 **Grammar:** `script:<name>` with no space after the colon. `script: foo` is a parse error. `script:` with no name is a parse error. Invoking a name the loader didn't find errors loudly — it does NOT fall through to the regular command dispatcher.
+
+If an account connection is replaced during a script run, later writes are
+refused before sending and the run fails with an owner-change error. A write
+that was already sent keeps its venue result: it is logged and its order ids
+still link later fills. It is not retried
+or canceled; inspect the account before starting a new run.
 
 **Why a prefix?** Eliminates every name-collision case. Filenames like `~/.tealstreet/scripts/buy.ts` are legal; the builtin `buy` keeps working. Future CLI upgrades adding new builtins never silently shadow existing user scripts.
 
@@ -890,10 +1184,27 @@ REPL. With a subcommand, it runs one-shot.
 | `update`                                                                              | —                     | `-c` / `--check` for check-only                                                      |
 | `logs`                                                                                | `log`                 | `-c` / `--clear`, `-n <N>` lines                                                     |
 | `commands`                                                                            | —                     | Every shell and trading command; `--json` for the full machine-readable catalog      |
+| `autosl [status\|off]`                                                            | —                     | Show [Auto SL](#autosl), or turn it off for every device                       |
+| `spike [command…]`                                                                    | —                     | Show and change your [spike rules](#spike). Accepts `-a` / `--json`                  |
+| `risk [status]`                                                                       | —                     | Show the [enforced risk](#risk) settings the CLI applies                             |
+
+> **`tealstreet autosl status` only reads the setting.** Auto SL is
+> maintained by the interactive CLI (and your other devices), never by a
+> shell command, so it reports no lease standing.
+
+> **`tealstreet spike` never runs a rule.** Rules run while the interactive
+> CLI or the web app is open.
 
 > **`tealstreet tasks` is different from REPL `tasks`.** Top-level reads
 > persisted task records from `~/.tealstreet/tasks.json`. REPL `tasks` lists
 > live chasers + TWAPs from memory. Don't conflate them.
+
+One-shot commands that need a price wait up to 10 seconds for the first one, so
+an order right after connecting can be sized. These are `buy`, `sell`, `scale`,
+`swarm`, `stop`, `trail`, `be`, `max`, `chase buy|sell`, new `twap`s, and any
+chain that uses a price such as `$last`. If no price arrives, a warning names
+the market and the command runs anyway. Other commands, such as `nuke`,
+`cancel`, `close` and `balance`, never wait.
 
 One-shot `exec` commands that start TWAPs keep the process alive until those
 TWAPs finish, then disconnect the exchange session.
@@ -917,6 +1228,15 @@ in flight, so confirm with `ps` and `o`. Order ids are not in the result yet:
 list them with `tealstreet exec --json 'o'`. A venue that rejects an order and
 only logs it is reported `UNCONFIRMED`: its error line is in `output`, and the
 safe next step is to look, not to retry.
+Without `--json` the same cases exit with code 1.
+
+Paradex, ApeX, KuCoin, MEXC, BloFin and Lighter accept or refuse an order a moment
+after they answer. The CLI waits up to 5 seconds for that decision on the entry and on its attached stop and target.
+A refusal is `COMMAND_FAILED` with the exchange's reason. If the entry went in and its
+stop was refused, `error` says the position is open and has no stop, with the entry's
+order ID. If no decision came in time, `error` says the exchange hasn’t confirmed the
+order and names its ID: check your open orders before trying again.
+So `COMMAND_FAILED` does not mean nothing was placed. Read `error` before retrying.
 A chain step marked continue-on-error reports its failure as a `warn` line, so
 the run can be `OK` with a warning inside `output`.
 
@@ -968,5 +1288,4 @@ A few keywords are accepted by the parser but don't yet have runtime effect.
 Treat them as "doesn't break the command":
 
 - `scale … cubic` / `… icubic` — accepted, distribution still even.
-- `twap … reduce` — accepted; gates fatfinger but not slice placement.
 - `import` payload's `binds` field — read but discarded (reserved for hotkeys).

@@ -18,7 +18,11 @@ import { createPrivateRecorder } from './live-smoke-tape.mjs';
 import { venueMarketRules } from './live-smoke-rules.mjs';
 
 const BigNumber = createRequire(import.meta.url)('bignumber.js');
-const REQUIRED = Object.values(LOADED_FLAG).reduce((mask, bit) => mask | bit, 0);
+// The stale bits are warnings, not sections to wait for.
+const STALE = LOADED_FLAG.ORDERS_STALE | LOADED_FLAG.POSITIONS_STALE;
+const REQUIRED = Object.values(LOADED_FLAG).reduce((mask, bit) => mask | bit, 0) & ~STALE;
+/** Every section loaded, and no list that a stream gap may have left behind. */
+const accountReady = (loaded = 0) => (loaded & REQUIRED) === REQUIRED && !(loaded & STALE);
 const positive = (value) => Number.isFinite(value) && value > 0;
 class SmokeFailure extends Error {}
 const fail = (code) => { throw new SmokeFailure(code); };
@@ -182,14 +186,23 @@ export async function runLiveSmoke({ venue, profile, transport, write, symbol, t
     let failed = false;
     for (const symbol of symbols) {
       if (!symbol) { failed = true; continue; }
-      // An Unknown write fences cancel-all (NotSent) until a fresh order read reconciles it.
+      // Beside a write without an answer, cancel-all goes out and ends Unknown: that order may still
+      // arrive. Read the open orders again, then cancel what they show. Only a cancel-all that a fresh
+      // read lets end as done counts.
       const end = performance.now() + timeoutMs;
-      for (;;) {
+      for (let pause = 100; ; pause = Math.min(pause * 2, 2000)) {
         try { await command({ op: 'cancelSymbolOrders', symbol }); break; }
         catch (error) {
-          if (error?.outcome !== 'notSent' || !String(error?.message).includes('reconcile before cancel-all') ||
-              performance.now() >= end) { failed = true; break; }
-          await sleep(25);
+          // Older engines hold cancel-all back unsent instead, under either of two wordings.
+          const message = String(error?.message);
+          const waitingForRead = error?.outcome === 'unknown'
+            ? message === 'An earlier order hasn’t been confirmed and may still be open. Check your open orders.'
+            : error?.outcome === 'notSent' && (message.includes('reconcile before cancel-all') ||
+              message === 'An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders.');
+          if (!waitingForRead || performance.now() + pause >= end) { failed = true; break; }
+          // A venue that cannot be asked reads them by itself.
+          await command({ op: 'refreshOrders', symbols: [symbol] }).catch(() => {});
+          await sleep(pause);
         }
       }
     }
@@ -210,7 +223,7 @@ export async function runLiveSmoke({ venue, profile, transport, write, symbol, t
     });
     host.start();
     flush = setInterval(() => host.flush(), 25);
-    await wait(() => ((snapshot().status?.loaded ?? 0) & REQUIRED) === REQUIRED);
+    await wait(() => accountReady(snapshot().status?.loaded));
     stage = 'account-snapshot';
     const initial = snapshot();
     if (initial.orders.length || initial.positions) fail('account-not-empty');
@@ -231,6 +244,7 @@ export async function runLiveSmoke({ venue, profile, transport, write, symbol, t
     await wait(() => books.has(selected.symbol));
     const rules = marketRules(recorder.records, selected, venue);
     const { amendPrice, ...order } = smokeOrder(selected, currentBook(), rules, profile.postOnly !== false);
+    await wait(() => accountReady(snapshot().status?.loaded));
     if (snapshot().orders.length || snapshot().positions) fail('account-changed-before-placement');
     healthy();
     stage = 'place';
@@ -338,7 +352,7 @@ export async function verifyLiveAccount({ venue, profile, transport, write, sele
     for (;;) {
       if (recorder.failure || filled) fail('verification-failed');
       const state = accountSnapshot(host.snapshot());
-      if (((state.status?.loaded ?? 0) & REQUIRED) === REQUIRED) {
+      if (accountReady(state.status?.loaded)) {
         const setting = state.settings.find((s) => s.symbol === selected.symbol);
         const leverage = setting?.leverage ?? (profile.leverage === 'fixed' ? 1 : NaN);
         if (state.orders.length || state.positions || state.status.hedged || leverage !== originalLeverage ||

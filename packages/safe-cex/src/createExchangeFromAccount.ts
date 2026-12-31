@@ -143,6 +143,9 @@ export function accountToExchangeOptions(
     tealstreetWsRoute: account.tealstreetWsRoute,
     ...(proxyRegion ? { proxyRegion } : {}),
 
+    // The saved row's own id
+    ...(account.syncId ? { accountId: account.syncId } : {}),
+
     // Testnet
     ...(account.testnet ? { testnet: account.testnet } : {}),
     ...(bybitSiteId ? { bybitSiteId } : {}),
@@ -204,5 +207,7 @@ export function accountToExchangeOptions(
 export async function createExchangeFromAccount(account: ExchangeAccountConfig, overrides?: Partial<ExchangeOptions>) {
   assertBetaVenue(account.exchange);
   const options = accountToExchangeOptions(account, overrides);
-  return createExchange(account.exchange, options);
+  const exchange = await createExchange(account.exchange, options);
+  (exchange as { rememberSeenEndsFor?: (name: string) => void }).rememberSeenEndsFor?.(account.name);
+  return exchange;
 }

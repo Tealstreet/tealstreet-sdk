@@ -1,7 +1,7 @@
 //! Shared engine additions must not silently change Binance execution policy.
 use support::Options;
 mod support;
-use safe_cex_engine::model::{CancelOrderRef, PlaceOrderOpts, StpMode};
+use safe_cex_engine::model::{PlaceOrderOpts, StpMode};
 use safe_cex_engine::{Command, Event};
 use safe_cex_venue_binance::Variant;
 use support::Harness;
@@ -117,13 +117,6 @@ fn newly_shared_unsupported_commands_complete_without_reads_writes_or_store_muta
             Command::SetStpMode {
                 command: 102,
                 mode: StpMode::ExpireBoth,
-            },
-            Command::CancelOrdersWithSymbols {
-                command: 102,
-                orders: vec![CancelOrderRef {
-                    id: "unseen".into(),
-                    symbol: "BTCUSDT".into(),
-                }],
             },
             Command::FetchAccount { command: 102 },
             Command::FetchOrderBook {

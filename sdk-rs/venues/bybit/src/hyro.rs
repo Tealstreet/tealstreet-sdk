@@ -1,7 +1,7 @@
 //! Hyro's retained placement intents. Each lot keeps its link across lost
 //! acknowledgements and caller retries and is created at most twice (R1(a));
 //! only complete realtime and history status axes permit the second create.
-use crate::account::{map_order, valid_hyro_order};
+use crate::account::{map_order, valid_hyro_mapped, valid_hyro_order};
 use crate::sign::{Body, Query};
 use crate::trading::acknowledgement::{self as ack, Answer};
 use crate::trading::ordinary::Ordinary;
@@ -217,24 +217,24 @@ pub(crate) enum Found {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Page<'a> {
-    ret_code: Option<i64>,
+pub(crate) struct Page<'a> {
+    pub(crate) ret_code: Option<i64>,
     #[serde(borrow)]
-    result: PageResult<'a>,
+    pub(crate) result: PageResult<'a>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PageResult<'a> {
+pub(crate) struct PageResult<'a> {
     #[serde(borrow)]
-    list: Vec<OrderRow<'a>>,
+    pub(crate) list: Vec<OrderRow<'a>>,
     #[serde(default)]
     next_page_cursor: Option<String>,
 }
 
 pub(crate) fn unknown(link: &str, cause: &str) -> VenueError {
     VenueError::new(format!(
-        "HyroTrader order outcome is unknown (orderLinkId {link}). Reconcile before placing a replacement: {cause}"
+        "HyroTrader didn’t confirm order {link}: {cause}. Check your open orders before placing a replacement."
     ))
     .outcome(safe_cex_engine::Outcome::Unknown)
 }
@@ -587,14 +587,10 @@ impl BybitLinear {
         if row.order_status == "Rejected" {
             return Found::Rejected;
         }
-        let Some(mapped) = map_order(row, cx.store, cx.now) else {
+        let Some(mapped) = map_order(row, cx.store, cx.now, true) else {
             return Found::Incomplete("matched order cannot be mapped");
         };
-        if mapped.orders.iter().any(|o| {
-            [o.price, o.amount, o.filled, o.remaining]
-                .iter()
-                .any(|n| !n.is_finite() || *n < 0.0)
-        }) {
+        if mapped.orders.iter().any(|o| !valid_hyro_mapped(o)) {
             return Found::Incomplete("matched order has invalid numeric fields");
         }
         let terminal = matches!(

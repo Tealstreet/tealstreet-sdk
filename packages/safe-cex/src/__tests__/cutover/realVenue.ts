@@ -7,12 +7,13 @@ import { gunzipSync } from 'node:zlib';
 import { buildBinanceOptionsTape } from '../../../../../sdk-rs/harness/private-tape-binanceoptions.mjs';
 import { buildBitgetUtaTape } from '../../../../../sdk-rs/harness/private-tape-bitget-uta.mjs';
 import { buildBitgetInverseTape } from '../../../../../sdk-rs/harness/private-tape-bitgetinverse.mjs';
+import { buildOkxSpotTape } from '../../../../../sdk-rs/harness/private-tape-okx-spot.mjs';
 import { canonicalUrl, Tape } from '../../../../../sdk-rs/harness/tape.mjs';
 import { venueOf } from '../../../../../sdk-rs/harness/venues.mjs';
 import { HYROTRADER_SIMULATOR_URL, HYROTRADER_SIMULATOR_WS_URL } from '../../exchanges/bybit/bybit.types';
 import { directTransport } from '../../transport/direct';
-import { prepareRecordedHttp } from '../support/managedHttp';
 import { coinbaseDrbPublicRecords, coinbaseDrbPublicResponse } from '../support/coinbaseDrb';
+import { prepareRecordedHttp } from '../support/managedHttp';
 
 type RecordRow = {
   type: string;
@@ -72,7 +73,9 @@ export const realVenue = (name: ExchangeName) => {
           ? 'binance'
           : name === 'coinbasespot'
             ? 'coinbase'
-            : name;
+            : name === 'paper'
+              ? 'bybit'
+              : name;
   let records: RecordRow[];
   let source: string;
   if (name === 'bitgetinverse' || name === 'bitgetusdc') {
@@ -88,6 +91,10 @@ export const realVenue = (name: ExchangeName) => {
     // Options has no captured public tape; its replay input is the retained TS mapper fixtures.
     records = buildBinanceOptionsTape({ isPublic: true }) as RecordRow[];
     source = 'private-tape-binanceoptions.mjs public records';
+  } else if (name === 'okxspot' || name === 'okxdemospot') {
+    // The builder writes each venue's own REST and socket hosts.
+    records = buildOkxSpotTape(name) as RecordRow[];
+    source = 'private-tape-okx-spot.mjs public records';
   } else if (name === 'coinbase') {
     records = coinbaseDrbPublicRecords;
     source = 'venues/coinbase/tests/fixtures/drb-public.jsonl (live public gateway capture)';
@@ -108,8 +115,15 @@ export const realVenue = (name: ExchangeName) => {
         ? record.url!.includes('/mix/market/')
         : record.type === 'ws' && record.url!.endsWith('/ws/public'),
     );
+  if (name === 'okxspot' || name === 'okxdemospot')
+    records = records.filter((record) =>
+      record.type === 'http'
+        ? /\/api\/v5\/(public|market)\//.test(record.url!)
+        : record.type === 'ws' && (record.url!.endsWith('/ws/v5/public') || record.text === 'pong'),
+    );
 
-  const venue = venueOf(name === 'binancepm' ? 'binance' : name);
+  // Aliases share their family's harness entry: paper's public tape is Bybit's (see `fixture` above).
+  const venue = venueOf(name === 'binancepm' ? 'binance' : name === 'paper' ? 'bybit' : name);
   if (name === 'kraken' || name === 'krakenspot') venue.initializeReplay('rust');
   const options: ExchangeOptions = {
     key: '',
@@ -139,7 +153,7 @@ export const realVenue = (name: ExchangeName) => {
   }
   // EU captures contain the additional native FUTURES catalog and ticker seed.
   // Demo aliases share their regional product input at their own native hosts.
-  if (name.startsWith('okx'))
+  if (name.startsWith('okx') && name !== 'okxspot' && name !== 'okxdemospot')
     records = records.map((record) => {
       if (!record.url) return record;
       const url = new URL(record.url);
@@ -157,6 +171,14 @@ export const realVenue = (name: ExchangeName) => {
             : name === 'okxdemo'
               ? 'openapi.okx.com'
               : 'www.okx.com';
+      return { ...record, url: url.toString() };
+    });
+  // The paper service proxies Bybit's public REST at its own host; public streams stay on Bybit.
+  if (name === 'paper')
+    records = records.map((record) => {
+      if (record.type !== 'http' || !record.url) return record;
+      const url = new URL(record.url);
+      url.hostname = 'paper-tyo.tealstreet.io';
       return { ...record, url: url.toString() };
     });
   const tape = new Tape(records, venue, false, 2000, 'rust', [], options);
@@ -190,28 +212,51 @@ export const realVenue = (name: ExchangeName) => {
       : [];
   const spotMarkets: SpotMarketIdentity[] = [];
   if (name === 'hyperliquidspot') {
-    const row = records.find((record) => record.type === 'http' && record.method === 'POST' &&
-      (record.requestBody as string | undefined)?.includes('spotMetaAndAssetCtxs'));
+    const row = records.find(
+      (record) =>
+        record.type === 'http' &&
+        record.method === 'POST' &&
+        (record.requestBody as string | undefined)?.includes('spotMetaAndAssetCtxs'),
+    );
     if (!row) throw new Error('Hyperliquid spot fixture lacks native spot metadata');
     const [meta, contexts] = JSON.parse(row.body!) as [HyperSpotMetaInput, { coin?: string; midPx?: string }[]];
     const positional = contexts.length === meta.universe.length && contexts.every((context) => !context.coin);
     for (const [index, instrument] of meta.universe.entries()) {
       const base = meta.tokens.find((token) => token.index === instrument.tokens[0])?.name;
       const quote = meta.tokens.find((token) => token.index === instrument.tokens[1])?.name;
-      const context = contexts.find((context) => context.coin === instrument.name) ??
-        (positional ? contexts[index] : undefined);
+      const context =
+        contexts.find((context) => context.coin === instrument.name) ?? (positional ? contexts[index] : undefined);
       if (base && quote && context?.midPx)
         spotMarkets.push({ id: instrument.name, symbol: `${base}/${quote}`, base, quote });
     }
   }
   if (name === 'krakenspot') {
-    const row = records.find((record) => record.type === 'http' && new URL(record.url!).pathname === '/0/public/AssetPairs');
+    const row = records.find(
+      (record) => record.type === 'http' && new URL(record.url!).pathname === '/0/public/AssetPairs',
+    );
     if (!row) throw new Error('Kraken spot fixture lacks native AssetPairs');
     const pairs = (JSON.parse(row.body!) as { result: Record<string, KrakenSpotPairInput> }).result;
     const aliases: Record<string, string> = {
-      XBT: 'BTC', XXBT: 'BTC', XDG: 'DOGE', XXDG: 'DOGE', XETH: 'ETH', XXRP: 'XRP', XLTC: 'LTC', XXLM: 'XLM',
-      XXMR: 'XMR', XZEC: 'ZEC', XREP: 'REP', XETC: 'ETC', XDAO: 'DAO', XMLN: 'MLN',
-      ZUSD: 'USD', ZEUR: 'EUR', ZGBP: 'GBP', ZJPY: 'JPY', ZCAD: 'CAD', ZAUD: 'AUD',
+      XBT: 'BTC',
+      XXBT: 'BTC',
+      XDG: 'DOGE',
+      XXDG: 'DOGE',
+      XETH: 'ETH',
+      XXRP: 'XRP',
+      XLTC: 'LTC',
+      XXLM: 'XLM',
+      XXMR: 'XMR',
+      XZEC: 'ZEC',
+      XREP: 'REP',
+      XETC: 'ETC',
+      XDAO: 'DAO',
+      XMLN: 'MLN',
+      ZUSD: 'USD',
+      ZEUR: 'EUR',
+      ZGBP: 'GBP',
+      ZJPY: 'JPY',
+      ZCAD: 'CAD',
+      ZAUD: 'AUD',
     };
     const asset = (code: string) => aliases[code] ?? code;
     for (const [native, pair] of Object.entries(pairs)) {
@@ -242,7 +287,7 @@ export const realVenue = (name: ExchangeName) => {
           )
       : [];
   // Derive the prediction oracle from raw recorded Gamma fields, independently
-  // of the Rust model, frame writer and SDK FrameApplier.
+  // of the Rust model, frame writer and SDK FrameStore.
   const predictionMarkets =
     name === 'polymarket'
       ? records
@@ -324,9 +369,10 @@ export const realVenue = (name: ExchangeName) => {
       }
       // Exercise the native public-CORS route, then serve its real venue URL
       // from the captured tape without contacting the test-only proxy.
-      const venueUrl = name === 'txflow' && url.startsWith(`${txflowPublicCorsProxy}/`)
-        ? url.slice(txflowPublicCorsProxy.length + 1)
-        : url;
+      const venueUrl =
+        name === 'txflow' && url.startsWith(`${txflowPublicCorsProxy}/`)
+          ? url.slice(txflowPublicCorsProxy.length + 1)
+          : url;
       const response = tape.respond(method, venueUrl, body, headers);
       if (response.status === 599) errors.push(`Untaped ${method} ${url}${body ? ` ${body}` : ''}`);
       return { status: response.status, headers: response.headers, body: new TextEncoder().encode(response.body) };

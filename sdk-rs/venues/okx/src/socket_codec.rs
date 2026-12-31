@@ -3,9 +3,122 @@ use super::*;
 use safe_cex_engine::ControlFrame;
 use safe_cex_engine::SubscriptionTopic;
 use safe_cex_engine::socket_lifecycle::{
-    AuthEvidence, AuthMode, AuthRecovery, Control, ControlPolicy, DataSilence, EncodedBatch,
-    FeedId, FeedPolicy, Interest, Invalidation, LifecycleEvent, SocketError, TrafficPolicy,
+    AuthEvidence, AuthMode, AuthRecovery, Control, ControlPolicy, DataSilence, EncodedBatch, Epoch,
+    FeedId, FeedPolicy, Interest, Invalidation, LifecycleEvent, RetireReason, SocketError,
+    TrafficPolicy,
 };
+
+const ORDER_SUBSCRIBE_TIMEOUT_MS: f64 = 10_000.;
+
+pub(super) struct PendingOrderTopics {
+    timer: TimerId,
+    topics: Vec<(&'static str, &'static str)>,
+}
+
+fn order_topics(channel: usize) -> &'static [&'static str] {
+    if channel == BUSINESS {
+        &["orders-algo", "algo-advance"]
+    } else {
+        &["orders"]
+    }
+}
+
+impl Okx {
+    pub(super) fn await_order_subscriptions(&mut self, cx: &mut Cx<'_, Pending>, epoch: Epoch) {
+        let Some(channel) = self.feed_channel(epoch.feed()) else {
+            return;
+        };
+        if !self.connections[channel].order_gap {
+            return;
+        }
+        cx.hold_order_coverage();
+        let topics = self
+            .instrument_types()
+            .iter()
+            .flat_map(|kind| {
+                order_topics(channel)
+                    .iter()
+                    .map(move |name| (*name, kind.as_str()))
+            })
+            .collect();
+        self.connections[channel].pending_order_topics = Some(PendingOrderTopics {
+            timer: cx.set_timer(ORDER_SUBSCRIBE_TIMEOUT_MS),
+            topics,
+        });
+    }
+
+    pub(super) fn ack_order_subscription(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        channel: usize,
+        arg: &wire::Arg<'_>,
+    ) {
+        let connection = &mut self.connections[channel];
+        let Some(topics) = &mut connection.pending_order_topics else {
+            return;
+        };
+        topics
+            .topics
+            .retain(|&(name, kind)| name != arg.channel || kind != arg.inst_type);
+        if !topics.topics.is_empty() {
+            return;
+        }
+        cx.clear_timer(topics.timer);
+        connection.pending_order_topics = None;
+        connection.order_gap = false;
+        cx.orders_stream_resumed();
+        self.socket_account_ready(cx, true);
+    }
+
+    pub(super) fn order_channel_terminated(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        channel: usize,
+        topic: &str,
+    ) -> bool {
+        if channel == PUBLIC
+            || self.credentials.is_none()
+            || !order_topics(channel).contains(&topic)
+        {
+            return false;
+        }
+        let Some(feed) = self.connections[channel].feed else {
+            return false;
+        };
+        cx.notice(
+            Level::Warn,
+            code::SUBSCRIPTION_REJECTED,
+            format!("OKX terminated the {topic} subscription at the connection limit"),
+        );
+        cx.retire_socket(feed, RetireReason::Closed);
+        true
+    }
+
+    pub(super) fn order_subscription_timed_out(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        timer: TimerId,
+    ) -> bool {
+        let Some(connection) = self.connections.iter_mut().find(|connection| {
+            connection
+                .pending_order_topics
+                .as_ref()
+                .is_some_and(|pending| pending.timer == timer)
+        }) else {
+            return false;
+        };
+        connection.pending_order_topics = None;
+        if let Some(feed) = connection.feed {
+            cx.notice(
+                Level::Warn,
+                code::STREAM_UNAVAILABLE,
+                "OKX order subscriptions were not confirmed",
+            );
+            cx.retire_socket(feed, RetireReason::Closed);
+        }
+        true
+    }
+}
 #[derive(serde::Deserialize)]
 struct EventName<'a> {
     #[serde(default)]
@@ -29,7 +142,99 @@ pub(super) fn book_topic(inst_id: &str) -> Topic<'_> {
 fn candle_channel(interval: Interval) -> Option<String> {
     bar(interval).map(|bar| format!("candle{bar}"))
 }
+pub(super) enum MissingTopic {
+    /// First refusal: the topic is retired now. `reported`: another topic with
+    /// the same `instId` was already warned about (an index's underlying is its own id).
+    Retired { reported: bool },
+    /// The topic was already retired, or its instrument has left the catalogue.
+    Repeat,
+}
+/// The topic a 60018 message names when the frame carries no `arg`: OKX's
+/// `...channel:<channel>,instId:<instId> doesn't exist. ...`, or the exact
+/// `<channel> subscribe for <instId> doesn't exist`.
+fn refused_topic(msg: &str) -> Option<(&str, &str)> {
+    let token = |value: &str| {
+        !value.is_empty() && !value.contains(|c: char| c.is_whitespace() || c == ',' || c == ':')
+    };
+    let (channel, id) = match msg.split_once("channel:") {
+        Some((_, rest)) => {
+            let (channel, rest) = rest.split_once(",instId:")?;
+            (channel, rest.split_once(" doesn't exist")?.0)
+        }
+        None => msg
+            .strip_suffix(" doesn't exist")?
+            .split_once(" subscribe for ")?,
+    };
+    (token(channel) && token(id)).then_some((channel, id))
+}
+/// The instrument topic an error frame names, by its `arg` or OKX's message.
+fn named_topic<'a>(message: &wire::Message<'a>) -> Option<(&'a str, &'a str)> {
+    if !message.arg.inst_type.is_empty() {
+        return None;
+    }
+    if !message.arg.channel.is_empty() && !message.arg.inst_id.is_empty() {
+        Some((message.arg.channel, message.arg.inst_id))
+    } else if message.arg.channel.is_empty() && message.arg.inst_id.is_empty() {
+        refused_topic(message.msg)
+    } else {
+        None
+    }
+}
 impl Okx {
+    /// OKX's 60035 refusal to unsubscribe a public topic no longer desired: a
+    /// retired topic or a departed instrument, so nothing was streaming (TEAL-588).
+    pub(super) fn dropped_topic_unsubscribe_refused(
+        &self,
+        store: &safe_cex_engine::Store,
+        message: &wire::Message<'_>,
+    ) -> bool {
+        if message.code != "60035" {
+            return false;
+        }
+        let Some((channel, id)) = named_topic(message) else {
+            return false;
+        };
+        let key = interest_key(&Topic::instrument(channel, id));
+        !self
+            .desired_socket_interests(store, PUBLIC)
+            .iter()
+            .any(|interest| interest.key.as_ref() == key)
+    }
+    /// A native 60018 refusal of a desired public topic retires it while the
+    /// catalogue keeps its instrument. `None`: not such a refusal, reported as before.
+    pub(super) fn retire_missing_public_topic(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        message: &wire::Message<'_>,
+    ) -> Option<MissingTopic> {
+        if message.code != "60018" {
+            return None;
+        }
+        let (channel, id) = named_topic(message)?;
+        let key = interest_key(&Topic::instrument(channel, id));
+        if self.refused_public_topics.contains_key(&key) {
+            return Some(MissingTopic::Repeat);
+        }
+        // Bind the refusal to a real desired interest, never arbitrary wire input.
+        let desired = self
+            .desired_socket_interests(cx.store, PUBLIC)
+            .iter()
+            .any(|interest| interest.key.as_ref() == key);
+        if !desired {
+            // A catalogue removed it: OKX answers a subscribe sent before that.
+            return self
+                .departed_instruments
+                .contains(id)
+                .then_some(MissingTopic::Repeat);
+        }
+        let reported = self
+            .refused_public_topics
+            .values()
+            .any(|refused| refused == id);
+        self.refused_public_topics.insert(key, id.to_owned());
+        Some(MissingTopic::Retired { reported })
+    }
+
     /// The feed and key `desired_socket_interests` streams `topic` under.
     pub(super) fn topic_interest(
         &self,
@@ -59,22 +264,33 @@ impl Okx {
         channel: usize,
     ) -> Vec<Interest> {
         let mut values = Vec::new();
-        let mut add =
-            |topic: Topic<'_>| values.push(Interest::from_wire_args(interest_key(&topic)));
+        let mut add = |topic: Topic<'_>| {
+            let key = interest_key(&topic);
+            if channel != PUBLIC || !self.refused_public_topics.contains_key(&key) {
+                values.push(Interest::from_wire_args(key));
+            }
+        };
         if channel == PUBLIC {
-            for name in [
-                "tickers",
-                "mark-price",
-                "index-tickers",
-                "open-interest",
-                "funding-rate",
-            ] {
+            let channels: &[&str] = if self.is_spot() {
+                &["tickers"]
+            } else {
+                &[
+                    "tickers",
+                    "mark-price",
+                    "index-tickers",
+                    "open-interest",
+                    "funding-rate",
+                ]
+            };
+            for &name in channels {
                 let mut seen = HashSet::new();
                 for market in store.markets() {
+                    // OKX publishes an index under the underlying, never an instrument id.
                     let id = if name == "index-tickers" {
-                        self.products
-                            .get(&market.id)
-                            .map_or(market.id.as_str(), |p| p.underlying.as_str())
+                        match self.products.get(&market.id) {
+                            Some(product) => product.underlying.as_str(),
+                            None => continue,
+                        }
                     } else {
                         &market.id
                     };
@@ -98,11 +314,11 @@ impl Okx {
                     });
                 }
                 for kind in self.instrument_types() {
-                    for name in if channel == 1 {
-                        &["positions", "orders"][..]
-                    } else {
-                        &["orders-algo", "algo-advance"][..]
-                    } {
+                    let account_topics = (channel == 1 && !self.is_spot()).then_some("positions");
+                    for name in account_topics
+                        .into_iter()
+                        .chain(order_topics(channel).iter().copied())
+                    {
                         add(Topic {
                             channel: name,
                             inst_id: None,
@@ -176,7 +392,7 @@ impl Okx {
                 close_floors: &[],
                 // Tickers and books stream all session; a socket with only those gone quiet is dead.
                 data_silence: (channel == PUBLIC).then_some(DataSilence {
-                    after_ms: 60_000.,
+                    after_ms: DataSilence::AFTER_MS,
                     streams: &[r#"{"channel":"tickers""#, r#"{"channel":"books""#],
                 }),
             };
@@ -283,7 +499,14 @@ impl Okx {
                 }
             }
             LifecycleEvent::Retired { epoch, .. } => {
-                if self.feed_channel(epoch.feed()) == Some(PUBLIC) {
+                let channel = self.feed_channel(epoch.feed()).ok_or(SocketError::Stale)?;
+                if let Some(pending) = self.connections[channel].pending_order_topics.take() {
+                    cx.clear_timer(pending.timer);
+                }
+                if channel == crate::account::PRIVATE {
+                    self.positions_stream_lost(cx);
+                }
+                if channel == PUBLIC {
                     for (symbol, state) in &mut self.books {
                         let published = state.sequence.is_some() || !state.book.is_empty();
                         state.sequence = None;
@@ -293,6 +516,9 @@ impl Okx {
                             cx.book_changed(symbol);
                         }
                     }
+                } else if self.credentials.is_some() {
+                    self.connections[channel].order_gap = true;
+                    cx.hold_order_coverage();
                 }
             }
             LifecycleEvent::Ping(epoch) => cx.send(epoch.socket(), ControlFrame::heartbeat("ping")),
@@ -407,6 +633,72 @@ mod encoding_tests {
     use super::*;
     use safe_cex_engine::test_support::ProbeVenue;
 
+    fn market(id: String, index: usize) -> Market {
+        Market {
+            id,
+            symbol: format!("S{index}"),
+            pretty_symbol: None,
+            base: "B".into(),
+            quote: "USDT".into(),
+            active: true,
+            precision: Precision {
+                amount: 1.,
+                price: 0.1,
+            },
+            limits: Limits {
+                amount: MinMax { min: 1., max: 100. },
+                leverage: MinMax { min: 1., max: 10. },
+                price: None,
+            },
+            contract_size: Some(1.),
+            is_expiring: None,
+            is_inverse: None,
+            is_spot: None,
+            is_perpetual: Some(true),
+            is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
+            taker_fee: None,
+            maker_fee: None,
+        }
+    }
+
+    /// TEAL-588: OKX publishes an index under the product's underlying, never under
+    /// an instrument id, so a market without product metadata streams no index.
+    #[test]
+    fn index_tickers_follow_product_underlyings_only() {
+        let probe = ProbeVenue::new(
+            Okx::new(Options::default()),
+            |venue: &mut Okx, cx: &mut Cx<'_, Pending>| {
+                venue.products.insert(
+                    "ZEC-USDT-SWAP".into(),
+                    Product {
+                        kind: InstrumentType::Swap,
+                        underlying: "ZEC-USDT".into(),
+                        settle_ccy: "USDT".into(),
+                    },
+                );
+                cx.store.set_markets(vec![
+                    market("ZEC-USDT-SWAP".into(), 0),
+                    market("RVN-USDT-SWAP".into(), 1),
+                ]);
+                venue.managed_connect(cx, PUBLIC).unwrap();
+            },
+        );
+        let mut engine = safe_cex_engine::test_support::seeded_engine(probe);
+        engine.start(0.);
+        let venue = &engine.venue().venue;
+        let index: Vec<_> = venue
+            .desired_socket_interests(engine.store(), PUBLIC)
+            .iter()
+            .filter_map(|interest| {
+                let args = serde_json::from_str::<TopicArgs<'_>>(&interest.wire_args).unwrap();
+                (args.channel == "index-tickers").then(|| args.inst_id.unwrap().to_owned())
+            })
+            .collect();
+        assert_eq!(index, ["ZEC-USDT"]);
+    }
+
     #[test]
     fn large_catalog_encoding_preserves_topic_market_and_first_underlying_order() {
         let probe = ProbeVenue::new(
@@ -423,31 +715,7 @@ mod encoding_tests {
                             settle_ccy: "USDT".into(),
                         },
                     );
-                    markets.push(Market {
-                        id,
-                        symbol: format!("S{index}"),
-                        pretty_symbol: None,
-                        base: "B".into(),
-                        quote: "USDT".into(),
-                        active: true,
-                        precision: Precision {
-                            amount: 1.,
-                            price: 0.1,
-                        },
-                        limits: Limits {
-                            amount: MinMax { min: 1., max: 100. },
-                            leverage: MinMax { min: 1., max: 10. },
-                            price: None,
-                        },
-                        contract_size: Some(1.),
-                        is_expiring: None,
-                        is_inverse: None,
-                        is_spot: None,
-                        is_perpetual: Some(true),
-                        is_read_only: None,
-                        taker_fee: None,
-                        maker_fee: None,
-                    });
+                    markets.push(market(id, index));
                 }
                 cx.store.set_markets(markets);
                 venue.managed_connect(cx, PUBLIC).unwrap();

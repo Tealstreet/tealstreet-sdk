@@ -306,6 +306,7 @@ fn actual_private_bootstrap_info_reads_are_unsigned_managed_calls() {
                             "spotClearinghouseState" => {
                                 r#"{"balances":[{"coin":"USDC","total":"1100","hold":"0"}],"tokenToAvailableAfterMaintenance":[[0,"1050"]]}"#
                             }
+                            "referral" => r#"{"referredBy":null}"#,
                             other => panic!("unexpected native request {other}"),
                         };
                         reply(&mut engine, &request, body);

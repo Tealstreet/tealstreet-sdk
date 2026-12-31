@@ -169,7 +169,11 @@ files or block the local executor. An already-started write may still complete
 after the caller cancels, as with the cache’s detached persistence.
 
 Redis connects lazily, retains separate 1-second read and 15-second bulk
-connections, and uses SCAN MATCH/COUNT 500. Lane deadlines include waiting for
+connections, and uses SCAN MATCH/COUNT 500. Chunk writes are `SET … EX` 30 days and
+reads `GETEX … EX` 30 days (`CHUNK_TTL_SECONDS`), so active series stay resident
+and abandoned ones expire; forming candles are never persisted, so no shorter
+class exists. Redis 6.2+ is required for GETEX. The TS twin is
+`packages/safe-cex-server`'s `CANDLE_CHUNK_TTL_SECONDS`. Lane deadlines include waiting for
 connection initialization; concurrent cold reads must not queue repeated 1s
 connection waits beyond their own budget. The candle-server owner selects best-effort Redis operations: failed GETs become
 individual missing records, preserving successfully loaded siblings; writes,

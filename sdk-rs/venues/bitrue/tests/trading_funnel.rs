@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
 //! B2 originals (docs/plans/RUST_BITRUE_REQUEST_FUNNEL.md, controls 7-15):
 //! trading writes on Preflight roots and serial or complete Plans.
 mod support;
@@ -110,6 +111,75 @@ fn ambiguous_http_signature_response_never_resends_a_released_setting_write() {
             Some(Outcome::Unknown),
             "HTTP {status}: reconcile instead of resending"
         );
+    }
+}
+
+fn outcome_unknown_events(h: &Harness) -> Vec<&safe_cex_engine::LogEvent> {
+    h.notices
+        .iter()
+        .filter_map(|n| match n {
+            Notice::Event(event) if event.code == "order.outcome_unknown" => Some(event),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A released -1022 at HTTP 400 grants the leverage write one resend; when its signature
+/// is then refused, the engine journal alone seals it Unknown and reports it exactly once.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once() {
+    use safe_cex_engine::test_support::RefusingSigner;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for refused in [false, true] {
+        let (venue, inner, identities) = Options {
+            key: Some("replay-key".into()),
+            secret: Some("replay-secret".into()),
+            ..Options::default()
+        }
+        .build();
+        let refuse = Arc::new(AtomicBool::new(false));
+        let mut e = safe_cex_engine::test_support::seeded_engine(venue);
+        e.set_signer(Some(Arc::new(RefusingSigner {
+            inner,
+            refuse: refuse.clone(),
+        })))
+        .unwrap();
+        e.set_identities(identities).unwrap();
+        let mut h = Harness::from_engine(e);
+        h.command(leverage(8));
+        let first = h.take(Method::Post, "/fapi/v2/level_edit");
+        let request = first.id.0;
+        refuse.store(refused, Ordering::SeqCst);
+        h.reply_status(
+            first,
+            400,
+            r#"{"code":-1022,"msg":"Signature for this request is not valid."}"#,
+        );
+        if !refused {
+            // Control: the same answer grants and releases the one resend.
+            assert_eq!(level_edits(&h), 1, "the granted resend is released");
+            assert_eq!(terminals(&h, 8), 0, "the resend is still in flight");
+            assert!(outcome_unknown_events(&h).is_empty());
+            continue;
+        }
+        assert_eq!(level_edits(&h), 0, "the resend was refused unsigned");
+        assert_eq!(terminals(&h, 8), 1, "one terminal");
+        assert_eq!(
+            failure(&h, 8).expect("one terminal").outcome,
+            Some(Outcome::Unknown)
+        );
+        let events = outcome_unknown_events(&h);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let fields = &events[0].fields;
+        assert!(
+            fields.contains(&("request", request.to_string().into())),
+            "{fields:?}"
+        );
+        assert!(fields.contains(&("status", 400u16.into())), "{fields:?}");
+        h.now += 1_000.0;
+        h.elapse();
+        assert_eq!(outcome_unknown_events(&h).len(), 1, "reported exactly once");
     }
 }
 
@@ -231,8 +301,11 @@ fn an_unproven_verify_prepares_no_replacement() {
     let error = failure(&h, 7).expect("one terminal");
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert!(
-        error.message.contains("could not be confirmed")
-            && error.message.contains("Check Open Orders"),
+        error.message.contains("wasn’t confirmed")
+            && error
+                .message
+                .replace("Check your open orders", "Check Open Orders")
+                .contains("Check Open Orders"),
         "{}",
         error.message
     );
@@ -415,7 +488,7 @@ fn a_lost_protective_create_fences_cancel_all_until_a_primary_reconcile() {
         command: 8,
         symbol: "E-BTC-USDT".into(),
     });
-    assert!(failure(&h, 8).is_some_and(|e| e.message.contains("uncertain")));
+    assert!(failure(&h, 8).is_some_and(|e| e.message.contains("confirm")));
     // Answer reads that predate the seal; the reconcile is Primary-signed.
     let reconcile = loop {
         let Some(read) = h
@@ -551,7 +624,7 @@ fn a_signature_refusal_then_a_lost_resend_keeps_cancel_all_fenced() {
     assert!(
         failure(&h, 8).is_some_and(|e| e
             .message
-            .starts_with("Bitrue protective placement outcome is uncertain")),
+            .starts_with("A Bitrue protection order hasn’t been confirmed")),
         "the venue fence holds cancel-all: {:?}",
         failure(&h, 8)
     );
@@ -613,7 +686,7 @@ fn a_stop_whose_replacement_is_refused_says_the_position_is_unprotected() {
     assert!(
         error
             .message
-            .contains("Your E-BTC-USDT long position may have no stop"),
+            .contains("Your E-BTC-USDT long position’s stop was cancelled, but its replacement wasn’t confirmed"),
         "{}",
         error.message
     );
@@ -627,24 +700,32 @@ fn a_stop_whose_replacement_is_refused_says_the_position_is_unprotected() {
 }
 #[test]
 fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
-    let mut h = Harness::new();
-    h.order(0.0);
-    h.amend();
-    let inspect = h.take(Method::Get, "/fapi/v2/order?");
-    h.reply(inspect, &detail("NEW", 0.0, ""));
-    let cancel = h.take(Method::Post, "/fapi/v2/cancel");
-    h.reply(
-        cancel,
-        &format!(r#"{{"code":"0","data":{{"orderId":{ORDER}}}}}"#),
-    );
-    let verify = h.take(Method::Get, "/fapi/v2/order?");
-    h.reply(verify, &detail("CANCELED", 0.0, ""));
-    let create = h.take(Method::Post, "/fapi/v2/order");
-    h.reply(create, r#"{"code":"-2019","msg":"insufficient margin"}"#);
-    let error = failure(&h, 7).expect("a failure");
-    assert!(
-        error.message.contains("Your E-BTC-USDT order is gone"),
-        "{}",
-        error.message
-    );
+    // -2017 is a documented refusal; -2019 is not, so it stays unconfirmed (TEAL-240).
+    for (reply, words) in [
+        (
+            r#"{"code":"-2017","msg":"insufficient balance"}"#,
+            "Your E-BTC-USDT order was cancelled and its replacement was declined",
+        ),
+        (
+            r#"{"code":"-2019","msg":"insufficient margin"}"#,
+            "Your E-BTC-USDT order was cancelled, but its replacement wasn’t confirmed",
+        ),
+    ] {
+        let mut h = Harness::new();
+        h.order(0.0);
+        h.amend();
+        let inspect = h.take(Method::Get, "/fapi/v2/order?");
+        h.reply(inspect, &detail("NEW", 0.0, ""));
+        let cancel = h.take(Method::Post, "/fapi/v2/cancel");
+        h.reply(
+            cancel,
+            &format!(r#"{{"code":"0","data":{{"orderId":{ORDER}}}}}"#),
+        );
+        let verify = h.take(Method::Get, "/fapi/v2/order?");
+        h.reply(verify, &detail("CANCELED", 0.0, ""));
+        let create = h.take(Method::Post, "/fapi/v2/order");
+        h.reply(create, reply);
+        let error = failure(&h, 7).expect("a failure");
+        assert!(error.message.contains(words), "{}", error.message);
+    }
 }

@@ -8,9 +8,9 @@
 use crate::Command;
 
 /// Refusal for a write that arrives before the venue's metadata loads.
-pub const MARKETS_NOT_LOADED: &str = "markets not loaded";
+pub const MARKETS_NOT_LOADED: &str = "Markets are still loading";
 /// Refusal for a command a frame-fed engine leaves to its data source.
-pub const DATA_SOURCE_ONLY: &str = "a frameFed engine executes only writes";
+pub const DATA_SOURCE_ONLY: &str = "This account connection doesn’t support data reads";
 
 /// How long after a fence was raised a source frame must have been written to
 /// lift it: the venue's own propagation to the source's private stream.
@@ -27,8 +27,13 @@ pub fn is_write(command: &Command) -> bool {
     matches!(
         command,
         Command::PlaceOrders { .. }
+            | Command::PlaceSizedOrders { .. }
+            | Command::AmendOrderSize { .. }
             | Command::CancelOrders { .. }
+            | Command::CancelOrdersWithoutStop { .. }
+            | Command::CoverFilledPart { .. }
             | Command::CancelOrdersWithSymbols { .. }
+            | Command::CancelVisibleOrder { .. }
             | Command::AmendOrder { .. }
             | Command::AmendOrderWithSymbol { .. }
             | Command::CancelSymbolOrders { .. }
@@ -43,21 +48,22 @@ pub fn is_write(command: &Command) -> bool {
     )
 }
 
-/// Why a frame-fed engine refuses `command`, if it does. A refreshMarkets
-/// reload is the one non-write it runs.
+/// Why a frame-fed engine refuses `command`, if it does. The non-writes it runs are a
+/// refreshMarkets reload and `FilledPartsDue`, which reads nothing but its own store.
 pub fn refusal(command: &Command, markets_loaded: bool) -> Option<&'static str> {
     if is_write(command) {
         return (!markets_loaded).then_some(MARKETS_NOT_LOADED);
     }
     match command {
         Command::Venue {
-            action: crate::VenueAction::RefreshMarkets,
+            action: crate::VenueAction::RefreshMarkets | crate::VenueAction::FilledPartsDue,
             ..
         } => None,
         _ => Some(DATA_SOURCE_ONLY),
     }
 }
 
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod tests {
     use super::*;

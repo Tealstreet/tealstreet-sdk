@@ -7,7 +7,57 @@ pub type Str<'a> = Cow<'a, str>;
 
 pub use safe_cex_engine::de::{number, optional_number};
 
+pub(super) fn http_failure(class: &'static str, response: safe_cex_engine::Response<'_>) -> String {
+    let mut message = format!("MEXC HTTP {}", response.status);
+    let code = http_venue_code(response.body);
+    if response.status != 425 && code.is_none() {
+        return message;
+    }
+    message.push_str(" requestClass=");
+    message.push_str(class);
+    if let Some(code) = code {
+        message.push_str(&format!(" venueCode={code}"));
+    }
+    message
+}
+
+/// The numeric `code` of a non-200 MEXC object envelope. Its free text never leaves.
+pub(super) fn http_venue_code(body: &str) -> Option<u64> {
+    if !body.trim_ascii_start().starts_with('{') {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct Code {
+        #[serde(default, deserialize_with = "optional_number")]
+        code: Option<f64>,
+    }
+    serde_json::from_str::<Code>(body)
+        .ok()
+        .and_then(|envelope| envelope.code)
+        .filter(|code| code.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(code))
+        .map(|code| code as u64)
+}
+
 // TS public mappers use toNumber(value, fallback); private financial rows remain strict.
+/// 1 long, 2 short. Order pushes name it in words, while reads and position pushes number it.
+fn position_type<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Input<'a> {
+        Number(f64),
+        #[serde(borrow)]
+        Text(Str<'a>),
+    }
+    Ok(match Option::<Input<'_>>::deserialize(d)? {
+        Some(Input::Number(n)) => n,
+        Some(Input::Text(text)) => match text.as_ref() {
+            "long" => 1.0,
+            "short" => 2.0,
+            other => other.parse().unwrap_or(0.0),
+        },
+        None => 0.0,
+    })
+}
 fn public_optional_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -132,6 +182,10 @@ pub struct Contract<'a> {
     pub maker_fee_rate: f64,
     #[serde(default, deserialize_with = "number")]
     pub taker_fee_rate: f64,
+    #[serde(default, deserialize_with = "number")]
+    pub bid_limit_price_rate: f64,
+    #[serde(default, deserialize_with = "number")]
+    pub ask_limit_price_rate: f64,
 }
 
 #[derive(Deserialize)]
@@ -307,7 +361,7 @@ pub struct PositionRow<'a> {
     pub position_id: Str<'a>,
     #[serde(borrow)]
     pub symbol: Str<'a>,
-    #[serde(default, deserialize_with = "number")]
+    #[serde(default, deserialize_with = "position_type")]
     pub position_type: f64,
     #[serde(deserialize_with = "number")]
     pub hold_vol: f64,
@@ -365,7 +419,7 @@ pub struct OrderRow<'a> {
     pub trigger_price: f64,
     #[serde(default, deserialize_with = "number")]
     pub trigger_type: f64,
-    #[serde(default, deserialize_with = "number")]
+    #[serde(default, deserialize_with = "position_type")]
     pub position_type: f64,
     #[serde(default, deserialize_with = "number")]
     pub vol_type: f64,

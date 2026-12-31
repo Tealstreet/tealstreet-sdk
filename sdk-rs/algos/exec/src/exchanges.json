@@ -32,6 +32,14 @@
     ]
   },
   {
+    "name": "hyrotrader",
+    "displayName": "HyroTrader",
+    "requiredFields": [
+      "apiKey",
+      "apiSecret"
+    ]
+  },
+  {
     "name": "bybitspot",
     "displayName": "Bybit Spot",
     "requiredFields": [
@@ -175,6 +183,16 @@
     ]
   },
   {
+    "name": "lighter-robinhood",
+    "displayName": "Lighter Robinhood",
+    "requiredFields": [
+      "apiKey",
+      "apiSecret",
+      "applicationId",
+      "apiKeyIndex"
+    ]
+  },
+  {
     "name": "okx",
     "displayName": "OKX",
     "requiredFields": [
@@ -186,6 +204,24 @@
   {
     "name": "okxdemo",
     "displayName": "OKX Demo",
+    "requiredFields": [
+      "apiKey",
+      "apiSecret",
+      "passphrase"
+    ]
+  },
+  {
+    "name": "okxspot",
+    "displayName": "OKX Spot",
+    "requiredFields": [
+      "apiKey",
+      "apiSecret",
+      "passphrase"
+    ]
+  },
+  {
+    "name": "okxdemospot",
+    "displayName": "OKX Demo Spot",
     "requiredFields": [
       "apiKey",
       "apiSecret",

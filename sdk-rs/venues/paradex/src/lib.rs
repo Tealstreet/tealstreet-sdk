@@ -7,6 +7,7 @@ mod identity;
 mod public;
 mod sbe;
 pub mod sign;
+mod telemetry;
 mod trading;
 mod venue_state;
 mod wire;
@@ -48,6 +49,10 @@ pub enum Pending {
     Public(public::Request),
     Account(account::Request),
     Trade(trading::Request),
+    GoneOrder {
+        token: u64,
+        id: String,
+    },
     History(history::Request),
     PublicTrades(history::public_trades::Request),
     Identity(safe_cex_engine::request_context::Context),
@@ -90,6 +95,35 @@ impl Paradex {
 }
 
 impl Venue for Paradex {
+    /// Paradex has a cancel of a whole market, and a stop it no longer has counts as cancelled.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        // JWT renewal serves queued writes even when a polling read triggered it.
+        Some(matches!(
+            pending,
+            Pending::Trade(_) | Pending::Account(account::Request::Auth { .. })
+        ))
+    }
+    fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
+        safe_cex_engine::model::TriggerEntries::Conditional {
+            reduce_only: false,
+            time_in_force: true,
+        }
+    }
+    fn display_name(&self) -> Option<&str> {
+        Some("Paradex")
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(telemetry::engine_unknown)
+    }
+
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn http_plans() -> bool {
         false
     }
@@ -107,6 +141,12 @@ impl Venue for Paradex {
     }
 
     type Pending = Pending;
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Trade(request) => self.trading.request_command(request),
+            _ => None,
+        }
+    }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match pending {
@@ -153,6 +193,7 @@ impl Venue for Paradex {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             position_history: safe_cex_engine::PositionHistory::FillsSymbol,
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             client_order_lookup: true,
@@ -162,6 +203,12 @@ impl Venue for Paradex {
             fresh_positions: true,
             symbol_cancel_misses_unseen: true,
             order_read_covers: true,
+            // `prepare` sends the REDUCE_ONLY flag, children included; reduce-only orders larger than
+            // the position are cancelled (docs.paradex.trade order-instructions, TEAL-486).
+            enforces_reduce_only: true,
+            // An order names no parent or group (api.prod.paradex.trade/swagger/doc.json `OrderRequest`)
+            // and a flat account's leg closes `REDUCE_ONLY_WILL_INCREASE` (live, TEAL-1181).
+            refuses_resting_entry_legs: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -209,8 +256,14 @@ impl Venue for Paradex {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
+    fn moves_stop_in_place(
+        &self,
+        _store: &safe_cex_engine::Store,
+        order: &safe_cex_engine::model::Order,
+        _amount: Option<f64>,
+    ) -> bool {
+        (self.account.native_order(&order.id))
+            .is_some_and(|native| trading::editable_trigger(&native.kind))
     }
     // Private reads bind the account's JWT Session; the engine copies the Bearer
     // only at prepare and re-prepares when the JWT moves before release.
@@ -256,6 +309,22 @@ impl Venue for Paradex {
         }
         self.failures(cx);
     }
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        let token = read.token;
+        let path = trading::closed_order_path(cx, &read);
+        match self.account.background_context(cx) {
+            Some(context) => {
+                let pending = Pending::GoneOrder { token, id: read.id };
+                self.account.read(cx, context, &path, None, pending);
+            }
+            None => cx.gone_order_read(token, None),
+        }
+        self.failures(cx);
+    }
     fn on_item(&mut self, cx: &mut Cx<'_, Pending>, pending: &mut Pending, item: &str) {
         match pending {
             Pending::Public(request) => self.public_item(cx, request, item),
@@ -263,6 +332,7 @@ impl Venue for Paradex {
             Pending::History(request) => self.history.on_item(cx, request, item),
             Pending::PublicTrades(read) => history::public_trades::item(cx, read, item),
             Pending::Trade(_)
+            | Pending::GoneOrder { .. }
             | Pending::Identity(_)
             | Pending::Leverage(..)
             | Pending::BookQuery(_) => {}
@@ -287,6 +357,12 @@ impl Venue for Paradex {
                 }
             }
             Pending::Account(request) => self.account.on_response(cx, request, response),
+            Pending::GoneOrder { token, id } => {
+                let end = success(response)
+                    .ok()
+                    .and_then(|()| trading::order_end(response.body, &id));
+                cx.gone_order_read(token, end);
+            }
             Pending::Trade(request) => {
                 self.trading
                     .on_response(cx, &mut self.account, request, response)
@@ -354,6 +430,15 @@ impl Venue for Paradex {
         error: safe_cex_engine::VenueError,
     ) {
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
+            Pending::Trade(request) => {
+                self.trading
+                    .on_refused(cx, &mut self.account, request, error)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Pending::Account(account::Request::Auth { .. }) => {
+                self.account.auth_failed(cx, error);
+                self.failures(cx);
+            }
             Pending::BookQuery(context) => {
                 let _ = cx.fail_context(&context, error);
             }
@@ -505,6 +590,7 @@ impl Paradex {
                 self.trading
                     .on_failed(cx, &mut self.account, request, error)
             }
+            Pending::GoneOrder { token, .. } => cx.gone_order_read(token, None),
             Pending::History(request) => self.history.on_failed(cx, request, error),
         }
     }

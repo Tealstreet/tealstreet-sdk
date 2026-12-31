@@ -160,7 +160,7 @@ impl<P> Cx<'_, P> {
             return Err(Error::TimedOut);
         }
         let timer = TimerId(self.io.reserve_ids(1).ok_or(Error::Capacity)?.start);
-        self.io.core.timers.insert(timer, ());
+        self.io.core.timers.insert(timer, Default::default());
         self.io
             .core
             .actions

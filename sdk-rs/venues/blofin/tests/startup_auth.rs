@@ -373,6 +373,81 @@ fn rejected_socket_login_fails_startup_and_stops_reconnecting() {
     assert_eq!(rig.deactivated, 1);
 }
 
+/// The reads out when the key is refused still end, but nothing asks for another: not the
+/// positions read a lost stream made too old, nor the retry of a failed order read.
+#[test]
+fn no_account_read_follows_a_refused_startup() {
+    let mut engine = engine(keyed());
+    let mut rig = Rig::default();
+    let (margin, mode, private) = to_settings(&mut engine, &mut rig);
+    respond(&mut engine, &margin, 200, MARGIN, 2.);
+    respond(&mut engine, &mode, 200, MODE, 2.);
+    let out = rig.take_prepared(&mut engine, 2.);
+    let read = |path: &str| {
+        let found = |a: &&Action| matches!(a, Action::Http(r) if r.url.contains(path));
+        out.iter().find(found).expect(path).clone()
+    };
+    let (positions, orders) = (read("account/positions"), read("orders-pending"));
+    respond(
+        &mut engine,
+        &positions,
+        200,
+        r#"{"code":"0","data":[]}"#,
+        2.,
+    );
+    let balances = rig.take_prepared(&mut engine, 2.);
+    let balances = balances.iter().find(|a| matches!(a, Action::Http(_)));
+    let balances = balances.expect("the balance half").clone();
+
+    let login = |engine: &mut Engine<Blofin>, socket, at: f64, text: &str| {
+        engine.handle(at, Event::WsOpened { socket });
+        engine.drain_actions().for_each(drop);
+        engine.handle(at, Event::WsMessage { socket, text });
+    };
+    login(&mut engine, private, 3., r#"{"event":"login","code":"0"}"#);
+    rig.take(&mut engine);
+    engine.handle(
+        4.,
+        Event::WsClosed {
+            socket: private,
+            code: 1006,
+        },
+    );
+    rig.take(&mut engine);
+    let (at, again) = rig
+        .until(&mut engine, |a| {
+            private_connect(std::slice::from_ref(a)).is_some()
+        })
+        .expect("reconnects");
+    let again = private_connect(&[again]).unwrap();
+    let refused = r#"{"event":"error","code":"152408","msg":"Passphrase error"}"#;
+    login(&mut engine, again, at, refused);
+    rig.take(&mut engine);
+    assert_eq!(rig.failures.len(), 1, "startup was refused");
+
+    let wallet = r#"{"code":"0","data":[{"currency":"USDT","balance":"1000"}]}"#;
+    respond(&mut engine, &balances, 200, wallet, at);
+    let Action::Http(orders) = orders else {
+        unreachable!()
+    };
+    engine.handle(
+        at,
+        Event::HttpFailed {
+            request: orders.id,
+            error: "timed out",
+        },
+    );
+    let mut later = rig.take_prepared(&mut engine, at);
+    later.extend(rig.run(&mut engine, 600_000.));
+    let reads: Vec<_> = (later.iter())
+        .filter_map(|a| match a {
+            Action::Http(r) if !r.url.contains("/market/") => Some(&r.url),
+            _ => None,
+        })
+        .collect();
+    assert!(reads.is_empty(), "{reads:?}");
+}
+
 #[test]
 fn generic_socket_login_failure_reconnects() {
     let mut engine = engine(keyed());

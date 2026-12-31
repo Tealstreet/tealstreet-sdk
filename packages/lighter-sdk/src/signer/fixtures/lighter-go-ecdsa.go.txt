@@ -1,0 +1,102 @@
+// Generator for lighter-go-ecdsa.json: ECDSA Lighter signing vectors from lighter-go,
+// the reference signer (elliottech/lighter-go at b1223ce). To regenerate, save as
+// main.go in a module that requires github.com/elliottech/lighter-go and run:
+//   go run . > lighter-go-ecdsa.json
+package main
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/elliottech/lighter-go/signer"
+	"github.com/elliottech/lighter-go/types"
+	"github.com/elliottech/lighter-go/types/txtypes"
+)
+
+type hasher interface {
+	Hash(uint32) ([]byte, error)
+}
+
+type vector struct {
+	Name     string          `json:"name"`
+	TxType   int             `json:"txType"`
+	TxHash   string          `json:"txHash"`
+	Sig      string          `json:"signature"`
+	TxInfo   json.RawMessage `json:"txInfo"`
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func main() {
+	const keyHex = "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318"
+	const chainId = uint32(304)
+	key := must(signer.NewECDSAKeyManager(keyHex))
+	account := int64(718895)
+	apiKey := uint8(3)
+	expiredAt := int64(1765400000000)
+	ops := func(nonce int64, attrs *types.L2TxAttributes) *types.TransactOpts {
+		n := nonce
+		return &types.TransactOpts{FromAccountIndex: &account, ApiKeyIndex: &apiKey, ExpiredAt: expiredAt, Nonce: &n, TxAttributes: attrs}
+	}
+	integrator := int64(281474976710654)
+	taker := uint32(50)
+	maker := uint32(20)
+	builder := &types.L2TxAttributes{IntegratorAccountIndex: &integrator, IntegratorTakerFee: &taker, IntegratorMakerFee: &maker}
+
+	var out []vector
+	add := func(name string, txType int, tx interface {
+		hasher
+	}, sig []byte) {
+		h := must(tx.Hash(chainId))
+		out = append(out, vector{Name: name, TxType: txType, TxHash: hex.EncodeToString(h), Sig: hex.EncodeToString(sig), TxInfo: must(json.Marshal(tx))})
+	}
+	limit := &types.CreateOrderTxReq{MarketIndex: 1, ClientOrderIndex: 1234567, BaseAmount: 1000, Price: 350000, IsAsk: 0, Type: txtypes.LimitOrder, TimeInForce: txtypes.GoodTillTime, ReduceOnly: 0, TriggerPrice: 0, OrderExpiry: 1767800000000}
+	c1 := must(types.ConstructCreateOrderTx(key, chainId, limit, ops(11, nil)))
+	add("create_order", txtypes.TxTypeL2CreateOrder, c1, c1.Sig)
+	c2 := must(types.ConstructCreateOrderTx(key, chainId, limit, ops(12, builder)))
+	add("create_order_builder", txtypes.TxTypeL2CreateOrder, c2, c2.Sig)
+	m := must(types.ConstructL2ModifyOrderTx(key, chainId, &types.ModifyOrderTxReq{MarketIndex: 1, Index: 1234567, BaseAmount: 1200, Price: 351000, TriggerPrice: 0}, ops(13, nil)))
+	add("modify_order", txtypes.TxTypeL2ModifyOrder, m, m.Sig)
+	cancel := must(types.ConstructL2CancelOrderTx(key, chainId, &types.CancelOrderTxReq{MarketIndex: 1, Index: 1234567}, ops(14, nil)))
+	add("cancel_order", txtypes.TxTypeL2CancelOrder, cancel, cancel.Sig)
+	lev := must(types.ConstructUpdateLeverageTx(key, chainId, &types.UpdateLeverageTxReq{MarketIndex: 1, InitialMarginFraction: 500, MarginMode: 0}, ops(15, nil)))
+	add("update_leverage", txtypes.TxTypeL2UpdateLeverage, lev, lev.Sig)
+	tr := must(types.ConstructTransferTx(key, chainId, &types.TransferTxReq{ToAccountIndex: 718896, AssetIndex: 3, FromRouteType: 0, ToRouteType: 0, Amount: 1000000, USDCFee: 0}, ops(16, nil)))
+	add("transfer", txtypes.TxTypeL2Transfer, tr, tr.Sig)
+	ap := must(types.ConstructApproveIntegratorTx(key, chainId, &types.ApproveIntegratorTxReq{IntegratorAccountIndex: integrator, MaxPerpsTakerFee: 500, MaxPerpsMakerFee: 500, MaxSpotTakerFee: 0, MaxSpotMakerFee: 0, ApprovalExpiry: 1797000000000}, ops(17, nil)))
+	add("approve_integrator", txtypes.TxTypeL2ApproveIntegrator, ap, ap.Sig)
+	sl := &types.CreateOrderTxReq{MarketIndex: 1, ClientOrderIndex: 0, BaseAmount: 1000, Price: 300000, IsAsk: 0, Type: txtypes.StopLossOrder, TimeInForce: txtypes.ImmediateOrCancel, ReduceOnly: 1, TriggerPrice: 310000, OrderExpiry: 1767800000000}
+	tp := &types.CreateOrderTxReq{MarketIndex: 1, ClientOrderIndex: 0, BaseAmount: 1000, Price: 400000, IsAsk: 0, Type: txtypes.TakeProfitOrder, TimeInForce: txtypes.ImmediateOrCancel, ReduceOnly: 1, TriggerPrice: 390000, OrderExpiry: 1767800000000}
+	sl.IsAsk, tp.IsAsk = 1, 1
+	g := must(types.ConstructL2CreateGroupedOrdersTx(key, chainId, &types.CreateGroupedOrdersTxReq{GroupingType: txtypes.GroupingType_OneCancelsTheOther, Orders: []*types.CreateOrderTxReq{sl, tp}}, ops(18, builder)))
+	add("create_grouped_orders_oco_builder", txtypes.TxTypeL2CreateGroupedOrders, g, g.Sig)
+
+	token := must(types.ConstructAuthToken(key, time.Unix(1765400060, 0), ops(0, nil)))
+	addr := key.Address()
+	doc := map[string]any{
+		"source":     "elliottech/lighter-go b1223ce (ECDSAKeyManager, crypto.Sign RFC6979 low-s, r||s)",
+		"privateKey": keyHex,
+		"publicKey":  hex.EncodeToString(key.PubKeyBytes()),
+		"address":    hex.EncodeToString(addr[:]),
+		"chainId":    chainId,
+		"accountIndex": account,
+		"apiKeyIndex":  apiKey,
+		"expiredAt":  expiredAt,
+		"authToken": map[string]any{"deadline": 1765400060, "token": token},
+		"transactions": out,
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(doc); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}

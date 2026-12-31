@@ -1,0 +1,14 @@
+{
+  "captured": "2026-12-01: GRVT mainnet, team test account with no XRP_USDT_Perp position (TEAL-42); sub-account, signer and signature not recorded. Signed as a plain Order without the builder fee, which this account's 0.0003 authorization would refuse first",
+  "request": {
+    "method": "POST",
+    "url": "https://trades.grvt.io/lite/v1/create_order",
+    "body": "{\"o\":{\"sa\":\"<sub-account>\",\"im\":false,\"ti\":\"GOOD_TILL_TIME\",\"po\":false,\"ro\":true,\"l\":[{\"i\":\"XRP_USDT_Perp\",\"s\":\"9.3\",\"lp\":\"0.6519\",\"ib\":true}],\"s\":\"<signature>\",\"m\":{\"co\":\"1796074138373573\",\"ct\":\"1796074138381000000\"}}}"
+  },
+  "response": {
+    "status": 400,
+    "body": "{\"c\":2400,\"m\":\"Reduce only order with no position\",\"s\":400}"
+  },
+  "orderLookupAfter": "{\"c\":1004,\"m\":\"Data Not Found\",\"s\":404}",
+  "openOrdersAfter": "{\"r\":[]}"
+}

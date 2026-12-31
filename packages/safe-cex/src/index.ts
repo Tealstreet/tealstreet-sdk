@@ -7,7 +7,6 @@
  */
 
 import type { BaseExchange } from './exchanges/base';
-import type { Store } from './store/store.interface';
 import type { ExchangeName, ExchangeOptions, PublicExchangeOptions } from './types';
 
 import { getExchangeMetadata } from './exchangeMetadata';
@@ -15,7 +14,9 @@ import { exchangeRegistry, getRegisteredExchangeNames } from './exchanges/regist
 import { assertBetaAccount, assertBetaVenue } from './exchanges/rust/betaVenues';
 import { snapshotDelegatedSigningOptions } from './exchanges/rust/delegatedSigningSnapshot';
 import { validateSigningMode } from './signingMode';
-import { DefaultStore } from './store/store.base';
+import { FrameStore } from './store/frameStore';
+export { FrameStore, FrameApplyError } from './store/frameStore';
+export type { FrameSection, FrameVersions, FrameListener } from './store/frameStore';
 import { getTransport } from './transport/registry';
 import { unsupportedVenueError } from './unsupportedVenue';
 import { virtualClock } from './utils/virtualClock';
@@ -75,6 +76,10 @@ export type {
   OutboxSnapshot,
   OutboxCompaction,
 } from './delegatedOutbox';
+export { roundedSizesOf } from './roundedSizes';
+export type { RoundedSize } from './roundedSizes';
+export { sentSizesOf } from './sentSizes';
+export type { SentSize } from './sentSizes';
 export { historyCompletenessOf, withHistoryCompleteness, copyHistoryCompleteness } from './historyCompleteness';
 export { describeStoppedAlgos, nukeWarning } from './nukeResult';
 export type { HistoryCompleteness, HistoricalRows } from './historyCompleteness';
@@ -82,6 +87,7 @@ export type { HistoryCompleteness, HistoricalRows } from './historyCompleteness'
 export { ExchangeError, builderAuthorizationOf } from '@tealstreet/safe-cex-wasm/host';
 export type { BuilderAuthorizationDetail } from '@tealstreet/safe-cex-wasm/host';
 
+export { forgetRestartState } from './exchanges/rust/restartState';
 export { RustPublicFeedProvider } from './exchanges/rust/publicFeed';
 export type { RustPublicFeedPolicy } from './exchanges/rust/publicFeed';
 
@@ -124,7 +130,7 @@ async function loadExchange(name: ExchangeName): Promise<typeof BaseExchange> {
  *
  * @param exchangeName - The name of the exchange to create
  * @param options - Exchange configuration options
- * @param store - Optional store instance (defaults to DefaultStore)
+ * @param store - Optional store instance (defaults to FrameStore)
  * @returns Promise resolving to the exchange instance
  *
  * @example
@@ -139,7 +145,7 @@ async function loadExchange(name: ExchangeName): Promise<typeof BaseExchange> {
 export const createExchange = async (
   exchangeName: ExchangeName,
   options: ExchangeOptions,
-  store?: Store,
+  store?: FrameStore,
 ): Promise<BaseExchange> => {
   assertBetaVenue(exchangeName);
   options = snapshotDelegatedSigningOptions(exchangeName, options);
@@ -147,7 +153,7 @@ export const createExchange = async (
   assertBetaAccount(exchangeName, options);
   const Exchange = await loadExchange(exchangeName);
   // Rejected venues never start the clock, load WASM or construct transports.
-  const exchange = new Exchange(exchangeName, { ...options, engine: 'rust' }, store || new DefaultStore());
+  const exchange = new Exchange(exchangeName, { ...options, engine: 'rust' }, store || new FrameStore());
   virtualClock.start();
   return exchange;
 };
@@ -240,7 +246,7 @@ export const getAvailableExchanges = (): ExchangeName[] => {
  *
  * @param exchangeName - The name of the exchange to create
  * @param options - Optional exchange configuration (key/secret not required)
- * @param store - Optional store instance (defaults to DefaultStore)
+ * @param store - Optional store instance (defaults to FrameStore)
  * @returns Promise resolving to the exchange instance
  *
  * @example
@@ -252,14 +258,16 @@ export const getAvailableExchanges = (): ExchangeName[] => {
 export const createPublicExchange = async (
   exchangeName: ExchangeName,
   options?: Partial<Omit<PublicExchangeOptions, 'publicDataOnly'>>,
-  store?: Store,
+  store?: FrameStore,
 ): Promise<BaseExchange> => {
   assertBetaVenue(exchangeName);
   return createExchange(exchangeName, buildPublicExchangeOptions(exchangeName, options), store);
 };
 
-export { setTelemetrySink } from './telemetry';
-export type { TelemetryContext, TelemetrySink } from './telemetry';
+export { CANCEL_HELD, isCancelHeld } from './cancelHeld';
+export type { CancelOrdersOptions } from './cancelHeld';
+export { createCancelTelemetry, setTelemetrySink } from './telemetry';
+export type { CancelTelemetry, TelemetryContext, TelemetrySink } from './telemetry';
 
 /**
  * Account-based exchange creation
@@ -275,6 +283,7 @@ export {
   type ExchangeAccountCredentialInput,
   type ExchangeAccountCredentialSchema,
 } from './accounts/buildExchangeAccountConfig';
+export { invalidAccountField, type InvalidAccountField } from './accounts/invalidAccountField';
 export { accountToExchangeOptions, createExchangeFromAccount } from './createExchangeFromAccount';
 export type {
   ExchangeAccountConfig,
@@ -318,11 +327,26 @@ export type {
 } from './exchanges/hyperliquid/hyperliquid.types';
 
 /**
+ * Per-trader builder rates (Lighter and AsterDEX)
+ */
+export {
+  asterBuilderFeeRate,
+  builderFeeRateProtocol,
+  chargeableBuilderFeeBps,
+  isBuilderFeeBps,
+  lighterApprovalFeeCaps,
+  MAX_BUILDER_FEE_BPS,
+  STANDARD_BUILDER_FEE_BPS,
+} from './exchanges/builderFeeRate';
+export type { BuilderFeeRateProtocol } from './exchanges/builderFeeRate';
+
+/**
  * Aster builder attribution and approval utilities
  */
 export {
   approveAsterBuilderFeeWithBrowserWallet,
   buildAsterApproveBuilderTypedData,
+  buildAsterUpdateBuilderTypedData,
   checkAsterBuilderApproved,
   getAsterBuilderApprovalConfig,
 } from './exchanges/asterdex/asterdex.builder-approval';
@@ -448,4 +472,12 @@ export {
 } from './exchanges/txflow/txflow.agent';
 export type { TxflowAgentOptions, TxflowAgentApproval, TxflowAgentAuthorization } from './exchanges/txflow/txflow.agent';
 
-export type { OHLCVFrameRejection, OrderBookFrameRejection } from './exchanges/base';
+export type { FilledPartsDue, OHLCVFrameRejection, OrderBookFrameRejection } from './exchanges/base';
+export {
+  attachedStopStartsWhenWhole,
+  enforcesReduceOnly,
+  linkedSellExits,
+  linksRestingExits,
+  reduceOnlyMarket,
+  refusesRestingEntryLegs,
+} from './exchanges/base';

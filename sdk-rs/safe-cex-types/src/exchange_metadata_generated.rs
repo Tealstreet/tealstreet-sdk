@@ -71,6 +71,9 @@ pub struct ExchangeMetadata {
     #[serde(rename = "enableInPreview")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_in_preview: Option<bool>,
+    #[serde(rename = "enabledInCli")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_in_cli: Option<bool>,
     #[serde(rename = "hiddenFromNewAccountPicker")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_from_new_account_picker: Option<bool>,
@@ -295,6 +298,9 @@ struct ExchangeMetadataWire {
     #[serde(rename = "enableInPreview")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_in_preview: Option<bool>,
+    #[serde(rename = "enabledInCli")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_in_cli: Option<bool>,
     #[serde(rename = "hiddenFromNewAccountPicker")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_from_new_account_picker: Option<bool>,

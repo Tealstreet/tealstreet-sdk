@@ -1,0 +1,19 @@
+{
+  "id": "resting",
+  "symbol": "BTCUSDT",
+  "status": "open",
+  "type": "limit",
+  "side": "buy",
+  "price": 90,
+  "amount": 1,
+  "filled": 0,
+  "remaining": 1,
+  "reduceOnly": false,
+  "lastUpdate": 0,
+  "extra": {
+    "isFromChaser": true,
+    "chaserId": "c-1",
+    "chaserAttempts": 1,
+    "chaserMaxAttempts": 3
+  }
+}

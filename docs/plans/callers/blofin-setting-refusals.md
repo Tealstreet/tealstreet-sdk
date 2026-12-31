@@ -22,7 +22,7 @@ Request audit against the [official setters](https://docs.blofin.com/index.html#
 | --- | --- | --- |
 | Leverage | Native catalog `market.id` (`BTC-USDT`), leverage clamped to catalog limits, account margin mode; long then short only for isolated hedge mode, otherwise no positionSide | Matches documented scope. No demonstrated request-format defect; bodies unchanged. |
 | Margin mode | Global `marginMode: cross/isolated`, no instrument or position side | Matches documented global setter. Open exposure/orders warning remains; the venue may refuse a blocked change. |
-| Position mode | Global `positionMode: net_mode/long_short_mode`; no invented multiPosition | Matches documented setter. BloFin prohibits switching with open orders/positions. |
+| Position mode | Global `positionMode: net_mode/long_short_mode`; no invented multiPosition | Matches documented setter. BloFin prohibits switching with open orders/positions. A live probe (TEAL-230, 2026-12-03) got code 400 for every body, `{}` included, on a flat account with no orders; the venue refuses before validating, so the text tells the user to change it on BloFin. |
 
 Hosted lifecycle code-read (also checked against the deployed 99c547d4 blobs):
 

@@ -19,6 +19,7 @@ const createTicker = (overrides?: Partial<Ticker>): Ticker =>
 
 const createMarket = (overrides?: Partial<Market>): Market =>
   ({
+    reduceOnlyMarket: false,
     id: 'BTCUSDT',
     symbol: 'BTCUSDT',
     base: 'BTC',

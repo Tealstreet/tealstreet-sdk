@@ -12,14 +12,12 @@ import { OrderSide } from '../types';
 import { calcOrderBookTotal, sortOrderBook } from '../utils/orderbook';
 import { BookFrames } from './bookFrames';
 import { readCandleFrame } from './candleFrames';
-import { marketDataFrameApplier } from './marketDataFrameApplier.fixture';
-import { DefaultStore } from './store.base';
-
-const FrameApplier = marketDataFrameApplier();
+import { FrameStore } from './frameStore';
 
 let fixtures: Record<string, number[]>;
 const symbols = ['ZERO/USD'];
 const ids = ['zero'];
+const sizes = [{ contractSize: 10 }];
 const frame = (name: string) => new Frame(Uint8Array.from(fixtures[name]).buffer);
 
 beforeAll(() => {
@@ -48,57 +46,57 @@ describe('Rust market data frames', () => {
   it('decodes native snapshots with mutable zero-price levels and immutable retained baselines', () => {
     const reader = new BookFrames();
     const snapshot = frame('snapshot');
-    const book = reader.read(snapshot, symbols, ids)[0].orderbook;
+    const book = reader.read(snapshot, symbols, ids, sizes)[0].orderbook;
     expect(book).toEqual({
       bids: [
-        { price: 2, amount: 1, total: 1 },
-        { price: 0, amount: 2, total: 3 },
+        { price: 2, amount: 1, total: 1, amountBase: 10, amountQuote: 20 },
+        { price: 0, amount: 2, total: 3, amountBase: 20, amountQuote: 0 },
       ],
-      asks: [{ price: 3, amount: 4, total: 4 }],
+      asks: [{ price: 3, amount: 4, total: 4, amountBase: 40, amountQuote: 120 }],
     });
     const retained = structuredClone(book);
     structuredClone(snapshot.buffer, { transfer: [snapshot.buffer] });
     expect(snapshot.buffer.byteLength).toBe(0);
     book.bids[0].amount = 999;
     book.asks = [];
-    const delta = reader.read(frame('delta'), symbols, ids)[0].orderbook;
+    const delta = reader.read(frame('delta'), symbols, ids, sizes)[0].orderbook;
     expect(delta).toEqual({
       bids: [
-        { price: 1, amount: 5, total: 5 },
-        { price: 0, amount: 2, total: 7 },
+        { price: 1, amount: 5, total: 5, amountBase: 50, amountQuote: 50 },
+        { price: 0, amount: 2, total: 7, amountBase: 20, amountQuote: 0 },
       ],
-      asks: [{ price: 0, amount: 3, total: 3 }],
+      asks: [{ price: 0, amount: 3, total: 3, amountBase: 30, amountQuote: 0 }],
     });
     expect(retained.bids[0].amount).toBe(1);
-    expect(reader.read(frame('empty'), symbols, ids)[0].orderbook).toEqual({ bids: [], asks: [] });
+    expect(reader.read(frame('empty'), symbols, ids, sizes)[0].orderbook).toEqual({ bids: [], asks: [] });
   });
 
   it('requires a fresh snapshot after market identity changes or explicit clearing', () => {
     const reader = new BookFrames();
-    expect(() => reader.read(frame('delta'), symbols, ids)).toThrow(/snapshot required/);
-    reader.read(frame('snapshot'), symbols, ids);
-    reader.read(frame('idle'), symbols, ['replacement']);
-    expect(() => reader.read(frame('delta'), symbols, ['replacement'])).toThrow(/snapshot required/);
-    reader.read(frame('snapshot'), symbols, ids);
+    expect(() => reader.read(frame('delta'), symbols, ids, sizes)).toThrow(/snapshot required/);
+    reader.read(frame('snapshot'), symbols, ids, sizes);
+    reader.read(frame('idle'), symbols, ['replacement'], sizes);
+    expect(() => reader.read(frame('delta'), symbols, ['replacement'], sizes)).toThrow(/snapshot required/);
+    reader.read(frame('snapshot'), symbols, ids, sizes);
     reader.clear();
-    expect(() => reader.read(frame('delta'), symbols, ids)).toThrow(/snapshot required/);
-    expect(() => reader.read(frame('snapshot'), [], [])).toThrow(/unknown market/);
+    expect(() => reader.read(frame('delta'), symbols, ids, sizes)).toThrow(/snapshot required/);
+    expect(() => reader.read(frame('snapshot'), [], [], [])).toThrow(/unknown market/);
   });
 
   it('rejects corrupt snapshots without silently sorting, coercing or advancing the baseline', () => {
     const reader = new BookFrames();
-    reader.read(frame('snapshot'), symbols, ids);
+    reader.read(frame('snapshot'), symbols, ids, sizes);
     for (const name of ['invalid', 'unordered', 'negative', 'invalidTotal', 'invalidDelta']) {
-      expect(() => reader.read(frame(name), symbols, ids)).toThrow(/invalid|sorted/);
+      expect(() => reader.read(frame(name), symbols, ids, sizes)).toThrow(/invalid|sorted/);
     }
-    expect(reader.read(frame('delta'), symbols, ids)[0].orderbook.bids.at(-1)?.total).toBe(7);
+    expect(reader.read(frame('delta'), symbols, ids, sizes)[0].orderbook.bids.at(-1)?.total).toBe(7);
   });
 
   it('caches a frame once while consumers can use the generated mutable book contract', () => {
     const reader = new BookFrames();
     const snapshot = frame('snapshot');
-    const result = reader.read(snapshot, symbols, ids);
-    expect(reader.read(snapshot, symbols, ids)).toBe(result);
+    const result = reader.read(snapshot, symbols, ids, sizes);
+    expect(reader.read(snapshot, symbols, ids, sizes)).toBe(result);
     const book: OrderBook = structuredClone(result[0].orderbook);
     book.bids.reverse();
     sortOrderBook(book);
@@ -106,21 +104,21 @@ describe('Rust market data frames', () => {
     expect(book).toEqual(result[0].orderbook);
   });
 
-  it('matches the DefaultStore frame path and serialization without inventing stored books or candles', () => {
+  it('matches the FrameStore frame path and serialization without inventing stored books or candles', () => {
     const snapshot = frame('snapshot');
-    const store = new DefaultStore();
-    const applier = new FrameApplier(store);
+    const store = new FrameStore();
+    const applier = store;
     applier.apply(snapshot);
-    const serialized = JSON.parse(JSON.stringify(store.serialize()));
+    const serialized = JSON.parse(JSON.stringify(store.data));
     expect(applier.books(snapshot)).toEqual([
       {
         symbol: 'ZERO/USD',
         orderbook: {
           bids: [
-            { price: 2, amount: 1, total: 1 },
-            { price: 0, amount: 2, total: 3 },
+            { price: 2, amount: 1, total: 1, amountBase: 1, amountQuote: 2 },
+            { price: 0, amount: 2, total: 3, amountBase: 2, amountQuote: 0 },
           ],
-          asks: [{ price: 3, amount: 4, total: 4 }],
+          asks: [{ price: 3, amount: 4, total: 4, amountBase: 4, amountQuote: 12 }],
         },
       },
     ]);
@@ -144,10 +142,10 @@ describe('Rust market data frames', () => {
   });
 
   it.each(['unordered', 'invalidTotal'])(
-    'integrated FrameApplier refuses %s book batches and discards their baselines',
+    'integrated FrameStore refuses %s book batches and discards their baselines',
     (name) => {
-      const store = new DefaultStore();
-      const applier = new FrameApplier(store);
+      const store = new FrameStore();
+      const applier = store;
       applier.apply(frame('snapshot'));
       const invalid = frame(name);
       expect(() => applier.apply(invalid)).toThrow();
@@ -155,20 +153,20 @@ describe('Rust market data frames', () => {
       expect(() => applier.apply(frame('delta'))).toThrow();
       applier.apply(frame('snapshot'));
       expect(applier.books(frame('delta'))[0].orderbook.bids[0].price).toBe(1);
-      expect(JSON.parse(JSON.stringify(store.serialize())).markets[0].symbol).toBe('ZERO/USD');
+      expect(JSON.parse(JSON.stringify(store.data)).markets[0].symbol).toBe('ZERO/USD');
     },
   );
 
   it.each(['unknownCandle', 'invalidCandle'])(
-    'integrated FrameApplier refuses %s candle batches without emitting repaired values',
+    'integrated FrameStore refuses %s candle batches without emitting repaired values',
     (name) => {
-      const store = new DefaultStore();
-      const applier = new FrameApplier(store);
+      const store = new FrameStore();
+      const applier = store;
       applier.apply(frame('snapshot'));
       const invalid = frame(name);
       applier.apply(invalid);
       expect(() => applier.candles(invalid)).toThrow();
-      expect(JSON.parse(JSON.stringify(store.serialize()))).not.toHaveProperty('candles');
+      expect(JSON.parse(JSON.stringify(store.data))).not.toHaveProperty('candles');
       expect(applier.candles(frame('snapshot'))[0].candle.volume).toBe(0);
     },
   );

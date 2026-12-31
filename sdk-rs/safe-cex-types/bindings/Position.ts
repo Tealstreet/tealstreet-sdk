@@ -7,6 +7,8 @@ import type { PositionSide } from "./PositionSide";
  * Canonical SDK position. Notional and liquidationPrice are required and nullable when unknown.
  * contracts is the whole base-unit quantity; extra.contractsNative retains native placement units.
  * marginSize is absolute quote-currency margin when published by the venue; cross margin may be zero.
+ * unrealizedPnl is quote-valued (USD) on every market; on inverse markets extra.unrealizedPnlNative
+ * is the same PnL in the settle coin, the market's margin currency.
  */
 export type Position = {
     readonly id: string;

@@ -24,7 +24,7 @@ const row = (over: Record<string, any> = {}) => ({
   ...over,
 });
 
-const market: Market = { symbol: 'DOGEUSDT', id: 'DOGE-USDT-SWAP', base: 'DOGE', quote: 'USDT', active: true,
+const market: Market = { reduceOnlyMarket: true, symbol: 'DOGEUSDT', id: 'DOGE-USDT-SWAP', base: 'DOGE', quote: 'USDT', active: true,
   precision: { amount: 1, price: 0.00001 },
   limits: { amount: { min: 0, max: 0 }, leverage: { min: 1, max: 1 } } };
 const contractsToBase = (contracts: number) => contracts * 1000;

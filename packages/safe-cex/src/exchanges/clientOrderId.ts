@@ -1,3 +1,5 @@
+import { roundedSizesOf, withRoundedSizes } from '../roundedSizes';
+import { sentSizesOf, withSentSizes } from '../sentSizes';
 import type { Order, PlaceOrderOpts } from '../types';
 
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
@@ -15,7 +17,7 @@ export type ClientOrderIdRule = {
   readonly isValid: (clientOrderId: string) => boolean;
   readonly isHonorableShape?: (opts: PlaceOrderOpts) => boolean;
   /** The venue's own generated-id format, so a minted id keeps its broker attribution. */
-  readonly mint?: () => string;
+  readonly mint?: (opts: PlaceOrderOpts) => string;
 };
 
 // Tried after a venue's own `mint`: one fits every alphanumeric rule, one every numeric rule.
@@ -24,11 +26,53 @@ export const defaultMintCandidates = (): string[] => [
   String(100_000_000 + Math.floor(Math.random() * 900_000_000)),
 ];
 
+/** Independently minted bracket children keep the caller's ASCII namespace and a fresh random suffix. */
+export const inheritClientOrderIdPrefix = (
+  parent: string | undefined,
+  minted: string,
+  prefixLength: 8 | 10,
+  takeProfit: boolean,
+): string => {
+  const ascii = (value: string) => [...value].every((char) => char.charCodeAt(0) <= 0x7f);
+  if (!parent || !ascii(parent) || !ascii(minted)) return minted;
+  const keep = Math.min(prefixLength, parent.length);
+  if (keep === 0) return minted;
+  // A leg-specific last character differs from the parent, even if random bytes repeat.
+  const suffixes = parent.endsWith('0') ? '12' : parent.endsWith('1') ? '02' : '01';
+  // Filtering a native mint can remove every character; padding retains the caller namespace and venue limits.
+  const padded = minted.padEnd(Math.max(minted.length, parent.length, keep + 1), '0');
+  return parent.slice(0, keep) + padded.slice(keep, -1) + suffixes[takeProfit ? 1 : 0];
+};
+
+/** Bitrue carries IDs on ordinary orders, protective stops, and bracket parents. */
+export const isBitrueClientOrderShape = (opts: PlaceOrderOpts): boolean =>
+  opts.type === OrderType.Limit || opts.type === OrderType.Market
+    ? opts.triggerPrice === undefined
+    : (opts.type === OrderType.StopLoss || opts.type === OrderType.TakeProfit) &&
+      (opts.triggerPrice === undefined || opts.triggerPrice === opts.price) &&
+      opts.stopLoss === undefined &&
+      opts.takeProfit === undefined;
+
 export const isRegularClientOrderShape = (opts: PlaceOrderOpts): boolean =>
   (opts.type === OrderType.Limit || opts.type === OrderType.Market) &&
   opts.triggerPrice === undefined &&
   opts.stopLoss === undefined &&
   opts.takeProfit === undefined;
+
+/** `ts` + alphanumerics, fixed length: Auto SL rewrites the prefix in place (TEAL-550). */
+export const mintTsClientOrderId = (length: number): string => {
+  let id = 'ts';
+  while (id.length < length) id += uuid();
+  return id.slice(0, length);
+};
+
+/** Plain orders plus one standalone stop-loss or take-profit, which the venue places as one conditional order. */
+export const isStandaloneStopClientOrderShape = (opts: PlaceOrderOpts): boolean =>
+  isRegularClientOrderShape(opts) ||
+  ((opts.type === OrderType.StopLoss || opts.type === OrderType.TakeProfit) &&
+    (opts.triggerPrice === undefined || opts.triggerPrice === opts.price) &&
+    opts.stopLoss === undefined &&
+    opts.takeProfit === undefined);
 
 export const clientOrderIdShapeMessage = (label: string, opts: PlaceOrderOpts): string =>
   `${label} clientOrderId cannot be honored for this order shape (type=${opts.type}` +
@@ -50,6 +94,26 @@ export const patternClientOrderIdRule = (
   requirement: `match ${pattern}`,
   isValid: (clientOrderId) => pattern.test(clientOrderId),
   ...overrides,
+});
+
+/**
+ * Bitrue documents IDs under 32 characters. A filtered nanoid can come out short, so two are joined and cut to a
+ * fixed 31 alphanumerics: every mint keeps `ts` and one length, which callers' own tags (NX auto stop) rely on.
+ */
+export const bitrueClientOrderIdRule = patternClientOrderIdRule('Bitrue', /^.{1,31}$/, {
+  isHonorableShape: isBitrueClientOrderShape,
+  mint: () => `ts${uuid()}${uuid()}`.slice(0, 31),
+});
+
+/** Shared with NX's hosted accounts, which have no adapter to ask. */
+export const bitgetClientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0-9_-]{1,32}$/, {
+  // Bitget never says a resting stop covers the whole position: the engine sends and reads one by this
+  // prefix (TEAL-1189). Auto SL's own tag overwrites it, so its stops keep a size.
+  mint: (opts) =>
+    (opts.type === OrderType.StopLoss || opts.type === OrderType.TakeProfit) && opts.amount === 0
+      ? `tsfullpos${mintTsClientOrderId(25).slice(2)}`
+      : mintTsClientOrderId(32),
+  isHonorableShape: isStandaloneStopClientOrderShape,
 });
 
 export type PlacedOrderRef = {
@@ -83,9 +147,16 @@ export const replacementClientOrderIdOf = (orderIds: unknown): string | undefine
 /** `updateOrder`'s result across a worker bridge, where array properties may not survive. */
 export type WorkerOrderIds = { orderIds: string[]; clientOrderId?: string };
 
+/** A copy with the sizes the original carries. */
+const copyIds = <T>(ids: readonly T[]): T[] =>
+  withSentSizes(withRoundedSizes([...ids], roundedSizesOf(ids)), sentSizesOf(ids));
+
 export const encodeWorkerOrderIds = (orderIds: string[]): WorkerOrderIds => {
   const clientOrderId = replacementClientOrderIdOf(orderIds);
-  return { orderIds: [...orderIds], ...(clientOrderId ? { clientOrderId } : {}) };
+  return {
+    orderIds: copyIds(orderIds),
+    ...(clientOrderId ? { clientOrderId } : {}),
+  };
 };
 
 const invalidWorkerOrderIds = (orderIds: readonly unknown[] | undefined, clientOrderId: unknown): never => {
@@ -105,7 +176,9 @@ export const decodeWorkerOrderIds = (result: unknown): ReplacementOrderIds => {
     return invalidWorkerOrderIds(undefined, undefined);
   const rawIds = 'orderIds' in result ? result.orderIds : undefined;
   const clientOrderId = 'clientOrderId' in result ? result.clientOrderId : undefined;
-  const orderIds: unknown[] | undefined = Array.isArray(rawIds) ? [...rawIds] : undefined;
+  const orderIds: unknown[] | undefined = Array.isArray(rawIds)
+    ? copyIds(rawIds)
+    : undefined;
   if (!orderIds || !orderIds.every((id): id is string => typeof id === 'string')
     || (clientOrderId !== undefined && typeof clientOrderId !== 'string'))
     return invalidWorkerOrderIds(orderIds, clientOrderId);
@@ -113,10 +186,13 @@ export const decodeWorkerOrderIds = (result: unknown): ReplacementOrderIds => {
 };
 
 /**
- * `definitive` is true only when the venue was asked about closed orders too
- * and said no order carries the ID; an open-orders scan can never say that.
+ * No venue sets `definitive` true (TEAL-43): no venue bounds when an accepted order
+ * shows up, and a refusal row may be another send's that reused the client ID.
+ * `ended` is that unfilled row (Phemex only): evidence only to a caller who knows its order ID.
  */
-export type ClientOrderLookup = { found: true; order: Order } | { found: false; definitive: boolean };
+export type ClientOrderLookup =
+  | { found: true; order: Order }
+  | { found: false; definitive: boolean; ended?: Order };
 
 // Where mappers put the venue's client ID on `info` (CLIENT_ORDER_IDS.md); `c` is Binance/BingX/Bitrue WS.
 const CLIENT_ID_INFO_FIELDS = [

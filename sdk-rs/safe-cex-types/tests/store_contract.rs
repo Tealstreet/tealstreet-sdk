@@ -115,3 +115,65 @@ fn position_settings_survive_without_exposure_and_older_snapshots_remain_readabl
             .is_empty()
     );
 }
+
+#[test]
+fn positions_completeness_is_optional_but_cannot_be_null_or_invented() {
+    let old = json!({"balance":true,"orders":true,"markets":true,"tickers":true,"positions":true});
+    let loaded: StoreDataLoaded = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(loaded.positions_complete, None);
+    let mut value = old;
+    value["positionsComplete"] = json!(true);
+    assert_eq!(
+        serde_json::from_value::<StoreDataLoaded>(value.clone())
+            .unwrap()
+            .positions_complete,
+        Some(true)
+    );
+    value["positionsComplete"] = Value::Null;
+    assert!(serde_json::from_value::<StoreDataLoaded>(value).is_err());
+}
+
+#[test]
+fn stale_lists_are_optional_and_absent_from_an_older_source() {
+    let old = json!({"balance":true,"orders":true,"markets":true,"tickers":true,"positions":true});
+    let loaded: StoreDataLoaded = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!((loaded.orders_stale, loaded.positions_stale), (None, None));
+    assert_eq!(serde_json::to_value(&loaded).unwrap(), old);
+    let mut value = old.clone();
+    value["ordersStale"] = json!(true);
+    value["positionsStale"] = json!(true);
+    let loaded: StoreDataLoaded = serde_json::from_value(value).unwrap();
+    assert_eq!(
+        (loaded.orders_stale, loaded.positions_stale),
+        (Some(true), Some(true))
+    );
+    for key in ["ordersStale", "positionsStale"] {
+        let mut value = old.clone();
+        value[key] = Value::Null;
+        assert!(serde_json::from_value::<StoreDataLoaded>(value).is_err());
+    }
+}
+
+#[test]
+fn stale_symbols_are_optional_and_round_trip() {
+    let old = serde_json::to_value(initial_store_data()).unwrap();
+    assert!(old.get("ordersStaleSymbols").is_none());
+    let store: StoreData = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(store.orders_stale_symbols, None, "the whole account");
+    let mut value = old;
+    value["ordersStaleSymbols"] = json!(["BTCUSDT"]);
+    let store: StoreData = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&store).unwrap(), value);
+}
+
+#[test]
+fn the_symbols_a_position_list_misses_are_optional_and_round_trip() {
+    let old = serde_json::to_value(initial_store_data()).unwrap();
+    assert!(old.get("positionsCompleteExcept").is_none());
+    let store: StoreData = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(store.positions_complete_except, None, "proves nothing");
+    let mut value = old;
+    value["positionsCompleteExcept"] = json!(["NEW-PERP"]);
+    let store: StoreData = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&store).unwrap(), value);
+}

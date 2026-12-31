@@ -369,6 +369,31 @@ fn stream_closure_and_terminal_orders_fence_older_snapshots() {
         safe_cex_engine::model::OrderStatus::Canceled
     );
 }
+// AGT-83: the fill's own id is the fill identity; the order id is kept for attribution.
+#[test]
+fn fill_id_is_the_fill_identity_and_equal_partials_stay_distinct() {
+    let (mut h, socket) = loaded();
+    authenticate(&mut h, socket);
+    fills(&mut h);
+    for id in ["execution-1", "execution-2"] {
+        message(
+            &mut h,
+            socket,
+            &format!(
+                r#"{{"jsonrpc":"2.0","method":"subscription","params":{{"channel":"fills.ALL","data":{{"id":"{id}","order_id":"123","market":"BTC-USD-PERP","side":"BUY","price":"99","size":"0.5"}}}}}}"#
+            ),
+        );
+    }
+    let identities: Vec<_> = wire::fills(h.e.take_frame(h.now).unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|fill| (fill.id, fill.order_id, fill.amount))
+        .collect();
+    assert_eq!(
+        identities,
+        ["execution-1", "execution-2"].map(|id| (Some(id.to_owned()), "123".to_owned(), 0.5))
+    );
+}
 #[test]
 fn fills_are_deduplicated_by_execution_identity_across_reconnects() {
     let (mut h, socket) = loaded();
@@ -1651,6 +1676,109 @@ fn the_user_s_own_cancel_is_not_logged_as_a_rejection() {
 }
 
 #[test]
+fn a_trigger_past_the_market_is_reported_in_plain_words() {
+    for (kind, side, name) in [
+        ("STOP_LOSS_MARKET", "SELL", "stop loss"),
+        ("STOP_LOSS_MARKET", "BUY", "stop loss"),
+        ("TAKE_PROFIT_MARKET", "SELL", "take profit"),
+        ("TAKE_PROFIT_MARKET", "BUY", "take profit"),
+    ] {
+        let (mut h, socket) = loaded();
+        authenticate(&mut h, socket);
+        h.now += 5_000.;
+        h.actions.clear();
+        let row = ORDER
+            .replace("\"type\":\"LIMIT\"", &format!("\"type\":\"{kind}\""))
+            .replace("\"side\":\"BUY\"", &format!("\"side\":\"{side}\""))
+            .replace("\"status\":\"OPEN\"", "\"status\":\"CLOSED\"")
+            .replace(
+                "\"instruction\":\"GTC\"",
+                "\"instruction\":\"GTC\",\"flags\":[\"REDUCE_ONLY\"],\"trigger_price\":\"105\",\"cancel_reason\":\"INVALID_TPSL_TRIGGER_PRICE\"",
+            )
+            .replace("1700000000000", "1700000005000");
+        order_update(&mut h, socket, &row);
+        let expected = format!(
+            "Paradex didn’t place your BTC-USD-PERP {name} at 105: that price is already past the market. Check the trigger price before trying again."
+        );
+        let notices: Vec<_> = h
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(safe_cex_engine::Notice::Event(event)) => {
+                    Some(event.message.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices, [expected], "{kind} {side}");
+    }
+}
+
+#[test]
+fn a_post_only_cancel_keeps_its_notice_and_ends_with_the_typed_reason() {
+    let (mut h, socket) = loaded();
+    authenticate(&mut h, socket);
+    h.now += 5_000.;
+    h.actions.clear();
+    let row = ORDER
+        .replace(
+            "\"instruction\":\"GTC\"",
+            "\"instruction\":\"POST_ONLY\",\"cancel_reason\":\"POST_ONLY_WOULD_CROSS\"",
+        )
+        .replace("\"status\":\"OPEN\"", "\"status\":\"CLOSED\"")
+        .replace("1700000000000", "1700000005000");
+    order_update(&mut h, socket, &row);
+    let expected = format!(
+        "Paradex order rejected: POST_ONLY_WOULD_CROSS: {}",
+        safe_cex_engine::error::POST_ONLY_REFUSED
+    );
+    assert!(h.actions.iter().any(|a| matches!(a,
+        Action::Notice(safe_cex_engine::Notice::Event(event))
+            if event.message == expected && event.fields.contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into()))
+                && event.fields.contains(&("exchangeCancel", "postOnly".into())))));
+}
+
+/// The order rested first; Paradex took it off later.
+#[test]
+fn a_reduce_only_cancel_after_acceptance_is_told_in_words() {
+    let (mut h, socket) = loaded();
+    authenticate(&mut h, socket);
+    h.now += 5_000.;
+    let resting = ORDER.replace(
+        "\"instruction\":\"GTC\"",
+        "\"instruction\":\"GTC\",\"flags\":[\"REDUCE_ONLY\"]",
+    );
+    order_update(
+        &mut h,
+        socket,
+        &resting.replace("1700000000000", "1700000004000"),
+    );
+    h.actions.clear();
+    let ended = resting
+        .replace("\"status\":\"OPEN\"", "\"status\":\"CLOSED\"")
+        .replace(
+            "\"flags\":",
+            "\"cancel_reason\":\"REDUCE_ONLY_WILL_INCREASE\",\"flags\":",
+        )
+        .replace("1700000000000", "1700000005000");
+    order_update(&mut h, socket, &ended);
+    let expected = format!(
+        "Paradex cancelled the buy BTC-USD-PERP order: {}",
+        safe_cex_engine::error::REDUCE_ONLY_REFUSED
+    );
+    let told = |event: &safe_cex_engine::LogEvent| {
+        event.message == expected
+            && (event.fields).contains(&("exchangeCancel", "largerThanPosition".into()))
+    };
+    let count = (h.actions.iter())
+        .filter(
+            |a| matches!(a, Action::Notice(safe_cex_engine::Notice::Event(event)) if told(event)),
+        )
+        .count();
+    assert_eq!(count, 1);
+}
+
+#[test]
 fn a_refused_key_fails_the_start_instead_of_waiting() {
     let (mut h, _) = seed();
     let auth = h.take("/auth/");
@@ -1747,5 +1875,222 @@ fn a_refusal_ends_the_start_however_it_arrives() {
             )),
             "{status}"
         );
+    }
+}
+
+#[test]
+fn missing_json_or_truncated_binary_position_data_revokes_completeness() {
+    for binary_frame in [false, true] {
+        let (mut h, socket) = loaded();
+        authenticate(&mut h, socket);
+        assert!(h.e.store().positions_complete());
+        if binary_frame {
+            let mut truncated = packet(22, 154);
+            truncated.truncate(8);
+            binary(&mut h, socket, &truncated);
+        } else {
+            message(
+                &mut h,
+                socket,
+                r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"positions"}}"#,
+            );
+        }
+        assert!(!h.e.store().positions_complete());
+    }
+}
+
+fn order_decisions(
+    h: &Harness,
+) -> Vec<(
+    &'static str,
+    Vec<(&'static str, safe_cex_engine::log::Value)>,
+)> {
+    h.actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == safe_cex_engine::log::code::ORDER_ACCEPTED
+                    || event.code == safe_cex_engine::log::code::ORDER_REJECTED =>
+            {
+                // What a host waiting on the placement reads.
+                let mut fields = event.fields.clone();
+                fields.retain(|(name, _)| matches!(*name, "orderId" | "orderType" | "filled"));
+                Some((event.code, fields))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Paradex acknowledges a placement before its risk check, so each order's decision must name it.
+#[test]
+fn every_order_decision_names_its_order_and_an_undecided_row_reports_none() {
+    use safe_cex_engine::log::code::{ORDER_ACCEPTED, ORDER_REJECTED};
+    let id = ("orderId", "123".into());
+    let row = |status: &str, reason: &str, remaining: &str| {
+        ORDER
+            .replace("\"status\":\"OPEN\"", &format!("\"status\":\"{status}\""))
+            .replace(
+                "\"instruction\":\"GTC\"",
+                &format!("\"instruction\":\"GTC\",\"cancel_reason\":\"{reason}\""),
+            )
+            .replace(
+                "\"remaining_size\":\"2\"",
+                &format!("\"remaining_size\":\"{remaining}\""),
+            )
+            .replace("1700000000000", "1700000005000")
+    };
+    let accepted = vec![(ORDER_ACCEPTED, vec![id.clone()])];
+    let refused = vec![(
+        ORDER_REJECTED,
+        vec![id.clone(), ("orderType", "limit".into())],
+    )];
+    for (status, reason, remaining, expected) in [
+        ("NEW", "", "2", vec![]),
+        ("OPEN", "", "2", accepted.clone()),
+        ("UNTRIGGERED", "", "2", accepted.clone()),
+        ("CLOSED", "", "0", accepted.clone()),
+        ("CLOSED", "USER_CANCELED", "2", accepted.clone()),
+        ("CLOSED", "NOT_ENOUGH_MARGIN", "2", refused.clone()),
+        (
+            "CLOSED",
+            "NOT_ENOUGH_MARGIN",
+            "1",
+            vec![
+                accepted[0].clone(),
+                (
+                    ORDER_REJECTED,
+                    vec![
+                        id.clone(),
+                        ("orderType", "limit".into()),
+                        ("filled", 1.0.into()),
+                    ],
+                ),
+            ],
+        ),
+    ] {
+        let (mut h, socket) = loaded();
+        authenticate(&mut h, socket);
+        h.now += 5_000.;
+        h.actions.clear();
+        order_update(&mut h, socket, &row(status, reason, remaining));
+        assert_eq!(
+            order_decisions(&h),
+            expected,
+            "{status} {reason} {remaining}"
+        );
+    }
+}
+
+#[test]
+fn each_refused_order_is_reported_once_and_post_only_keeps_its_typed_reason() {
+    let (mut h, socket) = loaded();
+    authenticate(&mut h, socket);
+    h.now += 5_000.;
+    h.actions.clear();
+    for (id, kind, instruction, reason) in [
+        ("1", "STOP_LOSS_MARKET", "GTC", "INVALID_TPSL_TRIGGER_PRICE"),
+        (
+            "2",
+            "TAKE_PROFIT_MARKET",
+            "GTC",
+            "INVALID_TPSL_TRIGGER_PRICE",
+        ),
+        ("3", "LIMIT", "GTC", "NOT_ENOUGH_MARGIN"),
+        ("4", "LIMIT", "POST_ONLY", "POST_ONLY_WOULD_CROSS"),
+    ] {
+        let row = ORDER
+            .replace("\"id\":\"123\"", &format!("\"id\":\"{id}\""))
+            .replace("\"type\":\"LIMIT\"", &format!("\"type\":\"{kind}\""))
+            .replace("\"status\":\"OPEN\"", "\"status\":\"CLOSED\"")
+            .replace(
+                "\"instruction\":\"GTC\"",
+                &format!("\"instruction\":\"{instruction}\",\"trigger_price\":\"105\",\"cancel_reason\":\"{reason}\""),
+            )
+            .replace("1700000000000", "1700000005000");
+        // Paradex can send the same row again.
+        order_update(&mut h, socket, &row);
+        order_update(&mut h, socket, &row);
+    }
+    let reported: Vec<_> = h
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::Event(event)) => {
+                assert_eq!(event.level, safe_cex_engine::Level::Error);
+                assert_eq!(event.code, safe_cex_engine::log::code::ORDER_REJECTED);
+                let id = event.fields.iter().find(|(name, _)| *name == "orderId");
+                Some((id.unwrap().clone(), event.message.to_string()))
+            }
+            _ => None,
+        })
+        .collect();
+    let past = |name: &str| {
+        format!(
+            "Paradex didn’t place your BTC-USD-PERP {name} at 105: that price is already past the market. Check the trigger price before trying again."
+        )
+    };
+    assert_eq!(
+        reported,
+        [
+            (("orderId", "1".into()), past("stop loss")),
+            (("orderId", "2".into()), past("take profit")),
+            (
+                ("orderId", "3".into()),
+                "Paradex order rejected: NOT_ENOUGH_MARGIN".to_owned()
+            ),
+            (
+                ("orderId", "4".into()),
+                format!(
+                    "Paradex order rejected: POST_ONLY_WOULD_CROSS: {}",
+                    safe_cex_engine::error::POST_ONLY_REFUSED
+                )
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_refused_stop_is_named_and_one_closed_after_a_partial_fill_is_never_reported_accepted() {
+    use safe_cex_engine::log::code::ORDER_REJECTED;
+    for (kind, name) in [
+        ("STOP_LOSS_MARKET", "stop loss"),
+        ("TAKE_PROFIT_MARKET", "take profit"),
+    ] {
+        for remaining in ["2", "1"] {
+            let (mut h, socket) = loaded();
+            authenticate(&mut h, socket);
+            h.now += 5_000.;
+            h.actions.clear();
+            let row = ORDER
+                .replace("\"type\":\"LIMIT\"", &format!("\"type\":\"{kind}\""))
+                .replace("\"status\":\"OPEN\"", "\"status\":\"CLOSED\"")
+                .replace(
+                    "\"remaining_size\":\"2\"",
+                    &format!("\"remaining_size\":\"{remaining}\""),
+                )
+                .replace(
+                    "\"instruction\":\"GTC\"",
+                    "\"instruction\":\"GTC\",\"flags\":[\"REDUCE_ONLY\"],\"trigger_price\":\"90\",\"cancel_reason\":\"REDUCE_ONLY_WILL_INCREASE\"",
+                )
+                .replace("1700000000000", "1700000005000");
+            order_update(&mut h, socket, &row);
+            let decisions = order_decisions(&h);
+            assert_eq!(decisions.len(), 1, "{kind} {remaining}: {decisions:?}");
+            assert_eq!(decisions[0].0, ORDER_REJECTED);
+            let has_fill = decisions[0].1.iter().any(|(field, _)| *field == "filled");
+            assert_eq!(has_fill, remaining == "1");
+            let (expected, reason) = if has_fill {
+                let raw = format!("Paradex {name} rejected: REDUCE_ONLY_WILL_INCREASE");
+                (raw, "other")
+            } else {
+                let readable = safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+                let order = "Paradex cancelled the buy BTC-USD-PERP order";
+                (format!("{order}: {readable}"), "largerThanPosition")
+            };
+            assert!(h.actions.iter().any(|a| matches!(a,
+                Action::Notice(safe_cex_engine::Notice::Event(event)) if event.message == expected
+                    && event.fields.contains(&("exchangeCancel", reason.into())))));
+        }
     }
 }

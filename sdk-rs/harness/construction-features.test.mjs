@@ -24,7 +24,8 @@ const setupFeatures = {
 };
 
 // Wallet families answer remote requests through the slim hosted-wallet export.
-const walletDevices = new Set(['hyperliquid', 'txflow', 'lighter', 'paradex', 'grvt', 'asterdex']);
+// Derive signs hosted statements through the wallet export (`registry/src/hosted_wallet.rs`).
+const walletDevices = new Set(['hyperliquid', 'txflow', 'lighter', 'paradex', 'grvt', 'asterdex', 'derive']);
 const remoteFeature = (rule, family) => walletDevices.has(rule.setupMapping ?? family) ? 'hosted-wallet' : 'hosted-signing';
 
 function requiredFeatures(rule, family) {

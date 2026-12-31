@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { familyLoader } from './family-loader.mjs';
+import { familyLoader, WASM_UNAVAILABLE_MESSAGE } from './family-loader.mjs';
 import { ExchangeError } from './host.mjs';
 import { venueFamilies, venueFamily } from './venues.mjs';
 
@@ -62,6 +62,28 @@ test('a retired venue beside a live one fails alone', async () => {
   assert.equal(results[1].status, 'fulfilled');
   assert.equal(results[1].value.family, 'binance');
   assert.deepEqual(imports, ['binance']);
+});
+
+test('a realm without WebAssembly refuses typed before importing, and does not cache the refusal', async (t) => {
+  const { imports, inits, load } = fakeFamilies();
+  const wasm = Object.getOwnPropertyDescriptor(globalThis, 'WebAssembly');
+  t.after(() => Object.defineProperty(globalThis, 'WebAssembly', wasm));
+  delete globalThis.WebAssembly;
+  assert.equal(typeof WebAssembly, 'undefined');
+  for (const venue of ['bybit', 'bybit']) {
+    await assert.rejects(load(venue), (error) => error instanceof ExchangeError
+      && error.kind === 'unsupported' && error.outcome === 'notSent'
+      && error.causeCode === 'WASM_UNAVAILABLE' && error.message === WASM_UNAVAILABLE_MESSAGE);
+  }
+  assert.deepEqual(imports, []);
+  // An unknown venue keeps its own refusal ahead of the environment check.
+  await assert.rejects(load('bitmex'), (error) => error.message === 'unsupported Rust venue: bitmex');
+  Object.defineProperty(globalThis, 'WebAssembly', wasm);
+  const retry = load('bybit');
+  await new Promise(setImmediate);
+  inits[0].resolve();
+  assert.equal((await retry).family, 'bybit');
+  assert.deepEqual(imports, ['bybit']);
 });
 
 test('every family is a Cargo feature, a web import and a host venue name', () => {

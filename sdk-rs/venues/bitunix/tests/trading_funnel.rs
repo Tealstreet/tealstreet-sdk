@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
 //! Originals for docs/plans/RUST_BITUNIX_TRADING_FUNNEL.md: trading on
 //! Preflight roots and serial Plans, concurrent under job-scoped order locks.
 mod support;
@@ -188,10 +189,10 @@ fn a_refused_later_chunk_keeps_the_accepted_ids() {
     );
 }
 
-/// Control 9: the order lock holds an order for the whole job; a second
-/// mutation of it is refused before any write.
+/// Control 9: the order lock holds an order for the whole job; a cancel
+/// of it waits for that before any write.
 #[test]
-fn a_second_mutation_of_a_held_order_is_refused_before_any_write() {
+fn a_cancel_of_a_held_order_waits_before_any_write() {
     let (mut e, _) = startup();
     e.handle(
         1.0,
@@ -216,7 +217,7 @@ fn a_second_mutation_of_a_held_order_is_refused_before_any_write() {
         http(&actions).is_empty(),
         "no interleaved write on a held order"
     );
-    assert!(failure(&actions, 92).is_some());
+    assert!(failure(&actions, 92).is_none());
 }
 
 /// Control 9b (dazzy3 b): a second leverage change on the same symbol is
@@ -412,7 +413,7 @@ fn writes_of(actions: &[Action], path: &str) -> usize {
         .count()
 }
 
-/// Control 9 (a): the lock refuses a competing command while the fallback
+/// Control 9 (a): the lock keeps a competing command back while the fallback
 /// cancellation or replacement is awaiting its acknowledgement.
 #[test]
 fn the_order_lock_holds_across_the_amend_fallback() {
@@ -447,17 +448,21 @@ fn the_order_lock_holds_across_the_amend_fallback() {
         0,
         "no write between cancel and replacement"
     );
-    assert!(failure(&actions, 86).is_some());
+    assert!(failure(&actions, 86).is_none(), "it waits");
     let actions = answer(
         &mut e,
         4.0,
         &cancel,
         r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
     );
-    assert!(
-        post(&http(&actions), "place_order").is_some(),
-        "TS places directly after cancellation"
+    let read = http(&actions).remove(0);
+    let actions = answer(
+        &mut e,
+        4.0,
+        &read,
+        r#"{"code":0,"data":{"symbol":"BTCUSDT","orderId":"one","qty":"3","tradeQty":"1","status":"CANCELED"}}"#,
     );
+    assert!(post(&http(&actions), "place_order").is_some());
     e.handle(
         5.0,
         Event::Command(Command::AmendOrder {
@@ -588,6 +593,13 @@ fn a_lost_fallback_replacement_fences_cancel_all() {
         &cancel,
         r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
     );
+    let read = http(&actions).remove(0);
+    let actions = answer(
+        &mut e,
+        4.0,
+        &read,
+        r#"{"code":0,"data":{"symbol":"BTCUSDT","orderId":"one","qty":"3","tradeQty":"1","status":"CANCELED"}}"#,
+    );
     let replacement = post(&http(&actions), "place_order").expect("the replacement");
     e.handle(
         5.0,
@@ -688,7 +700,7 @@ fn an_unknown_placement_fences_retries_until_a_fresh_reconcile() {
         let error = failure(&actions, command).expect("a refusal");
         assert_eq!(error.outcome, Some(Outcome::NotSent));
         assert!(
-            error.legacy_text().contains("uncertain"),
+            error.legacy_text().contains("confirm"),
             "{}",
             error.legacy_text()
         );

@@ -27,8 +27,8 @@ pub fn query(
     Ok(Query::new()
         .str("symbol", symbol)
         .str("interval", interval.as_str())
-        .num("startTime", start)
-        .num("endTime", end)
+        .num("startTime", start.trunc())
+        .num("endTime", end.trunc())
         .opt_num("limit", limit.map(f64::from)))
 }
 

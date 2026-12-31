@@ -2,8 +2,9 @@
 
 Applies to Hyperliquid and HyperliquidSpot SDK, browser/WASM, worker and native
 callers when the complete local trading cutover lands. A recipe checkpoint by
-itself does not activate the venue. Hosted remoteSigner and payloadSigner remain
-unsupported; this change adds no hosted path or TypeScript venue fallback.
+itself does not activate the venue. This change added no hosted path or TypeScript
+venue fallback. Hosted support came later: Hyperliquid accounts run in Cosigned and
+in Delegated today (`sdk-rs/hosts/server/DESIGN.md`).
 
 Trusted setup consumes the agent scalar before constructing the venue. Generic
 options retain only public account configuration and installed references. The

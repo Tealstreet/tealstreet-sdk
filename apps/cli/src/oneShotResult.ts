@@ -58,6 +58,18 @@ export const findKeyRejection = (exchangeLines: readonly string[]) =>
   exchangeLines.find((line) => KEY_REJECTION.test(line));
 
 /**
+ * Exchange code reports through console, not the adapter: a venue that rejects
+ * an order logs it and returns no order, so these lines are part of the result.
+ */
+export const collectExchangeLines = () => {
+  const lines: OneShotLine[] = [];
+  const tap = (kind: 'info' | 'warn' | 'error', message: string) => {
+    if (kind !== 'info' || /warning|error/i.test(message)) lines.push({ kind, text: stripAnsi(message) });
+  };
+  return { lines, tap };
+};
+
+/**
  * The command's own error lines or a throw mean it failed. An exchange error
  * logged while the command reported success is UNCONFIRMED: a venue can reject
  * an order and only log it, but it also logs errors it then handles, so the
@@ -67,12 +79,15 @@ export const summarizeOneShot = (
   commandOutput: OneShotLine[],
   threw?: unknown,
   exchangeOutput: OneShotLine[] = [],
+  chainSucceeded = true,
 ): { ok: boolean; code: OneShotCode; error?: string } => {
   if (threw !== undefined) {
     return { ok: false, code: 'COMMAND_FAILED', error: threw instanceof Error ? threw.message : String(threw) };
   }
   const commandError = commandOutput.find((line) => line.kind === 'error')?.text;
   if (commandError) return { ok: false, code: 'COMMAND_FAILED', error: commandError };
+  // A step can fail without printing an error line (a `set ec` warning does not count).
+  if (!chainSucceeded) return { ok: false, code: 'COMMAND_FAILED', error: 'A step in the command failed.' };
   const exchangeError = exchangeOutput.find((line) => line.kind === 'error')?.text;
   return exchangeError ? { ok: false, code: 'UNCONFIRMED', error: exchangeError } : { ok: true, code: 'OK' };
 };

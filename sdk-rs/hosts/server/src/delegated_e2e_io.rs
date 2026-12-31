@@ -1,4 +1,5 @@
 //! In-memory venue I/O for the server's end-to-end tests. Not built in the server.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 use safe_cex_engine::{HttpRequest, Method, RequestId, SocketId};
 use safe_cex_native::{
     BoundHttp, Events, HostEvent, HttpPrepareError, HttpPrepareFuture, NetworkTransport,
@@ -27,6 +28,12 @@ pub(crate) struct MockVenue {
     admission: Option<crate::delegated::probe::venue_tests::VenueIo>,
     registration: Option<Registration>,
     coinbase: Option<crate::delegated::probe::coinbase_tests::CoinbaseIo>,
+    hyperliquid: bool,
+    /// Hyperliquid's `referral` read shows no referrer, so the resident sets one.
+    unreferred: bool,
+    placement_fixture: bool,
+    /// Simulated venue round trip before each REST answer.
+    latency: Option<std::time::Duration>,
 }
 #[derive(Clone)]
 struct Registration {
@@ -43,6 +50,33 @@ impl MockVenue {
             admission: None,
             registration: None,
             coinbase: None,
+            hyperliquid: false,
+            unreferred: false,
+            placement_fixture: false,
+            latency: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unreferred(self) -> Self {
+        Self {
+            unreferred: true,
+            ..self
+        }
+    }
+
+    pub(crate) fn with_latency(self, latency: std::time::Duration) -> Self {
+        Self {
+            latency: Some(latency),
+            ..self
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_hyperliquid(key: String, material: String) -> Self {
+        Self {
+            hyperliquid: true,
+            ..Self::new(key, material)
         }
     }
 
@@ -62,6 +96,15 @@ impl MockVenue {
             venue,
             seen: Arc::clone(&seen),
         });
+        (mock, seen)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "delegated-order-frames"))]
+    pub(crate) fn for_placement(
+        venue: &'static str,
+    ) -> (Self, Arc<Mutex<crate::delegated::probe::venue_tests::Seen>>) {
+        let (mut mock, seen) = Self::for_admission(venue);
+        mock.placement_fixture = true;
         (mock, seen)
     }
 
@@ -128,7 +171,9 @@ impl Transport for MockVenue {
         if let Some(io) = &self.coinbase {
             return io.prepare_http(request, intent);
         }
-        if let Some(io) = &self.admission {
+        if !self.placement_fixture
+            && let Some(io) = &self.admission
+        {
             return io.prepare_http(request, intent);
         }
         self.observed.lock().unwrap().preparations += 1;
@@ -184,9 +229,103 @@ impl Transport for MockVenue {
     }
 
     fn request(&self, request: HttpRequest, events: Events) {
+        if let Some(delay) = self.latency {
+            let venue = Self {
+                latency: None,
+                ..self.clone()
+            };
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                venue.request(request, events);
+            });
+            return;
+        }
         if let Some(io) = &self.coinbase {
             io.request(request, events);
             return;
+        }
+        if self.placement_fixture
+            && request.method == Method::Get
+            && self
+                .admission
+                .as_ref()
+                .is_some_and(|io| io.venue == "bitget")
+            && request
+                .url
+                .split('?')
+                .next()
+                .unwrap()
+                .ends_with("/api/v2/mix/account/account")
+        {
+            assert!(
+                self.admission
+                    .as_ref()
+                    .unwrap()
+                    .valid_private_signature(&request)
+            );
+            answer(
+                &events,
+                request.id,
+                json!({"code":"00000","data":{
+                "symbol":"BTCUSDT","posMode":"one_way_mode","marginMode":"crossed","leverage":"20"}}),
+            );
+            return;
+        }
+        if self.placement_fixture && request.method == Method::Post {
+            let io = self.admission.as_ref().unwrap();
+            let path = request.url.split('?').next().unwrap();
+            if path.contains("/order/") || path.contains("/trade/") || path.ends_with("/um/order") {
+                assert!(io.valid_private_signature(&request), "protected write HMAC");
+                let body: Value = if let Some(body) = &request.body {
+                    serde_json::from_str(body).unwrap()
+                } else {
+                    request
+                        .url
+                        .split_once('?')
+                        .unwrap()
+                        .1
+                        .split('&')
+                        .map(|field| {
+                            let (key, value) = field.split_once('=').unwrap();
+                            (key.to_owned(), Value::String(value.to_owned()))
+                        })
+                        .collect::<serde_json::Map<String, Value>>()
+                        .into()
+                };
+                let rows = body
+                    .get("orderList")
+                    .and_then(Value::as_array)
+                    .or_else(|| body.as_array())
+                    .cloned()
+                    .unwrap_or_else(|| vec![body.clone()]);
+                assert_eq!(rows.len(), 1, "one native order, no split fallback");
+                let client = match io.venue {
+                    "bitget" => &rows[0]["clientOid"],
+                    "okx" => &rows[0]["clOrdId"],
+                    "blofin" => &rows[0]["clientOrderId"],
+                    "binancepm" => &rows[0]["newClientOrderId"],
+                    other => panic!("no placement fixture for {other}"),
+                };
+                assert!(client.as_str().is_some_and(|id| !id.is_empty()));
+                self.observed.lock().unwrap().writes.push(body);
+                let response = match io.venue {
+                    "bitget" => {
+                        json!({"code":"00000","msg":"success","data":{"successList":[{"orderId":"77","clientOid":client}],"failureList":[]}})
+                    }
+                    "okx" => {
+                        json!({"code":"0","msg":"","data":[{"ordId":"77","clOrdId":client,"sCode":"0","sMsg":""}]})
+                    }
+                    "blofin" => {
+                        json!({"code":"0","msg":"","data":[{"orderId":"77","clientOrderId":client,"code":"0","msg":"success"}]})
+                    }
+                    "binancepm" => {
+                        json!({"orderId":77,"clientOrderId":client,"symbol":"BTCUSDT","status":"NEW"})
+                    }
+                    _ => unreachable!(),
+                };
+                answer(&events, request.id, response);
+                return;
+            }
         }
         if let Some(io) = &self.admission {
             return io.request(request, events);
@@ -199,6 +338,53 @@ impl Transport for MockVenue {
                 request.id,
                 registration.body.lock().unwrap().clone(),
             );
+            return;
+        }
+        if self.hyperliquid {
+            let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+            let reply = if request.url.ends_with("/exchange") {
+                let referral = body["action"]["type"] == "setReferrer";
+                assert!(referral && self.unreferred || body["action"]["type"] == "order");
+                assert!(body["nonce"].as_u64().is_some());
+                for part in ["r", "s"] {
+                    let text = body["signature"][part].as_str().unwrap();
+                    assert_eq!(text.len(), 66);
+                    assert!(text.starts_with("0x"));
+                    assert!(text[2..].bytes().all(|b| b.is_ascii_hexdigit()));
+                }
+                assert!(matches!(body["signature"]["v"].as_u64(), Some(27 | 28)));
+                self.observed.lock().unwrap().writes.push(body);
+                if referral {
+                    json!({"status":"ok","response":{"type":"default"}})
+                } else {
+                    json!({"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":77}}]}}})
+                }
+            } else {
+                assert!(request.url.ends_with("/info"));
+                self.observed.lock().unwrap().reads += 1;
+                match body["type"].as_str().unwrap() {
+                    "metaAndAssetCtxs" => json!([
+                        {"universe":[{"name":"BTC","szDecimals":5,"maxLeverage":50}]},
+                        [{"midPx":"55000","markPx":"55000","oraclePx":"55000","prevDayPx":"54000"}]
+                    ]),
+                    "perpDexs" => json!([null]),
+                    "userAbstraction" => json!("disabled"),
+                    "maxBuilderFee" => json!(30),
+                    "userFees" => json!({"userCrossRate":"0.00045","userAddRate":"0.00015"}),
+                    "clearinghouseState" => {
+                        assert_eq!(body["user"], self.key);
+                        json!({"assetPositions":[],"marginSummary":{"accountValue":"1000","totalMarginUsed":"0"},"time":1})
+                    }
+                    "spotClearinghouseState" => json!({"balances":[]}),
+                    "frontendOpenOrders" => json!([]),
+                    "referral" if self.unreferred => json!({"referredBy":null}),
+                    "referral" => {
+                        json!({"referredBy":{"referrer":"0x0000000000000000000000000000000000000009","code":"TEALSTREET"}})
+                    }
+                    other => panic!("unexpected Hyperliquid fixture read {other}"),
+                }
+            };
+            answer(&events, request.id, reply);
             return;
         }
         let path = request.url.split('?').next().unwrap();
@@ -333,6 +519,17 @@ impl Transport for Io {
     ) -> HttpPrepareFuture {
         self.inner().prepare_http_classified(r, i, c)
     }
+    fn prepare_http_account(
+        &self,
+        r: HttpRequest,
+        i: safe_cex_engine::request_context::RoutingIntent,
+        c: safe_cex_engine::request_budget::RequestClass,
+        startup: bool,
+        write_owned: bool,
+    ) -> HttpPrepareFuture {
+        self.inner()
+            .prepare_http_account(r, i, c, startup, write_owned)
+    }
     fn connect(&self, s: SocketId, u: String, e: Events) -> mpsc::UnboundedSender<String> {
         self.inner().connect(s, u, e)
     }
@@ -381,5 +578,17 @@ impl Transport for Io {
     }
     fn request(&self, r: HttpRequest, e: Events) {
         self.inner().request(r, e)
+    }
+    fn request_account(
+        &self,
+        r: HttpRequest,
+        deadline: Option<f64>,
+        class: safe_cex_engine::request_budget::RequestClass,
+        startup: bool,
+        fence: Option<safe_cex_native::CommandFence>,
+        e: Events,
+    ) {
+        self.inner()
+            .request_account(r, deadline, class, startup, fence, e)
     }
 }

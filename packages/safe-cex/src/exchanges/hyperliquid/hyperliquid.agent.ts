@@ -10,8 +10,10 @@
 
 import { ethers } from 'ethers';
 
-import { HYPERLIQUID_BUILDER_DOMAIN, HYPERLIQUID_BUILDER_DOMAIN_TESTNET } from './hyperliquid.builderFee';
-import { BASE_URLS, Signature } from './hyperliquid.types';
+import { approvalTypedData, postApproval } from './hyperliquid.approvals';
+import { Signature } from './hyperliquid.types';
+
+export { APPROVE_AGENT_TYPES } from './hyperliquid.approvals';
 
 // Window.ethereum is declared globally in src/env.d.ts (EthereumProvider)
 
@@ -120,16 +122,6 @@ async function switchToCorrectNetwork(
   };
 }
 
-// EIP-712 types for ApproveAgent
-export const APPROVE_AGENT_TYPES = {
-  'HyperliquidTransaction:ApproveAgent': [
-    { name: 'hyperliquidChain', type: 'string' },
-    { name: 'agentAddress', type: 'address' },
-    { name: 'agentName', type: 'string' },
-    { name: 'nonce', type: 'uint64' },
-  ],
-};
-
 /**
  * Sign the agent approval message using an ethers Signer
  */
@@ -141,17 +133,12 @@ export async function signAgentApproval(
   nonce?: number,
 ): Promise<{ signature: Signature; nonce: number }> {
   const actualNonce = nonce ?? Date.now();
-  const domain = testnet ? HYPERLIQUID_BUILDER_DOMAIN_TESTNET : HYPERLIQUID_BUILDER_DOMAIN;
-  const hyperliquidChain = testnet ? 'Testnet' : 'Mainnet';
+  const { domain, types, message } = approvalTypedData(
+    { type: 'approveAgent', agentAddress, agentName },
+    { nonce: actualNonce, testnet },
+  );
 
-  const message = {
-    hyperliquidChain,
-    agentAddress,
-    agentName,
-    nonce: actualNonce,
-  };
-
-  const rawSignature = await (signer as ethers.JsonRpcSigner).signTypedData(domain, APPROVE_AGENT_TYPES, message);
+  const rawSignature = await (signer as ethers.JsonRpcSigner).signTypedData(domain, types, message);
   const { r, s, v } = ethers.Signature.from(rawSignature);
 
   return {
@@ -170,34 +157,13 @@ export async function submitAgentApproval(
   signature: Signature,
   testnet: boolean = false,
 ): Promise<AgentWalletCreationResult> {
-  const baseUrl = testnet ? BASE_URLS.TESTNET : BASE_URLS.PRODUCTION;
-  const hyperliquidChain = testnet ? 'Testnet' : 'Mainnet';
-  const signatureChainId = testnet ? '0x66eee' : '0xa4b1';
-
   try {
-    const response = await fetch(`${baseUrl}/exchange`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: {
-          type: 'approveAgent',
-          hyperliquidChain,
-          signatureChainId,
-          agentAddress,
-          agentName,
-          nonce,
-        },
-        signature,
-        nonce,
-      }),
-    });
-
-    const result = (await response.json()) as Record<string, any>;
+    const result = await postApproval({ type: 'approveAgent', agentAddress, agentName }, signature, { nonce, testnet });
 
     if (result.status === 'err') {
       return {
         success: false,
-        message: result.response || 'Failed to approve agent wallet',
+        message: (result.response as string) || 'Failed to approve agent wallet',
       };
     }
 
@@ -238,7 +204,7 @@ export async function createAgentWalletWithBrowserWallet(
   agentName?: string,
   assertOwnerCurrent?: () => void,
 ): Promise<AgentWalletCreationResult> {
-  const cancelled = 'Agent wallet creation cancelled-for-owner-change';
+  const cancelled = 'Agent wallet creation stopped because the account connection changed';
   const assertCurrent = () => {
     try {
       assertOwnerCurrent?.();

@@ -715,3 +715,46 @@ fn window_fills_with_no_limit_walk_past_the_default() {
     let next = requests(&mut e).remove(0);
     assert!(next.url.contains("page_num=2"), "{}", next.url);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn budget_refused_history_keeps_typed_not_sent() {
+    let mut e = ready();
+    e.handle(
+        OBSERVATION,
+        Event::Command(Command::Query {
+            command: 99,
+            query: fills(None),
+        }),
+    );
+    e.prepare_dispatch(OBSERVATION);
+    let token = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                safe_cex_engine::request_context::HttpAction::Prepare { preparation, .. } => {
+                    Some(preparation)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    e.http_preparation_failed(
+        OBSERVATION,
+        token,
+        safe_cex_engine::request_context::Error::Invalid,
+        safe_cex_engine::VenueError::new("Allowance reached. Try again shortly.")
+            .kind(safe_cex_engine::ErrorKind::RateLimited)
+            .outcome(safe_cex_engine::Outcome::NotSent),
+    );
+    let error = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 99, error }) => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+}

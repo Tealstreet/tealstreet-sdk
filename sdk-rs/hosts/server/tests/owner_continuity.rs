@@ -1,3 +1,4 @@
+// Rule 5: pin the calmer lifecycle messages; owner, no-cancel and no-replay assertions stay intact.
 //! Real hosted account/algorithm lifecycles across COSIGNED ownership changes.
 use safe_cex_exchange_server::{
     accounts::{Account, Disposal, Registry, testing},
@@ -216,22 +217,23 @@ async fn different_owner_stops_running_twap_and_fences_queued_work() {
                     data: "\"retired\"".into(),
                     origin: "old-u".into(),
                     twap_owner: owner.clone(),
+                    signing: None,
                     action: None,
                 })
                 .unwrap();
             assert!(f.account.twap_owner.rebind_owner("other-user"));
             assert_ne!(f.account.twap_owner.snapshot().generation, owner.generation);
             f.wait(|frame| {
-                frame
-                    .to_string()
-                    .contains("Algo operation cancelled-for-owner-change")
+                frame.to_string().contains(
+                    "The automated-order request stopped because its account connection changed",
+                )
             })
             .await;
             tokio::time::sleep(Duration::from_secs(61)).await;
             f.wait(|frame| {
                 frame
                     .to_string()
-                    .contains("TWAPs stopped: authenticated connection binding changed")
+                    .contains("TWAPs stopped because the account connection changed")
             })
             .await;
             f.wait(|frame| {
@@ -260,6 +262,7 @@ async fn returning_owner_cannot_reuse_retired_generation_or_queued_work() {
                     data: "\"retired\"".into(),
                     origin: "old-u".into(),
                     twap_owner: owner.clone(),
+                    signing: None,
                     action: None,
                 })
                 .unwrap();
@@ -268,16 +271,16 @@ async fn returning_owner_cannot_reuse_retired_generation_or_queued_work() {
             assert!(f.account.twap_owner.rebind_owner("u"));
             assert_ne!(f.account.twap_owner.snapshot().generation, owner.generation);
             f.wait(|frame| {
-                frame
-                    .to_string()
-                    .contains("Algo operation cancelled-for-owner-change")
+                frame.to_string().contains(
+                    "The automated-order request stopped because its account connection changed",
+                )
             })
             .await;
             tokio::time::sleep(Duration::from_secs(61)).await;
             f.wait(|frame| {
                 frame
                     .to_string()
-                    .contains("TWAPs stopped: authenticated connection binding changed")
+                    .contains("TWAPs stopped because the account connection changed")
             })
             .await;
             f.frames.lock().unwrap().clear();
@@ -299,11 +302,13 @@ async fn cosigned_window_expiry_stops_running_twap_and_records_reason() {
             assert_eq!(f.account.running.counts().1, 1);
             tokio::time::sleep(Duration::from_secs(2)).await;
             assert_eq!(f.registry.account_count(), 0);
+            // Hosted private notices are keyed by identity, not the label.
+            let identity = testing::identity_digest("u", &f.init).unwrap().unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     if let Some(notice) =
                         f.registry
-                            .take_notice("u", "acct", &f.account.fingerprint, Some("r1"))
+                            .take_notice("u", &identity, &f.account.fingerprint, Some("r1"))
                     {
                         assert!(notice.summary().contains("no browser for 60s"));
                         assert!(notice.summary().contains("TWAP"));

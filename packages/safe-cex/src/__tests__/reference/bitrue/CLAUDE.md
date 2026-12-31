@@ -28,6 +28,7 @@
 | `bitrue.utils.ts`      | Utility function `reverseWsSymbol` for converting WS symbol format to internal      |
 | `bitrue.ws-private.ts` | Private WebSocket handlers for order updates and account events (listen key based)  |
 | `bitrue.ws-public.ts`  | Public WebSocket handlers for tickers, klines, and orderbook (binary/blob messages) |
+| `bitrue.ws-history.ts` | On-demand connection for kline history requests                                     |
 
 ## Authentication
 
@@ -130,13 +131,14 @@ All endpoints defined in `ENDPOINTS` constant (`bitrue.types.ts:13-23`):
 { "event": "unsub", "params": { "channel": "<topic>", "cb_id": "<nanoid>" } }
 ```
 
-**Request/response format** (for kline history):
+**Kline history** (`bitrue.ws-history.ts`) goes over a connection of its own, as in `sdk-rs/venues/bitrue/src/reads.rs`; the rules are in
+`sdk-rs/venues/bitrue/README.md` "Candle and trade history". Change both together.
 
 ```json
-{ "event": "req", "params": { "channel": "<topic>", "cb_id": "<nanoid>" } }
+{ "event": "req", "params": { "channel": "<topic>", "cb_id": "<nanoid>", "endIdx": 1796097600, "pageSize": 300 } }
 ```
 
-Response: `{ "event_rep": "rep", "channel": "<topic>", "data": [...] }` -- resolved via `resolveRequests` map with 5-second timeout (`bitrue.ws-public.ts:192-208`).
+Response: `{ "event_rep": "rep", "channel": "<topic>", "data": [...] }`, without the `cb_id`.
 
 **Public channels**:
 
@@ -160,8 +162,7 @@ Response: `{ "event_rep": "rep", "channel": "<topic>", "data": [...] }` -- resol
 1. If `Blob`, read via `readBlob()`
 2. JSON parse the string
 3. If `json.ping` -> handle ping event
-4. If `json.event_rep === 'rep'` -> resolve pending request callbacks
-5. Otherwise -> dispatch to message handlers by `json.channel`, passing `json.tick || json.data`
+4. Otherwise -> dispatch to message handlers by `json.channel`, passing `json.tick || json.data`
 
 ### Private WebSocket (`bitrue.ws-private.ts`)
 
@@ -371,9 +372,9 @@ reconciliation; a final Filled update may upgrade Canceled.
 ### Price Rounding
 
 Uses `adjust()` utility from `../../utils/safe-math` for rounding prices and amounts to market precision.
-Public depth quantities, ticker `vol` and quote `amount`, and candle `vol` are
-native contract quantities; multiply by the contract multiplier before publishing
-base volume or quote turnover. Historical WebSocket candles use the same symbol
+Ticker `vol` and quote `amount`, and candle `vol`, are native contract quantities;
+multiply by the contract multiplier before publishing base volume or quote turnover.
+Public depth quantities are contracts too and are published as they come (TEAL-1400). Historical WebSocket candles use the same symbol
 multiplier as live candles.
 
 ### Kline Timezone Conversion (`mapKline`, `bitrue.ws-public.ts:80-105`)
@@ -407,7 +408,6 @@ Uses ticker's last price from store.
 - **Order batch placement**: Chunks of 5 orders placed in parallel (`bitrue.exchange.ts:942-964`)
 - **Order cancellation**: Chunks of 50 cancelled in parallel (`bitrue.exchange.ts:1023`)
 - **Async order fetch delay**: 100ms `sleep()` between per-symbol fetches (`bitrue.exchange.ts:500`)
-- **OHLCV caching**: WS kline responses cached for 10 seconds to avoid redundant requests (`bitrue.exchange.ts:625-627`)
 
 ## State Reconciliation
 
@@ -601,7 +601,7 @@ Fresh deterministic Bitrue regressions live under `src/__tests__/audit-regressio
 
 Contract: `packages/safe-cex/CLAUDE.md` → "Client order ID contract" (honor verbatim on one native order, or reject before any write).
 
-- Sends `clientOrderId` on the regular payload, rule 1-31 characters (Bitrue: shorter than 32).
+- Sends `clientOrderId` verbatim on one unsplit ordinary or protective payload, including bracket parents, rule 1-31 characters (Bitrue: shorter than 32). Bracket children keep up to eight ASCII prefix characters and independently mint their suffixes.
 - Lookup follows `BaseExchange.findOrderByClientOrderId`: match the exact symbol
   and client ID in the store first, then read that symbol's `/fapi/v2/openOrders`.
   It retains the shared helper's native-order/parent-ID aliases and rejects
@@ -694,7 +694,6 @@ The Rust candle-history reader rejects a malformed timestamp anywhere in a
 response before applying the requested time window. It never reports a partial
 or empty successful history by silently dropping malformed rows.
 
-
 ## Rust public discovery resilience
 
 Rust catalogue/ticker reads retry through the shared engine capped exponential
@@ -724,3 +723,16 @@ REST: explicit conditional1/2 selects SL/TP before execution MARKET/LIMIT.
 Cached authoritative protective children still retain kind, side, parent and
 trigger reference; classification never invents reduce-only or closing provenance.
 Absent/false conditions and unknown trigger kinds retain ordinary type mapping.
+
+## Native retained-reference publication
+
+The retained TypeScript replay oracle publishes complete per-symbol REST order
+censuses through SCXF, replacing that symbol's prior rows (including terminal
+orders) and retaining other symbols. Failed reads preserve the previous scope.
+Protective placement refreshes and the paced full-account sweep use this same
+producer. Successful cancel acknowledgements remove their targets through a
+frame; failed cancels and disposed instances preserve their published state.
+These test producers do not dispatch deleted mutable-store worker methods.
+
+The retained cancel/replace path clears the old caller ID before formatting, matching native replacement
+identity generation. Prefix width is venue-selected (eight characters), even when caller text begins 0x.

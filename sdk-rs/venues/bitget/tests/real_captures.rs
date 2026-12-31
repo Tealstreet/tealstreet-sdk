@@ -346,6 +346,12 @@ fn a_post_only_cancel_reason_is_read() {
         order.extra.as_ref().and_then(|extra| extra.reject_reason),
         Some(RejectReason::PostOnly)
     );
+    assert!(h.events.iter().any(|event| {
+        event.code == "order.rejected"
+            && event
+                .fields
+                .contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into()))
+    }));
 }
 
 fn edit_bracket_of_limit_filled(filled: f64, uta_mode: bool) -> String {
@@ -433,7 +439,7 @@ fn an_unfilled_limit_losing_its_bracket_does_not() {
 fn a_partly_filled_classic_preset_refuses_replacement_before_cancel() {
     let error = edit_bracket_of_limit_filled(0.5, false);
     assert!(
-        error.contains("Classic preset default is unproven"),
+        error.contains("Clear the trigger selection or use position TP/SL"),
         "{error}"
     );
     assert!(!error.contains("has no stop"), "{error}");

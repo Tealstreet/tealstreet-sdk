@@ -1,4 +1,5 @@
 //! Borrowed BloFin payloads; unknown fields never enter the store.
+use crate::trading::{http_failure_text, venue_reason};
 use serde::{Deserialize, Deserializer};
 use std::borrow::Cow;
 pub type Str<'a> = Cow<'a, str>;
@@ -59,11 +60,16 @@ pub struct Tick<'a> {
     #[serde(default)]
     pub vol_currency24h: Number,
     #[serde(default)]
-    pub vol24h: Number,
-    #[serde(default)]
     pub funding_rate: Number,
     #[serde(default)]
     pub funding_time: Number,
+}
+impl Tick<'_> {
+    /// BloFin sends no quote volume: its `vol24h` counts contracts. Only linear markets are
+    /// listed, so the coin volume at the last price is the quote value.
+    pub fn quote_volume(&self) -> f64 {
+        self.vol_currency24h.0 * self.last.0
+    }
 }
 #[derive(Deserialize, Default)]
 pub struct Arg<'a> {
@@ -123,16 +129,45 @@ pub struct Envelope<'a> {
     #[serde(borrow, default)]
     pub msg: Str<'a>,
 }
+/// BloFin's pre-processing refusal of an `ACCESS-TIMESTAMP` more than 60 s
+/// behind its clock: a request held after signing, such as across device sleep.
+pub const STALE_TIMESTAMP_CODE: &str = "152405";
+const STALE_TIMESTAMP_TEXT: &str = "BloFin refused a request that arrived more than 60 seconds after it was signed (152405). If this keeps happening, check that your device clock is set automatically.";
+
+/// The typed refusal for a 152405 body; nothing was processed.
+pub fn stale_timestamp(body: &str) -> Option<safe_cex_engine::VenueError> {
+    let envelope = serde_json::from_str::<Envelope<'_>>(body).ok()?;
+    (envelope.code == STALE_TIMESTAMP_CODE).then(|| {
+        let error = safe_cex_engine::VenueError::new(STALE_TIMESTAMP_TEXT)
+            .kind(safe_cex_engine::ErrorKind::Rejected)
+            .venue_code(STALE_TIMESTAMP_CODE);
+        if envelope.msg.is_empty() {
+            error
+        } else {
+            error.venue_message(envelope.msg.as_ref())
+        }
+    })
+}
+
 pub fn check(response: &safe_cex_engine::Response<'_>) -> Result<(), String> {
     if !(200..300).contains(&response.status) {
-        return Err(format!(
-            "BloFin HTTP {}: {}",
-            response.status, response.body
-        ));
+        let envelope = serde_json::from_str::<Envelope<'_>>(response.body).ok();
+        let detail = envelope
+            .as_ref()
+            .filter(|envelope| envelope.code != "0" && !envelope.code.is_empty())
+            .map(|envelope| (&*envelope.code, &*envelope.msg));
+        return Err(http_failure_text(response.status, detail, response.body));
     }
     let envelope: Envelope<'_> = serde_json::from_str(response.body).map_err(|e| e.to_string())?;
+    if envelope.code == STALE_TIMESTAMP_CODE {
+        return Err(STALE_TIMESTAMP_TEXT.into());
+    }
     if envelope.code != "0" {
-        return Err(format!("BloFin {}: {}", envelope.code, envelope.msg));
+        return Err(format!(
+            "BloFin {}: {}",
+            envelope.code,
+            venue_reason(&envelope.msg, &envelope.code)
+        ));
     }
     Ok(())
 }
@@ -178,8 +213,17 @@ pub struct CandleObject {
     pub close: Number,
     #[serde(default, alias = "vol", alias = "v")]
     pub volume: Number,
+    #[serde(default)]
+    pub confirm: Number,
 }
 impl CandleWire {
+    /// BloFin sends each finished bar once more, with `confirm` 1, before the next bar's first message.
+    pub fn closed(&self) -> bool {
+        match self {
+            Self::Row(row) => row.get(8).is_some_and(|confirm| confirm.0 == 1.0),
+            Self::Object(c) => c.confirm.0 == 1.0,
+        }
+    }
     pub fn candle(&self) -> Option<safe_cex_engine::model::Candle> {
         match self {
             Self::Row(row) => super::candle(row),
@@ -235,12 +279,19 @@ pub struct OrderRow<'a> {
     pub tpsl_id: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     pub algo_id: Str<'a>,
+    /// On a TP/SL row, the entry whose attached leg became it when that entry filled whole; `orderId` is
+    /// absent then (live 2026-12-27).
+    #[serde(borrow, default, deserialize_with = "nullable_text")]
+    pub source_order_id: Str<'a>,
     #[serde(borrow, default)]
     pub order_category: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     pub order_type: Str<'a>,
     #[serde(borrow, default)]
     pub state: Str<'a>,
+    /// `user_canceled` for a user's cancel (BloFin documents no other values).
+    #[serde(borrow, default, deserialize_with = "nullable_text")]
+    pub cancel_source: Str<'a>,
     #[serde(borrow, default)]
     pub side: Str<'a>,
     #[serde(borrow, default)]
@@ -293,7 +344,7 @@ pub struct PositionRow<'a> {
     pub margin_mode: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     pub liquidation_price: Str<'a>,
-    #[serde(default)]
+    #[serde(deserialize_with = "position_size")]
     pub positions: Number,
     #[serde(default)]
     pub average_price: Number,
@@ -305,6 +356,10 @@ pub struct PositionRow<'a> {
     pub leverage: Number,
     #[serde(default)]
     pub maintenance_margin: Number,
+}
+
+fn position_size<'de, D: Deserializer<'de>>(d: D) -> Result<Number, D::Error> {
+    safe_cex_engine::de::number(d).map(Number)
 }
 
 #[derive(Deserialize, Default)]
@@ -332,7 +387,15 @@ pub struct ModeRow<'a> {
     #[serde(borrow, default)]
     pub position_mode: Str<'a>,
     #[serde(borrow, default)]
+    multi_position: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow, default)]
     pub margin_mode: Str<'a>,
+}
+impl ModeRow<'_> {
+    pub fn multi_position(&self) -> bool {
+        self.multi_position
+            .is_some_and(|flag| flag.get().trim_matches('"') == "true")
+    }
 }
 
 #[derive(Deserialize)]
@@ -344,6 +407,9 @@ pub struct AccountRow {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Attachment<'a> {
+    /// BloFin's own id for this level, which an edit of it must name.
+    #[serde(borrow, default, deserialize_with = "nullable_text")]
+    pub attach_tpsl_id: Str<'a>,
     #[serde(default, deserialize_with = "nullable_number")]
     pub tp_trigger_price: Number,
     #[serde(default, deserialize_with = "nullable_number")]
@@ -356,6 +422,36 @@ pub struct Attachment<'a> {
     pub tp_trigger_price_type: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     pub sl_trigger_price_type: Str<'a>,
+}
+
+/// The id of the one attached level holding a stop (`sl`) or a take-profit. None when no level,
+/// or more than one, holds it.
+pub fn attached_level<'a>(levels: &'a [Attachment<'_>], sl: bool) -> Option<&'a str> {
+    let mut held = levels.iter().filter(|level| {
+        let trigger = if sl {
+            level.sl_trigger_price
+        } else {
+            level.tp_trigger_price
+        };
+        trigger.0 > 0.0 && !level.attach_tpsl_id.is_empty()
+    });
+    let level = held.next()?;
+    held.next().is_none().then_some(&*level.attach_tpsl_id)
+}
+
+/// The attached level holding a stop (`sl`) or a take-profit, since BloFin may list TP and SL as
+/// separate levels; the first level when none holds it.
+pub fn attached_leg<'l, 'a>(levels: &'l [Attachment<'a>], sl: bool) -> Option<&'l Attachment<'a>> {
+    levels
+        .iter()
+        .find(|level| {
+            if sl {
+                level.sl_trigger_price.0 > 0.0
+            } else {
+                level.tp_trigger_price.0 > 0.0
+            }
+        })
+        .or(levels.first())
 }
 
 pub fn nullable_text<'de, D: Deserializer<'de>>(d: D) -> Result<Str<'de>, D::Error> {

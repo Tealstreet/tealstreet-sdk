@@ -172,7 +172,7 @@ All three WS classes share the same fallback policy:
 
 - If `tealstreetWsRoute` option is set, starts with fallback URL
 - Otherwise, after **2 failed connection attempts** (MAX_ATTEMPTS) where **0 messages** were received on both the current and previous connection, switches to Tealstreet proxy URLs
-- Fallback URLs route through `bitunix-fapi-proxy-ja.tealstreet.io` or `bitunix-api-proxy-ja.tealstreet.io`
+- Public and futures fallbacks route through `bitunix-fapi-proxy-ja.tealstreet.io` / `bitunix-api-proxy-ja.tealstreet.io`; the private fallback is the trade tunnel relay (`routingTable.ts`), which authenticates the session and egresses from the proxy fleet
 - Emits `grafana-info` event when switching to fallback
 
 ### Reconnection
@@ -723,7 +723,8 @@ quantity. Public `ft`/`nft` may be ISO strings: the next funding time uses `nft`
 
 Orders expose the native `clientId` as top-level `clientOrderId` (REST and WS);
 virtual TP/SL legs carry none, since a caller ID names exactly one order. Live
-fills are emitted from cumulative `dealAmount`/`averagePrice` on UPDATE/CLOSE.
+fills are emitted from cumulative `dealAmount`/`averagePrice` on UPDATE/CLOSE. Rust does so for an
+order's first fill only: later ones wait for their real trades (TEAL-1453, the Rust venue's README).
 
 Rust cancellation rejects absent-store IDs before any batch write because native
 symbol and protection identity require reconciliation. Empty lists remain no-ops.

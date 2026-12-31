@@ -1,7 +1,10 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::*;
 use crate::envelope::InitPayload;
 use serde_json::{Value, json};
 
+#[cfg(target_os = "linux")]
 #[test]
 fn encrypted_wallet_full_init_keeps_material_outside_public_settings() {
     let fixture: Value = serde_json::from_str(include_str!(
@@ -61,6 +64,7 @@ fn unsafe_unsealed_wallet_scalar_shape_is_refused() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn encrypted_hmac_control_and_empty_material_refusal_are_unchanged() {
     for (secret, accepted) in [("synthetic-secret", true), ("", false)] {

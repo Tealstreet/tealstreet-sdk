@@ -6,6 +6,7 @@ mod identity;
 mod limits;
 pub mod registration;
 pub mod sign;
+mod telemetry;
 mod trading;
 mod venue_state;
 mod wire;
@@ -51,6 +52,10 @@ pub struct Options {
     pub application_id: Option<String>,
     pub api_key_index: Option<String>,
     pub integrator_account_index: Option<u64>,
+    /// Builder-fee exempt: orders carry no integrator, with no tier check or approval read.
+    /// Set only by the registry from `EngineOptions::builder_fee_exempt`.
+    pub skip_builder_fee: bool,
+    pub builder_fee: safe_cex_engine::builder_fee::BuilderFee,
     pub stop_slippage_pct: f64,
     /// The host sends this account's sockets through Tealstreet's WS route, where
     /// read-only promotion does not apply: legacy promoted the direct route only.
@@ -71,6 +76,8 @@ impl Default for Options {
             application_id: None,
             api_key_index: None,
             integrator_account_index: None,
+            skip_builder_fee: false,
+            builder_fee: Default::default(),
             stop_slippage_pct: 1.0,
             ws_routed: false,
         }
@@ -85,6 +92,11 @@ pub enum Pending {
     History(history::Request),
     Identity(identity::Request),
     Trade(trading::Request),
+    /// A background read proving an acknowledged placement.
+    Proof {
+        context: Context,
+        read: trading::ProofRead,
+    },
     Tier {
         plan: safe_cex_engine::request_context::Plan,
         slot: safe_cex_engine::request_context::plan::Slot,
@@ -260,6 +272,10 @@ fn supported(interval: Interval) -> bool {
     matches!(interval, M1 | M5 | M15 | M30 | H1 | H4 | H12 | D1)
 }
 impl Lighter {
+    /// Whether the registry built this account builder-fee exempt (`builderFeeExempt`).
+    pub fn skip_builder_fee(&self) -> bool {
+        self.options.skip_builder_fee
+    }
     /// What the venue applies to `market` until the account sets a leverage.
     pub(crate) fn default_leverage(&self, market: &Market) -> f64 {
         self.metadata
@@ -772,6 +788,13 @@ impl Lighter {
                 t.percentage = v;
             }
         });
+        // A carried value that held still was observed too, so a quiet mark stays fresh.
+        let carried = |field: Option<f64>, bit: u16| if field.is_some() { 1 << bit } else { 0 };
+        let mark = stats.mark_price.or(stats.index_price.filter(|_| !is_stats));
+        cx.store.observe_ticker_fields(
+            &symbol,
+            carried(stats.last_trade_price, 2) | carried(mark, 3) | carried(stats.index_price, 4),
+        );
         if !is_stats {
             let reference = stats
                 .mark_price
@@ -979,6 +1002,10 @@ impl Lighter {
                 let _ = cx.fail_plan(&plan, error);
             }
             Pending::Trade(request) => self.trade_failed(cx, request, error),
+            Pending::Proof { context, read } => {
+                let _ = cx.finish_http_context(&context);
+                self.proof_failed(cx, read);
+            }
             Pending::History(request) => self.history_failed(cx, request, error),
             Pending::Markets {
                 context, fallback, ..
@@ -1016,6 +1043,43 @@ impl Lighter {
     }
 }
 impl Venue for Lighter {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    fn display_name(&self) -> Option<&str> {
+        Some("Lighter")
+    }
+    fn http_pacing(&self) -> &[safe_cex_engine::request_context::Pacing] {
+        &trading::PRICE_READ_PACING
+    }
+    // lighter.exchange.ts:2540-2549 exempts market orders: Lighter accepts them below minimums.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        let minimum = safe_cex_engine::order_minimum::OrderMinimum::of_market(market);
+        if kind == safe_cex_engine::model::OrderType::Market {
+            safe_cex_engine::order_minimum::OrderMinimum {
+                amount: 0.0,
+                ..minimum
+            }
+        } else {
+            safe_cex_engine::order_minimum::OrderMinimum {
+                value: self
+                    .metadata
+                    .get(&market.symbol)
+                    .map_or(0.0, |meta| meta.min_quote),
+                ..minimum
+            }
+        }
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(telemetry::engine_unknown)
+    }
+
     fn http_read_class(&self, pending: &Pending) -> safe_cex_engine::HttpReadClass {
         match pending {
             Pending::Account { .. } => safe_cex_engine::HttpReadClass::Reconciliation,
@@ -1043,6 +1107,17 @@ impl Venue for Lighter {
         owner: &safe_cex_engine::request_context::HttpOwnerRetirement,
     ) -> Option<safe_cex_engine::request_context::Preflight> {
         self.trade_retired(owner)
+    }
+    fn independent_write_plans() -> bool {
+        true
+    }
+    fn independent_write_expired(
+        &mut self,
+        _: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: VenueError,
+    ) -> VenueError {
+        self.sweep_expired(owner, error)
     }
     fn on_condition_wait_expired(
         &mut self,
@@ -1113,12 +1188,14 @@ impl Venue for Lighter {
         (state != venue_state::VenueState::default()).then(|| state.encode())
     }
     fn apply_venue_state(&mut self, cx: &mut Cx<'_, Pending>, bytes: &[u8]) {
+        // An unreadable state still replaces the rows before it, so nothing it superseded
+        // can keep granting protective provenance (F7X).
+        self.protection.originals.clear();
+        self.protection.frame_originals.clear();
         let Some(state) = venue_state::VenueState::decode(bytes) else {
             cx.venue_state_unreadable("Unreadable Lighter venue state from the data source");
             return;
         };
-        self.protection.originals.clear();
-        self.protection.frame_originals.clear();
         if let Some(account) = state.account_index
             && !self.apply_account_index(cx, account)
         {
@@ -1146,12 +1223,17 @@ impl Venue for Lighter {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             account_tier: true,
             account: safe_cex_engine::AccountLookup::Query,
             fresh_positions: true,
             symbol_cancel_misses_unseen: true,
             order_read_covers: true,
+            // `prepare_native` signs reduce_only, legs included; the venue cancels what remains once the
+            // position reaches zero (docs.lighter.xyz order-types-and-matching, TEAL-486). Robinhood
+            // runs on Lighter's matching engine, so it relies on those same docs.
+            enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -1161,6 +1243,10 @@ impl Venue for Lighter {
         _pending: Vec<Pending>,
     ) {
         self.account.fresh_positions.retired(owner);
+    }
+    /// Its list leaves out an order Lighter's rows showed cancelled.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
     }
     fn guard_order_mutations(&self) -> bool {
         true
@@ -1175,8 +1261,22 @@ impl Venue for Lighter {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
+    /// One `ModifyOrder` while the stop waits on the mark price; any other edit cancels first.
+    fn moves_stop_in_place(
+        &self,
+        _store: &safe_cex_engine::Store,
+        order: &safe_cex_engine::model::Order,
+        _amount: Option<f64>,
+    ) -> bool {
+        use safe_cex_engine::model::OrderType;
+        (self.protection.originals.get(&order.id)).is_some_and(|original| {
+            original.observed == *order
+                && original.waiting_mark
+                && matches!(
+                    (order.kind, original.native.order_type),
+                    (OrderType::StopLoss, 2 | 3) | (OrderType::TakeProfit, 4 | 5)
+                )
+        })
     }
 
     type Pending = Pending;
@@ -1507,7 +1607,7 @@ impl Venue for Lighter {
                 }
             }
             Pending::Trade(trading::Request::Reference(read)) => read.item(cx, item),
-            Pending::Trade(_) | Pending::Identity(_) => {}
+            Pending::Trade(_) | Pending::Identity(_) | Pending::Proof { .. } => {}
             Pending::History(request) => self.history_item(cx, request, item),
             Pending::Markets {
                 context,
@@ -1616,6 +1716,8 @@ impl Venue for Lighter {
                             is_spot: Some(false),
                             is_perpetual: None,
                             is_read_only: None,
+                            isolated_only: None,
+                            reduce_only_market: true,
                             taker_fee: None,
                             maker_fee: None,
                         });
@@ -1739,6 +1841,17 @@ impl Venue for Lighter {
                 self.trade_response(cx, request, response);
                 return;
             }
+            Pending::Proof { context, read } => {
+                let valid = cx.validate_background_read_http_delivery(&context).is_ok();
+                let _ = cx.finish_http_context(&context);
+                if valid {
+                    self.proof_response(cx, read, response);
+                } else {
+                    // An undeliverable read proves nothing; the next one follows.
+                    self.proof_failed(cx, read);
+                }
+                return;
+            }
             Pending::History(request) => {
                 self.history_response(cx, request, response);
                 return;
@@ -1747,10 +1860,18 @@ impl Venue for Lighter {
         };
         let status = serde_json::from_str::<Status<'_>>(response.body);
         if !(200..300).contains(&response.status) || status.as_ref().is_ok_and(|s| s.code != 200) {
+            let edge_throttle = status.is_err() && matches!(response.status, 405 | 429);
             let error = status.ok().map_or_else(
                 || format!("Lighter HTTP {}", response.status),
                 |s| format!("Lighter {}: {}", s.code, s.message),
             );
+            // Lighter's edge answers a throttled read with a 405 or 429 page, not API JSON:
+            // RateLimited, like the account and trading paths (TEALSTREET-NEXT-E81).
+            if edge_throttle && matches!(pending, Pending::Candles { .. }) {
+                let error = VenueError::new(error).kind(ErrorKind::RateLimited);
+                self.on_sign_error(cx, pending, error);
+                return;
+            }
             self.public_failed(cx, pending, &error);
             return;
         }
@@ -1758,6 +1879,7 @@ impl Venue for Lighter {
             Pending::Account { .. }
             | Pending::Tier { .. }
             | Pending::Trade(_)
+            | Pending::Proof { .. }
             | Pending::History(_)
             | Pending::Identity(_) => unreachable!(),
             Pending::Markets {
@@ -1970,10 +2092,39 @@ impl Venue for Lighter {
             let _ = cx.finish_http_context(&context);
             return;
         }
+        // An error in place of the price: its own code says whether to read again.
+        let pending = match pending {
+            Pending::Trade(trading::Request::Reference(read)) => {
+                self.trade_reference_unlisted(cx, *read, &response);
+                return;
+            }
+            other => other,
+        };
         self.public_failed(
             cx,
             pending,
             &format!("Missing Lighter response list: {}", response.status),
+        );
+    }
+    fn on_stream_malformed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        pending: Pending,
+        status: u16,
+        _headers: &str,
+        error: &str,
+    ) {
+        // These reasons are logged, and a price read's is shown: no raw page in them.
+        let error = match &pending {
+            Pending::Account { .. } | Pending::Trade(_) => {
+                format!("unreadable answer, HTTP {status}")
+            }
+            _ => error.to_owned(),
+        };
+        self.on_http_failed(
+            cx,
+            pending,
+            VenueError::new(error).kind(ErrorKind::Internal),
         );
     }
     fn on_request_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
@@ -2043,6 +2194,9 @@ impl Venue for Lighter {
             }
             pending => self.public_failed(cx, pending, &error.message),
         });
+    }
+    fn on_builder_fee(&mut self, fee: safe_cex_engine::builder_fee::BuilderFee) {
+        self.options.builder_fee.update(fee);
     }
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
         self.settle_retired_trades(cx);

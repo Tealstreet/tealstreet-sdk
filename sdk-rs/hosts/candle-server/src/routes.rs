@@ -1,6 +1,6 @@
 //! Public routing: `/candles/<route>` and bare `<route>`, the CORS policy and
-//! Cache-Control, from NX `workers/data-candles/src/{routing,index}.ts` and
-//! `candle-server/src/server.ts`.
+//! Cache-Control, from NX `workers/data-candles/src/{routing,index}.ts` (Worker
+//! deleted 2026-12-02) and `candle-server/src/server.ts`.
 
 use crate::json::{Json, Object};
 use crate::{Local, Reply, handlers};

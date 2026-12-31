@@ -11,6 +11,7 @@ import type { ExchangeName } from '../types';
 // its private key) sharing the main wallet (applicationId) — a real second read credential.
 export const exchangesWithoutSecondaryKey: ExchangeName[] = [
   'apexomni',
+  'derive',
   'grvt',
   'hyperliquid',
   'hyperliquidspot',

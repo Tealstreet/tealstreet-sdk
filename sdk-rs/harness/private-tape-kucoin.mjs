@@ -54,6 +54,8 @@ http('POST', '/api/v1/orders', { orderId: 'placed-order' }, { symbol: 'XBTUSDTM'
 const placed = { orderId: 'placed-order', symbol: 'XBTUSDTM', type: 'open', orderType: 'limit', status: 'open', side: 'buy', price: '95', size: 2, filledSize: 0, remainSize: 2, clientOid: 'caller-123', ts: 1610000000002000000 };
 message(privateUrl, '/contractMarket/tradeOrders', placed);
 command({ op: 'amendOrder', id: 'placed-order', price: 96 });
+// Rust reads the live band before the cancel; TS cancels first (TEAL-242).
+get('/api/v1/contracts/XBTUSDTM', { symbol: 'XBTUSDTM', markPrice: 100, orderPriceRange: 0.05, buyLimit: 105, sellLimit: 95 }, { afterCommand: 2, nativeRead: { reason: 'price-band', command: commandIndex } });
 http('DELETE', '/api/v1/orders/placed-order?symbol=XBTUSDTM', { cancelledOrderIds: ['placed-order'] });
 get('/api/v1/orders/placed-order?symbol=XBTUSDTM', { ...resting, id: 'placed-order', size: 2, filledSize: 0, dealSize: 0, isActive: false, cancelExist: true, status: 'done' }, { afterCommand: 2, nativeRead: { reason: 'cancel-proof', command: commandIndex } });
 http('POST', '/api/v1/orders', { orderId: 'replacement' }, { symbol: 'XBTUSDTM', type: 'limit', side: 'buy', price: '96', size: '2', leverage: 10, reduceOnly: false, marginMode: 'CROSS', timeInForce: 'GTC', clientOid: 'generated-replacement' });

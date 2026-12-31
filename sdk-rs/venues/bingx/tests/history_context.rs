@@ -1031,3 +1031,47 @@ fn range_walk_rejects_its_native_truncated_chunk_at_finished_without_partial_row
     assert_eq!(markers(&output), 0);
     assert!(output.requests.is_empty());
 }
+
+/// TEALSTREET-NEXT-F5N: BingX answers an income window with no rows as
+/// `"data": null`; that is an empty page, not a decode failure. A missing or
+/// non-array `data` still fails.
+#[test]
+fn income_with_null_data_is_an_empty_page() {
+    let mut empty = engine();
+    let first = query(&mut empty, income(), 10_000);
+    let output = reply(
+        &mut empty,
+        NOW + 1.,
+        &first.requests[0],
+        r#"{"code":0,"msg":"","data":null}"#,
+    );
+    let results = terminals(&output);
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0],
+        Ok("[]"),
+        "{:?}",
+        results[0].map_err(|e| &e.message)
+    );
+    assert!(output.requests.is_empty());
+
+    // Only income: an orders page and a missing or object `data` keep failing as dataShape.
+    for (read, body) in [
+        (income(), r#"{"code":0,"msg":""}"#),
+        (income(), r#"{"code":0,"msg":"","data":{}}"#),
+        (orders(), r#"{"code":0,"msg":"","data":null}"#),
+    ] {
+        let mut fresh = engine();
+        let first = query(&mut fresh, read, 10_000);
+        let output = reply(&mut fresh, NOW + 1., &first.requests[0], body);
+        let results = terminals(&output);
+        assert_eq!(results.len(), 1);
+        let error = results[0].unwrap_err();
+        assert_eq!(
+            error.message, "BingX history response could not be decoded",
+            "{body}"
+        );
+        let detail = serde_json::to_value(error.history_decode.as_ref().unwrap()).unwrap();
+        assert_eq!(detail["reason"], "dataShape", "{body}: {detail}");
+    }
+}

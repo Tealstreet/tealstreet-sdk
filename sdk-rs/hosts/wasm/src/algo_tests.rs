@@ -13,7 +13,19 @@ const WALL: f64 = 1_700_000_000_000.0;
 thread_local! {
     /// Cancels fail as a lost transport while set: the browser is offline.
     static CANCELS_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Placements get no answer while set.
+    static PLACES_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The venue states this minimum, finer than the market's 0.001, while set.
+    static VENUE_MINIMUM: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
+
+#[cfg(feature = "ticker-interest")]
+#[path = "algo_ticker_read_tests.rs"]
+mod ticker_reads;
+
+#[cfg(feature = "paradex")]
+#[path = "algo_late_decision_tests.rs"]
+mod late_decisions;
 
 struct TestVenue {
     commands: Rc<RefCell<Vec<Command>>>,
@@ -24,9 +36,24 @@ struct TestVenue {
 
 impl Venue for TestVenue {
     type Pending = ();
+    fn fence_uncertain_placements(&self) -> bool {
+        PLACES_HELD.get()
+    }
     fn start(&mut self, _: &mut Cx<'_, ()>) {}
     fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
     fn on_message(&mut self, cx: &mut Cx<'_, ()>, _: SocketId, text: &str) {
+        if let Some(id) = text.strip_prefix("exchange cancel ") {
+            use safe_cex_engine::exchange_cancel::CancelReason;
+            let mut order = cx.store.orders()[0].clone();
+            order.id = id.into();
+            let error = VenueError::post_only_refused("cancelled", "post_only");
+            cx.exchange_cancelled(&order, CancelReason::PostOnly, &error);
+            return;
+        }
+        #[cfg(feature = "paradex")]
+        if late_decisions::message(cx, text) {
+            return;
+        }
         if let Some(bid) = text.strip_prefix("ticker ") {
             let bid: f64 = bid.parse().unwrap();
             cx.store.set_tickers(vec![Ticker {
@@ -37,6 +64,10 @@ impl Venue for TestVenue {
                 last: bid,
                 ..Ticker::default()
             }]);
+            return;
+        }
+        #[cfg(feature = "ticker-interest")]
+        if ticker_reads::message(cx, text) {
             return;
         }
         let Some(id) = text.strip_prefix("fill ") else {
@@ -62,8 +93,31 @@ impl Venue for TestVenue {
     fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: Response<'_>) {}
     fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
     fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {}
+    #[cfg(feature = "ticker-interest")]
+    fn stale_tickers(&self, _: &safe_cex_engine::Store, now: f64) -> Vec<String> {
+        ticker_reads::stale(now)
+    }
+    #[cfg(feature = "ticker-interest")]
+    fn on_venue_action(
+        &mut self,
+        cx: &mut Cx<'_, ()>,
+        command: CommandId,
+        action: safe_cex_engine::VenueAction,
+    ) {
+        assert!(
+            matches!(&action, safe_cex_engine::VenueAction::ReadTicker { symbol } if ticker_reads::reads(symbol))
+        );
+        let stalls = matches!(&action, safe_cex_engine::VenueAction::ReadTicker { symbol } if symbol == "ATUSDT");
+        self.commands
+            .borrow_mut()
+            .push(Command::Venue { command, action });
+        if !stalls {
+            ticker_reads::read(cx, command);
+        }
+    }
     fn on_command(&mut self, cx: &mut Cx<'_, ()>, command: Command) {
         match &command {
+            Command::PlaceOrders { .. } if PLACES_HELD.get() => {}
             Command::PlaceOrders {
                 command: id,
                 orders,
@@ -143,6 +197,22 @@ impl Venue for TestVenue {
     fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
         Box::new(std::iter::empty())
     }
+    fn order_minimum(
+        &self,
+        market: &Market,
+        _: OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        let minimum = safe_cex_engine::order_minimum::OrderMinimum::of_market(market);
+        VENUE_MINIMUM
+            .with(|cell| cell.get())
+            .map_or(minimum, |finer| {
+                safe_cex_engine::order_minimum::OrderMinimum {
+                    step: finer,
+                    amount: finer,
+                    ..minimum
+                }
+            })
+    }
 }
 
 fn market() -> Market {
@@ -171,6 +241,8 @@ fn market() -> Market {
         is_spot: None,
         is_perpetual: Some(true),
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }
@@ -212,7 +284,29 @@ fn engine_on(venue_name: &str) -> (WasmEngine, Rc<RefCell<Vec<Command>>>, RestFi
 }
 
 fn emits(engine: &mut WasmEngine) -> Vec<Value> {
-    serde_json::from_str::<Vec<Value>>(&engine.algo_emits()).unwrap()
+    let mut events = serde_json::from_str::<Vec<Value>>(&engine.algo_emits()).unwrap();
+    assert!(
+        !events.iter().any(|event| event["op"] == "store"),
+        "store side channel removed"
+    );
+    // Inspect the actual native snapshot sections; algo lifecycle notifications
+    // remain ordinary events, while account rows travel exclusively in SCXF.
+    let frame = engine.inner.snapshot(0.0).to_vec();
+    let frame = engine
+        .store_frames
+        .frame(frame, engine.inner.store(), true, 0.0);
+    let mut rows = serde_json::Map::new();
+    for (kind, payload) in safe_cex_engine::wire::sections(&frame) {
+        let name = match kind {
+            27 => "activeChasers",
+            28 => "activeTWAPs",
+            _ => continue,
+        };
+        let value = safe_cex_store_frames::decode_section(payload).unwrap();
+        rows.insert(name.into(), serde_json::to_value(value).unwrap());
+    }
+    events.push(serde_json::json!({ "op": "frame", "data": rows }));
+    events
 }
 
 fn placements(commands: &RefCell<Vec<Command>>) -> Vec<CommandId> {
@@ -386,8 +480,11 @@ fn a_chase_places_through_the_engine_and_completes_on_its_fill() {
     let (mut engine, commands) = engine();
     engine.algo_start("acct", 0.0, WALL).unwrap();
     let rows = emits(&mut engine);
-    assert_eq!(rows[0]["op"], "store");
-    assert_eq!(rows[0]["data"]["activeChasers"], serde_json::json!([]));
+    assert_eq!(rows.last().unwrap()["op"], "frame");
+    assert_eq!(
+        rows.last().unwrap()["data"]["activeChasers"],
+        serde_json::json!([])
+    );
 
     let actions = engine
         .algo_op("chaser:start", BUY_ONE, 10.0, WALL + 10.0)
@@ -426,7 +523,7 @@ fn a_chase_places_through_the_engine_and_completes_on_its_fill() {
     let row = started
         .iter()
         .rev()
-        .find(|emit| emit["op"] == "store")
+        .find(|emit| emit["op"] == "frame")
         .unwrap();
     assert_eq!(row["data"]["activeChasers"][0]["symbol"], "BTCUSDT");
     // The chase settles after placing: its timer is the next deadline.
@@ -453,7 +550,7 @@ fn a_chase_places_through_the_engine_and_completes_on_its_fill() {
     let row = done
         .iter()
         .rev()
-        .find(|emit| emit["op"] == "store")
+        .find(|emit| emit["op"] == "frame")
         .unwrap();
     assert_eq!(row["data"]["activeChasers"], serde_json::json!([]));
 }
@@ -478,6 +575,45 @@ fn a_twap_slice_fires_as_the_host_advances() {
     assert_eq!(placed.len(), 2, "the second slice 30 s later");
     assert!(placed.iter().all(|id| *id >= FIRST_COMMAND_ID));
     assert_ne!(placed[0], placed[1]);
+}
+
+#[test]
+fn the_twap_gate_reads_the_engines_venue_minimum() {
+    // 0.0005 slices: below the market's 0.001 step, above the venue's 0.0001.
+    VENUE_MINIMUM.with(|cell| cell.set(Some(0.0001)));
+    let (mut engine, commands) = engine();
+    engine.algo_start("acct", 0.0, WALL).unwrap();
+    let options = serde_json::json!({
+        "accountName": "acct", "activeMarket": { "symbol": "BTCUSDT" }, "size": 0.001,
+        "duration": 1, "ordersCount": 2, "side": "buy", "chaserDelay": 1000,
+        "reduceOnly": false, "randomnessPercentage": 0, "useLimitOrders": false,
+        "useChaserOrders": false,
+    });
+    let started = engine.algo_op("twap:start", &options.to_string(), 0.0, WALL);
+    VENUE_MINIMUM.with(|cell| cell.set(None));
+    started.unwrap();
+    assert_eq!(placements(&commands).len(), 1, "{:?}", emits(&mut engine));
+}
+
+/// The page asks its worker too: it alone sends a chase's or TWAP's orders.
+#[cfg(feature = "bybit")]
+#[test]
+fn a_chases_and_a_twaps_unanswered_order_is_named() {
+    let twap = saved_twap()["options"].to_string();
+    for (op, options) in [("chaser:start", BUY_ONE), ("twap:start", twap.as_str())] {
+        PLACES_HELD.set(true);
+        let (mut engine, commands) = engine();
+        engine.algo_start("acct", 0.0, WALL).unwrap();
+        assert_eq!(engine.inner.unconfirmed_orders().as_deref(), Some(""));
+        engine.algo_op(op, options, 0.0, WALL).unwrap();
+        assert_eq!(placements(&commands).len(), 1, "{op}");
+        assert_eq!(
+            engine.inner.unconfirmed_orders().as_deref(),
+            Some("+BTCUSDT"),
+            "{op}"
+        );
+        PLACES_HELD.set(false);
+    }
 }
 
 #[test]
@@ -515,6 +651,27 @@ fn dispose_cancels_the_resting_chase_then_aborts_every_task() {
     assert!(stopped.contains(&serde_json::json!({
         "op": "error", "data": "Chases and TWAPs stopped: account disposed"
     })));
+}
+
+// TEAL-1190: a chase re-prices after its own post-only bounce, so only other orders are told.
+#[test]
+fn an_exchange_cancel_of_a_chases_order_is_quiet() {
+    let (mut engine, _) = engine();
+    engine.algo_start("acct", 0.0, WALL).unwrap();
+    engine.algo_op("chaser:start", BUY_ONE, 0.0, WALL).unwrap();
+    let mut level = |id: &str| {
+        let out = engine
+            .ws_message(1.0, &format!("exchange cancel {id}"), 1200.0)
+            .unwrap();
+        let actions: Vec<Value> = serde_json::from_str(&out).unwrap();
+        let event = actions
+            .iter()
+            .find(|action| action["fields"]["orderId"] == id)
+            .unwrap_or_else(|| panic!("{out}"));
+        event["level"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(level("o1"), "info");
+    assert_eq!(level("mine"), "error");
 }
 
 #[test]
@@ -570,7 +727,7 @@ fn stop_all_stops_twaps_and_chases_and_reports_once_cancels_settle() {
     let store = rows
         .iter()
         .rev()
-        .find(|emit| emit["op"] == "store")
+        .find(|emit| emit["op"] == "frame")
         .unwrap();
     let chase_id = store["data"]["activeChasers"][0]["id"].clone();
     let twap_id = store["data"]["activeTWAPs"][0]["id"].clone();
@@ -594,7 +751,7 @@ fn stop_all_stops_twaps_and_chases_and_reports_once_cancels_settle() {
     let store = stopped
         .iter()
         .rev()
-        .find(|emit| emit["op"] == "store")
+        .find(|emit| emit["op"] == "frame")
         .unwrap();
     assert_eq!(store["data"]["activeTWAPs"], serde_json::json!([]));
     assert_eq!(store["data"]["activeChasers"], serde_json::json!([]));
@@ -626,7 +783,7 @@ fn a_fill_tracked_chase_reports_its_rest_reconciled_fill_on_completion() {
     let store = rows
         .iter()
         .rev()
-        .find(|emit| emit["op"] == "store")
+        .find(|emit| emit["op"] == "frame")
         .unwrap();
     let chase_id = store["data"]["activeChasers"][0]["id"].to_string();
     rest_fills.borrow_mut().insert("o1".into(), 0.4);
@@ -649,10 +806,44 @@ fn a_failed_command_keeps_its_kind_for_the_chaser() {
     let mut error = VenueError::new("HTTP transport request failed");
     error.kind = Some(safe_cex_engine::ErrorKind::Network);
     error.outcome = Some(safe_cex_engine::Outcome::Unknown);
+    error.protection = Some(safe_cex_engine::error::Protection::Restored);
     let settled = completion_error(&error);
+    assert_eq!(settled.protection, error.protection);
     assert_eq!(settled.kind, Some(safe_cex_engine::ErrorKind::Network));
     assert_eq!(settled.outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert_eq!(settled.message, "HTTP transport request failed");
+}
+
+/// A TWAP names only the slices a batch cancel left open, from the per-element results.
+#[test]
+fn a_failed_batch_keeps_its_per_element_results_for_the_twap() {
+    use safe_cex_engine::write_plan::{
+        AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult,
+    };
+    let element = |index| Element {
+        index,
+        client_order_id: None,
+        role: None,
+    };
+    let elements = ElementOutcomes(vec![
+        ElementOutcome {
+            element: element(0),
+            result: ElementResult::Applied {
+                effect: AppliedEffect::Cancel,
+                target_order_id: Some("order-a".into()),
+                position_key: None,
+            },
+        },
+        ElementOutcome {
+            element: element(1),
+            result: ElementResult::NotSent { error: None },
+        },
+    ]);
+    let mut error = VenueError::new("order-b was refused");
+    error.outcome = Some(safe_cex_engine::Outcome::Rejected);
+    error.elements = Some(Box::new(elements.clone()));
+    let settled = completion_error(&error);
+    assert_eq!(settled.elements.as_deref(), Some(&elements));
 }
 
 /// LOCAL, no STOP: a requote's cancel is lost to the outage, the order fills
@@ -694,4 +885,20 @@ fn a_requote_cancel_retried_through_an_outage_ends_with_the_fill() {
         seen.iter().any(|emit| emit["op"] == "chaser:complete"),
         "{seen:?}"
     );
+}
+
+#[test]
+fn the_slice_minimum_is_the_venues_own_and_unknown_markets_have_none() {
+    let (engine, _) = engine();
+    assert_eq!(
+        engine.slice_minimum("BTCUSDT", true, false, 2),
+        Some(vec![0.001, 0.001, 0.0])
+    );
+    VENUE_MINIMUM.with(|cell| cell.set(Some(0.01)));
+    assert_eq!(
+        engine.slice_minimum("BTCUSDT", true, false, 2),
+        Some(vec![0.01, 0.01, 0.0])
+    );
+    VENUE_MINIMUM.with(|cell| cell.set(None));
+    assert_eq!(engine.slice_minimum("NOPE", true, false, 2), None);
 }

@@ -4,6 +4,8 @@ import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { GREEN, RED, RESET, DIM, CYAN } from './colors';
 import { formatBaseSize, formatOrderBaseSize } from '../../utils/formatBaseSize';
+import { marketRefusal } from '../../utils/resolveMarketSymbol';
+import { displayPriceStep } from '../../utils/marketPrecision';
 
 /**
  * Chart line for position or order overlay
@@ -295,7 +297,7 @@ export function renderCandleChart(
         rowStr += RED + cell[1] + RESET + ' ';
       } else if (hasLine) {
         // Draw dotted line through empty space
-        const lineColor = getLineColor(linesAtRow![0]);
+        const lineColor = getLineColor(linesAtRow[0]);
         rowStr += `${lineColor}·${RESET} `;
       } else {
         rowStr += cell + ' ';
@@ -304,7 +306,7 @@ export function renderCandleChart(
 
     // Add chart line labels on the right side
     if (hasLine) {
-      const line = linesAtRow![0]; // Show first line (position takes priority)
+      const line = linesAtRow[0]; // Show first line (position takes priority)
       const lineColor = getLineColor(line);
       rowStr += `${lineColor}◄ ${line.label}${RESET}`;
     } else if (lastPrice !== undefined && row === lastPriceRow) {
@@ -398,7 +400,7 @@ export function formatPositionSummary(position: Position | null | undefined, mar
   const side = position.side === PositionSide.Long ? 'Long' : 'Short';
   const sideColor = position.side === PositionSide.Long ? GREEN : RED;
   const sizeStr = formatBaseSize(position.contracts, market);
-  const entryStr = formatPrice(position.entryPrice, market?.precision?.price ?? 2);
+  const entryStr = formatPrice(position.entryPrice, displayPriceStep(market, position.entryPrice));
   const pnlColor = position.unrealizedPnl >= 0 ? GREEN : RED;
   const pnlStr =
     position.unrealizedPnl >= 0
@@ -484,7 +486,7 @@ export class ChartCommand extends TradingBaseCommand {
 
     // Validate symbol exists
     if (!this.validateSymbol(exchange, targetSymbol)) {
-      return { error: `Unknown symbol: ${targetSymbol}` };
+      return { error: marketRefusal(exchange, targetSymbol) ?? `Unknown symbol: ${targetSymbol}` };
     }
 
     return { symbol: targetSymbol, timeframe, limit };
@@ -523,11 +525,11 @@ export class ChartCommand extends TradingBaseCommand {
 
       // Get market precision
       const market = exchange.store?.markets?.find((m) => m.symbol === targetSymbol);
-      const pricePrecision = market?.precision?.price ?? 2;
 
       // Get current price info
       const ticker = exchange.store?.tickers?.find((t) => t.symbol === targetSymbol);
       const lastPrice = ticker?.last ?? candles[candles.length - 1].close;
+      const pricePrecision = displayPriceStep(market, lastPrice);
       const firstClose = candles[0].close;
 
       // Get position and orders for chart lines
@@ -565,7 +567,7 @@ export class ChartCommand extends TradingBaseCommand {
       // Calculate countdown for chart
       let countdown: string | undefined;
       if (timeframe in TIMEFRAME_MS) {
-        const tfMs = TIMEFRAME_MS[timeframe as Timeframe];
+        const tfMs = TIMEFRAME_MS[timeframe];
         const candleEndTime = lastCandle.timestamp * 1000 + tfMs;
         const remaining = candleEndTime - Date.now();
         if (remaining > 0) {

@@ -1,0 +1,12 @@
+{
+  "captured": "2026-12-02: ApeX Omni mainnet, team test account row 29 with $9.60 free margin (TEAL-29); a post-only DOGE-USDT sell of $300 notional at 10.0. The reply body is byte-exact; the request is summarised, since the signed form was not recorded.",
+  "request": {
+    "method": "POST",
+    "url": "https://omni.apex.exchange/api/v3/order",
+    "summary": "symbol=DOGE-USDT side=SELL type=LIMIT price=10 timeInForce=POST_ONLY"
+  },
+  "response": {
+    "status": 200,
+    "body": "{\"code\":3,\"msg\":\"If order is filled, there is insufficient margin to open a position.\",\"key\":\"ORDER_THERE_IS_NOT_ENOUGH_MARGIN_TO_OPEN_POSITION\",\"timeCost\":105736}"
+  }
+}

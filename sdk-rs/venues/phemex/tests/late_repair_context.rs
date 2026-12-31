@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Original custody gaps and native controls for Phemex late cancel repair.
 mod support;
 use safe_cex_engine::model::*;
@@ -46,6 +47,13 @@ fn terminals(actions: &[Action], id: u32) -> Vec<Result<String, String>> {
             _ => None,
         })
         .collect()
+}
+/// How a cancel-all ends beside a lost placement, which may still arrive (TEAL-1409).
+fn unconfirmed() -> Vec<Result<String, String>> {
+    vec![Err(
+        "An earlier order hasn’t been confirmed and may still be open. Check your open orders."
+            .into(),
+    )]
 }
 fn command_terminals(actions: &[Action]) -> usize {
     actions
@@ -215,11 +223,7 @@ impl Harness {
     fn owe(&mut self, client: &str, side: OrderSide) -> (u32, HttpRequest) {
         let (_, r) = self.lose(client, side);
         let (id, a) = self.cancel_all();
-        assert_eq!(
-            terminals(&a, id),
-            vec![Ok("[]".into())],
-            "empty immediate cancel completes natively"
-        );
+        assert_eq!(terminals(&a, id), unconfirmed(), "ended at once");
         (id, r)
     }
     fn owe_concurrent(&mut self, clients: &[(&str, OrderSide)]) {
@@ -231,7 +235,7 @@ impl Harness {
             self.lose_pending(id, &request);
         }
         let (id, actions) = self.cancel_all();
-        assert_eq!(terminals(&actions, id), vec![Ok("[]".into())]);
+        assert_eq!(terminals(&actions, id), unconfirmed());
     }
     fn stream(&mut self, mut rows: Vec<Value>, raw: bool) -> Vec<Action> {
         let stamp = ((self.now + 1.) * 1e6) as u64;
@@ -433,6 +437,8 @@ fn opts(id: &str) -> PlaceOrderOpts {
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
+        attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 
@@ -586,7 +592,7 @@ fn native_nonempty_cancel_all_retains_its_result_then_repairs_only_the_owed_orde
     let r = deletes(&a).remove(0);
     assert_eq!(p(&r, "orderID").as_deref(), Some("known"));
     let a = h.reply(&r, 200, &accept("known"));
-    assert_eq!(terminals(&a, old), vec![Ok("[]".into())]);
+    assert_eq!(terminals(&a, old), unconfirmed());
     let mut row = live_row("native-a");
     row["clOrdID"] = json!("owed-a");
     let a = h.stream(vec![row], false);
@@ -610,7 +616,7 @@ fn concurrent_lost_placements_share_one_bulk_request_after_repeated_cancel_all()
     let mut h = boot("Hedged", true, false);
     h.owe_concurrent(&[("owed-a", OrderSide::Buy), ("owed-b", OrderSide::Buy)]);
     let (id, again) = h.cancel_all();
-    assert_eq!(terminals(&again, id), vec![Ok("[]".into())]);
+    assert_eq!(terminals(&again, id), unconfirmed());
     assert!(deletes(&again).is_empty());
     let (id, refused) = h.query_command(|command| Command::PlaceOrders {
         command,
@@ -621,7 +627,7 @@ fn concurrent_lost_placements_share_one_bulk_request_after_repeated_cancel_all()
     assert!(refused.iter().any(|a| matches!(a,
         Action::Notice(Notice::CommandFailed { command, error })
             if *command == id && error.outcome == Some(Outcome::NotSent)
-                && error.message.contains("uncertain")
+                && error.message.contains("confirm")
     )));
     let mut a = live_row("native-a");
     a["clOrdID"] = json!("owed-a");
@@ -805,7 +811,7 @@ fn native_incomplete_read_preserves_the_unresolved_generation() {
         terminals(&a, id)[0]
             .as_ref()
             .unwrap_err()
-            .contains("uncertain")
+            .contains("confirm")
     );
     assert_eq!(terminals(&a, id).len(), 1);
     assert!(a.iter().any(|action| matches!(action,
@@ -883,7 +889,10 @@ fn repair_admission_refusal_has_no_optimistic_cancel_or_io_and_preserves_peers()
                     _ => None,
                 })
                 .expect("the stopping command is explicitly refused for capacity");
-            assert_eq!(error.message, "Engine request capacity reached");
+            assert_eq!(
+                error.message,
+                "The account’s request queue is full. Try again shortly."
+            );
             assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Internal));
             assert_eq!(error.outcome, None);
             assert_eq!(command_terminals(&actions), 1);
@@ -1067,7 +1076,7 @@ fn refused_repair_admission_emits_one_manual_cancel_error() {
             }
         }
         if command == 1127 {
-            assert!(actions.iter().any(|action| matches!(action, Action::Notice(Notice::CommandFailed { command:1127,error }) if error.message == "Engine request capacity reached")));
+            assert!(actions.iter().any(|action| matches!(action, Action::Notice(Notice::CommandFailed { command:1127,error }) if error.message == "The account’s request queue is full. Try again shortly.")));
         }
     }
     assert_eq!(peers.len(), 127);

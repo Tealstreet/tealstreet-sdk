@@ -70,6 +70,8 @@ pub struct Instrument<'a> {
     pub base_decimals: Option<i32>,
     #[serde(rename = "qd", alias = "quote_decimals", default)]
     pub quote_decimals: Option<i32>,
+    #[serde(rename = "mn", alias = "min_notional", default)]
+    pub min_notional: Option<Number>,
 }
 #[derive(Deserialize)]
 pub struct Level {

@@ -333,9 +333,13 @@ fn family(venue: &str) -> bool {
     let bybit = cfg!(feature = "bybit")
         && matches!(
             venue,
-            "bybit" | "bybitinverse" | "bybitspot" | "bybitdemo" | "hyrotrader"
+            "bybit" | "bybitinverse" | "bybitspot" | "bybitdemo" | "hyrotrader" | "paper"
         );
-    let okx = cfg!(feature = "okx") && matches!(venue, "okx" | "okxeu" | "okxdemo" | "okxeudemo");
+    let okx = cfg!(feature = "okx")
+        && matches!(
+            venue,
+            "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot"
+        );
     let bitget =
         cfg!(feature = "bitget") && matches!(venue, "bitget" | "bitgetusdc" | "bitgetinverse");
     binance

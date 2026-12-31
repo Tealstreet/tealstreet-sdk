@@ -187,7 +187,12 @@ fn tx17_hosted_signing_binds_every_field_for_each_deployment() {
             ("\"txType\":17", "\"txType\":15"),
             ("\"modify\":{", "\"modify\":{\"ReduceOnly\":1,"),
             ("\"MarketIndex\":1", "\"MarketIndex\":255"),
-            ("\"BaseAmount\":2000", "\"BaseAmount\":0"),
+            // TEAL-942 (#4453): amount 0 is Lighter's nil amount, valid on a whole-position stop
+            // only, so it is refused here without a trigger rather than always (signed below)
+            (
+                "\"BaseAmount\":2000,\"Price\":7900,\"TriggerPrice\":8500",
+                "\"BaseAmount\":0,\"Price\":7900,\"TriggerPrice\":0",
+            ),
             ("\"Index\":42", "\"Index\":0"),
         ] {
             assert!(
@@ -201,5 +206,18 @@ fn tx17_hosted_signing_binds_every_field_for_each_deployment() {
                 "{venue}/{to}"
             );
         }
+        // a whole-position stop's price-only move: amount 0 with its trigger signs, bound as above
+        let whole = text.replacen("\"BaseAmount\":2000", "\"BaseAmount\":0", 1);
+        let derived = statement::derive(&whole, &own).unwrap();
+        let sig = sign(venue, &account(Some("42"), testnet), &whole, "lighter-tx").unwrap();
+        assert!(
+            safe_cex_crypto::lighter::schnorr_verify(
+                &derived.preimages[0],
+                &public,
+                &decode(&sig[2..])
+            )
+            .unwrap(),
+            "{venue}/whole-position"
+        );
     }
 }

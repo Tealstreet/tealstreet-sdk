@@ -105,25 +105,13 @@ tealstreet account exchanges
 ### HyroTrader trial accounts
 
 HyroTrader challenge accounts use Tealstreet's `hyrotrader` exchange adapter,
-which defaults to HyroTrader's browser-safe simulator host. Add the challenge
+which connects to HyroTrader's production challenge host. Add the challenge
 account with the API key and secret HyroTrader provides for that challenge:
 
 ```bash
 tealstreet account add -n hyro-trial -e hyrotrader -k <KEY> -s <SECRET> --default
 tealstreet interactive --account hyro-trial
 ```
-
-If HyroTrader or Tealstreet gives you a different challenge REST origin, set
-that origin first:
-
-```bash
-export NEXT_PUBLIC_HYROTRADER_PROD_REST_URL="https://<hyro-production-origin>"
-```
-
-Use the origin only, not a `/v5/...` path. Public and private WebSocket
-URLs are normally derived from that REST origin. See
-[Config files → Exchange endpoint overrides](./operations/config-files.md#exchange-endpoint-overrides)
-for the optional WebSocket overrides.
 
 ### Restricted regions and Bybit 403s
 
@@ -134,10 +122,6 @@ or add the account from inside the REPL with Tealstreet proxy routing:
 ```text
 > accounts add -n mybybit -e bybit -k <KEY> -s <SECRET> --tealstreet-proxy --proxy-region SG
 ```
-
-This only changes how the CLI reaches the exchange. TradingView webhooks
-are set up separately — see
-[Webhook from TradingView](./recipes/webhook-from-tradingview.md).
 
 ---
 
@@ -152,7 +136,7 @@ From your shell, or as `login` inside the REPL:
 tealstreet login
 ```
 
-Your browser opens, you sign in, the CLI prints `Logged in as <email>`,
+Your browser opens, you sign in and click **Sign in the CLI**, the CLI prints `Successfully logged in as <email>`,
 and writes the token to `~/.tealstreet/config.json`. `tealstreet logout` clears it, and
 `tealstreet whoami` (alias `auth`) shows the current user.
 

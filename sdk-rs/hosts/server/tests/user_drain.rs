@@ -1,3 +1,4 @@
+// Rule 5: pin the calmer connection-expiry notice; drain and retained-owner checks stay intact.
 //! On-box user drain and its authenticated proof; no exchange I/O.
 mod support;
 
@@ -149,7 +150,7 @@ async fn capped_drain_lists_parked_jobs_blocks_starts_and_cancel_keeps_them_runn
         page.until("frame", |d| d["snapshot"] == true).await;
         let chase = json!({"symbol":"BTCUSDT","size":0.01,"side":"buy","maxAttempts":1000,"reduceOnly":false,"delay":500,"origin":"web"});
         page.op("acct", "chaser:start", chase.clone()).await;
-        let store = page.until("store", |d| d["data"]["activeChasers"].as_array().is_some_and(|r| r.len()==1)).await;
+        let store = page.until("native-frame", |d| d["data"]["activeChasers"].as_array().is_some_and(|r| r.len()==1)).await;
         let id = store["data"]["activeChasers"][0]["id"].clone();
         let (_, started) = json_post(&address, "/admin/user-drain/start", json!({"userId":"target","capMs":1}), "").await;
         assert!(started["drainId"].is_string(), "{started}");
@@ -201,9 +202,9 @@ async fn natural_completion_waits_for_the_whole_user_and_force_is_user_scoped() 
         other.until("frame",|d|d["snapshot"]==true).await;
         let chase = json!({"symbol":"BTCUSDT","size":0.01,"side":"buy","maxAttempts":1000,"reduceOnly":false,"delay":500,"origin":"web"});
         page.op("acct","chaser:start",chase.clone()).await;
-        let active = page.until("store", |d|d["data"]["activeChasers"].as_array().is_some_and(|r|r.len()==1)).await;
+        let active = page.until("native-frame", |d|d["data"]["activeChasers"].as_array().is_some_and(|r|r.len()==1)).await;
         other.op("acct","chaser:start",chase).await;
-        other.until("store", |d|d["data"]["activeChasers"].as_array().is_some_and(|r|r.len()==1)).await;
+        other.until("native-frame", |d|d["data"]["activeChasers"].as_array().is_some_and(|r|r.len()==1)).await;
         let (_, drain) = json_post(&address,"/admin/user-drain/start",json!({"userId":"target"}),"").await;
         assert_eq!(idle_tab.ending(Duration::from_millis(30)).await,support::Ending::StillOpen,"an idle tab cannot leave while its user's other tab runs an algo");
         page.op("acct","chaser:terminate",active["data"]["activeChasers"][0]["id"].clone()).await;
@@ -218,7 +219,7 @@ async fn natural_completion_waits_for_the_whole_user_and_force_is_user_scoped() 
         survivor_page.init(&init).await;
         survivor_page.until("frame", |d| d["snapshot"] == true).await;
         survivor_page.op("acct", "chaser:start", json!({"symbol":"BTCUSDT","size":0.01,"side":"buy","maxAttempts":1000,"reduceOnly":false,"delay":500,"origin":"web"})).await;
-        survivor_page.until("store", |d| d["data"]["activeChasers"].as_array().is_some_and(|r| r.len()==1)).await;
+        survivor_page.until("native-frame", |d| d["data"]["activeChasers"].as_array().is_some_and(|r| r.len()==1)).await;
         let (_, other_drain) = json_post(&address,"/admin/user-drain/start",json!({"userId":"other","capMs":1}),"").await;
         tokio::time::sleep(Duration::from_millis(10)).await;
         let (code, forced) = json_post(&address,"/admin/user-drain/force",json!({"userId":"other","drainId":other_drain["drainId"]}),"").await;
@@ -249,10 +250,10 @@ async fn queued_starts_cannot_run_after_the_latch_and_paused_twaps_are_inventory
         assert!(frame.is_object());
         let market = json!({"id":"BTCUSDT","symbol":"BTCUSDT","base":"BTC","quote":"USDT","active":true,"precision":{"amount":0.001,"price":0.1},"limits":{"amount":{"min":0.001,"max":1000},"leverage":{"min":1,"max":100}},"isPerpetual":true});
         page.op("acct","twap:start",json!({"accountName":"acct","activeMarket":market,"size":0.1,"duration":600,"ordersCount":10,"side":"buy","chaserDelay":500,"reduceOnly":false,"randomnessPercentage":0,"useLimitOrders":false,"useChaserOrders":false,"origin":"web"})).await;
-        let store = page.until("store",|d|d["data"]["activeTWAPs"].as_array().is_some_and(|r|r.len()==1)).await;
+        let store = page.until("native-frame",|d|d["data"]["activeTWAPs"].as_array().is_some_and(|r|r.len()==1)).await;
         let id = store["data"]["activeTWAPs"][0]["id"].clone();
         page.op("acct","twap:pause",id.clone()).await;
-        page.until("store",|d|d["data"]["activeTWAPs"][0]["status"]=="paused").await;
+        page.until("native-frame",|d|d["data"]["activeTWAPs"][0]["status"]=="paused").await;
         page.close().await;
         let (_, inventory) = json_post(&address,"/admin/users",json!({}),"").await;
         let entry = inventory["users"].as_array().unwrap().iter().find(|u|u["userId"]=="paused").unwrap();
@@ -287,7 +288,7 @@ async fn box_break_glass_surfaces_the_interruption_toast_before_4100() {
         page.init(&init).await;
         page.until("frame", |d| d["snapshot"] == true).await;
         page.op("acct", "chaser:start", json!({"symbol":"BTCUSDT","size":0.01,"side":"buy","maxAttempts":1000,"reduceOnly":false,"delay":500,"origin":"web"})).await;
-        page.until("store", |d| d["data"]["activeChasers"].as_array().is_some_and(|rows| rows.len() == 1)).await;
+        page.until("native-frame", |d| d["data"]["activeChasers"].as_array().is_some_and(|rows| rows.len() == 1)).await;
         let (status, _) = json_post(&address, "/admin/drain?now=1", json!({}), "").await;
         assert_eq!(status, 200);
         assert_eq!(page.ending(Duration::from_secs(3)).await, support::Ending::Closed(4100, "draining: reconnect".into()));
@@ -305,27 +306,27 @@ async fn self_fence_parks_and_same_box_reconnect_gets_the_retained_notice() {
         let app = support::app(config, Verifier::unsigned());
         let init: InitPayload = serde_json::from_value(json!({"accountName":"acct","exchangeName":"bybit","key":"k"})).unwrap();
         let now = now_ms();
-        let beat = |sequence, issued| router_lease::Heartbeat { r#box:"exchange-01".into(), issued_at:issued,
-            users:vec![router_lease::Assertion { user_id:"target".into(), owner_epoch:1, sequence, not_after:issued+1500 }] };
-        app.registry.router_leases.accept(&beat(1, now)).unwrap();
+        let beat = |sequence, issued, lasts| router_lease::Heartbeat { r#box:"exchange-01".into(), issued_at:issued,
+            users:vec![router_lease::Assertion { user_id:"target".into(), owner_epoch:1, sequence, not_after:issued+lasts }] };
+        // Setup and init run under a long lease, so a slow start cannot fence them first.
+        app.registry.router_leases.accept(&beat(1, now, 45_000)).unwrap();
         let account = testing::trading_account(&app.registry, "target", &init);
         let address = support::serve(app.clone()).await;
         let mut page = Page::open(&address, &token("target"), None).await;
         page.init(&init).await;
         page.until("frame", |d| d["snapshot"] == true).await;
         page.op("acct", "chaser:start", json!({"symbol":"BTCUSDT","size":0.01,"side":"buy","maxAttempts":1000,"reduceOnly":false,"delay":500,"origin":"web"})).await;
-        page.until("store", |d| d["data"]["activeChasers"].as_array().is_some_and(|rows| rows.len() == 1)).await;
+        page.until("native-frame", |d| d["data"]["activeChasers"].as_array().is_some_and(|rows| rows.len() == 1)).await;
         // Parked accounts count too: no live socket is needed to expire a lease.
         page.close().await;
-        tokio::time::sleep(Duration::from_millis(1600)).await;
+        app.registry.router_leases.accept(&beat(2, now_ms(), 100)).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
         app.registry.park_expired_router_leases();
         assert!(app.registry.user_lease_fenced("target"));
         tokio::time::timeout(Duration::from_secs(2), async {
             while account.running.any() { tokio::time::sleep(Duration::from_millis(1)).await; }
         }).await.unwrap();
-        let mut renewed = beat(2, now_ms());
-        renewed.users[0].not_after = renewed.issued_at + 45_000;
-        app.registry.router_leases.accept(&renewed).unwrap();
+        app.registry.router_leases.accept(&beat(3, now_ms(), 45_000)).unwrap();
         let _fresh = testing::trading_account(&app.registry, "target", &init);
         let holdings = testing::holdings(&app.registry);
         assert_eq!(holdings.len(), 1);
@@ -336,7 +337,8 @@ async fn self_fence_parks_and_same_box_reconnect_gets_the_retained_notice() {
         let mut returned = Page::open(&address, &token("target"), None).await;
         returned.init(&init).await;
         returned.until("error", |d| d["data"][1]["forceToast"] == true).await;
-        assert!(returned.ops("error").iter().any(|d| d["data"][0].as_str().is_some_and(|text| text.contains("Router ownership expired"))));
+        assert!(returned.ops("error").iter().any(|d| d["data"][0].as_str().is_some_and(|text| text.contains("The server connection expired"))
+            && d["data"][1]["noticeCode"] == "server_fence_algos_stopped"));
         let market = json!({"id":"BTCUSDT","symbol":"BTCUSDT","base":"BTC","quote":"USDT","active":true,
             "precision":{"amount":0.001,"price":0.1},"limits":{"amount":{"min":0.001,"max":1000},"leverage":{"min":1,"max":100}},"isPerpetual":true});
         let options = json!({"accountName":"acct","activeMarket":market,"size":0.1,"duration":10,
@@ -350,9 +352,9 @@ async fn self_fence_parks_and_same_box_reconnect_gets_the_retained_notice() {
         let owner = _fresh.twap_owner.snapshot();
         returned.op("acct", "twap:state", json!([{"id":"parked-twap","ownerId":owner.owner_id,
             "ownerGeneration":owner.generation,"options":options,"state":state}])).await;
-        let store = returned.until("store", |d| d["data"]["activeTWAPs"].as_array().is_some_and(|rows| !rows.is_empty())).await;
+        let store = returned.until("native-frame", |d| d["data"]["activeTWAPs"].as_array().is_some_and(|rows| !rows.is_empty())).await;
         assert_eq!(store["data"]["activeTWAPs"][0]["status"], "paused");
-        assert_eq!(store["data"]["activeTWAPs"][0]["ordersExecuted"], 7);
+        assert_eq!(store["data"]["activeTWAPs"][0]["ordersExecuted"].as_f64(), Some(7.0));
         returned.close().await;
     }).await;
 }

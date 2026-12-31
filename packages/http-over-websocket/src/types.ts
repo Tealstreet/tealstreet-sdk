@@ -39,9 +39,14 @@ export interface HOWConfig {
 
 export type HOWRegion = 'JA' | 'SG';
 
+/** `ready` can send a request now; `refused` is open, but the tunnel did not accept its token. */
+export type HOWConnectionState = 'closed' | 'open' | 'refused' | 'ready';
+
 export interface CreateAxiosHttpOverWebsocketAdapterOptions {
   customParser?: (str: string) => any;
   region?: HOWRegion;
   /** Host-provided, header-capable socket (for example a Workers fetch upgrade). */
   WebSocket?: typeof WebSocket;
+  /** For the adapter's own socket (`WebSocket` set): every change, and `closed` for each failed dial. */
+  onState?: (state: HOWConnectionState) => void;
 }

@@ -20,16 +20,18 @@ export class TwapInstance {
   private timerId: NodeJS.Timeout | undefined;
   private readonly updateStateCallback: (state: TwapState) => void;
   readonly exchange: Exchange;
-  private ctx: Worker;
+  private ctx: Pick<Worker, 'postMessage'>;
   private trackedChaserOrderIds: string[] = [];
   private trackedLimitOrderIds: string[] = [];
   /** Per-slice timeout timers used by `twap chase` policy enforcement.
    *  Stored so terminate() can cancel them. */
   private sliceTimers: ReturnType<typeof setTimeout>[] = [];
+  private settlingPhemexSlices = 0;
+  private terminated = false;
 
   constructor(
     exchange: Exchange,
-    ctx: Worker,
+    ctx: Pick<Worker, 'postMessage'>,
     options: TwapOptions,
     updateStateCallback: (state: TwapState) => void,
     state?: TwapState,
@@ -142,7 +144,7 @@ export class TwapInstance {
       // 'market' fires a market for the unfilled portion; 'next'
       // forfeits the unfilled size and lets the next slice continue.
       if (this.options.timeoutPct !== undefined) {
-        this.scheduleSliceTimeout(chaserInstance.id, orderSize);
+        this.scheduleSliceTimeout(chaserInstance);
       }
     } else if (order) {
       const orderIds = await this.exchange.placeOrder(order);
@@ -170,12 +172,23 @@ export class TwapInstance {
         amount,
         reduceOnly: Boolean(this.options.reduceOnly),
       });
-    } catch {
+    } catch (error) {
       // Best-effort fallback; TWAP itself stays alive for the next slice.
+      this.reportBlocked(error);
     }
   }
 
-  private scheduleSliceTimeout(chaserId: string, _orderSize: number): void {
+  /** The exchange leaves a blocked placement (ORDER_FENCED) to its caller; every other failure is already an error. */
+  private reportBlocked(error: unknown): void {
+    if ((error as { causeCode?: unknown } | undefined)?.causeCode !== 'ORDER_FENCED') return;
+    if (this.exchange.options?.callerReportsPlacementFailures) return;
+    this.exchange.emitter.emit(
+      'error',
+      `TWAP ${this.options.activeMarket.symbol} order was not sent: ${(error as Error).message}`,
+    );
+  }
+
+  private scheduleSliceTimeout(chaser: ChaserOrderInstance): void {
     const sliceMs = this.sliceIntervalMs();
     const pct = this.options.timeoutPct ?? 50;
     const timeoutAction: TwapTimeoutAction = this.options.timeoutAction ?? 'market';
@@ -186,7 +199,14 @@ export class TwapInstance {
       const idx = this.sliceTimers.indexOf(timer);
       if (idx >= 0) this.sliceTimers.splice(idx, 1);
 
-      const inst = chaserOrderManagerInstance.instances.find((i) => i.id === chaserId);
+      if (chaser.exchange.name === 'phemex') {
+        const action = chaser.isStopped ? failAction : timeoutAction;
+        this.settlingPhemexSlices++;
+        void this.settlePhemexSlice(chaser, action);
+        return;
+      }
+
+      const inst = chaserOrderManagerInstance.instances.find((i) => i.id === chaser.id);
       if (!inst) return; // chaser already cleaned up
       const remaining = inst.remainingSize;
       if (remaining <= 0) return; // already filled
@@ -202,6 +222,43 @@ export class TwapInstance {
     }, timeoutMs);
 
     this.sliceTimers.push(timer);
+  }
+
+  private async settlePhemexSlice(chaser: ChaserOrderInstance, action: TwapTimeoutAction | TwapFailAction) {
+    try {
+      const remaining = await chaserOrderManagerInstance.settlePhemexSlice(chaser);
+      if (this.terminated || this.exchange.isDisposed || action !== 'market' || remaining === undefined) return;
+      if (remaining > 0) {
+        await this.fireMarketRemainder(remaining);
+      } else if (chaser.remainingSize > 0) {
+        this.exchange.emitter.emit(
+          'warning',
+          `The TWAP remainder on ${chaser.options.symbol} is below the exchange’s minimum order size and was skipped.`,
+        );
+      }
+    } catch (error) {
+      if (!this.exchange.isDisposed) {
+        this.exchange.emitter.emit(
+          'log',
+          `TWAP ${chaser.options.symbol} could not confirm its remainder: ${error}`,
+          LogSeverity.Error,
+        );
+      }
+    } finally {
+      this.settlingPhemexSlices--;
+      if (!this.terminated && this.state.ordersSizes.length === 0) this.completeWhenSettled(this.state.ordersExecuted);
+    }
+  }
+
+  private completeWhenSettled(ordersExecuted: number) {
+    // A final Phemex slice can still place its remainder, so the TWAP keeps
+    // running, and stoppable, until that settles.
+    if (this.exchange.name === 'phemex' && (this.sliceTimers.length || this.settlingPhemexSlices)) {
+      this.updateState({ ordersExecuted });
+      return;
+    }
+    this.updateState({ status: TwapStatus.Completed, ordersExecuted });
+    twapManager.remove(this.id);
   }
 
   start = async () => {
@@ -238,6 +295,7 @@ export class TwapInstance {
           `TWAP ${this.options.activeMarket.symbol} slice failed: ${(error as Error)?.message ?? error}`,
           LogSeverity.Error,
         );
+        this.reportBlocked(error);
       }
       // terminate() can run while the placement above is awaiting a reply.
       // Its continuation must not schedule another slice on the old exchange.
@@ -246,8 +304,7 @@ export class TwapInstance {
     }
 
     if (this.state.ordersSizes.length === 0) {
-      this.updateState({ status: TwapStatus.Completed, ordersExecuted });
-      twapManager.remove(this.id);
+      this.completeWhenSettled(ordersExecuted);
       return false;
     }
 
@@ -258,7 +315,8 @@ export class TwapInstance {
   };
 
   pause = async () => {
-    if (this.state.status === TwapStatus.Running) {
+    // With every slice sent there is nothing left to pause.
+    if (this.state.status === TwapStatus.Running && this.state.ordersSizes.length > 0) {
       this.updateState({ status: TwapStatus.Paused });
       if (this.timerId) {
         clearTimeout(this.timerId);
@@ -285,14 +343,14 @@ export class TwapInstance {
   };
 
   terminate = async () => {
+    this.terminated = true;
+    for (const timer of this.sliceTimers) clearTimeout(timer);
+    this.sliceTimers = [];
     if (this.state.status !== TwapStatus.Completed) {
       this.updateState({ status: TwapStatus.Completed });
       if (this.timerId) {
         clearTimeout(this.timerId);
       }
-      // Cancel any pending per-slice timeout fires
-      for (const t of this.sliceTimers) clearTimeout(t);
-      this.sliceTimers = [];
     }
     twapManager.remove(this.id);
   };

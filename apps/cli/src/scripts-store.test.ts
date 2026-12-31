@@ -2,13 +2,14 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 // The loader derives `~/.tealstreet/scripts/` from `os.homedir()`,
 // which on POSIX reads `HOME` and on Windows reads `USERPROFILE`.
 // Redirect both BEFORE importing the module under test so the real
 // `~/.tealstreet/scripts/` is never touched.
 const TMP_BASE = fs.mkdtempSync(path.join(os.tmpdir(), 'tealstreet-scripts-test-'));
+afterAll(() => fs.rmSync(TMP_BASE, { recursive: true, force: true }));
 process.env.HOME = TMP_BASE;
 process.env.USERPROFILE = TMP_BASE;
 process.env.TEALSTREET_CONFIG_DIR = TMP_BASE;

@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 // Native REST payload and response contracts from Kraken's Futures order docs.
 mod support;
 use safe_cex_engine::model::*;
@@ -201,7 +202,7 @@ fn legacy_above_max_sends_one_rounded_payload_and_surfaces_native_refusal() {
         (10.0, 5.0, 1.0, "10"),
         (7.0, 3.0, 0.5, "7"),
         (0.0264, 0.005, 0.001, "0.026"),
-        (5.6, 5.0, 1.0, "6"),
+        (5.6, 5.0, 1.0, "5"),
     ] {
         for (kind, native) in [
             (OrderType::Limit, "lmt"),
@@ -210,6 +211,13 @@ fn legacy_above_max_sends_one_rounded_payload_and_surfaces_native_refusal() {
             (OrderType::TakeProfit, "take_profit"),
             (OrderType::TrailingStopLoss, "trailing_stop"),
         ] {
+            // A stop keeps the nearest step; an opening order rounds down (TEAL-1400).
+            let opening = matches!(kind, OrderType::Limit | OrderType::Market);
+            let expected = if amount == 5.6 && !opening {
+                "6"
+            } else {
+                expected
+            };
             let (mut e, _) = ready();
             e.store_mut().update_markets(|market| {
                 market.precision.amount = step;
@@ -353,6 +361,40 @@ fn trailing_rejects_missing_last_or_zero_distance() {
         assert!(requests(&mut e).is_empty());
     }
 }
+/// TEAL-1409: a stop moves with one `editorder` while another order is unconfirmed.
+#[test]
+fn a_stop_moves_beside_an_unconfirmed_order() {
+    let (mut e, _) = ready();
+    inject(&mut e, "old", OrderType::StopLoss, None);
+    place(&mut e, vec![limit()]);
+    let lost = http(&mut e, "sendorder");
+    e.handle(
+        NOW,
+        Event::HttpFailed {
+            request: lost.id,
+            error: "response lost",
+        },
+    );
+    e.drain_plain().for_each(drop);
+    let amend = |command, id: &str| Command::AmendOrder {
+        command,
+        id: id.into(),
+        price: Some(91.0),
+        amount: None,
+    };
+    command(&mut e, amend(8, "old"));
+    let edit = http(&mut e, "editorder");
+    assert_eq!(param(&edit, "orderId").unwrap(), "old");
+    assert_eq!(param(&edit, "stopPrice").unwrap(), "91");
+    // A stop listed only since then may be the unconfirmed order.
+    inject(&mut e, "late", OrderType::StopLoss, None);
+    command(&mut e, amend(9, "late"));
+    let refused = e.drain_plain().any(|a| {
+        matches!(a, Action::Notice(Notice::CommandFailed { command: 9, error })
+            if error.outcome == Some(safe_cex_engine::Outcome::NotSent))
+    });
+    assert!(refused);
+}
 #[test]
 fn ambiguous_write_is_not_retried_and_queued_command_is_not_sent() {
     let (mut e, _) = ready();
@@ -381,7 +423,7 @@ fn ambiguous_write_is_not_retried_and_queued_command_is_not_sent() {
     assert!(all.iter().any(
         |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 9, error })
                 if error.outcome == Some(safe_cex_engine::Outcome::NotSent)
-                    && error.message.contains("Check Open Orders"))
+                    && error.message.replace("Check your open orders", "Check Open Orders").contains("Check Open Orders"))
     ));
     assert_eq!(
         all.iter()
@@ -464,7 +506,12 @@ fn ordinary_edit_requires_semantic_status_and_matching_id() {
             200,
             &json!({"result":"success","editStatus":{"orderId":id,"status":status}}).to_string(),
         );
-        assert_eq!(done(&mut e).is_ok(), good);
+        let result = done(&mut e);
+        assert_eq!(result.is_ok(), good, "{result:?}");
+        // TEAL-215: a DELEGATED receipt settles applied only on the amended order's id.
+        if good {
+            assert_eq!(result.unwrap(), r#"["old"]"#);
+        }
     }
 }
 #[test]
@@ -922,6 +969,127 @@ fn zero_bracket_prices_mean_no_leg_on_market_and_limit_entries() {
 }
 
 #[test]
+fn a_reduce_only_send_status_reads_as_the_engine_reason() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    use safe_cex_engine::{ErrorKind, Outcome};
+    let (mut e, _) = ready();
+    place(&mut e, vec![limit()]);
+    let r = http(&mut e, "sendorder");
+    let body =
+        json!({"result":"success","sendStatus":{"order_id":"","status":"wouldNotReducePosition"}});
+    reply(&mut e, &r, 200, &body.to_string());
+    let [error] = failures(&mut e).try_into().unwrap();
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(
+        (error.kind, error.outcome),
+        (Some(ErrorKind::Rejected), Some(Outcome::Rejected))
+    );
+    assert_eq!(error.venue_code.as_deref(), Some("wouldNotReducePosition"));
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("wouldNotReducePosition")
+    );
+}
+
+#[test]
+fn a_post_only_send_status_keeps_its_text_and_ends_with_the_engine_reason() {
+    use safe_cex_engine::error::POST_ONLY_REFUSED;
+    use safe_cex_engine::{ErrorKind, Outcome};
+    let (mut e, _) = ready();
+    let mut order = limit();
+    order.time_in_force = Some(TimeInForce::PostOnly);
+    place(&mut e, vec![order]);
+    let r = http(&mut e, "sendorder");
+    ack(&mut e, &r, "", "postWouldExecute");
+    let [error] = failures(&mut e).try_into().unwrap();
+    assert!(
+        error.message.ends_with(POST_ONLY_REFUSED),
+        "{}",
+        error.message
+    );
+    assert!(
+        error
+            .message
+            .starts_with("Kraken placement rejected or incomplete: postWouldExecute")
+    );
+    assert_eq!(
+        (error.kind, error.outcome),
+        (Some(ErrorKind::Rejected), Some(Outcome::Rejected))
+    );
+    assert_eq!(error.venue_code.as_deref(), Some("postWouldExecute"));
+}
+
+#[test]
+fn a_post_only_refusal_after_an_accepted_sibling_is_unknown_without_the_post_only_reason() {
+    use safe_cex_engine::Outcome;
+    use safe_cex_engine::error::POST_ONLY_REFUSED;
+    // The batch changed something, so its open-orders guidance ends the message, as for reduce-only.
+    let (mut e, _) = ready();
+    let mut order = limit();
+    order.time_in_force = Some(TimeInForce::PostOnly);
+    place(&mut e, vec![order.clone(), order]);
+    let r = http(&mut e, "sendorder");
+    ack(&mut e, &r, "first", "placed");
+    let r = http(&mut e, "sendorder");
+    ack(&mut e, &r, "", "postWouldExecute");
+    let [error] = failures(&mut e).try_into().unwrap();
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    assert!(
+        !error.message.ends_with(POST_ONLY_REFUSED),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("postWouldExecute"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn a_post_only_edit_cancel_stays_unknown_without_the_post_only_reason() {
+    use safe_cex_engine::Outcome;
+    use safe_cex_engine::error::POST_ONLY_REFUSED;
+    // Kraken cancels the resting order when the edit would take liquidity: a loss, so it
+    // must not read as the harmless post-only refusal.
+    for provider in [false, true] {
+        let (mut e, _) = if provider { ready_provider() } else { ready() };
+        inject(&mut e, "old", OrderType::Limit, None);
+        command(
+            &mut e,
+            Command::AmendOrder {
+                command: 8,
+                id: "old".into(),
+                price: Some(101.0),
+                amount: Some(0.2),
+            },
+        );
+        let r = http(&mut e, "editorder");
+        reply(
+            &mut e,
+            &r,
+            200,
+            &json!({"result":"success","editStatus":{"orderId":"old","status":"postWouldExecute"}})
+                .to_string(),
+        );
+        let [error] = failures(&mut e).try_into().unwrap();
+        assert!(
+            !error.message.contains(POST_ONLY_REFUSED),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            error.message,
+            "Kraken didn’t confirm this change: Kraken amendment rejected or identity mismatch: postWouldExecute. Check your open orders before trying again."
+        );
+        // The edit stays Unknown. Kind is lane-dependent and untouched here: `trading_provider.rs`
+        // includes this file with `ready()` on the provider lane, which types the status.
+        assert_eq!(error.outcome, Some(Outcome::Unknown));
+        assert_eq!(error.venue_code.as_deref(), Some("postWouldExecute"));
+    }
+}
+
+#[test]
 fn write_failures_preserve_definitive_refusals_and_explain_ambiguity() {
     use safe_cex_engine::{ErrorKind, Outcome};
     let rejected = |kind| (Some(kind), Some(Outcome::Rejected));
@@ -934,19 +1102,19 @@ fn write_failures_preserve_definitive_refusals_and_explain_ambiguity() {
             503,
             "<html>".to_owned(),
             (Some(ErrorKind::VenueUnavailable), Some(Outcome::Unknown)),
-            "Kraken write outcome is unknown. Check Open Orders",
+            "Kraken didn’t confirm this change. Check your open orders before trying again.",
         ),
         (
             503,
             r#"{"result":"error"}"#.to_owned(),
             (Some(ErrorKind::VenueUnavailable), Some(Outcome::Unknown)),
-            "Kraken write outcome is unknown. Check Open Orders",
+            "Kraken didn’t confirm this change. Check your open orders before trying again.",
         ),
         (
             429,
             r#"{"result":"error"}"#.to_owned(),
             (Some(ErrorKind::RateLimited), Some(Outcome::Unknown)),
-            "Kraken write outcome is unknown. Check Open Orders",
+            "Kraken didn’t confirm this change. Check your open orders before trying again.",
         ),
         (
             400,
@@ -958,7 +1126,7 @@ fn write_failures_preserve_definitive_refusals_and_explain_ambiguity() {
             200,
             r#"{"result":"error","error":"apiLimitExceeded"}"#.to_owned(),
             (Some(ErrorKind::RateLimited), Some(Outcome::Unknown)),
-            "Kraken write outcome is unknown. Check Open Orders",
+            "Kraken didn’t confirm this change. Check your open orders before trying again.",
         ),
         (
             200,
@@ -970,13 +1138,13 @@ fn write_failures_preserve_definitive_refusals_and_explain_ambiguity() {
             200,
             r#"{"result":"error","error":"Unavailable"}"#.to_owned(),
             unknown,
-            "Kraken write outcome is unknown. Check Open Orders: Unavailable",
+            "Kraken didn’t confirm this change: Unavailable. Check your open orders before trying again.",
         ),
         (
             200,
             r#"{"result":"error","error":"somethingNew"}"#.to_owned(),
             unknown,
-            "Kraken write outcome is unknown. Check Open Orders: somethingNew",
+            "Kraken didn’t confirm this change: somethingNew. Check your open orders before trying again.",
         ),
         (
             200,
@@ -984,17 +1152,31 @@ fn write_failures_preserve_definitive_refusals_and_explain_ambiguity() {
             rejected(ErrorKind::Rejected),
             "Kraken placement rejected or incomplete: insufficientAvailableFunds",
         ),
+        // TEALSTREET-NEXT-F9W: Kraken's cancel-only mode refuses the order, as the
+        // envelope error and as the send status; both are definite, never Unknown.
+        (
+            200,
+            r#"{"result":"error","error":"cancelOnly"}"#.to_owned(),
+            rejected(ErrorKind::Rejected),
+            "Kraken is in cancel-only mode; new orders are paused",
+        ),
+        (
+            200,
+            send("marketIsCancelOnly"),
+            rejected(ErrorKind::Rejected),
+            "Kraken is in cancel-only mode; new orders are paused",
+        ),
         (
             200,
             send("partiallyFilled"),
             unknown,
-            "Kraken write outcome is unknown. Check Open Orders: Kraken placement rejected or incomplete: partiallyFilled",
+            "Kraken didn’t confirm this change: Kraken placement rejected or incomplete: partiallyFilled. Check your open orders before trying again.",
         ),
         (
             200,
             r#"{"result":"success"}"#.to_owned(),
             unknown,
-            "Kraken write outcome is unknown. Check Open Orders: Kraken placement missing sendStatus",
+            "Kraken didn’t confirm this change: Kraken placement missing sendStatus. Check your open orders before trying again.",
         ),
     ] {
         let (mut e, _) = ready();
@@ -1007,10 +1189,19 @@ fn write_failures_preserve_definitive_refusals_and_explain_ambiguity() {
             assert!(matches!(error.kind, None | Some(ErrorKind::Internal)));
             assert_eq!(error.outcome, Some(Outcome::Unknown));
             assert_eq!(error.legacy_text(), text);
-        } else if classified.1 == Some(Outcome::Unknown) && text.contains("Check Open Orders") {
+        } else if classified.1 == Some(Outcome::Unknown)
+            && text
+                .replace("Check your open orders", "Check Open Orders")
+                .contains("Check Open Orders")
+        {
             // Managed custody uses the engine's ambiguity wording.
             assert_eq!((error.kind, error.outcome), classified);
-            assert!(error.legacy_text().contains("Check Open Orders"));
+            assert!(
+                error
+                    .legacy_text()
+                    .replace("Check your open orders", "Check Open Orders")
+                    .contains("Check Open Orders")
+            );
         } else {
             assert_eq!(
                 ((error.kind, error.outcome), error.legacy_text().as_str()),
@@ -1060,7 +1251,7 @@ fn a_refusal_after_an_accepted_placement_is_never_rejected() {
     let [error] = failures(&mut e).try_into().unwrap();
     assert_eq!(
         error.legacy_text(),
-        r#"{"message":"Kraken write outcome is unknown. Check Open Orders: insufficientFunds","partialOrderIds":["accepted"],"partialOrderCount":1}"#
+        r#"{"message":"Kraken didn’t confirm this change: insufficientFunds. Check your open orders before trying again.","partialOrderIds":["accepted"],"partialOrderCount":1}"#
     );
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
 }
@@ -1073,6 +1264,8 @@ fn edit_and_cancel_statuses_never_claim_a_refusal_after_an_effect() {
         // These cancel the resting order, possibly after fills.
         ("postWouldExecute", Some(Outcome::Unknown)),
         ("iocWouldNotExecute", Some(Outcome::Unknown)),
+        // A cancel-only refusal of an edit leaves the resting order as it was.
+        ("marketIsCancelOnly", Some(Outcome::Rejected)),
     ] {
         let (mut e, _) = ready();
         inject(&mut e, "old", OrderType::Limit, None);
@@ -1117,7 +1310,7 @@ fn edit_and_cancel_statuses_never_claim_a_refusal_after_an_effect() {
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert_eq!(
         error.legacy_text(),
-        "Kraken write outcome is unknown. Check Open Orders: Kraken cancellation rejected or identity mismatch: cancelled"
+        "Kraken didn’t confirm this change: Kraken cancellation rejected or identity mismatch: cancelled. Check your open orders before trying again."
     );
 }
 
@@ -1230,35 +1423,17 @@ fn beta_an_old_inflight_read_cannot_clear_a_new_uncertain_write() {
     reply(&mut e, &old, 200, OPEN);
     let fresh = http(&mut e, "openorders");
     assert_ne!(old.id, fresh.id);
-    command(
-        &mut e,
-        Command::CancelSymbolOrders {
-            command: 81,
-            symbol: "PF_XBTUSD".into(),
-        },
-    );
+    let retry = |command| Command::PlaceOrders {
+        command,
+        orders: vec![limit()],
+    };
+    command(&mut e, retry(81));
     let actions = e.drain_plain().collect::<Vec<_>>();
-    assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed {command:81, error}) if error.message.contains("uncertain") && error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed {command:81, error}) if error.message.contains("confirm") && error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
     reply(&mut e, &fresh, 200, OPEN);
-    command(
-        &mut e,
-        Command::CancelSymbolOrders {
-            command: 82,
-            symbol: "PF_XBTUSD".into(),
-        },
-    );
-    let cancel = http(&mut e, "cancelallorders");
-    reply(
-        &mut e,
-        &cancel,
-        200,
-        r#"{"result":"success","cancelStatus":{"status":"noOrdersToCancel"}}"#,
-    );
-    assert!(
-        e.drain_plain()
-            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 82, .. })))
-    );
+    command(&mut e, retry(82));
+    http(&mut e, "sendorder");
 }
 
 #[test]
@@ -1463,7 +1638,7 @@ fn beta_unknown_placement_fences_retry_and_amend_until_a_fresh_read() {
             actions.iter().any(|a| matches!(a,
             Action::Notice(Notice::CommandFailed { command, error })
                 if *command == id && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
-                && error.message.contains("uncertain"))),
+                && error.message.contains("confirm"))),
             "{actions:?}"
         );
     };
@@ -1590,7 +1765,7 @@ fn slow_reconcile(held_completes_cleanly: bool) {
             actions.iter().any(|a| matches!(a,
             Action::Notice(Notice::CommandFailed { error, .. })
                 if error.outcome == Some(safe_cex_engine::Outcome::NotSent)
-                    && error.message.contains("uncertain"))),
+                    && error.message.contains("confirm"))),
             "{actions:?}"
         );
     };
@@ -1784,28 +1959,6 @@ fn a_market_order_placed_with_executions_does_not_rest() {
 }
 
 #[test]
-fn cancelling_a_gone_order_is_done() {
-    let (mut e, _) = ready();
-    inject(&mut e, "a", OrderType::Limit, None);
-    command(
-        &mut e,
-        Command::CancelOrders {
-            command: 8,
-            ids: vec!["a".into()],
-        },
-    );
-    let r = http(&mut e, "cancelorder");
-    reply(
-        &mut e,
-        &r,
-        200,
-        r#"{"result":"success","cancelStatus":{"status":"notFound","order_id":"a"}}"#,
-    );
-    assert!(done(&mut e).is_ok());
-    assert!(e.store().order("a").is_none());
-}
-
-#[test]
 fn order_events_of_any_shape_never_make_a_placed_order_invalid() {
     for events in [
         r#"null"#,
@@ -1968,11 +2121,44 @@ fn an_amended_size_is_rounded_to_the_step() {
 }
 
 /// An order already filled or gone cannot be cancelled, and that is not a failure.
+/// `filled` says how the order ended; `notFound` does not, so its own status is read. Kraken
+/// drops an ended order after 5 s, and an answer without it proves nothing.
 #[test]
-fn a_cancel_of_an_order_already_gone_is_done() {
-    for body in [
-        json!({"result":"success","cancelStatus":{"status":"notFound"}}),
-        json!({"result":"success","cancelStatus":{"status":"filled","order_id":"a"}}),
+fn a_cancel_of_an_order_already_gone_ends_as_kraken_says() {
+    use safe_cex_engine::{ErrorCause, Outcome};
+    let status = |status: &str, filled: f64| {
+        json!({"result":"success","orders":[{"order":{"type":"ORDER","orderId":"a","symbol":"PF_XBTUSD",
+            "quantity":0.123,"filled":filled},"status":status}]})
+        .to_string()
+    };
+    let not_found = json!({"status":"notFound"});
+    for (cancel, read, ended) in [
+        (
+            json!({"status":"filled","order_id":"a"}),
+            None,
+            Some("filled"),
+        ),
+        (
+            not_found.clone(),
+            Some(status("FULLY_EXECUTED", 0.123)),
+            Some("filled"),
+        ),
+        (
+            not_found.clone(),
+            Some(status("CANCELLED", 0.)),
+            Some("cancelled"),
+        ),
+        (
+            json!({"status":"notFound","order_id":"a"}),
+            Some(status("CANCELLED", 0.)),
+            Some("cancelled"),
+        ),
+        (not_found.clone(), Some(status("ENTERED_BOOK", 0.)), None),
+        (
+            not_found,
+            Some(json!({"result":"success","orders":[]}).to_string()),
+            None,
+        ),
     ] {
         let (mut e, _) = ready();
         inject(&mut e, "a", OrderType::Limit, None);
@@ -1984,8 +2170,32 @@ fn a_cancel_of_an_order_already_gone_is_done() {
             },
         );
         let r = http(&mut e, "cancelorder");
-        reply(&mut e, &r, 200, &body.to_string());
-        assert!(done(&mut e).is_ok(), "{body}");
+        let body = json!({"result":"success","cancelStatus":cancel}).to_string();
+        reply(&mut e, &r, 200, &body);
+        assert!(e.store().order("a").is_none());
+        if let Some(read) = &read {
+            let r = http(&mut e, "/api/v3/orders/status");
+            assert_eq!(
+                (r.method, param(&r, "orderIds").as_deref()),
+                (Method::Post, Some("a"))
+            );
+            reply(&mut e, &r, 200, read);
+        }
+        let actions: Vec<_> = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        let end = actions.iter().find_map(|action| match action {
+            Action::Notice(Notice::CommandDone { .. }) => Some(Ok(())),
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(Err(error.clone())),
+            _ => None,
+        });
+        match ended {
+            Some("filled") => {
+                let error = end.expect("settled").unwrap_err();
+                assert_eq!(error.outcome, Some(Outcome::Rejected));
+                assert_eq!(error.cause_code, Some(ErrorCause::OrderGone));
+            }
+            Some(_) => assert!(matches!(end, Some(Ok(()))), "{body}"),
+            None => assert!(end.is_none(), "asked again inside the bound: {end:?}"),
+        }
     }
 }
 
@@ -2111,10 +2321,14 @@ fn dispatched_write_ambiguity_matrix() {
                 "{case}"
             );
             let text = error.legacy_text().to_lowercase();
-            assert!(
-                text.contains("unknown") && text.contains("check open orders"),
-                "{case}"
-            );
+            // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+            let guidance = if operation == "setting" {
+                text.contains("check the setting before trying again")
+            } else {
+                text.replace("check your open orders", "check open orders")
+                    .contains("check open orders")
+            };
+            assert!(text.contains("confirm") && guidance, "{case}");
             assert!(
                 !text.contains("refused") && !text.contains("no stop"),
                 "{case}"
@@ -2242,7 +2456,7 @@ fn futures_queued_write_after_failure(
             let blocked = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
             assert!(blocked.iter().any(|a| matches!(a,
                 Action::Notice(Notice::CommandFailed { command: 903, error })
-                    if error.outcome == Some(Outcome::NotSent) && error.message.contains("uncertain"))),
+                    if error.outcome == Some(Outcome::NotSent) && error.message.contains("confirm"))),
                 "the original uncertainty fence must remain held");
         }
         assert!(
@@ -2251,7 +2465,7 @@ fn futures_queued_write_after_failure(
         );
         assert!(actions.iter().any(|a| matches!(a,
             Action::Notice(Notice::CommandFailed { command: 902, error })
-                if error.outcome == Some(Outcome::NotSent) && error.message.contains("Check Open Orders"))));
+                if error.outcome == Some(Outcome::NotSent) && error.message.replace("Check your open orders", "Check Open Orders").contains("Check Open Orders"))));
         if first_kind != "cancelorder" {
             let read = actions
                 .iter()
@@ -2497,7 +2711,11 @@ fn postmerge_native_batch_rate_failure_is_actionable() {
     assert!(error.message.contains("apiLimitExceeded"), "{error:?}");
     assert!(!error.message.contains("invalidSize"), "{error:?}");
     assert!(
-        error.message.contains("unknown") && error.message.contains("Check Open Orders"),
+        error.message.contains("confirm")
+            && error
+                .message
+                .replace("Check your open orders", "Check Open Orders")
+                .contains("Check Open Orders"),
         "{error:?}"
     );
 }
@@ -2509,7 +2727,11 @@ fn postmerge_cancel_all_rate_status_is_actionable() {
     );
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert!(
-        error.message.contains("unknown") && error.message.contains("Check Open Orders"),
+        error.message.contains("confirm")
+            && error
+                .message
+                .replace("Check your open orders", "Check Open Orders")
+                .contains("Check Open Orders"),
         "{error:?}"
     );
 }
@@ -2520,7 +2742,11 @@ fn postmerge_envelope_rate_control_is_actionable() {
             postmerge_cancel_failure(r#"{"result":"error","error":"apiLimitExceeded"}"#, batch);
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
         assert!(
-            error.message.contains("unknown") && error.message.contains("Check Open Orders"),
+            error.message.contains("confirm")
+                && error
+                    .message
+                    .replace("Check your open orders", "Check Open Orders")
+                    .contains("Check Open Orders"),
             "{error:?}"
         );
     }
@@ -2537,8 +2763,166 @@ fn postmerge_documented_server_error_is_actionable_in_batch_and_cancel_all() {
     assert!(
         errors
             .iter()
-            .all(|(_, error)| error.message.contains("unknown")
-                && error.message.contains("Check Open Orders")),
+            .all(|(_, error)| error.message.contains("confirm")
+                && error
+                    .message
+                    .replace("Check your open orders", "Check Open Orders")
+                    .contains("Check Open Orders")),
         "{errors:?}"
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_sent() {
+    // The unmanaged lane, also when this file runs against a signing provider.
+    let (mut e, _) = support::ready();
+    place(&mut e, vec![limit()]);
+    let write = http(&mut e, "/sendorder");
+    assert_eq!(e.http_write_commands(write.id), [7]);
+    e.legacy_http_not_sent(
+        NOW,
+        write.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("The command ran out of time."),
+    );
+    let out: Vec<_> = e.drain_plain().collect();
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get))
+    );
+    assert!(out.iter().any(|a| matches!(a,
+        Action::Notice(Notice::CommandFailed { command: 7, error })
+            if error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
+}
+
+#[test]
+fn an_edit_refused_without_an_order_id_is_refused_with_krakens_reason() {
+    use safe_cex_engine::Outcome;
+    // editStatus.orderId is documented as nullable:
+    // docs.kraken.com/api/docs/futures-api/trading/edit-order-spring/
+    let with = |id: Value, status: &str| json!({"orderId":id,"status":status,"orderEvents":[]});
+    let mut cases = vec![];
+    for id in [Value::Null, json!("")] {
+        for status in [
+            "invalidPrice",
+            "orderForEditNotFound",
+            "wouldNotReducePosition",
+            "makerProtectionOrderLimitExceeded",
+            "editAlreadyHeld",
+        ] {
+            cases.push((with(id.clone(), status), Outcome::Rejected, Some(status)));
+        }
+        // An edit these stop removes the resting order.
+        cases.push((
+            with(id.clone(), "postWouldExecute"),
+            Outcome::Unknown,
+            Some("postWouldExecute"),
+        ));
+        cases.push((
+            with(id.clone(), "newStatus"),
+            Outcome::Unknown,
+            Some("newStatus"),
+        ));
+        cases.push((with(id.clone(), "edited"), Outcome::Unknown, None));
+        cases.push((with(id, ""), Outcome::Unknown, None));
+    }
+    cases.push((
+        json!({"status":"invalidPrice"}),
+        Outcome::Rejected,
+        Some("invalidPrice"),
+    ));
+    // A reply naming another order says nothing about this one.
+    cases.push((with(json!("other"), "invalidPrice"), Outcome::Unknown, None));
+    for (edit, outcome, code) in cases {
+        let (mut e, _) = ready();
+        inject(&mut e, "old", OrderType::StopLoss, None);
+        command(
+            &mut e,
+            Command::AmendOrder {
+                command: 8,
+                id: "old".into(),
+                price: Some(91.0),
+                amount: None,
+            },
+        );
+        let r = http(&mut e, "editorder");
+        let body = json!({"result":"success","editStatus":edit}).to_string();
+        reply(&mut e, &r, 200, &body);
+        let [error] = failures(&mut e).try_into().unwrap();
+        assert_eq!(error.outcome, Some(outcome), "{body}");
+        if let Some(code) = code {
+            assert_eq!(error.venue_code.as_deref(), Some(code), "{body}");
+            assert!(error.message.contains(code), "{}", error.message);
+        }
+        assert_eq!(e.store().order("old").unwrap().price, 90.0, "{body}");
+    }
+}
+
+#[test]
+fn a_stops_trigger_type_reads_back_as_the_one_sent() {
+    // Kraken takes `index` on sendorder and lists the same choice as `spot`:
+    // docs.kraken.com/api/docs/futures-api/trading/send-order/ and .../get-open-orders/
+    for (trigger, sent, returned) in [
+        (StopTriggerType::MarkPrice, "mark", "mark"),
+        (StopTriggerType::LastPrice, "last", "last"),
+        (StopTriggerType::IndexPrice, "index", "spot"),
+    ] {
+        let (mut e, _) = ready();
+        let mut stop = limit();
+        stop.kind = OrderType::StopLoss;
+        stop.side = OrderSide::Sell;
+        stop.sl_trigger_type = Some(trigger);
+        place(&mut e, vec![stop]);
+        let r = http(&mut e, "sendorder");
+        assert_eq!(param(&r, "triggerSignal").as_deref(), Some(sent));
+
+        // A fresh session: a row the engine already holds would keep its placed trigger type.
+        let (mut e, socket) = ready();
+        let row = json!({"feed":"open_orders","order":{"order_id":"stop","instrument":"PF_XBTUSD",
+            "type":"stop","direction":1,"qty":0.123,"filled":0,"stop_price":100.5,
+            "reduce_only":true,"triggerSignal":returned,"last_update_time":NOW}});
+        message(&mut e, socket, NOW, &row.to_string());
+        assert_eq!(
+            e.store().order("stop").unwrap().trigger_type,
+            Some(trigger),
+            "{returned}"
+        );
+    }
+}
+
+/// Only a reason that Kraken documents as an end is taken for one. After any other, such as an edit's
+/// or a triggered stop's, cancel all still asks for the order.
+#[test]
+fn cancel_all_asks_for_an_order_unless_kraken_said_that_it_ended() {
+    for (reason, asked) in [
+        ("full_fill", false),
+        ("cancelled_by_user", false),
+        ("edited_by_user", true),
+        ("stop_order_triggered", true),
+    ] {
+        let (mut e, socket) = ready();
+        place(&mut e, vec![limit()]);
+        let first = http(&mut e, "sendorder");
+        let told = json!({"feed":"open_orders","order_id":"new","is_cancel":true,"reason":reason});
+        message(&mut e, socket, NOW, &told.to_string());
+        ack(&mut e, &first, "new", "placed");
+        let stop = json!({"symbol":"PF_XBTUSD","type":"stop_market","side":"sell","amount":0.1,
+            "price":90,"reduceOnly":true});
+        let orders = vec![opts(stop)];
+        command(&mut e, Command::PlaceOrders { command: 8, orders });
+        let second = http(&mut e, "sendorder");
+        let symbol = "PF_XBTUSD".into();
+        command(&mut e, Command::CancelSymbolOrders { command: 9, symbol });
+        ack(&mut e, &second, "stop", "placed");
+        let sent: Vec<_> = safe_cex_engine::test_support::prepared_actions(&mut e, NOW)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Http(r) if r.url.contains("cancel") => r.body,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent.len(), usize::from(asked), "{reason}: {sent:?}");
+        assert!(sent.iter().all(|body| body.contains("new")), "{sent:?}");
+    }
 }

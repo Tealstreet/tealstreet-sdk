@@ -8,7 +8,7 @@ const makeExchange = (last = 100): ExchangeLike =>
   ({
     name: 'bybit',
     store: {
-      markets: [{ symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } }],
+      markets: [{ id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } }],
       tickers: [{ symbol: 'BTCUSDT', last, bid: last, ask: last, mark: last }],
       orders: [],
       positions: [],
@@ -139,6 +139,22 @@ describe('WhenCommand', () => {
   it('keeps a chained command whole inside the action parens', async () => {
     await cmd.execute(ctx('when (price >= 200) (be +3%; trail 20%)', makeExchange()));
     expect(listTriggers()[0].action).toBe('be +3%; trail 20%');
+  });
+
+  it.each([
+    'either (price > 50 BTCUSDT) or (long BINANCE:BTCUSDT.P)',
+    'either (long BINANCE:BTCUSDT.P) or (price > 50 BTCUSDT)',
+    'both (price < 50 BTCUSDT) and (long BINANCE:BTCUSDT.P)',
+    'both (long BINANCE:BTCUSDT.P) and (price < 50 BTCUSDT)',
+    'long BINANCE:BTCUSDT.P',
+  ])('refuses to arm %s, whatever the other part reads', async (condition) => {
+    const runChain = vi.fn().mockResolvedValue(undefined);
+    const r = await cmd.execute(ctx(`when (${condition}) (buy 1)`, makeExchange(100), runChain));
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/^condition: BINANCE:BTCUSDT\.P names BINANCE, but this is a bybit account/);
+    expect(listTriggers()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(runChain).not.toHaveBeenCalled();
   });
 
   it('accepts a combinator condition', async () => {

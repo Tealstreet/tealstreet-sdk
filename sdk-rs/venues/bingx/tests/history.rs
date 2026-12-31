@@ -361,6 +361,48 @@ fn fill_paging_uses_native_pages_and_preserves_distinct_executions() {
 }
 
 #[test]
+fn fractional_fill_bounds_accept_executions_on_the_encoded_integer_window() {
+    // startTs/endTs go out floored, and paging walks that same integer window.
+    let mut h = Harness::new(true);
+    h.query(fills(1000.75, 3000.5));
+    assert!(
+        h.requests[0].url.contains("startTs=1000&"),
+        "{}",
+        h.requests[0].url
+    );
+    assert!(
+        h.requests[0].url.contains("endTs=3000&"),
+        "{}",
+        h.requests[0].url
+    );
+    h.reply(r#"{"code":0,"data":{"fill_orders":[{"tradeId":"end","orderId":"o","side":"BUY","price":"1","qty":"1","time":3000},{"tradeId":"start","orderId":"o","side":"BUY","price":"1","qty":"1","time":1000}]}}"#);
+    h.tick();
+    h.reply(r#"{"code":0,"data":{"fill_orders":[]}}"#);
+    let rows: Vec<Execution> = h.result();
+    assert_eq!(
+        rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        ["end", "start"]
+    );
+}
+
+#[test]
+fn fills_reported_outside_the_requested_window_are_kept_without_failing_the_read() {
+    // BingX filters by its own execution time; a row whose reported time falls
+    // outside the window is still this account's fill (TEALSTREET-NEXT-F71).
+    let mut h = Harness::new(true);
+    h.query(fills(1000.0, 3000.0));
+    h.reply(r#"{"code":0,"data":{"fill_orders":[{"tradeId":"after","orderId":"o","side":"BUY","price":"1","qty":"1","time":3500},{"tradeId":"before","orderId":"o","side":"BUY","price":"1","qty":"1","time":500}]}}"#);
+    h.tick();
+    h.reply(r#"{"code":0,"data":{"fill_orders":[]}}"#);
+    let rows: Vec<Execution> = h.result();
+    assert_eq!(
+        rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        ["after", "before"]
+    );
+    assert!(h.errors.is_empty());
+}
+
+#[test]
 fn failed_page_reports_error_without_a_partial_success() {
     let mut h = Harness::new(true);
     h.query(fills(1000.0, 3000.0));
@@ -682,4 +724,270 @@ fn history_refusals_keep_typed_kind_closed_cause_and_native_code() {
     h.reply(r#"{"code":0,"data":{}}"#);
     assert_eq!(h.errors[0].kind, Some(ErrorKind::Internal));
     assert_eq!(h.errors[0].cause_code, Some(ErrorCause::HistoryDecode));
+}
+
+fn diagnostic_income_query() -> Query {
+    Query::Income {
+        symbol: None,
+        kind: None,
+        from_ms: None,
+        to_ms: None,
+        limit: None,
+    }
+}
+
+fn diagnostic_orders_query() -> Query {
+    Query::OrderHistory {
+        symbol: None,
+        from_ms: None,
+        to_ms: None,
+        limit: None,
+    }
+}
+
+fn diagnostic_income_row() -> serde_json::Value {
+    serde_json::json!({"symbol":"BTC-USDT","incomeType":"FUNDING_FEE","income":"0.25",
+        "asset":"USDT","time":1702713615000_u64,"tranId":"private-tran-canary","tradeId":"private-trade-canary"})
+}
+
+fn diagnostic_order_row() -> serde_json::Value {
+    serde_json::json!({"orderId":"private-order-canary","symbol":"BTC-USDT","side":"BUY",
+        "type":"LIMIT","status":"NEW","price":"10","avgPrice":"0","origQty":"2",
+        "executedQty":"0","time":1702713615000_u64,"updateTime":1702713615000_u64})
+}
+
+fn expect_decode_shape(
+    query: Query,
+    body: &str,
+    [schema, reason, field, expected, actual, envelope_code]: [&str; 6],
+) {
+    let mut h = Harness::new(true);
+    h.query(query);
+    h.reply(body);
+    assert_eq!(h.errors.len(), 1);
+    let error = serde_json::to_value(&h.errors[0]).unwrap();
+    assert_eq!(error["kind"], "internal");
+    assert_eq!(error["causeCode"], "HISTORY_DECODE");
+    assert_eq!(
+        error["historyDecode"],
+        serde_json::json!({"schema":schema,"reason":reason,
+        "shape":{"field":field,"expected":expected,"actual":actual,"envelopeCode":envelope_code}})
+    );
+    let wire = serde_json::to_string(&error).unwrap();
+    assert!(
+        !wire.contains("private-"),
+        "diagnostic must not expose native row values"
+    );
+    assert!(h.requests.is_empty());
+}
+
+#[test]
+fn income_decode_identifies_closed_field_and_json_types_without_values() {
+    for (name, value, field, expected, actual) in [
+        (
+            "income",
+            serde_json::Value::Null,
+            "row.income",
+            "numberOrNumericString",
+            "null",
+        ),
+        (
+            "incomeType",
+            serde_json::json!(7),
+            "row.incomeType",
+            "string",
+            "number",
+        ),
+        (
+            "time",
+            serde_json::json!({"private-amount-canary":1}),
+            "row.time",
+            "numberOrNumericString",
+            "object",
+        ),
+    ] {
+        let mut row = diagnostic_income_row();
+        row[name] = value;
+        let body = serde_json::json!({"code":0,"data":[row]}).to_string();
+        expect_decode_shape(
+            diagnostic_income_query(),
+            &body,
+            [
+                "bingxIncome",
+                "fieldType",
+                field,
+                expected,
+                actual,
+                "present",
+            ],
+        );
+    }
+    let mut row = diagnostic_income_row();
+    row.as_object_mut().unwrap().remove("tranId");
+    expect_decode_shape(
+        diagnostic_income_query(),
+        &serde_json::json!({"code":0,"data":[row]}).to_string(),
+        [
+            "bingxIncome",
+            "fieldType",
+            "row.tranId",
+            "stringOrInteger",
+            "missing",
+            "present",
+        ],
+    );
+}
+
+#[test]
+fn non_object_history_rows_keep_their_type_without_treating_arrays_as_structs() {
+    for (row, actual) in [
+        ("[]", "array"),
+        ("null", "null"),
+        ("false", "boolean"),
+        ("7", "number"),
+    ] {
+        expect_decode_shape(
+            diagnostic_income_query(),
+            &format!(r#"{{"code":0,"data":[{row}]}}"#),
+            [
+                "bingxIncome",
+                "rowShape",
+                "row",
+                "object",
+                actual,
+                "present",
+            ],
+        );
+    }
+}
+
+#[test]
+fn orders_decode_identifies_closed_field_and_value_refusals_without_values() {
+    let mut row = diagnostic_order_row();
+    row["origQty"] = serde_json::json!({"private-quantity-canary":2});
+    expect_decode_shape(
+        diagnostic_orders_query(),
+        &serde_json::json!({"code":0,"data":{"orders":[row]}}).to_string(),
+        [
+            "bingxOrders",
+            "fieldType",
+            "row.origQty",
+            "numberOrNumericString",
+            "object",
+            "present",
+        ],
+    );
+    let mut row = diagnostic_order_row();
+    row["status"] = serde_json::json!("private-status-canary");
+    expect_decode_shape(
+        diagnostic_orders_query(),
+        &serde_json::json!({"code":0,"data":[row]}).to_string(),
+        [
+            "bingxOrders",
+            "orderStatus",
+            "row.status",
+            "string",
+            "string",
+            "present",
+        ],
+    );
+}
+
+#[test]
+fn history_envelope_diagnostics_distinguish_missing_code_and_wrong_containers() {
+    expect_decode_shape(
+        diagnostic_income_query(),
+        r#"{"data":[]}"#,
+        [
+            "bingxIncome",
+            "envelopeCode",
+            "code",
+            "integer",
+            "missing",
+            "absent",
+        ],
+    );
+    expect_decode_shape(
+        diagnostic_income_query(),
+        r#"{"code":0,"data":"private-body-canary"}"#,
+        [
+            "bingxIncome",
+            "dataShape",
+            "data",
+            "array",
+            "string",
+            "present",
+        ],
+    );
+    expect_decode_shape(
+        diagnostic_orders_query(),
+        r#"{"code":0,"data":{"orders":{}}}"#,
+        [
+            "bingxOrders",
+            "dataShape",
+            "data.orders",
+            "array",
+            "object",
+            "present",
+        ],
+    );
+    expect_decode_shape(
+        diagnostic_income_query(),
+        "<html>private-body-canary</html>",
+        [
+            "bingxIncome",
+            "envelopeShape",
+            "root",
+            "object",
+            "invalidJson",
+            "unavailable",
+        ],
+    );
+}
+
+#[test]
+fn documented_rest_partiallyfilled_history_status_is_open() {
+    let mut h = Harness::new(true);
+    h.query(diagnostic_orders_query());
+    let mut row = diagnostic_order_row();
+    row["status"] = serde_json::json!("PARTIALLYFILLED");
+    row["executedQty"] = serde_json::json!("1");
+    h.reply(&serde_json::json!({"code":0,"data":{"orders":[row]}}).to_string());
+    let rows: Vec<Order> = h.result();
+    assert_eq!(rows[0].status, "open");
+    assert_eq!(rows[0].filled, 1.0);
+}
+
+#[test]
+fn documented_rest_failed_history_status_is_canceled() {
+    let mut h = Harness::new(true);
+    h.query(diagnostic_orders_query());
+    let mut row = diagnostic_order_row();
+    row["status"] = serde_json::json!("FAILED");
+    h.reply(&serde_json::json!({"code":0,"data":[row]}).to_string());
+    let rows: Vec<Order> = h.result();
+    assert_eq!(rows[0].status, "canceled");
+}
+
+#[test]
+fn non_json_http_refusal_is_not_relabelled_as_a_row_decode_failure() {
+    for query in [diagnostic_income_query(), diagnostic_orders_query()] {
+        let mut h = Harness::new(true);
+        h.query(query);
+        let request = h.requests.remove(0);
+        h.event(Event::HttpResponse {
+            request: request.id,
+            response: Response {
+                status: 403,
+                headers: "Content-Type: text/html",
+                body: "<html>edge refusal</html>",
+            },
+        });
+        assert_eq!(h.errors.len(), 1);
+        let error = serde_json::to_value(&h.errors[0]).unwrap();
+        assert_eq!(error["kind"], "authPermission");
+        assert_eq!(error["causeCode"], "HISTORY_AUTH_PERMISSION");
+        assert!(error.get("historyDecode").is_none());
+        assert!(h.requests.is_empty());
+    }
 }

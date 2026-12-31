@@ -4,15 +4,15 @@ import test from 'node:test';
 import { EngineHost } from './host.mjs';
 
 const manifest = readFileSync(new URL('../Cargo.toml', import.meta.url), 'utf8');
-for (const family of ['asterdex', 'orderly', 'paradex', 'polymarket', 'txflow']) {
+for (const family of ['asterdex', 'orderly', 'polymarket', 'txflow']) {
   test(`${family} keeps admission dispatch opt-in until its own activation slice`, () => {
     const closure = manifest.split('\n').find(line => line.startsWith(`${family} = [`));
     assert(closure);
     assert(!closure.includes('"hosted-join-proof"'));
   });
 }
-// SDK #3576 and #3578 activate Lighter and GRVT alongside Backpack.
-for (const family of ['backpack', 'grvt', 'lighter']) {
+// SDK #3576, #3578 and #3583 activate Lighter, GRVT and Paradex alongside Backpack.
+for (const family of ['backpack', 'grvt', 'lighter', 'paradex']) {
   test(`${family} carries admission dispatch in its standalone family`, () => {
     const closure = manifest.split('\n').find(line => line.startsWith(`${family} = [`));
     assert(closure.includes('"hosted-join-proof"'));

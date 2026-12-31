@@ -13,11 +13,18 @@ import { z } from 'zod';
 
 import { prepareCliAmendPrice, prepareCliOrder } from '@tealstreet/cli-core/src/order/prepareCliOrder';
 import { copyHistoryCompleteness } from '@tealstreet/safe-cex/src/historyCompleteness';
+import {
+  mayHoldUnconfirmedOrder,
+  readUnconfirmedOrders,
+  UNCONFIRMED_AFTER_CANCEL_ALL,
+  unconfirmedCoinsIn,
+} from '@tealstreet/safe-cex/src/unconfirmedOrders';
 import { CAPABILITY_METHODS } from '@tealstreet/safe-cex/src/exchanges/base';
 import { createCoreAdapter } from '@tealstreet/script-api-core/src/adapter/createCoreAdapter';
 import {
   assertCloseLikeOrderAmount,
-  roundOrderSizeToNearest,
+  assertSendableOrderSize,
+  sendableOrderSize,
 } from '@tealstreet/script-api-core/src/order/orderPricing';
 
 type Shape = z.ZodRawShape;
@@ -81,24 +88,33 @@ const prepareAmendAmount = (exchange: Exchange, order: Order, amount: number): n
   const market = exchange.store.markets.find((m) => m.symbol === symbol);
   if (!market) throw new Error(`Market not found for ${symbol}`);
   assertCloseLikeOrderAmount(amount, order, market, exchange.name);
-  const rounded = roundOrderSizeToNearest(amount, market, exchange.name);
-  if (!Number.isFinite(rounded) || rounded <= 0) {
-    throw new Error(`amount ${amount} rounds to ${rounded} for '${symbol}' — below the venue lot size`);
-  }
+  const rounded = sendableOrderSize(amount, order, market, exchange.name);
+  assertSendableOrderSize(amount, rounded, order);
   return rounded;
 };
 
 /** The shared order policy reads positions and orders from the store, which nothing polls here. */
-const prepare = async (exchange: Exchange, opts: PlaceOrderOpts): Promise<PlaceOrderOpts> => {
+const prepare = async (
+  exchange: Exchange,
+  opts: PlaceOrderOpts,
+  notice: (cut: string) => void,
+): Promise<PlaceOrderOpts> => {
   const [positions, orders, tickers] = await Promise.all([
     exchange.fetchPositions(),
     exchange.fetchOrders(),
     exchange.fetchTickers?.(),
   ]);
-  const like = exchange as unknown as ExchangeLike;
+  const like: ExchangeLike = exchange;
   return prepareCliOrder(
-    { ...like, name: like.name, store: { markets: exchange.store.markets, positions, orders, tickers } },
+    {
+      ...like,
+      // Getters on the engine's exchange, which a spread leaves out.
+      name: like.name,
+      bitgetAccountMode: like.bitgetAccountMode,
+      store: { markets: exchange.store.markets, positions, orders, tickers },
+    },
     opts,
+    notice,
   );
 };
 
@@ -173,7 +189,8 @@ export const tools: Tool[] = [
   }),
   tool({
     name: 'get_order_history',
-    description: 'Past orders, including filled and cancelled ones. Known partial history includes rows and incompleteness metadata.',
+    description:
+      'Past orders, including filled and cancelled ones. Known partial history includes rows and incompleteness metadata.',
     method: 'fetchHistoricalOrders',
     input: { symbol: symbol.optional(), orderId: z.string().optional(), from, to, limit },
     run: async (exchange, args) =>
@@ -188,14 +205,16 @@ export const tools: Tool[] = [
   }),
   tool({
     name: 'get_closed_pnl',
-    description: 'Realised PnL of closed positions for one market. Known partial history includes rows and incompleteness metadata.',
+    description:
+      'Realised PnL of closed positions for one market. Known partial history includes rows and incompleteness metadata.',
     method: 'fetchClosedPnl',
     input: { symbol, from, to, limit },
     run: async (exchange, args) => withUtc(await exchange.fetchClosedPnl(args), { time: 'ms', closedTime: 'ms' }),
   }),
   tool({
     name: 'get_income',
-    description: 'Account income records: funding, fees, realised PnL and transfers. Known partial history includes rows and incompleteness metadata.',
+    description:
+      'Account income records: funding, fees, realised PnL and transfers. Known partial history includes rows and incompleteness metadata.',
     method: 'fetchIncomeHistory',
     input: {
       symbol: symbol.optional(),
@@ -207,59 +226,80 @@ export const tools: Tool[] = [
     run: async (exchange, args) => withUtc(await exchange.fetchIncomeHistory(args), { timestamp: 'ms' }),
   }),
   tool({
-    name: 'get_option_expiries',
-    description: 'Expiries of the tradable options on one underlying, oldest first.',
-    method: 'fetchOptionExpiries',
+    name: 'get_option_chains',
+    description:
+      'The option chains on this venue: each chain with its underlying, the index it settles against, its premium and settlement assets, and its expiries oldest first. One underlying can have more than one chain.',
+    method: 'fetchOptionChains',
     requiresOptions: true,
-    input: { underlying: z.string().describe('Underlying asset, such as BTC') },
-    run: async (exchange, { underlying }) =>
-      (await exchange.fetchOptionExpiries(underlying)).map((expiry) => ({ expiry, date: isoDate(expiry) })),
+    input: {},
+    run: async (exchange) =>
+      (await exchange.fetchOptionChains()).map((chain) => ({
+        ...chain,
+        expiries: chain.expiries.map((expiry) => ({ expiry, date: isoDate(expiry) })),
+      })),
   }),
   tool({
     name: 'get_option_chain',
     description:
-      'Option chain for one underlying: prices, implied volatilities as fractions, and greeks where the venue publishes them. units says how the greeks are scaled. Filter by expiry or a strike range: one underlying can have hundreds of options.',
+      'Option chain for one underlying: prices, implied volatilities as fractions, and greeks where the venue publishes them. In the IV, size, price-band, underlying, forward and greek fields, null means the venue did not publish a value; it is never zero. A bid or ask of 0 is no quote and reads null; mark is the ordinary ticker mark, which a venue may report as 0 when it publishes none. convention and units say how the greeks are scaled: bsQuote is Black-Scholes in the quote currency, paPremium is price-adjusted in the premium coin, unmeasured is unknown. Never add greeks of different conventions. Filter by expiry or a strike range: one underlying can have hundreds of options.',
     method: 'fetchOptionChain',
     requiresOptions: true,
     input: {
       underlying: z.string().describe('Underlying asset, such as BTC'),
-      expiry: z.number().int().optional().describe('Exact expiry in ms, as get_option_expiries returns it'),
+      chain: z
+        .string()
+        .optional()
+        .describe('Chain, as get_option_chains returns it. Required when the underlying has more than one chain'),
+      expiry: z.number().int().optional().describe('Exact expiry in ms, as get_option_chains returns it'),
       right: optionRight.optional(),
       strikeMin: z.number().optional(),
       strikeMax: z.number().optional(),
     },
     run: async (exchange, query) => {
       const rows = await exchange.fetchOptionChain(query);
+      const conventions = new Set(rows.map((r) => r.ticker.option?.greeks?.convention).filter(Boolean));
+      const units = new Set(rows.map((r) => r.ticker.option?.greeks?.units).filter(Boolean));
       return {
-        units: rows.find((r) => r.quote.greeks)?.quote.greeks?.units,
-        rows: rows.map(({ market, quote }) => ({
-          symbol: market.symbol,
-          strike: market.option!.strike,
-          right: market.option!.right,
-          expiry: market.option!.expiry,
-          date: isoDate(market.option!.expiry),
-          bid: quote.bid,
-          ask: quote.ask,
-          mark: quote.mark,
-          markIv: quote.markIv,
-          bidIv: quote.bidIv,
-          askIv: quote.askIv,
-          underlyingPrice: quote.underlyingPrice,
-          ...(quote.greeks
-            ? {
-                delta: quote.greeks.delta,
-                gamma: quote.greeks.gamma,
-                vega: quote.greeks.vega,
-                theta: quote.greeks.theta,
-              }
-            : {}),
-        })),
+        // Stated once only when every row with greeks shares it; each row always names its own.
+        units: units.size === 1 ? [...units][0] : undefined,
+        convention: conventions.size === 1 ? [...conventions][0] : undefined,
+        rows: rows.map(({ market, ticker }) => {
+          const option = ticker.option;
+          return {
+            symbol: market.symbol,
+            chain: market.option!.chain,
+            strike: market.option!.strike,
+            right: market.option!.right,
+            expiry: market.option!.expiry,
+            date: isoDate(market.option!.expiry),
+            // On an option a bid or ask of 0 is no quote.
+            bid: ticker.bid || null,
+            ask: ticker.ask || null,
+            mark: ticker.mark,
+            markIv: option?.markIv ?? null,
+            bidIv: option?.bidIv ?? null,
+            askIv: option?.askIv ?? null,
+            bidSize: option?.bidSize ?? null,
+            askSize: option?.askSize ?? null,
+            underlyingPrice: option?.underlyingPrice ?? null,
+            forwardPrice: option?.forwardPrice ?? null,
+            minPrice: option?.minPrice ?? null,
+            maxPrice: option?.maxPrice ?? null,
+            delta: option?.greeks?.delta ?? null,
+            gamma: option?.greeks?.gamma ?? null,
+            vega: option?.greeks?.vega ?? null,
+            theta: option?.greeks?.theta ?? null,
+            rho: option?.greeks?.rho ?? null,
+            convention: option?.greeks?.convention ?? null,
+          };
+        }),
       };
     },
   }),
   tool({
     name: 'get_account_greeks',
-    description: 'Option greeks summed across the account, per underlying. units says how they are scaled.',
+    description:
+      'Option greeks summed across the account, per underlying. null means the venue did not publish a value. convention and units say how they are scaled; unmeasured means the scale is unknown.',
     method: 'fetchAccountGreeks',
     requiresOptions: true,
     input: {},
@@ -268,7 +308,7 @@ export const tools: Tool[] = [
   tool({
     name: 'place_order',
     description:
-      "Place an order. Returns the new order ids. Size is in the units of the market's limits.amount from get_markets: on a market with isInverse, a count of USD contracts.",
+      "Place an order. Returns the new order ids, and a notice when your resting close orders reduced its size. Size is in the units of the market's limits.amount from get_markets: on a market with isInverse, a count of USD contracts.",
     method: 'placeOrder',
     input: {
       symbol,
@@ -280,7 +320,13 @@ export const tools: Tool[] = [
         .positive()
         .optional()
         .describe('Limit price; required for limit orders unless an option order gives impliedVolatility'),
-      triggerPrice: z.number().positive().optional().describe('Trigger price for conditional and stop orders'),
+      triggerPrice: z
+        .number()
+        .positive()
+        .optional()
+        .describe(
+          'Trigger price for conditional and stop orders. A limit or market order with one waits for it, or is refused where the exchange cannot',
+        ),
       triggerType: z.enum(OrderStopTriggerType).optional(),
       stopLoss: z.number().positive().optional(),
       takeProfit: z.number().positive().optional(),
@@ -293,7 +339,14 @@ export const tools: Tool[] = [
         .optional()
         .describe('Option orders only: price by implied volatility as a fraction, 0.5 for 50%. price is not sent then'),
     },
-    run: async (exchange, args) => exchange.placeOrder(await prepare(exchange, args)),
+    run: async (exchange, args) => {
+      let cut: string | undefined;
+      const order = await prepare(exchange, args, (text) => {
+        cut = text;
+      });
+      const orderIds = await exchange.placeOrder(order);
+      return cut === undefined ? orderIds : { orderIds, notice: cut };
+    },
   }),
   tool({
     name: 'close_position',
@@ -309,7 +362,7 @@ export const tools: Tool[] = [
     },
     run: async (exchange, args) => {
       const positions = await exchange.fetchPositions();
-      const store = { ...exchange.store, markets: exchange.store.markets, positions };
+      const store = { ...exchange.store.data, positions };
       const account = 'mcp';
       const adapter = createCoreAdapter({
         getExchange: () => exchange,
@@ -337,7 +390,7 @@ export const tools: Tool[] = [
       const [order] = await openOrders(exchange, [orderId]);
       const update =
         price !== undefined
-          ? { price: prepareCliAmendPrice(exchange as unknown as ExchangeLike, order.symbol, price) }
+          ? { price: prepareCliAmendPrice(exchange, order.symbol, price) }
           : { amount: prepareAmendAmount(exchange, order, amount!) };
       return exchange.updateOrder({ order, update });
     },
@@ -354,14 +407,22 @@ export const tools: Tool[] = [
   }),
   tool({
     name: 'cancel_all_orders',
-    description: 'Cancel every open order, or every open order on one market.',
+    description:
+      'Cancel every open order, or every open order on one market. `unconfirmed` in the result lists the coins with an earlier order that is still being confirmed and may be open, [] when there is none: check the open orders again. "account" means there is one on an unknown coin. "cannotTell" means it is not known whether there is one.',
     method: 'cancelOrders',
     input: { symbol: symbol.optional() },
     run: async (exchange, { symbol: market }) => {
       const wanted = market ? [market] : undefined;
       const orders = inMarkets(await exchange.fetchOrders(wanted?.length ? wanted : undefined), wanted);
       if (orders.length) await exchange.cancelOrders(orders);
-      return { cancelled: orders.map((o) => o.id) };
+      // Asked after the cancel, never instead of it: an order without an answer is in no list.
+      const answer = readUnconfirmedOrders(await exchange.fetchUnconfirmedOrders?.());
+      const scope = { symbols: wanted };
+      return {
+        cancelled: orders.map((o) => o.id),
+        unconfirmed: answer.kind === 'coins' ? unconfirmedCoinsIn(answer.coins, scope) : answer.kind,
+        ...(mayHoldUnconfirmedOrder(answer, scope) ? { warning: UNCONFIRMED_AFTER_CANCEL_ALL } : {}),
+      };
     },
   }),
   tool({
@@ -400,12 +461,15 @@ const capabilityOf = new Map<string, keyof ExchangeCapabilities>(
   Object.entries(CAPABILITY_METHODS).map(([capability, method]) => [method, capability as keyof ExchangeCapabilities]),
 );
 
-export const supportedTools = (exchange: Exchange, { options = false }: { options?: boolean } = {}): Tool[] => {
+export const supportedTools = (
+  exchange: Exchange & { fetchBalance?: unknown },
+  { options = false }: { options?: boolean } = {},
+): Tool[] => {
   const { capabilities } = exchange;
   return tools.filter((t) => {
     if (t.requiresOptions && !options) return false;
     if (t.requiredCapabilities?.some((capability) => !capabilities[capability])) return false;
-    if (typeof (exchange as unknown as Record<string, unknown>)[t.method] !== 'function') return false;
+    if (typeof exchange[t.method] !== 'function') return false;
     const capability = capabilityOf.get(t.method);
     return capability === undefined || capabilities[capability];
   });

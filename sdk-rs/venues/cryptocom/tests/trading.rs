@@ -1,9 +1,11 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 mod support;
 use safe_cex_engine::model::{BybitBbo, OrderSide, OrderType, PlaceOrderOpts, StopTriggerType};
 use safe_cex_engine::{Action, Command, Event, Notice};
 use support::*;
 
-const ENGINE_UNKNOWN_TEXT: &str = "The outcome is unknown. Check Open Orders";
+const ENGINE_UNKNOWN_TEXT: &str =
+    "We couldn’t confirm this change. Check your open orders before trying again.";
 fn assert_unknown(h: &Harness, command: u32, placed: &[&str]) {
     let errors: Vec<_> = h
         .actions
@@ -233,7 +235,7 @@ fn caller_receipt_precedes_write_and_missing_id_stays_missing() {
     }
 }
 #[test]
-fn caller_id_and_precision_are_sent_verbatim() {
+fn caller_id_is_sent_verbatim_and_the_size_on_the_step() {
     let mut h = Harness::new();
     h.load();
     command(
@@ -246,7 +248,7 @@ fn caller_id_and_precision_are_sent_verbatim() {
     let r = h.http("private/create-order");
     let body = r.body.as_deref().unwrap();
     assert!(body.contains(r#""client_oid":"caller-123""#));
-    assert!(body.contains(r#""quantity":"0.0021""#));
+    assert!(body.contains(r#""quantity":"0.002""#));
     assert!(body.contains(r#""price":"90.04""#));
     h.respond(&r, r#"{"code":0,"result":{"order_id":9007199254740993}}"#);
     pace(&mut h);
@@ -329,6 +331,7 @@ fn reduce_only_market_sell_uses_quantity_and_advanced_stop_uses_reference_price(
     let mut opts = order();
     opts.client_order_id = None;
     opts.kind = OrderType::StopLoss;
+    opts.price = Some(80.0);
     opts.trigger_price = Some(80.0);
     opts.sl_trigger_type = Some(StopTriggerType::IndexPrice);
     command(
@@ -389,10 +392,25 @@ fn native_amend_backfills_quantity_and_never_rewrites_client_id() {
         },
     );
     let r = h.http("private/amend-order");
-    let body = r.body.unwrap();
+    let body = r.body.clone().unwrap();
     assert!(body.contains(r#""new_quantity":"1""#));
     assert!(body.contains(r#""new_price":"95""#));
     assert!(!body.contains("client_oid"));
+    h.respond(
+        &r,
+        r#"{"code":0,"result":{"client_oid":"caller","order_id":"9007199254740993"}}"#,
+    );
+    pace(&mut h);
+    // TEAL-215: a DELEGATED receipt settles applied only on the amended order's id.
+    let results: Vec<_> = h
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::CommandDone { command: 1, result }) => Some(result.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [r#"["9007199254740993"]"#], "{:?}", h.actions);
 }
 #[test]
 fn leverage_uses_account_identity_and_global_numeric_leverage() {
@@ -568,7 +586,7 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             actions.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.legacy_text().contains("456") && error.legacy_text().contains("not found")
+                    if error.legacy_text().contains("456") && error.legacy_text().contains("isn’t among your open orders")
             )),
             "missing cancellation error: {actions:?}"
         );
@@ -681,7 +699,7 @@ fn write_failures_are_classified_without_changing_their_text() {
 #[test]
 // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: cryptocom | serial-placement-batch
 // TS packages/safe-cex/src/__tests__/reference/cryptocom/cryptocom.exchange.ts:501-511,630-636.
-fn parity_batch_sends_off_step_below_minimum_tail_verbatim() {
+fn a_tail_of_which_nothing_is_left_refuses_the_batch_unsent() {
     let mut h = Harness::new();
     h.load();
     let mut first = order();
@@ -697,22 +715,12 @@ fn parity_batch_sends_off_step_below_minimum_tail_verbatim() {
             orders: vec![first, tail],
         },
     );
-    for (qty, price, id) in [("0.002", "90", "1"), ("0.0001", "90.04", "2")] {
-        let write = h.http("private/create-order");
-        let body: serde_json::Value = serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
-        assert_eq!(body["params"]["quantity"], qty);
-        assert_eq!(body["params"]["price"], price);
-        h.respond(
-            &write,
-            &format!(r#"{{"code":0,"result":{{"order_id":"{id}"}}}}"#),
-        );
-        pace(&mut h);
-    }
-    assert!(
-        h.actions
-            .iter()
-            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 1104, .. })))
-    );
+    assert!(h.actions.iter().any(|a| matches!(
+        a,
+        Action::Notice(Notice::CommandFailed { command: 1104, error })
+            if error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+    )));
+    assert!(!h.actions.iter().any(|a| matches!(a, Action::Http(_))));
 }
 
 #[test]

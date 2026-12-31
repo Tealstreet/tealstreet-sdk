@@ -84,6 +84,8 @@ export interface OemsOrderAddress {
  * different positions.
  */
 export interface OemsPositionAddress {
+  /** Exact venue position identity when the producer supplies it. */
+  readonly id?: string;
   readonly account: string;
   readonly symbol: string;
   readonly side: OemsPositionSide;
@@ -126,6 +128,14 @@ export interface OemsPositionRef extends OemsPositionAddress {
    * mode naming the wrong side would flip the position rather than reduce it.
    */
   readonly positionMode: OemsPositionMode;
+  /**
+   * True only on an option market (a call or a put). Optional so producers
+   * that predate options stay valid; absent reads as not an option. The
+   * resolver refuses every option order and leaves option positions out of
+   * bulk requests (TEAL-426) until the confirm card can show premium,
+   * maximum loss and breakeven.
+   */
+  readonly isOption?: boolean;
 }
 
 export interface OemsOrderRef extends OemsOrderAddress {
@@ -141,6 +151,20 @@ export interface OemsOrderRef extends OemsOrderAddress {
   readonly nativeRemaining: number | null;
   readonly price: number;
   readonly reduceOnly: boolean;
+  /**
+   * True only on a stop that can only close though its row does not say reduce-only: one on the whole
+   * position, or the leg attached to a resting entry. Absent means a stop that is not reduce-only opens a
+   * position, so raising its size is held to the fat-finger limit (TEAL-1167).
+   */
+  readonly closesPosition?: boolean;
+  /**
+   * True only on an option market (a call or a put). Optional so producers
+   * that predate options stay valid; absent reads as not an option. The
+   * resolver refuses every option order and leaves option positions out of
+   * bulk requests (TEAL-426) until the confirm card can show premium,
+   * maximum loss and breakeven.
+   */
+  readonly isOption?: boolean;
 }
 
 export interface OemsBalanceRef {
@@ -154,6 +178,22 @@ export interface OemsBalanceRef {
   readonly upnl: number;
 }
 
+/** A read of the shared risk core, never a second risk calculation. */
+export interface OemsRiskSideBudget {
+  /** Conservative opening size in native units at `marketPrice`; null means unknown. */
+  readonly availableSize: number | null;
+  readonly maxLoss: number;
+  readonly overRisked: boolean;
+  readonly stopState: 'none' | 'planned' | 'fully' | 'sizedLadder' | 'partially';
+}
+
+/** Present only when enforced risk governs this market/account. Null sides are unreadable. */
+export interface OemsEnforcedRiskBudget {
+  readonly marketPrice: number | null;
+  readonly long: OemsRiskSideBudget | null;
+  readonly short: OemsRiskSideBudget | null;
+}
+
 /**
  * A market's tradeable bounds, for the symbols the context actually mentions.
  *
@@ -163,6 +203,8 @@ export interface OemsBalanceRef {
  * `positions`, `orders` and `activeSymbol`, and nothing else.
  */
 export interface OemsMarketRef {
+  /** Optional for older producers and accounts whose enforced-risk mode is off. */
+  readonly enforcedRisk?: OemsEnforcedRiskBudget;
   readonly symbol: string;
   readonly account: string;
   /** Last traded price. Present for symbols with no position, where there is
@@ -193,6 +235,14 @@ export interface OemsMarketRef {
   /** No leverage, no reduce-only, no short. `setLeverage` on a spot market is
    *  not a small error — it is a call the venue has no concept of. */
   readonly isSpot: boolean;
+  /**
+   * True only on an option market (a call or a put). Optional so producers
+   * that predate options stay valid; absent reads as not an option. The
+   * resolver refuses every option order and leaves option positions out of
+   * bulk requests (TEAL-426) until the confirm card can show premium,
+   * maximum loss and breakeven.
+   */
+  readonly isOption?: boolean;
 }
 
 /**

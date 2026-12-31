@@ -1,7 +1,10 @@
 //! Store-backed CLI waits; scheduling and disposal belong to the account scope.
 use crate::placement::{n, number};
-use crate::{Evaluation, failed, rows};
+use crate::{Evaluation, failed, priced, rows};
 use serde_json::{Value, json};
+
+/// A price that could not be read is not asked for again sooner.
+const READ_RETRY_MS: f64 = 1000.;
 
 pub(crate) fn duration(text: &str) -> Result<f64, String> {
     let lower = text.trim().to_ascii_lowercase();
@@ -215,10 +218,25 @@ impl Condition {
             _ => Err("Invalid condition".into()),
         }
     }
-    pub(crate) fn check(&self, store: &Value, focused: &str) -> bool {
+    /// The symbols whose ticker decides this condition.
+    fn priced_symbols(&self, focused: &str, out: &mut Vec<String>) {
         match self {
-            Self::Either(sub) => sub.iter().any(|s| s.check(store, focused)),
-            Self::Both(sub) => sub.iter().all(|s| s.check(store, focused)),
+            Self::Either(sub) | Self::Both(sub) => {
+                for condition in sub {
+                    condition.priced_symbols(focused, out);
+                }
+            }
+            Self::Compare { kind, symbol, .. } if kind != "pnl" => {
+                out.push(symbol.as_deref().unwrap_or(focused).to_owned());
+            }
+            _ => {}
+        }
+    }
+    /// `unread` is what a comparison counts as while its price is still to be read.
+    pub(crate) fn check(&self, store: &Value, focused: &str, unread: bool) -> bool {
+        match self {
+            Self::Either(sub) => sub.iter().any(|s| s.check(store, focused, unread)),
+            Self::Both(sub) => sub.iter().all(|s| s.check(store, focused, unread)),
             Self::Position { symbol, side, any } => rows(store, "positions").iter().any(|p| {
                 n(p, "contracts") != 0.
                     && (*any || p["symbol"] == symbol.as_deref().unwrap_or(focused))
@@ -276,12 +294,10 @@ impl Condition {
                     }
                     Some(positions.iter().map(|p| n(p, "unrealizedPnl")).sum())
                 } else {
-                    let Some(t) = rows(store, "tickers")
-                        .iter()
-                        .find(|t| t["symbol"] == symbol)
-                    else {
-                        return false;
-                    };
+                    let t = priced(store, symbol);
+                    if t.is_null() {
+                        return unread;
+                    }
                     match kind.as_str() {
                         "price" => {
                             let side = match op.as_str() {
@@ -335,13 +351,58 @@ pub(crate) async fn run(
             describe,
             timeout,
             sustain,
-            symbol,
+            symbol: focused,
         } => {
             let start = safe_cex_algos::executor::Instant::now();
             let mut held = None;
+            let mut priced = Vec::new();
+            if crate::READS {
+                condition.priced_symbols(&focused, &mut priced);
+            }
+            let elapsed_ms = || start.elapsed().as_secs_f64() * 1000.;
+            let mut read_at = f64::NEG_INFINITY;
+            let mut expired = false;
+            // A condition false whatever the unread prices are was not held.
+            let check = |held: &mut Option<f64>| {
+                let now = snapshot();
+                let met = condition.check(&now, &focused, false);
+                if crate::READS && !met && !condition.check(&now, &focused, true) {
+                    *held = None;
+                }
+                met
+            };
             loop {
-                let elapsed = start.elapsed().as_secs_f64() * 1000.;
-                if condition.check(&snapshot(), &symbol) {
+                // Checked before any read: a branch that needs no price is met without one.
+                let mut met = !expired && check(&mut held);
+                let unread = crate::READS && !met && !expired;
+                if unread && elapsed_ms() - read_at >= READ_RETRY_MS {
+                    // Read together, so one stalled read holds up no other branch.
+                    let mut reads: Vec<_> = priced
+                        .iter()
+                        .filter(|symbol| cx.port.store().is_stale(symbol))
+                        .map(|symbol| Box::pin(cx.fresh_price(symbol)))
+                        .collect();
+                    while !(reads.is_empty() || met || expired) {
+                        let left = (timeout - elapsed_ms()).clamp(0., 100.).ceil() as u64;
+                        let asked = reads.len();
+                        let answered = std::future::poll_fn(|task| {
+                            reads.retain_mut(|read| read.as_mut().poll(task).is_pending());
+                            if reads.len() < asked {
+                                std::task::Poll::Ready(())
+                            } else {
+                                std::task::Poll::Pending
+                            }
+                        });
+                        let _ = safe_cex_algos::executor::timeout(left, answered).await;
+                        read_at = elapsed_ms();
+                        expired = read_at >= timeout;
+                        // Unread, a price never meets the condition; another branch still can.
+                        met = !expired && check(&mut held);
+                    }
+                }
+                let elapsed = elapsed_ms();
+                // A late wake or a late price never meets a wait that has run out.
+                if met {
                     let since = *held.get_or_insert(elapsed);
                     if elapsed - since >= sustain {
                         break;
@@ -355,6 +416,7 @@ pub(crate) async fn run(
                     );
                 }
                 cx.sleep_ms(100).await;
+                expired = elapsed_ms() >= timeout;
             }
         }
     }
@@ -385,7 +447,9 @@ mod tests {
         json!({"markets":[{"symbol":"BTCUSDT"}],"tickers":[{"symbol":"BTCUSDT","last":100.,"bid":99.,"ask":101.,"mark":102.,"index":98.,"fundingRate":0.001}],"positions":[{"symbol":"BTCUSDT","side":"long","contracts":1,"unrealizedPnl":5},{"symbol":"BTCUSDT","side":"short","contracts":2,"unrealizedPnl":-1}],"orders":[{"id":"order-abc","symbol":"BTCUSDT","status":"open"},{"id":"order-def","symbol":"ETHUSDT","status":"partial"}]})
     }
     fn check(text: &str, store: &Value) -> bool {
-        Condition::parse(text, 0).unwrap().check(store, "BTCUSDT")
+        Condition::parse(text, 0)
+            .unwrap()
+            .check(store, "BTCUSDT", false)
     }
     #[test]
     fn store_conditions_cover_side_specific_prices_hedges_funding_and_premium() {

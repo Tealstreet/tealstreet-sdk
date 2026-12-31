@@ -1,13 +1,15 @@
+import type { StoreData } from '../../../generated/StoreData';
 import type { BitrueExchange } from './bitrue.exchange';
 
 import dayjs from 'dayjs';
 import { nanoid } from 'nanoid';
 
 import { jsonParse } from '@tealstreet/json-parse/src/jsonParse';
+import { BaseWebSocket } from '../../../exchanges/base.ws';
 import { Candle, OHLCVOptions, OrderBook, Ticker, Timeframe } from '../../../types';
 import { calcOrderBookTotal } from '../../../utils/orderbook';
 import { readBlob } from '../../../utils/readBlob';
-import { BaseWebSocket } from '../../../exchanges/base.ws';
+import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { BASE_WS_URL, INTERVAL, ORDER_BOOK_WS_UPDATE, TICKER_WS_UPDATE } from './bitrue.types';
 
 type Data = Record<string, any>;
@@ -23,8 +25,6 @@ export class BitruePublicWebsocket extends BaseWebSocket<BitrueExchange> {
   topics: SubscribedTopics = {};
   messageHandlers: MessageHandlers = {};
   private tickerSymbols = new Set<string>();
-
-  resolveRequests: Record<string, ((data: any) => void)[]> = {};
 
   private resolveMarketSymbol = (symbol: string) => {
     if (this.parent.store.marketsBySymbol[symbol]) {
@@ -127,7 +127,9 @@ export class BitruePublicWebsocket extends BaseWebSocket<BitrueExchange> {
   };
 
   mapKline = (json: Data, symbol?: string) => {
-    const multiplier = symbol ? Number(this.parent.store.marketsBySymbol[this.resolveMarketSymbol(symbol)]?.info?.multiplier || 1) : 1;
+    const multiplier = symbol
+      ? Number(this.parent.store.marketsBySymbol[this.resolveMarketSymbol(symbol)]?.info?.multiplier || 1)
+      : 1;
     const rawCandles: {
       amount: number;
       close: number;
@@ -205,14 +207,8 @@ export class BitruePublicWebsocket extends BaseWebSocket<BitrueExchange> {
         }
         return;
       }
-      // {"event_rep":"rep","channel":"market_e_wifusdt_kline_30min","data":[{"amount":10423.6281,"close":2.8494,"ds":"2024-06-08
       if (json.ping !== undefined || json.event === 'ping') {
         this.handlePingEvent(json);
-      } else if (json.event_rep === 'rep') {
-        if (this.resolveRequests[json.channel]) {
-          this.resolveRequests[json.channel].forEach((resolve) => resolve(json));
-          this.resolveRequests[json.channel] = [];
-        }
       } else {
         // console.log(json);
         const handlers = this.messageHandlers[json.channel];
@@ -240,25 +236,15 @@ export class BitruePublicWebsocket extends BaseWebSocket<BitrueExchange> {
       quoteVolume: +json.amount * multiplier,
       info: json,
     };
-    this.parent.store.updateTicker({ id: resolvedSymbol }, ticker);
-  };
-
-  makeRequest = (topic: string): any => {
-    return new Promise((resolve, reject) => {
-      const rejectTimeout = setTimeout(() => {
-        this.resolveRequests[topic] = [];
-        reject(new Error('Request timeout'));
-      }, 5000);
-      const resolveHandler = (data: any) => {
-        clearTimeout(rejectTimeout);
-        resolve(data.data);
-      };
-      if (!this.resolveRequests[topic]) {
-        this.resolveRequests[topic] = [];
-      }
-      this.resolveRequests[topic].push(resolveHandler);
-      this.send(JSON.stringify({ event: 'req', params: { channel: topic, cb_id: nanoid() } }));
-    });
+    (() => {
+      const target = { id: resolvedSymbol };
+      const changes: Partial<StoreData['tickers'][number]> = ticker;
+      return applyReferenceFixture(
+        this.parent.store,
+        { tickers: this.parent.store.tickers.map((row) => (row.id === target.id ? { ...row, ...changes } : row)) },
+        this.parent.store.markets.map((row) => row.symbol),
+      );
+    })();
   };
 
   listenOrderBook = (symbol: string, callback: (orderBook: OrderBook) => void) => {
@@ -278,16 +264,15 @@ export class BitruePublicWebsocket extends BaseWebSocket<BitrueExchange> {
       const data = _data as ORDER_BOOK_WS_UPDATE;
       const buys = (data.buys || (data as any).bids || []) as Array<[number, number]>;
       const asks = (data.asks || []) as Array<[number, number]>;
-      const multiplier = Number(this.parent.store.marketsBySymbol[resolvedSymbol]?.info?.multiplier || 1);
       orderBook.bids = buys.map(([price, amount]) => ({
         price: price,
-        amount: amount * multiplier,
+        amount,
         total: 0,
       }));
 
       orderBook.asks = asks.map(([price, amount]) => ({
         price: price,
-        amount: amount * multiplier,
+        amount,
         total: 0,
       }));
 
@@ -296,7 +281,15 @@ export class BitruePublicWebsocket extends BaseWebSocket<BitrueExchange> {
         bid: orderBook.bids[0]?.price,
         ask: orderBook.asks[0]?.price,
       };
-      this.parent.store.updateTicker({ id: resolvedSymbol }, tickerUpdate);
+      (() => {
+        const target = { id: resolvedSymbol };
+        const changes: Partial<StoreData['tickers'][number]> = tickerUpdate;
+        return applyReferenceFixture(
+          this.parent.store,
+          { tickers: this.parent.store.tickers.map((row) => (row.id === target.id ? { ...row, ...changes } : row)) },
+          this.parent.store.markets.map((row) => row.symbol),
+        );
+      })();
 
       callback(orderBook);
     };
@@ -324,7 +317,17 @@ export class BitruePublicWebsocket extends BaseWebSocket<BitrueExchange> {
           bid: 0,
           ask: 0,
         };
-        this.parent.store.updateTicker({ id: resolvedSymbol }, tickerUpdate);
+        (() => {
+          const target = { id: resolvedSymbol };
+          const changes: Partial<StoreData['tickers'][number]> = tickerUpdate;
+          return applyReferenceFixture(
+            this.parent.store,
+            {
+              tickers: this.parent.store.tickers.map((row) => (row.id === target.id ? { ...row, ...changes } : row)),
+            },
+            this.parent.store.markets.map((row) => row.symbol),
+          );
+        })();
       } else {
         timeoutId = setTimeout(() => waitForConnectedAndSubscribe(), 100);
       }

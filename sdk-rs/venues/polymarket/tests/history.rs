@@ -77,6 +77,12 @@ fn fixed_one_way_one_x_settings_are_read_only_and_client_lookup_is_not_definitiv
     assert!(
         matches!(e.drain_actions().next(),Some(Action::Notice(Notice::CommandDone{result,..})) if result==r#"{"buyLeverage":1,"sellLeverage":1}"#)
     );
+    let rails = e
+        .store()
+        .setting("x")
+        .expect("native fixed rails are cached");
+    assert_eq!(rails.buy_leverage, Some(1.0));
+    assert_eq!(rails.sell_leverage, Some(1.0));
     e.handle(
         0.0,
         Event::Command(Command::Query {
@@ -170,6 +176,8 @@ fn engine_with_market() -> Engine<Polymarket> {
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }]);

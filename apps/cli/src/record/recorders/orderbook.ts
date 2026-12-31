@@ -13,8 +13,9 @@ import { isStorageSessionCurrent, assertStorageSession } from '../../storage-con
  * Uses public WebSocket connection (no API credentials required).
  */
 import { createExchange } from '../../../../../packages/safe-cex/src/index';
-import type { BaseExchange } from '../../../../../packages/safe-cex/src/exchanges/base';
+import type { Exchange } from '../../../../../packages/safe-cex/src/exchanges/base';
 import type { ExchangeName, OrderBook } from '../../../../../packages/safe-cex/src/types';
+import { scriptBookUnit, toScriptBook } from '../../../../../packages/safe-cex/src/utils/scriptBook';
 import { BaseRecorder } from './base-recorder';
 import type { DataType, RecordingOptions } from '../types';
 import { insertOrderbookSnapshot, countOrderbookSnapshots } from '../database';
@@ -25,7 +26,7 @@ import { insertOrderbookSnapshot, countOrderbookSnapshots } from '../database';
 export class OrderbookRecorder extends BaseRecorder {
   readonly dataType: DataType = 'orderbook';
 
-  private exchange_instance: BaseExchange | null = null;
+  private exchange_instance: Exchange | null = null;
   private unsubscribe: (() => void) | null = null;
 
   constructor(options: RecordingOptions) {
@@ -54,6 +55,8 @@ export class OrderbookRecorder extends BaseRecorder {
         testnet: false,
       });
       this.ownerSession.assertCurrent();
+      // Only the book is read: unnamed, the engine would stream every ticker too.
+      this.exchange_instance.setTickerInterest?.([]);
 
       // Start the exchange (connects public WebSocket)
       await this.exchange_instance.start();
@@ -129,12 +132,13 @@ export class OrderbookRecorder extends BaseRecorder {
 
     try {
       // Trim orderbook to configured number of levels
-      const bids = this.trimLevels(orderbook.bids);
-      const asks = this.trimLevels(orderbook.asks);
+      const book = toScriptBook(this.exchange, orderbook);
+      const bids = this.trimLevels(book.bids);
+      const asks = this.trimLevels(book.asks);
 
       // Insert snapshot
       const timestamp = Date.now();
-      insertOrderbookSnapshot(this.exchange, this.symbol, timestamp, bids, asks);
+      insertOrderbookSnapshot(this.exchange, this.symbol, timestamp, bids, asks, scriptBookUnit(this.exchange));
 
       this.snapshotCount++;
 

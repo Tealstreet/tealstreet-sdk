@@ -42,7 +42,7 @@ computed size and step. A 100% close preserves the full native size. Unknown
 native size refuses; explicit amounts and amendments never use percentage
 rounding. The tool requires trading and position-read capabilities.
 
-With `EXCHANGE_OPTIONS=true`, or on `binanceoptions`: `get_option_expiries`, `get_option_chain` and `get_account_greeks`. `place_order` takes option symbols and an optional `impliedVolatility` where the venue prices by it (`bybit`; `binanceoptions` refuses it). `get_markets` leaves options out unless they are named, so on `binanceoptions` it lists nothing until you name symbols.
+With `EXCHANGE_OPTIONS=true`, or on `binanceoptions`: `get_option_chains`, `get_option_chain` and `get_account_greeks`. `get_option_chains` lists each chain with its expiries; `get_option_chain` needs `chain` when an underlying has more than one. `place_order` takes option symbols and an optional `impliedVolatility` where the venue prices by it (`bybit`; `binanceoptions` refuses it). `get_markets` leaves options out unless they are named, so on `binanceoptions` it lists nothing until you name symbols.
 
 With `EXCHANGE_INVERSE=true`: the inverse markets join every tool. They carry `isInverse`, and their order amounts are USD contracts.
 

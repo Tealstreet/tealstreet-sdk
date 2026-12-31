@@ -1,7 +1,6 @@
 import type { ExchangeName, ExchangeOptions } from '../../types';
 
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
-
 import { exchangeMetadata } from '../../exchangeMetadata';
 import { unsupportedVenueError } from '../../unsupportedVenue';
 import { deriveRemoteSigningPolicy } from './construction';
@@ -20,7 +19,10 @@ export const BETA_VENUES = Object.freeze([
   'bybitinverse',
   'bybitdemo',
   'hyrotrader',
+  'paper',
   'okx',
+  'okxspot',
+  'okxdemospot',
   'okxdemo',
   'okxeu',
   'okxeudemo',
@@ -41,6 +43,8 @@ export const BETA_VENUES = Object.freeze([
   'apexomni',
   'blofin',
   'cryptocom',
+  // Derive perps join the beta build (TEAL-229); production availability is its own gate.
+  'derive',
   'asterdex',
   'mexc',
   'woo',
@@ -87,9 +91,10 @@ export const assertBetaAccount = (name: ExchangeName, options: Partial<ExchangeO
   }
   if (delegated && disabled) {
     const prettyName = exchangeMetadata[name].prettyName;
-    const message = options.remoteSigner !== undefined
-      ? `${prettyName} isn't available on the Hosted Server yet; turn Hosted Server off to trade it with your API key in this browser`
-      : `${prettyName} delegated signing is unsupported in this build`;
+    const message =
+      options.remoteSigner !== undefined
+        ? `${prettyName} isn’t available for server trading yet. Use browser trading for this exchange.`
+        : `Server trading for ${prettyName} isn’t available in this version`;
     throw new ExchangeError(message, { message, kind: 'unsupported', outcome: 'notSent' });
   }
 };

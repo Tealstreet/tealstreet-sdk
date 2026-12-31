@@ -108,6 +108,16 @@ impl FreshPositions {
             if !waiter.legs.is_empty() {
                 return true;
             }
+            if !cx.store.positions_complete() && waiter.skipped.is_empty() {
+                let _ = cx.settle_caller_read_root(
+                    &waiter.root,
+                    Err(VenueError::new(
+                        "Positions are incomplete; the account may still have open positions",
+                    )
+                    .outcome(Outcome::NotSent)),
+                );
+                return false;
+            }
             let open = cx
                 .store
                 .positions()
@@ -133,6 +143,19 @@ impl FreshPositions {
 
     /// Read `generation` failed, or could not speak for every row.
     pub fn failed<P>(&mut self, cx: &mut Cx<'_, P>, key: u8, generation: u32, error: &VenueError) {
+        cx.store.invalidate_positions();
+        self.unmapped(cx, key, generation, error);
+    }
+
+    /// Read `generation` landed without every row, and its list already says which it misses
+    /// (`Store::reconcile_positions_except`): the command fails, what the list proves stays.
+    pub fn unmapped<P>(
+        &mut self,
+        cx: &mut Cx<'_, P>,
+        key: u8,
+        generation: u32,
+        error: &VenueError,
+    ) {
         self.waiters.retain(|waiter| {
             if !waiter
                 .legs

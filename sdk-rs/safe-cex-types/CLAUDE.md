@@ -1,5 +1,8 @@
 # Shared types
 
+Credential-bearing account/options records and import results have closed Debug
+forms. Their Serde contracts and live field values remain unchanged.
+
 The two gateway non-UTF-8 audit verdicts are in `per-row-rulings.md`. Production
 gateway ingress reads raw frames by channel; the stricter standalone
 GatewayMessage decoder must not become a precondition for that ingress.
@@ -69,9 +72,9 @@ Gates: `cargo test --locked -p safe-cex-types --tests`, which drives the Node
 oracles in `tests/`, plus strict clippy on the host.
 Rust CI runs these tests in the isolated candle-cache lane with locked root Yarn
 dependencies and `SAFE_CEX_TYPESCRIPT_PATH` pointing at `node_modules/typescript`.
-Keep this package out of workspace-wide feature unification: its serde_json
-number/map features belong to the restored candle-cache stack, not the engine.
-From `sdk-rs`, generate bindings with
+Native hosts must not depend on this restored port crate. Native UI frames use
+engine and algorithm models, with their encoder in `engine/src/store_frame_wire.rs`.
+Keep this source-parity/cache stack isolated from native host builds. From `sdk-rs`, generate bindings with
 `cargo run --locked -p safe-cex-types --example generate`, then
 `node safe-cex-types/generate.cjs`. `tests/generate.test.cjs` checks the generation
 rules; run it as well. The oracles are the reason a field rename here is cheap
@@ -83,7 +86,7 @@ Exchange metadata has a dedicated `Rust / native metadata` CI check: run
 Regenerate its snapshot and typed records with `corepack yarn rust:metadata`
 from the repo root (`rust:metadata:check` verifies; both need `rustfmt` on PATH); readonly arrays
 retain their element enums and nested property records stay typed objects.
-The explicit 48-name roster includes Binance Options and fixture-only BingX Spot,
+The explicit 52-name roster includes Binance Options, fixture-only BingX Spot and OKX Spot/Demo Spot,
 and excludes the retired SalsaDEX/Tealstreet DEX brokers and DXtrade venue. Roster
 changes must update this independent fixture and the strict native enum, not
 replace equality checks with floors.
@@ -369,3 +372,6 @@ reader rejects absent keys while allowing explicit null. Regenerate with the
 scoped `history` Cargo example and `history-generate.cjs`; run `history_fixtures`
 and `tests/history-contract.cjs`. Native projection has its own missing-value
 matrix and actual JSON fixture consumed through the SDK host and worker paths.
+
+Symbol conversion and resolution live in `../symbols` (`safe-cex-symbols`), below
+the engine. Tests here reach them as a dev-dependency only.

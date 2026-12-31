@@ -124,6 +124,30 @@ fn redis_persist_reopen_scan_clear_and_namespace_isolation() {
             .persist_chunks("keep".into(), chunks.clone(), options)
             .await
             .unwrap();
+        let mut admin = redis::Client::open(url.as_str())
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+        let chunk_key = format!("{namespace}::k::1");
+        let ttl = |admin: &mut redis::aio::MultiplexedConnection| {
+            let mut admin = admin.clone();
+            let chunk_key = chunk_key.clone();
+            async move {
+                redis::cmd("TTL")
+                    .arg(chunk_key)
+                    .query_async::<i64>(&mut admin)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!((2_591_990..=2_592_000).contains(&ttl(&mut admin).await));
+        redis::cmd("EXPIRE")
+            .arg(&chunk_key)
+            .arg(100)
+            .query_async::<()>(&mut admin)
+            .await
+            .unwrap();
         let fresh = RedisCandleCacheBackend::connect(&url, Some(namespace), local_runtime(), false)
             .await
             .unwrap();
@@ -143,6 +167,10 @@ fn redis_persist_reopen_scan_clear_and_namespace_isolation() {
                 .await
                 .unwrap(),
             chunks
+        );
+        assert!(
+            ttl(&mut admin).await > 100,
+            "GETEX read must refresh the expiry"
         );
         fresh.clear(Some("k".into())).unwrap().await.unwrap();
         assert!(

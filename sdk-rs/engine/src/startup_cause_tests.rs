@@ -200,67 +200,80 @@ fn fields(engine: &mut Engine<Probe>, now: f64) -> Vec<(&'static str, Value)> {
 
 #[test]
 fn native_failure_transport_timeout_retry_and_unrelated_read_keep_their_own_causes() {
-    let mut engine = crate::test_support::seeded_engine(Probe);
-    engine.set_account_startup(true);
-    engine.start(0.);
-    let requests = requests(&mut engine, 0.);
-    assert_eq!(requests.len(), 5);
-    engine.handle(
-        1.,
-        Event::HttpResponse {
-            request: requests[0].id,
-            response: Response {
-                status: 403,
-                headers: "",
-                body: "refused",
+    for account in [false, true] {
+        let mut engine = crate::test_support::seeded_engine(Probe);
+        engine.set_account_startup(account);
+        engine.start(0.);
+        let requests = requests(&mut engine, 0.);
+        assert_eq!(requests.len(), 5);
+        engine.handle(
+            1.,
+            Event::HttpResponse {
+                request: requests[0].id,
+                response: Response {
+                    status: 403,
+                    headers: "",
+                    body: "refused",
+                },
             },
-        },
-    );
-    let retry = super::startup_cause_tests::requests(&mut engine, 1.);
-    assert_eq!(retry.len(), 1);
-    engine.handle(
-        2.,
-        Event::HttpFailed {
-            request: requests[1].id,
-            error: "host disconnected",
-        },
-    );
-    engine.handle(
-        3.,
-        Event::HttpResponse {
-            request: requests[3].id,
-            response: Response {
-                status: 200,
-                headers: "",
-                body: "unrelated",
+        );
+        let retry = super::startup_cause_tests::requests(&mut engine, 1.);
+        assert_eq!(retry.len(), 1);
+        engine.handle(
+            2.,
+            Event::HttpFailed {
+                request: requests[1].id,
+                error: "host disconnected",
             },
-        },
-    );
-    let timer = engine
-        .io
-        .core
-        .managed_http
-        .get(&requests[4].id)
-        .unwrap()
-        .timer;
-    engine.handle(100., Event::TimerFired { timer });
-    let got = fields(&mut engine, STARTUP_WATCH_MS);
-    for pair in [
-        ("startupMarketsState", "refused".into()),
-        ("startupMarketsKind", "authPermission".into()),
-        ("startupMarketsVenueCode", "10006".into()),
-        ("startupMarketsHttpStatus", 403_u16.into()),
-        ("startupTickersState", "failed".into()),
-        ("startupTickersKind", "network".into()),
-        ("startupBalanceState", "started".into()),
-        ("startupOrdersState", "timedOut".into()),
-        ("startupOrdersKind", "timeout".into()),
-        ("startupPositionsState", "neverStarted".into()),
-    ] {
-        assert!(got.contains(&pair), "missing {pair:?} in {got:?}");
+        );
+        engine.handle(
+            3.,
+            Event::HttpResponse {
+                request: requests[3].id,
+                response: Response {
+                    status: 200,
+                    headers: "",
+                    body: "unrelated",
+                },
+            },
+        );
+        let timer = engine
+            .io
+            .core
+            .managed_http
+            .get(&requests[4].id)
+            .unwrap()
+            .timer;
+        engine.handle(100., Event::TimerFired { timer });
+        let got = fields(&mut engine, STARTUP_WATCH_MS);
+        for pair in [
+            ("startupMarketsState", "refused".into()),
+            ("startupMarketsKind", "authPermission".into()),
+            ("startupMarketsVenueCode", "10006".into()),
+            ("startupMarketsHttpStatus", 403_u16.into()),
+            ("startupTickersState", "failed".into()),
+            ("startupTickersKind", "network".into()),
+            ("startupBalanceState", "started".into()),
+            ("startupOrdersState", "timedOut".into()),
+            ("startupOrdersKind", "timeout".into()),
+            ("startupPositionsState", "neverStarted".into()),
+        ] {
+            let required = if pair.0.starts_with("startupTickers") {
+                !account
+            } else if pair.0.starts_with("startupMarkets") {
+                true
+            } else {
+                account
+            };
+            assert_eq!(
+                got.contains(&pair),
+                required,
+                "account={account}: {pair:?} in {got:?}"
+            );
+        }
+        assert!(!got.iter().any(|(_, v)| v == &Value::from("90000")));
+        assert!(!got.iter().any(|(_, v)| matches!(v, Value::Str(s) if s.contains("private message") || s.contains("startup.test"))));
     }
-    assert!(!got.iter().any(|(_, v)| v == &Value::from("90000")));
-    assert!(!got.iter().any(|(_, v)| matches!(v, Value::Str(s) if s.contains("private message") || s.contains("startup.test"))));
 }
 
 #[test]

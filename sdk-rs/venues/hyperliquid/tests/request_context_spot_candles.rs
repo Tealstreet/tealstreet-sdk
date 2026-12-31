@@ -1,4 +1,8 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Spot and merged-spot candle requests require original Read custody.
+#[path = "../../../engine/tests/support/request_stats_frame.rs"]
+mod request_stats_frame;
+use request_stats_frame::assert_request_stats_frame;
 use safe_cex_engine::Outcome;
 use safe_cex_engine::book::Book;
 use safe_cex_engine::model::Interval;
@@ -36,9 +40,6 @@ impl Venue for Probe {
     }
     fn guard_order_mutations(&self) -> bool {
         self.inner.guard_order_mutations()
-    }
-    fn fence_uncertain_cancel_all(&self) -> bool {
-        self.inner.fence_uncertain_cancel_all()
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
         self.inner.start(cx)
@@ -308,6 +309,7 @@ fn native_wire_rows_and_validation_precedence_on_all_four_deployments() {
     for testnet in [false, true] {
         for merged in [false, true] {
             let mut e = boot(testnet, merged);
+            let before_stats = e.snapshot_frame(NOW).to_vec();
             e.handle(
                 NOW,
                 Event::Command(command(OWNER, "UNKNOWN", Interval::S1, 60001., 60000.)),
@@ -351,7 +353,12 @@ fn native_wire_rows_and_validation_precedence_on_all_four_deployments() {
             };
             reply(&mut e, NOW + 1., &actual, 200, ROWS);
             result_rows(&e.drain_actions().collect::<Vec<_>>());
-            assert!(e.take_frame(NOW + 1.).is_none());
+            assert_request_stats_frame(
+                &before_stats,
+                e.take_frame(NOW + 1.),
+                NOW + 1.,
+                [1, 0, 0, 0, 0],
+            );
         }
     }
 }
@@ -482,7 +489,7 @@ fn invalid_clock_owns_local_refusal_instead_of_native_interval_error() {
             );
             error(
                 &e.drain_actions().collect::<Vec<_>>(),
-                "Invalid request context",
+                "This request couldn’t be prepared",
                 Some(ErrorKind::InvalidInput),
             );
         }
@@ -501,12 +508,12 @@ fn saturation_owns_native_local_and_remote_read_then_reuses_freed_capacity() {
         );
         error(
             &e.drain_actions().collect::<Vec<_>>(),
-            "Engine request capacity reached",
+            "The account’s request queue is full. Try again shortly.",
             Some(ErrorKind::Internal),
         );
         error(
             &ask(&mut e, NOW),
-            "Engine request capacity reached",
+            "The account’s request queue is full. Try again shortly.",
             Some(ErrorKind::Internal),
         );
         e.handle(

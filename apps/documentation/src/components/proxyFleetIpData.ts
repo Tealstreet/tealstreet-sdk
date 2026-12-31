@@ -68,7 +68,7 @@ const proxyFleetIpsVultrTokyo = [
   '108.61.247.61',
 ] as const;
 
-const bitunixPassthroughIps = ['72.46.86.143', '202.182.126.32'] as const;
+const bitunixPassthroughIps = ['202.182.126.32'] as const;
 
 export const docsWhitelistIpGroups = (exchange = ''): ProxyFleetIpGroups => ({
   fleet: proxyFleetIpsVultrTokyo,

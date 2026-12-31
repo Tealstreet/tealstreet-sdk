@@ -68,6 +68,9 @@ const batch = [order('2001', { client_id: 'caller-batch-btc' }), order('2002', {
 snapshot([initial, ...batch]); for (const row of batch) ws('orders.ALL', row);
 command({ op: 'cancelOrders', ids: ['2001', '2002'] });
 http('DELETE', '/orders/batch', { results: [{ id: '2002', status: 'ALREADY_CLOSED' }, { id: '2001', status: 'QUEUED_FOR_CANCELLATION' }] }, { order_ids: ['2001', '2002'] });
+// Rust asks how an already closed order ended before it calls it cancelled; TS never asks.
+http('GET', `/orders-history?status=CLOSED&page_size=100&market=${ETH}&client_id=caller-batch-eth`,
+  { results: [{ ...batch[1], status: 'CLOSED', cancel_reason: 'USER_CANCELED' }], next: '' }, undefined, commands, { impl: 'rust' });
 snapshot([initial]); for (const row of batch) ws('orders.ALL', { ...row, status: 'CLOSED', cancel_reason: 'USER_CANCELED' });
 command({ op: 'placeOrders', orders: [{ symbol: BTC, side: 'buy', type: 'market', amount: 0.005, clientOrderId: 'caller-market' }] });
 const marketPayload = payload({ type: 'MARKET', size: '0.005', client_id: 'caller-market' }); delete marketPayload.price;
@@ -80,7 +83,10 @@ command({ op: 'placeOrders', orders: [{ symbol: BTC, side: 'buy', type: 'conditi
 http('POST', '/orders', { id: '4001', client_id: '$client_id' }, payload({ type: 'STOP_LIMIT', price: '55010', trigger_price: '55000' }));
 snapshot([initial]);
 command({ op: 'cancelSymbolOrders', symbol: BTC });
-http('DELETE', `/orders?market=${BTC}`, {}); snapshot([]);
+http('DELETE', `/orders?market=${BTC}`, {});
+// That leaves out an untriggered stop, and no row has shown 4001: Rust cancels it by its ID, TS never does.
+http('DELETE', '/orders/4001', { id: '4001', status: 'QUEUED_FOR_CANCELLATION' }, undefined, undefined, { impl: 'rust' });
+snapshot([]);
 ws('orders.ALL', { ...initial, status: 'CLOSED', cancel_reason: 'USER_CANCELED' });
 command({ op: 'setLeverage', symbol: ETH, leverage: 20 });
 http('POST', `/account/margin/${ETH}`, {}, { leverage: 20, margin_type: 'CROSS' });

@@ -117,6 +117,14 @@ fn seed(e: &mut Engine<PhemexPerpetuals>, actions: &[Action]) {
         &envelope("USDC", 200., 19., ETH),
     );
 }
+fn listed<'a>(
+    e: &'a Engine<PhemexPerpetuals>,
+    currency: &str,
+) -> Option<&'a safe_cex_engine::model::Balance> {
+    let rows = e.store().currency_balances().unwrap_or_default();
+    let row = rows.iter().find(|row| row.currency == currency)?;
+    Some(&row.balance)
+}
 fn authenticate(e: &mut Engine<PhemexPerpetuals>, socket: SocketId) {
     e.handle(NOW, Event::WsOpened { socket });
     e.handle(
@@ -176,7 +184,7 @@ fn rest_and_ws_balance_conventions_match_across_currencies_and_pnl_signs() {
             &envelope("USDT", 1000., 69., &btc),
         );
         assert_eq!(
-            e.store().balance(),
+            listed(&e, "USDT").unwrap(),
             &Balance {
                 total: 1000. - btc_pnl,
                 free: 931.,
@@ -359,7 +367,8 @@ fn streamed_partial_success_never_publishes_before_valid_envelope() {
         200,
         &envelope("USDC", 200., 19., ETH),
     );
-    assert_eq!(e.store().balance().total, 100.);
+    assert_eq!(listed(&e, "USDC").unwrap().total, 100.);
+    assert_eq!(listed(&e, "USDT"), None);
     assert_eq!(e.store().positions()[0].symbol, "ETHUSDC");
 }
 #[test]
@@ -373,7 +382,7 @@ fn missing_positions_is_failure_but_a_bad_row_keeps_the_slice_balance() {
         r#"{"code":0,"data":{"account":{"currency":"USDT","accountBalanceRv":"1000","totalUsedBalanceRv":"0"}}}"#,
     );
     assert!(!e.store().loaded().positions);
-    assert_eq!(e.store().balance().total, 0.);
+    assert_eq!(e.store().currency_balances(), None);
     // A NaN row skips only that symbol; the USDC balance still updates.
     response(
         &mut e,
@@ -383,7 +392,7 @@ fn missing_positions_is_failure_but_a_bad_row_keeps_the_slice_balance() {
         &envelope("USDC", 200., 19., &ETH.replace("\"1\"", "\"NaN\"")),
     );
     assert!(e.store().position("ETHUSDC").is_none());
-    assert_eq!(e.store().balance().used, 19.);
+    assert_eq!(listed(&e, "USDC").unwrap().used, 19.);
 }
 #[test]
 fn bad_position_row_keeps_the_stored_position_and_still_refreshes_the_balance() {
@@ -532,7 +541,8 @@ fn deadline_revokes_late_generation_and_starts_fresh_reads() {
         200,
         &envelope("USDC", 999., 0., ETH),
     );
-    assert_eq!(e.store().balance().total, 990.);
+    assert_eq!(listed(&e, "USDT").unwrap().total, 990.);
+    assert_eq!(listed(&e, "USDC"), None);
     let a: Vec<_> = e.drain_actions().collect();
     e.handle(
         NOW + 22000.,
@@ -699,6 +709,35 @@ fn complete_fill_row_reconciles_order_and_keeps_future_amends_available() {
         requests(&amend(&mut e))
             .iter()
             .any(|r| r.method != safe_cex_engine::Method::Get)
+    );
+}
+// AGT-83: the native execID is the fill identity; the order id is kept for attribution.
+#[test]
+fn exec_id_is_the_fill_identity_and_equal_partials_stay_distinct() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    push_orders(&mut e, s, "snapshot", 1, &order("New", 1));
+    e.take_frame(NOW);
+    for (sequence, exec, cumulative, leaves) in
+        [(2, "exec-1", "0.1", "0.2"), (3, "exec-2", "0.2", "0.1")]
+    {
+        let row = order("PartiallyFilled", sequence)
+            .replace(
+                "\"cumQty\":\"0\"",
+                &format!(r#""cumQty":"{cumulative}","execID":"{exec}","execQty":"0.1","execPriceRp":"69000","tradeType":"Trade""#),
+            )
+            .replace("\"leavesQty\":\"0.3\"", &format!("\"leavesQty\":\"{leaves}\""));
+        push_orders(&mut e, s, "incremental", sequence, &row);
+    }
+    let identities: Vec<_> = safe_cex_engine::wire::fills(e.take_frame(NOW).unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|fill| (fill.id, fill.order_id, fill.amount))
+        .collect();
+    assert_eq!(
+        identities,
+        ["exec-1", "exec-2"].map(|id| (Some(id.to_owned()), "one".to_owned(), 0.1))
     );
 }
 #[test]
@@ -2032,6 +2071,42 @@ fn the_periodic_read_proves_nothing_from_a_possibly_cut_list() {
     assert!(e.store().order("one").is_some());
 }
 
+// Phemex sends `leavesQtyRq: 0` for a trigger order that has not fired (live, TEAL-1175).
+#[test]
+fn an_untriggered_stop_still_has_its_whole_size_to_go() {
+    for cumulative in [r#""cumQtyRq":"0","#, ""] {
+        let (mut e, a, s) = started();
+        seed(&mut e, &a);
+        authenticate(&mut e, s);
+        let row = format!(
+            r#"{{"orderID":"one","symbol":"BTCUSDT","side":"Sell","posSide":"Merged","orderType":"Stop","ordStatus":"Untriggered","orderQtyRq":"204",{cumulative}"leavesQtyRq":"0","stopPxRp":"68000","reduceOnly":true,"transactTimeNs":1700000000000000001}}"#
+        );
+        push_orders(&mut e, s, "snapshot", 1, &row);
+        let order = e.store().order("one").unwrap();
+        assert_eq!(
+            (order.amount, order.filled, order.remaining),
+            (204., 0., 204.)
+        );
+    }
+}
+
+// A whole-position stop has no size of its own: Auto SL knows its stop by that zero (`is_full_stop`).
+#[test]
+fn an_untriggered_whole_position_stop_keeps_no_size() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    let row = r#"{"orderID":"one","symbol":"BTCUSDT","side":"Sell","posSide":"Merged","orderType":"Stop","ordStatus":"Untriggered","orderQtyRq":"0","cumQtyRq":"0","leavesQtyRq":"0","stopPxRp":"58000","reduceOnly":true,"closeOnTrigger":true,"transactTimeNs":1700000000000000001}"#;
+    push_orders(&mut e, s, "snapshot", 1, row);
+    let order = e.store().order("one").unwrap();
+    assert_eq!(
+        (order.amount, order.filled, order.remaining, order.price),
+        (0., 0., 0., 58_000.)
+    );
+    assert_eq!(order.kind, safe_cex_engine::model::OrderType::StopLoss);
+    assert!(order.reduce_only);
+}
+
 #[test]
 fn the_periodic_read_never_touches_a_stop() {
     let stop = order("Untriggered", 1_700_000_000_000_000_001)
@@ -2124,6 +2199,41 @@ fn an_ip_mismatch_on_positions_ends_the_start() {
             failed[0].message.contains("IP mismatch"),
             "{}",
             failed[0].message
+        );
+    }
+}
+
+#[test]
+fn a_key_refusal_keeps_its_reason_in_one_clean_line() {
+    let said = "Access denied for https://example.test/accounts?[redacted]";
+    for (body, said) in [
+        (
+            "Access denied for https://example.test/accounts?made=up",
+            said,
+        ),
+        (
+            r#"{"code":401,"msg":"Access denied\nfor https://example.test/accounts?made=up"}"#,
+            said,
+        ),
+        (
+            "<html>\r\n<head><title>403 Forbidden</title></head>\r\n</html>",
+            "an HTML page",
+        ),
+    ] {
+        let (mut e, a, _) = started();
+        let read = request(&a, "currency=USDT");
+        response(&mut e, NOW, read.id, 403, body);
+        let error = e
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::Notice(Notice::StartupFailed { error, .. }) => Some(error),
+                _ => None,
+            })
+            .expect("the refusal ends the start");
+        assert_eq!(error.venue_message.as_deref(), Some(said));
+        assert_eq!(
+            error.message,
+            format!("Phemex refused the API key ({said})")
         );
     }
 }
@@ -2577,4 +2687,507 @@ fn subscription_receipt_observes_authenticated_aop_data_but_not_pongs() {
     );
     let rows = subscription_receipts(e.snapshot_frame(NOW + 201.));
     assert_eq!(receipt(&rows), (3, 101.));
+}
+
+#[test]
+fn review_b_a_lost_row_a_snapshot_reports_filled_is_not_cancelled() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    push_orders(&mut e, s, "snapshot", 1, &order("New", 1));
+    assert!(e.store().order("one").is_some());
+    // A stale read drops the resting row; the store keeps its open copy.
+    e.store_mut().set_orders(vec![]);
+    let filled = order("Filled", 2)
+        .replace(r#""cumQty":"0""#, r#""cumQty":"0.3""#)
+        .replace(r#""leavesQty":"0.3""#, r#""leavesQty":"0""#);
+    push_orders(&mut e, s, "snapshot", 2, &filled);
+    assert!(e.store().order("one").is_none());
+    e.drain_actions().for_each(drop);
+    e.handle(
+        NOW + 200.,
+        Event::Command(Command::CancelOrders {
+            command: 9,
+            ids: vec!["one".into()],
+        }),
+    );
+    let sent: Vec<_> = requests(&e.drain_actions().collect::<Vec<_>>())
+        .into_iter()
+        .filter(|r| r.url.contains("/g-orders"))
+        .map(|r| r.url)
+        .collect();
+    assert!(
+        sent.is_empty(),
+        "a snapshot said the order filled, yet its stale copy reached the wire: {sent:?}"
+    );
+}
+
+/// Sends a cancel for `id` and returns the g-orders requests it put on the wire.
+fn review_b_c_cancel_requests(e: &mut Engine<PhemexPerpetuals>, id: &str) -> Vec<String> {
+    e.drain_actions().for_each(drop);
+    e.handle(
+        NOW + 300.,
+        Event::Command(Command::CancelOrders {
+            command: 19,
+            ids: vec![id.into()],
+        }),
+    );
+    requests(&e.drain_actions().collect::<Vec<_>>())
+        .into_iter()
+        .filter(|r| r.url.contains("/g-orders"))
+        .map(|r| r.url)
+        .collect()
+}
+
+#[test]
+fn review_b_c_a_lost_row_an_unapplied_incremental_row_reports_filled_is_forgotten() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    push_orders(&mut e, s, "snapshot", 1, &order("New", 5));
+    e.store_mut().set_orders(vec![]);
+    // An out-of-order Filled row is not applied as the row, yet the order is over.
+    let filled = order("Filled", 2)
+        .replace(r#""cumQty":"0""#, r#""cumQty":"0.3""#)
+        .replace(r#""leavesQty":"0.3""#, r#""leavesQty":"0""#);
+    push_orders(&mut e, s, "incremental", 2, &filled);
+    assert!(e.store().order("one").is_none());
+    assert!(e.store().lost_order("one").is_none());
+    let sent = review_b_c_cancel_requests(&mut e, "one");
+    assert!(
+        sent.is_empty(),
+        "a filled order's stale copy reached the wire: {sent:?}"
+    );
+}
+
+/// CodeRabbit (#4482): an unreadable finished row older than the order's native version
+/// keeps its lost copy, which may be the only evidence a cancel by id can route on.
+#[test]
+fn an_older_unreadable_cancel_keeps_the_lost_copy_a_cancel_needs() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    push_orders(&mut e, s, "snapshot", 1, &order("New", 5));
+    e.store_mut().set_orders(vec![]);
+    let older = order("Canceled", 2).replace("Limit", "FutureKind");
+    push_orders(&mut e, s, "incremental", 2, &older);
+    assert!(e.store().lost_order("one").is_some());
+    let sent = review_b_c_cancel_requests(&mut e, "one");
+    assert_eq!(
+        sent.len(),
+        1,
+        "the live order's cancel never reached the wire"
+    );
+}
+
+#[test]
+fn review_b_c_a_lost_bracket_finished_on_a_discarded_snapshot_forgets_its_legs() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    let bracket = |status: &str, time: u64| {
+        order(status, time).replace(
+            r#""priceRp":"69000""#,
+            r#""priceRp":"69000","stopLossRp":"68000","takeProfitRp":"70000""#,
+        )
+    };
+    push_orders(&mut e, s, "snapshot", 1, &bracket("New", 1));
+    assert!(e.store().order("one__stop_loss").is_some());
+    e.store_mut().set_orders(vec![]);
+    assert!(e.store().lost_order("one__stop_loss").is_some());
+    push_orders(&mut e, s, "snapshot", 2, &bracket("Canceled", 2));
+    for leg in ["one__stop_loss", "one__take_profit"] {
+        assert!(e.store().lost_order(leg).is_none(), "{leg} kept");
+    }
+}
+
+#[test]
+fn review_a_a_lost_row_a_snapshot_after_reconnect_reports_filled_is_forgotten() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    push_orders(&mut e, s, "snapshot", 1, &order("New", 1));
+    // A stale read drops the resting row; the store keeps its open copy.
+    e.store_mut().set_orders(vec![]);
+    assert!(e.store().lost_order("one").is_some());
+    e.drain_actions().for_each(drop);
+    e.handle(
+        NOW + 200.,
+        Event::WsClosed {
+            socket: s,
+            code: 1006,
+        },
+    );
+    let (retry, at) = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((timer, at_ms)),
+            _ => None,
+        })
+        .expect("reconnect timer");
+    e.handle(at, Event::TimerFired { timer: retry });
+    let fresh = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::WsConnect {
+                socket,
+                channel: Some(safe_cex_engine::SocketChannel::Private),
+                ..
+            } => Some(socket),
+            _ => None,
+        })
+        .expect("private reconnect");
+    authenticate(&mut e, fresh);
+    // The new connection's snapshot, applied in full, reports the order filled.
+    let filled = order("Filled", 2)
+        .replace(r#""cumQty":"0""#, r#""cumQty":"0.3""#)
+        .replace(r#""leavesQty":"0.3""#, r#""leavesQty":"0""#);
+    let other = order("New", 3).replace("\"one\"", "\"two\"");
+    push_orders(&mut e, fresh, "snapshot", 1, &format!("{filled},{other}"));
+    assert!(e.store().order("two").is_some(), "snapshot did not apply");
+    assert!(e.store().order("one").is_none());
+    assert!(e.store().lost_order("one").is_none());
+    let sent = review_b_c_cancel_requests(&mut e, "one");
+    assert!(
+        sent.is_empty(),
+        "a filled order's stale copy reached the wire: {sent:?}"
+    );
+}
+
+#[test]
+fn rejected_first_stream_position_fences_both_older_rest_slices() {
+    let (mut e, actions, socket) = started();
+    seed(&mut e, &actions);
+    authenticate(&mut e, socket);
+    assert!(e.store().positions_complete());
+    let held = refresh(&mut e, NOW + 2000.0);
+    e.handle(
+        NOW + 2100.0,
+        Event::WsMessage {
+            socket,
+            text: r#"{"positions_p":[{"symbol":"BTCUSDT","size":"bad"}]}"#,
+        },
+    );
+    assert!(!e.store().positions_complete());
+    for currency in ["USDT", "USDC"] {
+        let request = request(&held, &format!("currency={currency}"));
+        response(
+            &mut e,
+            NOW + 2200.0,
+            request.id,
+            200,
+            &envelope(currency, 1000.0, 0.0, ""),
+        );
+    }
+    assert!(!e.store().positions_complete());
+}
+
+/// TEAL-1133: a currency not read yet is no zero balance.
+#[test]
+fn a_slow_currency_leaves_the_balance_unloaded_and_unlisted() {
+    use safe_cex_engine::model::Balance;
+    for (first, last) in [("USDT", "USDC"), ("USDC", "USDT")] {
+        let (mut e, a, _) = started();
+        let answer = |e: &mut Engine<PhemexPerpetuals>, currency: &str| {
+            let body = if currency == "USDT" {
+                envelope("USDT", 1000., 69., BTC)
+            } else {
+                envelope("USDC", 200., 19., ETH)
+            };
+            let query = format!("currency={currency}");
+            response(e, NOW, request(&a, &query).id, 200, &body);
+        };
+        answer(&mut e, first);
+        let listed = e.store().currency_balances().unwrap();
+        assert_eq!(listed.len(), 1, "{last} is not read yet: {listed:?}");
+        assert_eq!(listed[0].currency, first);
+        assert!(listed[0].balance.total > 0.);
+        assert!(!e.store().loaded().balance, "{last} is not read yet");
+        assert_eq!(e.store().balance(), &Balance::default());
+
+        answer(&mut e, last);
+        assert!(e.store().loaded().balance);
+        assert_eq!(e.store().currency_balances().unwrap().len(), 2);
+        assert_eq!(e.store().balance().total, 1090.);
+    }
+}
+
+/// The next cycle's reads, whenever its backoff lets it start, that time, and what was logged.
+fn next_cycle(
+    e: &mut Engine<PhemexPerpetuals>,
+    mut actions: Vec<Action>,
+) -> (f64, Vec<Action>, Vec<String>) {
+    let mut timers: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*at_ms, *timer)),
+            _ => None,
+        })
+        .collect();
+    timers.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut logs = Vec::new();
+    for (at, timer) in timers {
+        logs.extend(actions.iter().filter_map(|a| match a {
+            Action::Notice(Notice::Event(event)) => Some(event.message.clone()),
+            _ => None,
+        }));
+        e.handle(at, Event::TimerFired { timer });
+        actions = e.drain_actions().collect();
+        if requests(&actions)
+            .iter()
+            .any(|r| r.url.contains("accountPositions"))
+        {
+            logs.extend(actions.iter().filter_map(|a| match a {
+                Action::Notice(Notice::Event(event)) => Some(event.message.clone()),
+                _ => None,
+            }));
+            return (at, actions, logs);
+        }
+    }
+    panic!("no further account read");
+}
+
+const NO_WALLET: &str =
+    r#"{"code":11097,"msg":"TE_CANNOT_FIND_WALLET_OF_THIS_CURRENCY","data":null}"#;
+
+fn read_ok(e: &mut Engine<PhemexPerpetuals>, a: &[Action], now: f64, currency: &str) {
+    let body = match currency {
+        "USDT" => envelope("USDT", 1000., 69., BTC),
+        _ => envelope("USDC", 200., 19., ETH),
+    };
+    let id = request(a, &format!("currency={currency}")).id;
+    response(e, now, id, 200, &body);
+}
+
+/// TEAL-1133: a currency that keeps failing is no reading, never 0, and stops holding back
+/// the other after three misses. Each miss is reported, and it is asked until it answers.
+#[test]
+fn a_currency_that_keeps_failing_holds_back_only_itself() {
+    for (status, body) in [
+        (503, "unavailable"),
+        (429, "slow down"),
+        (429, NO_WALLET),
+        (
+            200,
+            r#"{"code":11028,"msg":"TE_CURRENCY_INVALID","data":null}"#,
+        ),
+        (400, r#"{"code":99999,"msg":"unknown","data":null}"#),
+    ] {
+        for (good, bad) in [("USDT", "USDC"), ("USDC", "USDT")] {
+            let (mut e, mut a, _) = started();
+            let mut now = NOW;
+            for miss in 1..=4 {
+                read_ok(&mut e, &a, now, good);
+                let id = request(&a, &format!("currency={bad}")).id;
+                response(&mut e, now, id, status, body);
+                assert!(listed(&e, good).unwrap().total > 0.);
+                assert_eq!(e.store().loaded().balance, miss >= 3, "{status} {body}");
+                match listed(&e, bad) {
+                    None => assert!(miss < 3),
+                    Some(row) => assert!(miss >= 3 && row.total.is_nan() && row.free.is_nan()),
+                }
+                if miss >= 3 {
+                    assert_eq!(e.store().balance().total, listed(&e, good).unwrap().total);
+                }
+                let drained: Vec<_> = e.drain_actions().collect();
+                let (at, reads, logs) = next_cycle(&mut e, drained);
+                let named = format!("Phemex {bad} account read");
+                assert!(logs.iter().any(|m| m.contains(&named)), "{logs:?}");
+                (now, a) = (at, reads);
+            }
+            read_ok(&mut e, &a, now, bad);
+            read_ok(&mut e, &a, now, good);
+            assert_eq!(e.store().balance().total, 1090.);
+            assert!(listed(&e, bad).unwrap().total > 0.);
+        }
+    }
+}
+
+/// Unanswered reads count as misses too, but only for the currency that did not answer.
+#[test]
+fn a_currency_that_never_answers_holds_back_only_itself() {
+    let (mut e, mut a, _) = started();
+    let mut now = NOW;
+    for miss in 1..=3 {
+        read_ok(&mut e, &a, now, "USDT");
+        a.extend(e.drain_actions());
+        let deadline = timer(&a, now + 20_000.);
+        now += 20_000.;
+        assert!(!e.store().loaded().balance);
+        e.handle(now, Event::TimerFired { timer: deadline });
+        assert_eq!(e.store().loaded().balance, miss == 3);
+        let drained: Vec<_> = e.drain_actions().collect();
+        (now, a, _) = next_cycle(&mut e, drained);
+    }
+    assert!(listed(&e, "USDC").unwrap().total.is_nan());
+    assert_eq!(e.store().balance().total, 990.);
+}
+
+/// With nothing read at all there is no balance, however often the reads fail.
+#[test]
+fn no_currency_read_never_loads_a_balance() {
+    let (mut e, mut a, _) = started();
+    e.set_account_startup(true); // As every host does for an account.
+    let mut now = NOW;
+    let mut watched = false;
+    while !watched {
+        assert!(now < NOW + 120_000., "the wait was never reported");
+        for (currency, status, body) in [("USDT", 503, "down"), ("USDC", 200, NO_WALLET)] {
+            let id = request(&a, &format!("currency={currency}")).id;
+            response(&mut e, now, id, status, body);
+        }
+        assert!(!e.store().loaded().balance);
+        assert_eq!(e.store().currency_balances(), None);
+        let drained: Vec<_> = e.drain_actions().collect();
+        let (at, reads, logs) = next_cycle(&mut e, drained);
+        watched = logs
+            .iter()
+            .any(|m| m.starts_with("Startup incomplete") && m.contains("balance"));
+        (now, a) = (at, reads);
+    }
+}
+
+/// A definite "no such wallet" is a read with nothing in it: not listed, not waited for, not a
+/// failure. A wallet opened later is listed from its first read.
+#[test]
+fn a_currency_with_no_wallet_is_read_and_left_out() {
+    for status in [200, 400] {
+        for first in ["USDT", "USDC"] {
+            let (mut e, a, _) = started();
+            for currency in [first, if first == "USDT" { "USDC" } else { "USDT" }] {
+                if currency == "USDT" {
+                    read_ok(&mut e, &a, NOW, "USDT");
+                } else {
+                    let id = request(&a, "currency=USDC").id;
+                    response(&mut e, NOW, id, status, NO_WALLET);
+                }
+            }
+            assert!(e.store().loaded().balance);
+            assert_eq!(e.store().balance().total, 990.);
+            assert_eq!(listed(&e, "USDC"), None);
+            assert_eq!(e.store().positions().len(), 1);
+            let drained: Vec<_> = e.drain_actions().collect();
+            let (now, a, logs) = next_cycle(&mut e, drained);
+            assert!(!logs.iter().any(|m| m.contains("account read")), "{logs:?}");
+            assert!(now <= NOW + 2_000., "no failure backoff");
+            read_ok(&mut e, &a, now, "USDC");
+            assert_eq!(e.store().balance().total, 1090.);
+            assert!(listed(&e, "USDC").is_some());
+        }
+    }
+}
+
+/// After a stream gap a "no such wallet" answer relists its own currency only: the positions
+/// stay stale until the other one is listed again too.
+#[test]
+fn no_wallet_ends_a_positions_gap_for_its_own_currency_only() {
+    for first in ["USDC", "USDT"] {
+        let (mut e, a, s) = started();
+        read_ok(&mut e, &a, NOW, "USDT");
+        let id = request(&a, "currency=USDC").id;
+        response(&mut e, NOW, id, 200, NO_WALLET);
+        authenticate(&mut e, s);
+        e.handle(
+            NOW,
+            Event::WsClosed {
+                socket: s,
+                code: 1006,
+            },
+        );
+        assert!(e.store().loaded().positions_stale);
+        let drained: Vec<_> = a.into_iter().chain(e.drain_actions()).collect();
+        let (now, a, _) = next_cycle(&mut e, drained);
+        for currency in [first, if first == "USDT" { "USDC" } else { "USDT" }] {
+            assert!(e.store().loaded().positions_stale, "{currency} not listed");
+            if currency == "USDT" {
+                read_ok(&mut e, &a, now, "USDT");
+            } else {
+                let id = request(&a, "currency=USDC").id;
+                response(&mut e, now, id, 200, NO_WALLET);
+            }
+        }
+        assert!(!e.store().loaded().positions_stale);
+    }
+}
+
+/// A position proves the wallet: until its balance is read its currency is no reading, and a
+/// later "no such wallet" changes nothing.
+#[test]
+fn a_position_overrules_no_wallet() {
+    let (mut e, a, s) = started();
+    read_ok(&mut e, &a, NOW, "USDT");
+    let id = request(&a, "currency=USDC").id;
+    response(&mut e, NOW, id, 200, NO_WALLET);
+    authenticate(&mut e, s);
+    ws(
+        &mut e,
+        s,
+        &format!(r#"{{"type":"incremental","sequence":1,"positions_p":[{ETH}]}}"#),
+    );
+    assert!(e.store().position("ETHUSDC:long").is_some());
+    assert!(listed(&e, "USDC").unwrap().total.is_nan());
+    assert_eq!(e.store().balance().total, 990.);
+
+    let (mut e, a, _) = started();
+    seed(&mut e, &a);
+    let drained: Vec<_> = e.drain_actions().collect();
+    let (now, a, _) = next_cycle(&mut e, drained);
+    let id = request(&a, "currency=USDC").id;
+    response(&mut e, now, id, 200, NO_WALLET);
+    assert!(e.store().position("ETHUSDC:long").is_some());
+    assert_eq!(e.store().balance().total, 1090.);
+}
+
+#[test]
+fn private_pushes_load_the_balance_only_with_every_currency() {
+    let (mut e, _, s) = started();
+    authenticate(&mut e, s);
+    // A position push says nothing about any balance.
+    ws(
+        &mut e,
+        s,
+        &format!(r#"{{"type":"incremental","sequence":1,"positions_p":[{BTC}]}}"#),
+    );
+    assert_eq!(e.store().positions().len(), 1);
+    assert!(!e.store().loaded().balance);
+    assert_eq!(e.store().currency_balances(), None);
+    let account = |sequence: u64, currency: &str| {
+        format!(
+            r#"{{"type":"incremental","sequence":{sequence},"timestamp":{},"accounts_p":[{{"currency":"{currency}","accountBalanceRv":"200","totalUsedBalanceRv":"19"}}]}}"#,
+            1_700_000_001_000_000_000 + sequence
+        )
+    };
+    ws(&mut e, s, &account(2, "USDT"));
+    assert!(!e.store().loaded().balance);
+    assert_eq!(listed(&e, "USDT").unwrap().used, 19.);
+    assert_eq!(listed(&e, "USDC"), None);
+    ws(&mut e, s, &account(3, "USDC"));
+    assert!(e.store().loaded().balance);
+    assert_eq!(e.store().balance().used, 38.);
+}
+
+/// A dropped private stream neither stands in for the missing currency nor loses a read one,
+/// and an engine for the next session starts from nothing.
+#[test]
+fn a_reconnect_does_not_load_a_half_read_balance() {
+    let (mut e, a, s) = started();
+    let usdt = request(&a, "currency=USDT").id;
+    response(&mut e, NOW, usdt, 200, &envelope("USDT", 1000., 69., BTC));
+    authenticate(&mut e, s);
+    e.handle(
+        NOW,
+        Event::WsClosed {
+            socket: s,
+            code: 1006,
+        },
+    );
+    assert!(!e.store().loaded().balance);
+    assert_eq!(listed(&e, "USDT").unwrap().total, 990.);
+    let usdc = request(&a, "currency=USDC").id;
+    response(&mut e, NOW, usdc, 200, &envelope("USDC", 200., 19., ETH));
+    assert!(e.store().loaded().balance);
+
+    let (next, _, _) = started();
+    assert!(!next.store().loaded().balance);
+    assert_eq!(next.store().currency_balances(), None);
 }

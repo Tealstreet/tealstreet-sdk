@@ -1,3 +1,7 @@
+import type { ScriptBookUnit } from '@tealstreet/safe-cex/src/utils/scriptBook';
+
+import { commaNumberHint, parseOrderNumber } from '@tealstreet/cli-core/src/order/orderNumber';
+
 /**
  * Market Data Recording Types
  *
@@ -44,6 +48,8 @@ export interface OrderbookSnapshot {
   timestamp: number;
   bids: [number, number][]; // [[price, amount], ...]
   asks: [number, number][]; // [[price, amount], ...]
+  /** The unit of `amount`. Null on a snapshot recorded before the unit was stored. */
+  sizeUnit: ScriptBookUnit | null;
   createdAt?: number;
 }
 
@@ -144,6 +150,15 @@ export function parseRetention(retention: string): number {
     throw new Error(`Invalid retention format: ${retention}. Use format like 7d, 14d, 30d`);
   }
   return parseInt(match[1], 10);
+}
+
+/** Parse an order book depth: a whole number of levels. */
+export function parseLevels(levels: string): number {
+  const value = parseOrderNumber(levels);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`Invalid levels: ${commaNumberHint(levels) ?? levels}. Use a whole number like 25`);
+  }
+  return value;
 }
 
 /**

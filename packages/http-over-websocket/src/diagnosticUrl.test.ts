@@ -3,11 +3,20 @@ import { describe, expect, it, test } from 'vitest';
 import { diagnosticUrl, stripDiagnosticUrlQueries } from './diagnosticUrl';
 import { parseRelayUrl } from './tunnelEndpoints';
 
+// A public canary built from short pieces, as redaction fixtures are.
+const hookSecret = ['k9QzP2', 'xWv7Lm', 'R4tYb8', 'Nc'].join('');
+
 describe('diagnostic URLs', () => {
   it.each([
     ['https://user:password@api.example.com/private?signature=secret#token', 'https://api.example.com/private'],
     ['/private?sign=secret#token', '/private'],
     ['not-a-url?key=secret', '[invalid URL]'],
+    // A webhook's path segment after its id is its secret (TEAL-656, REALTIME_EVENTS_v1 §13.3).
+    [
+      `https://connect-tyo.tealstreet.io/hooks/v1/wh_01/${hookSecret}?x=1`,
+      'https://connect-tyo.tealstreet.io/hooks/v1/wh_01/[REDACTED]',
+    ],
+    [`/hooks/v1/wh_01/${hookSecret}`, '/hooks/v1/wh_01/[REDACTED]'],
   ])('keeps only origin and path for %s', (url, expected) => {
     expect(diagnosticUrl(url)).toBe(expected);
   });
@@ -30,6 +39,18 @@ describe('diagnostic URLs', () => {
       expect((error as Error).message).not.toContain('secret');
     }
   });
+});
+
+test.each([
+  ['double-encoded', `lost %252Fhooks%252Fv1%252Fwh_01%252F${hookSecret} upstream`],
+  ['escaped secret characters', `lost /hooks/v1/wh_01/${hookSecret.slice(0, 4)}%6B${hookSecret.slice(4)} upstream`],
+])('does not leak a %s webhook secret', (_, text) => {
+  const stripped = stripDiagnosticUrlQueries(text);
+  expect(stripped).not.toContain(hookSecret.slice(4));
+  const projected = diagnosticUrl(`https://connect-tyo.tealstreet.io/${text.split(' ')[1].replace(/^\//, '')}`);
+  // The webhook id stays; separators may still be escaped once.
+  expect(projected).toMatch(/wh_01(?:\/|%2F)\[REDACTED\]$/);
+  expect(projected).not.toContain(hookSecret.slice(4));
 });
 
 test.each([
@@ -122,6 +143,22 @@ describe('credentials after diagnostic labels', () => {
     }
   });
 
+  // TEALSTREET-NEXT-E48: an unquoted value used to erase the whole message.
+  it.each([
+    ['Exchange Error: token: expired', 'Exchange Error: token: [REDACTED]'],
+    ['request failed ["X-BAPI-SIGN", "x"]', 'request failed [REDACTED]'],
+  ])('keeps the text before an ambiguous value: %s', (input, expected) => {
+    expect(stripDiagnosticUrlQueries(input)).toBe(expected);
+  });
+
+  it.each(['token: ', 'apiKey=', 'refused apiKey9x7: '])('still removes an unquoted value after %s', (label) => {
+    const material = ['Zq7', 'Wm4', 'Xr9', 'Lp2'].join('');
+    const safe = stripDiagnosticUrlQueries(`Exchange Error: ${label}${material} retry`);
+    expect(safe).not.toContain(material);
+    expect(safe).not.toContain('9x7');
+    expect(safe.startsWith('Exchange Error: ')).toBe(true);
+  });
+
   it('retains nonsecret assignments after repeated labels', () => {
     const message = 'request failed: peer replied: status=503 symbol=BTCUSDT';
     expect(stripDiagnosticUrlQueries(message)).toBe(message);
@@ -138,7 +175,6 @@ it.each([
   expect(diagnosticUrl(input)).toBe(expected);
   expect(diagnosticUrl(diagnosticUrl(input))).toBe(expected);
 });
-
 
 describe('blob source admission', () => {
   it.each([
@@ -160,7 +196,10 @@ describe('blob source admission', () => {
   it.each([
     ['blob:https://v3.tealstreet.io/uuid:2:1', 'https://v3.tealstreet.io/uuid:2:1'],
     ['blob:https://review-user:review-password@v3.tealstreet.io/uuid?token=review-token#fragment', '[invalid URL]'],
-    ['https://review-user:review-password@venue.invalid/path?token=review-token#fragment', 'https://venue.invalid/path'],
+    [
+      'https://review-user:review-password@venue.invalid/path?token=review-token#fragment',
+      'https://venue.invalid/path',
+    ],
     ['blob:null/uuid?token=review-token', '[invalid URL]'],
     ['/relative?token=review-token#fragment', '/relative'],
     ['blob:http://venue.invalid/path?token=review-token#fragment', 'http://venue.invalid/path'],

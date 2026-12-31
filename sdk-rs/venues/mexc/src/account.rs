@@ -4,13 +4,48 @@ use crate::{Connection, MexcFutures, Pending, WS, sign, wire::*};
 use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::{RowReports, SnapshotBuilder};
-use safe_cex_engine::error::{ErrorKind, VenueError};
+use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
+use safe_cex_engine::exchange_cancel::CancelReason;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
 use safe_cex_engine::socket::{Config, Supervisor, Tick};
 use safe_cex_engine::{Cx, Fill, FillFinancials, Method, Response, SocketId, TimerId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// Why MEXC ended an order without filling it (contract order `errorCode`).
+/// https://www.mexc.com/api-docs/futures/account-and-trading-endpoints
+fn refusal(order: &Order, error: f64) -> (CancelReason, VenueError) {
+    let venue_text = format!("errorCode {error}");
+    let message = format!("MEXC canceled order {}: {venue_text}", order.id);
+    let (cause, reason) = match error {
+        20.0 => {
+            return (
+                CancelReason::PostOnly,
+                VenueError::post_only_refused(message, venue_text),
+            );
+        }
+        2.0 => (CancelReason::Margin, "not enough balance"),
+        3.0 => (CancelReason::ReduceOnly, "there is no position to reduce"),
+        4.0 => (
+            CancelReason::LargerThanPosition,
+            "it is larger than the position",
+        ),
+        7.0 => (CancelReason::Other, "it is over the risk limit"),
+        11.0 => (CancelReason::Other, "the contract is not open for trading"),
+        18.0 | 19.0 => (CancelReason::Other, "it could not fill at this price"),
+        _ => (CancelReason::Other, ""),
+    };
+    let error = VenueError::new(if reason.is_empty() {
+        message
+    } else {
+        format!("{message} ({reason})")
+    })
+    .kind(ErrorKind::Rejected)
+    .outcome(Outcome::Rejected)
+    .venue_message(venue_text);
+    (cause, error)
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct Rails {
@@ -45,6 +80,21 @@ pub enum Request {
     },
     Mode,
     Snapshot(Box<Snapshot>),
+}
+impl Request {
+    pub(super) fn http_class(&self) -> &'static str {
+        match self {
+            Self::Leverage { .. } => "accountLeverage",
+            Self::Mode => "accountMode",
+            Self::Snapshot(snapshot) => match snapshot.scope {
+                Scope::Assets => "accountAssets",
+                Scope::Positions => "accountPositions",
+                Scope::Regular => "accountOrders",
+                Scope::Plan => "accountPlans",
+                Scope::Stop => "accountStops",
+            },
+        }
+    }
 }
 pub struct Snapshot {
     pub symbol: Option<String>,
@@ -294,6 +344,18 @@ impl MexcFutures {
 
     pub fn account_message(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
         self.account.supervisor.received(cx.now);
+        #[derive(serde::Deserialize)]
+        struct Topic<'a> {
+            channel: &'a str,
+        }
+        // Before the full decode: an update that fails it still makes the list out of date.
+        if serde_json::from_str::<Topic<'_>>(text)
+            .is_ok_and(|event| event.channel == "push.personal.position")
+        {
+            cx.store.invalidate_positions();
+            self.account.revision += 1;
+            self.account.position_revision = self.account.revision;
+        }
         let Ok(m) = serde_json::from_str::<Message<'_>>(text) else {
             return;
         };
@@ -306,6 +368,7 @@ impl MexcFutures {
                 }
                 self.account.authenticated = true;
                 self.account.supervisor.authenticated(cx);
+                cx.order_stream_live();
                 if let Some(socket) = self.account.private.socket {
                     cx.send(socket,ControlFrame::subscription(r#"{"method":"personal.filter","param":{"filters":[{"filter":"order"},{"filter":"order.deal"},{"filter":"position"},{"filter":"asset"},{"filter":"plan.order"},{"filter":"stop.order"},{"filter":"stop.planorder"}]}}"#));
                 }
@@ -367,19 +430,24 @@ impl MexcFutures {
                     return;
                 };
                 let error = raw.error_code;
+                // An ordinary order in state 1 is not decided yet; a plan in state 1 is waiting.
+                let undecided = scope == Scope::Regular && raw.state == 1.0;
                 if let Some(order) = self.map_order(cx, &raw, scope) {
                     if order.status == OrderStatus::Canceled && error > 0.0 && order.filled == 0.0 {
-                        cx.notice(
-                            Level::Error,
-                            code::ORDER_REJECTED,
-                            format!("MEXC canceled order {}: errorCode {error}", order.id),
-                        );
+                        let (reason, error) = refusal(&order, error);
+                        cx.exchange_cancelled(&order, reason, &error);
+                    } else if !undecided
+                        && (order.status != OrderStatus::Canceled || order.filled > 0.0)
+                    {
+                        cx.order_accepted(&order.id);
                     }
                     self.apply_order(cx, order, scope, revision);
                 }
             }
             "push.personal.position" => {
+                self.account.position_revision = revision;
                 let Ok(raw) = serde_json::from_str::<PositionRow<'_>>(row) else {
+                    cx.store.invalidate_positions();
                     return;
                 };
                 if let Some(p) = Self::map_position(cx, &raw) {
@@ -390,6 +458,8 @@ impl MexcFutures {
                     self.account.position_updates.insert(p.id.clone(), revision);
                     self.account.position_revision = revision;
                     cx.store.upsert_position(p);
+                } else {
+                    cx.store.invalidate_positions();
                 }
             }
             "push.personal.order.deal" => {
@@ -405,13 +475,16 @@ impl MexcFutures {
                 } else {
                     raw.id.to_string()
                 };
-                if !key.is_empty() && self.account.fills.insert(key, cx.now).is_some() {
+                let execution = (!key.is_empty()).then_some(key);
+                if let Some(key) = &execution
+                    && self.account.fills.insert(key.clone(), cx.now).is_some()
+                {
                     return;
                 }
                 if raw.vol > 0.0 {
                     cx.fill_with_financials(
                         Fill {
-                            id: None,
+                            id: execution,
                             order_id: raw.order_id.to_string(),
                             symbol,
                             side: side(raw.side),
@@ -489,7 +562,8 @@ impl MexcFutures {
                     .is_none_or(|&updated| updated <= revision)
         });
     }
-    fn commit_order_snapshot(cx: &mut Cx<'_, Pending>, rows: Vec<Order>) {
+    /// `whole` once every kind of order of every market was read.
+    fn commit_order_snapshot(cx: &mut Cx<'_, Pending>, rows: Vec<Order>, whole: bool) {
         let rows = rows
             .into_iter()
             .map(|o| {
@@ -500,7 +574,8 @@ impl MexcFutures {
                 }
             })
             .collect();
-        cx.store.set_orders(rows);
+        cx.store
+            .set_orders_part(rows, whole.then_some(("account", &["account"])));
     }
     pub fn apply_order(
         &mut self,
@@ -861,6 +936,14 @@ impl MexcFutures {
                 Ok(r) => {
                     let symbol = compact(&r.symbol);
                     if r.hold_vol != 0.0 && cx.store.market(&symbol).is_none() {
+                        cx.store.invalidate_positions();
+                        for id in [
+                            symbol.clone(),
+                            format!("{symbol}:long"),
+                            format!("{symbol}:short"),
+                        ] {
+                            snapshot.positions.reject_in(Some(id), &r.symbol);
+                        }
                         if self.malformed_markets.contains(&symbol) {
                             snapshot.bad = true;
                             cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED, "MEXC owned position market unavailable; preserving previous snapshot");
@@ -880,10 +963,11 @@ impl MexcFutures {
                 }
                 // An unreadable position keeps its stored legs.
                 Err(_) => {
-                    let symbol = serde_json::from_str::<RowIdentity<'_>>(item)
-                        .ok()
-                        .map(|row| compact(&row.symbol))
-                        .filter(|symbol| !symbol.is_empty());
+                    cx.store.invalidate_positions();
+                    let native = serde_json::from_str::<RowIdentity<'_>>(item)
+                        .map(|row| row.symbol.into_owned())
+                        .unwrap_or_default();
+                    let symbol = Some(compact(&native)).filter(|symbol| !symbol.is_empty());
                     let Some(symbol) = symbol else {
                         let level = if cx.store.positions().is_empty() {
                             Level::Error
@@ -911,6 +995,10 @@ impl MexcFutures {
                     } else {
                         Level::Error
                     };
+                    let missing = match cx.store.market(&symbol) {
+                        Some(_) => "",
+                        None => native.as_str(),
+                    };
                     let message = format!("MEXC skipped malformed {symbol} position row");
                     self.log_skip(cx, format!("position:{symbol}"), level, message);
                     for id in [
@@ -918,7 +1006,7 @@ impl MexcFutures {
                         format!("{symbol}:long"),
                         format!("{symbol}:short"),
                     ] {
-                        snapshot.positions.reject(Some(id));
+                        snapshot.positions.reject_in(Some(id), missing);
                     }
                 }
             },
@@ -1031,7 +1119,7 @@ impl MexcFutures {
             if let Some(timer) = self.account.asset_refresh.take() {
                 cx.clear_timer(timer);
             }
-            cx.notice(Level::Error, code::AUTH_REJECTED, &error.message);
+            cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
             let refused = error.kind == Some(ErrorKind::AuthInvalid);
             cx.startup_failed(error);
             // As Bybit: a refused trading key also stops the private socket's login loop.
@@ -1054,7 +1142,7 @@ impl MexcFutures {
         let result = if response.status == 200 {
             Envelope::checked(response.body)
         } else {
-            Err(format!("MEXC HTTP {}", response.status))
+            Err(http_failure(request.http_class(), response))
         };
         let envelope = match result {
             Ok(e) => e,
@@ -1245,6 +1333,8 @@ impl MexcFutures {
                         }
                     }
                     Scope::Positions => {
+                        let missing = s.positions.unproven().to_vec();
+                        let current = s.revision >= self.account.position_revision;
                         let mapped = mapped_ids(&s.positions, |p| &p.symbol);
                         self.rearm_skips("position:", s.positions.rejected() == 0, mapped);
                         // Rejected rows keep their stored legs; newer stream rows still win.
@@ -1294,8 +1384,9 @@ impl MexcFutures {
                                 self.update_rails(cx, p);
                             }
                         }
-                        rows.retain(|p| p.contracts > 0.0);
+                        rows.retain(|p| p.contracts != 0.0 || p.notional != 0.0);
                         cx.store.set_positions(rows);
+                        cx.store.reconcile_positions_except(current, &missing);
                     }
                     scope => {
                         let mapped = mapped_ids(&s.orders, |o| &o.id);
@@ -1370,7 +1461,7 @@ impl MexcFutures {
                                     rows.push(o.clone());
                                 }
                             }
-                            Self::commit_order_snapshot(cx, rows);
+                            Self::commit_order_snapshot(cx, rows, s.symbol.is_none());
                         } else {
                             let mut rows = orders;
                             for o in cx.store.orders() {
@@ -1389,7 +1480,7 @@ impl MexcFutures {
                                     rows.push(o.clone());
                                 }
                             }
-                            Self::commit_order_snapshot(cx, rows);
+                            Self::commit_order_snapshot(cx, rows, false);
                         }
                     }
                 }
@@ -1688,6 +1779,10 @@ impl MexcFutures {
         .with_header_policy(self.options.signing_policy.header_policy());
         let url = step.url();
         let headers = vec![("Content-Type", "application/json".into())];
+        let command = match &pending {
+            Pending::Trade(request) => Some(request.command),
+            _ => None,
+        };
         let request = cx.request(
             method,
             url,
@@ -1699,6 +1794,9 @@ impl MexcFutures {
             },
             pending,
         );
+        if let Some(command) = command {
+            self.note_trading_request(command, request);
+        }
         cx.sign_http(request, Box::new(step));
     }
 }

@@ -2,8 +2,11 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
 
-use crate::AccountPort;
+use safe_cex_engine::engine::Command;
+use safe_cex_engine::error::VenueError;
+
 use crate::executor::{self, TaskHandle};
+use crate::{AccountPort, CommandFuture};
 
 #[derive(Default)]
 struct ScopeState {
@@ -103,6 +106,30 @@ impl AlgoCx {
 
     pub async fn sleep_ms(&self, ms: u64) {
         executor::sleep_ms(ms).await;
+    }
+
+    /// Reads `symbol`'s price again when nothing streams it, so an order is never priced
+    /// from an old one. An error means the stored price is still old.
+    pub async fn fresh_price(&self, _symbol: &str) -> Result<(), VenueError> {
+        #[cfg(feature = "ticker-interest")]
+        if self.port.store().is_stale(_symbol) {
+            let command = safe_cex_engine::engine::Command::Venue {
+                command: self.port.next_command_id(),
+                action: safe_cex_engine::engine::VenueAction::ReadTicker {
+                    symbol: _symbol.to_owned(),
+                },
+            };
+            self.port.command(command).await?;
+        }
+        Ok(())
+    }
+
+    /// Sends an algo's own placement: [`AccountPort::place`] where the build has one.
+    pub fn place(&self, command: Command) -> CommandFuture {
+        #[cfg(feature = "late-decisions")]
+        return self.port.place(command);
+        #[cfg(not(feature = "late-decisions"))]
+        self.port.command(command)
     }
 
     /// Wall-clock epoch milliseconds.

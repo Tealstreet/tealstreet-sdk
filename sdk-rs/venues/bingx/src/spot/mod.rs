@@ -445,7 +445,11 @@ impl BingxSpot {
                     .map(|r| (wire::symbol(&r.symbol), r))
                     .collect();
                 cx.store.set_markets(rows);
-                cx.store.set_positions(vec![]);
+                if self.credentials().is_some() && !cx.frame_fed() {
+                    cx.store.set_no_positions();
+                } else {
+                    cx.store.set_positions(vec![]);
+                }
                 cx.store.set_hedged(false);
                 if !cx.frame_fed() {
                     self.public_read(
@@ -503,7 +507,10 @@ impl BingxSpot {
                     .map(Wallet::map)
                     .collect::<Result<Vec<_>, _>>()?;
                 if revision == self.balance_revision {
-                    self.valuation(cx, rows)?;
+                    // It keeps the coins it read even when it cannot price them.
+                    let valued = self.valuation(cx, rows);
+                    cx.store.currency_balances_read();
+                    valued?;
                 }
             }
             ReadKind::Orders { epoch } => {
@@ -649,8 +656,8 @@ impl BingxSpot {
         let params = Params::new()
             .opt_str("symbol", native_symbol.as_deref())
             .opt_str("orderId", order_id.as_deref())
-            .opt_num("startTime", from_ms)
-            .opt_num("endTime", to_ms)
+            .opt_time("startTime", from_ms)
+            .opt_time("endTime", to_ms)
             .num("limit", cap as f64);
         let Ok(leg) = root.leg(
             cx,
@@ -708,6 +715,35 @@ impl BingxSpot {
     }
 }
 impl Venue for BingxSpot {
+    /// 10 orders a second per UID:
+    /// https://github.com/BingX-API/api-ai-skills/blob/main/skills/spot-trade/api-reference.md
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        Some(safe_cex_engine::OrderLimit::per(10, 1_000))
+    }
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    fn splits_cancels() -> bool {
+        true
+    }
+
+    fn display_name(&self) -> Option<&str> {
+        Some("BingX")
+    }
+    // Spot `minQty` is `minNotional / price` at catalogue time, not a lot minimum:
+    // only the step is checked, and the notional minimum stays with BingX.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            amount: 0.0,
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
     type Pending = Pending;
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(|facts| {
@@ -779,6 +815,10 @@ impl Venue for BingxSpot {
         }
     }
     fn fence_uncertain_placements(&self) -> bool {
+        true
+    }
+    /// Its cancel of a symbol is the exchange's own request.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
         true
     }
     fn guard_order_mutations(&self) -> bool {
@@ -872,6 +912,15 @@ impl Venue for BingxSpot {
         topic: &safe_cex_engine::SubscriptionTopic,
     ) -> Option<(FeedId, String)> {
         self.interest(store, topic)
+    }
+    fn socket_control(
+        &self,
+        _: &safe_cex_engine::Store,
+        _: FeedId,
+        _: bool,
+        text: &str,
+    ) -> safe_cex_engine::socket_lifecycle::Control {
+        Self::control(text)
     }
     fn on_open(&mut self, _: &mut Cx<'_, Pending>, _: SocketId) {}
     fn on_close(&mut self, _: &mut Cx<'_, Pending>, _: SocketId, _: u16) {}
@@ -1130,8 +1179,8 @@ impl Venue for BingxSpot {
                     .str("interval", i)
                     .num("timeZone", 0.)
                     .num("limit", limit.unwrap_or(500).clamp(1, 1440) as f64)
-                    .opt_num("startTime", from_ms)
-                    .opt_num("endTime", to_ms);
+                    .opt_time("startTime", from_ms)
+                    .opt_time("endTime", to_ms);
                 self.public_read(cx, CANDLES, p, ReadKind::Candles, Scope::Command(command));
             }
             Command::FetchOrderBook {

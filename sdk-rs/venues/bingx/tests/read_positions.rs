@@ -343,9 +343,21 @@ fn an_owned_row_outside_the_catalogue_is_named_and_a_flat_one_is_not() {
         Some(Ok(r#"{"skipped":["DOGEUSDT"],"open":[]}"#))
     );
 
-    let flat = unlisted.replace("\"positionAmt\":\"0.1\"", "\"positionAmt\":\"0\"");
+    let residual = unlisted.replace("\"positionAmt\":\"0.1\"", "\"positionAmt\":\"0\"");
     let mut h = started();
     h.read(71);
+    h.answer(POSITIONS, 200, &residual);
+    assert_eq!(
+        h.result(71)
+            .map(|r| r.as_deref().map_err(|e| e.message.as_str())),
+        Some(Ok(r#"{"skipped":["DOGEUSDT"],"open":[]}"#))
+    );
+    assert!(!h.e.store().positions_complete());
+
+    let flat = residual.replace("\"unrealizedProfit\":\"10\"", "\"unrealizedProfit\":\"0\"");
+    let mut h = started();
+    h.read(72);
     h.answer(POSITIONS, 200, &flat);
-    assert!(h.succeeded(71), "{:?}", h.done);
+    assert!(h.succeeded(72), "{:?}", h.done);
+    assert!(h.e.store().positions_complete());
 }

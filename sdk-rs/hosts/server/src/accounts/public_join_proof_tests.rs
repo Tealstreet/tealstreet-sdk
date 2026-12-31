@@ -3,7 +3,7 @@ use safe_cex_crypto::signer::LocalSigner;
 use safe_cex_engine::signing::Identities;
 use std::{future::Future, task::Poll};
 
-fn candidate(scalar: u8) -> ResidentCopy {
+fn candidate(scalar: u8) -> Arc<ResidentCopy> {
     let mut bytes = vec![0; 40];
     bytes[0] = scalar;
     let (provider, identities) = LocalSigner::from_json_with_policy(
@@ -17,7 +17,7 @@ struct Fixture {
     registry: Registry,
     account: Arc<Account>,
     init: InitPayload,
-    candidate: ResidentCopy,
+    candidate: Arc<ResidentCopy>,
     gate: Arc<tokio::sync::Semaphore>,
     observed: Arc<Mutex<crate::delegated_e2e_io::Observed>>,
 }
@@ -72,7 +72,7 @@ fn fixture_with_binding(original: Option<u8>) -> Fixture {
             tokio::sync::watch::channel(0).0,
         ))),
     );
-    let remote = remote_account(
+    let remote = safe_cex_remote_signer::remote_account(
         link.clone(),
         "lighter",
         Some(init.account_name.clone()),
@@ -294,7 +294,7 @@ async fn a_completed_proof_cannot_rebuild_an_actor_removed_before_attachment() {
             let Err(error) = result else {
                 panic!("proof from the removed actor must not build a replacement");
             };
-            assert_eq!(error, "Account verification expired");
+            assert_eq!(error.message(), "Account verification expired");
             assert_eq!(registry.account_count(), 0);
             assert!(f.account.delegated().is_none());
             assert!(f.account.handle.disposal_cause().is_none());
@@ -522,7 +522,7 @@ async fn cold_delegated_registration(registered_scalar: u8, refuse: bool) {
                         1,
                         Arc::new(|_| panic!("cold DELEGATED construction cannot contact a device")),
                         &authority,
-                        Some(DelegatedSetup::Resident(Box::new(resident))),
+                        Some(DelegatedSetup::Resident(resident)),
                     )
                     .await;
                 if refuse {
@@ -532,7 +532,10 @@ async fn cold_delegated_registration(registered_scalar: u8, refuse: bool) {
                     let Err(error) = result else {
                         panic!("a rotated registration cannot publish a cold DELEGATED provider");
                     };
-                    assert_eq!(error, "Signer registration changed during verification");
+                    assert_eq!(
+                        error.message(),
+                        "Signer registration changed during verification"
+                    );
                     assert_eq!(testing::engine_count(&registry), 0);
                     let seen = observed.lock().unwrap();
                     assert_eq!(seen.reads, 1);
@@ -562,4 +565,34 @@ async fn cold_delegated_registration_rotation_refuses_before_provider_publicatio
 #[tokio::test]
 async fn cold_delegated_matching_registration_keeps_the_original_provider() {
     cold_delegated_registration(7, false).await;
+}
+
+#[tokio::test]
+async fn registered_lookup_budget_refusal_retains_rate_limit_kind() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut f = fixture();
+            f.registry.e2e_venue = None;
+            let permit = permit(&f);
+            let budget = f.registry.venue_budget.admission("alice", "lighter", true);
+            for _ in 0..1024 {
+                let _ = budget(safe_cex_engine::request_budget::RequestClass::Read, true);
+            }
+            assert!(!budget(
+                safe_cex_engine::request_budget::RequestClass::Read,
+                true
+            ));
+            let refusal =
+                super::lighter::resolve(&f.registry, "alice", &f.init, None, None, &permit)
+                    .await
+                    .err()
+                    .unwrap();
+            assert_eq!(
+                refusal.error_kind,
+                Some(safe_cex_engine::ErrorKind::RateLimited)
+            );
+            assert!(refusal.transient);
+            f.account.handle.dispose();
+        })
+        .await;
 }

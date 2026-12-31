@@ -158,6 +158,11 @@ pub fn parse(frame: &[u8]) -> Result<Frame<'_>, IngestError> {
 /// What persists between ingested frames: the source's market table.
 #[derive(Default)]
 pub struct IngestState {
+    /// STATUS can certify only a position table decoded since the last refusal.
+    pub(crate) positions_decoded: bool,
+    /// When the frame being applied was written, on this host's clock; `None` until the
+    /// source's clock offset is known.
+    pub(crate) frame_written_at: Option<f64>,
     /// The source's market symbols, by its market index.
     pub source_markets: Vec<String>,
     /// The source's native market ids, by its market index.
@@ -204,6 +209,8 @@ pub struct Applied {
 /// account cover, and each symbol's newer one. A full table each frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReadCovers {
+    /// Send times of real order reads, not a frame's own stamp.
+    pub from_reads: bool,
     pub account: Option<f64>,
     pub symbols: Vec<(String, f64)>,
 }
@@ -226,7 +233,21 @@ impl ReadCovers {
     }
 }
 
-/// Apply one parsed frame. `snapshot` resets the account sections first.
+/// A snapshot that could not be applied says nothing about any row, but the rows it would
+/// have replaced are no longer current: unload them, keeping rows and kept lost-order copies
+/// (a reset would push those copies out of their bounded cache).
+pub fn unload_account(store: &mut Store) {
+    store.set_loaded(|bits| {
+        bits.orders = false;
+        bits.orders_stale = false;
+        bits.positions = false;
+        bits.positions_complete = false;
+        bits.positions_stale = false;
+        bits.balance = false;
+    });
+}
+
+/// Apply one parsed frame. `snapshot` resets the account sections, once MARKETS is read.
 pub fn apply(
     store: &mut Store,
     state: &mut IngestState,
@@ -234,85 +255,149 @@ pub fn apply(
     snapshot: bool,
 ) -> Result<Applied, IngestError> {
     if snapshot {
+        state.positions_decoded = false;
+    }
+    // MARKETS first: every other section indexes the source's table.
+    for section in frame.sections.iter().filter(|s| s.kind == section::MARKETS) {
+        if let Err(error) = markets(state, frame, section) {
+            state.positions_decoded = false;
+            store.invalidate_positions();
+            if snapshot {
+                unload_account(store);
+            }
+            return Err(error);
+        }
+    }
+    if snapshot {
         store.reset_account();
     }
     let mut applied = Applied::default();
-    // MARKETS first: every other section indexes the source's table.
-    for section in frame.sections.iter().filter(|s| s.kind == section::MARKETS) {
-        markets(state, frame, section)?;
-    }
     #[cfg(any(test, feature = "source-leverage"))]
     if state.leverage_pending {
         apply_leverage(store, state);
     }
+    // A snapshot has already reset the account, so one failing section must not cost
+    // the others, ORDERS above all: the first error still refuses the frame (TEAL-290).
+    let mut first_error = None;
+    let mut failed = Vec::new();
     for section in &frame.sections {
-        match section.kind {
-            section::MARKETS => {}
-            section::TICKERS => tickers(store, &mut *state, frame, section)?,
-            section::TICKER_DELTAS => ticker_deltas(store, state, frame, section)?,
-            section::TICKER_OBSERVATIONS => {
-                if section.revision != 0 || !section.payload.len().is_multiple_of(32) {
-                    return Err(IngestError("invalid ticker observation section"));
-                }
-                // Validate the whole observation batch before changing any reference.
-                for apply in [false, true] {
-                    let mut cursor = Cursor::new(section.payload);
-                    while cursor.at < section.payload.len() {
-                        let row = cursor.f64()?;
-                        let times = [cursor.f64()?, cursor.f64()?, cursor.f64()?];
-                        if row.fract() != 0.
-                            || !(0.0..state.source_tickers.len() as f64).contains(&row)
-                            || times
-                                .iter()
-                                .any(|v| !(v.is_finite() && *v >= 0. || *v == f64::NEG_INFINITY))
-                        {
-                            return Err(IngestError("invalid ticker observation"));
-                        }
-                        if store
-                            .tickers()
-                            .get(row as usize)
-                            .map(|ticker| &ticker.symbol)
-                            != state.source_tickers.get(row as usize)
-                        {
-                            return Err(IngestError("ticker observation identity mismatch"));
-                        }
-                        if apply {
-                            store.import_observation_times(row as u32, times);
+        let result = (|| -> Result<(), IngestError> {
+            match section.kind {
+                section::MARKETS => {}
+                section::TICKERS => tickers(store, &mut *state, frame, section)?,
+                section::TICKER_DELTAS => ticker_deltas(store, state, frame, section)?,
+                section::TICKER_OBSERVATIONS => {
+                    if section.revision != 0 || !section.payload.len().is_multiple_of(32) {
+                        return Err(IngestError("invalid ticker observation section"));
+                    }
+                    // Validate the whole observation batch before changing any reference.
+                    for apply in [false, true] {
+                        let mut cursor = Cursor::new(section.payload);
+                        while cursor.at < section.payload.len() {
+                            let row = cursor.f64()?;
+                            let times = [cursor.f64()?, cursor.f64()?, cursor.f64()?];
+                            if row.fract() != 0.
+                                || !(0.0..state.source_tickers.len() as f64).contains(&row)
+                                || times.iter().any(|v| {
+                                    !(v.is_finite() && *v >= 0. || *v == f64::NEG_INFINITY)
+                                })
+                            {
+                                return Err(IngestError("invalid ticker observation"));
+                            }
+                            if store
+                                .tickers()
+                                .get(row as usize)
+                                .map(|ticker| &ticker.symbol)
+                                != state.source_tickers.get(row as usize)
+                            {
+                                return Err(IngestError("ticker observation identity mismatch"));
+                            }
+                            if apply {
+                                store.import_observation_times(row as u32, times);
+                            }
                         }
                     }
                 }
+                section::TICKER_REFERENCES => {
+                    ticker_references(store, state.frame_written_at, frame, section)?
+                }
+                section::ORDERS => {
+                    orders(store, state, frame, section)?;
+                    applied.orders = true;
+                }
+                section::POSITIONS => {
+                    if let Err(error) = positions(store, state, frame, section) {
+                        state.positions_decoded = false;
+                        store.invalidate_positions();
+                        return Err(error);
+                    }
+                    applied.positions = true;
+                    state.positions_decoded = true;
+                }
+                section::BALANCE => balance(store, state, frame, section)?,
+                section::SETTINGS => {
+                    settings(store, state, frame, section)?;
+                    applied.settings = true;
+                }
+                section::STATUS => {
+                    status(store, state, frame, section)?;
+                    applied.status = true;
+                }
+                section::ORDERS_STALE_SYMBOLS => {
+                    // Anything unreadable leaves the whole account stale, as STATUS said.
+                    if let Some(symbols) = orders_stale_symbols(frame, section)
+                        && store.loaded().orders_stale
+                    {
+                        store.set_orders_stale_symbols(symbols);
+                    }
+                }
+                section::POSITIONS_COMPLETE_EXCEPT => {
+                    // Anything unreadable leaves the list plainly incomplete, as STATUS said.
+                    if let Some(names) = positions_complete_except(frame, section) {
+                        store.set_positions_except(names);
+                    }
+                }
+                section::VENUE_STATE => {
+                    applied.venue_state = Some(venue_state(section)?.to_vec());
+                }
+                section::CAPABILITIES => {
+                    applied.read_covers = Cursor::new(section.payload)
+                        .u32()
+                        .ok()
+                        .map(|flags| flags & 1 << crate::Capabilities::ORDER_READ_COVERS_BIT != 0);
+                }
+                section::ORDERS_READ => applied.orders_read = orders_read(frame, section),
+                // Books, candles, fills and the rest are the data source's display
+                // data: the UI takes them from the source, a writer never reads them.
+                _ => {}
             }
-            section::ORDERS => {
-                orders(store, state, frame, section)?;
-                applied.orders = true;
-            }
-            section::POSITIONS => {
-                positions(store, state, frame, section)?;
-                applied.positions = true;
-            }
-            section::BALANCE => balance(store, state, frame, section)?,
-            section::SETTINGS => {
-                settings(store, state, frame, section)?;
-                applied.settings = true;
-            }
-            section::STATUS => {
-                status(store, state, frame, section)?;
-                applied.status = true;
-            }
-            section::VENUE_STATE => {
-                applied.venue_state = Some(venue_state(section)?.to_vec());
-            }
-            section::CAPABILITIES => {
-                applied.read_covers = Cursor::new(section.payload)
-                    .u32()
-                    .ok()
-                    .map(|flags| flags & 1 << crate::Capabilities::ORDER_READ_COVERS_BIT != 0);
-            }
-            section::ORDERS_READ => applied.orders_read = orders_read(frame, section),
-            // Books, candles, fills and the rest are the data source's display
-            // data: the UI takes them from the source, a writer never reads them.
-            _ => {}
+            Ok(())
+        })();
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
+            failed.push(section.kind);
         }
+    }
+    let proof_allowed = state.positions_decoded
+        && (!applied.positions || applied.status)
+        && !failed.contains(&section::STATUS);
+    if let Some(error) = first_error {
+        // A STATUS past the failure may have called the failed table loaded.
+        store.set_loaded(|bits| {
+            bits.orders &= !failed.contains(&section::ORDERS);
+            bits.positions &= !failed.contains(&section::POSITIONS);
+            bits.positions_complete &= bits.positions && proof_allowed;
+            bits.balance &= !failed.contains(&section::BALANCE);
+        });
+        if !proof_allowed {
+            store.invalidate_positions();
+        }
+        return Err(error);
+    }
+    // A snapshot's STATUS cannot prove a table the same frame did not carry, and a
+    // table that arrives without its STATUS cannot keep the previous table's proof.
+    if !proof_allowed {
+        store.invalidate_positions();
     }
     Ok(applied)
 }
@@ -346,7 +431,45 @@ fn orders_read(frame: &Frame<'_>, section: &Section<'_>) -> Option<ReadCovers> {
             return None;
         }
     }
-    (cursor.at == section.payload.len()).then_some(ReadCovers { account, symbols })
+    (cursor.at == section.payload.len()).then_some(ReadCovers {
+        from_reads: true,
+        account,
+        symbols,
+    })
+}
+
+/// `POSITIONS_COMPLETE_EXCEPT` (`Store::write`): what the STATUS before it calls incomplete.
+fn positions_complete_except(frame: &Frame<'_>, section: &Section<'_>) -> Option<Vec<Box<str>>> {
+    let mut cursor = Cursor::new(section.payload);
+    let count = cursor.u32().ok()? as usize;
+    if section.revision != 0
+        || count == 0
+        || count > crate::store::MAX_POSITIONS_EXCEPT
+        || count > section.payload.len() / 4
+    {
+        return None;
+    }
+    (0..count)
+        .map(|_| {
+            let name = frame.strings.required(cursor.u32().ok()?).ok()?;
+            (!name.is_empty()).then(|| name.into())
+        })
+        .collect()
+}
+
+/// `ORDERS_STALE_SYMBOLS` (`Store::write`): the symbols the STATUS before it calls stale.
+fn orders_stale_symbols(frame: &Frame<'_>, section: &Section<'_>) -> Option<Vec<Box<str>>> {
+    let mut cursor = Cursor::new(section.payload);
+    let count = cursor.u32().ok()? as usize;
+    if section.revision != 0 || count == 0 || count > section.payload.len() / 4 {
+        return None;
+    }
+    (0..count)
+        .map(|_| {
+            let symbol = frame.strings.required(cursor.u32().ok()?).ok()?;
+            (!symbol.is_empty()).then(|| symbol.into())
+        })
+        .collect()
 }
 
 /// `VENUE_STATE`: a u32 length, then the venue's own encoding.
@@ -519,6 +642,35 @@ fn tickers(
     Ok(())
 }
 
+/// `TICKER_REFERENCES`: every row is checked before any price is dated.
+fn ticker_references(
+    store: &mut Store,
+    written_at: Option<f64>,
+    frame: &Frame<'_>,
+    section: &Section<'_>,
+) -> Result<(), IngestError> {
+    if section.revision != 0 || !section.payload.len().is_multiple_of(32) {
+        return Err(IngestError("invalid ticker reference section"));
+    }
+    // The ages count from the write, so time spent on the way here makes a price older too.
+    let written_at = written_at.map_or(store.clock(), |at| at.min(store.clock()));
+    for apply in [false, true] {
+        let mut cursor = Cursor::new(section.payload);
+        while cursor.at < section.payload.len() {
+            let symbol = frame.strings.required(cursor.u32()?)?;
+            cursor.u32()?;
+            let ages = [cursor.f64()?, cursor.f64()?, cursor.f64()?];
+            if ages.iter().any(|age| age.is_infinite() || *age < 0.0) {
+                return Err(IngestError("invalid ticker reference age"));
+            }
+            if apply {
+                store.see_references_again(symbol, ages.map(|age| written_at - age));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `TICKER_DELTAS`: per changed ticker, its source row, a field mask and the
 /// masked values in field order.
 fn ticker_deltas(
@@ -669,6 +821,7 @@ fn orders(
         let column = |n: usize| columns[n][i];
         let tp_sl = extra_triggers[i];
         let extra = OrderExtra {
+            stop_scope: word::stop_scope(tp_sl),
             take_profit_known: false,
             stop_loss_known: false,
             tp_trigger_type: optional(&TRIGGER, (tp_sl >> word::TP_SHIFT) & word::TRIGGER_MASK)?,
@@ -679,6 +832,9 @@ fn orders(
             conditional_order_price: present(column(10)),
             reject_reason: optional(&REJECT, flags >> 4)?,
             native_algo: tp_sl & word::NATIVE_ALGO != 0,
+            stop_loss_absent: tp_sl & word::STOP_LOSS_ABSENT != 0,
+            position_side: word::position_side(tp_sl),
+            taken: tp_sl & word::TAKEN != 0,
         };
         orders.push(Order {
             id: strings.required(id)?.to_owned(),
@@ -702,7 +858,8 @@ fn orders(
             extra: (extra != OrderExtra::default()).then_some(extra),
         });
     }
-    store.set_orders(orders);
+    // Rows alone do not end a gap: the producer says so in the STATUS it sends with it.
+    store.set_orders_part(orders, None);
     Ok(())
 }
 
@@ -959,11 +1116,18 @@ fn status(
     let mut cursor = Cursor::new(section.payload);
     let (loaded, flags, latency) = (cursor.u32()?, cursor.u32()?, cursor.f64()?);
     let has = |flag: u32| loaded & flag != 0;
+    // The section after this one names the symbols again when it is not the whole account.
+    store.set_orders_stale_symbols(Vec::new());
+    // The section after this one names the missing symbols again.
+    store.set_positions_except(Vec::new());
     store.set_loaded(|bits| {
         bits.balance = has(loaded_flag::BALANCE);
         bits.orders = has(loaded_flag::ORDERS);
+        bits.orders_stale = bits.orders && has(loaded_flag::ORDERS_STALE);
         bits.tickers = has(loaded_flag::TICKERS);
         bits.positions = has(loaded_flag::POSITIONS);
+        bits.positions_complete = bits.positions && has(loaded_flag::POSITIONS_COMPLETE);
+        bits.positions_stale = bits.positions && has(loaded_flag::POSITIONS_STALE);
     });
     store.set_hedged(flags & status_flag::HEDGED != 0);
     store.set_latency_sample(
@@ -987,6 +1151,449 @@ pub(crate) mod tests {
         let mut state = IngestState::default();
         let applied = apply(&mut store, &mut state, &parse(&frame).unwrap(), true).unwrap();
         (store, applied)
+    }
+
+    /// TEAL-290: a snapshot resets the account first, so a section that fails before
+    /// ORDERS must not leave the page engine with no orders while its UI shows them.
+    #[test]
+    fn a_snapshot_keeps_its_orders_when_an_earlier_section_fails() {
+        use crate::model::{Order, OrderSide, OrderStatus, OrderType};
+        let mut source = Store::default();
+        source.set_markets(vec![market("BTCUSDT")]);
+        source.set_orders(vec![Order {
+            id: "resting".into(),
+            parent_id: None,
+            status: OrderStatus::Open,
+            symbol: "BTCUSDT".into(),
+            kind: OrderType::Limit,
+            side: OrderSide::Buy,
+            price: 90.0,
+            amount: 1.0,
+            filled: 0.0,
+            remaining: 1.0,
+            reduce_only: false,
+            close: None,
+            client_order_id: None,
+            time_in_force: None,
+            last_update: 1.0,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        }]);
+        let mut writer = FrameWriter::new(Vec::new(), 0.0);
+        writer.begin(section::TICKER_OBSERVATIONS);
+        writer.u32(1);
+        writer.end();
+        source.write(&source.account_snapshot(), &mut writer);
+        let frame = writer.finish();
+        let mut store = Store::default();
+        let refused = apply(
+            &mut store,
+            &mut IngestState::default(),
+            &parse(&frame).unwrap(),
+            true,
+        );
+        assert!(
+            refused.is_err(),
+            "the malformed section still refuses the frame"
+        );
+        assert_eq!(store.orders(), source.orders());
+        assert!(store.loaded().orders);
+    }
+
+    /// Claude on #4068 at c6890edb: a refused snapshot unloads the account, and the
+    /// raw completeness bit the algos read must not outlive the positions table.
+    #[test]
+    fn a_refused_snapshot_clears_positions_completeness() {
+        let mut store = Store::default();
+        store.set_positions(vec![]);
+        store.reconcile_positions(true);
+        assert!(store.loaded().positions_complete);
+        unload_account(&mut store);
+        let loaded = store.loaded();
+        assert!(!loaded.positions && !loaded.positions_complete);
+    }
+
+    #[test]
+    fn a_failed_account_section_is_not_reported_loaded() {
+        let mut source = Store::default();
+        source.set_markets(vec![market("BTCUSDT")]);
+        source.set_loaded(|bits| {
+            bits.orders = true;
+            bits.positions = true;
+            bits.balance = true;
+        });
+        let mut writer = FrameWriter::new(Vec::new(), 0.0);
+        source.write(&source.account_snapshot(), &mut writer);
+        for kind in [section::ORDERS, section::POSITIONS, section::BALANCE] {
+            writer.begin(kind);
+            writer.u32(1);
+            writer.end();
+        }
+        let frame = writer.finish();
+        let mut store = Store::default();
+        let parsed = parse(&frame).unwrap();
+        assert!(apply(&mut store, &mut IngestState::default(), &parsed, true).is_err());
+        let loaded = store.loaded();
+        assert!(!loaded.orders && !loaded.positions && !loaded.balance);
+    }
+
+    #[test]
+    fn a_snapshot_status_cannot_prove_a_positions_table_it_did_not_carry() {
+        let status = |snapshot: bool, store: &mut Store| {
+            let mut writer = FrameWriter::new(Vec::new(), 0.0);
+            writer.begin(section::STATUS);
+            writer.u32(
+                crate::wire::loaded_flag::POSITIONS | crate::wire::loaded_flag::POSITIONS_COMPLETE,
+            );
+            writer.u32(0);
+            writer.f64(0.0);
+            writer.end();
+            let frame = writer.finish();
+            apply(
+                store,
+                &mut IngestState::default(),
+                &parse(&frame).unwrap(),
+                snapshot,
+            )
+            .unwrap();
+        };
+        let mut store = Store::default();
+        status(true, &mut store);
+        assert!(store.loaded().positions && !store.positions_complete());
+        status(false, &mut store);
+        assert!(
+            !store.positions_complete(),
+            "a delta STATUS cannot invent a decoded position table"
+        );
+    }
+
+    #[test]
+    fn positions_completeness_round_trips_and_tables_cannot_create_proof() {
+        let mut source = Store::default();
+        source.set_positions(vec![]);
+        assert!(!round_trip(&source).0.positions_complete());
+        source.reconcile_positions(true);
+        let mut target = Store::default();
+        let mut state = IngestState::default();
+        ingest(&mut source, &mut state, &mut target, true);
+        assert!(target.positions_complete());
+        source.upsert_position(native_position());
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(
+            target.positions_complete(),
+            "a valid table carries existing source proof"
+        );
+        source.invalidate_positions();
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(!target.positions_complete());
+    }
+
+    /// TEAL-1258: the missing symbols travel beside the flag; without them nothing is proven.
+    #[test]
+    fn the_symbols_a_position_list_misses_round_trip_and_an_older_source_proves_nothing() {
+        fn names(store: &Store) -> Vec<&str> {
+            let except = store.positions_complete_except().iter();
+            except.map(|name| &**name).collect()
+        }
+        let missing =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+        let (mut source, mut target) = (Store::default(), Store::default());
+        let mut state = IngestState::default();
+        source.set_markets(vec![market("BTCUSDT")]);
+        target.set_markets(vec![market("BTCUSDT")]);
+        source.set_positions(vec![]);
+        source.reconcile_positions_except(true, &missing(&["NEW-PERP"]));
+        ingest(&mut source, &mut state, &mut target, true);
+        assert_eq!(names(&target), ["NEW-PERP"]);
+        assert!(target.positions_complete_for("BTCUSDT") && !target.positions_complete());
+        source.upsert_position(native_position());
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(target.positions().len() == 1 && target.positions_complete_for("BTCUSDT"));
+        // A second name moves no loaded bit, and is sent all the same.
+        source.reconcile_positions_except(true, &missing(&["NEW-PERP", "OLD-PERP"]));
+        ingest(&mut source, &mut state, &mut target, false);
+        assert_eq!(names(&target), ["NEW-PERP", "OLD-PERP"]);
+        source.invalidate_positions();
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(names(&target).is_empty() && !target.positions_complete_for("BTCUSDT"));
+        source.reconcile_positions(true);
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(target.positions_complete() && names(&target).is_empty());
+
+        // A STATUS alone, as an older source sends, or beside names that cannot be read or are too many.
+        let many = |count: u32| {
+            let refs = std::iter::repeat_n(0, count as usize);
+            Some(std::iter::once(count).chain(refs).collect())
+        };
+        let cases = [None, Some(vec![0]), Some(vec![2, 0]), many(65), many(64)];
+        for refs in cases {
+            let proves = refs.as_ref().is_some_and(|refs| refs[0] == 64);
+            source.reconcile_positions_except(true, &missing(&["NEW-PERP"]));
+            ingest(&mut source, &mut state, &mut target, false);
+            assert!(target.positions_complete_for("BTCUSDT"), "control");
+            source.invalidate_positions();
+            let mut writer = FrameWriter::new(Vec::new(), 0.0);
+            writer.begin(section::STATUS);
+            writer.u32s([crate::wire::loaded_flag::POSITIONS, 0]);
+            writer.f64(0.0);
+            writer.end();
+            if let Some(refs) = refs {
+                assert_eq!(writer.string("NEW-PERP"), 0);
+                writer.begin(section::POSITIONS_COMPLETE_EXCEPT);
+                writer.u32s(refs);
+                writer.end();
+            }
+            let frame = writer.finish();
+            apply(&mut target, &mut state, &parse(&frame).unwrap(), false).unwrap();
+            assert_eq!(target.positions_complete_for("BTCUSDT"), proves);
+        }
+    }
+
+    /// `frameStore.test.ts` replays the same frames, so both readers prove the same.
+    #[test]
+    fn recorded_frames_prove_what_the_page_reads_from_them() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Step {
+            step: String,
+            frame: Vec<u8>,
+            snapshot: bool,
+            positions_complete: bool,
+            positions_complete_except: Vec<Box<str>>,
+        }
+        let steps: Vec<Step> =
+            serde_json::from_str(include_str!("../tests/fixtures/position-proof-frames.json"))
+                .unwrap();
+        assert!(!steps.is_empty());
+        let (mut store, mut state) = (Store::default(), IngestState::default());
+        for step in steps {
+            let frame = parse(&step.frame).unwrap();
+            apply(&mut store, &mut state, &frame, step.snapshot).unwrap();
+            assert_eq!(
+                store.positions_complete(),
+                step.positions_complete,
+                "{}",
+                step.step
+            );
+            assert_eq!(
+                store.positions_complete_except(),
+                step.positions_complete_except,
+                "{}",
+                step.step
+            );
+        }
+    }
+
+    /// TEAL-933: rows that change during a gap travel without proof that the list is whole again.
+    #[test]
+    fn stale_orders_round_trip_and_rows_alone_do_not_clear_them() {
+        let (mut source, mut target) = (Store::default(), Store::default());
+        let mut state = IngestState::default();
+        source.mark_orders_stale(0.);
+        assert!(!source.loaded().orders_stale, "nothing to be stale");
+        source.set_orders(Vec::new());
+        ingest(&mut source, &mut state, &mut target, true);
+        assert!(target.loaded().orders && !target.loaded().orders_stale);
+        source.mark_orders_stale(0.);
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(target.loaded().orders && target.loaded().orders_stale);
+        source.upsert_order(crate::model::Order {
+            id: "gap".into(),
+            parent_id: None,
+            status: crate::model::OrderStatus::Open,
+            symbol: "BTCUSDT".into(),
+            kind: crate::model::OrderType::Limit,
+            side: crate::model::OrderSide::Buy,
+            price: 90.0,
+            amount: 1.0,
+            filled: 0.0,
+            remaining: 1.0,
+            reduce_only: false,
+            close: None,
+            client_order_id: None,
+            time_in_force: None,
+            last_update: 1.0,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        });
+        ingest(&mut source, &mut state, &mut target, false);
+        assert_eq!(target.orders().len(), 1);
+        assert!(target.loaded().orders_stale);
+        assert!(round_trip(&source).0.loaded().orders_stale);
+        source.set_orders(Vec::new());
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(target.loaded().orders && !target.loaded().orders_stale);
+    }
+
+    /// TEAL-992: the symbols travel beside the flag; without them it is the whole account's.
+    #[test]
+    fn stale_symbols_round_trip_and_an_older_source_stales_the_account() {
+        let symbols = |store: &Store| -> Vec<String> {
+            let held = store.orders_stale_symbols().iter();
+            held.map(|symbol| symbol.to_string()).collect()
+        };
+        let (mut source, mut target) = (Store::default(), Store::default());
+        let mut state = IngestState::default();
+        source.set_orders(Vec::new());
+        ingest(&mut source, &mut state, &mut target, true);
+        source.mark_orders_stale_on("BTCUSDT");
+        ingest(&mut source, &mut state, &mut target, false);
+        assert_eq!(symbols(&target), ["BTCUSDT"]);
+        assert!(target.loaded().orders_stale && !target.orders_stale_everywhere());
+        // A second symbol moves no loaded bit, and is sent all the same.
+        source.mark_orders_stale_on("ETHUSDT");
+        ingest(&mut source, &mut state, &mut target, false);
+        assert_eq!(symbols(&target), ["BTCUSDT", "ETHUSDT"]);
+        assert_eq!(symbols(&round_trip(&source).0), ["BTCUSDT", "ETHUSDT"]);
+
+        source.mark_orders_stale(1.);
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(target.orders_stale_everywhere(), "the account's own gap");
+        source.set_orders(Vec::new());
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(!target.loaded().orders_stale);
+
+        // A STATUS alone, as an older source sends, or beside symbols that cannot be read.
+        for refs in [None, Some(vec![0]), Some(vec![2, 0])] {
+            source.set_orders(Vec::new());
+            source.mark_orders_stale_on("BTCUSDT");
+            ingest(&mut source, &mut state, &mut target, false);
+            assert!(!target.orders_stale_everywhere(), "control");
+            let mut writer = FrameWriter::new(Vec::new(), 0.0);
+            writer.begin(section::STATUS);
+            let flags = crate::wire::loaded_flag::ORDERS | crate::wire::loaded_flag::ORDERS_STALE;
+            writer.u32s([flags, 0]);
+            writer.f64(0.0);
+            writer.end();
+            if let Some(refs) = refs {
+                writer.begin(section::ORDERS_STALE_SYMBOLS);
+                writer.u32s(refs);
+                writer.end();
+            }
+            let frame = writer.finish();
+            apply(&mut target, &mut state, &parse(&frame).unwrap(), false).unwrap();
+            assert!(target.orders_stale_everywhere());
+        }
+    }
+
+    /// TEAL-1099: the source alone says when its positions are listed again.
+    #[test]
+    fn stale_positions_round_trip_and_rows_alone_do_not_clear_them() {
+        let (mut source, mut target) = (Store::default(), Store::default());
+        let mut state = IngestState::default();
+        source.set_positions(Vec::new());
+        source.reconcile_positions(true);
+        ingest(&mut source, &mut state, &mut target, true);
+        assert!(target.positions_complete() && !target.loaded().positions_stale);
+        source.mark_positions_stale(1.);
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(target.loaded().positions && target.loaded().positions_stale);
+        assert!(!target.loaded().orders_stale);
+        target.set_frame_positions(Vec::new(), Vec::new());
+        assert!(target.loaded().positions_stale);
+        assert!(round_trip(&source).0.loaded().positions_stale);
+        source.set_positions(Vec::new());
+        source.reconcile_positions(true);
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(target.positions_complete() && !target.loaded().positions_stale);
+    }
+
+    /// Copy of `frame` keeping only `kinds` and its string table, as a split route sends it.
+    fn only(frame: &[u8], kinds: &[u16]) -> Vec<u8> {
+        let mut out = frame[..16].to_vec();
+        let mut count = 0u16;
+        let mut at = 16;
+        while at < frame.len() {
+            let kind = u16::from_le_bytes([frame[at], frame[at + 1]]);
+            let length = u32::from_le_bytes(frame[at + 4..at + 8].try_into().unwrap()) as usize;
+            if kind == section::STRINGS || kinds.contains(&kind) {
+                out.extend_from_slice(&frame[at..at + 8 + length]);
+                count += 1;
+            }
+            at += 8 + length;
+        }
+        out[6..8].copy_from_slice(&count.to_le_bytes());
+        out
+    }
+
+    /// Codex on #4068 at 435edbcd: a replacement table never inherits the previous
+    /// population's proof. Only the STATUS beside it keeps or grants completeness.
+    #[test]
+    fn a_positions_table_without_its_status_cannot_inherit_proof() {
+        let mut source = Store::default();
+        source.set_positions(vec![]);
+        source.reconcile_positions(true);
+        let pending = source.take_pending();
+        let mut writer = FrameWriter::new(Vec::new(), 0.0);
+        source.write(&pending, &mut writer);
+        let snapshot = writer.finish();
+        let proven = || {
+            let mut target = Store::default();
+            let mut state = IngestState::default();
+            apply(&mut target, &mut state, &parse(&snapshot).unwrap(), true).unwrap();
+            assert!(target.positions_complete());
+            (target, state)
+        };
+        source.upsert_position(native_position());
+        // A valid upsert leaves completeness unchanged; STATUS is still written.
+        let pending = source.take_pending();
+        let mut writer = FrameWriter::new(Vec::new(), 0.0);
+        source.write(&pending, &mut writer);
+        let frame = writer.finish();
+        let kinds: Vec<u16> = crate::wire::sections(&frame)
+            .map(|(kind, _)| kind)
+            .collect();
+        assert!(
+            kinds.contains(&section::POSITIONS) && kinds.contains(&section::STATUS),
+            "the source writes STATUS beside every positions table: {kinds:?}"
+        );
+        let (mut whole, mut state) = proven();
+        apply(&mut whole, &mut state, &parse(&frame).unwrap(), false).unwrap();
+        assert!(
+            whole.positions_complete() && whole.positions().len() == 1,
+            "a healthy table-only update keeps proof"
+        );
+        let (mut target, mut state) = proven();
+        let table = only(&frame, &[section::POSITIONS]);
+        for (with_table, failed_kind) in [
+            (true, section::BALANCE),
+            (true, section::STATUS),
+            (false, section::STATUS),
+        ] {
+            let partial = only(
+                &frame,
+                if with_table {
+                    &[section::POSITIONS]
+                } else {
+                    &[]
+                },
+            );
+            let mut parsed = parse(&partial).unwrap();
+            parsed.sections.push(Section {
+                kind: failed_kind,
+                revision: 0,
+                payload: &[],
+            });
+            let (mut target, mut state) = proven();
+            assert!(apply(&mut target, &mut state, &parsed, false).is_err());
+            assert!(
+                !target.positions_complete(),
+                "a refused STATUS or unpaired table cannot keep proof"
+            );
+        }
+        apply(&mut target, &mut state, &parse(&table).unwrap(), false).unwrap();
+        assert_eq!(target.positions().len(), 1);
+        assert!(
+            !target.positions_complete(),
+            "a table without its STATUS cannot keep the previous table's proof"
+        );
+        let status = only(&frame, &[section::STATUS]);
+        apply(&mut target, &mut state, &parse(&status).unwrap(), false).unwrap();
+        assert!(target.positions_complete(), "its STATUS restores proof");
     }
 
     #[test]
@@ -1060,6 +1667,7 @@ pub(crate) mod tests {
         assert_eq!(
             applied.orders_read,
             Some(ReadCovers {
+                from_reads: true,
                 account: Some(7.),
                 symbols: vec![]
             })
@@ -1391,6 +1999,8 @@ pub(crate) mod tests {
             is_spot: None,
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }
@@ -1480,6 +2090,198 @@ pub(crate) mod tests {
         let mut store = Store::default();
         ingest(&mut source, &mut IngestState::default(), &mut store, true);
         assert_eq!(store.tickers(), rows.as_slice());
+    }
+
+    fn stop(id: &str) -> crate::model::Order {
+        use crate::model::{Order, OrderSide, OrderStatus, OrderType};
+        Order {
+            id: id.into(),
+            parent_id: None,
+            status: OrderStatus::Open,
+            symbol: "BTCUSDT".into(),
+            kind: OrderType::StopLoss,
+            side: OrderSide::Sell,
+            price: 90.,
+            amount: 1.,
+            filled: 0.,
+            remaining: 1.,
+            reduce_only: true,
+            close: None,
+            client_order_id: None,
+            time_in_force: None,
+            last_update: 0.,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        }
+    }
+
+    /// A data source and a consumer that hold BTCUSDT and ETHUSDT, seeded at 1 000 ms. The
+    /// source has an order on BTCUSDT only.
+    fn priced_pair() -> (Store, IngestState, Store) {
+        let (mut source, mut state, mut store) =
+            (Store::default(), IngestState::default(), Store::default());
+        source.set_clock(1_000.);
+        store.set_clock(1_000.);
+        source.set_markets(vec![market("BTCUSDT"), market("ETHUSDT")]);
+        source.set_tickers(vec![
+            ticker("BTCUSDT", 100., None),
+            ticker("ETHUSDT", 10., None),
+        ]);
+        source.set_orders(vec![stop("stop")]);
+        ingest(&mut source, &mut state, &mut store, true);
+        (source, state, store)
+    }
+
+    /// The source's next frame at `now`, ingested there, and the sections it carried.
+    fn flush(source: &mut Store, state: &mut IngestState, store: &mut Store, now: f64) -> Vec<u16> {
+        source.set_clock(now);
+        store.set_clock(now);
+        let pending = source.take_pending();
+        let mut writer = FrameWriter::new(Vec::new(), now);
+        source.write(&pending, &mut writer);
+        let frame = writer.finish();
+        let frame = parse(&frame).unwrap();
+        apply(store, state, &frame, false).unwrap();
+        frame.sections.iter().map(|section| section.kind).collect()
+    }
+
+    fn mark_at(store: &Store, symbol: &str, now: f64) -> Option<f64> {
+        let mark = crate::model::StopTriggerType::MarkPrice;
+        crate::protective_amend::fresh_reference(store, symbol, mark, now)
+    }
+
+    const LAST_MARK_INDEX: u16 = (1 << 2) | (1 << 3) | (1 << 4);
+
+    #[test]
+    fn an_unchanged_price_the_venue_keeps_sending_stays_fresh_for_the_consumer() {
+        let (mut source, mut state, mut store) = priced_pair();
+        for now in [4_000., 7_000., 10_000.] {
+            source.set_clock(now);
+            for symbol in ["BTCUSDT", "ETHUSDT"] {
+                source.observe_ticker_fields(symbol, LAST_MARK_INDEX);
+            }
+            let sections = flush(&mut source, &mut state, &mut store, now);
+            assert_eq!(sections, [section::TICKER_REFERENCES], "nothing else moves");
+            assert_eq!(mark_at(&store, "BTCUSDT", now + 2_900.), Some(100.5));
+        }
+        assert!(
+            mark_at(&store, "ETHUSDT", 10_000.).is_none(),
+            "no order or position asks for it"
+        );
+    }
+
+    #[test]
+    fn a_stopped_stream_turns_stale_whatever_else_the_source_sends() {
+        let (mut source, mut state, mut store) = priced_pair();
+        source.set_clock(4_000.);
+        source.observe_ticker_fields("BTCUSDT", LAST_MARK_INDEX);
+        flush(&mut source, &mut state, &mut store, 4_000.);
+        // The stream is dead from here; the account keeps sending frames.
+        for now in [4_000., 5_500., 8_900.] {
+            source.set_orders(vec![stop(&now.to_string())]);
+            flush(&mut source, &mut state, &mut store, now);
+        }
+        assert_eq!(mark_at(&store, "BTCUSDT", 9_000.), Some(100.5));
+        assert!(mark_at(&store, "BTCUSDT", 9_001.).is_none());
+    }
+
+    #[test]
+    fn a_late_frame_says_how_old_its_price_is() {
+        let (mut source, mut state, mut store) = priced_pair();
+        source.set_clock(4_000.);
+        source.observe_ticker_fields("BTCUSDT", LAST_MARK_INDEX);
+        flush(&mut source, &mut state, &mut store, 8_000.);
+        assert_eq!(mark_at(&store, "BTCUSDT", 9_000.), Some(100.5));
+        assert!(mark_at(&store, "BTCUSDT", 9_001.).is_none());
+    }
+
+    #[test]
+    fn a_frame_delayed_on_the_way_does_not_make_its_price_look_newer() {
+        // The receiver's clock is ahead of the stamp by the 3 s the frame was under way.
+        for (written_at, stale_after) in [
+            (Some(4_000.), 9_000.),
+            (Some(8_000.), 12_000.),
+            (None, 12_000.),
+        ] {
+            let (mut source, mut state, mut store) = priced_pair();
+            source.set_clock(4_000.);
+            source.observe_ticker_fields("BTCUSDT", LAST_MARK_INDEX);
+            state.frame_written_at = written_at;
+            let pending = source.take_pending();
+            let mut writer = FrameWriter::new(Vec::new(), 4_000.);
+            source.write(&pending, &mut writer);
+            let frame = writer.finish();
+            store.set_clock(7_000.);
+            apply(&mut store, &mut state, &parse(&frame).unwrap(), false).unwrap();
+            assert_eq!(mark_at(&store, "BTCUSDT", stale_after), Some(100.5));
+            assert!(mark_at(&store, "BTCUSDT", stale_after + 1.).is_none());
+        }
+    }
+
+    #[test]
+    fn unchanged_prices_add_at_most_one_frame_a_second_and_never_repeat_a_change() {
+        let (mut source, mut state, mut store) = priced_pair();
+        let sections = flush(&mut source, &mut state, &mut store, 3_000.);
+        assert!(
+            sections.is_empty(),
+            "the consumer already has the seed's prices"
+        );
+        let mut frames = 0;
+        for tick in 0..100 {
+            let now = 4_000. + f64::from(tick) * 100.;
+            source.set_clock(now);
+            source.observe_ticker_fields("BTCUSDT", LAST_MARK_INDEX);
+            frames += flush(&mut source, &mut state, &mut store, now).len();
+            assert_eq!(mark_at(&store, "BTCUSDT", now), Some(100.5));
+        }
+        assert_eq!(frames, 10, "ten seconds of a price sent ten times a second");
+        source.set_clock(20_000.);
+        source.update_ticker("BTCUSDT", |t| {
+            t.last = 101.;
+            t.mark = 101.5;
+            t.index = 100.5;
+        });
+        assert_eq!(
+            flush(&mut source, &mut state, &mut store, 20_000.),
+            [section::TICKER_DELTAS],
+            "a change already dates its price"
+        );
+        assert_eq!(mark_at(&store, "BTCUSDT", 20_000.), Some(101.5));
+        assert!(flush(&mut source, &mut state, &mut store, 22_000.).is_empty());
+    }
+
+    #[test]
+    fn a_repeated_price_outlives_a_replaced_ticker_table() {
+        let (mut source, mut state, mut store) = priced_pair();
+        source.set_clock(4_000.);
+        source.observe_ticker_fields("BTCUSDT", LAST_MARK_INDEX);
+        let mut rows = source.tickers().to_vec();
+        rows.reverse();
+        source.set_tickers(rows);
+        flush(&mut source, &mut state, &mut store, 4_000.);
+        assert_eq!(mark_at(&store, "BTCUSDT", 9_000.), Some(100.5));
+    }
+
+    #[test]
+    fn a_malformed_reference_age_refuses_the_frame_and_dates_nothing() {
+        let (_, mut state, mut store) = priced_pair();
+        store.set_clock(9_000.);
+        for age in [f64::INFINITY, -1.] {
+            let mut writer = FrameWriter::new(Vec::new(), 9_000.);
+            writer.begin(section::TICKER_REFERENCES);
+            for ages in [[0.; 3], [0., age, 0.]] {
+                let symbol = writer.string("BTCUSDT");
+                writer.u32(symbol);
+                writer.u32(0);
+                writer.f64s(ages);
+            }
+            writer.end();
+            let frame = writer.finish();
+            assert!(apply(&mut store, &mut state, &parse(&frame).unwrap(), false).is_err());
+            assert!(mark_at(&store, "BTCUSDT", 9_000.).is_none());
+        }
     }
 
     #[test]
@@ -1707,6 +2509,203 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn frame_positions_keep_their_place_and_their_own_native_values() {
+        let row = |id: &str, contracts: f64| crate::model::Position {
+            id: id.into(),
+            contracts,
+            ..native_position()
+        };
+        let mut target = Store::default();
+        let mut state = IngestState::default();
+        for (rows, snapshot, expected) in [
+            (vec![row("A", 1.), row("B", 2.)], true, vec!["A", "B"]),
+            (vec![row("B", 3.), row("A", 4.)], false, vec!["A", "B"]),
+            // Another server, or a restarted one, may list the same rows in another order.
+            (
+                vec![row("C", 5.), row("B", 6.), row("A", 7.)],
+                true,
+                vec!["A", "B", "C"],
+            ),
+        ] {
+            let mut source = Store::default();
+            source.set_markets(vec![market("BTCUSDT")]);
+            source.set_positions(rows);
+            let mut writer = FrameWriter::new(Vec::new(), 0.0);
+            source.write(&source.account_snapshot(), &mut writer);
+            let bytes = writer.finish();
+            apply(&mut target, &mut state, &parse(&bytes).unwrap(), snapshot).unwrap();
+            let placed: Vec<_> = target.positions().iter().map(|p| p.id.as_str()).collect();
+            assert_eq!(placed, expected);
+            let sent = position_native_columns(&source);
+            for (at, native) in position_native_columns(&target).iter().enumerate() {
+                let from = source.positions().iter().position(|p| p.id == placed[at]);
+                assert_eq!(*native, sent[from.unwrap()]);
+            }
+        }
+    }
+
+    /// AGT-391: public `unrealizedPnl` is quote-valued on every market. A coin
+    /// PnL is valued at mark and kept as the native column.
+    fn inverse_pnl_store(units: crate::QuantityUnits, inverse: bool, notional: f64) -> Store {
+        let mut store = Store::default();
+        let mut m = market("BTCUSD");
+        m.is_inverse = Some(inverse);
+        m.contract_size = Some(1.);
+        store.set_quantity_units(units);
+        store.set_markets(vec![m]);
+        store.set_tickers(vec![crate::model::Ticker {
+            id: "BTCUSD".into(),
+            symbol: "BTCUSD".into(),
+            mark: 4_000.,
+            last: 4_000.,
+            ..Default::default()
+        }]);
+        let mut position = native_position();
+        position.symbol = "BTCUSD".into();
+        position.notional = notional;
+        position.contracts = 0.5;
+        position.unrealized_pnl = 0.25;
+        store.set_positions(vec![position]);
+        store
+    }
+
+    #[test]
+    fn frame_fed_receiver_with_the_catalogue_republishes_without_converting_again() {
+        let source = inverse_pnl_store(crate::QuantityUnits::Base, true, 1_000.);
+        let (mut target, _) = round_trip(&source);
+        // A real frame-fed page engine holds the catalogue and tickers too.
+        target.set_markets(source.markets().to_vec());
+        target.set_quantity_units(crate::QuantityUnits::Base);
+        let mut tickers = source.tickers().to_vec();
+        tickers[0].mark = 9_000.;
+        target.set_tickers(tickers);
+        assert_eq!(target.public_unrealized_pnl(0), Some(1_000.));
+        let (again, _) = round_trip(&target);
+        assert_eq!(again.positions()[0].unrealized_pnl, 1_000.);
+    }
+
+    #[test]
+    fn review_a_frame_fed_receiver_with_its_market_publishes_imported_pnl_once() {
+        let source = inverse_pnl_store(crate::QuantityUnits::Base, true, 1_000.);
+        let (mut target, _) = round_trip(&source);
+        if target.markets().is_empty() {
+            target.set_markets(source.markets().to_vec());
+        }
+        assert_eq!(target.markets()[0].is_inverse, Some(true));
+        assert_eq!(target.positions()[0].unrealized_pnl, 1_000.);
+        assert_eq!(target.public_unrealized_pnl(0), Some(1_000.));
+        assert_eq!(target.public_positions()[0].unrealized_pnl, 1_000.);
+    }
+
+    #[test]
+    fn review_a_inverse_loss_keeps_its_sign() {
+        let mut source = inverse_pnl_store(crate::QuantityUnits::Base, true, 1_000.);
+        source.update_positions(|p| p.unrealized_pnl = -0.25);
+        assert_eq!(source.public_unrealized_pnl(0), Some(-1_000.));
+    }
+
+    #[test]
+    fn inverse_coin_pnl_is_published_in_quote_with_the_coin_as_native() {
+        use crate::QuantityUnits;
+        for units in [
+            QuantityUnits::Base,
+            QuantityUnits::InverseNative,
+            QuantityUnits::InverseContractSized,
+        ] {
+            let source = inverse_pnl_store(units, true, 1_000.);
+            // 0.25 BTC at the 4000 mark, despite the older 2000 sizing price.
+            assert_eq!(source.public_unrealized_pnl(0), Some(1_000.), "{units:?}");
+            assert_eq!(
+                source.public_positions()[0].unrealized_pnl,
+                1_000.,
+                "{units:?}"
+            );
+            assert_eq!(source.positions()[0].unrealized_pnl, 0.25, "{units:?}");
+            assert_eq!(
+                position_native_columns(&source)[0].1[1],
+                Some(0.25),
+                "{units:?}"
+            );
+            let (target, _) = round_trip(&source);
+            assert_eq!(target.positions()[0].unrealized_pnl, 1_000., "{units:?}");
+            // A frame-fed receiver republishes the imported value, never converting twice.
+            let (again, _) = round_trip(&target);
+            assert_eq!(again.positions()[0].unrealized_pnl, 1_000., "{units:?}");
+            assert_eq!(
+                position_native_columns(&again)[0].1[1],
+                Some(0.25),
+                "{units:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mark_deltas_republish_inverse_coin_pnl_at_the_new_price() {
+        use crate::QuantityUnits;
+        let mut source = inverse_pnl_store(QuantityUnits::Base, true, 1_000.);
+        let (mut state, mut target) = (IngestState::default(), Store::default());
+        ingest(&mut source, &mut state, &mut target, true);
+        assert_eq!(target.positions()[0].unrealized_pnl, 1_000.);
+
+        source.update_ticker("BTCUSD", |t| t.last = 6_000.);
+        assert!(!ingest(&mut source, &mut state, &mut target, false).positions);
+
+        source.update_ticker("BTCUSD", |t| t.mark = 6_000.);
+        ingest(&mut source, &mut state, &mut target, false);
+        assert_eq!(target.positions()[0].unrealized_pnl, 1_500.);
+
+        let mut tickers = source.tickers().to_vec();
+        tickers[0].mark = f64::NAN;
+        source.set_tickers(tickers);
+        ingest(&mut source, &mut state, &mut target, false);
+        assert_eq!(target.positions()[0].unrealized_pnl, 500.);
+
+        let mut quote = inverse_pnl_store(QuantityUnits::ContractCount, true, 1_000.);
+        let (mut state, mut target) = (IngestState::default(), Store::default());
+        ingest(&mut quote, &mut state, &mut target, true);
+        quote.update_ticker("BTCUSD", |t| t.mark = 6_000.);
+        assert!(!ingest(&mut quote, &mut state, &mut target, false).positions);
+    }
+
+    #[test]
+    fn inverse_coin_pnl_without_a_sizing_price_uses_the_mark() {
+        let source = inverse_pnl_store(crate::QuantityUnits::Base, true, f64::NAN);
+        assert_eq!(source.public_unrealized_pnl(0), Some(1_000.));
+    }
+
+    #[test]
+    fn inverse_coin_pnl_uses_only_a_finite_positive_mark_before_the_sizing_price() {
+        for mark in [0., -1., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut source = inverse_pnl_store(crate::QuantityUnits::Base, true, 1_000.);
+            let mut tickers = source.tickers().to_vec();
+            tickers[0].mark = mark;
+            tickers[0].last = 9_000.;
+            source.set_tickers(tickers);
+            assert_eq!(source.public_unrealized_pnl(0), Some(500.), "{mark}");
+        }
+        let mut source = inverse_pnl_store(crate::QuantityUnits::Base, true, 1_000.);
+        source.set_tickers(vec![]);
+        assert_eq!(source.public_unrealized_pnl(0), Some(500.));
+    }
+
+    #[test]
+    fn quote_pnl_is_published_unchanged() {
+        use crate::QuantityUnits;
+        // Linear rows, and OKX's contract counts, already hold quote PnL.
+        for (units, inverse) in [
+            (QuantityUnits::Base, false),
+            (QuantityUnits::NativePlacement, false),
+            (QuantityUnits::ContractCount, true),
+            (QuantityUnits::InverseContractSized, false),
+        ] {
+            let source = inverse_pnl_store(units, inverse, 1_000.);
+            assert_eq!(source.public_unrealized_pnl(0), Some(0.25), "{units:?}");
+            let (target, _) = round_trip(&source);
+            assert_eq!(target.positions()[0].unrealized_pnl, 0.25, "{units:?}");
+        }
+    }
+
     fn explicit_position_frame(native: [f64; 2], presence: u32) -> Vec<u8> {
         explicit_position_columns(
             [
@@ -1862,6 +2861,7 @@ pub(crate) mod tests {
                 target.update_positions(|p| {
                     if p.id == "native-position" {
                         p.contracts = 0.;
+                        p.notional = 0.;
                     }
                 });
                 assert_eq!(target.positions()[0].id, "sibling");
@@ -1993,6 +2993,7 @@ pub(crate) mod tests {
                 "remove" => {
                     target.upsert_position(crate::model::Position {
                         contracts: 0.,
+                        notional: 0.,
                         ..row.clone()
                     });
                     target.upsert_position(row);
@@ -2073,6 +3074,172 @@ pub(crate) mod tests {
         let flag = |id: &str| store.order(id).unwrap().extra.as_ref().unwrap().native_algo;
         assert!(flag("algo"));
         assert!(!flag("legacy"));
+    }
+
+    /// Bit 22 says the venue has taken the order. An older producer's word never says it, and
+    /// an older reader's masks do not see it.
+    #[test]
+    fn a_taken_order_round_trips_and_an_older_word_does_not_claim_it() {
+        use crate::model::{OrderExtra, PositionSide, order_trigger_word as word};
+        let extra = |taken| OrderExtra {
+            native_algo: true,
+            position_side: Some(PositionSide::Short),
+            taken,
+            ..OrderExtra::default()
+        };
+        let (older, newer) = (word::encode(&extra(false)), word::encode(&extra(true)));
+        assert_eq!(older >> 22, 0);
+        assert_eq!(newer, older | (1 << 22));
+        assert_eq!(word::position_side(newer), Some(PositionSide::Short));
+        let row = |id: &str, taken| {
+            let mut order = crate::model::CancelOrderRef {
+                id: id.into(),
+                symbol: "BTCUSDT".into(),
+            }
+            .limit_stand_in();
+            order.extra = Some(extra(taken));
+            order
+        };
+        let mut source = Store::default();
+        source.set_orders(vec![row("taken", true), row("undecided", false)]);
+        let (store, _) = round_trip(&source);
+        assert_eq!(store.orders(), source.orders());
+    }
+
+    #[test]
+    fn stop_scope_round_trips_without_changing_legacy_triggers() {
+        use crate::model::{OrderExtra, StopScope, order_trigger_word as word};
+        for scope in [None, Some(StopScope::Position), Some(StopScope::Standalone)] {
+            let mut source = Store::default();
+            let mut order = crate::model::CancelOrderRef {
+                id: "scope".into(),
+                symbol: "BTCUSDT".into(),
+            }
+            .limit_stand_in();
+            order.extra = Some(OrderExtra {
+                stop_scope: scope,
+                native_algo: true,
+                ..OrderExtra::default()
+            });
+            source.set_orders(vec![order]);
+            let (store, _) = round_trip(&source);
+            assert_eq!(store.orders(), source.orders());
+            let encoded = word::encode(source.orders()[0].extra.as_ref().unwrap());
+            assert_eq!(word::stop_scope(encoded), scope);
+            assert_eq!(encoded & 0xffff, 0);
+        }
+        assert_eq!(word::stop_scope(3 << word::STOP_SCOPE_SHIFT), None);
+    }
+
+    /// TEAL-963: bit 19 carries a venue's "no stop-loss" both ways, and a priced stop-loss
+    /// outranks it, so no reader sees both.
+    #[test]
+    fn stop_loss_absence_round_trips_and_yields_to_a_stop_price() {
+        use crate::model::{OrderExtra, OrderStatus, OrderType, order_trigger_word as word};
+        let row = |id: &str, stop_loss| {
+            let mut order = crate::model::CancelOrderRef {
+                id: id.into(),
+                symbol: "BTCUSDT".into(),
+            }
+            .limit_stand_in();
+            order.stop_loss = stop_loss;
+            order.extra = Some(OrderExtra {
+                stop_loss_absent: true,
+                ..OrderExtra::default()
+            });
+            order
+        };
+        let mut leg = row("legged__stop_loss", None);
+        (leg.parent_id, leg.kind, leg.extra) = (Some("legged".into()), OrderType::StopLoss, None);
+        let mut gone = row("cleared__stop_loss", None);
+        (gone.parent_id, gone.kind, gone.extra) =
+            (Some("cleared".into()), OrderType::StopLoss, None);
+        gone.status = OrderStatus::Canceled;
+        let mut source = Store::default();
+        source.set_orders(vec![
+            row("bare", None),
+            row("priced", Some(90.0)),
+            row("legged", None),
+            leg,
+            row("cleared", None),
+            gone,
+        ]);
+        let (store, _) = round_trip(&source);
+        let absent = |id: &str| {
+            let extra = store.order(id).unwrap().extra.as_ref();
+            extra.is_some_and(|extra| extra.stop_loss_absent)
+        };
+        assert!(absent("bare"));
+        assert!(!absent("priced"));
+        // a working leg is a stop until a census removes it; a cancelled one is not
+        assert!(!absent("legged"));
+        assert!(absent("cleared"));
+        assert_eq!(store.order("priced").unwrap().stop_loss, Some(90.0));
+        let encoded = word::encode(source.orders()[0].extra.as_ref().unwrap());
+        assert_eq!(encoded, word::STOP_LOSS_ABSENT);
+        assert_eq!(word::stop_scope(encoded), None);
+    }
+
+    /// TEAL-487: bits 20-21 carry the hedge leg. A build that predates them masks every field it
+    /// reads, so it decodes the same row; a word from such a build has them clear and reads as unknown.
+    #[test]
+    fn position_side_round_trips_and_either_build_reads_the_others_word() {
+        use crate::model::{
+            OrderExtra, PositionSide, StopScope, StopTriggerType, order_trigger_word as word,
+        };
+        let extra = |position_side| OrderExtra {
+            stop_scope: Some(StopScope::Standalone),
+            tp_trigger_type: Some(StopTriggerType::LastPrice),
+            sl_trigger_type: Some(StopTriggerType::IndexPrice),
+            native_algo: true,
+            stop_loss_absent: true,
+            position_side,
+            ..OrderExtra::default()
+        };
+        // The word a build without the field writes: bits 0-19 only.
+        let older = word::encode(&extra(None));
+        assert_eq!(older >> 20, 0);
+        assert_eq!(word::position_side(older), None);
+        for (side, bits) in [(PositionSide::Long, 1), (PositionSide::Short, 2)] {
+            let newer = word::encode(&extra(Some(side)));
+            assert_eq!(newer, older | (bits << 20));
+            // Every mask such a build applies.
+            let older_reader = |w: u32| {
+                (
+                    w & 0xff,
+                    (w >> 8) & 0xff,
+                    w & (1 << 16) != 0,
+                    (w >> 17) & 3,
+                    w & (1 << 19) != 0,
+                )
+            };
+            assert_eq!(older_reader(newer), older_reader(older));
+            assert_eq!(word::position_side(newer), Some(side));
+        }
+        assert_eq!(word::position_side(3 << word::POSITION_SIDE_SHIFT), None);
+        let row = |id: &str, extra| {
+            let mut order = crate::model::CancelOrderRef {
+                id: id.into(),
+                symbol: "BTCUSDT".into(),
+            }
+            .limit_stand_in();
+            order.extra = extra;
+            order
+        };
+        let leg = |side| {
+            Some(OrderExtra {
+                position_side: Some(side),
+                ..OrderExtra::default()
+            })
+        };
+        let mut source = Store::default();
+        source.set_orders(vec![
+            row("long", leg(PositionSide::Long)),
+            row("short", leg(PositionSide::Short)),
+            row("oneway", None),
+        ]);
+        let (store, _) = round_trip(&source);
+        assert_eq!(store.orders(), source.orders());
     }
 
     #[test]

@@ -11,6 +11,11 @@ pub(super) struct State {
     grants: Vec<Grant>,
     active: Option<Active>,
 }
+impl State {
+    pub(super) fn cancelling(&self) -> bool {
+        self.active.is_some()
+    }
+}
 struct Grant {
     symbol: String,
     entitlement: Entitlement,
@@ -152,7 +157,7 @@ impl PhemexPerpetuals {
             return;
         }
         while let Some(step) = self.trading.late.pop_front() {
-            let Call::Cancel { before, ids } = &step.call else {
+            let Call::Cancel { before, ids, .. } = &step.call else {
                 unreachable!("late queue contains only native cancels")
             };
             let side = step
@@ -294,7 +299,7 @@ impl PhemexPerpetuals {
         if cx.validate_http_context(&pending.context).is_err() {
             return;
         }
-        let Call::Cancel { before, ids } = &active.native.call else {
+        let Call::Cancel { before, ids, .. } = &active.native.call else {
             unreachable!()
         };
         let mut envelope_refusal = None;
@@ -303,13 +308,13 @@ impl PhemexPerpetuals {
                 return Err(format!("HTTP {}: {}", response.status, response.body));
             }
             let env: Envelope = serde_json::from_str(response.body)
-                .map_err(|_| "Phemex malformed write acknowledgement".to_string())?;
+                .map_err(|_| "Phemex’s reply couldn’t be read".to_string())?;
             if env.error.is_some() || env.code.is_some_and(|code| code != 0) {
                 envelope_refusal = env.code.filter(|code| *code != 0).map(NativeCode::Int);
                 return Err(format!("Phemex {} {}", env.code.unwrap_or(-1), env.msg));
             }
             if env.code.is_none() {
-                return Err("Phemex malformed write acknowledgement".into());
+                return Err("Phemex’s reply couldn’t be read".into());
             }
             if self.account.order_revision() != active.native.revision {
                 return Err(
@@ -451,12 +456,21 @@ impl PhemexPerpetuals {
 #[path = "../../tests/support/repair_signer.rs"]
 mod repair_test_signer;
 
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod tests {
     use super::*;
     use safe_cex_engine::repair::RepairRefusal;
     use safe_cex_engine::request_context::{Credential, ReconciliationData};
     use safe_cex_engine::{Action, Engine, Event, SignStep, TimerId, Venue};
+
+    /// TEAL-872 (Claude r4 2, #4426): Phemex's command repairs keep the command id but not the
+    /// host's send authority, so it never declares its command writes fenced. The engine also
+    /// refuses a fenced venue's command repair (`a_fenced_venue_mints_no_command_repair`).
+    #[test]
+    fn phemex_does_not_fence_its_command_writes() {
+        assert!(!<crate::PhemexPerpetuals as Venue>::fences_command_writes());
+    }
 
     struct RefuseHeaders(crate::dispatch_signing::Http);
     impl SignStep for RefuseHeaders {
@@ -521,6 +535,8 @@ mod tests {
             query: format!("symbol=BTCUSDT&posSide=Merged&orderID={}", order.id),
             call: Call::Cancel {
                 ids: vec![order.id.clone()],
+                named: vec![],
+                symbol: order.symbol.clone(),
                 before: vec![order],
             },
             replacement: None,

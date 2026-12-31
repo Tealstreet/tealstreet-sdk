@@ -70,7 +70,7 @@ describe('normal CLI worker command failure attribution', () => {
     expect(result).toMatchObject({
       reqId: 'partial',
       success: false,
-      error: 'second leg rejected',
+      error: 'second leg rejected. Placed: ID venue-1.',
       errorDetails: {
         code: 'ORDER_REJECTED',
         partialOrderIds: ['venue-1'],
@@ -82,6 +82,45 @@ describe('normal CLI worker command failure attribution', () => {
     expect(result.errorDetails).not.toHaveProperty('outcome');
     expect(result.errorDetails).not.toHaveProperty('clientOrderIds');
   });
+
+  it('raises one error event for a lost order of any command', async () => {
+    const { exchange, emit } = fixture(Object.assign(new Error('lost'), { outcome: 'unknown' }));
+    await routeCommands(exchange, 'BTCUSDT', 'buy 100$');
+    expect(emit.mock.calls.filter(([event]) => event === 'error')).toEqual([['error', 'lost']]);
+  });
+
+  it.each([
+    ['nope; buy', undefined, 'notSent'],
+    ['buy; buy', undefined, 'notSent'],
+    ['buy 100$; buy', { outcome: 'notSent' }, 'notSent'],
+    ['buy 100$; buy', { outcome: 'rejected' }, 'rejected'],
+    ['buy 100$; buy', { outcome: 'unknown' }, 'unknown'],
+    ['buy 100$; buy', {}, 'unknown'],
+    ['buy 100$; buy', 'accepted', 'rejected'],
+    ['@buy 100$; buy', 'accepted', 'unknown'],
+  ])('answers "%s" after %o as %s', async (command, first, outcome) => {
+    const { exchange, emit, placeOrder } = fixture(Object.assign(new Error('no'), first));
+    if (first === 'accepted') placeOrder.mockResolvedValue(['a']);
+    await routeCommands(exchange, 'BTCUSDT', command, 'chain');
+    const result = emit.mock.calls.find(([event]) => event === 'exec-result')?.[1];
+    expect(result).toMatchObject({ success: false, errorDetails: { outcome } });
+  });
+
+  it.each([
+    ['one accepted and one lost', [['a'], { outcome: 'unknown' }], 1],
+    ['one accepted and one refused', [['a'], { outcome: 'rejected' }], 0],
+  ])('shows a macro swarm with %s to a caller that reads no reply', async (_name, answers, shown) => {
+    const { exchange, emit, placeOrder } = fixture(new Error('unused'));
+    for (const answer of answers) {
+      if (Array.isArray(answer)) placeOrder.mockResolvedValueOnce(answer);
+      else placeOrder.mockRejectedValueOnce(Object.assign(new Error('no'), answer));
+    }
+    await routeCommands(exchange, 'BTCUSDT', 'swarm buy 1000$ into 2');
+    expect(placeOrder).toHaveBeenCalledTimes(2);
+    const errors = emit.mock.calls.filter(([event]) => event === 'error');
+    expect(errors).toHaveLength(shown);
+    if (shown) expect(errors[0][1]).toMatch(/1 placed \(order IDs a\), 1 BTCUSDT buy .*We couldn’t confirm this order\./);
+  });
 });
 
 function fixture(error: Error) {
@@ -90,7 +129,7 @@ function fixture(error: Error) {
   const exchange = {
     name: 'binance',
     store: {
-      markets: [{ symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } }],
+      markets: [{ id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } }],
       tickers: [{ symbol: 'BTCUSDT', last: 50000 }],
       orders: [],
       positions: [],

@@ -17,8 +17,8 @@ if [[ -f "$archive" ]] && ! verify "$archive"; then
 fi
 if [[ ! -f "$archive" ]]; then
   curl --fail --silent --show-error --location \
-    --retry 3 --retry-all-errors --retry-delay 2 --retry-max-time 180 \
-    --connect-timeout 15 --max-time 60 -o "$staging/download.tar.gz" \
+    --retry 3 --retry-all-errors --retry-delay 2 --retry-max-time 600 \
+    --connect-timeout 15 --max-time 300 -o "$staging/download.tar.gz" \
     "https://github.com/WebAssembly/binaryen/releases/download/version_$version/binaryen-version_$version-x86_64-linux.tar.gz"
   verify "$staging/download.tar.gz"
   mv "$staging/download.tar.gz" "$archive"

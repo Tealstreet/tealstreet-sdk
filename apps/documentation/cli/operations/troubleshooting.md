@@ -89,26 +89,8 @@ Commands that do not need the venue — `alias`, `simulation`, `fatfinger`,
 
 ## "HyroTrader production REST URL is not configured"
 
-This is not an API-key rejection. Current CLI builds default to
-`https://sim-tealstreet.hyro.site`, so you should normally see this only on an
-older build or when a custom environment clears the configured Hyro endpoints.
-
-Update the CLI first. If HyroTrader or Tealstreet gave you a different
-challenge REST origin, set it in the same shell that launches the CLI, then
-reconnect:
-
-```bash
-export NEXT_PUBLIC_HYROTRADER_PROD_REST_URL="https://<hyro-production-origin>"
-tealstreet interactive --account <hyro-account-name>
-```
-
-Use the origin only, not a `/v5/...` path. The CLI normally derives the
-public and private WebSocket URLs from that REST origin. If HyroTrader or
-Tealstreet gives you separate WebSocket hosts, set the optional overrides
-listed in [Config files → Exchange endpoint overrides](./config-files.md#exchange-endpoint-overrides).
-
-The `NEXT_PUBLIC_HYROTRADER_SIMULATOR_*` variables are for Tealstreet's
-shared demo/development simulator path, not ordinary challenge accounts.
+This is not an API-key rejection. It comes from an older CLI build: current builds always
+connect challenge accounts to `https://sim-bybit.hyro.trade`. Update the CLI, then reconnect.
 
 ## "Why is Bybit returning a 403 geo-block?"
 
@@ -119,10 +101,6 @@ routing from inside the REPL:
 ```text
 > accounts add -n mybybit -e bybit -k <KEY> -s <SECRET> --tealstreet-proxy --proxy-region SG
 ```
-
-This only changes how the CLI reaches Bybit. TradingView webhooks are set
-up separately — see
-[Webhook from TradingView](../recipes/webhook-from-tradingview.md).
 
 ---
 
@@ -225,6 +203,38 @@ when a newer version exists.
 
 After `update`, restart the CLI. The banner only suppresses for the
 current process.
+
+---
+
+## The web app never offers to connect to the CLI
+
+Account sync between the CLI and the web app (or the desktop app) starts
+with a **Connect to CLI?** prompt in the browser. A browser that has not
+paired before only shows it once the CLI has checked in for your account
+on that operating system. Check, in order:
+
+1. **The CLI is signed in** with the same account as the web app. At the
+   `tealstreet` prompt, a `listener: not logged in` warning means it is
+   not: run `login`, then restart the CLI.
+2. **No check-in warning at startup.** `listener: could not tell
+Tealstreet this CLI is running (…)` means the check-in failed, with
+   the reason in brackets. Restart the CLI to retry. `rejected this
+   CLI's login (HTTP 401)` means the saved login has expired, and
+   `(HTTP 403)` means it was not made by the CLI's own `login` (for
+   example, one saved before pairing existed): either way, run `login`
+   again, then restart the CLI. `already pairs the most CLI installs it
+   allows on this platform in 30 days (HTTP 409)` means too many installs
+   checked in recently: use an install that has paired before, or wait
+   for an unused one to expire.
+3. **The CLI was started before you switch back to the tab.** The web
+   app looks again whenever the tab regains focus, or reload it.
+4. **Same computer.** The web app reaches the CLI on `127.0.0.1`, so the
+   browser and the CLI must run on one machine. Running the web app and
+   the desktop app at the same time is fine; each pairs on its own.
+
+If sync still cannot start, add the key directly with
+`tealstreet account add` (see [Getting started](../getting-started.md)).
+The full flow is in [Listener](./listener.md#web-auto-connect-gate).
 
 ---
 

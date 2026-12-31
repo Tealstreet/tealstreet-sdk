@@ -1,3 +1,4 @@
+// Rule 5 (#3726): display pins follow the new copy; outcome and no-send guards remain.
 mod support;
 use safe_cex_engine::signing::{Provider, SignError, SignFuture, SignRequest, SignResult, Signer};
 use safe_cex_engine::{Action, Command, Event, Notice, Outcome, Query};
@@ -28,6 +29,7 @@ impl Signer for Gate {
 struct Refusing {
     local: Provider,
     refuse: Arc<AtomicBool>,
+    error: SignError,
 }
 impl Signer for Refusing {
     fn sign(&self, work: SignRequest) -> SignFuture {
@@ -35,7 +37,7 @@ impl Signer for Refusing {
     }
     fn sign_ready(&self, work: &SignRequest) -> Option<Result<SignResult, SignError>> {
         if self.refuse.load(Ordering::SeqCst) {
-            Some(Err(SignError::Refused))
+            Some(Err(self.error))
         } else {
             self.local.sign_ready(work)
         }
@@ -57,11 +59,15 @@ fn configured(parked: Arc<AtomicBool>) -> Harness {
             .unwrap();
     })
 }
-fn refusing(refuse: Arc<AtomicBool>) -> Harness {
+fn refusing(refuse: Arc<AtomicBool>, error: SignError) -> Harness {
     Harness::started_configure(options(), false, |engine| {
         let local = engine.signer().unwrap();
         engine
-            .set_signer(Some(Arc::new(Refusing { local, refuse })))
+            .set_signer(Some(Arc::new(Refusing {
+                local,
+                refuse,
+                error,
+            })))
             .unwrap();
     })
 }
@@ -80,7 +86,7 @@ fn load_classic(h: &mut Harness) {
 #[test]
 fn provider_refused_probe_does_not_promote_classic_or_open_private_socket() {
     let refuse = Arc::new(AtomicBool::new(false));
-    let mut h = refusing(refuse.clone());
+    let mut h = refusing(refuse.clone(), SignError::Refused);
     let catalogue = h.take("/contracts");
     refuse.store(true, Ordering::SeqCst);
     h.engine.handle(
@@ -114,7 +120,7 @@ fn provider_refused_probe_does_not_promote_classic_or_open_private_socket() {
 #[test]
 fn unsent_identity_provider_refusal_is_typed_and_not_an_empty_success() {
     let refuse = Arc::new(AtomicBool::new(false));
-    let mut h = refusing(refuse.clone());
+    let mut h = refusing(refuse.clone(), SignError::Refused);
     load_classic(&mut h);
     refuse.store(true, Ordering::SeqCst);
     h.engine
@@ -171,7 +177,7 @@ fn place(h: &mut Harness, command: u32) {
 /// refusal is that call's unreleased failure.
 fn refusing_classic() -> (Harness, Arc<AtomicBool>) {
     let refuse = Arc::new(AtomicBool::new(false));
-    let mut h = refusing(refuse.clone());
+    let mut h = refusing(refuse.clone(), SignError::Refused);
     load_classic(&mut h);
     (h, refuse)
 }
@@ -242,8 +248,11 @@ fn metadata_provider_refusal_bypasses_transport_read_retry() {
 }
 
 fn uta() -> (Harness, Arc<AtomicBool>) {
+    uta_with(SignError::Refused)
+}
+fn uta_with(error: SignError) -> (Harness, Arc<AtomicBool>) {
     let parked = Arc::new(AtomicBool::new(false));
-    let mut h = refusing(parked.clone());
+    let mut h = refusing(parked.clone(), error);
     h.load_public();
     h.respond(
         "/account/settings",
@@ -328,7 +337,7 @@ fn rollback_provider_refusal_preserves_original_native_rejection_details() {
     // The note now comes from `end`, which every unfinished rollback reaches.
     assert_eq!(
         error.message,
-        "Bitget 40017: replace rejected (HTTP 200); protection is not in place; re-place it now; Your BTCUSDT long position has no stop: the old stop was canceled and its replacement refused; protection rollback failed: Signing provider refused the request"
+        "Bitget 40017: replace rejected (HTTP 200); protection is not in place; re-place it now; Your BTCUSDT long position has no stop: the previous stop was cancelled and its replacement was declined; protection rollback failed: Signing provider refused the request"
     );
     assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
 }
@@ -477,4 +486,87 @@ fn private_login_work_is_the_declared_three_part_seconds_suffix() {
             safe_cex_crypto::Encoding::Base64
         )
     );
+}
+/// The venue's own `order.outcome_unknown` suppresses the engine's journal report.
+#[test]
+fn signature_retry_provider_refusal_reports_unknown_exactly_once() {
+    let (mut h, refuse) = refusing_classic();
+    place(&mut h, 47);
+    h.collect();
+    let write = h.take("/batch-place-order");
+    refuse.store(true, Ordering::SeqCst);
+    h.engine.handle(
+        h.now,
+        Event::HttpResponse {
+            request: write.id,
+            response: safe_cex_engine::Response {
+                status: 200,
+                headers: "",
+                body: r#"{"code":"40009","msg":"signature error","data":null}"#,
+            },
+        },
+    );
+    let out = safe_cex_engine::test_support::prepared_actions(&mut h.engine, h.now);
+    assert_eq!(failed(&out, 47)[0].outcome, Some(Outcome::Unknown));
+    let events = safe_cex_engine::test_support::outcome_unknown_events(&out);
+    assert_eq!(events.len(), 1, "{events:?}");
+    // Bitget reports its own Unknown; the engine does not add a second.
+    assert!(
+        events[0].fields.contains(&("command", "command-47".into())),
+        "{:?}",
+        events[0].fields
+    );
+    let later = safe_cex_engine::test_support::prepared_actions(&mut h.engine, h.now);
+    assert!(safe_cex_engine::test_support::outcome_unknown_events(&later).is_empty());
+}
+
+/// TEAL-1297: the smaller stop that follows a refusal is not signed, so nothing covers the position.
+#[test]
+fn an_unsigned_smaller_stop_says_the_position_has_none() {
+    for error in [SignError::Refused, SignError::TimedOut] {
+        let (mut h, refuse) = uta_with(error);
+        h.command(Command::PlaceOrders {
+        command: 52,
+        orders: serde_json::from_str(r#"[{"symbol":"BTCUSDT","type":"market","side":"buy","amount":0.4},{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":1.4,"price":80}]"#).unwrap(),
+    });
+        h.respond(
+            "/place-order",
+            200,
+            r#"{"code":"00000","data":{"orderId":"entry"}}"#,
+        );
+        let stop = h.take("/place-strategy-order");
+        refuse.store(true, Ordering::SeqCst);
+        h.engine.handle(
+        h.now,
+        Event::HttpResponse {
+            request: stop.id,
+            response: safe_cex_engine::Response {
+                status: 400,
+                headers: "",
+                body: r#"{"code":"25225","msg":"Insufficient available quantity in position","data":null}"#,
+            },
+        },
+    );
+        let out = safe_cex_engine::test_support::prepared_actions(&mut h.engine, h.now);
+        assert!(!out.iter().any(
+            |a| matches!(a, Action::Http(http) if http.url.contains("/place-strategy-order"))
+        ));
+        let told: Vec<_> = out
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::Event(event))
+                    if event.code == safe_cex_engine::log::code::ORDER_PARTIALLY_FILLED =>
+                {
+                    Some(event.message.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                "Your BTCUSDT stop loss was not placed, so 1.4 BTC has no stop loss. Check your position and add one."
+            ]
+        );
+    }
 }

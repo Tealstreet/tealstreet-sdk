@@ -11,6 +11,39 @@ const POSITION: &str = r#"{"positionId":739113577038255616,"symbol":"BTC_USDT","
 const ORDER: &str = r#"{"orderId":739113577038255617,"symbol":"BTC_USDT","side":4,"orderType":1,"vol":30,"dealVol":10,"price":65000,"state":2,"updateTime":1700000000000}"#;
 
 #[test]
+fn completeness_rejected_first_position_never_proves_flat() {
+    let (mut e, _, reads, _) = private_started();
+    for r in &reads {
+        let body = if r.url.contains("open_positions") {
+            format!(
+                r#"{{"success":true,"code":0,"data":[{}]}}"#,
+                POSITION.replace("\"holdVol\":60", "\"holdVol\":{}")
+            )
+        } else {
+            r#"{"success":true,"code":0,"data":[]}"#.into()
+        };
+        response(&mut e, r, &body);
+    }
+    assert!(e.store().loaded().positions);
+    assert!(e.store().positions().is_empty());
+    assert!(!e.store().positions_complete());
+    assert_eq!(e.store().positions_complete_except().join(","), "");
+}
+
+#[test]
+fn completeness_clean_census_is_revoked_by_an_unreadable_stream_position() {
+    let (mut e, socket) = scoped_ready();
+    assert!(e.store().positions_complete());
+    ws(
+        &mut e,
+        socket,
+        r#"{"channel":"push.personal.position","data":{"symbol":"BTC_USDT","holdVol":{}}}"#,
+    );
+    assert!(e.store().positions().is_empty());
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
 fn startup_signs_reads_and_login_filters_all_order_surfaces() {
     let (mut e, socket, reads, _) = private_started();
     assert_eq!(reads.len(), 5);
@@ -124,6 +157,36 @@ fn fills_emit_once_and_never_increment_cumulative_order_fills() {
     }
     assert_eq!(fill_count, 1);
     assert!(!e.has_actions() || e.drain_actions().all(|a| !matches!(a, Action::Http(_))));
+}
+
+// AGT-83: the deal's trade id (else its deal id) is the fill identity.
+#[test]
+fn deal_trade_id_is_the_fill_identity_and_equal_partials_stay_distinct() {
+    let (mut e, socket, _, _) = private_started();
+    e.take_frame(150.0);
+    for identity in [
+        r#""tradeId":"t1","#,
+        r#""tradeId":"t2","#,
+        r#""id":"d3","#,
+        "",
+    ] {
+        let text = format!(
+            r#"{{"channel":"push.personal.order.deal","data":{{{identity}"orderId":739113577038255617,"symbol":"BTC_USDT","side":4,"price":65000,"vol":10}}}}"#
+        );
+        ws(&mut e, socket, &text);
+    }
+    let frame = e.take_frame(200.0).unwrap();
+    let identities: Vec<_> = safe_cex_engine::wire::fills(frame)
+        .unwrap()
+        .into_iter()
+        .map(|fill| (fill.id, fill.order_id, fill.amount))
+        .collect();
+    let order = "739113577038255617";
+    // The frame writes the order id where `Fill.id` is None (`fill_output::event_id`).
+    assert_eq!(
+        identities,
+        ["t1", "t2", "d3", order].map(|id| (Some(id.to_owned()), order.to_owned(), 0.001))
+    );
 }
 
 #[test]
@@ -750,6 +813,7 @@ fn owned_position_on_filtered_market_is_skipped_and_the_snapshot_commits() {
     let positions = e.store().positions();
     assert_eq!(positions.len(), 1);
     assert_eq!(positions[0].symbol, "BTCUSDT");
+    assert_eq!(e.store().positions_complete_except().join(","), "HIDE_USDT");
     assert!(e.store().order("739113577038255617").is_some());
     assert!(e.drain_actions().any(|action| matches!(action,
         Action::Notice(safe_cex_engine::Notice::Event(safe_cex_engine::LogEvent { message, .. })) if message.contains("uncatalogued market HIDEUSDT"))));
@@ -1615,6 +1679,18 @@ impl ReporterHarness {
     }
 }
 
+/// The CLI confirms a fill's size by this date: nothing else can on MEXC (TEAL-1450). It is one poll old,
+/// as the balance and orders of the poll before landed after its positions.
+#[test]
+fn every_positions_poll_moves_the_date_on_to_the_poll_before() {
+    let mut h = ReporterHarness::new();
+    for _ in 0..3 {
+        let before = h.now;
+        h.cycle(REPORTER_ASSET, POSITION);
+        assert_eq!(h.engine.store().positions_requested_at(), Some(before));
+    }
+}
+
 #[test]
 fn reporter_clean_coin_namespace_does_not_rearm_position_or_anonymous_keys() {
     let mut h = ReporterHarness::new();
@@ -2026,4 +2102,213 @@ fn plan_credential_refusal_after_initial_orders_does_not_fail_startup() {
             .iter()
             .any(|r| r.url.contains("planorder/list/orders"))
     );
+}
+
+#[test]
+fn missing_position_data_revokes_completeness() {
+    let (mut e, socket) = scoped_ready();
+    assert!(e.store().positions_complete());
+    ws(&mut e, socket, r#"{"channel":"push.personal.position"}"#);
+    assert!(!e.store().positions_complete());
+}
+
+// A refused startup read's auth notice keeps the venue's code and kind, so hosts can tell
+// a user's own refused key from one of ours (TEALSTREET-NEXT-ES3).
+#[test]
+fn startup_key_refusal_notice_carries_the_venue_code_and_kind() {
+    use safe_cex_engine::Value;
+    for (body, code, kind) in [
+        (
+            r#"{"success":false,"code":602,"message":"Signature verification failed!"}"#,
+            "602",
+            "authInvalid",
+        ),
+        (
+            r#"{"success":false,"code":402,"message":"Api_key expired"}"#,
+            "402",
+            "authExpired",
+        ),
+        (
+            r#"{"success":false,"code":406,"message":"Accessing IP is not in the whitelist"}"#,
+            "406",
+            "authPermission",
+        ),
+    ] {
+        let (_, actions) = mode_read(body, 200);
+        let notices: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::Event(event)) if event.code == "auth.rejected" => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 1, "{body}");
+        let field = |name| {
+            notices[0]
+                .fields
+                .iter()
+                .find_map(|(key, value)| (*key == name).then_some(value))
+        };
+        assert_eq!(field("venueCode"), Some(&Value::from(code)), "{body}");
+        assert_eq!(field("kind"), Some(&Value::from(kind)), "{body}");
+    }
+}
+
+#[test]
+fn an_order_mexc_cancels_with_an_error_code_is_told_once_with_its_order() {
+    for (code, reason, why) in [
+        (2, "margin", " (not enough balance)"),
+        (3, "reduceOnly", " (there is no position to reduce)"),
+        (4, "largerThanPosition", " (it is larger than the position)"),
+        (7, "other", " (it is over the risk limit)"),
+        (99, "other", ""),
+    ] {
+        let (mut e, socket, _, _) = private_started();
+        let row = ORDER
+            .replace("\"state\":2", &format!("\"state\":4,\"errorCode\":{code}"))
+            .replace("\"dealVol\":10", "\"dealVol\":0");
+        let frame = format!(r#"{{"channel":"push.personal.order","data":{row}}}"#);
+        ws(&mut e, socket, &frame);
+        ws(&mut e, socket, &frame);
+        let told: Vec<_> = e
+            .drain_actions()
+            .filter_map(|action| match action {
+                Action::Notice(safe_cex_engine::Notice::Event(event))
+                    if event.code == "order.rejected" =>
+                {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(
+            told[0].message,
+            format!("MEXC canceled order 739113577038255617: errorCode {code}{why}")
+        );
+        for field in [
+            ("exchangeCancel", reason.into()),
+            ("orderId", "739113577038255617".into()),
+            ("venueMessage", format!("errorCode {code}").into()),
+        ] {
+            assert!(told[0].fields.contains(&field), "{field:?} {told:?}");
+        }
+    }
+}
+
+/// Each order decision the engine reported: its code, order id and message.
+fn order_decisions(actions: Vec<Action>) -> Vec<(&'static str, String, String)> {
+    use safe_cex_engine::log::{Value, code};
+    actions
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if matches!(event.code, code::ORDER_ACCEPTED | code::ORDER_REJECTED) =>
+            {
+                let id = event.fields.iter().find_map(|(name, value)| match value {
+                    Value::Str(id) if *name == "orderId" => Some(id.to_string()),
+                    _ => None,
+                });
+                Some((
+                    event.code,
+                    id.unwrap_or_default(),
+                    event.message.to_string(),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// MEXC shows a crossing post-only order as open first and cancels it a millisecond later.
+#[test]
+fn every_order_decision_names_its_order_and_a_refusal_says_why() {
+    let id = "739113577038255617".to_string();
+    let row = |state: u8, error: u8, filled: u8| {
+        ORDER
+            .replace(
+                "\"state\":2",
+                &format!("\"state\":{state},\"errorCode\":{error}"),
+            )
+            .replace("\"dealVol\":10", &format!("\"dealVol\":{filled}"))
+            // Live order pushes name the position side; every row was once dropped for it.
+            .replace(
+                "\"side\":4",
+                "\"side\":4,\"sideType\":\"sell\",\"positionType\":\"long\"",
+            )
+    };
+    let accepted = ("order.accepted", id.clone(), "Order accepted".to_string());
+    let refused = |why: &str| {
+        let message = format!("MEXC canceled order {id}: {why}");
+        ("order.rejected", id.clone(), message)
+    };
+    let post_only = format!(
+        "errorCode 20: {}",
+        safe_cex_engine::error::POST_ONLY_REFUSED
+    );
+    for (channel, rows, expected) in [
+        ("order", vec![row(1, 0, 0)], vec![]),
+        (
+            "order",
+            vec![row(2, 0, 0), row(2, 0, 10)],
+            vec![accepted.clone()],
+        ),
+        ("order", vec![row(3, 0, 30)], vec![accepted.clone()]),
+        ("plan.order", vec![row(1, 0, 0)], vec![accepted.clone()]),
+        (
+            "order",
+            vec![row(2, 0, 0), row(4, 20, 0)],
+            vec![accepted.clone(), refused(&post_only)],
+        ),
+        (
+            "order",
+            vec![row(4, 2, 0)],
+            vec![refused("errorCode 2 (not enough balance)")],
+        ),
+        // The user's own cancel names no error.
+        ("order", vec![row(4, 0, 0)], vec![]),
+        ("order", vec![row(4, 18, 10)], vec![accepted.clone()]),
+    ] {
+        let (mut e, socket, _, _) = private_started();
+        e.drain_actions().for_each(drop);
+        for row in &rows {
+            let row = if channel == "order" {
+                row.clone()
+            } else {
+                row.replace("\"orderId\"", "\"id\"")
+                    .replace("\"price\"", "\"triggerPrice\"")
+            };
+            let text = format!(r#"{{"channel":"push.personal.{channel}","data":{row}}}"#);
+            ws(&mut e, socket, &text);
+        }
+        assert_eq!(
+            order_decisions(e.drain_actions().collect()),
+            expected,
+            "{rows:?}"
+        );
+    }
+}
+
+/// TEAL-1296: a position message the SDK cannot decode is an update it lost.
+#[test]
+fn an_undecodable_position_push_has_the_list_read_again() {
+    const EMPTY: &str = r#"{"success":true,"code":0,"data":[]}"#;
+    let (mut e, socket, reads, poll) = private_started();
+    for read in &reads {
+        response(&mut e, read, EMPTY);
+    }
+    assert!(e.store().positions_complete());
+    ws(
+        &mut e,
+        socket,
+        r#"{"channel":"push.personal.position","success":1,"data":{}}"#,
+    );
+    assert!(!e.store().positions_complete());
+    e.handle(2100.0, Event::TimerFired { timer: poll });
+    for read in requests(&mut e) {
+        response(&mut e, &read, EMPTY);
+    }
+    assert!(e.store().positions_complete());
 }

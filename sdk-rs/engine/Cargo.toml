@@ -5,7 +5,12 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
-# Only Bitget and Kraken serialize closed history row-validation detail.
+phemex-trading-capacity = []
+# Only Bybit carries closed later-page read-failure metadata.
+history-page-diagnostics = []
+# Only BingX attaches closed cancel/amend invalid-input request shape.
+bingx-write-diagnostics = []
+# Only Bitget, Kraken and BingX serialize closed history row-validation detail.
 history-row-diagnostics = []
 # Only counter-nonce families link send-time reservation and release repair.
 dispatch-nonce = []
@@ -21,6 +26,8 @@ plan-element-reports = ["http-plans"]
 http-mutation-barriers = ["http-plans"]
 # Streamed serial Plans are linked only by adopting families.
 serial-plans = ["http-plans"]
+# Hold a cancel's success until an already-gone order's status is read (TEAL-1262); adopters only.
+gone-orders = []
 # Venue-condition waits for Preflights and serial Plans, linked only by adopters.
 condition-waits = ["serial-plans"]
 # One venue-declared FIFO, release-paced REST domain (Hyperliquid, Coinbase); adopters only.
@@ -37,6 +44,10 @@ socket-topic-aliases = ["managed-sockets"]
 # Opt-in native receive, initial-payload and stability timing.
 socket-native-timing = ["managed-sockets"]
 order-locks = []
+# A cancel of several orders goes to its venue in parts (TEAL-1306); adopters only.
+cancel-split = ["order-locks"]
+# Single-order proof attribution is linked only by adopting venue families.
+order-command-proofs = ["order-locks"]
 # Frame-fed ingest applies the source's MARKETS leverage limits; only venues
 # whose limits are private metadata (Binance brackets) link it.
 source-leverage = []
@@ -54,6 +65,11 @@ polling-control = []
 command-tracking = []
 # Hyperliquid signed account-wide dead-man switch decoder.
 command-schedule-cancel = []
+# Hyperliquid's once-per-start referral code: its op decoder and the silent
+# terminal of a write no user asked for.
+command-referrer = []
+# A partly filled entry's separate stop: venues with `attached_stop_starts_when_whole`.
+command-cover-filled-part = []
 book-deltas = []
 command-order-book = []
 command-asterdex = ["command-order-book"]
@@ -68,6 +84,11 @@ any-field-envelope = []
 # omit option-query deserialization and semantic frame storage/writers.
 # Public Command variants and unsupported-IV guards remain available everywhere.
 command-options = []
+# Bybit opts in the same way; other venues narrow tickers by `setTickerSymbols` alone.
+command-ticker-interest = []
+# Venues with a per-trader builder rate (Lighter, AsterDEX) opt in the same way.
+command-builder-fee = []
+option-ticker-stream = ["command-options"]
 product-semantics = []
 # Hyperliquid opts in: the token behind a wrapped spot pair (UBTC behind BTC/USDC).
 underlying-tokens = []
@@ -80,6 +101,10 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+# Round-trips store_frame_wire through the app-side decoder (tests/store_frame_json.rs).
+safe-cex-scxf-native = { path = "../hosts/scxf-native" }
 
 [lints]
 workspace = true

@@ -38,6 +38,11 @@ export type ExchangeOptions = {
         readonly address: string;
         readonly feeTenthsBps: number;
     };
+    /**
+     * Builder-fee exempt: venues that attach a builder or integrator fee omit it.
+     * Hosted servers ignore this field and take the value from the verified session token.
+     */
+    readonly builderFeeExempt?: boolean;
     readonly testnet?: boolean;
     readonly enableSpotMarkets?: boolean;
     readonly enableOptionMarkets?: boolean;
@@ -78,6 +83,8 @@ export type ExchangeOptions = {
             readonly brokerName: string;
             readonly verify?: boolean;
         };
+        okxBrokerId?: string;
+        blofinBrokerId?: string;
     };
     /**
      * Typed extension consumed by the Polymarket source constructor.
@@ -106,6 +113,15 @@ export type ExchangeOptions = {
     readonly localSigner?: LocalSignerMetadata;
     readonly hyperliquidFastBook?: boolean;
     readonly callerReportsPlacementFailures?: boolean;
+    /**
+     * Placements wait for the venue's own decision where its answer to one is provisional.
+     */
+    readonly confirmPlacements?: boolean;
+    /**
+     * The host's own id for this account, never sent anywhere: a new page engine finds the
+     * account's unanswered orders by it.
+     */
+    readonly accountId?: string;
     readonly workerMirror?: boolean;
     readonly engine?: "rust";
     readonly publicFeed?: RustPublicFeedPolicy;

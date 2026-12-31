@@ -78,7 +78,9 @@ cancel; close` does NOT do what you want — the `; close` runs once after
   `cancel %all%` — use `close all` / `cancel` (no arg) instead.
 - Fan-out is fire-and-don't-await — failure on one leg doesn't stop the
   rest. Pair with `set ec` if you want explicit warnings on each, or with
-  `retry N` per-symbol if you alias.
+  `retry N` per-symbol if you alias. [`retry`](../reference/workflow.md#retry)
+  repeats a leg only when nothing was sent, never after a rejection or an
+  unconfirmed result.
 - Each leg of a chaser fan-out consumes its own task slot. `chasers` lists
   them all; budget cancel-replace quota accordingly (see
   [Recipe: Chaser](./chaser.md)).

@@ -132,7 +132,11 @@ fn start_with_retry_at(
     let ticker = early
         .iter()
         .find_map(|a| match a {
-            Action::Http(r) if r.url.contains("/public/futures") => Some(r.clone()),
+            Action::Http(r) | Action::BoundedHttp { request: r, .. }
+                if r.url.contains("/public/futures") =>
+            {
+                Some(r.clone())
+            }
             _ => None,
         })
         .unwrap();
@@ -166,7 +170,7 @@ fn start_with_retry_at(
     let reads = actions
         .into_iter()
         .filter_map(|a| {
-            if let Action::Http(r) = a {
+            if let Action::Http(r) | Action::BoundedHttp { request: r, .. } = a {
                 r.url
                     .contains("/public/")
                     .then_some(())
@@ -394,6 +398,66 @@ fn repeated_execution_deduplicates_and_distinct_partial_fills_adjust_position_on
     assert_eq!(e.store().order("9007199254740993").unwrap().filled, 0.007);
     assert!((e.store().positions()[0].contracts - 0.012).abs() < 1e-10);
     assert_eq!(count_fills(&mut e), 2);
+}
+// AGT-83: the native trade id is the fill identity; a row without one keeps the order id.
+#[test]
+fn trade_id_is_the_fill_identity_and_equal_partials_stay_distinct() {
+    let (mut e, socket, mut reads, _) = established_stream();
+    load(&mut e, &mut reads);
+    e.take_frame(69.0);
+    let frame = r#"{"topic":"executionreport","data":{"symbol":"PERP_BTC_USDT","orderId":9007199254740993,"status":"PARTIAL_FILLED","side":"BUY","type":"LIMIT","quantity":0.02,"totalExecutedQuantity":0.006,"executedQuantity":0.001,"executedPrice":59000,"tradeId":201}}"#;
+    ws(&mut e, socket, 70.0, frame);
+    ws(
+        &mut e,
+        socket,
+        71.0,
+        &frame.replace("0.006", "0.007").replace("201", "202"),
+    );
+    ws(
+        &mut e,
+        socket,
+        72.0,
+        &frame
+            .replace("0.006", "0.008")
+            .replace(r#","executedQuantity":0.001"#, "")
+            .replace(r#","tradeId":201"#, ""),
+    );
+    let frame = e.take_frame(100.0).unwrap();
+    let fills = safe_cex_engine::wire::fills(frame).unwrap();
+    let identities: Vec<_> = fills
+        .iter()
+        .map(|fill| {
+            let micros = (fill.amount * 1e6).round();
+            (fill.id.as_deref(), fill.order_id.as_str(), micros)
+        })
+        .collect();
+    // The frame writes the order id where `Fill.id` is None (`fill_output::event_id`).
+    assert_eq!(
+        identities,
+        vec![
+            (Some("201"), "9007199254740993", 1000.0),
+            (Some("202"), "9007199254740993", 1000.0),
+            (Some("9007199254740993"), "9007199254740993", 1000.0),
+        ]
+    );
+}
+// A tradeId without executedQuantity delivers a cumulative delta, so it carries no execution id.
+#[test]
+fn trade_id_without_executed_quantity_is_not_a_fill_identity() {
+    let (mut e, socket, mut reads, _) = established_stream();
+    load(&mut e, &mut reads);
+    e.take_frame(69.0);
+    let frame = r#"{"topic":"executionreport","data":{"symbol":"PERP_BTC_USDT","orderId":9007199254740993,"status":"PARTIAL_FILLED","side":"BUY","type":"LIMIT","quantity":0.02,"totalExecutedQuantity":0.006,"executedPrice":59000,"tradeId":301}}"#;
+    ws(&mut e, socket, 70.0, frame);
+    let fills = safe_cex_engine::wire::fills(e.take_frame(100.0).unwrap()).unwrap();
+    let identities: Vec<_> = fills
+        .iter()
+        .map(|fill| (fill.id.as_deref(), fill.order_id.as_str()))
+        .collect();
+    assert_eq!(
+        identities,
+        vec![(Some("9007199254740993"), "9007199254740993")]
+    );
 }
 #[test]
 fn cumulative_only_reports_emit_deltas_not_repeated_totals() {
@@ -633,6 +697,115 @@ fn minimal_parent_cancel_closes_both_existing_bracket_children() {
     );
     assert_eq!(e.store().order("43").unwrap().status, OrderStatus::Canceled);
     assert_eq!(e.store().order("44").unwrap().status, OrderStatus::Canceled);
+}
+/// TEAL-936: clients read any parent as "attached to another order", so a stop of its own must not name itself.
+#[test]
+fn a_standalone_stop_has_no_parent_and_still_ends_on_a_cancel() {
+    for root in ["", r#""rootAlgoOrderId":52,"#] {
+        for cancel in [
+            r#"{"algoOrderId":52,"algoStatus":"CANCELLED"}"#,
+            r#"{"algoOrderId":52,"algoStatus":"CANCELLED","quantity":-1}"#,
+        ] {
+            let (mut e, socket, mut reads, _) = established_stream();
+            load(&mut e, &mut reads);
+            let mut send = |data: &str| {
+                ws(
+                    &mut e,
+                    socket,
+                    50.0,
+                    &format!(r#"{{"topic":"algoexecutionreportv2","data":{data}}}"#),
+                );
+                let order = e.store().order("52").unwrap();
+                (order.parent_id.clone(), order.kind, order.status)
+            };
+            let stop = format!(
+                r#"{{"symbol":"PERP_BTC_USDT","algoOrderId":52,{root}"algoType":"STOP","algoStatus":"NEW","side":"SELL","quantity":0.01,"triggerPrice":58000,"triggerPriceType":"MARKET_PRICE","reduceOnly":true}}"#
+            );
+            let open = (
+                None,
+                safe_cex_engine::model::OrderType::StopLoss,
+                OrderStatus::Open,
+            );
+            assert_eq!(send(&stop), open);
+            assert_eq!(
+                send(r#"{"algoOrderId":52,"algoStatus":"REPLACED","triggerPrice":58500}"#),
+                open
+            );
+            assert_eq!(send(cancel).2, OrderStatus::Canceled, "{cancel}");
+        }
+    }
+}
+/// TEAL-939: a positional pair names its root as parent, so the scope is what tells clients it is the
+/// position's own stop and not an entry's leg.
+#[test]
+fn positional_legs_are_marked_standalone_and_other_algos_are_not() {
+    use safe_cex_engine::model::{StopScope, StopTriggerType};
+    let (mut e, socket, mut reads, _) = established_stream();
+    load(&mut e, &mut reads);
+    let leg = |e: &TestEngine, id: &str| {
+        let o = e.store().order(id).unwrap();
+        let extra = o.extra.clone().unwrap();
+        (
+            o.parent_id.clone(),
+            extra.stop_scope,
+            extra.sl_trigger_type.or(extra.tp_trigger_type),
+        )
+    };
+    let marked = |trigger| {
+        (
+            Some("42".into()),
+            Some(StopScope::Standalone),
+            Some(trigger),
+        )
+    };
+    let sl = marked(StopTriggerType::MarkPrice);
+    assert_eq!(leg(&e, "43"), sl, "read");
+    assert_eq!(leg(&e, "44"), marked(StopTriggerType::LastPrice), "read");
+
+    // A sparse update names neither the pair nor the trigger source: both are kept.
+    for data in [
+        r#"{"algoOrderId":43,"algoStatus":"REPLACED","triggerPrice":58500}"#.to_string(),
+        ALGO.replace("\"algoOrderId\":4", "\"algoOrderId\":14"),
+        r#"{"symbol":"PERP_BTC_USDT","algoOrderId":52,"algoType":"STOP","algoStatus":"NEW","side":"SELL","quantity":0.01,"triggerPrice":58000,"triggerPriceType":"MARK_PRICE","reduceOnly":true}"#.to_string(),
+    ] {
+        ws(
+            &mut e,
+            socket,
+            70.0,
+            &format!(r#"{{"topic":"algoexecutionreportv2","data":{data}}}"#),
+        );
+    }
+    assert_eq!(e.store().order("43").unwrap().price, 58500.0);
+    assert_eq!(leg(&e, "43"), sl, "sparse update");
+    assert_eq!(leg(&e, "143"), sl, "first seen on the stream");
+    assert_eq!(
+        leg(&e, "52"),
+        (None, None, Some(StopTriggerType::MarkPrice)),
+        "a sized stop of its own"
+    );
+}
+
+#[test]
+fn a_late_cancel_too_sparse_to_read_does_not_undo_a_fill() {
+    let (mut e, socket, mut reads, _) = established_stream();
+    let mut send = |data: &str| {
+        ws(
+            &mut e,
+            socket,
+            25.0,
+            &format!(r#"{{"topic":"algoexecutionreportv2","data":{data}}}"#),
+        );
+        e.store().order("43").unwrap().status
+    };
+    let filled = r#"{"symbol":"PERP_BTC_USDT","algoOrderId":43,"rootAlgoOrderId":42,"algoType":"STOP_LOSS","algoStatus":"FILLED","side":"SELL","quantity":0.01,"totalExecutedQuantity":0.01,"averageExecutedPrice":58000,"triggerPrice":58000,"triggerPriceType":"MARK_PRICE","reduceOnly":true}"#;
+    assert_eq!(send(filled), OrderStatus::Closed);
+    for id in ["43", "42"] {
+        let cancel = format!(r#"{{"algoOrderId":{id},"algoStatus":"CANCELLED","quantity":-1}}"#);
+        assert_eq!(send(&cancel), OrderStatus::Closed, "{id}");
+    }
+    // the list asked for before the fill still shows it working
+    load(&mut e, &mut reads);
+    assert_eq!(e.store().order("43").unwrap().status, OrderStatus::Closed);
 }
 #[test]
 fn auth_rejection_does_not_subscribe() {
@@ -1086,10 +1259,7 @@ fn rejected_algo_snapshot_cannot_change_later_amend_classification() {
             let second = take(&mut reads, "/v3/algo/orders?");
             response(&mut e, &second, retry_at + 30., &algos(""));
         }
-        assert_eq!(
-            e.store().order("92").unwrap().parent_id.as_deref(),
-            Some("92")
-        );
+        assert_eq!(e.store().order("92").unwrap().parent_id, None);
         e.drain_actions().for_each(drop);
         e.handle(
             retry_at + 40.,
@@ -1167,10 +1337,13 @@ fn one_unmappable_position_row_neither_freezes_nor_drops_the_rest() {
     );
     assert_eq!(e.store().positions().len(), 1);
     assert_eq!(e.store().positions()[0].contracts, 0.02);
+    // The unreadable uncatalogued ETH row is named beside the anonymous one.
     assert!(e.drain_actions().any(|a| matches!(a,
         Action::Notice(safe_cex_engine::Notice::Event(safe_cex_engine::LogEvent { level: safe_cex_engine::Level::Warn, message, .. }))
-            if message.contains("WOO positions: skipped 1")
+            if message.contains("WOO positions: skipped 2")
     )));
+    assert!(!e.store().positions_complete());
+    assert_eq!(e.store().positions_complete_except().join(","), "");
 }
 #[test]
 fn unidentified_position_row_keeps_every_stored_position() {
@@ -1270,7 +1443,11 @@ fn steady_hedged_fills_cannot_starve_position_snapshots() {
         let mut read = None;
         for a in e.drain_actions() {
             match a {
-                Action::Http(r) if r.url.contains("/v3/positions") => read = Some(r),
+                Action::Http(r) | Action::BoundedHttp { request: r, .. }
+                    if r.url.contains("/v3/positions") =>
+                {
+                    read = Some(r)
+                }
                 Action::SetTimer { timer: t, at_ms } if at_ms == now + 2000.0 => timer = t,
                 _ => {}
             }
@@ -1334,7 +1511,7 @@ fn repeated_skips_and_hidden_exposure_warn_once_per_change() {
         let mut http: Vec<_> = actions
             .into_iter()
             .filter_map(|a| match a {
-                Action::Http(r) => Some(r),
+                Action::Http(r) | Action::BoundedHttp { request: r, .. } => Some(r),
                 _ => None,
             })
             .collect();
@@ -1430,7 +1607,11 @@ fn periodic_account_policy_changes_preserve_inflight_reads_and_fence_stale_timer
             },
         );
         let actions: Vec<_> = e.drain_actions().collect();
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+        );
         let timers: Vec<_> = actions
             .iter()
             .filter_map(|a| match a {
@@ -1446,14 +1627,17 @@ fn periodic_account_policy_changes_preserve_inflight_reads_and_fence_stale_timer
     }
     for timer in obsolete {
         e.handle(now, Event::TimerFired { timer });
-        assert!(!e.drain_actions().any(|a| matches!(a, Action::Http(_))));
+        assert!(
+            !e.drain_actions()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+        );
     }
     let (timer, due) = current.unwrap();
     e.handle(due, Event::TimerFired { timer });
     let mut pending: Vec<_> = e
         .drain_actions()
         .filter_map(|a| match a {
-            Action::Http(r) => Some(r),
+            Action::Http(r) | Action::BoundedHttp { request: r, .. } => Some(r),
             _ => None,
         })
         .collect();
@@ -1496,7 +1680,7 @@ fn periodic_account_policy_changes_preserve_inflight_reads_and_fence_stale_timer
                 },
             );
             pending.extend(e.drain_actions().filter_map(|a| match a {
-                Action::Http(r) => Some(r),
+                Action::Http(r) | Action::BoundedHttp { request: r, .. } => Some(r),
                 _ => None,
             }));
         }
@@ -1639,6 +1823,106 @@ fn unpriced_last_without_cumulative_does_not_double_count_the_correction() {
     }
 }
 
+/// A report of 0.001 more on the resting order, with the price fields given.
+fn execution(price: &str) -> String {
+    format!(
+        r#"{{"topic":"executionreport","data":{{"symbol":"PERP_BTC_USDT","orderId":9007199254740993,"status":"PARTIALLY_FILLED","side":"BUY","type":"LIMIT","price":59500,"quantity":0.02,"totalExecutedQuantity":0.006,"executedQuantity":0.001,{price}"tradeId":"priced-later"}}}}"#
+    )
+}
+
+#[test]
+fn an_average_never_prices_a_later_fill() {
+    let (mut e, socket, mut reads, _) = established_stream();
+    load(&mut e, &mut reads);
+    e.take_frame(60.0);
+    // 0.005 filled before this session. Even with both averages known, WOO's rounding leaves the
+    // price of a part of the order open by more than a price step.
+    for (at, total, average, price, amount) in [
+        (70.0, "0.006", "59000", 0.0, 0.001),
+        (71.0, "0.008", "59025", 0.0, 0.002),
+    ] {
+        ws(
+            &mut e,
+            socket,
+            at,
+            &execution(&format!(r#""averageExecutedPrice":{average},"#))
+                .replace(r#""executedQuantity":0.001,"#, "")
+                .replace("0.006", total)
+                .replace("priced-later", total),
+        );
+        let fills = fill_values(&mut e);
+        assert_eq!(fills.len(), 1, "{total}");
+        assert_eq!(fills[0].0, price, "{total}");
+        assert!((fills[0].1 - amount).abs() < 1e-12, "{total}");
+    }
+}
+
+#[test]
+fn a_fill_that_states_no_price_is_announced_once_without_one() {
+    let (mut e, socket, mut reads, _) = established_stream();
+    load(&mut e, &mut reads);
+    e.take_frame(60.0);
+    ws(&mut e, socket, 70.0, &execution(""));
+    assert_eq!(fill_values(&mut e), [(0.0, 0.001)], "never the order's");
+    ws(
+        &mut e,
+        socket,
+        71.0,
+        &execution(r#""executedPrice":59000,"#),
+    );
+    assert!(fill_values(&mut e).is_empty());
+}
+
+#[test]
+fn a_fill_price_that_is_sent_and_not_positive_waits_for_its_correction() {
+    for price in ["0", "-1"] {
+        for field in ["executedPrice", "averageExecutedPrice"] {
+            let (mut e, socket, mut reads, _) = established_stream();
+            load(&mut e, &mut reads);
+            e.take_frame(60.0);
+            ws(
+                &mut e,
+                socket,
+                70.0,
+                &execution(&format!(r#""{field}":{price},"#)),
+            );
+            assert!(fill_values(&mut e).is_empty(), "{field} {price}");
+            let corrected = execution(r#""executedPrice":59000,"#);
+            ws(&mut e, socket, 71.0, &corrected);
+            let fills = fill_values(&mut e);
+            assert_eq!(fills.len(), 1, "{field} {price}");
+            assert_eq!(fills[0].0, 59000.0);
+            ws(&mut e, socket, 72.0, &corrected);
+            assert!(fill_values(&mut e).is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_fill_without_a_price_has_the_position_read_and_never_guesses_its_entry() {
+    for (price, read) in [("", true), (r#""executedPrice":59000,"#, false)] {
+        let (mut e, socket, mut reads, _) = established_stream();
+        load(&mut e, &mut reads);
+        e.drain_actions().for_each(drop);
+        let before = e.store().positions()[0].clone();
+        ws(&mut e, socket, 70.0, &execution(price));
+        let after = &e.store().positions()[0];
+        let same = after.contracts == before.contracts && after.entry_price == before.entry_price;
+        assert_eq!(same, read, "only a price moves the entry");
+        // Either way the exchange's own position follows at once.
+        let timer = e.drain_actions().find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if at_ms <= 70.0 => Some(timer),
+            _ => None,
+        });
+        let timer = timer.expect("a read at once");
+        e.handle(70.0, Event::TimerFired { timer });
+        let mut asked = requests(&mut e);
+        let positions = take(&mut asked, "/v3/positions");
+        response(&mut e, &positions, 71.0, &POS.replace("0.01,", "0.011,"));
+        assert_eq!(e.store().positions()[0].contracts, 0.011);
+    }
+}
+
 // Private reads start before the ticker seed. A stop read then cannot be
 // classified; when the seed lands mid-read, the stop is re-read at once
 // instead of staying invisible until the next poll.
@@ -1721,6 +2005,7 @@ fn an_anonymous_catalogue_row_never_holds_exposure_on_other_unlisted_markets() {
     assert!(loaded.balance && loaded.positions && loaded.orders);
     assert_eq!(e.store().positions().len(), 1);
     assert_eq!(e.store().positions()[0].symbol, "BTCUSDT");
+    assert_eq!(e.store().positions_complete_except().join(","), "ETHUSDT");
     assert!(e.store().order("9007199254740993").is_none());
     assert!(e.store().orders().iter().all(|o| o.symbol == "BTCUSDT"));
     assert!(!e.store().orders().is_empty());
@@ -1737,6 +2022,44 @@ fn a_position_on_a_named_malformed_catalogue_row_holds_the_snapshot() {
     response(&mut e, &pos, 40.0, &positions_with_eth());
     assert!(!e.store().loaded().positions);
     assert!(e.store().positions().is_empty());
+}
+
+/// TEAL-1258: the row was unlisted when read and its market is listed before the read settles.
+#[test]
+fn a_market_listed_while_the_positions_read_is_out_is_not_proven_flat() {
+    let catalogue = MARKETS.replace("]}", r#",{"symbol":"PERP_SOL_USDT"}]}"#);
+    let (mut e, _, mut reads, poll, retry) = start_with_retry(&catalogue);
+    let info = take(&mut reads, "accountinfo");
+    response(&mut e, &info, 30.0, INFO);
+    reads.extend(requests(&mut e));
+    let request = take(&mut reads, "/v3/positions").id;
+    e.handle(
+        40.0,
+        Event::HttpStart {
+            request,
+            status: 200,
+            headers: "",
+        },
+    );
+    let body = positions_with_eth();
+    let data = body.as_bytes();
+    e.handle(40.0, Event::HttpChunk { request, data });
+    let retry = retry.expect("partial catalogue schedules a re-read");
+    e.handle(1010.0, Event::TimerFired { timer: retry });
+    let catalogue = prepared_seed_requests(&mut e, 1010.).remove(0);
+    let listed = MARKETS.replace("]}", &format!(",{ETH_MARKET}]}}"));
+    response(&mut e, &catalogue, 1020.0, &listed);
+    e.handle(1025.0, Event::HttpEnd { request });
+    assert_eq!(e.store().positions().len(), 1, "the read settled");
+    assert!(e.store().positions_complete_except().is_empty());
+    for symbol in ["ETHUSDT", "BTCUSDT"] {
+        assert!(!e.store().positions_complete_for(symbol), "{symbol}");
+    }
+    e.handle(2010.0, Event::TimerFired { timer: poll });
+    let read = take(&mut requests(&mut e), "/v3/positions");
+    response(&mut e, &read, 2020.0, &positions_with_eth());
+    assert!(e.store().positions_complete());
+    assert_eq!(e.store().positions().len(), 2);
 }
 
 #[test]
@@ -1761,7 +2084,10 @@ fn partial_catalogue_is_reread_and_releases_the_repaired_market() {
     assert!(
         !after.iter().any(|a| matches!(
             a,
-            Action::Http(_) | Action::WsConnect { .. } | Action::SetTimer { .. }
+            Action::Http(_)
+                | Action::BoundedHttp { .. }
+                | Action::WsConnect { .. }
+                | Action::SetTimer { .. }
         )),
         "the refresh neither restarts the account nor schedules another re-read"
     );
@@ -1822,6 +2148,24 @@ fn fractional_socket_open_uses_integer_auth_stamp_and_matching_signature() {
     );
 }
 
+/// TEAL-192: WOO answers `"timestamp":1700000000000.0` with `errorMsg: "timestamp
+/// invalid"` (live, 2026-12-02); the wire must carry a JSON integer. Comparing parsed
+/// `Value`s, as the test above does, can't tell the two apart.
+#[test]
+fn private_auth_sends_the_timestamp_as_a_json_integer() {
+    let (mut e, socket, _, _, _) = start_with_retry_at(MARKETS, 1_699_999_999_970.0);
+    e.drain_actions().for_each(drop);
+    e.handle(1700000000000.875, Event::WsOpened { socket });
+    let auth = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::WsSend { text, .. } if text.contains("timestamp") => Some(text),
+            _ => None,
+        })
+        .expect("auth frame");
+    assert!(auth.contains(r#""timestamp":1700000000000}"#), "{auth}");
+}
+
 #[test]
 fn skipped_summary_repeats_on_text_change_and_rearms_on_clean_positions() {
     let (mut e, _, mut reads, mut timer) = start();
@@ -1844,7 +2188,7 @@ fn skipped_summary_repeats_on_text_change_and_rearms_on_clean_positions() {
         let mut http: Vec<_> = actions
             .into_iter()
             .filter_map(|a| match a {
-                Action::Http(r) => Some(r),
+                Action::Http(r) | Action::BoundedHttp { request: r, .. } => Some(r),
                 _ => None,
             })
             .collect();
@@ -2205,4 +2549,122 @@ fn a_read_in_flight_when_the_private_stream_goes_live_is_read_again_after_it_set
     take(&mut again, "/v3/positions");
     take(&mut again, "/v1/orders?");
     take(&mut again, "/v3/algo/orders?");
+}
+
+/// TEAL-182 review: a row that carried `client_order_id` (null for a plain order)
+/// is known plain, so its cancel needs no read-back; one that omitted it does.
+#[test]
+fn a_cancel_reads_back_only_an_entry_never_seen_with_its_client_id() {
+    for (row, probed) in [
+        (
+            ORDER.replace(r#""client_order_id":123"#, r#""client_order_id":null"#),
+            false,
+        ),
+        (ORDER.replace(r#","client_order_id":123"#, ""), true),
+    ] {
+        let (mut e, socket, mut reads, _) = established_stream();
+        load(&mut e, &mut reads);
+        let row = row
+            .replace("9007199254740993", "9007199254740995")
+            .replace(r#""executed":0.005"#, r#""executed":0"#);
+        ws(
+            &mut e,
+            socket,
+            70.0,
+            &format!(r#"{{"topic":"executionreport","data":{row}}}"#),
+        );
+        e.drain_actions().for_each(drop);
+        e.handle(
+            80.0,
+            Event::Command(Command::CancelOrders {
+                command: 7,
+                ids: vec!["9007199254740995".into()],
+            }),
+        );
+        let cancel = released_requests(&mut e, 80.0)
+            .into_iter()
+            .find(|r| r.url.contains("/v1/order") && !r.url.contains("/v1/order/"))
+            .expect("entry cancel");
+        response(
+            &mut e,
+            &cancel,
+            90.0,
+            r#"{"success":true,"status":"CANCEL_SENT"}"#,
+        );
+        let after = released_requests(&mut e, 90.0);
+        assert_eq!(
+            after
+                .iter()
+                .any(|r| r.url.contains("/v1/order/9007199254740995")),
+            probed,
+            "{row}"
+        );
+    }
+}
+
+/// TEAL-1219: reading the account after every leg spent WOO's request limit mid-ladder.
+#[test]
+fn a_scaled_order_reads_the_account_once_after_its_last_leg() {
+    let order: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_str(
+        r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.01,"price":59000}"#,
+    )
+    .unwrap();
+    // The leg WOO refuses, if any; one order alone is still read at once.
+    for (legs, refused) in [(1, None), (5, None), (5, Some(3)), (100, None)] {
+        let (mut e, _, mut reads, _) = established_stream();
+        load(&mut e, &mut reads);
+        requests(&mut e);
+        e.handle(
+            1_000.,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![order.clone(); legs],
+            }),
+        );
+        let (mut now, mut sent, mut read_after) = (1_000., 0, vec![]);
+        let mut finished = false;
+        while !finished {
+            let mut leg = None;
+            let mut turn = None;
+            for action in e.drain_actions().collect::<Vec<_>>() {
+                match action {
+                    Action::Http(r) | Action::BoundedHttp { request: r, .. } => {
+                        if r.url.ends_with("/v1/order") {
+                            leg = Some(r);
+                        } else if r.url.contains("/v3/accountinfo") {
+                            read_after.push(sent);
+                        }
+                    }
+                    Action::SetTimer { timer, at_ms } if at_ms <= now + 100. => {
+                        turn = Some((timer, at_ms));
+                    }
+                    Action::Notice(Notice::CommandDone { command: 1, .. }) => {
+                        assert_eq!(refused, None);
+                        finished = true;
+                    }
+                    Action::Notice(Notice::CommandFailed { command: 1, .. }) => {
+                        assert!(refused.is_some());
+                        finished = true;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(leg) = leg {
+                sent += 1;
+                let body = if refused == Some(sent) {
+                    r#"{"success":false,"code":-1005,"message":"Order price is out of range."}"#
+                        .into()
+                } else {
+                    format!(r#"{{"success":true,"order_id":{sent}}}"#)
+                };
+                response(&mut e, &leg, now, &body);
+            } else if let Some((timer, at)) = turn {
+                now = at;
+                e.handle(now, Event::TimerFired { timer });
+            } else {
+                assert!(finished, "stalled after {sent}");
+            }
+        }
+        assert_eq!(read_after, [refused.unwrap_or(legs)], "{legs} {refused:?}");
+    }
 }

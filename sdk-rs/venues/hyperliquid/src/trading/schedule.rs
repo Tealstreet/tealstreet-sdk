@@ -49,20 +49,36 @@ impl Hyperliquid {
                 command,
                 steps: VecDeque::from([Step::ScheduleCancel { time_ms }]),
                 ids: vec![],
+                write: None,
                 journal: Default::default(),
                 replacement: None,
                 amend_source: None,
+                amend_target: None,
                 amend_filled: false,
+                cancel_missed: false,
+                gone: None,
+                listed_only: false,
                 amend_total: None,
                 amend_read: false,
+                amend_quote_read: false,
+                amend_quote: None,
+                amend_mark_read: false,
                 amend_deadline: None,
-                builder_checked: false,
-                amend_builder: None,
+                builder_read: super::ApprovalRead::NotAsked,
                 effective: false,
                 replacing_stop: None,
                 replacing_order: None,
                 stop_note: None,
                 protection: None,
+                linked_entry: false,
+                entry_link: None,
+                stop_move: None,
+                cover: None,
+                fills: None,
+                batch: None,
+                grid: false,
+                asked_at: cx.now,
+                result: None,
             },
         );
     }
@@ -92,7 +108,7 @@ fn object<'a, T: Deserialize<'a>>(raw: &'a str) -> Option<T> {
         .then(|| serde_json::from_str(raw).ok())
         .flatten()
 }
-pub(super) fn reply(result: Result<Response<'_>, &str>) -> Result<(), VenueError> {
+pub(super) fn reply(result: Result<Response<'_>, &str>, action: &str) -> Result<(), VenueError> {
     let response = result.map_err(|error| unproven(error).kind(ErrorKind::Network))?;
     let ack = object::<Ack<'_>>(response.body);
     let rejection = ack
@@ -113,7 +129,7 @@ pub(super) fn reply(result: Result<Response<'_>, &str>) -> Result<(), VenueError
     {
         let message: String = message.chars().take(512).collect();
         return Err(
-            VenueError::new(format!("Hyperliquid scheduleCancel rejected: {message}"))
+            VenueError::new(format!("Hyperliquid {action} rejected: {message}"))
                 .venue_message(message)
                 .kind(if (200..300).contains(&response.status) {
                     ErrorKind::Rejected
@@ -135,7 +151,7 @@ pub(super) fn reply(result: Result<Response<'_>, &str>) -> Result<(), VenueError
         return Ok(());
     }
     let mut error = unproven(format!(
-        "Unproven Hyperliquid scheduleCancel response (HTTP {})",
+        "Unproven Hyperliquid {action} response (HTTP {})",
         response.status
     ))
     .kind(kind);

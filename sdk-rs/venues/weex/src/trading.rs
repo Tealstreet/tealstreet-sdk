@@ -27,6 +27,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub(crate) struct State {
     jobs: HashMap<CommandId, Job>,
     brackets: HashMap<String, Brackets>,
+    /// Published `buyLimitPriceRatio`/`sellLimitPriceRatio` by symbol; zero is unpublished.
+    pub(crate) price_limits: HashMap<String, (f64, f64)>,
 }
 #[derive(Clone, Copy)]
 struct Brackets {
@@ -44,9 +46,42 @@ struct Job {
     replacing: Option<String>,
     journal: WritePlan,
     next_element: usize,
+    native_unknown: Option<(safe_cex_engine::RequestId, u16)>,
+    engine_unknown: bool,
 }
 impl Job {
-    fn gone_note(&self, unknown: bool) -> Option<String> {
+    fn retain_native_unknown(&mut self, request: &Request, status: u16) {
+        self.native_unknown.get_or_insert((
+            request
+                .released_request
+                .expect("response follows signing release"),
+            status,
+        ));
+    }
+
+    /// Every Plan terminal calls this first: a retained native Unknown reports
+    /// once unless a released engine failure owns this Plan's report.
+    fn emit_native_unknown(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId) {
+        if self.engine_unknown {
+            return;
+        }
+        let Some((request, status)) = self.native_unknown.take() else {
+            return;
+        };
+        let error = self.journal.attach(unknown(UNKNOWN_OUTCOME_TEXT));
+        let event = crate::unknown_telemetry::project(&safe_cex_engine::EngineUnknownOutcome {
+            now: cx.now,
+            command,
+            request,
+            status: Some(status),
+            error: &error,
+        });
+        cx.event(event.level, event.code, event.message, event.fields);
+    }
+
+    fn gone_note(&self, error: &VenueError) -> Option<String> {
+        // A lost reply reaches here with no outcome yet; only a stated one proves nothing rests.
+        let unknown = !matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent));
         self.replacing
             .as_deref()
             .filter(|_| self.native_ids.is_empty())
@@ -61,6 +96,13 @@ pub(crate) struct Request {
     slot: Slot,
     context: Context,
     elements: std::ops::Range<usize>,
+    released_request: Option<safe_cex_engine::RequestId>,
+}
+/// A fill, or another change, came with an edit's cancel: what is left of the order is not known.
+fn unreplaced_text(symbol: &str) -> String {
+    format!(
+        "Your {symbol} order changed while it was being cancelled for this edit, so its replacement was not placed. Check your open orders and position before trying again."
+    )
 }
 struct ReplacementGuard {
     id: String,
@@ -427,11 +469,59 @@ fn post(path: &'static str, body: String, call: Call) -> Step {
 }
 
 impl WeexFutures {
+    /// WEEX's published limit-price band, checked before an amend cancels (TEAL-244). WEEX
+    /// does not name the band's reference price, so a breach of any live mark, last or index
+    /// price refuses; without a published ratio or a live price nothing is guessed.
+    fn price_limit_refusal(&self, cx: &Cx<'_, Pending>, opts: &PlaceOrderOpts) -> Option<String> {
+        let tick = cx.store.market(&opts.symbol)?.precision.price;
+        let price = num::adjust(opts.price?, tick);
+        let (buy, sell) = self.trading.price_limits.get(&opts.symbol).copied()?;
+        let ticker = cx.store.ticker(&opts.symbol)?;
+        let references = [ticker.mark, ticker.last, ticker.index]
+            .into_iter()
+            .filter(|reference| reference.is_finite() && *reference > 0.0);
+        let (direction, ratio, limit) = match opts.side {
+            OrderSide::Buy if buy > 0.0 => (
+                "above",
+                buy,
+                references.map(|r| r * (1.0 + buy)).reduce(f64::min)?,
+            ),
+            OrderSide::Sell if sell > 0.0 && sell < 1.0 => (
+                "below",
+                sell,
+                references.map(|r| r * (1.0 - sell)).reduce(f64::max)?,
+            ),
+            _ => return None,
+        };
+        let breached = match opts.side {
+            OrderSide::Buy => price > limit,
+            OrderSide::Sell => price < limit,
+        };
+        breached.then(|| {
+            format!(
+                "Your {} order was not changed: WEEX refuses a {} limit {direction} {} ({}% from the current price)",
+                opts.symbol,
+                if opts.side == OrderSide::Buy { "buy" } else { "sell" },
+                num::format(num::adjust(limit, 1e-8)),
+                num::format(num::adjust(ratio * 100.0, 1e-6)),
+            )
+        })
+    }
     fn replacement_brackets(
         &self,
         cx: &Cx<'_, Pending>,
         order: &Order,
     ) -> Result<Brackets, String> {
+        if order
+            .extra
+            .as_ref()
+            .is_some_and(|extra| !extra.take_profit_known || !extra.stop_loss_known)
+        {
+            return Err(
+                "WEEX TP/SL details are not confirmed. Check the order on WEEX before editing."
+                    .into(),
+            );
+        }
         if let Some(types) = self.trading.brackets.get(&order.id) {
             return Ok(*types);
         }
@@ -480,6 +570,14 @@ impl WeexFutures {
             order.bybit_bbo.is_some() || order.bybit_slippage_tolerance_ticks.is_some()
         }) {
             return Err("Bybit BBO and TickSize controls are not supported by WEEX".into());
+        }
+        // AGT-115: the placeTpSlOrder payload carries no legs, so a stop-type entry would
+        // drop them; refuse the whole command. Conditional entries carry them natively.
+        if orders.iter().any(|o| {
+            matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                && o.stop_entry_with_attached_legs()
+        }) {
+            return Err(safe_cex_engine::model::stop_entry_legs_refusal("WEEX"));
         }
         // Validate every caller ID (including duplicates) before constructing a
         // job. No earlier row can escape when a later row is unhonorable.
@@ -588,6 +686,8 @@ impl WeexFutures {
                 take_profit: tp.as_ref().map(|s| num::parse(s)),
                 stop_loss: sl.as_ref().map(|s| num::parse(s)),
                 extra: (o.kind == OrderType::Conditional).then_some(OrderExtra {
+                    take_profit_known: true,
+                    stop_loss_known: true,
                     conditional_order_price: p.as_ref().map(|s| num::parse(s)),
                     ..OrderExtra::default()
                 }),
@@ -726,6 +826,7 @@ impl WeexFutures {
         let mut normal = Vec::new();
         let mut algo_orders = Vec::new();
         let mut seen = HashSet::new();
+        let named: HashSet<String> = ids.iter().cloned().collect();
         for id in ids {
             if !seen.insert(id.clone()) {
                 continue;
@@ -734,6 +835,13 @@ impl WeexFutures {
             let base = id.split("__").next().unwrap_or("");
             native_id(base)?;
             let base = base.to_owned();
+            // TEAL-1128: the leg has no id of its own and no request removes it alone, so
+            // cancelling it would end its entry and the other leg too.
+            if id != base && !named.contains(&base) {
+                return Err(format!(
+                    "Order {id} is attached to order {base}, so it wasn’t cancelled: WEEX would cancel the whole order with it. To remove it, cancel order {base} and place it again."
+                ));
+            }
             if order.as_ref().is_some_and(algo) || id.contains("__") {
                 algo_orders.push((id, base.clone(), order));
             } else {
@@ -758,7 +866,7 @@ impl WeexFutures {
                 },
             });
         }
-        // Synthetic TP/SL siblings share a native selector: cancel it once.
+        // An entry named with its TP/SL rows shares one native selector: cancel it once.
         let mut native_seen = HashSet::new();
         for (_, base, _) in &algo_orders {
             if !native_seen.insert(base.clone()) {
@@ -932,7 +1040,16 @@ impl WeexFutures {
                             bybit_bbo: None,
                             bybit_slippage_tolerance_ticks: None,
                             implied_volatility: None,
+                            attached_stop_scope: None,
+                            replaces_order_id: None,
                         };
+                        // WEEX has no regular-order modify: a replacement it refuses after the
+                        // cancel has landed loses the order, so a band breach never cancels (TEAL-244).
+                        if opts.kind == OrderType::Limit
+                            && let Some(refusal) = self.price_limit_refusal(cx, &opts)
+                        {
+                            return Err(refusal);
+                        }
                         // Replacement preflight runs before the destructive cancel.
                         let mut replacement = self.plan_orders(cx, vec![opts])?;
                         if let Some(step) = replacement.front_mut() {
@@ -1169,6 +1286,7 @@ impl WeexFutures {
                 .map(|(index, client_order_id)| Element {
                     index,
                     client_order_id,
+                    role: None,
                 })
                 .collect(),
         );
@@ -1184,6 +1302,8 @@ impl WeexFutures {
                 replacing: None,
                 journal,
                 next_element: 0,
+                native_unknown: None,
+                engine_unknown: false,
             },
         );
         self.trade_next(cx, id);
@@ -1202,12 +1322,16 @@ impl WeexFutures {
                         && order.filled == guard.filled
                 })
             {
-                let _ = cx.fail_plan(&job.plan, "WEEX order changed while canceling; replacement not submitted; reconcile before retrying");
+                job.emit_native_unknown(cx, command);
+                let _ = cx.fail_plan(&job.plan, unreplaced_text(&guard.symbol));
                 self.refresh_account(cx);
                 return;
             }
             if let Some(guard) = &step.replacement {
                 job.replacing = Some(guard.symbol.clone());
+                // The engine ends an unproven reply itself, with these words.
+                let gone = safe_cex_engine::error::order_gone_text(&guard.symbol, true);
+                let _ = cx.present_plan_failure(&job.plan, gone);
             }
             let plan = job.plan.clone();
             let slot = match cx.plan_slots(&plan).and_then(|slots| {
@@ -1218,6 +1342,7 @@ impl WeexFutures {
             }) {
                 Ok(slot) => slot,
                 Err(error) => {
+                    job.emit_native_unknown(cx, command);
                     let _ = cx.fail_plan(&plan, error.venue_error());
                     return;
                 }
@@ -1234,6 +1359,7 @@ impl WeexFutures {
             let context = match leg {
                 Ok(context) => context,
                 Err(error) => {
+                    job.emit_native_unknown(cx, command);
                     let _ = cx.fail_plan(&plan, error.venue_error());
                     return;
                 }
@@ -1252,6 +1378,7 @@ impl WeexFutures {
                     _ => None,
                 };
                 if let Err(error) = cx.store.metadata_write_started(command, scope) {
+                    job.emit_native_unknown(cx, command);
                     let _ = cx.fail_plan(&plan, error);
                     return;
                 }
@@ -1334,6 +1461,7 @@ impl WeexFutures {
                     slot,
                     context: context.clone(),
                     elements,
+                    released_request: None,
                 }),
                 invalid: false,
                 skipped: Vec::new(),
@@ -1352,6 +1480,7 @@ impl WeexFutures {
                 self.trade_failed(cx, request, error.venue_error());
             }
         } else {
+            job.emit_native_unknown(cx, command);
             let plan = job.plan.clone();
             let result = json(&job.native_ids);
             let refresh = job.refresh;
@@ -1382,6 +1511,8 @@ impl WeexFutures {
         );
         self.account.invalidate_orders();
         if let Some(job) = self.trading.jobs.get_mut(&request.command) {
+            // Released engine failures own terminal telemetry for this Plan.
+            job.engine_unknown |= request.released_request.is_some();
             for index in request.elements.clone() {
                 let _ = job
                     .journal
@@ -1401,16 +1532,18 @@ impl WeexFutures {
             self.refresh_account(cx);
             return;
         }
-        let error = self
-            .trading
-            .jobs
-            .get(&request.command)
-            .map_or_else(|| error.clone(), |job| job.journal.attach(error.clone()));
+        let error = match self.trading.jobs.get_mut(&request.command) {
+            Some(job) => {
+                job.emit_native_unknown(cx, request.command);
+                job.journal.attach(error.clone())
+            }
+            None => error.clone(),
+        };
         let gone = self
             .trading
             .jobs
             .get(&request.command)
-            .and_then(|job| job.gone_note(error.outcome == Some(Outcome::Unknown)));
+            .and_then(|job| job.gone_note(&error));
         let _ = match &gone {
             Some(gone) => cx.fail_plan_noted(&request.plan, error, gone),
             None => cx.fail_plan(&request.plan, error),
@@ -1445,16 +1578,18 @@ impl WeexFutures {
         };
         let elements = context::element_results(&request.call, response, &assessment);
         let mut assessed = assessment.result;
+        let native_unknown = assessed.is_err()
+            && elements
+                .iter()
+                .any(|result| matches!(result, ElementResult::Unknown { .. }));
         let owned = request.revision == self.account.order_revision();
         // A fill frame can revoke ownership before the cumulative order frame
         // changes cached quantities. Never replace from that stale amount.
-        let replacement_lost = !owned
-            && request.call.cancels()
-            && self.trading.jobs.get(&request.command).is_some_and(|job| {
-                job.steps
-                    .front()
-                    .is_some_and(|step| step.replacement.is_some())
-            });
+        let replacement_lost = (!owned && request.call.cancels())
+            .then(|| self.trading.jobs.get(&request.command))
+            .flatten()
+            .and_then(|job| job.steps.front()?.replacement.as_ref())
+            .map(|guard| unreplaced_text(&guard.symbol));
         let result = if assessment.publish {
             self.apply_trade_response(cx, &request.call, response.body, owned)
         } else {
@@ -1462,7 +1597,7 @@ impl WeexFutures {
             assessed.clone()
         };
         self.account.invalidate_orders();
-        if result.is_err() || replacement_lost {
+        if result.is_err() || replacement_lost.is_some() {
             self.refresh_account(cx);
         }
         if request.call.changes_settings() {
@@ -1480,8 +1615,15 @@ impl WeexFutures {
                 self.account.terminal(id, cx.now);
             }
         }
-        if replacement_lost {
-            let _ = cx.fail_plan(&request.plan, "WEEX order changed while canceling; replacement not submitted; reconcile before retrying");
+        if let Some(message) = replacement_lost {
+            // The guard's terminal still reports a native Unknown answer, once.
+            if let Some(job) = self.trading.jobs.get_mut(&request.command) {
+                if native_unknown {
+                    job.retain_native_unknown(&request, response.status);
+                }
+                job.emit_native_unknown(cx, request.command);
+            }
+            let _ = cx.fail_plan(&request.plan, message);
             return;
         }
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
@@ -1498,6 +1640,9 @@ impl WeexFutures {
             && let Err(error) = &mut assessed
         {
             error.message = context::unknown_message(&error.message);
+            if let Some(gone) = job.gone_note(error) {
+                error.message = safe_cex_engine::error::with_detail(&gone, &error.message);
+            }
             error.presents = true;
             // The venue path already composed a batch-unknown summary over
             // `error.message`. Replace the projected text on any outcome
@@ -1505,32 +1650,17 @@ impl WeexFutures {
             // `Unknown`.
             let _ = cx.override_plan_failure_message(&request.plan, &error.message);
             cx.command_error(request.command, &error.message);
-            let placed = job
-                .journal
-                .outcomes()
-                .iter()
-                .map(|element| match &element.result {
-                    ElementResult::Placed { order_ids } => order_ids.len(),
-                    _ => 0,
-                })
-                .sum::<usize>();
-            let command = request.command;
-            cx.event(
-                Level::Warn,
-                "order.outcome_unknown",
-                UNKNOWN_OUTCOME_TEXT,
-                vec![
-                    ("command", command.into()),
-                    ("placedCount", (placed as f64).into()),
-                    ("elementIndices", json(&unknown_indices).into()),
-                ],
-            );
+            job.retain_native_unknown(&request, response.status);
+            // Bulk cancellation keeps both families; report once at its terminal.
+            if !job.continue_on_error {
+                job.emit_native_unknown(cx, request.command);
+            }
         }
         match assessed {
             Ok(ids) => job.native_ids.extend(ids),
             Err(error) if !job.continue_on_error => {
                 let error = job.journal.attach(error);
-                let gone = job.gone_note(error.outcome == Some(Outcome::Unknown));
+                let gone = job.gone_note(&error);
                 let _ = match &gone {
                     Some(gone) => cx.fail_plan_noted(&request.plan, error, gone),
                     None => cx.fail_plan(&request.plan, error),
@@ -1540,6 +1670,7 @@ impl WeexFutures {
             Err(_) => {}
         }
         if let Err(error) = cx.finish_plan_call(&request.plan, &request.slot, &request.context) {
+            job.emit_native_unknown(cx, request.command);
             let error = job.journal.attach(error.venue_error());
             let _ = cx.fail_plan(&request.plan, error);
             return;
@@ -1597,7 +1728,7 @@ impl WeexFutures {
             } => apply_cancel(cx, before, native, *all, body, owned),
             Call::Amend { before, price } => {
                 let response = serde_json::from_str::<ResultRow>(body)
-                    .map_err(|_| unknown("WEEX malformed TP/SL amendment response"))?;
+                    .map_err(|_| unknown("WEEX’s TP/SL edit reply couldn’t be read"))?;
                 if !response.success {
                     Err(response.error().into())
                 } else {
@@ -1854,7 +1985,7 @@ fn apply_cancel(
 }
 fn metadata(body: &str, symbol: Option<&String>) -> Result<(), VenueError> {
     let row = serde_json::from_str::<MetadataResult>(body)
-        .map_err(|_| unknown("WEEX malformed settings response"))?;
+        .map_err(|_| unknown("WEEX’s settings reply couldn’t be read"))?;
     if row.success == Some(false) || row.code.as_ref().is_some_and(|c| !c.success()) {
         return Err(if row.msg.is_empty() {
             "WEEX settings update rejected".to_owned()
@@ -1886,7 +2017,7 @@ fn place_rows(
     body: &str,
 ) -> Result<Vec<ResultRow>, VenueError> {
     let decoded: Rows =
-        serde_json::from_str(body).map_err(|_| unknown("WEEX malformed order response"))?;
+        serde_json::from_str(body).map_err(|_| unknown("WEEX’s order reply couldn’t be read"))?;
     if batch && !matches!(&decoded, Rows::Many(_)) {
         return Err(unknown("WEEX batch response must be an array"));
     }
@@ -1932,7 +2063,7 @@ fn cancel_rows(
     body: &str,
 ) -> Result<Vec<(String, ResultRow)>, VenueError> {
     let rows = serde_json::from_str::<Rows>(body)
-        .map_err(|_| unknown("WEEX malformed cancellation response"))?
+        .map_err(|_| unknown("WEEX’s cancellation reply couldn’t be read"))?
         .into_vec();
     let mut seen = HashSet::new();
     let mut results = Vec::new();
@@ -1964,6 +2095,14 @@ enum LateTargets {
     Other,
 }
 impl Request {
+    pub(crate) fn observe_release(&mut self, request: safe_cex_engine::RequestId) {
+        self.released_request = Some(request);
+    }
+
+    pub(crate) fn withdraw_release(&mut self) {
+        self.released_request = None;
+    }
+
     pub(crate) fn unproven_evidence(
         &self,
         body: &str,

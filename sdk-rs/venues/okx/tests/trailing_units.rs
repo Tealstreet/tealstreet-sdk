@@ -207,6 +207,8 @@ fn a_trailing_placement_sends_the_distance_from_last_to_its_level() {
         let b = body(&post(&out, "/order-algo"));
         assert_eq!(b["ordType"], "move_order_stop");
         assert_eq!(b["callbackSpread"], spread, "{side} {level}");
+        // TEAL-1232: without it a one-way trailing stop opens a position once its own is closed.
+        assert_eq!(b["reduceOnly"], true, "{side} {level}");
         // Master's empty ratio and activation fields are kept as they were.
         assert_eq!(b["callbackRatio"], "", "{b}");
         assert_eq!(b["activePx"], "", "{b}");
@@ -250,7 +252,7 @@ fn ordinary_limit_placement_and_amend_bodies_are_unchanged() {
     let placed = raw(&post(&prepared(&mut e, 5.), "/batch-orders"));
     assert_eq!(
         placed,
-        r#"[{"instId":"BTC-USDT-SWAP","tdMode":"cross","tag":"e847386590ce4dBC","side":"buy","ordType":"limit","clOrdId":"Pinned1","sz":"2","px":"38000"}]"#
+        r#"[{"instId":"BTC-USDT-SWAP","tdMode":"cross","tag":"4415b2ef965e42BC","side":"buy","ordType":"limit","clOrdId":"Pinned1","sz":"2","px":"38000"}]"#
     );
     e.store_mut().upsert_order(Order {
         id: "77".into(),

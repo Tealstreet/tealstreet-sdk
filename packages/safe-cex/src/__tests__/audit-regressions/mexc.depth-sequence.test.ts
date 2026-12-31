@@ -2,9 +2,10 @@ import type { OrderBook } from '../../types';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { FrameStore } from '../../store/frameStore';
+import { nativeFixture } from '../cutover/nativeFixture';
 import { MexcExchange } from '../reference/mexc/mexc.exchange';
 import { normalizeMarket } from '../reference/mexc/mexc.utils';
-import { DefaultStore } from '../../store/store.base';
 
 type Snapshot = OrderBook & { lastUpdateId?: string };
 
@@ -18,10 +19,10 @@ const deferred = <T>() => {
   return { promise, resolve, reject };
 };
 
-const snapshot = (version: string, bids: [number, number][] = [[100, 0.001]]): Snapshot => ({
+const snapshot = (version: string, bids: [number, number][] = [[100, 10]]): Snapshot => ({
   lastUpdateId: version,
   bids: bids.map(([price, amount]) => ({ price, amount, total: 0 })),
-  asks: [{ price: 102, amount: 0.002, total: 0 }],
+  asks: [{ price: 102, amount: 20, total: 0 }],
 });
 
 const settle = async () => {
@@ -39,18 +40,23 @@ describe('MEXC incremental futures depth', () => {
   });
 
   const setup = () => {
-    const exchange = new MexcExchange('mexc', { key: '', secret: '', publicDataOnly: true }, new DefaultStore());
+    const exchange = new MexcExchange('mexc', { key: '', secret: '', publicDataOnly: true }, new FrameStore());
     exchanges.push(exchange);
-    exchange.store.update({
-      markets: [
-        normalizeMarket({
-          symbol: 'BTC_USDT',
-          baseCoin: 'BTC',
-          quoteCoin: 'USDT',
-          contractSize: 0.0001,
-        }),
-      ],
-    });
+    exchange.store.apply(
+      nativeFixture(
+        {
+          markets: [
+            normalizeMarket({
+              symbol: 'BTC_USDT',
+              baseCoin: 'BTC',
+              quoteCoin: 'USDT',
+              contractSize: 0.0001,
+            }),
+          ],
+        },
+        exchange.store.markets.map((row) => row.symbol),
+      ),
+    );
     const socket = { readyState: 1, send: vi.fn(), close: vi.fn(), removeEventListener: vi.fn() };
     const ws = exchange.publicWebsocket;
     ws.ws = socket as any;
@@ -111,21 +117,21 @@ describe('MEXC incremental futures depth', () => {
     response.resolve(
       snapshot(
         '10',
-        Array.from({ length: 25 }, (_, i) => [100 - i, 0.001]),
+        Array.from({ length: 25 }, (_, i) => [100 - i, 10]),
       ),
     );
     await settle();
     expect(books).toHaveLength(1);
     expect(books[0].bids).toHaveLength(25);
-    expect(books[0].bids[0]).toEqual({ price: 101, amount: 0.003, total: 0.003 });
+    expect(books[0].bids[0]).toEqual({ price: 101, amount: 30, total: 30 });
     expect(books[0].bids.at(-1)?.price).toBe(76);
-    expect(books[0].asks[0].amount).toBe(0.002);
+    expect(books[0].asks[0].amount).toBe(20);
     depth(11, [[101, 999, 1]]);
     depth(10, [[101, 999, 1]]);
     expect(books).toHaveLength(1);
     depth(12, [[99, 20, 1]]);
     expect(books).toHaveLength(2);
-    expect(books[1].bids[1].amount).toBe(0.002);
+    expect(books[1].bids[1].amount).toBe(20);
   });
 
   it('suppresses a discontinuous buffered book and waits for a fresh REST anchor with backoff', async () => {
@@ -134,7 +140,7 @@ describe('MEXC incremental futures depth', () => {
     const fetch = vi
       .spyOn(exchange, 'fetchOrderBook')
       .mockReturnValueOnce(response.promise)
-      .mockResolvedValue(snapshot('13', [[103, 0.001]]));
+      .mockResolvedValue(snapshot('13', [[103, 10]]));
     ws.listenOrderBook('BTCUSDT', listener);
     depth(13, [[101, 99, 1]]);
     response.resolve(snapshot('10'));
@@ -159,10 +165,10 @@ describe('MEXC incremental futures depth', () => {
     const leave = ws.listenOrderBook('BTCUSDT', listener);
     leave();
     ws.listenOrderBook('BTCUSDT', listener);
-    old.resolve(snapshot('10', [[90, 0.001]]));
+    old.resolve(snapshot('10', [[90, 10]]));
     await settle();
     expect(books).toHaveLength(0);
-    current.resolve(snapshot('20', [[100, 0.001]]));
+    current.resolve(snapshot('20', [[100, 10]]));
     await settle();
     expect(books).toHaveLength(1);
     expect(books[0].bids[0].price).toBe(100);
@@ -189,7 +195,7 @@ describe('MEXC incremental futures depth', () => {
     socket.readyState = 1;
     ws.onOpen();
     expect(fetch).toHaveBeenCalledTimes(2);
-    current.resolve(snapshot('100', [[105, 0.001]]));
+    current.resolve(snapshot('100', [[105, 10]]));
     await settle();
     expect(books[0].bids[0].price).toBe(105);
   });
@@ -200,7 +206,7 @@ describe('MEXC incremental futures depth', () => {
     const fetch = vi
       .spyOn(exchange, 'fetchOrderBook')
       .mockReturnValueOnce(old.promise)
-      .mockResolvedValue(snapshot('3000', [[105, 0.001]]));
+      .mockResolvedValue(snapshot('3000', [[105, 10]]));
     ws.listenOrderBook('BTCUSDT', listener);
     for (let i = 0; i < 2001; i++) depth(i + 1);
     old.resolve(snapshot('10'));
@@ -220,7 +226,7 @@ describe('MEXC incremental futures depth', () => {
     depth('9007199254740994', [[101, 30, 1]]);
     depth('9007199254740994', [[101, 90, 1]]);
     expect(books).toHaveLength(2);
-    expect(books.at(-1)?.bids[0].amount).toBe(0.003);
+    expect(books.at(-1)?.bids[0].amount).toBe(30);
   });
 
   it.each([null, true, '', 'NaN', -1])(
@@ -232,7 +238,7 @@ describe('MEXC incremental futures depth', () => {
       await settle();
       depth(11, [[100, volume, 1]]);
       expect(books).toHaveLength(1);
-      expect(books[0].bids[0].amount).toBe(0.001);
+      expect(books[0].bids[0].amount).toBe(10);
       await vi.advanceTimersByTimeAsync(500);
       expect(fetch).toHaveBeenCalledTimes(2);
     },

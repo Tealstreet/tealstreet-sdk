@@ -1,3 +1,5 @@
+import type { ExchangeAccountConfig, ExchangeLike } from '../../types';
+
 import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 
@@ -37,10 +39,10 @@ export class AccountCommand extends BaseCommand {
     let accountName = firstArg;
 
     if (numberArg) {
-      const accountIndex = parseInt(numberArg, 10) - 1; // Convert to 0-based index
+      const accountIndex = this.parseOrderNumber(numberArg) - 1; // Convert to 0-based index
       const accounts = ctx.adapter.listAccounts();
 
-      if (isNaN(accountIndex) || accountIndex < 0 || accountIndex >= accounts.length) {
+      if (!Number.isSafeInteger(accountIndex) || accountIndex < 0 || accountIndex >= accounts.length) {
         this.printError(ctx, `Invalid account number: ${numberArg}`);
         this.printInfo(ctx, `Valid range: 1-${accounts.length}`);
         return this.success();
@@ -52,7 +54,7 @@ export class AccountCommand extends BaseCommand {
       // Treat as account number if no account exists with that literal name
       const accountWithName = ctx.adapter.getAccount(firstArg);
       if (!accountWithName) {
-        const accountIndex = parseInt(firstArg, 10) - 1;
+        const accountIndex = this.parseOrderNumber(firstArg) - 1;
         const accounts = ctx.adapter.listAccounts();
 
         if (accountIndex >= 0 && accountIndex < accounts.length) {
@@ -107,8 +109,7 @@ export class AccountCommand extends BaseCommand {
     }
 
     try {
-      const newExchange = await ctx.adapter.createExchange(account);
-      await ctx.adapter.startExchange(newExchange);
+      const newExchange = await this.connect(ctx, account);
       this.printSuccess(ctx, `Connected to ${account.exchange}`);
 
       return {
@@ -119,9 +120,16 @@ export class AccountCommand extends BaseCommand {
         },
       };
     } catch (error) {
-      this.printError(ctx, `Failed to connect: ${(error as Error).message}`);
-      return this.success();
+      return this.error(`Failed to connect: ${(error as Error).message}`);
     }
+  }
+
+  /** Through the host's one connection per account where it keeps them, else a connection of this command's own. */
+  private async connect(ctx: CommandContext, account: ExchangeAccountConfig): Promise<ExchangeLike> {
+    if (ctx.adapter.connectAccount) return ctx.adapter.connectAccount(account);
+    const exchange = await ctx.adapter.createExchange(account);
+    await ctx.adapter.startExchange(exchange);
+    return exchange;
   }
 
   /**
@@ -170,8 +178,8 @@ export class AccountCommand extends BaseCommand {
         // Handle space-separated numbers in a single string
         const parts = String(num).split(/\s+/);
         for (const part of parts) {
-          const accountIndex = parseInt(part, 10) - 1;
-          if (!isNaN(accountIndex) && accountIndex >= 0 && accountIndex < accounts.length) {
+          const accountIndex = this.parseOrderNumber(part) - 1;
+          if (Number.isSafeInteger(accountIndex) && accountIndex >= 0 && accountIndex < accounts.length) {
             accountNames.push(accounts[accountIndex].name);
           } else {
             this.printWarning(ctx, `Invalid account number: ${part}`);

@@ -11,6 +11,23 @@ export type ParsedHyperliquidOrderResponse = {
   waitingForTrigger: boolean;
 };
 
+const NO_MATCH = 'Order could not immediately match against any resting orders.';
+/** The same words the Rust engine gives a market order that matched nothing. */
+export const HYPERLIQUID_MARKET_UNFILLED =
+  'Your market order was not filled because there were no orders to match within 5% of the current price. It was cancelled. Try a limit order.';
+
+/** Hyperliquid answers a partly filled IOC as plainly `filled`; only `totalSz` tells. */
+export const hyperliquidPartialFillNotice = (
+  data: unknown,
+  order: { symbol: string; side: string; amount: number },
+): string | undefined => {
+  const totalSz = getRecord(getRecord(getStatuses(data)?.[0])?.filled)?.totalSz;
+  if (typeof totalSz !== 'string') return undefined;
+  const filled = parseFloat(totalSz);
+  if (!Number.isFinite(filled) || filled >= order.amount * (1 - 1e-9)) return undefined;
+  return `Only ${filled} of ${order.amount} ${order.symbol} was filled by your market ${order.side}. The rest was cancelled.`;
+};
+
 /**
  * Thrown when an `/exchange` response cannot be read as any documented order
  * result — an empty body, a missing `statuses` vector, or a status entry we do
@@ -105,7 +122,8 @@ export const extractHyperliquidResponseError = (data: unknown): string | undefin
   if (statuses) {
     const errors: string[] = [];
     for (const status of statuses) {
-      const error = getNonEmptyString(getRecord(status)?.error);
+      const raw = getNonEmptyString(getRecord(status)?.error);
+      const error = raw?.startsWith(NO_MATCH) ? HYPERLIQUID_MARKET_UNFILLED : raw;
       if (error && !errors.includes(error)) errors.push(error);
     }
     if (errors.length > 0) return errors.join(', ');

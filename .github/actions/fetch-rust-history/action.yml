@@ -1,9 +1,20 @@
 name: Fetch targeted Rust history
-description: Fetch complete tested-source and landing ancestry without unrelated branches or tags
+description: Fetch complete tested-source and landing ancestry, with file contents only for the commits the guards read
 runs:
   using: composite
   steps:
     - name: Fetch only tested source and landing history
       shell: bash
       working-directory: ${{ github.workspace }}
-      run: python3 "$GITHUB_ACTION_PATH/fetch-history.py"
+      env:
+        # GitHub can prepare this much history for a minute before it sends any, so it waits longer than a checkout.
+        GIT_HTTP_LOW_SPEED_TIME: 90
+        GIT_LIMIT_SECONDS: 120
+      # This completes the checkout, so it gets three tries too. A third failure fails the job.
+      run: |
+        for _ in 1 2; do
+          python3 "$GITHUB_ACTION_PATH/fetch-history.py" && exit 0
+          echo "::warning::The history fetch failed; trying it again"
+          sleep 10
+        done
+        python3 "$GITHUB_ACTION_PATH/fetch-history.py"

@@ -75,6 +75,9 @@ export type WsStrategy =
     initialSilentConnects?: number;
     ignoredMessages?: string[];
     directUrls?: string[];
+    // `fallback` and `relayUpstream` reach the mainnet venue while testnet uses another
+    // host (bybit, okx), so a testnet resolution carries neither.
+    mainnetOnly?: true;
   };
 
 export interface ExchangeWsRouting {

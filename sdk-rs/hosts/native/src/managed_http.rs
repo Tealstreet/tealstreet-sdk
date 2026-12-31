@@ -3,6 +3,7 @@
 #[path = "managed_http_group.rs"]
 mod group;
 use super::*;
+use crate::transport::SendRefusal;
 use safe_cex_engine::VenueError;
 use safe_cex_engine::request_context::{Claim, Error, HttpAction, Permit, Preparation, Prepared};
 
@@ -58,6 +59,66 @@ impl Requests {
 }
 
 impl<V: Venue, T: Transport> Host<V, T> {
+    /// The combined send authority of every command this write belongs to.
+    fn write_fence(&self, request: RequestId) -> Option<CommandFence> {
+        if self.command_fences.is_empty() {
+            return None;
+        }
+        let checks: Vec<_> = self
+            .engine
+            .http_write_commands(request)
+            .into_iter()
+            .filter_map(|command| self.command_fences.get(&command).cloned())
+            .collect();
+        (!checks.is_empty()).then(|| {
+            std::sync::Arc::new(move || checks.iter().try_for_each(|check| check())) as CommandFence
+        })
+    }
+
+    fn check_write_fence(&self, request: RequestId) -> Result<(), &'static str> {
+        self.write_fence(request).map_or(Ok(()), |check| check())
+    }
+
+    fn dispatch_http_packet(
+        &self,
+        request: RequestId,
+        packet: Box<dyn BoundHttp>,
+    ) -> Result<AbortHandle, SendRefusal> {
+        packet.dispatch_with_fence(self.events.clone(), self.write_fence(request))
+    }
+
+    fn refuse_expired_write(&mut self, preparation: Preparation, message: &'static str) {
+        self.engine.http_preparation_failed(
+            (self.clock)(),
+            preparation,
+            Error::Revoked,
+            VenueError::new(message).outcome(safe_cex_engine::error::Outcome::NotSent),
+        );
+    }
+
+    pub(super) fn execute_legacy_http(
+        &mut self,
+        request: safe_cex_engine::HttpRequest,
+        deadline: Option<f64>,
+    ) {
+        let class = self
+            .engine
+            .legacy_http_budget_class(request.id, &request.url);
+        let startup =
+            self.engine.private_startup_pending() || !self.engine.store().loaded().markets;
+        let fence = (request.method != safe_cex_engine::Method::Get)
+            .then(|| self.write_fence(request.id))
+            .flatten();
+        self.transport.request_account(
+            request,
+            deadline,
+            class,
+            startup,
+            fence,
+            self.events.clone(),
+        );
+    }
+
     pub(super) fn execute_websocket_write(
         &mut self,
         binding: safe_cex_engine::WebSocketWriteBinding,
@@ -67,6 +128,10 @@ impl<V: Venue, T: Transport> Host<V, T> {
         };
         let preparation = binding.preparation();
         let request = preparation.attempt().request;
+        if let Err(message) = self.check_write_fence(request) {
+            self.refuse_expired_write(preparation, message);
+            return;
+        }
         let writer = self
             .sockets
             .get(&socket)
@@ -82,7 +147,12 @@ impl<V: Venue, T: Transport> Host<V, T> {
         };
         let mut binding = Some(binding);
         let mut released = false;
+        let mut refused = None;
         let result = writer.try_write(request, &mut |handoff| {
+            if let Err(message) = self.check_write_fence(request) {
+                refused = Some(message);
+                return;
+            }
             let Some(binding) = binding.take() else {
                 return;
             };
@@ -91,17 +161,24 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 .claim_websocket_write((self.clock)(), binding, handoff)
                 .is_ok();
         });
-        if binding.is_some() {
-            self.engine.http_preparation_failed(
-                (self.clock)(),
-                preparation,
-                Error::Revoked,
-                VenueError::new("WebSocket writer is not ready; no frame sent"),
-            );
+        if let Some(message) = refused {
+            self.refuse_expired_write(preparation, message);
+        } else if binding.is_some() {
+            let error = if matches!(result, Err(WebSocketWriteError::BudgetRefused)) {
+                VenueError::new(crate::transport::REQUEST_BUDGET_MESSAGE)
+                    .kind(safe_cex_engine::ErrorKind::RateLimited)
+            } else {
+                VenueError::new("WebSocket writer is not ready; no frame sent")
+            };
+            self.engine
+                .http_preparation_failed((self.clock)(), preparation, Error::Revoked, error);
         } else if released && let Err(error) = result {
             let message = match error {
                 WebSocketWriteError::NotReady => {
                     "WebSocket writer refused the claimed frame".into()
+                }
+                WebSocketWriteError::BudgetRefused => {
+                    crate::transport::REQUEST_BUDGET_MESSAGE.into()
                 }
                 WebSocketWriteError::Send(message) => message,
             };
@@ -138,9 +215,13 @@ impl<V: Venue, T: Transport> Host<V, T> {
                     .engine
                     .http_request_class(preparation)
                     .expect("live preparation has a class");
-                let future = self
-                    .transport
-                    .prepare_http_classified(request, intent, request_class);
+                let future = self.transport.prepare_http_account(
+                    request,
+                    intent,
+                    request_class,
+                    self.engine.private_startup_pending() || !self.engine.store().loaded().markets,
+                    self.engine.http_request_write_owned(preparation),
+                );
                 let events = self.events.clone();
                 let task = tokio::spawn(async move {
                     let result = tokio::select! {
@@ -285,6 +366,9 @@ impl<V: Venue, T: Transport> Host<V, T> {
             HttpPrepareError::Expired | HttpPrepareError::ExpiredWithBudget(_) => {
                 (Error::TimedOut, safe_cex_engine::ErrorKind::Timeout)
             }
+            HttpPrepareError::BudgetRefused => {
+                (Error::Invalid, safe_cex_engine::ErrorKind::RateLimited)
+            }
             HttpPrepareError::Unsupported => {
                 (Error::Invalid, safe_cex_engine::ErrorKind::Unsupported)
             }
@@ -329,12 +413,23 @@ impl<V: Venue, T: Transport> Host<V, T> {
             self.fail_http_preparation(token, HttpPrepareError::Expired);
             return;
         }
+        if let Err(message) = self.check_write_fence(request) {
+            self.refuse_expired_write(token, message);
+            return;
+        }
         let now = (self.clock)();
         match self.engine.claim_http(now, permit) {
             Ok(Claim::Released(_)) => {
-                // No await, proxy/token work or actor hop may separate this
-                // handoff from the engine's successful claim above.
-                let task = packet.dispatch(self.events.clone());
+                // The transport keeps the command fence until its send begins.
+                let task = match self.dispatch_http_packet(request, packet) {
+                    Ok(task) => task,
+                    Err(refusal) => {
+                        let (reason, error) = refusal.into_parts();
+                        self.engine
+                            .http_not_sent((self.clock)(), request, reason, error);
+                        return;
+                    }
+                };
                 self.managed_http.resources.insert(
                     request,
                     Resource::InFlight {
@@ -369,3 +464,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
 #[cfg(test)]
 #[path = "managed_http_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "managed_http_not_sent_tests.rs"]
+mod not_sent_tests;

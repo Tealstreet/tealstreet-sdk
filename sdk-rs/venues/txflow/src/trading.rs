@@ -25,15 +25,22 @@ pub struct Trading {
     inflight: bool,
     reconcile: Option<TimerId>,
     reconcile_count: usize,
+    /// Orders its cancels ended while a row may still list them: a cancel by symbol leaves them out.
+    cancelled: HashSet<String>,
 }
 struct Job {
     command: CommandId,
     custody: Custody,
     steps: VecDeque<Step>,
+    /// A cancel-all's symbol: its orders are listed when it starts, so one that a job ahead of
+    /// it placed is among them.
+    sweep: Option<String>,
     ids: Vec<String>,
     waiting: Vec<(String, Option<String>)>,
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
+    telemetry_request: Option<safe_cex_engine::RequestId>,
+    telemetry_status: Option<u16>,
 }
 struct Step {
     action: Action,
@@ -48,7 +55,7 @@ pub struct Request {
 }
 enum Effect {
     Place(Vec<(String, Option<String>)>),
-    Cancel,
+    Cancel(Vec<String>),
     Amend {
         id: String,
         price: Option<f64>,
@@ -150,6 +157,7 @@ impl TxFlow {
         } else {
             safe_cex_engine::request_context::Operation::Read
         };
+        let mut sweep = None;
         let (id, built) = match command {
             Command::PlaceOrders { command, orders } => (command, self.place_steps(cx, &orders)),
             Command::CancelOrders { command, ids } => {
@@ -167,23 +175,33 @@ impl TxFlow {
                     .collect::<Result<Vec<_>, _>>();
                 (command, refs.and_then(|refs| self.cancel_steps(cx, &refs)))
             }
-            Command::CancelOrdersWithSymbols { command, orders } => {
-                (command, self.cancel_steps(cx, &orders))
+            // Only an algo naming its own lost order may supply a rowless asset (TEAL-25).
+            // A listed row always supplies its own asset, whoever names it.
+            Command::CancelOrdersWithSymbols {
+                command,
+                orders,
+                own_orders,
+            } => {
+                let refs = orders
+                    .into_iter()
+                    .map(|named| match cx.store.order(&named.id) {
+                        Some(order) => Ok(CancelOrderRef {
+                            id: named.id,
+                            symbol: order.symbol.clone(),
+                        }),
+                        None if own_orders => Ok(named),
+                        None => Err(format!(
+                            "Order {} not found; cancellation requires its row",
+                            named.id
+                        )),
+                    })
+                    .collect::<Result<Vec<_>, String>>();
+                (command, refs.and_then(|refs| self.cancel_steps(cx, &refs)))
             }
             Command::CancelSymbolOrders { command, symbol } => {
-                let refs = cx
-                    .store
-                    .orders()
-                    .iter()
-                    .filter(|o| o.symbol == symbol)
-                    .map(|o| CancelOrderRef {
-                        id: o.id.clone(),
-                        symbol: o.symbol.clone(),
-                    })
-                    .collect::<Vec<_>>();
-                // A nuke sends every row: a stop left behind can still fire, and a refusal
-                // for one row must not keep the rest open.
-                (command, self.cancel_wires(&refs))
+                let steps = self.sweep_steps(cx.store, &symbol);
+                sweep = Some(symbol);
+                (command, steps)
             }
             Command::AmendOrder {
                 command,
@@ -368,9 +386,12 @@ impl TxFlow {
                     command: id,
                     custody,
                     steps,
+                    sweep,
                     ids: vec![],
                     waiting: vec![],
                     effective: false,
+                    telemetry_request: None,
+                    telemetry_status: None,
                 });
                 self.pump_trades(cx);
             }
@@ -570,6 +591,23 @@ impl TxFlow {
         }
         self.cancel_wires(refs)
     }
+    /// Every row but those already cancelled, as a nuke needs: a stop left behind can still fire,
+    /// and a refusal for one row must not keep the rest open.
+    fn sweep_steps(
+        &self,
+        store: &safe_cex_engine::Store,
+        symbol: &str,
+    ) -> Result<VecDeque<Step>, String> {
+        let left = |o: &&Order| o.symbol == symbol && !self.trading.cancelled.contains(&o.id);
+        let rows = store.orders().iter().filter(left);
+        let refs: Vec<_> = rows
+            .map(|o| CancelOrderRef {
+                id: o.id.clone(),
+                symbol: o.symbol.clone(),
+            })
+            .collect();
+        self.cancel_wires(&refs)
+    }
     fn cancel_wires(&self, refs: &[CancelOrderRef]) -> Result<VecDeque<Step>, String> {
         let mut wires = Vec::with_capacity(refs.len());
         for r in refs {
@@ -583,11 +621,11 @@ impl TxFlow {
         }
         let mut steps = VecDeque::new();
         while !wires.is_empty() {
+            let cancels: Vec<_> = wires.drain(..wires.len().min(200)).collect();
+            let ids = cancels.iter().map(|wire| wire.o.to_string()).collect();
             steps.push_back(Step {
-                action: Action::Cancel {
-                    cancels: wires.drain(..wires.len().min(200)).collect(),
-                },
-                effect: Effect::Cancel,
+                action: Action::Cancel { cancels },
+                effect: Effect::Cancel(ids),
             });
         }
         Ok(steps)
@@ -666,6 +704,15 @@ impl TxFlow {
         }
         if !self.trade_ready(cx) {
             return;
+        }
+        if let Some(symbol) = self.trading.active.as_mut().and_then(|j| j.sweep.take()) {
+            match self.sweep_steps(cx.store, &symbol) {
+                Ok(steps) => self.trading.active.as_mut().unwrap().steps = steps,
+                Err(error) => {
+                    self.finish_trade(cx, Err(not_sent(error)));
+                    return;
+                }
+            }
         }
         let Some(job) = self.trading.active.as_mut() else {
             self.finish_trade(cx, Err(not_sent("TxFlow active trade is missing")));
@@ -781,6 +828,8 @@ impl TxFlow {
         }
         self.trading.inflight = false;
         // A transport or HTTP failure may follow execution.
+        let job = self.trading.active.as_mut().unwrap();
+        job.telemetry_status = response.as_ref().ok().map(|response| response.status);
         if let Err(mut error) = response
             .map_err(|error| unknown(error).kind(ErrorKind::Network))
             .and_then(|r| parse_reply(r, request.response_type))
@@ -919,7 +968,11 @@ impl TxFlow {
                     self.confirm_setting(cx, &symbol, &setting);
                 }
             }
-            Effect::Cancel => (),
+            Effect::Cancel(ids) => {
+                let listed = |id: &String| cx.store.order(id).is_some();
+                self.trading.cancelled.retain(listed);
+                self.trading.cancelled.extend(ids);
+            }
         }
         self.acknowledge_write(cx);
         self.trading_reconcile(cx);
@@ -1001,6 +1054,18 @@ impl TxFlow {
                     {
                         error.outcome = None;
                     }
+                    // Engine-sealed managed failures fail the plan before a response
+                    // reaches the venue; the engine hook reports those.
+                    if error.outcome == Some(Outcome::Unknown) {
+                        let event = crate::unknown_outcome::unknown_event(
+                            job.command,
+                            job.telemetry_request,
+                            job.telemetry_status,
+                            job.ids.iter().map(String::as_str),
+                            std::iter::empty(),
+                        );
+                        cx.event(event.level, event.code, event.message, event.fields);
+                    }
                     self.finish_trade_owner(cx, &job, Err(error));
                 }
                 Ok(()) => self.finish_trade_owner(
@@ -1062,7 +1127,7 @@ enum Status {
 fn parse_reply(response: Response<'_>, expected: &str) -> Result<(), VenueError> {
     if response.status != 200 {
         return Err(unknown(format!(
-            "TxFlow HTTP {} execution outcome is uncertain",
+            "TxFlow didn’t confirm this change (HTTP {}). Check your open orders before trying again.",
             response.status
         )));
     }
@@ -1077,7 +1142,9 @@ fn parse_reply(response: Response<'_>, expected: &str) -> Result<(), VenueError>
     }
     if reply.status != "ok" || reply.code != Some(0) || reply.confirm.as_deref() != Some("executed")
     {
-        return Err(unknown("TxFlow execution outcome is uncertain"));
+        return Err(unknown(
+            "TxFlow didn’t confirm this change. Check your open orders before trying again.",
+        ));
     }
     let data = reply
         .data
@@ -1109,6 +1176,7 @@ fn unknown(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(Outcome::Unknown)
 }
 
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod tests {
     use super::*;

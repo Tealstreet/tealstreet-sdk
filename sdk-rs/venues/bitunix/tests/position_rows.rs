@@ -1,9 +1,11 @@
 mod support;
 use safe_cex_engine::{Action, Event, HttpRequest, Response, SocketId};
 use support::*;
+/// A closed (zero-quantity) row carries zero native value, as Bitunix reports it.
 fn row(symbol: &str, id: &str, qty: &str, side: &str, mode: &str) -> String {
+    let value = if qty == "0" { "0" } else { "100" };
     format!(
-        r#"{{"symbol":"{symbol}","positionId":"{id}","qty":"{qty}","side":"{side}","avgOpenPrice":"100","entryValue":"100","leverage":20,"marginMode":"ISOLATION","positionMode":"{mode}","realizedPNL":"-3.5"}}"#
+        r#"{{"symbol":"{symbol}","positionId":"{id}","qty":"{qty}","side":"{side}","avgOpenPrice":"100","entryValue":"{value}","leverage":20,"marginMode":"ISOLATION","positionMode":"{mode}","realizedPNL":"-3.5"}}"#
     )
 }
 fn body(rows: &[String]) -> String {

@@ -26,6 +26,7 @@ pub fn instruction(method: Method, path: &str) -> Result<&'static str, SignError
         (Method::Patch, "/api/v1/account") => Ok("accountUpdate"),
         (Method::Get, "/api/v1/position") => Ok("positionQuery"),
         (Method::Get, "/api/v1/capital/collateral") => Ok("collateralQuery"),
+        (Method::Get, "/api/v1/order") => Ok("orderQuery"),
         (Method::Get, "/api/v1/orders") => Ok("orderQueryAll"),
         (Method::Post, "/api/v1/order" | "/api/v1/orders") => Ok("orderExecute"),
         (Method::Delete, "/api/v1/order") => Ok("orderCancel"),

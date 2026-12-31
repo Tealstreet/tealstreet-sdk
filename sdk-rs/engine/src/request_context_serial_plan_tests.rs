@@ -102,6 +102,8 @@ mod serial_plans {
     #[derive(Default)]
     struct Serial {
         reconcile_times: Vec<f64>,
+        narrowed_identity: bool,
+        pending_identity: Option<crate::request_context::PendingPlacement>,
         // Terms.
         total: usize,
         first: Option<SerialCall>,
@@ -114,6 +116,14 @@ mod serial_plans {
         /// A stopping venue fails the Plan with this note on the message.
         note: Option<&'static str>,
         partial_terminal: bool,
+        /// Calls the venue leases before its first write, so the rest go on after an unknown one.
+        independent: Option<usize>,
+        leased: Vec<Result<(), Error>>,
+        /// A cancel whose first answer takes a clean-up of this many calls, which the venue gives
+        /// back before each next call once this many are answered.
+        cleanup: Option<(usize, usize)>,
+        given_back: Vec<bool>,
+        unissued: Option<Error>,
         on_refused: OnRefusedContinue,
         delay_ms: Option<u32>,
         retry_failed_reads: bool,
@@ -272,7 +282,24 @@ mod serial_plans {
         fn issue(&mut self, cx: &mut Cx<'_, Context>, call: SerialCall) {
             let plan = self.plan.clone().unwrap();
             let slot = self.slot.clone().unwrap();
-            let context = cx.plan_leg_context(&plan, &slot).unwrap();
+            if let Some(calls) = self.independent {
+                self.leased
+                    .push(cx.plan_independent_placements(&plan, calls, 120_000));
+            }
+            let context = if self.narrowed_identity && call.operation == Operation::Mutation {
+                cx.plan_leg_context_with_intent(&plan, &slot, crate::classify::Intent::Place)
+            } else {
+                cx.plan_leg_context(&plan, &slot)
+            };
+            let context = match context {
+                Ok(context) => context,
+                Err(error) if self.cleanup.is_some() => {
+                    self.unissued = Some(error);
+                    self.terminal = Some(cx.fail_plan(&plan, "not issued"));
+                    return;
+                }
+                Err(error) => panic!("{error:?}"),
+            };
             self.context = Some(context.clone());
             self.leg_pacings.push(context.pacing());
             self.current = Some(call);
@@ -346,8 +373,12 @@ mod serial_plans {
             let plan = self.plan.clone().unwrap();
             let slot = self.slot.clone().unwrap();
             if self.data >= self.total {
-                self.finish(cx, context, true);
+                self.finish(cx, context, self.independent.is_none());
                 return;
+            }
+            if let Some((calls, _)) = self.cleanup.filter(|_| self.data == 1) {
+                self.leased
+                    .push(cx.plan_independent_writes(context, calls, 120_000));
             }
             let next = self.next.pop_front().unwrap_or_else(mutation);
             if let Some(delay) = self.delay_ms {
@@ -367,6 +398,9 @@ mod serial_plans {
                         self.probe(cx, "stale previous delivery", context);
                     }
                     self.slot = Some(slot);
+                    if self.cleanup.is_some_and(|(_, from)| self.data >= from) {
+                        self.given_back.push(cx.end_independent_writes(context));
+                    }
                     self.issue(cx, next);
                 }
                 Err(error) => {
@@ -384,6 +418,9 @@ mod serial_plans {
     impl Venue for Serial {
         fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Context>, _: Option<&[String]>) {
             self.reconcile_times.push(cx.now);
+        }
+        fn independent_write_plans() -> bool {
+            true
         }
         type Pending = Context;
         fn start(&mut self, cx: &mut Cx<'_, Context>) {
@@ -414,12 +451,22 @@ mod serial_plans {
             {
                 self.session_retired = Some(cx.retire_session(&session).unwrap().len());
             }
+            if response.body == "pending-identity" {
+                self.pending_identity = Some(cx.http_pending_placement(&context).unwrap());
+                self.advance(cx, &context);
+                return;
+            }
             let stop = match parse(response.body) {
                 Reply::Read => {
                     assert_eq!(self.current.unwrap().operation, Operation::Read);
                     self.read_failures = 0;
                     let request = cx.io.core.http_delivery.as_ref().unwrap().attempt.request;
                     self.read_requests.push(request);
+                    if let Some(receipt) = self.pending_identity.take() {
+                        let id = format!("native-{}", self.data);
+                        cx.resolve_placement_identity(receipt, vec![id.clone()]).unwrap();
+                        self.job_ids.push(id);
+                    }
                     false
                 }
                 Reply::Accepted(ids) => {
@@ -534,7 +581,7 @@ mod serial_plans {
                     return;
                 }
             };
-            if stop {
+            if stop && self.independent.is_none() && self.cleanup.is_none() {
                 let slot = self.slot.clone().unwrap();
                 let before = Self::snapshot(cx);
                 let result = cx
@@ -545,6 +592,8 @@ mod serial_plans {
                     result,
                     Self::snapshot(cx) == before,
                 ));
+                self.leased
+                    .push(cx.plan_independent_placements(&plan, 2, 120_000));
                 self.terminal = Some(cx.fail_plan(&plan, "uncertain write"));
                 return;
             }
@@ -647,6 +696,18 @@ mod serial_plans {
             Command::Venue {
                 command: 7,
                 action: VenueAction::FetchBalanceInfo,
+            }
+        } else if engine.venue.cleanup.is_some() {
+            Command::CancelOrders {
+                command: 7,
+                ids: vec!["existing".into()],
+            }
+        } else if engine.venue.narrowed_identity {
+            Command::AmendOrder {
+                command: 7,
+                id: "existing".into(),
+                price: Some(2.),
+                amount: None,
             }
         } else {
             Command::PlaceOrders {
@@ -752,6 +813,23 @@ mod serial_plans {
         }
         (actions, now)
     }
+    #[test]
+    fn narrowed_serial_identity_reads_release_intent_capacity() {
+        // Cross the 256-entry intent capacity while keeping only one mutation live.
+        let mut e = engine(Serial {
+            narrowed_identity: true,
+            total: 515,
+            first: Some(mutation()),
+            next: [read(), mutation()].into_iter().cycle().take(514).collect(),
+            ..Serial::default()
+        });
+        command(&mut e, 0., None);
+        admitted(&e);
+        let bodies = ["pending-identity", "read"].into_iter().cycle().take(514);
+        let (actions, _) = drive(&mut e, 0., bodies.chain(["ok:last"]));
+        assert!(done(&actions).is_some(), "{actions:?}");
+    }
+
     fn admitted(e: &Engine<Serial>) {
         assert_eq!(e.venue.admitted, Some(Ok(())), "serial admission");
     }
@@ -965,6 +1043,97 @@ mod serial_plans {
             e.io.core.order_locks.uncertain("BTCUSD"),
             "the lock converts to the fence"
         );
+    }
+
+    #[test]
+    fn serial_22_a_placement_lease_lets_the_calls_behind_an_unknown_write_go_on() {
+        let mut e = engine(Serial {
+            total: 3,
+            independent: Some(3),
+            ..Default::default()
+        });
+        command(&mut e, 0., None);
+        admitted(&e);
+        let (actions, _) = drive(&mut e, 0., ["ok:a", "unknown", "ok:c"]);
+        assert_eq!(e.venue.leased, [Ok(()); 3]);
+        let error = failed(&actions).expect("one terminal after the last call");
+        assert_eq!(error.outcome, Some(crate::Outcome::Unknown));
+        assert_eq!(error.partial.unwrap().order_ids, ["a", "c"]);
+        assert!(prepared(&actions).is_none(), "the unknown write is never resent");
+    }
+
+    /// The lease is a placement's, bounded, and taken while nothing is uncertain.
+    #[test]
+    fn serial_22_the_placement_lease_is_refused_late_unbounded_or_to_another_command() {
+        let leased = |serial: Serial, body: &str| {
+            let mut e = engine(serial);
+            command(&mut e, 0., None);
+            drive(&mut e, 0., [body]);
+            e.venue.leased
+        };
+        let late = Serial {
+            total: 2,
+            ..Default::default()
+        };
+        assert_eq!(leased(late, "unknown"), [Err(Error::State)]);
+        for calls in [0, 121] {
+            let unbounded = Serial {
+                total: 1,
+                independent: Some(calls),
+                ..Default::default()
+            };
+            assert_eq!(leased(unbounded, "ok:a"), [Err(Error::Invalid)]);
+        }
+        let amend = Serial {
+            total: 1,
+            independent: Some(2),
+            narrowed_identity: true,
+            ..Default::default()
+        };
+        assert_eq!(leased(amend, "ok:a"), [Err(Error::Invalid)]);
+    }
+
+    /// The bound of a cancel's clean-up covers that clean-up. Given back, it does not count the
+    /// calls behind it; kept, the call past it is refused while the venue can still answer.
+    #[test]
+    fn serial_23_a_cleanup_given_back_does_not_bound_the_calls_behind_it() {
+        let bodies = ["ok:a", "ok:b", "ok:c", "ok:d", "ok:e", "ok:f"];
+        for (from, answered) in [(1, 6), (usize::MAX, 3)] {
+            let mut e = engine(Serial {
+                total: 6,
+                cleanup: Some((2, from)),
+                ..Default::default()
+            });
+            command(&mut e, 0., None);
+            admitted(&e);
+            let (actions, _) = drive(&mut e, 0., bodies.into_iter().take(answered));
+            assert_eq!(e.venue.leased, [Ok(())]);
+            assert_eq!(e.venue.terminal, Some(Ok(())));
+            let kept = from == usize::MAX;
+            assert_eq!(e.venue.unissued, kept.then_some(Error::Capacity));
+            assert_eq!(done(&actions).is_some(), !kept);
+            assert_eq!(failed(&actions).is_some(), kept);
+            if !kept {
+                assert_eq!(e.venue.given_back, [true, false, false, false, false]);
+            }
+        }
+    }
+
+    /// Only independent calls may follow a write that got no proof, so its bound stays.
+    #[test]
+    fn serial_23_an_uncertain_write_keeps_the_cleanup() {
+        let mut e = engine(Serial {
+            total: 6,
+            cleanup: Some((3, 2)),
+            ..Default::default()
+        });
+        command(&mut e, 0., None);
+        admitted(&e);
+        let (actions, _) = drive(&mut e, 0., ["ok:a", "unknown", "ok:c", "ok:d"]);
+        assert_eq!(e.venue.given_back, [false, false, false]);
+        assert_eq!(e.venue.unissued, Some(Error::Capacity), "the call past the bound");
+        let error = failed(&actions).expect("one terminal");
+        assert_eq!(error.outcome, Some(crate::Outcome::Unknown));
     }
 
     #[test]

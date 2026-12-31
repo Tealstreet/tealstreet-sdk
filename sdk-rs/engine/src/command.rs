@@ -1,4 +1,6 @@
 //! The shared JSON command boundary for engine hosts.
+#[cfg(feature = "command-builder-fee")]
+use crate::builder_fee::BuilderFee;
 #[cfg(any(
     feature = "command-asterdex",
     feature = "command-kucoinspot",
@@ -8,6 +10,9 @@ use crate::model::CancelOrderRef;
 #[cfg(feature = "command-asterdex")]
 use crate::model::StpMode;
 use crate::model::{Interval, PlaceOrderOpts, PositionSide};
+use crate::order_size::{OrderSize, SizedOrder};
+#[cfg(feature = "command-ticker-interest")]
+use crate::ticker_interest::TickerInterest;
 use crate::{Command, Query, SubscriptionTopic};
 use serde::Deserialize;
 
@@ -22,9 +27,8 @@ enum CommandIn {
         query: crate::model::OptionChainQuery,
     },
     #[cfg(feature = "command-options")]
-    FetchOptionExpiries {
+    FetchOptionChains {
         command: u32,
-        underlying: String,
     },
     #[cfg(feature = "command-options")]
     FetchAccountGreeks {
@@ -32,6 +36,22 @@ enum CommandIn {
     },
     SetTickerSymbols {
         symbols: Vec<String>,
+    },
+    /// Counts ticker deliveries for these symbols alone (`section::TICKER_RECEIPTS`).
+    SetTickerReceipts {
+        symbols: Vec<String>,
+    },
+    #[cfg(feature = "command-ticker-interest")]
+    /// `null` streams every ticker; a list, even an empty one, streams only what it names.
+    /// `all` beside a list also says a list of every market is open.
+    SetTickerInterest {
+        symbols: Option<Vec<String>>,
+        all: bool,
+    },
+    /// The trader's builder rate in bps; `null` while it is unknown.
+    #[cfg(feature = "command-builder-fee")]
+    SetBuilderFee {
+        bps: BuilderFee,
     },
     SubscribeOrderBook {
         symbol: String,
@@ -54,9 +74,27 @@ enum CommandIn {
         command: u32,
         orders: Vec<PlaceOrderOpts>,
     },
+    PlaceSizedOrders {
+        command: u32,
+        orders: Vec<SizedOrder>,
+    },
     CancelOrders {
         command: u32,
         ids: Vec<String>,
+        without_stop: bool,
+    },
+    #[cfg(feature = "command-cover-filled-part")]
+    CoverFilledPart {
+        command: u32,
+        id: String,
+    },
+    #[cfg(feature = "command-cover-filled-part")]
+    FilledPartsDue {
+        command: u32,
+    },
+    CancelVisibleOrder {
+        command: u32,
+        order: Box<crate::model::Order>,
     },
     #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
     CancelOrdersWithSymbols {
@@ -68,6 +106,13 @@ enum CommandIn {
         id: String,
         price: Option<f64>,
         amount: Option<f64>,
+    },
+    AmendOrderSize {
+        command: u32,
+        id: String,
+        symbol: String,
+        size: OrderSize,
+        price: Option<f64>,
     },
     #[cfg(feature = "command-kucoinspot")]
     AmendOrderWithSymbol {
@@ -130,6 +175,10 @@ enum CommandIn {
     FetchBalanceInfo {
         command: u32,
     },
+    #[cfg(feature = "command-referrer")]
+    EnsureReferrer {
+        command: u32,
+    },
     RefreshSettings {
         command: u32,
         symbol: Option<String>,
@@ -137,6 +186,7 @@ enum CommandIn {
     RefreshOrders {
         command: u32,
         symbols: Option<Vec<String>>,
+        read_token: Option<String>,
     },
     #[cfg(feature = "command-bitget")]
     RegisterCancelChecks {
@@ -222,10 +272,15 @@ enum Op {
     #[cfg(feature = "command-options")]
     FetchOptionChain,
     #[cfg(feature = "command-options")]
-    FetchOptionExpiries,
+    FetchOptionChains,
     #[cfg(feature = "command-options")]
     FetchAccountGreeks,
     SetTickerSymbols,
+    SetTickerReceipts,
+    #[cfg(feature = "command-ticker-interest")]
+    SetTickerInterest,
+    #[cfg(feature = "command-builder-fee")]
+    SetBuilderFee,
     SubscribeOrderBook,
     UnsubscribeOrderBook,
     SubscribeCandles,
@@ -233,9 +288,15 @@ enum Op {
     RepairSubscription,
     PlaceOrders,
     CancelOrders,
+    #[cfg(feature = "command-cover-filled-part")]
+    CoverFilledPart,
+    #[cfg(feature = "command-cover-filled-part")]
+    FilledPartsDue,
+    CancelVisibleOrder,
     #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
     CancelOrdersWithSymbols,
     AmendOrder,
+    AmendOrderSize,
     #[cfg(feature = "command-kucoinspot")]
     AmendOrderWithSymbol,
     CancelSymbolOrders,
@@ -255,6 +316,8 @@ enum Op {
     FetchAccountTier,
     SetAccountTier,
     FetchBalanceInfo,
+    #[cfg(feature = "command-referrer")]
+    EnsureReferrer,
     RefreshSettings,
     RefreshOrders,
     #[cfg(feature = "command-bitget")]
@@ -289,10 +352,9 @@ struct FetchOptionChainIn {
 
 #[cfg(feature = "command-options")]
 #[derive(Deserialize)]
-#[serde(expecting = "struct variant CommandIn::FetchOptionExpiries with 2 elements")]
-struct FetchOptionExpiriesIn {
+#[serde(expecting = "struct variant CommandIn::FetchOptionChains with 1 element")]
+struct FetchOptionChainsIn {
     command: u32,
-    underlying: String,
 }
 
 #[cfg(feature = "command-options")]
@@ -306,6 +368,28 @@ struct FetchAccountGreeksIn {
 #[serde(expecting = "struct variant CommandIn::SetTickerSymbols with 1 element")]
 struct SetTickerSymbolsIn {
     symbols: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::SetTickerReceipts with 1 element")]
+struct SetTickerReceiptsIn {
+    symbols: Vec<String>,
+}
+
+#[cfg(feature = "command-ticker-interest")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::SetTickerInterest with 2 elements")]
+struct SetTickerInterestIn {
+    symbols: Option<Vec<String>>,
+    #[serde(default)]
+    all: bool,
+}
+
+#[cfg(feature = "command-builder-fee")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::SetBuilderFee with 1 element")]
+struct SetBuilderFeeIn {
+    bps: BuilderFee,
 }
 
 #[derive(Deserialize)]
@@ -348,10 +432,35 @@ struct PlaceOrdersIn {
 }
 
 #[derive(Deserialize)]
-#[serde(expecting = "struct variant CommandIn::CancelOrders with 2 elements")]
+#[serde(expecting = "struct variant CommandIn::CancelOrders with 3 elements")]
 struct CancelOrdersIn {
     command: u32,
     ids: Vec<String>,
+    /// Absent from every caller but the trader's own "cancel anyway" (TEAL-1267).
+    #[serde(default, rename = "withoutStop")]
+    without_stop: bool,
+}
+
+#[cfg(feature = "command-cover-filled-part")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::CoverFilledPart with 2 elements")]
+struct CoverFilledPartIn {
+    command: u32,
+    id: String,
+}
+
+#[cfg(feature = "command-cover-filled-part")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::FilledPartsDue with 1 element")]
+struct FilledPartsDueIn {
+    command: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::CancelVisibleOrder with 2 elements")]
+struct CancelVisibleOrderIn {
+    command: u32,
+    order: Box<crate::model::Order>,
 }
 
 #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
@@ -371,6 +480,24 @@ struct AmendOrderIn {
     price: Option<f64>,
     #[serde(default)]
     amount: Option<f64>,
+}
+
+/// A command of its own: `amendOrder` ignores a field it does not know, so an older engine
+/// would change the price and leave the size as it was.
+#[derive(Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "struct variant CommandIn::AmendOrderSize with 5 elements"
+)]
+struct AmendOrderSizeIn {
+    #[serde(rename = "op")]
+    _op: serde::de::IgnoredAny,
+    command: u32,
+    id: String,
+    symbol: String,
+    size: OrderSize,
+    #[serde(default)]
+    price: Option<f64>,
 }
 
 #[cfg(feature = "command-kucoinspot")]
@@ -483,6 +610,13 @@ struct FetchBalanceInfoIn {
     command: u32,
 }
 
+#[cfg(feature = "command-referrer")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::EnsureReferrer with 1 element")]
+struct EnsureReferrerIn {
+    command: u32,
+}
+
 #[derive(Deserialize)]
 #[serde(expecting = "struct variant CommandIn::RefreshSettings with 2 elements")]
 struct RefreshSettingsIn {
@@ -497,6 +631,16 @@ struct RefreshOrdersIn {
     command: u32,
     #[serde(default)]
     symbols: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::RefreshOrders with 2 elements")]
+struct RefreshOrdersNamedIn {
+    command: u32,
+    #[serde(default)]
+    symbols: Option<Vec<String>>,
+    #[serde(default, rename = "readToken")]
+    read_token: Option<String>,
 }
 
 #[cfg(feature = "command-bitget")]
@@ -660,15 +804,9 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             CommandIn::FetchOptionChain { command, query }
         }
         #[cfg(feature = "command-options")]
-        Op::FetchOptionExpiries => {
-            let FetchOptionExpiriesIn {
-                command,
-                underlying,
-            } = payload(json)?;
-            CommandIn::FetchOptionExpiries {
-                command,
-                underlying,
-            }
+        Op::FetchOptionChains => {
+            let FetchOptionChainsIn { command } = payload(json)?;
+            CommandIn::FetchOptionChains { command }
         }
         #[cfg(feature = "command-options")]
         Op::FetchAccountGreeks => {
@@ -678,6 +816,20 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
         Op::SetTickerSymbols => {
             let SetTickerSymbolsIn { symbols } = payload(json)?;
             CommandIn::SetTickerSymbols { symbols }
+        }
+        Op::SetTickerReceipts => {
+            let SetTickerReceiptsIn { symbols } = payload(json)?;
+            CommandIn::SetTickerReceipts { symbols }
+        }
+        #[cfg(feature = "command-ticker-interest")]
+        Op::SetTickerInterest => {
+            let SetTickerInterestIn { symbols, all } = payload(json)?;
+            CommandIn::SetTickerInterest { symbols, all }
+        }
+        #[cfg(feature = "command-builder-fee")]
+        Op::SetBuilderFee => {
+            let SetBuilderFeeIn { bps } = payload(json)?;
+            CommandIn::SetBuilderFee { bps }
         }
         Op::SubscribeOrderBook => {
             let SubscribeOrderBookIn { symbol } = payload(json)?;
@@ -699,13 +851,39 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let RepairSubscriptionIn { topic } = payload(json)?;
             CommandIn::RepairSubscription { topic }
         }
+        Op::PlaceOrders if json.contains("\"size\"") => {
+            let (command, orders) = crate::order_size::decode_orders(json)?;
+            CommandIn::PlaceSizedOrders { command, orders }
+        }
         Op::PlaceOrders => {
             let PlaceOrdersIn { command, orders } = payload(json)?;
             CommandIn::PlaceOrders { command, orders }
         }
         Op::CancelOrders => {
-            let CancelOrdersIn { command, ids } = payload(json)?;
-            CommandIn::CancelOrders { command, ids }
+            let CancelOrdersIn {
+                command,
+                ids,
+                without_stop,
+            } = payload(json)?;
+            CommandIn::CancelOrders {
+                command,
+                ids,
+                without_stop,
+            }
+        }
+        #[cfg(feature = "command-cover-filled-part")]
+        Op::CoverFilledPart => {
+            let CoverFilledPartIn { command, id } = payload(json)?;
+            CommandIn::CoverFilledPart { command, id }
+        }
+        #[cfg(feature = "command-cover-filled-part")]
+        Op::FilledPartsDue => {
+            let FilledPartsDueIn { command } = payload(json)?;
+            CommandIn::FilledPartsDue { command }
+        }
+        Op::CancelVisibleOrder => {
+            let CancelVisibleOrderIn { command, order } = payload(json)?;
+            CommandIn::CancelVisibleOrder { command, order }
         }
         #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
         Op::CancelOrdersWithSymbols => {
@@ -724,6 +902,23 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
                 id,
                 price,
                 amount,
+            }
+        }
+        Op::AmendOrderSize => {
+            let AmendOrderSizeIn {
+                command,
+                id,
+                symbol,
+                size,
+                price,
+                ..
+            } = payload(json)?;
+            CommandIn::AmendOrderSize {
+                command,
+                id,
+                symbol,
+                size,
+                price,
             }
         }
         #[cfg(feature = "command-kucoinspot")]
@@ -829,13 +1024,34 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let FetchBalanceInfoIn { command } = payload(json)?;
             CommandIn::FetchBalanceInfo { command }
         }
+        #[cfg(feature = "command-referrer")]
+        Op::EnsureReferrer => {
+            let EnsureReferrerIn { command } = payload(json)?;
+            CommandIn::EnsureReferrer { command }
+        }
         Op::RefreshSettings => {
             let RefreshSettingsIn { command, symbol } = payload(json)?;
             CommandIn::RefreshSettings { command, symbol }
         }
-        Op::RefreshOrders => {
+        Op::RefreshOrders if json.trim_start().starts_with('[') => {
             let RefreshOrdersIn { command, symbols } = payload(json)?;
-            CommandIn::RefreshOrders { command, symbols }
+            CommandIn::RefreshOrders {
+                command,
+                symbols,
+                read_token: None,
+            }
+        }
+        Op::RefreshOrders => {
+            let RefreshOrdersNamedIn {
+                command,
+                symbols,
+                read_token,
+            } = payload(json)?;
+            CommandIn::RefreshOrders {
+                command,
+                symbols,
+                read_token,
+            }
         }
         #[cfg(feature = "command-bitget")]
         Op::RegisterCancelChecks => {
@@ -994,13 +1210,7 @@ impl From<CommandIn> for Command {
                 Self::FetchOptionChain { command, query }
             }
             #[cfg(feature = "command-options")]
-            CommandIn::FetchOptionExpiries {
-                command,
-                underlying,
-            } => Self::FetchOptionExpiries {
-                command,
-                underlying,
-            },
+            CommandIn::FetchOptionChains { command } => Self::FetchOptionChains { command },
             #[cfg(feature = "command-options")]
             CommandIn::FetchAccountGreeks { command } => Self::FetchAccountGreeks { command },
             CommandIn::FindOrderByClientOrderId {
@@ -1015,6 +1225,16 @@ impl From<CommandIn> for Command {
                 },
             },
             CommandIn::SetTickerSymbols { symbols } => Self::SetTickerSymbols { symbols },
+            CommandIn::SetTickerReceipts { symbols } => Self::SetTickerReceipts { symbols },
+            #[cfg(feature = "command-ticker-interest")]
+            CommandIn::SetTickerInterest { symbols, all } => Self::SetTickerInterest {
+                interest: match symbols {
+                    Some(symbols) if !all => TickerInterest::Symbols(symbols),
+                    symbols => TickerInterest::All(symbols.unwrap_or_default()),
+                },
+            },
+            #[cfg(feature = "command-builder-fee")]
+            CommandIn::SetBuilderFee { bps } => Self::SetBuilderFee { fee: bps },
             CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
             CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
             CommandIn::SubscribeCandles { symbol, interval } => {
@@ -1025,10 +1245,44 @@ impl From<CommandIn> for Command {
             }
             CommandIn::RepairSubscription { topic } => Self::RepairSubscription(topic),
             CommandIn::PlaceOrders { command, orders } => Self::PlaceOrders { command, orders },
-            CommandIn::CancelOrders { command, ids } => Self::CancelOrders { command, ids },
+            CommandIn::PlaceSizedOrders { command, orders } => {
+                Self::PlaceSizedOrders { command, orders }
+            }
+            CommandIn::AmendOrderSize {
+                command,
+                id,
+                symbol,
+                size,
+                price,
+            } => Self::AmendOrderSize {
+                command,
+                id,
+                symbol,
+                size,
+                price,
+            },
+            CommandIn::CancelOrders {
+                command,
+                ids,
+                without_stop: false,
+            } => Self::CancelOrders { command, ids },
+            CommandIn::CancelOrders { command, ids, .. } => {
+                Self::CancelOrdersWithoutStop { command, ids }
+            }
+            #[cfg(feature = "command-cover-filled-part")]
+            CommandIn::CoverFilledPart { command, id } => Self::CoverFilledPart { command, id },
+            #[cfg(feature = "command-cover-filled-part")]
+            CommandIn::FilledPartsDue { command } => Self::Venue {
+                command,
+                action: crate::VenueAction::FilledPartsDue,
+            },
             #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
             CommandIn::CancelOrdersWithSymbols { command, orders } => {
-                Self::CancelOrdersWithSymbols { command, orders }
+                Self::CancelOrdersWithSymbols {
+                    command,
+                    orders,
+                    own_orders: false,
+                }
             }
             CommandIn::AmendOrder {
                 command,
@@ -1109,13 +1363,25 @@ impl From<CommandIn> for Command {
                 command,
                 action: crate::VenueAction::FetchBalanceInfo,
             },
+            #[cfg(feature = "command-referrer")]
+            CommandIn::EnsureReferrer { command } => Self::Venue {
+                command,
+                action: crate::VenueAction::EnsureReferrer,
+            },
             CommandIn::RefreshSettings { command, symbol } => Self::Venue {
                 command,
                 action: crate::VenueAction::RefreshSettings { symbol },
             },
-            CommandIn::RefreshOrders { command, symbols } => Self::Venue {
+            CommandIn::RefreshOrders {
                 command,
-                action: crate::VenueAction::RefreshOrders { symbols },
+                symbols,
+                read_token,
+            } => Self::Venue {
+                command,
+                action: match read_token {
+                    Some(token) => crate::VenueAction::RefreshOrdersWithToken { symbols, token },
+                    None => crate::VenueAction::RefreshOrders { symbols },
+                },
             },
             #[cfg(feature = "command-bitget")]
             CommandIn::RegisterCancelChecks { command, orders } => Self::Venue {
@@ -1219,6 +1485,9 @@ impl From<CommandIn> for Command {
                 command,
                 query: Query::PublicTrades { symbol, limit },
             },
+            CommandIn::CancelVisibleOrder { command, order } => {
+                Self::CancelVisibleOrder { command, order }
+            }
             CommandIn::CancelSymbolOrders { command, symbol } => {
                 Self::CancelSymbolOrders { command, symbol }
             }
@@ -1525,6 +1794,7 @@ pub fn decode_host_input(json: &str) -> Result<HostInput, serde_json::Error> {
             books: Vec<crate::public_feed::PublicBook>,
             #[serde(default)]
             candles: Vec<crate::public_feed::PublicCandle>,
+            message_handler_stats: Option<crate::public_feed::PublicMessageStats>,
         }
         let control: Control = serde_json::from_str(json)?;
         debug_assert_eq!(control.op, "publicFeedUpdate");
@@ -1532,6 +1802,7 @@ pub fn decode_host_input(json: &str) -> Result<HostInput, serde_json::Error> {
             tickers: control.tickers,
             books: control.books,
             candles: control.candles,
+            message_handler_stats: control.message_handler_stats,
         }));
     }
     if header.op == "networkRestored" {
@@ -1618,6 +1889,17 @@ mod tests {
             }
         );
     }
+    #[cfg(feature = "command-referrer")]
+    #[test]
+    fn ensure_referrer_op_decodes_to_a_venue_action() {
+        assert_eq!(
+            decode_command(r#"{"op":"ensureReferrer","command":9}"#).unwrap(),
+            Command::Venue {
+                command: 9,
+                action: crate::VenueAction::EnsureReferrer,
+            }
+        );
+    }
     #[test]
     fn balance_info_op_decodes_to_a_venue_action() {
         assert_eq!(
@@ -1642,6 +1924,25 @@ mod tests {
             }
         );
     }
+    /// No wire client can claim an algo's own orders (TEAL-23): a venue would then
+    /// cancel a rowless id by a symbol nothing proves.
+    #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
+    #[test]
+    fn a_wire_cancel_never_claims_own_orders() {
+        for extra in ["", r#","own_orders":true"#, r#","ownOrders":true"#] {
+            let json = format!(
+                r#"{{"op":"cancelOrdersWithSymbols","command":80,"orders":[{{"id":"7","symbol":"BTC-USDT"}}]{extra}}}"#
+            );
+            match decode_command(&json) {
+                Ok(Command::CancelOrdersWithSymbols { own_orders, .. }) => {
+                    assert!(!own_orders, "{json}")
+                }
+                Ok(other) => panic!("{json} decoded as {other:?}"),
+                Err(_) => assert!(!extra.is_empty(), "{json}"),
+            }
+        }
+    }
+
     #[test]
     fn symbol_context_commands_follow_the_compiled_parser_features() {
         for op in ["getAccount", "fetchAccount"] {
@@ -1661,10 +1962,17 @@ mod tests {
             ))
         );
         if let Ok(cancel) = cancel {
-            let Command::CancelOrdersWithSymbols { command, orders } = cancel else {
+            let Command::CancelOrdersWithSymbols {
+                command,
+                orders,
+                own_orders,
+            } = cancel
+            else {
                 panic!("symbol-scoped cancellation changed its command mapping");
             };
             assert_eq!(command, 78);
+            // Only an algo's own lost-row cancel proves its symbols (TEAL-23).
+            assert!(!own_orders);
             assert_eq!(
                 orders,
                 vec![crate::model::CancelOrderRef {
@@ -1832,11 +2140,36 @@ mod tests {
     }
 
     #[test]
+    fn attached_stop_scope_survives_the_command_boundary() {
+        use crate::model::AttachedStopScope;
+        let command = decode_command(r#"{"op":"placeOrders","command":42,"orders":[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":100,"stopLoss":90},{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":100,"stopLoss":90,"attachedStopScope":"position"},{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":100,"stopLoss":90,"attachedStopScope":"order"}]}"#).unwrap();
+        let Command::PlaceOrders { orders, .. } = command else {
+            panic!("place orders")
+        };
+        let scopes: Vec<_> = orders.iter().map(|o| o.attached_stop_scope).collect();
+        assert_eq!(
+            scopes,
+            [
+                None,
+                Some(AttachedStopScope::Position),
+                Some(AttachedStopScope::Order)
+            ]
+        );
+        // Like every optional engine enum, null reads as absent; the DELEGATED schema refuses it.
+        for scope in [r#""full""#, r#""Position""#, "1"] {
+            let json = format!(
+                r#"{{"op":"placeOrders","command":43,"orders":[{{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"attachedStopScope":{scope}}}]}}"#
+            );
+            assert!(decode_command(&json).is_err(), "{scope}");
+        }
+    }
+
+    #[test]
     #[cfg(not(feature = "command-options"))]
     fn option_json_queries_are_absent_from_unrelated_venue_parsers() {
         for json in [
             r#"{"op":"fetchOptionChain","command":1,"query":{"underlying":"BTC"}}"#,
-            r#"{"op":"fetchOptionExpiries","command":2,"underlying":"BTC"}"#,
+            r#"{"op":"fetchOptionChains","command":2}"#,
             r#"{"op":"fetchAccountGreeks","command":3}"#,
         ] {
             assert!(
@@ -1849,17 +2182,18 @@ mod tests {
     #[test]
     #[cfg(feature = "command-options")]
     fn option_json_queries_preserve_ids_and_all_native_filters_when_enabled() {
-        assert_eq!(decode_command(r#"{"op":"fetchOptionChain","command":1,"query":{"underlying":"BTC","expiry":1800000000000,"right":"put","strikeMin":90000,"strikeMax":110000}}"#).unwrap(),
+        assert_eq!(decode_command(r#"{"op":"fetchOptionChain","command":1,"query":{"underlying":"BTC","chain":"BTCUSDT","expiry":1800000000000,"right":"put","strikeMin":90000,"strikeMax":110000}}"#).unwrap(),
             Command::FetchOptionChain { command: 1, query: crate::model::OptionChainQuery {
-                underlying: "BTC".into(), expiry: Some(1_800_000_000_000.0), right: Some(crate::model::OptionRight::Put), strike_min: Some(90_000.0), strike_max: Some(110_000.0)
+                underlying: "BTC".into(), chain: Some("BTCUSDT".into()), expiry: Some(1_800_000_000_000.0), right: Some(crate::model::OptionRight::Put), strike_min: Some(90_000.0), strike_max: Some(110_000.0)
             }});
         assert_eq!(
+            decode_command(r#"{"op":"fetchOptionChains","command":2}"#).unwrap(),
+            Command::FetchOptionChains { command: 2 }
+        );
+        // The retired read is refused at the boundary rather than routed anywhere.
+        assert!(
             decode_command(r#"{"op":"fetchOptionExpiries","command":2,"underlying":"ETH"}"#)
-                .unwrap(),
-            Command::FetchOptionExpiries {
-                command: 2,
-                underlying: "ETH".into()
-            }
+                .is_err()
         );
         assert_eq!(
             decode_command(r#"{"op":"fetchAccountGreeks","command":3}"#).unwrap(),

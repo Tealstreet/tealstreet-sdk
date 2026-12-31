@@ -1,7 +1,17 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import ts from 'typescript';
+const tempConfigRoots: string[] = [];
+export function tempConfigRoot(prefix: string): string {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  tempConfigRoots.push(root);
+  return root;
+}
+export function removeTempConfigRoots() {
+  for (const root of tempConfigRoots.splice(0)) rmSync(root, { recursive: true, force: true });
+}
 export function deferred() {
   let resolve = () => {};
   const promise = new Promise<void>((done) => {

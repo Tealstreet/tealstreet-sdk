@@ -2,6 +2,7 @@ import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { parseDuration } from '../../preprocess/sleep';
 import { parseConditionText } from '../../preprocess/conditions';
+import { commaNumberHint } from '../../order/orderNumber';
 
 const POLL_INTERVAL_MS = 100;
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -141,11 +142,12 @@ export class WaitCommand extends BaseCommand {
     // to passing the tokenised args.
     const condition = parseConditionText(remaining.join(' '));
     if (!condition) {
-      this.printError(ctx, `wait: unrecognized condition '${remaining.join(' ')}'`);
-      return this.error('Invalid condition');
+      const hint = commaNumberHint(remaining.join(' '));
+      this.printError(ctx, `wait: ${hint ?? 'unrecognized condition'} '${remaining.join(' ')}'`);
+      return this.error(hint ?? 'Invalid condition');
     }
 
-    const exchange = ctx.exchange!;
+    const exchange = ctx.exchange;
     const focusedSymbol = ctx.symbol;
     // The check context carries the PreprocessStore so `@<liveVar>`
     // LHS conditions can resolve at poll time. Other condition kinds

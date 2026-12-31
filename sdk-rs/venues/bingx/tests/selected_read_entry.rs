@@ -91,10 +91,7 @@ fn opaque_remote_read_prepares_then_signs_the_selected_secondary_without_local_k
     assert_eq!(unsigned.timeout_ms, Some(20_000));
     assert_eq!(
         unsigned.headers,
-        vec![
-            ("X-SOURCE-KEY", "Tealstreet".into()),
-            ("Content-Type", "application/json; charset=utf-8".into())
-        ]
+        vec![("X-SOURCE-KEY", "Tealstreet".into()),]
     );
     e.http_prepared(
         NOW + 1.,
@@ -162,10 +159,7 @@ fn absent_secondary_keeps_primary_identity_and_the_same_native_preparation_deadl
     assert_eq!(request.timeout_ms, Some(20_000));
     assert_eq!(
         request.headers,
-        vec![
-            ("X-SOURCE-KEY", "Tealstreet".into()),
-            ("Content-Type", "application/json; charset=utf-8".into())
-        ]
+        vec![("X-SOURCE-KEY", "Tealstreet".into()),]
     );
     assert!(request.signer_headers.is_empty());
 }

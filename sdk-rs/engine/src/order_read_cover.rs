@@ -6,7 +6,7 @@
 //! and a read whose rows changed after that is refused for them (H8, H10).
 //! Send times are kept only for the covers a frame-fed page compares against
 //! its fences.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A read's release: the row sequence then, its send time on this engine's
 /// clock, and the order-lock epoch (a refresh ask is answered only by a read
@@ -45,6 +45,8 @@ pub enum OrderReadScope<'a> {
 
 #[derive(Default)]
 pub(crate) struct Covers {
+    causal: Vec<CausalCover>,
+    last_mutation: u64,
     /// Advanced by every row change and accepted read commit.
     clock: u64,
     /// The sequence of the last full row replacement (every symbol changed).
@@ -60,7 +62,109 @@ pub(crate) struct Covers {
     symbol_sent: HashMap<Box<str>, f64>,
 }
 
+struct CausalCover {
+    epoch: u64,
+    retain_until: f64,
+    token: String,
+    requested: Option<HashSet<Box<str>>>,
+    scopes: HashSet<Box<str>>,
+    account: bool,
+    symbols: HashSet<Box<str>>,
+}
+
 impl Covers {
+    #[cfg(feature = "order-locks")]
+    pub(crate) fn set_token(
+        &mut self,
+        epoch: u64,
+        token: String,
+        requested: Option<&[String]>,
+        now: f64,
+    ) -> bool {
+        if requested
+            .is_some_and(|symbols| symbols.is_empty() || symbols.iter().any(String::is_empty))
+            || token.len() != 49
+            || !token.as_bytes().iter().enumerate().all(|(index, byte)| {
+                if matches!(index, 8 | 13 | 18 | 23 | 36) {
+                    *byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()
+                }
+            })
+        {
+            return false;
+        }
+        self.causal.retain(|cover| cover.retain_until > now);
+        let requested = requested.map(|symbols| {
+            symbols
+                .iter()
+                .map(|symbol| symbol.as_str().into())
+                .collect()
+        });
+        if let Some(cover) = self.causal.iter().find(|cover| cover.token == token) {
+            return cover.requested == requested;
+        }
+        if self.causal.len() >= 64 {
+            return false;
+        }
+        self.causal.push(CausalCover {
+            epoch,
+            retain_until: now + 4. * crate::engine::ORDERS_REFRESH_DEADLINE_MS,
+            token,
+            requested,
+            scopes: HashSet::new(),
+            account: false,
+            symbols: HashSet::new(),
+        });
+        true
+    }
+
+    pub(crate) fn causal_covers(
+        &self,
+        now: f64,
+    ) -> impl Iterator<Item = (&str, bool, impl Iterator<Item = &str>)> {
+        self.causal
+            .iter()
+            .rev()
+            .filter(move |cover| {
+                cover.retain_until > now && (cover.account || !cover.symbols.is_empty())
+            })
+            .map(|cover| {
+                let requested = cover.requested.as_ref();
+                let from_account = cover.account.then_some(requested).flatten();
+                let symbols = from_account
+                    .into_iter()
+                    .flatten()
+                    .map(|symbol| &**symbol)
+                    .chain(
+                        cover
+                            .symbols
+                            .iter()
+                            .filter(move |_| !cover.account)
+                            .map(|symbol| &**symbol),
+                    );
+                (
+                    cover.token.as_str(),
+                    cover.account && requested.is_none(),
+                    symbols,
+                )
+            })
+    }
+
+    #[cfg(feature = "order-locks")]
+    pub(crate) fn last_mutation(&self) -> u64 {
+        self.last_mutation
+    }
+
+    #[cfg(feature = "order-locks")]
+    pub(crate) fn symbol_revision(&self, symbol: &str) -> u64 {
+        self.symbols
+            .get(symbol)
+            .copied()
+            .unwrap_or_default()
+            .max(self.full)
+    }
+
     /// The sequence a read released now records.
     pub(crate) fn sequence(&self) -> u64 {
         self.clock
@@ -69,11 +173,18 @@ impl Covers {
     pub(crate) fn mutated_all(&mut self) {
         self.clock += 1;
         self.full = self.clock;
+        self.last_mutation = self.clock;
+        for cover in &mut self.causal {
+            cover.scopes.clear();
+            cover.account = false;
+            cover.symbols.clear();
+        }
     }
 
     /// Every row is gone and nothing proves anything: covers start over, while
     /// the sequence and provenance keep refusing reads released before this.
     pub(crate) fn reset(&mut self) {
+        self.causal.clear();
         self.mutated_all();
         self.scopes.clear();
         self.account = None;
@@ -91,6 +202,13 @@ impl Covers {
     pub(crate) fn mutated(&mut self, symbol: &str) {
         self.clock += 1;
         self.stamp(symbol, self.clock);
+        self.last_mutation = self.clock;
+        for cover in &mut self.causal {
+            cover.symbols.remove(symbol);
+            // Membership may depend on the venue's account partitions.
+            cover.scopes.clear();
+            cover.account = false;
+        }
     }
 
     fn stamp(&mut self, symbol: &str, seq: u64) {
@@ -154,6 +272,42 @@ impl Covers {
         let revision = self.clock;
         for symbol in written {
             self.stamp(symbol, revision);
+        }
+        for cover in &mut self.causal {
+            let after_ask = read.epoch >= cover.epoch;
+            match scope {
+                OrderReadScope::Account { key, account } => {
+                    if after_ask && clean {
+                        cover.scopes.insert(key.into());
+                    } else {
+                        cover.scopes.remove(key);
+                        cover.symbols.clear();
+                    }
+                    cover.account = account.iter().all(|key| cover.scopes.contains(*key));
+                }
+                OrderReadScope::Symbols(symbols) => {
+                    for symbol in symbols {
+                        if cover
+                            .requested
+                            .as_ref()
+                            .is_some_and(|asked| !asked.contains(*symbol))
+                        {
+                            continue;
+                        }
+                        if after_ask
+                            && !unproven.iter().any(|row| row.is_empty() || row == symbol)
+                            && (written.iter().any(|row| row == symbol)
+                                || self.symbols.get(*symbol).is_none_or(|seq| *seq <= read.seq))
+                        {
+                            cover.symbols.insert((*symbol).into());
+                        } else {
+                            cover.symbols.remove(*symbol);
+                            cover.account = false;
+                            cover.scopes.clear();
+                        }
+                    }
+                }
+            }
         }
         match scope {
             OrderReadScope::Account { key, account } => {

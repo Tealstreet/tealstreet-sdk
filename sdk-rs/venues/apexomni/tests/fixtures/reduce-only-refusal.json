@@ -1,0 +1,13 @@
+{
+  "captured": "2026-12-01: ApeX Omni mainnet, team test account with no XRP-USDT position (TEAL-42); client IDs replaced, signature removed",
+  "request": {
+    "method": "POST",
+    "url": "https://omni.apex.exchange/api/v3/order",
+    "form": "brokerId=6587&clientId=apexomni-fixture-1&clientOrderId=apexomni-fixture-1&expiration=1799254800000&limitFee=0.003339&price=0.8347&reduceOnly=true&side=BUY&size=8&symbol=XRP-USDT&timeInForce=GOOD_TIL_CANCEL&type=LIMIT"
+  },
+  "response": {
+    "status": 200,
+    "body": "{\"code\":3,\"msg\":\"Order with this price 0.8347 cannot be Reduce-Only.\",\"key\":\"ORDER_WITH_THIS_PRICE_CANNOT_REDUCE_POSITION_ONLY\",\"detail\":{\"price\":\"0.8347\"},\"timeCost\":99945}"
+  },
+  "openOrdersAfter": "{\"data\":[],\"timeCost\":4433}"
+}

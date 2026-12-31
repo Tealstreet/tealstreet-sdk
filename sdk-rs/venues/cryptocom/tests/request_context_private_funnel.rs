@@ -1,4 +1,8 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Original callback controls for the complete private dispatch cutover.
+#[path = "../../../engine/tests/support/account_snapshot.rs"]
+mod account_snapshot;
+use account_snapshot::assert_unchanged_account;
 use safe_cex_engine::ControlFrame;
 mod support;
 use safe_cex_engine::signing::{
@@ -723,7 +727,7 @@ fn posted_read_keeps_primary_identity_without_route_or_auth_evidence() {
             r#"{"userId":"9007199254740993","affiliateId":null}"#.into()
         )]
     );
-    assert_eq!(e.account_snapshot_frame(NOW), before);
+    assert_unchanged_account(&before, e.account_snapshot_frame(NOW), [1, 0, 0, 0, 0]);
     assert_eq!(e.health().auth_failures, 0);
 }
 #[test]
@@ -984,8 +988,8 @@ fn account_signature_transport_counter_resets_only_at_next_stage() {
     h.respond(&balance, r#"{"code":40101}"#);
     let retry = h.http("private/user-balance");
     h.respond(&retry, support::BALANCE);
-    h.reply("private/get-open-orders", support::EMPTY);
     h.reply("private/advanced/get-open-orders", support::EMPTY);
+    h.reply("private/get-open-orders", support::EMPTY);
     assert!(
         h.actions
             .iter()
@@ -1064,8 +1068,8 @@ fn orders_refresh_initially_and_every_fourth_account_poll() {
         h.reply("private/get-positions", support::EMPTY);
         h.reply("private/user-balance", support::BALANCE);
         if cycle == 4 {
-            h.reply("private/get-open-orders", support::EMPTY);
             h.reply("private/advanced/get-open-orders", support::EMPTY);
+            h.reply("private/get-open-orders", support::EMPTY);
         } else {
             assert!(
                 !h.actions
@@ -1077,21 +1081,21 @@ fn orders_refresh_initially_and_every_fourth_account_poll() {
 }
 
 #[test]
-fn advanced_order_retry_retains_regular_rows_and_snapshot_authority() {
+fn regular_order_retry_retains_advanced_rows_and_snapshot_authority() {
     let mut h = Harness::new();
     h.reply("private/get-positions", support::EMPTY);
     h.reply("private/user-balance", support::BALANCE);
     h.reply(
-        "private/get-open-orders",
+        "private/advanced/get-open-orders",
         &format!(r#"{{"code":0,"result":{{"data":[{}]}}}}"#, support::ORDER),
     );
     assert!(h.engine.store().order("9007199254740993").is_none());
-    let r = h.http("private/advanced/get-open-orders");
+    let r = h.http("private/get-open-orders");
     h.event(Event::HttpFailed {
         request: r.id,
         error: "connection lost",
     });
-    h.reply("private/advanced/get-open-orders", support::EMPTY);
+    h.reply("private/get-open-orders", support::EMPTY);
     assert_eq!(
         h.engine
             .store()
@@ -1444,7 +1448,8 @@ fn fail_released_write(h: &mut Harness, request: &HttpRequest, timeout: bool) {
     }
 }
 
-const ENGINE_UNKNOWN_TEXT: &str = "The outcome is unknown. Check Open Orders";
+const ENGINE_UNKNOWN_TEXT: &str =
+    "We couldn’t confirm this change. Check your open orders before trying again.";
 fn assert_unknown_batch_stop(h: &mut Harness, placed: &[&str]) {
     let terminal = terminals(&h.actions);
     assert_eq!(

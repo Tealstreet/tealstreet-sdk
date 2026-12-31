@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 mod support;
 
 use safe_cex_engine::model::PlaceOrderOpts;
@@ -28,6 +29,17 @@ fn order(amount: f64) -> PlaceOrderOpts {
     .expect("fixture order")
 }
 
+/// A standalone stop is never batched, so it keeps its neighbours in writes of their own.
+/// Plain rows on one DEX share one order action since feat/hyperliquid-batched-placements;
+/// the serial-continuation pins below put a stop between plain rows to keep one row per write.
+fn separator() -> PlaceOrderOpts {
+    serde_json::from_value(json!({
+        "symbol": "BTC-PERP", "type": "stop_market", "side": "sell",
+        "amount": 3, "price": 80
+    }))
+    .expect("fixture stop")
+}
+
 fn configured() -> Engine<Hyperliquid> {
     let (mut engine, _) = ready("disabled");
     engine.store_mut().update_markets(|market| {
@@ -42,18 +54,12 @@ fn configured() -> Engine<Hyperliquid> {
 fn legacy_serial_dispatch_does_not_add_native_rule_gates() {
     // TS hyperliquid.exchange.ts:3639,3727-3758,4439-4442.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: hyperliquid | serial-placement-batch/audit trading.rs:367
+    // Rows below the minimum size or value left this list with TEAL-1400: the engine refuses them.
     for last in [
-        order(1.),
-        order(0.4),
         order(6.),
         {
             let mut last = order(3.);
-            last.price = Some(3.);
-            last
-        },
-        {
-            let mut last = order(3.);
-            last.price = Some(0.000000001);
+            last.price = Some(4.);
             last
         },
         {
@@ -62,11 +68,22 @@ fn legacy_serial_dispatch_does_not_add_native_rule_gates() {
             last
         },
     ] {
+        let legs = [last.stop_loss, last.take_profit]
+            .into_iter()
+            .flatten()
+            .filter(|price| *price > 0.)
+            .count();
         let payloads = submit_valid(vec![order(3.), last]);
+        // Plain rows now share one action (feat/hyperliquid-batched-placements); every row
+        // is still formatted and sent without max/notional gates.
+        let rows: usize = payloads
+            .iter()
+            .map(|payload| payload["action"]["orders"].as_array().expect("rows").len())
+            .sum();
         assert_eq!(
-            payloads.len(),
-            2,
-            "TS formats and sends each serial row without min/max/notional gates"
+            rows,
+            2 + legs,
+            "every row is sent without native rule gates"
         );
     }
 }
@@ -187,16 +204,17 @@ fn positional_zero_trigger_control() {
 }
 
 #[test]
-fn final_wire_bounds_allow_rounding_to_exact_minimum_and_maximum() {
-    let payloads = submit_valid(vec![order(1.6), order(4.9)]);
-    assert_eq!(payloads.len(), 2);
+fn final_wire_sizes_round_down_within_the_bounds() {
+    // One batched action since feat/hyperliquid-batched-placements; rows keep caller order.
+    let payloads = submit_valid(vec![order(2.6), order(4.9)]);
+    assert_eq!(payloads.len(), 1);
     assert_eq!(payloads[0]["action"]["orders"][0]["s"], "2");
-    assert_eq!(payloads[1]["action"]["orders"][0]["s"], "5");
+    assert_eq!(payloads[0]["action"]["orders"][1]["s"], "4");
 }
 
 fn runtime_failure(status: u16, second_reply: &str, expected: &str) {
     runtime_failure_orders(
-        vec![order(3.), order(3.), order(3.)],
+        vec![separator(), order(3.), separator()],
         status,
         second_reply,
         expected,
@@ -227,11 +245,15 @@ fn runtime_failure_suffix(
     fenced_suffix: bool,
     recorded_exception: bool,
 ) {
-    let second_rows = 1 + [orders[1].stop_loss, orders[1].take_profit]
-        .into_iter()
-        .flatten()
-        .filter(|price| *price > 0.)
-        .count();
+    let rows = |order: &PlaceOrderOpts| {
+        1 + [order.stop_loss, order.take_profit]
+            .into_iter()
+            .flatten()
+            .filter(|price| *price > 0.)
+            .count()
+    };
+    let second_rows = rows(&orders[1]);
+    let tail_rows = rows(&orders[2]);
     let mut engine = configured();
     engine.handle(
         2000.,
@@ -310,7 +332,7 @@ fn runtime_failure_suffix(
     let elements = error["elements"]
         .as_array()
         .expect("complete per-element outcomes");
-    assert_eq!(elements.len(), second_rows + 2);
+    assert_eq!(elements.len(), second_rows + 1 + tail_rows);
     assert_eq!(elements[0]["index"], 0);
     assert_eq!(elements[0]["status"], "placed");
     assert_eq!(elements[0]["orderIds"], json!(["91"]));
@@ -321,7 +343,7 @@ fn runtime_failure_suffix(
                 element["error"]["message"]
                     .as_str()
                     .expect("element message")
-                    .contains(support::ENGINE_UNKNOWN_TEXT),
+                    .contains(if status >= 500 { "The exchange reply didn’t confirm this change. Check your open orders before trying again." } else { support::ENGINE_UNKNOWN_TEXT }),
                 "{element}"
             );
         }
@@ -334,15 +356,14 @@ fn runtime_failure_suffix(
             }
         );
     }
-    assert_eq!(elements[second_rows + 1]["status"], "notSent");
-    if fenced_suffix {
-        assert_eq!(elements[second_rows + 1]["error"]["outcome"], "notSent");
-        assert_eq!(
-            elements[second_rows + 1]["error"]["message"],
-            "Request is not in a sendable state"
-        );
-    } else {
-        assert!(elements[second_rows + 1].get("error").is_none(), "{error}");
+    for tail in &elements[second_rows + 1..] {
+        assert_eq!(tail["status"], "notSent");
+        if fenced_suffix {
+            assert_eq!(tail["error"]["outcome"], "notSent");
+            assert_eq!(tail["error"]["message"], "This request isn’t ready to send");
+        } else {
+            assert!(tail.get("error").is_none(), "{error}");
+        }
     }
 }
 
@@ -378,15 +399,14 @@ fn runtime_lost_reply_is_unknown() {
 
 #[test]
 fn runtime_server_failure_retains_complete_journal() {
-    // Engine-sealed HTTP503 retains halt/journal/canonical-message pins.
-    // Telemetry for this path awaits the engine hook approved by the lead.
+    // The engine hook now publishes the retained prefix and Unknown indices.
     runtime_failure_suffix(
-        vec![order(3.), order(3.), order(3.)],
+        vec![separator(), order(3.), separator()],
         503,
         "service unavailable",
         "unknown",
         false,
-        false,
+        true,
     );
 }
 
@@ -402,7 +422,7 @@ fn later_market_write_uses_current_price_without_frozen_plan_veto() {
         2000.,
         Event::Command(Command::PlaceOrders {
             command: 77,
-            orders: vec![order(3.), second],
+            orders: vec![separator(), second],
         }),
     );
     let mut actions = prepared_now(&mut engine);
@@ -450,7 +470,7 @@ fn accepted_idless_prefix(first: PlaceOrderOpts, statuses: Value, expected: &[&s
         2000.,
         Event::Command(Command::PlaceOrders {
             command: 77,
-            orders: vec![first, order(3.), order(3.)],
+            orders: vec![first, order(3.), separator()],
         }),
     );
     let mut actions = prepared_now(&mut engine);
@@ -593,6 +613,18 @@ fn mixed_native_group_retains_placed_applied_refused_and_unsent_rows() {
     assert_eq!(elements[2]["error"]["outcome"], "rejected");
     assert_eq!(elements[3]["status"], "notSent");
     assert!(elements[3].get("error").is_none());
+    // AGT-214: the grouped bracket names each leg, so the app can say "Entry and
+    // stop-loss placed. Take-profit not sent"; the plain order after it names none.
+    let roles: Vec<_> = elements.iter().map(|row| row.get("role")).collect();
+    assert_eq!(
+        roles,
+        [
+            Some(&json!("entry")),
+            Some(&json!("stopLoss")),
+            Some(&json!("takeProfit")),
+            None
+        ]
+    );
 }
 
 #[test]
@@ -658,14 +690,15 @@ fn caller_id_size_gate_matches_ts_rounded_maximum() {
     // TS exchanges/base.ts:1211-1223 rounds before the positive-cap unsplit check.
     let mut accepted = order(5.1);
     accepted.client_order_id = Some("0x00000000000000000000000000000001".into());
+    // The second row of the one batched action (feat/hyperliquid-batched-placements).
     let payloads = submit_valid(vec![order(3.), accepted]);
-    assert_eq!(payloads[1]["action"]["orders"][0]["s"], "5");
+    assert_eq!(payloads[0]["action"]["orders"][1]["s"], "5");
 
     let mut engine = configured();
     engine
         .store_mut()
         .update_markets(|market| market.limits.amount.max = 4.9);
-    let mut refused = order(4.9);
+    let mut refused = order(5.);
     refused.client_order_id = Some("0x00000000000000000000000000000001".into());
     engine.handle(
         2000.,
@@ -693,7 +726,24 @@ fn market_row_refusal_pins_stop_before_next_live_price_preparation() {
     market.kind = safe_cex_engine::model::OrderType::Market;
     market.price = None;
     runtime_failure_orders(
-        vec![order(3.), market.clone(), market],
+        vec![separator(), market, separator()],
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Insufficient margin to place order."}]}}}"#,
+        "notSent",
+    );
+}
+
+// AGT-117: a market entry's legs are rows of its own grouped write, so a refused market
+// bracket journals three refused rows, and an unsent one three unsent rows.
+#[test]
+fn market_bracket_rows_are_journaled_when_refused_or_unsent() {
+    let mut bracket = order(3.);
+    bracket.kind = safe_cex_engine::model::OrderType::Market;
+    bracket.price = None;
+    bracket.stop_loss = Some(80.);
+    bracket.take_profit = Some(120.);
+    runtime_failure_orders(
+        vec![order(3.), bracket.clone(), bracket],
         200,
         r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Insufficient margin to place order."}]}}}"#,
         "notSent",
@@ -701,14 +751,14 @@ fn market_row_refusal_pins_stop_before_next_live_price_preparation() {
 }
 
 #[test]
-fn serial_tail_pins_native_rounding_and_below_minimum_group_wire() {
+fn serial_tail_pins_native_rounding_and_group_wire() {
     // TS hyperliquid.exchange.ts:3639-3719 rounds the due row and builds all its children.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: hyperliquid | serial-placement-batch/audit trading.rs:367
-    for (amount, expected_size) in [(0.4, "0"), (1., "1"), (6., "6")] {
+    for (amount, expected_size) in [(2., "2"), (6., "6")] {
         let mut tail = order(amount);
-        tail.price = Some(3.);
-        tail.stop_loss = Some(2.);
-        tail.take_profit = Some(4.);
+        tail.price = Some(30.);
+        tail.stop_loss = Some(20.);
+        tail.take_profit = Some(40.);
         let payloads = submit_valid(vec![order(3.), tail]);
         assert_eq!(payloads.len(), 2);
         assert_eq!(payloads[0]["action"]["orders"][0]["s"], "3");
@@ -717,9 +767,9 @@ fn serial_tail_pins_native_rounding_and_below_minimum_group_wire() {
         assert_eq!(action["grouping"], "normalTpsl");
         let rows = action["orders"].as_array().expect("group rows");
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0]["p"], "3");
-        assert_eq!(rows[1]["t"]["trigger"]["triggerPx"], "2");
-        assert_eq!(rows[2]["t"]["trigger"]["triggerPx"], "4");
+        assert_eq!(rows[0]["p"], "30");
+        assert_eq!(rows[1]["t"]["trigger"]["triggerPx"], "20");
+        assert_eq!(rows[2]["t"]["trigger"]["triggerPx"], "40");
         for row in rows {
             assert_eq!(row["s"], expected_size);
         }
@@ -732,7 +782,7 @@ fn context_free_deferred_plain_limit_reply_keeps_unknown_fence() {
     // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at hyperliquid.order-response.ts:137-145; hyperliquid.exchange.ts:4439-4442.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: hyperliquid | serial-placement-batch/audit trading.rs:367
     runtime_failure_suffix(
-        vec![order(3.), order(3.), order(3.)],
+        vec![separator(), order(3.), separator()],
         200,
         r#"{"status":"ok","response":{"type":"order","data":{"statuses":["waitingForFill"]}}}"#,
         "unknown",
@@ -750,7 +800,7 @@ fn context_free_deferred_market_reply_keeps_fence_before_next_market() {
     market.kind = safe_cex_engine::model::OrderType::Market;
     market.price = None;
     runtime_failure_suffix(
-        vec![order(3.), market.clone(), market],
+        vec![separator(), market, separator()],
         200,
         r#"{"status":"ok","response":{"type":"order","data":{"statuses":["waitingForFill"]}}}"#,
         "unknown",
@@ -775,4 +825,102 @@ fn deferred_group_without_proven_parent_keeps_unknown_fence() {
         false,
         true,
     );
+}
+
+// AGT-115: `wires` groups legs only with a limit or market entry, so a stop or take-profit entry
+// was placed without them. It now refuses the whole batch before any write.
+#[test]
+fn a_stop_entry_with_attached_legs_refuses_entire_batch() {
+    let refusal = safe_cex_engine::model::stop_entry_legs_refusal("Hyperliquid");
+    for kind in ["stop_market", "take_profit_market"] {
+        for legs in [
+            json!({"stopLoss": 80}),
+            json!({"takeProfit": 120}),
+            json!({"stopLoss": 0, "takeProfit": 120}),
+        ] {
+            let mut stop = json!({"symbol": "BTC-PERP", "type": kind, "side": "buy", "amount": 3, "price": 110});
+            for (k, v) in legs.as_object().unwrap() {
+                stop[k] = v.clone();
+            }
+            let mut engine = configured();
+            engine.handle(
+                2000.,
+                Event::Command(Command::PlaceOrders {
+                    command: 77,
+                    orders: vec![order(3.), serde_json::from_value(stop).unwrap()],
+                }),
+            );
+            let actions = prepared_now(&mut engine);
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| matches!(action, Action::Http(_))),
+                "{kind} {legs}"
+            );
+            assert!(
+                actions.iter().any(|action| matches!(action,
+                    Action::Notice(Notice::CommandFailed { command: 77, error })
+                    if error.outcome == Some(Outcome::NotSent) && error.legacy_text() == refusal)),
+                "{kind} {legs}: {actions:?}"
+            );
+        }
+    }
+}
+
+// TEAL-1194: the wire never reads `triggerPrice` on an entry, so it rested as a plain order.
+#[test]
+fn an_entry_with_a_trigger_refuses_entire_batch() {
+    for kind in ["limit", "market"] {
+        let triggered = json!({"symbol": "BTC-PERP", "type": kind, "side": "buy", "amount": 3, "price": 90, "triggerPrice": 110});
+        let mut engine = configured();
+        engine.handle(
+            2000.,
+            Event::Command(Command::PlaceOrders {
+                command: 77,
+                orders: vec![order(3.), serde_json::from_value(triggered).unwrap()],
+            }),
+        );
+        let actions = prepared_now(&mut engine);
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Http(_))),
+            "{kind}"
+        );
+        assert!(
+            actions.iter().any(|action| matches!(action,
+                Action::Notice(Notice::CommandFailed { command: 77, error })
+                if error.outcome == Some(Outcome::NotSent)
+                    && error.message.contains("trigger price aren't supported"))),
+            "{kind}: {actions:?}"
+        );
+    }
+}
+
+/// TEAL-1400: an entry's attached legs take its size, so a size too small for the market
+/// refuses the entry, its legs and the rest of the batch, whatever the flags.
+#[test]
+fn an_entry_too_small_for_the_market_is_refused_with_its_legs() {
+    use safe_cex_engine::model::OrderType;
+    for kind in [OrderType::Limit, OrderType::Market] {
+        for close in [None, Some(true)] {
+            let mut small = order(0.4);
+            small.kind = kind;
+            small.close = close;
+            small.stop_loss = Some(20.);
+            small.take_profit = Some(40.);
+            for orders in [vec![small.clone()], vec![order(3.), small]] {
+                let mut engine = configured();
+                let command = 77;
+                let place = Command::PlaceOrders { command, orders };
+                engine.handle(2000., Event::Command(place));
+                let actions = prepared_now(&mut engine);
+                assert!(
+                    matches!(&actions[..], [Action::Notice(Notice::CommandFailed { error, .. })]
+                        if error.outcome == Some(Outcome::NotSent)),
+                    "{kind:?} {close:?}: {actions:?}"
+                );
+            }
+        }
+    }
 }

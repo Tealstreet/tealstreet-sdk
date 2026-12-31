@@ -36,12 +36,17 @@ const REPO_ROOT = path.resolve(__dirname, '../../../..');
 // package.json, not the directory: the mirror's CI can leave a generated apps/web/ behind.
 const HAS_WEB_APP = existsSync(path.join(REPO_ROOT, 'apps/web/package.json'));
 
+/** Every detection in placesAnOrder needs this text, so a file without it is never read past it. */
+const CAN_NAME_AN_ORDER_SEND = /placeOrder|\\u/;
+
 /** Direct calls retain the textual guard. Captured sends require a const binding
  * from an order method, invoked with its original receiver and an order argument.
  * Destructuring, computed properties and indirect alias chains remain out of scope. */
 const placesAnOrder = (source: string): boolean => {
   if (/\.placeOrders?[!?]?\s*\(/.test(source)) return true;
   if (!/\.call\s*\(/.test(source)) return false;
+  // A captured send names placeOrder(s), spelled out or with a \u escape; nothing else can match.
+  if (!CAN_NAME_AN_ORDER_SEND.test(source)) return false;
 
   const fileName = 'order-entry.ts';
   const file = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true);
@@ -135,22 +140,35 @@ const ENTRY_POINTS: Readonly<Record<string, string>> = Object.freeze({
 
   // The CLI. Each of these prepares its payload with `prepareCliOrder`,
   // which is NOT listed — it rounds and validates, it does not send.
-  // At b861253bb3 (#3449), buy/sell still send in BaseBuySellCommand.submitOrders.
-  // d0e3206005e changed that send to captured placeOrder.call(exchange, order);
-  // the detector must recognize the call, and this real sender must stay listed.
-  'packages/cli-core/src/commands/trading/BaseBuySellCommand.ts': 'buy / sell through submitOrders',
+  // BaseBuySellCommand.ts was listed here; 5d9eb2ac6c moved its send to TradingBaseCommand.submitPreparedOrders.
+  // That send is a captured placeOrder.call(exchange, order), which the detector must recognize.
+  'packages/cli-core/src/commands/trading/TradingBaseCommand.ts': 'buy / sell / stop through submitPreparedOrders',
   'packages/cli-core/src/commands/trading/CloseCommand.ts': 'close',
   'packages/cli-core/src/commands/trading/ScaleCommand.ts': 'scale',
-  'packages/cli-core/src/commands/trading/StopCommand.ts': 'stop',
-  'packages/cli-core/src/commands/trading/BreakevenCommand.ts': 'be — a reduce-only stop at the break-even price',
+  // StopCommand.ts was listed here; 5d9eb2ac6c moved its send to TradingBaseCommand.submitPreparedOrders.
+  // TEAL-1171: be's stop placement moved out of BreakevenCommand.ts, which still sends its take profit.
+  // It sends only an order `prepareCliOrder` prepared, or a price-only `updateOrder`.
+  'packages/cli-core/src/order/moveStop.ts': 'be — the new stop, placed before any old one is cancelled',
+  'packages/cli-core/src/commands/trading/BreakevenCommand.ts': 'be — a take profit when break-even is past the market',
   'packages/cli-core/src/commands/trading/TrailCommand.ts': 'trail — a trailing stop on the open position',
   'packages/cli-core/src/commands/trading/SwarmCommand.ts': 'swarm',
+  // TEAL-751: the Auto SL stop is priced and sized by the enforced-risk crate (wasm), not
+  // `prepareCliOrder`, and is sent only while this process holds the account's maintainer lease.
+  'apps/cli/src/auto-stop/maintainer.ts': 'the CLI Auto SL maintainer — a reduce-only stop the crate priced',
+  // TEAL-1316: a spike rule's orders, each prepared with `prepareCliOrder`; the Rust engine decides when.
+  'apps/cli/src/spike-triggers/orders.ts': 'a spike rule firing in the CLI',
 
   // Lower-level managers and first-party callers.
   'packages/script-api-core/src/proxy/InProcessProxy.ts': 'the SDK’s own proxy seam',
+  // Agent closes retain id/native amount through CoreAdapter's host close hook;
+  // custom scripts omit that policy binding and share the same send body.
   'apps/web/src/components/agent/executeOemsCommands.ts': 'the Agent, through createWebCoreAdapter',
   'packages/safe-cex/src/crossTrade/runtime/crossTradePlaceOrder.ts': 'the cross-trade copier',
   'packages/exchange-mcp/src/tools.ts': 'the MCP server’s place_order, prepared with `prepareCliOrder`',
+  // Added with the COSIGNED browser client (TEAL-1000). `prepareCliOrder` would make this
+  // example need more than safe-cex-web; the Bybit engine rounds price and amount itself.
+  'packages/safe-cex-web/examples/cosigned-vite/main.ts':
+    'the COSIGNED example page — one limit order, exactly as typed into its form',
 
   /**
    * The long-running managers. A chaser replaces its order up to 1000 times
@@ -191,9 +209,31 @@ const trackedFiles = (): readonly string[] =>
     .filter(Boolean)
     .filter((file) => !file.startsWith('v2/'));
 
+/**
+ * The tracked files that can place an order: those containing `placeOrder` or a `\u` escape
+ * (CAN_NAME_AN_ORDER_SEND). Reading every tracked file instead took 22.7 s on a cold disk;
+ * git grep reads in parallel and hands back only these. Same `v2/` scope as trackedFiles.
+ */
+const candidateFiles = (): readonly string[] => {
+  try {
+    return execFileSync('git', ['grep', '-l', '-z', '-F', '-e', 'placeOrder', '-e', '\\u', '--', '*.ts', '*.tsx'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+    })
+      .split('\0')
+      .filter(Boolean)
+      .filter((file) => !file.startsWith('v2/'));
+  } catch (error) {
+    // git grep exits 1 when nothing matches.
+    if ((error as { status?: number }).status === 1) return [];
+    throw error;
+  }
+};
+
 describe('the set of order entry points is closed', () => {
-  it('recognizes the listed CLI buy/sell sender without the web host', () => {
-    const file = 'packages/cli-core/src/commands/trading/BaseBuySellCommand.ts';
+  it('recognizes the listed CLI buy/sell/stop sender without the web host', () => {
+    const file = 'packages/cli-core/src/commands/trading/TradingBaseCommand.ts';
     expect(file in ENTRY_POINTS).toBe(true);
     expect(
       placesAnOrder(withoutComments(readFileSync(path.join(REPO_ROOT, file), 'utf8'))),
@@ -203,7 +243,7 @@ describe('the set of order entry points is closed', () => {
 
   // Walks the source tree; under CI load this outruns vitest's 5s default.
   it('nothing outside the known set sends an order', () => {
-    const offenders = trackedFiles()
+    const offenders = candidateFiles()
       .filter((file) => !isVenueImplementation(file) && !isTest(file) && !(file in ENTRY_POINTS))
       .filter((file) => placesAnOrder(withoutComments(readFileSync(path.join(REPO_ROOT, file), 'utf8'))))
       .sort();
@@ -284,7 +324,7 @@ describe('the set of order entry points is closed', () => {
     ]) {
       expect(placesAnOrder(source), source).toBe(false);
     }
-    const file = 'packages/cli-core/src/commands/trading/BaseBuySellCommand.ts';
+    const file = 'packages/cli-core/src/commands/trading/TradingBaseCommand.ts';
     const source = withoutComments(readFileSync(path.join(REPO_ROOT, file), 'utf8'));
     expect(placesAnOrder(source.replace('placeOrder.call(exchange, order)', 'Promise.resolve([])'))).toBe(false);
     expect(

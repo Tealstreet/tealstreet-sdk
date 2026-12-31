@@ -4,6 +4,8 @@ import type { ExchangeName, ExchangeOptions } from '../types';
 
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 
+import { FrameStore } from '../store/frameStore';
+
 import '../transport/registerTealstreetTransport';
 
 import { RustEngineExchange } from '../exchanges/rust/rust.exchange';
@@ -12,7 +14,6 @@ import {
   bigIntAxiosHttpOverWebsocketAdapter,
   disposeHOWWebSockets,
 } from '../httpOverWebsocket/axiosHttpOverWebsocketAdapter';
-import { DefaultStore } from '../store/store.base';
 import { legacyVenueRegistry as exchangeRegistry } from './reference/legacyVenueRegistry';
 
 vi.mock('../exchanges/rust/betaVenues', async (importOriginal) => {
@@ -25,11 +26,6 @@ vi.mock('./reference/paradex/paradex.sdk', async (original) => ({
   ...(await original<typeof import('./reference/paradex/paradex.sdk')>()),
   initializeParadexSDK: vi.fn(async () => null),
 }));
-
-vi.hoisted(() => {
-  // HyroTrader builds Bybit REST clients during construction, before the test ever starts I/O.
-  process.env.NEXT_PUBLIC_HYROTRADER_PROD_REST_URL ??= 'https://hyrotrader-prod.test';
-});
 
 // Tag every adapter built after module load with the region it was asked for. The
 // package's own singletons are created before this wrapper and are matched by identity.
@@ -144,7 +140,7 @@ describe('transport adapter selection per exchange', () => {
           const exchange = new Exchange(
             exchangeName,
             { ...BASE_OPTIONS, ...transport, publicDataOnly },
-            new DefaultStore(),
+            new FrameStore(),
           );
           liveInstances.push(exchange);
           selection[`${publicDataOnly ? 'public' : 'private'} ${combo}`] = collectAxiosInstances(exchange);

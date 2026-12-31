@@ -1,6 +1,6 @@
 import type { Axios } from 'axios';
 import type { ManipulateType } from 'dayjs';
-import type { Store } from '../../../store/store.interface';
+import type { StoreData } from '../../../generated/StoreData';
 
 import rateLimit from 'axios-rate-limit';
 import dayjs from 'dayjs';
@@ -9,6 +9,9 @@ import partition from 'lodash/partition';
 import uniqBy from 'lodash/uniqBy';
 import { mapSeries } from 'p-iteration';
 
+import { BaseExchange } from '../../../exchanges/base';
+import { patternClientOrderIdRule } from '../../../exchanges/clientOrderId';
+import { FrameStore } from '../../../store/frameStore';
 import {
   Balance,
   Candle,
@@ -38,8 +41,10 @@ import { adjust, divide, multiply, subtract } from '../../../utils/safe-math';
 import { toBinance } from '../../../utils/symbolConverter';
 import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
-import { BaseExchange } from '../../../exchanges/base';
-import { patternClientOrderIdRule } from '../../../exchanges/clientOrderId';
+import { nativeLiquidationPrice } from '../../cutover/nativePosition';
+import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize } from '../orderSizes';
+import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, replacing } from '../stopEntryLegs';
 import { createAPI } from './kucoin.api';
 import {
   ENDPOINTS,
@@ -71,7 +76,7 @@ export class KucoinExchange extends BaseExchange {
 
   // private leverageHash: Record<string, number> = {};
 
-  constructor(exchangeName: ExchangeName, opts: ExchangeOptions, store: Store) {
+  constructor(exchangeName: ExchangeName, opts: ExchangeOptions, store: FrameStore) {
     super(exchangeName, opts, store);
 
     this.xhr = this.createXhrWithSecondaryKey(opts, createAPI, { rateLimit: (xhr) => rateLimit(xhr, { maxRPS: 3 }) });
@@ -192,10 +197,14 @@ export class KucoinExchange extends BaseExchange {
         const markets = await this.fetchMarkets();
         if (this.isDisposed) return;
 
-        this.store.update({
-          markets,
-          loaded: { ...this.store.loaded, markets: true },
-        });
+        applyReferenceFixture(
+          this.store,
+          {
+            markets,
+            loaded: { markets: true },
+          },
+          this.store.markets.map((row) => row.symbol),
+        );
 
         this.log(`Loaded ${markets.length} KuCoin Futures markets`);
 
@@ -203,10 +212,14 @@ export class KucoinExchange extends BaseExchange {
         const tickers = await this.fetchTickers();
         if (this.isDisposed) return;
 
-        this.store.update({
-          tickers,
-          loaded: { ...this.store.loaded, tickers: true },
-        });
+        applyReferenceFixture(
+          this.store,
+          {
+            tickers,
+            loaded: { tickers: true },
+          },
+          this.store.markets.map((row) => row.symbol),
+        );
 
         this.log(`Loaded ${tickers.length} KuCoin Futures tickers`);
 
@@ -221,9 +234,13 @@ export class KucoinExchange extends BaseExchange {
 
       const publicDataOnly = this.isPublicDataOnly;
       if (publicDataOnly) {
-        this.store.update({
-          loaded: { ...this.store.loaded, balance: true, positions: true, orders: true },
-        });
+        applyReferenceFixture(
+          this.store,
+          {
+            loaded: { balance: true, positions: true, orders: true },
+          },
+          this.store.markets.map((row) => row.symbol),
+        );
         return;
       }
 
@@ -237,10 +254,14 @@ export class KucoinExchange extends BaseExchange {
       const orders = await this.fetchOrders();
       if (this.isDisposed) return;
 
-      this.store.update({
-        orders,
-        loaded: { ...this.store.loaded, orders: true },
-      });
+      applyReferenceFixture(
+        this.store,
+        {
+          orders,
+          loaded: { orders: true },
+        },
+        this.store.markets.map((row) => row.symbol),
+      );
 
       this.log(`Loaded ${orders.length} KuCoin Futures orders`);
       this.log(`Ready to trade on KuCoin Futures`);
@@ -256,7 +277,19 @@ export class KucoinExchange extends BaseExchange {
       try {
         const positions = await this.fetchPositions();
         if (this.isDisposed) return;
-        this.store.addOrUpdatePositionsFull(positions);
+        (() => {
+          const incoming: StoreData['positions'] = positions;
+          return applyReferenceFixture(
+            this.store,
+            {
+              positions: incoming.map((row) => ({
+                ...this.store.positions.find((old) => old.id === row.id),
+                ...row,
+              })),
+            },
+            this.store.markets.map((row) => row.symbol),
+          );
+        })();
 
         let balance;
         if (count % 4 === 0) {
@@ -282,16 +315,15 @@ export class KucoinExchange extends BaseExchange {
         if (this.isDisposed) return;
         //}
 
-        this.store.update({
-          ...(balance && { balance }),
-          ...(orders && { orders }),
-          loaded: {
-            ...this.store.loaded,
-            ...(balance && { balance: true }),
-            positions: true,
-            ...(orders && { orders: true }),
+        applyReferenceFixture(
+          this.store,
+          {
+            ...(balance && { balance }),
+            ...(orders && { orders }),
+            loaded: { ...(balance && { balance: true }), positions: true, ...(orders && { orders: true }) },
           },
-        });
+          this.store.markets.map((row) => row.symbol),
+        );
       } catch (err: any) {
         this.emitAndLogError(err?.response?.data?.msg || err?.message);
       }
@@ -418,7 +450,7 @@ export class KucoinExchange extends BaseExchange {
         notional: 0,
         unrealizedPnl: 0,
         contracts: 0,
-        liquidationPrice: 0,
+        liquidationPrice: null,
         info: {
           ...metadata,
         },
@@ -475,7 +507,7 @@ export class KucoinExchange extends BaseExchange {
           leverage: parseInt(p.leverage || '1'),
           unrealizedPnl: parseFloat(p.unrealisedPnl || '0'),
           contracts: contractsBase,
-          liquidationPrice: parseFloat(p.liquidationPrice || '0'),
+          liquidationPrice: nativeLiquidationPrice(parseFloat(p.liquidationPrice || '0')),
           positionMode,
           marginType,
           extra: { contractsNative },
@@ -502,6 +534,7 @@ export class KucoinExchange extends BaseExchange {
       const base = m.baseCurrency || m.rootSymbol;
 
       return {
+        reduceOnlyMarket: true,
         id: m.symbol,
         symbol: this.toInternalSymbol(m.symbol),
         base: base === 'XBT' ? 'BTC' : base,
@@ -575,8 +608,9 @@ export class KucoinExchange extends BaseExchange {
         fundingRate: 0,
         fundingTime: 0,
         openInterest: 0,
-        volume: parseFloat(ticker.volumeOf24h || ticker.volume24h || ticker.size || '0'),
-        quoteVolume: parseFloat(ticker.turnoverOf24h || ticker.turnover24h || '0'),
+        // Not in this answer: `size` is the last trade alone. The snapshot channel sends both.
+        volume: 0,
+        quoteVolume: 0,
       });
     }
 
@@ -848,7 +882,17 @@ export class KucoinExchange extends BaseExchange {
     return firstPosition.marginType;
   }
 
+  // AGT-120: the inherited batch places one by one, so refuse a reduce-only order with legs first.
+  placeOrders = async (orders: PlaceOrderOpts[]) => {
+    if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
+    this.assertCallerClientOrderIds(orders);
+    const orderIds = await mapSeries(orders, (order) => this.placeOrder(order));
+    return orderIds.flat();
+  };
+
   placeOrder = async (opts: PlaceOrderOpts) => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     this.resolveCallerClientOrderId(opts);
     if (this.isAlgoOrder(opts)) {
       const payload = this.formatAlgoOrder(opts);
@@ -877,7 +921,7 @@ export class KucoinExchange extends BaseExchange {
 
     const pPrice = market.precision.price;
     const pAmount = market.precision.amount;
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount);
     const price = opts.price && opts.type !== OrderType.Market ? adjust(opts.price, pPrice) : undefined;
 
     // KuCoin uses "limit" and "market" for orderType
@@ -942,7 +986,7 @@ export class KucoinExchange extends BaseExchange {
       side: opts.side === OrderSide.Buy ? 'buy' : 'sell',
       type: 'market',
       reduceOnly: opts.reduceOnly ?? true,
-      ...(isFullPositionStop ? { closeOrder: true } : { size: `${adjust(opts.amount, market.precision.amount)}` }),
+      ...(isFullPositionStop ? { closeOrder: true } : { size: `${orderSize(opts, market.precision.amount)}` }),
     };
 
     if (opts.type === OrderType.TakeProfit && opts.price) {
@@ -1124,7 +1168,7 @@ export class KucoinExchange extends BaseExchange {
       };
 
       // Place the new order
-      return await this.placeOrder(newOrder);
+      return await replacing(this, () => this.placeOrder(newOrder));
     } catch (err: any) {
       this.emitAndLogError(err, err?.response?.data?.msg || err?.message);
       throw err;
@@ -1150,7 +1194,7 @@ export class KucoinExchange extends BaseExchange {
         reduceOnly: true,
       };
 
-      return await this.placeOrder(newOrder);
+      return await replacing(this, () => this.placeOrder(newOrder));
     } catch (err: any) {
       this.emitAndLogError(err?.response?.data?.msg || err?.message);
       throw err;
@@ -1182,7 +1226,22 @@ export class KucoinExchange extends BaseExchange {
 
       // Fetch updated positions to confirm the change
       const positions = await this.fetchPositions([symbol]);
-      this.store.addOrUpdatePositions(positions);
+      (() => {
+        const incoming: StoreData['positions'] = positions;
+        return applyReferenceFixture(
+          this.store,
+          {
+            positions: [
+              ...this.store.positions.map((row) => {
+                const change = incoming.find((item) => item.id === row.id);
+                return change ? { ...row, ...change } : row;
+              }),
+              ...incoming.filter((row) => !this.store.positions.some((old) => old.id === row.id)),
+            ],
+          },
+          this.store.markets.map((row) => row.symbol),
+        );
+      })();
     } catch (err: any) {
       this.emitAndLogError(err, err?.response?.data?.msg || err?.message);
       throw err;
@@ -1212,7 +1271,22 @@ export class KucoinExchange extends BaseExchange {
 
       // Fetch positions to get updated margin type
       const positions = await this.fetchPositions([symbol]);
-      this.store.addOrUpdatePositions(positions);
+      (() => {
+        const incoming: StoreData['positions'] = positions;
+        return applyReferenceFixture(
+          this.store,
+          {
+            positions: [
+              ...this.store.positions.map((row) => {
+                const change = incoming.find((item) => item.id === row.id);
+                return change ? { ...row, ...change } : row;
+              }),
+              ...incoming.filter((row) => !this.store.positions.some((old) => old.id === row.id)),
+            ],
+          },
+          this.store.markets.map((row) => row.symbol),
+        );
+      })();
     } catch (err: any) {
       this.emitAndLogError(err?.response?.data?.msg || err?.message);
       throw err;
@@ -1241,7 +1315,11 @@ export class KucoinExchange extends BaseExchange {
 
       // Fetch updated positions
       const updatedPositions = await this.fetchPositions();
-      this.store.update({ positions: updatedPositions });
+      applyReferenceFixture(
+        this.store,
+        { positions: updatedPositions },
+        this.store.markets.map((row) => row.symbol),
+      );
     } catch (err: any) {
       this.emitAndLogError(err, err?.response?.data?.msg || err?.message);
       throw err;

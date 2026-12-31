@@ -168,6 +168,13 @@ fn mixed_catalog_keeps_inverse_and_strict_eea_xperp_products() {
     assert_eq!(future.id, "BTC-USD-261225");
     assert_eq!(future.pretty_symbol.as_deref(), Some("BTC/USD XPERP"));
     assert!(e.store().market("BTCUSD261231").is_none());
+    // The catalogue reads only SWAP and FUTURES, so every loaded row claims reduce-only MARKET.
+    for symbol in ["BTCUSDT", "BTCUSD", "BTCUSD261225", "BTCUSDT261225"] {
+        assert!(
+            e.store().market(symbol).unwrap().reduce_only_market,
+            "{symbol}"
+        );
+    }
     assert_eq!(e.store().tickers().len(), 4);
     let (global, _) = catalog(Options::default());
     assert_eq!(global.store().markets().len(), 2);
@@ -206,6 +213,130 @@ fn index_underlying_updates_every_matching_swap_and_xperp() {
     assert_eq!(e.store().ticker("BTCUSD").unwrap().index, 41000.0);
     assert_eq!(e.store().ticker("BTCUSD261225").unwrap().index, 41000.0);
 }
+/// TEAL-1400: a book size is OKX's own contract count on linear and inverse markets alike.
+#[test]
+fn book_sizes_are_plain_contracts_on_linear_and_inverse_markets() {
+    let (mut e, out) = catalog(Options {
+        eea: true,
+        ..Options::default()
+    });
+    let public = out
+        .iter()
+        .find_map(|a| match a {
+            Action::WsConnect { socket, url, .. } if url.ends_with("/public") => Some(*socket),
+            _ => None,
+        })
+        .unwrap();
+    e.handle(5.0, Event::WsOpened { socket: public });
+    prepared(&mut e, 5.0);
+    for (id, symbol) in [
+        ("BTC-USDT-SWAP", "BTCUSDT"),
+        ("BTC-USDT-261225", "BTCUSDT261225"),
+        ("BTC-USD-SWAP", "BTCUSD"),
+        ("BTC-USD-261225", "BTCUSD261225"),
+    ] {
+        e.handle(
+            5.0,
+            Event::Command(Command::SubscribeOrderBook {
+                symbol: symbol.into(),
+            }),
+        );
+        prepared(&mut e, 5.0);
+        let frame = |action: &str, sequence: &str, bids: &str| {
+            format!(
+                r#"{{"arg":{{"channel":"books","instId":"{id}"}},"action":"{action}","data":[{{{sequence},"bids":[["39999","{bids}","0","1"]],"asks":[["40001","7","0","1"]]}}]}}"#
+            )
+        };
+        ws(
+            &mut e,
+            public,
+            &frame("snapshot", r#""seqId":1,"prevSeqId":-1"#, "542.05"),
+        );
+        let book = e.book(symbol).unwrap();
+        assert_eq!(book.bids(), [(39999.0, 542.05)], "{symbol}");
+        assert_eq!(book.asks(), [(40001.0, 7.0)], "{symbol}");
+        ws(
+            &mut e,
+            public,
+            &frame("update", r#""seqId":2,"prevSeqId":1"#, "3.1"),
+        );
+        assert_eq!(e.book(symbol).unwrap().bids(), [(39999.0, 3.1)], "{symbol}");
+    }
+}
+/// TEAL-1397: OKX counts derivative volume in contracts. The seed and the stream both turn it
+/// into quote currency: linear at the last price, inverse at the contract value alone.
+#[test]
+fn quote_volume_is_quote_currency_from_the_seed_and_the_stream() {
+    let (mut e, out) = catalog(Options {
+        eea: true,
+        ..Options::default()
+    });
+    let volumes = |e: &Engine<Okx>, symbol: &str| {
+        let t = e.store().ticker(symbol).unwrap();
+        (t.volume, t.quote_volume.round())
+    };
+    // 12340 contracts of 0.01 BTC at 40000, and of 100 USD.
+    for (symbol, quote) in [
+        ("BTCUSDT", 4_936_000.0),
+        ("BTCUSDT261225", 4_936_000.0),
+        ("BTCUSD", 1_234_000.0),
+        ("BTCUSD261225", 1_234_000.0),
+    ] {
+        assert_eq!(volumes(&e, symbol), (123.4, quote), "{symbol}");
+    }
+    let public = out
+        .iter()
+        .find_map(|a| match a {
+            Action::WsConnect { socket, url, .. } if url.ends_with("/public") => Some(*socket),
+            _ => None,
+        })
+        .unwrap();
+    e.handle(5.0, Event::WsOpened { socket: public });
+    prepared(&mut e, 5.0);
+    let mut tick = |id: &str, last: &str, coins: &str, contracts: &str| {
+        let text = format!(
+            r#"{{"arg":{{"channel":"tickers","instId":"{id}"}},"data":[{{"instId":"{id}","last":"{last}","open24h":"40000","bidPx":"1","askPx":"2","volCcy24h":"{coins}","vol24h":"{contracts}"}}]}}"#
+        );
+        ws(&mut e, public, &text);
+        let symbol = &e.store().market_by_id(id).unwrap().symbol.clone();
+        volumes(&e, symbol)
+    };
+    // The same volumes stream as the same values, so nothing jumps after the first load.
+    let same = tick("BTC-USDT-SWAP", "40000", "123.4", "12340");
+    assert_eq!(same, (123.4, 4_936_000.0));
+    let same = tick("BTC-USD-SWAP", "40000", "123.4", "12340");
+    assert_eq!(same, (123.4, 1_234_000.0));
+    // X-Perps drop the fraction of a coin from `volCcy24h`; the contract count keeps it.
+    let fraction = tick("BTC-USDT-261225", "50000", "2", "250");
+    assert_eq!(fraction, (2.0, 125_000.0));
+    // Without a last price, linear keeps the last known one and inverse needs none.
+    let blank = tick("BTC-USDT-SWAP", "", "200", "20000");
+    assert_eq!(blank, (200.0, 8_000_000.0));
+    let blank = tick("BTC-USD-SWAP", "", "200", "20000");
+    assert_eq!(blank, (200.0, 2_000_000.0));
+    assert_eq!(tick("BTC-USDT-SWAP", "0", "200", "20000"), (200.0, 0.0));
+    assert_eq!(tick("BTC-USDT-SWAP", "40000", "", ""), (0.0, 0.0));
+}
+#[test]
+fn inverse_public_pnl_is_already_usd_when_ticker_mark_differs() {
+    let (mut e, _, out) = private_catalog();
+    complete(out, &mut e);
+    let mut tickers = e.store().tickers().to_vec();
+    for ticker in &mut tickers {
+        ticker.mark = 60_000.0;
+        ticker.last = 90_000.0;
+    }
+    e.store_mut().set_tickers(tickers);
+    for quote in [40.0, -40.0, 0.0] {
+        e.store_mut().update_positions(|p| p.unrealized_pnl = quote);
+        for i in 0..e.store().positions().len() {
+            assert_eq!(e.store().public_unrealized_pnl(i), Some(quote));
+            assert_eq!(e.store().public_positions()[i].unrealized_pnl, quote);
+            assert_eq!(e.store().position_output_extras(i).unwrap()[1], None);
+        }
+    }
+}
+
 #[test]
 fn mixed_private_snapshots_commit_union_and_inverse_risk_in_usd() {
     let (mut e, _, out) = private_catalog();
@@ -227,6 +358,10 @@ fn mixed_private_snapshots_commit_union_and_inverse_risk_in_usd() {
         assert_eq!(p.contracts, 0.0125);
         assert_eq!(p.notional, 500.0);
         assert_eq!(p.unrealized_pnl, 40.0);
+    }
+    // AGT-391: OKX already values inverse PnL in USD, so it is published unchanged.
+    for i in 0..2 {
+        assert_eq!(e.store().public_unrealized_pnl(i), Some(40.0));
     }
     assert_eq!(e.store().orders().len(), 2);
     for o in e.store().orders() {
@@ -336,6 +471,92 @@ fn inverse_and_xperp_writes_keep_native_lots_and_exact_instrument_identity() {
     assert!(body.contains(r#""instId":"BTC-USD-261225""#));
     assert!(body.contains(r#""sz":"2""#));
     assert!(body.contains(r#""clOrdId":"CallerX""#));
+}
+/// OKX's real position rows, where only `markPx` differs: `contracts` moves with it, but the position
+/// is the same one. A new contract count or a flip to short is a different position.
+#[test]
+fn only_a_real_position_change_starts_an_inverse_stop_refusal_count_over() {
+    fn position(e: &mut Engine<Okx>, private: SocketId, pos: &str, mark: &str) {
+        ws(
+            e,
+            private,
+            &format!(
+                r#"{{"arg":{{"channel":"positions"}},"data":[{{"instId":"BTC-USD-SWAP","pos":"{pos}","posSide":"net","avgPx":"39000","markPx":"{mark}","ccy":"BTC","lever":"10","upl":"0.001","liqPx":"30000","mgnMode":"isolated","imr":"0.01","mmr":"0.001"}}]}}"#
+            ),
+        );
+        prepared(e, 7.0);
+    }
+    fn contracts(e: &Engine<Okx>) -> f64 {
+        let held: Vec<_> = e
+            .store()
+            .positions()
+            .iter()
+            .filter(|p| p.symbol == "BTCUSD")
+            .collect();
+        assert_eq!(held.len(), 1);
+        held[0].contracts
+    }
+    fn refused_stop_mode(e: &mut Engine<Okx>, side: &str) -> String {
+        let order = format!(
+            r#"{{"symbol":"BTCUSD","type":"stop_market","side":"{side}","amount":0,"price":38000}}"#
+        );
+        e.handle(
+            8.0,
+            Event::Command(Command::PlaceOrders {
+                command: 5,
+                orders: vec![serde_json::from_str(&order).unwrap()],
+            }),
+        );
+        let sent = prepared(e, 8.0)
+            .into_iter()
+            .find(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
+            .unwrap();
+        reply(
+            e,
+            &sent,
+            r#"{"code":"1","msg":"","data":[{"algoId":"","algoClOrdId":"","sCode":"51023","sMsg":"Position doesn't exist"}]}"#,
+            8.0,
+        );
+        prepared(e, 8.0);
+        let Action::Http(request) = &sent else {
+            panic!()
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["instId"], "BTC-USD-SWAP");
+        body["tdMode"].as_str().unwrap().to_owned()
+    }
+
+    let start = || {
+        let (mut e, private, out) = private_catalog();
+        complete(out, &mut e);
+        e.handle(7.0, Event::WsOpened { socket: private });
+        prepared(&mut e, 7.0);
+        ws(&mut e, private, r#"{"event":"login","code":"0"}"#);
+        prepared(&mut e, 7.0);
+        (e, private)
+    };
+
+    let (mut e, private) = start();
+    let mut modes = Vec::new();
+    let mut sizes = Vec::new();
+    for mark in ["40000", "41234.5", "38765.4"] {
+        position(&mut e, private, "5", mark);
+        sizes.push(contracts(&e));
+        modes.push(refused_stop_mode(&mut e, "sell"));
+    }
+    assert!(sizes[0] != sizes[1] && sizes[1] != sizes[2], "{sizes:?}");
+    assert_eq!(modes, ["isolated", "isolated", "cross"]);
+
+    for (pos, side) in [("6", "sell"), ("-5", "buy")] {
+        let (mut e, private) = start();
+        position(&mut e, private, "5", "40000");
+        refused_stop_mode(&mut e, "sell");
+        refused_stop_mode(&mut e, "sell");
+        position(&mut e, private, pos, "40000");
+        let modes: Vec<_> = (0..3).map(|_| refused_stop_mode(&mut e, side)).collect();
+        assert_eq!(modes, ["isolated", "isolated", "cross"], "pos={pos}");
+    }
 }
 #[test]
 fn malformed_xperp_row_is_skipped_without_withholding_the_catalog() {
@@ -1382,7 +1603,7 @@ mod product_semantics {
             &mut e,
             &request,
             &envelope(
-                r#"{"instId":"BTC-USD-SWAP","ordId":"9","side":"buy","ordType":"limit","state":"canceled","px":"40000","avgPx":"50000","sz":"10","accFillSz":"5","cTime":"1700000000000","uTime":"1700000000001"}"#,
+                r#"{"instId":"BTC-USD-SWAP","ordId":"9","side":"buy","ordType":"limit","state":"canceled","px":"40000","avgPx":"50000","sz":"10","accFillSz":"5","cTime":"1700000000000","uTime":"1700000000001","fee":"-0.00001","feeCcy":"BTC","pnl":"0.0002"}"#,
             ),
             5.0,
         );
@@ -1390,6 +1611,10 @@ mod product_semantics {
         assert_eq!(rows[0]["amount"], 0.02);
         assert_eq!(rows[0]["filled"], 0.01);
         assert_eq!(rows[0]["status"], "canceled");
+        // Monetary amounts stay in the native settlement currency, not contract/base units.
+        assert_eq!(rows[0]["fees"], 0.00001);
+        assert_eq!(rows[0]["feeAsset"], "BTC");
+        assert_eq!(rows[0]["realizedPnl"], 0.0002);
         e.handle(
             6.0,
             Event::Command(Command::Query {
@@ -1838,6 +2063,19 @@ mod product_semantics {
         assert_eq!(balance.total, 9870.0);
         assert_eq!(balance.free, 9276.0, "retain44USD order reserve");
         assert_eq!(e.store().positions().len(), 2);
+        // AGT-391: linear and inverse both publish USD PnL. Like its TS reference,
+        // OKX converts in the mapper and publishes no native coin PnL.
+        for (symbol, pnl) in [("BTCUSDT", 50.0), ("BTCUSD", 80.0)] {
+            let store = e.store();
+            let i = store.positions().iter().position(|p| p.symbol == symbol);
+            let i = i.unwrap_or_else(|| panic!("{symbol}"));
+            assert_eq!(store.public_unrealized_pnl(i), Some(pnl), "{symbol}");
+            assert_eq!(
+                store.position_output_extras(i).unwrap()[1],
+                None,
+                "{symbol}"
+            );
+        }
         ws(
             &mut e,
             private,

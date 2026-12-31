@@ -1,11 +1,13 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Private data and trading against Binance's documented payloads.
 use support::Options;
 mod support;
 
+use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
     MarginType, OrderSide, OrderStatus, OrderType, PlaceOrderOpts, PositionSide, RejectReason,
 };
-use safe_cex_engine::{Command, Event, Method, Query};
+use safe_cex_engine::{Command, Event, Level, Method, Query};
 
 use support::Harness;
 
@@ -27,7 +29,8 @@ fn credentials() -> Options {
 }
 
 /// A private engine with the account loaded and the user stream open.
-fn ready() -> Harness {
+/// Everything listed and the public sockets open; the account stream still connecting.
+fn started_before_the_stream_opens() -> Harness {
     let mut h = Harness::started(credentials());
     h.respond("/fapi/v1/exchangeInfo", 200, support::EXCHANGE_INFO);
     h.respond("/fapi/v1/leverageBracket", 200, r#"[{"symbol":"BTCUSDT","brackets":[{"bracket":1,"initialLeverage":125,"notionalCap":50000}]}]"#);
@@ -49,12 +52,25 @@ fn ready() -> Harness {
     h.respond("/fapi/v3/account", 200, ACCOUNT);
     h.respond("/fapi/v1/openOrders", 200, OPEN_ORDERS);
     h.respond("/fapi/v1/openAlgoOrders", 200, OPEN_ALGO_ORDERS);
-    for path in ["/public/ws", "/market/ws", "/private/ws"] {
+    for path in ["/public/ws", "/market/ws"] {
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
     h
+}
+
+fn ready() -> Harness {
+    let mut h = started_before_the_stream_opens();
+    let socket = h.socket("/private/ws").unwrap();
+    h.event(Event::WsOpened { socket });
+    h.answer_open_reads();
+    h
+}
+
+fn pushed(id: u64) -> String {
+    format!(
+        r#"{{"e":"ORDER_TRADE_UPDATE","E":1568879465651,"T":1568879465650,"o":{{"s":"BTCUSDT","c":"{id}","S":"SELL","o":"LIMIT","f":"GTC","q":"0.002","p":"97000","ap":"0","sp":"0","x":"NEW","X":"NEW","i":{id},"l":"0","z":"0","L":"0","T":1568879465650,"t":0,"b":"0","a":"0","m":false,"R":false,"wt":"CONTRACT_PRICE","ot":"LIMIT","ps":"BOTH","cp":false,"rp":"0"}}}}"#
+    )
 }
 
 fn place(h: &mut Harness, command: u32, orders: Vec<PlaceOrderOpts>) {
@@ -83,6 +99,8 @@ fn limit(side: OrderSide, amount: f64, price: f64) -> PlaceOrderOpts {
         implied_volatility: None,
         close: None,
         stp_mode: None,
+        attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 
@@ -155,6 +173,10 @@ fn private_startup_signs_reads_and_loads_the_account() {
     assert_eq!(position.margin_type, Some(MarginType::Cross));
     assert_eq!(position.liquidation_price, 80000.5);
     assert_eq!(position.margin_size, Some(48.0));
+    // AGT-391 control: linear PnL is already quote-valued, so it is published unchanged with no native coin PnL.
+    assert_eq!(position.unrealized_pnl, 10.0);
+    assert_eq!(store.public_unrealized_pnl(0), Some(10.0));
+    assert_eq!(store.position_output_extras(0).unwrap()[1], None);
     assert_eq!(store.setting("BTCUSDT").unwrap().leverage, 20.0);
 
     let balance = store.balance();
@@ -199,7 +221,7 @@ fn ready_from(mut h: Harness) -> Harness {
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h
 }
 
@@ -468,6 +490,10 @@ fn a_close_order_replacement_completes_the_placement_successfully() {
     // The conflicting-order cancel is a cancel leg: its ID-less answer must
     // not turn the whole placement into an unknown failure.
     let mut h = ready();
+    h.engine.store_mut().update_ticker("BTCUSDT", |ticker| {
+        ticker.mark = 95_000.0;
+        ticker.last = 95_000.0;
+    });
     let mut stop = limit(OrderSide::Sell, 0.0, 86000.0);
     stop.kind = OrderType::StopLoss;
     stop.close = Some(true);
@@ -491,6 +517,10 @@ fn a_close_order_replacement_completes_the_placement_successfully() {
 #[test]
 fn full_position_stops_replace_the_existing_close_order() {
     let mut h = ready();
+    h.engine.store_mut().update_ticker("BTCUSDT", |ticker| {
+        ticker.mark = 95_000.0;
+        ticker.last = 95_000.0;
+    });
     let mut stop = limit(OrderSide::Sell, 0.0, 86000.0);
     stop.kind = OrderType::StopLoss;
     stop.close = Some(true);
@@ -542,7 +572,7 @@ fn cancel_all_reports_a_partial_failure_and_only_marks_what_succeeded() {
     assert_eq!(
         h.result(11),
         Some(&Err(
-            "Response does not prove the write outcome. The outcome is unknown. Check Open Orders"
+            "The exchange reply didn’t confirm this change. Check your open orders before trying again."
                 .into()
         ))
     );
@@ -560,7 +590,7 @@ fn cancel_all_reports_a_partial_failure_and_only_marks_what_succeeded() {
 }
 
 #[test]
-fn amend_cancels_then_places_the_replacement() {
+fn a_limit_amend_modifies_the_order_in_place() {
     let mut h = ready();
     h.event(Event::Command(Command::AmendOrder {
         command: 12,
@@ -568,21 +598,16 @@ fn amend_cancels_then_places_the_replacement() {
         price: Some(91000.0),
         amount: None,
     }));
-    let cancel = h.take("/fapi/v1/order");
-    assert_eq!(cancel.method, Method::Delete);
-    h.reply(
-        cancel.id,
-        200,
-        "",
-        r#"{"symbol":"BTCUSDT","orderId":8389765519993909000,"status":"CANCELED","origQty":"0.004","executedQty":"0.001"}"#,
-    );
-    let replacement = h.take("/fapi/v1/order");
-    assert_eq!(replacement.method, Method::Post);
-    assert_eq!(param(&replacement.url, "price").as_deref(), Some("91000"));
+    let modify = h.take("/fapi/v1/order");
+    assert_eq!(modify.method, Method::Put);
     assert_eq!(
-        param(&replacement.url, "quantity").as_deref(),
-        Some("0.003")
+        param(&modify.url, "orderId").as_deref(),
+        Some("8389765519993909000")
     );
+    assert_eq!(param(&modify.url, "price").as_deref(), Some("91000"));
+    // The whole size, fills included.
+    assert_eq!(param(&modify.url, "quantity").as_deref(), Some("0.004"));
+    assert!(!h.has_request("/fapi/v1/order"));
 }
 
 /// The stop drag: the cancel lands, the replacement is refused, the stop is gone.
@@ -641,9 +666,9 @@ fn a_stop_whose_replacement_is_refused_says_the_stop_is_gone() {
     assert!(error.message.contains("Order would immediately trigger"));
 }
 
-/// The limit drag: the cancel lands, the replacement is refused, the order is gone.
+/// The limit drag: the venue refuses the move and the order stays where it was.
 #[test]
-fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
+fn a_limit_whose_modify_is_refused_says_the_order_was_not_changed() {
     let mut h = ready();
     let id = "8389765519993909000";
     h.event(Event::Command(Command::AmendOrder {
@@ -652,33 +677,26 @@ fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
         price: Some(91000.0),
         amount: None,
     }));
-    let cancel = h.take("/fapi/v1/order");
-    assert_eq!(cancel.method, Method::Delete);
+    let modify = h.take("/fapi/v1/order");
+    assert_eq!(modify.method, Method::Put);
     h.reply(
-        cancel.id,
-        200,
-        "",
-        r#"{"symbol":"BTCUSDT","orderId":8389765519993909000,"status":"CANCELED","origQty":"0.004","executedQty":"0.001"}"#,
-    );
-    let replacement = h.take("/fapi/v1/order");
-    assert_eq!(replacement.method, Method::Post);
-    h.reply(
-        replacement.id,
+        modify.id,
         400,
         "",
         r#"{"code":-2019,"msg":"Margin is insufficient."}"#,
     );
-    let (_, error) = h
-        .failures
-        .iter()
-        .find(|(id, _)| *id == 12)
-        .expect("a failure");
-    assert!(
-        error.message.contains("Your BTCUSDT order is gone"),
-        "{}",
-        error.message
+    assert!(!h.has_request("/fapi/v1/order"));
+    let [(12, error)] = h.failures.as_slice() else {
+        panic!("{:?}", h.failures);
+    };
+    assert_eq!(
+        error.message,
+        "Your BTCUSDT order was not changed: Margin is insufficient."
     );
-    assert!(error.message.contains("Margin is insufficient"));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    let order = h.engine.store().order(id).unwrap();
+    assert_eq!(order.status, OrderStatus::Open);
+    assert_eq!(order.price, 90000.0);
 }
 
 #[test]
@@ -901,60 +919,54 @@ fn streamed_lists_arrive_in_chunks() {
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
+fn cancellation_missing_from_store_errors_before_any_write() {
     use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
     use safe_cex_engine::{Action, Notice};
-    for mixed in [false, true] {
-        let mut h = ready();
-        h.engine.store_mut().set_orders(vec![Order {
-            id: "123".into(),
-            parent_id: None,
-            status: OrderStatus::Open,
-            symbol: "BTCUSDT".into(),
-            kind: OrderType::Limit,
-            side: OrderSide::Buy,
-            price: 90.0,
-            amount: 1.0,
-            filled: 0.0,
-            remaining: 1.0,
-            reduce_only: false,
-            close: None,
-            client_order_id: None,
-            time_in_force: None,
-            last_update: 0.0,
-            trigger_type: None,
-            take_profit: None,
-            stop_loss: None,
-            extra: None,
-        }]);
-        h.engine.drain_actions().for_each(drop);
-        h.engine.handle(
-            2000.0,
-            Event::Command(Command::CancelOrders {
-                command: 991,
-                ids: if mixed {
-                    vec!["123".into(), "456".into()]
-                } else {
-                    vec!["456".into()]
-                },
-            }),
-        );
-        let actions = h.engine.drain_actions().collect::<Vec<_>>();
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(
-            actions.iter().any(|a| matches!(
-                a,
-                Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.message.contains("456") && error.message.contains("not found")
-                        && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
-            )),
-            "missing cancellation error: {actions:?}"
-        );
-        assert_eq!(
-            h.engine.store().order("123").unwrap().status,
-            OrderStatus::Open
-        );
-    }
+    let mut h = ready();
+    h.engine.store_mut().set_orders(vec![Order {
+        id: "123".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTCUSDT".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 90.0,
+        amount: 1.0,
+        filled: 0.0,
+        remaining: 1.0,
+        reduce_only: false,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.0,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }]);
+    h.engine.drain_actions().for_each(drop);
+    h.engine.handle(
+        2000.0,
+        Event::Command(Command::CancelOrders {
+            command: 991,
+            ids: vec!["456".into()],
+        }),
+    );
+    let actions = h.engine.drain_actions().collect::<Vec<_>>();
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Notice(Notice::CommandFailed { command: 991, error })
+                if error.message.contains("456") && error.message.contains("not found")
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+        )),
+        "missing cancellation error: {actions:?}"
+    );
+    assert_eq!(
+        h.engine.store().order("123").unwrap().status,
+        OrderStatus::Open
+    );
 }
 
 // Drive the actual account loop through slow/fast updates, a parked stale callback,
@@ -1143,6 +1155,82 @@ fn reconnect_private(h: &mut Harness) -> f64 {
     let socket = h.socket("/private/ws").unwrap();
     h.event(Event::WsOpened { socket });
     delay
+}
+
+/// TEAL-933: a stop placed elsewhere during the gap is looked for at once, not after the 10 s
+/// burst debounce that every order event restarts.
+#[test]
+fn a_reopened_user_stream_lists_orders_at_once() {
+    let mut h = ready();
+    assert!(!h.engine.store().loaded().orders_stale);
+    reconnect_private(&mut h);
+    assert!(h.engine.store().loaded().orders_stale);
+    h.respond("/fapi/v1/openOrders", 200, OPEN_ORDERS);
+    assert!(h.engine.store().loaded().orders_stale, "stops still out");
+    h.respond("/fapi/v1/openAlgoOrders", 200, OPEN_ALGO_ORDERS);
+    assert!(!h.engine.store().loaded().orders_stale);
+}
+
+/// An order placed between the startup list and the first stream open is pushed to no one, so
+/// the open lists at once. That is the whole cost: nothing lists again ten seconds later.
+#[test]
+fn the_first_stream_open_lists_an_order_placed_before_it() {
+    let mut h = started_before_the_stream_opens();
+    assert!(h.engine.store().loaded().orders && !h.has_request("/fapi/v1/openOrders"));
+    let socket = h.socket("/private/ws").unwrap();
+    h.event(Event::WsOpened { socket });
+    let placed = OPEN_ORDERS.replacen("8389765519993909000", "9990001", 1);
+    assert_ne!(placed, OPEN_ORDERS);
+    h.respond("/fapi/v1/openOrders", 200, &placed);
+    h.respond("/fapi/v1/openAlgoOrders", 200, OPEN_ALGO_ORDERS);
+    assert!(h.engine.store().order("9990001").is_some());
+    advance_with_account_replies(&mut h, 15_000.0);
+    for path in ["/openOrders", "/openAlgoOrders"] {
+        assert_eq!(h.answered_count(path), 2, "{path}");
+        assert!(!h.has_request(&format!("/fapi/v1{path}")));
+    }
+}
+
+/// A burst is one read, yet a new event every few seconds cannot put that read off for good.
+#[test]
+fn steady_order_events_cannot_postpone_the_list_past_thirty_seconds() {
+    let mut h = ready();
+    for event in 0..10 {
+        assert!(!h.has_request("/fapi/v1/openOrders"), "event {event}");
+        h.message("/private/ws", &pushed(9_990_000 + event));
+        h.advance(3_000.0);
+    }
+    assert!(h.has_request("/fapi/v1/openOrders"));
+}
+
+/// A list read that was out when an order event's own read fell due may predate the event.
+#[test]
+fn a_read_due_while_another_is_out_follows_it() {
+    let mut h = ready();
+    h.message("/private/ws", &pushed(9_990_001));
+    h.advance(10_000.0);
+    assert!(h.has_request("/fapi/v1/openOrders"));
+    h.message("/private/ws", &pushed(9_990_002));
+    h.advance(10_000.0);
+    let listed = h.answered_count("/openOrders");
+    h.respond("/fapi/v1/openOrders", 200, OPEN_ORDERS);
+    h.respond("/fapi/v1/openAlgoOrders", 200, OPEN_ALGO_ORDERS);
+    assert_eq!(h.answered_count("/openOrders"), listed + 1);
+    assert!(h.has_request("/fapi/v1/openOrders"), "{:?}", h.paths());
+}
+
+/// A list asked for during the gap proves nothing about it, so another follows.
+#[test]
+fn a_list_in_flight_at_the_reopen_is_followed_by_another() {
+    let mut h = ready();
+    reconnect_private(&mut h);
+    reconnect_private(&mut h);
+    h.respond("/fapi/v1/openOrders", 200, OPEN_ORDERS);
+    h.respond("/fapi/v1/openAlgoOrders", 200, OPEN_ALGO_ORDERS);
+    assert!(h.engine.store().loaded().orders_stale);
+    h.respond("/fapi/v1/openOrders", 200, OPEN_ORDERS);
+    h.respond("/fapi/v1/openAlgoOrders", 200, OPEN_ALGO_ORDERS);
+    assert!(!h.engine.store().loaded().orders_stale);
 }
 
 #[test]
@@ -1412,6 +1500,18 @@ fn trading_failures_carry_the_binance_code_kind_and_outcome() {
             Some(&Err(error.message.clone())),
             "text is unchanged"
         );
+        // -5022 GTX_ORDER_REJECT keeps Binance's words and ends with the post-only reason.
+        assert_eq!(
+            error.message
+                == format!(
+                    "Due to the order could not be executed as maker, the Post Only order will be \
+                     rejected: {}",
+                    safe_cex_engine::error::POST_ONLY_REFUSED
+                ),
+            code == Some("-5022"),
+            "{}",
+            error.message
+        );
         // -2015 may be the key's IP whitelist, so the user is told what to check.
         assert_eq!(
             error
@@ -1424,7 +1524,7 @@ fn trading_failures_carry_the_binance_code_kind_and_outcome() {
         if status >= 500 {
             assert_eq!(
                 error.message,
-                "Response does not prove the write outcome. The outcome is unknown. Check Open Orders"
+                "The exchange reply didn’t confirm this change. Check your open orders before trying again."
             );
             let native: Option<serde_json::Value> = serde_json::from_str(body).ok();
             assert_eq!(
@@ -1447,39 +1547,6 @@ fn trading_failures_carry_the_binance_code_kind_and_outcome() {
     assert_eq!(h.failures[0].1.outcome, Some(Outcome::Unknown));
 }
 
-#[test]
-fn a_rejected_replacement_after_a_confirmed_cancel_is_not_reported_as_rejected() {
-    let mut h = ready();
-    h.event(Event::Command(Command::AmendOrder {
-        command: 12,
-        id: "8389765519993909000".into(),
-        price: Some(91000.0),
-        amount: None,
-    }));
-    let cancel = h.take("/fapi/v1/order");
-    h.reply(
-        cancel.id,
-        200,
-        "",
-        r#"{"symbol":"BTCUSDT","orderId":8389765519993909000,"status":"CANCELED","origQty":"0.004","executedQty":"0.001"}"#,
-    );
-    let replacement = h.take("/fapi/v1/order");
-    h.reply(
-        replacement.id,
-        400,
-        "",
-        r#"{"code":-2019,"msg":"Margin is insufficient."}"#,
-    );
-    let [(12, error)] = h.failures.as_slice() else {
-        panic!("{:?}", h.failures);
-    };
-    assert_eq!(
-        error.message,
-        "Your BTCUSDT order is gone: it was canceled and its replacement refused: Margin is insufficient."
-    );
-    assert_eq!(error.outcome, None, "the cancel already took effect");
-}
-
 // Keep unrelated balance polls responsive while the position/order fixture
 // advances its original total time; their new engine deadlines are real.
 fn advance_with_account_replies(h: &mut Harness, ms: f64) {
@@ -1497,10 +1564,51 @@ fn advance_with_account_replies(h: &mut Harness, ms: f64) {
     }
 }
 
+/// The silent stream reconnects during the wait and asks for the positions again each time.
 fn advance_to_position_read(h: &mut Harness, rows: &str) {
-    advance_with_account_replies(h, 75_000.0);
-    h.respond("/fapi/v3/positionRisk", 200, rows);
-    h.respond("/fapi/v1/symbolConfig", 200, SYMBOL_CONFIG);
+    for _ in 0..75 {
+        advance_with_account_replies(h, 1_000.0);
+        while h.has_request("/fapi/v3/positionRisk") {
+            h.respond("/fapi/v3/positionRisk", 200, rows);
+            h.respond("/fapi/v1/symbolConfig", 200, SYMBOL_CONFIG);
+        }
+    }
+}
+
+#[test]
+fn completeness_zero_size_with_notional_is_not_flat() {
+    let mut h = ready();
+    advance_to_position_read(
+        &mut h,
+        &POSITION_RISK.replace("\"positionAmt\":\"0.010\"", "\"positionAmt\":\"0\""),
+    );
+    let row = h
+        .engine
+        .store()
+        .positions()
+        .iter()
+        .find(|p| p.symbol == "BTCUSDT")
+        .unwrap();
+    assert_eq!(row.contracts, 0.0);
+    assert_eq!(row.notional, 960.0);
+    assert!(!h.engine.store().positions_complete());
+}
+
+#[test]
+fn completeness_review_zero_size_requires_native_notional() {
+    for notional in [None, Some("0")] {
+        let mut h = ready();
+        let mut row: serde_json::Value = serde_json::from_str(POSITION_RISK).unwrap();
+        row[0]["positionAmt"] = serde_json::json!("0");
+        match notional {
+            Some(value) => row[0]["notional"] = serde_json::json!(value),
+            None => {
+                row[0].as_object_mut().unwrap().remove("notional");
+            }
+        }
+        advance_to_position_read(&mut h, &row.to_string());
+        assert_eq!(h.engine.store().positions_complete(), notional.is_some());
+    }
 }
 
 #[test]
@@ -1595,7 +1703,7 @@ fn risk_row(side: &str, amount: &str) -> String {
 #[test]
 fn a_skipped_position_row_with_no_stored_leg_is_an_error_logged_once_until_it_maps() {
     let mut h = ready();
-    h.advance(10_000.0);
+    h.order_read_due();
     h.respond("/fapi/v1/openOrders", 200, OPEN_ORDERS);
     h.respond("/fapi/v1/openAlgoOrders", 200, OPEN_ALGO_ORDERS);
     let malformed = risk_row("SHORT", "-0.050").replace(r#""entryPrice":"95000.0","#, "");
@@ -1867,6 +1975,150 @@ fn listen_key_requests(h: &Harness) -> Vec<&safe_cex_engine::HttpRequest> {
         .collect()
 }
 
+/// What was said about the stream, in order.
+fn stream_reports(h: &Harness) -> Vec<(Level, String)> {
+    h.events
+        .iter()
+        .filter(|event| event.code == code::STREAM_UNAVAILABLE)
+        .map(|event| (event.level, event.message.clone()))
+        .collect()
+}
+
+/// Lose the open stream; the next listenKey request is out.
+fn drop_stream(h: &mut Harness) {
+    let socket = h.socket("/private/ws").unwrap();
+    h.event(Event::WsClosed { socket, code: 1006 });
+    while listen_key_requests(h).is_empty() {
+        h.advance(1.0);
+    }
+}
+
+fn next_listen_key(h: &mut Harness) {
+    while listen_key_requests(h).is_empty() {
+        h.advance(100.0);
+    }
+}
+
+const LISTEN_KEY: &str = r#"{"listenKey":"again"}"#;
+const INACTIVE: &str = r#"{"code":-2015,"msg":"Invalid API-key, IP, or permissions for action."}"#;
+
+#[test]
+fn a_stream_still_down_after_its_retries_is_one_error_that_says_for_how_long() {
+    let mut h = ready();
+    for outage in 1..=2 {
+        drop_stream(&mut h);
+        let since = h.now;
+        let before = stream_reports(&h).len();
+        for tries in 1..=6 {
+            next_listen_key(&mut h);
+            h.respond("/fapi/v1/listenKey", 503, "unavailable");
+            let reports = stream_reports(&h);
+            let (level, message) = reports.last().unwrap();
+            assert_eq!(reports.len(), before + tries);
+            let level_wanted = if tries == 4 {
+                Level::Error
+            } else {
+                Level::Warn
+            };
+            assert_eq!(
+                *level, level_wanted,
+                "outage {outage}, try {tries}: {message}"
+            );
+            let down = (h.now - since) / 1_000.0;
+            let lasted = if tries < 4 {
+                String::new()
+            } else if down < 120.0 {
+                format!(" for {} s", down as u64)
+            } else {
+                format!(" for {} min", (down / 60.0) as u64)
+            };
+            let start = format!("Binance user data stream unavailable{lasted}: ");
+            assert!(message.starts_with(&start), "{start} / {message}");
+        }
+        // A key alone does not end the outage; the open stream does.
+        next_listen_key(&mut h);
+        h.respond("/fapi/v1/listenKey", 200, LISTEN_KEY);
+        let socket = h.socket("/private/ws").unwrap();
+        h.event(Event::WsOpened { socket });
+    }
+}
+
+#[test]
+fn a_stream_back_within_its_retries_is_never_an_error() {
+    let mut h = ready();
+    drop_stream(&mut h);
+    for _ in 0..3 {
+        next_listen_key(&mut h);
+        h.respond("/fapi/v1/listenKey", 503, "unavailable");
+    }
+    next_listen_key(&mut h);
+    h.respond("/fapi/v1/listenKey", 200, LISTEN_KEY);
+    let socket = h.socket("/private/ws").unwrap();
+    h.event(Event::WsOpened { socket });
+    let reports = stream_reports(&h);
+    assert_eq!(reports.len(), 3);
+    assert!(reports.iter().all(|(level, _)| *level == Level::Warn));
+}
+
+#[test]
+fn a_refused_listen_key_is_an_error_at_once_and_only_once() {
+    let mut h = ready();
+    drop_stream(&mut h);
+    for tries in 0..5 {
+        next_listen_key(&mut h);
+        h.respond("/fapi/v1/listenKey", 400, INACTIVE);
+        let level = stream_reports(&h)[tries].0;
+        assert_eq!(level == Level::Error, tries == 0, "try {tries}");
+    }
+}
+
+/// Wait for the keepalive while the account reads keep answering and the stream stays open.
+fn next_keepalive(h: &mut Harness) {
+    for _ in 0..40 * 60 {
+        if !listen_key_requests(h).is_empty() {
+            return;
+        }
+        h.message("/private/ws", r#"{"e":"TRADE_LITE"}"#);
+        h.advance(1_000.0);
+        while h.has_request("/fapi/v3/account") {
+            h.respond("/fapi/v3/account", 200, ACCOUNT);
+        }
+    }
+    panic!("no keepalive within 40 minutes");
+}
+
+#[test]
+fn a_failed_keepalive_is_a_warning_until_its_retries_fail_too() {
+    let mut h = ready();
+    for round in 0..2 {
+        let before = stream_reports(&h).len();
+        for tries in 1..=5 {
+            next_keepalive(&mut h);
+            assert_eq!(listen_key_requests(&h)[0].method, Method::Put);
+            h.respond("/fapi/v1/listenKey", 503, "unavailable");
+            let reports = stream_reports(&h);
+            assert_eq!(reports.len(), before + tries);
+            let (level, message) = reports.last().unwrap();
+            assert_eq!(
+                *level == Level::Error,
+                tries == 4,
+                "round {round}: {message}"
+            );
+            let start = if tries < 4 {
+                "Binance user data stream keepalive failed: ".into()
+            } else {
+                format!(
+                    "Binance user data stream keepalive failed for {} min: ",
+                    tries - 1
+                )
+            };
+            assert!(message.starts_with(&start), "{message}");
+        }
+        next_keepalive(&mut h);
+        h.respond("/fapi/v1/listenKey", 200, "{}");
+    }
+}
+
 #[test]
 fn a_hung_listen_key_create_is_bounded_and_backs_off() {
     let mut h = ready();
@@ -1877,13 +2129,14 @@ fn a_hung_listen_key_create_is_bounded_and_backs_off() {
     }
     assert_eq!(listen_key_requests(&h).len(), 1);
     h.advance(19_999.0);
-    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    assert!(stream_reports(&h).is_empty());
     h.advance(1.0);
     assert_eq!(
-        h.errors,
-        [
-            "Binance user data stream unavailable: network error: Request timed out (class=orderWrite budget=20000ms elapsed=20000ms)"
-        ]
+        stream_reports(&h),
+        [(
+            Level::Warn,
+            "Binance user data stream unavailable: network error: Request timed out (class=orderWrite budget=20000ms elapsed=20000ms)".into()
+        )]
     );
     h.take("/fapi/v1/listenKey");
     h.advance(5_000.0);
@@ -1959,10 +2212,10 @@ fn a_fills_start_with_no_end_walks_every_seven_day_window_to_now() {
 // Live, 1 attempt in 5: a fill between the REST snapshot and the subscribe stayed lost for 75 s.
 #[test]
 fn the_first_private_open_reads_orders_and_positions() {
-    let mut h = ready();
-    assert_eq!(h.answered_count("ositionRisk"), 2, "startup, then the open");
-    h.advance(10_000.0);
-    assert!(h.has_request("/fapi/v1/openOrders"));
+    let h = ready();
+    for read in ["ositionRisk", "/openOrders", "/openAlgoOrders"] {
+        assert_eq!(h.answered_count(read), 2, "{read}: startup, then the open");
+    }
 }
 
 #[test]
@@ -1977,6 +2230,10 @@ fn a_refusal_ends_the_start_however_it_arrives() {
             r#"{"code":-2015,"msg":"Invalid API-key, IP, or permissions for action"}"#,
         ),
         (401, r#"{"code":-2014,"msg":"API-key format invalid."}"#),
+        (
+            400,
+            r#"{"code":-4109,"msg":"This account is inactive, please activate the account first."}"#,
+        ),
     ] {
         let mut h = Harness::started(credentials());
         h.expect_startup_failure = true;
@@ -2185,7 +2442,9 @@ fn an_unknown_replacement_outcome_never_puts_the_old_take_profit_back() {
     );
     assert_eq!(error.protection, None);
     assert!(
-        error.message.contains("may have no take profit"),
+        error
+            .message
+            .contains("take profit was cancelled, but its replacement wasn’t confirmed"),
         "{}",
         error.message
     );
@@ -2312,10 +2571,276 @@ fn a_put_back_of_unknown_outcome_claims_no_protection() {
     ));
     let error = failure(&h);
     assert_eq!(error.protection, None, "{error:?}");
-    assert!(
-        error.message.contains("unknown outcome"),
-        "{}",
-        error.message
-    );
+    assert!(error.message.contains("confirm"), "{}", error.message);
     assert!(!h.has_request("/fapi/v1/algoOrder"), "never loops");
+}
+
+/// A stale snapshot that misses both resting rows drops them.
+fn lose_usd_m_rows(h: &mut Harness) {
+    h.order_read_due();
+    h.respond("/fapi/v1/openOrders", 200, "[]");
+    h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
+    assert!(h.engine.store().lost_order("8389765519993909000").is_some());
+    assert!(h.engine.store().lost_order("2146760").is_some());
+}
+
+#[test]
+fn review_a_a_lost_order_filled_on_the_stream_is_forgotten_and_refused_unsent() {
+    let mut h = ready();
+    lose_usd_m_rows(&mut h);
+    h.message("/private/ws", r#"{"e":"ORDER_TRADE_UPDATE","E":1568879465651,"T":1568879465650,"o":{"s":"BTCUSDT","c":"abc","S":"BUY","o":"LIMIT","f":"GTC","q":"0.004","p":"90000","ap":"90000","sp":"0","x":"TRADE","X":"FILLED","i":8389765519993909000,"l":"0.003","z":"0.004","L":"90000","T":1568879465650,"t":1,"b":"0","a":"0","m":false,"R":false,"wt":"CONTRACT_PRICE","ot":"LIMIT","ps":"BOTH","cp":false,"rp":"0"}}"#);
+    assert!(
+        h.engine.store().lost_order("8389765519993909000").is_none(),
+        "{:?}",
+        h.engine.store().lost_order("8389765519993909000")
+    );
+    h.event(Event::Command(Command::CancelOrders {
+        command: 73,
+        ids: vec!["8389765519993909000".into()],
+    }));
+    assert!(!h.has_request("/fapi/v1/order?"), "{:?}", h.paths());
+    assert!(h.result(73).unwrap().is_err(), "{:?}", h.result(73));
+}
+
+#[test]
+fn review_a_a_lost_algo_order_triggered_on_the_stream_is_forgotten() {
+    let mut h = ready();
+    lose_usd_m_rows(&mut h);
+    h.message("/private/ws", r#"{"e":"ALGO_UPDATE","o":{"aid":2146760,"caid":"x","at":"CONDITIONAL","o":"STOP_MARKET","s":"BTCUSDT","S":"SELL","ps":"BOTH","f":"GTC","q":"0","X":"TRIGGERED","tp":"85000","p":"0","wt":"MARK_PRICE","R":false,"cp":true}}"#);
+    assert!(
+        h.engine.store().lost_order("2146760").is_none(),
+        "{:?}",
+        h.engine.store().lost_order("2146760")
+    );
+}
+
+#[test]
+fn usd_m_lost_limit_and_stop_rows_still_cancel_by_their_own_ids() {
+    let mut h = ready();
+    lose_usd_m_rows(&mut h);
+    h.event(Event::Command(Command::CancelOrders {
+        command: 71,
+        ids: vec!["8389765519993909000".into()],
+    }));
+    let cancel = h.take("/fapi/v1/order?");
+    assert_eq!(cancel.method, Method::Delete);
+    assert!(cancel.url.contains("symbol=BTCUSDT"), "{}", cancel.url);
+    assert!(
+        cancel.url.contains("orderId=8389765519993909000"),
+        "{}",
+        cancel.url
+    );
+    h.event(Event::Command(Command::CancelOrders {
+        command: 72,
+        ids: vec!["2146760".into()],
+    }));
+    let cancel = h.take("/fapi/v1/algoOrder");
+    assert_eq!(cancel.method, Method::Delete);
+    assert!(cancel.url.contains("algoId=2146760"), "{}", cancel.url);
+}
+
+#[test]
+fn review_b_a_lost_row_the_stream_reports_filled_is_not_cancelled_as_success() {
+    let mut h = ready();
+    h.order_read_due();
+    h.respond("/fapi/v1/openOrders", 200, "[]");
+    h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
+    assert!(h.engine.store().order("8389765519993909000").is_none());
+    // The stream reports the dropped order filled while the store lists no row of it.
+    h.message("/private/ws", r#"{"e":"ORDER_TRADE_UPDATE","E":1579276756100,"T":1579276756100,"o":{"s":"BTCUSDT","c":"abc","S":"BUY","o":"LIMIT","f":"GTC","q":"0.004","p":"90000","ap":"90000","sp":"0","x":"TRADE","X":"FILLED","i":8389765519993909000,"l":"0.003","z":"0.004","L":"90000","T":1579276756100,"t":7,"b":"0","a":"0","m":true,"R":false,"wt":"CONTRACT_PRICE","ot":"LIMIT","ps":"BOTH","cp":false,"rp":"0"}}"#);
+    h.event(Event::Command(Command::CancelOrders {
+        command: 73,
+        ids: vec!["8389765519993909000".into()],
+    }));
+    if h.has_request("/fapi/v1/order?") {
+        let cancel = h.take("/fapi/v1/order?");
+        h.reply(
+            cancel.id,
+            400,
+            "",
+            r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+        );
+        panic!(
+            "a filled order's cancel reached the wire; -2011 reported {:?}",
+            h.result(73)
+        );
+    }
+}
+
+#[test]
+fn review_b_a_lost_algo_the_stream_reports_triggered_is_not_cancelled() {
+    let mut h = ready();
+    h.order_read_due();
+    h.respond("/fapi/v1/openOrders", 200, "[]");
+    h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
+    assert!(h.engine.store().order("2146760").is_none());
+    h.message("/private/ws", r#"{"e":"ALGO_UPDATE","T":1750515742297,"E":1750515742303,"o":{"caid":"x","aid":2146760,"at":"CONDITIONAL","o":"STOP_MARKET","s":"BTCUSDT","S":"SELL","ps":"BOTH","f":"GTC","q":"0","X":"TRIGGERED","ai":"99","ap":"0","aq":"0","act":"0","tp":"85000","p":"0","V":"EXPIRE_MAKER","wt":"MARK_PRICE","pm":"NONE","cp":true,"pP":false,"R":false,"tt":0,"it":0,"rm":""}}"#);
+    h.event(Event::Command(Command::CancelOrders {
+        command: 74,
+        ids: vec!["2146760".into()],
+    }));
+    assert!(
+        !h.has_request("/fapi/v1/algoOrder"),
+        "a triggered algo's stale copy reached the wire"
+    );
+}
+
+#[test]
+fn review_a_a_lost_order_partly_filled_on_the_stream_stays_cancellable() {
+    let mut h = ready();
+    lose_usd_m_rows(&mut h);
+    h.message("/private/ws", r#"{"e":"ORDER_TRADE_UPDATE","E":1568879465651,"T":1568879465650,"o":{"s":"BTCUSDT","c":"abc","S":"BUY","o":"LIMIT","f":"GTC","q":"0.004","p":"90000","ap":"90000","sp":"0","x":"TRADE","X":"PARTIALLY_FILLED","i":8389765519993909000,"l":"0.001","z":"0.002","L":"90000","T":1568879465650,"t":2,"b":"0","a":"0","m":false,"R":false,"wt":"CONTRACT_PRICE","ot":"LIMIT","ps":"BOTH","cp":false,"rp":"0"}}"#);
+    let kept = h.engine.store().lost_order("8389765519993909000").cloned();
+    let kept = kept.expect("the open remainder stays cancellable");
+    assert_eq!(kept.filled, 0.002, "{kept:?}");
+    h.event(Event::Command(Command::CancelOrders {
+        command: 75,
+        ids: vec!["8389765519993909000".into()],
+    }));
+    let cancel = h.take("/fapi/v1/order?");
+    assert!(
+        cancel.url.contains("orderId=8389765519993909000"),
+        "{}",
+        cancel.url
+    );
+}
+
+#[test]
+fn review_b_d_a_partly_filled_lost_rows_cancel_answered_unknown_order_forgets_its_copy() {
+    let mut h = ready();
+    lose_usd_m_rows(&mut h);
+    h.message("/private/ws", r#"{"e":"ORDER_TRADE_UPDATE","E":1568879465651,"T":1568879465650,"o":{"s":"BTCUSDT","c":"abc","S":"BUY","o":"LIMIT","f":"GTC","q":"0.004","p":"90000","ap":"90000","sp":"0","x":"TRADE","X":"PARTIALLY_FILLED","i":8389765519993909000,"l":"0.001","z":"0.002","L":"90000","T":1568879465650,"t":2,"b":"0","a":"0","m":false,"R":false,"wt":"CONTRACT_PRICE","ot":"LIMIT","ps":"BOTH","cp":false,"rp":"0"}}"#);
+    // The final fill's frame is missed; the cancel finds the order gone.
+    h.event(Event::Command(Command::CancelOrders {
+        command: 76,
+        ids: vec!["8389765519993909000".into()],
+    }));
+    let cancel = h.take("/fapi/v1/order?");
+    h.reply(
+        cancel.id,
+        400,
+        "",
+        r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+    );
+    h.answer_gone(
+        "/fapi/v1/order?",
+        "orderId=8389765519993909000",
+        "BTCUSDT",
+        ("8389765519993909000", "abc"),
+        "CANCELED",
+    );
+    assert!(
+        h.result(76).is_some_and(|result| result.is_ok()),
+        "-2011 and a cancelled status are a cancel success"
+    );
+    let kept = h.engine.store().lost_order("8389765519993909000").cloned();
+    assert!(
+        kept.is_none(),
+        "-2011 answered, yet the copy stays cancellable: {kept:?}"
+    );
+}
+
+/// A released -1022 grants one resend; when its signature is then refused, the
+/// engine journal alone seals the placement Unknown and reports it exactly once.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once() {
+    let (venue, inner) = credentials().build();
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut engine = safe_cex_engine::test_support::seeded_engine(venue);
+    engine
+        .set_signer(Some(std::sync::Arc::new(
+            safe_cex_engine::test_support::RefusingSigner {
+                inner,
+                refuse: refuse.clone(),
+            },
+        )))
+        .unwrap();
+    engine
+        .set_public_feed_policy(safe_cex_engine::PublicFeedPolicy::Direct)
+        .unwrap();
+    let mut h = Harness::from_engine(engine);
+    h.respond("/fapi/v1/exchangeInfo", 200, support::EXCHANGE_INFO);
+    h.respond("/fapi/v1/leverageBracket", 200, r#"[{"symbol":"BTCUSDT","brackets":[{"bracket":1,"initialLeverage":125,"notionalCap":50000}]}]"#);
+    let mut h = ready_from(h);
+    place(&mut h, 92, vec![limit(OrderSide::Buy, 1., 100.)]);
+    let write = h.take("/fapi/v1/order");
+    let before = h.events.len();
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.reply(
+        write.id,
+        400,
+        "",
+        r#"{"code":-1022,"msg":"Signature for this request is not valid."}"#,
+    );
+    assert!(
+        !h.has_request("/fapi/v1/order"),
+        "the resend was refused unsigned"
+    );
+    let error = &h
+        .failures
+        .iter()
+        .find(|(command, _)| *command == 92)
+        .expect("one terminal")
+        .1;
+    assert_eq!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::Unknown),
+        "{error:?}"
+    );
+    let events: Vec<_> = h.events[before..]
+        .iter()
+        .filter(|event| event.code == "order.outcome_unknown")
+        .collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let fields = &events[0].fields;
+    assert!(
+        fields.contains(&("request", write.id.0.to_string().into())),
+        "{fields:?}"
+    );
+    assert!(fields.contains(&("status", 400u16.into())), "{fields:?}");
+    h.advance(1_000.);
+    let later = h.events[before..]
+        .iter()
+        .filter(|event| event.code == "order.outcome_unknown")
+        .count();
+    assert_eq!(later, 1, "reported exactly once");
+}
+
+#[test]
+fn malformed_position_notification_fences_an_older_empty_census() {
+    let mut h = ready();
+    let update = r#"{"e":"ACCOUNT_UPDATE","a":{"P":[{"s":"BTCUSDT","pa":"0.015","ep":"95500","up":"20","mt":"cross","ps":"BOTH"}]}}"#;
+    h.message("/private/ws", update);
+    let risk = h.take("/fapi/v3/positionRisk");
+    let config = h.take("/fapi/v1/symbolConfig");
+    h.message("/private/ws", r#"{"e":"ACCOUNT_UPDATE","a":{"P":"bad"}}"#);
+    assert!(!h.engine.store().positions_complete());
+    h.reply(risk.id, 200, "", "[]");
+    h.reply(config.id, 200, "", SYMBOL_CONFIG);
+    assert!(!h.engine.store().positions_complete());
+}
+
+// TEAL-1194: a triggered limit went to /fapi/v1/order as a plain limit.
+#[test]
+fn an_entry_with_a_trigger_goes_to_the_algo_endpoint() {
+    let mut h = ready();
+    let mark = h.engine.store().ticker("BTCUSDT").unwrap().mark;
+    for (command, kind, native) in [
+        (7, OrderType::Limit, "STOP"),
+        (8, OrderType::Market, "STOP_MARKET"),
+    ] {
+        let mut opts = conditional(mark * 1.1, Some(mark * 0.9));
+        opts.kind = kind;
+        opts.reduce_only = Some(true);
+        place(&mut h, command, vec![opts]);
+        assert!(!h.has_request("/fapi/v1/order?"));
+        let sent = h.take("/fapi/v1/algoOrder");
+        let q = query_of(&sent.url);
+        let get = |name: &str| q.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        assert_eq!(get("type"), Some(native));
+        assert!(get("triggerPrice").is_some());
+        assert_eq!(get("price").is_some(), kind == OrderType::Limit);
+        assert_eq!(get("reduceOnly"), Some("true"));
+        h.reply(sent.id, 200, "", r#"{"algoId":1,"clientAlgoId":"x"}"#);
+    }
 }

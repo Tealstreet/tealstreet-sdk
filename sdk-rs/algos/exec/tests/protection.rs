@@ -1,4 +1,5 @@
-use safe_cex_exec::{Exec, Host};
+// Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
+use safe_cex_exec::{Exec, Host, close_orders};
 use serde_json::{Value, json};
 #[derive(Default)]
 struct Port {
@@ -35,6 +36,15 @@ fn result(p: &Port) -> &Value {
         .unwrap()
         .1
 }
+/// The one leg `close` was asked to send, sized from the store.
+fn leg(call: &(u64, String, Value), p: &Port) -> Value {
+    if call.1 != "closePositions" {
+        return call.2[0].clone();
+    }
+    let mut orders = close_orders(&call.2, &p.store);
+    assert_eq!(orders.len(), 1);
+    orders.remove(0).unwrap()
+}
 fn run(text: &str) -> (Exec, Port) {
     let mut p = port();
     let mut e = Exec::default();
@@ -44,13 +54,13 @@ fn run(text: &str) -> (Exec, Port) {
 #[test]
 fn close_converts_full_and_partial_base_position_into_native_contracts() {
     let (_, p) = run("close");
-    assert_eq!(p.calls[0].2[0]["amount"], 10.);
-    assert_eq!(p.calls[0].2[0]["side"], "sell");
-    assert_eq!(p.calls[0].2[0]["reduceOnly"], true);
+    assert_eq!(leg(&p.calls[0], &p)["amount"], 10.);
+    assert_eq!(leg(&p.calls[0], &p)["side"], "sell");
+    assert_eq!(leg(&p.calls[0], &p)["reduceOnly"], true);
     let (_, p) = run("close 50%");
-    assert_eq!(p.calls[0].2[0]["amount"], 5.);
+    assert_eq!(leg(&p.calls[0], &p)["amount"], 5.);
     let (_, p) = run("close 200%");
-    assert_eq!(p.calls[0].2[0]["amount"], 10.);
+    assert_eq!(leg(&p.calls[0], &p)["amount"], 10.);
 }
 #[test]
 fn hedge_partial_close_requires_side_and_picks_opposite_order_side() {
@@ -64,50 +74,8 @@ fn hedge_partial_close_requires_side_and_picks_opposite_order_side() {
     assert!(p.calls.is_empty());
     assert_eq!(result(&p)["success"], false);
     e.handle(&req("close short 50%"), &mut p);
-    assert_eq!(p.calls[0].2[0]["amount"], 10.);
-    assert_eq!(p.calls[0].2[0]["side"], "buy");
-}
-#[test]
-fn global_close_continues_after_a_failed_symbol_without_retrying_it() {
-    let mut p = port();
-    p.store["positions"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"symbol":"ETHUSDT","side":"short","contracts":3}));
-    let mut e = Exec::default();
-    e.handle(&req("close all"), &mut p);
-    let first = p.calls[0].0;
-    e.complete(
-        first,
-        Err(json!({"message":"lost","outcome":"unknown"})),
-        &mut p,
-    );
-    assert_eq!(p.calls.len(), 2);
-    assert_eq!(p.calls[1].2[0]["symbol"], "ETHUSDT");
-    e.complete(p.calls[1].0, Ok(json!(["real"])), &mut p);
-    e.complete(first, Ok(json!(["late"])), &mut p);
-    assert_eq!(p.calls.len(), 2);
-    assert_eq!(result(&p)["success"], true);
-    assert!(result(&p).get("data").is_none());
-    assert!(
-        p.events
-            .iter()
-            .any(|(_, d)| d["message"] == "Closing 1 open position(s)")
-    );
-}
-#[test]
-fn global_close_missing_market_does_not_abort_other_positions() {
-    let mut p = port();
-    p.store["positions"]
-        .as_array_mut()
-        .unwrap()
-        .insert(0, json!({"symbol":"MISSING","side":"long","contracts":1}));
-    let mut e = Exec::default();
-    e.handle(&req("close all"), &mut p);
-    assert_eq!(p.calls.len(), 1);
-    assert_eq!(p.calls[0].2[0]["symbol"], "BTCUSDT");
-    e.complete(p.calls[0].0, Ok(json!([])), &mut p);
-    assert_eq!(result(&p)["success"], true);
+    assert_eq!(leg(&p.calls[0], &p)["amount"], 10.);
+    assert_eq!(leg(&p.calls[0], &p)["side"], "buy");
 }
 #[test]
 fn stop_bare_price_infers_reducing_side_and_native_full_position_shape() {
@@ -130,6 +98,48 @@ fn sized_limit_stop_keeps_trigger_and_limit_distinct_and_native_amount() {
     assert_eq!(o["price"], 49000.);
     assert_eq!(o["triggerPrice"], 49500.);
 }
+fn run_on_spot(text: &str, change: impl FnOnce(&mut Value)) -> Port {
+    let mut p = port();
+    p.store["markets"][0]["isSpot"] = json!(true);
+    change(&mut p.store);
+    Exec::default().handle(&req(text), &mut p);
+    p
+}
+#[test]
+fn a_sized_spot_stop_buy_is_an_ordinary_buy_and_a_sell_still_closes() {
+    let p = run_on_spot("stop buy $500 at 51000", |_| {});
+    let o = &p.calls[0].2[0];
+    assert_eq!(o["type"], "stop_market");
+    assert_eq!(o["side"], "buy");
+    assert_eq!(o["reduceOnly"], false);
+    let p = run_on_spot("stop sell $500 at 49000", |_| {});
+    assert_eq!(p.calls[0].2[0]["reduceOnly"], true);
+    let (_, p) = run("stop buy $500 at 51000");
+    assert_eq!(p.calls[0].2[0]["reduceOnly"], true);
+}
+#[test]
+fn a_spot_buy_that_only_closes_a_position_is_refused_before_any_call() {
+    let short = |store: &mut Value| {
+        store["venue"] = json!("krakenspot");
+        store["positions"][0]["side"] = json!("short");
+    };
+    for text in ["stop buy at 51000", "stop 51000", "trail 1%"] {
+        let p = run_on_spot(text, short);
+        assert!(p.calls.is_empty(), "{text}");
+        let error = result(&p)["error"].as_str().unwrap();
+        assert!(error.contains("is a spot market"), "{text}: {error}");
+    }
+}
+#[test]
+fn a_spot_stop_buy_waits_for_a_healthy_private_stream() {
+    let stale = |store: &mut Value| {
+        store["socketHealth"] = json!({"privateInitialized":true,"privateHealthy":false});
+    };
+    let p = run_on_spot("stop buy $500 at 51000", stale);
+    assert!(p.calls.is_empty());
+    let p = run_on_spot("stop sell $500 at 49000", stale);
+    assert_eq!(p.calls.len(), 1);
+}
 #[test]
 fn unsupported_infinity_and_malformed_trigger_refuse_before_call() {
     let mut p = port();
@@ -149,46 +159,106 @@ fn unsupported_infinity_and_malformed_trigger_refuse_before_call() {
         assert_eq!(result(&p)["success"], false);
     }
 }
-#[test]
-fn breakeven_cancels_only_protective_stop_before_replacement() {
+fn run_on_spot_venue(venue: &str, command: &str) -> Port {
     let mut p = port();
-    p.store["orders"] = json!([{"symbol":"BTCUSDT","id":"sl","type":"stop_market","side":"sell"},{"symbol":"BTCUSDT","id":"tp","type":"take_profit_market","side":"sell"}]);
-    let mut e = Exec::default();
-    e.handle(&req("be +1%"), &mut p);
-    assert_eq!(p.calls.len(), 1);
-    assert_eq!(p.calls[0].1, "cancelOrders");
-    assert_eq!(p.calls[0].2[0].as_array().unwrap().len(), 1);
-    assert_eq!(p.calls[0].2[0][0]["id"], "sl");
-    e.complete(p.calls[0].0, Ok(json!([])), &mut p);
-    assert_eq!(p.calls[1].2[0]["price"], 49490.);
-    assert_eq!(p.calls[1].2[0]["amount"], 0.);
+    p.store["venue"] = json!(venue);
+    for market in p.store["markets"].as_array_mut().unwrap() {
+        market["isSpot"] = json!(true);
+    }
+    p.store["tickers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"symbol":"ETHUSDT","last":3000,"mark":3000}));
+    Exec::default().handle(&req(command), &mut p);
+    p
+}
+// Copied as it stands, the example must be the order the trader asked for, on their market.
+#[test]
+fn a_spot_stop_sell_without_a_size_is_refused_with_the_traders_own_trigger() {
+    for (typed, example, symbol, kind) in [
+        (
+            "stop sell at 49000",
+            "stop sell $500 at 49000",
+            "BTCUSDT",
+            "stop_market",
+        ),
+        (
+            "stop 49000",
+            "stop sell $500 at 49000",
+            "BTCUSDT",
+            "stop_market",
+        ),
+        (
+            "stop sell at 1%",
+            "stop sell $500 at 1%",
+            "BTCUSDT",
+            "take_profit_market",
+        ),
+        (
+            "stop sell at 48900 trigger 49000",
+            "stop sell $500 at 48900 trigger 49000",
+            "BTCUSDT",
+            "stop_market",
+        ),
+        (
+            "stop sell at 2900 ETHUSDT",
+            "stop sell $500 at 2900 ETHUSDT",
+            "ETHUSDT",
+            "stop_market",
+        ),
+    ] {
+        for venue in ["bybitspot", "kucoinspot", "hyperliquidspot", "hyperliquid"] {
+            let p = run_on_spot_venue(venue, typed);
+            assert!(p.calls.is_empty(), "{venue}: {typed}");
+            assert_eq!(
+                result(&p)["error"],
+                format!(
+                    "stop: {symbol} is a spot market, so a stop sell needs a size, e.g. `{example}`; nothing was placed"
+                )
+            );
+            let p = run_on_spot_venue(venue, example);
+            let order = &p.calls[0].2[0];
+            assert_eq!(order["symbol"], symbol);
+            assert_eq!(order["side"], "sell");
+            assert_eq!(order["type"], kind, "{typed}");
+            assert_ne!(order["amount"], 0.);
+        }
+    }
+    let (_, p) = run("stop sell at 49000");
+    assert_eq!(p.calls[0].2[0]["amount"], 0.);
 }
 #[test]
-fn failed_breakeven_cancel_never_sends_replacement_and_late_completion_is_ignored() {
-    let mut p = port();
-    p.store["orders"] = json!([{"symbol":"BTCUSDT","id":"sl","type":"stop_market","side":"sell"}]);
-    let mut e = Exec::default();
-    e.handle(&req("be"), &mut p);
-    let t = p.calls[0].0;
-    e.complete(
-        t,
-        Err(json!({"message":"lost","outcome":"unknown"})),
-        &mut p,
-    );
-    e.complete(t, Ok(json!([])), &mut p);
+fn a_spot_stop_buy_without_a_size_and_break_even_send_nothing() {
+    for venue in ["bybitspot", "kucoinspot", "hyperliquidspot"] {
+        for command in ["stop buy at 51000", "be"] {
+            let p = run_on_spot_venue(venue, command);
+            assert!(p.calls.is_empty(), "{venue}: {command}");
+            assert_eq!(result(&p)["success"], false, "{venue}: {command}");
+        }
+    }
+}
+// How the move itself runs is in `breakeven.rs`.
+#[test]
+fn breakeven_makes_one_move_with_the_rounded_order_and_reports_its_result() {
+    let (mut e, mut p) = run("be +1%");
+    assert_eq!(p.calls.len(), 1);
+    assert_eq!(p.calls[0].1, "moveStop");
+    let order = &p.calls[0].2[0];
+    assert_eq!(order["type"], "stop_market");
+    assert_eq!(order["price"], 49490.);
+    assert_eq!(order["amount"], 0.);
+    assert_eq!(p.calls[0].2[1]["size"], 10.);
+    let token = p.calls[0].0;
+    let lost = json!({"message":"lost","outcome":"unknown"});
+    e.complete(token, Err(lost), &mut p);
+    e.complete(token, Ok(json!({"summary":"late"})), &mut p);
     assert_eq!(p.calls.len(), 1);
     assert_eq!(result(&p)["success"], false);
-}
-#[test]
-fn underwater_breakeven_warns_that_it_is_not_a_stop_loss() {
-    let (mut e, mut p) = run("be 51000");
+    let notices: Vec<_> = p.events.iter().filter(|(op, _)| op == "error").collect();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].1, "lost");
+    let (_, p) = run("be 51000");
     assert_eq!(p.calls[0].2[0]["type"], "take_profit_market");
-    e.complete(p.calls[0].0, Ok(json!([])), &mut p);
-    assert!(p.events.iter().any(|(_, d)| {
-        d["message"]
-            .as_str()
-            .is_some_and(|s| s.contains("position has no stop loss now"))
-    }));
 }
 #[test]
 fn trailing_distance_uses_current_price_and_capability_gate() {
@@ -234,47 +304,14 @@ fn null_close_reply_is_unknown_and_does_not_become_success() {
 }
 
 #[test]
-fn failed_replacement_after_a_confirmed_cancel_is_explicitly_unprotected_and_never_retried() {
-    for outcome in ["rejected", "unknown"] {
-        let mut p = port();
-        p.store["orders"] =
-            json!([{"symbol":"BTCUSDT","id":"sl","type":"stop_market","side":"sell"}]);
-        let mut e = Exec::default();
-        e.handle(&req("be"), &mut p);
-        e.complete(p.calls[0].0, Ok(json!([])), &mut p);
-        let replacement = p.calls[1].0;
-        e.complete(
-            replacement,
-            Err(json!({"message":"lost replacement","outcome":outcome})),
-            &mut p,
-        );
-        e.complete(replacement, Ok(json!(["late"])), &mut p);
-        assert_eq!(p.calls.len(), 2);
-        assert_eq!(result(&p)["success"], false);
-        assert!(
-            result(&p)["error"]
-                .as_str()
-                .unwrap()
-                .contains("stop-loss removed, replacement not confirmed — position unprotected")
-        );
-        assert_eq!(result(&p)["errorDetails"]["outcome"], outcome);
-    }
-}
-#[test]
-fn replacement_preparation_failure_after_cancel_is_also_explicitly_unprotected() {
+fn a_break_even_order_that_cannot_be_prepared_leaves_the_old_stops_alone() {
     let mut p = port();
     p.store["orders"] = json!([{"symbol":"BTCUSDT","id":"sl","type":"stop_market","side":"sell"}]);
+    p.store["venue"] = json!("no-full-position-stops");
     let mut e = Exec::default();
     e.handle(&req("be"), &mut p);
-    p.store["markets"] = json!([]);
-    e.complete(p.calls[0].0, Ok(json!([])), &mut p);
-    assert_eq!(p.calls.len(), 1);
-    assert!(
-        result(&p)["error"]
-            .as_str()
-            .unwrap()
-            .contains("position unprotected")
-    );
+    assert!(p.calls.is_empty());
+    assert_eq!(result(&p)["success"], false);
 }
 
 #[test]
@@ -300,7 +337,7 @@ fn unknown_explicit_protective_or_close_symbol_cannot_fall_back_to_focused_posit
     for text in ["close", "stop 150"] {
         let (_, p) = run(text);
         assert_eq!(p.calls.len(), 1);
-        assert_eq!(p.calls[0].2[0]["symbol"], "BTCUSDT");
+        assert_eq!(leg(&p.calls[0], &p)["symbol"], "BTCUSDT");
     }
 }
 #[test]
@@ -316,28 +353,6 @@ fn malformed_move_and_trigger_prices_refuse_the_whole_token() {
         assert!(p.calls.is_empty());
         assert_eq!(result(&p)["success"], false);
     }
-}
-#[test]
-fn unprotected_replacement_surfaces_symbol_in_error_result_and_one_error_notice() {
-    let mut p = port();
-    p.store["orders"] = json!([{"symbol":"BTCUSDT","id":"sl","type":"stop_market","side":"sell"}]);
-    let mut e = Exec::default();
-    e.handle(&req("be"), &mut p);
-    e.complete(p.calls[0].0, Ok(json!([])), &mut p);
-    let token = p.calls[1].0;
-    e.complete(
-        token,
-        Err(json!({"message":"lost","outcome":"unknown"})),
-        &mut p,
-    );
-    e.complete(token, Ok(json!(["late"])), &mut p);
-    let message = result(&p)["error"].as_str().unwrap();
-    assert!(message.contains("BTCUSDT"));
-    assert!(message.contains("no stop is in place"));
-    let notices: Vec<_> = p.events.iter().filter(|(op, _)| op == "error").collect();
-    assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0].1, json!(message));
-    assert_eq!(p.calls.len(), 2);
 }
 
 fn inverse_notional_port() -> Port {
@@ -363,7 +378,10 @@ fn unknown_notional_inverse_close_refuses_before_size_coercion() {
     assert!(p.calls.is_empty());
     assert_eq!(result(&p)["success"], false);
     assert!(
-        result(&p)["error"].as_str().unwrap().contains("unknown"),
+        result(&p)["error"]
+            .as_str()
+            .unwrap()
+            .contains("Position size is unknown"),
         "{}",
         result(&p)
     );
@@ -377,7 +395,10 @@ fn unknown_notional_percentage_size_refuses_before_arithmetic() {
     assert!(p.calls.is_empty());
     assert_eq!(result(&p)["success"], false);
     assert!(
-        result(&p)["error"].as_str().unwrap().contains("unknown"),
+        result(&p)["error"]
+            .as_str()
+            .unwrap()
+            .contains("Position size is unknown"),
         "{}",
         result(&p)
     );
@@ -391,7 +412,7 @@ fn unknown_notional_can_use_an_independently_known_native_quantity() {
         p.store["positions"][0]["extra"] = json!({"contractsNative":20.0});
         Exec::default().handle(&inverse_notional_request(command), &mut p);
         assert_eq!(p.calls.len(), 1, "{command}: {:?}", p.events);
-        assert_eq!(p.calls[0].2[0]["amount"], amount);
+        assert_eq!(leg(&p.calls[0], &p)["amount"], amount);
     }
 }
 
@@ -415,7 +436,12 @@ fn explicit_unknown_native_quantity_cannot_fall_back_to_base_size() {
         Exec::default().handle(&req(command), &mut p);
         assert!(p.calls.is_empty(), "{command}: {:?}", p.calls);
         assert_eq!(result(&p)["success"], false);
-        assert!(result(&p)["error"].as_str().unwrap().contains("unknown"));
+        assert!(
+            result(&p)["error"]
+                .as_str()
+                .unwrap()
+                .contains("Position size is unknown")
+        );
     }
 }
 
@@ -427,6 +453,11 @@ fn explicit_unknown_contract_size_cannot_assume_one() {
         Exec::default().handle(&req(command), &mut p);
         assert!(p.calls.is_empty(), "{command}: {:?}", p.calls);
         assert_eq!(result(&p)["success"], false);
-        assert!(result(&p)["error"].as_str().unwrap().contains("unknown"));
+        assert!(
+            result(&p)["error"]
+                .as_str()
+                .unwrap()
+                .contains("Position size is unknown")
+        );
     }
 }

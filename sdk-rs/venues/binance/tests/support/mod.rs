@@ -47,7 +47,7 @@ pub struct Deferred {
     pub parked: Vec<(RequestId, SignRequest)>,
 }
 
-pub const EXCHANGE_INFO: &str = r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{"filterType":"MIN_NOTIONAL","notional":"5"},{"filterType":"PRICE_FILTER","tickSize":"0.10"},{"filterType":"LOT_SIZE","stepSize":"0.001","minQty":"0.001","maxQty":"1000"},{"filterType":"MARKET_LOT_SIZE","stepSize":"0.001","minQty":"0.001","maxQty":"120"}]}]}"#;
+pub const EXCHANGE_INFO: &str = r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{"filterType":"MIN_NOTIONAL","notional":"0.15"},{"filterType":"PRICE_FILTER","tickSize":"0.10"},{"filterType":"LOT_SIZE","stepSize":"0.001","minQty":"0.001","maxQty":"1000"},{"filterType":"MARKET_LOT_SIZE","stepSize":"0.001","minQty":"0.001","maxQty":"120"}]}]}"#;
 pub const DAILY: &str = r#"[{"symbol":"BTCUSDT","lastPrice":"100","priceChangePercent":"1","volume":"2","quoteVolume":"3"}]"#;
 pub const BOOK_TICKERS: &str = r#"[{"symbol":"BTCUSDT","bidPrice":"99.9","askPrice":"100.1"}]"#;
 pub const PREMIUM: &str = r#"[{"symbol":"BTCUSDT","markPrice":"100","indexPrice":"100","lastFundingRate":"0.0001","nextFundingTime":1700000000000}]"#;
@@ -113,6 +113,12 @@ pub struct Harness {
     pub progress: Vec<(u32, Vec<safe_cex_engine::OrderIdentityReceipt>)>,
     pub progress_at_request: Vec<(RequestId, usize)>,
     pub deferred: Option<Deferred>,
+    /// `Notice::OrderTriggered`: (symbol, order id, its algo's identities).
+    pub triggered: Vec<(String, String, Vec<String>)>,
+    /// `Notice::OrderNativeId`: (symbol, client-keyed order id, native id).
+    pub native_ids: Vec<(String, String, String)>,
+    /// `Notice::PlacementNativeId`: (command, symbol, client id, native id).
+    pub placement_native_ids: Vec<(u32, String, String, String)>,
 }
 
 impl Harness {
@@ -189,6 +195,9 @@ impl Harness {
             progress: Vec::new(),
             progress_at_request: Vec::new(),
             deferred,
+            triggered: Vec::new(),
+            native_ids: Vec::new(),
+            placement_native_ids: Vec::new(),
         };
         harness.engine.start(harness.now);
         harness.collect();
@@ -293,6 +302,7 @@ impl Harness {
                 Action::ManagedHttp(_) => {
                     panic!("managed HTTP preparation is not configured in this harness yet")
                 }
+                Action::BoundedHttp { .. } => panic!("Binance uses managed cleanup HTTP"),
                 Action::Sign { .. } | Action::SignedOutbound { .. } => {
                     panic!("delegated signing is unsupported in the binance test harness")
                 }
@@ -309,7 +319,26 @@ impl Harness {
                 Action::WsClose { socket } => self.closed.push(socket),
                 Action::SetTimer { timer, at_ms } => self.timers.push((timer, at_ms)),
                 Action::ClearTimer { timer } => self.timers.retain(|(t, _)| *t != timer),
-                Action::Notice(Notice::AccountAuth { .. }) => {}
+                Action::Notice(Notice::AccountAuth { .. } | Notice::BackgroundRead { .. }) => {}
+                Action::Notice(Notice::OrderNativeId {
+                    symbol,
+                    order_id,
+                    native_id,
+                    ..
+                }) => self.native_ids.push((symbol, order_id, native_id)),
+                Action::Notice(Notice::PlacementNativeId {
+                    command,
+                    symbol,
+                    client_order_id,
+                    native_id,
+                }) => self
+                    .placement_native_ids
+                    .push((command, symbol, client_order_id, native_id)),
+                Action::Notice(Notice::OrderTriggered {
+                    symbol,
+                    order_id,
+                    by,
+                }) => self.triggered.push((symbol, order_id, by)),
                 Action::Notice(Notice::CommandProgress { command, receipts }) => {
                     self.progress.push((command, receipts))
                 }
@@ -429,9 +458,15 @@ impl Harness {
             .count()
     }
 
-    /// A private open re-reads positions; startup answers it with what it answered before.
-    pub fn answer_open_position_read(&mut self) {
-        for fragment in ["ositionRisk", "symbolConfig"] {
+    /// A private open re-reads positions and orders; startup answers each with what it
+    /// answered before.
+    pub fn answer_open_reads(&mut self) {
+        for fragment in [
+            "ositionRisk",
+            "symbolConfig",
+            "/openOrders",
+            "/openAlgoOrders",
+        ] {
             let answer = self
                 .answered
                 .iter()
@@ -444,6 +479,25 @@ impl Harness {
                 self.respond(&path, 200, &body);
             }
         }
+    }
+
+    /// Makes the order list due as a trader's next order event does, with one that is no
+    /// order of the store's.
+    pub fn order_read_due(&mut self) {
+        let row = r#""i":99,"c":"poke","s":"POKE","S":"BUY","o":"POKE","x":"NEW","X":"NEW","p":"1","q":"1","l":"0","z":"0","L":"0""#;
+        if self.socket("ws-api/v3").is_some() {
+            let event =
+                format!(r#"{{"subscriptionId":0,"event":{{"e":"executionReport",{row}}}}}"#);
+            self.message("ws-api/v3", &event);
+        } else {
+            let mut paths = ["/private/ws", "/pm/ws", "/ws/"].into_iter();
+            let path = paths.find(|path| self.socket(path).is_some()).unwrap();
+            self.message(
+                path,
+                &format!(r#"{{"e":"ORDER_TRADE_UPDATE","o":{{{row}}}}}"#),
+            );
+        }
+        self.advance(10_000.0);
     }
 
     pub fn message(&mut self, path: &str, text: &str) {
@@ -504,6 +558,27 @@ impl Harness {
         self.now = until;
     }
 
+    /// Answers the status read of an order a cancel found gone (TEAL-1262). `path` and
+    /// `named` pick the read; `ids` is the row's `(orderId, clientOrderId)`.
+    #[allow(dead_code)]
+    pub fn answer_gone(
+        &mut self,
+        path: &str,
+        named: &str,
+        symbol: &str,
+        ids: (&str, &str),
+        status: &str,
+    ) {
+        let read = self.take(path);
+        assert_eq!(read.method, safe_cex_engine::Method::Get, "{}", read.url);
+        assert!(read.url.contains(named), "{}", read.url);
+        let filled = if status == "FILLED" { "7" } else { "0" };
+        let (native, client) = ids;
+        let row = format!(
+            r#"{{"symbol":"{symbol}","orderId":{native},"clientOrderId":"{client}","origQty":"7","executedQty":"{filled}","status":"{status}","side":"BUY","positionSide":"BOTH","time":1}}"#
+        );
+        self.reply(read.id, 200, "", &row);
+    }
     pub fn result(&self, command: u32) -> Option<&Result<String, String>> {
         self.done
             .iter()

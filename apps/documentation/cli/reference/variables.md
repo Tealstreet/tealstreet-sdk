@@ -186,6 +186,11 @@ sets @stop $entry-3*$ticksize
 buy $100*$random
 ```
 
+A number in an expression follows the same rules as any other
+[number you type](./sizing-and-prices.md#numbers). A variable used in math must hold a
+plain number: after `set @x 100$` or `set @x 87,500`, `@x*2` is refused. `@x` on its own
+still puts `100$` in the command.
+
 Source: `packages/cli-core/src/preprocess/math.ts`.
 
 ---

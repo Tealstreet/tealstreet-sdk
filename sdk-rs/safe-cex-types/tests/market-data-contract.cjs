@@ -26,8 +26,14 @@ type CandleShape = Assert<Equal<Candle, {
 type LevelShape = Assert<Equal<OrderBookOrders, { price: number; amount: number; total: number }>>;
 type BookShape = Assert<Equal<OrderBook, { bids: OrderBookOrders[]; asks: OrderBookOrders[] }>>;
 type CandleParity = Assert<Equal<Candle, PublicCandle>>;
-type BookParity = Assert<Equal<OrderBook, PublicBook>>;
-type LevelParity = Assert<Equal<OrderBookOrders, PublicLevel>>;
+// The frame reader adds the coin and dollar sizes (utils/bookSizes.ts, TEAL-1400), so the public level is the
+// generated one plus exactly those two optional fields. Nothing else may be added, dropped or changed.
+type Fields<T> = { [K in keyof T]: T[K] };
+type LevelParity = Assert<Equal<Fields<PublicLevel>,
+ { price: number; amount: number; total: number; amountBase?: number; amountQuote?: number }>>;
+type BookParity = Assert<Equal<Fields<PublicBook>, { bids: PublicLevel[]; asks: PublicLevel[] }>>;
+const generatedReadsAsPublic: PublicBook = null as unknown as OrderBook;
+const publicReadsAsGenerated: OrderBook = null as unknown as PublicBook;
 declare const generatedCandle: Candle;
 declare const publicCandle: PublicCandle;
 const a: PublicCandle = generatedCandle;

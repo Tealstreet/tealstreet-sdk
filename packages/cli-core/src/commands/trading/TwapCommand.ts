@@ -1,11 +1,17 @@
 import { OrderSide } from '@tealstreet/safe-cex/src/types';
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
+import { matchTaskId } from '../matchTaskId';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
+import { twapSliceMinimumError } from '@tealstreet/safe-cex/src/webworker/twap/twapSlicePlan';
 import { TwapStatus } from '@tealstreet/safe-cex/src/webworker/twap/TwapStatus';
 import { GREEN, RED, YELLOW, CYAN, RESET, DIM, BOLD } from './colors';
 import { formatPrice } from '@tealstreet/utils/src/formatting/formatPrice';
+import { formatValue } from '@tealstreet/utils/src/formatting/formatValue';
 import type { TwapTaskParams } from '../../types';
+import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
+import { awaitCliAlgoFillSizes, gateCliAlgoStart } from '../../order/enforcedRisk/gate';
+import { missingMarketMessage } from '../../order/requireCliMarket';
 
 type TwapChasePolicy = Pick<TwapTaskParams, 'useChaserOrders' | 'timeoutPct' | 'timeoutAction' | 'failAction'>;
 
@@ -147,7 +153,7 @@ export class TwapCommand extends TradingBaseCommand {
    *
    * Defaults from spec: timeout 50% market, fail market.
    */
-  private handleChaseBuySell(ctx: CommandContext): CommandResult {
+  private async handleChaseBuySell(ctx: CommandContext): Promise<CommandResult> {
     const args = this.getRawArgs(ctx);
     const sideStr = args[2]?.toLowerCase();
     if (sideStr !== 'buy' && sideStr !== 'sell') {
@@ -165,10 +171,10 @@ export class TwapCommand extends TradingBaseCommand {
     if (timeoutIdx !== -1) {
       const pctArg = args[timeoutIdx + 1];
       const actionArg = args[timeoutIdx + 2];
-      if (!pctArg || !/^\d+(?:\.\d+)?%$/.test(pctArg)) {
+      if (!pctArg?.endsWith('%') || !this.tokenLooksLikeNonSymbol(pctArg) || !/^\d/.test(pctArg)) {
         return this.error(`twap chase timeout: expected '<pct%>' got '${pctArg}'`);
       }
-      timeoutPct = Number(pctArg.slice(0, -1));
+      timeoutPct = this.parseOrderNumber(pctArg.slice(0, -1));
       if (timeoutPct <= 0 || timeoutPct > 100) {
         return this.error(`twap chase timeout: ${timeoutPct}% must be in (0, 100]`);
       }
@@ -254,10 +260,11 @@ export class TwapCommand extends TradingBaseCommand {
         options.ordersCount > 0 ? ((state.ordersExecuted / options.ordersCount) * 100).toFixed(1) : '0.0';
 
       // Time remaining (use nextOrderAt to estimate remaining time)
-      const sliceInterval = options.duration / options.ordersCount;
+      // options.duration is minutes (TwapOptions); formatDuration takes ms.
+      const sliceInterval = (options.duration * 60_000) / options.ordersCount;
       const remainingSlices = options.ordersCount - state.ordersExecuted;
       const remaining = Math.max(0, remainingSlices * sliceInterval);
-      const remainingStr = remaining > 0 ? formatDuration(remaining) : 'done';
+      const remainingStr = remaining > 0 ? formatDuration(remaining) : state.status === TwapStatus.Running ? 'settling the last slice' : 'done';
 
       lines.push(`  ${DIM}[${shortId}]${RESET} ${sideColor}${sideStr}${RESET} ${options.activeMarket.symbol}`);
       lines.push(`    Progress: ${state.ordersExecuted}/${options.ordersCount} slices (${progress}%)`);
@@ -300,7 +307,8 @@ export class TwapCommand extends TradingBaseCommand {
     }
 
     // Find TWAP by ID prefix
-    const twap = Array.from(twapManager.runningTwaps.values()).find((t) => t.id.startsWith(target.toLowerCase()));
+    const { match: twap, ambiguous } = matchTaskId([...twapManager.runningTwaps.values()], target);
+    if (ambiguous) return this.error(ambiguous);
 
     if (!twap) {
       return this.error(`No TWAP found with ID starting with "${target}"`);
@@ -324,7 +332,11 @@ export class TwapCommand extends TradingBaseCommand {
   /**
    * Handle twap buy/sell command
    */
-  private handleBuySell(ctx: CommandContext, side: OrderSide, chasePolicy?: TwapChasePolicy): CommandResult {
+  private async handleBuySell(
+    ctx: CommandContext,
+    side: OrderSide,
+    chasePolicy?: TwapChasePolicy,
+  ): Promise<CommandResult> {
     const exchange = ctx.exchange;
     if (!exchange) {
       return this.error('Not connected to exchange');
@@ -332,7 +344,8 @@ export class TwapCommand extends TradingBaseCommand {
 
     const args = this.getRawArgs(ctx);
 
-    if (args[2]?.includes(',')) return this.error('twap supports only one symbol per command');
+    if (args[2]?.includes(',') && !this.tokenLooksLikeNonSymbol(args[2]))
+      return this.error('twap supports only one symbol per command');
     const leadingSymbols = this.validateSymbols(exchange, args[2] ? [args[2]] : []);
     const leadingSymbol = leadingSymbols.length > 0;
     const consumed = leadingSymbol ? [1, 2, 3] : [1, 2];
@@ -413,7 +426,10 @@ export class TwapCommand extends TradingBaseCommand {
     // Get market for the symbol
     const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
     if (!market) {
-      return this.error(`Market not found for symbol ${symbol}`);
+      return this.error(missingMarketMessage(exchange, symbol));
+    }
+    if (isOptionMarket(market)) {
+      return this.error(optionRefusal('TWAP', symbol));
     }
 
     // Health gate — don't start an exposure-increasing TWAP into a
@@ -424,8 +440,44 @@ export class TwapCommand extends TradingBaseCommand {
       if (blocked) return this.error(blocked);
     }
 
-    // Convert USD to contract size
-    const totalSize = this.parseSizeAndConvertIfUsd(exchange, symbol, sizeArg);
+    // Convert USD to contract size, then let enforced risk mode gate the whole TWAP at start, capped to fit
+    // (Sam, 2026-12-13): its slices are not gated one by one
+    let totalSize: number;
+    try {
+      await awaitCliAlgoFillSizes(exchange, { symbol, reduceOnly, kind: 'TWAP' });
+      totalSize = gateCliAlgoStart(exchange, {
+        symbol,
+        side,
+        nativeSize: this.parseSizeAndConvertIfUsd(
+          exchange,
+          symbol,
+          sizeArg,
+          false,
+          undefined,
+          reduceOnly ? 'position' : 'balance',
+        ),
+        reduceOnly,
+        kind: 'TWAP',
+      });
+    } catch (e) {
+      return this.error((e as Error).message);
+    }
+
+    // The CLI runs the TypeScript TWAP, which has no start gate of its own (TEAL-121).
+    const chases = useChaserOrders || chasePolicy?.useChaserOrders === true;
+    const rules = exchange.sliceMinimum?.(symbol, { market: !chases, reduceOnly, slices });
+    const unplaceable =
+      rules &&
+      twapSliceMinimumError({
+        symbol,
+        size: totalSize,
+        ordersCount: slices,
+        randomnessPercentage: 0,
+        ...rules,
+        market,
+        price: exchange.store?.tickers?.find((ticker) => ticker.symbol === symbol)?.last,
+      });
+    if (unplaceable) return this.error(unplaceable);
 
     // Fatfinger — gate on per-slice size. Total / slices is the
     // amount each individual order will request. Skip on reduce-only.
@@ -443,7 +495,7 @@ export class TwapCommand extends TradingBaseCommand {
 
     this.printInfo(
       ctx,
-      `Starting TWAP ${side} ${formatPrice(totalSizeNum, market.precision.amount)} ${symbol} over ${formatDuration(durationMs)} in ${slices} slices${useChaserOrders ? ' (using chaser orders)' : ''}`,
+      `Starting TWAP ${side} ${formatValue(this.sizeToNotional(exchange, symbol, totalSizeNum))} of ${symbol} over ${formatDuration(durationMs)} in ${slices} slices${useChaserOrders ? ' (using chaser orders)' : ''}`,
     );
 
     return {

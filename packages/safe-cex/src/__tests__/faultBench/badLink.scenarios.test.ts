@@ -2,9 +2,10 @@ import type { Market, Order, PlaceOrderOpts } from '../../types';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { OKXExchange } from '../reference/okx/okx.exchange';
-import { DefaultStore } from '../../store/store.base';
+import { FrameStore } from '../../store/frameStore';
 import { OrderSide, OrderStatus, OrderType, PositionMode } from '../../types';
+import { applyReferenceFixture } from '../cutover/referenceFixture';
+import { OKXExchange } from '../reference/okx/okx.exchange';
 import { deferred } from './deferred';
 import { createFakeVenue } from './fakeVenue';
 import { createFaultAdapter } from './faultAdapter';
@@ -13,6 +14,7 @@ import { createFaultAdapter } from './faultAdapter';
 // a later phase of docs/plans/BAD_LINK_RESILIENCE.md fixes it — flip them to `it`.
 
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTC-USDT-SWAP',
   symbol: 'BTCUSDT',
   base: 'BTC',
@@ -39,8 +41,12 @@ const exchanges: OKXExchange[] = [];
 const filledOnVenue = new Set<number>();
 
 const setup = () => {
-  const store = new DefaultStore();
-  store.update({ markets: [MARKET] });
+  const store = new FrameStore();
+  applyReferenceFixture(
+    store,
+    { markets: [MARKET] },
+    store.markets.map((row) => row.symbol),
+  );
   const options = { key: 'key', secret: 'secret', passphrase: 'passphrase', tealstreetTunnel: false };
   const exchange = new OKXExchange('okx', options as any, store);
   exchanges.push(exchange);
@@ -170,7 +176,11 @@ describe('bad link: finding an order whose response was lost', () => {
 
   it('answers from the store without asking the venue when the stream already has it', async () => {
     const { exchange, store, venue } = setup();
-    store.update({ orders: [openOrder({ id: 'okx-9', info: { clOrdId: 'tealStored1' } })] });
+    applyReferenceFixture(
+      store,
+      { orders: [openOrder({ id: 'okx-9', info: { clOrdId: 'tealStored1' } })] },
+      store.markets.map((row) => row.symbol),
+    );
 
     await expect(exchange.findOrderByClientOrderId(MARKET.symbol, 'tealStored1')).resolves.toMatchObject({
       found: true,
@@ -179,16 +189,16 @@ describe('bad link: finding an order whose response was lost', () => {
     expect(venue.received).toHaveLength(0);
   });
 
-  it('reports an order the venue never received as definitively not found', async () => {
+  it('reports an order the venue never received as a miss, never as proof it was not placed', async () => {
     const { exchange, bench } = setup();
     bench.on(BATCH_ORDERS, 'dropBeforeSend');
     const clientOrderId = exchange.mintClientOrderId(limit())!;
 
     await expect(exchange.placeOrderWithClientOrderId({ ...limit(), clientOrderId })).rejects.toThrow();
-    // OKX's order details cover closed orders too, so its miss means "never placed".
+    // OKX bounds when an accepted order reaches this read only by an `expTime` we don't send (TEAL-43).
     await expect(exchange.findOrderByClientOrderId(MARKET.symbol, clientOrderId)).resolves.toEqual({
       found: false,
-      definitive: true,
+      definitive: false,
     });
   });
 
@@ -214,7 +224,7 @@ describe('bad link: finding an order whose response was lost', () => {
   });
 });
 
-describe('bad link: a REST snapshot racing the private stream (real BaseExchange + DefaultStore)', () => {
+describe('bad link: a REST snapshot racing the private stream (real BaseExchange + FrameStore)', () => {
   const frame = (state: string) => ({
     ordId: 'okx-a',
     instId: MARKET.id,
@@ -233,7 +243,11 @@ describe('bad link: a REST snapshot racing the private stream (real BaseExchange
   const raceSnapshotAgainst = async (state: 'canceled' | 'filled') => {
     const { exchange, store } = setup();
     const order = openOrder();
-    store.update({ orders: [order] });
+    applyReferenceFixture(
+      store,
+      { orders: [order] },
+      store.markets.map((row) => row.symbol),
+    );
 
     // A second apart, so a fix comparing times is not decided by a tie.
     vi.useFakeTimers({ toFake: ['Date'], now: 1_000_000 });
@@ -254,7 +268,7 @@ describe('bad link: a REST snapshot racing the private stream (real BaseExchange
     return store.orders.find((candidate) => candidate.id === order.id)?.status;
   };
 
-  // Gap 4, fixed by DefaultStore.markOrdersTerminal: the snapshot read the venue
+  // Gap 4, fixed by FrameStore.markOrdersTerminal: the snapshot read the venue
   // before the cancel/fill and lands after it; it must not reopen the order.
   it('a snapshot taken before a cancel does not reopen the cancelled order', async () => {
     expect(await raceSnapshotAgainst('canceled')).not.toBe(OrderStatus.Open);

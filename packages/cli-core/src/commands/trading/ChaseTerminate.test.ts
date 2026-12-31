@@ -7,8 +7,8 @@ import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/c
 
 function makeExchange(): ExchangeLike {
   const markets = [
-    { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
-    { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
+    { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
+    { id: 'ETHUSDT', symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
   ];
   const tickers = [
     { symbol: 'BTCUSDT', last: 50000, bid: 49995, ask: 50005 },
@@ -253,7 +253,7 @@ describe('ChaseCommand — `to` flag dispatch', () => {
     const ex = makeExchange();
     ex.store!.markets = [
       ...ex.store!.markets!,
-      { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
+      { id: '1000USDT', symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
     ];
     ex.store!.tickers = [
       ...ex.store!.tickers!,
@@ -298,6 +298,26 @@ describe('ChaseCommand — fatfinger', () => {
     store.setFatfinger('BTCUSDT', 0.05);
     const r = await cmd.execute(ctx(['chase', 'buy', '$1000'], ex, 'BTCUSDT', store));
     expect(r.success).toBe(true);
+    expect(chaserOrderManagerInstance.instances).toHaveLength(1);
+  });
+});
+
+describe('ChaseCommand — options (TEAL-426)', () => {
+  beforeEach(() => clearChasers());
+  afterEach(() => clearChasers());
+
+  it('refuses an option market and still chases a perp', async () => {
+    const ex = makeExchange();
+    (ex.store!.markets![0] as { info?: unknown }).info = { instrumentKind: 'CALL' };
+    const option = ctx(['chase', 'buy', '$100'], ex);
+    const refused = await new ChaseCommand().execute(option);
+    expect(refused.success).toBe(false);
+    expect(option.adapter.printError).toHaveBeenCalledWith(
+      expect.stringContaining('Chase isn’t available for options: BTCUSDT is an option market.'),
+    );
+    expect(chaserOrderManagerInstance.instances).toHaveLength(0);
+
+    await new ChaseCommand().execute(ctx(['chase', 'buy', '$100'], ex, 'ETHUSDT'));
     expect(chaserOrderManagerInstance.instances).toHaveLength(1);
   });
 });

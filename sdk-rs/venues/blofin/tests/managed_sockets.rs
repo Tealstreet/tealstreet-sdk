@@ -1,3 +1,4 @@
+// Rule 5 (#3726): display pins follow the new copy; outcome and no-send guards remain.
 //! Production binding with genuine installed-provider signing and captured IDs.
 #![allow(dead_code)]
 mod support;
@@ -108,7 +109,7 @@ fn private_subscriptions_need_the_real_ack_and_duplicate_ack_is_inert() {
             .iter()
             .filter(|s| s.contains("subscribe"))
             .count(),
-        4
+        5
     );
     h.actions.clear();
     h.handle(
@@ -1043,7 +1044,7 @@ fn suppressed_public_still_opens_authenticates_and_serves_the_real_private_peer(
             .iter()
             .filter(|s| s.contains("subscribe"))
             .count(),
-        4
+        5
     );
     e.handle(
         1.,
@@ -1125,7 +1126,7 @@ fn a_retired_real_parked_login_cannot_release_into_its_replacement_epoch() {
         },
     );
     let ready = safe_cex_engine::test_support::prepared_actions(&mut e, at);
-    assert_eq!(topics(&ready, current).len(), 4);
+    assert_eq!(topics(&ready, current).len(), 5);
 }
 
 fn callback_changes(mode: u8) -> (Engine<ProposalPressure>, SocketId, SocketId) {
@@ -1394,7 +1395,7 @@ fn feed_refused_notices(h: &mut Harness) -> usize {
     }
     h.collect_at(20_000.);
     format!("{:?}", h.actions)
-        .matches("Live WebSocket connection failed")
+        .matches("Live market data couldn’t connect")
         .count()
 }
 
@@ -1423,7 +1424,7 @@ fn an_outage_says_so_only_once() {
     h.collect_at(20_001.);
     assert_eq!(
         format!("{:?}", h.actions)
-            .matches("Live WebSocket connection failed")
+            .matches("Live market data couldn’t connect")
             .count(),
         0
     );

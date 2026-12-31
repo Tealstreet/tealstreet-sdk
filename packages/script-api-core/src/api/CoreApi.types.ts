@@ -229,7 +229,90 @@ export interface UpdateOrderPatch {
   readonly update: { readonly amount: number } | { readonly price: number };
 }
 
+export interface PositionCloseSkipped {
+  readonly id: string;
+  readonly symbol: string;
+  readonly side: PositionSide;
+  readonly reason: 'locked' | 'locked-group';
+}
+
+/**
+ * Enforced risk mode sized an opening order down to fit the max loss rather than refusing it (Sam,
+ * 2026-12-11; every entry point). Present only when that happened: without it the order went out at the
+ * size asked for. Sizes are NATIVE, like `PlaceOrderOptions.amount`.
+ */
+export interface OpeningOrderSizing {
+  readonly symbol: string;
+  readonly requestedSize: number;
+  /** Rounded down to the lot step, so never above what fits. */
+  readonly sentSize: number;
+  /** Absent only when nothing of the new size could be priced. */
+  readonly maxLoss?: number;
+  /** The currency `maxLoss` is in (the account's risk currency for this market). */
+  readonly currency: string;
+  /** "Sized down from 1 to 0.089 to fit the max loss of 100 USDT." */
+  readonly reason: string;
+}
+
+/** Resting orders cut a reduce-only order, so it went out smaller than asked. Sizes are NATIVE. */
+export interface ReducedOrderCut {
+  readonly symbol: string;
+  readonly requestedSize: number;
+  readonly sentSize: number;
+  /** "Reduced from 1 to 0.5: 0.5 of your BTCUSDT position is reserved by 1 open close order" */
+  readonly reason: string;
+}
+
+export interface UpdateOrderResult {
+  /** The order's new total as sent, fills included, in the unit the edit's `amount` is in. An edit rounds a size to the
+   *  market's step, so it can differ from the one asked for. Absent when the edit changed no size. */
+  readonly sentSize?: number;
+}
+
+export interface PlaceOrderResult {
+  readonly orderIds: readonly string[];
+  readonly sizing?: OpeningOrderSizing;
+  /** Present only when a reduce-only order was sent smaller than asked. */
+  readonly cut?: ReducedOrderCut;
+  /** Present under an acknowledged host policy; a flip reports its close and opening separately. */
+  readonly parts?: readonly OrderPartResult[];
+}
+
+/** A dispatched or withheld native part; a venue failure is never inferred to be notSent. */
+export interface OrderPartResult {
+  readonly kind: 'closing' | 'opening';
+  /** Native size of the attempted or withheld part. */
+  readonly amount: number;
+  readonly outcome: 'accepted' | 'notSent' | 'rejected' | 'unknown';
+  readonly orderIds: readonly string[];
+  readonly error?: string;
+  readonly sizing?: OpeningOrderSizing;
+}
+
+export interface BatchOrderResult {
+  /** Index in the original program batch, including orders with no accepted parts. */
+  readonly index: number;
+  readonly parts: readonly OrderPartResult[];
+}
+
+export interface PlaceOrdersResult {
+  readonly orderIds: readonly string[];
+  /** One per sized-down group: a same-symbol, same-side ladder is sized as one. */
+  readonly sizing?: readonly OpeningOrderSizing[];
+  /** One per reduce-only order sent smaller than asked. */
+  readonly cuts?: readonly ReducedOrderCut[];
+  /** Present under an acknowledged host policy. Includes every input in its original order. */
+  readonly results?: readonly BatchOrderResult[];
+}
+
+export interface ClosePositionResult {
+  readonly orderIds: readonly string[];
+  readonly skipped?: readonly PositionCloseSkipped[];
+}
+
 export interface ClosePositionOpts {
+  /** Matches this id in addition to symbol and optional side; never falls back. */
+  readonly id?: string;
   readonly symbol: string;
   readonly side?: PositionSide;
   /** Explicit native contracts; mutually exclusive with percent. */
@@ -339,12 +422,24 @@ export interface CoreStorage {
 }
 
 export interface CoreExchange {
-  placeOrder(opts: PlaceOrderOptions): Promise<{ orderIds: readonly string[] }>;
-  placeOrders(opts: readonly PlaceOrderOptions[]): Promise<{ orderIds: readonly string[] }>;
+  placeOrder(opts: PlaceOrderOptions): Promise<PlaceOrderResult>;
+  placeOrders(opts: readonly PlaceOrderOptions[]): Promise<PlaceOrdersResult>;
+  /** On AsterDEX, Binance, BingX, Bitget, Bitunix, BloFin, Bybit, Hyperliquid, Kraken futures, OKX, Paradex and
+   *  Phemex, an order the exchange says is already gone resolves only once it is proven cancelled: one that filled
+   *  just before the cancel rejects (`causeCode: 'ORDER_GONE'`), and one whose end the venue cannot confirm
+   *  rejects with an unknown outcome (TEAL-1262). Other venues may still resolve for an order that had filled.
+   *  Part of a cancelled order may have filled first, so read its fills before placing it again. */
   cancelOrder(orderId: string, opts?: { account?: string; symbol?: string }): Promise<void>;
+  /** As `cancelOrder`: any order that filled first, or whose end is unconfirmed, rejects the whole call. */
   cancelOrders(filter: CancelFilter, opts?: { account?: string }): Promise<{ canceled: number }>;
-  updateOrder(orderId: string, patch: UpdateOrderPatch, opts?: { account?: string }): Promise<void>;
-  closePosition(opts: ClosePositionOpts): Promise<{ orderIds: readonly string[] }>;
+  /** A new size on an order that opens rounds down to the market's step, on one that only closes to the nearest;
+   *  `sentSize` is what went out. */
+  updateOrder(orderId: string, patch: UpdateOrderPatch, opts?: { account?: string }): Promise<UpdateOrderResult>;
+  /** Move the stop loss attached to a resting entry (TEAL-541). It is an `updateOrder` of the attached stop's own
+   *  row, so the host's amend checks apply; refused when the entry carries no attached stop (adding one is not
+   *  supported). */
+  amendEntryStop(entryOrderId: string, stopPrice: number, opts?: { account?: string }): Promise<void>;
+  closePosition(opts: ClosePositionOpts): Promise<ClosePositionResult>;
   /** `side` targets one leg of a hedge-mode position; omitted means the
    *  venue's default, which on one-way accounts is the only leg there is. */
   setLeverage(symbol: string, leverage: number, opts?: { account?: string; side?: PositionSide }): Promise<void>;
@@ -382,7 +477,7 @@ export interface OrderQueryOpts extends AccountOpts {
 }
 
 export interface CombinedBalanceOpts {
-  /** When omitted, all streaming accounts are aggregated. */
+  /** When omitted, all streaming accounts are aggregated. The demo account is left out beside a real one. */
   readonly accounts?: readonly string[];
 }
 

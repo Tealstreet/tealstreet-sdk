@@ -31,6 +31,6 @@ impl JsNumberOutput for PositionRecordState {
 }
 impl JsNumberOutput for PositionRecord {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct {key, account, symbol, settle_currency, side, position_side, state, opened_at, closed_at, closed_size, max_size, leverage, closed_notional, venue_id, avg_entry_price, avg_exit_price, realized_pnl, fees, funding, funding_attributed, close_reason, provenance, source_axis, close_count});
+        crate::js_number_output!(self, struct {key, account, symbol, settle_currency, side, position_side, state, opened_at, closed_at, closed_size, max_size, leverage, closed_notional, venue_id, closing_order_ids, avg_entry_price, avg_exit_price, realized_pnl, fees, funding, funding_attributed, close_reason, provenance, source_axis, close_count});
     }
 }

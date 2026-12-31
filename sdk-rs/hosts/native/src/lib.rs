@@ -7,33 +7,42 @@
 #[cfg(test)]
 use safe_cex_engine::ControlFrame;
 
+mod app_record;
 mod how_pool;
+mod how_sign_in;
 mod managed_http;
+pub mod own_placements;
 pub mod report;
 mod routing;
 mod server;
 mod socket_health;
 mod transport;
+#[cfg(feature = "venues")]
+mod trusted_identities;
+#[cfg(feature = "venues")]
+pub use trusted_identities::TrustedSignerIdentities;
 #[cfg(test)]
 mod websocket_write_tests;
 
+pub use app_record::app_snapshot_frame;
 pub use routing::resolve;
 pub use routing::{
     HttpRoute, HttpRouteMode, ProxyTokenFuture, ProxyTokenProvider, RoutingPlan, SocketChannel,
     SocketChannelRule, WsRoute, WsRoutes,
 };
+pub use server::UnconfirmedCoins;
 #[cfg(feature = "venues")]
 pub use server::spawn_venue_account;
 pub use server::{
-    AccountHandle, BookLevels, ClientLink, DisposalCause, FrameServer, InputRefused, Outgoing,
-    ServerConfig, spawn_account,
+    AccountHandle, BookLevels, ClientLink, CommandFence, DisposalCause, FrameServer, InputRefused,
+    OrderView, Outgoing, RESIDENT_ORDER_VIEW_CHANGED, ServerConfig, spawn_account,
 };
 pub use socket_health::{
     SOCKET_STALE_MS, SocketDiagnostics, SocketHealth, SocketStats, SocketSummary,
 };
 pub use transport::{
-    BoundHttp, HttpPrepareError, HttpPrepareFuture, NetworkTransport, PreparedHttp,
-    SocketConnection, Transport, WebSocketWriteError, WebSocketWriter,
+    BoundHttp, HttpPrepareError, HttpPrepareFuture, NetworkTransport, PreparedHttp, RequestBudget,
+    SendRefusal, SocketConnection, Transport, WebSocketWriteError, WebSocketWriter,
 };
 #[cfg(feature = "nonce-drain")]
 pub use transport::{DrainFuture, Drained};
@@ -48,7 +57,6 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 /// What transports and timers report back to the loop.
-#[derive(Debug)]
 pub enum HostEvent {
     PollScaleChanged(f64),
     /// Trusted host/provider ingress; network command clients cannot send it.
@@ -67,6 +75,9 @@ pub enum HostEvent {
     HttpChunk(RequestId, Vec<u8>),
     HttpEnd(RequestId),
     HttpFailed(RequestId, String),
+    HttpBudgetRefused(RequestId),
+    /// The transport refused this request before handing any of it to a socket.
+    HttpNotSent(RequestId, SendRefusal),
     HttpPrepared(
         safe_cex_engine::request_context::Preparation,
         Result<Box<dyn PreparedHttp>, HttpPrepareError>,
@@ -82,6 +93,12 @@ pub enum HostEvent {
         Result<safe_cex_engine::signing::SignResult, safe_cex_engine::signing::SignError>,
     ),
     Timer(TimerId),
+}
+
+impl std::fmt::Debug for HostEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostEvent { .. }")
+    }
 }
 
 pub type Events = mpsc::UnboundedSender<HostEvent>;
@@ -137,6 +154,7 @@ pub struct Host<V: Venue, T: Transport> {
     timers: HashMap<TimerId, AbortHandle>,
     managed_http: managed_http::Requests,
     signing_tasks: HashMap<RequestId, managed_http::Task>,
+    command_fences: HashMap<safe_cex_engine::CommandId, CommandFence>,
     clock: fn() -> f64,
     terminal: Option<VenueError>,
     terminal_reported: bool,
@@ -207,6 +225,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
             timers: HashMap::new(),
             managed_http: Default::default(),
             signing_tasks: HashMap::new(),
+            command_fences: HashMap::new(),
             clock: now_ms,
             terminal: None,
             terminal_reported: false,
@@ -537,6 +556,13 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 },
             ),
             HostEvent::HttpEnd(request) => engine.handle(now, Event::HttpEnd { request }),
+            HostEvent::HttpBudgetRefused(request) => {
+                engine.legacy_http_budget_refused(now, request, transport::REQUEST_BUDGET_MESSAGE)
+            }
+            HostEvent::HttpNotSent(request, refusal) => {
+                let (reason, error) = refusal.into_parts();
+                engine.http_not_sent(now, request, reason, error)
+            }
             HostEvent::HttpFailed(request, error) => engine.handle(
                 now,
                 Event::HttpFailed {
@@ -622,7 +648,11 @@ impl<V: Venue, T: Transport> Host<V, T> {
                     }
                     self.socket_health.closed(socket, None);
                 }
-                Action::Http(request) => self.transport.request(request, self.events.clone()),
+                Action::Http(request) => self.execute_legacy_http(request, None),
+                Action::BoundedHttp {
+                    request,
+                    deadline_ms,
+                } => self.execute_legacy_http(request, Some(deadline_ms)),
                 Action::ManagedHttp(action) => {
                     self.turn(|host| host.execute_managed_http(*action));
                 }
@@ -649,6 +679,9 @@ impl<V: Venue, T: Transport> Host<V, T> {
                     }
                     let signer = self.engine.signer();
                     let events = self.events.clone();
+                    // TEAL-872: held until this task's future drops, after any poll already
+                    // running: an abort never lets a revocation return while the signer signs
+                    let lease = self.engine.take_signing_authority(attempt);
                     let task = tokio::spawn(async move {
                         use safe_cex_engine::signing::SignError;
                         if events.is_closed() {
@@ -660,7 +693,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
                                 _ = events.closed() => return,
                                 result = tokio::time::timeout(
                                     Duration::from_millis(u64::from(timeout_ms)),
-                                    signer.sign(work),
+                                    signer.sign_under(work, &lease),
                                 ) => result.unwrap_or(Err(SignError::TimedOut)),
                             },
                             None => Err(SignError::Unavailable),

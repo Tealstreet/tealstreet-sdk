@@ -44,12 +44,17 @@ pub struct FrozenOrder {
     fields: OrderFields,
     digest: [u8; 32],
     testnet: bool,
+    builder_fee_exempt: bool,
     time_in_force: &'static str,
     post_only: bool,
     statement: String,
 }
 impl FrozenOrder {
-    pub fn new(fields: OrderFields, testnet: bool) -> Result<Self, SignError> {
+    pub fn new(
+        fields: OrderFields,
+        testnet: bool,
+        builder_fee_exempt: bool,
+    ) -> Result<Self, SignError> {
         let sub_account_id = fields
             .subaccount
             .parse::<u64>()
@@ -82,11 +87,6 @@ impl FrozenOrder {
         if fields.limit_price.is_none() && post_only {
             return Err(SignError::InvalidRequest);
         }
-        let builder = if testnet {
-            BUILDER_TESTNET
-        } else {
-            BUILDER_MAINNET
-        };
         let legs = [sign::OrderLeg {
             asset_id: fields.asset_id,
             contract_size,
@@ -101,10 +101,7 @@ impl FrozenOrder {
                 post_only,
                 reduce_only: fields.reduce_only,
                 legs: &legs,
-                builder: Some(sign::BuilderFee {
-                    address: sign::parse_address(builder).map_err(|_| SignError::InvalidRequest)?,
-                    fee: sign::builder_fee("0.03").map_err(|_| SignError::InvalidRequest)?,
-                }),
+                builder: tealstreet_builder(testnet, builder_fee_exempt)?,
                 nonce: fields.nonce,
                 expiration: fields.expiration_ns,
             },
@@ -124,6 +121,7 @@ impl FrozenOrder {
             reduce_only: fields.reduce_only,
             nonce: fields.nonce,
             expiration: fields.expiration_ns.to_string(),
+            builder_fee_exempt,
         })
         .map_err(|_| SignError::InvalidRequest)?;
         Ok(Self {
@@ -131,6 +129,7 @@ impl FrozenOrder {
             digest,
             statement,
             testnet,
+            builder_fee_exempt,
             time_in_force,
             post_only,
         })
@@ -183,12 +182,12 @@ impl FrozenOrder {
                     ct: f.created_ns.to_string(),
                     t: f.trigger.clone(),
                 },
-                b: if self.testnet {
+                b: (!self.builder_fee_exempt).then_some(if self.testnet {
                     BUILDER_TESTNET
                 } else {
                     BUILDER_MAINNET
-                },
-                bf: "0.03",
+                }),
+                bf: (!self.builder_fee_exempt).then_some("0.03"),
             },
         })
         .map_err(|_| SignError::InvalidResult)
@@ -435,8 +434,11 @@ pub(crate) struct Placement {
     pub(crate) l: [Leg; 1],
     pub(crate) s: Signature,
     pub(crate) m: Metadata,
-    pub(crate) b: &'static str,
-    pub(crate) bf: &'static str,
+    /// Absent for a builder-fee exempt account, whose signature is a plain `Order`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) b: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) bf: Option<&'static str>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Leg {
@@ -496,6 +498,25 @@ struct Statement {
     reduce_only: bool,
     nonce: u32,
     expiration: String,
+    /// Present only when true, so a fee-carrying statement keeps its original text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    builder_fee_exempt: bool,
+}
+
+/// Tealstreet's builder and 0.03% fee, or none for a builder-fee exempt account.
+fn tealstreet_builder(testnet: bool, exempt: bool) -> Result<Option<sign::BuilderFee>, SignError> {
+    if exempt {
+        return Ok(None);
+    }
+    Ok(Some(sign::BuilderFee {
+        address: sign::parse_address(if testnet {
+            BUILDER_TESTNET
+        } else {
+            BUILDER_MAINNET
+        })
+        .map_err(|_| SignError::InvalidRequest)?,
+        fee: sign::builder_fee("0.03").map_err(|_| SignError::InvalidRequest)?,
+    }))
 }
 
 pub fn hosted_digest(
@@ -557,15 +578,7 @@ pub fn hosted_digest(
                 limit_price: price,
                 is_buying: input.buying,
             }],
-            builder: Some(sign::BuilderFee {
-                address: sign::parse_address(if testnet {
-                    BUILDER_TESTNET
-                } else {
-                    BUILDER_MAINNET
-                })
-                .map_err(|_| invalid())?,
-                fee: 300,
-            }),
+            builder: tealstreet_builder(testnet, input.builder_fee_exempt)?,
             nonce: input.nonce,
             expiration: i64::try_from(expiration).map_err(|_| invalid())?,
         },

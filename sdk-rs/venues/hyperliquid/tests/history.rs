@@ -188,6 +188,12 @@ fn rolling_order_retention_marker_owns_its_result_before_done_at_error_only_leve
         [("command", safe_cex_engine::Value::Num(1.0))]
     );
     assert_eq!(event.fields[1].0, "reason");
+    assert!(
+        matches!(
+            &event.fields[1].1,
+            safe_cex_engine::Value::StaticStr("retentionLimit")
+        ) || matches!(&event.fields[1].1, safe_cex_engine::Value::Str(r) if r == "retentionLimit")
+    );
     assert!(event.message.contains("rolling retention limit"));
     let (done_index, result) = actions
         .iter()
@@ -209,6 +215,101 @@ fn rolling_order_retention_marker_owns_its_result_before_done_at_error_only_leve
         Action::Http(_) | Action::Notice(Notice::CommandFailed { .. })
     )));
 }
+// TEALSTREET-NEXT-EKE: a full page whose oldest update predates the window start
+// covers that window, so it is complete, never a retention or coverage marker.
+#[test]
+fn full_order_page_reaching_past_the_window_start_is_complete() {
+    let (mut e, _) = ready("disabled");
+    query(
+        &mut e,
+        Query::OrderHistory {
+            symbol: None,
+            from_ms: Some(3000.0),
+            to_ms: Some(5000.0),
+            limit: None,
+        },
+    );
+    let request = read(&mut e);
+    assert_eq!(kind(&request), "historicalOrders");
+    let rows: Vec<_> = (1..=2000)
+        .map(|id| {
+            let at = 1000 + id * 2;
+            format!(r#"{{"order":{{"coin":"BTC","oid":{id},"side":"B","limitPx":"90","origSz":"2","sz":"0","orderType":"Limit","timestamp":{at}}},"status":"filled","statusTimestamp":{at}}}"#)
+        })
+        .collect();
+    reply(&mut e, &request, 200, &format!("[{}]", rows.join(",")));
+    let actions: Vec<_> = prepared_now(&mut e).into_iter().collect();
+    assert!(!actions.iter().any(|action| matches!(
+        action,
+        Action::Notice(Notice::Event(event)) if event.code == safe_cex_engine::log::code::HISTORY_INCOMPLETE
+    )));
+    let result = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandDone { command: 1, result }) => Some(result),
+            _ => None,
+        })
+        .expect("covered history completes");
+    let rows: Vec<Value> = serde_json::from_str(result).unwrap();
+    // Created at 3000..=5000 inclusive: ids 1000..=2000.
+    assert_eq!(rows.len(), 1001);
+}
+
+/// A full page's reach is judged from its oldest update; one that is unknown or only
+/// ties the window start cannot prove coverage (TEALSTREET-NEXT-EKE review).
+fn full_order_page_marker(
+    from: f64,
+    oldest: u64,
+    undated_status: bool,
+    undated_order: bool,
+) -> bool {
+    let (mut e, _) = ready("disabled");
+    query(
+        &mut e,
+        Query::OrderHistory {
+            symbol: None,
+            from_ms: Some(from),
+            to_ms: Some(9000.0),
+            limit: None,
+        },
+    );
+    let request = read(&mut e);
+    let rows: Vec<_> = (0..2000u64)
+        .map(|i| {
+            let id = i + 1;
+            let at = oldest + i;
+            let created = if undated_order && i == 1000 { 0 } else { at };
+            let status = if undated_status && i == 1000 {
+                String::new()
+            } else {
+                format!(r#","statusTimestamp":{at}"#)
+            };
+            format!(r#"{{"order":{{"coin":"BTC","oid":{id},"side":"B","limitPx":"90","origSz":"2","sz":"0","orderType":"Limit","timestamp":{created}}},"status":"filled"{status}}}"#)
+        })
+        .collect();
+    reply(&mut e, &request, 200, &format!("[{}]", rows.join(",")));
+    prepared_now(&mut e).into_iter().any(|action| matches!(
+        action,
+        Action::Notice(Notice::Event(event)) if event.code == safe_cex_engine::log::code::HISTORY_INCOMPLETE
+    ))
+}
+
+#[test]
+fn full_order_page_with_an_undated_row_is_never_proven_complete() {
+    // The page reaches only 5001; a missing status time must not read as 0.
+    assert!(full_order_page_marker(3000.0, 5001, true, false));
+    // Creation time stands in for a missing status time.
+    assert!(!full_order_page_marker(3000.0, 1000, true, false));
+    // With neither time, the reach is unknown.
+    assert!(full_order_page_marker(3000.0, 1000, true, true));
+}
+
+#[test]
+fn full_order_page_ending_exactly_at_the_window_start_keeps_the_marker() {
+    assert!(full_order_page_marker(3000.0, 3000, false, false));
+    assert!(!full_order_page_marker(3000.0, 2999, false, false));
+}
+
 #[test]
 fn income_splits_fill_pnl_and_rebate_and_reads_nested_funding() {
     let (mut e, _) = ready("disabled");
@@ -335,6 +436,34 @@ fn client_id_lookup_is_pure_and_misses_are_never_definitive() {
     reply(&mut e, &r, 200, r#"{"status":"unknownOid"}"#);
     let miss = result(&mut e);
     assert_eq!(miss["definitive"], false);
+}
+/// A stop that fired is still "open" here, but its close may yet be refused, so the answer says so.
+#[test]
+fn client_id_lookup_names_a_stop_that_has_triggered() {
+    let (mut e, _) = ready("disabled");
+    for (status, triggered) in [("triggered", Some(true)), ("open", None)] {
+        query(
+            &mut e,
+            Query::OrderByClientId {
+                symbol: "BTC-PERP".into(),
+                client_order_id: "0x00000000000000000000000000000001".into(),
+            },
+        );
+        let r = read(&mut e);
+        let row = r#"{"status":"order","order":{"order":{"coin":"BTC","oid":9,"cloid":"0x00000000000000000000000000000001","side":"A","limitPx":"80","triggerPx":"90","isTrigger":true,"reduceOnly":true,"origSz":"1","sz":"1","orderType":"Stop Market"},"status":"STATUS"}}"#;
+        reply(&mut e, &r, 200, &row.replace("STATUS", status));
+        let found = result(&mut e);
+        assert_eq!(found["order"]["status"], "open", "{found}");
+        assert_eq!(found["triggered"].as_bool(), triggered, "{found}");
+        // A grid compares these with what it sent before it takes the order for its own.
+        let order = &found["order"];
+        assert_eq!(order["type"], "stop_market", "{found}");
+        assert_eq!(order["side"], "sell", "{found}");
+        assert_eq!(
+            (&order["price"], &order["amount"]),
+            (&serde_json::json!(90.0), &serde_json::json!(1.0))
+        );
+    }
 }
 #[test]
 fn execution_limit_sorts_by_original_milliseconds_before_serialized_seconds() {
@@ -882,12 +1011,16 @@ fn owned_history_full_inclusive_gap_survives_both_funding_outcomes() {
         assert!(event.message.contains("full inclusive page"));
     }
 }
+// Live capture, mainnet 2026-12-01 (TEAL-43): HL rested two open BTC orders under one
+// cloid, then recorded a third send under it as `badAloPxRejected`; `orderStatus` by
+// that cloid answered the rejected row while both orders stayed open. So a rejected
+// row is never proof the lost send was not placed.
 #[test]
 fn client_id_lookup_says_placed_only_for_an_order_the_venue_took() {
     for (status, found, definitive) in [
-        ("rejected", false, Some(true)),
-        ("badAloPxRejected", false, Some(true)),
-        ("perpMarginRejected", false, Some(true)),
+        ("rejected", false, Some(false)),
+        ("badAloPxRejected", false, Some(false)),
+        ("perpMarginRejected", false, Some(false)),
         ("someFutureStatus", false, Some(false)),
         ("marginCanceled", true, None),
         ("canceled", true, None),
@@ -911,4 +1044,48 @@ fn client_id_lookup_says_placed_only_for_an_order_the_venue_took() {
             assert_eq!(answer["definitive"], definitive, "{status}");
         }
     }
+}
+/// A waiting stop has no row of its own, so its level's lookup names it.
+#[test]
+fn client_id_lookup_names_the_stop_last_listed_under_its_entry() {
+    const LEVEL: &str = "0x74736764000000000000000000000001";
+    const STOP: &str = "0x74736764000000000000000000000002";
+    let (mut e, socket) = ready("disabled");
+    let row = |children: &str| {
+        format!(
+            r#"{{"coin":"BTC","oid":9,"cloid":"{LEVEL}","side":"B","limitPx":"90","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit","tif":"Alo","children":[{children}]}}"#
+        )
+    };
+    let stop = format!(
+        r#"{{"coin":"BTC","oid":10,"cloid":"{STOP}","side":"A","limitPx":"90","origSz":"1","sz":"1","reduceOnly":true,"orderType":"Stop Market","isTrigger":true,"triggerPx":"80","children":[]}}"#
+    );
+    let lookup = |e: &mut Engine<Hyperliquid>| {
+        query(
+            e,
+            Query::OrderByClientId {
+                symbol: "BTC-PERP".into(),
+                client_order_id: LEVEL.into(),
+            },
+        );
+    };
+    let update = |row: String| {
+        format!(r#"{{"channel":"orderUpdates","data":[{{"order":{row},"status":"open"}}]}}"#)
+    };
+    // A stream row carries no link, so it proves nothing about the stop.
+    message(&mut e, socket, 4000., &update(row("")));
+    lookup(&mut e);
+    let found = result(&mut e);
+    assert_eq!(found["order"]["id"], "9");
+    assert!(found.get("attached").is_none(), "{found}");
+
+    let attached = serde_json::json!([
+        {"id":"10","clientOrderId":STOP,"price":80.0,"amount":1.0}
+    ]);
+    message(&mut e, socket, 4100., &update(row(&stop)));
+    lookup(&mut e);
+    assert_eq!(result(&mut e)["attached"], attached);
+    // A later row without it does not take the name away.
+    message(&mut e, socket, 4200., &update(row("")));
+    lookup(&mut e);
+    assert_eq!(result(&mut e)["attached"], attached);
 }

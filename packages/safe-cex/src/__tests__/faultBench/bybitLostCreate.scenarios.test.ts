@@ -2,9 +2,10 @@ import type { Market } from '../../types';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { BybitExchange } from '../reference/bybit/bybit.exchange';
-import { DefaultStore } from '../../store/store.base';
+import { FrameStore } from '../../store/frameStore';
 import { OrderSide, OrderType } from '../../types';
+import { nativeFixture } from '../cutover/nativeFixture';
+import { BybitExchange } from '../reference/bybit/bybit.exchange';
 import { createFakeVenue } from './fakeVenue';
 import { createFaultAdapter } from './faultAdapter';
 
@@ -12,6 +13,7 @@ import { createFaultAdapter } from './faultAdapter';
 // chase read as "not placed" and placed again on top of the live order.
 
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',
@@ -31,8 +33,13 @@ afterEach(() => {
 });
 
 const setup = () => {
-  const store = new DefaultStore();
-  store.update({ markets: [MARKET] });
+  const store = new FrameStore();
+  store.apply(
+    nativeFixture(
+      { markets: [MARKET] },
+      store.markets.map((row) => row.symbol),
+    ),
+  );
   const exchange = new BybitExchange('bybit' as any, { key: 'k', secret: 's' } as any, store);
   exchanges.push(exchange);
   vi.spyOn(exchange, 'emitAndLogError').mockImplementation(() => undefined);

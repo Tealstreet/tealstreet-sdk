@@ -1,15 +1,25 @@
 import type { Axios } from 'axios';
 import type { ManipulateType } from 'dayjs';
-import type { Store } from '../../../store/store.interface';
+import type { StoreData } from '../../../generated/StoreData';
 
 import rateLimit from 'axios-rate-limit';
 import dayjs from 'dayjs';
 import chunk from 'lodash/chunk';
 import groupBy from 'lodash/groupBy';
 import omit from 'lodash/omit';
-import times from 'lodash/times';
 import { forEachSeries } from 'p-iteration';
 
+import { BaseExchange } from '../../../exchanges/base';
+import {
+  ENDPOINTS,
+  GRAFANA_ENDPOINTS_EVERY,
+  GRAFANA_ENDPOINTS_PERIODIC,
+  ORDER_SIDE,
+  ORDER_TYPE_SPOT,
+  TIME_IN_FORCE,
+} from '../../../exchanges/binance/binancespot.types';
+import { patternClientOrderIdRule } from '../../../exchanges/clientOrderId';
+import { FrameStore } from '../../../store/frameStore';
 import {
   Candle,
   ExchangeName,
@@ -33,17 +43,16 @@ import { omitUndefined } from '../../../utils/omitUndefined';
 import { adjust, subtract } from '../../../utils/safe-math';
 import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
-import { BaseExchange } from '../../../exchanges/base';
-import { patternClientOrderIdRule } from '../../../exchanges/clientOrderId';
-import { createAPI } from './binancespot.api';
+import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize, splitLots } from '../orderSizes';
 import {
-  ENDPOINTS,
-  GRAFANA_ENDPOINTS_EVERY,
-  GRAFANA_ENDPOINTS_PERIODIC,
-  ORDER_SIDE,
-  ORDER_TYPE_SPOT,
-  TIME_IN_FORCE,
-} from '../../../exchanges/binance/binancespot.types';
+  REDUCE_ONLY_LEGS_REFUSAL,
+  refusesReduceOnlyLegs,
+  replacing,
+  spotLimitLegsRefusal,
+  spotLimitWithAttachedLegs,
+} from '../stopEntryLegs';
+import { createAPI } from './binancespot.api';
 import { BinancePrivateWebsocket } from './binancespot.ws-private';
 import { BinancePublicWebsocket } from './binancespot.ws-public';
 
@@ -63,7 +72,7 @@ export class BinanceSpotExchange extends BaseExchange {
   grafanaEndpointsEvery = GRAFANA_ENDPOINTS_EVERY;
   grafanaEndpointsPeriodic = GRAFANA_ENDPOINTS_PERIODIC;
 
-  constructor(exchangeName: ExchangeName, opts: ExchangeOptions, store: Store) {
+  constructor(exchangeName: ExchangeName, opts: ExchangeOptions, store: FrameStore) {
     super(exchangeName, opts, store);
 
     this.xhr = this.createXhrWithSecondaryKey(opts, createAPI, { rateLimit: (xhr) => rateLimit(xhr, { maxRPS: 3 }) });
@@ -103,10 +112,14 @@ export class BinanceSpotExchange extends BaseExchange {
       const markets = await this.fetchMarkets();
       if (this.isDisposed) return;
 
-      this.store.update({
-        markets,
-        loaded: { ...this.store.loaded, markets: true },
-      });
+      applyReferenceFixture(
+        this.store,
+        {
+          markets,
+          loaded: { markets: true },
+        },
+        this.store.markets.map((row) => row.symbol),
+      );
 
       // load initial tickers data
       // then we use websocket for live data
@@ -115,10 +128,14 @@ export class BinanceSpotExchange extends BaseExchange {
 
       this.log(`Loaded ${Math.min(tickers.length, markets.length)} Binance markets`);
 
-      this.store.update({
-        tickers,
-        loaded: { ...this.store.loaded, tickers: true },
-      });
+      applyReferenceFixture(
+        this.store,
+        {
+          tickers,
+          loaded: { tickers: true },
+        },
+        this.store.markets.map((row) => row.symbol),
+      );
 
       // start websocket streams
       this.publicWebsocket.connectAndSubscribe();
@@ -147,10 +164,14 @@ export class BinanceSpotExchange extends BaseExchange {
 
     this.log(`Loaded Binance orders`);
 
-    this.store.update({
-      orders,
-      loaded: { ...this.store.loaded, orders: true },
-    });
+    applyReferenceFixture(
+      this.store,
+      {
+        orders,
+        loaded: { orders: true },
+      },
+      this.store.markets.map((row) => row.symbol),
+    );
   };
 
   _startPublicDataOnly = async () => {
@@ -159,17 +180,21 @@ export class BinanceSpotExchange extends BaseExchange {
     if (this.isDisposed) return;
 
     this.log(`Ready to watch public data on Binance`);
-    this.store.update({
-      orders: [],
-      balance: {
-        used: 0,
-        free: 0,
-        total: 0,
-        upnl: 0,
+    applyReferenceFixture(
+      this.store,
+      {
+        orders: [],
+        balance: {
+          used: 0,
+          free: 0,
+          total: 0,
+          upnl: 0,
+        },
+        positions: [],
+        loaded: { orders: true, balance: true, positions: true },
       },
-      positions: [],
-      loaded: { ...this.store.loaded, orders: true, balance: true, positions: true },
-    });
+      this.store.markets.map((row) => row.symbol),
+    );
   };
 
   tick = async () => {
@@ -178,15 +203,15 @@ export class BinanceSpotExchange extends BaseExchange {
         const { balance, positions } = await this.fetchPositionsAndBalance();
         if (this.isDisposed) return;
 
-        this.store.update({
-          balance,
-          positions,
-          loaded: {
-            ...this.store.loaded,
-            balance: true,
-            positions: true,
+        applyReferenceFixture(
+          this.store,
+          {
+            balance,
+            positions,
+            loaded: { balance: true, positions: true },
           },
-        });
+          this.store.markets.map((row) => row.symbol),
+        );
       } catch (err: any) {
         this.emitAndLogError(err?.message);
       }
@@ -212,6 +237,7 @@ export class BinanceSpotExchange extends BaseExchange {
         const priceStep = parseFloat(priceFilter?.tickSize);
 
         return {
+          reduceOnlyMarket: false,
           id: `${baseAsset}/${quoteAsset}`,
           symbol: m.symbol,
           base: baseAsset,
@@ -415,10 +441,21 @@ export class BinanceSpotExchange extends BaseExchange {
             },
           });
         }
-        this.store.updateOrdersStatus(
-          request.origClientOrderIdList.map((id) => ({ id })),
-          OrderStatus.Canceled,
-        );
+        (() => {
+          const targets: Array<Pick<StoreData['orders'][number], 'id'>> = request.origClientOrderIdList.map((id) => ({
+            id,
+          }));
+          const status: StoreData['orders'][number]['status'] = OrderStatus.Canceled;
+          return applyReferenceFixture(
+            this.store,
+            {
+              orders: this.store.orders.map((row) =>
+                targets.some((target) => target.id === row.id) ? { ...row, status } : row,
+              ),
+            },
+            this.store.markets.map((row) => row.symbol),
+          );
+        })();
       });
     } catch (err: any) {
       this.emitAndLogError(err?.response?.data?.msg || err?.message);
@@ -432,10 +469,21 @@ export class BinanceSpotExchange extends BaseExchange {
         params: { symbol },
       });
 
-      this.store.updateOrdersStatus(
-        this.store.orders.filter((o) => o.symbol === symbol),
-        OrderStatus.Canceled,
-      );
+      (() => {
+        const targets: Array<Pick<StoreData['orders'][number], 'id'>> = this.store.orders.filter(
+          (o) => o.symbol === symbol,
+        );
+        const status: StoreData['orders'][number]['status'] = OrderStatus.Canceled;
+        return applyReferenceFixture(
+          this.store,
+          {
+            orders: this.store.orders.map((row) =>
+              targets.some((target) => target.id === row.id) ? { ...row, status } : row,
+            ),
+          },
+          this.store.markets.map((row) => row.symbol),
+        );
+      })();
     } catch (err: any) {
       this.emitAndLogError(err?.response?.data?.msg || err?.message);
       throw err;
@@ -456,15 +504,21 @@ export class BinanceSpotExchange extends BaseExchange {
     if ('amount' in update) newOrder.amount = update.amount;
 
     await this.cancelOrders([order]);
-    return await this.placeOrder(newOrder);
+    return await replacing(this, () => this.placeOrder(newOrder));
   };
 
   placeOrder = async (opts: PlaceOrderOpts) => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
+    if (spotLimitWithAttachedLegs(opts)) this.rejectPreflight(spotLimitLegsRefusal('Binance'));
     const payloads = this.formatCreateOrder(opts);
     return await this.placeOrderBatch(payloads);
   };
 
   placeOrders = async (orders: PlaceOrderOpts[]) => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
+    if (orders.some(spotLimitWithAttachedLegs)) this.rejectPreflight(spotLimitLegsRefusal('Binance'));
     this.assertCallerClientOrderIds(orders);
     const requests = orders.flatMap((o) => this.formatCreateOrder(o));
     return await this.placeOrderBatch(requests);
@@ -488,7 +542,7 @@ export class BinanceSpotExchange extends BaseExchange {
     const pPrice = market.precision.price;
 
     const pAmount = market.precision.amount;
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount, market.isSpot);
 
     if (!Number.isFinite(amount) || amount <= 0) {
       const message = `Binance Spot orders require an explicit quantity greater than zero for ${opts.symbol}`;
@@ -531,13 +585,9 @@ export class BinanceSpotExchange extends BaseExchange {
         opts.type === OrderType.Limit && opts.timeInForce !== OrderTimeInForce.PostOnly ? timeInForce : undefined,
     });
 
-    const shouldSplitLots = maxSize > 0 && amount > maxSize;
-    const lots = shouldSplitLots ? Math.ceil(amount / maxSize) : 1;
-    const rest = shouldSplitLots ? adjust(amount % maxSize, pAmount) : 0;
+    const { lots, rest } = splitLots(amount, maxSize > 0 ? maxSize : amount, 0, pAmount);
 
-    const lotSize = adjust((amount - rest) / lots, pAmount);
-
-    const payloads: Array<Record<string, any>> = times(lots, () => ({
+    const payloads: Array<Record<string, any>> = lots.map((lotSize) => ({
       ...req,
       quantity: `${lotSize}`,
     }));

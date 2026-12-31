@@ -70,7 +70,7 @@ describe('hyperliquid.order-inference', () => {
   it('parses Hyperliquid tif codes', () => {
     expect(parseHyperliquidOrderTimeInForce('Alo')).toBe(OrderTimeInForce.PostOnly);
     expect(parseHyperliquidOrderTimeInForce('Gtc')).toBe(OrderTimeInForce.GoodTillCancel);
-    expect(parseHyperliquidOrderTimeInForce('Ioc')).toBeUndefined();
+    expect(parseHyperliquidOrderTimeInForce('Ioc')).toBe(OrderTimeInForce.ImmediateOrCancel);
     expect(parseHyperliquidOrderTimeInForce(undefined)).toBeUndefined();
   });
 });

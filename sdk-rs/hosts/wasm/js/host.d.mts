@@ -1,18 +1,101 @@
-/** Runs a WasmEngine against a transport. See host.mjs. */
-import type { EngineCapabilities } from './wire.mjs';
+/**
+ * Which coins have an order the exchange has not confirmed: placed or edited and still without an answer, or
+ * whose answer was lost and no fresh order read has settled it. `account`: there is one, on a coin nobody
+ * knows. `side` only where every such order on the coin is known to have it. `cannotTell` proves nothing.
+ */
+export type UnconfirmedOrders =
+  | { readonly kind: 'cannotTell' }
+  | { readonly kind: 'account' }
+  | { readonly kind: 'coins'; readonly coins: readonly { readonly symbol: string; readonly side?: 'buy' | 'sell' }[] };
 
-export type { EngineCapabilities };
+export type HistoryFailureDetail = {
+  readonly operation: 'bybitClosedPnl' | 'bybitOrders' | 'bybitFills' | 'bybitIncome' | 'bybitTrades' | 'requestBudget';
+  readonly kind: 'rejected' | 'invalidInput' | 'insufficientBalance' | 'authInvalid' | 'authExpired' |
+    'authPermission' | 'rateLimited' | 'network' | 'timeout' | 'venueUnavailable' | 'unsupported' | 'internal';
+  readonly outcome?: 'notSent';
+  readonly venueCode?: '10000' | '10001' | '10002' | '10003' | '10004' | '10005' | '10006' | '10010' |
+    '10016' | '10018' | '10024' | '10027' | '10028' | '10029' | '100028' | '33004' | '429' | 'other';
+};
+export function historyFailureOf(value: unknown): HistoryFailureDetail | undefined;
+
+/** Runs a WasmEngine against a transport. See host.mjs. */
+import type { EngineCapabilities, OptionCapabilities } from './capabilities.mjs';
+
+export type { EngineCapabilities, OptionCapabilities };
 export type HistoryDecodeDetail = {
   schema: 'bitgetClassicFills' | 'bitgetUtaFills' | 'bitgetClassicOrders' | 'bitgetUtaOrders'
-    | 'bitgetClassicIncome' | 'bitgetUtaIncome' | 'bitgetPublicTrades' | 'krakenFills' | 'krakenOrders' | 'krakenIncome';
+    | 'bitgetClassicIncome' | 'bitgetUtaIncome' | 'bitgetPublicTrades' | 'krakenFills' | 'krakenOrders' | 'krakenIncome'
+    | 'bingxIncome' | 'bingxOrders';
   reason: 'rowShape' | 'identity' | 'symbol' | 'quantity' | 'filledQuantity' | 'timestamp'
     | 'timestampOrder' | 'side' | 'orderStatus' | 'orderType' | 'fee' | 'market' | 'economics'
     | 'quantityNegative' | 'quantityZero' | 'filledQuantityNegative' | 'filledQuantityExceedsQuantity'
-    | 'quantityDecimal' | 'filledQuantityDecimal' | 'timestampDecimal' | 'lastUpdateTimestampDecimal' | 'limitPriceDecimal';
+    | 'quantityDecimal' | 'filledQuantityDecimal' | 'timestampDecimal' | 'lastUpdateTimestampDecimal' | 'limitPriceDecimal'
+    | 'fieldType' | 'fieldValue' | 'envelopeShape' | 'envelopeCode' | 'dataShape';
+  shape?: {
+    field: 'root' | 'code' | 'msg' | 'data' | 'data.orders' | 'row' | 'row.symbol' | 'row.incomeType'
+      | 'row.income' | 'row.asset' | 'row.time' | 'row.tranId' | 'row.tradeId' | 'row.orderId'
+      | 'row.side' | 'row.type' | 'row.status' | 'row.price' | 'row.avgPrice' | 'row.origQty'
+      | 'row.executedQty' | 'row.reduceOnly' | 'row.positionSide' | 'row.updateTime';
+    expected: 'object' | 'array' | 'integer' | 'string' | 'numberOrNumericString' | 'stringOrInteger'
+      | 'booleanOrStringOrNull' | 'stringOrNull' | 'stringOrIntegerOrNull' | 'arrayOrObject';
+    actual: 'missing' | 'invalidJson' | 'null' | 'boolean' | 'number' | 'string' | 'array' | 'object';
+    envelopeCode: 'present' | 'absent' | 'unavailable';
+  };
 };
 export function historyDecodeOf(value: unknown): HistoryDecodeDetail | undefined;
+/** Closed facts of the order a failed amend targeted (`engine/src/error.rs` `AmendTarget`). */
+export interface AmendTargetDetail {
+  orderType: 'market' | 'limit' | 'conditional' | 'stop_market' | 'take_profit_market' | 'trailing_stop_market';
+  reduceOnly: boolean;
+  market: 'perp' | 'builderPerp' | 'spot';
+}
+export function amendTargetOf(value: unknown): AmendTargetDetail | undefined;
+
+export interface BingxWriteShapeDetail {
+  endpointFamily: 'order' | 'amend' | 'cancelReplace' | 'cancelAll';
+  method: 'DELETE' | 'POST';
+  parameterNames: Array<'cancelClientOrderId' | 'cancelOrderId' | 'cancelReplaceMode' | 'cancelRestrictions'
+    | 'clientOrderId' | 'closePosition' | 'orderId' | 'positionId' | 'positionSide' | 'price'
+    | 'priceProtect' | 'quantity' | 'reduceOnly' | 'side' | 'signature' | 'stopGuaranteed'
+    | 'stopPrice' | 'symbol' | 'timeInForce' | 'timestamp' | 'type' | 'workingType'>;
+  hasOtherParameters: boolean;
+  /** `numericOverInt64`: all digits but above BingX's signed int64 `orderId`. */
+  idClass: 'numeric' | 'other' | 'missing' | 'numericOverInt64';
+  /** 64 means 64 or more digits; other/missing identities use zero. */
+  idDigits: number;
+  targetKind: 'limit' | 'takeProfit' | 'stopLoss' | 'trigger' | 'attached' | 'trailing' | 'other' | 'unavailable' | 'multiple';
+  symbolFormat: 'hyphenated' | 'compact' | 'other' | 'missing';
+  replacement: 'observed' | 'unobserved' | 'notApplicable';
+  /** Why a code-0 reply did not prove the change (venue code 0, outcome unknown). */
+  unconfirmed: 'notApplicable' | 'cancelUnproven' | 'cancelAck' | 'amendAck' | 'replaceAck' | 'placeAck' | 'placementUnproven';
+}
+export function bingxWriteShapeOf(value: unknown): BingxWriteShapeDetail | undefined;
+export function bingxWriteShapeFromError(value: unknown): BingxWriteShapeDetail | undefined;
+
+/**
+ * What a timed command had reached when the host's caller deadline fired. Closed
+ * fields only; diagnostic evidence that never changes the outcome. A managed request's
+ * owner is the command the engine names (`httpCommandOwner`). `ownedSent: false` is not
+ * proof that nothing was sent: socket, legacy and ownerless sends carry no owner.
+ */
+export interface CommandTimeoutEvidence {
+  /** The furthest stage the command's own managed requests reached; `response` once an answer reached the engine. */
+  stage: 'accepted' | 'sent' | 'response';
+  /** A managed request the command owns was handed to the transport, even one whose dispatch threw. */
+  ownedSent: boolean;
+  /** A legacy or ownerless HTTP request was handed to the transport while it was pending. */
+  unattributedSend: boolean;
+  /** Any socket frame was handed to a socket while it was pending, even one whose send threw. */
+  socketSend: boolean;
+}
+export function commandTimeoutEvidenceOf(value: unknown): CommandTimeoutEvidence | undefined;
+export function commandTimeoutEvidenceFromError(value: unknown): CommandTimeoutEvidence | undefined;
 
 export const DEFAULT_COMMAND_TIMEOUT_MS: 120000;
+/** The wait for a command placing `orders` orders: `baseMs`, plus 2 s for each order past 32. */
+export function commandWaitMs(baseMs: number, orders?: number): number;
+/** Closed caller write names only; never a payload, URL or native endpoint inference. */
+export function writeCommandOf(value: unknown): string | undefined;
 
 export interface Socket {
   send(text: string): void;
@@ -25,6 +108,9 @@ export interface HttpResponse {
   headers?: string;
   body: Uint8Array | AsyncIterable<Uint8Array>;
 }
+
+/** Why the engine called a request off; hosts filter reporting on its exact message. */
+export const ENGINE_CANCEL_REASON: () => DOMException;
 
 export class HttpPreparationError extends Error {
   readonly code: string;
@@ -46,7 +132,15 @@ export interface HttpPacket {
   /** Native admission hint; never sent as an HTTP header or payload field. */
   readClass?: 'normal' | 'critical' | 'reconciliation' | 'bulk';
   signal?: AbortSignal;
+  /** Once sent, only `signal` ends the request: its owner keeps the time limit. */
+  endsBySignal?: boolean;
+  /** Host-only observation; never serialized or used for admission authority. */
+  onPreparationStage?(stage: HttpPreparationStage, route?: 'direct' | 'proxy' | 'tunnel'): void;
+  /** Diagnostic-only observation after invoking fetch; never grants admission. */
+  onHttpHandoff?(): void;
 }
+export type HttpPreparationStage = 'route_resolve' | 'proxy_token' | 'tunnel' | 'transport_prepare' | 'catalogue_wait' | 'budget_wait';
+
 export interface PreparedHttp {
   /** Optional absolute engine raw time. */
   expiresAt?: number;
@@ -64,7 +158,11 @@ export interface BoundHttp {
   cancel?(): void;
 }
 
+/** Remaining lease lifetime on its monotonic clock, sampled immediately before native issuance. */
+export interface BackgroundReadSlot { remainingMs(): number; release(): Promise<void>; }
 export interface Transport {
+  /** Queue an unissued venue read; this grants no HTTP or mutation authority. */
+  backgroundReadAdmission?(url: string, weight: number, core: boolean, signal: AbortSignal): Promise<BackgroundReadSlot>;
   /** Default account HTTP adapter, resolved by the routing host. */
   httpMode?: 'direct' | 'how';
   /** Host-derived protocol options; apply after caller options when constructing the engine. */
@@ -77,12 +175,14 @@ export interface Transport {
   /** Upgrade headers must be supported without dropping authentication. */
   webSocketHeaders?: boolean;
   now(): number;
+  /** A write is going out: until the returned call, `now` leaves out any time the page does not run. */
+  awaitAnswer?(): () => void;
   connect(
     url: string,
     handlers: { binary?: boolean; onBinary?(data: Uint8Array): void; context?: { feed: string; recover: boolean; rejectRoute?: boolean }; channel?: 'public' | 'private' | 'business'; publicTopics?: boolean; headers?: Record<string, string>; onOpen(): void; onMessage(text: string): void; onClose(code?: number): void; onRouteExhausted?(): void },
   ): Socket;
-  /** Explicit prepare/bind/claim support is mandatory for managed HTTP. */
-  prepareHttp?(request: HttpPacket & { intent: 'public' | 'primary' | 'secondary' }): PreparedHttp | Promise<PreparedHttp>;
+  /** Explicit prepare/bind/claim support is mandatory for managed and bounded native HTTP. */
+  prepareHttp?(request: HttpPacket & { intent?: 'public' | 'primary' | 'secondary' }): PreparedHttp | Promise<PreparedHttp>;
   request(request: HttpPacket): Promise<HttpResponse>;
   setTimeout(fn: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
@@ -97,22 +197,28 @@ export interface BuilderAuthorizationDetail {
 }
 export function builderAuthorizationOf(value: unknown): BuilderAuthorizationDetail | undefined;
 
+/** Closed warning causes emitted only from native refusal evidence. */
+export type OrderRefusalCause = 'REDUCE_ONLY_NO_POSITION' | 'POST_ONLY_WOULD_TAKE';
+
 /** Structured engine failure (`engine/src/error.rs`); `message` is the user-facing text. */
 export interface VenueErrorDetail {
   message: string;
   kind?: 'rejected' | 'invalidInput' | 'insufficientBalance' | 'authInvalid' | 'authExpired' | 'authPermission'
     | 'rateLimited' | 'network' | 'timeout' | 'venueUnavailable' | 'unsupported' | 'internal';
   outcome?: 'notSent' | 'rejected' | 'unknown';
+  /** Expected refusals: REDUCE_ONLY_NO_POSITION or POST_ONLY_WOULD_TAKE; absent without native proof. */
   causeCode?: string;
   historyDecode?: HistoryDecodeDetail;
+  bingxWriteShape?: BingxWriteShapeDetail;
+  amendTarget?: AmendTargetDetail;
   venueCode?: string;
   venueMessage?: string;
   retryAfterMs?: number;
   /** A stop or take-profit edit refused after its cancel: the old order was put back, or nothing protects the position. */
   protection?: 'restored' | 'unprotected';
   partial?: { orderIds: string[]; total?: number; failedIndex?: number };
-  /** Complete logical outcomes of a validated multi-write plan, in dispatch order. */
-  elements?: ({ index: number; clientOrderId?: string } & (
+  /** Complete logical outcomes of a validated multi-write plan, in dispatch order; `role` names a split placement's leg when the venue knows it. */
+  elements?: ({ index: number; clientOrderId?: string; role?: 'entry' | 'takeProfit' | 'stopLoss' | 'other' } & (
     | { status: 'placed'; orderIds: string[] }
     | { status: 'applied'; effect: 'cancel' | 'amend' | 'tradingStop' | 'settings' | 'deferredChild' | 'positionTrigger'; targetOrderId?: string; positionKey?: string }
     | { status: 'notSent'; error?: VenueErrorDetail }
@@ -123,6 +229,20 @@ export interface VenueErrorDetail {
 
 /** Validate and clone indexed write outcomes; malformed arrays return undefined. */
 export function writePlanElementsOf(value: unknown): VenueErrorDetail['elements'];
+
+/**
+ * A host-wide observer (`onEvent`, the `onLog` fallback or a socket-failure log,
+ * `onDeactivate`, `onStartupFailed`) threw. The batch still completed. Closed parts only:
+ * never the error's message or a payload. `frame` is its first real stack frame reduced
+ * to the function name and the location's origin and path, or `no frame`.
+ */
+export interface HostObserverDiagnostic {
+  readonly code: 'host.observer_failed';
+  readonly handler: 'onEvent' | 'onLog' | 'onDeactivate' | 'onStartupFailed';
+  readonly eventCode: string | null;
+  readonly errorName: string;
+  readonly frame: string;
+}
 
 export interface EngineHandlers {
   /** Called once after a WASM trap makes this host terminal and releases its I/O. */
@@ -145,11 +265,16 @@ export interface EngineHandlers {
    * Complete events are idempotent and may repeat for duplicate native done. */
   onCommandProgress?(event: CommandProgress): void;
   /** Structured events at or above the engine's `logLevel` option, plus semantic
-   * history.incomplete markers regardless of level; Info+ also reach `onLog`
-   * when this is absent. */
+   * history.incomplete markers and the ws.public_unavailable / ws.public_recovered
+   * pair regardless of level; Info+ also reach `onLog` when this is absent. `order.size_rounded`
+   * and `order.size_sent` only ever reach `onLog`: the answer carries their sizes. */
   onEvent?(event: EngineEvent): void;
   /** A socket opened, received its first frame, or closed; never per frame. */
   onSocketChange?(): void;
+  /** The first host-wide observer failure, once per host. It is kept apart from the
+   * observers that may be broken: report it without them, and never as a user-facing
+   * error. Absent or throwing, it is an `onLog` warning; repeats reach only the console. */
+  onHostDiagnostic?(diagnostic: HostObserverDiagnostic): void;
   /** One Rust algo reply, as the worker posts it: `error`, `warning`, `log`,
    * `chaser:complete`, `twap:stateUpdate`, `exec-log`, `exec-result`, or `store`
    * (`{ activeChasers, activeTWAPs }` rows). */
@@ -213,6 +338,7 @@ export interface CommandIdentity {
 
 /** A classified venue failure built from the engine's `detail`; `message` is unchanged venue text. */
 export class ExchangeError extends Error {
+  readonly command?: string;
   readonly code?: 'GRVT_BUILDER_UNAUTHORIZED';
   readonly reason?: BuilderAuthorizationDetail['reason'];
   readonly requiredRaw?: number;
@@ -223,6 +349,8 @@ export class ExchangeError extends Error {
   readonly outcome?: NonNullable<VenueErrorDetail['outcome']>;
   readonly causeCode?: string;
   readonly historyDecode?: HistoryDecodeDetail;
+  readonly bingxWriteShape?: BingxWriteShapeDetail;
+  readonly amendTarget?: AmendTargetDetail;
   readonly venueCode?: string;
   readonly venueMessage?: string;
   readonly retryAfterMs?: number;
@@ -239,9 +367,11 @@ export class ExchangeError extends Error {
 }
 
 export class CommandTimeoutError extends Error {
-  constructor(timeoutMs: number, command?: CommandIdentity);
+  constructor(timeoutMs: number, command?: CommandIdentity, evidence?: CommandTimeoutEvidence);
   readonly code: 'COMMAND_TIMEOUT';
   readonly timeoutMs: number;
+  /** Present for timed commands (those with an `onStage` observer). */
+  readonly timeoutEvidence?: CommandTimeoutEvidence;
   readonly command?: string;
   /** The write can still complete at the venue. Reconcile before retrying. */
   readonly outcome?: 'unknown';
@@ -375,6 +505,7 @@ export interface EngineHostOptions {
    * Deterministic signing requires this explicit override, intended for fixtures. */
   signingEntropy?: EntropyProvider;
   /** Whole-command waiting deadline, including pagination; default 120000 ms.
+   * A placement of more than 32 orders waits longer (`commandWaitMs`).
    * Positive safe integer <= 2147483647. Long history queries may need a larger value.
    * Expiry does not cancel venue work or retry it. */
   commandTimeoutMs?: number;
@@ -389,6 +520,11 @@ export interface CommandOptions {
    * Checked at command-owned managed HTTP continuations/handoffs until native terminal, even after caller timeout.
    * Requires native httpCommandOwner metadata. */
   assertCurrent?(): void;
+  /** Synchronously return undefined, or throw to keep a request of this command from being sent; the
+   * command then fails NotSent with that error's message and kind. Asked before each request until the
+   * command's first write has gone out, and never of an answer: a command that has begun must finish.
+   * Requires native httpCommandOwner metadata. */
+  beforeSend?(): void;
   /** Override the host deadline for this call only; same bounds as commandTimeoutMs.
    * The effective wait also enters the engine as receipt metadata; never the venue. */
   timeoutMs?: number;
@@ -442,12 +578,15 @@ export interface EngineHealth {
   rowsSkipped: number;
   /** Engine clock of the newest private-socket frame; null before the first. */
   lastPrivateMessage: number | null;
+  /** Engine clock when the last read that proved the positions was asked for; null while none has. */
+  positionsRequestedAt?: number | null;
 }
 
 /** Optional SDK helpers declared by the venue before asynchronous engine startup. */
 export interface EngineHelperCapabilities {
   resolveLeverageContext?: boolean;
   fetchAlgoOrders?: boolean;
+  tickerInterest?: boolean;
 }
 
 /** The subset of the wasm-bindgen engine the host drives. */
@@ -459,6 +598,8 @@ export interface EngineBridgeConstruction {
   apiKeyIndexRequired: boolean;
   isolatedBookSubscriptions: boolean;
   dispatchSigning:boolean;
+  /** `key` is a public address the engine reads, kept under dispatch signing; absent is false. */
+  publicKey?: boolean;
   /** Declared read-key policy; absent installs the read key as before. */
   readCredentials?: 'validateOnly' | 'publicRead';
   helpers?: EngineHelperCapabilities;
@@ -487,6 +628,7 @@ export interface WasmEngineLike {
   /** JSON of the venue's capability record. */
   capabilities(): string;
   syncHostTime?(now: number, utc: number): boolean;
+  backgroundReadAdmission?(token: number, expiresAt: number, now: number): string;
   start(now: number): string;
   command(json: string, now: number): string;
   /** `algos` builds: `now` is the engine clock, `wall` epoch ms. */
@@ -504,6 +646,26 @@ export interface WasmEngineLike {
   applyFrame?(frame: Uint8Array, snapshot: boolean, now: number): string;
   /** A `frameFed` engine's data-source clock minus the host's, in ms. */
   setSourceClockOffset?(offsetMs: number | undefined): void;
+  /** Symbols a `frameFed` engine still holds for an uncertain write, comma-joined; absent on older builds. */
+  heldOrders?(): string | undefined;
+  /** Symbols the engine replacing this one must hold, comma-joined; absent on older builds. */
+  unansweredOrders?(): string | undefined;
+  /** Symbols with an unconfirmed order, each after its side mark; absent on older builds. */
+  unconfirmedOrders?(): string | undefined;
+  /** Stops on one of those symbols that are none of its unanswered orders, comma-joined; absent on older builds. */
+  stopsApart?(symbol: string): string;
+  /** Hold one symbol; the times are on the host clock. An older build ignores `apart`. */
+  holdOrders?(symbol: string, landsBy: number, endsAt: number, now: number, apart?: string): string;
+  /** Venue state kept across an engine restart for one account scope. */
+  exportRestartState?(scope: string): Uint8Array | undefined;
+  /** Restore an earlier engine's export for the same scope: 0 applied, a negated refusal applies nothing. */
+  restoreRestartState?(scope: string, record: Uint8Array): number;
+  /** How many restart links the engine holds now. */
+  restartLinkCount?(): number | undefined;
+  /** Brackets dropped for room without being known closed; absent on a build that cannot share its record. */
+  restartLinksDropped?(): number | undefined;
+  /** `[step, minimum, contracts]` for each slice now, in order units; absent on older builds. */
+  sliceMinimum?(symbol: string, marketOrder: boolean, reduceOnly: boolean, slices: number): Float64Array | undefined;
   takeFrame(now: number, marketOnly: boolean): Uint8Array | undefined;
   snapshotFrame(now: number): Uint8Array;
   /** Full private sections and unflushed catalog; absence is unsupported. */
@@ -521,6 +683,10 @@ export interface WasmEngineLike {
   httpChunk(request: number, data: Uint8Array, now: number): string;
   httpEnd(request: number, now: number): string;
   httpFailed(request: number, error: string, now: number): string;
+  /** Our proxy refused the login before forwarding; older engines settle it as `httpFailed`. */
+  httpProxyRefused?(request: number, error: string, now: number): string;
+  /** Explicit read-route retry; older engines have no terminal route holds. */
+  reconnectRoutes?(now: number): string;
   signingPending?(attempt: number): boolean;
   /** Trusted pre-start negotiation; absent on builds without address-nonce. */
   setAddressSetupSupport?(protocol: 'publicAddressOwned'): void;
@@ -534,7 +700,7 @@ export interface WasmEngineLike {
   httpCommandOwner?(request: number): number | undefined;
   httpPreparationPending?(preparation: string): boolean;
   httpPrepared?(preparation: string, resource: string, expiresAt: number | undefined, now: number): string;
-  httpPreparationFailed?(preparation: string, code: 'unsupported' | 'timedOut' | 'infoAdmissionTimedOut' | 'stale' | 'invalid' | 'network', now: number): string;
+  httpPreparationFailed?(preparation: string, code: 'unsupported' | 'timedOut' | 'infoAdmissionTimedOut' | 'stale' | 'invalid' | 'network', now: number, detail?: string): string;
   /** Scalar status only: never drain work before the synchronous handoff. */
   httpClaim?(permit: string, now: number): string;
   httpGroupPending?(permit: string): boolean;
@@ -555,6 +721,9 @@ export interface WasmEngineLike {
   timer(timer: number, now: number): string;
 }
 
+/** Why an engine refused a restart record. */
+export type RestartRefusal = 'account' | 'version' | 'malformed' | 'tooLarge' | 'lostEvidence';
+
 export class EngineHost {
   readonly dead: boolean;
   readonly deadError?: EngineDeadError;
@@ -572,7 +741,7 @@ export class EngineHost {
   hostedSigning(input: HostedSigningInput): Promise<HostedSigningOutput>;
   /** Device answer for a keyless server's wallet ws-auth request, signed by the
    * local provider; refuses an injected signer. Returns the venue's encoded result. */
-  hostedWalletSigning(input: { toSign: string; outputFormat: 'txflow-agent' | 'txflow-address' | 'asterdex-address' | 'asterdex-hmac' | 'asterdex-wallet' | 'grvt-order' | 'grvt-address' | 'hyperliquid-l1' | 'hyperliquid-address' | 'lighter-tx' | 'paradex-stark' | 'paradex-public' }): string;
+  hostedWalletSigning(input: { toSign: string; outputFormat: 'txflow-agent' | 'txflow-address' | 'asterdex-address' | 'asterdex-hmac' | 'asterdex-wallet' | 'grvt-order' | 'grvt-address' | 'derive-address' | 'derive-login' | 'derive-order' | 'hyperliquid-l1' | 'hyperliquid-address' | 'lighter-tx' | 'paradex-stark' | 'paradex-public' }): string;
   /** Resolves with the command's result for commands that report one. */
   command(command: { op: string; [field: string]: unknown }, options?: CommandOptions): Promise<unknown>;
   /** With `marketOnly`, only books, candles and fills. */
@@ -582,12 +751,39 @@ export class EngineHost {
   /** A `frameFed` engine's data-source clock minus this host's, in ms. */
   syncHostTime(utc: number, observedNow?: number): void;
   setSourceClockOffset(offsetMs: number | undefined): void;
+  /** Symbols a `frameFed` engine still holds for an uncertain write, comma-joined (`''`: the account); undefined when none. */
+  heldOrders(): string | undefined;
+  /** Symbols the engine replacing a `frameFed` one must hold: orders in flight or without an answer (`''`: the account). */
+  unansweredOrders(): string | undefined;
+  /** Which coins have an order that is not confirmed, in flight included, or that this engine cannot tell. */
+  unconfirmedOrders(): UnconfirmedOrders;
+  /** Whether a group of requests is being handed off: until that returns, most calls throw. */
+  readonly handingOffHttp: boolean;
+  /** Hold one of those symbols until the data source sends orders read after its order can no longer
+   * land (`landsInMs`), or until `endsInMs`; false on an older build. Only the stops in `apart` may
+   * move meanwhile. */
+  holdOrders(symbol: string, landsInMs: number, endsInMs: number, apart?: string[]): boolean;
+  /** The stops on one of those symbols that are none of its unanswered orders; empty when it cannot tell. */
+  stopsApart(symbol: string): string[];
+  /** Venue state to keep for `scope` (the account) across an engine restart. */
+  exportRestartState(scope: string): Uint8Array | undefined;
+  /** Restore an earlier engine's export for the same scope; false applies nothing. */
+  restoreRestartState(scope: string, record: ArrayBuffer | Uint8Array): boolean;
+  /** Diagnostics: links held now, open brackets dropped for room, and why the last record given was refused. */
+  restartLinks(): { held: number; droppedOpen?: number; refusal?: RestartRefusal } | undefined;
+  /** The step and smallest order the venue takes now, as a TWAP start is gated on them, and
+   * whether they count contracts (`Market.contractSize` coin each) rather than coin. */
+  sliceMinimum(
+    symbol: string,
+    order?: { market?: boolean; reduceOnly?: boolean; slices?: number },
+  ): { step: number; minimum: number; contracts: boolean } | undefined;
   snapshot(): ArrayBuffer;
   accountSnapshot(): ArrayBuffer;
   socketHealth(): Record<EngineSocketChannel, EngineSocketStats>;
   /** Abnormally close open sockets of `channel` (all when omitted). Recovery
    * bounds retain pre-pause physical receipts until stale, preserving
    * fresh/uninitialized siblings; returns how many sockets were closed. */
+  reconnectRouteReads(): void;
   reconnectSockets(channel?: EngineSocketChannel, recovery?: { staleBefore: number; suspendedBefore?: number }): number;
   /** Sockets waiting out plain backoff redial now; a venue-imposed floor still binds. */
   redialWaitingSockets(): void;

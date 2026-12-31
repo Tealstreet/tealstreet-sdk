@@ -1,6 +1,6 @@
 //! Validate the selected subaccount, but attribute identity to its authenticated main account.
 use crate::{Grvt, Job, Pending};
-use safe_cex_engine::{CommandId, Cx, Response};
+use safe_cex_engine::{CommandId, Cx, Response, VenueError};
 use serde::{Deserialize, Serialize};
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,13 +18,14 @@ struct Summary {
     #[serde(rename = "te", alias = "total_equity")]
     _equity: crate::wire::Number,
 }
-fn finish(cx: &mut Cx<'_, Pending>, command: CommandId, result: Result<Identity, String>) {
-    let result =
-        result.and_then(|identity| serde_json::to_string(&identity).map_err(|e| e.to_string()));
+fn finish(cx: &mut Cx<'_, Pending>, command: CommandId, result: Result<Identity, VenueError>) {
+    let result = result.and_then(|identity| {
+        serde_json::to_string(&identity).map_err(|e| VenueError::new(e.to_string()))
+    });
     match result {
         Ok(data) => cx.done(command, data),
         Err(error) => {
-            cx.command_error(command, &error);
+            cx.command_error(command, &error.message);
             cx.fail(command, error);
         }
     }
@@ -86,13 +87,13 @@ impl Grvt {
                     affiliate_id: None,
                 })
             });
-        finish(cx, command, result);
+        finish(cx, command, result.map_err(VenueError::from));
     }
     pub(crate) fn identity_failed(
         &self,
         cx: &mut Cx<'_, Pending>,
         command: CommandId,
-        error: &str,
+        error: impl Into<VenueError>,
     ) {
         finish(cx, command, Err(error.into()));
     }

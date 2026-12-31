@@ -1,6 +1,8 @@
 import { getStorageOwner, getStorageEpoch, assertStorageSession, onStorageOwnerChange } from './storage-context';
 import type { ExchangeLike, CLIPlatformAdapter, ExchangeAccountConfig } from '@tealstreet/cli-core';
 import { ExchangeHealthMonitor, type HealthState } from '../../../packages/safe-cex/src/health/ExchangeHealthMonitor';
+import { getAdapterContext, runOutsideAdapterContext } from './listener/adapter-context';
+import { claimVenueAccountInBackground } from './venue-claims';
 
 /**
  * Running exchange instance with metadata
@@ -18,10 +20,18 @@ export interface RunningExchange {
 export class ExchangeManager {
   private exchanges: Map<string, RunningExchange> = new Map();
   private healthMonitors: Map<string, ExchangeHealthMonitor> = new Map();
+  private readonly disabling = new Set<string>();
+  /** Connects still running, per account and login: a second request joins the first (one account, one connection). */
+  private readonly connecting = new Map<string, Promise<ExchangeLike>>();
+  /** Running connects a command on this terminal waits for, and the failures of those: the command tells them. */
+  private readonly awaited = new Set<string>();
+  private readonly toldByCommand = new WeakSet<object>();
   private adapter: Pick<CLIPlatformAdapter, 'createExchange' | 'startExchange' | 'stopExchange' | 'updateAccount'>;
 
   constructor(
     adapter: Pick<CLIPlatformAdapter, 'createExchange' | 'startExchange' | 'stopExchange' | 'updateAccount'>,
+    /** Runs once for every connection opened here, before anyone can trade on it: the REPL attaches its listeners. */
+    private readonly onConnected?: (exchange: ExchangeLike, accountName: string) => void,
   ) {
     this.adapter = adapter;
     onStorageOwnerChange(() => {
@@ -31,6 +41,12 @@ export class ExchangeManager {
 
   private key(name: string): string {
     return JSON.stringify([getStorageOwner(), name]);
+  }
+
+  assertCanConnect(accountName: string): void {
+    if (this.disabling.has(this.key(accountName))) {
+      throw new Error(`Account ${accountName} is still shutting down. Try again after cleanup finishes.`);
+    }
   }
 
   /**
@@ -109,20 +125,48 @@ export class ExchangeManager {
 
   /**
    * Enable an account - create exchange, start it, and track it
-   * Returns the exchange instance
+   * Returns the exchange instance, joining a connect that is already running for the account
    */
   async enable(account: ExchangeAccountConfig): Promise<ExchangeLike> {
+    this.assertCanConnect(account.name);
     // Check if already connected
     const epoch = getStorageEpoch();
     const existing = this.get(account.name);
     if (existing) return existing.exchange;
 
+    const key = `${epoch}|${this.key(account.name)}`;
+    const running = this.connecting.get(key);
+    if (running) {
+      // a web tab's command answers the tab, so this terminal still needs telling
+      if (!getAdapterContext()?.printSink) this.awaited.add(key);
+      return running;
+    }
+    const connect = runOutsideAdapterContext(() => this.connect(account, epoch))
+      .catch((error: unknown) => {
+        if (this.awaited.has(key) && error instanceof Error) this.toldByCommand.add(error);
+        throw error;
+      })
+      .finally(() => {
+        this.connecting.delete(key);
+        this.awaited.delete(key);
+      });
+    this.connecting.set(key, connect);
+    return connect;
+  }
+
+  /** Whether a command that joined this failed connect reports it, so the background connect need not. */
+  isToldByCommand(error: unknown): boolean {
+    return error instanceof Error && this.toldByCommand.has(error);
+  }
+
+  private async connect(account: ExchangeAccountConfig, epoch: number): Promise<ExchangeLike> {
     // Create and start the exchange
     const exchange = await this.adapter.createExchange(account);
     try {
       assertStorageSession(epoch);
       await this.adapter.startExchange(exchange);
       assertStorageSession(epoch);
+      this.assertCanConnect(account.name);
     } catch (error) {
       await this.adapter.stopExchange(exchange);
       throw error;
@@ -137,9 +181,11 @@ export class ExchangeManager {
 
     // Create health monitor for this exchange
     this.createHealthMonitor(account.name, account.exchange);
+    this.onConnected?.(exchange, account.name);
 
     // Update the active state in config
     this.adapter.updateAccount(account.name, { active: true });
+    this.claimVenueAccount(account.name, account.exchange, exchange);
 
     return exchange;
   }
@@ -148,19 +194,23 @@ export class ExchangeManager {
    * Disable an account - stop the exchange and remove from tracking
    */
   async disable(accountName: string): Promise<void> {
-    const running = this.exchanges.get(this.key(accountName));
+    const key = this.key(accountName);
+    const running = this.exchanges.get(key);
     if (!running) {
       return;
     }
 
     const epoch = getStorageEpoch();
-    this.exchanges.delete(this.key(accountName));
-    this.disposeHealthMonitor(accountName);
-    await this.adapter.stopExchange(running.exchange);
-    assertStorageSession(epoch);
-
-    // Update the active state in config
-    this.adapter.updateAccount(accountName, { active: false });
+    if (running.exchange.name === 'phemex') this.disabling.add(key);
+    this.exchanges.delete(key);
+    try {
+      this.disposeHealthMonitor(accountName);
+      await this.adapter.stopExchange(running.exchange);
+      assertStorageSession(epoch);
+      this.adapter.updateAccount(accountName, { active: false });
+    } finally {
+      this.disabling.delete(key);
+    }
   }
 
   /**
@@ -181,6 +231,7 @@ export class ExchangeManager {
    * Register an already-running exchange (used when switching primary account)
    */
   register(accountName: string, exchange: ExchangeLike, accountConfig: ExchangeAccountConfig): void {
+    if (this.getExchange(accountName) === exchange) return;
     this.exchanges.set(this.key(accountName), {
       exchange,
       accountName,
@@ -194,6 +245,12 @@ export class ExchangeManager {
 
     // Update the active state in config
     this.adapter.updateAccount(accountName, { active: true });
+    this.claimVenueAccount(accountName, accountConfig.exchange, exchange);
+  }
+
+  /** Links the account's venue id to this login, so its fills pay their affiliate (TEAL-573). */
+  private claimVenueAccount(accountName: string, exchangeName: string, exchange: ExchangeLike): void {
+    claimVenueAccountInBackground(accountName, exchangeName, exchange, () => this.getExchange(accountName) === exchange);
   }
 
   /**

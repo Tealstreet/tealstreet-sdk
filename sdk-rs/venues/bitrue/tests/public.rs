@@ -114,6 +114,21 @@ fn ticker_contract_volume_is_base_units() {
     );
 }
 #[test]
+fn an_unchanged_ticker_close_keeps_the_last_and_mark_references_fresh() {
+    use safe_cex_engine::model::StopTriggerType::{LastPrice, MarkPrice};
+    let (mut e, socket) = boot();
+    let tick = r#"{"channel":"market_e_btcusdt_ticker","tick":{"close":"60000","rose":"0.02","vol":"1000","amount":"60000000"}}"#;
+    e.handle(1_000.0, Event::WsMessage { socket, text: tick });
+    // The same close six seconds later changes no value, yet Bitrue did report it.
+    e.handle(7_000.0, Event::WsMessage { socket, text: tick });
+    for reference in [LastPrice, MarkPrice] {
+        assert_eq!(
+            e.store().reference_seen_at("E-BTC-USDT", reference),
+            Some(7_000.0)
+        );
+    }
+}
+#[test]
 fn snapshots_replace_and_clear_old_levels_without_truncation() {
     let (mut e, socket) = boot();
     e.handle(
@@ -128,14 +143,14 @@ fn snapshots_replace_and_clear_old_levels_without_truncation() {
         r#"{"channel":"market_e_btcusdt_simple_depth_step0","tick":{"buys":[[60000,1000],[59999,2000]],"asks":[[60001,3000]]}}"#,
     );
     let b = e.venue().book("E-BTC-USDT").unwrap();
-    assert_eq!(b.bids(), &[(60000.0, 1.0), (59999.0, 2.0)]);
+    assert_eq!(b.bids(), &[(60000.0, 1000.0), (59999.0, 2000.0)]);
     message(
         &mut e,
         socket,
         r#"{"channel":"market_e_btcusdt_simple_depth_step0","tick":{"buys":[[59998,500]],"asks":[]}}"#,
     );
     let b = e.venue().book("E-BTC-USDT").unwrap();
-    assert_eq!(b.bids(), &[(59998.0, 0.5)]);
+    assert_eq!(b.bids(), &[(59998.0, 500.0)]);
     assert!(b.asks().is_empty());
     assert_eq!(e.store().ticker("E-BTC-USDT").unwrap().ask, 0.0);
 }
@@ -160,7 +175,7 @@ fn invalid_snapshot_does_not_clear_last_good_book() {
     );
     assert_eq!(
         e.venue().book("E-BTC-USDT").unwrap().bids(),
-        &[(60000.0, 1.0)]
+        &[(60000.0, 1000.0)]
     );
 }
 #[test]
@@ -219,7 +234,8 @@ fn public_ping_echoes_numeric_token() {
 }
 #[test]
 fn candle_history_uses_singapore_time_and_filters_requested_window() {
-    let (mut e, socket) = boot();
+    let (mut e, _) = boot();
+    let socket = support::open_history(&mut e, 2.0);
     e.handle(
         2.0,
         Event::Command(Command::FetchCandles {
@@ -257,7 +273,8 @@ fn candle_history_uses_singapore_time_and_filters_requested_window() {
 }
 #[test]
 fn candle_history_sorts_stably_and_keeps_the_first_duplicate_timestamp() {
-    let (mut e, socket) = boot();
+    let (mut e, _) = boot();
+    let socket = support::open_history(&mut e, 2.0);
     e.handle(
         2.0,
         Event::Command(Command::FetchCandles {

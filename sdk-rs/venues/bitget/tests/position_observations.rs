@@ -242,6 +242,14 @@ fn ws_fragments_cannot_answer_read_positions_but_clean_rest_can() {
         assert!(!h.done.iter().any(|(id, _)| *id == 42));
         seed(&mut h, unified, json!([]));
         assert!(
+            !h.done.iter().any(|(id, _)| *id == 42),
+            "REST cut before the fragment cannot answer; UTA={unified}, demo={demo}"
+        );
+        assert!(!h.engine.store().positions_complete());
+        h.timer_after(1_000.0);
+        seed(&mut h, unified, json!([]));
+        assert!(h.engine.store().positions_complete());
+        assert!(
             h.done.iter().any(|(id, result)| *id == 42
                 && result
                     .as_ref()

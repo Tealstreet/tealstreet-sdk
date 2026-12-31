@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
 //! Private data and trading against Bybit's documented payloads.
 mod support;
 
@@ -20,6 +21,14 @@ const POSITIONS: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"positi
 /// "Get Wallet Balance".
 const WALLET: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"totalEquity":"1010.5","accountIMRate":"0","accountIMRateByMp":"0","totalMarginBalance":"1010.5","totalInitialMargin":"95","totalInitialMarginByMp":"95","accountType":"UNIFIED","totalAvailableBalance":"915.5","accountMMRate":"0","accountMMRateByMp":"0","totalPerpUPL":"10","totalWalletBalance":"1000.5","accountLTV":"0","totalMaintenanceMargin":"5","totalMaintenanceMarginByMp":"5","coin":[{"availableToBorrow":"3","bonus":"0","accruedInterest":"0","availableToWithdraw":"0","totalOrderIM":"0","equity":"1010.5","totalPositionMM":"5","usdValue":"1010.5","spotHedgingQty":"0","unrealisedPnl":"10","collateralSwitch":true,"borrowAmount":"0.0","totalPositionIM":"95","walletBalance":"1000.5","cumRealisedPnl":"0","locked":"0","marginCollateral":true,"coin":"USDT","spotBorrow":"0"}]}]},"retExtInfo":{},"time":1690872862481}"#;
 const ORDER_ID: &str = "fd4300ae-7847-404e-b947-b46980a4d140";
+#[path = "account/balance_followups.rs"]
+mod balance_followups;
+#[path = "account/batch_create_peers.rs"]
+mod batch_create_peers;
+#[path = "account/close_lots.rs"]
+mod close_lots;
+#[path = "account/lost_row_cancel.rs"]
+mod lost_row_cancel;
 const OK_EMPTY: &str =
     r#"{"retCode":0,"retMsg":"OK","result":{},"retExtInfo":{},"time":1672281607343}"#;
 
@@ -109,6 +118,8 @@ fn limit(symbol: &str, side: OrderSide, amount: f64, price: f64) -> PlaceOrderOp
         max_slippage_pct: None,
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
+        attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 
@@ -214,6 +225,10 @@ fn private_startup_signs_reads_and_loads_the_account() {
         (10.0, 86000.5, Some(95.0))
     );
     assert_eq!(position.margin_type, Some(MarginType::Cross));
+    // AGT-391 control: linear PnL is already quote-valued, so it is published unchanged with no native coin PnL.
+    assert_eq!(position.unrealized_pnl, 10.0);
+    assert_eq!(store.public_unrealized_pnl(0), Some(10.0));
+    assert_eq!(store.position_output_extras(0).unwrap()[1], None);
     assert_eq!(store.setting("ETHUSDT").unwrap().leverage, 20.0);
     assert_eq!(store.setting("BTCUSDT").unwrap().leverage, 10.0);
 
@@ -334,6 +349,85 @@ fn order_frame(status: &str, cum: &str, leaves: &str, reject: &str) -> String {
     )
 }
 
+/// Rows read live 2026-12-27 (TEAL-1286, TEAL-1292), as one private `order` frame.
+fn entry_stop_frame(rows: &[usize]) -> String {
+    let live: Vec<&str> = include_str!("../src/wire_rows/live-entry-stops.jsonl")
+        .lines()
+        .collect();
+    let data: Vec<String> = rows
+        .iter()
+        .map(|&row| live[row].replacen('{', r#"{"category":"linear","#, 1))
+        .collect();
+    format!(r#"{{"topic":"order","data":[{}]}}"#, data.join(","))
+}
+
+/// The position's own `stopLoss` stays empty, so the stop is only ever on the entry's row, then on its own.
+#[test]
+fn a_trigger_entrys_stop_moves_from_its_row_to_its_own_when_it_fills() {
+    let mut h = ready();
+    h.message("/v5/private", &entry_stop_frame(&[0]));
+    let order = |h: &Harness, id: &str| h.engine.store().order(id).unwrap().clone();
+    let entry = order(&h, "trigger-entry");
+    assert_eq!(
+        (entry.kind, entry.status, entry.reduce_only),
+        (OrderType::Conditional, OrderStatus::Open, false)
+    );
+    let leg = order(&h, "trigger-entry__stop_loss");
+    assert_eq!(
+        (leg.kind, leg.status, leg.price),
+        (OrderType::StopLoss, OrderStatus::Open, 104.0)
+    );
+    assert_eq!(leg.parent_id.as_deref(), Some("trigger-entry"));
+
+    h.message("/v5/private", &entry_stop_frame(&[1, 2]));
+    let open = |h: &Harness, id: &str| {
+        h.engine
+            .store()
+            .order(id)
+            .is_some_and(|order| order.status == OrderStatus::Open)
+    };
+    assert!(!open(&h, "trigger-entry"));
+    assert!(!open(&h, "trigger-entry__stop_loss"));
+    let stop = order(&h, "trigger-entry-stop");
+    assert_eq!(
+        (stop.kind, stop.side, stop.status),
+        (OrderType::StopLoss, OrderSide::Sell, OrderStatus::Open)
+    );
+    assert_eq!((stop.price, stop.amount), (93.0, 1.0));
+    assert!(stop.reduce_only, "it protects the filled size only");
+    assert_eq!(stop.close, Some(false));
+}
+
+/// Half of 2 filled: Bybit lists a working stop for that half, while the rest still carries its own.
+/// The next fill enlarges that same stop.
+#[test]
+fn a_part_filled_limit_entry_has_a_stop_for_the_filled_part() {
+    let mut h = ready();
+    h.message("/v5/private", &entry_stop_frame(&[3, 4]));
+    let order = |id: &str| h.engine.store().order(id).unwrap();
+    let entry = order("limit-entry");
+    assert_eq!(
+        (entry.kind, entry.filled, entry.remaining),
+        (OrderType::Limit, 1.0, 1.0)
+    );
+    assert_eq!(
+        order("limit-entry__stop_loss").parent_id.as_deref(),
+        Some("limit-entry")
+    );
+    let stop = order("limit-entry-stop");
+    assert_eq!(
+        (stop.kind, stop.amount, stop.price),
+        (OrderType::StopLoss, 1.0, 93.0)
+    );
+    assert!(stop.reduce_only);
+    let grown = entry_stop_frame(&[3])
+        .replace(r#""qty":"1""#, r#""qty":"2""#)
+        .replace(r#""leavesQty":"1""#, r#""leavesQty":"2""#);
+    h.message("/v5/private", &grown);
+    let stop = h.engine.store().order("limit-entry-stop").unwrap();
+    assert_eq!((stop.amount, stop.remaining), (2.0, 2.0));
+}
+
 /// "Execution", the documented frame, as one fill of that order.
 fn execution_frame(qty: &str, price: &str) -> String {
     format!(
@@ -417,7 +511,18 @@ fn order_and_execution_frames_drive_the_lifecycle_and_report_each_execution() {
         order.extra.as_ref().and_then(|e| e.reject_reason),
         Some(RejectReason::PostOnly)
     );
-    assert!(h.logs.iter().any(|m| m == "EC_PostOnlyWillTakeLiquidity"));
+    // The notice keeps Bybit's code as its prefix and ends with the typed post-only reason.
+    assert!(h.logs.iter().any(|m| *m
+        == format!(
+            "EC_PostOnlyWillTakeLiquidity: {}",
+            safe_cex_engine::error::POST_ONLY_REFUSED
+        )));
+
+    assert!(h.notices.iter().any(|notice| matches!(notice,
+        safe_cex_engine::Notice::Event(event) if event.code == "order.rejected"
+            && event.fields.contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into()))
+            && event.fields.contains(&("exchangeCancel", "postOnly".into()))
+            && event.fields.contains(&("orderId", "maker-1".into())))));
 
     // The shared private socket carries other categories; this connection ignores them.
     h.message(
@@ -429,10 +534,11 @@ fn order_and_execution_frames_drive_the_lifecycle_and_report_each_execution() {
     assert!(h.engine.store().order("inverse-1").is_none());
 }
 
-/// "Position", the documented frame, as the BTCUSDT long.
+/// "Position", the documented frame, as the BTCUSDT long; a closed leg values zero.
 fn position_frame(size: &str) -> String {
+    let value = if size == "0" { "0" } else { "1425" };
     format!(
-        r#"{{"id":"1003076014fb7eedb-c7e6-45d6-a8c1-270f0169171a","topic":"position","creationTime":1697682317044,"data":[{{"positionIdx":0,"tradeMode":0,"riskId":1,"riskLimitValue":"2000000","symbol":"BTCUSDT","side":"Buy","size":"{size}","entryPrice":"95000","leverage":"10","breakEvenPrice":"95010","positionValue":"1425","positionBalance":"0","markPrice":"96000","positionIM":"142.5","positionIMByMp":"142.5","positionMM":"0","positionMMByMp":"0","takeProfit":"0","stopLoss":"0","trailingStop":"0","unrealisedPnl":"15","curRealisedPnl":"1.26","cumRealisedPnl":"-25.06579337","sessionAvgPrice":"0","createdTime":"1694402496913","updatedTime":"1697682317038","tpslMode":"Full","liqPrice":"80000","bustPrice":"","category":"linear","positionStatus":"Normal","adlRankIndicator":0,"autoAddMargin":0,"leverageSysUpdatedTime":"","mmrSysUpdatedTime":"","seq":8327597863,"isReduceOnly":false}}]}}"#
+        r#"{{"id":"1003076014fb7eedb-c7e6-45d6-a8c1-270f0169171a","topic":"position","creationTime":1697682317044,"data":[{{"positionIdx":0,"tradeMode":0,"riskId":1,"riskLimitValue":"2000000","symbol":"BTCUSDT","side":"Buy","size":"{size}","entryPrice":"95000","leverage":"10","breakEvenPrice":"95010","positionValue":"{value}","positionBalance":"0","markPrice":"96000","positionIM":"142.5","positionIMByMp":"142.5","positionMM":"0","positionMMByMp":"0","takeProfit":"0","stopLoss":"0","trailingStop":"0","unrealisedPnl":"15","curRealisedPnl":"1.26","cumRealisedPnl":"-25.06579337","sessionAvgPrice":"0","createdTime":"1694402496913","updatedTime":"1697682317038","tpslMode":"Full","liqPrice":"80000","bustPrice":"","category":"linear","positionStatus":"Normal","adlRankIndicator":0,"autoAddMargin":0,"leverageSysUpdatedTime":"","mmrSysUpdatedTime":"","seq":8327597863,"isReduceOnly":false}}]}}"#
     )
 }
 
@@ -597,7 +703,7 @@ fn places_a_batch_with_attached_brackets_and_exact_parameters() {
     assert_eq!(batch.url, "https://api.bybit.com/v5/order/create-batch");
     assert_eq!(
         body(&batch),
-        r#"{"category":"linear","request":[{"symbol":"BTCUSDT","side":"Buy","orderType":"Limit","qty":"0.012","price":"90000","stopLoss":"85000","takeProfit":"99000","reduceOnly":false,"slTriggerBy":"MarkPrice","tpTriggerBy":"LastPrice","timeInForce":"GTC","closeOnTrigger":false,"positionIdx":0},{"symbol":"ETHUSDT","side":"Sell","orderType":"Limit","qty":"1","price":"3100","reduceOnly":false,"timeInForce":"GTC","closeOnTrigger":false,"positionIdx":0}]}"#
+        r#"{"category":"linear","request":[{"symbol":"BTCUSDT","side":"Buy","orderType":"Limit","qty":"0.012","price":"90000","stopLoss":"85000","takeProfit":"99000","reduceOnly":false,"slTriggerBy":"MarkPrice","tpTriggerBy":"LastPrice","timeInForce":"GTC","closeOnTrigger":false,"positionIdx":0,"tpslMode":"Partial","slOrderType":"Market","tpOrderType":"Market"},{"symbol":"ETHUSDT","side":"Sell","orderType":"Limit","qty":"1","price":"3100","reduceOnly":false,"timeInForce":"GTC","closeOnTrigger":false,"positionIdx":0}]}"#
     );
     assert_eq!(
         Harness::header(&batch, "X-BAPI-SIGN"),
@@ -771,6 +877,37 @@ fn amends_in_place_and_moves_attached_brackets_on_the_parent() {
 }
 
 #[test]
+fn an_amend_of_an_order_already_gone_is_an_expected_refusal() {
+    let mut h = ready();
+    h.command(Command::AmendOrder {
+        command: 12,
+        id: ORDER_ID.into(),
+        price: Some(1650.0),
+        amount: None,
+    });
+    let amend = h.take("/v5/order/amend");
+    h.reply(
+        amend.id,
+        200,
+        r#"{"retCode":110001,"retMsg":"order not exists or too late to amend","result":{},"retExtInfo":{},"time":1}"#,
+    );
+    let error = h
+        .notices
+        .iter()
+        .find_map(|notice| match notice {
+            safe_cex_engine::Notice::CommandFailed { command: 12, error } => Some(error),
+            _ => None,
+        })
+        .expect("a failed amend");
+    // TEALSTREET-NEXT-ENQ: refused, nothing changed, reported with its closed cause.
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::error::ErrorCause::OrderGone)
+    );
+}
+
+#[test]
 fn cancels_in_batches_and_treats_an_order_already_gone_as_canceled() {
     let mut h = ready();
     h.message(
@@ -811,6 +948,12 @@ fn cancels_in_batches_and_treats_an_order_already_gone_as_canceled() {
     // D2: an absent-order row is no local Cancelled transition; the one
     // reconcile order read decides.
     assert_eq!(store.order(other).unwrap().status, OrderStatus::Open);
+    assert!(h.result(14).is_none(), "held until the order's status");
+    h.respond(
+        &format!("orderId={other}"),
+        200,
+        &format!(r#"{{"retCode":0,"result":{{"list":[{{"category":"linear","symbol":"BTCUSDT","orderId":"{other}","orderStatus":"Cancelled","orderType":"Limit","side":"Buy","price":"100","qty":"1","cumExecQty":"0","leavesQty":"0"}}]}}}}"#),
+    );
     assert_eq!(h.result(14), Some(&Ok("[]".to_owned())));
     assert!(h.has_request("/v5/order/realtime"), "one reconcile read");
     while h.has_request("/v5/order/realtime") {
@@ -1000,7 +1143,7 @@ fn queries_return_history_in_the_shared_shapes() {
     );
     assert_eq!(
         h.result(21),
-        Some(&Ok(r#"[{"id":"e0cbe81d-0f18-5866-9415-cf319b5dab3b","timestamp":1672282722.0,"symbol":"ETHPERP","orderId":"8c065341-7b52-4ca9-ac2c-37e31ac55c94","price":1190.15,"qty":0.1,"side":"buy","commission":0.071409,"maker":false}]"#.to_owned()))
+        Some(&Ok(r#"[{"id":"e0cbe81d-0f18-5866-9415-cf319b5dab3b","timestamp":1672282722.429,"symbol":"ETHPERP","orderId":"8c065341-7b52-4ca9-ac2c-37e31ac55c94","price":1190.15,"qty":0.1,"side":"buy","commission":0.071409,"maker":false}]"#.to_owned()))
     );
 
     h.command(Command::Query {
@@ -1070,7 +1213,7 @@ fn ambiguous_batch_responses_never_resend_creates() {
 }
 
 #[test]
-fn a_split_uses_legacy_rounded_quantities_and_ts_first_and_remainder_brackets() {
+fn a_split_adds_up_and_has_partial_brackets_on_every_lot() {
     #[derive(serde::Deserialize)]
     struct Batch {
         request: Vec<Item>,
@@ -1080,6 +1223,7 @@ fn a_split_uses_legacy_rounded_quantities_and_ts_first_and_remainder_brackets() 
     struct Item {
         qty: String,
         stop_loss: Option<String>,
+        tpsl_mode: Option<String>,
     }
     let mut h = ready();
     let mut markets = h.engine.store().markets().to_vec();
@@ -1097,22 +1241,18 @@ fn a_split_uses_legacy_rounded_quantities_and_ts_first_and_remainder_brackets() 
             .iter()
             .map(|row| row.qty.as_str())
             .collect::<Vec<_>>(),
-        ["7", "7", "7", "5"]
+        ["7", "7", "6", "5"]
     );
     let total: f64 = batch
         .request
         .iter()
         .map(|row| row.qty.parse::<f64>().unwrap())
         .sum();
-    // KNOWN-ISSUE: legacy TS over-allocates (sum 26 of requested 25); kept for exact TS parity per Sam's decision
-    assert_eq!(total, 26.0);
-    assert_eq!(batch.request[0].stop_loss.as_deref(), Some("85000"));
-    assert_eq!(batch.request[3].stop_loss.as_deref(), Some("85000"));
-    assert!(
-        batch.request[1..3]
-            .iter()
-            .all(|row| row.stop_loss.is_none())
-    );
+    assert_eq!(total, 25.0);
+    // TEAL-478: each lot's Partial stop covers only that lot, so every lot carries one.
+    assert!(batch.request.iter().all(|row| {
+        row.stop_loss.as_deref() == Some("85000") && row.tpsl_mode.as_deref() == Some("Partial")
+    }));
 }
 
 #[test]
@@ -1379,59 +1519,53 @@ fn normal_business_rejections_remain_actionable_after_a_signature_retry() {
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
+fn cancellation_missing_from_store_errors_before_any_write() {
     use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
     use safe_cex_engine::{Action, Notice};
-    for mixed in [false, true] {
-        let mut h = ready();
-        h.engine.store_mut().set_orders(vec![Order {
-            id: "123".into(),
-            parent_id: None,
-            status: OrderStatus::Open,
-            symbol: "BTCUSDT".into(),
-            kind: OrderType::Limit,
-            side: OrderSide::Buy,
-            price: 90.0,
-            amount: 1.0,
-            filled: 0.0,
-            remaining: 1.0,
-            reduce_only: false,
-            close: None,
-            client_order_id: None,
-            time_in_force: None,
-            last_update: 0.0,
-            trigger_type: None,
-            take_profit: None,
-            stop_loss: None,
-            extra: None,
-        }]);
-        h.engine.drain_actions().for_each(drop);
-        h.engine.handle(
-            2000.0,
-            Event::Command(Command::CancelOrders {
-                command: 991,
-                ids: if mixed {
-                    vec!["123".into(), "456".into()]
-                } else {
-                    vec!["456".into()]
-                },
-            }),
-        );
-        let actions = h.engine.drain_actions().collect::<Vec<_>>();
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(
-            actions.iter().any(|a| matches!(
-                a,
-                Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.message.contains("456") && error.message.contains("not found")
-            )),
-            "missing cancellation error: {actions:?}"
-        );
-        assert_eq!(
-            h.engine.store().order("123").unwrap().status,
-            OrderStatus::Open
-        );
-    }
+    let mut h = ready();
+    h.engine.store_mut().set_orders(vec![Order {
+        id: "123".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTCUSDT".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 90.0,
+        amount: 1.0,
+        filled: 0.0,
+        remaining: 1.0,
+        reduce_only: false,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.0,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }]);
+    h.engine.drain_actions().for_each(drop);
+    h.engine.handle(
+        2000.0,
+        Event::Command(Command::CancelOrders {
+            command: 991,
+            ids: vec!["456".into()],
+        }),
+    );
+    let actions = h.engine.drain_actions().collect::<Vec<_>>();
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Notice(Notice::CommandFailed { command: 991, error })
+                if error.message.contains("456") && error.message.contains("isn’t among your open orders")
+        )),
+        "missing cancellation error: {actions:?}"
+    );
+    assert_eq!(
+        h.engine.store().order("123").unwrap().status,
+        OrderStatus::Open
+    );
 }
 
 // Drive the actual account loop through slow/fast updates, a parked stale callback,
@@ -1726,6 +1860,56 @@ fn income_ids_match_ts_and_hedge_legs_survive_while_page_repeats_collapse() {
             ("BTCUSDT-SETTLEMENT-1672128000000:funding", -0.5),
             ("trade-1-DOGEUSDT-TRADE-1672127000000:flow", -0.42),
             ("trade-1-DOGEUSDT-TRADE-1672127000000:fee", -0.0055),
+        ],
+        "{result}"
+    );
+}
+
+#[test]
+fn a_usdc_settlement_reports_its_session_profit_apart_from_its_funding() {
+    let mut h = ready();
+    let result = query_result(
+        &mut h,
+        33,
+        Query::Income {
+            symbol: None,
+            kind: None,
+            from_ms: Some(1672120000000.0),
+            to_ms: Some(1672130000000.0),
+            limit: None,
+        },
+        "/v5/account/transaction-log",
+        &[
+            r#"{"retCode":0,"retMsg":"OK","result":{"nextPageCursor":"","list":[{"id":"s","symbol":"BTCPERP","side":"Buy","size":"1","funding":"-0.5","fee":"0","cashFlow":"10","transactionTime":"1672128000000","type":"SETTLEMENT","currency":"USDC","category":"linear"}]}}"#,
+        ],
+    );
+    let rows = serde_json::from_str::<Vec<serde_json::Value>>(&result).unwrap();
+    let terms: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["tranId"].as_str().unwrap(),
+                r["category"].as_str().unwrap(),
+                r["incomeType"].as_str().unwrap(),
+                r["income"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        terms,
+        [
+            (
+                "BTCPERP-SETTLEMENT-1672128000000:flow",
+                "realized_pnl",
+                "REALIZED_PNL",
+                10.0
+            ),
+            (
+                "BTCPERP-SETTLEMENT-1672128000000:funding",
+                "funding",
+                "FUNDING_FEE",
+                -0.5
+            ),
         ],
         "{result}"
     );
@@ -3284,6 +3468,88 @@ fn a_rejected_row_on_another_market_releases_the_fence() {
     h.take("/v5/order/create-batch");
 }
 
+/// TEAL-934: a read that left the uncertain order's market out (its rows changed
+/// while the read was out, so the commit refused it) proves nothing there and
+/// keeps that market's fence; the markets it did cover are released.
+#[test]
+fn a_read_that_refused_the_uncertain_market_keeps_its_fence() {
+    let mut h = ready();
+    place(
+        &mut h,
+        31,
+        vec![
+            limit("BTCUSDT", OrderSide::Buy, 0.01, 90000.0),
+            limit("ETHUSDT", OrderSide::Buy, 0.1, 3000.0),
+        ],
+    );
+    let first = h.take("/v5/order/create-batch").id;
+    h.event(Event::HttpFailed {
+        request: first,
+        error: "connection reset",
+    });
+    assert!(h.has_request("/v5/order/realtime"));
+    h.advance(1.0);
+    h.message(
+        "/v5/private",
+        r#"{"topic":"order","data":[{"category":"linear","symbol":"BTCUSDT","orderId":"other","side":"Buy","orderType":"Limit","orderStatus":"New","price":"50000","qty":"0.01","leavesQty":"0.01","cumExecQty":"0","updatedTime":"1672364262457"}]}"#,
+    );
+    while h.has_request("/v5/order/realtime") {
+        let read = h.take("/v5/order/realtime");
+        h.reply(
+            read.id,
+            200,
+            r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[]}}"#,
+        );
+    }
+    place(
+        &mut h,
+        32,
+        vec![limit("BTCUSDT", OrderSide::Buy, 0.01, 90000.0)],
+    );
+    place(
+        &mut h,
+        33,
+        vec![limit("ETHUSDT", OrderSide::Buy, 0.1, 3000.0)],
+    );
+    // Past the write pacing, so only the fence can hold a placement back.
+    h.advance(5_000.0);
+    let mut sent = Vec::new();
+    while h.has_request("/v5/order/create-batch") {
+        let request = h.take("/v5/order/create-batch");
+        sent.push(body(&request).to_owned());
+        h.reply(
+            request.id,
+            200,
+            r#"{"retCode":10001,"retMsg":"params error","result":{},"retExtInfo":{},"time":1}"#,
+        );
+    }
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("ETHUSDT"), "{sent:?}");
+    assert!(
+        h.result(32).is_some_and(Result::is_err),
+        "{:?}",
+        h.result(32)
+    );
+    // The left-out market is read again, and a read that covers it lifts the fence.
+    for _ in 0..20 {
+        h.advance(1_000.0);
+        while h.has_request("/v5/order/realtime") {
+            let read = h.take("/v5/order/realtime");
+            h.reply(
+                read.id,
+                200,
+                r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[]}}"#,
+            );
+        }
+    }
+    place(
+        &mut h,
+        34,
+        vec![limit("BTCUSDT", OrderSide::Buy, 0.01, 90000.0)],
+    );
+    h.take("/v5/order/create-batch");
+}
+
 #[test]
 fn a_null_order_list_is_an_empty_read_and_releases_the_fence() {
     let mut h = ready();
@@ -3418,7 +3684,7 @@ fn an_unknown_placement_refuses_a_retry_on_its_symbol_until_reconciled() {
     assert!(!fresh.is_empty(), "BTC's own reconcile read");
     let fenced = |h: &Harness, command| {
         h.result(command)
-            .is_some_and(|result| result.as_ref().is_err_and(|e| e.contains("uncertain")))
+            .is_some_and(|result| result.as_ref().is_err_and(|e| e.contains("confirm")))
             && !h.has_request("/v5/order/create-batch")
     };
     // 1. A user retry on BTC is refused NotSent and sends nothing.
@@ -3502,12 +3768,10 @@ fn engine_re_asks_join_a_slow_reconcile_read_that_still_releases() {
     );
 }
 
-/// Cancel-all after an Unknown placement keeps the engine default
-/// (`fence_uncertain_cancel_all`): Bybit's native cancel-all cannot cancel an
-/// order that lands after it, so it is refused NotSent until the fresh read.
-/// Cancel by id stays admitted throughout.
+/// Cancel-all goes out after an Unknown placement, though Bybit's cannot cancel an order
+/// that lands after it (TEAL-1409). Another placement still waits for the fresh read.
 #[test]
-fn cancel_all_after_an_unknown_placement_waits_for_the_fresh_read() {
+fn cancel_all_after_an_unknown_placement_goes_out_and_keeps_the_fence() {
     let mut h = ready();
     place(
         &mut h,
@@ -3529,26 +3793,26 @@ fn cancel_all_after_an_unknown_placement_waits_for_the_fresh_read() {
         command: 62,
         symbol: "BTCUSDT".into(),
     });
+    h.await_request("/v5/order/cancel-all");
+    assert!(h.has_request("/v5/order/cancel-all"), "{:?}", h.result(62));
+    let buy = || vec![limit("BTCUSDT", OrderSide::Buy, 0.01, 90000.0)];
+    place(&mut h, 63, buy());
     assert!(
-        h.result(62)
-            .is_some_and(|r| r.as_ref().is_err_and(|e| e.contains("uncertain"))),
-        "cancel-all is refused while BTC is uncertain: {:?}",
-        h.result(62)
+        h.result(63)
+            .is_some_and(|r| r.as_ref().is_err_and(|e| e.contains("confirm"))),
+        "BTC stays fenced: {:?}",
+        h.result(63)
     );
-    assert!(!h.has_request("/v5/order/cancel-all"));
     const EMPTY: &str = r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[],"nextPageCursor":""}}"#;
     for id in pages {
         h.reply(id, 200, EMPTY);
     }
-    h.command(Command::CancelSymbolOrders {
-        command: 63,
-        symbol: "BTCUSDT".into(),
-    });
-    h.await_request("/v5/order/cancel-all");
+    place(&mut h, 64, buy());
+    h.await_request("/v5/order/create-batch");
     assert!(
-        h.has_request("/v5/order/cancel-all"),
-        "the fresh read admits cancel-all: {:?}",
-        h.result(63)
+        h.has_request("/v5/order/create-batch"),
+        "the fresh read admits it: {:?}",
+        h.result(64)
     );
 }
 
@@ -3657,11 +3921,17 @@ fn live_private_topics_turn_position_and_wallet_polls_into_a_60s_safety_reconcil
     // Live topics: no position or wallet reads for the next 55 s of ticks...
     // (a live venue answers the private pings, so the socket stays up).
     let pong = r#"{"success":true,"ret_msg":"pong","conn_id":"c","op":"pong"}"#;
-    // Positions keep their tick for a while after the snapshot's open position went flat.
+    // Positions and the wallet keep their tick for a while after the snapshot's
+    // open position went flat: Bybit pushes neither on mark moves.
     for _ in 0..6 {
         h.advance(POLL_MS);
         h.message("/v5/private", pong);
-        assert!(!h.has_request("/v5/account/wallet-balance"));
+        assert_eq!(
+            h.has_request("/v5/account/wallet-balance"),
+            h.has_request("/v5/position/list"),
+            "{:?}",
+            h.paths()
+        );
         drain_account_reads(&mut h);
     }
     for _ in 0..5 {
@@ -3684,7 +3954,7 @@ fn live_private_topics_turn_position_and_wallet_polls_into_a_60s_safety_reconcil
 }
 
 #[test]
-fn an_open_position_keeps_its_per_tick_position_read_while_the_wallet_waits() {
+fn an_open_position_keeps_its_per_tick_position_and_wallet_reads() {
     let mut h = Harness::started(credentials());
     respond_startup(&mut h);
     respond_snapshot(&mut h);
@@ -3712,15 +3982,18 @@ fn an_open_position_keeps_its_per_tick_position_read_while_the_wallet_waits() {
     for _ in 0..11 {
         h.advance(POLL_MS);
         h.message("/v5/private", pong);
-        // Venue-reported unrealized PnL: positions every tick; the wallet waits.
+        // Neither topic pushes on mark moves: positions and the wallet every tick.
         assert!(h.has_request("/v5/position/list"), "{:?}", h.paths());
         assert!(
-            !h.has_request("/v5/account/wallet-balance"),
+            h.has_request("/v5/account/wallet-balance"),
             "{:?}",
             h.paths()
         );
         while h.has_request("/v5/position/list") {
             h.respond("/v5/position/list", 200, POSITIONS);
+        }
+        while h.has_request("/v5/account/wallet-balance") {
+            h.respond("/v5/account/wallet-balance", 200, WALLET);
         }
     }
 }
@@ -3759,11 +4032,58 @@ fn a_refused_batch_row_carries_the_venue_reason_in_its_error() {
     );
     assert_eq!(
         h.result(93),
-        Some(&Err(
-            "Failed to place batch orders: current position is zero, cannot fix reduce-only order qty"
-                .to_owned()
-        ))
+        Some(&Err(format!(
+            "Failed to place batch orders: {}",
+            safe_cex_engine::error::REDUCE_ONLY_REFUSED
+        )))
     );
+}
+
+// 110017 reads as the engine's one reduce-only refusal; the row's own error is what the
+// app prints for that order, and Bybit's code and words stay on it.
+#[test]
+fn a_refused_reduce_only_row_says_there_is_no_position_to_reduce() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    use safe_cex_engine::write_plan::ElementResult;
+    use safe_cex_engine::{ErrorKind, Notice, Outcome};
+    const BYBIT_TEXT: &str = "current position is zero, cannot fix reduce-only order qty";
+    let mut h = ready();
+    place(
+        &mut h,
+        93,
+        vec![limit("BTCUSDT", OrderSide::Sell, 0.01, 90000.0)],
+    );
+    let batch = h.take("/v5/order/create-batch");
+    h.reply(
+        batch.id,
+        200,
+        &format!(
+            r#"{{"retCode":0,"retMsg":"OK","result":{{"list":[{{"orderId":""}}]}},"retExtInfo":{{"list":[{{"code":110017,"msg":"{BYBIT_TEXT}"}}]}}}}"#
+        ),
+    );
+    let error = h
+        .notices
+        .iter()
+        .find_map(|notice| match notice {
+            Notice::CommandFailed { command: 93, error } => Some(error),
+            _ => None,
+        })
+        .expect("a refused placement");
+    assert_eq!(
+        error.message,
+        format!("Failed to place batch orders: {REDUCE_ONLY_REFUSED}")
+    );
+    let elements = error.elements.as_ref().expect("the order's row");
+    let ElementResult::NotSent { error: Some(row) } = &elements[0].result else {
+        panic!("{:?}", elements[0].result)
+    };
+    for error in [error, &**row] {
+        assert_eq!(error.kind, Some(ErrorKind::Rejected));
+        assert_eq!(error.outcome, Some(Outcome::Rejected));
+        assert_eq!(error.venue_code.as_deref(), Some("110017"));
+        assert_eq!(error.venue_message.as_deref(), Some(BYBIT_TEXT));
+    }
+    assert_eq!(row.message, REDUCE_ONLY_REFUSED);
 }
 
 fn fetch_leverage(h: &mut Harness, command: u32, symbol: &str) -> safe_cex_engine::HttpRequest {
@@ -4134,6 +4454,33 @@ fn cancelling_an_attached_stop_alone_clears_it_on_its_parent() {
         &format!(r#"{{"retCode":0,"retMsg":"OK","result":{{"orderId":"{id}","orderLinkId":""}},"retExtInfo":{{}},"time":1}}"#),
     );
     assert!(matches!(h.result(61), Some(Ok(_))), "{:?}", h.result(61));
+    // The ack is only "accepted" (TEAL-226): the leg stays until the order census,
+    // which the ack asks for, shows the parent with no stop-loss left on it.
+    assert!(h.engine.store().order(&leg.id).is_some());
+    let parent = h.engine.store().order(&id).unwrap().clone();
+    let side = if parent.side == OrderSide::Buy {
+        "Buy"
+    } else {
+        "Sell"
+    };
+    let row = format!(
+        r#"{{"category":"linear","symbol":"{}","orderId":"{id}","orderStatus":"New","orderType":"Limit","side":"{side}","price":"{}","qty":"{}","leavesQty":"{}","stopLoss":""}}"#,
+        parent.symbol, parent.price, parent.amount, parent.remaining
+    );
+    h.advance(250.0);
+    while h.has_request("/v5/order/realtime") {
+        let page = if h.has_request("settleCoin=USDT") {
+            format!(r#"{{"retCode":0,"result":{{"list":[{row}],"nextPageCursor":""}}}}"#)
+        } else {
+            r#"{"retCode":0,"result":{"list":[],"nextPageCursor":""}}"#.to_owned()
+        };
+        let path = if h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT") {
+            "/v5/order/realtime?category=linear&settleCoin=USDT"
+        } else {
+            "/v5/order/realtime"
+        };
+        h.respond(path, 200, &page);
+    }
     assert!(h.engine.store().order(&leg.id).is_none());
     assert!(h.engine.store().order(&id).is_some());
 }
@@ -4382,6 +4729,89 @@ fn margin_noop_with_native_failure_reasons_cannot_claim_success() {
 }
 
 #[test]
+fn leverage_risk_limit_refuses_both_sides_of_one_setting_write() {
+    use safe_cex_engine::write_plan::ElementResult;
+    use safe_cex_engine::{ErrorKind, Method, Notice, Outcome};
+
+    const MESSAGE: &str = "cannot set leverage [6600] gt maxLeverage [5000] by risk limit";
+    for (http_status, expected_outcome) in [(200, Outcome::Rejected), (503, Outcome::Unknown)] {
+        let mut h = ready();
+        let before = h.engine.store().setting("BTCUSDT");
+        let before_position = h.engine.store().positions()[0].leverage;
+        assert_eq!(
+            h.engine
+                .store()
+                .market("BTCUSDT")
+                .unwrap()
+                .limits
+                .leverage
+                .max,
+            100.0,
+        );
+        h.command(Command::SetLeverage {
+            command: 701,
+            symbol: "BTCUSDT".into(),
+            leverage: 66.0,
+            side: None,
+        });
+        let request = h.take("/v5/position/set-leverage");
+        assert_eq!(
+            body(&request),
+            r#"{"category":"linear","symbol":"BTCUSDT","buyLeverage":"66","sellLeverage":"66"}"#,
+        );
+        h.reply(
+            request.id,
+            http_status,
+            &format!(
+                r#"{{"retCode":110013,"retMsg":"{MESSAGE}","result":{{}},"retExtInfo":{{}}}}"#
+            ),
+        );
+
+        let error = h
+            .notices
+            .iter()
+            .find_map(|notice| match notice {
+                Notice::CommandFailed {
+                    command: 701,
+                    error,
+                } => Some(error),
+                _ => None,
+            })
+            .expect("the leverage change did not succeed");
+        assert_eq!(error.outcome, Some(expected_outcome));
+        let [element] = &error.elements.as_deref().expect("the setting journal")[..] else {
+            panic!("both rails belong to one setting element");
+        };
+        assert_eq!(element.element.index, 0);
+        if expected_outcome == Outcome::Rejected {
+            let ElementResult::NotSent { error: Some(row) } = &element.result else {
+                panic!("expected a refused setting, got {:?}", element.result);
+            };
+            for error in [error, &**row] {
+                assert_eq!(error.kind, Some(ErrorKind::Rejected));
+                assert_eq!(error.outcome, Some(Outcome::Rejected));
+                assert_eq!(error.venue_code.as_deref(), Some("110013"));
+                assert_eq!(error.venue_message.as_deref(), Some(MESSAGE));
+                assert_eq!(error.message, MESSAGE);
+                assert!(error.partial.is_none());
+            }
+        } else {
+            let ElementResult::Unknown { error: row } = &element.result else {
+                panic!("expected an uncertain setting, got {:?}", element.result);
+            };
+            assert_eq!(row.outcome, Some(Outcome::Unknown));
+        }
+        assert_eq!(h.engine.store().setting("BTCUSDT"), before);
+        assert_eq!(h.engine.store().positions()[0].leverage, before_position);
+        assert!(
+            h.requests
+                .iter()
+                .all(|request| request.method == Method::Get)
+        );
+    }
+}
+
+#[test]
 fn review_3014_margin_code_must_not_satisfy_leverage() {
     let mut h = ready();
     let before = h.engine.store().setting("BTCUSDT");
@@ -4455,6 +4885,12 @@ fn margin_noop_cannot_satisfy_full_or_partial_protection_writes_or_resend() {
                 price: Some(87000.),
                 amount: None,
             });
+            // Exercise the existing replacement path after an unsupported native edit.
+            h.respond(
+                "/v5/order/amend",
+                200,
+                r#"{"retCode":110060,"retMsg":"TP/SL modification is unsupported","result":{}}"#,
+            );
             h.respond(
                 "/v5/order/cancel-batch",
                 200,
@@ -4532,7 +4968,20 @@ fn explicit_terminal_order_history_walks_independent_cursors_and_deduplicates() 
     for id in ["filled", "Cancelled", "Rejected", "Deactivated"] {
         assert!(rows.iter().any(|row| row["id"] == id));
     }
-    assert!(owned_history_markers(&h, 910).is_empty());
+    // The omitted start requests V5's seven-day default, so the terminal
+    // statuses are incomplete even though every available cursor drained.
+    let markers = owned_history_markers(&h, 910);
+    assert_eq!(markers.len(), 1);
+    let safe_cex_engine::Notice::Event(event) = &h.notices[markers[0]] else {
+        panic!("expected the history incomplete event");
+    };
+    assert_eq!(
+        event.fields[1],
+        (
+            "reason",
+            safe_cex_engine::Value::Str("retentionLimit".into())
+        )
+    );
     assert!(!h.has_request(path));
 }
 
@@ -4675,4 +5124,810 @@ fn terminal_status_failure_uses_the_same_incomplete_diagnostic_as_default_histor
         observations.push((h.result(914).unwrap().clone(), format!("{event:?}")));
     }
     assert_eq!(observations[0], observations[1]);
+}
+
+#[test]
+fn owned_history_later_failure_identifies_each_native_read_operation() {
+    for (kind, operation) in [(0, "bybitFills"), (1, "bybitOrders"), (2, "bybitIncome")] {
+        let mut h = ready();
+        h.notices.clear();
+        let (query, path) = owned_history_query(kind, None);
+        h.command(Command::Query {
+            command: 980,
+            query,
+        });
+        h.respond(
+            path,
+            200,
+            &owned_history_page(&[owned_history_row(kind, "accepted")], "page2"),
+        );
+        let request = h.take(path);
+        h.reply(
+            request.id,
+            200,
+            r#"{"retCode":10006,"retMsg":"PRIVATE_CANARY","result":{}}"#,
+        );
+        assert!(h.result(980).unwrap().is_ok());
+        let event = h
+            .notices
+            .iter()
+            .find_map(|notice| match notice {
+                safe_cex_engine::Notice::Event(event)
+                    if event.code == safe_cex_engine::log::code::HISTORY_INCOMPLETE =>
+                {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .unwrap();
+        for (key, value) in [
+            ("historyOperation", operation),
+            ("historyFailureKind", "rateLimited"),
+            ("historyVenueCode", "10006"),
+        ] {
+            assert_eq!(
+                event
+                    .fields
+                    .iter()
+                    .find(|(field, _)| *field == key)
+                    .map(|(_, value)| value),
+                Some(&safe_cex_engine::Value::Str(value.into()))
+            );
+        }
+        assert!(!format!("{:?}", event.fields).contains("PRIVATE_CANARY"));
+        assert!(!h.has_request(path));
+    }
+}
+
+// AGT-115, live on Bybit 2026-11-21: a stop closing the held long went to trading-stop
+// with only its own price and dropped its legs; with no covering position the same stop
+// went through order create and kept them (a `__stop_loss` row came back). Only the
+// trading-stop route refuses, before any write.
+#[test]
+fn a_stop_closing_the_position_with_attached_legs_is_refused_before_any_write() {
+    let refusal = safe_cex_engine::model::stop_entry_legs_refusal("Bybit");
+    for kind in [OrderType::StopLoss, OrderType::TakeProfit] {
+        for amount in [0.0, 0.01] {
+            for (stop_loss, take_profit) in [
+                (Some(99000.0), None),
+                (None, Some(80000.0)),
+                (Some(0.0), Some(80000.0)),
+            ] {
+                let mut h = ready();
+                let mut stop = limit("BTCUSDT", OrderSide::Sell, amount, 86000.0);
+                stop.kind = kind;
+                stop.stop_loss = stop_loss;
+                stop.take_profit = take_profit;
+                let plain = limit("BTCUSDT", OrderSide::Buy, 0.01, 85000.0);
+                place(&mut h, 11, vec![plain, stop]);
+                assert!(
+                    h.requests.iter().all(|r| r.method == Method::Get),
+                    "{kind:?} {amount}: {:?}",
+                    h.paths()
+                );
+                assert!(
+                    matches!(h.result(11), Some(Err(message)) if *message == refusal),
+                    "{kind:?} {amount}: {:?}",
+                    h.result(11)
+                );
+            }
+        }
+    }
+    // A buy stop has no covering position, so it goes through order create with its leg.
+    let mut h = ready();
+    let mut stop = limit("BTCUSDT", OrderSide::Buy, 0.01, 99000.0);
+    stop.kind = OrderType::StopLoss;
+    stop.stop_loss = Some(90000.0);
+    place(&mut h, 12, vec![stop]);
+    let create = h.take("/v5/order/create");
+    assert!(
+        body(&create).contains(r#""stopLoss":"90000""#),
+        "{}",
+        body(&create)
+    );
+}
+
+const PUBLIC_LINEAR: &str = "/v5/public/linear";
+
+fn mark(h: &mut Harness, kind: &str, price: &str) {
+    h.message(
+        PUBLIC_LINEAR,
+        &format!(
+            r#"{{"topic":"tickers.BTCUSDT","type":"{kind}","data":{{"symbol":"BTCUSDT","markPrice":"{price}"}}}}"#
+        ),
+    );
+}
+
+fn assert_balance(h: &Harness, expected: (f64, f64, f64, f64)) {
+    let balance = h.engine.store().balance();
+    let actual = (balance.total, balance.upnl, balance.used, balance.free);
+    for (a, e) in [
+        (actual.0, expected.0),
+        (actual.1, expected.1),
+        (actual.2, expected.2),
+        (actual.3, expected.3),
+    ] {
+        assert!((a - e).abs() < 1e-9, "{actual:?} != {expected:?}");
+    }
+}
+
+#[test]
+fn a_mark_move_revalues_the_balance_with_no_wallet_or_position_push() {
+    // Bybit's wallet and position topics stay silent while only the mark moves.
+    let mut h = ready();
+    assert_balance(&h, (1000.5, 10.0, 100.0, 915.5));
+    h.now += 100.0;
+    mark(&mut h, "snapshot", "96000");
+    assert_balance(&h, (1000.5, 10.0, 100.0, 915.5));
+    mark(&mut h, "delta", "97000");
+    // The BTCUSDT long (0.01 valued at 96000) gains 10; free follows, total holds.
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+    mark(&mut h, "delta", "94000");
+    assert_balance(&h, (1000.5, -10.0, 100.0, 895.5));
+    // Another symbol's mark leaves it alone.
+    h.message(
+        PUBLIC_LINEAR,
+        r#"{"topic":"tickers.ETHUSDT","type":"snapshot","data":{"symbol":"ETHUSDT","markPrice":"5000"}}"#,
+    );
+    assert_balance(&h, (1000.5, -10.0, 100.0, 895.5));
+}
+
+#[test]
+fn a_mark_seen_before_the_position_read_cannot_revalue_it() {
+    let mut h = ready();
+    h.now += 100.0;
+    mark(&mut h, "snapshot", "90000");
+    h.advance(POLL_MS);
+    // A newer read valued the long at 97000; the older stream mark must not undo it.
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDT") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDT",
+            200,
+            &POSITIONS
+                .replace(r#""markPrice":"96000""#, r#""markPrice":"97000""#)
+                .replace(r#""unrealisedPnl":"10""#, r#""unrealisedPnl":"20""#),
+        );
+    }
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDC") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDC",
+            200,
+            EMPTY_LIST,
+        );
+    }
+    assert_eq!(h.engine.store().balance().upnl, 20.0);
+}
+
+#[test]
+fn a_position_read_between_wallet_reads_never_moves_the_total() {
+    let mut h = ready();
+    h.advance(POLL_MS);
+    // Positions land first, valued at a newer mark; the wallet read is still out.
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDT") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDT",
+            200,
+            &POSITIONS
+                .replace(r#""markPrice":"96000""#, r#""markPrice":"97000""#)
+                .replace(r#""unrealisedPnl":"10""#, r#""unrealisedPnl":"20""#),
+        );
+    }
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDC") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDC",
+            200,
+            EMPTY_LIST,
+        );
+    }
+    // The total keeps the PnL its wallet was read with; free moves by the change.
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+}
+
+#[test]
+fn a_wallet_push_wins_over_an_older_read_still_in_flight() {
+    let mut h = ready();
+    h.advance(POLL_MS);
+    let read = h.take("/v5/account/wallet-balance");
+    h.message(
+        "/v5/private",
+        r#"{"topic":"wallet","id":"w","creationTime":1,"data":[{"accountType":"UNIFIED","totalEquity":"2010.5","totalWalletBalance":"2000.5","totalMarginBalance":"2010.5","totalAvailableBalance":"1915.5","totalInitialMargin":"95","totalMaintenanceMargin":"5","coin":[{"coin":"USDT","equity":"2010.5","walletBalance":"2000.5","usdValue":"2010.5"}]}]}"#,
+    );
+    assert_balance(&h, (2000.5, 10.0, 100.0, 1915.5));
+    h.reply(read.id, 200, WALLET);
+    assert_balance(&h, (2000.5, 10.0, 100.0, 1915.5));
+}
+
+#[test]
+fn a_wallet_read_before_positions_loaded_pins_its_pnl_once_they_load() {
+    let mut h = Harness::started(credentials());
+    respond_startup(&mut h);
+    let orders = h.take("/v5/order/realtime?category=linear&settleCoin=USDT");
+    h.reply(orders.id, 200, EMPTY_LIST);
+    h.respond(
+        "/v5/order/realtime?category=linear&settleCoin=USDC",
+        200,
+        EMPTY_LIST,
+    );
+    // The wallet lands first; the positions it was read with follow.
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    h.respond(
+        "/v5/position/list?category=linear&settleCoin=USDT",
+        200,
+        POSITIONS,
+    );
+    h.respond(
+        "/v5/position/list?category=linear&settleCoin=USDC",
+        200,
+        EMPTY_LIST,
+    );
+    assert_balance(&h, (1000.5, 10.0, 100.0, 915.5));
+    h.now += 100.0;
+    mark(&mut h, "snapshot", "97000");
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+}
+
+#[test]
+fn a_partial_close_realizes_pnl_without_moving_free_before_the_wallet() {
+    let mut h = ready();
+    h.now += 100.0;
+    mark(&mut h, "snapshot", "96000");
+    // Half the long closes at 96000: its realized 5 waits for the wallet push, never
+    // reading as a loss in free.
+    h.now += 100.0;
+    h.message(
+        "/v5/private",
+        &position_frame("0.005").replace(r#""unrealisedPnl":"15""#, r#""unrealisedPnl":"5""#),
+    );
+    h.now += 100.0;
+    mark(&mut h, "delta", "96000");
+    assert_balance(&h, (1000.5, 5.0, 100.0, 915.5));
+    mark(&mut h, "delta", "97000");
+    assert_balance(&h, (1000.5, 10.0, 100.0, 920.5));
+}
+
+#[test]
+fn a_mark_in_the_same_millisecond_as_the_read_cannot_revalue_it() {
+    let mut h = ready();
+    // Step to the exact millisecond the tick sends its positions read.
+    while !h.has_request("/v5/position/list?category=linear&settleCoin=USDT") {
+        h.advance(1.0);
+    }
+    // An older mark observed on that same host millisecond.
+    mark(&mut h, "snapshot", "90000");
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDT") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDT",
+            200,
+            &POSITIONS
+                .replace(r#""markPrice":"96000""#, r#""markPrice":"97000""#)
+                .replace(r#""unrealisedPnl":"10""#, r#""unrealisedPnl":"20""#),
+        );
+    }
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDC") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDC",
+            200,
+            EMPTY_LIST,
+        );
+    }
+    assert_eq!(h.engine.store().balance().upnl, 20.0);
+}
+
+#[test]
+fn a_close_after_its_wallet_push_costs_free_nothing_and_the_next_read_settles_total() {
+    let mut h = ready();
+    h.now += 100.0;
+    h.message(
+        "/v5/private",
+        &position_frame("1")
+            .replace("BTCUSDT", "ETHUSDT")
+            .replace(r#""entryPrice":"95000""#, r#""entryPrice":"5000""#)
+            .replace(r#""markPrice":"96000""#, r#""markPrice":"5000""#)
+            .replace(r#""unrealisedPnl":"15""#, r#""unrealisedPnl":"0""#),
+    );
+    // The BTCUSDT long closed for +10: its wallet push beats its position frame.
+    h.now += 100.0;
+    h.message(
+        "/v5/private",
+        r#"{"topic":"wallet","id":"w","creationTime":1,"data":[{"accountType":"UNIFIED","totalEquity":"1010.5","totalWalletBalance":"1010.5","totalMarginBalance":"1010.5","totalAvailableBalance":"1010.5","totalInitialMargin":"0","totalMaintenanceMargin":"0","totalPerpUPL":"0","coin":[{"coin":"USDT","equity":"1010.5","walletBalance":"1010.5","usdValue":"1010.5"}]}]}"#,
+    );
+    h.now += 100.0;
+    h.message(
+        "/v5/private",
+        &position_frame("0").replace(r#""unrealisedPnl":"15""#, r#""unrealisedPnl":"0""#),
+    );
+    // Free holds; the total keeps the closed row's PnL until the next wallet read.
+    assert_balance(&h, (1000.5, 0.0, 0.0, 1010.5));
+    h.now += 100.0;
+    h.message(
+        PUBLIC_LINEAR,
+        r#"{"topic":"tickers.ETHUSDT","type":"snapshot","data":{"symbol":"ETHUSDT","markPrice":"5001"}}"#,
+    );
+    assert_balance(&h, (1000.5, 1.0, 0.0, 1011.5));
+    // The next tick's wallet and positions reads, sent together, settle it.
+    h.advance(POLL_MS);
+    h.respond(
+        "/v5/account/wallet-balance",
+        200,
+        r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"accountType":"UNIFIED","totalEquity":"1011.5","totalWalletBalance":"1010.5","totalMarginBalance":"1011.5","totalAvailableBalance":"1011.5","totalInitialMargin":"0","totalMaintenanceMargin":"0","coin":[{"coin":"USDT","equity":"1011.5","walletBalance":"1010.5","usdValue":"1011.5"}]}]}}"#,
+    );
+    let eth = snapshot_page(&[
+        serde_json::json!({"positionIdx":0,"symbol":"ETHUSDT","side":"Buy","size":"1","avgPrice":"5000","positionValue":"5001","leverage":"10","markPrice":"5001","unrealisedPnl":"1","positionIM":"0","positionStatus":"Normal","seq":1,"updatedTime":"1697673600013"}),
+    ]);
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDT") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDT",
+            200,
+            &eth,
+        );
+    }
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDC") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDC",
+            200,
+            EMPTY_LIST,
+        );
+    }
+    assert_balance(&h, (1010.5, 1.0, 0.0, 1011.5));
+}
+
+#[test]
+fn a_wallet_read_landing_before_its_positions_read_keeps_their_shared_marks() {
+    let mut h = ready();
+    h.advance(POLL_MS);
+    // Both reads saw the long at 97000 (PnL 20); the wallet answers first.
+    h.respond(
+        "/v5/account/wallet-balance",
+        200,
+        &WALLET
+            .replace(r#""totalEquity":"1010.5""#, r#""totalEquity":"1020.5""#)
+            .replace(
+                r#""totalMarginBalance":"1010.5""#,
+                r#""totalMarginBalance":"1020.5""#,
+            )
+            .replace(
+                r#""totalAvailableBalance":"915.5""#,
+                r#""totalAvailableBalance":"925.5""#,
+            )
+            .replace(r#""totalPerpUPL":"10""#, r#""totalPerpUPL":"20""#),
+    );
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDT") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDT",
+            200,
+            &POSITIONS
+                .replace(r#""markPrice":"96000""#, r#""markPrice":"97000""#)
+                .replace(r#""unrealisedPnl":"10""#, r#""unrealisedPnl":"20""#),
+        );
+    }
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDC") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDC",
+            200,
+            EMPTY_LIST,
+        );
+    }
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+}
+
+#[test]
+fn a_close_before_its_wallet_push_leaves_realized_pnl_to_that_push() {
+    let mut h = ready();
+    h.now += 100.0;
+    // Half the long (entry 95000, last valued at 96000) closes at 97000 before any ticker.
+    h.message(
+        "/v5/private",
+        &position_frame("0.005")
+            .replace(r#""markPrice":"96000""#, r#""markPrice":"97000""#)
+            .replace(r#""unrealisedPnl":"15""#, r#""unrealisedPnl":"10""#),
+    );
+    // The open half's move counts; the closed half's realized PnL is not guessed.
+    assert_balance(&h, (1000.5, 10.0, 100.0, 920.5));
+    h.now += 100.0;
+    mark(&mut h, "snapshot", "97000");
+    assert_balance(&h, (1000.5, 10.0, 100.0, 920.5));
+    h.message(
+        "/v5/private",
+        r#"{"topic":"wallet","id":"w","creationTime":1,"data":[{"accountType":"UNIFIED","totalEquity":"1020.5","totalWalletBalance":"1010.5","totalMarginBalance":"1020.5","totalAvailableBalance":"925.5","totalInitialMargin":"95","totalMaintenanceMargin":"5","totalPerpUPL":"10","coin":[{"coin":"USDT","equity":"1020.5","walletBalance":"1010.5","usdValue":"1020.5"}]}]}"#,
+    );
+    assert_balance(&h, (1010.5, 10.0, 100.0, 925.5));
+}
+
+#[test]
+fn a_wallet_push_keeps_its_base_against_an_older_positions_read_landing_after_it() {
+    let mut h = ready();
+    h.advance(POLL_MS);
+    // This tick's reads go out; the wallet read is orphaned by the push below.
+    let _read = h.take("/v5/account/wallet-balance");
+    h.now += 1_000.0;
+    mark(&mut h, "snapshot", "96300");
+    h.now += 500.0;
+    h.message(
+        "/v5/private",
+        r#"{"topic":"wallet","id":"w","creationTime":1,"data":[{"accountType":"UNIFIED","totalEquity":"1013.5","totalWalletBalance":"1000.5","totalMarginBalance":"1013.5","totalAvailableBalance":"918.5","totalInitialMargin":"95","totalMaintenanceMargin":"5","coin":[{"coin":"USDT","equity":"1013.5","walletBalance":"1000.5","usdValue":"1013.5"}]}]}"#,
+    );
+    assert_balance(&h, (1000.5, 13.0, 100.0, 918.5));
+    // The positions read sent before the push lands with its older 96000 valuation.
+    h.now += 500.0;
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDT") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDT",
+            200,
+            POSITIONS,
+        );
+    }
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDC") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDC",
+            200,
+            EMPTY_LIST,
+        );
+    }
+    assert_balance(&h, (1000.5, 13.0, 100.0, 918.5));
+    h.now += 100.0;
+    mark(&mut h, "delta", "96300");
+    assert_balance(&h, (1000.5, 13.0, 100.0, 918.5));
+}
+
+#[test]
+fn a_position_opened_after_its_wallet_keeps_its_first_mark_as_base() {
+    let mut h = ready();
+    h.now += 100.0;
+    // ETHUSDT opens at 5000 after the wallet the account holds.
+    h.message(
+        "/v5/private",
+        &position_frame("1")
+            .replace("BTCUSDT", "ETHUSDT")
+            .replace(r#""entryPrice":"95000""#, r#""entryPrice":"5000""#)
+            .replace(r#""markPrice":"96000""#, r#""markPrice":"5000""#)
+            .replace(r#""unrealisedPnl":"15""#, r#""unrealisedPnl":"0""#),
+    );
+    h.now += 100.0;
+    h.message(
+        PUBLIC_LINEAR,
+        r#"{"topic":"tickers.ETHUSDT","type":"snapshot","data":{"symbol":"ETHUSDT","markPrice":"5010"}}"#,
+    );
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+    // A positions refresh values it at the same 5010: nothing moved.
+    h.advance(POLL_MS);
+    let mut rows = snapshot_rows(POSITIONS);
+    rows.truncate(1);
+    rows.push(serde_json::json!({"positionIdx":0,"symbol":"ETHUSDT","side":"Buy","size":"1","avgPrice":"5000","positionValue":"5010","leverage":"10","markPrice":"5010","unrealisedPnl":"10","positionIM":"0","positionStatus":"Normal","seq":2,"updatedTime":"1697673600013"}));
+    let page = snapshot_page(&rows);
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDT") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDT",
+            200,
+            &page,
+        );
+    }
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDC") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDC",
+            200,
+            EMPTY_LIST,
+        );
+    }
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+}
+
+fn respond_positions(h: &mut Harness, usdt: &str) {
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDT") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDT",
+            200,
+            usdt,
+        );
+    }
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDC") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDC",
+            200,
+            EMPTY_LIST,
+        );
+    }
+}
+
+#[test]
+fn a_concurrent_positions_read_rebases_at_its_own_marks_not_a_later_tick() {
+    let mut h = ready();
+    h.advance(POLL_MS);
+    // Both reads saw the long at 96000; the wallet lands, then the mark rises.
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    h.now += 100.0;
+    mark(&mut h, "snapshot", "97000");
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+    h.now += 100.0;
+    respond_positions(&mut h, POSITIONS);
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+}
+
+#[test]
+fn a_late_wallet_read_never_adopts_the_next_ticks_positions_read() {
+    let mut h = ready();
+    h.advance(POLL_MS);
+    let late = h.take("/v5/account/wallet-balance");
+    respond_positions(&mut h, POSITIONS);
+    // The next tick's positions read goes out, valuing the long at 97000.
+    h.advance(POLL_MS);
+    h.now += 100.0;
+    // The previous tick's wallet (read at 96000) lands only now.
+    h.reply(late.id, 200, WALLET);
+    h.now += 100.0;
+    respond_positions(
+        &mut h,
+        &POSITIONS
+            .replace(r#""markPrice":"96000""#, r#""markPrice":"97000""#)
+            .replace(r#""unrealisedPnl":"10""#, r#""unrealisedPnl":"20""#),
+    );
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+}
+
+const ETHPERP: &str = r#"{"positionIdx":0,"symbol":"ETHPERP","side":"Buy","size":"1","avgPrice":"3000","positionValue":"3000","leverage":"10","markPrice":"3000","unrealisedPnl":"0","positionIM":"0","positionStatus":"Normal","seq":3,"updatedTime":"1697673600014"}"#;
+
+/// An account holding one ETHPERP (USDC-settled) long, valued at the ticker mark.
+fn ready_usdc() -> Harness {
+    let mut h = Harness::started(credentials());
+    h.respond("/v5/account/fee-rate", 200, support::FEE_RATES);
+    h.respond("/v5/account/info", 200, support::ACCOUNT_INFO);
+    h.respond("status=PreLaunch", 200, support::PRELAUNCH);
+    h.respond(
+        "/v5/market/instruments-info",
+        200,
+        &support::INSTRUMENTS
+            .replace(
+                r#""symbol":"ETHUSDT","contractType":"LinearPerpetual","status":"Trading","baseCoin":"ETH","quoteCoin":"USDT""#,
+                r#""symbol":"ETHPERP","contractType":"LinearPerpetual","status":"Trading","baseCoin":"ETH","quoteCoin":"USDC""#,
+            )
+            .replace(
+                r#""qtyStep":"0.01"},"settleCoin":"USDT""#,
+                r#""qtyStep":"0.01"},"settleCoin":"USDC""#,
+            ),
+    );
+    h.respond(
+        "/v5/market/tickers",
+        200,
+        &support::TICKERS.replace("ETHUSDT", "ETHPERP"),
+    );
+    let socket = h.socket("/v5/public/linear").unwrap();
+    h.event(Event::WsOpened { socket });
+    h.flush_subscriptions();
+    while h.has_request("/v5/order/realtime") {
+        h.respond("/v5/order/realtime", 200, EMPTY_LIST);
+    }
+    respond_positions(&mut h, EMPTY_LIST);
+    // respond_positions answered USDC empty; the real USDC page is the next read's.
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    h.advance(POLL_MS);
+    let _wallet = h.take("/v5/account/wallet-balance");
+    h.respond(
+        "/v5/position/list?category=linear&settleCoin=USDT",
+        200,
+        EMPTY_LIST,
+    );
+    h.respond(
+        "/v5/position/list?category=linear&settleCoin=USDC",
+        200,
+        &snapshot_page(&[serde_json::from_str(ETHPERP).unwrap()]),
+    );
+    h.reply(_wallet.id, 200, WALLET);
+    h.requests.clear();
+    h
+}
+
+#[test]
+fn a_usdc_row_valued_at_a_later_tick_is_not_recaptured_as_the_wallets_base() {
+    let mut h = ready_usdc();
+    assert_balance(&h, (1010.5, 0.0, 100.0, 915.5));
+    h.advance(POLL_MS);
+    // The wallet read lands first (ETHPERP at 3000), then the mark ticks to 3010.
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    h.now += 100.0;
+    h.message(
+        PUBLIC_LINEAR,
+        r#"{"topic":"tickers.ETHPERP","type":"snapshot","data":{"symbol":"ETHPERP","markPrice":"3010"}}"#,
+    );
+    assert_balance(&h, (1010.5, 10.0, 100.0, 925.5));
+    // Its positions read lands, revalued at the response-time ticker (3010).
+    h.now += 100.0;
+    h.respond(
+        "/v5/position/list?category=linear&settleCoin=USDT",
+        200,
+        EMPTY_LIST,
+    );
+    h.respond(
+        "/v5/position/list?category=linear&settleCoin=USDC",
+        200,
+        &snapshot_page(&[serde_json::from_str(ETHPERP).unwrap()]),
+    );
+    assert_balance(&h, (1010.5, 10.0, 100.0, 925.5));
+}
+
+#[test]
+fn a_wallet_push_before_positions_load_gets_its_base_when_they_do() {
+    let mut h = Harness::started(credentials());
+    respond_startup(&mut h);
+    let socket = h.socket("/v5/private").unwrap();
+    h.event(Event::WsOpened { socket });
+    h.message(
+        "/v5/private",
+        r#"{"success":true,"ret_msg":"","op":"auth","conn_id":"c"}"#,
+    );
+    h.message(
+        "/v5/private",
+        r#"{"topic":"wallet","id":"w","creationTime":1,"data":[{"accountType":"UNIFIED","totalEquity":"1010.5","totalWalletBalance":"1000.5","totalMarginBalance":"1010.5","totalAvailableBalance":"915.5","totalInitialMargin":"95","totalMaintenanceMargin":"5","coin":[{"coin":"USDT","equity":"1010.5","walletBalance":"1000.5","usdValue":"1010.5"}]}]}"#,
+    );
+    respond_snapshot(&mut h);
+    assert_balance(&h, (1000.5, 10.0, 100.0, 915.5));
+    h.now += 100.0;
+    mark(&mut h, "snapshot", "97000");
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+}
+
+#[test]
+fn a_flat_snapshot_after_its_wallet_drops_the_closed_rows_pnl_from_the_base() {
+    let mut h = ready();
+    h.advance(POLL_MS);
+    // The close frame was missed: the wallet (closed for +10) lands before the flat read.
+    h.respond(
+        "/v5/account/wallet-balance",
+        200,
+        r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"accountType":"UNIFIED","totalEquity":"1010.5","totalWalletBalance":"1010.5","totalMarginBalance":"1010.5","totalAvailableBalance":"1010.5","totalInitialMargin":"0","totalMaintenanceMargin":"0","coin":[{"coin":"USDT","equity":"1010.5","walletBalance":"1010.5","usdValue":"1010.5"}]}]}}"#,
+    );
+    h.now += 100.0;
+    respond_positions(&mut h, EMPTY_LIST);
+    assert!(
+        h.engine
+            .store()
+            .positions()
+            .iter()
+            .all(|position| position.contracts == 0.0)
+    );
+    assert_balance(&h, (1010.5, 0.0, 0.0, 1010.5));
+}
+
+#[test]
+fn a_wallet_reply_keeps_its_own_send_time_when_a_follow_up_read_goes_out() {
+    let mut h = ready();
+    h.advance(POLL_MS);
+    let wallet = h.take("/v5/account/wallet-balance");
+    respond_positions(&mut h, POSITIONS);
+    // Topics go live 2 s later: a fresh positions read, and a wallet follow-up owed.
+    h.now += 2_000.0;
+    h.message(
+        "/v5/private",
+        r#"{"success":true,"ret_msg":"","op":"subscribe","conn_id":"c"}"#,
+    );
+    // The wallet read sent at the tick (BTC at 96000) lands and sends its follow-up.
+    h.now += 500.0;
+    h.reply(wallet.id, 200, WALLET);
+    // The later positions read values BTC at 97000: not the wallet's base.
+    h.now += 100.0;
+    respond_positions(
+        &mut h,
+        &POSITIONS
+            .replace(r#""markPrice":"96000""#, r#""markPrice":"97000""#)
+            .replace(r#""unrealisedPnl":"10""#, r#""unrealisedPnl":"20""#),
+    );
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+}
+
+/// TEAL-933: an order update during the list after a reconnect drops that market from the list.
+#[test]
+fn a_list_refused_for_one_market_after_a_reconnect_is_read_again() {
+    const SUBSCRIBED: &str = r#"{"success":true,"ret_msg":"","op":"subscribe"}"#;
+    let mut h = ready();
+    let answer = |h: &mut Harness| {
+        while !h.requests.is_empty() {
+            let request = h.requests.remove(0);
+            let body = if request.url.contains("wallet-balance") {
+                WALLET
+            } else {
+                EMPTY_LIST
+            };
+            h.reply(request.id, 200, body);
+        }
+    };
+    h.message("/v5/private", SUBSCRIBED);
+    answer(&mut h);
+    let old = h.socket("/v5/private").unwrap();
+    h.event(Event::WsClosed {
+        socket: old,
+        code: 1006,
+    });
+    h.advance(2_000.);
+    answer(&mut h);
+    let socket = h.socket("/v5/private").unwrap();
+    assert_ne!(socket, old);
+    h.event(Event::WsOpened { socket });
+    h.message(
+        "/v5/private",
+        r#"{"success":true,"ret_msg":"","op":"auth"}"#,
+    );
+    h.message("/v5/private", SUBSCRIBED);
+    assert!(h.has_request("/v5/order/realtime"));
+    h.message(
+        "/v5/private",
+        &order_frame("New", "0", "0.002", "EC_NoError"),
+    );
+    answer(&mut h);
+    assert!(h.engine.store().loaded().orders_stale);
+    for _ in 0..4 {
+        h.message(
+            "/v5/private",
+            r#"{"success":true,"ret_msg":"pong","op":"ping"}"#,
+        );
+        h.advance(5_000.);
+        answer(&mut h);
+    }
+    assert_eq!(h.socket("/v5/private"), Some(socket), "never reconnected");
+    assert!(!h.engine.store().loaded().orders_stale);
+}
+
+/// TEAL-1099: an account with nothing open is otherwise not listed again for minutes.
+#[test]
+fn a_position_list_that_fails_after_a_reopen_is_asked_for_again() {
+    const SUBSCRIBED: &str = r#"{"success":true,"ret_msg":"","op":"subscribe"}"#;
+    let mut h = ready();
+    let answer = |h: &mut Harness| {
+        while !h.requests.is_empty() {
+            let request = h.requests.remove(0);
+            let body = match request.url.contains("wallet-balance") {
+                true => WALLET,
+                false => EMPTY_LIST,
+            };
+            h.reply(request.id, 200, body);
+        }
+    };
+    h.message("/v5/private", SUBSCRIBED);
+    answer(&mut h);
+    assert!(!h.engine.store().loaded().positions_stale);
+    let socket = h.socket("/v5/private").unwrap();
+    h.event(Event::WsClosed { socket, code: 1006 });
+    assert!(h.engine.store().loaded().positions_stale);
+    h.advance(2_000.);
+    let socket = h.socket("/v5/private").unwrap();
+    h.event(Event::WsOpened { socket });
+    h.message(
+        "/v5/private",
+        r#"{"success":true,"ret_msg":"","op":"auth"}"#,
+    );
+    h.message("/v5/private", SUBSCRIBED);
+    while h.has_request("/v5/position/list") {
+        h.respond("/v5/position/list", 500, "{}");
+    }
+    assert!(h.engine.store().loaded().positions_stale, "listed nothing");
+    // Reads that landed before the gap can cost one more list.
+    for _ in 0..2 {
+        h.advance(6_000.);
+        answer(&mut h);
+    }
+    assert!(!h.engine.store().loaded().positions_stale);
+}
+
+/// TEAL-1370: a close goes out reduce-only, and in hedge mode on the leg it closes.
+#[test]
+fn a_close_order_reduces_the_held_side_in_both_position_modes() {
+    for (hedged, side, index) in [
+        (false, OrderSide::Sell, 0),
+        (false, OrderSide::Buy, 0),
+        (true, OrderSide::Sell, 1),
+        (true, OrderSide::Buy, 2),
+    ] {
+        let mut h = ready();
+        if hedged {
+            h.message(
+                "/v5/private",
+                &position_frame("0").replace(r#""positionIdx":0"#, r#""positionIdx":1"#),
+            );
+        }
+        let mut order = limit("BTCUSDT", side, 0.001, 90_000.0);
+        order.close = Some(true);
+        place(&mut h, 71, vec![order]);
+        let request = h.take("/v5/order/create-batch");
+        let body = body(&request);
+        assert!(body.contains(r#""reduceOnly":true"#), "{body}");
+        let index = format!(r#""positionIdx":{index}"#);
+        assert!(body.contains(&index), "{body}");
+    }
 }

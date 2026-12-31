@@ -994,6 +994,10 @@ impl Woo {
             Self::history_finish(cx, r, Err(VenueError::new(error)));
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn history_budget_refused(cx: &mut Cx<'_, Pending>, r: Request, error: VenueError) {
+        Self::history_finish(cx, r, Err(error));
+    }
     pub(crate) fn history_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
         let Some(r) = self.history.delayed.remove(&timer) else {
             return false;

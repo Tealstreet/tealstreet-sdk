@@ -4,6 +4,7 @@ mod account;
 mod history;
 mod public_read;
 pub mod sign;
+mod telemetry;
 mod trading;
 mod wire;
 
@@ -155,6 +156,8 @@ pub struct Polymarket {
     midpoint_failed: HashSet<usize>,
     quote_times: HashMap<String, f64>,
     trade_times: HashMap<String, f64>,
+    /// Symbols whose `last` is a trade event of this connection, not the seeded midpoint.
+    traded_last: HashSet<String>,
     tick_times: HashMap<String, f64>,
 }
 pub(crate) fn success(response: Response<'_>) -> Result<(), String> {
@@ -206,6 +209,7 @@ impl Polymarket {
             midpoint_failed: Default::default(),
             quote_times: Default::default(),
             trade_times: Default::default(),
+            traded_last: Default::default(),
             tick_times: Default::default(),
         }
     }
@@ -323,6 +327,12 @@ impl Polymarket {
         } else {
             self.live_tickers.overlay(cx.store, &mut rows);
         }
+        // A midpoint that replaced a print is no trade; a print laid back over it still is.
+        self.traded_last.retain(|symbol| {
+            let kept = rows.iter().find(|row| row.symbol == *symbol);
+            kept.map(|row| row.last.to_bits())
+                == cx.store.ticker(symbol).map(|row| row.last.to_bits())
+        });
         cx.store.set_tickers(rows);
     }
     fn advance_midpoints(&mut self, cx: &mut Cx<'_, Pending>, offset: usize) {
@@ -629,7 +639,9 @@ impl Polymarket {
                     *previous = timestamp;
                     if (0.0..=1.0).contains(&p.0) {
                         cx.store.update_ticker(&symbol, |t| t.last = p.0);
+                        cx.store.observe_ticker_fields(&symbol, 1 << 2);
                         self.live_tickers.record(cx.store, &symbol, 1 << 2);
+                        self.traded_last.insert(symbol);
                     }
                 }
             }
@@ -765,10 +777,45 @@ fn valid_level(price: f64, size: f64) -> bool {
     (0.0..=1.0).contains(&price) && size >= 0.0
 }
 impl Venue for Polymarket {
+    fn runs_own_cancel_all(&self) -> bool {
+        true
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        Some(matches!(pending, Pending::Trade(_)))
+    }
+    fn display_name(&self) -> Option<&str> {
+        Some("Polymarket")
+    }
+    // `precision.amount` counts decimal places (2, as in polymarket.exchange.ts:433), not a step.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            step: 10f64.powi(-(market.precision.amount.trunc() as i32)),
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(telemetry::engine_unknown)
+    }
+
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn http_plans() -> bool {
         false
     }
     type Pending = Pending;
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Trade(request) => Some(request.command()),
+            _ => None,
+        }
+    }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match pending {
@@ -779,6 +826,10 @@ impl Venue for Polymarket {
         }
     }
 
+    /// `last` is the midpoint until a trade event prints.
+    fn last_is_trade(&self, _: &safe_cex_engine::Store, symbol: &str) -> bool {
+        self.traded_last.contains(symbol)
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             account: safe_cex_engine::AccountLookup::Query,
@@ -854,6 +905,7 @@ impl Venue for Polymarket {
         c.awaiting_pong = false;
         c.supervisor.retry(cx);
         if i == 0 {
+            self.traded_last.clear();
             for state in self.books.values_mut() {
                 state.synced = false;
                 state.timestamp = 0.0;
@@ -1232,6 +1284,8 @@ impl Venue for Polymarket {
                         is_spot: None,
                         is_perpetual: None,
                         is_read_only: None,
+                        isolated_only: None,
+                        reduce_only_market: false,
                         taker_fee: None,
                         maker_fee: None,
                     });
@@ -1270,8 +1324,11 @@ impl Venue for Polymarket {
         _reason: safe_cex_engine::request_context::Error,
         error: VenueError,
     ) {
-        cx.with_startup_request_failure(pending, error, |cx, pending, error| {
-            self.on_http_failed(cx, pending, error);
+        cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
+            Pending::Trade(request) if request.is_write() => {
+                self.trading_unsent(cx, request, error)
+            }
+            pending => self.on_http_failed(cx, pending, error),
         });
     }
     fn on_http_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {
@@ -1388,7 +1445,7 @@ impl Venue for Polymarket {
             // The engine repairs subscriptions itself; it never forwards this.
             Command::RepairSubscription(_) => {}
             Command::FetchOptionChain { .. }
-            | Command::FetchOptionExpiries { .. }
+            | Command::FetchOptionChains { .. }
             | Command::FetchAccountGreeks { .. } => {
                 public_read::local(
                     cx,
@@ -1396,7 +1453,10 @@ impl Venue for Polymarket {
                     Err("Options are not enabled on this account".into()),
                 );
             }
-            Command::SetTickerSymbols { .. } => {}
+            Command::SetTickerSymbols { .. }
+            | Command::SetTickerReceipts { .. }
+            | Command::SetTickerInterest { .. }
+            | Command::SetBuilderFee { .. } => {}
             Command::Venue { command, .. } => {
                 safe_cex_engine::unsupported_venue_action(cx, command)
             }
@@ -1466,14 +1526,39 @@ impl Venue for Polymarket {
                     cx.clear_timer(t);
                 }
             }
-            Command::CancelOrdersWithSymbols { command, orders } => self.trading_command(
-                cx,
-                Command::CancelOrders {
-                    command,
-                    ids: orders.into_iter().map(|o| o.id).collect(),
-                },
-            ),
-            Command::AmendOrderWithSymbol { .. } => {
+            // Cancelling by id still requires a row unless an algo names its own
+            // lost order (TEAL-25). Validate the whole batch before starting it.
+            Command::CancelOrdersWithSymbols {
+                command,
+                orders,
+                own_orders,
+            } => {
+                if !own_orders
+                    && let Some(named) = orders.iter().find(|o| cx.store.order(&o.id).is_none())
+                {
+                    cx.refuse_command(
+                        Operation::Mutation,
+                        VenueError::new(format!(
+                            "Order {} not found; cancellation requires its row",
+                            named.id
+                        ))
+                        .outcome(safe_cex_engine::Outcome::NotSent),
+                    );
+                    return;
+                }
+                self.trading_command(
+                    cx,
+                    Command::CancelOrders {
+                        command,
+                        ids: orders.into_iter().map(|o| o.id).collect(),
+                    },
+                )
+            }
+            // The engine turned a sized order or amend into the plain one before this.
+            Command::AmendOrderWithSymbol { .. }
+            | Command::CancelVisibleOrder { .. }
+            | Command::PlaceSizedOrders { .. }
+            | Command::AmendOrderSize { .. } => {
                 public_read::local(
                     cx,
                     safe_cex_engine::request_context::Operation::Mutation,
@@ -1482,6 +1567,8 @@ impl Venue for Polymarket {
             }
             command @ (Command::PlaceOrders { .. }
             | Command::CancelOrders { .. }
+            | Command::CancelOrdersWithoutStop { .. }
+            | Command::CoverFilledPart { .. }
             | Command::AmendOrder { .. }
             | Command::CancelSymbolOrders { .. }) => self.trading_command(cx, command),
             command @ (Command::Query { .. }

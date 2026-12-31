@@ -155,9 +155,9 @@ function writeExclusive(filename, value) { fs.writeFileSync(filename, json(value
 function replaceState(filename, state) {
   const temp = `${filename}.next`; writeExclusive(temp, state); fs.renameSync(temp, filename);
 }
-function metadata({ suite, job, run, source }) {
-  check(run && positive(run.id) && positive(run.run_number) && run.run_attempt === 1 && /^[a-f0-9]{40}$/.test(run.head_sha) && ['push', 'pull_request', 'workflow_dispatch'].includes(run.event), 'invalid attempt1 workflow metadata');
-  check(job && positive(job.id) && positive(job.runner_id) && job.run_id === run.id && job.run_attempt === 1 && job.head_sha === run.head_sha && job.name === `Rust / replay measurement (${suite})`, 'invalid physical first job metadata');
+function metadata({ suite, job, run, source, attempt }) {
+  check(run && positive(run.id) && positive(run.run_number) && run.run_attempt === attempt && /^[a-f0-9]{40}$/.test(run.head_sha) && ['push', 'pull_request', 'workflow_dispatch'].includes(run.event), 'workflow metadata is not from the measurable attempt');
+  check(job && positive(job.id) && positive(job.runner_id) && job.run_id === run.id && job.run_attempt === attempt && job.head_sha === run.head_sha && job.name === `Rust / replay measurement (${suite})`, 'invalid physical first job metadata');
   if (run.event === 'pull_request' && source.head !== run.head_sha) {
     // Shallow checkouts hide parents from revision walks, but the immutable
     // commit object still records the exact synthetic merge's parent order.
@@ -165,7 +165,7 @@ function metadata({ suite, job, run, source }) {
     const parents = [...header.matchAll(/^parent ([a-f0-9]{40})$/gm)].map(match => match[1]);
     check(parents.length === 2 && parents[1] === run.head_sha, 'measured PR checkout not bound to tested head');
   } else check(source.head === run.head_sha, 'measured checkout differs from workflow head');
-  return { run: { id: run.id, run_number: run.run_number, run_attempt: 1, head_sha: run.head_sha, event: run.event }, job: { id: job.id, runner_id: job.runner_id, run_id: job.run_id, run_attempt: 1, head_sha: job.head_sha, name: job.name } };
+  return { run: { id: run.id, run_number: run.run_number, run_attempt: attempt, head_sha: run.head_sha, event: run.event }, job: { id: job.id, runner_id: job.runner_id, run_id: job.run_id, run_attempt: attempt, head_sha: job.head_sha, name: job.name } };
 }
 const core = state => Object.fromEntries(['schema', 'root', 'suite', 'mode', 'run', 'job', 'sourceHead', 'inputsSha256', 'policySha256', 'runtimeSha256', 'destination', 'cachePath', 'nodePath', 'environment', 'claims', 'expectedCases', 'manifestSha256'].map(key => [key, state[key]]));
 function loadState(value, root) {
@@ -189,10 +189,10 @@ function loadState(value, root) {
 function environmentSafe() {
   for (const key of ['NODE_OPTIONS', 'NODE_PATH', 'TSX_DISABLE_CACHE', 'TSX_TSCONFIG_PATH']) check(!process.env[key], `unsupported ambient ${key}`);
 }
-export function prepareCollection({ root = process.cwd(), suite, destination, environment, job, run, mode = 'family' }) {
+export function prepareCollection({ root = process.cwd(), suite, destination, environment, job, run, mode = 'family', attempt = 1 }) {
   root = rootIdentity(root); environmentSafe();
   check(['family', 'combined'].includes(mode), 'invalid collection mode');
-  const source = { ...readSourceTree(root), root }, cases = publicCases(root, suite), identity = metadata({ suite, job, run, source });
+  const source = { ...readSourceTree(root), root }, cases = publicCases(root, suite), identity = metadata({ suite, job, run, source, attempt });
   const output = path.join(root, OUTPUT); check(!fs.existsSync(output), 'collection output collision');
   // Refuse accidental reuse of a family archive as a combined build: both modes
   // seal the three files in actual pkg/node directly, without ci-replay metadata.
@@ -203,7 +203,7 @@ export function prepareCollection({ root = process.cwd(), suite, destination, en
   check(cacheEntries.length === 1 && cacheEntries[0].path === CACHE && cacheEntries[0].type === 'directory', 'initial dedicated cache is not empty');
   const policySha256 = sha(read(root, POLICY));
   const claims = cases.map(caseValue => {
-    const claim = { schema: 1, suite, case: caseValue, policySha256, inputsSha256: source.inputsSha256, measuredCheckoutSha: source.head, runId: run.id, runNumber: run.run_number, attempt: 1, firstJobId: job.id, runtimeSha256: runtime.fingerprint };
+    const claim = { schema: 1, suite, case: caseValue, policySha256, inputsSha256: source.inputsSha256, measuredCheckoutSha: source.head, runId: run.id, runNumber: run.run_number, attempt, firstJobId: job.id, runtimeSha256: runtime.fingerprint };
     return { ...claim, key: cohortKey(claim) };
   });
   const tiny = path.join(output, 'cohort'); fs.mkdirSync(tiny); fs.mkdirSync(path.join(output, 'cases'));
@@ -292,7 +292,7 @@ export function afterCpuCase({ context, reportPath, exitCode }) {
   const raw = capturePublicRaw({ root: state.root, report });
   const manifest = verify(state).manifest;
   const evidence = { schema: 1, key: context.key, claim: marker.claim, cache: { prefix, digest: cache.digest, manifestSha256: cache.manifestSha256 }, report, reportBytes: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(reportRaw), reportSha256: sha(reportRaw), exitCode, raw,
-    execution: { runId: String(state.run.id), jobId: String(state.job.id), runnerId: String(state.job.runner_id), attempt: 1, startedAt: marker.startedAt, completedAt,
+    execution: { runId: String(state.run.id), jobId: String(state.job.id), runnerId: String(state.job.runner_id), attempt: state.run.run_attempt, startedAt: marker.startedAt, completedAt,
       measuredCheckoutSha: state.sourceHead, inputsSha256: state.inputsSha256, policySha256: state.policySha256, runtimeSha256: state.runtimeSha256,
       nodeSha256: manifest.node.sha256, initialCacheSha256: marker.initialCacheSha256, finalCacheSha256,
       imageOS: state.environment.ImageOS, imageVersion: state.environment.ImageVersion, architecture: state.environment.arch, nodeVersion: state.environment.nodeVersion } };

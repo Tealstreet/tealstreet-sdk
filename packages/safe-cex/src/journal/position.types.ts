@@ -40,12 +40,7 @@ export type PositionProvenance = 'reported' | 'derived';
  * `realized_pnl`, `total_fee` and `position_side` on one row. Both of its fills axes report
  * `realizedPnl: null` on every row, so a fills fold there refuses every interval.
  */
-export type PositionSourceAxis =
-  | 'closed-positions'
-  | 'closed-positions+orders'
-  | 'fills'
-  | 'fills+orders'
-  | 'orders';
+export type PositionSourceAxis = 'closed-positions' | 'closed-positions+orders' | 'fills' | 'fills+orders' | 'orders';
 
 export type PositionRecord = {
   /**
@@ -121,6 +116,12 @@ export type PositionRecord = {
    */
   readonly venueId?: string;
 
+  /**
+   * Every venue order that closed any of this position. A consumer uses it to replace one
+   * record of a close with a fuller one; absent where the adapter cannot name them all.
+   */
+  readonly closingOrderIds?: readonly string[];
+
   readonly avgEntryPrice: number;
   /** Size-weighted across every closing event; absent while the position is open. */
   readonly avgExitPrice?: number;
@@ -141,7 +142,11 @@ export type PositionRecord = {
   /** Positive = cost to the trader. */
   readonly fees: number;
 
-  /** Signed, positive = received. Never folded into `realizedPnl`. */
+  /**
+   * Signed, positive = received. Never folded into `realizedPnl`.
+   * When unattributed, a fills-derived amount includes only its unambiguous portion
+   * (possibly zero); the unresolved symbol ledger amount is not copied onto each leg.
+   */
   readonly funding: number;
 
   /**
@@ -149,7 +154,8 @@ export type PositionRecord = {
    *
    * Funding arrives per symbol, not per leg. With both hedge legs open there is no
    * venue-reported split, and any allocation we invent is a fabrication — so it is
-   * recorded at symbol level and flagged here rather than silently divided.
+   * retained separately in the fold result's `unattributedFunding` and flagged here
+   * rather than silently divided or duplicated.
    */
   readonly fundingAttributed: boolean;
 

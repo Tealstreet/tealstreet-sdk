@@ -209,6 +209,17 @@ pub fn assert_exchange_metadata_native(native: &ExchangeMetadata, source: &serde
         "native ExchangeMetadata.enableInPreview"
     );
     assert_eq!(
+        native.enabled_in_cli,
+        serde_json::from_value::<Option<bool>>(
+            source
+                .get("enabledInCli")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
+        )
+        .expect("source field enabledInCli"),
+        "native ExchangeMetadata.enabledInCli"
+    );
+    assert_eq!(
         native.hidden_from_new_account_picker,
         serde_json::from_value::<Option<bool>>(
             source

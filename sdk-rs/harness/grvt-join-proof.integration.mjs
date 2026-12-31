@@ -68,10 +68,26 @@ test('GRVT standalone rejects malformed, foreign and expired proof requests and 
       raw.replace('"joinProof":', '"keyRef":"foreign-key","joinProof":'),
       '{"kind":"http","payload":"create_order"}',
     ]) await assert.rejects(r.host.hostedJoinProof(invalid));
-    for (const now of [999, 16001]) { r.now(now); await assert.rejects(r.host.hostedJoinProof(raw)); }
+    r.now(16001);
+    await assert.rejects(r.host.hostedJoinProof(raw));
     const capture = JSON.parse(r.engine.prepareJoinProof(raw, 1000));
     assert.equal(JSON.parse(r.engine.localHostedSigning(capture.id, 1000)).joinProof.version, 1);
     assert.throws(() => r.engine.localHostedSigning(capture.id, 1000));
     assert.equal(r.host.hostedSignings.size, 0);
+  } finally { r.dispose(); }
+});
+test('GRVT standalone signs a challenge issued up to 5 s ahead of the device clock over that challenge, and refuses one further ahead', async () => {
+  const r = rig();
+  try {
+    // TEAL-842: the page clock ignores drift under 1 s, so a fresh challenge can postdate it.
+    const future = request();
+    future.joinProof.statement.issuedAtMs = 10000;
+    r.now(4999);
+    await assert.rejects(r.host.hostedJoinProof(JSON.stringify(future)));
+    r.now(5000);
+    const response = await r.host.hostedJoinProof(JSON.stringify(future));
+    const signature = `0x${Buffer.from(response.joinProof.signature, 'base64').toString('hex')}`;
+    assert.equal(recoverAddress(digest(future.joinProof.statement), signature).toLowerCase(), expected);
+    assert.notEqual(recoverAddress(digest(request().joinProof.statement), signature).toLowerCase(), expected);
   } finally { r.dispose(); }
 });

@@ -207,6 +207,73 @@ fn failed_account_reads_preserve_balance_positions_and_settings() {
     assert_eq!(e.store().setting("ETH").unwrap().leverage, 10.0);
 }
 #[test]
+fn a_failed_snapshot_logs_its_status_and_reason() {
+    for (status, body, reason, code) in [
+        (429, "", "rate limited", None),
+        (429, "<html>a proxy page</html>", "rate limited", None),
+        (
+            200,
+            r#"{"code":23000,"message":"a venue text"}"#,
+            "rate limited",
+            Some("23000"),
+        ),
+        (
+            200,
+            r#"{"code":23100,"message":"a venue text"}"#,
+            "rate limited",
+            Some("23100"),
+        ),
+        (405, "", "rate limited", None),
+        (503, "a proxy page", "HTTP error", None),
+        (
+            200,
+            r#"{"code":21500,"message":"a venue text"}"#,
+            "refused in the answer",
+            Some("21500"),
+        ),
+        (
+            200,
+            r#"{"code":200,"accounts":7,"orders":7}"#,
+            "unreadable rows",
+            None,
+        ),
+    ] {
+        let (mut e, s) = ready_unopened();
+        e.handle(NOW + 1.0, Event::WsOpened { socket: s });
+        for r in requests(&mut e) {
+            reply_at(&mut e, NOW + 2.0, &r, status, body);
+        }
+        let logged = snapshot_failures(&mut e);
+        for read in ["account", "order"] {
+            let line = logged
+                .iter()
+                .find(|line| line.starts_with(&format!("Lighter {read} snapshot failed")))
+                .unwrap_or_else(|| panic!("{read}/{status}: {logged:?}"));
+            assert!(
+                line.contains(&format!("({reason}, HTTP {status}); preserving")),
+                "{line}"
+            );
+            assert!(code.is_none_or(|code| line.contains(code)), "{line}");
+            assert!(!line.contains("a proxy page") && !line.contains("a venue text"));
+        }
+    }
+}
+fn snapshot_failures(
+    e: &mut safe_cex_engine::Engine<safe_cex_venue_lighter::Lighter>,
+) -> Vec<String> {
+    safe_cex_engine::test_support::prepared_actions(e, NOW + 2.0)
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == "snapshot.discarded" =>
+            {
+                Some(format!("{} {:?}", event.message, event.fields))
+            }
+            _ => None,
+        })
+        .collect()
+}
+#[test]
 fn conditional_order_metadata_stays_sticky_across_sparse_updates() {
     let (mut e, s) = ready();
     message(
@@ -369,6 +436,27 @@ fn live_execution_during_initial_five_seconds_is_reported_once() {
         message(&mut e, s, now, &frame);
     }
     assert_eq!(fill_count(e.take_frame(now).unwrap()), 1);
+}
+// AGT-83: the native trade_id is the fill identity; the order id is kept for attribution.
+#[test]
+fn trade_id_is_the_fill_identity_and_equal_partials_stay_distinct() {
+    let (mut e, s) = ready();
+    e.take_frame(NOW);
+    let now = NOW + 1.0;
+    let frame = format!(
+        r#"{{"type":"update/account_all","channel":"account_all:718895","trades":{{"1":[{{"trade_id":"98","order_id":"42","side":"buy","price":"90","size":"0.25","timestamp":{t}}},{{"trade_id":"99","order_id":"42","side":"buy","price":"90","size":"0.25","timestamp":{t}}}]}}}}"#,
+        t = now as u64
+    );
+    message(&mut e, s, now, &frame);
+    let identities: Vec<_> = safe_cex_engine::wire::fills(e.take_frame(now).unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|fill| (fill.id, fill.order_id, fill.amount))
+        .collect();
+    assert_eq!(
+        identities,
+        ["98", "99"].map(|id| (Some(id.to_owned()), "42".to_owned(), 0.25))
+    );
 }
 #[test]
 fn native_hyphenated_types_tif_and_cancel_reasons_preserve_lifecycle() {
@@ -1326,10 +1414,10 @@ fn skipped_position_rows_keep_the_balance_updating() {
     for (row, eth) in [
         // Malformed owned row: its stored copy stays and carries its PnL.
         (r#"{"market_id":1,"position":"bad"}"#, Some(2.0)),
-        // Flat row that fails mapping: a valid closure, not a skip.
+        // Malformed economics cannot prove a zero-exposure closure.
         (
             r#"{"market_id":1,"position":"0","avg_entry_price":"bad"}"#,
-            None,
+            Some(2.0),
         ),
     ] {
         let (mut e, socket) = ready_unopened();
@@ -1344,6 +1432,8 @@ fn skipped_position_rows_keep_the_balance_updating() {
         );
         reply_at(&mut e, NOW + 2., &request, 200, &body);
         assert_eq!(e.store().position("ETH").map(|p| p.contracts), eth, "{row}");
+        assert!(!e.store().positions_complete(), "{row}");
+        assert_eq!(e.store().positions_complete_except().join(","), "");
         let balance = e.store().balance();
         assert_eq!(
             (balance.total, balance.free, balance.used),
@@ -1422,6 +1512,16 @@ fn exhausted_backfill_is_account_scoped_without_a_query_owner() {
 /// than 5s after connecting, and never for the user's own cancel.
 #[test]
 fn a_rejected_order_reports_its_reason_once_from_the_stream() {
+    // The reduce-only cancel reads as the engine's one reduce-only reason.
+    let reduce_only_cancel = format!(
+        "Lighter cancelled the sell ETH order: {}",
+        safe_cex_engine::error::REDUCE_ONLY_REFUSED
+    );
+    // The post-only cancel keeps its words and ends with the engine's post-only reason.
+    let post_only_cancel = format!(
+        "Post-only order would execute immediately as taker; not placed: {}",
+        safe_cex_engine::error::POST_ONLY_REFUSED
+    );
     let (mut e, s) = ready();
     let row = |id: &str, status: &str, extra: &str, time: f64| {
         format!(
@@ -1435,6 +1535,8 @@ fn a_rejected_order_reports_its_reason_once_from_the_stream() {
                 Action::Notice(safe_cex_engine::Notice::Event(event))
                     if event.code == "order.rejected" =>
                 {
+                    let mut names = event.fields.iter().map(|(name, _)| *name);
+                    assert!(names.any(|name| name == "exchangeCancel"), "{event:?}");
                     Some((event.level, event.message))
                 }
                 _ => None,
@@ -1449,14 +1551,14 @@ fn a_rejected_order_reports_its_reason_once_from_the_stream() {
             "canceled-post-only",
             "",
             NOW + 10_000.0,
-            Some("Post-only order would execute immediately as taker; not placed."),
+            Some(post_only_cancel.as_str()),
         ),
         (
             "62",
             "canceled-reduce-only",
             "",
             NOW + 11_000.0,
-            Some("canceled-reduce-only"),
+            Some(reduce_only_cancel.as_str()),
         ),
         (
             "63",
@@ -1716,9 +1818,17 @@ fn post_only_crossing_has_a_plain_message_and_retains_rejection_classification()
         assert_eq!(error.level, safe_cex_engine::Level::Error);
         assert_eq!(
             error.message,
-            "Post-only order would execute immediately as taker; not placed."
+            format!(
+                "Post-only order would execute immediately as taker; not placed: {}",
+                safe_cex_engine::error::POST_ONLY_REFUSED
+            )
         );
         assert!(error.fields.contains(&("kind", "rejected".into())));
+        assert!(
+            error
+                .fields
+                .contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into()))
+        );
         assert!(
             error
                 .fields
@@ -1745,4 +1855,58 @@ fn unsigned_account_snapshot_has_a_twenty_second_reconciliation_budget() {
         e.http_read_class(account.id),
         safe_cex_engine::HttpReadClass::Reconciliation
     );
+}
+
+#[test]
+fn zero_size_stream_with_native_value_is_retained_and_revokes_completeness() {
+    let (mut e, socket) = ready();
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        r#"{"channel":"account_all:718895","positions":{"1":{"position":"0","position_value":"100"}}}"#,
+    );
+    let row = e.store().position("ETH").unwrap();
+    assert_eq!((row.contracts, row.notional), (0.0, 100.0));
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
+fn unreadable_nested_account_population_revokes_completeness() {
+    let (mut e, socket) = ready();
+    assert!(e.store().positions_complete());
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        r#"{"channel":"account_all:718895","data":{"positions":"bad"}}"#,
+    );
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
+fn completeness_review_scalar_snapshot_members_are_not_empty_censuses() {
+    for (positions, complete) in [
+        ("{\"1\":null}", false),
+        ("{\"1\":0}", false),
+        ("{}", true),
+        ("[]", true),
+    ] {
+        let (mut e, socket) = ready_unopened();
+        e.handle(NOW, Event::WsOpened { socket });
+        let held = requests(&mut e);
+        for request in held {
+            if request.url.contains("/account?") {
+                reply(
+                    &mut e,
+                    &request,
+                    200,
+                    &format!(
+                        r#"{{"code":200,"accounts":[{{"index":718895,"collateral":"1000","total_asset_value":"1000","available_balance":"900","positions":{positions}}}]}}"#
+                    ),
+                );
+            }
+        }
+        assert_eq!(e.store().positions_complete(), complete, "{positions}");
+    }
 }

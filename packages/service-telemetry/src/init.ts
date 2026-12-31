@@ -9,8 +9,9 @@ import { boundServiceData } from './scrub';
 /**
  * Sentry for the Bun edge services (`exchange-server`, `candle-server`).
  *
- * These run inside Cloudflare Containers, whose stdout is live-tail only and
- * retained nowhere, and whose Workers have observability off. Before this,
+ * These ran inside Cloudflare Containers (deleted 2026-12-02; no hosted deployment
+ * now), whose stdout was live-tail only and retained nowhere, and whose Workers
+ * had observability off. Before this,
  * Slack was the ONLY durable record either service had — which is why filtering
  * the Slack flood would otherwise have deleted the evidence rather than filed
  * it. Sentry is the record; Slack stays the notification.

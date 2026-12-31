@@ -114,14 +114,15 @@ pub(super) fn websocket_text(key: &str, sign: String, timestamp: f64) -> String 
     struct AuthParams<'a> {
         apikey: &'a str,
         sign: String,
-        timestamp: f64,
+        // WOO refuses `1700000000000.0` as "timestamp invalid" (TEAL-192).
+        timestamp: u64,
     }
     serde_json::to_string(&Auth {
         event: "auth",
         params: AuthParams {
             apikey: key,
             sign,
-            timestamp,
+            timestamp: timestamp as u64,
         },
     })
     .unwrap()

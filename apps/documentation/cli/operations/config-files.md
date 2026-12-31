@@ -76,15 +76,18 @@ on login. Pre-upgrade files with no ownership evidence still require re-entry.
 | `vars.json`            | `Record<string, string>` — static `set @x` only                                                                                                                                                                                                                                                                                                                                                                              | Persistent.                                                                                                                                          |
 | `aliases.json`         | `Record<string, string>`                                                                                                                                                                                                                                                                                                                                                                                                     | Persistent.                                                                                                                                          |
 | `aliases-sync.json`    | `{ cursor, pending[] }`                                                                                                                                                                                                                                                                                                                                                                                                      | Alias changes not yet accepted by the server, and the server revision seen. Deleting it re-syncs from scratch (the account's aliases win conflicts). |
+| `enforced-risk.json`   | `{ enforcedRiskMode, enforcedRiskPlannedStops, enforcedRiskAutoStopExcluded, enforcedRiskAutoStopOwned, spikeTriggers?, positionLocks, fatFingerProtectionCeiling, revision?, readAt }` — the last [enforced risk mode](../reference/safety.md#enforced-risk-mode) setting and [spike rules](../reference/safety.md#spike-rules) read for the signed-in user, as stored (defaults are applied when it is read)               | Replaced on every successful read. Kept through a failed read or an expired login, so the mode is not switched off by an outage.                     |
+| `spike-unfinished/`    | One small file per running CLI and account while a [spike rule](../reference/safety.md#spike-rules) has orders out: what was not confirmed yet                                                                                                                                                                                                                                                                               | Removed when nothing is out. After a crash, the next start reports it once and removes it.                                                           |
 | `whitelist.json`       | `string[]` (symbols)                                                                                                                                                                                                                                                                                                                                                                                                         | Persistent.                                                                                                                                          |
 | `fatfingers.json`      | `Record<string, number>` — symbol → max contracts                                                                                                                                                                                                                                                                                                                                                                            | Persistent.                                                                                                                                          |
 | `simulation.json`      | `{ enabled: boolean }`                                                                                                                                                                                                                                                                                                                                                                                                       | Persistent.                                                                                                                                          |
 | `budget.json`          | `{ usd: number }` — aggregate notional cap (0 = off). Spend is session-only, not stored.                                                                                                                                                                                                                                                                                                                                     | Persistent (cap only).                                                                                                                               |
 | `audit.json`           | `{ enabled: boolean }` — write-op audit log on/off (off by default).                                                                                                                                                                                                                                                                                                                                                         | Persistent.                                                                                                                                          |
-| `audit.log`            | Append-only JSONL — one `{ ts, runId?, account, command, ok, orderIds?, error? }` per write-op while auditing is on; `runId` groups all writes from one typed line / `repeat` / script run, and `[fill]` lines attribute fills back to the placing command/run.                                                                                                                                                              | Append-only; size-capped (~5 MB) then rolled.                                                                                                        |
+| `audit.log`            | Append-only JSONL — one `{ ts, runId?, account, command, ok, orderIds?, error? }` per write-op while auditing is on; `runId` groups all writes from one typed line / `repeat` / script run, and `[fill]` lines attribute fills back to the placing command/run, and `[spike]` lines are what a spike rule did, its order sizes in coins.                                                                                     | Append-only; size-capped (~5 MB) then rolled.                                                                                                        |
 | `audit.log.1`          | Single rotated backup of `audit.log` (the previous ~5 MB). Replaced on each rotation. `audit tail` dips into it when the live log is short after a roll.                                                                                                                                                                                                                                                                     | Overwritten on each rotation.                                                                                                                        |
 | `cli-export.json`      | `{ version: 1, vars: {...}, aliases: {...}, binds: {} }`                                                                                                                                                                                                                                                                                                                                                                     | Written by the REPL `export` command.                                                                                                                |
 | `listener.json`        | `{ listenerId, createdAt }`                                                                                                                                                                                                                                                                                                                                                                                                  | Persistent. Identity for the loopback listener.                                                                                                      |
+| `pairing.json`         | `{ pairingSecret, createdAt }` &nbsp; **— secret, owner-only**                                                                                                                                                                                                                                                                                                                                                               | Persistent. Answers the browser's pairing challenge; registered by check-in.                                                                         |
 | `trusted-clients.json` | `{ clients: TrustedClient[] }`                                                                                                                                                                                                                                                                                                                                                                                               | Persistent. Paired web clients.                                                                                                                      |
 | `hooks.json`           | `{ hooks: Hook[] }` &nbsp; **— contains plaintext secrets**                                                                                                                                                                                                                                                                                                                                                                  | Persistent.                                                                                                                                          |
 | `cli.log`              | Log lines                                                                                                                                                                                                                                                                                                                                                                                                                    | Appended across CLI startups; `logs --clear` clears the active user's log.                                                                           |
@@ -129,26 +132,10 @@ tealstreet`) or for keeping multiple identity configs on one machine.
 
 ---
 
-## Exchange endpoint overrides
+## Exchange endpoints
 
-Most exchange URLs are built into the CLI through safe-cex. HyroTrader defaults
-to Hyro's hosted simulator at `https://sim-tealstreet.hyro.site`, and the standalone
-CLI reads optional overrides from environment variables at process start:
-
-- `NEXT_PUBLIC_HYROTRADER_PROD_REST_URL` — HyroTrader production REST
-  origin override for ordinary `hyrotrader` challenge accounts.
-- `NEXT_PUBLIC_HYROTRADER_PROD_PUBLIC_WS_URL` — optional public
-  WebSocket URL. Defaults to REST origin + `/v5/public/linear`.
-- `NEXT_PUBLIC_HYROTRADER_PROD_PRIVATE_WS_URL` — optional private
-  WebSocket URL. Defaults to REST origin + `/v5/private`.
-
-Use the REST origin only, for example `https://example.hyrotrader.invalid`,
-not a `/v5/...` endpoint path. These variables must be set in the shell that
-launches `tealstreet`, or persisted in your shell profile if you want them
-available every time.
-`NEXT_PUBLIC_HYROTRADER_SIMULATOR_*` is reserved for the shared Tealstreet
-demo/development simulator account and should not be used as a production
-challenge template.
+Exchange URLs are built into the CLI through safe-cex. HyroTrader challenge accounts
+always connect to `https://sim-bybit.hyro.trade`; there is nothing to configure.
 
 ---
 
@@ -175,10 +162,11 @@ path.
 
 ## Backing up
 
-`config.json` and `hooks.json` are the sensitive ones — `config.json`
-contains exchange API credentials, `hooks.json` contains webhook
-secrets. Treat both like credentials. Don't sync them through anything
-unencrypted. The CLI writes both, and `account export` output, as owner-only
+`config.json`, `hooks.json` and `pairing.json` are the sensitive ones —
+`config.json` contains exchange API credentials, `hooks.json` contains webhook
+secrets, and `pairing.json` holds the secret your browser's pairing check
+relies on. Treat all three like credentials. Don't sync them through anything
+unencrypted. The CLI writes all three, and `account export` output, as owner-only
 (`0600`).
 
 Back up the root only to a trusted location: profiles, legacy backups, history
@@ -189,6 +177,7 @@ the nested user directories:
 tar -czf tealstreet-backup.tar.gz \
   --exclude='cli.log' \
   --exclude='hooks.json' \
+  --exclude='pairing.json' \
   --exclude='config.json' \
   ~/.tealstreet
 ```
@@ -268,7 +257,8 @@ means filenames like `buy.ts` are perfectly legal: invoke them as
 `script:` composes with the rest of the chain syntax: `retry N
 script:foo`, `@x = script:foo`, `set ec; script:foo`, webhook fires
 (`hook create alert "script:foo 0.001 BTC"`), and chain operators
-(`;` and `&`).
+(`;` and `&`). [`retry`](../reference/workflow.md#retry) repeats only a script
+marked idempotent, and only when nothing was sent.
 
 After editing a script, run `script reload` in the REPL to re-scan
 the directory. The CLI does **not** auto-reload on file save.

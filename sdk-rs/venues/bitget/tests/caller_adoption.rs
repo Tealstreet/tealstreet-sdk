@@ -366,7 +366,7 @@ fn candle_failures_keep_text_kind_and_outcome() {
         0,
         "unsupported interval sends nothing"
     );
-    let cases: [Case; 5] = [
+    let cases: [Case; 7] = [
         (
             2,
             Some((500, r#"{"code":"00000","data":[]}"#)),
@@ -391,6 +391,16 @@ fn candle_failures_keep_text_kind_and_outcome() {
             "Bitget successful response has no expected list",
         ),
         (6, None, "connection reset"),
+        (
+            7,
+            Some((520, "<html>520</html>")),
+            "Bitget’s reply couldn’t be read (HTTP 520)",
+        ),
+        (
+            8,
+            Some((200, "")),
+            "Bitget’s reply couldn’t be read (HTTP 200)",
+        ),
     ];
     for (command, reply, _) in cases {
         fetch_candles(&mut h, command, safe_cex_engine::model::Interval::M1);
@@ -413,7 +423,7 @@ fn candle_failures_keep_text_kind_and_outcome() {
         // A venue answer takes the table's kind (beta classification); the
         // malformed, unsupported and transport cases stay untyped.
         let kind = match command {
-            2 => Some(safe_cex_engine::ErrorKind::VenueUnavailable),
+            2 | 7 => Some(safe_cex_engine::ErrorKind::VenueUnavailable),
             3 => Some(safe_cex_engine::ErrorKind::AuthInvalid),
             _ => None,
         };

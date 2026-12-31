@@ -92,9 +92,6 @@ impl Venue for Probe {
     fn guard_order_mutations(&self) -> bool {
         self.inner.guard_order_mutations()
     }
-    fn fence_uncertain_cancel_all(&self) -> bool {
-        self.inner.fence_uncertain_cancel_all()
-    }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
         self.inner.start(cx);
     }
@@ -1261,6 +1258,48 @@ fn a_filled_or_resting_parent_returns_its_id_with_either_child_state() {
     }
 }
 
+// AGT-117: a market entry's legs ride in its grouped write, and the live reply names only the
+// filled parent, so the result is that one ID (the host's receipt counts no separate legs).
+// A refused leg keeps the filled parent as known partial evidence instead of `placed`.
+#[test]
+fn a_market_bracket_returns_its_filled_parent_and_reports_a_refused_leg() {
+    for (children, expect_ok) in [
+        (json!(["waitingForTrigger", "waitingForTrigger"]), true),
+        (
+            json!(["waitingForTrigger", {"error":"Insufficient margin to place order."}]),
+            false,
+        ),
+    ] {
+        let (mut e, _) = boot();
+        let order = json!({"symbol":"BTC-PERP","type":"market","side":"buy","amount":1,
+            "stopLoss":80,"takeProfit":120,"clientOrderId":CLOID});
+        let c = Command::PlaceOrders {
+            command: OWNER,
+            orders: vec![serde_json::from_value(order).unwrap()],
+        };
+        let actions = command(&mut e, NOW, c);
+        let request = native_release(&mut e, &actions);
+        let wire: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(wire["action"]["grouping"], "normalTpsl");
+        assert_eq!(wire["action"]["orders"].as_array().unwrap().len(), 3);
+        let response = json!({"status":"ok","response":{"type":"order","data":{"statuses":[
+            {"filled":{"oid":3001,"totalSz":"1","avgPx":"100","cloid":CLOID}},
+            children[0], children[1]
+        ]}}})
+        .to_string();
+        respond(&mut e, NOW + 1., &request, 200, &response);
+        let actions: Vec<_> = e.drain_actions().collect();
+        let result = results(&actions, OWNER);
+        if expect_ok {
+            assert_eq!(result, vec![Ok(r#"["3001"]"#.into())]);
+        } else {
+            let error = result[0].as_ref().unwrap_err();
+            assert_eq!(error.partial.as_ref().unwrap().order_ids, ["3001"]);
+        }
+        no_trade(&actions);
+    }
+}
+
 #[test]
 fn a_deferred_attachment_requires_its_accepted_parent_in_the_parent_row() {
     for statuses in [
@@ -1444,7 +1483,9 @@ fn deferred_child_terminal(status: &str, expire_record: bool, failed_leg: bool) 
                 .collect();
             assert_eq!(
                 terminal.len(),
-                usize::from(failed_leg && !materialized && delivery == 0)
+                usize::from(
+                    failed_leg && delivery == 0 && (!materialized || status.ends_with("Rejected"))
+                )
             );
             if let Some(event) = terminal.first() {
                 for (field, value) in [
@@ -1869,8 +1910,13 @@ fn native_terminal_perp_cancel_completes_or_replaces_once() {
                 assert_eq!(e.store().order("900").unwrap().price, 85.);
                 no_trade(&done);
             } else {
-                assert_eq!(result, vec![Ok("[]".into())]);
+                // The order's own final status proves the cancel (TEAL-1262).
+                assert!(result.is_empty());
                 assert!(e.store().order("9").is_none());
+                no_trade(&a);
+                let a =
+                    answer_amend_read_at(&mut e, NOW + 1., &a, &status_body("1", "1", "canceled"));
+                assert_eq!(results(&a, OWNER), vec![Ok("[]".into())]);
                 no_trade(&a);
             }
         }
@@ -2170,6 +2216,14 @@ fn live_top_level_refusals_are_refusals() {
 }
 
 fn answer_amend_read(e: &mut Engine<Probe>, actions: &[Action], body: &str) -> Vec<Action> {
+    answer_amend_read_at(e, NOW, actions, body)
+}
+fn answer_amend_read_at(
+    e: &mut Engine<Probe>,
+    now: f64,
+    actions: &[Action],
+    body: &str,
+) -> Vec<Action> {
     let preparation = actions
         .iter()
         .find_map(|a| match a {
@@ -2185,7 +2239,7 @@ fn answer_amend_read(e: &mut Engine<Probe>, actions: &[Action], body: &str) -> V
         })
         .expect("a fresh read before any cancel");
     e.http_prepared(
-        NOW,
+        now,
         preparation,
         Prepared {
             id: preparation.attempt().request.0,
@@ -2204,7 +2258,7 @@ fn answer_amend_read(e: &mut Engine<Probe>, actions: &[Action], body: &str) -> V
             _ => None,
         })
         .expect("the read binds its route");
-    assert!(matches!(e.claim_http(NOW, permit), Ok(Claim::Released(_))));
+    assert!(matches!(e.claim_http(now, permit), Ok(Claim::Released(_))));
     let (status, reply) = if body.is_empty() {
         (500, "down")
     } else if body == "429" {
@@ -2212,7 +2266,7 @@ fn answer_amend_read(e: &mut Engine<Probe>, actions: &[Action], body: &str) -> V
     } else {
         (200, body)
     };
-    respond(e, NOW, &read, status, reply);
+    respond(e, now, &read, status, reply);
     e.drain_actions().collect()
 }
 fn unchanged_amend_read(e: &mut Engine<Probe>, actions: &[Action]) -> Vec<Action> {
@@ -2308,6 +2362,15 @@ fn a_remainder_under_ten_dollars_is_refused_before_the_cancel() {
 fn a_failed_read_refuses_the_amend_and_cancels_nothing() {
     let (mut e, socket) = boot();
     seed_order(&mut e, socket);
+    e.handle(
+        1500.,
+        Event::Command(Command::SubscribeOrderBook {
+            symbol: "BTC-PERP".into(),
+        }),
+    );
+    e.drain_actions().for_each(drop);
+    e.handle(1500., Event::WsMessage {socket, text:r#"{"channel":"bbo","data":{"coin":"BTC","time":1500,"bbo":[{"px":"99","sz":"1"},{"px":"101","sz":"1"}]}}"#});
+    e.drain_actions().for_each(drop);
     let actions = command(
         &mut e,
         NOW,
@@ -2349,6 +2412,15 @@ fn a_failed_read_refuses_the_amend_and_cancels_nothing() {
 fn a_rate_limited_read_waits_and_retries_within_its_bound() {
     let (mut e, socket) = boot();
     seed_order(&mut e, socket);
+    e.handle(
+        1500.,
+        Event::Command(Command::SubscribeOrderBook {
+            symbol: "BTC-PERP".into(),
+        }),
+    );
+    e.drain_actions().for_each(drop);
+    e.handle(1500., Event::WsMessage {socket, text:r#"{"channel":"bbo","data":{"coin":"BTC","time":1500,"bbo":[{"px":"99","sz":"1"},{"px":"101","sz":"1"}]}}"#});
+    e.drain_actions().for_each(drop);
     let actions = command(
         &mut e,
         NOW,
@@ -2370,6 +2442,9 @@ fn a_rate_limited_read_waits_and_retries_within_its_bound() {
         .expect("a retry within the bound");
     e.handle(NOW + 1_000.0, Event::TimerFired { timer });
     let actions: Vec<_> = e.drain_actions().collect();
-    let actions = unchanged_amend_read(&mut e, &actions);
-    native_release(&mut e, &actions);
+    let source = json!({"status":"order","order":{"order":{"coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","tif":"Gtc","reduceOnly":false,"children":[]},"status":"open"}});
+    let actions = answer_amend_read_at(&mut e, NOW + 1_000.0, &actions, &source.to_string());
+    let request = native_release_at(&mut e, NOW + 1_000.0, &actions);
+    let wire: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(wire["action"]["type"], "batchModify");
 }

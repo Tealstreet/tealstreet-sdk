@@ -26,7 +26,7 @@ const workflow = readFileSync(workflowPath, 'utf8');
 function checkWorkflow(text) {
   assert.match(text, /^concurrency:\n  group: e2e-shared-test-accounts\n  cancel-in-progress: false\n/m,
     'all branches and targets share credentials; never cancel a running trading suite');
-  assert.match(text, /- name: Verify account isolation\n        run: node --test apps\/web\/cypress\/scripts\/account-isolation\.test\.js\n/);
+  assert.match(text, /- name: Verify account isolation\n        run: node scripts\/node-test\.mjs apps\/web\/cypress\/scripts\/account-isolation\.test\.js\n/);
 }
 
 test('every configured parallel venue has a distinct stable hosted account name', () => {

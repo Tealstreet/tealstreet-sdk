@@ -12,6 +12,10 @@ let documentEmitted = false;
 let pendingWrite: Promise<void> = Promise.resolve();
 let emittedFailed = false;
 export const isJsonDocumentEmitted = () => documentEmitted;
+/** The exit a run owes once its stdout is gone: a failure document already out still fails it. */
+export const jsonExitCode = () => (documentEmitted && emittedFailed ? 1 : 0);
+// A run its terminal ended before its document exits as a SIGHUP's default action did.
+export const jsonTerminalGoneExitCode = () => (documentEmitted ? jsonExitCode() : 129);
 
 /**
  * The one document a `--json` run writes to stdout. Never routed through

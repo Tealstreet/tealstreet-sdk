@@ -1,44 +1,51 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { getExchangeMetadata } from '../../exchangeMetadata';
-import { OKXExchange } from '../reference/okx/okx.exchange';
 import { BROKER_ID, ENDPOINTS } from '../../exchanges/okx/okx.types';
-import { DefaultStore } from '../../store/store.base';
+import { FrameStore } from '../../store/frameStore';
 import { OrderSide, OrderStopTriggerType, OrderType, PositionMode } from '../../types';
+import { nativeFixture } from '../cutover/nativeFixture';
+import { OKXExchange } from '../reference/okx/okx.exchange';
 
 const createExchange = (options: Record<string, any> = {}) => {
-  const store = new DefaultStore();
-  store.update({
-    markets: [
+  const store = new FrameStore();
+  store.apply(
+    nativeFixture(
       {
-        id: 'BTC-USDT-SWAP',
-        symbol: 'BTCUSDT',
-        base: 'BTC',
-        quote: 'USDT',
-        active: true,
-        precision: { amount: 0.001, price: 0.1 },
-        limits: { amount: { min: 0.001, max: 100 }, leverage: { min: 1, max: 100 } },
-        contractSize: 1,
+        markets: [
+          {
+            reduceOnlyMarket: true,
+            id: 'BTC-USDT-SWAP',
+            symbol: 'BTCUSDT',
+            base: 'BTC',
+            quote: 'USDT',
+            active: true,
+            precision: { amount: 0.001, price: 0.1 },
+            limits: { amount: { min: 0.001, max: 100 }, leverage: { min: 1, max: 100 } },
+            contractSize: 1,
+          },
+        ] as any,
+        tickers: [
+          {
+            id: 'BTC-USDT-SWAP',
+            symbol: 'BTCUSDT',
+            bid: 59_999,
+            ask: 60_001,
+            last: 60_000,
+            mark: 60_000,
+            index: 60_000,
+            percentage: 0,
+            openInterest: 0,
+            fundingRate: 0,
+            fundingTime: 0,
+            volume: 0,
+            quoteVolume: 0,
+          },
+        ],
       },
-    ] as any,
-    tickers: [
-      {
-        id: 'BTC-USDT-SWAP',
-        symbol: 'BTCUSDT',
-        bid: 59_999,
-        ask: 60_001,
-        last: 60_000,
-        mark: 60_000,
-        index: 60_000,
-        percentage: 0,
-        openInterest: 0,
-        fundingRate: 0,
-        fundingTime: 0,
-        volume: 0,
-        quoteVolume: 0,
-      },
-    ],
-  });
+      store.markets.map((row) => row.symbol),
+    ),
+  );
 
   const exchange = new OKXExchange(
     'okx',
@@ -94,7 +101,6 @@ describe('audit regression: OKX opening conditional orders', () => {
         side: OrderSide.Buy,
         amount: 0.1254,
         triggerPrice: 60_123.16,
-        reduceOnly: true,
       }),
     ).resolves.toEqual(['algo-1']);
 
@@ -143,45 +149,80 @@ describe('audit regression: OKX opening conditional orders', () => {
     });
   });
 
-  it('keeps opening conditional posSide even when a reduceOnly flag is present in hedge mode', async () => {
+  it.each([
+    [OrderType.StopLoss, OrderSide.Sell, 59_000, 58_900, 'sl'],
+    [OrderType.StopLoss, OrderSide.Buy, 61_000, 61_100, 'sl'],
+    [OrderType.TakeProfit, OrderSide.Sell, 61_000, 60_900, 'tp'],
+    [OrderType.TakeProfit, OrderSide.Buy, 59_000, 59_100, 'tp'],
+  ])('sends a %s %s stop-limit with both its prices', async (type, side, triggerPrice, price, leg) => {
     const { exchange, post } = createExchange();
-    exchange._accountPositionMode = PositionMode.Hedged;
+    const order = { symbol: 'BTCUSDT', type, side, amount: 0.1, triggerPrice, reduceOnly: true };
+    await exchange.placeOrder({ ...order, price });
+    await exchange.placeOrder({ ...order, price: triggerPrice });
+    expect(post.mock.calls.map(([, body]) => [body[`${leg}TriggerPx`], body[`${leg}OrdPx`]])).toEqual([
+      [`${triggerPrice}`, `${price}`],
+      [`${triggerPrice}`, '-1'],
+    ]);
+  });
 
-    await exchange.placeOrder({
+  it('holds a reduce-only trigger on the leg it closes in hedge mode, and refuses it in one-way mode', async () => {
+    const { exchange, post } = createExchange();
+    vi.spyOn(exchange, 'emitAndLogError').mockImplementation(() => undefined as any);
+    const order = {
       symbol: 'BTCUSDT',
       type: OrderType.Conditional,
       side: OrderSide.Buy,
       amount: 0.25,
       triggerPrice: 60_000,
-      reduceOnly: true,
-    });
+    };
 
-    expect(post).toHaveBeenCalledWith(
-      ENDPOINTS.PLACE_ALGO_ORDER,
-      expect.objectContaining({
-        ordType: 'trigger',
-        posSide: 'long',
-      }),
-    );
-  });
-
-  it.each([undefined, 0, -1, Number.NaN])('emits and rejects invalid opening trigger price %s', async (triggerPrice) => {
-    const { exchange, post } = createExchange();
-    const emitAndLogError = vi.spyOn(exchange, 'emitAndLogError').mockImplementation(() => undefined as any);
-
-    await expect(
-      exchange.placeOrder({
-        symbol: 'BTCUSDT',
-        type: OrderType.Conditional,
-        side: OrderSide.Buy,
-        amount: 1,
-        triggerPrice,
-      }),
-    ).rejects.toThrow('Trigger price is required for OKX opening conditional orders');
-
-    expect(emitAndLogError).toHaveBeenCalledWith('Trigger price is required for OKX opening conditional orders');
+    for (const closing of [{ reduceOnly: true }, { close: true }])
+      await expect(exchange.placeOrder({ ...order, ...closing })).rejects.toThrow(/reduce-only/);
     expect(post).not.toHaveBeenCalled();
+
+    exchange._accountPositionMode = PositionMode.Hedged;
+    await exchange.placeOrder(order);
+    await exchange.placeOrder({ ...order, reduceOnly: true });
+    await exchange.placeOrder({ ...order, close: true });
+    expect(post.mock.calls.map(([, body]) => [body.ordType, body.posSide, body.reduceOnly])).toEqual([
+      ['trigger', 'long', undefined],
+      ['trigger', 'short', true],
+      ['trigger', 'short', true],
+    ]);
   });
+
+  it('sends a trailing stop as reduce-only', async () => {
+    const { exchange, post } = createExchange();
+    await exchange.placeOrder({
+      symbol: 'BTCUSDT',
+      type: OrderType.TrailingStopLoss,
+      side: OrderSide.Sell,
+      amount: 0.25,
+      price: 100,
+    });
+    expect(post.mock.calls[0][1]).toMatchObject({ ordType: 'move_order_stop', reduceOnly: true });
+  });
+
+  it.each([undefined, 0, -1, Number.NaN])(
+    'emits and rejects invalid opening trigger price %s',
+    async (triggerPrice) => {
+      const { exchange, post } = createExchange();
+      const emitAndLogError = vi.spyOn(exchange, 'emitAndLogError').mockImplementation(() => undefined as any);
+
+      await expect(
+        exchange.placeOrder({
+          symbol: 'BTCUSDT',
+          type: OrderType.Conditional,
+          side: OrderSide.Buy,
+          amount: 1,
+          triggerPrice,
+        }),
+      ).rejects.toThrow('Trigger price is required for OKX opening conditional orders');
+
+      expect(emitAndLogError).toHaveBeenCalledWith('Trigger price is required for OKX opening conditional orders');
+      expect(post).not.toHaveBeenCalled();
+    },
+  );
 
   it('maps OKX trigger algo orders to opening conditionals', () => {
     const { exchange } = createExchange();
@@ -221,25 +262,30 @@ describe('audit regression: OKX opening conditional orders', () => {
   it('classifies reduce-only trigger rows against their selected trigger source', () => {
     const { exchange, store } = createExchange();
     exchange.markPriceLoaded('BTC-USDT-SWAP');
-    store.update({
-      tickers: [
+    store.apply(
+      nativeFixture(
         {
-          id: 'BTC-USDT-SWAP',
-          symbol: 'BTCUSDT',
-          bid: 59_999,
-          ask: 60_001,
-          last: 60_000,
-          mark: 62_000,
-          index: 60_000,
-          percentage: 0,
-          openInterest: 0,
-          fundingRate: 0,
-          fundingTime: 0,
-          volume: 0,
-          quoteVolume: 0,
+          tickers: [
+            {
+              id: 'BTC-USDT-SWAP',
+              symbol: 'BTCUSDT',
+              bid: 59_999,
+              ask: 60_001,
+              last: 60_000,
+              mark: 62_000,
+              index: 60_000,
+              percentage: 0,
+              openInterest: 0,
+              fundingRate: 0,
+              fundingTime: 0,
+              volume: 0,
+              quoteVolume: 0,
+            },
+          ],
         },
-      ],
-    });
+        store.markets.map((row) => row.symbol),
+      ),
+    );
 
     const [stopLoss] = exchange.mapOrders([
       rawTriggerOrder({
@@ -318,7 +364,12 @@ describe('audit regression: OKX opening conditional orders', () => {
   it('amends trigger edits while preserving the original execution price', async () => {
     const { exchange, post, store } = createExchange();
     const [order] = exchange.mapOrders([rawTriggerOrder({ algoId: 'trigger-edit', ordPx: '60900' })]);
-    store.update({ orders: [order] });
+    store.apply(
+      nativeFixture(
+        { orders: [order] },
+        store.markets.map((row) => row.symbol),
+      ),
+    );
 
     await expect(exchange.updateOrder({ order, update: { price: 60_500, amount: 0.25 } })).resolves.toEqual([
       'trigger-edit',
@@ -338,7 +389,12 @@ describe('audit regression: OKX opening conditional orders', () => {
   it('sends required trigger fields for amount-only trigger edits', async () => {
     const { exchange, post, store } = createExchange();
     const [order] = exchange.mapOrders([rawTriggerOrder({ algoId: 'trigger-edit', ordPx: '60900' })]);
-    store.update({ orders: [order] });
+    store.apply(
+      nativeFixture(
+        { orders: [order] },
+        store.markets.map((row) => row.symbol),
+      ),
+    );
 
     await expect(exchange.updateOrder({ order, update: { amount: 0.25 } })).resolves.toEqual(['trigger-edit']);
 
@@ -359,7 +415,12 @@ describe('audit regression: OKX opening conditional orders', () => {
       data: { data: [{ algoId: 'trigger-edit', sCode: '51000', sMsg: 'trigger price error' }] },
     });
     const [order] = exchange.mapOrders([rawTriggerOrder({ algoId: 'trigger-edit' })]);
-    store.update({ orders: [order] });
+    store.apply(
+      nativeFixture(
+        { orders: [order] },
+        store.markets.map((row) => row.symbol),
+      ),
+    );
 
     await expect(exchange.updateOrder({ order, update: { price: 60_500 } })).rejects.toThrow('trigger price error');
 
@@ -373,11 +434,14 @@ describe('audit regression: OKX opening conditional orders', () => {
       data: { code: '51000', msg: 'top-level trigger error', data: [] },
     });
     const [order] = exchange.mapOrders([rawTriggerOrder({ algoId: 'trigger-edit' })]);
-    store.update({ orders: [order] });
-
-    await expect(exchange.updateOrder({ order, update: { price: 60_500 } })).rejects.toThrow(
-      'top-level trigger error',
+    store.apply(
+      nativeFixture(
+        { orders: [order] },
+        store.markets.map((row) => row.symbol),
+      ),
     );
+
+    await expect(exchange.updateOrder({ order, update: { price: 60_500 } })).rejects.toThrow('top-level trigger error');
 
     expect(emitAndLogError).toHaveBeenCalledWith('top-level trigger error');
   });

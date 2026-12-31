@@ -149,6 +149,8 @@ fn market(
         is_perpetual: None,
         is_inverse: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }
@@ -765,18 +767,12 @@ impl Coinbase {
                     {
                         return;
                     }
-                    let contract = row.future_product_details.as_ref().map_or(Some(1.), |f| {
-                        if f.contract_size.is_empty() {
-                            if expiring { None } else { Some(1.) }
-                        } else {
-                            f.contract_size.parse::<f64>().ok()
-                        }
-                    });
+                    // Only CFM futures are ordered in contracts; INTX and spot take coin (TEAL-1113).
+                    let contract = match &row.future_product_details {
+                        Some(future) if expiring => future.contract_size.parse::<f64>().ok(),
+                        _ => Some(1.),
+                    };
                     let Some(contract) = contract.filter(|n| n.is_finite() && *n > 0.) else {
-                        if !expiring {
-                            *invalid = true;
-                            safe_cex_engine::startup::skipped_row(cx);
-                        }
                         return;
                     };
                     if row.base_increment <= 0.
@@ -907,7 +903,7 @@ impl Coinbase {
                 self.public_failed(cx, pending, super::INTX_MOVED);
                 return;
             }
-            self.public_failed(cx, pending, &format!("Coinbase HTTP {}", response.status));
+            self.public_failed(cx, pending, format!("Coinbase HTTP {}", response.status));
             return;
         }
         match pending {
@@ -1197,8 +1193,9 @@ impl Coinbase {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         pending: Request,
-        error: &str,
+        error: impl Into<safe_cex_engine::VenueError>,
     ) {
+        let error = error.into();
         if let Request::Drb { sequence, .. } = pending {
             self.drb_failed(cx, sequence, error);
             return;
@@ -1212,12 +1209,12 @@ impl Coinbase {
         match pending {
             Request::Candles { command, .. } => {
                 self.public.candle_ranges.remove(&command);
-                failures.push((command, safe_cex_engine::VenueError::new(error)));
+                failures.push((command, error));
             }
             Request::Daily {
                 symbol, generation, ..
             } => {
-                cx.notice(Level::Warn, code::REQUEST_FAILED, error);
+                cx.notice(Level::Warn, code::REQUEST_FAILED, &error.message);
                 if let Some(state) = self
                     .public
                     .daily
@@ -1230,14 +1227,11 @@ impl Coinbase {
             pending => {
                 for deferred in std::mem::take(&mut self.public.deferred) {
                     if let Command::FetchCandles { command, .. } = deferred {
-                        failures.push((
-                            command,
-                            safe_cex_engine::VenueError::new(
-                                "Coinbase public catalogue unavailable",
-                            )
-                            .kind(safe_cex_engine::ErrorKind::Internal)
-                            .venue_message(error),
-                        ));
+                        let mut refusal = error.clone();
+                        refusal.message = "Coinbase public catalogue unavailable".into();
+                        refusal.kind = refusal.kind.or(Some(safe_cex_engine::ErrorKind::Internal));
+                        refusal.venue_message = Some(error.message.clone().into());
+                        failures.push((command, refusal));
                     } else {
                         self.public.deferred.push(deferred);
                     }
@@ -1246,7 +1240,7 @@ impl Coinbase {
                     Request::Products { kind, .. } => Some(kind),
                     _ => None,
                 };
-                cx.notice(Level::Warn, code::REQUEST_FAILED, error);
+                cx.notice(Level::Warn, code::REQUEST_FAILED, &error.message);
                 if let Some(timer) = self.public.poll.take() {
                     cx.clear_timer(timer);
                 }

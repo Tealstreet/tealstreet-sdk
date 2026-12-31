@@ -152,6 +152,33 @@ fn side_flip_zero_and_old_event_cannot_resurrect_a_closed_position() {
     assert!(e.store().positions().is_empty());
 }
 #[test]
+fn streamed_position_leverage_keeps_two_decimals() {
+    // PARITY-EXCEPTION: TS backpack.ws-private.ts:316-318 rounds to a whole number (TEAL-1251).
+    let (mut e, socket) = ready();
+    e.handle(1000.0, Event::WsOpened { socket });
+    seed_requests(&mut e, 1000.0);
+    for (at, (fraction, leverage)) in [
+        ("0.4", 2.5),
+        ("0.08", 12.5),
+        ("0.3333", 3.0),
+        ("0.1", 10.0),
+        ("1", 1.0),
+        ("0", 1.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let event = LONG
+            .replace(r#""f":"0.1""#, &format!(r#""f":"{fraction}""#))
+            .replace("2000000", &(2_000_000 + at).to_string());
+        ws(&mut e, socket, "account.positionUpdate", &event);
+        let position = &e.store().positions()[0];
+        assert_eq!(position.leverage, leverage, "position at {fraction}");
+        let setting = e.store().setting("SOL_USDC_PERP").unwrap();
+        assert_eq!(setting.leverage, leverage, "setting at {fraction}");
+    }
+}
+#[test]
 fn late_and_failed_snapshots_preserve_stream_state() {
     let (mut e, socket) = ready();
     e.handle(1000.0, Event::WsOpened { socket });
@@ -204,6 +231,84 @@ fn duplicate_execution_emits_one_fill_and_never_regresses_order_state() {
     assert_eq!(
         e.store().order("123").unwrap().client_order_id.as_deref(),
         Some("42")
+    );
+}
+
+#[test]
+fn a_fill_without_its_own_price_is_not_known_and_never_the_orders_price() {
+    for (field, price) in [("", 0.0), (r#""L":"139.5","#, 139.5)] {
+        let (mut e, socket) = ready();
+        e.handle(1000.0, Event::WsOpened { socket });
+        seed_requests(&mut e, 1000.0);
+        e.take_frame(1000.0);
+        let fill = format!(
+            r#"{{"e":"orderFill","i":"123","E":3000000,"X":"Filled","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"140","q":"5","z":"5","l":"5",{field}"t":999,"f":"GTC"}}"#
+        );
+        ws(&mut e, socket, "account.orderUpdate", &fill);
+        let frame = e.take_market_frame(2000.0).unwrap();
+        let (_, fills) = safe_cex_engine::wire::sections(frame)
+            .find(|(kind, _)| *kind == safe_cex_engine::wire::section::FILLS)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(fills[..4].try_into().unwrap()), 1);
+        let number = |at: usize| f64::from_le_bytes(fills[at..at + 8].try_into().unwrap());
+        assert_eq!((number(16), number(24)), (price, 5.0));
+    }
+}
+
+#[test]
+fn a_negative_price_is_refused_out_loud_and_its_correction_announced_once() {
+    let (mut e, socket) = ready();
+    e.handle(1000.0, Event::WsOpened { socket });
+    seed_requests(&mut e, 1000.0);
+    e.take_frame(1000.0);
+    let fill = |price| {
+        format!(
+            r#"{{"e":"orderFill","i":"123","E":3000000,"X":"Filled","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"140","q":"5","z":"5","l":"5","L":"{price}","t":999,"f":"GTC"}}"#
+        )
+    };
+    let announced = |e: &mut Driver| {
+        let frame = e.take_market_frame(2000.0)?;
+        let fills = safe_cex_engine::wire::section::FILLS;
+        let (_, fills) = safe_cex_engine::wire::sections(frame).find(|(kind, _)| *kind == fills)?;
+        Some(f64::from_le_bytes(fills[16..24].try_into().unwrap()))
+    };
+    e.drain_actions().for_each(drop);
+    ws(&mut e, socket, "account.orderUpdate", &fill("-1"));
+    assert_eq!(announced(&mut e), None);
+    let said = |a: &Action| format!("{a:?}").contains("fill of order 123");
+    assert_eq!(e.drain_actions().filter(said).count(), 1);
+    ws(&mut e, socket, "account.orderUpdate", &fill("139.5"));
+    assert_eq!(announced(&mut e), Some(139.5));
+    ws(&mut e, socket, "account.orderUpdate", &fill("139.5"));
+    assert_eq!(announced(&mut e), None);
+}
+
+// AGT-83: the native trade id `t` is the fill identity; a row without one keeps the order id.
+#[test]
+fn trade_id_is_the_fill_identity_and_equal_partials_stay_distinct() {
+    let (mut e, socket) = ready();
+    e.handle(1000.0, Event::WsOpened { socket });
+    seed_requests(&mut e, 1000.0);
+    e.take_frame(1000.0);
+    for (filled, trade) in [("1", r#""t":71,"#), ("2", r#""t":72,"#), ("3", "")] {
+        ws(
+            &mut e,
+            socket,
+            "account.orderUpdate",
+            &format!(
+                r#"{{"e":"orderFill","i":"123","c":42,"E":3000000,"X":"PartiallyFilled","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"140","q":"5","z":"{filled}","l":"1","L":"139.5",{trade}"f":"GTC"}}"#
+            ),
+        );
+    }
+    let identities: Vec<_> = safe_cex_engine::wire::fills(e.take_frame(2000.0).unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|fill| (fill.id, fill.order_id, fill.amount))
+        .collect();
+    // The frame writes the order id where `Fill.id` is None (`fill_output::event_id`).
+    assert_eq!(
+        identities,
+        ["71", "72", "123"].map(|id| (Some(id.to_owned()), "123".to_owned(), 1.0))
     );
 }
 
@@ -576,6 +681,7 @@ fn rows_on_hidden_or_unlisted_markets_are_skipped_and_the_snapshot_commits() {
         );
         assert_eq!(e.store().positions().len(), 1);
         assert_eq!(e.store().positions()[0].symbol, SYMBOL);
+        assert_eq!(e.store().positions_complete_except().join(","), symbol);
         assert_eq!(e.store().orders().len(), 1);
         assert_eq!(e.store().orders()[0].id, "123");
         assert_eq!(e.store().balance().total, 1005.0);
@@ -1373,42 +1479,299 @@ fn snapshot_exhaustion_keeps_writes_and_recurring_account_continuation() {
 #[test]
 fn a_refused_key_ends_the_start_with_the_reason() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let mut e = configured_account(safe_cex_venue_backpack::Options {
-        identity: None,
-        read_identity: None,
-        read_credentials_status: None,
-        read_credentials: None,
-        public_data_only: false,
-        key: Some("test-public-key".into()),
-        secret: Some(STANDARD.encode([7u8; 32])),
-        recv_window: None,
-    });
-    e.start(1000.0);
-    let r = seed_requests(&mut e, 1000.0).pop().unwrap();
-    reply(&mut e, &r, 200, MARKETS);
-    let mut failed = 0;
-    for action in safe_cex_engine::test_support::prepared_actions(&mut e, 1000.0) {
-        if let safe_cex_engine::Action::Http(r) = action
-            && r.url.ends_with("/account")
-        {
-            reply(
-                &mut e,
-                &r,
-                401,
-                r#"{"code":"UNAUTHORIZED","message":"bad key"}"#,
-            );
-            failed += safe_cex_engine::test_support::prepared_actions(&mut e, 1000.0)
-                .into_iter()
-                .filter(|a| {
-                    matches!(
-                        a,
-                        safe_cex_engine::Action::Notice(
-                            safe_cex_engine::Notice::StartupFailed { .. }
-                        )
-                    )
-                })
-                .count();
+    for (body, reason) in [
+        (
+            r#"{"code":"UNAUTHORIZED","message":"bad key"}"#,
+            "bad key, code UNAUTHORIZED",
+        ),
+        (
+            r#"{"code":"UNAUTHORIZED","message":"bad key","detail":"made-up detail"}"#,
+            "bad key, code UNAUTHORIZED",
+        ),
+        (
+            "Access denied for https://example.test/account?made=up",
+            "Access denied for https://example.test/account?[redacted]",
+        ),
+    ] {
+        let mut e = configured_account(safe_cex_venue_backpack::Options {
+            identity: None,
+            read_identity: None,
+            read_credentials_status: None,
+            read_credentials: None,
+            public_data_only: false,
+            key: Some("test-public-key".into()),
+            secret: Some(STANDARD.encode([7u8; 32])),
+            recv_window: None,
+        });
+        e.start(1000.0);
+        let r = seed_requests(&mut e, 1000.0).pop().unwrap();
+        reply(&mut e, &r, 200, MARKETS);
+        let mut failed = Vec::new();
+        for action in safe_cex_engine::test_support::prepared_actions(&mut e, 1000.0) {
+            if let safe_cex_engine::Action::Http(r) = action
+                && r.url.ends_with("/account")
+            {
+                reply(&mut e, &r, 401, body);
+                failed.extend(
+                    safe_cex_engine::test_support::prepared_actions(&mut e, 1000.0)
+                        .into_iter()
+                        .filter_map(|a| match a {
+                            safe_cex_engine::Action::Notice(
+                                safe_cex_engine::Notice::StartupFailed { error, .. },
+                            ) => Some(error),
+                            _ => None,
+                        }),
+                );
+            }
+        }
+        assert_eq!(failed.len(), 1, "{body}");
+        assert_eq!(
+            failed[0].message,
+            format!("Backpack refused the API key ({reason})")
+        );
+        assert_eq!(failed[0].venue_message.as_deref(), Some(reason));
+    }
+}
+
+#[test]
+fn malformed_unlisted_position_cannot_certify_empty_population() {
+    let positions = POSITIONS
+        .replace("SOL_USDC_PERP", "MISSING_USDC_PERP")
+        .replace("\"netQuantity\":\"5\"", "\"netQuantity\":\"bad\"");
+    let (e, _, _, _) = ready_catalogue(MARKETS, &positions, "[]");
+    assert!(e.store().loaded().positions);
+    assert!(e.store().positions().is_empty());
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
+fn missing_position_payload_revokes_completeness() {
+    let (mut e, socket) = ready();
+    e.handle(1000.0, Event::WsOpened { socket });
+    seed_requests(&mut e, 1000.0);
+    assert!(e.store().positions_complete());
+    e.handle(
+        2000.0,
+        Event::WsMessage {
+            socket,
+            text: r#"{"stream":"account.positionUpdate.SOL_USDC_PERP"}"#,
+        },
+    );
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
+fn native_expiry_reasons_reach_the_host_as_closed_refusal_causes() {
+    for (reason, cause) in [
+        ("StopWithoutPosition", Some("REDUCE_ONLY_NO_POSITION")),
+        ("PostOnlyTaker", Some("POST_ONLY_WOULD_TAKE")),
+        ("ReduceOnlyNotReduced", None),
+        ("unknown-code", None),
+    ] {
+        let (mut e, socket) = ready();
+        e.handle(1000., Event::WsOpened { socket });
+        e.drain_actions().for_each(drop);
+        let row = serde_json::json!({"e":"orderExpired","R":reason,"i":"123","E":2000000,"X":"Expired","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"140","q":"5","z":"0","f":"GTC","r":true,"y":true});
+        ws(&mut e, socket, "account.orderUpdate", &row.to_string());
+        let causes: Vec<_> = e
+            .drain_actions()
+            .filter_map(|action| match action {
+                Action::Notice(Notice::Event(event)) if event.code == "order.rejected" => {
+                    Some(event.fields)
+                }
+                _ => None,
+            })
+            .collect();
+        if let Some(cause) = cause {
+            assert_eq!(causes.len(), 1);
+            assert!(causes[0].contains(&("causeCode", cause.into())));
+            assert!(causes[0].contains(&("orderId", "123".into())));
+        } else {
+            assert!(causes.is_empty());
         }
     }
-    assert_eq!(failed, 1);
+}
+
+const TRIGGER: &str = r#"{"id":"124","symbol":"SOL_USDC_PERP","side":"Ask","orderType":"Market","triggerPrice":"130","triggerBy":"MarkPrice","triggerQuantity":"5","quantity":"5","executedQuantity":"0","reduceOnly":true,"status":"TriggerPending","createdAt":1000}"#;
+
+/// Asks for a causal read of SOL; only a read released after this can answer.
+fn ask_for_cover(e: &mut Driver) -> safe_cex_engine::HttpRequest {
+    e.handle(
+        1000.0,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 900,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec![SYMBOL.into()]),
+                token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+            },
+        }),
+    );
+    orders_request(e, 1000.0).expect("the ask reads the orders")
+}
+fn orders_request(e: &mut Driver, now: f64) -> Option<safe_cex_engine::HttpRequest> {
+    safe_cex_engine::test_support::prepared_actions(e, now)
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Http(request) if request.url.ends_with("/api/v1/orders") => Some(request),
+            _ => None,
+        })
+}
+fn covered(e: &mut Driver) -> bool {
+    use safe_cex_engine::wire::{section, sections};
+    sections(e.snapshot_frame(1000.0)).any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+}
+#[test]
+fn the_whole_orders_list_with_its_triggers_answers_a_causal_ask() {
+    let (mut e, _) = ready();
+    assert!(!covered(&mut e));
+    let read = ask_for_cover(&mut e);
+    assert!(!covered(&mut e));
+    reply(&mut e, &read, 200, &format!("[{ORDER},{TRIGGER}]"));
+    assert!(e.store().order("123").is_some());
+    assert!(e.store().order("124").is_some());
+    assert!(covered(&mut e));
+}
+#[test]
+fn a_failed_or_partly_unreadable_orders_list_never_covers() {
+    let bad = TRIGGER.replace(r#""createdAt":1000"#, r#""createdAt":{}"#);
+    for (status, body) in [
+        (500, "{}".to_owned()),
+        (200, "{}".to_owned()),
+        (200, format!("[{ORDER},{bad}]")),
+    ] {
+        let (mut e, _) = ready();
+        let read = ask_for_cover(&mut e);
+        reply(&mut e, &read, status, &body);
+        assert!(!covered(&mut e), "{status} {body}");
+    }
+}
+#[test]
+fn an_order_placed_after_the_read_started_leaves_it_uncovered_until_a_newer_read() {
+    let (mut e, socket) = ready();
+    e.handle(1000.0, Event::WsOpened { socket });
+    seed_requests(&mut e, 1000.0);
+    let read = ask_for_cover(&mut e);
+    ws(
+        &mut e,
+        socket,
+        "account.orderUpdate",
+        r#"{"e":"orderAccepted","i":"123","c":42,"E":2000000,"X":"New","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"140","q":"5","z":"0","f":"GTC"}"#,
+    );
+    reply(&mut e, &read, 200, "[]");
+    assert!(!covered(&mut e));
+    assert!(e.store().order("123").is_some());
+    let timers: Vec<_> = e
+        .drain_actions()
+        .filter_map(|action| match action {
+            Action::SetTimer { timer, at_ms } if at_ms <= 3000.0 => Some((timer, at_ms)),
+            _ => None,
+        })
+        .collect();
+    for (timer, at) in timers {
+        e.handle(at, Event::TimerFired { timer });
+    }
+    let next = orders_request(&mut e, 3000.0).expect("the owed ask reads again");
+    reply(&mut e, &next, 200, &format!("[{ORDER}]"));
+    assert!(covered(&mut e));
+}
+/// An order on a market the client does not carry, listed beside `ORDER`.
+fn with_uncarried_order() -> String {
+    let spot = ORDER
+        .replace(SYMBOL, "SOL_USDC")
+        .replace("\"123\"", "\"456\"");
+    format!("[{spot},{ORDER}]")
+}
+#[test]
+fn an_order_on_an_uncarried_market_leaves_the_carried_ones_covered() {
+    let (mut e, _) = ready();
+    let read = ask_for_cover(&mut e);
+    reply(&mut e, &read, 200, &with_uncarried_order());
+    assert!(covered(&mut e));
+    assert!(e.store().order("123").is_some());
+    assert!(e.store().order("456").is_none(), "skipped, never claimed");
+    // A page lifts a held market on this send time, so it must move with every such read.
+    e.handle(
+        9000.0,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 901,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        }),
+    );
+    let read = orders_request(&mut e, 9000.0).expect("the ask reads the orders");
+    reply(&mut e, &read, 200, &with_uncarried_order());
+    assert_eq!(e.store().account_read_cover(), Some(9000.0));
+}
+#[test]
+fn a_row_naming_no_market_never_covers() {
+    for row in [
+        ORDER.replace(SYMBOL, ""),
+        ORDER.replace(&format!(r#""symbol":"{SYMBOL}","#), ""),
+    ] {
+        let (mut e, _) = ready();
+        let read = ask_for_cover(&mut e);
+        reply(&mut e, &read, 200, &format!("[{row}]"));
+        assert!(!covered(&mut e), "{row}");
+    }
+}
+#[test]
+fn a_pending_trigger_repair_does_not_withhold_the_read_that_lifts_holds() {
+    // No triggerBy: the read proposes a repair, which waits while the order rests.
+    let unrepaired = TRIGGER.replace(r#""triggerBy":"MarkPrice","#, "");
+    let (mut e, _) = ready();
+    e.handle(
+        9000.0,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 900,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        }),
+    );
+    let read = orders_request(&mut e, 9000.0).expect("the ask reads the orders");
+    reply(&mut e, &read, 200, &format!("[{ORDER},{unrepaired}]"));
+    assert!(e.store().order("124").is_some());
+    assert_eq!(e.store().account_read_cover(), Some(9000.0));
+}
+#[test]
+fn a_repair_that_only_waits_leaves_a_causal_ask_answered() {
+    let unrepaired = TRIGGER.replace(r#""triggerBy":"MarkPrice","#, "");
+    let rows = format!("[{ORDER},{unrepaired}]");
+    let (mut e, _) = ready();
+    let read = ask_for_cover(&mut e);
+    reply(&mut e, &read, 200, &rows);
+    let cancel = safe_cex_engine::test_support::prepared_actions(&mut e, 1000.0)
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Http(request) if request.method == safe_cex_engine::Method::Delete => {
+                Some(request)
+            }
+            _ => None,
+        })
+        .expect("the repair cancels first");
+    assert!(!covered(&mut e), "starting the repair changes the order");
+    reply(
+        &mut e,
+        &cancel,
+        400,
+        r#"{"code":"INVALID_ORDER","message":"x"}"#,
+    );
+    // An ordinary later read answers the same ask: nothing asks again.
+    e.handle(
+        9000.0,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 901,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        }),
+    );
+    let read = orders_request(&mut e, 9000.0).expect("the refresh reads the orders");
+    reply(&mut e, &read, 200, &rows);
+    assert!(e.store().order("124").is_some());
+    assert!(covered(&mut e));
+}
+
+/// TEAL-1258: the list says which symbol it misses, and that nothing else is missing.
+#[test]
+fn an_unreadable_row_of_a_listed_market_leaves_the_list_plainly_incomplete() {
+    let positions = POSITIONS.replace("\"netQuantity\":\"5\"", "\"netQuantity\":\"bad\"");
+    let (e, _, _, _) = ready_catalogue(MARKETS, &positions, "[]");
+    assert!(e.store().loaded().positions && !e.store().positions_complete());
+    assert_eq!(e.store().positions_complete_except().join(","), "");
 }

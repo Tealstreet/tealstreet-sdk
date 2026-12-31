@@ -1,27 +1,45 @@
 import { BaseCommand } from '../BaseCommand';
 import type { CommandContext, CommandResult } from '../Command';
 import type { ExchangeLike } from '../../types';
-import { PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { add, adjust } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestMultiple';
 import { amountPrecisionOf } from '../../utils/marketPrecision';
-import { resolveCompleteMarketSymbol, resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
+import { resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
 import { baseToNativeContracts } from '@tealstreet/safe-cex/src/utils/baseToNativeContracts';
+import { releaseUnsentCliOrders } from '../../order/enforcedRisk/gate';
+import { checkBudget, enforceFatfinger, sizeToNotional } from '../../order/openingGuards';
+import { runOrderLegs, type OrderLeg } from '../../order/orderOutcome';
 import { nativeCloseSize, prepareCliAmendPrice } from '../../order/prepareCliOrder';
-import type { Market } from '@tealstreet/safe-cex/src/types';
+import { requireCliMarket } from '../../order/requireCliMarket';
+import type { Market, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import { nativeAmountRules } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
-import { roundPercentageCloseSize } from '@tealstreet/script-api-core/src/order/orderPricing';
+import { assertSendableOrderSize, roundPercentageCloseSize } from '@tealstreet/script-api-core/src/order/orderPricing';
+import {
+  isPriceToken,
+  isUsdSizeToken,
+  looksLikeNonSymbolToken,
+  parseOrderSize,
+  parsePriceToken,
+  usdSizeAmount,
+} from '../../order/orderTokens';
 
-// Preserve MEXC's original native intent until shared preparation can validate it.
+// An opening size rounds down, so no more is ordered than was entered (TEAL-1400). MEXC's published step is in coins:
+// order preparation refuses a closing size that isn't whole contracts, so that is rounded down here too. It must not
+// reach 0, a stop's whole position (TEAL-1207).
 const roundParsedSize = (
   exchange: ExchangeLike,
-  market: Market | undefined,
+  market: Market,
   raw: number,
   roundDown = false,
+  closing = false,
 ): number => {
-  const rules = market ? nativeAmountRules(market, exchange.name) : undefined;
-  if (roundDown) return roundToNearestMultipleDown(raw, rules?.step ?? amountPrecisionOf(market));
-  return rules?.basePerContract !== undefined ? raw : adjust(raw, amountPrecisionOf(market));
+  const rules = nativeAmountRules(market, exchange.name);
+  if (roundDown || !closing) return roundToNearestMultipleDown(raw, rules.step);
+  if (rules.basePerContract === undefined) return adjust(raw, amountPrecisionOf(market));
+  const size = roundToNearestMultipleDown(raw, rules.step);
+  assertSendableOrderSize(raw, size, { symbol: market.symbol, type: OrderType.Market });
+  return size;
 };
 
 class OrderArgumentError extends Error {
@@ -34,6 +52,11 @@ class OrderArgumentError extends Error {
  * Base class for trading commands with utility methods for size/price processing
  */
 export abstract class TradingBaseCommand extends BaseCommand {
+  /** For `prepareCliOrder`: warns when resting orders made a reduce-only order smaller than asked. */
+  protected cutNotice(ctx: CommandContext): (cut: string) => void {
+    return (cut) => this.printWarning(ctx, cut);
+  }
+
   // Resolve the leading symbol slot before scanning modifiers, so an alias
   // such as REDUCE has only its symbol role in this position.
   protected resolveLeadingSymbolSlot(ctx: CommandContext, index: number): CommandContext {
@@ -60,11 +83,11 @@ export abstract class TradingBaseCommand extends BaseCommand {
     operands: Readonly<Record<string, number>> = {},
     symbolAfter = leadingSymbolIndex,
   ): void {
-    if (ctx.exchange === null) return;
+    const exchange = ctx.exchange;
+    if (exchange === null) return;
     const args = ctx.args._;
-    const catalog = ctx.exchange.store?.markets;
     if (args[leadingSymbolIndex] === '%all%') return;
-    if (this.validateSymbols(ctx.exchange, args[leadingSymbolIndex]?.split(',')).length > 0) return;
+    if (this.validateSymbols(exchange, args[leadingSymbolIndex]?.split(',')).length > 0) return;
     const operandSlots = new Set<number>();
     const keywordSlots = new Set<number>();
     for (let index = 1; index < args.length; index++) {
@@ -80,7 +103,11 @@ export abstract class TradingBaseCommand extends BaseCommand {
       if (operandSlots.has(index) || keywordSlots.has(index)) continue;
       const token = args[index];
       if (token === '%all%') return;
-      const listed = token.split(',').every((symbol) => resolveCompleteMarketSymbol(catalog, symbol) !== undefined);
+      const listed = token
+        .split(',')
+        .every(
+          (symbol) => !this.tokenLooksLikeNonSymbol(symbol) && resolveMarketSymbol(exchange, symbol) !== undefined,
+        );
       if (listed === false) continue;
       if (modifiers.includes(token.toLowerCase())) candidates.push(token);
       else return;
@@ -125,13 +152,13 @@ export abstract class TradingBaseCommand extends BaseCommand {
    */
   protected looksLikePrice(str: string | number): boolean {
     // Optional `$` prefix, optional +/- prefix, a number with an optional
-    // decimal part, and an optional trailing `%`.
+    // decimal part, and an optional trailing `%` (`orderTokens.ts`).
     //
     // The percent used to be a separate `\d+%` alternative, which accepted `1%`
     // and rejected `0.1%` — and `stop at 0.1%` is StopCommand's own first
     // documented example, so it threw "Price 0.1% does not look like a price".
     // Fractional percentages are the normal case for a tight stop.
-    return /^\$?[+-]?\d+(\.\d+)?%?$/.test(String(str));
+    return isPriceToken(String(str));
   }
 
   /**
@@ -141,23 +168,22 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * like `buy 100` fails loud rather than coercing).
    */
   protected looksLikeSize(str: string | number): boolean {
-    const s = String(str);
-    return /^\$\d+(\.\d+)?$/.test(s) || /^\d+(\.\d+)?\$$/.test(s);
+    return isUsdSizeToken(String(str));
   }
 
   /** Strip the leading or trailing `$` and parse the number. Caller
    *  must have already verified `looksLikeSize`. */
   protected parseUsdAmount(size: string): number {
-    if (size.startsWith('$')) return parseFloat(size.slice(1));
-    if (size.endsWith('$')) return parseFloat(size.slice(0, -1));
-    throw new Error(`Invalid USD size: ${size}`);
+    const amount = usdSizeAmount(size);
+    if (amount === undefined || !Number.isFinite(amount)) throw new Error(`Invalid USD size: ${size}`);
+    return amount;
   }
 
   /**
    * Convert a percentage string to an absolute price
    */
   protected convertPercentageToPrice(percentage: string, currentPrice: number): number {
-    const cleanPercentage = parseFloat(percentage.replace('%', ''));
+    const cleanPercentage = this.parseOrderNumber(percentage.replace('%', ''));
     return currentPrice + currentPrice * (cleanPercentage / 100);
   }
 
@@ -165,19 +191,36 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * Process a price argument - handles percentages and relative prices
    */
   protected processPrice(price: string, currentPrice: number): string {
-    // Strip leading $ if present
-    const cleanPrice = price.startsWith('$') ? price.slice(1) : price;
-
-    if (!this.looksLikePrice(price)) {
+    const parsed = parsePriceToken(price);
+    if (!parsed) {
       throw new Error(`Price ${price} does not look like a price`);
     }
-    if (cleanPrice.endsWith('%')) {
-      return this.convertPercentageToPrice(cleanPrice, currentPrice).toString();
+    if (parsed.kind === 'percent') {
+      return this.convertPercentageToPrice(parsed.text, currentPrice).toString();
     }
-    if (cleanPrice.startsWith('+') || cleanPrice.startsWith('-')) {
-      return String(add(currentPrice, parseFloat(cleanPrice)));
+    if (parsed.kind === 'offset') {
+      return String(add(currentPrice, parsed.amount));
     }
-    return cleanPrice;
+    return parsed.text;
+  }
+
+  /**
+   * The leg a percentage size is measured on. An order that reduces closes the opposite side; an entry uses its own
+   * side when a hedge account holds it, else the only position there is.
+   */
+  protected sizingSide(
+    exchange: ExchangeLike,
+    symbol: string,
+    side: OrderSide,
+    reduceOnly: boolean,
+  ): PositionSide | undefined {
+    const [opens, closes] =
+      side === OrderSide.Buy ? [PositionSide.Long, PositionSide.Short] : [PositionSide.Short, PositionSide.Long];
+    if (reduceOnly) return closes;
+    const holdsOwnSide = (exchange.store?.positions ?? []).some(
+      (position) => position.symbol === symbol && position.side === opens && position.contracts !== 0,
+    );
+    return holdsOwnSide ? opens : undefined;
   }
 
   /**
@@ -199,10 +242,11 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * @param defaultPercentScope which scope a bare `%` resolves to
    *        when no `%bal`/`%pos` suffix is present. Entry commands
    *        (`buy`, non-reduce `chase`) pass `'balance'`; exit commands
-   *        (`close`, reduce-only `stop`/`chase`) pass `'position'`.
+   *        (`close`, reduce-only `stop`/`chase`) pass `'position'`,
+   *        which also rounds a MEXC size down to whole contracts.
    * @param price resolved order price; omitted for market-price sizing.
    * @param sizeFraction share of the requested size, applied before lot rounding.
-   * @param roundDown floor scale shares so lot rounding cannot exceed the allocation.
+   * @param roundDown floor a closing size too: a scale share must not exceed its allocation.
    */
   protected parseSizeAndConvertIfUsd(
     exchange: ExchangeLike,
@@ -215,30 +259,21 @@ export abstract class TradingBaseCommand extends BaseCommand {
     sizeFraction = 1,
     roundDown = false,
   ): number {
-    const trimmed = size.trim();
+    // Spot holds no position, so a size there rounds down whatever the order is flagged (TEAL-1400).
+    const isSpot = exchange.store?.markets?.find((market) => market.symbol === symbol)?.isSpot === true;
+    const closing = defaultPercentScope === 'position' && !isSpot;
+    const parsed = parseOrderSize(size, { allowPercent: allowPercentage, defaultPercentScope });
+    if (!parsed.ok) {
+      throw new Error(
+        parsed.reason === 'invalidPercentage'
+          ? `Invalid percentage: ${size}`
+          : `Invalid size "${size}". Use $1000, 1000$, or NN% (or NN%bal / NN%pos).`,
+      );
+    }
 
-    // Percent forms (only when allowed)
-    if (allowPercentage && /^[+-]?\d+(\.\d+)?(%|%bal|%pos)$/.test(trimmed)) {
-      let scope: 'position' | 'balance' = defaultPercentScope;
-      let pctStr = trimmed;
-      if (trimmed.endsWith('%bal')) {
-        scope = 'balance';
-        pctStr = trimmed.slice(0, -4);
-      } else if (trimmed.endsWith('%pos')) {
-        scope = 'position';
-        pctStr = trimmed.slice(0, -4);
-      } else {
-        pctStr = trimmed.slice(0, -1);
-      }
-      const pct = parseFloat(pctStr);
-      if (!Number.isFinite(pct) || pct <= 0) {
-        throw new Error(`Invalid percentage: ${size}`);
-      }
-
-      const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
-      if (!market) {
-        throw new Error(`Market data not found for symbol ${symbol}`);
-      }
+    if (parsed.size.kind === 'percent') {
+      const { percent: pct, scope } = parsed.size;
+      const market = requireCliMarket(exchange, symbol);
 
       if (scope === 'position') {
         const position = exchange.store?.positions?.find(
@@ -251,7 +286,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
         // `contractSize`, so `close 50%` on an OKX-shaped market asked for a
         // multiple of the position rather than half of it.
         const full = nativeCloseSize(exchange, position);
-        return defaultPercentScope === 'position'
+        return closing
           ? roundPercentageCloseSize(full, Math.min(pct, 100) * sizeFraction, market, exchange.name)
           : roundParsedSize(exchange, market, (full * pct * sizeFraction) / 100, roundDown);
       }
@@ -261,7 +296,9 @@ export abstract class TradingBaseCommand extends BaseCommand {
       if (!balance) {
         throw new Error('Balance not available yet, try again');
       }
-      const positionForLev = (exchange.store?.positions ?? []).find((p) => p.symbol === symbol && p.contracts !== 0);
+      const positionForLev = (exchange.store?.positions ?? []).find(
+        (p) => p.symbol === symbol && p.contracts !== 0 && (side === undefined || p.side === side),
+      );
       const leverage = positionForLev?.leverage ?? 1;
       const notional = (balance.free * leverage * pct * sizeFraction) / 100;
       // Inverse contracts are USD-denominated: each contract is
@@ -272,7 +309,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
       // explanation in `notionalToSize`.
       if (market.isInverse) {
         const contractSize = market.contractSize && market.contractSize > 0 ? market.contractSize : 1;
-        return roundParsedSize(exchange, market, notional / contractSize, roundDown);
+        return roundParsedSize(exchange, market, notional / contractSize, roundDown, closing);
       }
       const conversionPrice =
         price === undefined
@@ -282,14 +319,16 @@ export abstract class TradingBaseCommand extends BaseCommand {
         throw new Error(`Price not available for ${symbol}`);
       }
       // See notionalToSize — linear venues can still carry a ctVal (OKX).
-      return roundParsedSize(exchange, market, baseToNativeContracts(market, notional / conversionPrice), roundDown);
+      return roundParsedSize(
+        exchange,
+        market,
+        baseToNativeContracts(market, notional / conversionPrice),
+        roundDown,
+        closing,
+      );
     }
 
-    if (this.looksLikeSize(trimmed)) {
-      return this.notionalToSize(exchange, symbol, this.parseUsdAmount(trimmed) * sizeFraction, price, roundDown);
-    }
-
-    throw new Error(`Invalid size "${size}". Use $1000, 1000$, or NN% (or NN%bal / NN%pos).`);
+    return this.notionalToSize(exchange, symbol, parsed.size.usd * sizeFraction, price, roundDown, closing);
   }
 
   /**
@@ -323,12 +362,14 @@ export abstract class TradingBaseCommand extends BaseCommand {
     notional: number,
     price?: number,
     roundDown = false,
+    closing = false,
   ): number {
-    const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
+    // Without it a contract would be sized as one coin, and a chase would start unchecked by enforced risk mode.
+    const market = requireCliMarket(exchange, symbol);
 
-    if (market?.isInverse) {
+    if (market.isInverse) {
       const contractSize = market.contractSize && market.contractSize > 0 ? market.contractSize : 1;
-      return roundParsedSize(exchange, market, notional / contractSize, roundDown);
+      return roundParsedSize(exchange, market, notional / contractSize, roundDown, closing);
     }
 
     // Use the same validated tick-rounded price that order preparation sends.
@@ -343,7 +384,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
     // on its linear swaps (1000 DOGE, 0.01 BTC), so the base amount has to be
     // divided by it to get the native contract count.
     const baseAmount = notional / conversionPrice;
-    return roundParsedSize(exchange, market, baseToNativeContracts(market ?? { contractSize: 1 }, baseAmount), roundDown);
+    return roundParsedSize(exchange, market, baseToNativeContracts(market, baseAmount), roundDown, closing);
   }
 
   /**
@@ -354,10 +395,11 @@ export abstract class TradingBaseCommand extends BaseCommand {
   }
 
   /**
-   * Transform a symbol to the exchange's format
+   * The exchange's own symbol for typed input, or the input uppercased when no market matches, so
+   * the caller's `validateSymbol` reports it as unknown.
    */
   protected transformSymbol(exchange: ExchangeLike, symbol: string): string {
-    return resolveMarketSymbol(exchange.store?.markets, symbol);
+    return resolveMarketSymbol(exchange, symbol) ?? symbol.trim().toUpperCase();
   }
 
   /**
@@ -380,8 +422,8 @@ export abstract class TradingBaseCommand extends BaseCommand {
     }
     const resolved = symbols.map((symbol) => {
       if (this.tokenLooksLikeNonSymbol(symbol)) return undefined;
-      const complete = resolveCompleteMarketSymbol(exchange.store?.markets, symbol);
-      return complete !== undefined && this.validateSymbol(exchange, complete) ? complete : undefined;
+      const market = resolveMarketSymbol(exchange, symbol);
+      return market !== undefined && this.validateSymbol(exchange, market) ? market : undefined;
     });
     if (!resolved.every((symbol): symbol is string => symbol !== undefined)) return [];
     this.assertUniqueSymbols(resolved);
@@ -409,18 +451,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * ("orderQty is required").
    */
   protected tokenLooksLikeNonSymbol(token: string): boolean {
-    if (typeof token !== 'string') return false;
-    const t = token.trim();
-    if (!t) return false;
-    // Size-shaped: $N, N$, N%, N%bal, N%pos.
-    if (this.looksLikeSize(t)) return true;
-    if (/^\d+(?:\.\d+)?(?:%|%bal|%pos)$/.test(t)) return true;
-    // Pure-numeric / signed numeric — e.g. price-shaped tokens that
-    // someone might accidentally pass into the trailing-symbol scan.
-    if (/^[+-]?\d+(?:\.\d+)?$/.test(t)) return true;
-    // Percent without a markers — `5%`, `-1.1%`.
-    if (/^[+-]?\d+(?:\.\d+)?%$/.test(t)) return true;
-    return false;
+    return typeof token === 'string' && looksLikeNonSymbolToken(token);
   }
 
   /**
@@ -481,14 +512,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * error, NOT a hard exception.
    */
   protected enforceFatfinger(ctx: CommandContext, symbol: string, contracts: number): void {
-    const limit = ctx.preprocessStore?.getFatfinger(symbol);
-    if (limit === undefined || !Number.isFinite(limit) || limit <= 0) return;
-    if (Math.abs(contracts) > limit) {
-      throw new Error(
-        `fatfinger: ${symbol} order size ${Math.abs(contracts)} exceeds limit ${limit}. ` +
-          `Use \`fatfinger ${limit * 2} ${symbol}\` to raise it or \`unfatfinger ${symbol}\` to remove.`,
-      );
-    }
+    enforceFatfinger(ctx.preprocessStore, symbol, contracts);
   }
 
   /**
@@ -500,16 +524,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * rather than mis-counting.
    */
   protected sizeToNotional(exchange: ExchangeLike, symbol: string, amount: number, orderPrice?: number): number {
-    const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
-    if (market?.isInverse) {
-      const contractSize = market.contractSize && market.contractSize > 0 ? market.contractSize : 1;
-      return Math.abs(amount) * contractSize;
-    }
-    const price = orderPrice ?? exchange.store?.tickers?.find((t) => t.symbol === symbol)?.last;
-    if (!price) return 0;
-    // The inverse of `baseToNativeContracts`: a linear contract (OKX, BloFin) is `contractSize` base.
-    const contractSize = market?.contractSize && market.contractSize > 0 ? market.contractSize : 1;
-    return Math.abs(amount) * contractSize * price;
+    return sizeToNotional(exchange, symbol, amount, orderPrice);
   }
 
   /**
@@ -530,18 +545,60 @@ export abstract class TradingBaseCommand extends BaseCommand {
     orderPrice?: number,
     pendingNotional = 0,
   ): number {
-    const store = ctx.preprocessStore;
-    const cap = store?.getBudget();
-    if (!store || !cap || cap <= 0) return 0;
-    const notional = this.sizeToNotional(exchange, symbol, amount, orderPrice);
-    if (notional <= 0) return 0; // can't price → don't gate (fail open)
-    const spent = store.getBudgetSpent() + pendingNotional;
-    if (spent + notional > cap) {
-      throw new Error(
-        `budget: $${spent.toFixed(2)} spent + $${notional.toFixed(2)} this order exceeds the $${cap.toFixed(2)} cap. ` +
-          `Use \`budget reset\` to clear, \`budget <usd>\` to raise it, or \`budget off\` to disable.`,
-      );
+    return checkBudget(ctx.preprocessStore, exchange, symbol, amount, orderPrice, pendingNotional);
+  }
+
+  /**
+   * Send orders `prepareCliOrder(s)` made, in turn. Each one that adds exposure first passes the health, fatfinger and
+   * budget checks, and is charged to the budget once accepted. A refusal releases what the unsent orders reserved.
+   */
+  protected async submitPreparedOrders(ctx: CommandContext, prepared: PlaceOrderOpts[]): Promise<string[]> {
+    const exchange = ctx.exchange;
+    if (!exchange) throw new Error('Not connected to exchange');
+    if (typeof exchange.placeOrder !== 'function') throw new Error('Exchange does not support placing orders');
+    // read after preparing: enforced risk mode wraps the method to settle what its gate admitted
+    const placeOrder = exchange.placeOrder;
+    const notionals = new Map<PlaceOrderOpts, number>();
+    let pendingNotional = 0;
+    try {
+      for (const order of prepared) {
+        if (order.reduceOnly) continue;
+        const blocked = this.healthGate(ctx);
+        if (blocked) throw new Error(blocked);
+        this.enforceFatfinger(ctx, order.symbol, order.amount);
+        const notional = this.checkBudget(ctx, exchange, order.symbol, order.amount, order.price, pendingNotional);
+        notionals.set(order, notional);
+        pendingNotional += notional;
+      }
+    } catch (error) {
+      // nothing was sent: the enforced-risk reservations these orders took hold nothing
+      releaseUnsentCliOrders(prepared);
+      throw error;
     }
-    return notional;
+
+    const legs: OrderLeg[] = [];
+    for (const order of prepared) {
+      legs.push({
+        name: order.symbol,
+        run: async (sending) => {
+          if (!order.reduceOnly) {
+            const blocked = this.healthGate(ctx);
+            if (blocked) throw new Error(blocked);
+          }
+          sending();
+          const ids = await placeOrder.call(exchange, order);
+          const notional = notionals.get(order) ?? 0;
+          if (notional > 0) ctx.preprocessStore?.addBudgetSpent(notional);
+          return ids;
+        },
+      });
+    }
+    const { orderIds, failure, error } = await runOrderLegs('place', legs, { attemptAll: false });
+    if (error) {
+      // the orders after a failed one are never sent; a dispatched order is settled by its own answer
+      releaseUnsentCliOrders(prepared);
+      throw legs.length === 1 ? failure : error;
+    }
+    return orderIds;
   }
 }

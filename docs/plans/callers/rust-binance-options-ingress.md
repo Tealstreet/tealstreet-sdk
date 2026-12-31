@@ -2,7 +2,7 @@
 
 The Binance adopter enables the engine's command-options feature alongside
 product-semantics, matching its advertised Options capability. This links
-fetchOptionChain, fetchOptionExpiries and fetchAccountGreeks into isolated
+fetchOptionChain, fetchOptionChains and fetchAccountGreeks into isolated
 native and browser/wasm command ingress, using the existing handlers and
 caller custody. Other Binance variants keep their existing capability records.
 

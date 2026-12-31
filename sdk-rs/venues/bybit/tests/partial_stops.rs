@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Owner-decided Partial TP/SL drag semantics against the shared and inverse TS contracts.
 //! Payloads follow Bybit V5 order, position and trading-stop wire records.
 mod support;
@@ -7,6 +8,30 @@ mod proof_terminal;
 
 #[path = "partial_stops/proof_readiness.rs"]
 mod proof_readiness;
+
+#[path = "partial_stops/never_unprotected.rs"]
+mod never_unprotected;
+
+#[path = "partial_stops/post_cancel_change.rs"]
+mod post_cancel_change;
+
+#[path = "partial_stops/stale_reference.rs"]
+mod stale_reference;
+
+#[path = "partial_stops/price_through_both.rs"]
+mod price_through_both;
+
+#[path = "partial_stops/own_cancel_frame.rs"]
+mod own_cancel_frame;
+
+#[path = "partial_stops/native_amend.rs"]
+mod native_amend;
+
+#[path = "partial_stops/not_open.rs"]
+mod not_open;
+
+#[path = "partial_stops/part_filled_entry.rs"]
+mod part_filled_entry;
 
 use safe_cex_engine::model::{OrderStatus, OrderType};
 use safe_cex_engine::{Command, Event, HttpRequest};
@@ -171,9 +196,20 @@ fn ready(profile: Profile) -> Harness {
         ticker.last = 100.0;
         ticker.index = 100.0;
     }
-    h.engine.store_mut().set_tickers(tickers);
+    observe_reference_prices(&mut h, tickers);
     h.requests.clear();
     h
+}
+
+/// Install these rows as freshly observed: an unchanged value in `set_tickers`
+/// keeps its old seen-time (AGT-55), so the observation is reported explicitly.
+fn observe_reference_prices(h: &mut Harness, tickers: Vec<safe_cex_engine::model::Ticker>) {
+    let store = h.engine.store_mut();
+    store.set_tickers(tickers);
+    let symbols: Vec<String> = store.tickers().iter().map(|t| t.symbol.clone()).collect();
+    for symbol in symbols {
+        store.observe_ticker_fields(&symbol, (1 << 2) | (1 << 3) | (1 << 4));
+    }
 }
 
 fn body(request: &HttpRequest) -> &str {
@@ -219,6 +255,18 @@ fn amend(h: &mut Harness, price: Option<f64>, amount: Option<f64>) {
         price,
         amount,
     });
+    h.refuse_native_amend();
+}
+
+/// Existing cancellation/put-back cases now exercise the explicit native-refusal fallback.
+impl Harness {
+    fn refuse_native_amend(&mut self) {
+        let h = self;
+        if h.has_request("/v5/order/amend") {
+            h.respond("/v5/order/amend", 200, r#"{"retCode":110060,"retMsg":"Under full TP/SL mode, it is not allowed to modify TP/SL","result":{}}"#);
+            h.advance(250.);
+        }
+    }
 }
 
 fn accept_cancel(h: &mut Harness, profile: Profile) {
@@ -1551,6 +1599,7 @@ fn review_dk2_concurrent_same_stop_amend_does_not_restore_over_the_newer_edit() 
         price: Some(78000.),
         amount: None,
     });
+    h.refuse_native_amend();
     if !h.has_request(profile.cancel_path()) {
         assert!(matches!(h.result(92), Some(Err(_))));
         return;
@@ -1634,9 +1683,9 @@ fn review_dk2_definitively_refused_restore_is_serialized_as_unprotected_and_does
 }
 
 /// While an edit of a Partial stop is in flight, a cancel of that stop (or of every
-/// order on its symbol) waits its turn as refused, so a later put-back cannot undo it.
+/// order on its symbol) waits its turn, so a later put-back cannot undo it.
 #[test]
-fn a_cancel_of_a_stop_whose_edit_is_in_flight_is_refused_before_it_is_sent() {
+fn a_cancel_of_a_stop_whose_edit_is_in_flight_waits_for_that_edit() {
     for cancel in [
         Command::CancelOrders {
             command: 92,
@@ -1651,6 +1700,7 @@ fn a_cancel_of_a_stop_whose_edit_is_in_flight_is_refused_before_it_is_sent() {
         set_reference_prices(&mut h, 79130.0, 79130.0);
         amend(&mut h, Some(79124.9), None);
         let first_cancel = h.take(profile.cancel_path());
+        let all = matches!(cancel, Command::CancelSymbolOrders { .. });
         h.command(cancel);
         assert!(
             !h.requests
@@ -1659,13 +1709,29 @@ fn a_cancel_of_a_stop_whose_edit_is_in_flight_is_refused_before_it_is_sent() {
             "{:?}",
             h.requests.iter().map(|r| &r.url).collect::<Vec<_>>()
         );
-        assert!(matches!(h.result(92), Some(Err(_))));
+        assert!(h.result(92).is_none());
         let original = h.engine.store().order("partial").unwrap().clone();
         h.reply(first_cancel.id, 200, r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"partial"},"retExtInfo":{"list":[{"code":0,"msg":"OK"}]}}"#);
         confirm_partial_reads(&mut h, profile, &original);
         let replacement = h.take("/v5/position/trading-stop");
         h.reply(replacement.id, 200, OK);
         assert!(matches!(h.result(91), Some(Ok(_))));
+        h.advance(1_000.);
+        if all {
+            let sent = h.take("/v5/order/cancel-all");
+            h.reply(
+                sent.id,
+                200,
+                r#"{"retCode":0,"retMsg":"OK","result":{"list":[],"success":"1"}}"#,
+            );
+            assert!(matches!(h.result(92), Some(Ok(_))), "{:?}", h.result(92));
+            continue;
+        }
+        // Bybit gives the new stop another ID and does not say which: no "done" for that one.
+        let sent = h.take("/v5/order/cancel-batch");
+        h.reply(sent.id, 200, r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"orderId":"partial"}]},"retExtInfo":{"list":[{"code":0,"msg":"OK"}]}}"#);
+        let error = h.result(92).unwrap().as_ref().unwrap_err();
+        assert!(error.contains("may still be open"), "{error}");
     }
 }
 
@@ -1676,7 +1742,7 @@ fn set_reference_prices(h: &mut Harness, mark: f64, last: f64) {
         ticker.last = last;
     }
     h.message("/v5/private", r#"{"op":"pong"}"#);
-    h.engine.store_mut().set_tickers(tickers);
+    observe_reference_prices(h, tickers);
 }
 
 fn defer_partial_cancel(h: &mut Harness) -> safe_cex_engine::request_context::Preparation {
@@ -1687,7 +1753,7 @@ fn defer_partial_cancel(h: &mut Harness) -> safe_cex_engine::request_context::Pr
                 command: 91,
                 id: "partial".into(),
                 price: Some(95.0),
-                amount: None,
+                amount: Some(7.0),
             },
             None,
         )
@@ -1842,6 +1908,7 @@ fn partial_stop_rechecks_moved_reference_at_physical_release_and_unwinds_for_nex
         price: Some(90.0),
         amount: None,
     });
+    h.refuse_native_amend();
     let request = h.take(profile.cancel_path());
     let original = h.engine.store().order("partial").unwrap().clone();
     h.reply(request.id, 200, r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"partial"},"retExtInfo":{"list":[{"code":0,"msg":"OK"}]}}"#);
@@ -1913,7 +1980,7 @@ fn partial_stop_fresh_reference_boundary_is_inclusive_for_every_profile() {
                 true,
             );
             h.now += age;
-            amend(&mut h, Some(95.0), None);
+            amend(&mut h, Some(95.0), Some(7.0));
             if age == 5000.0 {
                 assert!(h.has_request(profile.cancel_path()), "{profile:?}");
                 assert!(h.result(91).is_none());
@@ -2093,6 +2160,9 @@ fn partial_cancel_ack_waits_for_a_target_terminal_read_before_any_create() {
     assert!(proof.url.contains("orderId=partial"), "{}", proof.url);
 }
 
+/// AGT-34: these rows still never PROVE the cancellation on the first read. A row
+/// showing the old stop live or filled ends the edit with no second stop; otherwise
+/// one final orderId read follows and the replacement goes out instead of no stop.
 #[test]
 fn partial_absent_live_filled_or_mismatched_native_rows_never_prove_cancellation() {
     for refusal in [
@@ -2143,17 +2213,58 @@ fn partial_absent_live_filled_or_mismatched_native_rows_never_prove_cancellation
         }})
         .to_string();
         h.respond("&orderId=partial", 200, &answer);
-        // Three realtime reads, then the bounded history polls for an absent stop.
-        for _ in 0..8 {
-            if h.result(91).is_some() {
+        // Three realtime reads, the bounded history polls, then one final orderId read.
+        for _ in 0..12 {
+            h.advance(1_500.0);
+            if !h.has_request("&orderId=partial") {
                 break;
             }
-            assert!(!h.has_request("/v5/position/trading-stop"));
-            h.advance(1_500.0);
+            set_reference_prices(&mut h, 100.0, 100.0);
             h.respond("&orderId=partial", 200, &answer);
         }
-        assert!(!h.has_request("/v5/position/trading-stop"), "{refusal}");
-        assert!(h.unknown.contains(&91), "{refusal}: {:?}", h.notices);
+        h.advance(200.0);
+        if matches!(refusal, "open" | "filled") {
+            assert!(!h.has_request("/v5/position/trading-stop"), "{refusal}");
+            let error = h
+                .notices
+                .iter()
+                .find_map(|notice| match notice {
+                    safe_cex_engine::Notice::CommandFailed { command: 91, error } => Some(error),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{refusal}: {:?}", h.result(91)));
+            assert!(
+                error.message.contains("no replacement was placed"),
+                "{error:?}"
+            );
+            continue;
+        }
+        assert!(
+            h.has_request("/v5/position/trading-stop"),
+            "{refusal}: {:?}",
+            h.result(91)
+        );
+        // Only a final read naming the old stop's own id as cancelled proves it gone.
+        assert_eq!(
+            h.engine.store().order("partial").unwrap().status == OrderStatus::Canceled,
+            matches!(refusal, "wrong-trigger" | "wrong-size"),
+            "{refusal}"
+        );
+        h.respond("/v5/position/trading-stop", 200, OK);
+        // Proven by the final read: done. Otherwise the result says a second stop may exist.
+        if matches!(refusal, "wrong-trigger" | "wrong-size") {
+            assert!(
+                h.result(91).is_some_and(Result::is_ok),
+                "{refusal}: {:?}",
+                h.notices
+            );
+        } else {
+            let result = h.result(91).unwrap().as_ref().unwrap_err();
+            assert!(
+                result.contains("Check your open orders for a second stop"),
+                "{refusal}: {result}"
+            );
+        }
     }
 }
 
@@ -2197,8 +2308,12 @@ fn partial_cancellation_poll_waits_for_native_terminal_evidence() {
     assert!(h.result(91).is_some_and(|result| result.is_ok()));
 }
 
+/// AGT-34: was `partial_proof_transport_loss_never_creates_or_claims_protection`, which
+/// sealed Unknown with `protection: None` after a certain cancel. A lost read is read
+/// again with backoff; only when every read is lost does the edit end, and then it says
+/// explicitly that the position is unprotected (no venue write can follow a failed read).
 #[test]
-fn partial_proof_transport_loss_never_creates_or_claims_protection() {
+fn partial_proof_transport_loss_ends_explicitly_unprotected() {
     let profile = PROFILES[0];
     let mut h = ready(profile);
     seed(
@@ -2212,11 +2327,17 @@ fn partial_proof_transport_loss_never_creates_or_claims_protection() {
     );
     amend(&mut h, Some(95.0), None);
     h.respond(profile.cancel_path(), 200, r#"{"retCode":0,"result":{"orderId":"partial"},"retExtInfo":{"list":[{"code":0,"msg":"OK"}]}}"#);
-    let request = h.take("&orderId=partial");
-    h.event(Event::HttpFailed {
-        request: request.id,
-        error: "lost native cancellation proof",
-    });
+    for _ in 0..30 {
+        if !h.has_request("&orderId=partial") {
+            break;
+        }
+        let request = h.take("&orderId=partial");
+        h.event(Event::HttpFailed {
+            request: request.id,
+            error: "lost native cancellation proof",
+        });
+        h.advance(1_500.0);
+    }
     assert!(!h.has_request("/v5/position/trading-stop"));
     let error = h
         .notices
@@ -2226,13 +2347,17 @@ fn partial_proof_transport_loss_never_creates_or_claims_protection() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(
+    assert_ne!(
         error.outcome,
         Some(safe_cex_engine::Outcome::Unknown),
         "{error:?}"
     );
-    assert_eq!(error.protection, None, "{error:?}");
-    assert!(error.message.contains("Open Orders"), "{error:?}");
+    assert_eq!(
+        error.protection,
+        Some(safe_cex_engine::error::Protection::Unprotected),
+        "{error:?}"
+    );
+    assert!(error.message.contains("re-place"), "{error:?}");
 }
 
 #[test]
@@ -2259,10 +2384,12 @@ fn partial_edits_refuse_filled_or_unprotected_orders_before_cancel() {
     }
 }
 
+/// AGT-34: this pin required positive standalone provenance for ANY put-back, so a
+/// refused replacement of an attached or paired stop left no stop at all. Every shape
+/// now goes back; unproven lineage is worded as a standalone put-back.
 #[test]
 fn pinfix_partial_restore_requires_positive_standalone_provenance() {
     // TS cancel/replace context: reference/bybit/bybit.exchange.ts:3221-3224.
-    // Lead preservation rule keeps master's native-lineage guarded put-back beyond this TS flow.
     for shape in [
         "standalone",
         "attached",
@@ -2311,13 +2438,9 @@ fn pinfix_partial_restore_requires_positive_standalone_provenance() {
             200,
             r#"{"retCode":10001,"retMsg":"replacement refused","result":{}}"#,
         );
-        if shape == "standalone" {
-            h.advance(200.0);
-            assert!(h.has_request("/v5/position/trading-stop"));
-            h.respond("/v5/position/trading-stop", 200, OK);
-        } else {
-            assert!(!h.has_request("/v5/position/trading-stop"), "{shape}");
-        }
+        h.advance(200.0);
+        assert!(h.has_request("/v5/position/trading-stop"), "{shape}");
+        h.respond("/v5/position/trading-stop", 200, OK);
         let error = h
             .notices
             .iter()
@@ -2328,16 +2451,14 @@ fn pinfix_partial_restore_requires_positive_standalone_provenance() {
             .unwrap();
         assert_eq!(
             error.protection,
-            Some(if shape == "standalone" {
-                safe_cex_engine::error::Protection::Restored
-            } else {
-                safe_cex_engine::error::Protection::Unprotected
-            }),
+            Some(safe_cex_engine::error::Protection::Restored),
             "{shape}: {error:?}"
         );
-        if shape != "standalone" {
-            assert!(error.message.contains("re-place"), "{error:?}");
-        }
+        assert_eq!(
+            error.message.contains("standalone"),
+            shape != "standalone",
+            "{shape}: {error:?}"
+        );
     }
 }
 
@@ -2370,6 +2491,8 @@ fn partial_put_back_never_rounds_the_original_native_size_to_current_precision()
     assert_eq!(payload["slSize"], "7.0004");
 }
 
+/// AGT-34: the census no longer gates the put-back (an unproven lineage withheld it and
+/// left no stop); it only words the put-back as standalone when lineage is unproven.
 #[test]
 fn partial_history_census_uses_proved_creation_time_and_keeps_incomplete_or_paired_rows_unproven() {
     for profile in PROFILES {
@@ -2444,14 +2567,11 @@ fn partial_history_census_uses_proved_creation_time_and_keeps_incomplete_or_pair
                 r#"{"retCode":10001,"retMsg":"replacement refused","result":{}}"#,
             );
             h.advance(200.0);
-            assert_eq!(
+            assert!(
                 h.has_request("/v5/position/trading-stop"),
-                census == "complete",
-                "{profile:?}/{census}: only proved standalone lineage may put back"
+                "{profile:?}/{census}: a cancelled stop always goes back"
             );
-            if census == "complete" && h.has_request("/v5/position/trading-stop") {
-                h.respond("/v5/position/trading-stop", 200, OK);
-            }
+            h.respond("/v5/position/trading-stop", 200, OK);
             let error = h
                 .notices
                 .iter()
@@ -2460,14 +2580,14 @@ fn partial_history_census_uses_proved_creation_time_and_keeps_incomplete_or_pair
                     _ => None,
                 })
                 .unwrap();
-            let expected = if census == "complete" {
-                safe_cex_engine::error::Protection::Restored
-            } else {
-                safe_cex_engine::error::Protection::Unprotected
-            };
             assert_eq!(
                 error.protection,
-                Some(expected),
+                Some(safe_cex_engine::error::Protection::Restored),
+                "{profile:?}/{census}: {error:?}"
+            );
+            assert_eq!(
+                error.message.contains("standalone"),
+                census != "complete",
                 "{profile:?}/{census}: {error:?}"
             );
             assert!(
@@ -2519,7 +2639,7 @@ fn partial_initial_cancel_prearms_open_orders_words_for_engine_owned_failures() 
             if failure == "refused" {
                 assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
                 assert!(error.message.contains("cancel refused"), "{error:?}");
-                assert!(!error.message.contains("unknown outcome"), "{error:?}");
+                assert!(!error.message.contains("confirm"), "{error:?}");
             } else {
                 assert_eq!(
                     error.outcome,
@@ -2527,8 +2647,7 @@ fn partial_initial_cancel_prearms_open_orders_words_for_engine_owned_failures() 
                     "{error:?}"
                 );
                 assert!(
-                    error.message.contains("unknown outcome")
-                        && error.message.contains("Open Orders"),
+                    error.message.contains("confirm") && error.message.contains("open orders"),
                     "{profile:?}/{failure}: {error:?}"
                 );
             }
@@ -2613,7 +2732,7 @@ fn partial_initial_cancel_preparation_timeout_does_not_claim_an_unknown_write() 
         "{error:?}"
     );
     assert!(error.message.contains("timed out"), "{error:?}");
-    assert!(!error.message.contains("unknown outcome"), "{error:?}");
+    assert!(!error.message.contains("confirm"), "{error:?}");
     assert_eq!(error.protection, None);
     assert_eq!(
         h.engine.store().order("partial").unwrap().status,
@@ -2623,8 +2742,10 @@ fn partial_initial_cancel_preparation_timeout_does_not_claim_an_unknown_write() 
     assert!(!h.has_request("/v5/position/trading-stop"));
 }
 
+/// AGT-34: was `..._without_history_or_put_back`; an unproved creation time still skips
+/// the history census, but a refused replacement now puts the old stop back (standalone).
 #[test]
-fn partial_unproved_creation_time_allows_replacement_without_history_or_put_back() {
+fn partial_unproved_creation_time_allows_replacement_without_history() {
     for profile in PROFILES {
         for (created, succeeds) in [
             "missing",
@@ -2633,7 +2754,7 @@ fn partial_unproved_creation_time_allows_replacement_without_history_or_put_back
             "-1",
             "NaN",
             "18446744073709551616",
-            "1001",
+            "future",
         ]
         .into_iter()
         .flat_map(|created| [(created, true), (created, false)])
@@ -2652,6 +2773,8 @@ fn partial_unproved_creation_time_allows_replacement_without_history_or_put_back
             let mut target = native_partial_target(&h, profile, &original);
             if created == "missing" {
                 target.as_object_mut().unwrap().remove("createdTime");
+            } else if created == "future" {
+                target["createdTime"] = (h.now as u64 + 10000).to_string().into();
             } else {
                 target["createdTime"] = created.into();
             }
@@ -2676,8 +2799,8 @@ fn partial_unproved_creation_time_allows_replacement_without_history_or_put_back
                 },
             );
             assert!(!h.has_request("/v5/order/history"), "{created}");
-            assert!(!h.has_request("/v5/position/trading-stop"), "{created}");
             if succeeds {
+                assert!(!h.has_request("/v5/position/trading-stop"), "{created}");
                 assert!(
                     !h.notices.iter().any(|notice| matches!(
                         notice,
@@ -2694,6 +2817,12 @@ fn partial_unproved_creation_time_allows_replacement_without_history_or_put_back
                 );
                 continue;
             }
+            h.advance(200.0);
+            let restore = h.take("/v5/position/trading-stop");
+            let body: serde_json::Value =
+                serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
+            assert_eq!(body["stopLoss"], "90", "{created}");
+            h.reply(restore.id, 200, OK);
             let error = h
                 .notices
                 .iter()
@@ -2704,11 +2833,12 @@ fn partial_unproved_creation_time_allows_replacement_without_history_or_put_back
                 .unwrap();
             assert_eq!(
                 error.protection,
-                Some(safe_cex_engine::error::Protection::Unprotected),
+                Some(safe_cex_engine::error::Protection::Restored),
                 "{created}: {error:?}"
             );
             assert!(
-                error.message.contains("replacement refused") && error.message.contains("re-place"),
+                error.message.contains("replacement refused")
+                    && error.message.contains("standalone"),
                 "{created}: {error:?}"
             );
         }
@@ -2784,7 +2914,7 @@ fn partial_unknown_replacement_or_put_back_never_restores_or_resends() {
                 "{leg}/{status}/{reply}: {error:?}"
             );
             assert_eq!(error.protection, None, "{error:?}");
-            assert!(error.message.contains("Open Orders"), "{error:?}");
+            assert!(error.message.contains("open orders"), "{error:?}");
         }
     }
 }
@@ -3242,6 +3372,14 @@ fn assert_applied_restored_partial_failure(h: &Harness) {
         .as_ref()
         .expect("partial edit indexed outcomes");
     use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
+    let elements = if elements.len() == 4 {
+        assert!(
+            matches!(&elements[0].result, ElementResult::NotSent { error: Some(error) } if error.message.contains("not allowed to modify"))
+        );
+        &elements[1..]
+    } else {
+        &elements[..]
+    };
     assert_eq!(elements.len(), 3);
     assert!(
         matches!(&elements[0].result, ElementResult::Applied { effect: AppliedEffect::Cancel, target_order_id: Some(id), .. } if id == "partial")

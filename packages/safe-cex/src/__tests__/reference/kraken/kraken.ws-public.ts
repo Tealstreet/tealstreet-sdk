@@ -1,8 +1,11 @@
+import type { StoreData } from '../../../generated/StoreData';
 import type { Candle, OHLCVOptions, OrderBook, Timeframe } from '../../../types';
 import type { KrakenExchange } from './kraken.exchange';
 
-import { v } from '../../../utils/get-key';
 import { BaseWebSocket } from '../../../exchanges/base.ws';
+import { FrameStore } from '../../../store/frameStore';
+import { v } from '../../../utils/get-key';
+import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { BASE_WS_URL } from './kraken.types';
 
 export class KrakenPublicWebsocket extends BaseWebSocket<KrakenExchange> {
@@ -165,7 +168,15 @@ export class KrakenPublicWebsocket extends BaseWebSocket<KrakenExchange> {
     if (fundingTime !== undefined) changes.fundingTime = fundingTime as any;
     if (percentage !== undefined) changes.percentage = percentage;
 
-    this.store.updateTicker(ticker, changes);
+    (() => {
+      const target = ticker;
+      const nativeChanges: Partial<StoreData['tickers'][number]> = changes;
+      return applyReferenceFixture(
+        this.store,
+        { tickers: this.store.tickers.map((row) => (row.id === target.id ? { ...row, ...nativeChanges } : row)) },
+        this.store.markets.map((row) => row.symbol),
+      );
+    })();
   };
 
   // Public OHLCV - Note: Kraken Futures doesn't support OHLC via WebSocket
@@ -217,7 +228,7 @@ export class KrakenPublicWebsocket extends BaseWebSocket<KrakenExchange> {
         console.error('[Kraken WS] Failed to send book subscription:', e);
       }
     } else {
-      // Store subscription to send when connected
+      // FrameStore subscription to send when connected
       const sendWhenReady = () => {
         if (this.isConnected) {
           try {
@@ -323,17 +334,13 @@ export class KrakenPublicWebsocket extends BaseWebSocket<KrakenExchange> {
     const cache = this.orderBookCache[symbol];
     if (!cache) return;
 
-    // Get the market to find contract size
-    const market = this.parent.store.markets.find((m) => m.symbol === symbol);
-    const contractSize = market?.contractSize || 1;
-
-    // Convert maps to sorted arrays and multiply quantities by contract size
+    // Convert maps to sorted arrays; quantities stay plain contracts (TEAL-1400)
     const bids: OrderBook['bids'] = Array.from(cache.bids.entries())
       .sort((a, b) => b[0] - a[0]) // Sort descending by price
       .slice(0, 100) // Limit depth
       .map(([price, amount]) => ({
         price,
-        amount: amount * contractSize, // Multiply by contract size
+        amount,
         total: 0,
       }));
 
@@ -342,7 +349,7 @@ export class KrakenPublicWebsocket extends BaseWebSocket<KrakenExchange> {
       .slice(0, 100) // Limit depth
       .map(([price, amount]) => ({
         price,
-        amount: amount * contractSize, // Multiply by contract size
+        amount,
         total: 0,
       }));
 

@@ -49,19 +49,24 @@ const LEG_SUFFIXES: [&str; 6] = [
 ];
 
 /// Every identity the store answers for, built once per pass: each row's id,
-/// the order its virtual leg belongs to (`{id}_sl` → `id`) and its group parent.
+/// the order its virtual leg belongs to (`{id}_sl` → `id`), its group parent and
+/// its client id.
 /// Sorted vectors rather than hashed containers keep this off the venue wasm
 /// size budget (each hashed instantiation adds code to every opted-in venue).
 struct Stored<'a>(Vec<&'a str>);
 
 impl<'a> Stored<'a> {
     fn of(store: &'a Store) -> Self {
-        let mut ids = Vec::with_capacity(store.orders().len() * 2);
+        let mut ids = Vec::with_capacity(store.orders().len() * 3);
         for order in store.orders() {
             ids.push(order.id.as_str());
             ids.push(native(&order.id));
             if let Some(parent) = order.parent_id.as_deref() {
                 ids.push(parent);
+            }
+            // A placement answered without a venue id returns its client id (TEAL-1121).
+            if let Some(client) = order.client_order_id.as_deref() {
+                ids.push(client);
             }
         }
         ids.sort_unstable();
@@ -127,9 +132,38 @@ fn result_ids(json: &str) -> Option<Vec<String>> {
 
 fn named_ids(command: &Command) -> &[String] {
     match command {
-        Command::CancelOrders { ids, .. } => ids,
-        Command::AmendOrder { id, .. } => std::slice::from_ref(id),
+        Command::CancelOrders { ids, .. } | Command::CancelOrdersWithoutStop { ids, .. } => ids,
+        Command::AmendOrder { id, .. } | Command::CoverFilledPart { id, .. } => {
+            std::slice::from_ref(id)
+        }
         _ => &[],
+    }
+}
+
+/// Rewrite each client id a cancel or amend names to the id its one open row is listed
+/// under. An id that is a row's or a lost row's own is never taken for a client id.
+#[inline(never)]
+pub(crate) fn resolve_client_ids(store: &Store, command: &mut Command) {
+    let resolve = |id: &mut String| {
+        if store.order(id).is_none()
+            && store.lost_order(id).is_none()
+            && let Some(order) = store.order_by_client_id(id)
+        {
+            id.clone_from(&order.id);
+        }
+    };
+    match command {
+        Command::CancelOrders { ids, .. } | Command::CancelOrdersWithoutStop { ids, .. } => {
+            ids.iter_mut().for_each(resolve);
+        }
+        Command::CancelOrdersWithSymbols { orders, .. } => {
+            orders
+                .iter_mut()
+                .map(|order| &mut order.id)
+                .for_each(resolve);
+        }
+        Command::AmendOrder { id, .. } | Command::AmendOrderWithSymbol { id, .. } => resolve(id),
+        _ => {}
     }
 }
 
@@ -151,6 +185,18 @@ impl PlacementAcks {
         for id in ids.into_iter().filter(|id| !id.is_empty()) {
             self.acked.insert(id, expiry);
         }
+    }
+
+    /// An edit gave its order this ID, which the store does not list yet.
+    #[cfg(feature = "cancel-split")]
+    pub fn expect(&mut self, id: String, now: f64) {
+        self.acked.insert(id, now + ACK_WAIT_MS);
+    }
+
+    /// Whether `hold` would keep `command` back.
+    #[cfg(feature = "cancel-split")]
+    pub fn awaits(&self, store: &Store, command: &Command, now: f64) -> bool {
+        !self.acked.is_empty() && (self.awaited_until(&Stored::of(store), command, now)).is_some()
     }
 
     /// Track this event's placement outcomes and fills. Non-generic and out of

@@ -1,4 +1,5 @@
-use safe_cex_exec::{Exec, Host};
+// Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
+use safe_cex_exec::{Exec, Host, close_orders};
 use serde_json::{Value, json};
 #[derive(Default)]
 struct Port {
@@ -87,6 +88,32 @@ fn typo_bare_size_stray_price_and_missing_market_refuse_before_dispatch() {
         assert_eq!(result(&p)["success"], false, "{command}");
     }
 }
+// AGT-135: the engine refuses a reduce-only order carrying a stop-loss (AGT-120), so exec
+// refuses `reduce` with `stop` up front, with the engine's copy, before sizing or dispatch.
+#[test]
+fn reduce_with_an_attached_stop_is_refused_before_dispatch() {
+    for command in [
+        "buy $100 reduce stop 49000",
+        "sell $100 at 51000 stop 52000 reduce",
+        "sell 50% reduce stop 52000",
+        "buy BTC,ETH $100 stop 49000 reduce",
+    ] {
+        let (_, p) = run(command);
+        assert!(p.calls.is_empty(), "{command}");
+        let r = result(&p);
+        assert_eq!(r["success"], false, "{command}");
+        assert!(
+            r.to_string()
+                .contains(safe_cex_engine::model::REDUCE_ONLY_LEGS_REFUSAL),
+            "{command}: {r}"
+        );
+    }
+    // Each alone is still accepted.
+    for command in ["buy $100 at 50000 stop 49000", "buy $100 reduce"] {
+        let (_, p) = run(command);
+        assert_eq!(p.calls.len(), 1, "{command}");
+    }
+}
 #[test]
 fn balance_percent_and_hedged_reduce_percent_use_correct_units() {
     let mut p = port();
@@ -140,7 +167,12 @@ fn linear_contract_size_and_native_position_extra_match_ts() {
         "conflicting quantities must not choose the larger size"
     );
     assert_eq!(result(&p)["success"], false);
-    assert!(result(&p)["error"].as_str().unwrap().contains("unknown"));
+    assert!(
+        result(&p)["error"]
+            .as_str()
+            .unwrap()
+            .contains("Position size is unknown")
+    );
     p.store["positions"][0]["extra"]["contractsNative"] = json!(200.0);
     e.handle(&request("sell 50%pos reduce"), &mut p);
     assert_eq!(p.calls[0].2[0]["amount"], 100.);
@@ -212,6 +244,41 @@ fn reduce_only_clamp_subtracts_resting_orders_and_preserves_other_venues() {
     p.store["venue"] = json!("binance");
     e.handle(&request("sell $1000 at 49500 reduce"), &mut p);
     assert_eq!(p.calls[1].2[0]["amount"], 0.02);
+}
+#[test]
+fn a_full_market_close_is_not_cut_by_resting_orders_where_measured() {
+    let mut p = port();
+    p.store["orders"] = json!([{"symbol":"BTCUSDT","side":"sell","type":"limit","status":"open","amount":0.004,"price":49000,"reduceOnly":true}]);
+    let (unified, classic, absent) = (json!(true), json!(false), Value::Null);
+    for (venue, account, mode, command, amount) in [
+        ("bitget", &unified, "hedged", "close", 0.01),
+        ("bitgetusdc", &unified, "hedged", "close", 0.01),
+        ("bitget", &unified, "hedged", "close 80%", 0.004),
+        ("bitget", &unified, "oneway", "close", 0.006),
+        ("bitget", &classic, "hedged", "close", 0.006),
+        ("bitget", &absent, "hedged", "close", 0.006),
+        ("bitunix", &classic, "hedged", "close", 0.01),
+        ("bitunix", &classic, "hedged", "close 80%", 0.004),
+        ("bitunix", &classic, "oneway", "close", 0.006),
+        ("weex", &unified, "hedged", "close", 0.006),
+    ] {
+        p.store["venue"] = json!(venue);
+        p.store["unifiedAccount"] = account.clone();
+        p.store["positions"] =
+            json!([{"symbol":"BTCUSDT","side":"long","contracts":0.01,"positionMode":mode}]);
+        p.calls.clear();
+        Exec::default().handle(&request(command), &mut p);
+        let order = close_orders(&p.calls[0].2, &p.store).remove(0).unwrap();
+        assert_eq!(order["amount"], amount, "{venue} {mode} {command}");
+    }
+    // Half a step of float noise in the position is still a full close.
+    p.store["venue"] = json!("bitunix");
+    p.store["positions"] =
+        json!([{"symbol":"BTCUSDT","side":"long","contracts":0.0103,"positionMode":"hedged"}]);
+    p.calls.clear();
+    Exec::default().handle(&request("close"), &mut p);
+    let order = close_orders(&p.calls[0].2, &p.store).remove(0).unwrap();
+    assert_eq!(order["amount"], 0.01);
 }
 #[test]
 fn classified_noncrypto_refuses_and_innovation_remains_crypto() {

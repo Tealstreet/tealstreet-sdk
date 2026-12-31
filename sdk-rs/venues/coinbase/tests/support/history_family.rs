@@ -5,7 +5,7 @@ use safe_cex_engine::{Action, Command, Event, HttpRequest, Notice, Query, Respon
 
 #[test]
 fn cfm_to_spot_keeps_accepted_rows_and_per_family_limits() {
-    for later_failure in [false, true] {
+    for (later_failure, budget_refusal) in [(false, false), (true, false), (true, true)] {
         let mut venue = Coinbase::new(Options {
             key: "organizations/test/apiKeys/test".into(),
             secret: STANDARD.encode([7; 32]),
@@ -68,6 +68,15 @@ fn cfm_to_spot_keeps_accepted_rows_and_per_family_limits() {
                     r#"{"trade_id":"spot","order_id":"o-spot","product_id":"BTC-USD","trade_type":"FILL","trade_time":"2024-01-02T00:00:00Z","price":"100","size":"2","size_in_quote":false,"commission":"0.2","side":"BUY"}"#
                 };
                 let body = format!(r#"{{"fills":[{row}],"cursor":"unused-next"}}"#);
+                #[cfg(not(target_arch = "wasm32"))]
+                if !cfm && budget_refusal {
+                    e.legacy_http_budget_refused(
+                        now,
+                        r.id,
+                        "Allowance reached. Try again shortly.",
+                    );
+                    continue;
+                }
                 e.handle(
                     now,
                     Event::HttpResponse {
@@ -90,6 +99,15 @@ fn cfm_to_spot_keeps_accepted_rows_and_per_family_limits() {
         assert_eq!(rows.as_array().unwrap().len(), 1);
         assert_eq!(rows[0]["id"], if later_failure { "cfm" } else { "spot" });
         assert_eq!(gaps.len(), usize::from(later_failure));
+        if budget_refusal {
+            assert!(
+                gaps[0]
+                    .fields
+                    .iter()
+                    .any(|(key, value)| *key == "requestBudgetRefused"
+                        && matches!(value, safe_cex_engine::Value::Bool(true)))
+            );
+        }
         if later_failure {
             assert_eq!(
                 gaps[0].fields[..1],

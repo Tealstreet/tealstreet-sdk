@@ -122,6 +122,7 @@ export const withRequestsLog = (
       const bound = inner.bind(packet);
       return {
         ready: () => bound.ready(),
+        ...(bound.admitDispatch ? { admitDispatch: (handoff: () => void) => bound.admitDispatch!(handoff) } : {}),
         dispatch: () => logged(packet, () => bound.dispatch()),
         ...(bound.cancel ? { cancel: () => bound.cancel!() } : {}),
       };

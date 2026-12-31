@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 mod support;
 
 use safe_cex_engine::model::PlaceOrderOpts;
@@ -6,6 +7,9 @@ use serde_json::{Value, json};
 use support::*;
 
 const REJECTED: &str = r#"{"code":"40017","msg":"native refusal","data":null}"#;
+/// The one modify refusal that releases cancel/replace (TEAL-31).
+const NOT_LIVE: &str =
+    r#"{"code":"40922","msg":"Only work order modifications are allowed","data":null}"#;
 
 fn ready(uta: bool) -> Harness {
     if !uta {
@@ -121,10 +125,14 @@ fn stopped(h: &Harness) {
 }
 
 fn pending_terminal_kind(h: &Harness) {
+    pending_terminal_kind_coded(h, "40017");
+}
+
+fn pending_terminal_kind_coded(h: &Harness, code: &str) {
     stopped(h);
     assert_eq!(h.failures[0].kind, Some(ErrorKind::Rejected));
     assert_eq!(h.failures[0].outcome, None);
-    assert_eq!(h.failures[0].venue_code.as_deref(), Some("40017"));
+    assert_eq!(h.failures[0].venue_code.as_deref(), Some(code));
 }
 
 fn row_refusal(h: &mut Harness, r: HttpRequest, body: &Value, uta: bool) {
@@ -187,28 +195,19 @@ fn later_batch_row_refusal_stops_remaining_rows_and_standalone_stop() {
 }
 
 #[test]
-// TS: packages/safe-cex/src/__tests__/reference/bitget/bitget.exchange.ts:1997,2003.
-// KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: bitget | trading.rs:1814/zero-rounded-anonymous-row
-fn zero_rounded_anonymous_row_is_omitted_and_the_remaining_order_is_sent() {
+// PARITY-EXCEPTION: TS omitted the zero-rounded row silently and sent the rest. Bitget could read
+// that size as the whole position, so the batch is refused unsent (TEAL-1400).
+fn a_zero_rounded_row_refuses_its_batch_unsent() {
     for uta in [false, true] {
         let mut h = ready(uta);
         place(&mut h, vec![normal(0.0001), normal(1.0)]);
-        let (r, body) = take_write(
-            &mut h,
-            if uta {
-                "/place-order"
-            } else {
-                "/batch-place-order"
-            },
+        let error = h.done[0].1.as_ref().unwrap_err();
+        assert!(
+            error.contains("Order size 0.0001 BTC is below Bitget's minimum"),
+            "{error}"
         );
-        if uta {
-            assert_eq!(body["qty"], "1");
-        } else {
-            assert_eq!(body["orderList"].as_array().expect("rows").len(), 1);
-            assert_eq!(body["orderList"][0]["size"], "1");
-        }
-        accepted(&mut h, r, &body);
-        assert!(h.done[0].1.is_ok());
+        assert_eq!(h.failures[0].kind, Some(ErrorKind::InvalidInput));
+        assert!(h.failures[0].partial.is_none());
         assert!(h.requests.iter().all(|r| r.method == Method::Get));
     }
 }
@@ -251,38 +250,41 @@ fn rounded_attached_trigger_native_refusal_stops_later_placements() {
 #[test]
 // TS: packages/safe-cex/src/__tests__/reference/bitget/bitget.exchange.ts:2347-2359,2372-2388.
 // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: bitget | trading.rs/algo-price-and-quantity-validation
-fn algo_refusal_stops_later_algo_writes() {
+// TEAL-1297: one stop does not depend on another, so a refused one holds back nothing.
+fn algo_refusal_still_sends_the_later_algo_writes() {
     for uta in [false, true] {
         let mut h = ready(uta);
         place(&mut h, vec![stop(), stop()]);
-        let (r, _) = take_write(
-            &mut h,
-            if uta {
-                "/place-strategy-order"
-            } else {
-                "/place-tpsl-order"
-            },
-        );
+        let path = if uta {
+            "/place-strategy-order"
+        } else {
+            "/place-tpsl-order"
+        };
+        let (r, _) = take_write(&mut h, path);
         h.reply(r.id, 200, REJECTED);
+        let (r, body) = take_write(&mut h, path);
+        accepted(&mut h, r, &body);
         stopped(&h);
     }
 }
 
+/// One lot of "1" is filled, so the replacement carries `amount`.
 fn amend_fallback(h: &mut Harness, amount: f64) {
+    h.partly_fill();
     h.command(Command::AmendOrder {
         command: 1,
         id: "1".into(),
         price: Some(95.0),
-        amount: Some(amount),
+        amount: Some(amount + 1.0),
     });
     let (r, body) = take_write(h, "/modify-order");
-    assert_eq!(body["newSize"], amount.to_string());
+    assert_eq!(body["newSize"], (amount + 1.0).to_string());
     assert_eq!(body["newPrice"], "95");
     assert_ne!(body["newClientOid"], "caller");
-    h.reply(r.id, 200, REJECTED);
+    h.reply(r.id, 200, NOT_LIVE);
     assert!(
         h.done.is_empty(),
-        "native refusal must release cancel/replace fallback"
+        "a 40922 modify refusal must release cancel/replace fallback"
     );
 }
 
@@ -412,7 +414,8 @@ fn classic_amend_fallback_replacement_envelope_refusal_continues_to_later_lots()
     h.reply(first.id, 200, REJECTED);
     let (last, body) = take_write(&mut h, "/batch-place-order");
     accepted(&mut h, last, &body);
-    pending_terminal_kind(&h);
+    // The plan's first recorded refusal, the modify's 40922, supplies the code.
+    pending_terminal_kind_coded(&h, "40922");
     assert_eq!(
         h.failures[0]
             .partial
@@ -485,12 +488,14 @@ fn split_lots_below_the_native_value_minimum_are_sent_without_rebalancing() {
 #[test]
 // TS: packages/safe-cex/src/__tests__/reference/bitget/bitget.exchange.ts:1994-2008,2284-2297,2319-2335.
 // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: bitget | trading.rs:1861/classic-batch-chunks-and-UTA-serial
-fn below_minimum_last_row_is_sent_after_the_valid_prefix() {
+// Until TEAL-1400 a last row below the minimum was sent too. It now refuses its batch, so this one
+// meets the minimum and the exchange refuses it.
+fn a_refused_last_row_is_sent_after_the_valid_prefix() {
     for uta in [false, true] {
         let mut h = ready(uta);
         limits(&mut h, 2.0, 1.0);
         let mut rows = vec![normal(3.0); 50];
-        rows.push(normal(1.0));
+        rows.push(normal(2.0));
         place(&mut h, rows);
         let path = if uta {
             "/place-order"
@@ -512,10 +517,10 @@ fn below_minimum_last_row_is_sent_after_the_valid_prefix() {
         assert_eq!(submitted, vec![json!("3"); 50]);
         let (r, body) = take_write(&mut h, path);
         if uta {
-            assert_eq!(body["qty"], "1");
+            assert_eq!(body["qty"], "2");
         } else {
             assert_eq!(body["orderList"].as_array().expect("last batch").len(), 1);
-            assert_eq!(body["orderList"][0]["size"], "1");
+            assert_eq!(body["orderList"][0]["size"], "2");
         }
         row_refusal(&mut h, r, &body, uta);
         stopped(&h);
@@ -537,16 +542,17 @@ fn below_minimum_last_row_is_sent_after_the_valid_prefix() {
 fn amend_fallback_sends_each_below_minimum_value_lot_after_cancel() {
     let mut h = ready(false);
     limits(&mut h, 2.0, 1.0);
+    h.partly_fill();
     h.command(Command::AmendOrder {
         command: 1,
         id: "1".into(),
         price: Some(1.0),
-        amount: Some(6.0),
+        amount: Some(7.0),
     });
     let (amend, body) = take_write(&mut h, "/modify-order");
-    assert_eq!(body["newSize"], "6");
+    assert_eq!(body["newSize"], "7");
     assert_eq!(body["newPrice"], "1");
-    h.reply(amend.id, 200, REJECTED);
+    h.reply(amend.id, 200, NOT_LIVE);
     cancel_ack(&mut h);
     let (replace, body) = take_write(&mut h, "/batch-place-order");
     let rows = body["orderList"].as_array().expect("replacement lots");
@@ -598,26 +604,28 @@ fn below_minimum_protective_quantity_is_sent_at_its_rounded_trigger() {
             assert_eq!(body["triggerPrice"], "80");
         }
         h.reply(r.id, 200, REJECTED);
-        stopped(&h);
     }
 }
 
-const ENGINE_UNKNOWN_TEXT: &str = "The outcome is unknown. Check Open Orders";
-const ENGINE_SEALED_UNKNOWN_TEXT: &str = "The outcome of this order change is unknown: a later request was not confirmed. Check Open Orders";
+const ENGINE_UNKNOWN_TEXT: &str =
+    "We couldn’t confirm this change. Check your open orders before trying again.";
+const ENGINE_SEALED_UNKNOWN_TEXT: &str = "This order change wasn’t confirmed because a later request didn’t complete. Check your open orders before trying again.";
 const UNKNOWN_REPLY: &str = r#"{"code":"40010","msg":"Request timeout","data":null}"#;
 
 fn unknown_pin(h: &Harness, placed: &[String], unknown_identity: &str) {
     stopped(h);
     let error = &h.failures[0];
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    // The request stays out of the user's text (TEAL-481).
     assert!(
-        error.message.contains(unknown_identity),
+        !error.message.contains(unknown_identity) && !error.message.contains('{'),
         "{}",
         error.message
     );
+    // Composition may put detail between the statement and its single final action (#3726).
     assert!(
-        error.message.contains(ENGINE_UNKNOWN_TEXT)
-            || error.message.contains(ENGINE_SEALED_UNKNOWN_TEXT),
+        safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT)
+            || safe_cex_engine::error::carries_guidance(&error.message, ENGINE_SEALED_UNKNOWN_TEXT),
         "{}",
         error.message
     );
@@ -637,18 +645,16 @@ fn unknown_pin(h: &Harness, placed: &[String], unknown_identity: &str) {
     assert_eq!(events.len(), 1, "one journal companion event");
     assert!(events[0].message.contains(ENGINE_UNKNOWN_TEXT));
     assert!(
+        events[0].fields.iter().any(|(key, value)| *key == "outcome"
+            && *value == safe_cex_engine::log::Value::from("unknown"))
+    );
+    // Native request details stay in the command journal, never telemetry fields.
+    assert!(
         events[0]
             .fields
             .iter()
-            .any(|(key, value)| *key == "placedCount"
-                && *value == safe_cex_engine::log::Value::Num(placed.len() as f64))
+            .all(|(key, _)| *key != "unknownRequest")
     );
-    assert!(events[0].fields.iter().any(|(key, value)| {
-        *key == "unknownRequest"
-            && value
-                .as_str()
-                .is_some_and(|value| value.contains(unknown_identity))
-    }));
 }
 
 #[test]
@@ -684,7 +690,10 @@ fn classic_batch_row_timeout_emits_unknown_once_without_suffix_writes() {
             1
         );
         unknown_pin(&h, &placed, unknown);
-        assert!(h.failures[0].message.contains(ENGINE_UNKNOWN_TEXT));
+        assert!(safe_cex_engine::error::carries_guidance(
+            &h.failures[0].message,
+            ENGINE_UNKNOWN_TEXT
+        ));
         let event = h
             .events
             .iter()
@@ -805,9 +814,9 @@ fn unknown_exception_rounded_attached_trigger() {
 }
 
 #[test]
-// PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at
-// packages/safe-cex/src/__tests__/reference/bitget/bitget.exchange.ts:2351-2359,2379-2388.
-fn unknown_exception_algo_identity() {
+// Protective legs go on after an unknown stop, as TS does (TEAL-1297). Entries keep the
+// stop-after-UNKNOWN exception (Sean/daxx, 2026-11-08).
+fn an_unknown_stop_is_sent_once_and_the_stop_behind_it_still_goes() {
     for uta in [false, true] {
         let mut h = ready(uta);
         place(&mut h, vec![stop(), stop(), stop()]);
@@ -817,12 +826,17 @@ fn unknown_exception_algo_identity() {
             "/place-tpsl-order"
         };
         let (first, body) = take_write(&mut h, path);
-        let placed = vec![format!("native-{}", body["clientOid"].as_str().unwrap())];
+        let mut placed = vec![format!("native-{}", body["clientOid"].as_str().unwrap())];
         accepted(&mut h, first, &body);
         let (r, body) = take_write(&mut h, path);
         let identity = body["clientOid"].as_str().unwrap();
+        let identity = identity.to_owned();
         h.reply(r.id, 200, r#"{"code":"00000","data":{}}"#);
-        unknown_pin(&h, &placed, identity);
+        let (last, body) = take_write(&mut h, path);
+        assert_ne!(body["clientOid"].as_str().unwrap(), identity);
+        placed.push(format!("native-{}", body["clientOid"].as_str().unwrap()));
+        accepted(&mut h, last, &body);
+        unknown_pin(&h, &placed, &identity);
     }
 }
 
@@ -844,6 +858,9 @@ fn unknown_amend_leg(cancel: bool, replacement: bool) {
         h.reply(r.id, 200, UNKNOWN_REPLY);
         unknown_pin(&h, &placed, identity);
     } else {
+        if cancel {
+            h.partly_fill();
+        }
         h.command(Command::AmendOrder {
             command: 1,
             id: "1".into(),
@@ -852,7 +869,7 @@ fn unknown_amend_leg(cancel: bool, replacement: bool) {
         });
         let (r, body) = take_write(&mut h, "/modify-order");
         if cancel {
-            h.reply(r.id, 200, REJECTED);
+            h.reply(r.id, 200, NOT_LIVE);
             let (r, _) = take_write(&mut h, "/batch-cancel-orders");
             h.reply(r.id, 200, r#"{"code":"00000","data":{}}"#);
             unknown_pin(&h, &[], "1");

@@ -29,26 +29,39 @@ hyphen. IDs on split orders, brackets or conditional orders fail before any
 write, because the native API cannot preserve the caller's requested identity
 across those operations. Native order IDs remain exact decimal strings.
 
-Ordinary split quantities match the legacy TypeScript formatter: emit
-`ceil(amount / max)` equal rounded lots, then a separately rounded modulo
-remainder. This intentionally preserves legacy under-allocation: 26 with a
-maximum of 5 and step of 1 sends `[4, 4, 4, 4, 4, 4, 1]`, totaling 25.
-KNOWN-ISSUE: legacy TS under-allocates (sum 25 of requested 26); kept for exact TS parity per Sam's decision
-Generated below-minimum tails reach the venue, whose refusal stops the serial
-placement sequence; no local remainder/minimum or hundred-lot gate is added.
-Like Lodash `times`, a lot count above `Number.MAX_SAFE_INTEGER` produces no
-equal lots; a nonzero modulo remainder still produces its separate order.
+The lots of a split order add up to exactly the order (TEAL-1400): `ceil(amount / max)` lots, then the modulo
+remainder. Steps that do not divide evenly go one each to the first lots, and a remainder below the minimum is
+spread over them: 26 with a maximum of 5 and a step of 1 sends `[5, 4, 4, 4, 4, 4, 1]`. More than 10,000 lots is refused.
 Reference: `packages/safe-cex/src/__tests__/reference/orderly/orderly.exchange.ts:1073-1106`.
 
 Standalone stop-loss and take-profit orders accept the app's `triggerPrice`
 when it equals `price`; differing trigger and execution prices and opening
-conditional orders remain unsupported. Replacing full-position protection
+conditional orders remain unsupported. Every standalone SL/TP is sent as the
+position's `CLOSE_POSITION` leg, so amount 0 asks for that whole-position stop
+and skips the market minimum (TEAL-956); other amounts keep it. Replacing full-position protection
 rebuilds only proven `POSITIONAL_TP_SL` / `CLOSE_POSITION` siblings, retaining
 the opposite leg. External trailing stops and quantity-based `TP_SL` orders
 remain independent and are neither canceled nor rewritten. Mixed or contradictory
-parents fail before any write. SDK `cancelAllOrders`
+parents fail before any write. A rebuild whose POST is refused after its old pair was
+cancelled re-posts that pair at its own prices once (an `orders.replaced` warning naming
+what it put back; the command still fails as `rejected`, since nothing changed). A refused put-back, or a refused re-post of the leg surviving a
+partial cancel, raises error-level `child_leg.failed`, and the notice and command error
+name every leg it lost (the trader's take profit too). An Unknown rebuild is never put back (TEAL-956). SDK `cancelAllOrders`
 uses both native account-wide DELETE paths for every broker, including when
 the latest SDK store frame has no orders.
+
+Native terminal stop fill references stay with the child until it settles:
+the fill was delivered, a dated close confirms it, and fresh orders show no
+live group leg. A position side keeps only its newest settled child, and at
+most 256 children are tracked; capacity retires settled children first, then
+ones that are stalled or have no closure. A retired child leaves a tombstone
+(the latest 4096). Its closure stays published for 10 minutes of engine time
+after it retires, whatever settles later; hosts read the store once per
+coalesced batch, so a later settlement must never withdraw it. At most 256
+retired closures are kept across all sides, oldest first out. A report for a tombstoned child, or for an untracked child dated no later
+than the newest forgotten one (or undated), is unknown: it is never delivered
+and proves no closure. Distinct native executions of one child may carry
+different last quantities; only copies of the same execution must agree.
 
 Dispatched writes answered with HTTP 429, 408, or 5xx, or native rate code
 `-1003`, have an unknown outcome even if the body claims refusal. They are

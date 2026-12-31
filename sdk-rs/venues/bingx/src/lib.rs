@@ -3,6 +3,7 @@ use safe_cex_engine::ControlFrame;
 pub mod account;
 pub mod account_wire;
 mod clock;
+mod gone_order;
 mod history;
 mod identity;
 mod managed;
@@ -31,7 +32,7 @@ use safe_cex_engine::{
 use serde::Deserialize;
 use sign::{Credentials, Params};
 use socket_codec::Connection;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wire::*;
 
 #[derive(Clone, Debug, Default)]
@@ -45,7 +46,10 @@ pub enum Pending {
     Identity(safe_cex_engine::selected_read::AdmittedRead),
     Account(account::Request),
     Trade(trading::Request),
+    GoneOrder(gone_order::Read),
     ProtectiveReference(Box<trading::ReferenceRead>),
+    PriceBand(Box<trading::BandRead>),
+    PositionMode(Box<trading::ModeRead>),
     History(history::Request),
     Markets {
         rows: Vec<Market>,
@@ -67,7 +71,7 @@ pub enum Pending {
         valid: bool,
     },
     Signed(Box<Signed>),
-    /// The unsigned server-time read after a 109400 timestamp refusal.
+    /// The unsigned server-time read after a timestamp refusal (109400 or 100421).
     Clock(clock::Probe),
     /// One FetchLeverage read under its engine-admitted metadata Plan.
     Metadata(Box<account::MetadataLeg>),
@@ -90,6 +94,10 @@ pub struct Signed {
     params: Params,
     at: Option<ArrayAt>,
     resent: bool,
+    /// This resend follows a timestamp refusal, so its final release records
+    /// `resent_clock`, the clock it was actually signed on.
+    clock_resend: bool,
+    resent_clock: Option<clock::Stamp>,
     custody: Option<managed::Custody>,
 }
 impl Signed {
@@ -161,6 +169,8 @@ struct BookState {
 pub struct Bingx {
     config_error: Option<&'static str>,
     account: account::Account,
+    /// Doubted orders found not open, whose positions read is asked for once.
+    unlisted: HashSet<String>,
     trading: trading::Trading,
     history: history::History,
     credentials: Option<Credentials>,
@@ -183,7 +193,6 @@ pub struct Bingx {
     live_priced: Vec<bool>,
     // Rows created only to hold live fields before the REST seed commits.
     staged_tickers: Vec<String>,
-    clock_reading: bool,
 }
 
 impl Bingx {
@@ -205,6 +214,7 @@ impl Bingx {
         };
         Self {
             config_error,
+            unlisted: HashSet::new(),
             account: account::Account::with_slots(Slots::new(
                 credentials
                     .as_ref()
@@ -235,19 +245,50 @@ impl Bingx {
             tickers_committed: false,
             live_priced: Vec::new(),
             staged_tickers: Vec::new(),
-            clock_reading: false,
         }
     }
 
-    fn observe_orders(&mut self, cx: &Cx<'_, Pending>) {
+    /// The account's own mode follows what a command proved. A frame-fed engine has
+    /// no account reads: `Trading` keeps the proof itself.
+    fn share_mode_change(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !cx.frame_fed()
+            && let Some(known) = self.trading.take_mode_change()
+            && let Some(credentials) = &self.credentials
+        {
+            self.account.mode_changed(cx, credentials, known);
+        }
+    }
+
+    fn observe_orders(&mut self, cx: &mut Cx<'_, Pending>) {
+        let terminal: Vec<String> = self.account.drain_terminal_evidence().collect();
+        for (id, attached) in self.account.drain_protection_evidence() {
+            // A closing row leaves out TP/SL as a matter of course; an open one should not.
+            if attached || !terminal.contains(&id) {
+                self.trading.note_attachment_seen(&id);
+            }
+            self.trading.observe_protection_evidence(id, attached);
+        }
+        // Only a complete row REST can answer earns a read: sparse or zero-quantity
+        // evidence stays fenced for the poll, and malformed events already re-read.
+        let mut unproven = false;
         for (order, kind, side, attached, native_status, original) in
             self.account.drain_order_meta()
         {
-            self.trading
+            unproven |= self
+                .trading
                 .observe_order(&order, &kind, &side, attached, &native_status);
             self.trading.observe_original(&order.id, original);
         }
+        for id in terminal {
+            self.trading.observe_terminal_order(&id);
+        }
         self.trading.retain_open_orders(cx.store);
+        if unproven
+            && !cx.frame_fed()
+            && let Some(credentials) = &self.credentials
+        {
+            self.account.read_attachment_proof(cx, credentials);
+        }
     }
 
     /// Market-indexed side tables follow their symbols across a catalogue refresh.
@@ -363,7 +404,8 @@ impl Bingx {
         }
     }
 
-    fn resend_managed(&mut self, cx: &mut Cx<'_, Pending>, mut signed: Signed) {
+    fn resend_managed(&mut self, cx: &mut Cx<'_, Pending>, mut signed: Signed, body: &str) {
+        signed.clock_resend = sign::timestamp::refused(body);
         // A refused envelope cannot contribute rows or decode status to a
         // later successful physical attempt of the same logical candle read.
         if let Pending::Candles { rows, valid, .. } = &mut signed.inner {
@@ -375,9 +417,24 @@ impl Bingx {
         {
             references.clear();
         }
-        // The retry keeps its Selection, so account evidence is tagged again.
+        if signed.clock_resend && self.account.clock.reading {
+            self.account.clock.held.push(signed);
+            return;
+        }
+        self.retry_managed(cx, signed);
+    }
+
+    /// The retry keeps its Selection, so account evidence is tagged again.
+    fn retry_managed(&mut self, cx: &mut Cx<'_, Pending>, signed: Signed) {
         if let Err((pending, error)) = managed::retry(cx, signed) {
             self.on_sign_error(cx, *pending, error);
+        }
+    }
+
+    /// Resends the reads held for the clock read, now that it has settled either way.
+    pub(crate) fn release_clock_held(&mut self, cx: &mut Cx<'_, Pending>) {
+        for signed in std::mem::take(&mut self.account.clock.held) {
+            self.retry_managed(cx, signed);
         }
     }
 
@@ -542,6 +599,12 @@ impl Bingx {
                     row.fair_price,
                     cx.now,
                 );
+                self.trading.observe_reference(
+                    symbol,
+                    StopTriggerType::IndexPrice,
+                    row.index_price,
+                    cx.now,
+                );
                 if row.trade_price > 0.0 {
                     self.trading.observe_reference(
                         symbol,
@@ -680,12 +743,24 @@ impl Bingx {
                 self.identity_failed(cx, read, error.into());
                 return;
             }
+            Pending::GoneOrder(read) => {
+                Self::gone_read_failed(cx, &read);
+                return;
+            }
             Pending::History(request) => {
                 self.history.on_failed(cx, request, error);
                 return;
             }
             Pending::ProtectiveReference(read) => {
                 read.reject(cx, error);
+                return;
+            }
+            Pending::PriceBand(read) => {
+                read.reject(cx, error);
+                return;
+            }
+            Pending::PositionMode(read) => {
+                self.trading.mode_failed(cx, &read, error);
                 return;
             }
             Pending::Trade(request) => {
@@ -902,6 +977,51 @@ pub(crate) fn success(response: Response<'_>) -> Result<(), String> {
 }
 
 impl Venue for Bingx {
+    /// 10 orders a second per UID:
+    /// https://github.com/BingX-API/api-ai-skills/blob/main/skills/swap-trade/api-reference.md
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        Some(safe_cex_engine::OrderLimit::per(10, 1_000))
+    }
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        _order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        trading::shared_cancel()
+    }
+    fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
+        self.trading.bracket_stem(order)
+    }
+
+    /// `tradeMinUSDT`, as `trading.rs` refuses a manual order below it.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: self.trading.min_order_value(&market.id),
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
+
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(trading::engine_unknown_telemetry)
+    }
+
+    fn display_name(&self) -> Option<&str> {
+        Some("BingX")
+    }
+    fn close_stops_ignore_size(&self) -> bool {
+        true
+    }
     /// Its native trigger kind decides, and it refuses a trigger that fires before canceling.
     fn judges_protective_amend(
         &self,
@@ -929,12 +1049,10 @@ impl Venue for Bingx {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             account: safe_cex_engine::AccountLookup::Query,
             leverage_query: safe_cex_engine::LeverageQuery::OnReadAndMetadata,
             fresh_positions: true,
@@ -971,6 +1089,10 @@ impl Venue for Bingx {
     }
 
     fn cancel_needs_stored_order(&self) -> bool {
+        true
+    }
+    /// Its cancel of a symbol is the exchange's own request.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
         true
     }
 
@@ -1028,8 +1150,29 @@ impl Venue for Bingx {
             cx.venue_state_unreadable("Unreadable BingX venue state from the data source");
         }
     }
+    fn export_restart_state(&mut self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
+        self.trading.export_restart_links(store)
+    }
+    fn restore_restart_state(
+        &mut self,
+        _store: &safe_cex_engine::Store,
+        state: &[u8],
+    ) -> Result<(), safe_cex_engine::restart_state::Refusal> {
+        self.trading.restore_restart_links(state)
+    }
+    fn restart_link_count(&self) -> Option<u32> {
+        Some(self.trading.restart_link_count())
+    }
+    fn restart_links_dropped(&self) -> Option<u32> {
+        Some(self.trading.restart_links_dropped())
+    }
     fn on_frame_ingested(&mut self, cx: &mut Cx<'_, Pending>) {
         self.trading.refresh_observed(cx.store);
+        let listed = cx
+            .source_orders_covers()
+            .filter(|covers| covers.from_reads)
+            .and_then(|covers| covers.account);
+        self.trading.observe_restart_links(cx.store, listed);
     }
     fn refresh_settings(&mut self, cx: &mut Cx<'_, Pending>, symbol: Option<&str>) {
         if let Some(keys) = self.credentials.as_ref() {
@@ -1083,9 +1226,13 @@ impl Venue for Bingx {
                 }
                 self.on_item(cx, &mut signed.inner, item);
             }
-            Pending::Account(request) => self.account.on_item(cx, request, item),
-            Pending::Trade(_) => {}
+            Pending::Account(request) => {
+                self.account.on_item(cx, request, item);
+                self.observe_orders(cx);
+            }
+            Pending::Trade(_) | Pending::GoneOrder(_) => {}
             Pending::ProtectiveReference(read) => read.item(cx, item),
+            Pending::PriceBand(_) | Pending::PositionMode(_) => {}
             Pending::History(request) => self.history.on_item(cx, request, item),
             Pending::Markets { rows, skipped } => {
                 if rows.len() == rows.capacity() {
@@ -1131,6 +1278,8 @@ impl Venue for Bingx {
                         is_spot: None,
                         is_perpetual: None,
                         is_read_only: None,
+                        isolated_only: None,
+                        reduce_only_market: true,
                         taker_fee: None,
                         maker_fee: None,
                     }
@@ -1236,6 +1385,18 @@ impl Venue for Bingx {
         if sign::timestamp::refused(response.body) {
             self.resync_clock(cx);
         }
+        // tradingRules carries a timestamp, so its refusal recalibrates the clock too.
+        if let Pending::PriceBand(read) = pending {
+            self.trading
+                .band_response(cx, self.credentials.as_ref(), *read, response);
+            return;
+        }
+        if let Pending::PositionMode(read) = pending {
+            self.trading
+                .mode_response(cx, self.credentials.as_ref(), *read, response);
+            self.share_mode_change(cx);
+            return;
+        }
         if let Pending::Metadata(leg) = pending {
             match &self.credentials {
                 Some(credentials) => {
@@ -1252,6 +1413,10 @@ impl Venue for Bingx {
             self.identity_response(cx, read, response);
             return;
         }
+        if let Pending::GoneOrder(read) = pending {
+            self.gone_read_response(cx, read, response);
+            return;
+        }
         let pending = match pending {
             Pending::Signed(signed) => {
                 if signed
@@ -1261,15 +1426,20 @@ impl Venue for Bingx {
                     return;
                 }
                 if !signed.resent && resend_refused(cx, response.body) {
-                    self.resend_managed(cx, *signed);
+                    self.resend_managed(cx, *signed, response.body);
                 } else {
                     let context = signed.context().cloned();
+                    self.account.clock.detail = signed
+                        .resent_clock
+                        .filter(|_| sign::timestamp::refused(response.body))
+                        .map(clock::Stamp::describe);
                     match (&context, signed.inner) {
                         (Some(context), Pending::Candles { rows, valid, .. }) => {
                             self.candle_response_context(cx, context, response, rows, valid)
                         }
                         (_, pending) => self.on_response(cx, pending, response),
                     }
+                    self.account.clock.detail = None;
                     managed::finish(cx, context);
                 }
                 return;
@@ -1285,6 +1455,7 @@ impl Venue for Bingx {
                     self.credentials.as_ref(),
                     request,
                     response,
+                    account::row_protection,
                     |cx, request| {
                         if request.changes_settings() {
                             account.settings_changed();
@@ -1305,12 +1476,16 @@ impl Venue for Bingx {
                         }
                     },
                 );
+                self.share_mode_change(cx);
                 self.observe_orders(cx);
                 return;
             }
             Pending::Account(request) => {
                 if let Some(c) = &self.credentials {
                     self.account.on_response(cx, request, response, c);
+                }
+                if self.account.take_blank_mode() {
+                    self.trading.report_blank_mode(cx);
                 }
                 self.observe_orders(cx);
                 return;
@@ -1486,7 +1661,7 @@ impl Venue for Bingx {
                 self.clock_failed(cx, probe, &error);
             }
             Pending::Signed(signed) if !signed.resent && resend_refused(cx, response.body) => {
-                self.resend_managed(cx, *signed);
+                self.resend_managed(cx, *signed, response.body);
             }
             Pending::Signed(signed) => {
                 if signed.context().is_some() && matches!(&signed.inner, Pending::Candles { .. }) {
@@ -1509,7 +1684,12 @@ impl Venue for Bingx {
                     );
                 } else {
                     let context = signed.context().cloned();
+                    self.account.clock.detail = signed
+                        .resent_clock
+                        .filter(|_| sign::timestamp::refused(response.body))
+                        .map(clock::Stamp::describe);
                     self.on_stream_error(cx, signed.inner, response);
+                    self.account.clock.detail = None;
                     managed::finish(cx, context);
                 }
             }
@@ -1547,6 +1727,39 @@ impl Venue for Bingx {
             }
         }
     }
+    fn on_stream_malformed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        pending: Pending,
+        status: u16,
+        headers: &str,
+        error: &str,
+    ) {
+        match pending {
+            Pending::History(request) => self
+                .history
+                .on_stream_malformed(cx, request, status, headers, error),
+            pending => self.on_http_failed(
+                cx,
+                pending,
+                safe_cex_engine::VenueError::new(error).kind(safe_cex_engine::ErrorKind::Internal),
+            ),
+        }
+    }
+
+    fn independent_write_plans() -> bool {
+        true
+    }
+
+    fn independent_write_expired(
+        &mut self,
+        _cx: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) -> safe_cex_engine::VenueError {
+        self.trading.independent_cleanup_expired(owner, error)
+    }
+
     fn on_http_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1564,11 +1777,26 @@ impl Venue for Bingx {
             pending => self.request_failed(cx, pending, &error.message, Some(&error)),
         }
     }
-    fn on_http_owner_retired(
+    fn on_http_owner_retired_preflight(
         &mut self,
         owner: &safe_cex_engine::request_context::HttpOwnerRetirement,
+    ) -> Option<safe_cex_engine::request_context::Preflight> {
+        self.trading.retired(owner)
+    }
+    fn on_http_preflight_ready(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        preflight: &safe_cex_engine::request_context::Preflight,
     ) {
-        self.trading.retired(owner);
+        self.trading
+            .mode_waiter_ready(cx, self.credentials.as_ref(), preflight);
+    }
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        self.start_gone_read(cx, read);
     }
     // Every open-orders read commits its cover (`Account::on_response`).
     fn refreshes_orders(&self) -> bool {
@@ -1606,6 +1834,21 @@ impl Venue for Bingx {
                 self.unproven_http_evidence(&signed.inner, response, evidence)
             }
             _ => {}
+        }
+    }
+    fn on_signing_release(
+        &mut self,
+        target: safe_cex_engine::SigningTarget<'_, Pending>,
+        release: safe_cex_engine::SigningRelease,
+    ) {
+        if let safe_cex_engine::SigningTarget::Http {
+            pending: Pending::Signed(signed),
+            ..
+        } = target
+            && signed.clock_resend
+        {
+            let time = release.time();
+            signed.resent_clock = Some(self.account.clock.stamp(time.protocol_ms - time.raw_ms));
         }
     }
     fn on_sign_error(
@@ -1780,8 +2023,8 @@ impl Venue for Bingx {
                 let params = Params::new()
                     .str("symbol", &market.id)
                     .str("interval", interval.as_str())
-                    .num("startTime", start)
-                    .num("endTime", end);
+                    .time("startTime", start)
+                    .time("endTime", end);
                 let pending = Pending::Candles {
                     command,
                     rows: Vec::new(),
@@ -1825,6 +2068,9 @@ impl Venue for Bingx {
                         | Command::SetPositionMode { .. }
                 );
                 let account = &mut self.account;
+                if !cx.frame_fed() {
+                    self.trading.set_mode_known(account.mode_known());
+                }
                 if !self
                     .trading
                     .command(cx, self.credentials.as_ref(), other, |cx| {

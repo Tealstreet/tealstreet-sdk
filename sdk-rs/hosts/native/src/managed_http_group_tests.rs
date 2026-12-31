@@ -188,6 +188,8 @@ struct TransportState {
     bind_failure: bool,
     ready_failure: bool,
     send_panic: bool,
+    /// Members, in order, whose authority is refused at the handoff.
+    refused: Vec<usize>,
 }
 struct TestTransport(TransportState);
 impl Transport for TestTransport {
@@ -242,6 +244,16 @@ impl BoundHttp for Packet {
     fn ready(&self) -> bool {
         self.state.events.lock().unwrap().push("ready");
         !(self.ordinal == 1 && self.state.ready_failure)
+    }
+    fn dispatch_with_fence(
+        self: Box<Self>,
+        events: Events,
+        _: Option<crate::CommandFence>,
+    ) -> Result<AbortHandle, SendRefusal> {
+        if self.state.refused.contains(&self.ordinal) {
+            return Err(SendRefusal::Authority("fixture authority refusal"));
+        }
+        Ok(self.dispatch(events))
     }
     fn dispatch(self: Box<Self>, events: Events) -> AbortHandle {
         self.state.events.lock().unwrap().push("send");
@@ -320,7 +332,8 @@ async fn drain_terminal(host: &mut Host<Probe, TestTransport>, notices: &mut Vec
             HostEvent::HttpStart { .. }
             | HostEvent::HttpChunk(..)
             | HostEvent::HttpEnd(_)
-            | HostEvent::HttpFailed(..) => {}
+            | HostEvent::HttpFailed(..)
+            | HostEvent::HttpNotSent(..) => {}
             _ => panic!("unexpected event after group release: {event:?}"),
         }
         host.dispatch(event);
@@ -432,4 +445,40 @@ async fn first_native_send_panic_still_hands_off_sibling_and_projects_unknown() 
     assert_eq!(host.engine.venue().replies, 1);
     assert_eq!(host.engine.venue().failures, 1);
     assert!(host.managed_http.resources.is_empty());
+}
+
+/// TEAL-1015: a group is claimed as one, so a member refused after the claim stays
+/// unconfirmed and cannot end the plan before its sent sibling answers.
+#[tokio::test]
+async fn native_member_refused_after_the_group_claim_keeps_its_siblings_answer() {
+    for (refused, sends) in [(vec![0, 1], 0), (vec![0], 1), (vec![1], 1)] {
+        let state = TransportState {
+            refused: refused.clone(),
+            ..Default::default()
+        };
+        let (mut host, mut notices) = run(state.clone()).await;
+        drain_terminal(&mut host, &mut notices).await;
+        let sent = state.events.lock().unwrap();
+        assert_eq!(sent.iter().filter(|event| **event == "send").count(), sends);
+        let errors: Vec<_> = notices
+            .iter()
+            .filter_map(|notice| match notice {
+                Notice::CommandFailed { command: 7, error } => Some(error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1, "{refused:?}");
+        assert_eq!(errors[0].outcome, Some(safe_cex_engine::Outcome::Unknown));
+        assert_eq!(host.engine.venue().failures, refused.len());
+        assert_eq!(host.engine.venue().replies, sends);
+        assert_eq!(
+            errors[0]
+                .partial
+                .as_ref()
+                .map_or(0, |partial| partial.order_ids.len()),
+            sends,
+            "{refused:?}"
+        );
+        assert!(host.managed_http.resources.is_empty());
+    }
 }

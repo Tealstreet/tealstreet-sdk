@@ -38,6 +38,14 @@ with `;`, so iterations are sequential by default. For condition-based
 waits use [`wait`](#wait); to act on a specific order use
 [capture syntax](./aliases-and-vars.md#capture-syntax).
 
+**A failed step stops the chain.** Once a step has failed, no later step
+runs: `lev 50; buy $500 stop 75700 tp 76100` never buys if the leverage
+change was refused. The CLI prints `Chain stopped after a failed step. Not
+run: …`, and a one-shot run (`tealstreet exec "…"`) exits with code 1,
+or `"ok": false` with `--json`. A failure inside an `&` group is seen at the
+next `;`, so steps already launched alongside it still run. To keep going
+past failures, put [`set ec`](#chain-modifiers) first.
+
 ---
 
 ## `sleep`
@@ -78,6 +86,11 @@ wait <condition> [timeout=<dur>] [for=<dur>]
 | `wait fill` / `wait fill BTCUSDT`          | Wait for **any** fill on the symbol                                                |
 | `wait fill <id>` / `<id1>,<id2>`           | Wait for a specific order to fill                                                  |
 | `wait @stop > 0`                           | LHS can be a user var (resolves via tracker/live/static)                           |
+
+A named symbol is read as described in [Symbols](./commands.md#symbols), the
+same way orders read it, so `buy eth; wait long eth` watches the market the buy
+traded even if you also hold another ETH market. A bare number after `fill` is
+always an order id.
 
 ### Comparators
 
@@ -279,12 +292,29 @@ Source: `preprocess/ifElse.ts`, `preprocess.ts:204-213` (end),
 retry N <body>
 ```
 
-Re-runs `<body>` up to N times after a failure. First attempt is "try 0",
-so `retry 3` means up to 4 total attempts.
+Repeats `<body>` up to N times, but **only when nothing was sent**. It does not
+repeat after every failure. First attempt is "try 0", so `retry 3` means up to
+4 total attempts.
 
-If an exchange reports an unknown write outcome or a batch reports accepted
-orders before a failure, the CLI stops retrying that command. Reconcile the
-account before placing a replacement; a timeout does not prove an order failed.
+| How the attempt ended                                        | Repeated? |
+| ------------------------------------------------------------ | --------- |
+| Nothing was sent, for example no price was available yet     | Yes       |
+| The exchange rejected the order                              | No        |
+| Some orders were accepted and others failed                  | No        |
+| No confirmed result, for example a timeout or a lost answer  | No        |
+
+Why it stops:
+
+- **A rejection is the exchange's final answer.** You decide what to do next:
+  change the order, or leave it.
+- **An unconfirmed order may already be live.** Sending it again could place it
+  twice. Check Open Orders and Positions before placing a replacement: a timeout
+  does not prove an order failed.
+- **Accepted orders stay in place.** Repeating the whole command would place
+  them again.
+
+[`script:<name>`](./commands.md) follows the same rule, and only scripts marked
+idempotent can be retried at all.
 
 | Bound       | Behavior                                                       |
 | ----------- | -------------------------------------------------------------- |
@@ -293,12 +323,12 @@ account before placing a replacement; a timeout does not prove an order failed.
 | N > 10      | Falls through as a normal step — the dispatcher will reject it |
 
 ```text
-retry 3 chase buy $100 to 1%
-retry 5 close
+retry 3 chase buy $100 to 1%    # tries again only if nothing was sent
+retry 5 close                   # stops if the exchange rejects the close
 ```
 
 Source: `preprocess/preprocess.ts:31-32, 146-157`. Runner side at
-`apps/cli/src/repl.ts:1618+`.
+`apps/cli/src/command-outcome.ts`.
 
 ---
 
@@ -322,9 +352,8 @@ nuke                       # all three continue even if one fails
 
 ```text
 set ro
-close                       # reduce-only is implicit now
 cancel
-buy $100                    # still gets reduce injected
+buy $100                    # reduce is injected: buys back part of a short, never opens a long
 ```
 
 ```text
@@ -372,7 +401,7 @@ loop longs: chase sell 50% reduce
 set ec; cancel; close; nuke
 
 # chain reduce-only
-set ro; close; cancel; buy $100
+set ro; cancel; buy $100
 
 # mid-chain post-only toggle
 set po; buy $100 at 50000; sell $100 at 50100; unset po; buy $50 best

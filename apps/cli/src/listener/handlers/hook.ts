@@ -8,7 +8,8 @@
 
 import crypto from 'crypto';
 import chalk from 'chalk';
-import { logger, originalConsoleLog } from '../../logger';
+import { logger, originalConsoleLog, writeAbovePrompt } from '../../logger';
+import { watchMessageTypeFor } from '../../watch-messages';
 import { runWithAdapterContext, type PrintKind } from '../adapter-context';
 import { isRemoteExecEnabled, isListenerEnabled } from '../config';
 import { verifyHookToken } from '../hooks-store';
@@ -63,7 +64,8 @@ export async function handleHookFire(
       logger.warn(`hook-output publish failed: ${(err as Error).message}`);
     }
     try {
-      originalConsoleLog(`[hook:${hook.name}] ${LOCAL_PREFIX_BY_KIND[kind](text)}`);
+      const line = `[hook:${hook.name}] ${LOCAL_PREFIX_BY_KIND[kind](text)}`;
+      writeAbovePrompt(() => originalConsoleLog(line), { type: watchMessageTypeFor(kind), text: line });
     } catch {
       /* ignore local mirror failures */
     }

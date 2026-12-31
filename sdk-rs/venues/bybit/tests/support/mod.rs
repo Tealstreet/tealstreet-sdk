@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Drives a Bybit engine through scripted responses and frames built from the
 //! documented V5 payloads (bybit-exchange.github.io/docs/v5).
 #![allow(dead_code)]
@@ -10,7 +11,7 @@ mod config;
 pub use config::{Options, engine};
 
 /// "Get Instruments Info", the USDT perpetual example, plus ETHUSDT.
-pub const INSTRUMENTS: &str = r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[{"symbol":"BTCUSDT","symbolId":5,"contractType":"LinearPerpetual","status":"Trading","baseCoin":"BTC","quoteCoin":"USDT","launchTime":"1585526400000","deliveryTime":"0","deliveryFeeRate":"","priceScale":"2","leverageFilter":{"minLeverage":"1","maxLeverage":"100.00","leverageStep":"0.01"},"priceFilter":{"minPrice":"0.10","maxPrice":"1999999.80","tickSize":"0.10"},"lotSizeFilter":{"maxOrderQty":"1190.000","minOrderQty":"0.001","qtyStep":"0.001","postOnlyMaxOrderQty":"1190.000","maxMktOrderQty":"500.000","minNotionalValue":"5"},"unifiedMarginTrade":true,"fundingInterval":480,"settleCoin":"USDT","copyTrading":"both","upperFundingRate":"0.00375","lowerFundingRate":"-0.00375","isPreListing":false,"preListingInfo":null,"riskParameters":{"priceLimitRatioX":"0.01","priceLimitRatioY":"0.02"},"symbolType":"","tags":[]},{"symbol":"ETHUSDT","contractType":"LinearPerpetual","status":"Trading","baseCoin":"ETH","quoteCoin":"USDT","deliveryTime":"0","leverageFilter":{"minLeverage":"1","maxLeverage":"100.00","leverageStep":"0.01"},"priceFilter":{"minPrice":"0.01","maxPrice":"199999.98","tickSize":"0.01"},"lotSizeFilter":{"maxOrderQty":"7240.00","minOrderQty":"0.01","qtyStep":"0.01"},"settleCoin":"USDT"}],"nextPageCursor":""},"retExtInfo":{},"time":1735809771618}"#;
+pub const INSTRUMENTS: &str = r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[{"symbol":"BTCUSDT","symbolId":5,"contractType":"LinearPerpetual","status":"Trading","baseCoin":"BTC","quoteCoin":"USDT","launchTime":"1585526400000","deliveryTime":"0","deliveryFeeRate":"","priceScale":"2","leverageFilter":{"minLeverage":"1","maxLeverage":"100.00","leverageStep":"0.01"},"priceFilter":{"minPrice":"0.10","maxPrice":"1999999.80","tickSize":"0.10"},"lotSizeFilter":{"maxOrderQty":"1190.000","minOrderQty":"0.001","qtyStep":"0.001","postOnlyMaxOrderQty":"1190.000","maxMktOrderQty":"500.000","minNotionalValue":"0.15"},"unifiedMarginTrade":true,"fundingInterval":480,"settleCoin":"USDT","copyTrading":"both","upperFundingRate":"0.00375","lowerFundingRate":"-0.00375","isPreListing":false,"preListingInfo":null,"riskParameters":{"priceLimitRatioX":"0.01","priceLimitRatioY":"0.02"},"symbolType":"","tags":[]},{"symbol":"ETHUSDT","contractType":"LinearPerpetual","status":"Trading","baseCoin":"ETH","quoteCoin":"USDT","deliveryTime":"0","leverageFilter":{"minLeverage":"1","maxLeverage":"100.00","leverageStep":"0.01"},"priceFilter":{"minPrice":"0.01","maxPrice":"199999.98","tickSize":"0.01"},"lotSizeFilter":{"maxOrderQty":"7240.00","minOrderQty":"0.01","qtyStep":"0.01"},"settleCoin":"USDT"}],"nextPageCursor":""},"retExtInfo":{},"time":1735809771618}"#;
 pub const PRELAUNCH: &str = r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[],"nextPageCursor":""},"retExtInfo":{},"time":1735809771618}"#;
 /// "Get Tickers", linear rows in the documented shape.
 pub const TICKERS: &str = r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[{"symbol":"BTCUSDT","lastPrice":"66666.60","indexPrice":"66660.19","markPrice":"66666.60","prevPrice24h":"79206.20","price24hPcnt":"-0.158315","highPrice24h":"79266.30","lowPrice24h":"65076.90","prevPrice1h":"66666.60","openInterest":"492373.72","openInterestValue":"32824881841.75","turnover24h":"4936790807.6521","volume24h":"73191.3870","fundingRate":"-0.005","nextFundingTime":"1760342400000","predictedDeliveryPrice":"","basisRate":"","deliveryFeeRate":"","deliveryTime":"0","ask1Size":"23775.469","bid1Price":"66666.60","ask1Price":"66666.70","bid1Size":"23789.165","basis":"","preOpenPrice":"","preQty":"","curPreListingPhase":"","fundingIntervalHour":"8","fundingCap":"0.005"},{"symbol":"ETHUSDT","lastPrice":"3000.00","indexPrice":"2999.50","markPrice":"3000.00","price24hPcnt":"0.01","openInterest":"1000","turnover24h":"3000000","volume24h":"1000","fundingRate":"0.0001","nextFundingTime":"1760342400000","bid1Price":"2999.99","ask1Price":"3000.00"}]},"retExtInfo":{},"time":1760352369814}"#;
@@ -41,6 +42,9 @@ pub struct Harness {
     pub deactivated: bool,
     pub prepared_routes:
         std::collections::HashMap<RequestId, (safe_cex_engine::request_context::Preparation, u64)>,
+    /// The next preparation whose URL contains this fails before release, as a host
+    /// whose tunnel dropped before handoff reports it.
+    pub refuse_preparation: Option<&'static str>,
 }
 
 impl Harness {
@@ -80,6 +84,7 @@ impl Harness {
             startup_failures: Vec::new(),
             deactivated: false,
             prepared_routes: std::collections::HashMap::new(),
+            refuse_preparation: None,
         };
         harness.engine.start(harness.now);
         harness.collect();
@@ -110,7 +115,12 @@ impl Harness {
     }
 
     pub fn collect(&mut self) {
-        for action in prepared_actions(&mut self.engine, self.now, &mut self.prepared_routes) {
+        for action in prepared_actions(
+            &mut self.engine,
+            self.now,
+            &mut self.prepared_routes,
+            &mut self.refuse_preparation,
+        ) {
             if let Action::Notice(notice) = &action {
                 self.notices.push(notice.clone());
             }
@@ -122,6 +132,9 @@ impl Harness {
                 }
                 Action::ManagedHttp(_) => {
                     panic!("managed HTTP requires the prepared test-driver handshake")
+                }
+                Action::BoundedHttp { .. } => {
+                    panic!("Bybit does not emit independent cleanup HTTP")
                 }
                 Action::RetireAddressSetup { .. } => {
                     panic!("unexpected address setup retirement")
@@ -145,7 +158,13 @@ impl Harness {
                 Action::WsClose { socket } => self.closed.push(socket),
                 Action::SetTimer { timer, at_ms } => self.timers.push((timer, at_ms)),
                 Action::ClearTimer { timer } => self.timers.retain(|(t, _)| *t != timer),
-                Action::Notice(Notice::AccountAuth { .. }) => {}
+                Action::Notice(
+                    Notice::AccountAuth { .. }
+                    | Notice::BackgroundRead { .. }
+                    | Notice::OrderTriggered { .. }
+                    | Notice::OrderNativeId { .. }
+                    | Notice::PlacementNativeId { .. },
+                ) => {}
                 Action::Notice(Notice::CommandProgress { command, receipts }) => {
                     self.progress.push((command, receipts))
                 }
@@ -402,6 +421,8 @@ pub fn order() -> safe_cex_engine::model::PlaceOrderOpts {
         max_slippage_pct: None,
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
+        attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 
@@ -429,6 +450,7 @@ fn prepared_actions(
         RequestId,
         (safe_cex_engine::request_context::Preparation, u64),
     >,
+    refuse: &mut Option<&'static str>,
 ) -> Vec<Action> {
     use safe_cex_engine::request_context::{Claim, HttpAction, Prepared};
     engine.prepare_dispatch(now);
@@ -445,7 +467,18 @@ fn prepared_actions(
                     request,
                     ..
                 } => {
-                    if engine.http_preparation_pending(preparation) {
+                    if engine.http_preparation_pending(preparation)
+                        && refuse.is_some_and(|path| request.url.contains(path))
+                    {
+                        *refuse = None;
+                        engine.http_preparation_failed(
+                            now,
+                            preparation,
+                            safe_cex_engine::request_context::Error::Invalid,
+                            VenueError::new("HTTP transport request failed (cause: disconnect)")
+                                .kind(safe_cex_engine::ErrorKind::Network),
+                        );
+                    } else if engine.http_preparation_pending(preparation) {
                         assert_eq!(preparation.attempt().request, request.id);
                         assert!(
                             routes
@@ -497,9 +530,10 @@ fn prepared_actions(
     output
 }
 
-pub const ENGINE_UNKNOWN_TEXT: &str = "The outcome is unknown. Check Open Orders";
+pub const ENGINE_UNKNOWN_TEXT: &str =
+    "We couldn’t confirm this change. Check your open orders before trying again.";
 
-pub const ENGINE_UNKNOWN_AFTER_REFUSAL_TEXT: &str = "The outcome of this order change is unknown: a later request was not confirmed. Check Open Orders";
+pub const ENGINE_UNKNOWN_AFTER_REFUSAL_TEXT: &str = "This order change wasn’t confirmed because a later request didn’t complete. Check your open orders before trying again.";
 
 pub fn assert_unknown_pin(
     h: &mut Harness,
@@ -536,7 +570,9 @@ pub fn assert_unknown_pin_with_text(
         })
         .expect("unknown telemetry event");
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-    assert!(error.message.contains(expected_text), "{error:?}");
+    // Rule 5 (#3726): engine-sealed HTTP rows and venue-authored Unknown retain distinct copy.
+    assert!(error.message.contains(expected_text)
+        || (expected_text == ENGINE_UNKNOWN_TEXT && error.message.contains("The exchange reply didn’t confirm this change. Check your open orders before trying again.")), "{error:?}");
     let elements = error.elements.as_ref().expect("unknown journal");
     assert_eq!(elements.len(), count);
     assert!(matches!(

@@ -45,9 +45,6 @@ impl<V: Venue> Venue for Probe<V> {
     fn cancel_needs_stored_order(&self) -> bool {
         self.inner.cancel_needs_stored_order()
     }
-    fn fence_uncertain_cancel_all(&self) -> bool {
-        self.inner.fence_uncertain_cancel_all()
-    }
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
     }
@@ -212,6 +209,8 @@ fn seeded<V: Venue>(
         is_spot: Some(true),
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }]);

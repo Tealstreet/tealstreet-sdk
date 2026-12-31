@@ -8,6 +8,9 @@ fn member(command: CommandId, generation: u64, deadline: f64, key: &str) -> Memb
         operation: Operation::Read,
         deadline,
         key: key.into(),
+        rows: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        authority: None,
     }
 }
 
@@ -733,4 +736,61 @@ fn member_capacity_refusal_is_atomic_for_begin_and_join() {
         Err(Error::Capacity)
     );
     assert_eq!(groups.member(over), None);
+}
+
+/// TEAL-872 (Codex r1 4): an observer detached while its write may still ride the issued leg
+/// keeps its host authority on the execution until the execution retires.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_detached_observers_authority_stays_with_its_execution() {
+    let host = crate::test_support::Revocable::default();
+    let authority = HostAuthority(host.authority());
+    let mut groups = Groups::default();
+    let (execution, founder) = read(
+        &mut groups,
+        Member {
+            authority: Some(authority.clone()),
+            ..member(1, 10, 900., "a")
+        },
+        1_000,
+    );
+    groups.leg_issued(execution).unwrap();
+    assert_eq!(groups.authorities(execution).len(), 1);
+    groups
+        .detach(founder, VenueError::new("cancelled"))
+        .unwrap();
+    let kept = groups.authorities(execution);
+    assert_eq!(kept.len(), 1, "its write is still in the issued leg");
+    assert!(std::sync::Arc::ptr_eq(&kept[0], &authority.0));
+    groups.leg_retired(execution).unwrap();
+    assert!(
+        groups.authorities(execution).is_empty(),
+        "gone with the execution"
+    );
+}
+
+/// TEAL-872 (Claude r2 3, E8): an observer that expires while its write may still ride the
+/// issued leg keeps its host authority on the execution, as a detached one does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_expired_observers_authority_stays_with_its_execution() {
+    let host = crate::test_support::Revocable::default();
+    let authority = HostAuthority(host.authority());
+    let mut groups = Groups::default();
+    let (execution, _) = read(&mut groups, member(1, 10, 900., "a"), 1_000);
+    groups
+        .join(
+            execution,
+            Member {
+                authority: Some(authority.clone()),
+                ..member(2, 20, 80., "b")
+            },
+            1.,
+        )
+        .unwrap();
+    groups.leg_issued(execution).unwrap();
+    assert_eq!(owners(&groups.expire(execution, 80.)), [(2, 20)]);
+    let kept = groups.authorities(execution);
+    assert_eq!(kept.len(), 1, "its write is still in the issued leg");
+    assert!(std::sync::Arc::ptr_eq(&kept[0], &authority.0));
 }

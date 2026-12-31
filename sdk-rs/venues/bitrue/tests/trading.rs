@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
 //! Scripted orders from Bitrue's documented v2 futures payloads.
 mod support;
 use safe_cex_engine::model::*;
@@ -58,7 +59,8 @@ fn invalid_final_batch_member_prevents_every_write() {
         r#"{"symbol":"E-BTC-USDT","type":"conditional","side":"buy","amount":0.003,"triggerPrice":2000}"#,
         r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000,"timeInForce":"ImmediateOrCancel"}"#,
         r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.02,"price":2000,"clientOrderId":"cannotSplit"}"#,
-        r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000,"clientOrderId":"cannotAttach","stopLoss":1800}"#,
+        // TEAL-547 permits caller IDs on attached protection; unsupported trailing shapes still refuse.
+        r#"{"symbol":"E-BTC-USDT","type":"trailing_stop_market","side":"sell","amount":0.003,"price":1800,"clientOrderId":"cannotTrail"}"#,
     ] {
         let mut h = Harness::new();
         h.place(&format!(r#"[{{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}},{tail}]"#));
@@ -394,6 +396,13 @@ fn conditional_cancel_all_waits_for_real_native_identity_in_a_post_write_census(
     assert_eq!(h.writes(), 0);
     h.reply(census, &protective_census(&client));
     assert_eq!(h.result(), Some("[]"));
+    // The stop was still on its way when this one came, so it stays.
+    assert_eq!(h.writes(), 0);
+    assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 8, error } if error.message == safe_cex_engine::error::KEPT_AFTER_CANCEL_ALL)));
+    h.command(Command::CancelSymbolOrders {
+        command: 9,
+        symbol: "E-BTC-USDT".into(),
+    });
     let cancel = h.take(Method::Post, "/fapi/v2/cancel");
     assert_eq!(body(&cancel)["orderId"], "456");
     assert_eq!(body(&cancel)["conditionOrder"], true);
@@ -401,7 +410,7 @@ fn conditional_cancel_all_waits_for_real_native_identity_in_a_post_write_census(
     assert!(h.notices.iter().any(|n| matches!(
         n,
         Notice::CommandDone {
-            command: 8,
+            command: 9,
             result: _
         }
     )));
@@ -431,13 +440,13 @@ fn conditional_census_requires_complete_success() {
             0,
             "{scenario} cannot authorize a guessed cancellation"
         );
-        assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 8, error } if error.legacy_text().contains("uncertain"))));
+        assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 8, error } if error.legacy_text().contains("confirm"))));
         for command in [9, 10] {
             h.command(Command::CancelSymbolOrders {
                 command,
                 symbol: "E-BTC-USDT".into(),
             });
-            assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: id, error } if *id == command && error.legacy_text().contains("uncertain"))));
+            assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: id, error } if *id == command && error.legacy_text().contains("confirm"))));
         }
         assert_eq!(h.writes(), 0);
     }
@@ -459,12 +468,17 @@ fn conditional_census_superseded_by_stream_cannot_authorize_cancel_all() {
         .find(|(_, url)| url.contains("fapiws.bitrue.com"))
         .unwrap()
         .0;
+    h.handle(700.0, Event::WsOpened { socket });
     h.handle(700.0, Event::WsMessage { socket, text: r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":999,"S":"BUY","o":"LIMIT","x":"NEW","X":"NEW","q":"1","z":"0","p":"2000"}}"# });
     h.collect();
     h.reply(census, &protective_census(&client));
     assert!(h.failed());
+    // Only the entry that arrived meanwhile goes, under the ID its own row gave.
+    let cancel = h.take(Method::Post, "/fapi/v2/cancel");
+    assert_eq!(body(&cancel)["orderId"], "999");
     assert_eq!(h.writes(), 0);
-    assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 8, error } if error.legacy_text().contains("uncertain"))));
+    h.reply(cancel, r#"{"code":"0","data":{"orderId":999}}"#);
+    assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 8, error } if error.legacy_text().contains("confirm"))));
 }
 #[test]
 fn conditional_census_transport_retries_do_not_complete_or_send_guessed_cancel() {
@@ -491,7 +505,7 @@ fn conditional_census_transport_retries_do_not_complete_or_send_guessed_cancel()
         }
     }
     assert!(h.failed());
-    assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 8, error } if error.legacy_text().contains("uncertain"))));
+    assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 8, error } if error.legacy_text().contains("confirm"))));
 }
 #[test]
 fn attached_protection_census_owns_the_native_open_set_even_when_one_leg_is_gone() {
@@ -531,6 +545,12 @@ fn conditional_census_accepts_rewritten_zero_and_missing_client_ids_without_trus
         let census = post_write_census(&mut h);
         h.reply(census, &protective_census(client));
         assert_eq!(h.result(), Some("[]"));
+        assert_eq!(h.writes(), 0);
+        assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 8, error } if error.message == safe_cex_engine::error::KEPT_AFTER_CANCEL_ALL)));
+        h.command(Command::CancelSymbolOrders {
+            command: 9,
+            symbol: "E-BTC-USDT".into(),
+        });
         let cancel = h.take(Method::Post, "/fapi/v2/cancel");
         assert_eq!(body(&cancel)["orderId"], "456");
         assert_eq!(body(&cancel)["conditionOrder"], true);
@@ -550,6 +570,7 @@ fn complete_post_write_empty_census_proves_no_open_protection_and_releases_cance
     h.reply(census, r#"{"code":"0","data":[]}"#);
     assert_eq!(h.result(), Some("[]"));
     assert_eq!(h.writes(), 0);
+    // The answer names no order, but the complete list read after it shows that none is left.
     assert!(h.notices.iter().any(|n| matches!(
         n,
         Notice::CommandDone {
@@ -588,13 +609,13 @@ fn protective_amend_failed_census_keeps_native_cancel_all_uncertain_until_a_fres
     );
     let census = post_write_census(&mut h);
     h.reply(census, r#"{"code":"-1","msg":"denied"}"#);
-    assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 11, error } if error.legacy_text().contains("uncertain"))));
+    assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 11, error } if error.legacy_text().contains("confirm"))));
     h.command(Command::CancelSymbolOrders {
         command: 12,
         symbol: "E-BTC-USDT".into(),
     });
     assert_eq!(h.writes(), 0);
-    assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 12, error } if error.legacy_text().contains("uncertain"))));
+    assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 12, error } if error.legacy_text().contains("confirm"))));
     // The settled job's refresh is the next fresh census.
     let census = order_read(&mut h);
     h.reply(census, r#"{"code":"0","data":[]}"#);
@@ -690,7 +711,7 @@ fn protective_amend_lost_or_malformed_create_ack_fences_cancel_until_fresh_nativ
                 command,
                 symbol: "E-BTC-USDT".into(),
             });
-            assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: id, error } if *id == command && error.legacy_text().contains("uncertain"))), "{outcome}: held census must prevent empty cancel success");
+            assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: id, error } if *id == command && error.legacy_text().contains("confirm"))), "{outcome}: held census must prevent empty cancel success");
             assert_eq!(
                 h.writes(),
                 0,
@@ -829,7 +850,7 @@ fn protective_amend_rejection_preserves_an_earlier_lost_replacement_fence() {
         command: 16,
         symbol: "E-BTC-USDT".into(),
     });
-    assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 16, error } if error.legacy_text().contains("uncertain"))));
+    assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 16, error } if error.legacy_text().contains("confirm"))));
     assert_eq!(h.writes(), 0);
 }
 
@@ -1213,7 +1234,7 @@ fn cancellation_missing_from_store_reports_error_and_attempts_known_mixed_target
         assert_eq!(h.writes(), 0);
         assert!(h.notices.iter().any(|notice| matches!(notice,
             Notice::CommandFailed { command: 991, error }
-                if error.legacy_text().contains("missing") && error.legacy_text().contains("not found")
+                if error.legacy_text().contains("Open orders are still loading, so order missing wasn’t cancelled.")
         )));
     }
 }
@@ -1502,4 +1523,211 @@ fn order_read(h: &mut Harness) -> HttpRequest {
         h.handle(at, Event::TimerFired { timer });
         h.collect();
     }
+}
+
+#[test]
+fn caller_namespace_survives_attached_children_and_protective_placement() {
+    let mut h = Harness::new();
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000,"clientOrderId":"namespace-123456789012345","stopLoss":1800,"takeProfit":2200}]"#);
+    let request = h.take(Method::Post, "/fapi/v2/order");
+    let row = body(&request);
+    assert_eq!(row["clientOrderId"], "namespace-123456789012345");
+    let children = row["triggerOrderCreateParams"].as_array().unwrap();
+    let mut ids = std::collections::BTreeSet::new();
+    ids.insert(row["clientOrderId"].as_str().unwrap());
+    let mut suffixes = std::collections::BTreeSet::new();
+    suffixes.insert(row["clientOrderId"].as_str().unwrap().as_bytes().last());
+    for child in children {
+        let id = child["clientOrderId"].as_str().unwrap();
+        assert!(suffixes.insert(id.as_bytes().last()));
+        assert!(id.starts_with("namespac"));
+        assert!(id.len() < 32);
+        assert!(ids.insert(id));
+    }
+    h.reply(request, r#"{"code":"0","data":{"orderId":123}}"#);
+    // A fresh loaded position is the working control; an unresolved entry cannot authorize a stop.
+    let mut h = Harness::new();
+    h.e.store_mut().set_positions(vec![Position {
+        id: "E-BTC-USDT".into(),
+        symbol: "E-BTC-USDT".into(),
+        side: PositionSide::Long,
+        entry_price: 2000.0,
+        notional: 20.0,
+        leverage: 20.0,
+        margin_type: Some(MarginType::Cross),
+        position_mode: Some(PositionMode::Oneway),
+        unrealized_pnl: 0.0,
+        realized_pnl: None,
+        contracts: 0.01,
+        liquidation_price: 0.0,
+        margin_size: None,
+        last_update: None,
+    }]);
+
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"stop_market","side":"sell","amount":0.001,"price":1800,"triggerPrice":1800,"reduceOnly":true,"clientOrderId":"protective-123456789012345"}]"#);
+    let row = body(&h.take(Method::Post, "/fapi/v2/order"));
+    assert_eq!(row["clientOrderId"], "protective-123456789012345");
+    assert_eq!(row["conditionOrder"], true);
+    assert_eq!(row["open"], "CLOSE");
+}
+
+/// TEAL-1219: a long scaled order goes out one order at a time, inside the documented limit.
+#[test]
+fn a_long_scaled_order_stays_inside_the_order_limit() {
+    for legs in [100, 340] {
+        let mut h = Harness::new();
+        let orders = (0..legs).map(|_| serde_json::from_str(
+                r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}"#,
+            )
+            .unwrap()).collect();
+        let now = h.now;
+        let ladder = safe_cex_engine::test_support::ladder(&mut h.e, now, orders, |r, n| {
+            (r.method == Method::Post && r.url.contains("/fapi/v2/order"))
+                .then(|| format!(r#"{{"code":"0","data":{{"orderId":{}}}}}"#, n + 1))
+        });
+        assert_eq!(ladder.placed(), legs);
+        assert_eq!(ladder.sent.len(), legs);
+        assert!(
+            ladder.most_in(10_000.) <= 200,
+            "{}",
+            ladder.most_in(10_000.)
+        );
+    }
+}
+
+use safe_cex_engine::test_support::LADDER;
+fn long_ladder(
+    legs: usize,
+    commands: Vec<(usize, Command)>,
+    between: bool,
+) -> safe_cex_engine::test_support::Interrupted {
+    let mut h = Harness::new();
+    h.order(0.0);
+    let order: PlaceOrderOpts = serde_json::from_str(
+        r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}"#,
+    )
+    .unwrap();
+    let orders = vec![order; legs];
+    let now = h.now;
+    safe_cex_engine::test_support::interrupted(&mut h.e, now, orders, commands, between, |r, n| {
+        let id = if r.url.contains("/fapi/v2/cancel") {
+            body(r)["orderId"].to_string().replace('"', "")
+        } else {
+            (n + 1).to_string()
+        };
+        (r.method == Method::Post && r.url.contains("/fapi/v2/"))
+            .then(|| format!(r#"{{"code":"0","data":{{"orderId":{id}}}}}"#))
+    })
+}
+
+/// TEAL-1219: a cancel that covers a long scaled order ends it, and does not wait for it.
+#[test]
+fn a_cancel_ends_a_long_scaled_order_at_once() {
+    for between in [false, true] {
+        for (cancel, cancelled) in [
+            (
+                Command::CancelOrders {
+                    command: 2,
+                    ids: vec!["3".into()],
+                },
+                1,
+            ),
+            (
+                Command::CancelSymbolOrders {
+                    command: 2,
+                    symbol: "E-BTC-USDT".into(),
+                },
+                // The leg in flight when it came, and the order that already rested, too.
+                51,
+            ),
+        ] {
+            let run = long_ladder(200, vec![(50, cancel)], between);
+            assert_eq!(run.count("/fapi/v2/order"), 50, "{:?}", run.ended);
+            assert_eq!(run.count("/fapi/v2/cancel"), cancelled);
+            run.follows_at_once(50, "/fapi/v2/cancel");
+            let (placed, words) = run.stopped(LADDER);
+            assert_eq!(placed, 50);
+            assert!(
+                words.contains("weren’t sent because you cancelled the orders"),
+                "{words}"
+            );
+            let outcome = run.result(LADDER).as_ref().unwrap_err().outcome;
+            assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
+            run.succeeded(2);
+        }
+    }
+}
+
+/// TEAL-1219: closing positions never waits behind a long scaled order, which goes on after it.
+#[test]
+fn a_close_goes_ahead_of_a_long_scaled_order() {
+    for between in [false, true] {
+        let close = Command::PlaceOrders {
+            command: 2,
+            orders: vec![
+                serde_json::from_str::<PlaceOrderOpts>(
+                    r#"{"symbol":"E-BTC-USDT","type":"market","side":"sell","amount":0.001}"#,
+                )
+                .unwrap();
+                2
+            ],
+        };
+        let run = long_ladder(200, vec![(50, close)], between);
+        run.close_goes_first(50, "MARKET");
+        run.succeeded(2);
+        run.succeeded(LADDER);
+    }
+}
+
+#[test]
+fn an_unrelated_cancel_does_not_wait_for_a_long_scaled_order() {
+    for between in [false, true] {
+        let cancel = Command::CancelOrders {
+            command: 2,
+            ids: vec!["2334151155877155281".into()],
+        };
+        let run = long_ladder(200, vec![(50, cancel)], between);
+        run.follows_at_once(50, "/fapi/v2/cancel");
+        run.succeeded(2);
+        assert_eq!(run.count("/fapi/v2/order"), 200);
+        assert!(run.result(LADDER).is_ok());
+    }
+}
+
+/// TEAL-1440: an order first seen part filled may be older than the session, but not one placed here.
+#[test]
+fn a_placed_orders_first_execution_is_announced_even_without_its_last_quantity() {
+    let mut h = Harness::new();
+    let listen = h.take(Method::Post, "listenKey");
+    h.reply(listen, r#"{"code":"0","data":{"listenKey":"replay-key"}}"#);
+    let socket = h
+        .sockets
+        .iter()
+        .find(|(_, url)| url.contains("fapiws.bitrue.com"))
+        .unwrap()
+        .0;
+    h.handle(700.0, Event::WsOpened { socket });
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}]"#);
+    let request = h.take(Method::Post, "/fapi/v2/order");
+    h.reply(request, r#"{"code":"0","data":{"orderId":999}}"#);
+    h.e.take_frame(h.now);
+    let mut announced = |id: u32| {
+        let text = format!(
+            r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"E_BTCUSDT","i":{id},"S":"BUY","o":"LIMIT","x":"TRADE","X":"FILLED","q":"0.003","z":"3","p":"2000","ap":"2000"}}}}"#
+        );
+        h.handle(
+            800.0,
+            Event::WsMessage {
+                socket,
+                text: &text,
+            },
+        );
+        h.e.take_frame(800.0).is_some_and(|frame| {
+            safe_cex_engine::wire::sections(frame)
+                .any(|(kind, _)| kind == safe_cex_engine::wire::section::FILLS)
+        })
+    };
+    assert!(announced(999));
+    assert!(!announced(999));
+    assert!(!announced(1000), "never seen, and not placed here");
 }

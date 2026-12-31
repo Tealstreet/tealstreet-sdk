@@ -1263,6 +1263,7 @@ fn known_partial_evidence_is_reported_without_reclassifying_physical_failure() {
             .map(|index| Element {
                 index,
                 client_order_id: None,
+                role: None,
             })
             .collect(),
     );
@@ -1505,5 +1506,52 @@ fn native_rate_rejection_cannot_be_granted_by_a_phrase() {
     assert_eq!(
         table.verdict(&int(6006), Intent::Place),
         Verdict::Refused(ErrorKind::Rejected)
+    );
+}
+
+/// TEALSTREET-NEXT-ENQ: ORDER_GONE marks only a proven refusal, never an uncertain one.
+#[test]
+fn order_gone_marks_only_a_proven_refusal() {
+    let gone = Some(crate::error::ErrorCause::OrderGone);
+    let refusal = || {
+        fact(
+            &TABLE,
+            Intent::Amend,
+            Released::Response(&response(400)),
+            Some(&int(-2011)),
+            "gone",
+        )
+    };
+    assert!(refusal().verdict().is_refusal());
+    assert_eq!(refusal().order_gone().error().cause_code, gone);
+    assert_eq!(refusal().order_gone().unproven().error().cause_code, None);
+    let uncertain = fact(
+        &TABLE,
+        Intent::Amend,
+        Released::Response(&response(200)),
+        Some(&int(-9999)),
+        "unlisted",
+    );
+    assert!(matches!(uncertain.verdict(), Verdict::Unknown(_)));
+    assert_eq!(uncertain.order_gone().error().cause_code, None);
+}
+/// TEALSTREET-NEXT-FC5: a refused nonce is an expected refusal under the same rule.
+#[test]
+fn stale_nonce_is_an_expected_refusal_with_a_closed_wire_name() {
+    let cause = crate::error::ErrorCause::StaleNonce;
+    assert!(cause.expected_refusal());
+    assert_eq!(
+        cause.order_refusal_str(),
+        None,
+        "not an order.rejected reason"
+    );
+    assert_eq!(serde_json::to_value(cause).unwrap(), "STALE_NONCE");
+}
+#[test]
+fn post_only_refusal_has_a_typed_cause_without_changing_legacy_text() {
+    let error = crate::VenueError::post_only_refused("native refusal", "native refusal");
+    assert_eq!(
+        serde_json::to_value(error).unwrap()["causeCode"],
+        "POST_ONLY_WOULD_TAKE"
     );
 }

@@ -21,8 +21,14 @@ pub const HANDOVER_TTL_MS: u64 = 30_000;
 const MAX_ATTEMPTS: usize = 64;
 const MAX_CIPHERTEXT: usize = 16 * 1024;
 
-/// Execution location adds no venue allowlist to hosted construction support.
+/// Whether Delegated is open on this venue: hosted, and not held back for now.
 pub fn enabled(venue: &str) -> bool {
+    hosted(venue) && held(venue).is_none()
+}
+
+/// Execution location adds no venue allowlist to hosted construction support.
+/// Account identity reads this, so a held venue's COSIGNED accounts keep theirs.
+pub(crate) fn hosted(venue: &str) -> bool {
     let signing = safe_cex_remote_signer::supports_remote_signing(venue);
     #[cfg(test)]
     let signing = TEST_DECLARATION
@@ -33,6 +39,15 @@ pub fn enabled(venue: &str) -> bool {
     signing
         && crate::accounts::refuse_unhosted(venue).is_ok()
         && safe_cex_native::resolve::rest_base_url(venue, false).is_ok()
+}
+
+/// Why Delegated refuses a hosted venue for now.
+pub(crate) fn held(venue: &str) -> Option<&'static str> {
+    match venue {
+        // TEAL-1256: delete this line once OKX Spot's live check on our servers passes.
+        "okxspot" | "okxdemospot" => Some("OKX Spot isn't available in Delegated yet. Use Local."),
+        _ => None,
+    }
 }
 
 /// Global protocol availability; individual actions still check the account venue.
@@ -437,6 +452,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn encrypted_apex_seed_round_trip_preserves_private_fields_and_consumes_offer() {
+        // Keep the wire/schema regression runnable on hosts without Linux's
+        // protected resident-memory implementation.
+        let seed = format!("0x{}", "11".repeat(65));
+        let mut owner = Handovers::default();
+        let offer = owner.issue("fixture", "apexomni", 100).unwrap();
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(&serde_json::json!({
+                "key": "synthetic-key", "secret": "synthetic-secret",
+                "passphrase": "synthetic-phrase", "omniKeySeed": seed
+            }))
+            .unwrap(),
+        );
+        let sealed = seal(&offer, "apexomni", "synthetic-key", &plaintext);
+        let opened = owner
+            .take("fixture", &sealed, 101)
+            .unwrap()
+            .open("apexomni", "synthetic-key", &sealed, 102)
+            .unwrap();
+        assert!(opened.omni_key_seed.as_deref().map(String::as_str) == Some(seed.as_str()));
+        assert!(opened.secret.as_str() == "synthetic-secret");
+        assert!(opened.passphrase.as_deref().map(String::as_str) == Some("synthetic-phrase"));
+        assert!(opened.signing_key.is_none());
+        assert!(owner.take("fixture", &sealed, 103).is_err());
+        assert!(!format!("{sealed:?}").contains(seed.as_str()));
+    }
+
+    #[test]
     fn fixed_cross_implementation_handover_matches_independent_fixture() {
         let v: serde_json::Value =
             serde_json::from_str(include_str!("../tests/data/delegated-handover-v1.json")).unwrap();
@@ -486,6 +529,7 @@ pub(crate) mod tests {
             "bybitinverse",
             "bybitdemo",
             "hyrotrader",
+            "paper",
             "binance",
             "binanceoptions",
             "okx",
@@ -497,6 +541,26 @@ pub(crate) mod tests {
         for venue in ["txflow", "bingxspot", "", "BYBIT", "unknown"] {
             assert!(!enabled(venue), "{venue}");
         }
+        for venue in ["okxspot", "okxdemospot"] {
+            assert!(!enabled(venue) && hosted(venue), "{venue}");
+            assert!(!enabled_venues().iter().any(|enabled| enabled == venue));
+        }
+    }
+
+    #[test]
+    fn bitrue_origin_enables_hosted_support_without_claiming_cosigned_readiness() {
+        assert!(safe_cex_venues::supported("bitrue"));
+        assert!(enabled("bitrue"));
+        assert!(!probe::cosigned_ready(&crate::envelope::InitPayload {
+            exchange_name: "bitrue".into(),
+            ..Default::default()
+        }));
+        assert_eq!(
+            safe_cex_native::resolve::rest_base_url("bitrue", true),
+            Err(safe_cex_native::resolve::RoutingError::NoBaseUrl(
+                "bitrue".into()
+            ))
+        );
     }
 
     #[test]

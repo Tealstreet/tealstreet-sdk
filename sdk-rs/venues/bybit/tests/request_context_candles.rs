@@ -314,3 +314,44 @@ fn an_ordinary_kline_refusal_holds_nothing() {
     candles(&mut h, 67, "BTCUSDT", Interval::M1);
     h.take("/v5/market/kline");
 }
+
+// Sentry TEALSTREET-NEXT-EM8: a Hyperliquid `ENA-PERP` reached Bybit's kline route.
+#[test]
+fn a_symbol_outside_the_loaded_catalogue_sends_no_kline_read() {
+    let mut h = ready();
+    candles(&mut h, 70, "ENA-PERP", Interval::M1);
+    assert!(h.requests.is_empty(), "nothing is sent");
+    let error = failure(&h, 70);
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(error.kind, Some(ErrorKind::Unsupported));
+    assert!(error.message.contains("ENA-PERP"), "{}", error.message);
+}
+
+#[test]
+fn before_markets_load_the_catalogue_cannot_refuse_a_kline_read() {
+    // The candle server reads before a slow catalogue settles; the venue decides.
+    let mut h = Harness::started(Options {
+        variant: Variant::Linear,
+        ..Options::default()
+    });
+    h.requests.clear();
+    candles(&mut h, 71, "ENA-PERP", Interval::M1);
+    h.take("/v5/market/kline");
+}
+
+#[test]
+fn a_kline_symbol_bybit_no_longer_lists_is_unsupported_not_invalid_input() {
+    // A market delisted after the catalogue loaded is a venue fact, not a caller bug.
+    let mut h = ready();
+    candles(&mut h, 72, "BTCUSDT", Interval::M1);
+    let kline = h.take("/v5/market/kline");
+    h.reply(
+        kline.id,
+        200,
+        r#"{"retCode":10001,"retMsg":"params error: Symbol Is Invalid"}"#,
+    );
+    let error = failure(&h, 72);
+    assert_eq!(error.kind, Some(ErrorKind::Unsupported));
+    assert_eq!(error.venue_code.as_deref(), Some("10001"));
+    assert!(error.message.starts_with("Bybit klines: "));
+}

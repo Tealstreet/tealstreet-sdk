@@ -4,7 +4,6 @@ import { parseRequestJson } from './request-json.mjs';
 import { fixBlofinAccount, fixWeexConditionals, fixPhemexAccount, fixLighterFills, fixLighterCommands, fixKrakenOutput } from './known-ts-fixes.mjs';
 import { fixCoinbase } from './known-ts-fixes-coinbase.mjs';
 import { fixOrderly } from './known-ts-fixes-orderly.mjs';
-import { fixBitrue } from './known-ts-fixes-bitrue.mjs';
 import { fixBinanceSpotFills, fixBinanceFilledStatus } from './binance-protocol.mjs';
 import { fixPositionMargins } from './margin-expectation.mjs';
 import { replayVenueOf, ORDERLY_BROKERS } from './venues.mjs';
@@ -207,6 +206,7 @@ const KNOWN_TS_FIXES = {
     output: fixKrakenOutput,
     fixes: [
       'Retain full depth, reject sequence gaps/stale snapshots, unsubscribe unused books.',
+      'Paired TS/Rust fix (TEAL-1400): book sizes are plain contracts, never multiplied by contractSize.',
       'Validate Kraken Spot top-ten CRC32 using original decimal tokens; TS ignores checksum.',
       'Full native ticker statistics stay live; omitted relative funding resets zero instead of retaining a stale rate.',
       'Negative instrument quantity precision is a positive power-of-ten step; TS clamps it to 0.1.',
@@ -237,7 +237,7 @@ const KNOWN_TS_FIXES = {
       'Configured leverage reads use the actual native setting rather than the inherited TS market-maximum fallback that overwrites it.',
     ],
   },
-  hyperliquid() {
+  hyperliquid(ts) {
     // Native command regressions pin these deliberate TS fixes:
     // - Validate every cancel acknowledgement before cancel+replace continues.
     // - Resolve queued leverage/margin settings when the step executes.
@@ -251,6 +251,18 @@ const KNOWN_TS_FIXES = {
     //   exposure baseline exist; retain pending native balances across delayed
     //   REST and recover on live/shared/discovery prices without fake zero USD.
     // The tape compares converged state: no account values are rewritten here.
+    // The legacy reference omits the live trailing trigger feed.
+    const expected = [...ts.subscriptions];
+    for (const key of ts.subscriptions) {
+      const accountFeed = /^WS (\S+) \{"method":"subscribe","subscription":\{"type":"orderUpdates","user":"(0x[0-9a-fA-F]{40})"\}\}$/.exec(key);
+      if (!accountFeed) continue;
+      const [, url, user] = accountFeed;
+      const [openOrders] = subscriptionKeys(url, {
+        method: 'subscribe', subscription: { type: 'openOrders', dex: 'ALL_DEXS', user },
+      });
+      if (!expected.includes(openOrders)) expected.push(openOrders);
+    }
+    ts.subscriptions = expected.sort();
   },
 
   // Independent documented-tape oracle; native request/protocol counters remain exact.
@@ -307,19 +319,18 @@ const KNOWN_TS_FIXES = {
   // Fresh TS private rows now retain native/cached TIF and default to GTC,
   // matching REST and client-ID lookup without normalizing command results.
   // Rust rejects malformed candle timestamps instead of returning partial history.
-  bitrue(ts) {
+  bitrue() {
     // Rust refuses zero/non-finite ticker-derived position losses; per-currency
     // UPnL is sumOpenRealizedAmount exactly as TS publishes it. Confirmed
     // leverage survives flat/empty account metadata; TS clears that rail and
     // blocks fresh-account orders. Native regression tests cover this
     // correction; no account values or command results are normalized here.
     // Flat rows may omit leverage until explicitly set; balance still commits.
+    // Paired TS/Rust fix (TEAL-1400): book sizes are plain contracts.
     // Cancellation continues after failures, including child fallbacks after a
     // failed parent, and reports each failed ID. TS stops subsequent chunks.
     // TS assigns a cumulative gap to the last native L and drops an older l/L
-    // execution. Only the exact private fixture and exact legacy TS fills may be
-    // corrected; the independent l/L table never reads or changes Rust output.
-    fixBitrue(ts, tapeRecords);
+    // execution, where Rust looks the missing one up. The private tape has no gap.
   },
   bitget: {
     // Each correction is covered by documented-payload Rust tests. Normal
@@ -354,7 +365,16 @@ const KNOWN_TS_FIXES = {
     // TS recognizes successful login only; rejection/pongs can leave auth pending.
     // Rust closes/backoffs rejected login and enforces an independent deadline.
     // Native failure tests prove this; no replay liveness output is rewritten.
+    // Paired TS/Rust fix: only `books` writes the book, and it keeps levels past the last trade.
+    // Paired TS/Rust fix (TEAL-1397): quoteVolume is coin volume at the last price, not the contract count.
+    // Paired TS/Rust fix (TEAL-1401): the open candle's close stays between a fresh best bid and ask on every message.
     if (ts.account) fixBlofinAccount(ts.account);
+    // TS never follows BloFin's separate USDC account (TEAL-1380). Expect exactly one more
+    // private subscription beside its own `account` one; the tape declares the two reads.
+    const withUsdcAccount = (keys) => [...new Set([...keys].flatMap((key) =>
+      key.includes('{"channel":"account"}')
+        ? [key, key.replace('{"channel":"account"}', '{"channel":"usdc-account"}')] : [key]))].sort();
+    for (const field of ['subscriptions', 'wsRequests']) if (ts[field]) ts[field] = withUsdcAccount(ts[field]);
   },
   mexc: (ts) => {
     // The official sub.tickers sparse all-contract feed prevents stale prices
@@ -366,6 +386,7 @@ const KNOWN_TS_FIXES = {
     // TS only logs rejected rs.login; Rust closes/backoffs and bounds auth
     // independently of rs.ping. Native regressions cover the failure path.
     // Full incremental depth, rather than replacing a 20-level snapshot.
+    // Paired TS/Rust fix (TEAL-1400): book sizes are plain contracts.
     // Sized stops choose the closing leverage rail even without reduceOnly.
     // Bracket prices reach the native entry; unsupported opening triggers reject.
     // Cancel-all reaches regular, plan and position-stop endpoints.
@@ -387,6 +408,7 @@ const KNOWN_TS_FIXES = {
     'explicit protected-market slippage is rejected before batch I/O rather than silently dropped',
     'Bybit-only BBO and tick-slippage controls are rejected on KuCoin before batch I/O',
     'open orders walk every numbered page; TS reads only its default first page',
+    'paired TS/Rust fix (TEAL-1397): the ticker seed has no 24h volume, so volume starts at zero, not at the size of the last trade',
     // TS cancelNormalOrders throws on a rejected ID before attempting later IDs.
     // Native mixed-batch regressions prove continuation and a visible final error.
     'one rejected cancellation does not prevent later IDs from being attempted',
@@ -529,6 +551,8 @@ const KNOWN_TS_FIXES = {
     'full books retain levels past a stale last trade',
     'collateral uses proven native or public FX, never a one-dollar fallback for missing nonstable prices; retain native currencies and prior USD until valuation is available, and hand inverse margin, PnL and normalized exposure to the same recovered quote',
     'paired TS/Rust fix: untraded X-Perp blank quote fields seed and stream finite zeros and zero-open percentage stays zero; one unpriced ticker cannot abort the whole catalog',
+    'paired TS/Rust fix (TEAL-1397): derivative quoteVolume is the contract count times the contract value, at the last price when linear, not the bare contract count',
+    'paired TS/Rust fix (TEAL-1400): book sizes are plain contracts, never multiplied by lotSz',
     'public trades implement the inherited Not implemented method',
     'candle calendar bounds use UTC independently of host timezone',
     'fill window filtering retains native milliseconds before output seconds are truncated',
@@ -822,10 +846,8 @@ function applyTsCorrectionsToShadow(ts) {
     }
   }
   if (ts.account && values.venue === 'bybitinverse') {
-    const upnl = ts.account.positions.reduce(
-      (sum, p) => sum + (p.contracts > 0 ? (p.unrealizedPnl * p.notional) / p.contracts : 0),
-      0,
-    );
+    // Positions publish their coin PnL at its quote value (AGT-391); the audit carries no `extra`.
+    const upnl = ts.account.positions.reduce((sum, p) => sum + (p.contracts > 0 ? p.unrealizedPnl : 0), 0);
     ts.account.balance.total = Math.round((ts.account.balance.total + ts.account.balance.upnl - upnl) * 1e8) / 1e8;
     ts.account.balance.upnl = upnl;
   }

@@ -3,9 +3,12 @@ import type { WasmEngineModule } from '../../exchanges/rust/rust.exchange';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { summarizeSocketHealth } from '../../exchanges/base';
 import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
 import { RUST_SOCKET_STALE_MS, RustSocketHandle } from '../../exchanges/rust/rustSockets';
-import { DefaultStore } from '../../store/store.base';
+import { FrameStore } from '../../store/frameStore';
+import * as engineTransport from '../../transport/engine';
+import { nativeFixture } from '../cutover/nativeFixture';
 import { engineCapabilities } from '../fixtures/engineCapabilities';
 import { installNativeStartupFrames } from './rust.native-startup.fixtures';
 
@@ -29,12 +32,21 @@ const setup = async (
   venueOverride?: 'blofin' | 'okx' | 'bybit' | 'cryptocom',
   now = () => Date.now(),
   publicSibling = false,
+  refusedAtStartup = false,
 ) => {
   const venue = venueOverride ?? (singleSocket ? 'hyperliquid' : 'bybit');
   const sockets: FakeSocket[] = [];
   const engineCloses: Array<[number, number]> = [];
   let nextSocket = 1;
+  const reconnectRoutes = vi.fn(() => '[]');
   const channels = new Map<number, 'public' | 'private'>();
+  let diagnostics: ReturnType<typeof engineTransport.createEngineTransport>['reconnectDiagnostics'] | undefined;
+  const createTransport = engineTransport.createEngineTransport;
+  vi.spyOn(engineTransport, 'createEngineTransport').mockImplementation((...args) => {
+    const transport = createTransport(...args);
+    diagnostics = transport.reconnectDiagnostics;
+    return transport;
+  });
   const connect = (channel: 'public' | 'private') => {
     const socket = nextSocket++;
     channels.set(socket, channel);
@@ -50,7 +62,9 @@ const setup = async (
     capabilities: () => engineCapabilities(venue),
     start: () =>
       JSON.stringify(
-        singleSocket
+        refusedAtStartup
+          ? [{ op: 'startupFailed', detail: { message: 'this venue route is unsupported by the Tealstreet relay', kind: 'unsupported', causeCode: 'UNSUPPORTED_VENUE_ROUTE' } }]
+          : singleSocket
           ? [connect(singleSocket === 'keyed' ? 'private' : 'public')]
           : [connect('public'), connect('private'), ...(publicSibling ? [connect('public')] : [])],
       ),
@@ -62,6 +76,7 @@ const setup = async (
     snapshotFrame: () => new Uint8Array(),
     wsOpen: () => '[]',
     wsMessage: (socket, text) => {
+      if (text === 'route-refused') return JSON.stringify([{ op: 'startupFailed', detail: { message: 'this venue route is unsupported by the Tealstreet relay', kind: 'unsupported', causeCode: 'UNSUPPORTED_VENUE_ROUTE' } }]);
       if (text === 'deactivate') return JSON.stringify([{ op: 'deactivate' }]);
       if (text === 'rejected-and-deactivated')
         return JSON.stringify([
@@ -82,6 +97,7 @@ const setup = async (
     httpChunk: () => '[]',
     httpEnd: () => '[]',
     httpFailed: () => '[]',
+    reconnectRoutes,
     timer: () => '[]',
   };
   setWasmEngineLoader(async () => ({
@@ -105,25 +121,40 @@ const setup = async (
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
   }));
-  const store = new DefaultStore();
-  installNativeStartupFrames(engine, store);
-  store.update({ loaded: { markets: true, tickers: true, balance: true, orders: true, positions: true } });
+  const store = new FrameStore();
+  // This fake bypasses LocalFrames: explicitly emit its section-26 evidence.
+  installNativeStartupFrames(engine, store, () => ({
+    socketHealth: {
+      ...summarizeSocketHealth(exchange.getPublicSockets(), exchange.getPrivateSockets()),
+      ...(diagnostics && { reconnectDiagnostics: diagnostics() }),
+    },
+  }));
+  store.apply(
+    nativeFixture(
+      { loaded: { markets: true, tickers: true, balance: true, orders: true, positions: true } },
+      store.markets.map((row) => row.symbol),
+    ),
+  );
   const exchange = new RustEngineExchange(
     venue,
-    singleSocket === 'public' ? { key: '', secret: '', publicDataOnly: true } : { key: 'k', secret: 's', passphrase: 'fixture' },
+    singleSocket === 'public'
+      ? { key: '', secret: '', publicDataOnly: true }
+      : { key: 'k', secret: 's', passphrase: 'fixture' },
     store,
   );
   exchanges.push(exchange);
   const started = exchange.start();
   if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(500);
-  await started;
+  if (refusedAtStartup) await expect(started).rejects.toMatchObject({ causeCode: 'UNSUPPORTED_VENUE_ROUTE' });
+  else await started;
   const live = (channel: string) => sockets.filter((s) => s.url.includes(`/${channel}/`) && !s.closed).at(-1)!;
   const deliver = (channel: string, text = '{}') => {
     const socket = live(channel);
     socket.handlers.onOpen();
     socket.handlers.onMessage(text);
+    exchange.socketHost?.flush();
   };
-  return { exchange, store, sockets, engineCloses, live, deliver };
+  return { exchange, store, sockets, engineCloses, live, deliver, reconnectRoutes };
 };
 
 describe('Rust engine socket health (cutover B5)', () => {
@@ -141,6 +172,7 @@ describe('Rust engine socket health (cutover B5)', () => {
       if (mode === 'keyed') expect(store.socketHealth?.privateInitialized).toBe(true);
       live(primary).handlers.onClose(1006);
       exchange.syncSocketHealthToStore();
+      exchange.socketHost?.flush();
       expect(store.socketHealth?.publicInitialized).toBe(false);
       if (mode === 'keyed') expect(store.socketHealth?.privateInitialized).toBe(false);
     },
@@ -172,6 +204,7 @@ describe('Rust engine socket health (cutover B5)', () => {
     deliver('private');
     live('private').handlers.onClose(1006);
     exchange.syncSocketHealthToStore();
+    exchange.socketHost?.flush();
     expect(store.socketHealth?.reconnectDiagnostics?.private).toMatchObject({
       initiator: 'unknown',
       phase: 'established',
@@ -181,6 +214,7 @@ describe('Rust engine socket health (cutover B5)', () => {
     });
     const snapshot = store.socketHealth?.reconnectDiagnostics;
     exchange.syncSocketHealthToStore();
+    exchange.socketHost?.flush();
     expect(store.socketHealth?.reconnectDiagnostics).toBe(snapshot);
   });
 
@@ -191,6 +225,7 @@ describe('Rust engine socket health (cutover B5)', () => {
     expect(last).toBeGreaterThan(0);
     live('private').handlers.onClose(1006);
     exchange.syncSocketHealthToStore();
+    exchange.socketHost?.flush();
     expect(store.socketHealth!.privateInitialized).toBe(false);
     expect(store.socketHealth!.privateLastMessage).toBe(last);
     expect(exchange.privateWebsocket!.lastReceived).toBe(last);
@@ -201,6 +236,7 @@ describe('Rust engine socket health (cutover B5)', () => {
     deliver('private');
     vi.useFakeTimers({ now: Date.now() + RUST_SOCKET_STALE_MS + 1 });
     exchange.syncSocketHealthToStore();
+    exchange.socketHost?.flush();
     // cli-core's stale-stream gate blocks on exactly this pair.
     expect(store.socketHealth).toMatchObject({ privateInitialized: true, privateHealthy: false });
   });
@@ -218,7 +254,10 @@ describe('Rust engine socket health (cutover B5)', () => {
       // No socket close callback or native supervisor deadline runs while the laptop sleeps.
       vi.setSystemTime(Date.now() + 101_012);
       await vi.advanceTimersByTimeAsync(5_000);
-      expect(engineCloses.sort()).toEqual([[1, 1006], [2, 1006]]);
+      expect(engineCloses.sort()).toEqual([
+        [1, 1006],
+        [2, 1006],
+      ]);
       expect(sockets.slice(0, 2).every((socket) => socket.closed)).toBe(true);
       expect(sockets).toHaveLength(4);
       // Aggregate health defaults true without initialized sockets; readiness remains false.
@@ -250,7 +289,9 @@ describe('Rust engine socket health (cutover B5)', () => {
       vi.useFakeTimers({ now: 1_800_000_000_000 });
       let sleepOffset = 0;
       const { exchange, engineCloses, deliver, live, store } = await setup(
-        undefined, 'blofin', () => Date.now() - sleepOffset,
+        undefined,
+        'blofin',
+        () => Date.now() - sleepOffset,
       );
       deliver('private');
       const original = live('private');
@@ -278,7 +319,9 @@ describe('Rust engine socket health (cutover B5)', () => {
       vi.useFakeTimers({ now: 1_800_000_000_000 });
       let sleepOffset = 0;
       const { exchange, engineCloses, deliver, live } = await setup(
-        undefined, 'cryptocom', () => Date.now() - sleepOffset,
+        undefined,
+        'cryptocom',
+        () => Date.now() - sleepOffset,
       );
       deliver('private');
       sleepOffset = 50_000;
@@ -362,6 +405,40 @@ describe('Rust engine socket health (cutover B5)', () => {
     },
   );
 
+  it('explicit reconnect resumes an initially refused account with no engine sockets', async () => {
+    const { exchange, reconnectRoutes, sockets } = await setup(undefined, undefined, () => Date.now(), false, true);
+    expect(sockets).toHaveLength(0);
+    expect(exchange.isDisposed).toBe(false);
+    expect(await exchange.validateAccount()).toMatchObject({ kind: 'unsupported' });
+    exchange.reconnect();
+    await exchange.start();
+    expect(reconnectRoutes).toHaveBeenCalledTimes(1);
+    expect(await exchange.validateAccount()).toMatchObject({ error: '' });
+  });
+
+  it('same-turn read and reconnect cannot restore an earlier startup refusal', async () => {
+    const { exchange } = await setup(undefined, undefined, () => Date.now(), false, true);
+    const staleRead = exchange.fetchMarkets();
+    const observed = staleRead.catch(() => undefined);
+    exchange.reconnect();
+    await observed;
+    await exchange.start();
+    expect(await exchange.fetchMarkets()).toEqual(expect.any(Array));
+    expect(await exchange.validateAccount()).toMatchObject({ error: '' });
+  });
+
+  it('explicit reconnect clears the route failure while network recovery keeps it', async () => {
+    const { exchange, deliver, reconnectRoutes } = await setup();
+    deliver('private', 'route-refused');
+    expect(await exchange.validateAccount()).toMatchObject({ kind: 'unsupported' });
+    exchange.recoverAfterOffline();
+    expect(reconnectRoutes).not.toHaveBeenCalled();
+    expect(await exchange.validateAccount()).toMatchObject({ kind: 'unsupported' });
+    exchange.reconnect();
+    expect(reconnectRoutes).toHaveBeenCalledTimes(1);
+    expect(await exchange.validateAccount()).toMatchObject({ error: '' });
+  });
+
   it('reconnect closes every open engine socket and the venue reopens it', async () => {
     const { exchange, store, sockets, engineCloses, deliver } = await setup();
     deliver('public');
@@ -369,6 +446,7 @@ describe('Rust engine socket health (cutover B5)', () => {
     expect(exchange.getAllSockets()).toHaveLength(3);
 
     exchange.reconnect();
+    exchange.socketHost?.flush();
     expect(sockets.slice(0, 2).every((socket) => socket.closed)).toBe(true);
     expect(engineCloses.sort()).toEqual([
       [1, 1006],
@@ -409,7 +487,7 @@ describe('Rust engine socket health (cutover B5)', () => {
   });
 
   it('credential rejections raise authFailureStreak until the private stream delivers again', async () => {
-    const { exchange, deliver } = await setup();
+    const { exchange, store, deliver } = await setup();
     deliver('private', 'rejected');
     // The first frame proved nothing yet: the same frame rejected the key.
     expect(exchange.authFailureStreak).toBe(1);
@@ -418,7 +496,10 @@ describe('Rust engine socket health (cutover B5)', () => {
     deliver('public', 'deactivate');
     expect(exchange.authFailureStreak).toBe(2);
 
+    // Auth recovery observes the transport transition before its next native health frame.
+    const published = store.socketHealth;
     exchange.reconnect();
+    expect(store.socketHealth).toBe(published);
     deliver('private');
     expect(exchange.authFailureStreak).toBe(0);
   });

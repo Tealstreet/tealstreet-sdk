@@ -113,11 +113,35 @@ fn startup_on(
             prepared(&mut e, 4.0);
         }
     }
-    let pending = pending
+    // The order topics' acknowledgements restart the census; the earlier reads answer stale.
+    let mut superseded: Vec<Action> = pending
         .into_iter()
         .filter(|a| matches!(a, Action::Http(_)))
-        .map(|a| (a, 3.0))
         .collect();
+    let mut live = Vec::new();
+    let instrument_types: &[&str] = if eea { &["SWAP", "FUTURES"] } else { &["SWAP"] };
+    for (socket, topic) in [
+        (private, "orders"),
+        (business, "orders-algo"),
+        (business, "algo-advance"),
+    ] {
+        for kind in instrument_types {
+            superseded.append(&mut live);
+            live = acknowledge_order_topic(&mut e, socket, 4.0, topic, kind)
+                .into_iter()
+                .filter(|a| matches!(a, Action::Http(_)))
+                .collect();
+        }
+    }
+    for action in superseded {
+        reply(&mut e, &action, &envelope(""), 4.0);
+        live.extend(
+            prepared(&mut e, 4.0)
+                .into_iter()
+                .filter(|a| matches!(a, Action::Http(_))),
+        );
+    }
+    let pending = live.into_iter().map(|a| (a, 4.0)).collect();
     (e, private, pending)
 }
 
@@ -455,4 +479,36 @@ fn a_source_ask_joins_an_ordinary_census_and_owes_one_successor() {
     assert!(starts[0] < 5. && starts[1] > 5., "{starts:?}");
     assert_eq!(account_cover(&mut e, now).1, Some(starts[1]));
     assert!(!out.iter().any(|(a, _)| census_start(a)), "no third census");
+}
+
+/// TEAL-19, Codex FINDINGS at 0376c0e9: an OKX client ID never changes, and a
+/// bracket entry's link lives in it, so a stream row that omits it keeps it.
+#[test]
+fn a_stream_row_without_a_client_id_keeps_the_known_one() {
+    let (mut e, private, _) = startup();
+    let with = STREAM_ORDER.replace(r#""ordType""#, r#""clOrdId":"keepme","ordType""#);
+    ws(
+        &mut e,
+        private,
+        &format!(r#"{{"arg":{{"channel":"orders"}},"data":[{with}]}}"#),
+    );
+    assert_eq!(
+        e.store().order("777").unwrap().client_order_id.as_deref(),
+        Some("keepme")
+    );
+    for without in [
+        STREAM_ORDER.to_owned(),
+        STREAM_ORDER.replace(r#""ordType""#, r#""clOrdId":"","ordType""#),
+    ] {
+        ws(
+            &mut e,
+            private,
+            &format!(r#"{{"arg":{{"channel":"orders"}},"data":[{without}]}}"#),
+        );
+        assert_eq!(
+            e.store().order("777").unwrap().client_order_id.as_deref(),
+            Some("keepme"),
+            "{without}"
+        );
+    }
 }

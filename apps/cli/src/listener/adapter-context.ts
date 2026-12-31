@@ -41,13 +41,6 @@ export interface AdapterContext {
    * undefined means "treat as REPL / direct invocation".
    */
   source?: 'cmd-exec' | 'webhook';
-  /**
-   * A HOSTED webhook body: text from whoever holds the user's webhook URL, so
-   * `runStep` applies cli-core's webhook refusals and limits to it. Local hooks
-   * (POST /hook/<id>) share `source: 'webhook'` but run a command the user saved
-   * themselves, and are deliberately NOT marked.
-   */
-  untrustedBody?: boolean;
 }
 
 const als = new AsyncLocalStorage<AdapterContext>();
@@ -58,4 +51,12 @@ export function getAdapterContext(): AdapterContext | undefined {
 
 export function runWithAdapterContext<T>(ctx: AdapterContext, fn: () => Promise<T>): Promise<T> {
   return runInStorageSession(() => als.run(ctx, fn));
+}
+
+/**
+ * Runs `fn` as if no command had asked for it. For work that outlives a command, such as a connection: its sockets keep
+ * the context they were opened in, so its later fills would print to a web tab's finished command.
+ */
+export function runOutsideAdapterContext<T>(fn: () => T): T {
+  return als.exit(fn);
 }

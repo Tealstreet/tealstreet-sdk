@@ -8,10 +8,13 @@ export type {
   AccountInfo,
   AccountOpts,
   Balance,
+  BatchOrderResult,
   Candle,
   CandleOpts,
   CancelFilter,
   ClosePositionOpts,
+  ClosePositionResult,
+  PositionCloseSkipped,
   CombinedBalance,
   CombinedBalanceOpts,
   CoreApi,
@@ -28,11 +31,16 @@ export type {
   HistoricalPositionQuery,
   InvokedFrom,
   Market,
+  OpeningOrderSizing,
+  ReducedOrderCut,
   Order,
+  OrderPartResult,
   OrderBook,
   OrderQueryOpts,
   OrderbookOpts,
   PlaceOrderOptions,
+  PlaceOrderResult,
+  PlaceOrdersResult,
   Position,
   PositionOpts,
   PrintKind,
@@ -43,6 +51,7 @@ export type {
   Timeframe,
   UpdateOrderOpts,
   UpdateOrderPatch,
+  UpdateOrderResult,
 } from './api/CoreApi.types';
 
 export {
@@ -133,18 +142,31 @@ export {
  *  A runtime supplies `HostBindings`; it does not implement `CoreAdapter`. */
 export { createCoreAdapter } from './adapter/createCoreAdapter';
 export { ScriptBatchOrderError } from './adapter/ScriptBatchOrderError';
+export { ownerChangedDuringRun, ScriptOwnerChangedError } from './adapter/ScriptOwnerChangedError';
 export { bySymbol } from './adapter/HostBindings';
-export type { HostAccount, HostBindings, HostExchange, HostWriteEvent } from './adapter/HostBindings';
+export type {
+  HostAccount,
+  HostAcknowledgedOpening,
+  HostAdmissionOutcome,
+  HostBindings,
+  HostExchange,
+  HostOpeningAdmission,
+  HostOpeningOrderPolicy,
+  HostWriteEvent,
+} from './adapter/HostBindings';
 export { ScriptValidationError } from './order/ScriptValidationError';
+export { marketsNotLoadedMessage } from './order/marketsNotLoaded';
 export {
   assertCloseLikeOrderAmount,
   isStopLikeOrderType,
   roundMarketCloseSize,
   roundPercentageCloseSize,
   roundMarketOrderSize,
+  roundOpeningSizeDown,
   roundOrderPrice,
   roundOrderSize,
   roundOrderSizeToNearest,
+  sendableOrderSize,
   venueAutoDownsizesReduceOrders,
   venueUsesBaseAmountRails,
   venueSupportsInfinityStops,

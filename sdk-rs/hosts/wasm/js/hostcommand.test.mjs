@@ -178,7 +178,8 @@ test('an owner hook without a current owner starts algos unowned, never legacy',
   for (const owner of [null, { ownerId: 'A', generation: 7 }]) {
     const calls = [];
     const { host } = rig({}, { algoStart: () => calls.push('legacy') });
-    assert.throws(() => host.algoStart('acct', owner), (error) => error.kind === 'unsupported' && /predates TWAP ownership/.test(error.message));
+    // Rule 5 (Sam, 2026-11-20): keep the unsupported/no-start control with plain wording.
+    assert.throws(() => host.algoStart('acct', owner), (error) => error.kind === 'unsupported' && error.message === 'TWAP isn’t available in this version. Update Tealstreet to use it.');
     assert.deepEqual(calls, []);
     host.dispose();
   }
@@ -283,8 +284,13 @@ test('synchronous completions, validation errors and no-reply events allocate no
     setTimeout() { timerCalls++; throw new Error('unnecessary timer'); }, clearTimeout() {} });
   assert.equal(await host.command({ op: 'getAccount' }), 42);
   await assert.rejects(host.command({ op: 'bad' }), /native validation/);
-  for (const op of ['publicFeedUpdate', 'setTickerSymbols', 'setPollScale', 'subscribeOrderBook', 'unsubscribeOrderBook', 'subscribeCandles', 'unsubscribeCandles', 'repairSubscription']) {
+  for (const op of ['publicFeedUpdate', 'setTickerSymbols', 'setTickerInterest', 'setTickerReceipts', 'setPollScale', 'networkRestored', 'subscribeOrderBook', 'unsubscribeOrderBook', 'subscribeCandles', 'unsubscribeCandles', 'repairSubscription']) {
+    const sent = [];
+    const { command } = engine;
+    engine.command = (json) => { sent.push(JSON.parse(json)); return command(json); };
     await host.command({ op });
+    engine.command = command;
+    assert.deepEqual(sent, [{ op }], `${op} asks for no reply`);
   }
   assert.equal(timerCalls, 0);
   assert.equal(host.commands.size, 0);
@@ -615,24 +621,164 @@ test('malformed write success retains identity and unknown outcome rather than c
   assert.equal(r.host.dead, false);
 });
 
-test('an ordinary callback throwing undefined still rejects the pending command', async () => {
+// A broken observer can neither reject a command (a write would look safely
+// refused) nor skip the batch's `done` (TEALSTREET-NEXT-F87).
+test('a log consumer throwing undefined neither rejects nor strands the pending command', async () => {
   const r = rig({}, { command: () => '[{"op":"event","code":"test.diagnostic","level":"info","message":"notice"}]' }, { onLog() { throw undefined; } });
-  const result = await Promise.allSettled([r.host.command({ op: 'getAccount' })]);
-  assert.equal(result[0].status, 'rejected');
-  assert.equal(result[0].reason, undefined);
+  const result = r.host.command({ op: 'getAccount' });
+  assert.equal(r.host.commands.size, 1);
+  done(r.host, 1);
+  assert.equal(await result, 'done');
   assert.equal(r.timers.size, 0);
+  assert.equal(r.host.dead, false);
+});
+
+test('observer failures are not reclassified as unknown actions or engine death, and keep the batch', async () => {
+  const r = rig({}, {}, { onLog() { throw new WebAssembly.RuntimeError('consumer log failure'); } });
+  const result = r.host.command({ op: 'getAccount' });
+  r.host.run('[{"op":"event","code":"test.diagnostic","level":"error","message":"notice"},{"op":"done","command":1,"result":"1"}]');
+  assert.equal(await result, 1);
   assert.equal(r.host.commands.size, 0);
   assert.equal(r.host.dead, false);
 });
 
-test('ordinary callback failures are not reclassified as unknown actions or engine death', async () => {
-  const r = rig({}, {}, { onLog() { throw new WebAssembly.RuntimeError('consumer log failure'); } });
-  const result = r.host.command({ op: 'getAccount' });
-  assert.throws(() => r.host.run('[{"op":"event","code":"test.diagnostic","level":"error","message":"notice"},{"op":"done","command":1,"result":"1"}]'), /consumer log failure/);
-  assert.equal(r.host.commands.size, 1);
-  done(r.host, 1);
-  assert.equal(await result, 'done');
-  assert.equal(r.host.dead, false);
+for (const [name, action, handlers] of [
+  ['event', { op: 'event', code: 'test.diagnostic', level: 'warn', message: 'notice' }, { onEvent() { throw new Error('listener'); } }],
+  ['deactivate', { op: 'deactivate' }, { onDeactivate() { throw new Error('listener'); } }],
+  ['startupFailed', { op: 'startupFailed', detail: {} }, { onStartupFailed() { throw new Error('listener'); } }],
+]) {
+  test(`a throwing ${name} observer is reported once and cannot skip a later completion`, async () => {
+    const logs = [];
+    const r = rig({}, {}, { ...handlers, onLog(level, message) { logs.push([level, message]); } });
+    const result = r.host.command({ op: 'cancelOrders', ids: ['1'] });
+    r.host.run(JSON.stringify([action, { op: 'done', command: 1, result: '[]' }]));
+    assert.deepEqual(await result, []);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0][0], 'warning');
+    assert.match(logs[0][1], new RegExp(`^Engine observer callback failed: ${name === 'event' ? 'onEvent test\\.diagnostic' : `on${name[0].toUpperCase()}${name.slice(1)}`} threw Error at `));
+    assert.equal(r.host.dead, false);
+  });
+}
+
+// Review A on #4274: a V8 stack starts `Name: message`, which can look like a frame.
+for (const [label, stack, frame] of [
+  ['a V8 message line that ends like a frame', 'Error: trader@example.com apiKey=AKIAPRIVATE at 12:57:51\n    at Object.onEvent (https://app.test/a.js:3:4)', 'Object.onEvent (https://app.test/a.js:3:4)'],
+  ['a message-only V8 stack', 'Error: secret@PRIVATE:1:2', 'no frame'],
+  ['URL userinfo and a query holding colons', '    at fn (https://user:PRIVATE@app.test/b.js?sig=PRIVATE:x:9#PRIVATE:5:6)', 'fn (https://app.test/b.js:5:6)'],
+  ['a Gecko frame', 'receiveEvent@https://app.test/c.js?v=PRIVATE:7:8\nnext@https://app.test/d.js:1:1', 'receiveEvent (https://app.test/c.js:7:8)'],
+  ['a Gecko-shaped line that is no URL', 'PRIVATE@PRIVATE:1:2', 'no frame'],
+  ['a data: frame', '    at x (data:text/javascript,PRIVATE:1:2)', 'x (data::1:2)'],
+  ['a blob: frame', '    at y (blob:https://app.test/0b6e-PRIVATE:3:4)', 'y (blob:https://app.test:3:4)'],
+]) {
+  test(`an observer failure report keeps only a real frame's origin and path: ${label}`, () => {
+    const logs = [];
+    const thrown = Object.assign(new Error('PRIVATE'), { stack });
+    const r = rig({}, {}, { onEvent() { throw thrown; }, onLog(level, message) { logs.push([level, message]); } });
+    r.host.run('[{"op":"event","code":"orders.refresh","level":"warn","message":"notice"}]');
+    assert.deepEqual(logs, [['warning', `Engine observer callback failed: onEvent orders.refresh threw Error at ${frame}`]]);
+    assert.doesNotMatch(logs[0][1], /PRIVATE|trader|AKIA/);
+  });
+}
+
+// Review A on #4274: socket failures log through onLog inside the batch too.
+for (const [label, connect, batch] of [
+  ['a connect that throws', () => { throw new Error('dial'); },
+    [{ op: 'wsConnect', socket: 1, url: 'wss://venue.test', channel: 'private' }]],
+  ['a send that throws', () => ({ send() { throw new Error('send'); }, close() {} }),
+    [{ op: 'wsSend', socket: 1, text: 'cancel' }]],
+  ['upgrade headers the transport cannot send', () => { throw new Error('unreachable'); },
+    [{ op: 'wsConnect', socket: 1, url: 'wss://venue.test', channel: 'private', headers: [['x-api-key', 'k']] }]],
+]) {
+  test(`a throwing log consumer on ${label} cannot skip the batch's done, and the socket still closes`, async () => {
+    const closed = [];
+    const logs = [];
+    const r = rig({}, { wsClose(id, code) { closed.push([id, code]); return '[]'; } }, {
+      onLog(level, message) { logs.push([level, message]); if (!message.startsWith('Engine observer')) throw new Error('listener'); },
+    });
+    r.transport.connect = connect;
+    const result = r.host.command({ op: 'cancelOrders', ids: ['1'] });
+    if (batch[0].op === 'wsSend') r.host.run(JSON.stringify([{ op: 'wsConnect', socket: 1, url: 'wss://venue.test', channel: 'private' }]));
+    r.host.run(JSON.stringify([...batch, { op: 'done', command: 1, result: '[]' }]));
+    assert.deepEqual(await result, []);
+    assert.match(logs.at(-1)[1], /^Engine observer callback failed: onLog threw Error at /);
+    r.advance(1_000);
+    assert.deepEqual(closed, [[1, 1006]]);
+    assert.equal(r.host.dead, false);
+  });
+}
+
+// Review A on #4274 (bee2f1d7): an 8 KiB `at` + whitespace line took 6 s on the write path.
+test('an observer failure summary stays linear on pathological stack lines', () => {
+  const logs = [];
+  const thrown = Object.assign(new Error('x'), { stack: `    at${' '.repeat(8_000)}(` });
+  const r = rig({}, {}, { onEvent() { throw thrown; }, onLog(level, message) { logs.push([level, message]); } });
+  const started = performance.now();
+  r.host.run('[{"op":"event","code":"orders.refresh","level":"warn","message":"notice"}]');
+  assert.ok(performance.now() - started < 500, `took ${performance.now() - started} ms`);
+  assert.deepEqual(logs, [['warning', 'Engine observer callback failed: onEvent orders.refresh threw Error at no frame']]);
+});
+
+// The report must not depend on the listener that may be broken, nor toast the trader:
+// with a diagnostic sink it never reaches onLog, even when every onLog listener throws.
+test('the first observer failure reaches onHostDiagnostic as a closed record even when the log listener throws', async () => {
+  const diagnostics = [];
+  const logged = [];
+  const r = rig({}, {}, {
+    onEvent() { throw Object.assign(new Error('PRIVATE'), { stack: 'Error: PRIVATE\n    at receiveEvent (https://app.test/chunk.js?k=PRIVATE:12:34)' }); },
+    onLog(level, message) { logged.push([level, message]); throw new Error('error listener'); },
+    onHostDiagnostic(diagnostic) { diagnostics.push(diagnostic); },
+  });
+  const result = r.host.command({ op: 'cancelOrders', ids: ['1'] });
+  const event = { op: 'event', code: 'orders.refresh', level: 'error', message: 'PRIVATE' };
+  r.host.run(JSON.stringify([event, { op: 'done', command: 1, result: '[]' }]));
+  assert.deepEqual(await result, []);
+  assert.deepEqual(diagnostics, [{
+    code: 'host.observer_failed', handler: 'onEvent', eventCode: 'orders.refresh', errorName: 'Error',
+    frame: 'receiveEvent (https://app.test/chunk.js:12:34)',
+  }]);
+  assert.equal(Object.isFrozen(diagnostics[0]), true);
+  assert.deepEqual(logged, [], 'the report never goes through onLog, at any level');
+  r.host.run(JSON.stringify([event]));
+  assert.equal(diagnostics.length, 1, 'once per host');
+  assert.doesNotMatch(JSON.stringify(diagnostics), /PRIVATE/);
+});
+
+test('a throwing onHostDiagnostic falls back to an onLog warning, never an error', () => {
+  const logs = [];
+  const r = rig({}, {}, {
+    onDeactivate() { throw new TypeError('listener'); },
+    onLog(level, message) { logs.push([level, message]); },
+    onHostDiagnostic() { throw new Error('sink'); },
+  });
+  r.host.run('[{"op":"deactivate"}]');
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0][0], 'warning');
+  assert.match(logs[0][1], /^Engine observer callback failed: onDeactivate threw TypeError at /);
+});
+
+test('an observer failure report is closed, and reported only once per host', async () => {
+  const logs = [];
+  const warned = [];
+  const original = console.warn;
+  console.warn = (value) => warned.push(value);
+  try {
+    const leaky = Object.assign(new Error('secret=PRIVATE body {"key":"PRIVATE"}'), {
+      stack: 'Error: secret=PRIVATE\n    at receiveEvent (https://app.test/chunk.js?token=PRIVATE#frag:12:34)\n    at next (https://app.test/other.js:1:2)',
+    });
+    let throws = leaky;
+    const r = rig({}, {}, { onEvent() { throw throws; }, onLog(level, message) { logs.push([level, message]); } });
+    const event = '{"op":"event","code":"orders.refresh","level":"warn","message":"PRIVATE"}';
+    r.host.run(`[${event}]`);
+    assert.deepEqual(logs, [['warning', 'Engine observer callback failed: onEvent orders.refresh threw Error at receiveEvent (https://app.test/chunk.js:12:34)']]);
+    throws = 'PRIVATE';
+    r.host.run(`[${event}]`);
+    assert.equal(logs.length, 1, 'repeats reach only the console');
+    assert.equal(warned.length, 1);
+    assert.match(warned[0].message, /onEvent orders\.refresh threw string at no frame$/);
+    assert.doesNotMatch(JSON.stringify(logs) + warned[0].message, /PRIVATE/);
+  } finally {
+    console.warn = original;
+  }
 });
 
 test('native trap retains EngineDeadError and clears pending command deadlines', async () => {
@@ -685,6 +831,51 @@ test('a history.incomplete event naming the command marks its rows incomplete', 
   assert.equal((await other).incomplete, undefined);
 });
 
+
+test('a rounded opening size rides the order IDs of its own command (TEAL-1400)', async () => {
+  const events = [];
+  const logs = [];
+  const r = rig({}, {}, { onEvent: (event) => events.push(event.code), onLog: (...line) => logs.push(line) });
+  const cut = r.host.command({ op: 'placeOrders' });
+  const whole = r.host.command({ op: 'placeOrders' });
+  const amend = r.host.command({ op: 'amendOrder' });
+  const rounded = (command, index) => ({ op: 'event', level: 'info', code: 'order.size_rounded', message: 'cut',
+    fields: { command, index, symbol: 'DOGEUSDT', entered: 1.5, rounded: 1 } });
+  r.host.run(JSON.stringify([
+    rounded(1, 0), rounded(1, 2), rounded(3, 0),
+    { op: 'done', command: 1, result: '["a","b","c"]' },
+    { op: 'done', command: 2, result: '["d"]' },
+    { op: 'done', command: 3, result: '{"orderIds":["e"],"clientOrderId":"x"}' },
+  ]));
+  const size = (index) => ({ index, symbol: 'DOGEUSDT', entered: 1.5, rounded: 1 });
+  const ids = await cut;
+  assert.deepEqual(ids.roundedSizes, [size(0), size(2)]);
+  assert.deepEqual(Object.keys(ids), ['0', '1', '2'], 'still plain order IDs to existing callers');
+  assert.equal((await whole).roundedSizes, undefined);
+  assert.deepEqual((await amend).orderIds.roundedSizes, [size(0)]);
+  assert.ok(!events.includes('order.size_rounded'), 'no listener is told');
+  assert.deepEqual(logs, Array.from({ length: 3 }, () => ['info', 'cut']));
+});
+
+test('what a sized order went out as rides the order IDs of its own command (TEAL-1400)', async () => {
+  const events = [];
+  const r = rig({}, {}, { onEvent: (event) => events.push(event.code) });
+  const placed = r.host.command({ op: 'placeOrders' });
+  const sizes = [
+    { index: 0, symbol: 'DOGEUSDT', unit: 'base', sent: 100, entered: 150 },
+    { index: 1, symbol: 'BTCUSD', unit: 'quote', sent: 500 },
+  ];
+  r.host.run(JSON.stringify([
+    ...sizes.map((size) => ({ op: 'event', level: 'info', code: 'order.size_sent', message: 'sent',
+      fields: { command: 1, ...size } })),
+    { op: 'done', command: 1, result: '["a","b"]' },
+  ]));
+  const ids = await placed;
+  assert.deepEqual(ids.sentSizes, sizes);
+  assert.deepEqual(Object.keys(ids), ['0', '1']);
+  assert.equal(ids.roundedSizes, undefined);
+  assert.deepEqual(events, [], 'no listener is told');
+});
 
 test("an incomplete event's closed reason code rides the rows, never its message", async () => {
   const r = rig();
@@ -860,3 +1051,72 @@ test('known address setup retirement without negotiated support disposes the hos
   assert.equal(r.host.commands.size, 0);
   assert.equal(r.timers.size, 0);
 });
+
+
+test('later-page closed diagnostics follow only their owning incomplete result', async () => {
+  const r = rig();
+  const partial = r.host.command({ op: 'fetchClosedPositions' });
+  const other = r.host.command({ op: 'fetchClosedPositions' });
+  r.host.run(JSON.stringify([
+    { op: 'event', level: 'warn', code: 'history.incomplete', message: 'PRIVATE_CANARY', fields: {
+      command: 1, reason: 'laterPageFailed', historyOperation: 'bybitClosedPnl',
+      historyFailureKind: 'rateLimited', historyVenueCode: '10006', raw: 'PRIVATE_CANARY',
+    } },
+    { op: 'done', command: 1, result: '[{"id":"accepted"}]' },
+    { op: 'done', command: 2, result: '[]' },
+  ]));
+  const rows = await partial;
+  assert.deepEqual(rows.historyFailure, { operation: 'bybitClosedPnl', kind: 'rateLimited', venueCode: '10006' });
+  assert.equal(rows.incompleteReason, 'laterPageFailed');
+  assert.equal(Object.getOwnPropertyDescriptor(rows, 'historyFailure').enumerable, false);
+  assert.equal(JSON.stringify(rows), '[{"id":"accepted"}]');
+  assert.equal((await other).historyFailure, undefined);
+});
+
+test('malformed later-page metadata cannot smuggle values or mark ordinary results', async () => {
+  for (const fields of [
+    { reason: 'pageBudget', historyOperation: 'bybitClosedPnl', historyFailureKind: 'network' },
+    { reason: 'laterPageFailed', historyOperation: 'PRIVATE_CANARY', historyFailureKind: 'network' },
+    { reason: 'laterPageFailed', historyOperation: 'bybitOrders', historyFailureKind: 'PRIVATE_CANARY' },
+    { reason: 'laterPageFailed', historyOperation: 'bybitOrders', historyFailureKind: 'network', historyVenueCode: 'PRIVATE_CANARY' },
+  ]) {
+    const r = rig();
+    const promise = r.host.command({ op: 'fetchClosedPositions' });
+    r.host.run(JSON.stringify([
+      { op: 'event', level: 'warn', code: 'history.incomplete', message: 'PRIVATE_CANARY', fields: { command: 1, ...fields } },
+      { op: 'done', command: 1, result: '[]' },
+    ]));
+    assert.equal((await promise).historyFailure, undefined);
+  }
+});
+for (const op of ['placeOrders', 'cancelOrders', 'cancelOrdersWithSymbols', 'cancelVisibleOrder', 'coverFilledPart', 'amendOrder',
+  'amendOrderWithSymbol', 'cancelSymbolOrders', 'setLeverage', 'setMarginType', 'setPositionMode',
+  'setStpMode', 'setAccountTier', 'scheduleCancel']) {
+  test(`settled write errors retain only the captured command name: ${op}`, async () => {
+    const r = rig();
+    const command = { op, orders: [], ids: [] };
+    const pending = r.host.command(command).catch((error) => error);
+    command.op = 'private-apiKey-canary';
+    r.host.run(JSON.stringify([{ op: 'done', command: r.calls[0].command, error: 'OKX 1: ',
+      detail: { message: 'OKX 1: ', kind: 'rejected', venueCode: '1', command: 'private-apiKey-canary' } }]));
+    const error = await pending;
+    assert.equal(error.command, op);
+    assert.equal(error.message, 'OKX 1: ');
+    assert.equal(error.kind, 'rejected');
+    assert.equal(error.venueCode, '1');
+    assert.equal(error.outcome, undefined);
+    assert.ok(!JSON.stringify(error).includes('private-apiKey-canary'));
+    r.host.dispose();
+  });
+}
+
+for (const op of ['fetchOHLCV', 'private-apiKey-canary']) {
+  test(`settled error does not tag an unlisted caller command: ${op}`, async () => {
+    const r = rig();
+    const pending = r.host.command({ op }).catch((error) => error);
+    r.host.run(JSON.stringify([{ op: 'done', command: r.calls[0].command, error: 'refused',
+      detail: { message: 'refused', command: 'private-apiKey-canary' } }]));
+    assert.equal((await pending).command, undefined);
+    r.host.dispose();
+  });
+}

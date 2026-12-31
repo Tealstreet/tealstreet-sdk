@@ -1,16 +1,19 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync } from 'node:fs';
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import type { OrderBook } from '@tealstreet/safe-cex/src/types';
-import { deferred, sessionFixture } from './deferred-test.fixture';
+import { deferred, removeTempConfigRoots, sessionFixture, tempConfigRoot } from './deferred-test.fixture';
 const transport = vi.hoisted((): { create: () => Promise<PublicExchange> } => ({
   create: async () => new PublicExchange(),
 }));
 const observed = vi.hoisted(
-  (): { owner: () => string | null; effects: Array<{ owner: string | null; kind: string }> } => ({
+  (): {
+    owner: () => string | null;
+    effects: Array<{ owner: string | null; kind: string }>;
+    snapshots: unknown[][];
+  } => ({
     owner: () => null,
     effects: [],
+    snapshots: [],
   }),
 );
 const effects = observed.effects;
@@ -27,7 +30,10 @@ vi.mock('./record/database', () => {
     },
     upsertRecording: () => effect('config'),
     deactivateRecording: () => effect('deactivate'),
-    insertOrderbookSnapshot: () => effect('snapshot'),
+    insertOrderbookSnapshot: (...row: unknown[]) => {
+      observed.snapshots.push(row);
+      effect('snapshot');
+    },
     countOrderbookSnapshots: () => 0,
   };
 });
@@ -44,11 +50,13 @@ beforeEach(() => {
   vi.resetModules();
   vi.useFakeTimers();
   effects.length = 0;
+  observed.snapshots.length = 0;
   transport.create = async () => new PublicExchange();
-  const root = mkdtempSync(join(tmpdir(), 'cli-owner-recorder-'));
+  const root = tempConfigRoot('cli-owner-recorder-');
   vi.stubEnv('TEALSTREET_CONFIG_DIR', root);
   vi.stubEnv('TEALSTREET_CONFIG_FILE', join(root, 'config.json'));
 });
+afterAll(removeTempConfigRoots);
 afterEach(async () => {
   await (await import('./record/recorders')).stopAllRecorders();
   vi.useRealTimers();
@@ -61,6 +69,22 @@ const options = {
   intervalMs: 1,
   retentionDays: 1,
 } satisfies import('./record/types').RecordingOptions;
+// TEAL-1400: 20 contracts of 10 coins. MEXC is recorded in coins, once; Bybit's book is recorded as it arrives.
+it.each([
+  { exchange: 'mexc', size: 200, unit: 'coins' },
+  { exchange: 'bybit', size: 20, unit: 'exchange' },
+])('records the $exchange book with its size unit', async ({ exchange, size, unit }) => {
+  const { storage } = await sessionFixture(),
+    publicExchange = new PublicExchange();
+  observed.owner = storage.getStorageOwner;
+  transport.create = async () => publicExchange;
+  const recorders = await import('./record/recorders');
+  await recorders.startRecorder({ ...options, exchange });
+  await vi.advanceTimersByTimeAsync(10);
+  const level = (price: number) => ({ price, amount: 20, total: 20, amountBase: 200, amountQuote: price * 200 });
+  publicExchange.callback({ bids: [level(2)], asks: [level(3)] });
+  expect(observed.snapshots.map((row) => row.slice(3))).toEqual([[[[2, size]], [[3, size]], unit]]);
+});
 it.each(['create', 'start'].flatMap((wait) => ['same', 'B', 'away and back'].map((change) => ({ wait, change }))))(
   'fences recorder $wait: $change',
   async ({ wait, change }) => {

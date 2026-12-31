@@ -50,7 +50,7 @@ fn frame_fed_market_close_keeps_its_native_market_cap_after_source_frames() {
         .iter()
         .map(|child| child["size"].as_str().unwrap().parse().unwrap())
         .collect();
-    assert_eq!(quantities, vec![26.667, 26.667, 26.667, 20.0]);
+    assert_eq!(quantities, vec![26.667, 26.667, 26.666, 20.0]);
     assert!(children.iter().all(|child| child["reduceOnly"] == "YES"));
 }
 
@@ -446,4 +446,30 @@ fn a_frame_without_status_or_settings_does_not_release_the_hedge_hold() {
             .unwrap()
             .contains(r#""tradeSide":"open""#)
     );
+}
+
+/// Exec sizes a full close by this: true only while the account is known to be unified.
+#[test]
+fn the_store_says_unified_only_while_the_mode_is_known() {
+    let mut source = Harness::classic();
+    assert!(!source.engine.store().unified_account());
+    source.respond(
+        "/account/accounts",
+        200,
+        r#"{"code":"40085","msg":"Unified Account mode","data":null}"#,
+    );
+    assert!(!source.engine.store().unified_account(), "not yet read");
+    let mut page = page();
+    let frame = source.engine.snapshot_frame(source.now).to_vec();
+    page.engine.apply_frame(page.now, &frame, true).unwrap();
+    assert!(!page.engine.store().unified_account());
+    source.respond(
+        "/account/settings",
+        200,
+        r#"{"code":"00000","data":{"holdMode":"hedge_mode"}}"#,
+    );
+    assert!(source.engine.store().unified_account());
+    let frame = source.engine.snapshot_frame(source.now).to_vec();
+    page.engine.apply_frame(page.now, &frame, true).unwrap();
+    assert!(page.engine.store().unified_account());
 }

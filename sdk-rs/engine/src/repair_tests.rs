@@ -292,7 +292,11 @@ mod repair {
                 self.snap,
                 Snap::Publish | Snap::ForeignReceipt | Snap::StaleAfterCommit
             );
-            let receipt = cx.commit_repair_snapshot(context, [token], |orders| {
+            // TEAL-933: one subject's repair never ends an account's stream gap.
+            cx.store.set_orders_loaded();
+            cx.store.mark_orders_stale(cx.now);
+            assert!(cx.store.loaded().orders_stale);
+            let receipt = cx.commit_repair_snapshot(context, [token], Some(("", &["all"])), |orders| {
                 let mut rows: Vec<Order> = orders
                     .iter()
                     .filter(|o| o.id != "old-1")
@@ -303,6 +307,7 @@ mod repair {
                 }
                 rows
             });
+            assert!(cx.store.loaded().orders_stale);
             self.commits.push(receipt.is_some());
             let Some(receipt) = receipt else {
                 return;
@@ -472,7 +477,7 @@ mod repair {
             self.failures += 1;
             if self.read.as_ref() == Some(&context) {
                 let token = self.token.take().expect("token begun before the read");
-                let receipt = cx.commit_repair_snapshot(&context, [token], |orders| orders.to_vec());
+                let receipt = cx.commit_repair_snapshot(&context, [token], None, |orders| orders.to_vec());
                 self.commits.push(receipt.is_some());
                 if let Some(first) = &self.first_receipt {
                     let minted = cx.mint_snapshot_repair(first, primary(), subject("old-1"), "BTCUSD");
@@ -682,6 +687,20 @@ mod repair {
     fn a_command_mints_after_admission_with_every_owed_subject() {
         let mut e = minted(&["c1", "c2"]);
         assert_eq!(subjects(&mut e, 0), vec![subject("c1"), subject("c2")]);
+    }
+    /// TEAL-872 (Claude r4 2, #4426): a venue declaring its command writes fenced cannot mint a
+    /// command repair, whose `Owner::Repair` writes would outlive the command's host authority.
+    /// Control: `a_command_mints_after_admission_with_every_owed_subject`.
+    #[test]
+    fn a_fenced_venue_mints_no_command_repair() {
+        let mut e = engine(Repairer {
+            owed: vec!["c1"],
+            ..Default::default()
+        });
+        e.io.core.fences_command_writes = true;
+        cancel_all(&mut e, 7, 1.);
+        assert_eq!(e.venue.mints, vec![Err(RepairRefusal::Invalid)]);
+        assert!(e.venue.entitlements.is_empty());
     }
     #[test]
     fn a_stale_preflight_mints_nothing_and_keeps_the_entry() {

@@ -132,6 +132,8 @@ fn market() -> Market {
         is_spot: None,
         is_perpetual: Some(true),
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }
@@ -251,10 +253,9 @@ fn klines_headers(options: support::Options) -> Vec<(&'static str, String)> {
 
 #[test]
 fn managed_reads_keep_the_native_public_and_signed_header_vectors() {
-    let content = ("Content-Type", "application/json; charset=utf-8".to_owned());
     assert_eq!(
         klines_headers(support::Options::default()),
-        [("X-SOURCE-KEY", "Tealstreet".to_owned()), content.clone()]
+        [("X-SOURCE-KEY", "Tealstreet".to_owned())]
     );
     let signed = klines_headers(support::Options {
         key: Some("fixture-primary".into()),
@@ -266,7 +267,6 @@ fn managed_reads_keep_the_native_public_and_signed_header_vectors() {
         [
             ("X-SOURCE-KEY", "Tealstreet".to_owned()),
             ("X-BX-APIKEY", "fixture-primary".to_owned()),
-            content,
         ]
     );
 }

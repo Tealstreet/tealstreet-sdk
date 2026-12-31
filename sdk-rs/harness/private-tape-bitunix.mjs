@@ -34,13 +34,22 @@ const resting = regular('111', 'BTCUSDT', 'BUY', '0.004', '90000', 'resting', '0
 read('trade/get_pending_orders', '', { orderList: [resting] });
 const protection = { id: 'protect', positionId: 'position-1', symbol: 'BTCUSDT', side: 'SELL', tpPrice: '100000', slPrice: '85000', tpQty: '0.002', slQty: '0.002', tpStopType: 'LAST_PRICE', slStopType: 'MARK_PRICE', tpOrderType: null, slOrderType: 'MARKET', tpOrderPrice: null, slOrderPrice: null, reduceOnly: true };
 read('tpsl/get_pending_orders', '', [protection]);
+// Rust-only: the list gives no type, so Rust reads the position's fills to tell a whole TP/SL from
+// a sized one. The position was once the size listed, so this one stays whole (TEAL-972).
+const opened = { symbol: 'BTCUSDT', positionId: 'position-1', side: 'BUY', price: '95000', fee: '0', realizedPNL: '0' };
+http('GET', 'trade/get_history_trades', 'limit=100&positionId=position-1&symbol=BTCUSDT', { total: '2', tradeList: [
+  { ...opened, tradeId: 'open-2', orderId: 'open-b', qty: '0.008', ctime: '1699999990000' },
+  { ...opened, tradeId: 'open-1', orderId: 'open-a', qty: '0.002', ctime: '1699999980000' },
+] }, undefined, 0, { impl: 'rust' });
 const orderEvent = (event, data) => ({ ch: 'order', ts: 1700000001000 + t, data: { event, positionMode: 'HEDGE', mtime: '2023-11-14T22:13:21.000Z', ...data } });
 ws(PUBLIC, { ch: 'ticker', symbol: 'BTCUSDT', data: { la: '96000', o: '95000', b: '1000', q: '96000000' } });
 ws(PRIVATE, { op: 'login', data: { result: true } });
 ws(PRIVATE, { ch: 'position', data: { event: 'UPDATE', ...position() } });
 const execution = { symbol: 'ETHUSDT', orderId: '1001', side: 'Buy', type: 'Limit', qty: '1', price: '3000', clientId: 'web', effect: 'POST_ONLY' };
 ws(PRIVATE, orderEvent('CREATE', { ...execution, dealAmount: '0', averagePrice: '0', orderStatus: 'NEW' }));
-ws(PRIVATE, orderEvent('UPDATE', { ...execution, dealAmount: '0.4', averagePrice: '2999.5', orderStatus: 'PART_FILLED' }));
+// Filled at once: a later fill waits for its real trade in Rust, where the TypeScript works a price out of the
+// averages (TEAL-1453, venues/bitunix/tests/fill_trades.rs).
+ws(PRIVATE, orderEvent('UPDATE', { ...execution, dealAmount: '0', averagePrice: '0', orderStatus: 'NEW' }));
 ws(PRIVATE, orderEvent('CLOSE', { ...execution, dealAmount: '1', averagePrice: '2999.2', orderStatus: 'FILLED' }));
 const transient = { orderId: 'second', positionId: 'position-1', symbol: 'BTCUSDT', side: 'Sell', type: 'TPSL', tpPrice: '100200', tpQty: '0.001', tpStopType: 'Last' };
 ws(PRIVATE, { ch: 'tpsl', data: { event: 'CREATE', ...transient } });

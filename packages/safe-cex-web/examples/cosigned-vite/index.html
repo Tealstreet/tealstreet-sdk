@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>COSIGNED with safe-cex-web</title>
+  </head>
+  <body>
+    <form id="connect">
+      <p>
+        <label>Server <input name="url" placeholder="wss://host/account" required /></label>
+      </p>
+      <p>
+        <label>Access token <input name="token" type="password" required /></label>
+      </p>
+      <p>
+        <label>Bybit API key <input name="key" required /></label>
+      </p>
+      <p>
+        <label>Bybit API secret <input name="secret" type="password" required /></label>
+      </p>
+      <button>Connect</button>
+    </form>
+    <form id="order">
+      <p>
+        <label>Symbol <input name="symbol" value="BTCUSDT" required /></label>
+      </p>
+      <p>
+        <label>Amount <input name="amount" type="number" step="any" min="0" required /></label>
+      </p>
+      <p>
+        <label>Limit price <input name="price" type="number" step="any" min="0" required /></label>
+      </p>
+      <button name="side" value="buy" disabled>Buy</button>
+      <button name="side" value="sell" disabled>Sell</button>
+    </form>
+    <p id="status" role="status">Not connected</p>
+    <pre id="account"></pre>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

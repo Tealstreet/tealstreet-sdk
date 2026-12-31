@@ -1,9 +1,20 @@
 import type { Frame } from '@tealstreet/safe-cex-wasm/wire';
 import type { Ticker } from '../generated/Ticker';
 import type { Market } from '../types';
-import type { PackedTickerDelta, StoreUpdate } from './store.interface';
+export type PackedTickerDelta = [index: number, mask: number, ...values: number[]];
+export type TickerObservations = Array<[number, NonNullable<Ticker['observedAt']>]>;
 
-import { TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
+import { TICKER_FIELDS, TICKER_RECEIPT } from '@tealstreet/safe-cex-wasm/wire';
+
+/** One delivery of a watched ticker by its venue, whether or not anything changed. */
+export type TickerReceipt = Readonly<{
+  symbol: string;
+  last: number;
+  /** False while `last` is a mid or mark standing in for a trade print. */
+  lastIsTrade: boolean;
+  /** The delivery reported `last`; false when it carried other fields and `last` was kept. */
+  lastReported: boolean;
+}>;
 
 /** Decode native columns; NaN is the packed absence marker only for midpoint. */
 export function readTickerFrame(
@@ -50,16 +61,19 @@ export function readTickerDeltaFrame(frame: Frame, count: number, hasSnapshot = 
     let width = 0;
     for (let field = 0; field < TICKER_FIELDS.length; field++) if (mask & (1 << field)) width++;
     if (i + 2 + width > deltas.length) throw new Error('Truncated ticker delta');
-    packed.push([row, mask, ...deltas.subarray(i + 2, i + 2 + width)]);
+    // An indexed copy: spreading a typed-array view runs its iterator per value on Hermes.
+    const entry: PackedTickerDelta = [row, mask];
+    for (let value = i + 2; value < i + 2 + width; value++) entry.push(deltas[value]);
+    packed.push(entry);
     i += 2 + width;
   }
   return packed;
 }
 
-export function readTickerObservationFrame(frame: Frame, rows: readonly Ticker[]): StoreUpdate['tickerObservations'] {
+export function readTickerObservationFrame(frame: Frame, rows: readonly Ticker[]): TickerObservations | undefined {
   const observations = frame.tickerObservations();
   if (!observations) return undefined;
-  const times: NonNullable<StoreUpdate['tickerObservations']> = [];
+  const times: TickerObservations = [];
   for (let i = 0; i < observations.length; i += 4) {
     const row = observations[i];
     if (!rows[row]) throw new Error('Invalid ticker observation row');
@@ -70,4 +84,21 @@ export function readTickerObservationFrame(frame: Frame, rows: readonly Ticker[]
     ]]);
   }
   return times;
+}
+
+export function readTickerReceiptFrame(frame: Frame, rows: readonly Ticker[]): TickerReceipt[] {
+  // Optional: a wire reader older than the section has no method for it.
+  const packed = frame.tickerReceipts?.();
+  const receipts: TickerReceipt[] = [];
+  for (let i = 0; packed && i < packed.length; i += 2) {
+    const row = rows[packed[i]];
+    if (!row) throw new Error('Invalid ticker receipt row');
+    receipts.push({
+      symbol: row.symbol,
+      last: row.last,
+      lastIsTrade: (packed[i + 1] & TICKER_RECEIPT.LAST_IS_TRADE) !== 0,
+      lastReported: (packed[i + 1] & TICKER_RECEIPT.LAST_REPORTED) !== 0,
+    });
+  }
+  return receipts;
 }

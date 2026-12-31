@@ -2,16 +2,20 @@ import type { Market, OrderFillEvent } from '../../types';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import weexFillPrices from '../../../../../sdk-rs/venues/weex/tests/fixtures/fill-prices.json';
+import { FrameStore } from '../../store/frameStore';
+import { createIncrementalFills, derivedPrice } from '../../utils/incrementalFills';
+import { nativeFixture } from '../cutover/nativeFixture';
 import { AsterDEXExchange } from '../reference/asterdex/asterdex.exchange';
 import { BybitExchange } from '../reference/bybit/bybit.exchange';
 import { BybitInverseExchange } from '../reference/bybit/bybitinverse.exchange';
-import { DefaultStore } from '../../store/store.base';
-import { createIncrementalFills } from '../../utils/incrementalFills';
+import { WeexExchange } from '../reference/weex/weex.exchange';
 
 // A fill event reports THIS execution. Consumers add them up (the chaser,
 // provisional positions), so a cumulative amount double-counts every partial.
 
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',
@@ -31,8 +35,8 @@ afterEach(() => {
 describe('createIncrementalFills', () => {
   it('turns cumulative fills into executions and ignores replays', () => {
     const executed = createIncrementalFills();
-    expect(executed('o1', 1, 100)).toEqual({ qty: 1, value: 100 });
-    expect(executed('o1', 3, 330)).toEqual({ qty: 2, value: 230 });
+    expect(executed('o1', 1, 100)).toMatchObject({ qty: 1, value: 100 });
+    expect(executed('o1', 3, 330)).toMatchObject({ qty: 2, value: 230 });
     expect(executed('o1', 3, 330)).toEqual({ qty: 0 });
     expect(executed('o1', 2, 200)).toEqual({ qty: 0 });
     expect(executed('o2', 5)).toEqual({ qty: 5 });
@@ -41,9 +45,62 @@ describe('createIncrementalFills', () => {
   it('subtracts running totals without float noise, even far apart in size', () => {
     const executed = createIncrementalFills();
     executed('big', 100000, 1);
-    expect(executed('big', 100000.1, 1.001)).toEqual({ qty: 0.1, value: 0.001 });
+    expect(executed('big', 100000.1, 1.001)).toMatchObject({ qty: 0.1, value: 0.001 });
     executed('val', 1, 123456.788);
-    expect(executed('val', 2, 123456.789)).toEqual({ qty: 1, value: 0.001 });
+    expect(executed('val', 2, 123456.789)).toMatchObject({ qty: 1, value: 0.001 });
+  });
+
+  // The Rust engine's execution.rs pins the same table.
+  const suffixPrice = (lots: number, average: number, last: number, price: number) => {
+    const executed = createIncrementalFills();
+    const total = lots + last;
+    const running = (lots * average + last * price) / total;
+    executed('o', lots, lots * average);
+    const fill = executed('o', total, total * running);
+    return derivedPrice(fill.value!, fill.qty, fill.relativeError);
+  };
+
+  it.each([
+    [60321.413256789, 60321.7],
+    [0.0000123399871, 0.00001234],
+    [1.23456789, 1.2345],
+    [98765.4321, 98765],
+  ])('derives a clean price from running averages: %d, then %d', (average, price) => {
+    for (const lots of [1, 20, 57, 111, 400, 9_999, 1_000_000])
+      for (const last of [1, 2, 3, 4]) expect(suffixPrice(lots, average, last, price)).toBe(price);
+  });
+
+  it('keeps a real average between two price steps', () => {
+    const real = 60321.7 + 0.1 / 3;
+    for (const lots of [1, 57, 400])
+      expect(Math.abs(suffixPrice(lots, 60321.413256789, 3, real) - real)).toBeLessThan(1e-7);
+    expect(suffixPrice(57, 60321.413256789, 3, 60321.700001)).toBe(60321.700001);
+  });
+
+  it('gives no value while the value before this execution is unknown', () => {
+    for (const unknown of [undefined, 0]) {
+      const executed = createIncrementalFills();
+      executed('o', 10, unknown);
+      expect(executed('o', 11, 1100)).toEqual({ qty: 1 });
+      expect(executed('o', 12, 1212)).toMatchObject({ qty: 1, value: 112 });
+    }
+  });
+
+  it('keeps a value that went down refused until more has filled and it fits again', () => {
+    const executed = createIncrementalFills();
+    executed('o', 4, 400);
+    expect(executed('o', 6, 300)).toEqual({ qty: 2, refused: true });
+    for (const repeat of [300, 401, 720]) expect(executed('o', 6, repeat)).toEqual({ qty: 0 });
+    expect(executed('o', 7, 350)).toEqual({ qty: 1, refused: true });
+    expect(executed('o', 8, 1040)).toEqual({ qty: 1 });
+    expect(executed('o', 10, 1400)).toMatchObject({ qty: 2, value: 360 });
+  });
+
+  it('takes a missing value from a later report of the same amount', () => {
+    const executed = createIncrementalFills();
+    executed('o', 10);
+    expect(executed('o', 10, 1000)).toEqual({ qty: 0 });
+    expect(executed('o', 11, 1111)).toMatchObject({ qty: 1, value: 111 });
   });
 
   it('forgets the oldest orders past its bound', () => {
@@ -76,8 +133,13 @@ describe('Bybit fill events', () => {
   });
 
   it('reports each partial once, so the partials sum to the order', () => {
-    const store = new DefaultStore();
-    store.update({ markets: [MARKET] });
+    const store = new FrameStore();
+    store.apply(
+      nativeFixture(
+        { markets: [MARKET] },
+        store.markets.map((row) => row.symbol),
+      ),
+    );
     const exchange = new BybitExchange('bybit', { key: 'k', secret: 's' }, store);
     exchanges.push(exchange);
     const fills: OrderFillEvent[] = [];
@@ -97,8 +159,13 @@ describe('Bybit fill events', () => {
   // 4847.5704 / 0.058 is 83578.79999999999 in floats — the price a user saw in
   // the fill toast. Differences of cumulative fields carry the same noise.
   it('reports price and size without float noise', () => {
-    const store = new DefaultStore();
-    store.update({ markets: [MARKET] });
+    const store = new FrameStore();
+    store.apply(
+      nativeFixture(
+        { markets: [MARKET] },
+        store.markets.map((row) => row.symbol),
+      ),
+    );
     const exchange = new BybitExchange('bybit', { key: 'k', secret: 's' }, store);
     exchanges.push(exchange);
     const fills: OrderFillEvent[] = [];
@@ -117,11 +184,31 @@ describe('Bybit fill events', () => {
   });
 });
 
+describe('WEEX fill events', () => {
+  // No tape covers WEEX fills; the Rust engine's account tests read the same file.
+  it.each(weexFillPrices)('prices $fillValue over $fillSize at $price', ({ fillValue, fillSize, price }) => {
+    const store = new FrameStore();
+    const exchange = new WeexExchange('weex', { key: 'k', secret: 's', passphrase: 'p' }, store);
+    exchanges.push(exchange);
+    const fills: OrderFillEvent[] = [];
+    exchange.on('fill', (fill: OrderFillEvent) => fills.push(fill));
+    (exchange as any).privateWebsocket.handleFills({
+      d: [{ id: '1', orderId: '42', symbol: 'BTCUSDT', orderSide: 'BUY', fillSize, fillValue }],
+    });
+    expect(fills.map((fill) => fill.price)).toEqual([price]);
+  });
+});
+
 describe('Bybit inverse fill events', () => {
   // Inverse value is base coin, quantity is USD contracts: price = qty / value.
   it('prices each execution as contracts over coin, not its reciprocal', () => {
-    const store = new DefaultStore();
-    store.update({ markets: [{ ...MARKET, id: 'BTCUSD', symbol: 'BTCUSD', quote: 'USD', isInverse: true }] });
+    const store = new FrameStore();
+    store.apply(
+      nativeFixture(
+        { markets: [{ ...MARKET, id: 'BTCUSD', symbol: 'BTCUSD', quote: 'USD', isInverse: true }] },
+        store.markets.map((row) => row.symbol),
+      ),
+    );
     const exchange = new BybitInverseExchange('bybitinverse', { key: 'k', secret: 's' }, store);
     exchanges.push(exchange);
     const fills: OrderFillEvent[] = [];
@@ -154,8 +241,13 @@ describe('Bybit inverse fill events', () => {
 
 describe('AsterDEX fill events', () => {
   it('carry the contract fields, so consumers do not read amount as NaN', () => {
-    const store = new DefaultStore();
-    store.update({ markets: [MARKET] });
+    const store = new FrameStore();
+    store.apply(
+      nativeFixture(
+        { markets: [MARKET] },
+        store.markets.map((row) => row.symbol),
+      ),
+    );
     const exchange = new AsterDEXExchange('asterdex', { key: 'k', secret: 's' }, store);
     exchanges.push(exchange as any);
     const fills: OrderFillEvent[] = [];
@@ -185,8 +277,13 @@ describe('AsterDEX fill events', () => {
   });
 
   it('emits nothing for a frame on a filled order that executed nothing', () => {
-    const store = new DefaultStore();
-    store.update({ markets: [MARKET] });
+    const store = new FrameStore();
+    store.apply(
+      nativeFixture(
+        { markets: [MARKET] },
+        store.markets.map((row) => row.symbol),
+      ),
+    );
     const exchange = new AsterDEXExchange('asterdex', { key: 'k', secret: 's' }, store);
     exchanges.push(exchange as any);
     const fills: OrderFillEvent[] = [];

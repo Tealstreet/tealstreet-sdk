@@ -8,6 +8,7 @@ mod history;
 mod request;
 pub(crate) use request::command_read_root;
 pub mod sign;
+mod telemetry;
 mod trading;
 mod wire;
 
@@ -82,6 +83,11 @@ pub struct Options {
     pub builder_address: Option<String>,
     pub builder_fee_rate_maker: Option<String>,
     pub builder_fee_rate_taker: Option<String>,
+    /// Builder-fee exempt: V3 orders carry no `builder`/`feeRate`.
+    /// Set only by the registry from `EngineOptions::builder_fee_exempt`.
+    pub skip_builder_fee: bool,
+    /// A known rate replaces both `builder_fee_rate_*`.
+    pub builder_fee: safe_cex_engine::builder_fee::BuilderFee,
 }
 safe_cex_crypto::redacted_debug!(Options);
 
@@ -132,6 +138,10 @@ pub enum Pending {
     },
     Account(account::Request),
     Trade(trading::Request),
+    GoneOrder {
+        token: u64,
+        id: String,
+    },
     History(history::Request),
     Signed(Box<request::SignedRequest>),
     Clock(request::ClockRequest),
@@ -247,6 +257,10 @@ fn nonempty(value: Option<&str>) -> Option<&str> {
 }
 
 impl AsterDex {
+    /// Whether the registry built this account builder-fee exempt (`builderFeeExempt`).
+    pub fn skip_builder_fee(&self) -> bool {
+        self.options.skip_builder_fee
+    }
     /// Signing slots with today's filters: an incomplete identity cannot
     /// sign, and a read key keeps signing reads for public-data-only accounts.
     fn slots(
@@ -952,6 +966,8 @@ fn market_from_wire(row: SymbolInfo<'_>) -> (Market, MarketRule) {
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: true,
         taker_fee: None,
         maker_fee: None,
     };
@@ -959,6 +975,38 @@ fn market_from_wire(row: SymbolInfo<'_>) -> (Market, MarketRule) {
 }
 
 impl Venue for AsterDex {
+    /// `exchangeInfo` `rateLimits`: 300 ORDERS in 10 s, and 1,200 a minute.
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        Some(safe_cex_engine::OrderLimit::per(300, 10_000))
+    }
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    /// The market's MIN_NOTIONAL filter, and MARKET_LOT_SIZE's own step for market orders.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        let rule = self.market_rules.get(&market.symbol);
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: rule.map_or(0.0, |rule| rule.min_notional),
+            step: rule
+                .filter(|_| kind == safe_cex_engine::model::OrderType::Market)
+                .map_or(market.precision.amount, |rule| rule.market_lot.step),
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
+
+    fn display_name(&self) -> Option<&str> {
+        Some("AsterDEX")
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(telemetry::unknown)
+    }
+
     fn http_release_veto(
         &self,
         store: &safe_cex_engine::Store,
@@ -985,15 +1033,17 @@ impl Venue for AsterDex {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
 
     /// The engine asks at each uncertain seal and re-asks with backoff while
     /// fenced; a call starts one read or joins the owed requery, and the clean
     /// accepted read reports through `orders_reconciled`.
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.reconcile_orders(cx);
+    }
+
+    // Every accepted open-orders read commits its cover (`ORDERS_READ`).
+    fn refreshes_orders(&self) -> bool {
+        true
     }
 
     type Pending = Pending;
@@ -1010,6 +1060,7 @@ impl Venue for AsterDex {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             stp_controls: self.version == Version::V3,
             isolated_book_subscriptions: true,
             cancel_all: safe_cex_engine::CancelAll::EachPlacedSymbol,
@@ -1018,6 +1069,7 @@ impl Venue for AsterDex {
             cancel_with_symbols: true,
             order_book_query: true,
             fresh_positions: true,
+            order_read_covers: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -1262,6 +1314,13 @@ impl Venue for AsterDex {
             Pending::Clock(req) => self.on_clock_response(cx, req, Ok(response)),
             Pending::Account(req) => self.on_account_response(cx, req, Ok(response)),
             Pending::Trade(req) => self.on_trade_response(cx, req, Ok(response), None, false),
+            Pending::GoneOrder { token, id } => {
+                let end = account::venue_error(&response)
+                    .is_none()
+                    .then(|| trading::order_end(response.body, &id))
+                    .flatten();
+                cx.gone_order_read(token, end);
+            }
             Pending::History(req) => self.on_history_response(cx, req, Ok(response)),
             Pending::ExchangeInfo { rows, skipped } => {
                 log_skipped_rows(cx, "market", &skipped);
@@ -1332,6 +1391,33 @@ impl Venue for AsterDex {
         }
     }
 
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        // Aster refuses an order query without its symbol.
+        if read.symbol.is_empty() {
+            return cx.gone_order_read(read.token, None);
+        }
+        let query = sign::Query::new()
+            .str("symbol", &read.symbol)
+            .str("orderId", &read.id);
+        let pending = Pending::GoneOrder {
+            token: read.token,
+            id: read.id,
+        };
+        let role = CredentialRole::Read { scope: None };
+        self.signed(
+            cx,
+            role,
+            safe_cex_engine::Method::Get,
+            &self.path("order"),
+            query,
+            pending,
+        );
+    }
+
     fn on_item(&mut self, cx: &mut Cx<'_, Pending>, pending: &mut Pending, item: &str) {
         match pending {
             Pending::DepthRead { .. } => {}
@@ -1346,7 +1432,7 @@ impl Venue for AsterDex {
             Pending::Signed(req) => self.on_signed_item(cx, req, item),
             Pending::Account(req) => self.on_account_item(cx, req, item),
             Pending::History(req) => self.on_history_item(cx, req, item),
-            Pending::Clock(_) | Pending::Trade(_) => {}
+            Pending::Clock(_) | Pending::Trade(_) | Pending::GoneOrder { .. } => {}
             Pending::ExchangeInfo { rows, skipped } => {
                 match serde_json::from_str::<SymbolInfo>(item) {
                     Ok(row) if row.status == "TRADING" => {
@@ -1472,6 +1558,13 @@ impl Venue for AsterDex {
         self.discard_trade_owner(owner);
     }
 
+    fn on_http_owner_retired(
+        &mut self,
+        owner: &safe_cex_engine::request_context::HttpOwnerRetirement,
+    ) {
+        self.retire_trade_owner(owner);
+    }
+
     fn on_sign_error(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
             Pending::Signed(request) if request.plan_write() => {
@@ -1479,6 +1572,19 @@ impl Venue for AsterDex {
             }
             pending => self.on_sign_failed(cx, pending, &error.message),
         });
+    }
+
+    fn independent_write_plans() -> bool {
+        true
+    }
+
+    fn independent_write_expired(
+        &mut self,
+        _cx: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) -> safe_cex_engine::VenueError {
+        self.independent_cleanup_expired(owner, error)
     }
 
     fn on_http_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {
@@ -1530,6 +1636,7 @@ impl Venue for AsterDex {
                 None,
                 false,
             ),
+            Pending::GoneOrder { token, .. } => cx.gone_order_read(token, None),
             Pending::History(req) => self.on_history_response(cx, req, Err(error)),
             Pending::OpenInterest {
                 initial, single, ..
@@ -1542,6 +1649,9 @@ impl Venue for AsterDex {
         }
     }
 
+    fn on_builder_fee(&mut self, fee: safe_cex_engine::builder_fee::BuilderFee) {
+        self.options.builder_fee.update(fee);
+    }
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
         if let Some(markets) = self.startup.on_timer(timer) {
             if markets {

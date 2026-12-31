@@ -5,8 +5,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 import { exchangeMetadata } from '../exchangeMetadata';
 import { loadNodeEngine } from '../exchanges/rust/loadNodeEngine';
-import { RustEngineExchange, setWasmEngineLoader } from '../exchanges/rust/rust.exchange';
-import { DefaultStore } from '../store/store.base';
+import { disposePageCandleSources, RustEngineExchange, setWasmEngineLoader } from '../exchanges/rust/rust.exchange';
+import { FrameStore } from '../store/frameStore';
 import { consumerFrame } from './cutover/consumerFrame';
 import { engineCapabilities } from './fixtures/engineCapabilities';
 
@@ -70,7 +70,7 @@ const fixture = (privateAccount = true) => {
       testnet: true,
       bybitSiteId: 'BRA_BTL',
     },
-    new DefaultStore(),
+    new FrameStore(),
   );
   exchanges.push(exchange);
   const bridge = vi.fn();
@@ -80,6 +80,7 @@ const fixture = (privateAccount = true) => {
 
 afterEach(() => {
   exchanges.splice(0).forEach((exchange) => exchange.dispose());
+  disposePageCandleSources();
   setWasmEngineLoader(loadNodeEngine);
   vi.useRealTimers();
 });
@@ -92,6 +93,28 @@ it('opts only Bitrue, Lighter and LighterRobinhood into worker candle history', 
       .sort(),
   ).toEqual(['bitrue', 'lighter', 'lighter-robinhood']);
 });
+
+it.each([{ from: -1 }, { to: 1e17 }, { from: opts.to, to: opts.from }])(
+  'skips invalid page windows without constructing a candle source: %j',
+  async (invalid) => {
+    const { exchange, constructions, commands, bridge } = fixture();
+    await expect(exchange.fetchOHLCV({ ...opts, ...invalid })).resolves.toEqual([]);
+    expect(constructions).toHaveLength(0);
+    expect(commands).toHaveLength(0);
+    expect(bridge).not.toHaveBeenCalled();
+  },
+);
+
+// The mirror holds no record, so the source's own record decides whether NaN/Infinity is refused.
+it.each([{ from: NaN }, { to: Infinity }, { limit: NaN }])(
+  'leaves non-finite page windows to the source record without sending a command: %j',
+  async (invalid) => {
+    const { exchange, commands, bridge } = fixture();
+    await expect(exchange.fetchOHLCV({ ...opts, ...invalid })).resolves.toEqual([]);
+    expect(commands.filter((command) => command.op === 'fetchCandles')).toHaveLength(0);
+    expect(bridge).not.toHaveBeenCalled();
+  },
+);
 
 it.each([true, false])(
   'uses a public page source when no frame-fed engine exists (private=%s)',
@@ -110,7 +133,10 @@ it.each([true, false])(
     expect(JSON.stringify(constructions[0])).not.toContain('primary.signing');
     expect(JSON.stringify(constructions[0])).not.toContain('primary.credential');
     expect(bridge).not.toHaveBeenCalled();
+    // The realm's shared source outlives its last mirror briefly, for a replacement (AGT-299).
     exchange.dispose();
+    expect(freed).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(30_000);
     expect(freed).toHaveBeenCalledOnce();
   },
 );

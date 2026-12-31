@@ -16,7 +16,7 @@ use safe_cex_engine::selected_read::{
 use safe_cex_engine::{Cx, ErrorKind, Method, Outcome, Query, Response, VenueError};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-const TRADES: &str = "/api/v1/futures/trade/get_history_trades";
+pub(crate) const TRADES: &str = "/api/v1/futures/trade/get_history_trades";
 const ORDERS: &str = "/api/v1/futures/trade/get_history_orders";
 const POSITIONS: &str = "/api/v1/futures/position/get_history_positions";
 fn local_read_policy() -> Policy {
