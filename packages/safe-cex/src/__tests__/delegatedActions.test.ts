@@ -11,6 +11,7 @@ import {
   isDelegatedActionResult,
   isDelegatedFullWriteAction,
 } from '../delegatedActions';
+import { isDelegatedGridData } from '../delegatedGridActions';
 import { DELEGATED_RECEIPT_MAX_AGE_MS, DelegatedOutbox } from '../delegatedOutbox';
 import { OrderSide, OrderType } from '../types';
 
@@ -21,6 +22,8 @@ const actions: DelegatedAction[] = [
   { kind: 'nuke' },
   ...fullWrites.map(({ action }) => action as unknown as DelegatedAction),
 ];
+const gridCase = (op: string) =>
+  fullWrites.find(({ action }) => action.op === op)!.action as unknown as Extract<DelegatedAction, { kind: 'algo' }>;
 function setup(owner = 'alice', rows = new Map<string, DelegatedIntent>()) {
   const writes: string[] = [];
   const timers: (() => void)[] = [];
@@ -62,6 +65,8 @@ function setup(owner = 'alice', rows = new Map<string, DelegatedIntent>()) {
       delegatedOrderActionsV1: true,
       delegatedFullWriteActionsV1: true,
       delegatedFullWriteLedgerV1: true,
+      delegatedGridV1: true,
+      delegatedGridLedgerV1: true,
       delegatedOrderActionLedgerV1: true,
     },
     send(frame) {
@@ -248,6 +253,83 @@ describe('DELEGATED versioned actions', () => {
       oldBox.close();
     },
   );
+  it.each(['delegatedGridV1', 'delegatedGridLedgerV1', 'delegatedFullWriteActionsV1'] as const)(
+    'holds a grid action back without %s, and only that',
+    async (flag) => {
+      const f = setup();
+      delete f.connection.capabilities[flag];
+      const box = await DelegatedOutbox.open(f.options);
+      box.connect(f.connection);
+      await box.enqueueAction(gridCase('grid:start'));
+      expect(f.writes).toEqual([]);
+      box.close();
+      if (flag === 'delegatedFullWriteActionsV1') return;
+      const other = setup();
+      delete other.connection.capabilities[flag];
+      const otherBox = await DelegatedOutbox.open(other.options);
+      otherBox.connect(other.connection);
+      await otherBox.enqueueAction({ kind: 'algo', op: 'twap:pause', data: 'job' });
+      expect(other.writes).toHaveLength(1);
+      otherBox.close();
+    },
+  );
+  it('takes no added, dropped or mistyped field in any grid payload', () => {
+    const cases = fullWrites.filter(({ action }) => action.op?.startsWith('grid:'));
+    expect(cases).toHaveLength(7);
+    for (const { action } of cases) {
+      const op = action.op;
+      const rows = Array.isArray(action.data);
+      const row = structuredClone(rows ? (action.data as unknown[])[0] : action.data) as Record<string, unknown>;
+      const check = (changed: unknown) => isDelegatedGridData(op, rows ? [changed] : changed);
+      expect(check(row), op).toBe(true);
+      expect(check({ ...row, future: true }), op).toBe(false);
+      for (const field of Object.keys(row)) {
+        expect(check({ ...row, [field]: { future: true } }), `${op}.${field}`).toBe(false);
+        if (['reanchor', 'onDuration', 'durationMs'].includes(field)) continue;
+        const { [field]: _dropped, ...rest } = row;
+        expect(check(rest), `${op} without ${field}`).toBe(false);
+      }
+    }
+  });
+  it('holds grid payloads to the values the server takes', () => {
+    const data = (op: string) => structuredClone(gridCase(op).data) as unknown as Record<string, unknown>;
+    const plan = data('grid:plan');
+    for (const wrong of [
+      { levels: 2.5 },
+      { side: 'neutral' },
+      { spacing: 'other' },
+      { size: -1 },
+      { maxLoss: '200' },
+      { requestId: '' },
+    ]) {
+      expect(isDelegatedGridData('grid:plan', { ...plan, ...wrong })).toBe(false);
+    }
+    const start = data('grid:start');
+    const startPlan = start.plan as Record<string, unknown>;
+    for (const wrong of [{ levels: [] }, { levels: [{ open: 1, close: 2, future: 1 }] }, { stopPrice: null }]) {
+      expect(isDelegatedGridData('grid:start', { ...start, plan: { ...startPlan, ...wrong } })).toBe(false);
+    }
+    expect(isDelegatedGridData('grid:start', { ...start, durationMs: null })).toBe(false);
+    expect(isDelegatedGridData('grid:start', { ...start, onDuration: 'sell' })).toBe(false);
+    const update = data('grid:update');
+    expect(isDelegatedGridData('grid:update', { ...update, durationMs: null })).toBe(true);
+    expect(isDelegatedGridData('grid:update', { id: 'g' })).toBe(false);
+    expect(
+      isDelegatedGridData('grid:update', { ...update, range: { ...(update.range as object), symbol: 'ETH' } }),
+    ).toBe(false);
+    expect(isDelegatedGridData('grid:stop', { id: 'g', close: null })).toBe(false);
+    const [row] = gridCase('grid:state').data as unknown as Record<string, unknown>[];
+    const saved = row.saved as object;
+    for (const wrong of [
+      { status: 'resuming' },
+      { saved: { ...saved, levels: [] } },
+      { saved: { ...saved, revision: -1 } },
+    ]) {
+      expect(isDelegatedGridData('grid:state', [{ ...row, ...wrong }])).toBe(false);
+    }
+    expect(isDelegatedGridData('grid:state', [])).toBe(false);
+    expect(isDelegatedGridData('grid:state', Array(33).fill(row))).toBe(false);
+  });
   it.each([
     {
       kind: 'amend',

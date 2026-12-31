@@ -106,6 +106,117 @@ keys are refusals: that margin key (`InsufficientBalance`) and the reduce-only k
 reports "Your … order was cancelled and its replacement was declined", with no
 `order.outcome_unknown` and no reconciliation read. Any other code 3 key stays Unknown.
 
+## Editing a partly filled order (TEAL-1431)
+
+Editing an ApeX order keeps the stop for the part that already filled (live 2026-12-30). ApeX has
+no edit call, so the edit runs these steps in order (`src/trading/separate.rs`; the TypeScript
+reference's `apexomni.separateLegs.ts` runs the same ones):
+
+1. **Look up** what an earlier edit of this order left. Every separate leg is recorded before it is
+   sent, so a lost answer is known about. It is read by its order ID, or by its client ID
+   (`/v3/order-by-client-order-id`; ApeX answers an unknown one with an empty `id`). Found, it
+   counts. Absent there and from a whole `/v3/open-orders` list, and sent at least 5 s ago, it was
+   never placed. Anything else refuses the edit.
+2. **Cover** the filled part: a reduce-only `STOP_MARKET`, then a `TAKE_PROFIT_MARKET`, each only
+   where the order has that leg, at the edited price and the leg's own trigger source, less what
+   stands already and never more than the position. The positions are read for this (`/v3/account`),
+   and again while they lag a fill the stream told in the last 5 s. Nothing held on the order's side
+   means nothing to cover, so the edit goes on without separate legs: the trader closed that part, or
+   the order only reduced the other side. Positions that can't be read, or still lag, refuse the
+   edit. A leg that fired closed its part, so it counts as covered, but not against the position,
+   which lacks that part already. A position smaller than expected has the resting legs read again
+   first: one may have fired. Each new leg is read until it is `UNTRIGGERED`, `OPEN` or `FILLED`. A
+   failed read is retried once. A refused or unproven leg ends the edit with the order untouched, and an
+   unanswered one is never resent. The message names any separate leg that stays.
+3. **Remove** a separate leg an earlier edit placed at another price, now that its successor rests.
+4. **Cancel** the order and prove it. If ApeX refuses the cancel, the order is read once: filled, it
+   goes on as a whole fill; otherwise the edit ends and the separate legs stay.
+5. **Cover what filled in the meantime**, as in step 2, before the replacement is placed. A
+   refused or unproven leg here means nothing replaces the order, and the message names the size.
+   An order that filled completely during the cancel gets no extra legs here.
+6. **Replace** the order for what is left; or, if it filled completely, **settle**. ApeX makes a
+   leg of its own for the whole size, and it is read back by its client ID. Once it is, the
+   separate one of that kind is cancelled and read until it is gone. A whole fill alone is no
+   proof: if ApeX's own leg is not seen within 3 s, the separate ones stay, what filled during the edit
+   gets one too, and `order.partially_filled` names what is open.
+
+Rules around them:
+
+- ApeX sizes its own legs to their order, not to the position, so the separate legs of an order
+  that was replaced stay needed and are never removed.
+- Two full-size reduce-only stops at one trigger end flat, never reversed: ApeX cancels the one
+  that finds nothing to reduce, and every reduce-only order once the position is flat.
+- A trigger the price has already passed fires at once and closes the filled part. That is right:
+  the trader's stop price was reached, and the fill is reported like any other.
+- A filled part under the market minimum cannot have a stop. Before the cancel the edit is refused;
+  after it, the rest is still replaced and `order.partially_filled` names the size without one.
+- If the order filled completely before its stop or take profit could move, ApeX's own leg has the
+  old price or trigger source. Both legs stay, and the edit fails with both prices named.
+- A leg that fires at once closed its part, so the other kind gets none for it.
+- After the cancel a read that never answers does not end the edit. A separate leg that can't be read
+  again counts as unconfirmed: it is named, covers nothing, and what it covered gets a new leg. Only
+  another read may follow a failed one, so the order is read once more before the next write.
+- Once the cancel was sent, no edit ends without either the stops in place or a message that names
+  what is uncovered (`tell_uncovered`, `tellUncovered`), however it ends: by an answer, a failure, or
+  the engine itself. That is a filled part that is still held and lacks the resting stop or take
+  profit the order asks for; each is told by itself. Those the trader placed count. What else the
+  trader holds is not told.
+- It is told where the edit ends. The engine can end an edit by itself, with no call to the venue:
+  that edit is kept, one for each order, and told at the next event of any kind, before anything
+  else runs. It leaves the list only once it was told (`tell_ended`).
+- A removal without an answer ends the edit as unknown. The next whole list of orders, asked for
+  after it, settles the leg, and what stays is told then.
+- The record holds 64 legs. A full one drops a leg whose state is known first; one never confirmed
+  goes only when there is no other, with a warning.
+
+How an edit can end once its cancel was sent, and what the trader gets:
+
+| End                                                           | Result                                                                                     |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Cancel unanswered, or its proof can't be read                 | "cancellation wasn’t confirmed"; the uncovered size, as far as known                       |
+| Cancel refused, the order stands                              | What stays, and the uncovered size of a later fill                                         |
+| Cancel refused, the order can't be read                       | Rust: "cancellation wasn’t confirmed". TypeScript: ApeX's reason. Both: the uncovered size |
+| Cancel refused, the order had ended                           | The edit goes on, sized by that read                                                       |
+| More fills than are counted (4096)                            | The error and the uncovered size                                                           |
+| Positions can't be read or lag, the stream shows a position   | Legs placed, the edit goes on                                                              |
+| Positions can't be read or lag, the stream shows none         | No replacement; the message names the size                                                 |
+| A separate leg can't be read again                            | A warning names it, a new leg is placed, the edit goes on                                  |
+| ApeX's own leg can't be read after a whole fill               | What filled during the edit gets a separate leg                                            |
+| A late leg is declined, unanswered or unproven                | No replacement; the message names the size                                                 |
+| A late fill is under the market minimum                       | Its size is named; the replacement is placed                                               |
+| A removal is unanswered after a whole fill                    | The leg is named; ApeX's own is proven by then                                             |
+| Replacement refused, unanswered or impossible to build        | The legs are in place; the message says that the order is gone                             |
+| ApeX can't be reached before the next write (Rust)            | "ApeX couldn’t be reached", that the order is gone, and the uncovered size                 |
+| An internal engine error, or an answer it can't record (Rust) | The error, that the order is gone or unconfirmed, and the uncovered size                   |
+| The engine ends the edit itself: HTTP 408 or 5xx, a deadline  | The words prepared for that call, then the uncovered size                                  |
+
+Known limits:
+
+- A late fill that ApeX has not told by the time the edit ends can't be named when the cancel is
+  never confirmed. The message then says to check open orders. Nothing can be shown if the app
+  closes during an edit.
+- An order that fills after its edit failed leaves its separate legs beside ApeX's own. Only a
+  command may write here (`fences_command_writes`), so they are named once, and the trader can
+  cancel them by hand. TEAL-1292 is to remove them.
+- The record is in memory. After a reload the legs are ordinary orders, and an edit tried again can
+  place a second one. A separate leg's client ID carries the ID of the order it belongs to where
+  other IDs carry the account's (`apexomni-<order>-<time>-<number>`, unless the size had to be split),
+  and `/v3/open-orders` returns it, so TEAL-1292 can recognise them.
+
+`/v3/open-orders` answers every order at once, untriggered separate legs included (110 of 110 live,
+2026-12-30; `limit` and `page` are ignored). ApeX cancels a separate leg when the position it
+would reduce is closed or turned over, so it never acts on a later one. One placed with nothing held
+stays, also while a position on the other side opens and closes.
+
+The command's result names the replacement alone.
+
+What an edit has to tell beside its result goes out as `order.partially_filled`, the warning code
+every host shows to the user. `setting.caution` reaches only the log.
+
+`isPositionTpsl` marks the stop and take profit of a filled order. The stream owns those rows: an
+`/v3/open-orders` read never removes one. A row being cancelled stays until it is gone, and only a
+new socket's first frame, every row of it read, ends one it does not list.
+
 ## Socket supervision
 
 Private sockets use `safe_cex_engine::socket::Supervisor` with a ten-second

@@ -262,6 +262,7 @@ existing hosted WebSocket.
 | CORE runCommand / hosted CLI | `algo {op:'exec',data:{command,symbol?}}` |
 | Chaser lifecycle | `algo {op:'chaser:start',data:ChaserOrderOptions}`; terminate takes a job ID; terminateAll takes `{}` |
 | TWAP lifecycle / restore | `algo {op:'twap:start',data:TwapOptions}`; resume/pause/stop/cleanup take a job ID; state takes persisted rows |
+| Grid lifecycle / restore | `algo {op:'grid:plan'\|'grid:start'\|'grid:update'\|'grid:pause'\|'grid:resume'\|'grid:stop'\|'grid:state',data}`; see "Grids" |
 
 New placement/close results are `{kind,orderIds}` (1–32 bounded IDs), only after
 native completion. They do not replace caller-supplied client IDs with the action
@@ -303,6 +304,41 @@ TWAP-state rows may carry `ownerId` and a nonnegative safe-integer
 `ownerGeneration`. Both fields remain in the v1 fingerprint; neither is filled
 from the current account. Missing generation stays wire-compatible but cannot
 authorize restoration when the native host binds owner and generation.
+
+### Grids
+
+Hyperliquid perps only. A `grid:*` action needs the box's `delegatedGridV1` and the
+router's `delegatedGridLedgerV1` on top of every full-write flag; the box never
+advertises the router's. Without them an action stays queued, as any other does, so
+a screen checks both flags before it offers a start. The flag says that the ops are
+understood. Whether a grid may start, resume or be restored is answered
+when it is asked (`TEALSTREET_GRID_STARTS`). `grid:stop` always works.
+A refused grid action ends as `notSent`, a restore too, unless only some of its grids were refused:
+that one stays `unknown`.
+
+The payload types are in `packages/safe-cex/src/delegatedGridActions.ts`, and
+`full_writes/grid.rs` holds the server's copy to the same shared cases.
+
+- `grid:plan` places nothing. The answer is a `grid:plan` event with the same
+  `requestId` and either `plan` or `error`. That `plan` goes back unchanged in the
+  `grid:start` or the range change it confirms, and is refused if it has changed.
+- `grid:update` changes at least one setting. `range` and `plan` come together. A
+  null `durationMs` removes the duration.
+- `grid:stop` always says `close`: true also closes the position, false keeps it and
+  its stops.
+- `grid:state` restores 1 to 32 grids, each paused. Send one per action, with exactly
+  `id`, `symbol`, `status` and `saved` of its last `activeGrids` row. `saved` is
+  `{revision, packed}`, and only the server reads `packed`. **A device keeps the copy
+  with the higher `revision` of each grid ID and never lets a lower one overwrite it.**
+  All the copies of one action may unpack to 1 MB together; more refuses the whole action.
+  Send a row with `status: "stopped"` for a grid that ended on this device: the server then
+  refuses an older copy of it, as it does for one that ended there. It forgets both when it
+  restarts or the account is unloaded. A refused action takes none of these rows, so send them
+  again once grids are switched on.
+- A refusal known at once settles `refused/notSent`, except for `grid:state`. All else
+  is `unknown`, and `activeGrids` and the `grid:complete` event say what happened.
+
+An untyped `msg` frame can only stop a grid.
 
 Algo actions preserve the existing native algo protocol, including interruption
 restore pauses and drain admission. Their ACK means admitted, not completed.
