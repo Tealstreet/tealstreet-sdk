@@ -1,4 +1,5 @@
 import { DEFAULT_AMOUNT_PRECISION, DEFAULT_PRICE_PRECISION } from '@tealstreet/utils/src/currency/currencyUtils';
+import { decimalsAt } from '@tealstreet/utils/src/formatting/formatAtStep';
 
 /**
  * The lot/tick step for a market, never zero and never undefined.
@@ -30,3 +31,13 @@ export const pricePrecisionOf = (market?: PrecisionCarrier): number =>
 /** Lot step for sizes. Falls back to `DEFAULT_AMOUNT_PRECISION` (1e-8). */
 export const amountPrecisionOf = (market?: PrecisionCarrier): number =>
   market?.precision?.amount || DEFAULT_AMOUNT_PRECISION;
+
+/**
+ * The step to SHOW `prices` at. While the market is not loaded, `formatPrice` falls back to cents and a cheap coin reads
+ * $0.00, so this takes cents or six significant digits, whichever is finer. Never round an order with it.
+ */
+export const displayPriceStep = (
+  market: PrecisionCarrier | null | undefined,
+  ...prices: (number | null | undefined)[]
+): number =>
+  market?.precision?.price || Number(`1e-${Math.max(2, ...prices.map((price) => decimalsAt(price ?? 0, 6)))}`);
