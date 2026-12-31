@@ -14,7 +14,7 @@ use safe_cex_engine::model::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::answer::{AttachedRow, Found, Placed, Status, StopLeg};
+use crate::answer::{AttachedRow, Found, Looked, Placed, Status, StopLeg};
 use crate::ledger::Ledger;
 use crate::outcome::*;
 use crate::plan::{
@@ -60,8 +60,8 @@ const UNCONFIRMED: &str = "we couldn’t confirm the ones the grid sent";
 /// How long a fresh list of the open orders may take to say whether a stop is there. The grid then
 /// pauses, and keeps asking.
 const LIST_MS: f64 = 8_000.0;
-/// One late list must not pause a grid, so the stop that takes over is asked for again after this,
-/// up to `SHOW_READS` times before the grid pauses.
+/// The stop that takes over is asked for again after this, `SHOW_READS` times. From then on only
+/// every `LIST_MS`, as the account's grids share Hyperliquid's request limit.
 const SHOW_MS: f64 = 2_000.0;
 const SHOW_READS: usize = 4;
 /// What the grids of one account may send at once and then each second, below the 128 and 16
@@ -160,9 +160,17 @@ struct Order {
     /// Its look-ups found nothing. A list of the open orders asked for after this decides.
     #[serde(skip)]
     list_after: Option<f64>,
-    /// When that list was last asked for.
+    /// When that list was last asked for, and how often. `checks` counts the look-ups.
     #[serde(skip)]
     listed_at: f64,
+    #[serde(skip)]
+    lists: usize,
+    /// When a look-up last said that there is no such order. A failed one says nothing.
+    #[serde(skip)]
+    missed_at: Option<f64>,
+    /// Ended only because a look-up and a list both missed it. If a list shows it later, it is back.
+    #[serde(default)]
+    presumed_gone: bool,
     /// No such list came in time, and the user knows.
     #[serde(skip)]
     unproven: bool,
@@ -506,6 +514,16 @@ impl Order {
         self.takes_over && !self.shown && self.state == State::Live
     }
 
+    /// That, and it isn't being cancelled: only a list says whether it is there.
+    fn awaits_list(&self) -> bool {
+        self.not_shown() && self.cancel == Cancel::No
+    }
+
+    fn next_list(&self) -> f64 {
+        let often = self.awaits_list() && self.lists < SHOW_READS;
+        self.listed_at + if often { SHOW_MS } else { LIST_MS }
+    }
+
     /// Its look-ups ran out without an answer.
     fn is_lost(&self) -> bool {
         let nameless = self.state == State::Live && self.id.is_none();
@@ -782,6 +800,8 @@ impl GridBook {
                     read_again: false,
                     asked_at: now,
                     list_after: None,
+                    missed_at: None,
+                    unproven: false,
                     ..order.clone()
                 })
             })
@@ -1267,6 +1287,9 @@ impl GridBook {
             asked_at: now,
             list_after: None,
             listed_at: 0.0,
+            lists: 0,
+            missed_at: None,
+            presumed_gone: false,
             unproven: false,
         });
         self.levels[index].attached = Some(key);
@@ -1479,7 +1502,7 @@ impl GridBook {
         }
     }
 
-    pub(crate) fn looked_up(&mut self, key: Key, found: Option<Found>, now: f64) {
+    pub(crate) fn looked_up(&mut self, key: Key, found: Looked, now: f64) {
         let Some(order) = self.orders.get_mut(&key) else {
             return;
         };
@@ -1487,9 +1510,19 @@ impl GridBook {
         if order.state == State::Ended {
             return;
         }
-        let Some(found) = found else {
-            self.still_unsettled(key, now);
-            return;
+        let found = match found {
+            Looked::Found(found) => found,
+            nothing => {
+                if nothing == Looked::Missing {
+                    order.missed_at = Some(now);
+                }
+                // While a list decides, a look-up goes with each of them.
+                let listing = order.list_after.is_some() && order.cancel == Cancel::No;
+                if order.role != Role::Stop || !listing {
+                    self.still_unsettled(key, now);
+                }
+                return;
+            }
         };
         let (role, again) = (order.role, std::mem::take(&mut order.read_again));
         // A level's stop has no ID of its own until the level names it.
@@ -1589,6 +1622,11 @@ impl GridBook {
                 order.state = State::Live;
                 order.check_at = None;
                 order.checks = 0;
+                order.missed_at = None;
+                if !order.not_shown() {
+                    order.list_after = None;
+                    order.unproven = false;
+                }
                 if cancel == Cancel::Lost {
                     // Proven still open, so cancelling again is not a blind resend.
                     order.cancel = Cancel::No;
@@ -1617,8 +1655,7 @@ impl GridBook {
                 self.order(key).check_at = Some(now + LIST_MS);
             }
             Role::Stop if state == State::Unknown => {
-                self.order(key).list_after = Some(now);
-                self.read_orders(key, now);
+                self.ask_lists(key, now);
             }
             Role::Attached(index) => {
                 let bare = self.bare(index);
@@ -1669,8 +1706,18 @@ impl GridBook {
         }
     }
 
+    /// From here on a list of the open orders decides whether it is there.
+    fn ask_lists(&mut self, key: Key, now: f64) {
+        let order = self.order(key);
+        order.list_after = Some(now);
+        order.lists = 0;
+        self.read_orders(key, now);
+    }
+
     fn read_orders(&mut self, key: Key, now: f64) {
-        self.order(key).listed_at = now;
+        let order = self.order(key);
+        order.listed_at = now;
+        order.lists += 1;
         if !self
             .effects
             .iter()
@@ -1694,63 +1741,74 @@ impl GridBook {
                 self.check(key, view.now, true);
                 continue;
             }
-            // The one that takes over is live once accepted, but still has to be shown.
-            let not_shown = order.not_shown();
-            let Some(after) = order.list_after else {
-                if not_shown {
+            let listed = order.client_id.as_deref().and_then(|id| (view.listed)(id));
+            if order.state == State::Ended {
+                // It was there after all, so it counts again and goes with the others.
+                if order.presumed_gone && listed == Some(true) {
                     let order = self.order(key);
-                    order.checks = 0;
-                    order.list_after = Some(view.now);
-                    self.read_orders(key, view.now);
+                    order.state = State::Live;
+                    order.presumed_gone = false;
+                    order.shown = true;
+                    order.cancel = Cancel::No;
+                    self.check(key, view.now, true);
                 }
+                continue;
+            }
+            // The one that takes over is live once accepted, but still has to be shown.
+            let not_shown = order.awaits_list();
+            if order.list_after.is_none() && not_shown {
+                self.ask_lists(key, view.now);
+                continue;
+            }
+            let Some(after) = order.list_after else {
                 continue;
             };
             if order.state != State::Unknown && !not_shown {
                 continue;
             }
-            // Its answer was there before the list was asked for, also in the same millisecond.
+            // `after` never moves, so a list that takes longer than the next one's turn still
+            // counts. The answer was there before the list was asked for, also in the same
+            // millisecond.
+            let asked_after =
+                |from: f64, same: bool| move |at: f64| at > from || (same && at == from);
             let fresh = view
                 .orders_read_at
-                .is_some_and(|at| at > after || (not_shown && at == after));
-            let id = order.client_id.as_deref().filter(|_| fresh);
-            match id.and_then(|id| (view.listed)(id)) {
-                // One with an order ID has rested, so it may also have filled since.
-                Some(false) if order.id.is_none() => self.forget(key),
-                // Accepted, but list after list doesn't have it. It stays known, for its fills.
-                Some(false) if not_shown && order.unproven => {
-                    self.order(key).list_after = None;
-                    self.ended(key, view.now);
+                .is_some_and(asked_after(after, not_shown));
+            let missing = listed == Some(false);
+            if fresh && listed == Some(true) {
+                self.guard.stops_dropped = 0;
+                let order = self.order(key);
+                order.state = State::Live;
+                order.shown = true;
+                order.list_after = None;
+                order.unproven = false;
+                // The list gives neither its ID nor what filled since.
+                if !not_shown || order.id.is_none() {
+                    self.check(key, view.now, true);
                 }
-                Some(true) => {
-                    self.guard.stops_dropped = 0;
-                    let order = self.order(key);
-                    order.state = State::Live;
-                    order.shown = true;
-                    order.list_after = None;
-                    order.unproven = false;
-                    if !not_shown {
-                        self.check(key, view.now, true);
-                    }
+                continue;
+            }
+            // A list can lag behind the order, and so can a look-up. Both must miss it, the list
+            // asked for last (lead, 2026-12-31).
+            let late = view.now >= after + LIST_MS;
+            let missed = order.missed_at.zip(view.orders_read_at);
+            let gone = fresh && missing && missed.is_some_and(|(missed, asked)| asked > missed);
+            if gone && (late || !not_shown) {
+                let order = self.order(key);
+                order.list_after = None;
+                order.presumed_gone = true;
+                self.ended(key, view.now);
+                continue;
+            }
+            if view.now >= order.next_list() {
+                // One look-up with each list, not a round of them.
+                if !order.reading && (missing || order.id.is_none()) {
+                    self.order(key).check_at = Some(view.now);
                 }
-                _ if not_shown
-                    && order.checks + 1 < SHOW_READS
-                    && view.now >= order.listed_at + SHOW_MS =>
-                {
-                    let order = self.order(key);
-                    order.checks += 1;
-                    order.list_after = Some(view.now);
-                    self.read_orders(key, view.now);
-                }
-                _ if view.now >= order.listed_at + if not_shown { SHOW_MS } else { LIST_MS } => {
-                    self.read_orders(key, view.now);
-                    if not_shown {
-                        self.order(key).list_after = Some(view.now);
-                    }
-                    if !std::mem::replace(&mut self.order(key).unproven, true) {
-                        self.stop_unproven(not_shown);
-                    }
-                }
-                _ => {}
+                self.read_orders(key, view.now);
+            }
+            if late && !std::mem::replace(&mut self.order(key).unproven, true) {
+                self.stop_unproven(not_shown);
             }
         }
     }
@@ -2542,17 +2600,34 @@ impl GridBook {
     fn fit_stops(&mut self, view: &View<'_>) {
         // While fills may be missing, what the grid holds is not known.
         let open = |key: &Key| self.orders[key].state != State::Ended;
-        if self.closing()
-            || self.uncertain
-            || self.guard.markets.iter().any(open)
-            || self.taking_over()
-        {
+        if self.closing() || self.uncertain || self.guard.markets.iter().any(open) {
+            return;
+        }
+        if self.taking_over() {
+            self.keep_shown_stops(view);
             return;
         }
         if self.exact() {
             self.fit_exactly(view);
         } else {
             self.enlarge_stop(view);
+        }
+    }
+
+    /// The user added while the stop that takes over isn't shown yet, so together they could close
+    /// part of what is theirs. That one goes, and what the exchange has shown stays (lead,
+    /// 2026-12-31).
+    fn keep_shown_stops(&mut self, view: &View<'_>) {
+        if !self.shared && !self.exceeded(view) {
+            return;
+        }
+        let live = self.live_stops();
+        let new = |key: &Key| self.orders[key].not_shown();
+        let (new, shown): (Vec<Key>, Vec<Key>) = live.iter().map(|(key, _)| *key).partition(new);
+        if !shown.is_empty() {
+            for key in new {
+                self.cancel(key);
+            }
         }
     }
 
@@ -3443,6 +3518,9 @@ impl GridBook {
             asked_at: view.now,
             list_after: None,
             listed_at: 0.0,
+            lists: 0,
+            missed_at: None,
+            presumed_gone: false,
             unproven: false,
         });
         self.effects.push(Effect::Place {
@@ -3467,12 +3545,11 @@ impl GridBook {
             .flat_map(|level| [level.retry_at, level.close_rests_until]);
         let stops = self.guard.stops.iter().map(|key| &self.orders[key]);
         let stops = stops
-            .filter(|stop| stop.unanswered() || stop.not_shown())
+            .filter(|stop| stop.unanswered() || stop.awaits_list())
             .flat_map(|stop| {
-                let listed = stop
-                    .list_after
-                    .map(|_| stop.listed_at + if stop.not_shown() { SHOW_MS } else { LIST_MS });
-                [Some(stop.asked_at + STOP_ANSWER_MS), listed]
+                let listed = stop.list_after.map(|_| stop.next_list());
+                let late = stop.list_after.map(|after| after + LIST_MS);
+                [Some(stop.asked_at + STOP_ANSWER_MS), listed, late]
             });
         let duration = self
             .settings

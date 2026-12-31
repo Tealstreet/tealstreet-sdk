@@ -103,8 +103,15 @@ What the code settles where the contract leaves room:
     new one, never before. If that one gets no answer either there is no fifth.
   - *Only a list of the open orders asked for after it was accepted shows it* (`not_shown`). The
     answer alone puts it into our own orders, and Hyperliquid's engine answers a look-up from those.
-    The list is asked for again every 2 s (`SHOW_MS`). Without it after 8 s the grid pauses, and
-    continues from whatever a later list says.
+    Any list asked for since that answer counts, however long it takes. It is asked for every 2 s
+    (`SHOW_MS`), four times, and then every 8 s, because the accounts share Hyperliquid's request
+    limit. Without it after 8 s the grid pauses, and continues from whatever a later list says.
+  - *If the user adds before that* (`keep_shown_stops`), the new one is cancelled and those the
+    exchange has shown stay, so together they never close part of what is the user's.
+- **A stop has ended only when the exchange says so, or when a look-up says there is no such order and
+  a list asked for after that doesn't have it either** (`presumed_gone`; lead, 2026-12-31). Lists and
+  look-ups can both lag, and a failed look-up says nothing. Until then it keeps its place among the
+  three. If a list shows it later, it counts again and is cancelled with the others.
 - **A refused stop is dropped while another waits for its answer or covers everything**
   (`other_stop_stands`). Nothing is closed for it. The next follows after 3 s while another has
   no answer, else as soon as a part needs it. A second refusal in a row pauses the grid and names the

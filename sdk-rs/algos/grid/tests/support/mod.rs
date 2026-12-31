@@ -103,7 +103,13 @@ pub struct Sim {
     pub cancel_faults: RefCell<Vec<(Kind, VecDeque<CancelFault>)>>,
     /// How long a cancel waits behind other writes before it leaves.
     pub cancels_wait: Cell<u64>,
+    /// No look-up finds the order, or with `lookups_break` none is answered.
     pub lookups_fail: Cell<bool>,
+    pub lookups_break: Cell<bool>,
+    /// The lists of the open orders lag: they don't have a stop from this ID on.
+    pub unlisted_from: Cell<Option<u64>>,
+    /// When each list was asked for that `lists_fail` kept back.
+    pub lists_asked: RefCell<Vec<f64>>,
     /// No list of the open orders ever comes.
     pub lists_fail: Cell<bool>,
     pub lists: Cell<u32>,
@@ -405,6 +411,10 @@ impl Sim {
                 .iter()
                 .filter(|(_, row)| row.open)
                 .filter(|(_, row)| row.parent.is_none() || !self.unlisted())
+                .filter(|(id, row)| {
+                    let from = self.unlisted_from.get().unwrap_or(u64::MAX);
+                    row.kind != Kind::Stop || **id < from
+                })
                 .map(|(id, row)| order(*id, row))
                 .collect();
             store.positions = position(self.position.get()).into_iter().collect();
@@ -415,6 +425,16 @@ impl Sim {
         for subscriber in self.subscribers.borrow().iter() {
             let _ = subscriber.send(change.clone());
         }
+    }
+
+    /// The answer to a list that was asked for then.
+    pub fn list_arrives(&self, asked: f64) {
+        self.store.borrow_mut().account_orders_read_at = Some(asked);
+        self.publish(Change {
+            orders: true,
+            orders_read: true,
+            ..Change::default()
+        });
     }
 
     /// The trader changes the position outside the grid.
@@ -503,6 +523,9 @@ impl Sim {
 
     fn look_up(&self, client_id: &str) -> Result<String, VenueError> {
         self.lookups.set(self.lookups.get() + 1);
+        if self.lookups_break.get() {
+            return Err(unknown());
+        }
         let rows = self.rows.borrow();
         let found = rows.iter().find(|(_, row)| row.client_id == client_id);
         let Some((id, row)) = found.filter(|(_, row)| {
@@ -746,14 +769,11 @@ impl AccountPort for Sim {
                 ..
             } => {
                 self.lists.set(self.lists.get() + 1);
-                if !self.lists_fail.get() {
-                    let asked = executor::now_ms() + 0.5;
-                    self.store.borrow_mut().account_orders_read_at = Some(asked);
-                    self.publish(Change {
-                        orders: true,
-                        orders_read: true,
-                        ..Change::default()
-                    });
+                let asked = executor::now_ms() + 0.5;
+                if self.lists_fail.get() {
+                    self.lists_asked.borrow_mut().push(asked);
+                } else {
+                    self.list_arrives(asked);
                 }
                 Some(Ok("null".into()))
             }
