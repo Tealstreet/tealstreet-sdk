@@ -569,6 +569,8 @@ and refuse it only when it fires (TEAL-1298), unless it closes the whole positio
 reason a stop that small on the list counts as none. What fills during the cancel is valued the same way. When
 the first part was too small, both parts are valued together: one stop for all of it if that is enough,
 else the notice names all that has no stop.
+A separate stop under $10 that was the whole position stops counting once more fills. One stop for all of it is
+placed then, and the small one is cancelled only when that is listed.
 
 **Each order of the cancel has its own result, found by its order ID** (TEAL-1306, `Cover::outcomes`):
 the journal has one row per write, and a separate stop's comes before its entry's cancel. A stop that
