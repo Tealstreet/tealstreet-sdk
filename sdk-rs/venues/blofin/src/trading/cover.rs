@@ -661,7 +661,7 @@ impl Blofin {
         if cover.rows.iter().any(|(entry, source)| match entry.status {
             OrderStatus::Open => entry.filled > 0. && source.sl > 0.,
             OrderStatus::Closed => cover.plan.keeps(),
-            _ => false,
+            _ => cover.plan.keeps() && entry.filled > 0.,
         }) {
             cover.reads.push_front(CoverRead::Stops(inst));
         } else {
@@ -781,7 +781,10 @@ impl Blofin {
             if live.status != OrderStatus::Open {
                 if cover.plan.keeps() && live.status == OrderStatus::Closed {
                     let known = &mut self.trading.separate_stops;
-                    cover.plan.filled_whole(live, &guards, known);
+                    cover.plan.filled_whole(live, guards, known);
+                } else if cover.plan.keeps() {
+                    let filled = live.filled;
+                    cover.plan.ended(live, filled, guards);
                 } else {
                     cover.plan.plain(entry);
                 }
