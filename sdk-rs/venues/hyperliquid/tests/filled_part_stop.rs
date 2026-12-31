@@ -1078,7 +1078,11 @@ fn an_entry_whose_cancel_was_never_sent_gets_no_second_stop() {
     let covered = "A separate stop at 80 covers the 1 that had filled";
     assert!(error.message.contains(covered), "{}", error.message);
     assert!(error.message.contains("so it is still open"));
-    assert_ne!(error.outcome, Some(Outcome::Unknown), "nothing about it is open");
+    assert_ne!(
+        error.outcome,
+        Some(Outcome::Unknown),
+        "nothing about it is open"
+    );
 }
 
 /// The same with a filled part too small for a stop: told once, with one result per order.
