@@ -52,7 +52,9 @@ struct Exchange {
     most_open: usize,
     frames: Vec<Value>,
     /// The next placement never arrives, nor does an answer.
-    lose: bool,
+    lose: usize,
+    /// No look-up and no list has an order from this ID on.
+    hides: Option<u64>,
 }
 
 impl Exchange {
@@ -185,7 +187,8 @@ impl Exchange {
                     .iter()
                     .rev()
                     .find(|(oid, row)| asked["oid"] == json!(oid) || asked["oid"] == row.cloid);
-                let Some((oid, row)) = found else {
+                let shown = |oid: u64| self.hides.is_none_or(|from| oid < from);
+                let Some((oid, row)) = found.filter(|(oid, _)| shown(**oid)) else {
                     return json!({"status":"unknownOid"});
                 };
                 let status = if row.status == "waiting" {
@@ -197,8 +200,11 @@ impl Exchange {
                     "statusTimestamp":now}})
             }
             "frontendOpenOrders" => {
+                let shown = |oid: u64| self.hides.is_none_or(|from| oid < from);
                 let open = self.rows.iter().filter(|(_, row)| row.status == "open");
-                open.map(|(oid, _)| self.wire(*oid)).collect()
+                open.filter(|(oid, _)| shown(**oid))
+                    .map(|(oid, _)| self.wire(*oid))
+                    .collect()
             }
             "clearinghouseState" => self.account(now),
             "metaAndAssetCtxs" => serde_json::from_str(META).unwrap(),
@@ -282,6 +288,8 @@ struct Account {
     ids: Cell<u32>,
     waiting: RefCell<HashMap<u32, oneshot::Sender<Result<String, VenueError>>>>,
     warnings: RefCell<Vec<String>>,
+    /// What the grid asked to cancel. The engine may still hold it back for other writes.
+    cancels: RefCell<Vec<String>>,
 }
 
 impl Account {
@@ -300,6 +308,7 @@ impl Account {
             ids: Cell::new(0),
             waiting: RefCell::default(),
             warnings: RefCell::default(),
+            cancels: RefCell::default(),
         });
         account.store.borrow_mut().venue = "hyperliquid".into();
         let flat = account.exchange.borrow().account(now());
@@ -340,7 +349,8 @@ impl Account {
             Due::Arrives(request) => {
                 let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
                 let mut exchange = self.exchange.borrow_mut();
-                if body["action"]["type"] == "order" && std::mem::take(&mut exchange.lose) {
+                if body["action"]["type"] == "order" && exchange.lose > 0 {
+                    exchange.lose -= 1;
                     return;
                 }
                 let answer = if request.url.ends_with("/exchange") {
@@ -478,6 +488,10 @@ impl AccountPort for Account {
         _: Option<&str>,
         _: Option<Sent>,
     ) -> CommandFuture {
+        if let Command::CancelOrdersWithSymbols { orders, .. } = &command {
+            let ids = orders.iter().map(|order| order.id.clone());
+            self.cancels.borrow_mut().extend(ids);
+        }
         self.command(command)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
@@ -539,10 +553,15 @@ fn now() -> f64 {
     executor::now_ms()
 }
 
-/// Fifty levels of 10 whose every one fills these `parts`, one part each `every` ms. Returns the
-/// longest that part of the position was without a working stop at Hyperliquid, and the most
-/// orders open there at once.
-async fn fifty_levels(trip: f64, parts: &[f64], every: u64, lose: bool) -> (f64, usize) {
+/// A grid of fifty levels that all rest.
+async fn started(
+    trip: f64,
+) -> (
+    Rc<Account>,
+    GridFactory,
+    tokio::task::JoinHandle<()>,
+    Vec<u64>,
+) {
     let account = Account::new(trip);
     let cx = AlgoCx::new(account.clone(), Scope::new());
     let factory = GridFactory::new(cx.clone(), Rc::new(Host));
@@ -574,8 +593,16 @@ async fn fifty_levels(trip: f64, parts: &[f64], every: u64, lose: bool) -> (f64,
         "{:?} {state}",
         account.warnings.borrow()
     );
+    drop(state);
+    (account, factory, run, levels)
+}
 
-    account.exchange.borrow_mut().lose = lose;
+/// Fifty levels of 10 whose every one fills these `parts`, one part each `every` ms. Returns the
+/// longest that part of the position was without a working stop at Hyperliquid, and the most
+/// orders open there at once.
+async fn fifty_levels(trip: f64, parts: &[f64], every: u64, lose: bool) -> (f64, usize) {
+    let (account, factory, run, levels) = started(trip).await;
+    account.exchange.borrow_mut().lose = usize::from(lose);
     for part in parts {
         account.fill(&levels, *part);
         tokio::time::sleep(Duration::from_millis(every)).await;
@@ -634,4 +661,54 @@ async fn a_stop_does_not_wait_behind_the_closing_orders() {
 #[tokio::test(start_paused = true)]
 async fn a_lost_stop_leaves_a_part_fill_bare_for_three_seconds() {
     within(3_300., 50., 1_000, true).await;
+}
+
+/// Hyperliquid's answer alone puts the accepted stop into our open orders. That does not show it,
+/// so the one it takes over from stays until a new list does (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn an_accepted_fourth_stop_is_not_shown_yet() {
+    LocalSet::new()
+        .run_until(async {
+            let clock = Clock(tokio::time::Instant::now());
+            let old = executor::set_current(Some(Rc::new(clock)));
+            let (account, factory, run, levels) = started(50.).await;
+            let shared = || -> Vec<(u64, f64, &'static str)> {
+                let exchange = account.exchange.borrow();
+                let own = |row: &&Row| row.trigger.is_some() && row.of.is_none();
+                let rows = exchange.rows.iter().filter(|(_, row)| own(row));
+                rows.map(|(oid, row)| (*oid, row.size, row.status))
+                    .collect()
+            };
+            account.fill(&levels[..1], 0.5);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(shared().len(), 1);
+            let first = shared()[0];
+
+            // Two get lost, and the one after them is accepted but not found.
+            {
+                let mut exchange = account.exchange.borrow_mut();
+                exchange.lose = 2;
+                exchange.hides = Some(1_000 + exchange.rows.len() as u64);
+            }
+            account.fill(&levels[..1], 0.6);
+            tokio::time::sleep(Duration::from_secs(9)).await;
+            let stops = shared();
+            assert_eq!(stops.len(), 2, "{stops:?}");
+            assert_eq!(stops[0], first, "the old one stays");
+            let asked = || account.cancels.borrow().contains(&first.0.to_string());
+            assert!(!asked(), "nothing has shown the new one");
+            assert_eq!(stops[1].2, "open");
+
+            account.exchange.borrow_mut().hides = None;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let stops = shared();
+            assert!(asked());
+            assert_eq!(stops[0].2, "canceled", "{stops:?}");
+            assert_eq!(stops[1].2, "open");
+            let state = factory.active_grids().pop().expect("the grid runs");
+            assert_eq!(state["status"], "running", "{state}");
+            run.abort();
+            executor::set_current(old);
+        })
+        .await;
 }

@@ -4454,18 +4454,20 @@ async fn a_fourth_stop_takes_over_only_once_the_exchange_shows_it() {
             grid
         };
 
+        // Neither the answer nor a look-up shows it, only a list asked for after that.
         let grid = four(false, None).await;
-        grid.sim.lookups_fail.set(true);
+        grid.sim.lists_fail.set(true);
         grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
         wait(3_600).await;
         assert_eq!(grid.sim.sent(Kind::Stop), 4);
         assert_eq!(grid.state()["unprotectedSize"], 0.0);
         assert_eq!(grid.sim.live_stops(), [(0.4, false), (0.7, false)]);
-        grid.sim.lookups_fail.set(false);
+        wait(4_000).await;
+        status(&grid, "running", "");
+        grid.sim.lists_fail.set(false);
         wait(30_000).await;
         assert_eq!(grid.sim.live_stops(), [(0.7, false)]);
         assert_eq!(grid.sim.sent(Kind::Stop), 4);
-        status(&grid, "running", "");
 
         // Refused again and again, the part has no stop for too long, which is said once.
         let grid = four(false, Some(rejected())).await;
@@ -4482,6 +4484,118 @@ async fn a_fourth_stop_takes_over_only_once_the_exchange_shows_it() {
         assert!(grid.sim.told("may have no stop"));
     })
     .await;
+}
+
+/// No list says whether the one that takes over is there, so the grid pauses and keeps asking. Once
+/// one does, it continues from that: the stops too many go (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn a_late_list_still_settles_the_stop_that_takes_over() {
+    run(async {
+        let faults = vec![Fault::Vanish, Fault::Hang, Fault::Vanish];
+        let grid = with_a_part_fill(false, faults).await;
+        wait(6_500).await;
+        grid.sim.lookups_fail.set(true);
+        grid.sim.lists_fail.set(true);
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(60_000).await;
+        assert_eq!(grid.sim.live_stops(), [(0.4, false), (0.7, false)]);
+        status(&grid, "paused", "stopUnconfirmed");
+        grid.sim.lists_fail.set(false);
+        wait(20_000).await;
+        assert_eq!(grid.sim.live_stops(), [(0.7, false)]);
+        assert_eq!(grid.state()["unprotectedSize"], 0.0);
+    })
+    .await;
+}
+
+/// The trader adds while a fourth stop takes over. Four together could close part of what is
+/// theirs, so the ones too many go, but never below the grid's own part (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn stops_too_many_go_once_the_trader_adds_during_a_take_over() {
+    for after in [0, 5, 15, 30, 100, 1_000] {
+        run(async {
+            let faults = vec![Fault::Vanish, Fault::Hang, Fault::Vanish];
+            let grid = with_a_part_fill(false, faults).await;
+            wait(6_500).await;
+            grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+            while grid.sim.sent(Kind::Stop) < 4 {
+                wait(1).await;
+            }
+            wait(after).await;
+            grid.sim.trader_adds(5.0);
+            for _ in 0..400 {
+                wait(5).await;
+                let stops: f64 = grid.sim.live_stops().iter().map(|stop| stop.0).sum();
+                assert!(stops > 0.39, "{after}: {stops}");
+            }
+            assert_eq!(grid.sim.live_stops(), [(0.7, false)], "{after}");
+            wait(30_000).await;
+            assert_eq!(grid.sim.live_stops(), [(0.7, false)], "{after}");
+        })
+        .await;
+    }
+}
+
+/// Everything is answered and covered, so a refused stop holds up nothing (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn a_refused_stop_does_not_delay_the_one_for_the_next_part() {
+    run(async {
+        // The second is refused only after the first has its answer.
+        let grid = with_a_part_fill(false, vec![Fault::Hang, rejected()]).await;
+        grid.sim.stops_take.borrow_mut().extend([0, 4_000]);
+        wait(3_100).await;
+        assert_eq!(grid.sim.sent(Kind::Stop), 2);
+        while grid.sim.stops_take.borrow().len() > 1 {
+            wait(1).await;
+        }
+        wait(4_200).await;
+        assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(1_100).await;
+        assert_eq!(grid.state()["unprotectedSize"], 0.0);
+    })
+    .await;
+}
+
+/// The first turns out to stand between the two refusals, so they are not two in a row.
+#[tokio::test(start_paused = true)]
+async fn refusals_are_not_in_a_row_when_a_stop_stands_between_them() {
+    run(async {
+        let faults = vec![Fault::Hang, rejected(), Fault::Hang, rejected()];
+        let grid = with_a_part_fill(false, faults).await;
+        grid.sim.stop_lookups_take.set(500);
+        wait(6_000).await;
+        assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
+        assert_eq!(grid.sim.sent(Kind::Stop), 2);
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(3_300).await;
+        assert_eq!(grid.sim.sent(Kind::Stop), 4);
+        assert_eq!(grid.state()["unprotectedSize"], 0.3);
+        status(&grid, "running", "");
+        wait(10_000).await;
+        assert_eq!(grid.state()["unprotectedSize"], 0.0);
+        assert_eq!(warnings(&grid), 0);
+    })
+    .await;
+}
+
+/// The first is answered in the very step that sends the second (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn a_stop_answered_as_the_next_one_goes_leaves_one() {
+    for late in [2_988, 2_989, 2_990, 2_991, 2_992] {
+        run(async {
+            let grid = resting().await;
+            grid.sim.stops_take.borrow_mut().push_back(late);
+            grid.sim.execute(grid.sim.level_at(1_000.0), 0.4);
+            wait(3_100).await;
+            assert_eq!(grid.state()["unprotectedSize"], 0.0);
+            wait(30_000).await;
+            assert_eq!(grid.sim.live_stops(), [(0.4, false)], "{late}");
+            status(&grid, "running", "");
+            assert_eq!(warnings(&grid), 0);
+        })
+        .await;
+    }
 }
 
 /// The first has no answer, so a refusal of the others closes nothing, but the part is without a
