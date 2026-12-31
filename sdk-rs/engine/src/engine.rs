@@ -7831,10 +7831,7 @@ impl<V: Venue> Engine<V> {
     /// What an entry point owes the store once its event is handled.
     fn settle_store(&mut self) {
         #[cfg(feature = "cancel-split")]
-        {
-            self.note_sent_cancel_alls();
-            self.io.core.cancel_splits.look(&self.store);
-        }
+        self.note_sent_cancel_alls();
         self.store
             .retain_visible_cancels(&self.io.core.visible_cancel_commands);
         self.settle_stream_gap();
@@ -13192,7 +13189,7 @@ mod streaming_tests {
             ("beside", false),
             ("another", true),
             ("removed", true),
-            ("a row came and went", false),
+            ("a list dropped its row", true),
         ] {
             let mut engine = with_orders(&["1"]);
             engine.venue.scoped = false;
@@ -13213,10 +13210,12 @@ mod streaming_tests {
                     engine.store.remove_orders(&["8"]);
                     say(&mut engine, "x");
                 }
-                "a row came and went" => {
+                "a list dropped its row" => {
+                    let rows = engine.store.orders().to_vec();
                     list(&mut engine, "8", limit);
                     say(&mut engine, "x");
-                    engine.store.remove_orders(&["8"]);
+                    engine.store.set_orders(rows);
+                    say(&mut engine, "x");
                 }
                 _ => {}
             }

@@ -193,12 +193,13 @@ struct Landed {
 }
 
 impl Landed {
-    /// Its own row names it, under this ID or another. A leg's row says nothing about its entry.
+    /// Its own row names it now, under this ID or another. The kept copy of a row that a list left out
+    /// does not count, and a leg's row says nothing about its entry.
     fn shown(&self, store: &Store) -> bool {
         let own = |row: &Order| {
             row.parent_id.is_none() && row.client_order_id.as_deref() == Some(&self.id)
         };
-        store.last_known_order(&self.id).is_some() || store.orders().iter().any(own)
+        store.order(&self.id).is_some() || store.orders().iter().any(own)
     }
 
     /// A complete list was read since it was accepted.
@@ -428,8 +429,6 @@ pub(crate) struct Splits {
     landed: Vec<Landed>,
     /// The orders the venue said have ended while an answer that may name them is still to come.
     over: Vec<String>,
-    /// The order revision the store had at the last look for rows of `landed`.
-    looked: u64,
     /// The IDs edits gave orders that a cancel here still names.
     renamed: Vec<String>,
     dispatching: Option<CommandId>,
@@ -538,14 +537,6 @@ impl Splits {
         for own in &mut self.sweeps {
             own.unlisted.retain(|id| !ids.contains(id));
             own.strays.retain(|own| !ids.contains(&own.id));
-        }
-    }
-
-    /// After every event: a row may be gone again before the next command.
-    pub(crate) fn look(&mut self, store: &Store) {
-        if !self.landed.is_empty() && self.looked != store.orders_revision() {
-            self.looked = store.orders_revision();
-            self.landed.retain(|own| !own.shown(store));
         }
     }
 
