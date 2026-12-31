@@ -660,6 +660,15 @@ impl Venue for Kraken {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
+    /// Every edit is one `editorder`.
+    fn moves_stop_in_place(
+        &self,
+        _store: &safe_cex_engine::Store,
+        _order: &safe_cex_engine::model::Order,
+        _amount: Option<f64>,
+    ) -> bool {
+        true
+    }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.reconcile_orders(cx);
     }
@@ -678,7 +687,6 @@ impl Venue for Kraken {
     }
 
     type Pending = Pending;
-    #[cfg(not(target_arch = "wasm32"))]
     fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
         match pending {
             Pending::Signing(pending, _) => self.http_write_command(pending),

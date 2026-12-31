@@ -10,6 +10,44 @@ use support::*;
 
 const ACCOUNT: &str = "0x14791697260e4c9a71f18484c9f997b308e59325";
 
+/// TEAL-1409: with another order unconfirmed, a whole-position stop still moves, since its new
+/// one is listed before the old one goes. A sized stop would cancel first, so it stays.
+#[test]
+fn a_held_symbol_moves_only_a_whole_position_stop() {
+    for (size, moves) in [("0", true), ("1", false)] {
+        let (mut source, socket) = ready("disabled");
+        let row = serde_json::json!({"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,
+            "side":"A","limitPx":"70","triggerPx":"80","origSz":size,"sz":size,"reduceOnly":true,
+            "orderType":"Stop Market","isTrigger":true,"isPositionTpsl":size=="0","children":[]},
+            "status":"open"}]});
+        message(&mut source, socket, 1500., &row.to_string());
+        let frame = source.snapshot_frame(1500.).to_vec();
+        let (mut page, _) = page_engine();
+        page.apply_frame(1500., &frame, true).unwrap();
+        page.hold_orders(1500., "BTC-PERP", 1500., 600_000., "9");
+        prepared_now(&mut page);
+        page.handle(
+            2000.,
+            Event::Command(Command::AmendOrder {
+                command: 90,
+                id: "9".into(),
+                price: Some(75.),
+                amount: None,
+            }),
+        );
+        let actions = prepared_now(&mut page);
+        let read = actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if kind(r) == "orderStatus"));
+        assert_eq!(read, moves, "size {size}: {actions:?}");
+        let refused = actions.iter().any(|a| {
+            matches!(a, Action::Notice(Notice::CommandFailed { command: 90, error })
+                if error.message.contains("You can add a new stop"))
+        });
+        assert_eq!(refused, !moves, "size {size}: {actions:?}");
+    }
+}
+
 #[test]
 fn a_frame_fed_limit_amend_gets_a_quote_without_a_ui_book() {
     let (mut source, socket) = ready("disabled");

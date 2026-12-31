@@ -109,6 +109,37 @@ fn reconciliation_cannot_consume_a_market_execution_awaiting_metadata() {
 }
 
 #[test]
+fn a_fill_priced_from_running_averages_has_no_binary_noise() {
+    let (mut e, s) = startup();
+    let mut order = |at: f64, fields: &str| {
+        let text = format!(
+            r#"{{"ch":"order","data":{{"symbol":"BTCUSDT","orderId":"averaged","side":"BUY","type":"LIMIT","qty":"100","price":"60000",{fields}}}}}"#
+        );
+        e.handle(
+            at,
+            Event::WsMessage {
+                socket: s,
+                text: &text,
+            },
+        );
+    };
+    order(100.0, r#""event":"CREATE","dealAmount":"0""#);
+    order(
+        200.0,
+        r#""event":"UPDATE","dealAmount":"41","averagePrice":"60321.4132""#,
+    );
+    order(
+        201.0,
+        r#""event":"UPDATE","dealAmount":"42","averagePrice":"60321.420028571428571429""#,
+    );
+    let side = OrderSide::Buy as u32;
+    assert_eq!(
+        observed_fills(&mut e),
+        [(side, 60321.4132, 41.0), (side, 60321.7, 1.0)]
+    );
+}
+
+#[test]
 fn ordinary_reconciliation_still_advances_the_execution_baseline() {
     let (mut e, s) = startup();
     e.take_frame(0.0);

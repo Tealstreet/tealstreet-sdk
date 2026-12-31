@@ -1,4 +1,4 @@
-import type { Order, Position } from '@tealstreet/safe-cex/src/types';
+import type { Market, Order, Position } from '@tealstreet/safe-cex/src/types';
 import type { LossWalkOrder, LossWalkStep } from '@tealstreet/safe-cex/src/utils/risk';
 import type { EnforcedRiskMessage, EnforcedRiskMessageInfo } from './enforcedRiskMessages';
 import type { EnforcedRiskAccountPolicy, EnforcedRiskMaxLoss } from './enforcedRiskSettings';
@@ -205,6 +205,11 @@ export interface EnforcedRiskBook {
    * Absent: none is known.
    */
   readonly entryStopRefused?: { readonly resting: boolean; readonly market: boolean };
+  /**
+   * Per position side, what a stop loss closing only part of the position must be worth at its trigger price
+   * (`partialStopMinimum`, TEAL-1424).
+   */
+  readonly partialStopMinimum?: { readonly long?: number; readonly short?: number };
   /** Proven replacement semantics for this row's entry-stop amend; absent or unknown retains the strict result. */
   readonly entryStopReplacementOf?: (order: Order) => EnforcedRiskEntryStopReplacement | undefined;
   /**
@@ -901,6 +906,87 @@ const modelTrade = (
   };
 };
 
+/** A size that may fill: an entry, or a leg of the order being judged. `at` undefined fills at once. */
+interface FillingPart {
+  /** The venue order it belongs to: layers of one order are not beside each other. */
+  readonly orderId?: string;
+  readonly at?: number;
+  readonly size: number;
+}
+
+/** The side's `partialStopMinimum`, where its venue has one. */
+const partialMinimumOf = (book: EnforcedRiskBook, side: PositionSide): number | undefined => {
+  const minimum = side === PositionSide.Long ? book.partialStopMinimum?.long : book.partialStopMinimum?.short;
+  return validPrice(minimum) ? minimum : undefined;
+};
+
+/** A native size worth less than `minimum` at `price`, in the market's quote currency. */
+export const isSmallStop = (
+  market: Pick<Market, 'contractSize' | 'isInverse'>,
+  minimum: number,
+  size: number,
+  price: number,
+): boolean => {
+  const contract = market.contractSize ?? 1;
+  const worth = market.isInverse ? size * contract : size * contract * price;
+  return validSize(size) && worth < minimum * (1 - EPSILON);
+};
+
+/**
+ * A partial stop must still be worth the venue's minimum when it fires (TEAL-1424).
+ * Whether a stop is partial is judged against all that may be open when price reaches it.
+ */
+const smallStops = (book: EnforcedRiskBook, side: PositionSide, held: number, parts: readonly FillingPart[]) => {
+  const minimum = partialMinimumOf(book, side);
+  if (minimum === undefined) return undefined;
+  const isNearer = (a: number, b: number) => (side === PositionSide.Long ? a > b : a < b);
+  /** Where each venue stop left in closes, and how much. */
+  const closes: { readonly at: number; readonly size: number }[] = [];
+  /** What may be open as price reaches `at`, apart from the entry `without`. */
+  const openAt = (at: number, without?: number) => {
+    const own = without === undefined ? undefined : parts[without];
+    const isOwn = (part: FillingPart, index: number) =>
+      index === without || (part.orderId !== undefined && own !== undefined && own.orderId === part.orderId);
+    const entered = parts.reduce(
+      (total, part, index) =>
+        validSize(part.size) && !isOwn(part, index) && (part.at === undefined || isNearer(part.at, at))
+          ? total + part.size
+          : total,
+      held,
+    );
+    const closed = closes.reduce((total, close) => (isNearer(close.at, at) ? total + close.size : total), 0);
+    return Math.max(entered - closed, 0);
+  };
+  return {
+    /**
+     * Which of the venue's stops are under it. Those at one trigger are judged alike, for the venue promises no order
+     * between them.
+     */
+    dropped: (stops: readonly WalkItem[]): ReadonlySet<WalkItem> => {
+      const dropped = new Set<WalkItem>();
+      const triggers = [...new Set(stops.map((stop) => stop.price))].sort((a, b) => (isNearer(a, b) ? -1 : 1));
+      for (const at of triggers) {
+        const open = openAt(at);
+        let size = 0;
+        for (const stop of stops) {
+          if (stop.price !== at) continue;
+          if (stop.remaining === 0) size = open;
+          else if (stop.remaining < open * (1 - EPSILON) && isSmallStop(book.ctx.market, minimum, stop.remaining, at))
+            dropped.add(stop);
+          else size += stop.remaining;
+        }
+        closes.push({ at, size: Math.min(size, open) });
+      }
+      return dropped;
+    },
+    /** Whether the stop entry `index` brings is under it: small, and beside something else still open. */
+    dropsBracket: (index: number, stop: number) => {
+      const { size } = parts[index];
+      return isSmallStop(book.ctx.market, minimum, size, stop) && openAt(stop, index) > size * EPSILON;
+    },
+  };
+};
+
 /**
  * The forward function (§4.1): if price walks from here toward the stops, filling every
  * working entry and every stop on the way, what does the trade lose, fees and buffer
@@ -1283,16 +1369,50 @@ const walkTrade = (
   if (options.unbracketedOnly) {
     for (let i = restingEntries.length - 1; i >= 0; i--) if (ownsStop(restingEntries[i])) restingEntries.splice(i, 1);
   }
+  let attachedStop = validOrUndefined(options.attachedStop);
+  const partOf = (leg: EnforcedRiskLeg, orderId?: string): FillingPart => {
+    const at = leg.trigger ?? (leg.marketFilled ? undefined : leg.price);
+    return { size: leg.nativeSize, ...(at === undefined ? {} : { at }), ...(orderId === undefined ? {} : { orderId }) };
+  };
+  const small = smallStops(book, side, position.nativeSize, [
+    ...restingEntries.map((leg) => partOf(leg, leg.named.orderId)),
+    ...(options.candidateLegs ?? []).map((leg) => partOf(leg)),
+  ]);
+  if (small) {
+    const dropped = small.dropped(walkItems);
+    for (let i = walkItems.length - 1; i >= 0; i--) {
+      const item = walkItems[i];
+      if (!dropped.has(item)) continue;
+      walkItems.splice(i, 1);
+      if (item.role === 'stop' && options.stopOverride && item.orderId === options.stopOverride.orderId) {
+        overrideStopPriced = false;
+        overrideStopProtectsNothing = true;
+      }
+    }
+    hasVenueStop = walkItems.length > 0;
+    firesAtOnce = walkItems.some((item) => item.price === reference);
+    restingEntries.forEach((leg, i) => {
+      if (!validPrice(leg.stop) || !small.dropsBracket(i, leg.stop)) return;
+      const { knownStops: _known, bracketUnread: _unread, ...rest } = leg;
+      restingEntries[i] = { ...rest, stop: null };
+    });
+    const own = attachedStop;
+    if (
+      own !== undefined &&
+      (options.candidateLegs ?? []).some((_, i) => small.dropsBracket(restingEntries.length + i, own))
+    )
+      attachedStop = undefined;
+  }
   const mixedBrackets =
     !options.unbracketedOnly &&
     restingEntries.some((leg) => leg.nativeSize !== 0 && !ownsStop(leg)) &&
     (restingEntries.some(ownsStop) ||
-      validPrice(options.attachedStop) ||
+      attachedStop !== undefined ||
       (options.carryBracket === true && (options.candidateLegs ?? []).length > 0));
 
   const planned = isLong ? book.plannedStops?.long : book.plannedStops?.short;
   const plannedStop = validPrice(planned) && onLossSide(planned) ? planned : undefined;
-  const ownBracket = validPrice(options.attachedStop) ? options.attachedStop : undefined;
+  const ownBracket = attachedStop;
   const attachedExit = ownBracket !== undefined ? exitFill(ownBracket, true) : undefined;
   // an entry whose bracket cannot be read (no row `stopLoss`, reservation or amend names one) may carry any bracket
   // no farther than the host's record, or none; without the record it has no floor: fail closed, flat or open
@@ -2311,11 +2431,11 @@ const walkTrade = (
   // The whole-position price bounds each lot, including brackets that close size before the first flat.
   const ownStopRests =
     options.ownStop === true &&
-    validPrice(options.attachedStop) &&
+    attachedStop !== undefined &&
     (options.candidateLegs ?? []).every((leg) =>
       // strictly past where it fills: a stop that would fire at once covers nothing
       [leg.price, leg.trigger ?? (leg.marketFilled ? reference : leg.price)].every((fill) =>
-        isLong ? (options.attachedStop as number) < fill : (options.attachedStop as number) > fill,
+        isLong ? attachedStop < fill : attachedStop > fill,
       ),
     );
   const bracketCoverage =
@@ -6094,6 +6214,26 @@ const exactVenueWorlds = (
   if (!validPrice(reference)) return undefined;
   const isLong = side === PositionSide.Long;
   const entrySide = entrySideOf(side);
+  const minimum = partialMinimumOf(book, side);
+  if (minimum !== undefined) {
+    // these worlds take every stop as carried out: one that may be too small leaves it to the walk
+    const small = (size: number, price: number | null | undefined) =>
+      validPrice(price) && isSmallStop(ctx.market, minimum, size, price);
+    const smallRow = (order: Order) => {
+      const own = override?.orderId === order.id ? override : undefined;
+      const size = own?.nativeSize === undefined ? book.nativeRemaining(order) : own.nativeSize;
+      const native = size === 'whole' ? 0 : size;
+      return order.side === entrySide
+        ? small(native, order.stopLoss) || small(native, book.bracketStopOf?.(order))
+        : small(native, own ? own.price : order.price);
+    };
+    if (
+      book.orders.some(smallRow) ||
+      (book.extraEntries ?? []).some((entry) => small(entry.nativeSize, entry.stop)) ||
+      opening?.legs.some((leg) => small(leg.nativeSize, opening.attachedStop))
+    )
+      return undefined;
+  }
   const buffer = policy.bufferBps / 10_000;
   const feeRate = takerFeeOf(ctx);
   /** The least a fill may be; an entry no larger fills wholly or not at all. */

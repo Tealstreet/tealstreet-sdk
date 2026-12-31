@@ -82,6 +82,23 @@ fn cumulative_fills_emit_execution_deltas_and_prices_once() {
 }
 
 #[test]
+fn a_fill_priced_from_running_averages_has_no_binary_noise() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.e.take_frame(0.0);
+    for (qty, average) in [("41", "60321.4132"), ("42", "60321.420028571428571429")] {
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"100","price":"60000","createTime":"1","filledSize":"{qty}","averagePrice":"{average}","state":"partially_filled"}}]}}"#
+        ));
+    }
+    assert_eq!(
+        executions(h.e.take_frame(2.0).unwrap()),
+        [(60321.4132, 0.041), (60321.7, 0.001)]
+    );
+}
+
+#[test]
 fn new_live_fill_survives_protocol_clock_corrections_in_both_directions() {
     for jump in [0., 7_200_000., -7_200_000.] {
         const START: f64 = 1_800_000_000_000.;

@@ -194,7 +194,8 @@ pub const MAX_PLACED_SYMBOLS: usize = 256;
 struct Placed {
     symbols: std::collections::BTreeSet<String>,
     markets: std::collections::HashSet<String>,
-    warned: bool,
+    /// `symbols` is full, and more were placed on.
+    overflowed: bool,
 }
 
 impl PlacedSymbols {
@@ -226,8 +227,8 @@ impl PlacedSymbols {
                 continue;
             }
             if placed.symbols.len() >= MAX_PLACED_SYMBOLS {
-                if !placed.warned {
-                    placed.warned = true;
+                if !placed.overflowed {
+                    placed.overflowed = true;
                     Log::warn("placed-symbol scopes full; later placements are not recorded");
                 }
                 continue;
@@ -247,6 +248,11 @@ impl PlacedSymbols {
 
     pub fn symbols(&self) -> Vec<String> {
         self.lock().symbols.iter().cloned().collect()
+    }
+
+    /// Whether more symbols were placed on than `symbols` names.
+    pub fn incomplete(&self) -> bool {
+        self.lock().overflowed
     }
 }
 
@@ -2478,6 +2484,25 @@ impl Registry {
     }
 
     pub fn router_lease_counts(&self) -> crate::router_lease::Counts {
+        self.router_leases.counts(&self.hosted_users())
+    }
+
+    /// Private accounts and running algos that losing the whole box's lease would stop.
+    pub(crate) fn box_lease_impact(&self) -> crate::box_lease::Impact {
+        let accounts: Vec<_> = self.accounts.lock().unwrap().values().cloned().collect();
+        let private = accounts.iter().filter(|account| !account.is_public());
+        private.fold(crate::box_lease::Impact::default(), |total, account| {
+            let running = account.running.jobs().0;
+            crate::box_lease::Impact {
+                accounts: total.accounts + 1,
+                running_algos: total.running_algos
+                    + running.iter().filter(|job| !job.parked).count(),
+            }
+        })
+    }
+
+    /// Users with a socket or a private account here.
+    pub(crate) fn hosted_users(&self) -> std::collections::HashSet<String> {
         let mut users = self.user_drains.users_with_sockets();
         users.extend(
             self.accounts
@@ -2487,7 +2512,7 @@ impl Registry {
                 .filter(|account| !account.is_public())
                 .map(|account| account.user.clone()),
         );
-        self.router_leases.counts(&users)
+        users
     }
 
     pub fn account_count(&self) -> usize {
@@ -4573,6 +4598,11 @@ impl Registry {
             ttl,
             crate::user_drain::IdleReleasePurpose::ReturnHome,
             || self.has_retained_delegated(user),
+            || {
+                if let Some(lease) = self.router_leases.lookup(user) {
+                    lease.released_idle();
+                }
+            },
         )
     }
 
@@ -9139,7 +9169,9 @@ pub(crate) mod tests {
         ]}));
         placed.record_command(&json!({"op":"cancelSymbolOrders","symbol":"M1"}));
         assert_eq!(placed.symbols(), ["BTC-USDT-SWAP", "ETH-USDT-SWAP"]);
+        assert!(!placed.incomplete());
         placed.record(markets.iter().map(String::as_str));
+        assert!(placed.incomplete());
         assert_eq!(placed.symbols().len(), MAX_PLACED_SYMBOLS);
         placed.sync_markets(markets[..3].iter());
         assert!(

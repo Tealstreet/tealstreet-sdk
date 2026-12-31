@@ -1,3 +1,5 @@
+import type { ScriptBookUnit } from '@tealstreet/safe-cex/src/utils/scriptBook';
+
 import { commaNumberHint, parseOrderNumber } from '@tealstreet/cli-core/src/order/orderNumber';
 
 /**
@@ -46,6 +48,8 @@ export interface OrderbookSnapshot {
   timestamp: number;
   bids: [number, number][]; // [[price, amount], ...]
   asks: [number, number][]; // [[price, amount], ...]
+  /** The unit of `amount`. Null on a snapshot recorded before the unit was stored. */
+  sizeUnit: ScriptBookUnit | null;
   createdAt?: number;
 }
 

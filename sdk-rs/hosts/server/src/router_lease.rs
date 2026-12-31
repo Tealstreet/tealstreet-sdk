@@ -186,9 +186,21 @@ struct State {
     deadline: Option<Instant>,
     generation: u64,
     retired_at: Option<Instant>,
+    /// The router was told that nothing ran here, and nothing has since: the lapse that
+    /// follows interrupts no job, so it must not pause the TWAPs restored later.
+    released_idle: bool,
     fenced: bool,
     permit_issued: bool,
     authority_issued: bool,
+}
+
+impl State {
+    /// Starts the restore fence, unless the lease ended with nothing running.
+    fn retire(&mut self) {
+        if !self.released_idle {
+            self.retired_at = Some(Instant::now());
+        }
+    }
 }
 
 pub struct User {
@@ -247,14 +259,19 @@ impl User {
         if policy.enforce && !missing_grace && self.expired(state) && !state.fenced {
             state.fenced = true;
             state.generation = state.generation.saturating_add(1);
-            state.retired_at = Some(Instant::now());
+            state.retire();
         }
+    }
+    /// An idle-release proof was given. An earlier interruption keeps its own fence.
+    pub(crate) fn released_idle(&self) {
+        self.state.lock().unwrap().released_idle = true;
     }
     pub fn permit(self: &Arc<Self>) -> Permit {
         let mut policy = self.policy.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         self.observe(&mut policy, &mut state);
         state.permit_issued = true;
+        state.released_idle = false;
         state.authority_issued |= !policy.enforce || !state.fenced;
         Permit {
             user: self.clone(),
@@ -270,6 +287,8 @@ impl User {
         self.observe(&mut policy, &mut state);
         let allowed = !state.fenced && state.generation == generation;
         state.authority_issued |= allowed;
+        // An account that still sends was not idle after all.
+        state.released_idle &= !allowed;
         allowed
     }
     fn while_current<R>(&self, generation: u64, f: impl FnOnce() -> R) -> Option<R> {
@@ -352,6 +371,9 @@ pub struct Users {
     entries: Mutex<HashMap<String, Arc<User>>>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     extra_heartbeats: Mutex<Bucket>,
+    /// Where a new record's generation starts: above every dropped record's, so that a
+    /// resume acknowledged under an old generation never covers a later interruption.
+    next_generation: std::sync::atomic::AtomicU64,
 }
 impl Users {
     pub fn new(config: Config) -> Self {
@@ -369,6 +391,7 @@ impl Users {
             });
         Self {
             extra_heartbeats: Mutex::new(Bucket::new(EXTRA_BURST)),
+            next_generation: Default::default(),
             boot_id: crate::state::boot_id(),
             policy: Arc::new(Mutex::new(Policy {
                 enforce: config.enforce,
@@ -422,8 +445,11 @@ impl Users {
                     + Duration::from_millis(self.config.lease_ms / 2 + CLOCK_SKEW_MS),
                 not_after: None,
                 deadline: None,
-                generation: 0,
+                generation: self
+                    .next_generation
+                    .load(std::sync::atomic::Ordering::Relaxed),
                 retired_at: None,
+                released_idle: false,
                 fenced: false,
                 permit_issued: false,
                 authority_issued: false,
@@ -462,9 +488,16 @@ impl Users {
             }
             // Both clocks must leave the assertion-validity horizon behind. A
             // rollback must not let an older epoch become admissible after pruning.
-            !entry.expired(&state)
+            let keep = !entry.expired(&state)
                 || (self.clock)() <= state.prune_after_ms
-                || Instant::now() <= state.prune_after
+                || Instant::now() <= state.prune_after;
+            if !keep {
+                self.next_generation.fetch_max(
+                    state.generation.saturating_add(1),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            keep
         });
         let mut counts = Counts {
             tracked_users: entries.len(),
@@ -590,7 +623,7 @@ impl Users {
                 && !state.fenced
             {
                 state.generation = state.generation.saturating_add(1);
-                state.retired_at = Some(Instant::now());
+                state.retire();
             }
             state.accepted = Some(incoming);
             state.prune_after_ms = now.saturating_add(self.config.lease_ms / 2 + CLOCK_SKEW_MS);
@@ -676,6 +709,92 @@ mod tests {
         assert!(!permit.allowed());
         drop(permit);
         assert_eq!(users.counts(&HashSet::new()).tracked_users, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_that_ends_after_an_idle_release_does_not_pause_restores() {
+        // (what happens after the proof, whether the next return restores paused)
+        for (after, paused) in [("nothing", false), ("send", true), ("return", true)] {
+            let (users, now) = setup(true);
+            users
+                .accept(&beat(now.load(Ordering::Relaxed), 1, 1))
+                .unwrap();
+            let user = users.get("u").unwrap();
+            let permit = user.permit();
+            assert!(permit.allowed());
+            user.released_idle();
+            match after {
+                "send" => assert!(permit.allowed()),
+                "return" => drop(user.permit()),
+                _ => {}
+            }
+            advance(&now, 50_001).await;
+            assert!(user.status().fenced, "the lease itself still ends");
+            users
+                .accept(&beat(now.load(Ordering::Relaxed), 2, 1))
+                .unwrap();
+            assert_eq!(
+                user.permit().restore_generation().is_some(),
+                paused,
+                "{after}"
+            );
+            assert!(!permit.allowed(), "the old authority never comes back");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_record_never_gives_its_generation_to_a_later_interruption() {
+        let (users, now) = setup(true);
+        let interrupted = async |epoch| {
+            users
+                .accept(&beat(now.load(Ordering::Relaxed), epoch, 1))
+                .unwrap();
+            assert!(users.get("u").unwrap().permit().allowed());
+            advance(&now, 50_001).await;
+            users
+                .accept(&beat(now.load(Ordering::Relaxed), epoch + 1, 1))
+                .unwrap();
+            users
+                .get("u")
+                .unwrap()
+                .permit()
+                .restore_generation()
+                .unwrap()
+        };
+        let first = interrupted(1).await;
+        advance(
+            &now,
+            crate::interruption::RETENTION.as_millis() as u64 + 50_001,
+        )
+        .await;
+        // The first pass sees the last lease end; a day later the record goes.
+        users.counts(&HashSet::new());
+        advance(
+            &now,
+            crate::interruption::RETENTION.as_millis() as u64 + 50_001,
+        )
+        .await;
+        assert_eq!(users.counts(&HashSet::new()).tracked_users, 0);
+        assert!(interrupted(3).await > first);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_release_keeps_the_fence_of_an_earlier_interruption() {
+        let (users, now) = setup(true);
+        users
+            .accept(&beat(now.load(Ordering::Relaxed), 1, 1))
+            .unwrap();
+        let user = users.get("u").unwrap();
+        assert!(user.permit().allowed());
+        advance(&now, 50_001).await;
+        assert!(user.status().fenced);
+        users
+            .accept(&beat(now.load(Ordering::Relaxed), 2, 1))
+            .unwrap();
+        user.released_idle();
+        advance(&now, 50_001).await;
+        assert!(user.status().fenced);
+        assert!(user.permit().restore_generation().is_some());
     }
 
     #[tokio::test(start_paused = true)]

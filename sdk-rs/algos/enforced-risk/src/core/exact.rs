@@ -12,11 +12,12 @@ use super::exposure::{
     is_working_opening_order, listed_size_of, listed_stop_of, prices_entry_stop, resolve_max_loss,
     taker_fee_of, valid_or_undefined, valid_price, valid_size, waiting_entry_stops,
 };
+use super::small_stop::{is_small, minimum_of};
 use super::{EPSILON, LOSS_EPSILON, SidePosition, StopOverride};
 use crate::attached_legs::is_waiting_entry_leg;
 use crate::currency::{pnl_in_risk_currency, position_value_in_risk_currency};
 use crate::settings::EnforcedPolicy;
-use crate::types::{Book, Leg, OrderStopScope, OrderType, PositionSide, StopSize};
+use crate::types::{Book, Leg, Order, OrderStopScope, OrderType, PositionSide, StopSize};
 
 /// Entries past which the venue's worlds are not listed.
 pub(crate) const MAX_EXACT_ENTRIES: usize = 4;
@@ -778,6 +779,42 @@ pub(crate) fn exact_venue_worlds(
         .filter(|price| valid_price(Some(*price)))?;
     let is_long = side == PositionSide::Long;
     let entry_side = entry_side_of(side);
+    // these worlds take every stop as carried out: one that may be too small leaves it to the walk
+    let small = |size: f64, price: Option<f64>| {
+        minimum_of(book, side)
+            .zip(valid_or_undefined(price))
+            .is_some_and(|(minimum, price)| is_small(&ctx.market, minimum, size, price))
+    };
+    let small_row = |order: &Rc<Order>| {
+        let own = stop_override.filter(|own| own.order_id == order.id);
+        let size = match own.and_then(|own| own.native_size) {
+            Some(StopSize::Native(size)) => size,
+            Some(StopSize::Whole) => 0.0,
+            None => (book.native_remaining)(order),
+        };
+        if order.side == entry_side {
+            let reserved = book.bracket_stop_of.as_ref().and_then(|of| of(order));
+            small(size, order.stop_loss) || small(size, reserved.flatten())
+        } else {
+            small(size, Some(own.map_or(order.price, |own| own.price)))
+        }
+    };
+    if minimum_of(book, side).is_some()
+        && (book.orders.iter().any(small_row)
+            || book
+                .extra_entries
+                .iter()
+                .flatten()
+                .any(|entry| small(entry.native_size, entry.stop.flatten()))
+            || opening.is_some_and(|opening| {
+                opening
+                    .legs
+                    .iter()
+                    .any(|leg| small(leg.native_size, opening.attached_stop))
+            }))
+    {
+        return None;
+    }
     let buffer = policy.buffer_bps / 10_000.0;
     let fee_rate = taker_fee_of(ctx);
     // the least a fill may be; an entry no larger fills wholly or not at all

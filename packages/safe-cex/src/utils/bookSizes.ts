@@ -6,7 +6,9 @@ export interface OrderBookOrders {
   /**
    * The size exactly as the exchange sends it: contracts where the market has a `contractSize` other
    * than 1, dollars on an inverse market without one, coins everywhere else. An order's `amount` uses
-   * this same unit. `amountBase` and `amountQuote` are for showing and comparing only: never order with them.
+   * that unit. In a book given to a script or module, `amount` and `total` are coins on OKX, MEXC and
+   * Bitrue, so an order of that size is wrong there. `amountBase` and `amountQuote` are for showing
+   * and comparing only: never order with them.
    */
   amount: number;
   /** Running sum of `amount` from the best price to this level, in the same unit as `amount`. */

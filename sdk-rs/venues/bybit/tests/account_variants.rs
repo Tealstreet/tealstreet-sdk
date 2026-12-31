@@ -440,6 +440,18 @@ fn hyro_order_fill_deltas_use_executed_value_and_ignore_duplicates() {
 }
 
 #[test]
+fn a_hyro_fill_priced_from_executed_value_has_no_binary_noise() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    emitted_fills(&mut h);
+    // 361.9302 / 0.006 is 60321.700000000004 in binary.
+    let frame = hyro_fill_frame("PartiallyFilled", "0.006", "361.9302");
+    h.message("/v5/private", &frame);
+    assert_eq!(emitted_fills(&mut h), vec![(60321.7, 0.006)]);
+}
+
+#[test]
 fn cumulative_preparation_hyro_unpriced_report_keeps_corrected_fill_eligible() {
     let mut h = startup(Variant::Hyrotrader);
     handshake(&mut h);
