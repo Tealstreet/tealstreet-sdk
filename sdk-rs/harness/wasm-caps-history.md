@@ -7,6 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-31 — #4996 raises ApeX for the edit that keeps a stop, together with a cancel beside other commands
+
+Two changes meet in this module. #4984 (TEAL-1431), the ApeX edit that keeps the stop of the part that filled, took master from
+2858693 B to [2911411 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52908938336), 52718 B. The rest, 100254 B, is
+the code of the two entries below (TEAL-1426), of which 558 B came with this change. CI measured `4795b624` at the size
+below, 31825 B over. The cap is rule 17 on it: plus the 131072 B reserve, rounded up to a KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| apexomni | [3011665](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52911220564/job/163812765874) | 2979840 | 3143680 |
+
 ## 2026-12-31 — #4977 raises KuCoin Spot and WOO for a cancel beside other commands
 
 The same code as in the entry below, in two modules whose caps stood closest to it (TEAL-1426). Over master `2c5ffbc7`, KuCoin
