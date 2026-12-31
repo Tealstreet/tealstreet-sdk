@@ -1,0 +1,284 @@
+//! TEAL-1400: no exchange is sent an opening order larger than the entered size, whatever its
+//! contract size or step, linear or inverse. Each exchange states its own step in order units.
+//! A size of which nothing is left is refused by the engine before any exchange sees it.
+use safe_cex_engine::model::{
+    Limits, Market, MinMax, OrderSide, OrderType, PlaceOrderOpts, Precision,
+};
+use safe_cex_engine::order_minimum::round_openings_down;
+use safe_cex_engine::store::Store;
+use safe_cex_engine::{Action, Command, Engine, Event, Notice, Outcome, Venue};
+use safe_cex_venues::{EngineOptions, Visit, build, supported};
+
+const VENUES: &[&str] = &[
+    "apexomni",
+    "asterdex",
+    "backpack",
+    "binance",
+    "binanceinverse",
+    "binanceoptions",
+    "binancepm",
+    "binancespot",
+    "bingx",
+    "bingxspot",
+    "bitget",
+    "bitgetinverse",
+    "bitgetusdc",
+    "bitunix",
+    "blofin",
+    "bybit",
+    "bybitinverse",
+    "bybitspot",
+    "coinbase",
+    "coinbasespot",
+    "cryptocom",
+    "derive",
+    "grvt",
+    "hyperliquid",
+    "hyperliquidspot",
+    "kraken",
+    "krakenspot",
+    "kucoin",
+    "kucoinspot",
+    "lighter",
+    "mexc",
+    "okx",
+    "okxspot",
+    "orderly",
+    "paradex",
+    "phemex",
+    "polymarket",
+    "txflow",
+    "weex",
+    "woo",
+];
+
+fn market(contract: Option<f64>, inverse: bool, amount: f64) -> Market {
+    Market {
+        id: "BTC_USDT".into(),
+        symbol: "BTCUSDT".into(),
+        pretty_symbol: None,
+        base: "BTC".into(),
+        quote: "USDT".into(),
+        active: true,
+        precision: Precision {
+            amount,
+            price: 0.01,
+        },
+        limits: Limits {
+            amount: MinMax {
+                min: amount,
+                max: 1e12,
+            },
+            leverage: MinMax {
+                min: 1.0,
+                max: 10.0,
+            },
+            price: None,
+        },
+        contract_size: contract,
+        is_expiring: None,
+        is_inverse: Some(inverse),
+        is_spot: None,
+        is_perpetual: None,
+        is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
+        taker_fee: None,
+        maker_fee: None,
+    }
+}
+
+fn order(kind: &str, amount: f64, reduce_only: bool) -> PlaceOrderOpts {
+    serde_json::from_value(serde_json::json!({
+        "symbol": "BTCUSDT", "type": kind, "side": "buy", "amount": amount, "price": 100,
+        "reduceOnly": reduce_only,
+    }))
+    .unwrap()
+}
+
+struct Sizes<'a>(&'a str);
+impl Visit for Sizes<'_> {
+    type Output = usize;
+    fn visit<V: Venue + 'static>(self, engine: Engine<V>) -> usize {
+        let (name, venue) = (self.0, engine.venue());
+        assert!(venue.rounds_openings_down(), "{name}");
+        let mut checked = 0;
+        for contract in [
+            None,
+            Some(0.0001),
+            Some(0.01),
+            Some(1.0),
+            Some(100.0),
+            Some(1000.0),
+        ] {
+            for inverse in [false, true] {
+                for amount in [0.0001, 0.01, 0.1, 1.0, 10.0] {
+                    // MEXC publishes its step in coins and takes contracts.
+                    let published = match contract {
+                        Some(size) if name == "mexc" => amount * size,
+                        _ => amount,
+                    };
+                    let mut store = Store::default();
+                    store.set_markets(vec![market(contract, inverse, published)]);
+                    let minimum =
+                        |market: &Market, kind: OrderType| venue.order_minimum(market, kind);
+                    for kind in ["limit", "market", "conditional"] {
+                        let step = venue
+                            .order_minimum(
+                                store.market("BTCUSDT").unwrap(),
+                                order(kind, 1.0, false).kind,
+                            )
+                            .step;
+                        for lots in [1.0, 1.5, 2.999, 3.0, 17.25, 1234.56] {
+                            let entered = lots * step;
+                            let of = format!("{name} {kind} {contract:?} {inverse} {entered}");
+                            let mut rows = [order(kind, entered, false)];
+                            round_openings_down(&store, &mut rows, minimum);
+                            let sent = rows[0].amount;
+                            assert!(sent <= entered * (1.0 + 1e-12), "{of}: sent {sent}");
+                            assert!(sent > entered - step * (1.0 + 1e-9), "{of}: sent {sent}");
+                            assert!(
+                                round_openings_down(&store, &mut rows, minimum).is_empty(),
+                                "{of}"
+                            );
+                            assert_eq!(rows[0].amount.to_bits(), sent.to_bits(), "{of}");
+
+                            let mut closing = [order(kind, entered, true)];
+                            assert!(round_openings_down(&store, &mut closing, minimum).is_empty());
+                            assert_eq!(closing[0].amount.to_bits(), entered.to_bits(), "{of}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        checked
+    }
+}
+
+fn public(name: &str) -> EngineOptions {
+    // TxFlow has no mainnet.
+    serde_json::from_value(serde_json::json!({
+        "publicDataOnly": true, "testnet": name == "txflow",
+    }))
+    .unwrap()
+}
+
+#[test]
+fn no_exchange_is_sent_an_opening_order_larger_than_entered() {
+    let mut built = 0;
+    for name in VENUES.iter().copied().filter(|name| supported(name)) {
+        let entropy = safe_cex_engine::test_support::seeded_entropy(1400);
+        let checked = build(name, public(name), Some(entropy), Sizes(name))
+            .unwrap_or_else(|error| panic!("{name}: {}", error.message));
+        assert!(checked > 0, "{name}");
+        built += 1;
+    }
+    assert!(built > 0);
+}
+
+/// The refusal of `command`, which must leave nothing to send.
+fn refused_unsent<V: Venue>(engine: &mut Engine<V>, command: Command, of: &str) -> String {
+    engine.handle(1000.0, Event::Command(command));
+    let actions = safe_cex_engine::test_support::prepared_actions(engine, 1000.0);
+    let mut reason = None;
+    for action in &actions {
+        match action {
+            Action::Notice(Notice::CommandFailed { error, .. }) => {
+                assert_eq!(error.outcome, Some(Outcome::NotSent), "{of}");
+                reason = Some(error.message.to_string());
+            }
+            Action::Notice(_) => {}
+            other => panic!("{of}: {other:?}"),
+        }
+    }
+    reason.unwrap_or_else(|| panic!("{of}: not refused: {actions:?}"))
+}
+
+struct Nothing<'a>(&'a str);
+impl Visit for Nothing<'_> {
+    type Output = usize;
+    fn visit<V: Venue + 'static>(self, mut engine: Engine<V>) -> usize {
+        let name = self.0;
+        engine
+            .store_mut()
+            .set_markets(vec![market(Some(1.0), false, 0.01)]);
+        let _ = engine.drain_actions().count();
+        let mut command = 0;
+        for kind in ["limit", "market", "stop_market", "take_profit_market"] {
+            for close in [false, true] {
+                for reduce_only in [false, true] {
+                    let of = format!("{name} {kind} close {close} reduceOnly {reduce_only}");
+                    let mut tiny = order(kind, 1.0, reduce_only);
+                    tiny.side = OrderSide::Sell;
+                    tiny.close = Some(close);
+                    let step = engine
+                        .venue()
+                        .order_minimum(engine.store().market("BTCUSDT").unwrap(), tiny.kind)
+                        .step;
+                    tiny.amount = step * 0.3;
+                    // Attached legs must not take over a size of which nothing is left. On an order
+                    // that only reduces, or where a market has none, they are refused in their own words.
+                    if matches!(kind, "limit" | "market") {
+                        let mut legs = tiny.clone();
+                        (legs.stop_loss, legs.take_profit) = (Some(110.0), Some(90.0));
+                        command += 1;
+                        let orders = vec![legs];
+                        let place = Command::PlaceOrders { command, orders };
+                        let reason = refused_unsent(&mut engine, place, &of);
+                        let size = reason.starts_with("Order size ");
+                        let untied = reason.contains("attach a stop-loss or take-profit");
+                        assert!(close || reduce_only || untied || size, "{of}: {reason}");
+                    }
+                    let mut whole = tiny.clone();
+                    whole.amount = step * 1000.0;
+                    for orders in [vec![tiny.clone()], vec![whole, tiny]] {
+                        command += 1;
+                        let place = Command::PlaceOrders { command, orders };
+                        let reason = refused_unsent(&mut engine, place, &of);
+                        // There the size of a close stop counts for nothing, and only the missing
+                        // key stops it.
+                        let ignored = close
+                            && matches!(kind, "stop_market" | "take_profit_market")
+                            && ["binance", "binanceinverse", "bingx"].contains(&name);
+                        assert_ne!(reason.starts_with("Order size "), ignored, "{of}: {reason}");
+                    }
+                }
+            }
+        }
+        command as usize
+    }
+}
+
+#[test]
+fn no_exchange_is_sent_an_order_of_which_nothing_is_left() {
+    let mut built = 0;
+    for name in VENUES
+        .iter()
+        .copied()
+        .chain(["bitrue"])
+        .filter(|name| supported(name))
+    {
+        let entropy = safe_cex_engine::test_support::seeded_entropy(1400);
+        let checked = build(name, public(name), Some(entropy), Nothing(name))
+            .unwrap_or_else(|error| panic!("{name}: {}", error.message));
+        assert_eq!(checked, 40, "{name}");
+        built += 1;
+    }
+    assert!(built > 0);
+}
+
+/// Its step is in coins while its orders go out in contracts (TEAL-1113).
+#[test]
+#[cfg(feature = "bitrue")]
+fn bitrue_is_the_only_exception() {
+    struct Rounds;
+    impl Visit for Rounds {
+        type Output = bool;
+        fn visit<V: Venue + 'static>(self, engine: Engine<V>) -> bool {
+            engine.venue().rounds_openings_down()
+        }
+    }
+    let entropy = safe_cex_engine::test_support::seeded_entropy(1400);
+    assert!(!build("bitrue", public("bitrue"), Some(entropy), Rounds).unwrap());
+}

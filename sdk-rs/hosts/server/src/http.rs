@@ -1380,6 +1380,7 @@ async fn serve(
     };
     tokio::pin!(expiry);
     let mut keepalive = tokio::time::interval(KEEPALIVE);
+    let delivery = outgoing.delivery().clone();
     let mut last_seen = tokio::time::Instant::now();
     let idle = app.config.idle_timeout;
     let close = |code: u16, reason: &'static str| {
@@ -1443,6 +1444,10 @@ async fn serve(
                 Some(text) => if !send(&mut sink, Message::Text(text.into())).await { break },
                 None => break,
             },
+            // After the queue, so the Ping covers the frame that asked for it.
+            _ = delivery.proof_wanted() => {
+                if !send(&mut sink, Message::Ping(delivery.ping().into())).await { break }
+            }
             incoming = stream.next() => {
                 let Some(Ok(message)) = incoming else { break };
                 last_seen = tokio::time::Instant::now();

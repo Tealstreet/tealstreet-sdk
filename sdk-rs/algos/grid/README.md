@@ -103,9 +103,14 @@ What the code settles where the contract leaves room:
   - *One more may take over* (`may_take_over`) when live ones leave a part without: only while the
     position is just the grid's, and one at a time. The live ones go once the exchange has shown the
     new one, never before. If that one gets no answer either there is no fifth.
+  - *Only a list of the open orders asked for after it was accepted shows it* (`not_shown`). The
+    answer alone puts it into our own orders, and Hyperliquid's engine answers a look-up from those.
+    The list is asked for again every 2 s (`SHOW_MS`). Without it after 8 s the grid pauses, and
+    continues from whatever a later list says.
 - **A refused stop is dropped while another waits for its answer or covers everything**
-  (`other_stop_stands`). Nothing is closed for it. The next follows after 3 s, and a second refusal in
-  a row pauses the grid and names the size. A live one that covers only part doesn't count: then the
+  (`other_stop_stands`). Nothing is closed for it. The next follows after 3 s while another has
+  no answer, else as soon as a part needs it. A second refusal in a row pauses the grid and names the
+  size; a stop that turns out to stand in between starts the count again. A live one that covers only part doesn't count: then the
   part without one is closed, as for any refused stop.
 - **The position counts as shared for every new or larger stop as soon as it is larger than what the
   grid holds** (`maybe_shared`), before `check_position` has settled why. After a restart it counts as

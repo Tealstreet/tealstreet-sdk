@@ -7,7 +7,6 @@ import chunk from 'lodash/chunk';
 import flatten from 'lodash/flatten';
 import partition from 'lodash/partition';
 import sumBy from 'lodash/sumBy';
-import times from 'lodash/times';
 import uniqBy from 'lodash/uniqBy';
 import { nanoid } from 'nanoid';
 import { forEachSeries, mapSeries } from 'p-iteration';
@@ -80,6 +79,7 @@ import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { compareClosedPnlTimes } from '../closed-pnl-sort';
+import { orderSize, splitLots } from '../orderSizes';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, replacing } from '../stopEntryLegs';
 import { createAPI } from './blofin.api';
 import { mapBlofinClosedPosition } from './blofin.closed-pnl';
@@ -2141,7 +2141,7 @@ export class BlofinExchange extends BaseExchange {
     }
 
     const lotSize = market.info.lotSize ? Number(market.info.lotSize) : Number(market.info.minSize);
-    const amount = adjust(opts.amount, lotSize);
+    const amount = orderSize(opts, lotSize);
     const triggerPrice = opts.triggerPrice ? adjust(opts.triggerPrice, market.precision.price) : 0;
     const orderPrice = opts.price ? adjust(opts.price, market.precision.price) : -1;
     if (!Number.isFinite(amount) || amount <= 0) {
@@ -2219,7 +2219,7 @@ export class BlofinExchange extends BaseExchange {
 
     // PlaceOrderOpts.amount is native contracts in app order flow.
     const lotSize = market.info.lotSize ? parseFloat(market.info.lotSize) : parseFloat(market.info.minSize);
-    const amount = adjust(opts.amount, lotSize);
+    const amount = orderSize(opts, lotSize);
 
     const pPrice = market.precision.price;
     const price = opts.price ? adjust(opts.price, pPrice) : null;
@@ -2298,7 +2298,7 @@ export class BlofinExchange extends BaseExchange {
 
     // PlaceOrderOpts.amount is native contracts in app order flow.
     const lotSize = market.info.lotSize ? parseFloat(market.info.lotSize) : parseFloat(market.info.minSize);
-    const amount = adjust(opts.amount, lotSize);
+    const amount = orderSize(opts, lotSize);
     const price = opts.price ? adjust(opts.price, pPrice) : null;
     const marginMode = await this.getOrFetchMarginType(market.symbol);
 
@@ -2346,11 +2346,9 @@ export class BlofinExchange extends BaseExchange {
     }
 
     // Otherwise, split into multiple orders
-    const lots = Math.ceil(amount / maxSize);
-    const rest = adjust(amount % maxSize, lotSize);
-    const lotSizePerBatch = adjust((amount - rest) / lots, lotSize);
+    const { lots, rest } = splitLots(amount, maxSize, market.limits.amount.min, lotSize);
 
-    const payloads: Array<Record<string, any>> = times(lots, () => {
+    const payloads: Array<Record<string, any>> = lots.map((lotSizePerBatch) => {
       return {
         ...req,
         size: `${lotSizePerBatch}`,

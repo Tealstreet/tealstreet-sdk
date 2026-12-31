@@ -73,7 +73,9 @@ struct Exchange {
     /// How often each kind of read was asked for.
     reads: HashMap<String, usize>,
     /// The next placement never arrives, nor does an answer.
-    lose: bool,
+    lose: usize,
+    /// No look-up and no list has an order from this ID on.
+    hides: Option<u64>,
     cancels: Cancels,
     /// The orders of each cancel action that arrived.
     cancelled: Vec<Vec<u64>>,
@@ -211,7 +213,8 @@ impl Exchange {
                     .iter()
                     .rev()
                     .find(|(oid, row)| asked["oid"] == json!(oid) || asked["oid"] == row.cloid);
-                let Some((oid, row)) = found else {
+                let shown = |oid: u64| self.hides.is_none_or(|from| oid < from);
+                let Some((oid, row)) = found.filter(|(oid, _)| shown(**oid)) else {
                     return json!({"status":"unknownOid"});
                 };
                 let status = if row.status == "waiting" {
@@ -223,8 +226,11 @@ impl Exchange {
                     "statusTimestamp":now}})
             }
             "frontendOpenOrders" => {
+                let shown = |oid: u64| self.hides.is_none_or(|from| oid < from);
                 let open = self.rows.iter().filter(|(_, row)| row.status == "open");
-                open.map(|(oid, _)| self.wire(*oid)).collect()
+                open.filter(|(oid, _)| shown(**oid))
+                    .map(|(oid, _)| self.wire(*oid))
+                    .collect()
             }
             "clearinghouseState" => self.account(now),
             "metaAndAssetCtxs" => serde_json::from_str(PERPS).unwrap(),
@@ -316,6 +322,8 @@ struct Account {
     ids: Cell<u32>,
     waiting: RefCell<HashMap<u32, oneshot::Sender<Result<String, VenueError>>>>,
     warnings: RefCell<Vec<String>>,
+    /// What the grid asked to cancel. The engine may still hold it back for other writes.
+    cancels: RefCell<Vec<String>>,
 }
 
 impl Account {
@@ -334,6 +342,7 @@ impl Account {
             ids: Cell::new(0),
             waiting: RefCell::default(),
             warnings: RefCell::default(),
+            cancels: RefCell::default(),
         });
         account.store.borrow_mut().venue = "hyperliquid".into();
         let flat = account.exchange.borrow().account(now());
@@ -374,7 +383,8 @@ impl Account {
             Due::Arrives(request) => {
                 let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
                 let mut exchange = self.exchange.borrow_mut();
-                if body["action"]["type"] == "order" && std::mem::take(&mut exchange.lose) {
+                if body["action"]["type"] == "order" && exchange.lose > 0 {
+                    exchange.lose -= 1;
                     return;
                 }
                 let kind = body["action"]["type"].as_str().unwrap_or_default();
@@ -521,6 +531,10 @@ impl AccountPort for Account {
         _: Option<&str>,
         _: Option<Sent>,
     ) -> CommandFuture {
+        if let Command::CancelOrdersWithSymbols { orders, .. } = &command {
+            let ids = orders.iter().map(|order| order.id.clone());
+            self.cancels.borrow_mut().extend(ids);
+        }
         self.command(command)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
@@ -626,8 +640,7 @@ async fn grids(trip: f64, coins: usize) -> (Rc<Account>, GridFactory, tokio::tas
 async fn fifty_levels(trip: f64, parts: &[f64], every: u64, lose: bool) -> (f64, usize) {
     let (account, factory, run) = grids(trip, 1).await;
     let levels = account.levels();
-
-    account.exchange.borrow_mut().lose = lose;
+    account.exchange.borrow_mut().lose = usize::from(lose);
     for part in parts {
         account.fill(&levels, *part);
         tokio::time::sleep(Duration::from_millis(every)).await;
@@ -818,4 +831,55 @@ async fn cancels_that_never_arrive_leave_the_levels_and_the_server_says_so() {
     for coins in [1, 3] {
         stops_within(f64::INFINITY, 150., coins, Cancels::Vanish).await;
     }
+}
+
+/// Hyperliquid's answer alone puts the accepted stop into our open orders. That does not show it,
+/// so the one it takes over from stays until a new list does (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn an_accepted_fourth_stop_is_not_shown_yet() {
+    LocalSet::new()
+        .run_until(async {
+            let clock = Clock(tokio::time::Instant::now());
+            let old = executor::set_current(Some(Rc::new(clock)));
+            let (account, factory, run) = grids(50., 1).await;
+            let levels = account.levels();
+            let shared = || -> Vec<(u64, f64, &'static str)> {
+                let exchange = account.exchange.borrow();
+                let own = |row: &&Row| row.trigger.is_some() && row.of.is_none();
+                let rows = exchange.rows.iter().filter(|(_, row)| own(row));
+                rows.map(|(oid, row)| (*oid, row.size, row.status))
+                    .collect()
+            };
+            account.fill(&levels[..1], 0.5);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(shared().len(), 1);
+            let first = shared()[0];
+
+            // Two get lost, and the one after them is accepted but not found.
+            {
+                let mut exchange = account.exchange.borrow_mut();
+                exchange.lose = 2;
+                exchange.hides = Some(1_000 + exchange.rows.len() as u64);
+            }
+            account.fill(&levels[..1], 0.6);
+            tokio::time::sleep(Duration::from_secs(9)).await;
+            let stops = shared();
+            assert_eq!(stops.len(), 2, "{stops:?}");
+            assert_eq!(stops[0], first, "the old one stays");
+            let asked = || account.cancels.borrow().contains(&first.0.to_string());
+            assert!(!asked(), "nothing has shown the new one");
+            assert_eq!(stops[1].2, "open");
+
+            account.exchange.borrow_mut().hides = None;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let stops = shared();
+            assert!(asked());
+            assert_eq!(stops[0].2, "canceled", "{stops:?}");
+            assert_eq!(stops[1].2, "open");
+            let state = factory.active_grids().pop().expect("the grid runs");
+            assert_eq!(state["status"], "running", "{state}");
+            run.abort();
+            executor::set_current(old);
+        })
+        .await;
 }

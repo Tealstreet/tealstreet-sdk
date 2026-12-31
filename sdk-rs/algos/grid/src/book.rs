@@ -75,6 +75,10 @@ const CANCEL_AGAIN_MS: f64 = 250.0;
 const UNSENT_CANCELS: u32 = 8;
 /// How long a stop may stay unconfirmed before the trader is told (lead, 2026-12-31).
 const STOP_NOTICE_MS: f64 = 5_000.0;
+/// One late list must not pause a grid, so the stop that takes over is asked for again after this,
+/// up to `SHOW_READS` times before the grid pauses.
+const SHOW_MS: f64 = 2_000.0;
+const SHOW_READS: usize = 4;
 /// What the grids of one account may send at once and then each second, below the 128 and 16
 /// that the server allows a user (`venue_budget.rs`), so that a cancel by hand still gets through.
 const WRITE_BURST: f64 = 112.0;
@@ -163,6 +167,11 @@ struct Order {
     /// live ones.
     #[serde(default)]
     takes_over: bool,
+    /// A list of the open orders asked for after the exchange accepted it has it. The answer alone
+    /// puts it into our own orders, and Hyperliquid's engine then answers a look-up from those, so
+    /// neither shows it (lead, 2026-12-31).
+    #[serde(skip)]
+    shown: bool,
     /// When it was sent, or taken up from a saved copy.
     #[serde(skip)]
     asked_at: f64,
@@ -542,6 +551,11 @@ impl Order {
 
     fn unanswered(&self) -> bool {
         matches!(self.state, State::Sending | State::Unknown)
+    }
+
+    /// It is to take over from other stops, but nothing except its answer says it is there.
+    fn not_shown(&self) -> bool {
+        self.takes_over && !self.shown && self.state == State::Live
     }
 
     /// Its look-ups ran out without an answer.
@@ -1234,9 +1248,6 @@ impl GridBook {
                         self.guard.stop_retries = 0;
                         self.guard.stops_dropped = 0;
                         self.told_held_back = false;
-                        if self.orders[&key].takes_over {
-                            self.check(key, now, true);
-                        }
                     }
                     Role::Close(index) => self.levels[index].refusals = 0,
                     Role::Attached(_) | Role::Leftover => {}
@@ -1265,7 +1276,10 @@ impl GridBook {
                     // Another one covers, or may. Once that is known, `protect` decides again
                     // (lead, 2026-12-30).
                     Role::Stop if self.other_stop_stands() => {
-                        self.guard.protect_at = now + STOP_ANSWER_MS;
+                        // With all of them answered, the next part fill waits for nothing.
+                        if self.stop_waits_for_answer() {
+                            self.guard.protect_at = now + STOP_ANSWER_MS;
+                        }
                         self.guard.stops_dropped += 1;
                         // Once may be chance. After that the part has been without for too long.
                         if self.guard.stops_dropped > 1 {
@@ -1321,6 +1335,7 @@ impl GridBook {
             whole_position: false,
             replaces: false,
             takes_over: false,
+            shown: false,
             asked_at: now,
             sent_at: None,
             alone: false,
@@ -1683,6 +1698,10 @@ impl GridBook {
             // The read is older than the cancel it should show.
             (Status::Open, Cancel::Answered) => self.still_unsettled(key, now),
             (Status::Open, cancel) => {
+                if order.role == Role::Stop && order.unanswered() {
+                    // It stands after all, so the refusals before it were not in a row.
+                    self.guard.stops_dropped = 0;
+                }
                 order.rested = true;
                 order.state = State::Live;
                 order.check_at = None;
@@ -1795,25 +1814,60 @@ impl GridBook {
                 self.check(key, view.now, true);
                 continue;
             }
-            let (Some(after), State::Unknown) = (order.list_after, order.state) else {
+            // The one that takes over is live once accepted, but still has to be shown.
+            let not_shown = order.not_shown();
+            let Some(after) = order.list_after else {
+                if not_shown {
+                    let order = self.order(key);
+                    order.checks = 0;
+                    order.list_after = Some(view.now);
+                    self.read_orders(key, view.now);
+                }
                 continue;
             };
-            let fresh = view.orders_read_at.is_some_and(|at| at > after);
+            if order.state != State::Unknown && !not_shown {
+                continue;
+            }
+            // Its answer was there before the list was asked for, also in the same millisecond.
+            let fresh = view
+                .orders_read_at
+                .is_some_and(|at| at > after || (not_shown && at == after));
             let id = order.client_id.as_deref().filter(|_| fresh);
             match id.and_then(|id| (view.listed)(id)) {
                 // One with an order ID has rested, so it may also have filled since.
                 Some(false) if order.id.is_none() => self.forget(key),
+                // Accepted, but list after list doesn't have it. It stays known, for its fills.
+                Some(false) if not_shown && order.unproven => {
+                    self.order(key).list_after = None;
+                    self.ended(key, view.now);
+                }
                 Some(true) => {
+                    self.guard.stops_dropped = 0;
                     let order = self.order(key);
                     order.state = State::Live;
+                    order.shown = true;
                     order.list_after = None;
                     order.unproven = false;
-                    self.check(key, view.now, true);
+                    if !not_shown {
+                        self.check(key, view.now, true);
+                    }
                 }
-                _ if view.now >= order.listed_at + LIST_MS => {
+                _ if not_shown
+                    && order.checks + 1 < SHOW_READS
+                    && view.now >= order.listed_at + SHOW_MS =>
+                {
+                    let order = self.order(key);
+                    order.checks += 1;
+                    order.list_after = Some(view.now);
                     self.read_orders(key, view.now);
+                }
+                _ if view.now >= order.listed_at + if not_shown { SHOW_MS } else { LIST_MS } => {
+                    self.read_orders(key, view.now);
+                    if not_shown {
+                        self.order(key).list_after = Some(view.now);
+                    }
                     if !std::mem::replace(&mut self.order(key).unproven, true) {
-                        self.stop_unproven();
+                        self.stop_unproven(not_shown);
                     }
                 }
                 _ => {}
@@ -1853,7 +1907,7 @@ impl GridBook {
         }
     }
 
-    fn stop_unproven(&mut self) {
+    fn stop_unproven(&mut self, takes_over: bool) {
         self.guard.told_waiting = None;
         let bare = self.unprotected();
         if bare > 0.0 && self.told_held_back {
@@ -1865,7 +1919,7 @@ impl GridBook {
                     "{bare} of your position may have no stop: we couldn’t confirm the one the grid sent"
                 ),
             );
-        } else if self.exact() {
+        } else if self.exact() || takes_over {
             self.halt(
                 StopReason::StopUnconfirmed,
                 "We couldn’t confirm one of the grid’s stops".into(),
@@ -2290,10 +2344,14 @@ impl GridBook {
         keys.any(|key| self.orders[key].state == state)
     }
 
-    /// Another shared stop is waiting for its answer, or is live and covers everything.
-    fn other_stop_stands(&self) -> bool {
+    fn stop_waits_for_answer(&self) -> bool {
         let mut stops = self.guard.stops.iter().map(|key| &self.orders[key]);
         stops.any(Order::unanswered)
+    }
+
+    /// Another shared stop is waiting for its answer, or is live and covers everything.
+    fn other_stop_stands(&self) -> bool {
+        self.stop_waits_for_answer()
             || (!self.live_stops().is_empty() && self.bare_of(false) == Some(0.0))
     }
 
@@ -2336,14 +2394,10 @@ impl GridBook {
 
     /// The exchange accepted the stop that takes over, but has not shown it yet. Until it has,
     /// the ones it replaces stay.
-    fn taking_over(&self, view: &View<'_>) -> bool {
-        let shown = |stop: &Order| {
-            let id = stop.client_id.as_deref();
-            stop.rested || id.and_then(|id| (view.listed)(id)) == Some(true)
-        };
+    fn taking_over(&self) -> bool {
         let live = self.live_stops();
         let mut live = live.iter().map(|(key, _)| &self.orders[key]);
-        live.any(|stop| stop.takes_over && !shown(stop))
+        live.any(Order::not_shown)
     }
 
     /// Whether another shared stop must wait for the ones without an answer. While the position is
@@ -2800,7 +2854,7 @@ impl GridBook {
         if self.closing()
             || self.uncertain
             || self.guard.markets.iter().any(open)
-            || self.taking_over(view)
+            || self.taking_over()
         {
             return;
         }
@@ -3703,6 +3757,7 @@ impl GridBook {
             whole_position: whole,
             replaces: false,
             takes_over: false,
+            shown: false,
             asked_at: view.now,
             sent_at: Some(view.now),
             alone: false,
@@ -3732,14 +3787,18 @@ impl GridBook {
             .iter()
             .flat_map(|level| [level.retry_at, level.close_rests_until]);
         let stops = self.guard.stops.iter().map(|key| &self.orders[key]);
-        let stops = stops.filter(|stop| stop.unanswered()).flat_map(|stop| {
-            let listed = stop.list_after.map(|_| stop.listed_at + LIST_MS);
-            [
-                Some(stop.asked_at + STOP_ANSWER_MS),
-                Some(stop.asked_at + STOP_NOTICE_MS),
-                listed,
-            ]
-        });
+        let stops = stops
+            .filter(|stop| stop.unanswered() || stop.not_shown())
+            .flat_map(|stop| {
+                let listed = stop
+                    .list_after
+                    .map(|_| stop.listed_at + if stop.not_shown() { SHOW_MS } else { LIST_MS });
+                [
+                    Some(stop.asked_at + STOP_ANSWER_MS),
+                    Some(stop.asked_at + STOP_NOTICE_MS),
+                    listed,
+                ]
+            });
         let duration = self
             .settings
             .duration_ms

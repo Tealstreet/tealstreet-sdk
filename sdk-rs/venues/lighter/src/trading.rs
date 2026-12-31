@@ -2709,24 +2709,9 @@ impl Lighter {
         if !max.is_finite() || max <= 0.0 {
             return Err("Invalid Lighter market maximum size".into());
         }
-        let count = (amount / max).ceil().max(1.0) as usize;
-        if count > 10_000 {
-            return Err("Lighter order would create too many lots".into());
-        }
-        let remainder = if amount > max {
-            num::adjust(amount % max, market.precision.amount)
-        } else {
-            0.0
-        };
-        let lot = num::adjust((amount - remainder) / count as f64, market.precision.amount);
-        let mut amounts = vec![lot; count];
-        if remainder > 0.0 {
-            amounts.push(remainder);
-        }
-        if !is_market && amounts.len() > 1 && min > 0.0 && *amounts.last().unwrap() < min {
-            let last = amounts.pop().unwrap();
-            *amounts.last_mut().unwrap() += last;
-        }
+        let least = if is_market { 0.0 } else { min };
+        let amounts = num::split_lots(amount, max, least, market.precision.amount, 10_000)
+            .ok_or("Lighter order would create too many lots")?;
         let tif = if conditional {
             Some(TimeInForce::ImmediateOrCancel)
         } else {
