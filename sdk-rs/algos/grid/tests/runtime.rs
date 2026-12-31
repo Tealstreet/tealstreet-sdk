@@ -117,6 +117,69 @@ async fn a_round_trip_removes_the_stop_before_the_level_goes_back() {
     .await;
 }
 
+/// The loss of a stop's and of a market close's fill, without a price as with one.
+#[tokio::test(start_paused = true)]
+async fn stop_and_market_fills_without_a_price_book_the_same_loss() {
+    run(async {
+        let stopped = async |unpriced| {
+            let grid = position_wide_stop().await;
+            wait(1_000).await;
+            grid.sim.unpriced.set(unpriced);
+            let stops = grid.sim.open(Kind::Stop);
+            let stop = stops.iter().find(|(_, row)| row.whole).unwrap().0;
+            // In two parts, so the first must not end it.
+            grid.sim.execute(stop, 0.1);
+            grid.sim.execute(stop, 0.2);
+            wait(20_000).await;
+            status(&grid, "stopped", "maxLoss");
+            grid.state()["realizedPnl"].as_f64().unwrap()
+        };
+        let closed = async |unpriced| {
+            let grid = Grid::at(1_010.0);
+            grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
+            grid.sim.fail(Kind::Stop, vec![busy(); 4]);
+            grid.sim.fail_cancel(Kind::Level, [CancelFault::Hang]);
+            grid.start();
+            wait(50).await;
+            grid.sim.unpriced.set(unpriced);
+            grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+            wait(5_000).await;
+            assert!(grid.sim.sent(Kind::Market) > 0, "closed at market");
+            grid.state()["realizedPnl"].as_f64().unwrap()
+        };
+        let (with, without) = (stopped(false).await, stopped(true).await);
+        assert!(
+            with < 0.0 && (with - without).abs() < 1e-9,
+            "{with} {without}"
+        );
+        let (with, without) = (closed(false).await, closed(true).await);
+        assert!(
+            with != 0.0 && (with - without).abs() < 1e-9,
+            "{with} {without}"
+        );
+    })
+    .await;
+}
+
+/// Booked at each order's own price, never at zero: a round trip earns what a priced one does.
+#[tokio::test(start_paused = true)]
+async fn fills_without_a_price_do_not_corrupt_the_profit() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.unpriced.set(true);
+        grid.sim.trade_to(1_000.0);
+        wait(500).await;
+        assert_eq!(grid.state()["inventory"], 1.0);
+        grid.sim.trade_to(1_030.0);
+        wait(2_000).await;
+        let state = grid.state();
+        assert_eq!(state["inventory"], 0.0);
+        let pnl = state["realizedPnl"].as_f64().unwrap();
+        assert!((pnl - 24.595).abs() < 1e-9, "{pnl}");
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_short_grid_mirrors_a_long_one() {
     run(async {

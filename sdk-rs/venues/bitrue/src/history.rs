@@ -1,6 +1,7 @@
 //! v2 publishes myTrades, single-order lookup, transfers and force orders;
 //! it has no complete closed-order list or PnL/funding ledger. Public recent
 //! trades use the documented websocket history request, not a REST guess.
+use crate::settle::Page;
 use crate::wire::{Number, Text, check};
 use crate::{Bitrue, Job, Pending};
 use safe_cex_engine::history::{HistoryRows, ReadCompletion, ReadHistoryRows};
@@ -112,40 +113,45 @@ pub struct OrderTrade {
     pub(crate) price: f64,
     pub(crate) contracts: f64,
 }
-/// The row as a trade of `order_id`, none for another order's. Bitrue has served quantities in
-/// contracts and in coins, so one is taken only where price and quote amount prove which.
-pub(crate) fn order_trade(
-    item: &str,
-    market: &Market,
-    order_id: &str,
-) -> Result<Option<OrderTrade>, ()> {
-    let row: Fill<'_> = serde_json::from_str(item).map_err(|_| ())?;
-    if !row.contract_name.is_empty() && *row.contract_name != market.id {
-        return Ok(None);
-    }
-    let (side, id) = match side(&row.side).ok_or(())? {
-        "buy" => (OrderSide::Buy, row.bid_id),
-        _ => (OrderSide::Sell, row.ask_id),
+/// Adds one row to a page of trades. Bitrue has served quantities in contracts and in coins, so
+/// one counts only where price and quote amount prove which.
+pub(crate) fn page_trade(page: &mut Page, item: &str, market: &Market) {
+    page.rows += 1;
+    let Ok(row) = serde_json::from_str::<Fill<'_>>(item) else {
+        return page.unreadable.push(String::new());
     };
-    if **id.as_ref().ok_or(())? != *order_id {
-        return Ok(None);
+    let time = time_ms(row.ctime.0);
+    if time.is_finite() {
+        let (first, last) = page.times.unwrap_or((time, time));
+        page.times = Some((first.min(time), last.max(time)));
     }
+    if !row.contract_name.is_empty() && *row.contract_name != market.id {
+        return;
+    }
+    let (side, order) = match side(&row.side) {
+        Some("buy") => (OrderSide::Buy, row.bid_id),
+        Some(_) => (OrderSide::Sell, row.ask_id),
+        None => return page.unreadable.push(String::new()),
+    };
+    let order = order.map_or_else(String::new, |id| id.to_string());
     let scale = market.contract_size.unwrap_or(market.precision.amount);
     let (price, qty, coins) = (row.price.0, row.qty.0, row.amount.0 / row.price.0);
     let near = |value: f64| (value - coins).abs() <= 1e-3 * coins;
     let contracts = if near(qty * scale) { qty } else { qty / scale };
     let whole = contracts.round();
     let proven = near(whole * scale) && (contracts - whole).abs() <= 1e-6 * whole;
-    if price <= 0.0 || !coins.is_finite() || whole < 1.0 || !proven || !valid_id(&row.trade_id) {
-        return Err(());
+    let priced = price > 0.0 && coins.is_finite() && whole >= 1.0;
+    if order.is_empty() || !priced || !proven || !time.is_finite() || row.trade_id.is_empty() {
+        return page.unreadable.push(order);
     }
-    Ok(Some(OrderTrade {
+    let trade = OrderTrade {
         id: row.trade_id.to_string(),
-        time: time_ms(row.ctime.0),
+        time,
         side,
         price,
         contracts: whole,
-    }))
+    };
+    page.trades.push((order, trade));
 }
 
 fn encode_executions(rows: &[Execution]) -> Result<String, VenueError> {

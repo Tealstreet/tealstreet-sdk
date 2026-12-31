@@ -51,6 +51,41 @@ const row = (z: number, status = 'PART_FILLED', extra: Record<string, unknown> =
 });
 afterEach(() => vi.useRealTimers());
 describe('Bitrue futures private execution contract', () => {
+  // `l` and `L` are absent, so only the running average prices these.
+  const averaged = (z: number, ap: string | undefined, x = 'TRADE') =>
+    row(z, 'PART_FILLED', { x, ap, l: undefined, L: undefined }) as any;
+  const priced = (fills: ReturnType<typeof make>['fills']) =>
+    fills.mock.calls.map(([fill]) => [fill.price, fill.amount]);
+
+  it.each(['TRADE', 'NEW'])('never prices a fill from a total that went down, repeated by a %s row', (repeat) => {
+    const { socket, fills } = make();
+    socket.handleOrderTradeUpdate(averaged(5, '112'));
+    // 6 * 50 is below 5 * 112: no price, never 300 - 560.
+    socket.handleOrderTradeUpdate(averaged(6, '50'));
+    socket.handleOrderTradeUpdate(averaged(6, '50', repeat));
+    socket.handleOrderTradeUpdate(averaged(7, '100'));
+    // Both ends are trusted again: 8 * 101 - 7 * 100.
+    socket.handleOrderTradeUpdate(averaged(8, '101'));
+    expect(priced(fills)).toEqual([
+      [112, 50],
+      [0, 10],
+      [100, 10],
+      [108, 10],
+    ]);
+  });
+
+  it('announces a fill without an average, and the next one at the average', () => {
+    const { socket, fills } = make();
+    socket.handleOrderTradeUpdate(averaged(1, '100'));
+    socket.handleOrderTradeUpdate(averaged(2, undefined));
+    socket.handleOrderTradeUpdate(averaged(3, '110'));
+    expect(priced(fills)).toEqual([
+      [100, 10],
+      [0, 10],
+      [110, 10],
+    ]);
+  });
+
   it.each([
     ['LIMIT', OrderTimeInForce.GoodTillCancel],
     ['IOC', OrderTimeInForce.ImmediateOrCancel],

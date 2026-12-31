@@ -345,6 +345,8 @@ struct Detail<'a> {
     trigger_type: Option<Number>,
     #[serde(default)]
     trigger_price_type: Option<Number>,
+    #[serde(default)]
+    transact_time: Option<Number>,
     #[serde(borrow, default)]
     child_orders: Option<Vec<Detail<'a>>>,
 }
@@ -355,13 +357,31 @@ fn positive(value: f64, label: &str) -> Result<(), String> {
         Err(format!("Bitrue {label} must be positive"))
     }
 }
-/// An order's status and filled quantity from its own row; none for a row that shows neither.
-pub(crate) fn order_end(body: &str, id: &str) -> Option<(OrderStatus, f64)> {
+/// An order's own row; none for one that shows no status or quantity.
+pub(crate) fn order_detail(body: &str, id: &str) -> Option<crate::settle::Detail> {
     let Reply { data } = serde_json::from_str::<Reply<OneOrMany<Detail<'_>>>>(body).ok()?;
-    let detail = data.one().ok()?;
-    let filled = detail.executed_qty?.0;
-    (detail.order_id.to_string() == id && filled.is_finite() && filled >= 0.0)
-        .then(|| crate::account::order_status(&detail.status).map(|status| (status, filled)))?
+    let row = data.one().ok()?;
+    let executed = row.executed_qty?.0;
+    if row.order_id.to_string() != id || !executed.is_finite() || executed < 0.0 {
+        return None;
+    }
+    Some(crate::settle::Detail {
+        status: crate::account::order_status(&row.status)?,
+        // As in the open-order list, where a stop shows its size as executed.
+        executed: match (row.condition_order, row.orig_qty) {
+            (Some(true), Some(size)) if executed == 0.0 => size.0,
+            _ => executed,
+        },
+        side: match &*row.side {
+            "BUY" => Some(OrderSide::Buy),
+            "SELL" => Some(OrderSide::Sell),
+            _ => None,
+        },
+        created: row
+            .transact_time
+            .map(|time| time.0)
+            .filter(|time| *time > 0.0),
+    })
 }
 fn terminal(status: OrderStatus) -> bool {
     matches!(status, OrderStatus::Closed | OrderStatus::Canceled)
@@ -2440,7 +2460,12 @@ impl Bitrue {
                         target.id = id.clone();
                         self.trading.acknowledged.insert(id.clone(), target);
                     }
-                    self.track_order(&id, &target.contract, *conditional, 0.0);
+                    let placed = crate::settle::Seen {
+                        id: id.clone(),
+                        conditional: *conditional,
+                        ..Default::default()
+                    };
+                    self.placed(cx.now, &target.contract, placed);
                     if !conditional {
                         work.ids.push(id.clone());
                     }

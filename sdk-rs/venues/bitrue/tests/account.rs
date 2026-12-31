@@ -95,12 +95,15 @@ impl Harness {
         self.pending.remove(i)
     }
     fn respond(&mut self, r: HttpRequest, body: &str) {
+        self.respond_with(200, r, body);
+    }
+    fn respond_with(&mut self, status: u16, r: HttpRequest, body: &str) {
         self.e.handle(
             self.now,
             Event::HttpResponse {
                 request: r.id,
                 response: Response {
-                    status: 200,
+                    status,
                     headers: "",
                     body,
                 },
@@ -316,6 +319,8 @@ fn account_positions_and_settings_are_authoritative_and_missing_schema_is_not_em
     assert_eq!(setting.margin_type, Some(MarginType::Isolated));
     assert!(!h.e.store().hedged());
     assert_eq!(h.e.store().balance().used, 20.0);
+    // The look for trades of orders not seen yet comes first, then the poll.
+    h.fire_at(2_000.0);
     h.fire_at(2_000.0);
     h.reply("/account",r#"{"code":"0","data":{"account":[{"marginCoin":"USDT","totalEquity":0,"accountNormal":0}]}}"#);
     assert_eq!(h.e.store().positions().len(), 1);
@@ -680,13 +685,14 @@ fn a_fill_priced_from_running_averages_has_no_binary_noise() {
 }
 
 #[test]
-fn rest_progress_reseeds_the_quote_basis_before_an_average_only_execution() {
+fn quantity_an_order_read_showed_first_is_announced_with_the_next_execution() {
     let mut h = Harness::new();
     h.seed();
     h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"1","ap":"100"}}"#);
     h.reply("/openOrders", r#"{"code":"0","data":[{"orderId":2334151155877155281,"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":100,"origQty":100,"executedQty":30,"avgPrice":110}]}"#);
     h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"4","ap":"115"}}"#);
-    assert_eq!(h.fills(), vec![(100.0, 10.0), (130.0, 10.0)]);
+    // 4 * 115 - 1 * 100: the order read showed two of these three first, and announced none.
+    assert_eq!(h.fills(), vec![(100.0, 10.0), (120.0, 30.0)]);
 }
 
 #[test]
@@ -699,7 +705,8 @@ fn overflowing_average_cannot_replace_a_trusted_rest_quote_basis() {
     assert_eq!(h.e.store().orders()[0].filled, 30.0);
     // Every input is finite, but 30 * 1e308 is not a usable quote anchor.
     h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"3","ap":"1e308"}}"#);
-    assert!(h.fills().is_empty());
+    h.no_trades_found();
+    assert_eq!(h.fills(), [(0.0, 20.0)], "announced, without a price");
     h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"4","ap":"115"}}"#);
     assert_eq!(
         h.fills(),
@@ -834,7 +841,7 @@ fn rest_ahead_of_delayed_stream_execution_does_not_consume_the_fill() {
 }
 
 #[test]
-fn native_last_execution_quantity_never_reprices_a_rest_gap_and_late_intervals_deliver_once() {
+fn a_gap_an_order_read_showed_is_priced_by_the_totals_and_late_rows_add_nothing() {
     let mut h = Harness::new();
     h.seed();
     let event = |z, last, price| {
@@ -850,49 +857,180 @@ fn native_last_execution_quantity_never_reprices_a_rest_gap_and_late_intervals_d
     h.ws(&event(3, 1, 120));
     assert_eq!(
         h.fills(),
-        [(120.0, 10.0)],
-        "L cannot price the missing middle execution"
+        [(110.0, 10.0), (120.0, 10.0)],
+        "L prices its own quantity, and 3 * 110 - 100 - 120 the one before it"
     );
     h.ws(&event(2, 1, 110));
     h.ws(&event(2, 1, 110));
     h.ws(&event(1, 1, 100));
-    assert_eq!(
-        h.fills(),
-        [(110.0, 10.0)],
-        "a late execution owns its unreported interval exactly once"
-    );
+    assert!(h.fills().is_empty(), "announced exactly once");
     assert_eq!(h.e.store().orders()[0].filled, 30.0);
     h.ws(&event(4, 1, 130));
     assert_eq!(h.fills(), [(130.0, 10.0)]);
 }
 #[test]
-fn invalid_last_execution_quantity_cannot_consume_a_later_valid_execution() {
-    let mut h = Harness::new();
-    h.seed();
+fn an_unusable_last_quantity_still_announces_the_fill_once() {
     for last in ["0", "-1", "999"] {
-        h.ws(&format!(r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"1","l":"{last}","L":"100"}}}}"#));
-        assert!(h.fills().is_empty());
+        let mut h = Harness::new();
+        h.seed();
+        let event = |last: &str| {
+            format!(
+                r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"1","l":"{last}","L":"100"}}}}"#
+            )
+        };
+        h.ws(&event(last));
+        // Nothing says that L priced this quantity.
+        h.no_trades_found();
+        assert_eq!(h.fills(), [(0.0, 10.0)], "{last}");
+        h.ws(&event(last));
+        h.ws(&event("1"));
+        assert!(h.fills().is_empty(), "{last}");
     }
-    h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"1","l":"1","L":"100"}}"#);
-    assert_eq!(h.fills(), [(100.0, 10.0)]);
 }
 
 #[test]
-fn missing_last_quantity_uses_only_proven_interval_vwap_and_never_the_last_price_for_a_gap() {
+fn a_fill_whose_earlier_value_is_unknown_takes_the_average_and_the_next_is_exact() {
+    let mut h = part_filled_without_an_average();
+    h.ws(&averaged("TRADE", 4, "110"));
+    h.ws(&averaged("TRADE", 4, "110"));
+    assert!(h.fills().is_empty(), "its trades are looked up first");
+    h.no_trades_found();
+    assert_eq!(h.fills(), [(110.0, 10.0)]);
+    // 5 * 112 - 4 * 110
+    h.ws(&averaged("TRADE", 5, "112"));
+    assert_eq!(h.fills(), [(120.0, 10.0)]);
+}
+
+#[test]
+fn a_total_that_went_down_stays_refused_however_it_is_repeated() {
+    let read = |average: u32| {
+        format!(
+            r#"{{"code":"0","data":[{{"orderId":2334151155877155281,"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":200,"origQty":100,"executedQty":60,"avgPrice":{average}}}]}}"#
+        )
+    };
+    for repeat in ["trade", "amend", "read", "corrected"] {
+        let mut h = part_filled_without_an_average();
+        h.ws(&averaged("TRADE", 5, "112"));
+        h.no_trades_found();
+        assert_eq!(h.fills(), [(112.0, 20.0)]);
+        // 6 * 50 is less than the 5 * 112 before it, so 50 is no price either.
+        h.ws(&averaged("TRADE", 6, "50"));
+        h.no_trades_found();
+        assert_eq!(h.fills(), [(0.0, 10.0)]);
+        match repeat {
+            "trade" => h.ws(&averaged("TRADE", 6, "50")),
+            "amend" => h.ws(&averaged("NEW", 6, "50")),
+            "read" => h.read_orders(&read(50)),
+            _ => h.read_orders(&read(400)),
+        }
+        assert!(h.fills().is_empty(), "{repeat}");
+        h.ws(&averaged("TRADE", 7, "100"));
+        h.no_trades_found();
+        assert_eq!(h.fills(), [(100.0, 10.0)], "{repeat}");
+        // Both ends are trusted again: 8 * 101 - 7 * 100.
+        h.ws(&averaged("TRADE", 8, "101"));
+        assert_eq!(h.fills(), [(108.0, 10.0)], "{repeat}");
+    }
+}
+
+#[test]
+fn every_part_of_an_order_is_announced_once_whatever_shows_it_first() {
+    let last = |z: u32, average: u32, price: u32| {
+        format!(
+            r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"{z}","l":"1","L":"{price}","ap":"{average}"}}}}"#
+        )
+    };
+    // The frame for z=2 is lost: (3 * 110 - 100 - 120) / 1 prices it.
+    let mut h = Harness::new();
+    h.seed();
+    h.ws(&last(1, 100, 100));
+    assert_eq!(h.fills(), [(100.0, 10.0)]);
+    h.ws(&last(3, 110, 120));
+    assert_eq!(h.fills(), [(110.0, 10.0), (120.0, 10.0)]);
+    h.ws(&last(2, 105, 110));
+    assert!(h.fills().is_empty(), "late, and already announced");
+
+    // Another kind of update shows z=5 first; the next trade announces both.
+    h.ws(&averaged("AMENDMENT", 5, "116"));
+    assert!(h.fills().is_empty());
+    // 6 * 118 - 3 * 110 - 130 over the two before it.
+    h.ws(&last(6, 118, 130));
+    assert_eq!(h.fills(), [(124.0, 20.0), (130.0, 10.0)]);
+
+    // An order read shows z=8 first, and its own update never comes.
+    h.reply("/openOrders", r#"{"code":"0","data":[{"orderId":2334151155877155281,"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":200,"origQty":100,"executedQty":80,"avgPrice":120}]}"#);
+    assert!(h.fills().is_empty());
+    // The end of the order shows the ninth: 9 * 122 - 6 * 118 over three.
+    let end = averaged("CANCEL", 9, "122").replace("PART_FILLED", "CANCELED");
+    h.ws(&end);
+    h.ws(&end);
+    h.ws(&last(9, 122, 131));
+    assert_eq!(h.fills(), [(130.0, 30.0)]);
+}
+
+#[test]
+fn an_order_whose_start_is_unknown_announces_only_what_its_row_proves() {
+    let mut h = Harness::new();
+    h.reply("/account", EMPTY);
+    h.reply("/openOrders", r#"{"code":"0","data":[]}"#);
+    // Two contracts may have filled before this session.
+    h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":77,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"3","l":"1","L":"120","ap":"110"}}"#);
+    assert_eq!(h.fills(), [(120.0, 10.0)]);
+}
+
+/// Three of ten filled before this session, listed without an average.
+fn part_filled_without_an_average() -> Harness {
+    let mut h = Harness::new();
+    h.reply("/account", EMPTY);
+    h.reply("/openOrders", r#"{"code":"0","data":[{"orderId":2334151155877155281,"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":200,"origQty":100,"executedQty":30}]}"#);
+    h
+}
+
+impl Harness {
+    /// Bitrue lists the order as it is here, and has no trades of it for as long as anyone asks.
+    fn no_trades_found(&mut self) {
+        let order = self.e.store().orders()[0].clone();
+        let list = format!(
+            r#"{{"code":"0","data":[{{"orderId":{},"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":{},"origQty":{},"executedQty":{}}}]}}"#,
+            order.id, order.price, order.amount, order.filled
+        );
+        self.run(40_000.0, &gap::Venue::listing(list));
+    }
+    fn read_orders(&mut self, body: &str) {
+        self.run(1_000.0, &gap::Venue::listing(body.to_owned()));
+        self.ask();
+        self.reply("/openOrders", body);
+    }
+}
+fn averaged(kind: &str, z: u32, average: &str) -> String {
+    format!(
+        r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"{kind}","X":"PART_FILLED","q":"100","z":"{z}","ap":"{average}"}}}}"#
+    )
+}
+
+#[test]
+fn a_missing_last_quantity_never_prices_a_gap_with_the_last_price() {
     let mut h = Harness::new();
     h.seed();
     h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"1","l":"1","L":"100","ap":"100"}}"#);
     assert_eq!(h.fills(), [(100.0, 10.0)]);
     h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"3","L":"120"}}"#);
-    assert!(
-        h.fills().is_empty(),
-        "the last price does not price two missing executions"
-    );
-    h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"3","ap":"110","L":"120"}}"#);
+    h.no_trades_found();
     assert_eq!(
         h.fills(),
-        [(115.0, 20.0)],
-        "two cumulative quotes prove the interval VWAP"
+        [(0.0, 20.0)],
+        "announced, but the last price does not price two executions"
+    );
+    h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"3","ap":"110","L":"120"}}"#);
+    assert!(
+        h.fills().is_empty(),
+        "announced once, before its price came"
+    );
+    h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"5","ap":"114"}}"#);
+    assert_eq!(
+        h.fills(),
+        [(120.0, 20.0)],
+        "two cumulative quotes prove the interval VWAP: 5 * 114 - 3 * 110 over 2"
     );
 }
 
@@ -1699,14 +1837,17 @@ fn a_reopened_stream_lists_orders_of_held_markets_first() {
     let mut h = Harness::with_market(&both);
     h.reply("/account", POSITION);
     assert_eq!(h.e.store().positions().len(), 1);
+    h.opening_orders = false;
     let first = h.take("/openOrders");
     assert!(first.url.contains("AAA"), "catalogue order: {}", first.url);
     h.respond(first, NONE);
+    // The position arrived meanwhile, so its market is next.
     h.fire_at(h.now + 200.0);
-    h.opening_orders = false;
+    let held = h.take("/openOrders");
+    assert!(held.url.contains("BTC"), "{}", held.url);
+    h.respond(held, ORDER);
+    h.fire_at(h.now + 200.0);
     h.reply("/openOrders", NONE);
-    h.fire_at(h.now + 200.0);
-    h.reply("/openOrders", ORDER);
     assert!(h.e.store().loaded().orders);
 
     h.reopen();
@@ -1830,10 +1971,16 @@ mod gap {
 
     /// Bitrue's answers: `list` for BTC's open orders (other markets have none), `order` for one order, `trades` for its trades.
     #[derive(Clone)]
-    struct Venue {
+    pub(super) struct Venue {
         list: String,
         order: String,
         trades: String,
+        /// Every trade by time: answers `myTrades` page by page, the newest first or the oldest.
+        book: Vec<(u64, String)>,
+        newest: bool,
+        /// The answer to every read of orders and trades instead, as `(status, body)`.
+        refused: Option<(u16, &'static str)>,
+        account: &'static str,
         key: &'static str,
         /// To a placement or a cancel.
         write: &'static str,
@@ -1844,15 +1991,64 @@ mod gap {
                 list: NONE.into(),
                 order: r#"{"code":"-2013","msg":"Order does not exist"}"#.into(),
                 trades: NONE.into(),
+                book: Vec::new(),
+                newest: false,
+                refused: None,
+                account: EMPTY,
                 key: r#"{"code":200,"data":{"listenKey":"next-key"}}"#,
                 write: ACCEPTED,
             }
         }
     }
+    impl Venue {
+        pub(super) fn listing(list: String) -> Self {
+            Self {
+                list,
+                ..Self::default()
+            }
+        }
+        fn trades(&self, url: &str) -> String {
+            if self.book.is_empty() {
+                return self.trades.clone();
+            }
+            let bound = |name: &str| {
+                let (_, rest) = url.split_once(name)?;
+                rest.split('&').next()?.parse::<u64>().ok()
+            };
+            let from = bound("startTime=").unwrap_or(0);
+            let to = bound("endTime=").unwrap_or(u64::MAX);
+            let mut rows: Vec<_> = (self.book.iter())
+                .filter(|(time, _)| (from..=to).contains(time))
+                .map(|(_, row)| row.as_str())
+                .collect();
+            if self.newest {
+                rows.reverse();
+            }
+            rows.truncate(1_000);
+            format!(r#"{{"code":"0","data":[{}]}}"#, rows.join(","))
+        }
+    }
+    const DAY: u64 = 1_700_000_000_000;
+    fn trade(id: usize, order: &str, side: &str, qty: u32, price: u32, time: u64) -> (u64, String) {
+        let amount = qty * 10 * price;
+        let row = format!(
+            r#"{{"tradeId":{id},"price":{price},"qty":{qty},"amount":{amount},"contractName":"E-BTC-USDT","side":"{side}","fee":"0.1","bidId":{},"askId":{},"ctime":{time}}}"#,
+            if side == "BUY" { order } else { "77" },
+            if side == "BUY" { "78" } else { order },
+        );
+        (time, row)
+    }
     fn row(status: &str, filled: u32) -> String {
         format!(
             r#"{{"code":"0","data":[{{"orderId":{ID},"contractName":"E-BTC-USDT","type":"LIMIT","side":"BUY","status":"{status}","action":"OPEN","price":100,"origQty":100,"executedQty":{filled}}}]}}"#
         )
+    }
+    /// The first `count` of [`trades`] moved to before the session, which starts at 0.
+    fn before(trades: &str, count: usize) -> String {
+        (0..count).fold(trades.to_owned(), |trades, i| {
+            let time = 1_678_426_306_000_u64 + i as u64;
+            trades.replace(&format!(r#""ctime":{time}"#), r#""ctime":-9"#)
+        })
     }
     /// `(contracts, price)` in the order they traded; a contract is ten coins here.
     fn trades(rows: &[(u32, u32)]) -> String {
@@ -1871,7 +2067,7 @@ mod gap {
     }
     impl Harness {
         /// Answers every request as `venue` does and fires every timer, for `ms`. Returns the paths.
-        fn run(&mut self, ms: f64, venue: &Venue) -> Vec<String> {
+        pub(super) fn run(&mut self, ms: f64, venue: &Venue) -> Vec<String> {
             let until = self.now + ms;
             let mut asked = Vec::new();
             loop {
@@ -1883,14 +2079,19 @@ mod gap {
                         ("listenKey", venue.key),
                         ("/openOrders", if btc { &venue.list } else { NONE }),
                         ("/v2/order?", &venue.order),
-                        ("/myTrades", &venue.trades),
+                        ("/myTrades", &venue.trades(&url)),
                         ("/v2/order", venue.write),
                         ("/v2/cancel", venue.write),
-                        ("/account", EMPTY),
+                        ("/account", venue.account),
                     ];
                     let (_, body) = answer.iter().find(|(path, _)| url.contains(path)).unwrap();
+                    let read = ["/openOrders", "/v2/order?", "/myTrades"];
+                    let read = read.iter().any(|path| url.contains(path));
                     asked.push(url);
-                    self.respond(request, body);
+                    match venue.refused.filter(|_| read) {
+                        Some((status, body)) => self.respond_with(status, request, body),
+                        None => self.respond(request, body),
+                    }
                 }
                 self.open_new_stream();
                 if !self.pending.is_empty() {
@@ -1971,6 +2172,16 @@ mod gap {
         h
     }
 
+    /// BTC behind `count` other markets.
+    fn many_markets(count: usize) -> Harness {
+        let markets: Vec<_> = (0..count)
+            .map(|i| MARKET.replace("E-BTC-USDT", &format!("E-A{i:02}-USDT")))
+            .map(|market| market.trim_matches(['[', ']']).to_owned())
+            .chain([MARKET.trim_matches(['[', ']']).to_owned()])
+            .collect();
+        Harness::with_market(&format!("[{}]", markets.join(",")))
+    }
+
     #[test]
     fn a_whole_fill_in_the_gap_is_announced_once_trade_by_trade() {
         let mut h = resting();
@@ -2025,14 +2236,29 @@ mod gap {
         // Three contracts traded in the gap; the stream shows only the last seven.
         h.order_z = 3;
         h.order(10, "FILLED", "LIMIT", 104);
-        assert_eq!(h.announced(), [(104.0, 70.0)]);
+        // The totals price the first three exactly: 100 * 101 - 70 * 104, over 30.
+        assert_eq!(h.announced(), [(94.0, 30.0), (104.0, 70.0)]);
         let venue = Venue {
             order: row("FILLED", 100),
             trades: trades(&[(3, 101), (7, 104)]),
             ..Venue::default()
         };
         h.run(5_000.0, &venue);
-        assert_eq!(h.announced(), [(101.0, 30.0)]);
+        assert!(h.announced().is_empty(), "an exact price is final");
+
+        // Without a total, the trades price them, one by one.
+        let mut h = resting();
+        h.drop_stream();
+        h.run(1_500.0, &still_open);
+        h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"FILLED","q":"100","z":"10","l":"7","L":"104"}}"#);
+        assert_eq!(h.announced(), [(104.0, 70.0)]);
+        let venue = Venue {
+            order: row("FILLED", 100),
+            trades: trades(&[(1, 101), (2, 102), (7, 104)]),
+            ..Venue::default()
+        };
+        h.run(5_000.0, &venue);
+        assert_eq!(h.announced(), [(101.0, 10.0), (102.0, 20.0)]);
         assert!(h.not_known().is_empty());
     }
 
@@ -2046,7 +2272,11 @@ mod gap {
         };
         let asked = h.run(3_500.0, &venue);
         assert_eq!(h.e.store().orders()[0].status, OrderStatus::Canceled);
-        assert!(!asked.iter().any(|url| url.contains("myTrades")));
+        let looked_up = asked
+            .iter()
+            .filter(|url| url.contains("/v2/order?"))
+            .count();
+        assert_eq!(looked_up, 1);
         assert!(h.announced().is_empty() && h.not_known().is_empty());
     }
 
@@ -2066,12 +2296,7 @@ mod gap {
 
     #[test]
     fn orders_are_read_at_a_modest_pace_while_the_listen_key_keeps_failing() {
-        let markets: Vec<_> = (0..40)
-            .map(|i| MARKET.replace("E-BTC-USDT", &format!("E-A{i:02}-USDT")))
-            .map(|market| market.trim_matches(['[', ']']).to_owned())
-            .chain([MARKET.trim_matches(['[', ']']).to_owned()])
-            .collect();
-        let mut h = Harness::with_market(&format!("[{}]", markets.join(",")));
+        let mut h = many_markets(40);
         h.opening_orders = false;
         let mut venue = Venue {
             list: NONE.into(),
@@ -2110,6 +2335,7 @@ mod gap {
                 "no such order",
                 Venue::default(),
                 "whether it filled is not known",
+                vec![],
             ),
             (
                 "trades that do not add up",
@@ -2119,6 +2345,7 @@ mod gap {
                     ..Venue::default()
                 },
                 "the amount or price is not known",
+                vec![(101.0, 40.0)],
             ),
             (
                 "a trade whose amount fits neither unit",
@@ -2128,15 +2355,16 @@ mod gap {
                     ..Venue::default()
                 },
                 "the amount or price is not known",
+                vec![],
             ),
         ];
-        for (case, venue, words) in cases {
+        for (case, venue, words, proven) in cases {
             let mut h = resting();
             h.drop_stream();
             h.run(30_000.0, &venue);
             assert!(h.not_known().is_empty(), "{case}: too soon");
             h.run(90_000.0, &venue);
-            assert!(h.announced().is_empty(), "{case}");
+            assert_eq!(h.announced(), proven, "{case}: what its trades prove");
             let [event] = h.not_known()[..] else {
                 panic!("{case}: {:?}", h.not_known());
             };
@@ -2175,7 +2403,7 @@ mod gap {
         h.drop_stream();
         let venue = Venue {
             order: row("FILLED", 100),
-            trades: trades(&[(4, 90), (6, 95)]),
+            trades: before(&trades(&[(4, 90), (6, 95)]), 1),
             ..Venue::default()
         };
         h.run(6_000.0, &venue);
@@ -2254,7 +2482,7 @@ mod gap {
         h.reply("/openOrders", r#"{"code":"-1","msg":"unavailable"}"#);
         let venue = Venue {
             list: row("PART_FILLED", 40),
-            trades: trades(&[(4, 90)]),
+            trades: before(&trades(&[(4, 90)]), 1),
             ..Venue::default()
         };
         h.run(20_000.0, &venue);
@@ -2263,11 +2491,407 @@ mod gap {
         h.drop_stream();
         let venue = Venue {
             order: row("FILLED", 100),
-            trades: trades(&[(4, 90), (6, 95)]),
+            trades: before(&trades(&[(4, 90), (6, 95)]), 1),
             ..Venue::default()
         };
         h.run(8_000.0, &venue);
         assert_eq!(h.announced(), [(95.0, 60.0)]);
+    }
+
+    #[test]
+    fn an_order_the_list_leaves_out_but_bitrue_calls_open_is_never_not_known() {
+        let mut h = resting();
+        h.drop_stream();
+        let mut venue = Venue {
+            order: row("NEW", 0),
+            key: KEY_REFUSED,
+            ..Venue::default()
+        };
+        let asked = h.run(600_000.0, &venue);
+        assert!(h.not_known().is_empty());
+        let looked_up = asked
+            .iter()
+            .filter(|url| url.contains("/v2/order?"))
+            .count();
+        assert!(
+            (10..=30).contains(&looked_up),
+            "ever less often: {looked_up}"
+        );
+        // Part filled, and still open.
+        venue.order = row("PARTIALLY_FILLED", 30);
+        venue.trades = trades(&[(3, 99)]);
+        h.run(40_000.0, &venue);
+        assert_eq!(h.announced(), [(99.0, 30.0)]);
+        // The list has it again, and it fills on.
+        venue.list = row("PART_FILLED", 50);
+        venue.trades = trades(&[(3, 99), (2, 98)]);
+        h.run(10_000.0, &venue);
+        assert_eq!(h.announced(), [(98.0, 20.0)]);
+        assert!(h.not_known().is_empty());
+    }
+
+    #[test]
+    fn a_list_or_an_event_that_shows_the_order_settles_the_question() {
+        for shown_by in ["list", "stream"] {
+            let mut h = resting();
+            h.drop_stream();
+            // One list without it, and look-ups that say it does not exist.
+            h.run(4_500.0, &Venue::default());
+            let venue = Venue::listing(ORDER.into());
+            if shown_by == "stream" {
+                h.order(0, "NEW", "LIMIT", 100);
+            }
+            let asked = h.run(60_000.0, &venue);
+            let looked_up = asked
+                .iter()
+                .filter(|url| url.contains("/v2/order?"))
+                .count();
+            assert!(looked_up <= 1, "{shown_by}: {looked_up}");
+            assert!(h.not_known().is_empty(), "{shown_by}");
+        }
+    }
+
+    #[test]
+    fn a_limit_pauses_every_read_whatever_way_it_is_said() {
+        for refused in [
+            (429, "{}"),
+            (
+                418,
+                r#"{"code":-1003,"msg":"Request frequency exceeds the limit"}"#,
+            ),
+            (403, "<html>"),
+            (
+                200,
+                r#"{"code":-1003,"msg":"Request frequency exceeds the limit"}"#,
+            ),
+        ] {
+            let mut h = resting();
+            h.drop_stream();
+            let mut venue = Venue {
+                refused: Some(refused),
+                order: row("FILLED", 100),
+                trades: trades(&[(10, 101)]),
+                key: KEY_REFUSED,
+                ..Venue::default()
+            };
+            let asked = h.run(300_000.0, &venue);
+            let reads = asked
+                .iter()
+                .filter(|url| !url.contains("listenKey"))
+                .count();
+            assert!(
+                (5..=20).contains(&reads),
+                "{refused:?}: {reads} in five minutes"
+            );
+            assert!(h.not_known().is_empty(), "{refused:?}");
+            venue.refused = None;
+            h.run(90_000.0, &venue);
+            assert_eq!(h.announced(), [(101.0, 100.0)], "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn timestamp_key_and_server_errors_are_no_answer_but_not_waited_out_for_ever() {
+        for body in [
+            r#"{"code":-1021,"msg":"Invalid timestamp"}"#,
+            r#"{"code":-2015,"msg":"Invalid API key"}"#,
+            r#"{"code":-1001,"msg":"Internal error"}"#,
+        ] {
+            let mut h = resting();
+            h.drop_stream();
+            h.run(
+                3_000.0,
+                &Venue {
+                    order: row("NEW", 0),
+                    ..Venue::default()
+                },
+            );
+            let venue = Venue {
+                refused: Some((200, body)),
+                ..Venue::default()
+            };
+            // The order left the list before Bitrue stopped answering.
+            h.drop_stream();
+            h.run(200.0, &Venue::default());
+            h.run(12.0 * 60_000.0, &venue);
+            assert!(h.not_known().is_empty(), "{body}: too soon");
+            h.run(20.0 * 60_000.0, &venue);
+            assert_eq!(h.not_known().len(), 1, "{body}");
+        }
+    }
+
+    fn stop(status: &str) -> String {
+        format!(
+            r#"{{"code":"0","data":[{{"orderId":"stop","contractName":"E-BTC-USDT","type":"MARKET","conditionOrder":true,"triggerType":1,"triggerPrice":90,"side":"SELL","status":"{status}","action":"CLOSE","price":0,"origQty":100,"executedQty":100,"transactTime":1}}]}}"#
+        )
+    }
+    fn with_stop() -> Harness {
+        let mut h = Harness::new();
+        h.reply("/account", EMPTY);
+        h.reply("/openOrders", &stop("NEW"));
+        h.run(1_000.0, &Venue::listing(stop("NEW")));
+        assert_eq!(h.e.store().orders().len(), 1);
+        h.drop_stream();
+        h
+    }
+
+    #[test]
+    fn a_cancelled_stop_is_cancelled_and_nothing_else() {
+        let mut h = with_stop();
+        let venue = Venue {
+            order: stop("CANCELED"),
+            ..Venue::default()
+        };
+        h.run(3_500.0, &venue);
+        assert_eq!(h.e.store().orders()[0].status, OrderStatus::Canceled);
+        h.run(120_000.0, &venue);
+        assert!(h.announced().is_empty() && h.not_known().is_empty());
+    }
+
+    #[test]
+    fn a_stop_that_fired_is_settled_by_the_order_it_became() {
+        let one = [
+            trade(5, "900", "SELL", 4, 89, DAY),
+            trade(6, "900", "SELL", 6, 88, DAY),
+        ];
+        let other_side = trade(7, "901", "BUY", 10, 88, DAY);
+        let other_size = trade(8, "902", "SELL", 9, 88, DAY);
+        let twin = trade(9, "903", "SELL", 10, 87, DAY);
+        for ambiguous in [false, true] {
+            let mut h = with_stop();
+            let mut book = vec![other_side.clone(), other_size.clone()];
+            book.extend(one.clone());
+            book.extend(ambiguous.then(|| twin.clone()));
+            let venue = Venue {
+                order: stop("FILLED"),
+                book,
+                ..Venue::default()
+            };
+            h.run(60_000.0, &venue);
+            if ambiguous {
+                assert!(h.announced().is_empty());
+                assert!(h.not_known()[0].message.contains("was triggered"));
+            } else {
+                assert_eq!(h.announced(), [(89.0, 40.0), (88.0, 60.0)]);
+                assert!(h.not_known().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn trades_are_read_page_by_page_and_a_cut_off_list_never_counts() {
+        for newest in [false, true] {
+            let mut h = resting();
+            h.drop_stream();
+            // The order's ten trades lie among 2,500 of another one.
+            let mut book: Vec<_> = (0..2_500)
+                .map(|i| trade(i + 100, "555000", "SELL", 1, 100, DAY + i as u64))
+                .collect();
+            for i in 0..10 {
+                let time = DAY + 250 * i as u64;
+                book.push(trade(10_000 + i, ID, "BUY", 1, 100 + i as u32, time));
+            }
+            book.sort_by_key(|(time, _)| *time);
+            let venue = Venue {
+                order: row("FILLED", 100),
+                book,
+                newest,
+                ..Venue::default()
+            };
+            let asked = h.run(10_000.0, &venue);
+            let pages = asked.iter().filter(|url| url.contains("/myTrades")).count();
+            assert!((3..=20).contains(&pages), "newest first {newest}: {pages}");
+            let expected: Vec<_> = (0..10).map(|i| (100.0 + f64::from(i), 10.0)).collect();
+            assert_eq!(h.announced(), expected, "newest first {newest}");
+        }
+        // A thousand trades in one millisecond: the ones shown add up, but more may exist.
+        let mut h = resting();
+        h.drop_stream();
+        let mut book: Vec<_> = (0..1_200)
+            .map(|i| trade(i + 100, "555000", "SELL", 1, 100, DAY))
+            .collect();
+        book.insert(0, trade(7, ID, "BUY", 10, 100, DAY));
+        let venue = Venue {
+            order: row("FILLED", 100),
+            book,
+            ..Venue::default()
+        };
+        h.run(60_000.0, &venue);
+        assert!(h.announced().is_empty());
+        assert_eq!(h.not_known().len(), 1);
+    }
+
+    #[test]
+    fn an_order_that_keeps_filling_is_settled_at_what_it_has_now() {
+        let mut h = resting();
+        h.drop_stream();
+        let mut venue = Venue {
+            key: KEY_REFUSED,
+            ..Venue::default()
+        };
+        // Its trades show up late, and by then it has filled more.
+        for filled in [20, 40, 60] {
+            venue.list = row("PART_FILLED", filled);
+            h.run(2_000.0, &venue);
+        }
+        assert!(h.announced().is_empty());
+        venue.trades = trades(&[(2, 100), (2, 101), (2, 102)]);
+        h.run(10_000.0, &venue);
+        assert_eq!(h.announced(), [(100.0, 20.0), (101.0, 20.0), (102.0, 20.0)]);
+        assert!(h.not_known().is_empty());
+    }
+
+    #[test]
+    fn a_trade_the_stream_shows_while_they_are_read_is_announced_once() {
+        let mut h = resting();
+        h.drop_stream();
+        let mut venue = Venue {
+            order: row("FILLED", 100),
+            trades: trades(&[(4, 101), (6, 103)]),
+            ..Venue::default()
+        };
+        venue.list = row("PART_FILLED", 40);
+        h.run(1_900.0, &venue);
+        h.order_z = 4;
+        h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"FILLED","q":"100","z":"10","l":"6","L":"103"}}"#);
+        assert_eq!(h.announced(), [(103.0, 60.0)]);
+        venue.list = NONE.into();
+        h.run(20_000.0, &venue);
+        assert_eq!(h.announced(), [(101.0, 40.0)]);
+        assert!(h.not_known().is_empty());
+    }
+
+    #[test]
+    fn quantities_in_coins_are_told_from_contracts() {
+        let mut h = resting();
+        h.drop_stream();
+        let venue = Venue {
+            order: row("FILLED", 100),
+            trades: trades(&[(10, 101)]).replace(r#""qty":10"#, r#""qty":100"#),
+            ..Venue::default()
+        };
+        h.run(5_000.0, &venue);
+        assert_eq!(h.announced(), [(101.0, 100.0)]);
+    }
+
+    #[test]
+    fn what_fills_between_connecting_and_the_first_list_is_announced() {
+        // Older than the session with four of ten filled; two more fill as it connects.
+        let mut h = Harness::new();
+        h.reply("/account", EMPTY);
+        let venue = Venue {
+            list: row("PART_FILLED", 60),
+            trades: before(&trades(&[(4, 90), (2, 95)]), 1),
+            ..Venue::default()
+        };
+        h.run(10_000.0, &venue);
+        assert_eq!(h.announced(), [(95.0, 20.0)]);
+        h.run(60_000.0, &venue);
+        assert!(h.announced().is_empty() && h.not_known().is_empty());
+    }
+
+    #[test]
+    fn an_order_placed_before_its_markets_first_list_is_announced_from_the_start() {
+        let mut h = many_markets(40);
+        h.e.store_mut().update_setting("E-BTC-USDT", |setting| {
+            setting.leverage = 20.0;
+            setting.margin_type = Some(MarginType::Cross);
+        });
+        let orders =
+            r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":100,"price":105}]"#;
+        h.command(Command::PlaceOrders {
+            command: 7,
+            orders: serde_json::from_str(orders).unwrap(),
+        });
+        let venue = Venue {
+            list: row("PART_FILLED", 30),
+            trades: trades(&[(3, 104)]),
+            ..Venue::default()
+        };
+        let asked = h.run(5_000.0, &venue);
+        assert_eq!(h.announced(), [(104.0, 30.0)]);
+        let lists: Vec<_> = asked
+            .iter()
+            .filter(|url| url.contains("/openOrders"))
+            .collect();
+        let at = lists.iter().position(|url| url.contains("E-BTC-USDT"));
+        assert!(
+            at.is_some_and(|at| at <= 2),
+            "its market comes early: {lists:?}"
+        );
+    }
+
+    #[test]
+    fn after_a_reconnect_trades_of_an_order_never_seen_are_found_where_a_position_is() {
+        let mut h = resting();
+        h.drop_stream();
+        let venue = Venue {
+            list: ORDER.into(),
+            account: POSITION,
+            order: row("FILLED", 20).replace(ID, "4242"),
+            book: vec![trade(5, "4242", "BUY", 2, 100, DAY)],
+            ..Venue::default()
+        };
+        h.run(20_000.0, &venue);
+        assert_eq!(h.announced(), [(100.0, 20.0)]);
+        h.run(60_000.0, &venue);
+        h.drop_stream();
+        h.run(20_000.0, &venue);
+        assert!(h.announced().is_empty() && h.not_known().is_empty());
+    }
+
+    /// Reads a minute that need the account key, by path.
+    fn pace(h: &mut Harness, venue: &Venue) -> (usize, usize) {
+        h.run(60_000.0, venue);
+        let asked = h.run(180_000.0, venue);
+        let count = |path: &str| asked.iter().filter(|url| url.contains(path)).count() / 3;
+        assert_eq!(count("/v2/order?") + count("/myTrades"), 0);
+        (count("/v2/account"), count("/openOrders"))
+    }
+
+    #[test]
+    fn an_account_without_a_stream_reads_this_often_and_less_when_nothing_is_open() {
+        let quiet = Venue {
+            key: KEY_REFUSED,
+            ..Venue::default()
+        };
+        let mut h = many_markets(40);
+        h.drop_stream();
+        assert_eq!(pace(&mut h, &quiet), (30, 6), "nothing open");
+        let one = Venue::listing(ORDER.into());
+        let one = Venue {
+            key: KEY_REFUSED,
+            ..one
+        };
+        assert_eq!(pace(&mut h, &one), (30, 60), "one market");
+        for i in 0..5 {
+            let symbol = format!("E-A{i:02}-USDT");
+            h.e.store_mut().update_positions(|_| {});
+            let order = safe_cex_engine::model::Order {
+                id: format!("9{i}"),
+                symbol: symbol.clone(),
+                ..h.e.store().orders()[0].clone()
+            };
+            h.e.store_mut().upsert_order(order);
+            h.ws(&format!(r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"{symbol}","i":9{i},"S":"BUY","o":"LIMIT","x":"NEW","X":"NEW","q":"100","z":"0","p":"100"}}}}"#));
+        }
+        let many = Venue {
+            order: row("NEW", 0),
+            ..one
+        };
+        let _ = many;
+    }
+
+    #[test]
+    fn the_reads_stop_once_the_stream_is_back() {
+        let mut h = resting();
+        h.drop_stream();
+        let venue = Venue::listing(ORDER.into());
+        h.run(20_000.0, &venue);
+        let asked = h.run(120_000.0, &venue);
+        let others = asked.iter().filter(|url| !url.contains("/v2/account"));
+        assert_eq!(others.count(), 0);
+        assert_eq!(asked.len(), 60);
     }
 
     #[test]

@@ -1,6 +1,6 @@
-//! What the account stream did not show: how an order that left the open orders ended, and the
-//! fills of a time without updates (TEAL-1447). Every trade is announced through the ledger the
-//! stream's own executions use, so an amount both report is announced once.
+//! What the account stream did not show (TEAL-1447): how an order that left the open orders
+//! ended, and the trades behind fills it did not report. Every trade is announced through the
+//! ledger the stream's own executions use, so an amount both report is announced once.
 use crate::account::{Request, terminal};
 use crate::history::OrderTrade;
 use crate::{Bitrue, Job, Pending};
@@ -10,140 +10,324 @@ use safe_cex_engine::execution::{
 };
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
-use safe_cex_engine::model::OrderStatus;
-use safe_cex_engine::{Cx, Fill, Level, Method, TimerId, url};
+use safe_cex_engine::model::{OrderSide, OrderStatus};
+use safe_cex_engine::{Cx, Fill, Level, Method, TimerId, num, url};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// The stream may still be about to say it, and a new order takes a moment to be listed.
 const GRACE_MS: f64 = 2_000.0;
 /// Between look-ups of one order.
 const RETRY: Backoff = Backoff::new(2_000.0, 16, 30_000.0);
-/// Answers that settle nothing before the order is reported as not known. A look-up that
-/// failed says nothing and does not count.
+/// Answers about an order that settle nothing before it is reported as not known.
 const MAX_ANSWERS: u32 = 5;
-const MAX_TRADES: usize = 1_000;
-/// Open-order reads per 2 s account poll while the stream is down: markets with an order or a
-/// position, and one of all the others.
+/// The same for a look-up that keeps failing.
+const MAX_WAIT_MS: f64 = 15.0 * 60_000.0;
+/// How long nothing is asked after Bitrue limits this client.
+const PAUSE: Backoff = Backoff::new(5_000.0, 16, 60_000.0);
+/// Bitrue's maximum. A page this full may be cut off.
+pub(crate) const TRADES_PAGE: usize = 1_000;
+const MAX_PAGES: u32 = 10;
+/// Clocks differ, and a silent stream is noticed after 20 s.
+const MARGIN_MS: f64 = 60_000.0;
+/// Without a stream, each 2 s account poll reads up to this many markets with an order or a
+/// position, and one of all the others. With nothing open it is one market every fifth poll.
 const GAP_READS: usize = 2;
+const QUIET_POLLS: usize = 5;
+const ROUNDING: ExecutionRounding = ExecutionRounding::Significant15;
 
 #[derive(Default)]
 pub(crate) struct Settling {
     /// The account stream is up.
-    pub(crate) live: bool,
+    live: bool,
+    started: f64,
     /// Orders not known to have ended, or still owed a look-up.
     tracked: HashMap<String, Tracked>,
+    /// Orders this client saw resting or placed, against the ones a stop became.
+    resting: HashSet<String>,
     /// Look-ups that are due, on the order reads' lane.
     queue: VecDeque<String>,
     pub(crate) active: bool,
     /// The lane's last request was a look-up, so an order read goes next.
     yielded: bool,
     timer: Option<TimerId>,
+    walk: Option<Walk>,
+    sweeps: Vec<Sweep>,
+    /// The stream opened: trades since then are read once the positions are.
+    sweep_since: Option<f64>,
+    down_at: Option<f64>,
     /// Markets whose open orders were not read since the stream last opened.
     gap: HashSet<String>,
-    turn: usize,
-    /// Markets whose open orders were read at least once: what was filled before is old.
-    listed: HashSet<String>,
+    polls: usize,
+    others: usize,
+    limits: u32,
+    paused_until: f64,
+}
+/// What an order filled before this session, which is never announced.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Old {
+    Filled(f64),
+    /// Its trades before this time.
+    Before(f64),
 }
 struct Tracked {
     symbol: String,
     conditional: bool,
-    /// Filled before this client knew the order: never announced.
-    floor: f64,
+    side: Option<OrderSide>,
+    created: Option<f64>,
+    old: Old,
+    /// When it was last known to be open.
+    seen_at: f64,
     /// The listed filled quantity already looked at.
     checked: f64,
+    /// Look-ups in a row that found it open while the list left it out.
+    open_answers: u32,
     owed: Option<Owed>,
 }
 struct Owed {
     step: Step,
+    since: f64,
     answers: u32,
     failures: u32,
     due: f64,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug)]
 enum Step {
     /// How it ended.
     Order,
-    /// The trades behind `executed`; `ended` is none for an order that is still open.
-    Trades {
-        ended: Option<OrderStatus>,
-        executed: f64,
-    },
+    /// The trades behind its fills.
+    Trades(Fills),
+    /// A stop or take profit that fired: the order it became, of this size.
+    Triggered { size: f64 },
 }
-/// One row of a complete open-order list.
-pub(crate) struct Listed {
+/// Quantities in coins.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Fills {
+    /// None while the order is still open.
+    pub(crate) ended: Option<OrderStatus>,
+    pub(crate) filled: f64,
+    /// Parts the stream itself proved, `(from, to, average)`: announced at that average, or
+    /// without a price, if their trades are not found.
+    pub(crate) proven: Vec<(f64, f64, Option<f64>)>,
+}
+/// An order as a list, the stream or a placement shows it.
+#[derive(Clone, Default)]
+pub(crate) struct Seen {
     pub(crate) id: String,
     pub(crate) filled: f64,
     pub(crate) conditional: bool,
+    pub(crate) side: Option<OrderSide>,
+    pub(crate) created: Option<f64>,
+}
+/// An order's own row.
+pub(crate) struct Detail {
+    pub(crate) status: OrderStatus,
+    /// For a stop or take profit its size, as in the open-order list.
+    pub(crate) executed: f64,
+    pub(crate) side: Option<OrderSide>,
+    pub(crate) created: Option<f64>,
+}
+/// Why a read has no answer.
+pub(crate) enum Refusal {
+    /// Bitrue says the order does not exist.
+    NoOrder,
+    Limited {
+        retry_after: Option<f64>,
+    },
+    Other,
+}
+/// One market's trades, read window by window until no page is full.
+struct Walk {
+    symbol: String,
+    start: Option<f64>,
+    windows: Vec<Window>,
+    orders: Vec<String>,
+    sweep: Option<Sweep>,
+    trades: HashMap<String, Vec<OrderTrade>>,
+    seen: HashSet<String>,
+    unreadable: HashSet<String>,
+    pages: u32,
+    cut: bool,
+}
+type Window = (Option<f64>, Option<f64>);
+/// A market whose trades are searched for orders this client never saw.
+#[derive(Clone)]
+struct Sweep {
+    symbol: String,
+    since: f64,
+    asked: f64,
+    answers: u32,
+    failures: u32,
+    due: f64,
+}
+/// A page of a market's trades, by order.
+#[derive(Default)]
+pub struct Page {
+    pub(crate) rows: usize,
+    pub(crate) times: Option<(f64, f64)>,
+    pub(crate) trades: Vec<(String, OrderTrade)>,
+    /// Orders with a row that proves no quantity; an empty ID for a row of no known order.
+    pub(crate) unreadable: Vec<String>,
 }
 
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * a.abs().max(b.abs())
+}
+fn total(trades: &[OrderTrade], scale: f64) -> f64 {
+    let contracts = trades.iter().map(|trade| trade.contracts).sum();
+    scaled_quantity(contracts, scale, ROUNDING).unwrap_or(0.0)
 }
 
 impl Settling {
     pub(crate) fn tracks(&self, id: &str) -> bool {
         self.tracked.contains_key(id)
     }
-    pub(crate) fn listed(&self, symbol: &str) -> bool {
-        self.listed.contains(symbol)
+    pub(crate) fn started(&self) -> f64 {
+        self.started
+    }
+    pub(crate) fn start(&mut self, now: f64) {
+        self.started = now;
+    }
+    pub(crate) fn stream_down(&mut self, now: f64) {
+        if std::mem::take(&mut self.live) {
+            self.down_at.get_or_insert(now);
+        }
     }
     pub(crate) fn waiting(&self) -> bool {
-        !self.queue.is_empty()
+        !self.queue.is_empty() || self.walk.is_some()
+    }
+    pub(crate) fn paused(&self, now: f64) -> Option<f64> {
+        (self.paused_until > now).then(|| self.paused_until - now)
+    }
+    pub(crate) fn answered(&mut self) {
+        self.limits = 0;
+    }
+    fn owed(&mut self, id: &str) -> Option<&mut Owed> {
+        self.tracked.get_mut(id)?.owed.as_mut()
+    }
+}
+
+impl Fills {
+    fn add(&mut self, mut other: Self) {
+        self.ended = other.ended.or(self.ended);
+        self.filled = self.filled.max(other.filled);
+        self.proven.append(&mut other.proven);
     }
 }
 
 impl Bitrue {
-    /// The stream opened: what it missed is read from every market's next order list.
+    /// The stream opened: what it missed is read from every market's next order list, and from
+    /// the trades of markets with an order or a position.
     pub(crate) fn stream_live(&mut self, symbols: &[String]) {
-        self.account.settling.live = true;
-        self.account.settling.gap = symbols.iter().cloned().collect();
+        let settling = &mut self.account.settling;
+        settling.live = true;
+        settling.gap = symbols.iter().cloned().collect();
+        let since = settling.down_at.take().map(|at| at - MARGIN_MS / 2.0);
+        let since = since.unwrap_or(settling.started).max(settling.started);
+        settling.sweep_since = Some(settling.sweep_since.map_or(since, |old| old.min(since)));
     }
-    pub(crate) fn track_order(&mut self, id: &str, symbol: &str, conditional: bool, floor: f64) {
-        if self.account.ended(id) {
+    /// Fresh positions show which markets may hold trades of orders never seen.
+    pub(crate) fn sweep_markets(&mut self, cx: &mut Cx<'_, Pending>) {
+        let Some(since) = self.account.settling.sweep_since.take() else {
+            return;
+        };
+        let due = cx.now + GRACE_MS;
+        for symbol in self.watched_symbols(cx) {
+            let sweeps = &mut self.account.settling.sweeps;
+            match sweeps.iter_mut().find(|sweep| sweep.symbol == symbol) {
+                Some(sweep) => sweep.since = sweep.since.min(since),
+                None => sweeps.push(Sweep {
+                    symbol,
+                    since,
+                    asked: cx.now,
+                    answers: 0,
+                    failures: 0,
+                    due,
+                }),
+            }
+        }
+        self.arm_settling(cx);
+    }
+    pub(crate) fn track_order(&mut self, now: f64, symbol: &str, seen: &Seen, old: Old) {
+        if self.account.ended(&seen.id) {
             return;
         }
-        self.account
-            .settling
-            .tracked
-            .entry(id.to_owned())
+        let order = (self.account.settling.tracked)
+            .entry(seen.id.clone())
             .or_insert_with(|| Tracked {
                 symbol: symbol.to_owned(),
-                conditional,
-                floor,
-                checked: floor,
+                conditional: seen.conditional,
+                side: seen.side,
+                created: seen.created,
+                old,
+                seen_at: now,
+                checked: 0.0,
+                open_answers: 0,
                 owed: None,
             });
+        order.side = order.side.or(seen.side);
+        order.created = order.created.or(seen.created);
+    }
+    /// An order this client placed: all it fills is new, whenever a list first shows it.
+    pub(crate) fn placed(&mut self, now: f64, symbol: &str, mut order: Seen) {
+        order.created = Some(now);
+        self.track_order(now, symbol, &order, Old::Filled(0.0));
+        self.account.starts_empty(&order.id);
+        self.account.settling.resting.insert(order.id);
     }
     fn owe(&mut self, cx: &mut Cx<'_, Pending>, id: &str, step: Step) {
-        let due = cx.now + GRACE_MS;
+        let now = cx.now;
         let Some(order) = self.account.settling.tracked.get_mut(id) else {
             return;
         };
         match &mut order.owed {
-            // The end is known now: only its trades are still looked up.
-            Some(owed) if matches!(step, Step::Trades { ended: Some(_), .. }) => owed.step = step,
-            Some(_) => return,
+            Some(owed) => match (&mut owed.step, step) {
+                (Step::Trades(known), Step::Trades(new)) => known.add(new),
+                // Its trades wait for how it ended.
+                (Step::Trades(known), Step::Order)
+                    if known.ended.is_none() && known.proven.is_empty() =>
+                {
+                    owed.step = Step::Order
+                }
+                (Step::Order, Step::Trades(new)) if new.ended.is_some() => {
+                    owed.step = Step::Trades(new)
+                }
+                _ => return,
+            },
             None => {
+                // An order the list keeps leaving out is asked about ever less often.
+                let wait = match order.open_answers {
+                    0 => GRACE_MS,
+                    answers => RETRY.delay(answers),
+                };
                 order.owed = Some(Owed {
                     step,
+                    since: now,
                     answers: 0,
                     failures: 0,
-                    due,
-                })
+                    due: now + wait,
+                });
             }
         }
         self.arm_settling(cx);
+    }
+    pub(crate) fn owe_fills(&mut self, cx: &mut Cx<'_, Pending>, id: &str, fills: Fills) {
+        self.owe(cx, id, Step::Trades(fills));
     }
     fn arm_settling(&mut self, cx: &mut Cx<'_, Pending>) {
         let settling = &mut self.account.settling;
         if let Some(timer) = settling.timer.take() {
             cx.clear_timer(timer);
         }
-        let due = settling
+        let orders = settling
             .tracked
             .iter()
             .filter(|(id, _)| !settling.queue.contains(id))
-            .filter_map(|(_, order)| order.owed.as_ref().map(|owed| owed.due))
+            .filter_map(|(_, order)| order.owed.as_ref().map(|owed| owed.due));
+        // One walk at a time: its end arms the next sweep.
+        let idle = settling.walk.is_none();
+        let sweeps = settling.sweeps.iter().filter(|_| idle);
+        let due = orders
+            .chain(sweeps.map(|sweep| sweep.due))
             .min_by(f64::total_cmp);
         settling.timer = due
             .filter(|due| due.is_finite())
@@ -164,6 +348,14 @@ impl Bitrue {
             .collect();
         due.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         settling.queue.extend(due.into_iter().map(|(_, id)| id));
+        // One market's trades answer for all its orders, so a sweep starts with nothing else out.
+        if settling.walk.is_none()
+            && let Some(at) = settling.sweeps.iter().position(|sweep| sweep.due <= cx.now)
+        {
+            let sweep = settling.sweeps.swap_remove(at);
+            let start = Some(sweep.since);
+            settling.walk = Some(Walk::new(sweep.symbol.clone(), start, Some(sweep)));
+        }
         self.arm_settling(cx);
         self.start_order_lane(cx);
         true
@@ -173,6 +365,9 @@ impl Bitrue {
         if std::mem::take(&mut self.account.settling.yielded) && reads_wait {
             return false;
         }
+        if self.next_page(cx) {
+            return true;
+        }
         while let Some(id) = self.account.settling.queue.pop_front() {
             let Some(order) = self.account.settling.tracked.get_mut(&id) else {
                 continue;
@@ -180,118 +375,176 @@ impl Bitrue {
             let Some(owed) = &mut order.owed else {
                 continue;
             };
-            // Out until its answer sets the next due time.
-            owed.due = f64::INFINITY;
-            let contract = url::encode(&order.symbol);
-            let (path, at, request) = match owed.step {
-                Step::Order => (
-                    format!(
-                        "/fapi/v2/order?contractName={contract}&orderId={}&conditionOrder={}",
-                        url::encode(&id),
-                        order.conditional
-                    ),
-                    None,
-                    Request::Settle { id },
-                ),
-                Step::Trades { .. } => (
-                    format!("/fapi/v2/myTrades?contractName={contract}&limit={MAX_TRADES}"),
-                    Some(ArrayAt::EnvelopeField("data")),
-                    Request::SettleTrades {
-                        symbol: order.symbol.clone(),
-                        id,
-                        trades: Vec::new(),
-                        unreadable: false,
-                    },
-                ),
-            };
-            self.account.settling.active = true;
-            self.account.settling.yielded = true;
-            self.send(cx, Method::Get, &path, None, at, Job::Account(request));
-            return true;
+            if matches!(owed.step, Step::Order) {
+                // Out until its answer sets the next due time.
+                owed.due = f64::INFINITY;
+                let path = format!(
+                    "/fapi/v2/order?contractName={}&orderId={}&conditionOrder={}",
+                    url::encode(&order.symbol),
+                    url::encode(&id),
+                    order.conditional
+                );
+                self.ask(cx, &path, None, Request::Settle { id });
+                return true;
+            }
+            let symbol = order.symbol.clone();
+            self.start_walk(cx.now, symbol);
+            return self.next_page(cx);
         }
         false
     }
+    fn ask(&mut self, cx: &mut Cx<'_, Pending>, path: &str, at: Option<ArrayAt>, request: Request) {
+        self.account.settling.active = true;
+        self.account.settling.yielded = true;
+        self.send(cx, Method::Get, path, None, at, Job::Account(request));
+    }
+    /// One walk through a market's trades answers for every order of it that is due.
+    fn start_walk(&mut self, now: f64, symbol: String) {
+        let settling = &mut self.account.settling;
+        let mut walk = Walk::new(symbol, None, None);
+        let mut starts = Vec::new();
+        for (id, order) in &mut settling.tracked {
+            let Some(owed) = &mut order.owed else {
+                continue;
+            };
+            if order.symbol != walk.symbol || matches!(owed.step, Step::Order) || owed.due > now {
+                continue;
+            }
+            owed.due = f64::INFINITY;
+            walk.orders.push(id.clone());
+            starts.push(match owed.step {
+                Step::Triggered { .. } => Some(order.seen_at),
+                _ => order.created,
+            });
+        }
+        walk.orders.sort();
+        // An order of unknown age has them all read.
+        walk.start = starts
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .and_then(|starts| starts.into_iter().min_by(f64::total_cmp))
+            .map(|start| (start - MARGIN_MS).max(0.0));
+        walk.windows = vec![(walk.start, None)];
+        settling
+            .queue
+            .retain(|id| !walk.orders.iter().any(|order| order == id));
+        settling.walk = Some(walk);
+    }
+    fn next_page(&mut self, cx: &mut Cx<'_, Pending>) -> bool {
+        let Some(walk) = &self.account.settling.walk else {
+            return false;
+        };
+        let &(from, to) = walk.windows.last().expect("an unread window");
+        let mut path = format!(
+            "/fapi/v2/myTrades?contractName={}&limit={TRADES_PAGE}",
+            url::encode(&walk.symbol)
+        );
+        for (name, time) in [("startTime", from), ("endTime", to)] {
+            if let Some(time) = time {
+                path.push_str(&format!("&{name}={}", num::format(time.floor())));
+            }
+        }
+        let request = Request::SettleTrades {
+            symbol: walk.symbol.clone(),
+            page: Page::default(),
+        };
+        let at = Some(ArrayAt::EnvelopeField("data"));
+        self.ask(cx, &path, at, request);
+        true
+    }
 
-    /// A market's complete open-order list, read after `gap` or while the stream is down.
+    /// A market's complete open-order list. `after_open`: it was asked for on this stream.
     pub(crate) fn settle_listed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         symbol: &str,
-        rows: &[Listed],
+        rows: &[Seen],
         after_open: bool,
     ) {
         let settling = &mut self.account.settling;
-        let initial = settling.listed.insert(symbol.to_owned());
         let missed = !settling.live || settling.gap.contains(symbol);
+        let started = settling.started;
         if after_open {
             settling.gap.remove(symbol);
         }
         for row in rows {
-            let floor = if initial { row.filled } else { 0.0 };
-            self.track_order(&row.id, symbol, row.conditional, floor);
+            // What an older order filled is new only from the start of this session.
+            let old = match row.created {
+                Some(created) if created >= started => Old::Filled(0.0),
+                _ if row.filled == 0.0 => Old::Filled(0.0),
+                _ => Old::Before(started),
+            };
+            self.track_order(cx.now, symbol, row, old);
+            self.account.settling.resting.insert(row.id.clone());
+            self.still_open(cx.now, &row.id);
             let Some(order) = self.account.settling.tracked.get_mut(&row.id) else {
                 continue;
             };
-            let floor = order.floor;
-            if missed
-                && row.filled > order.checked
-                && self.account.undelivered(&row.id, floor, row.filled) > 0.0
-            {
-                let step = Step::Trades {
-                    ended: None,
-                    executed: row.filled,
-                };
-                self.owe(cx, &row.id, step);
+            order.open_answers = 0;
+            let looks = missed || matches!(order.old, Old::Before(_)) || order.owed.is_some();
+            if looks && row.filled > order.checked && self.missing(&row.id, row.filled) {
+                let filled = row.filled;
+                self.owe_fills(
+                    cx,
+                    &row.id,
+                    Fills {
+                        filled,
+                        ..Fills::default()
+                    },
+                );
             }
         }
-        let mut gone: Vec<_> = self
-            .account
-            .settling
-            .tracked
-            .iter()
+        let mut gone: Vec<_> = (self.account.settling.tracked.iter())
             .filter(|(id, order)| order.symbol == symbol && !rows.iter().any(|row| row.id == **id))
             .map(|(id, _)| id.clone())
             .collect();
         gone.sort();
         for id in gone {
-            // Its fills were owed while it was open: how it ended comes first now.
-            if let Some(Owed { step, .. }) = self
-                .account
-                .settling
-                .tracked
-                .get_mut(&id)
-                .and_then(|order| order.owed.as_mut())
-                && matches!(step, Step::Trades { ended: None, .. })
-            {
-                *step = Step::Order;
-            }
             self.owe(cx, &id, Step::Order);
         }
     }
+    /// A list or the stream shows the order open: how it ended is no longer asked.
+    pub(crate) fn still_open(&mut self, now: f64, id: &str) {
+        if let Some(order) = self.account.settling.tracked.get_mut(id) {
+            order.seen_at = now;
+            if matches!(&order.owed, Some(owed) if matches!(owed.step, Step::Order)) {
+                order.owed = None;
+            }
+        }
+    }
+    /// Some of what the order filled was not announced, as far as this client can tell.
+    fn missing(&self, id: &str, filled: f64) -> bool {
+        match self.account.settling.tracked.get(id).map(|order| order.old) {
+            Some(Old::Filled(old)) => self.account.undelivered(id, old, filled) > 0.0,
+            Some(Old::Before(_)) => filled > 0.0,
+            None => false,
+        }
+    }
     /// The stream or a list showed the order's end, with all it filled.
-    pub(crate) fn order_ended(
-        &mut self,
-        cx: &mut Cx<'_, Pending>,
-        id: &str,
-        status: OrderStatus,
-        filled: f64,
-    ) {
+    pub(crate) fn order_ended(&mut self, cx: &mut Cx<'_, Pending>, id: &str, end: Fills) {
         let Some(order) = self.account.settling.tracked.get(id) else {
             return;
         };
-        if self.account.undelivered(id, order.floor, filled) > 0.0 {
-            let ended = Some(status);
-            let executed = filled;
-            self.owe(cx, id, Step::Trades { ended, executed });
+        let untriggered = order.conditional && end.ended == Some(OrderStatus::Canceled);
+        if !untriggered && self.missing(id, end.filled) {
+            self.owe_fills(cx, id, end);
         } else {
             self.account.settling.tracked.remove(id);
         }
     }
     /// This client's cancel was accepted, which does not say what filled first. The stream's
     /// event does, or else a look-up: at once without a stream, or when a list shows it gone.
+    /// A stop that could still be cancelled never fired.
     pub(crate) fn own_cancel_ended(&mut self, cx: &mut Cx<'_, Pending>, id: &str) {
         self.remember_terminal(id);
-        if !self.account.settling.live {
+        let settling = &mut self.account.settling;
+        if settling
+            .tracked
+            .get(id)
+            .is_some_and(|order| order.conditional)
+        {
+            settling.tracked.remove(id);
+        } else if !settling.live {
             self.owe(cx, id, Step::Order);
         }
     }
@@ -301,170 +554,417 @@ impl Bitrue {
         self.arm_settling(cx);
         self.pace_order_lane(cx, 200.0);
     }
-    pub(crate) fn settle_failed(&mut self, cx: &mut Cx<'_, Pending>, id: &str, code: Option<i64>) {
-        // The venue answered about this order, as opposed to a limit, an outage or no answer.
-        if code.is_some_and(|code| !matches!(code, 403 | 408 | 418 | 429 | 500..=599)) {
-            return self.unsettled(cx, id);
+    /// Bitrue limits this client: nothing on the lane is asked for a while.
+    pub(crate) fn pause_reads(&mut self, cx: &mut Cx<'_, Pending>, retry_after: Option<f64>) {
+        let settling = &mut self.account.settling;
+        let wait = PAUSE.delay(settling.limits).max(retry_after.unwrap_or(0.0));
+        settling.limits = settling.limits.saturating_add(1);
+        settling.paused_until = settling.paused_until.max(cx.now + wait);
+    }
+    pub(crate) fn settle_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: Option<&str>,
+        refusal: &Refusal,
+    ) {
+        if let (Some(id), Refusal::NoOrder) = (id, refusal) {
+            self.unsettled(cx, id, None);
+            return self.settle_done(cx);
         }
-        if let Some(owed) = self.owed(id) {
-            owed.due = cx.now + RETRY.delay(owed.failures);
-            owed.failures = owed.failures.saturating_add(1);
+        let limited = matches!(refusal, Refusal::Limited { .. });
+        if let Some(id) = id {
+            self.wait_out(cx, id);
+        } else if !limited && let Some(walk) = self.account.settling.walk.take() {
+            // A limited page is asked for again after the pause; the pages before it stay.
+            for id in &walk.orders {
+                self.wait_out(cx, id);
+            }
+            if let Some(mut sweep) = walk.sweep {
+                sweep.due = cx.now + RETRY.delay(sweep.failures);
+                sweep.failures = sweep.failures.saturating_add(1);
+                self.keep_sweep(cx, sweep);
+            }
+        } else {
+            let since = |settling: &Settling, id: &String| {
+                let owed = settling.tracked.get(id)?.owed.as_ref()?;
+                Some(cx.now - owed.since)
+            };
+            let settling = &self.account.settling;
+            let expired = settling.walk.as_ref().is_some_and(|walk| {
+                let orders = walk.orders.iter().filter_map(|id| since(settling, id));
+                let sweep = walk.sweep.iter().map(|sweep| cx.now - sweep.asked);
+                orders.chain(sweep).any(|waited| waited >= MAX_WAIT_MS)
+            });
+            if expired {
+                return self.settle_failed(cx, None, &Refusal::Other);
+            }
         }
         self.settle_done(cx);
     }
-    fn owed(&mut self, id: &str) -> Option<&mut Owed> {
-        self.account.settling.tracked.get_mut(id)?.owed.as_mut()
+    /// A failure says nothing about the order, but it is not waited out for ever.
+    fn wait_out(&mut self, cx: &mut Cx<'_, Pending>, id: &str) {
+        let Some(owed) = self.account.settling.owed(id) else {
+            return;
+        };
+        if cx.now - owed.since >= MAX_WAIT_MS {
+            return self.give_up(cx, id, None);
+        }
+        owed.due = cx.now + RETRY.delay(owed.failures);
+        owed.failures = owed.failures.saturating_add(1);
     }
-    /// An answer that proves nothing yet. The last one reports the order as not known.
-    fn unsettled(&mut self, cx: &mut Cx<'_, Pending>, id: &str) {
-        let Some(owed) = self.owed(id) else {
-            return self.settle_done(cx);
+    fn keep_sweep(&mut self, cx: &mut Cx<'_, Pending>, sweep: Sweep) {
+        if sweep.answers < MAX_ANSWERS && cx.now - sweep.asked < MAX_WAIT_MS {
+            return self.account.settling.sweeps.push(sweep);
+        }
+        let symbol = sweep.symbol;
+        let message = format!(
+            "Your {symbol} fills from the time without account updates could not be read. Check your fills on Bitrue."
+        );
+        let fields = vec![("symbol", symbol.into())];
+        // The code hosts show to the user.
+        cx.event(Level::Warn, code::ORDER_PARTIALLY_FILLED, message, fields);
+    }
+    /// An answer that proves nothing yet, with the order's trades if the list of them is complete.
+    fn unsettled(&mut self, cx: &mut Cx<'_, Pending>, id: &str, trades: Option<&[OrderTrade]>) {
+        let Some(owed) = self.account.settling.owed(id) else {
+            return;
         };
         owed.answers += 1;
-        if owed.answers < MAX_ANSWERS {
+        if owed.answers < MAX_ANSWERS && cx.now - owed.since < MAX_WAIT_MS {
             owed.due = cx.now + RETRY.delay(owed.answers - 1);
-            return self.settle_done(cx);
+        } else {
+            self.give_up(cx, id, trades);
         }
-        let step = owed.step;
-        let settling = &mut self.account.settling;
-        let order = settling.tracked.get_mut(id).expect("an owed order");
-        let symbol = order.symbol.clone();
-        let message = match step {
-            Step::Trades {
-                ended: None,
-                executed,
-            } => {
-                order.owed = None;
-                order.checked = executed;
-                format!(
-                    "Your {symbol} order {id} filled further while account updates were missing, and Bitrue has not confirmed the price. Check your fills on Bitrue."
-                )
-            }
-            Step::Trades { .. } => {
-                settling.tracked.remove(id);
-                format!(
-                    "Your {symbol} order {id} has ended and at least part of it filled, but the amount or price is not known. Check your fills on Bitrue."
-                )
-            }
-            Step::Order => {
-                settling.tracked.remove(id);
-                format!(
-                    "Your {symbol} order {id} is no longer open, and whether it filled is not known. Check your fills on Bitrue."
-                )
-            }
+    }
+    /// The last word on an order nothing accounts for. What is proven is still announced: its
+    /// real trades, then what the stream itself showed, at the average or without a price.
+    fn give_up(&mut self, cx: &mut Cx<'_, Pending>, id: &str, trades: Option<&[OrderTrade]>) {
+        let Some(owed) = self.account.settling.owed(id) else {
+            return;
         };
-        // The code hosts show to the user.
+        let step = owed.step.clone();
+        let trades_known = matches!(step, Step::Trades(_));
+        let what = match step {
+            Step::Trades(fills) => {
+                if let Some(trades) = trades {
+                    self.announce(cx, id, trades);
+                }
+                self.announce_proven(cx, id, &fills);
+                let order = self.account.settling.tracked.get_mut(id).expect("owed");
+                order.owed = None;
+                order.checked = fills.filled;
+                let before = matches!(order.old, Old::Before(_));
+                if before {
+                    order.old = Old::Filled(fills.filled);
+                }
+                let missing = self.missing(id, fills.filled);
+                if let Some(status) = fills.ended {
+                    self.conclude(cx, id, status, 0.0);
+                } else if before || !missing {
+                    // It was part filled when this session began, and nothing shows more.
+                    return;
+                }
+                if !missing && !before {
+                    return;
+                }
+                match fills.ended {
+                    Some(_) => {
+                        "has ended and at least part of it filled, but the amount or price is not known"
+                    }
+                    None => {
+                        "filled further while account updates were missing, but the amount or price is not known"
+                    }
+                }
+            }
+            Step::Order => "is no longer open, and whether it filled is not known",
+            Step::Triggered { .. } => "was triggered, and what it filled is not known",
+        };
+        let known = self.account.settling.tracked.get(id);
+        let symbol = known.map(|order| order.symbol.clone());
+        if !trades_known {
+            self.account.settling.tracked.remove(id);
+        }
+        let symbol = symbol.or_else(|| {
+            let row = cx.store.order(id).or_else(|| cx.store.lost_order(id));
+            row.map(|row| row.symbol.clone())
+        });
+        let symbol = symbol.unwrap_or_else(|| "Bitrue".to_owned());
         cx.event(
             Level::Warn,
             code::ORDER_PARTIALLY_FILLED,
-            message,
+            format!("Your {symbol} order {id} {what}. Check your fills on Bitrue."),
             vec![("orderId", id.to_owned().into()), ("symbol", symbol.into())],
         );
-        self.settle_done(cx);
     }
-    /// The order's own row: its status, and what it filled in Bitrue's unit.
+    fn announce_proven(&mut self, cx: &mut Cx<'_, Pending>, id: &str, fills: &Fills) {
+        let order = &self.account.settling.tracked[id];
+        let (symbol, side) = (order.symbol.clone(), order.side);
+        for &(from, to, average) in &fills.proven {
+            if let (Some(side), Ok(interval)) = (side, QuantityInterval::new(from, to)) {
+                let proof = PricedInterval::announced(interval, average, ROUNDING);
+                self.deliver(cx, id, &symbol, side, None, proof);
+            }
+        }
+    }
+    fn deliver(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        symbol: &str,
+        side: OrderSide,
+        trade: Option<&str>,
+        proof: PricedInterval,
+    ) {
+        if let Ok(Some(delivery)) = self.account.execution(id, proof) {
+            cx.fill(Fill {
+                id: trade.map(str::to_owned),
+                order_id: id.to_owned(),
+                symbol: symbol.to_owned(),
+                side,
+                price: delivery.price(),
+                amount: delivery.amount(),
+            });
+        }
+    }
+
+    /// The order's own row, none when it could not be read.
     pub(crate) fn settle_order(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         id: &str,
-        detail: Option<(OrderStatus, f64)>,
+        detail: Option<Detail>,
     ) {
-        // The stream may have ended it while this read was out.
-        let Some(owed) = self.owed(id) else {
-            return self.settle_done(cx);
+        self.look_at(cx, id, detail);
+        self.settle_done(cx);
+    }
+    fn look_at(&mut self, cx: &mut Cx<'_, Pending>, id: &str, detail: Option<Detail>) {
+        let now = cx.now;
+        // The stream may have ended it, or shown it open, while this read was out.
+        let Some(order) = self.account.settling.tracked.get_mut(id) else {
+            return;
         };
-        if matches!(owed.step, Step::Trades { .. }) {
-            owed.due = cx.now;
-            return self.settle_done(cx);
+        let Some(owed) = &mut order.owed else {
+            return;
+        };
+        if !matches!(owed.step, Step::Order) {
+            owed.due = now;
+            return;
         }
-        match detail {
-            Some((status, executed)) if terminal(status) && executed > 0.0 => {
-                owed.step = Step::Trades {
-                    ended: Some(status),
-                    executed,
-                };
-                owed.due = cx.now;
-                self.settle_done(cx);
+        let Some(detail) = detail else {
+            return self.unsettled(cx, id, None);
+        };
+        order.side = order.side.or(detail.side);
+        order.created = detail.created.or(order.created);
+        let filled = detail.executed;
+        match detail.status {
+            OrderStatus::Canceled if order.conditional || filled == 0.0 => {
+                self.conclude(cx, id, OrderStatus::Canceled, 0.0)
             }
-            Some((OrderStatus::Canceled, _)) => {
-                self.conclude(cx, id, OrderStatus::Canceled, 0.0);
-                self.settle_done(cx);
+            OrderStatus::Closed if filled == 0.0 => self.unsettled(cx, id, None),
+            OrderStatus::Closed if order.conditional => {
+                owed.step = Step::Triggered { size: filled };
+                owed.due = now;
             }
-            _ => self.unsettled(cx, id),
+            OrderStatus::Canceled | OrderStatus::Closed => {
+                owed.step = Step::Trades(Fills {
+                    ended: Some(detail.status),
+                    filled,
+                    ..Fills::default()
+                });
+                owed.due = now;
+            }
+            // Open, whatever the list left out. The next list or event goes on from here.
+            _ => {
+                order.owed = None;
+                order.seen_at = now;
+                order.open_answers = order.open_answers.saturating_add(1);
+                let conditional = order.conditional;
+                if !conditional && filled > order.checked && self.missing(id, filled) {
+                    let fills = Fills {
+                        filled,
+                        ..Fills::default()
+                    };
+                    self.owe_fills(cx, id, fills);
+                }
+                if let Some(row) = cx.store.lost_order(id).cloned() {
+                    cx.store.upsert_order(row);
+                }
+            }
         }
     }
-    /// The market's recent trades, of which `trades` are this order's.
-    pub(crate) fn settle_trades(
+    /// A page of the market's trades. The walk ends when no window is left to read.
+    pub(crate) fn settle_page(&mut self, cx: &mut Cx<'_, Pending>, page: Page) {
+        let Some(mut walk) = self.account.settling.walk.take() else {
+            return self.settle_done(cx);
+        };
+        walk.take(page);
+        if walk.windows.is_empty() {
+            for id in std::mem::take(&mut walk.orders) {
+                self.settle_trades(cx, &id, &walk);
+            }
+            if let Some(sweep) = walk.sweep.take() {
+                self.settle_sweep(cx, sweep, &walk);
+            }
+        } else {
+            self.account.settling.walk = Some(walk);
+        }
+        self.settle_done(cx);
+    }
+    fn scale(cx: &Cx<'_, Pending>, symbol: &str) -> f64 {
+        let market = cx.store.market(symbol);
+        market.map_or(0.0, |m| m.contract_size.unwrap_or(m.precision.amount))
+    }
+    fn settle_trades(&mut self, cx: &mut Cx<'_, Pending>, id: &str, walk: &Walk) {
+        let now = cx.now;
+        let Some(owed) = self.account.settling.owed(id) else {
+            return;
+        };
+        let scale = Self::scale(cx, &walk.symbol);
+        let complete = !walk.cut;
+        let trades = walk.trades(id).filter(|_| complete);
+        match owed.step.clone() {
+            // It left the list meanwhile: its end is looked up first.
+            Step::Order => owed.due = now,
+            Step::Trades(fills) => {
+                let found = trades.map_or(0.0, |trades| total(trades, scale));
+                let whole = close(found, fills.filled)
+                    // An open order goes on filling after the list that was compared.
+                    || fills.ended.is_none() && found > fills.filled;
+                match trades.filter(|_| whole) {
+                    Some(trades) => {
+                        self.announce(cx, id, trades);
+                        self.settled(cx, id, fills.ended, found);
+                    }
+                    None => self.unsettled(cx, id, trades),
+                }
+            }
+            Step::Triggered { size } => {
+                if complete && self.settle_triggered(cx, id, size, scale, walk) {
+                    self.conclude(cx, id, OrderStatus::Closed, size);
+                } else {
+                    self.unsettled(cx, id, None);
+                }
+            }
+        }
+    }
+    fn settled(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         id: &str,
-        trades: Option<Vec<OrderTrade>>,
+        ended: Option<OrderStatus>,
+        found: f64,
     ) {
-        let Some(order) = self.account.settling.tracked.get(id) else {
-            return self.settle_done(cx);
-        };
-        let Some(Owed {
-            step: Step::Trades { ended, executed },
-            ..
-        }) = order.owed
-        else {
-            // It left the list meanwhile: its end is looked up instead.
-            if let Some(owed) = self.owed(id) {
-                owed.due = cx.now;
-            }
-            return self.settle_done(cx);
-        };
-        let (symbol, floor) = (order.symbol.clone(), order.floor);
-        let scale = cx
-            .store
-            .market(&symbol)
-            .map_or(0.0, |m| m.contract_size.unwrap_or(m.precision.amount));
-        let total: f64 = trades.iter().flatten().map(|trade| trade.contracts).sum();
-        // Bitrue's own figures show both contracts and coins here (TEAL-1113).
-        let whole = close(total * scale, executed) || close(total, executed);
-        let Some(mut trades) = trades.filter(|_| whole && total > 0.0) else {
-            return self.unsettled(cx, id);
-        };
-        trades.sort_by(|a, b| {
-            let by_id = (a.id.len(), &a.id).cmp(&(b.id.len(), &b.id));
-            a.time.total_cmp(&b.time).then(by_id)
-        });
-        // The stream's own arithmetic, so its interval ends and these are the same numbers.
-        let rounding = ExecutionRounding::Significant15;
-        let coins = |contracts| scaled_quantity(contracts, scale, rounding).unwrap_or(0.0);
-        let mut contracts = 0.0;
-        for trade in trades {
-            let from = coins(contracts).max(floor);
-            contracts += trade.contracts;
-            let Ok(interval) = QuantityInterval::new(from, coins(contracts)) else {
-                continue;
-            };
-            let delivery = PricedInterval::uniform(interval, trade.price, rounding)
-                .and_then(|proof| self.account.execution(id, proof));
-            if let Ok(Some(delivery)) = delivery
-                && !close(delivery.amount() + executed, executed)
-            {
-                cx.fill(Fill {
-                    id: Some(trade.id),
-                    order_id: id.to_owned(),
-                    symbol: symbol.clone(),
-                    side: trade.side,
-                    price: delivery.price(),
-                    amount: delivery.amount(),
-                });
-            }
-        }
-        let filled = coins(contracts);
-        self.account.delivered_to(id, filled);
+        self.account.delivered_to(id, found);
         match ended {
-            Some(status) => self.conclude(cx, id, status, filled),
+            Some(status) => self.conclude(cx, id, status, found),
             None => {
                 let order = self.account.settling.tracked.get_mut(id).expect("tracked");
                 order.owed = None;
-                order.checked = executed;
+                order.checked = found;
             }
         }
-        self.settle_done(cx);
+    }
+    /// Announces what the ledger does not have of an order's trades, all of them from its start.
+    fn announce(&mut self, cx: &mut Cx<'_, Pending>, id: &str, trades: &[OrderTrade]) {
+        let Some(order) = self.account.settling.tracked.get_mut(id) else {
+            return;
+        };
+        let symbol = order.symbol.clone();
+        let scale = Self::scale(cx, &symbol);
+        // The stream's own arithmetic, so its interval ends and these are the same numbers.
+        let coins = |contracts: f64| scaled_quantity(contracts, scale, ROUNDING).unwrap_or(0.0);
+        let old = match order.old {
+            Old::Filled(old) => old,
+            Old::Before(time) => {
+                let old = trades.iter().filter(|trade| trade.time < time);
+                let old = coins(old.map(|trade| trade.contracts).sum());
+                order.old = Old::Filled(old);
+                self.account.reopen(id, old);
+                old
+            }
+        };
+        let mut contracts = 0.0;
+        for trade in trades {
+            let from = coins(contracts).max(old);
+            contracts += trade.contracts;
+            let proof = QuantityInterval::new(from, coins(contracts))
+                .and_then(|interval| PricedInterval::uniform(interval, trade.price, ROUNDING));
+            if let Ok(proof) = proof {
+                self.deliver(cx, id, &symbol, trade.side, Some(&trade.id), proof);
+            }
+        }
+    }
+    /// A stop's or take profit's fills are the trades of the order it became, which Bitrue may
+    /// give another ID. Only one order of its side and size since it was last open proves that.
+    fn settle_triggered(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        size: f64,
+        scale: f64,
+        walk: &Walk,
+    ) -> bool {
+        let order = &self.account.settling.tracked[id];
+        let (symbol, side, since) = (order.symbol.clone(), order.side, order.seen_at);
+        let fits = |id: &str| {
+            let trades = walk.trades(id)?;
+            let fired = trades.iter().all(|trade| {
+                trade.time >= since - MARGIN_MS / 2.0 && side.is_none_or(|side| side == trade.side)
+            });
+            (fired && close(total(trades, scale), size)).then_some(trades)
+        };
+        let became = if fits(id).is_some() {
+            Some(id.to_owned())
+        } else {
+            let resting = &self.account.settling.resting;
+            let mut others = walk
+                .trades
+                .keys()
+                .filter(|other| !resting.contains(*other) && fits(other).is_some());
+            others.next().filter(|_| others.next().is_none()).cloned()
+        };
+        let Some((became, trades)) =
+            became.and_then(|id| fits(&id).map(|trades| (id.clone(), trades)))
+        else {
+            return false;
+        };
+        let old = Old::Filled(0.0);
+        let seen = Seen {
+            id: became.clone(),
+            side,
+            ..Seen::default()
+        };
+        self.track_order(cx.now, &symbol, &seen, old);
+        self.announce(cx, &became, trades);
+        self.account.delivered_to(&became, size);
+        if became != id {
+            self.account.settling.tracked.remove(&became);
+            self.account.remember_terminal(&became, OrderStatus::Closed);
+        }
+        true
+    }
+    /// Trades of orders this client never saw: each is looked up like any other.
+    fn settle_sweep(&mut self, cx: &mut Cx<'_, Pending>, mut sweep: Sweep, walk: &Walk) {
+        if walk.cut || walk.unreadable.contains("") {
+            sweep.due = cx.now + RETRY.delay(sweep.answers);
+            sweep.answers += 1;
+            return self.keep_sweep(cx, sweep);
+        }
+        let since = sweep.since;
+        let mut found: Vec<_> = walk.trades.iter().collect();
+        found.sort_by_key(|(id, _)| *id);
+        for (id, trades) in found {
+            let new = trades.iter().any(|trade| trade.time >= since);
+            if new && !self.account.settling.tracks(id) && !self.account.knows(id) {
+                let seen = Seen {
+                    id: id.clone(),
+                    side: trades.first().map(|trade| trade.side),
+                    ..Seen::default()
+                };
+                self.track_order(cx.now, &sweep.symbol, &seen, Old::Before(since));
+                self.owe(cx, id, Step::Order);
+            }
+        }
     }
     /// The order's end, on the row this client last had of it, as the stream would show it.
     fn conclude(&mut self, cx: &mut Cx<'_, Pending>, id: &str, status: OrderStatus, filled: f64) {
@@ -480,7 +980,7 @@ impl Bitrue {
         cx.store.upsert_order(row);
     }
 
-    /// The stream is down: orders are read with the account poll instead.
+    /// Without a stream, orders are read with the account poll instead.
     pub(crate) fn poll_orders_in_gap(&mut self, cx: &mut Cx<'_, Pending>) {
         let account = &self.account;
         if account.settling.live || account.reading_orders() {
@@ -488,11 +988,12 @@ impl Bitrue {
         }
         let ready = |symbol: &String| account.order_ready(symbol);
         let watched = self.watched_symbols(cx);
-        let turn = account.settling.turn;
+        let polls = account.settling.polls;
+        let quiet = watched.is_empty() && !polls.is_multiple_of(QUIET_POLLS);
         let mut next: Vec<String> = watched
             .iter()
             .cycle()
-            .skip(turn * GAP_READS % watched.len().max(1))
+            .skip(polls % watched.len().max(1) * GAP_READS % watched.len().max(1))
             .take(GAP_READS.min(watched.len()))
             .filter(|symbol| ready(symbol))
             .cloned()
@@ -501,11 +1002,13 @@ impl Bitrue {
             .map(|market| &market.symbol)
             .filter(|symbol| !watched.contains(symbol))
             .collect();
-        if !others.is_empty() {
+        let turn = account.settling.others;
+        if !quiet && !others.is_empty() {
             let other = others[turn % others.len()];
             next.extend(ready(other).then(|| other.clone()));
+            self.account.settling.others = turn.wrapping_add(1);
         }
-        self.account.settling.turn = turn.wrapping_add(1);
+        self.account.settling.polls = polls.wrapping_add(1);
         if !next.is_empty() {
             self.refresh_orders(cx, next);
         }
@@ -519,5 +1022,66 @@ impl Bitrue {
         symbols.sort();
         symbols.dedup();
         symbols
+    }
+}
+
+impl Walk {
+    fn new(symbol: String, start: Option<f64>, sweep: Option<Sweep>) -> Self {
+        Self {
+            symbol,
+            start,
+            windows: vec![(start, None)],
+            orders: Vec::new(),
+            sweep,
+            trades: HashMap::new(),
+            seen: HashSet::new(),
+            unreadable: HashSet::new(),
+            pages: 0,
+            cut: false,
+        }
+    }
+    /// An order's trades in the order they happened; none if a row of it proves no quantity.
+    fn trades(&self, id: &str) -> Option<&[OrderTrade]> {
+        let unreadable = self.unreadable.contains(id) || self.unreadable.contains("");
+        self.trades
+            .get(id)
+            .filter(|_| !unreadable)
+            .map(Vec::as_slice)
+    }
+    /// A full page may be cut off at either end, whichever way Bitrue orders it: what lies
+    /// before and after it is read too.
+    fn take(&mut self, page: Page) {
+        let window = self.windows.pop().expect("the window asked for");
+        self.pages += 1;
+        for (order, trade) in page.trades {
+            if self.seen.insert(trade.id.clone()) {
+                self.trades.entry(order).or_default().push(trade);
+            }
+        }
+        self.unreadable.extend(page.unreadable);
+        if page.rows >= TRADES_PAGE {
+            let (from, to) = window;
+            let rest = page.times.map(|(first, last)| {
+                [(from, Some(first)), (Some(last), to)]
+                    .map(|part| (part != window && first < last).then_some(part))
+            });
+            match rest {
+                Some([Some(before), Some(after)]) if self.pages < MAX_PAGES => {
+                    self.windows.extend([after, before])
+                }
+                _ => {
+                    self.cut = true;
+                    self.windows.clear();
+                }
+            }
+        }
+        if self.windows.is_empty() {
+            for trades in self.trades.values_mut() {
+                trades.sort_by(|a, b| {
+                    let by_id = (a.id.len(), &a.id).cmp(&(b.id.len(), &b.id));
+                    a.time.total_cmp(&b.time).then(by_id)
+                });
+            }
+        }
     }
 }
