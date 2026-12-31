@@ -4545,6 +4545,15 @@ impl<P> Cx<'_, P> {
         self.io.core.fills.push((fill, None));
     }
 
+    /// A fill held back because the price it states is no price. A corrected report announces it.
+    pub fn fill_price_refused(&mut self, order_id: &str, symbol: &str) {
+        self.notice(
+            Level::Warn,
+            log_code::ROW_SKIPPED,
+            format!("A fill of order {order_id} on {symbol} is held back: its price is not valid."),
+        );
+    }
+
     /// Preserve optional per-execution financials without inventing values for
     /// cumulative/order-derived fills. Missing/nonfinite values stay absent.
     pub fn fill_with_financials(&mut self, fill: Fill, mut financials: FillFinancials) {

@@ -320,6 +320,14 @@ impl Cursor {
         report: Report,
         arithmetic: Arithmetic,
     ) -> Result<Option<Prepared>, Rejection> {
+        // Whether a total came with the report, which prices later fills if it can be the order's.
+        let totalled = matches!(
+            report,
+            Report::Cumulative {
+                price: CumulativePrice::Value { .. },
+                ..
+            }
+        );
         // Any price takes the quantity through the same checks; this one reaches no cursor.
         let stand_in = match report {
             Report::Last {
@@ -362,8 +370,8 @@ impl Cursor {
                 price: 0.0,
                 unpriced: true,
                 next: match next.value {
-                    Some(_) => next,
-                    None => self.unpriced_at(next.quantity, false),
+                    Some(value) if !totalled || self.believes(next.quantity, value) => next,
+                    value => self.unpriced_at(next.quantity, value.is_some()),
                 },
                 ..prepared
             }
@@ -1075,6 +1083,35 @@ mod tests {
                 known.prepare_unpriced(other, arithmetic),
                 known.prepare(other, arithmetic)
             );
+        }
+    }
+
+    #[test]
+    fn a_total_that_cannot_be_the_orders_prices_no_later_fill() {
+        let trusted = Cursor::seed(4.0, Some(400.0)).unwrap();
+        let unknown = trusted.unpriced_at(5.0, false);
+        let at = |quantity, cumulative| Report::Cumulative {
+            quantity,
+            price: CumulativePrice::Value {
+                cumulative: Some(cumulative),
+                fallback: None,
+            },
+        };
+        let next = |cursor: Cursor, report| {
+            let fill = cursor.prepare_unpriced(report, Arithmetic::Binary);
+            fill.unwrap().unwrap()
+        };
+        for (cursor, total) in [(unknown, 390.0), (unknown, 400.0), (trusted, 400.0)] {
+            let fill = next(cursor, at(6.0, total));
+            assert_eq!((fill.price(), fill.next().value()), (0.0, None), "{total}");
+            // Nor is it believed when it is repeated.
+            let repeated = Cursor::seed(6.0, Some(total)).unwrap();
+            assert_eq!(fill.next().enrich_quote(repeated), None);
+            // The next total can be the order's: it prices no fill of its own, and those after it.
+            let second = next(fill.next(), at(7.0, 720.0));
+            assert_eq!((second.price(), second.next().value()), (0.0, Some(720.0)));
+            let third = next(second.next(), at(8.0, 830.0));
+            assert_eq!(third.price(), 110.0);
         }
     }
 

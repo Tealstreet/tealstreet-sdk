@@ -2161,7 +2161,8 @@ impl Account {
             } else if native.avg_price > 0.0 {
                 native.avg_price
             } else {
-                0.0
+                // 0 states none, and a negative one is refused.
+                native.last_price.min(native.avg_price)
             };
             let Ok(progress) = ObservedProgress::new(previous, native.filled) else {
                 self.protection_evidence
@@ -2170,6 +2171,9 @@ impl Account {
                 return;
             };
             let Ok(prepared) = progress.prepare_capped(last, price) else {
+                if price < 0.0 {
+                    cx.fill_price_refused(id, &symbol);
+                }
                 self.protection_evidence
                     .entry(id.to_owned())
                     .or_insert(false);
@@ -3025,6 +3029,28 @@ mod tests {
             deliver_execution(&mut engine, 4.0, &next),
             Some((98.0, 0.25))
         );
+    }
+
+    #[test]
+    fn a_negative_price_is_refused_out_loud_and_its_correction_announced_once() {
+        let mut engine = cumulative_engine();
+        let event =
+            |price| execution_event("123", "bad", Some(0.5), 0.5, price, "PARTIALLY_FILLED");
+        assert_eq!(deliver_execution(&mut engine, 2.0, &event(-1.0)), None);
+        let said =
+            |action: &safe_cex_engine::Action| format!("{action:?}").contains("fill of order 123");
+        assert_eq!(engine.drain_actions().filter(said).count(), 1);
+        let peer = execution_event("124", "peer", Some(0.25), 0.25, 60.0, "PARTIALLY_FILLED");
+        assert_eq!(
+            deliver_execution(&mut engine, 3.0, &peer),
+            Some((60.0, 0.25))
+        );
+        let corrected = event(100.0);
+        assert_eq!(
+            deliver_execution(&mut engine, 4.0, &corrected),
+            Some((100.0, 0.5))
+        );
+        assert_eq!(deliver_execution(&mut engine, 5.0, &corrected), None);
     }
 
     #[test]

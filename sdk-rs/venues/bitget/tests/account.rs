@@ -192,6 +192,24 @@ fn cumulative_preparation_classic_rejects_negative_price_before_execution_dedup(
 }
 
 #[test]
+fn a_classic_fill_price_of_zero_gives_way_to_the_average_and_a_negative_one_to_none() {
+    for (fields, fills) in [
+        (r#""fillPrice":"0","priceAvg":"99""#, vec![(99.0, 0.4)]),
+        (r#""fillPrice":"98","priceAvg":"99""#, vec![(98.0, 0.4)]),
+        (r#""fillPrice":"0","priceAvg":"-1""#, vec![]),
+        (r#""fillPrice":"-1","priceAvg":"99""#, vec![]),
+        (r#""fillPrice":"98","priceAvg":"-1""#, vec![]),
+    ] {
+        let mut h = Harness::classic();
+        delivered_fills(&mut h);
+        h.private_message(&format!(
+            r#"{{"arg":{{"channel":"orders"}},"action":"update","data":[{{"orderId":"1","symbol":"BTCUSDT","size":"2","baseVolume":"0.4","accBaseVolume":"0.4",{fields},"price":"90","side":"buy","orderType":"limit","status":"partially_filled","tradeId":"one"}}]}}"#
+        ));
+        assert_eq!(delivered_fills(&mut h), fills, "{fields}");
+    }
+}
+
+#[test]
 fn a_classic_fill_without_a_price_of_its_own_is_never_priced_by_its_order() {
     let mut h = Harness::classic();
     delivered_fills(&mut h);
