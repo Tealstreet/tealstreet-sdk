@@ -706,11 +706,6 @@ impl Hyperliquid {
                     cx.refuse_command(Operation::Mutation, refusal.kind(ErrorKind::InvalidInput));
                     return;
                 }
-                if let Some(reason) = orders.iter().find_map(|o| small_stop::no_size(cx.store, o)) {
-                    let refusal = not_sent(reason).kind(ErrorKind::InvalidInput);
-                    cx.refuse_command(Operation::Mutation, refusal);
-                    return;
-                }
                 (command, self.place_steps(orders))
             }
             // A row a snapshot dropped may still rest: its kept copy names its market

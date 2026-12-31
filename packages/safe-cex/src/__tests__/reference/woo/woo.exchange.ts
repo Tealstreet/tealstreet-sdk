@@ -57,6 +57,7 @@ import { adjust, subtract } from '../../../utils/safe-math';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize } from '../orderSizes';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -2408,7 +2409,7 @@ export class WOOXExchange extends BaseExchange {
     const pPrice = market.precision.price;
     const pAmount = market.precision.amount;
 
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount);
 
     const price = opts.price ? adjust(opts.price, pPrice) : null;
     let type = inverseObj(ORDER_TYPE)[opts.type];
@@ -2554,7 +2555,7 @@ export class WOOXExchange extends BaseExchange {
     const pPrice = market.precision.price;
     const pAmount = market.precision.amount;
 
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount);
 
     const price = opts.price ? adjust(opts.price, pPrice) : null;
 

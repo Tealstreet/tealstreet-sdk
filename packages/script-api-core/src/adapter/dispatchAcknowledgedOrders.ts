@@ -124,9 +124,11 @@ export const dispatchAcknowledgedOrders = async ({
     ) {
       throw notSent('Opening admission changed the order identity or increased its size');
     }
-    const order = prepare(admitted, part.index);
+    // An opening size rounds down, so noise below a lot would cost the whole lot: it is added back first.
+    const lots = (amount: number) => prepare({ ...admitted, amount: amount + 1e-14 * scale }, part.index);
+    const order = lots(admitted.amount);
     // and never more whole lots than its part
-    const partLots = prepare({ ...admitted, amount: part.order.amount }, part.index).amount;
+    const partLots = lots(part.order.amount).amount;
     if ((order.amount > admitted.amount && !noise(order.amount, admitted.amount)) || order.amount > partLots)
       throw notSent('Opening admission increased the order size');
     if (

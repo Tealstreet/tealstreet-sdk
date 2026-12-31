@@ -250,9 +250,10 @@ A request Hyperliquid cannot read (HTTP 422) is refused whole, and so is every r
 A row's answer names its client ID. When one names another order than the one sent in its place,
 nothing says which answer belongs to which order, so every row is Unknown (`answers_match`).
 
-**A stop or take profit whose size rounds to 0 is refused** (`small_stop::no_size`), when the command
-arrives and again as its row is built. Hyperliquid takes a size of 0 as the whole position. Only an
-order that asks for no size at all is sent that way.
+**An order whose size rounds to 0 is refused** by the engine when the command arrives, with its attached
+legs and its batch (`order_minimum::placement_refusal`). A stop or take profit is checked once more as its
+row is built (`small_stop::no_size`), which also covers the stops the SDK makes itself. Hyperliquid takes a
+size of 0 as the whole position. Only a stop that asks for no size at all is sent that way.
 
 ## Order stream protection evidence
 
@@ -824,7 +825,8 @@ the 10% and the margin are read from `safe_cex_engine::order_minimum::HYPERLIQUI
   has outgrown, one sent while the list was out of date and one placed elsewhere are each told once
   (`order.stop_too_small`, with the amounts as fields), with the size that works. It never changes an order, and judges
   nothing until the position list is current. Auto SL's own is told only if it is still there after 30 s, since Auto SL
-  puts a whole-position stop in its place. So an entry's stop is fine while that entry is the whole position, and an
+  puts a whole-position stop in its place. A hosted account replays the notice (`Venue::standing_notices`) to a client
+  that joins while the stop still is too small, until one client has heard it. So an entry's stop is fine while that entry is the whole position, and an
   add that makes it a small part is told.
 - The stop for an entry's filled part (`trading/cover.rs`) is still placed from $10 at its trigger: one that may be
   refused beats none.

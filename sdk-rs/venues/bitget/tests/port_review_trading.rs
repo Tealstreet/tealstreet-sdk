@@ -148,50 +148,25 @@ fn order(amount: f64, caller: Option<&str>) -> PlaceOrderOpts {
 }
 
 #[test]
-fn zero_lot_row_is_skipped_but_caller_id_contract_still_preflights_entire_batch() {
+fn a_zero_lot_row_refuses_its_batch_with_or_without_a_caller_id() {
     for uta_account in [false, true] {
-        let mut h = if uta_account {
-            uta()
-        } else {
-            Harness::classic()
-        };
-        h.command(Command::PlaceOrders {
-            command: 1,
-            orders: vec![order(0.0001, None), order(0.002, Some("valid"))],
-        });
-        let request = h.take(if uta_account {
-            "/place-order"
-        } else {
-            "/batch-place-order"
-        });
-        let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-        if uta_account {
-            assert_eq!(payload["qty"], "0.002");
-            assert_eq!(payload["clientOid"], "valid");
-        } else {
-            assert_eq!(payload["orderList"].as_array().unwrap().len(), 1);
-            assert_eq!(payload["orderList"][0]["clientOid"], "valid");
-        }
-        h.reply(
-            request.id,
-            200,
-            if uta_account {
-                r#"{"code":"00000","data":{"orderId":"valid-id"}}"#
+        for ids in [[None, Some("valid")], [Some("tiny"), None]] {
+            let mut h = if uta_account {
+                uta()
             } else {
-                r#"{"code":"00000","data":{"successList":[{"orderId":"valid-id"}]}}"#
-            },
-        );
-        // PARITY-EXCEPTION: TS omitted the zero-lot row silently; it is now reported.
-        assert_eq!(
-            h.done.last().unwrap().1.as_ref().unwrap_err(),
-            "{\"message\":\"Order size 0.0001 BTC is below Bitget's smallest order step of 0.001 BTC.\",\"partialOrderIds\":[\"valid-id\"],\"partialOrderCount\":1}"
-        );
-        h.command(Command::PlaceOrders {
-            command: 2,
-            orders: vec![order(0.002, None), order(0.0001, Some("cannot-drop"))],
-        });
-        assert!(h.done.last().unwrap().1.is_err());
-        assert!(h.requests.iter().all(|r| r.method == Method::Get));
+                Harness::classic()
+            };
+            h.command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![order(0.0001, ids[0]), order(0.002, ids[1])],
+            });
+            let error = h.done.last().unwrap().1.as_ref().unwrap_err();
+            assert!(
+                error.contains("Order size 0.0001 BTC is below Bitget's minimum"),
+                "{error}"
+            );
+            assert!(h.requests.iter().all(|r| r.method == Method::Get));
+        }
     }
     let mut h = Harness::classic();
     h.command(Command::PlaceOrders {
@@ -201,7 +176,7 @@ fn zero_lot_row_is_skipped_but_caller_id_contract_still_preflights_entire_batch(
     // Nothing to send is a refusal, not an empty success.
     let error = h.done.last().unwrap().1.as_ref().unwrap_err();
     assert!(
-        error.contains("Order size 0 BTC is below Bitget's smallest order step"),
+        error.contains("Order size 0 for BTCUSDT is not a valid size."),
         "{error}"
     );
     assert!(h.requests.iter().all(|r| r.method == Method::Get));
