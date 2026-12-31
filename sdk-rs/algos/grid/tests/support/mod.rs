@@ -112,6 +112,8 @@ pub struct Sim {
     /// No look-up finds the order, or with `lookups_break` none is answered.
     pub lookups_fail: Cell<bool>,
     pub lookups_break: Cell<bool>,
+    /// The one order that no look-up finds.
+    pub unfound: Cell<Option<u64>>,
     /// The lists of the open orders lag: they don't have a stop from this ID on.
     pub unlisted_from: Cell<Option<u64>>,
     /// When each list was asked for that `lists_fail` kept back.
@@ -583,8 +585,9 @@ impl Sim {
         }
         let rows = self.rows.borrow();
         let found = rows.iter().find(|(_, row)| row.client_id == client_id);
-        let Some((id, row)) = found.filter(|(_, row)| {
+        let Some((id, row)) = found.filter(|(id, row)| {
             !self.lookups_fail.get()
+                && self.unfound.get() != Some(**id)
                 && !(row.whole && self.whole_stops_hidden.get())
                 && !(row.parent.is_some() && self.own_stops_hidden.get())
         }) else {
