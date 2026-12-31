@@ -587,9 +587,7 @@ async function startWatchChart(
     return;
   }
 
-  // Get market precision
   const market = exchange.store.markets.find((m) => m.symbol === symbol);
-  const pricePrecision = displayPriceStep(market, candles.at(-1)?.close);
 
   // Periodic re-render interval
   let chartRenderInterval: ReturnType<typeof setInterval> | null = null;
@@ -628,6 +626,7 @@ async function startWatchChart(
 
     const lastCandle = candles[candles.length - 1];
     const lastPrice = lastCandle.close;
+    const pricePrecision = displayPriceStep(market, lastPrice);
     const header = formatChartHeader(
       symbol,
       timeframe,
