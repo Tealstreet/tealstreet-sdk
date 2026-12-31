@@ -13058,6 +13058,9 @@ mod streaming_tests {
             (market, "nothing", None, "partial"),
             (fast, "nothing", None, "partial"),
         ] {
+            if how == Some("filled 8") && !cfg!(feature = "gone-orders") {
+                continue;
+            }
             let case = format!("{order}, {known}, {how:?}");
             let mut engine = with_orders(&["1"]);
             // Only a venue that locks its orders notes which ones a cancel named.
@@ -13249,6 +13252,9 @@ mod streaming_tests {
             // A fill may be in coins, more of them than the order has contracts.
             (true, "ok", "done"),
         ] {
+            if how == "filled 8" && !cfg!(feature = "gone-orders") {
+                continue;
+            }
             for scoped in [true, false] {
                 let case = format!("{filled}, {how}, scoped {scoped}");
                 let mut engine = with_orders(&["1"]);
