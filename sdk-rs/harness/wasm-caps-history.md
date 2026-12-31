@@ -10,8 +10,8 @@ measurement tables, so new rows here are only needed for a hand-approved ceiling
 ## 2026-12-31 — #4977 raises combined for a cancel beside other commands
 
 A cancel, or a cancel of a whole symbol, now goes out beside a command that has one of its orders (TEAL-1426). The growth is
-118204 B: the engine's shared code that splits a cancel, now built into every venue that locks its orders and grown by the
-record of what a symbol's cancel runs beside. Master `2c5ffbc7` measures
+118204 B: new code in the engine's generic parts, compiled once for each venue, for the record of what a symbol's cancel runs
+beside. The split itself was in this module before, as its features are unified. Master `2c5ffbc7` measures
 [24619128 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52874073621/job/163686880420), and CI measured `7347f167`,
 which has it merged in, at the size below, 29236 B over. The cap is rule 17 on that: plus the 131072 B reserve, rounded up to
 a KiB. The family caps stay.

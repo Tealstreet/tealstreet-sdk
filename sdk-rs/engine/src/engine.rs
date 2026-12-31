@@ -5974,6 +5974,12 @@ pub trait Venue {
     fn acknowledged_cancel_family(&self, _id: &str) -> Option<String> {
         None
     }
+    /// A symbol's cancel ends well while a late row still lists an order that is already cancelled:
+    /// the exchange has a request for the whole symbol, or the venue's own list leaves such an order
+    /// out or goes on past it. Elsewhere the engine names only the orders that are left, by ID.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        false
+    }
     /// The venue puts a cancel-all ahead of its own queued placements and waits for those under way
     /// itself, so it always gets one as it came. Such a venue needs no `cancel-split`, but a build
     /// with others has it.
@@ -8812,6 +8818,8 @@ impl<V: Venue> Engine<V> {
                         fenced,
                         halts_unclear: V::unclear_cancel_stops_the_rest(),
                         parts: V::splits_cancels(),
+                        passes_cancelled: venue.symbol_cancel_passes_cancelled(),
+                        needs_row: venue.cancel_needs_stored_order(),
                     };
                     let all = match &command {
                         Command::CancelSymbolOrders { command, symbol }
@@ -11809,6 +11817,7 @@ mod streaming_tests {
         /// Placements and amends hold lock scopes (both guard flags).
         scoped: bool,
         needs_stored: bool,
+        passes_cancelled: bool,
         commands: Vec<Command>,
     }
 
@@ -11818,6 +11827,9 @@ mod streaming_tests {
         }
         fn cancel_needs_stored_order(&self) -> bool {
             self.needs_stored
+        }
+        fn symbol_cancel_passes_cancelled(&self) -> bool {
+            self.passes_cancelled
         }
         fn answers_cancel_with_symbols(&self) -> bool {
             true
@@ -12414,7 +12426,8 @@ mod streaming_tests {
             ended(&mut engine);
             let last = sent(&mut engine);
             let own = if how == "now 7" { "7" } else { "6" };
-            assert_eq!(last, [format!("c2:1,2,{own}")], "{how}");
+            // The one that cancel stopped at goes last.
+            assert_eq!(last, [format!("c2:2,{own},1")], "{how}");
             answer(&mut engine, 2, "ok");
             assert_eq!(ended(&mut engine), [(2, end.to_owned())], "{how}");
         }
@@ -12524,18 +12537,98 @@ mod streaming_tests {
         }
     }
 
-    /// Where the last request is never sent, the free orders are gone by then, so the whole is no
-    /// "not sent".
+    /// Where the last request is refused or never sent, the free orders are gone by then: the whole
+    /// says how many are left, or is done when their rows show them ended.
     #[cfg(feature = "cancel-split")]
     #[test]
-    fn a_cancel_all_whose_rest_is_not_sent_is_not_told_as_unsent() {
+    fn a_cancel_all_whose_rest_is_refused_tells_what_is_left() {
+        for how in ["unsent", "refused"] {
+            for over in [true, false] {
+                let mut engine = with_orders(&["1", "2", "3"]);
+                amend(&mut engine, 1, "1");
+                cancel_all(&mut engine, 2);
+                assert_eq!(sent(&mut engine), ["a1:1", "c2:2,3"]);
+                answer(&mut engine, 2, "ok");
+                answer(&mut engine, 1, "now 1");
+                assert_eq!(ended(&mut engine), [(1, "done".into())]);
+                assert_eq!(sent(&mut engine), ["s2:A"]);
+                if over {
+                    end_row(&mut engine, "1");
+                }
+                answer(&mut engine, 2, how);
+                let end = engine.drain_actions().find_map(|action| match action {
+                    Action::Notice(Notice::CommandDone { command: 2, .. }) => Some(Ok(())),
+                    Action::Notice(Notice::CommandFailed { command: 2, error }) => Some(Err(error)),
+                    _ => None,
+                });
+                let case = format!("{how}, over {over}");
+                match end.expect("it ended") {
+                    Ok(()) => assert!(over, "{case}"),
+                    Err(error) => {
+                        assert!(!over, "{case}");
+                        assert_eq!(error.outcome, Some(crate::Outcome::Unknown), "{case}");
+                        assert_eq!(
+                            error.message,
+                            "We couldn’t confirm the cancel of your A order, so it may still be open. Check your open orders and fills before trying again."
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A cancel that began after the cancel-all proves its order cancelled as well.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_hears_a_cancel_that_began_after_it() {
         let mut engine = with_orders(&["1", "2"]);
         amend(&mut engine, 1, "1");
         cancel_all(&mut engine, 2);
-        answer(&mut engine, 2, "ok");
+        answer(&mut engine, 2, "refused");
+        cancel(&mut engine, 3, &["2"]);
+        answer(&mut engine, 3, "ok");
+        // Something new, so the rest goes by ID.
+        place(&mut engine, 4, r#""type":"limit","side":"buy""#);
+        answer(&mut engine, 4, "now 9");
+        assert_eq!(sent(&mut engine)[..3], ["a1:1", "c2:2", "c3:2"]);
         answer(&mut engine, 1, "now 1");
-        assert_eq!(ended(&mut engine), [(1, "done".into())]);
-        assert_eq!(sent(&mut engine), ["a1:1", "c2:2", "s2:A"]);
+        assert_eq!(ended(&mut engine).len(), 3);
+        assert_eq!(sent(&mut engine), ["c2:1,9"]);
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "done".into())]);
+    }
+
+    /// Where the coin's own cancel would name a cancelled order whose row is late, only what is left
+    /// goes, by ID.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_never_names_a_cancelled_order_through_a_late_row() {
+        for passes in [true, false] {
+            let mut engine = with_orders(&["1", "2"]);
+            engine.venue.passes_cancelled = passes;
+            amend(&mut engine, 1, "1");
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine), ["a1:1", "c2:2"]);
+            answer(&mut engine, 2, "ok");
+            answer(&mut engine, 1, "now 1");
+            assert_eq!(ended(&mut engine), [(1, "done".into())]);
+            let last = if passes { "s2:A" } else { "c2:1" };
+            assert_eq!(sent(&mut engine), [last]);
+            answer(&mut engine, 2, "ok");
+            assert_eq!(ended(&mut engine), [(2, "done".into())]);
+        }
+    }
+
+    /// Where an earlier order may still arrive, one that never went out says so.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_not_sent_beside_an_unconfirmed_order_is_not_confirmed() {
+        let mut engine = with_orders(&["1"]);
+        amend(&mut engine, 1, "1");
+        cancel_all(&mut engine, 2);
+        answer(&mut engine, 1, "unknown");
+        ended(&mut engine);
+        assert_eq!(sent(&mut engine), ["a1:1", "s2:A"]);
         answer(&mut engine, 2, "unsent");
         let actions: Vec<_> = engine.drain_actions().collect();
         let error = (actions.iter())
@@ -13864,6 +13957,7 @@ mod streaming_tests {
             enforces_reduce_only: false,
             scoped: true,
             needs_stored: false,
+            passes_cancelled: true,
             commands: Vec::new(),
         });
         engine.start(0.0);
@@ -13904,6 +13998,7 @@ mod streaming_tests {
             enforces_reduce_only: false,
             scoped: true,
             needs_stored: false,
+            passes_cancelled: true,
             commands: Vec::new(),
         })
     }

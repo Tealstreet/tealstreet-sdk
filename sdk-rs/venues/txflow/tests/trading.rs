@@ -1527,8 +1527,9 @@ fn a_cancel_all_beside_a_placement_takes_the_order_it_added_too() {
         );
         out = e.drain_plain().collect();
     }
-    assert_eq!(asked[0], [99], "the order that rested goes first");
-    assert!(asked[1].contains(&11), "{asked:?}");
+    // The order that rested goes first, and never again, though its row is still listed.
+    assert!(e.store().order("99").is_some());
+    assert_eq!(asked, [vec![99], vec![11]]);
     assert!(
         out.iter()
             .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 8, .. }))),

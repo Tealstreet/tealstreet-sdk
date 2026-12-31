@@ -43,6 +43,8 @@ fn begin(
         fenced,
         halts_unclear,
         parts: true,
+        passes_cancelled: true,
+        needs_row: false,
     };
     match splits.begin(command, store, shape, |_, _| None, group, family) {
         Begun::Part(first) => Some(first),
@@ -798,11 +800,14 @@ fn an_account_cancel_reports_an_order_still_being_confirmed() {
 /// would ask for it again, so the rest goes by ID if nothing can stop that halfway.
 #[test]
 fn the_last_request_of_a_cancel_all_never_asks_again_through_a_late_row() {
-    for (misses, parts, by_id) in [
-        (true, true, true),
+    for (misses, parts, passes_cancelled) in [
+        (true, true, false),
         (true, false, false),
-        (false, true, false),
+        (false, false, false),
+        (true, true, true),
+        (false, false, true),
     ] {
+        let by_id = !passes_cancelled;
         let mut store = Store::default();
         store.set_orders(["1", "2"].map(|id| row(id, "A", OrderType::Limit)).into());
         let (mut splits, mut locks) = (Splits::default(), OrderLocks::default());
@@ -822,6 +827,8 @@ fn the_last_request_of_a_cancel_all_never_asks_again_through_a_late_row() {
             fenced: false,
             halts_unclear: false,
             parts,
+            passes_cancelled,
+            needs_row: false,
         };
         let first = splits.begin_all(&all, &store, &locks, true, &shape, misses);
         assert!(matches!(first, Begun::Part(Command::CancelOrders { ids, .. }) if ids == ["2"]));
@@ -836,6 +843,80 @@ fn the_last_request_of_a_cancel_all_never_asks_again_through_a_late_row() {
             Command::CancelOrders { ids, .. } => assert!(by_id && ids == ["1"]),
             Command::CancelSymbolOrders { .. } => assert!(!by_id),
             other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// A venue's cancel by ID that stops partway names what it cancelled. The rest gets one more turn,
+/// the one it stopped at last, and only what is open after that is not confirmed.
+#[test]
+fn a_cancel_all_asks_once_more_for_what_a_cancel_that_stopped_did_not_reach() {
+    let partway = |done: &[&str]| {
+        let ids: Vec<String> = done.iter().map(|id| (*id).to_owned()).collect();
+        let error = VenueError::new("Unknown order").outcome(Outcome::Unknown);
+        Err(error.partial_ids(&ids))
+    };
+    for (last, left) in [
+        (Ok("[]".to_owned()), 0),
+        (partway(&["1", "4"]), 1),
+        (partway(&["1"]), 2),
+    ] {
+        let mut store = Store::default();
+        let rows = ["1", "2", "3", "4"].map(|id| row(id, "A", OrderType::Limit));
+        store.set_orders(rows.into());
+        let (mut splits, mut locks) = (Splits::default(), OrderLocks::default());
+        let edit = Command::AmendOrder {
+            command: 1,
+            id: "1".into(),
+            price: Some(1.),
+            amount: None,
+        };
+        locks.acquire(&edit, &store).unwrap();
+        splits.admitted(&edit, &store);
+        let all = Command::CancelSymbolOrders {
+            command: 2,
+            symbol: "A".into(),
+        };
+        let shape = Shape {
+            fenced: false,
+            halts_unclear: false,
+            parts: false,
+            passes_cancelled: false,
+            needs_row: false,
+        };
+        let first = splits.begin_all(&all, &store, &locks, true, &shape, false);
+        assert!(
+            matches!(first, Begun::Part(Command::CancelOrders { ids, .. }) if ids == ["2", "3", "4"])
+        );
+        let held = splits.terminal(2, partway(&["2"]), &store, &locks);
+        assert!(matches!(held, Terminal::Held));
+        splits.ended(1, &["1".into()], &Ok(r#"["1"]"#.into()), &store, &locks);
+        locks.finish(1, false);
+        let Some(Next::Send(Command::CancelOrders { ids, .. })) = splits.next(&store, &locks)
+        else {
+            panic!("three are left");
+        };
+        assert_eq!(ids, ["1", "4", "3"]);
+        let end = match splits.terminal(2, last, &store, &locks) {
+            Terminal::Ends(end) => end,
+            Terminal::Held => panic!("each was asked for twice"),
+        };
+        match left {
+            0 => assert!(end.is_ok()),
+            _ => {
+                let error = end.unwrap_err();
+                let theirs = match left {
+                    1 => "your A order, so it".to_owned(),
+                    _ => format!("{left} of your A orders, so they"),
+                };
+                assert_eq!(error.outcome, Some(Outcome::Unknown));
+                assert_eq!(
+                    error.message,
+                    format!(
+                        "We couldn’t confirm the cancel of {theirs} may still be open. Check your open orders and fills before trying again."
+                    )
+                );
+            }
         }
     }
 }

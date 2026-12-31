@@ -328,6 +328,10 @@ impl Venue for ApexOmni {
             self.failed(cx, pending, error);
         });
     }
+    /// Its cancel of a symbol is the exchange's own request.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
     fn guard_order_mutations(&self) -> bool {
         true
     }

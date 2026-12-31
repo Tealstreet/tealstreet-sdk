@@ -252,6 +252,14 @@ struct Sweep {
     misses: bool,
     /// `Venue::splits_cancels`: no order of a cancel by ID keeps another from its own.
     parts: bool,
+    /// `Venue::symbol_cancel_passes_cancelled`.
+    passes_cancelled: bool,
+    /// `Venue::cancel_needs_stored_order`.
+    needs_row: bool,
+    /// Every order asked for by ID, each time.
+    asks: Vec<String>,
+    /// Where a cancel by ID stopped: it goes last the next time, so it stops no other again.
+    stopped_at: Vec<String>,
     stage: Stage,
 }
 
@@ -289,6 +297,10 @@ pub(crate) struct Shape {
     pub(crate) halts_unclear: bool,
     /// `Venue::splits_cancels`.
     pub(crate) parts: bool,
+    /// `Venue::symbol_cancel_passes_cancelled`.
+    pub(crate) passes_cancelled: bool,
+    /// `Venue::cancel_needs_stored_order`.
+    pub(crate) needs_row: bool,
 }
 
 #[derive(Default)]
@@ -435,6 +447,8 @@ impl Splits {
         let mut own = Sweep::new(*command, symbol, misses, locks);
         own.fenced = shape.fenced;
         own.parts = shape.parts;
+        own.passes_cancelled = shape.passes_cancelled;
+        own.needs_row = shape.needs_row;
         own.covers = covers;
         if beside.is_empty() && !(locked && locks.repairs_on(symbol)) {
             self.sweeps.push(own);
@@ -447,6 +461,7 @@ impl Splits {
         let waits = by_id && free.is_empty();
         own.beside = beside;
         own.asked.clone_from(&free);
+        own.asks.clone_from(&free);
         own.by_id = by_id;
         own.wide = !by_id;
         own.stage = if waits { Stage::Waiting } else { Stage::First };
@@ -685,8 +700,7 @@ impl Splits {
         let answer = Answer::of(result);
         let write = self.writes.iter().any(|own| own.command == command);
         if !write {
-            let beside = |own: &&mut Sweep| own.beside.contains(&command);
-            for own in self.sweeps.iter_mut().filter(beside) {
+            for own in self.sweeps.iter_mut().filter(|own| own.hears(command)) {
                 own.hear(named, result);
             }
         }
@@ -763,8 +777,7 @@ impl Splits {
             let taken = own.taken();
             own.doubted.clear();
             own.settled.extend(taken.iter().cloned());
-            let beside = |own: &&mut Sweep| own.beside.contains(&command);
-            for other in self.sweeps.iter_mut().filter(beside) {
+            for other in self.sweeps.iter_mut().filter(|own| own.hears(command)) {
                 let covers = |id: &&String| other.covers.contains(id);
                 let settled: Vec<String> = taken.iter().filter(covers).cloned().collect();
                 other.settled.extend(settled);
@@ -774,8 +787,10 @@ impl Splits {
         if own.stage == Stage::First {
             own.begun |= match &result {
                 Ok(_) => true,
-                Err(error) => (error.elements.as_ref())
-                    .is_some_and(|rows| rows.iter().any(|row| cancelled(&row.result))),
+                Err(error) => {
+                    let mut rows = error.elements.iter().flat_map(|rows| rows.iter());
+                    stopped_partway(error) || rows.any(|row| cancelled(&row.result))
+                }
             };
             own.stage = Stage::Waiting;
             // The cancel-all itself went first: its failure is the answer.
@@ -788,6 +803,16 @@ impl Splits {
                 own.hear(&asked, &result);
             }
             return Terminal::Held;
+        }
+        if own.stage == Stage::Last && !own.wide {
+            let asked = std::mem::take(&mut own.asked);
+            own.hear(&asked, &result);
+            // What it did not get to still has its turn, once.
+            if result.as_ref().map_or_else(stopped_partway, |_| true) && own.askable(store) {
+                own.begun = true;
+                own.stage = Stage::Waiting;
+                return Terminal::Held;
+            }
         }
         let own = self.sweeps.swap_remove(at);
         // One that began meanwhile and has no answer yet may still open an order.
@@ -806,6 +831,16 @@ impl Splits {
             };
         let unconfirmed =
             || VenueError::new(crate::error::UNCERTAIN_AFTER_CANCEL_ALL).outcome(Outcome::Unknown);
+        let result = match result {
+            // Some went out before, so the whole was neither refused nor unsent.
+            Err(error) if own.begun && (not_done(&error) || stopped_partway(&error)) => {
+                match own.left(store).len() {
+                    0 => Ok("[]".into()),
+                    count => Err(left_open(count, &own.symbol, error)),
+                }
+            }
+            result => result,
+        };
         Terminal::Ends(match result {
             // Every order it knew is cancelled, but "done" would say nothing is left open.
             Ok(_) if unsure => Err(unconfirmed()),
@@ -814,11 +849,11 @@ impl Splits {
                 kept.presents = true;
                 Err(kept)
             }
-            // The rest is still open, though some went out before.
+            // Nothing went out, but an earlier order may still arrive.
             Err(error)
                 if own.stage != Stage::Whole
                     && error.outcome == Some(Outcome::NotSent)
-                    && (unsure || own.begun) =>
+                    && unsure =>
             {
                 Err(unconfirmed())
             }
@@ -1002,6 +1037,10 @@ impl Sweep {
             sent: false,
             misses,
             parts: false,
+            passes_cancelled: false,
+            needs_row: false,
+            asks: Vec::new(),
+            stopped_at: Vec::new(),
             stage: Stage::Whole,
         }
     }
@@ -1012,11 +1051,25 @@ impl Sweep {
         self.beside.contains(&write.command) || self.stage != Stage::Whole && write.on(&self.symbol)
     }
 
+    /// Whether the answer to cancel `command` is about its orders too: one beside it when it
+    /// began, or since.
+    fn hears(&self, command: CommandId) -> bool {
+        self.command != command && (self.beside.contains(&command) || self.stage != Stage::Whole)
+    }
+
     /// A cancel of `named` ended with `result`.
     fn hear(&mut self, named: &[String], result: &Result<String, VenueError>) {
+        let partway = result.as_ref().err().is_some_and(stopped_partway);
+        let whole = result.as_ref().is_err_and(|error| error.elements.is_none());
+        if whole && named.len() > 1 {
+            let ended = |id: &&String| result_for(id, named, result).is_err();
+            self.stopped_at.extend(named.iter().find(ended).cloned());
+        }
         for id in named.iter().filter(|id| self.covers.contains(id)) {
             match result_for(id, named, result) {
                 Ok(_) => self.settled.push(id.clone()),
+                // It says which orders it cancelled before it stopped, so the rest had no turn.
+                Err(_) if partway => {}
                 Err(error) if matches!(error.outcome, Some(Outcome::Unknown) | None) => {
                     self.doubted.push(id.clone());
                 }
@@ -1045,16 +1098,38 @@ impl Sweep {
         !self.beside.is_empty() || self.unnamed || !self.arrived.iter().all(taken)
     }
 
-    /// Whether a symbol-wide request that reads the store's rows does worse than one by ID: it would
-    /// miss an order without a row, or name one that is already cancelled. A venue may stop a cancel
-    /// by ID at an order that is gone, so there only an edit's new ID is worth that.
+    /// Whether the symbol-wide request does worse than one by ID: it would miss an order without a
+    /// row, or name one that is already cancelled.
     fn names_more(&self, store: &Store) -> bool {
         let unlisted = |id: &String| self.unlisted.contains(id);
-        self.misses
-            && (self.renamed.iter().any(unlisted)
-                || self.parts
-                    && (self.arrived.iter().any(unlisted)
-                        || self.settled.iter().any(|id| is_listed(id, store))))
+        let listed = |id: &String| store.order(id).is_some();
+        !self.passes_cancelled && self.settled.iter().any(listed)
+            || self.misses
+                && (self.renamed.iter().any(unlisted)
+                    || self.parts && self.arrived.iter().any(unlisted))
+    }
+
+    /// The orders it covers that nothing has ended.
+    fn left(&self, store: &Store) -> Vec<String> {
+        let listed = |id: &str| store.order(id).is_some();
+        let mut ids: Vec<String> = Vec::new();
+        for id in &self.covers {
+            // Its entry's cancel ends an attached leg.
+            let leg = (store.order(id)).is_some_and(|row| row.attached_to().is_some_and(listed));
+            if self.is_open(id, store) && !leg && !self.settled.contains(id) && !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
+
+    /// Whether order `id` may be asked for by ID: twice at most, and never after a lost answer.
+    fn may_ask(&self, id: &String) -> bool {
+        !self.doubted.contains(id) && self.asks.iter().filter(|own| *own == id).count() < 2
+    }
+
+    fn askable(&self, store: &Store) -> bool {
+        self.left(store).iter().any(|id| self.may_ask(id))
     }
 
     fn is_open(&self, id: &str, store: &Store) -> bool {
@@ -1196,18 +1271,45 @@ impl Sweep {
             }
         }
         self.unanswered |= self.unnamed || self.unnamed_stop && self.kept.is_empty();
-        let listed = |id: &str| store.order(id).is_some();
-        let mut ids: Vec<String> = Vec::new();
-        for id in &self.covers {
-            // Its entry's cancel ends an attached leg.
-            let leg = (store.order(id)).is_some_and(|row| row.attached_to().is_some_and(listed));
-            let answered = self.settled.contains(id) || self.doubted.contains(id);
-            if self.is_open(id, store) && !leg && !answered && !ids.contains(id) {
-                ids.push(id.clone());
-            }
+        let (mut ids, given_up): (Vec<_>, Vec<_>) =
+            (self.left(store).into_iter()).partition(|id| self.may_ask(id));
+        self.doubted.extend(given_up);
+        let listed = |id: &String| store.order(id).is_some();
+        // One whose row may never come goes in a request of its own.
+        if self.needs_row && !self.parts && ids.iter().any(listed) {
+            ids.retain(listed);
         }
+        ids.sort_by_key(|id| self.stopped_at.contains(id));
+        self.asked.clone_from(&ids);
+        self.asks.extend(ids.iter().cloned());
         (!ids.is_empty()).then_some(Command::CancelOrders { command, ids })
     }
+}
+
+/// Refused, or never sent.
+fn not_done(error: &VenueError) -> bool {
+    matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
+}
+
+/// A cancel by ID that names the orders it cancelled before it stopped, and no other's result.
+fn stopped_partway(error: &VenueError) -> bool {
+    error.elements.is_none()
+        && (error.partial.as_ref()).is_some_and(|partial| !partial.order_ids.is_empty())
+}
+
+/// How a cancel-all ends that cancelled some of its orders and not the last `count`.
+fn left_open(count: usize, symbol: &str, mut error: VenueError) -> VenueError {
+    let said = unconfirmed_text(count, symbol);
+    error
+        .venue_message
+        .get_or_insert_with(|| error.message.clone().into());
+    error.message = said;
+    error.outcome = Some(Outcome::Unknown);
+    error.cause_code = None;
+    error.partial = None;
+    error.elements = None;
+    error.presents = true;
+    error
 }
 
 /// What the cancel that named `named` proves about order `id`.
@@ -1227,6 +1329,12 @@ fn result_for(
         } => own == id,
         _ => named.get(row.element.index).is_some_and(|own| own == id),
     };
+    if stopped_partway(error)
+        && (error.partial.as_ref())
+            .is_some_and(|partial| partial.order_ids.iter().any(|own| own == id))
+    {
+        return Ok(String::new());
+    }
     let row = (error.elements.as_ref()).and_then(|rows| rows.iter().find(own));
     match row.map(|row| &row.result) {
         Some(result) if cancelled(result) => Ok(String::new()),
@@ -1992,17 +2100,29 @@ impl Split {
 /// How many order IDs one sentence lists.
 const LISTED: usize = 3;
 
-fn said(why: &Why, rows: &[&Target]) -> String {
-    let count = rows.len();
-    let symbol = match rows[0].symbol.as_str() {
+/// `count` orders on `symbol` (empty: unknown) as a sentence names them, and their pronoun.
+fn theirs(count: usize, symbol: &str) -> (String, &'static str) {
+    let symbol = match symbol {
         "" => String::new(),
         symbol => format!("{symbol} "),
     };
-    let (theirs, they) = if count == 1 {
+    if count == 1 {
         (format!("your {symbol}order"), "it")
     } else {
         (format!("{count} of your {symbol}orders"), "they")
-    };
+    }
+}
+
+fn unconfirmed_text(count: usize, symbol: &str) -> String {
+    let (theirs, they) = theirs(count, symbol);
+    format!(
+        "We couldn’t confirm the cancel of {theirs}, so {they} may still be open. Check your open orders and fills before trying again."
+    )
+}
+
+fn said(why: &Why, rows: &[&Target]) -> String {
+    let count = rows.len();
+    let (theirs, they) = theirs(count, &rows[0].symbol);
     match why {
         Why::Refused(reason) => with_detail(
             &format!("The cancel of {theirs} was refused, so {they} may still be open"),
@@ -2017,9 +2137,7 @@ fn said(why: &Why, rows: &[&Target]) -> String {
         Why::Changed => format!(
             "The changes of {theirs} haven’t been confirmed, so {they} may still be open. Check your open orders."
         ),
-        Why::Unconfirmed => format!(
-            "We couldn’t confirm the cancel of {theirs}, so {they} may still be open. Check your open orders and fills before trying again."
-        ),
+        Why::Unconfirmed => unconfirmed_text(count, &rows[0].symbol),
         Why::Shared(id) => format!(
             "More than one open order has the client ID {id}, so nothing was sent for it. Use the order in Open Orders."
         ),
