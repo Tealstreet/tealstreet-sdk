@@ -621,6 +621,124 @@ describe('acknowledged program dispatch', () => {
     expect(result.orderIds).toEqual(['known-child', 'venue-1']);
   });
 
+  it('tells the observer what the write threw, each order’s result, and an unconfirmed part behind a refused one', async () => {
+    const refused = Object.assign(new Error('Too small'), { outcome: 'notSent' });
+    const lost = Object.assign(new Error('Timed out'), { outcome: 'unknown' });
+    for (const [errors, outcome] of [
+      [[refused, lost], 'unknown'],
+      [[refused, refused], undefined],
+    ] as const) {
+      const f = fixture({ reduceOnlyMarket: () => true, admit: (orders) => orders.map((order) => allowed(order)) });
+      const onWrite = vi.fn();
+      for (const error of errors) f.exchange.placeOrders.mockRejectedValueOnce(error);
+      const result = await createCoreAdapter({ ...f.host, onWrite }).placeOrders([limit(), limit(3), limit(4)], 'main');
+      expect(onWrite).toHaveBeenCalledOnce();
+      const event = onWrite.mock.calls[0][0];
+      expect(event).toMatchObject({ ok: false, error: 'Too small', orderIds: ['venue-1'], results: result.results });
+      expect(event.failure).toBe(refused);
+      expect(event.outcome).toBe(outcome);
+      expect(event.results.map((row: { parts: OrderPartResult[] }) => row.parts[0].outcome)).toEqual([
+        'notSent',
+        outcome ?? 'notSent',
+        'accepted',
+      ]);
+    }
+  });
+
+  it.each(['placeOrder', 'placeOrders'] as const)(
+    '%s reports an accepted order as accepted, with its IDs, when settling its reservation fails',
+    async (method) => {
+      const f = fixture();
+      const failure = new Error('Reservation is gone');
+      const settle = vi.fn(() => {
+        throw failure;
+      });
+      f.host.admitOpeningOrders = (_account, orders) => ({ orders, reserve: () => settle });
+      const onWrite = vi.fn();
+      const adapter = createCoreAdapter({ ...f.host, onWrite });
+      const sent =
+        method === 'placeOrder' ? adapter.placeOrder(limit(), 'main') : adapter.placeOrders([limit()], 'main');
+      expect((await sent).orderIds).toEqual(['venue-1']);
+      expect(settle).toHaveBeenCalledExactlyOnceWith({ ids: ['venue-1'] });
+      expect(onWrite).toHaveBeenCalledOnce();
+      expect(onWrite.mock.calls[0][0]).toMatchObject({
+        method,
+        ok: true,
+        orderIds: ['venue-1'],
+        error: 'Reservation is gone',
+        failure,
+      });
+    },
+  );
+
+  describe.each(['plain', 'policy', 'admission'] as const)('a failed send whose settling fails too, %s', (through) => {
+    it.each(['placeOrder', 'placeOrders'] as const)('%s keeps the error of the send', async (method) => {
+      const lost = new Error('socket closed');
+      const settle = vi.fn(() => {
+        throw Object.assign(new Error('Reservation is gone'), { outcome: 'rejected' });
+      });
+      const f = fixture(
+        through === 'policy'
+          ? policy((orders) => orders.map((order) => ({ ...allowed(order), reserve: () => settle })))
+          : undefined,
+      );
+      if (through !== 'policy')
+        f.host.admitOpeningOrders = (_account, orders) => ({
+          orders,
+          reserve: () => settle,
+          ...(through === 'admission' && { beforeSend: async () => {} }),
+        });
+      f[method].mockRejectedValueOnce(lost);
+      const onWrite = vi.fn();
+      const adapter = createCoreAdapter({ ...f.host, onWrite });
+      const sent =
+        method === 'placeOrder' ? adapter.placeOrder(limit(), 'main') : adapter.placeOrders([limit()], 'main');
+      if (through === 'plain' || method === 'placeOrder') await expect(sent).rejects.toBe(lost);
+      else expect((await sent).orderIds).toEqual([]);
+
+      expect(settle).toHaveBeenCalledOnce();
+      expect(onWrite).toHaveBeenCalledOnce();
+      const event = onWrite.mock.calls[0][0];
+      expect(event).toMatchObject({ ok: false, error: 'socket closed', settlingError: 'Reservation is gone' });
+      expect(event.failure).toBe(lost);
+      expect(event.outcome).toBe(through === 'plain' ? undefined : 'unknown');
+    });
+  });
+
+  describe.each(['policy', 'admission'] as const)('a single order through the %s', (through) => {
+    const placeOne = async (error: Error) => {
+      const f = fixture(through === 'policy' ? policy((orders) => orders.map((order) => allowed(order))) : undefined);
+      if (through === 'admission')
+        f.host.admitOpeningOrders = (_account, orders) => ({
+          orders,
+          reserve: () => () => {},
+          beforeSend: async () => {},
+        });
+      f.placeOrder.mockRejectedValueOnce(error);
+      const onWrite = vi.fn();
+      await expect(createCoreAdapter({ ...f.host, onWrite }).placeOrder(limit(), 'main')).rejects.toBe(error);
+      expect(onWrite).toHaveBeenCalledOnce();
+      return onWrite.mock.calls[0][0];
+    };
+
+    it.each([
+      ['a dropped connection', new Error('socket closed')],
+      ['a timeout', Object.assign(new Error('Request timed out'), { name: 'TimeoutError' })],
+    ])('a lost answer is reported as unknown: %s', async (_label, error) => {
+      const event = await placeOne(error);
+      expect(event).toMatchObject({ ok: false, outcome: 'unknown', error: error.message, orderIds: [] });
+      expect(event.failure).toBe(error);
+      expect(event.results[0].parts).toMatchObject([{ kind: 'opening', outcome: 'unknown' }]);
+    });
+
+    it('a refusal keeps its own outcome', async () => {
+      const event = await placeOne(Object.assign(new Error('Too small'), { outcome: 'rejected' }));
+      expect(event).toMatchObject({ ok: false, error: 'Too small' });
+      expect(event).not.toHaveProperty('outcome');
+      expect(event.results[0].parts).toMatchObject([{ outcome: 'rejected' }]);
+    });
+  });
+
   it('owner replacement withholds openings without discarding an earlier close receipt', async () => {
     const ack = deferred();
     const f = fixture(policy((orders) => orders.map((order) => allowed(order, () => ack.promise))));

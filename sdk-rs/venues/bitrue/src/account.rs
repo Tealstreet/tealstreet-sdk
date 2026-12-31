@@ -1,4 +1,5 @@
 //! Futures account snapshots and the listen-key stream.
+use crate::settle::{Fills, Old, Page, Refusal, Seen, Settling};
 use crate::wire::{Number, Text};
 use crate::{Bitrue, Job, Pending};
 use safe_cex_engine::ControlFrame;
@@ -149,6 +150,15 @@ pub enum Request {
         /// A post-Unknown reconcile snapshot: Primary-signed, Primary egress.
         primary: bool,
     },
+    /// One order's own row, to learn how it ended.
+    Settle {
+        id: String,
+    },
+    /// A page of a market's trades, for the fills of its orders.
+    SettleTrades {
+        symbol: String,
+        page: Page,
+    },
 }
 impl Request {
     /// The command Read root a job's physical pages are legs of.
@@ -183,6 +193,7 @@ impl Request {
                 quotes.clear();
                 *invalid = false;
             }
+            Self::SettleTrades { page, .. } => *page = Page::default(),
             _ => {}
         }
     }
@@ -212,6 +223,8 @@ pub struct Snapshot {
     invalid: bool,
     valuation_pending: bool,
     uncatalogued: Vec<String>,
+    /// Margin of open orders.
+    locked: f64,
 }
 #[derive(Default)]
 pub struct Account {
@@ -263,6 +276,9 @@ pub struct Account {
     position_skips: HashSet<String>,
     /// `symbol id` (id empty when unidentified) of open-order rows already logged as skipped.
     order_skips: HashSet<String>,
+    /// The order read that is out was sent before the stream last opened.
+    order_read_old: bool,
+    pub(crate) settling: Settling,
 }
 #[derive(Default)]
 struct OrderBackoff {
@@ -470,7 +486,7 @@ pub(crate) fn order_type(value: &str) -> Option<OrderType> {
         _ => return None,
     })
 }
-fn terminal(status: OrderStatus) -> bool {
+pub(crate) fn terminal(status: OrderStatus) -> bool {
     matches!(status, OrderStatus::Closed | OrderStatus::Canceled)
 }
 fn side(value: &str) -> Option<OrderSide> {
@@ -493,6 +509,58 @@ struct RefusedTotal {
     trusted: (f64, f64),
 }
 impl Account {
+    pub(crate) fn ended(&self, id: &str) -> bool {
+        self.terminal.contains_key(id)
+    }
+    /// The stream, a list or a look-up named the order before.
+    pub(crate) fn knows(&self, id: &str) -> bool {
+        self.progress.contains_key(id) || self.ended(id)
+    }
+    /// Only what filled before `old` is not to be announced, less than was assumed so far.
+    pub(crate) fn reopen(&mut self, id: &str, old: f64) {
+        match self.execution_intervals.get_mut(id) {
+            Some(history) => history.reopen(old),
+            None => self.open_ledger(id, old),
+        }
+    }
+    fn open_ledger(&mut self, id: &str, start: f64) {
+        if !self.execution_intervals.contains_key(id)
+            && let Ok(history) = IntervalHistory::new(start, HISTORY_LIMIT)
+        {
+            self.execution_intervals.insert(id.to_owned(), history);
+        }
+    }
+    /// How much of `(from, to]` no fill was announced for; none for a rounding remainder.
+    pub(crate) fn undelivered(&self, id: &str, from: f64, to: f64) -> f64 {
+        let missing = match self.execution_intervals.get(id) {
+            Some(history) => history.undelivered(from, to),
+            None => to - from.max(self.execution_fills.get(id).copied().unwrap_or(0.0)),
+        };
+        if missing > 1e-9 * to { missing } else { 0.0 }
+    }
+    /// Some of the order was announced, up to `filled`.
+    pub(crate) fn delivered_any(&self, id: &str, filled: f64) -> bool {
+        let history = self.execution_intervals.get(id);
+        history.is_some_and(|history| history.delivered(filled) > 0.0)
+    }
+    /// Everything up to `filled` was announced.
+    pub(crate) fn delivered_to(&mut self, id: &str, filled: f64) {
+        let known = self.execution_fills.entry(id.to_owned()).or_default();
+        *known = known.max(filled);
+        self.progress(id, filled, filled, 0.0);
+    }
+    /// Open orders are being read, or are about to be.
+    pub(crate) fn reading_orders(&self) -> bool {
+        !self.initial_orders.is_empty()
+            || !self.order_queue.is_empty()
+            || self.order_active.is_some()
+    }
+    /// The market's order read is not waiting out a failure.
+    pub(crate) fn order_ready(&self, symbol: &str) -> bool {
+        self.order_backoff
+            .get(symbol)
+            .is_none_or(|backoff| backoff.retry.is_none())
+    }
     /// Whether an order's total value can be right. Every reader of a total asks here,
     /// from the stream or an order read: one that fell below the last trusted total is
     /// refused, and stays refused however often it is repeated, until more has filled
@@ -521,7 +589,7 @@ impl Account {
         }
         true
     }
-    fn execution(
+    pub(crate) fn execution(
         &mut self,
         id: &str,
         proof: PricedInterval,
@@ -556,8 +624,13 @@ impl Account {
                 amount,
                 time,
             });
-        while self.progress_queue.len() > HISTORY_LIMIT {
+        // An order still followed keeps its record, or its fills would be announced again.
+        for _ in HISTORY_LIMIT..self.progress_queue.len() {
             if let Some(old) = self.progress_queue.pop_front() {
+                if self.settling.tracks(&old) {
+                    self.progress_queue.push_back(old);
+                    continue;
+                }
                 self.progress.remove(&old);
                 self.quotes.remove(&old);
                 self.execution_fills.remove(&old);
@@ -567,7 +640,7 @@ impl Account {
             }
         }
     }
-    fn remember_terminal(&mut self, id: &str, status: OrderStatus) {
+    pub(crate) fn remember_terminal(&mut self, id: &str, status: OrderStatus) {
         if !self.terminal.contains_key(id) {
             self.terminal_queue.push_back(id.to_owned());
         }
@@ -602,6 +675,7 @@ impl Bitrue {
             return;
         }
         self.account.started = true;
+        self.account.settling.start(cx.now);
         cx.store.set_hedged(false);
         self.acquire_listen_key(cx);
         self.refresh_account(cx);
@@ -651,6 +725,7 @@ impl Bitrue {
         }
     }
     fn drop_listen_key(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.settling.stream_down(cx.now);
         self.account.socket = None;
         if let Some(timer) = self.account.keepalive.take() {
             cx.clear_timer(timer);
@@ -705,8 +780,22 @@ impl Bitrue {
                 self.account.order_queue.push_back(symbol);
             }
         }
-        if self.account.order_active.is_none() && self.account.order_timer.is_none() {
+        self.start_order_lane(cx);
+    }
+    /// Order reads and look-ups go out one at a time, at least 200 ms apart.
+    pub(crate) fn start_order_lane(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.order_active.is_none()
+            && self.account.order_timer.is_none()
+            && !self.account.settling.active
+        {
             self.next_orders(cx);
+        }
+    }
+    pub(crate) fn pace_order_lane(&mut self, cx: &mut Cx<'_, Pending>, delay: f64) {
+        let delay = delay.max(self.account.settling.paused(cx.now).unwrap_or(0.0));
+        let waiting = !self.account.order_queue.is_empty() || self.account.settling.waiting();
+        if waiting && self.account.order_timer.is_none() {
+            self.account.order_timer = Some(cx.set_timer(delay));
         }
     }
     /// After an Unknown seal: the named (else every) symbol's snapshot as a Primary read.
@@ -734,7 +823,17 @@ impl Bitrue {
         self.refresh_orders(cx, symbols);
     }
     fn next_orders(&mut self, cx: &mut Cx<'_, Pending>) {
-        let Some(symbol) = self.account.order_queue.pop_front() else {
+        if self.account.settling.paused(cx.now).is_some() {
+            return self.pace_order_lane(cx, 200.0);
+        }
+        if self.next_settle(cx, !self.account.order_queue.is_empty()) {
+            return;
+        }
+        // A whole pass takes minutes: markets with a position or an order come first.
+        let watched = self.watched_symbols(cx);
+        let queue = &mut self.account.order_queue;
+        let first = queue.iter().position(|symbol| watched.contains(symbol));
+        let Some(symbol) = queue.remove(first.unwrap_or(0)) else {
             return;
         };
         let primary = self.account.order_primary.remove(&symbol);
@@ -758,6 +857,7 @@ impl Bitrue {
     }
     fn order_finished(&mut self, cx: &mut Cx<'_, Pending>, symbol: String, read: OrderRead) {
         self.account.order_active = None;
+        self.account.order_read_old = false;
         // Loaded means the initial sweep finished, including visibly failed reads.
         // A failed symbol retains its snapshot and retries on its own backoff.
         self.account.initial_orders.remove(&symbol);
@@ -822,9 +922,7 @@ impl Bitrue {
             }
             cx.store.set_orders_loaded();
         }
-        if !self.account.order_queue.is_empty() && self.account.order_timer.is_none() {
-            self.account.order_timer = Some(cx.set_timer(if superseded { 500.0 } else { 200.0 }));
-        }
+        self.pace_order_lane(cx, if superseded { 500.0 } else { 200.0 });
     }
 
     pub(crate) fn lookup_order(
@@ -967,20 +1065,23 @@ impl Bitrue {
         }
         self.account.key_failures = 0;
         self.refresh_account(cx);
-        // One market per read, so a whole pass is slow: markets with a position come first.
-        let held = |symbol: &str| {
-            cx.store
-                .positions()
-                .iter()
-                .any(|p| p.symbol == symbol && p.contracts != 0.0)
-        };
+        // One market per read, so a whole pass is slow: those with a position or an order come first.
+        let watched = self.watched_symbols(cx);
         let mut symbols: Vec<String> = cx
             .store
             .markets()
             .iter()
             .map(|m| m.symbol.clone())
             .collect();
-        symbols.sort_by_key(|symbol| !held(symbol));
+        symbols.sort_by_key(|symbol| !watched.contains(symbol));
+        self.stream_live(&symbols);
+        // The read that is out may have missed what happened just before the stream opened.
+        if let Some(active) = self.account.order_active.clone()
+            && !self.account.order_queue.contains(&active)
+        {
+            self.account.order_read_old = true;
+            self.account.order_queue.push_front(active);
+        }
         self.refresh_orders(cx, symbols);
         true
     }
@@ -1018,7 +1119,11 @@ impl Bitrue {
             }
         } else if self.account.tick == Some(timer) {
             self.account.tick = Some(cx.set_poll_timer(2_000.0));
-            self.refresh_account(cx);
+            if self.account.settling.paused(cx.now).is_none() {
+                self.refresh_account(cx);
+                self.poll_orders_in_gap(cx);
+            }
+        } else if self.settle_timer(cx, timer) {
         } else if self.account.fast == Some(timer) {
             self.account.fast = None;
             self.account.snapshot_again = false;
@@ -1203,6 +1308,7 @@ impl Bitrue {
         // What was already announced, where this order's start is proven. REST progress
         // describes order state, so quantity it showed first is still to be announced.
         let announced = self.account.execution_fills.get(&id).copied();
+        let conditional = matches!(kind, OrderType::StopLoss | OrderType::TakeProfit);
         let start = announced.unwrap_or_else(|| {
             // Its start is unknown, and what it had filled may be older than the session:
             // new is what this execution itself states, and any growth since it was first seen.
@@ -1218,6 +1324,24 @@ impl Bitrue {
                     seen.min(EXECUTION_ROUNDING.subtract(filled, last))
                 })
         });
+        // What filled before the first row of an order this client did not know may be older
+        // than this session. Its trades say.
+        let started = self.account.settling.started();
+        let (old, unseen) = match announced {
+            None if start > 0.0 => (Old::Before(started), true),
+            _ => (Old::Filled(0.0), false),
+        };
+        let seen = Seen {
+            id: id.clone(),
+            filled,
+            conditional,
+            side: Some(side),
+            created: None,
+        };
+        self.track_order(cx.now, &market.symbol, &seen, old);
+        if !terminal(status) {
+            self.still_open(cx.now, &id);
+        }
         // The value at the delivered endpoint, else the order's own at the same quantity.
         let known = |quotes: &HashMap<String, (f64, f64)>| {
             quotes
@@ -1253,6 +1377,7 @@ impl Bitrue {
         // Growth a terminal row shows first may have no trade row of its own to follow.
         let announces = trade || terminal(status);
         let mut delivery_known = false;
+        let mut looked_up = None;
         if announces {
             // This execution at its own price, then whatever filled before it unannounced.
             let last = last_quantity
@@ -1280,14 +1405,24 @@ impl Bitrue {
                         PricedInterval::quotes(from, to, EXECUTION_ROUNDING).ok()
                     })
                     .and_then(|proof| self.account.execution(&id, proof).ok());
-                // It filled, whatever its price: at the order's average, or without one.
+                // Only its trades can price it better than the order's average. They are
+                // looked up, and it is announced with that or without a price otherwise.
+                let average = quote.map(|_| row.ap.0);
+                if exact.is_none() && self.account.settling.tracks(&id) {
+                    self.account.open_ledger(&id, start);
+                    looked_up = Some(Fills {
+                        ended: None,
+                        filled,
+                        proven: vec![(start, end, average)],
+                    });
+                    return None;
+                }
                 exact.or_else(|| {
-                    let average = quote.map(|_| row.ap.0);
                     let proof = PricedInterval::announced(interval, average, EXECUTION_ROUNDING);
                     self.account.execution(&id, proof).ok()
                 })
             });
-            delivery_known = priced.is_some() || rest.is_some();
+            delivery_known = priced.is_some() || rest.is_some() || looked_up.is_some();
             for delivery in [rest, priced].into_iter().flatten().flatten() {
                 cx.fill(Fill {
                     id: None,
@@ -1335,8 +1470,23 @@ impl Bitrue {
             self.account.quotes.insert(id.clone(), (filled, value));
         }
         self.account.progress(&id, filled, amount, time);
+        if looked_up.is_none() && unseen {
+            looked_up = Some(Fills {
+                filled,
+                ..Fills::default()
+            });
+        }
+        if let Some(fills) = looked_up {
+            self.owe_fills(cx, &id, fills);
+        }
         if terminal(status) {
             self.account.remember_terminal(&id, status);
+            let end = Fills {
+                ended: Some(status),
+                filled,
+                ..Fills::default()
+            };
+            self.order_ended(cx, &id, end);
         }
         if !terminal(status)
             && (self.account.terminal.contains_key(&id)
@@ -1440,6 +1590,7 @@ impl Bitrue {
             upnl: coin.sum_open_realized_amount.0,
         };
         data.balances.insert(coin.margin_coin.to_string(), balance);
+        data.locked += coin.account_lock.0;
         for group in groups {
             if group.contract_name.is_empty() {
                 self.reject_position(cx, data, None);
@@ -1892,6 +2043,11 @@ impl Bitrue {
         item: &str,
     ) {
         match request {
+            Request::SettleTrades { symbol, page } => {
+                if let Some(market) = cx.store.market(symbol) {
+                    crate::history::page_trade(page, item, market);
+                }
+            }
             Request::Snapshot { data, .. } => {
                 if self.snapshot_item(cx, data, item).is_err() {
                     data.invalid = true;
@@ -1991,14 +2147,21 @@ impl Bitrue {
             crate::wire::check(&response).is_ok()
         };
         if !valid {
-            let code = serde_json::from_str::<crate::wire::Envelope<'_>>(response.body)
+            let body = serde_json::from_str::<crate::wire::Envelope<'_>>(response.body)
                 .ok()
-                .and_then(|envelope| envelope.code.parse::<i64>().ok())
-                .or(Some(i64::from(response.status)));
-            self.account_failed_code(cx, request, code);
+                .and_then(|envelope| envelope.code.parse::<i64>().ok());
+            let refusal = crate::codes::read_refusal(&response, body);
+            let code = body.or(Some(i64::from(response.status)));
+            self.account_failed_code(cx, request, code, refusal);
             return;
         }
+        self.account.settling.answered();
         match request {
+            Request::Settle { id } => {
+                let detail = crate::trading::order_detail(response.body, &id);
+                self.settle_order(cx, &id, detail);
+            }
+            Request::SettleTrades { page, .. } => self.settle_page(cx, page),
             Request::Brackets { root, symbol, .. } => {
                 if cx.validate_read_root_context(root.context()).is_err() {
                     return;
@@ -2195,6 +2358,8 @@ impl Bitrue {
                     if !closed.is_empty() {
                         self.refresh_orders(cx, closed);
                     }
+                    self.account.settling.locked = data.locked > 0.0;
+                    self.sweep_markets(cx);
                 } else {
                     self.account.snapshot_again = true;
                 }
@@ -2236,7 +2401,28 @@ impl Bitrue {
                     return;
                 }
                 let complete = schema && !invalid;
-                let (success, _) = self.apply_orders(cx, &symbol, revision, rows, quotes, complete);
+                let listed: Vec<_> = rows
+                    .rows()
+                    .iter()
+                    .filter(|row| !terminal(row.status))
+                    .map(|row| Seen {
+                        id: row.id.clone(),
+                        filled: row.filled,
+                        conditional: matches!(
+                            row.kind,
+                            OrderType::StopLoss | OrderType::TakeProfit
+                        ),
+                        side: Some(row.side),
+                        // Bitrue's `transactTime` is when the order was created.
+                        created: Some(row.last_update).filter(|time| *time > 0.0),
+                    })
+                    .collect();
+                let (success, census) =
+                    self.apply_orders(cx, &symbol, revision, rows, quotes, complete);
+                if census {
+                    let after_open = !self.account.order_read_old;
+                    self.settle_listed(cx, &symbol, &listed, after_open);
+                }
                 let read = if success {
                     OrderRead::Reconciled
                 } else if complete {
@@ -2394,14 +2580,19 @@ impl Bitrue {
         let code = serde_json::from_str::<crate::wire::Envelope<'_>>(body)
             .ok()
             .and_then(|envelope| envelope.code.parse::<i64>().ok());
-        self.account_failed_code(cx, request, code);
+        let refusal = crate::codes::body_refusal(code);
+        self.account_failed_code(cx, request, code, refusal);
     }
     fn account_failed_code(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         request: Request,
         code: Option<i64>,
+        refusal: Refusal,
     ) {
+        if let Refusal::Limited { retry_after } = refusal {
+            self.pause_reads(cx, retry_after);
+        }
         // 403 here is the WAF limit, not the key, so it never ends a start.
         if matches!(code, Some(401 | -2014 | -2015 | -1022))
             && !matches!(
@@ -2465,6 +2656,8 @@ impl Bitrue {
                     self.order_finished(cx, symbol, OrderRead::Failed(reason));
                 }
             }
+            Request::Settle { id } => self.settle_failed(cx, Some(&id), &refusal),
+            Request::SettleTrades { .. } => self.settle_failed(cx, None, &refusal),
             _ => {}
         }
     }
