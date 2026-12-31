@@ -1657,7 +1657,10 @@ KuCoin Spot, WOO and Bitunix announce a fill even when nothing prices it (`Curso
 `price: 0`, which means "price not known": a consumer that adds up money must skip that price, never the fill. Each
 amount is announced once, so a price that arrives later only starts the next fill. Never fill the gap with the
 order's own price, which says at worst and not at what, and never read a value of zero as known. A Bitunix market
-order waits for the event that prices it.
+order waits for the event that prices it. Bitget classic and WOO rows may state only the order's average beside one
+fill's size: `Cursor::with_average` prices such a fill by what the total grew by, only where the fill is that whole
+growth and the earlier value is known, and leaves it "not known" otherwise, never at the average. On Bitget's inverse
+markets an average prices an order's first fill only.
 
 **`fillEventUnits.ts` lists the venues whose event is VERIFIED** — one
 execution, in `native` (placement) or `base` units. A venue absent there emits a

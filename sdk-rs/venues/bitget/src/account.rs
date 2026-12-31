@@ -2984,8 +2984,11 @@ impl BitgetFutures {
         // The first that is stated: 0 states none, and a negative one makes the report invalid.
         let prices = [raw.fill_price, raw.price_avg, raw.avg_price].map(|n| n.0.unwrap_or(0.0));
         let invalid = prices.into_iter().find(|price| *price < 0.0);
-        let stated = prices.into_iter().find(|price| *price > 0.0);
-        let price = invalid.or(stated).unwrap_or(0.0);
+        let [own, averages @ ..] = prices;
+        let price = invalid.unwrap_or(own);
+        let average = averages.into_iter().find(|price| *price > 0.0);
+        // Contracts worth dollars do not average in dollars: there it prices a first fill only.
+        let average = average.filter(|_| !self.inverse() || previous.quantity() == 0.0);
         let report = if let Some(amount) = raw.base_volume.0 {
             Report::Last {
                 amount,
@@ -3001,6 +3004,7 @@ impl BitgetFutures {
         let Ok(Some(prepared)) = previous.prepare_unpriced(report, Arithmetic::Binary) else {
             return;
         };
+        let prepared = previous.with_average(prepared, cumulative, average, Arithmetic::Binary);
         let execution = first_text(&[&raw.trade_id.text(), &raw.exec_id.text()]).to_owned();
         let key = if execution.is_empty() {
             format!(
