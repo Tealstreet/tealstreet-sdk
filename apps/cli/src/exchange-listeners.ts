@@ -2,6 +2,11 @@ import type { CLIPlatformAdapter, ExchangeLike } from '../../../packages/cli-cor
 import { noteCliEnforcedRiskFill } from '../../../packages/cli-core/src/order/enforcedRisk/gate';
 import type { ExchangeHealthMonitor } from '../../../packages/safe-cex/src/health/ExchangeHealthMonitor';
 import { OrderSide, type OrderFillEvent } from '../../../packages/safe-cex/src/types';
+import {
+  formatAmountAtStep,
+  formatPriceAtStep,
+  groupThousands,
+} from '../../../packages/utils/src/formatting/formatAtStep';
 import type { recordFill } from './audit-log';
 import { classifyForCLI, criticalErrorKey, errorEventClassification } from './error-classifier';
 import { U } from './console-glyphs';
@@ -23,10 +28,11 @@ const shownCriticalErrors = new Set<string>();
 onStorageOwnerChange(() => shownCriticalErrors.clear());
 
 /** Format a fill event for display. */
-function formatFill(fill: OrderFillEvent): string {
+function formatFill(fill: OrderFillEvent, exchange?: ExchangeLike): string {
+  const market = exchange?.store?.markets?.find((candidate) => candidate.symbol === fill.symbol);
   const side = fill.side === OrderSide.Buy ? 'Bought' : 'Sold';
-  const priceStr = fill.price?.toLocaleString() ?? 'market';
-  return `${side} ${fill.amount} ${fill.symbol} @ $${priceStr}`;
+  const price = fill.price ? `$${groupThousands(formatPriceAtStep(fill.price, market))}` : 'market';
+  return `${side} ${formatAmountAtStep(fill.amount, market)} ${fill.symbol} @ ${price}`;
 }
 
 // `use <account>` on an account that is already enabled hands back the same
@@ -72,7 +78,7 @@ export function setupExchangeListeners(
     } catch (error) {
       logger.info(`enforced risk: fill not journaled: ${error instanceof Error ? error.message : String(error)}`);
     }
-    const fillMsg = formatFill(fill);
+    const fillMsg = formatFill(fill, tradable);
     logger.info(`Fill: ${fillMsg}`, fill);
     // TSBUG-107 slice 4: attribute the fill back to the run/command that
     // placed the order (no-op when auditing is off or the order isn't

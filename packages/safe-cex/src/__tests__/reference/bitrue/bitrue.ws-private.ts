@@ -4,7 +4,7 @@ import type { BitrueExchange } from './bitrue.exchange';
 import { bigIntAsStringJsonParse } from '@tealstreet/json-parse/src/jsonParse';
 import { BaseWebSocket } from '../../../exchanges/base.ws';
 import { LogSeverity, Order, OrderSide, OrderStatus, OrderTimeInForce, OrderType } from '../../../types';
-import { cleanFloat, createIncrementalFills } from '../../../utils/incrementalFills';
+import { cleanFloat, createIncrementalFills, derivedPrice } from '../../../utils/incrementalFills';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { BASE_WS_URL, ENDPOINTS, ORDER_SIDE, ORDER_STATUS, ORDER_TYPE, WS_ORDER_TRADE_UPDATE } from './bitrue.types';
 import { reverseWsSymbol } from './bitrue.utils';
@@ -197,7 +197,11 @@ export class BitruePrivateWebsocket extends BaseWebSocket<BitrueExchange> {
         Number(update.L) > 0
           ? Number(update.L)
           : (previous === 0 || this.cumulativeValues.has(id)) && cumulativeValue !== undefined && execution.qty > 0
-            ? (cumulativeValue - (this.cumulativeValues.get(id) || 0)) / execution.qty
+            ? derivedPrice(
+                cumulativeValue - (this.cumulativeValues.get(id) || 0),
+                execution.qty,
+                execution.relativeError,
+              )
             : 0;
       if (execution.qty > 0 && price > 0)
         this.emitter.emit('fill', {

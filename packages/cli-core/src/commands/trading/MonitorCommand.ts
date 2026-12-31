@@ -16,6 +16,7 @@ import {
   separatorRow,
   renderTable,
 } from '../../table';
+import { displayPriceStep } from '../../utils/marketPrecision';
 
 const formatKnown = (value: number | null, render: (value: number) => string): string =>
   value !== null && Number.isFinite(value) ? render(value) : '—';
@@ -81,8 +82,8 @@ export function formatPositionsTable(exchange: Pick<ExchangeLike, 'store'>): str
   for (const pos of positions) {
     const ticker = exchange.store?.tickers?.find((t) => t.symbol === pos.symbol);
     const market = exchange.store?.markets?.find((m) => m.symbol === pos.symbol);
-    const pricePrecision = market?.precision?.price;
     const markPrice = ticker?.mark ?? ticker?.last ?? 0;
+    const pricePrecision = displayPriceStep(market, pos.entryPrice, markPrice);
     const sideStyle: TextStyle = pos.side === PositionSide.Long ? 'green' : 'red';
     const side = pos.side === PositionSide.Long ? 'LONG' : 'SHORT';
     const pnlStyle: TextStyle = pos.unrealizedPnl >= 0 ? 'green' : 'red';
@@ -144,7 +145,7 @@ export function formatOrdersTable(exchange: Pick<ExchangeLike, 'store'>): string
 
   for (const order of orders) {
     const market = exchange.store?.markets?.find((m) => m.symbol === order.symbol);
-    const pricePrecision = market?.precision?.price;
+    const pricePrecision = displayPriceStep(market, order.price, order.takeProfit, order.stopLoss);
     const sideStyle: TextStyle = order.side === 'buy' ? 'green' : 'red';
     const side = order.side === 'buy' ? 'BUY' : 'SELL';
     const type = formatOrderTypeLabel(order.type);
@@ -301,8 +302,8 @@ export function formatMultiAccountPositionsTable(accounts: AccountExchange[]): s
 
     const ticker = exchange.store?.tickers?.find((t) => t.symbol === pos.symbol);
     const market = exchange.store?.markets?.find((m) => m.symbol === pos.symbol);
-    const pricePrecision = market?.precision?.price;
     const markPrice = ticker?.mark ?? ticker?.last ?? 0;
+    const pricePrecision = displayPriceStep(market, pos.entryPrice, markPrice);
     const sideStyle: TextStyle = pos.side === PositionSide.Long ? 'green' : 'red';
     const side = pos.side === PositionSide.Long ? 'LONG' : 'SHORT';
     const pnlStyle: TextStyle = pos.unrealizedPnl >= 0 ? 'green' : 'red';
@@ -393,7 +394,7 @@ export function formatMultiAccountOrdersTable(accounts: AccountExchange[]): stri
     currentAccount = accountName;
 
     const market = exchange.store?.markets?.find((m) => m.symbol === order.symbol);
-    const pricePrecision = market?.precision?.price;
+    const pricePrecision = displayPriceStep(market, order.price, order.takeProfit, order.stopLoss);
     const sideStyle: TextStyle = order.side === 'buy' ? 'green' : 'red';
     const side = order.side === 'buy' ? 'BUY' : 'SELL';
     const type = formatOrderTypeLabel(order.type);
