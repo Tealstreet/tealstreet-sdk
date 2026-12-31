@@ -330,8 +330,9 @@ Resilience contract:
    - Reference: `hyperliquid.signing.ts:signUserSignedAction`
 
 3. **User-Signed Action (browser-wallet)** — Used for browser-based agent/builder-fee approval via MetaMask:
-   - EIP-712 sign with domain `chainId: 42161` (Arbitrum One) for mainnet, `chainId: 421614` (Arbitrum Sepolia) for testnet
-   - Submission payload uses `signatureChainId: "0xa4b1"` for mainnet, `"0x66eee"` for testnet
+   - EIP-712 sign with the domain `chainId` of the chain that the wallet is on, and submit the same one as `signatureChainId`
+   - Hyperliquid takes any chain, on both networks (checked 2026-12-31). Without a `chainId` the signing functions keep Arbitrum
+     (One, or Sepolia for testnet): a caller whose message several people sign needs one fixed chain
    - Reference: `hyperliquid.builderFee.ts:signBuilderFeeApproval`, `hyperliquid.agent.ts:signAgentApproval`
 
 ### Agent Wallets
@@ -438,8 +439,8 @@ fallback behavior for accounts whose builder approval predates any split.
 | ------------------------------ | ---------------------------- | ------- | --------------------------- | -------------------------------------------------------------------- |
 | Phantom Agent                  | `Exchange`                   | `1`     | `1337`                      | Trading operations (place/cancel/modify orders, leverage)            |
 | User-Signed (wallet-key)       | `HyperliquidSignTransaction` | `1`     | `421614` (always)           | Agent approval, builder fee, USD send, withdraw (via exchange class) |
-| User-Signed (browser, mainnet) | `HyperliquidSignTransaction` | `1`     | `42161` (Arbitrum One)      | Agent/builder-fee approval via MetaMask (mainnet)                    |
-| User-Signed (browser, testnet) | `HyperliquidSignTransaction` | `1`     | `421614` (Arbitrum Sepolia) | Agent/builder-fee approval via MetaMask (testnet)                    |
+| User-Signed (browser, mainnet) | `HyperliquidSignTransaction` | `1`     | the wallet's own            | Agent/builder-fee approval via MetaMask (mainnet)                    |
+| User-Signed (browser, testnet) | `HyperliquidSignTransaction` | `1`     | the wallet's own            | Agent/builder-fee approval via MetaMask (testnet)                    |
 
 ## Startup Sequence
 
