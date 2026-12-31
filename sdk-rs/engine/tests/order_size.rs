@@ -279,7 +279,7 @@ fn a_whole_position_stop_keeps_its_size_where_the_venue_ignores_it() {
         quantity_units: QuantityUnits::ContractCount as u32,
     };
     let (orders, told) = rules.resolve(&store, orders).unwrap();
-    assert_eq!((orders[0].amount, told[0].sent), (0.4, 0.004));
+    assert_eq!((orders[0].amount, told), (0.4, vec![]), "no size goes out");
 }
 
 /// A close or a stop cut short would leave part of the position open or unprotected.
@@ -320,6 +320,18 @@ fn an_opening_order_rounds_down_and_a_closing_one_to_the_nearest_step() {
     listed.is_spot = Some(true);
     let spot = store(listed);
     assert_eq!(unseen(&spot, OrderSize::Base(0.056)).unwrap().0, 5.0);
+    // Such a close is held to one step, never to the smallest opening order.
+    let mut larger = spot.market("BTCUSDT").unwrap().clone();
+    larger.limits.amount.min = 10.0;
+    for (value, amount) in [("0.056", 5.0), ("0.006", 0.6)] {
+        let size = format!(r#"{{"unit":"base","value":{value}}}"#);
+        let sell = place(&row("stop_market", "sell", &size, ""));
+        let Command::PlaceSizedOrders { orders, .. } = sell else {
+            panic!("not sized")
+        };
+        let resolved = rules(true).resolve(&store(larger.clone()), orders).unwrap();
+        assert_eq!(resolved.0[0].amount, amount, "{value}");
+    }
     for (down, sent) in [(false, 6.0), (true, 5.0)] {
         let size = r#"{"unit":"base","value":0.056}"#;
         let sell = row("stop_market", "sell", size, "");

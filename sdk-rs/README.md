@@ -919,14 +919,17 @@ engine reads the command. **Nothing sends it yet.**
 An opening order's value is rounded down to the venue's step. An order that only reduces goes to the nearest step, so a
 stop or close is never cut short; Hyperliquid Spot rounds that down too (`Venue::rounds_spot_closes_down`). This is
 the rule of `sendableOrderSize`. A size too small to send is judged by the rule plain amounts have (next section), and
-the refusal names coins or dollars. `size` and `amount` together do not decode. An edit of an order the store has not seen may be of a stop
-or of an opening order, so off Spot it is refused where the two rules give different sizes.
+the refusal names coins or dollars, for every order of the command. `size` and `amount` together do not decode. An edit
+of an order the store has not seen may be of a stop or of an opening order, so off Spot it is refused where the two
+rules give different sizes.
 
 - **An edit is a command of its own**, `amendOrderSize {id, symbol, size, price?}`, with the order's new total. An older
   engine ignores an unknown field on `amendOrder`, so it would change the price and silently leave the size.
 - **The answer** is the event `order.size_sent`, at any log level: `command`, `index`, `symbol`, `unit`, `sent` and
   `entered`, which is absent for the whole position. A dollar value on a linear market is left to the reader, which
-  knows the price. Only orders that go to the venue are told. A sized order gets no `order.size_rounded`, which counts the venue's units.
+  knows the price. It is told when the venue gets the command, so not for an order or edit the engine refuses or
+  leaves out, nor for a stop whose size the venue ignores. A sized order gets no `order.size_rounded`, which counts
+  the venue's units.
 - **An older engine or server refuses a sized order**, because `amount` is missing. `hosts/native` refuses both
   commands until its audits, fences and own-placement records read them.
 - **Refused:** options, which are counted in contracts, and venues whose step is not known to be in the order's unit

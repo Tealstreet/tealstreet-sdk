@@ -4,13 +4,13 @@
 //! is rounded down, never larger than entered; one that only reduces goes to the nearest step, as
 //! `sendableOrderSize` does, so a stop or close is never cut short. A size too small to send is
 //! judged by the rule plain amounts have, `order_minimum`.
-use crate::Command;
 use crate::error::VenueError;
 use crate::model::{Market, OrderSide, OrderType, PlaceOrderOpts, PositionSide};
 use crate::order_minimum::{
     OrderMinimum, SizeRules, closing, protective, refusal, resting_closing, worth,
 };
 use crate::store::Store;
+use crate::{Command, CommandId};
 use serde::{Deserialize, Deserializer, de};
 use serde_json::value::RawValue;
 
@@ -106,6 +106,36 @@ pub struct SentSize {
     /// Absent for the whole position.
     pub entered: Option<f64>,
     pub sent: f64,
+}
+
+/// Which commands named a size, and what it goes out as, until the venue gets the command: the engine
+/// may still refuse it or make it wait, and only an order that goes out has a sent size.
+#[derive(Default)]
+pub(crate) struct UntoldSizes(Vec<(CommandId, Vec<SentSize>)>);
+
+impl UntoldSizes {
+    #[cfg(all(test, feature = "order-locks"))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `command` named a size and has waited since.
+    pub(crate) fn waits(&self, command: Option<CommandId>) -> bool {
+        self.0.iter().any(|(known, _)| Some(*known) == command)
+    }
+
+    pub(crate) fn keep(&mut self, command: Option<CommandId>, sizes: Vec<SentSize>) {
+        // A repeated ID leaves the live command's alone.
+        if let Some(id) = command.filter(|_| !self.waits(command)) {
+            self.0.push((id, sizes));
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn take(&mut self, command: Option<CommandId>) -> Vec<SentSize> {
+        let at = (self.0.iter()).position(|(known, _)| Some(*known) == command);
+        at.map_or_else(Vec::new, |at| self.0.swap_remove(at).1)
+    }
 }
 
 /// What a venue says about its sizes.
@@ -304,7 +334,7 @@ impl Rules<'_> {
         let to_nearest = closes && !(spot && self.spot_closes_down);
         let amount = match row.closing {
             _ if self.sizes.ignores_size(row.kind, row.close) => {
-                return Ok((exact, tell(Some(entered), entered)));
+                return Ok((exact, None));
             }
             // It may be a stop, which must not shrink, or an opening order, which must not grow.
             None if !spot && nearest != down => {
@@ -320,14 +350,17 @@ impl Rules<'_> {
             in_coins: true,
             ..self.sizes
         };
-        let too_small = |closes| refusal(market, minimum, exact, closes, &sizes);
-        if let Some(reason) = too_small(to_nearest) {
-            // Only what the engine's own check refuses too may be left to it.
-            return if row.placed && too_small(closes).is_some() {
+        if let Some(reason) = refusal(market, minimum, exact, closes, &sizes) {
+            // The engine's check of placements says the same, and decides what the batch does.
+            return if row.placed {
                 Ok((exact, None))
             } else {
                 Err(reason)
             };
+        }
+        if amount <= 0.0 && closes && minimum.step > 0.0 {
+            // Less than a step of a close that rounds down: the venue judges it, as a plain amount.
+            return Ok((exact, None));
         }
         if !(amount.is_finite() && amount > 0.0) {
             return Err(format!("The order step of {symbol} is not known."));

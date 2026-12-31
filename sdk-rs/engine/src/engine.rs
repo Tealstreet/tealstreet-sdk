@@ -2470,6 +2470,7 @@ struct IoCore {
     /// so the request registry alone cannot say a command was a setting.
     setting_commands: std::collections::HashSet<CommandId>,
     held_openings: crate::held_openings::HeldOpenings,
+    untold_sizes: crate::order_size::UntoldSizes,
     /// Writes no user asked for (Hyperliquid's setReferrer): their terminal is silent.
     #[cfg(feature = "command-referrer")]
     background_writes: std::collections::HashSet<CommandId>,
@@ -2804,6 +2805,7 @@ impl Default for IoCore {
             order_locks: crate::order_locks::OrderLocks::default(),
             setting_commands: Default::default(),
             held_openings: Default::default(),
+            untold_sizes: Default::default(),
             #[cfg(feature = "command-referrer")]
             background_writes: Default::default(),
             #[cfg(feature = "order-locks")]
@@ -5142,6 +5144,8 @@ impl crate::engine::CoreCx<'_> {
         #[cfg(feature = "gone-orders")]
         self.gone_orders().forget(command);
         let result = self.io.core.held_openings.finish(command, result);
+        // Still untold: the engine refused the command, so its sizes never went out.
+        self.io.core.untold_sizes.take(Some(command));
         let notice = match result {
             Ok(result) => Notice::CommandDone { command, result },
             Err(error) => {
@@ -8096,15 +8100,12 @@ impl<V: Venue> Engine<V> {
             spot_closes_down: venue.rounds_spot_closes_down(),
             quantity_units: capabilities.quantity_units as u32,
         };
-        let core = &mut self.io.core;
         settle_size(
             &rules,
             &self.store,
             command,
             capabilities.amend_with_symbol,
-            &mut core.actions,
-            &mut core.health,
-            core.min_level,
+            &mut self.io.core.untold_sizes,
         )
     }
 
@@ -8915,7 +8916,9 @@ impl<V: Venue> Engine<V> {
                 let minimum =
                     |market: &crate::model::Market, kind| self.venue.order_minimum(market, kind);
                 let size_rules = crate::order_minimum::SizeRules {
-                    in_coins: sized.is_some(),
+                    // One that had to wait comes back as a plain command.
+                    in_coins: sized.is_some()
+                        || cx.io.core.untold_sizes.waits(command.completion_id()),
                     ..self.venue.size_rules()
                 };
                 let checked = crate::order_minimum::settle_command(
@@ -8924,13 +8927,15 @@ impl<V: Venue> Engine<V> {
                     &minimum,
                     &size_rules,
                 );
+                let mut told = sized.and_then(Result::ok);
                 let mut held = match checked {
                     Ok((held, rounded)) => {
+                        if let (Some(held), Some(told)) = (&held, &mut told) {
+                            told.retain(|size| !held.holds(size.index));
+                        }
                         let core = &mut cx.io.core;
-                        tell_order_sizes(
+                        tell_rounded_sizes(
                             command.completion_id().unwrap_or_default(),
-                            sized.and_then(Result::ok).unwrap_or_default(),
-                            held.as_ref(),
                             rounded,
                             &mut core.actions,
                             &mut core.health,
@@ -8966,12 +8971,16 @@ impl<V: Venue> Engine<V> {
                 let unchecked = !guarded;
                 #[cfg(not(feature = "order-locks"))]
                 let unchecked = true;
+                let id = command.completion_id();
                 if unchecked {
                     cx.io.core.held_openings.keep(held.take());
+                    if let Some(told) = told.take() {
+                        cx.io.core.untold_sizes.keep(id, told);
+                    }
                 }
                 #[cfg(feature = "order-locks")]
                 if guarded {
-                    let id = match &command {
+                    let locked = match &command {
                         Command::PlaceOrders { command, .. }
                         | Command::AmendOrder { command, .. }
                         | Command::AmendOrderWithSymbol { command, .. }
@@ -8981,7 +8990,7 @@ impl<V: Venue> Engine<V> {
                         | Command::CancelSymbolOrders { command, .. } => Some(*command),
                         _ => None,
                     };
-                    if id.is_some_and(|id| cx.io.core.order_locks.contains(id)) {
+                    if locked.is_some_and(|id| cx.io.core.order_locks.contains(id)) {
                         cx.notice(
                             Level::Error,
                             log_code::COMMAND_DUPLICATE,
@@ -8990,6 +8999,9 @@ impl<V: Venue> Engine<V> {
                         return;
                     }
                     cx.io.core.held_openings.keep(held.take());
+                    if let Some(told) = told.take() {
+                        cx.io.core.untold_sizes.keep(id, told);
+                    }
                     if cx
                         .io
                         .core
@@ -9099,6 +9111,14 @@ impl<V: Venue> Engine<V> {
                     return;
                 }
                 cx.io.begin_command_entry(command.completion_id());
+                let core = &mut cx.io.core;
+                tell_sent_sizes(
+                    command.completion_id(),
+                    &mut core.untold_sizes,
+                    &mut core.actions,
+                    &mut core.health,
+                    core.min_level,
+                );
                 // The classifier takes intent from the command, never the venue
                 // (an amend's cancel leg is still an amend).
                 cx.io.core.request_contexts.dispatch = command
@@ -11250,18 +11270,17 @@ fn auth_kind(kind: &str) -> Option<ErrorKind> {
 /// What the sized orders of a command go out as, or why it can't be sent.
 type SettledSizes = Result<Vec<crate::order_size::SentSize>, VenueError>;
 
-/// Turns a sized command into the plain one it means, or says why it can't be sent. What a
-/// placement's sizes go out as is told later, once it is known which of them do. Shared by the
-/// venues, as everything below, to keep each build small.
+/// Turns a sized command into the plain one it means, or says why it can't be sent. What the sizes
+/// go out as is told when the venue gets the command (`UntoldSizes`); a placement's are noted later,
+/// once it is known which of its orders go out. Shared by the venues, as everything below, to keep
+/// each build small.
 #[inline(never)]
 fn settle_size(
     rules: &crate::order_size::Rules,
     store: &Store,
     command: &mut Command,
     by_symbol: bool,
-    actions: &mut Vec<Action>,
-    health: &mut Health,
-    min_level: Level,
+    untold: &mut crate::order_size::UntoldSizes,
 ) -> Option<SettledSizes> {
     Some(
         rules
@@ -11271,27 +11290,21 @@ fn settle_size(
                 if matches!(command, Command::PlaceOrders { .. }) {
                     return told;
                 }
-                let id = command.completion_id().unwrap_or_default();
-                tell_order_sizes(id, told, None, Vec::new(), actions, health, min_level);
+                untold.keep(command.completion_id(), told);
                 Vec::new()
             }),
     )
 }
 
-/// Tells what each size goes out as, but for the `held` orders, which do not go out.
+/// Tells which sizes were rounded.
 #[inline(never)]
-fn tell_order_sizes(
+fn tell_rounded_sizes(
     id: CommandId,
-    mut told: Vec<crate::order_size::SentSize>,
-    held: Option<&crate::held_openings::Held>,
     rounded: Vec<crate::order_minimum::RoundedSize>,
     actions: &mut Vec<Action>,
     health: &mut Health,
     min_level: Level,
 ) {
-    if let Some(held) = held {
-        told.retain(|size| !held.holds(size.index));
-    }
     for size in rounded {
         let event = LogEvent {
             level: Level::Info,
@@ -11307,7 +11320,19 @@ fn tell_order_sizes(
         };
         push_event(actions, health, min_level, event);
     }
-    for size in told {
+}
+
+/// Tells what each size of `command` goes out as, now that the venue gets it.
+#[inline(never)]
+fn tell_sent_sizes(
+    command: Option<CommandId>,
+    untold: &mut crate::order_size::UntoldSizes,
+    actions: &mut Vec<Action>,
+    health: &mut Health,
+    min_level: Level,
+) {
+    let id = command.unwrap_or_default();
+    for size in untold.take(command) {
         let mut fields: Vec<(&'static str, Value)> = vec![
             ("command", id.into()),
             ("index", (size.index as u32).into()),
@@ -12409,6 +12434,106 @@ mod streaming_tests {
         assert_eq!(engine.io.core.held_openings.len(), 1);
         complete_held(&mut engine, 1, false);
         assert_eq!(engine.io.core.held_openings.len(), 0);
+    }
+
+    /// The `order.size_sent` events of `engine`, and whether `command` was refused.
+    #[cfg(feature = "order-locks")]
+    fn sizes_told(engine: &mut Engine<StreamVenue>, command: u32) -> (usize, bool) {
+        let actions: Vec<_> = engine.drain_actions().collect();
+        let told = |action: &&Action| {
+            matches!(action, Action::Notice(Notice::Event(event))
+                if event.code == log_code::ORDER_SIZE_SENT)
+        };
+        let refused = actions.iter().any(|action| {
+            matches!(action, Action::Notice(Notice::CommandFailed { command: id, .. }) if *id == command)
+        });
+        (actions.iter().filter(told).count(), refused)
+    }
+
+    /// TEAL-1400: an order or edit the engine refuses has no sent size.
+    #[cfg(feature = "order-locks")]
+    #[test]
+    fn a_size_is_told_only_when_the_venue_gets_the_command() {
+        let sized = |command: u32, symbol: &str| {
+            crate::command::decode_command(&format!(
+                r#"{{"op":"placeOrders","command":{command},"orders":[{{"symbol":"{symbol}","type":"limit","side":"buy","price":100,"size":{{"unit":"base","value":5}}}}]}}"#
+            ))
+            .unwrap()
+        };
+        let mut engine = frame_engine();
+        let listed = |symbol: &str| -> crate::model::Market {
+            serde_json::from_value(serde_json::json!({
+                "id": symbol, "symbol": symbol, "base": symbol, "quote": "USD", "active": true,
+                "precision": {"amount": 1, "price": 1},
+                "limits": {"amount": {"min": 1, "max": 100}, "leverage": {"min": 1, "max": 10}}
+            }))
+            .unwrap()
+        };
+        engine.store.set_markets(vec![listed("A"), listed("B")]);
+        engine.handle(0., Event::Command(held_place(1, "A")));
+        engine.io.core.order_locks.note_write();
+        complete_held(&mut engine, 1, true);
+        assert!(engine.io.core.order_locks.uncertain("A"));
+        let _ = engine.drain_actions().count();
+
+        engine.handle(0., Event::Command(sized(2, "A")));
+        assert_eq!(
+            sizes_told(&mut engine, 2),
+            (0, true),
+            "refused by the fence"
+        );
+        engine.handle(0., Event::Command(sized(3, "B")));
+        assert_eq!(sizes_told(&mut engine, 3), (1, false), "the venue has it");
+
+        complete_held(&mut engine, 3, false);
+
+        // A stop is not moved to where the market already is.
+        engine.store.set_tickers(vec![crate::model::Ticker {
+            id: "B".into(),
+            symbol: "B".into(),
+            last: 75.,
+            mark: 75.,
+            index: 75.,
+            ..Default::default()
+        }]);
+        engine.store.upsert_order(crate::model::Order {
+            id: "stop".into(),
+            parent_id: None,
+            status: crate::model::OrderStatus::Open,
+            symbol: "B".into(),
+            kind: crate::model::OrderType::StopLoss,
+            side: crate::model::OrderSide::Sell,
+            price: 70.,
+            amount: 5.,
+            filled: 0.,
+            remaining: 5.,
+            reduce_only: true,
+            close: None,
+            client_order_id: None,
+            time_in_force: None,
+            last_update: 0.,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        });
+        let amend = r#"{"op":"amendOrderSize","command":4,"id":"stop","symbol":"B","price":80,"size":{"unit":"base","value":3}}"#;
+        engine.handle(
+            0.,
+            Event::Command(crate::command::decode_command(amend).unwrap()),
+        );
+        let actions: Vec<_> = engine.drain_actions().collect();
+        assert!(
+            actions.iter().any(|action| matches!(action,
+                Action::Notice(Notice::CommandFailed { command: 4, error })
+                    if error.cause_code == Some(crate::ErrorCause::ProtectiveAmendRefused))),
+            "{actions:?}"
+        );
+        assert!(
+            !format!("{actions:?}").contains("order.size_sent"),
+            "{actions:?}"
+        );
+        assert!(engine.io.core.untold_sizes.is_empty());
     }
 
     #[cfg(feature = "order-locks")]
@@ -15446,6 +15571,60 @@ mod placement_ack_tests {
                 Action::ClearTimer { .. } => None,
                 _ => armed,
             })
+    }
+
+    /// TEAL-1400: an edit in coins may wait for its order's placement. Its size is told when it goes
+    /// on, and a refusal by then still names coins, not contracts.
+    #[test]
+    fn a_sized_edit_that_waits_stays_one() {
+        let amend = r#"{"op":"amendOrderSize","command":2,"id":"7","symbol":"BTCUSDT","size":{"unit":"base","value":50}}"#;
+        for (least, answer) in [
+            (1, Ok(r#"["7"]"#)),
+            (
+                60,
+                Err("Order size 50 BTC is below the market's minimum of 300 BTC."),
+            ),
+        ] {
+            let listed = |least: u32| {
+                let market: crate::model::Market = serde_json::from_value(serde_json::json!({
+                    "id": "BTC", "symbol": "BTCUSDT", "base": "BTC", "quote": "USDT",
+                    "active": true, "contractSize": 5, "precision": {"amount": 1, "price": 1},
+                    "limits": {"amount": {"min": least, "max": 1000},
+                               "leverage": {"min": 1, "max": 10}}
+                }))
+                .unwrap();
+                vec![market]
+            };
+            let mut engine = engine(true);
+            engine.store_mut().set_markets(listed(1));
+            place(&mut engine, 0.);
+            let _ = results(&mut engine);
+            let edit = crate::command::decode_command(amend).unwrap();
+            engine.handle(1., Event::Command(edit));
+            let waiting: Vec<_> = engine.drain_actions().collect();
+            assert!(!format!("{waiting:?}").contains("order.size_sent"));
+            assert!(engine.venue().sent.is_empty(), "it waits for order 7");
+
+            engine.store_mut().set_markets(listed(least));
+            let socket = SocketId(1);
+            engine.handle(2., Event::WsMessage { socket, text: "7" });
+            let actions: Vec<_> = engine.drain_actions().collect();
+            let told = actions.iter().filter(|action| {
+                matches!(action, Action::Notice(Notice::Event(event))
+                    if event.code == log_code::ORDER_SIZE_SENT)
+            });
+            assert_eq!(told.count(), usize::from(answer.is_ok()));
+            let ended = actions.iter().find_map(|action| match action {
+                Action::Notice(Notice::CommandDone { command: 2, result }) => {
+                    Some(Ok(result.as_str()))
+                }
+                Action::Notice(Notice::CommandFailed { command: 2, error }) => {
+                    Some(Err(error.message.as_str()))
+                }
+                _ => None,
+            });
+            assert_eq!(ended, Some(answer));
+        }
     }
 
     /// TEAL-1370: an order marked `close` only ever reduces a position. Spot has none, and
