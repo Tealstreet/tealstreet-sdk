@@ -7,6 +7,18 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-31 — #4996 raises combined again, measured together with what master gained meanwhile
+
+The combined row of #4977 below was measured on master `2c5ffbc7`. Since then master itself grew by 158442 B, to
+[24777570 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52913641946) at `a389e3ae`: the ApeX edit that keeps a stop
+(#4984), waiting orders with a stop (#4959), orders that are never larger than entered (#4978) and smaller changes. A cancel
+beside other commands and its follow-up here (TEAL-1426) add 144039 B to that. CI measured `0379fa3c` at the size below,
+52745 B over. The cap is rule 17 on it: plus the 131072 B reserve, rounded up to a KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [24921609](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52914431071/job/163821063323) | 24868864 | 25053184 |
+
 ## 2026-12-31 — #4996 raises ApeX for the edit that keeps a stop, together with a cancel beside other commands
 
 Two changes meet in this module. #4984 (TEAL-1431), the ApeX edit that keeps the stop of the part that filled, took master from
