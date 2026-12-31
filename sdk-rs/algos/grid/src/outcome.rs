@@ -113,6 +113,8 @@ pub enum CancelOutcome {
     Confirmed,
     /// The venue says the order already ended.
     AlreadyEnded,
+    /// The venue says the order is no longer open, but not whether it filled.
+    EndedUnread,
     /// Unknown, or no answer within 8 seconds.
     Unconfirmed,
 }
@@ -140,9 +142,15 @@ pub fn level_cancel(
     match outcome {
         CancelOutcome::Confirmed => CancelAction::Ended,
         CancelOutcome::AlreadyEnded => CancelAction::ReadOrder,
-        CancelOutcome::Unconfirmed if closing_for_loss => CancelAction::KeepWatching,
-        CancelOutcome::Unconfirmed if !has_stop => CancelAction::PauseUnprotected,
-        CancelOutcome::Unconfirmed => CancelAction::Pause(StopReason::UnknownOutcome),
+        CancelOutcome::Unconfirmed | CancelOutcome::EndedUnread if closing_for_loss => {
+            CancelAction::KeepWatching
+        }
+        CancelOutcome::Unconfirmed | CancelOutcome::EndedUnread if !has_stop => {
+            CancelAction::PauseUnprotected
+        }
+        CancelOutcome::Unconfirmed | CancelOutcome::EndedUnread => {
+            CancelAction::Pause(StopReason::UnknownOutcome)
+        }
     }
 }
 
