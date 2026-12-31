@@ -311,6 +311,16 @@ describe('StopCommand — a stop sell on a spot market', () => {
     expect(lastOrder(ex).amount).toBeGreaterThan(0);
   });
 
+  it('rounds a stop buy down like any other buy, and a protective one to the nearest step', async () => {
+    const sized = async (ex: ExchangeLike) => {
+      await new StopCommand().execute(ctx(['stop', 'buy', '$78', 'at', '51000'], ex));
+      return lastOrder(ex).amount;
+    };
+    // A little over one and a half steps.
+    expect(await sized(spot('bybitspot'))).toBe(0.001);
+    expect(await sized(makeExchange([pos({ side: PositionSide.Short })]))).toBe(0.002);
+  });
+
   it('still covers the whole position on a perp', async () => {
     const ex = makeExchange([pos()]);
     await new StopCommand().execute(ctx(['stop', 'sell', 'at', '49000'], ex));
@@ -814,7 +824,8 @@ describe('StopCommand — spot markets (TEAL-1255)', () => {
 
     const placed = await run('$500');
     expect(placed.error).toBeUndefined();
-    expect(placed.spent).toBeCloseTo(500, 1);
+    // A Spot buy rounds down: $500 is just under ten steps of 0.001 at 50000.01.
+    expect(placed.spent).toBeCloseTo(450, 1);
 
     const rejected = await run('$500', vi.fn().mockRejectedValue(new Error('venue said no')));
     expect(rejected.error).toMatch(/venue said no/);

@@ -31,6 +31,16 @@ step arithmetic), `orderPricing.ts` (the `Market`-shaped rules plus
 `venueSupportsInfinityStops`), `shouldRoundSizeDown.ts` and
 `downSizeReduceOrder.ts`.
 
+**No opening order is sent larger than entered (TEAL-1400).** `sendableOrderSize(size, order, market, exchangeName)`
+is the size that goes out, for a placement and an amend alike: an order that can open or grow a position is rounded
+DOWN to the step on every venue, one that can only reduce (`reduceOnly`, `close`, a stop or take-profit) to the
+nearest. On Spot only a stop, take profit or trailing stop that sells is one (`canOnlyReduce` in `packages/math`). `roundOrderSize` and `roundMarketOrderSize` do not know the direction and keep rounding to nearest: use
+`roundOpeningSizeDown` only for a size that opens, never for a stop or a close. Compare it with the entered size to tell the trader. An amend used to round to nearest so that it never
+shrank an order nobody asked to shrink; but only a NEW size is rounded, a price-only amend carries none, and
+rounding a new size up made the order larger than typed. The engine applies the same rule and tolerance again, so a
+size rounded here goes out unchanged. A dollar or coin amount converts with `convertFromQuoteSizeToNative` or
+`convertFromBaseSizeToNative` and `'down'`; without it they round to nearest, for closes.
+
 They moved out of `apps/web` because a host-local policy is a policy only one
 host obeys, and that had already happened: the CLI adapter applied none of it.
 `downSizeReduceOrder` took a web `OpenOrder` (`Order & { account }`) and reads
@@ -636,6 +646,14 @@ entries } }` names every entry the trader can cancel (working rows and
   (`noPrice`); the reducing part itself still always goes through in cap mode
   (R3). Accepted limitation: one-way: resting entries never earn closing
   credit, so an entry that would in fact close can cap or refuse an opening.
+- **A waiting entry's own stop is never the position's** (`isWaitingEntryLeg`, TEAL-1404). BloFin, Bitrue, KuCoin,
+  Bitunix and Phemex list it as a stop row of its own. The walk and `exactVenueWorlds` skip it, also in an edit of
+  that stop itself, which is priced once, through its entry (`pricesEntryStop`). A row marked standalone is never one.
+  The crate's `is_waiting_entry_leg` is the same rule.
+  It says where its entry's stop rests (`listedStopOf`): an entry whose own row and reservation name none is priced at
+  it, and one listed farther than they say counts there. `listedSizeOf` is its size, its
+  entry's where the row is part of that entry (`followsItsEntry`: by what the row is, never by exchange name, and only until the entry starts to fill);
+  `decideOpeningAmend` and `decideStopEdit` refuse with `stopCoversLess` by it.
 - **Hedge mode: a working row's leg comes from the host's `legOf`** (TEAL-487).
   A Binance hedge closer (a sell on the long leg) is not reduce-only, so
   without it a long's take profit reads as a short entry and over-refuses
@@ -1155,10 +1173,10 @@ entries } }` names every entry the trader can cancel (working rows and
   host has folded it yet; a missing record stays missing (an unread entry
   still refuses). The host still folds the new stop into its durable record
   when it sends the amend.
-The TEAL-479/512 absent-capability digest baseline includes TEAL-736's exact-world
-correction for duplicate known-bracket evidence. Both 40k seeds were compared
-against the old core and a control containing only that correction; new admits
-were bounded by the independent venue walk before refreshing the digests.
+  The TEAL-479/512 absent-capability digest baseline includes TEAL-736's exact-world
+  correction for duplicate known-bracket evidence. Both 40k seeds were compared
+  against the old core and a control containing only that correction; new admits
+  were bounded by the independent venue walk before refreshing the digests.
 
 - **An accepted replacement can resolve an unread entry stop (TEAL-479).**
   The host supplies `entryStopReplacementOf(row)` with `scope: 'order'` and

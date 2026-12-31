@@ -1,3 +1,4 @@
+import { roundedSizesOf, withRoundedSizes } from '../roundedSizes';
 import type { Order, PlaceOrderOpts } from '../types';
 
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
@@ -147,7 +148,10 @@ export type WorkerOrderIds = { orderIds: string[]; clientOrderId?: string };
 
 export const encodeWorkerOrderIds = (orderIds: string[]): WorkerOrderIds => {
   const clientOrderId = replacementClientOrderIdOf(orderIds);
-  return { orderIds: [...orderIds], ...(clientOrderId ? { clientOrderId } : {}) };
+  return {
+    orderIds: withRoundedSizes([...orderIds], roundedSizesOf(orderIds)),
+    ...(clientOrderId ? { clientOrderId } : {}),
+  };
 };
 
 const invalidWorkerOrderIds = (orderIds: readonly unknown[] | undefined, clientOrderId: unknown): never => {
@@ -167,7 +171,9 @@ export const decodeWorkerOrderIds = (result: unknown): ReplacementOrderIds => {
     return invalidWorkerOrderIds(undefined, undefined);
   const rawIds = 'orderIds' in result ? result.orderIds : undefined;
   const clientOrderId = 'clientOrderId' in result ? result.clientOrderId : undefined;
-  const orderIds: unknown[] | undefined = Array.isArray(rawIds) ? [...rawIds] : undefined;
+  const orderIds: unknown[] | undefined = Array.isArray(rawIds)
+    ? withRoundedSizes([...rawIds], roundedSizesOf(rawIds))
+    : undefined;
   if (!orderIds || !orderIds.every((id): id is string => typeof id === 'string')
     || (clientOrderId !== undefined && typeof clientOrderId !== 'string'))
     return invalidWorkerOrderIds(orderIds, clientOrderId);

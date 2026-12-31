@@ -646,7 +646,7 @@ fn hf_native_place_and_amend_keep_caller_identity_on_original() {
     assert_eq!(r.method, Method::Post);
     assert_eq!(
         serde_json::from_str::<Value>(r.body.as_deref().unwrap()).unwrap(),
-        json!({"clientOid":"caller-123","symbol":"BTC-USDT","type":"limit","side":"buy","price":"95.3","size":"1.235","timeInForce":"GTC"})
+        json!({"clientOid":"caller-123","symbol":"BTC-USDT","type":"limit","side":"buy","price":"95.3","size":"1.234","timeInForce":"GTC"})
     );
     assert!(
         r.headers
@@ -1185,34 +1185,37 @@ fn caller_symbol_native_amend_works_before_the_order_is_cached() {
         let r = h.http("/hf/orders/alter");
         assert_eq!(
             serde_json::from_str::<Value>(r.body.as_deref().unwrap()).unwrap(),
-            json!({"symbol":"ETH-USDT","orderId":"uncached-order","newPrice":"12.35","newSize":"2.35"})
+            json!({"symbol":"ETH-USDT","orderId":"uncached-order","newPrice":"12.35","newSize":"2.34"})
         );
         h.respond(&r, 200, &json!({"code":"200000","data":data}).to_string());
         assert_eq!(h.done(1).unwrap(), json!([expected]));
     }
 }
 // The engine checks a symbol-routed amend against the named market even before
-// the order is cached; its kind is unknown, so it is held only to one step.
+// the order is cached: on Spot a new size is rounded down first, whatever its kind.
 #[test]
 fn caller_symbol_amend_rounding_to_zero_is_refused_before_the_alter() {
-    let mut h = H::new(true);
-    h.command(Command::AmendOrderWithSymbol {
-        command: 1,
-        id: "uncached-order".into(),
-        symbol: "ETH-USDT".into(),
-        price: Some(12.345),
-        amount: Some(0.001),
-    });
-    let error = h.done(1).unwrap_err();
-    assert!(
-        error.contains("Order size 0.001 ETH is below KuCoin's smallest order step"),
-        "{error}"
-    );
-    assert!(
-        !h.requests.iter().any(|r| r.url.contains("/orders/alter")),
-        "{:?}",
-        h.requests
-    );
+    // The second is over half a step: nothing is left of it once it is rounded down.
+    for amount in [0.001, 0.006] {
+        let mut h = H::new(true);
+        h.command(Command::AmendOrderWithSymbol {
+            command: 1,
+            id: "uncached-order".into(),
+            symbol: "ETH-USDT".into(),
+            price: Some(12.345),
+            amount: Some(amount),
+        });
+        let error = h.done(1).unwrap_err();
+        assert!(
+            error.contains(&format!("Order size {amount} ETH is below KuCoin's ")),
+            "{error}"
+        );
+        assert!(
+            !h.requests.iter().any(|r| r.url.contains("/orders/alter")),
+            "{:?}",
+            h.requests
+        );
+    }
 }
 
 #[test]
@@ -2951,20 +2954,27 @@ fn postmerge_spot_server_error_warning_is_actionable() {
 #[test]
 // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: kucoinspot | serial-placement-batch
 // TS packages/safe-cex/src/__tests__/reference/kucoin/kucoinspot.exchange.ts:426-448.
-fn parity_spot_batch_sends_below_minimum_zero_rounded_price_tail() {
+fn parity_spot_batch_sends_zero_rounded_price_tail() {
     let mut h = H::new(true);
-    let mut markets = h.e.store().markets().to_vec();
-    markets
-        .iter_mut()
-        .find(|m| m.symbol == "BTC-USDT")
-        .unwrap()
-        .limits
-        .amount
-        .min = 0.01;
-    h.e.store_mut().set_markets(markets);
     let mut tail = place(Some("tail"));
     tail.amount = 0.0012;
     tail.price = Some(0.04);
+    // Until TEAL-1400 a tail below the minimum was sent too. It now refuses its batch.
+    let markets = h.e.store().markets().to_vec();
+    let mut higher = markets.clone();
+    let listed = higher.iter_mut().find(|m| m.symbol == "BTC-USDT").unwrap();
+    listed.limits.amount.min = 0.01;
+    h.e.store_mut().set_markets(higher);
+    h.command(Command::PlaceOrders {
+        command: 1104,
+        orders: vec![place(Some("before")), tail.clone()],
+    });
+    let refused = h.done(1104).unwrap_err();
+    assert!(
+        refused.contains("none of the 2 orders were sent"),
+        "{refused}"
+    );
+    h.e.store_mut().set_markets(markets);
     h.command(Command::PlaceOrders {
         command: 1105,
         orders: vec![place(Some("first")), tail],
@@ -3079,7 +3089,7 @@ fn alloc_ts_oversized_7_3_half_step() {
 #[test]
 // KNOWN-ISSUE: TS sends above-max; venue refuses
 fn alloc_ts_oversized_fractional_thousandth_step() {
-    assert_ts_oversized_write(1.0005, 0.3, 0.001, "1.001");
+    assert_ts_oversized_write(1.0005, 0.3, 0.001, "1");
 }
 #[test]
 fn alloc_ts_at_maximum_control() {

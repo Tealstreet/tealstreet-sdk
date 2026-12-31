@@ -118,6 +118,72 @@ pub fn adjust(value: f64, step: f64) -> f64 {
     round_half_up(adjusted * factor) / factor
 }
 
+/// Quotients this close to a whole number (relative) are float noise, as in the TS
+/// `roundToNearestMultipleDown`, so both round the same size to the same step.
+const QUOTIENT_EPSILON: f64 = 1e-12;
+
+/// Round `value` down to a multiple of `step`. A value within float noise of a
+/// multiple is that multiple: `0.1 + 0.2` holds three steps of 0.1, not two or four.
+pub fn floor_to_step(value: f64, step: f64) -> f64 {
+    if step <= 0.0 || !step.is_finite() || !value.is_finite() {
+        return value;
+    }
+    adjust(whole_steps(value, step) * step, step)
+}
+
+/// Whether `value` is a multiple of `step`, float noise aside.
+pub fn on_step(value: f64, step: f64) -> bool {
+    let quotient = value / step;
+    (quotient - quotient.round()).abs() <= quotient.abs().max(1.0) * QUOTIENT_EPSILON
+}
+
+fn whole_steps(value: f64, step: f64) -> f64 {
+    let quotient = value / step;
+    if on_step(value, step) {
+        quotient.round()
+    } else {
+        quotient.floor()
+    }
+}
+
+/// `amount`, already on `step`, as native orders of at most `max`: equal lots, then the
+/// remainder. The lots add up to exactly `amount`. Steps that do not divide evenly go one
+/// each to the first lots, and a remainder below `min` is spread over the lots instead.
+/// `None` when `max` holds no whole step or more than `most` equal lots would be needed.
+pub fn split_lots(amount: f64, max: f64, min: f64, step: f64, most: usize) -> Option<Vec<f64>> {
+    if amount <= max {
+        return Some(vec![amount]);
+    }
+    if !amount.is_finite() || !step.is_finite() || step <= 0.0 || max.is_nan() {
+        return None;
+    }
+    let total = (amount / step).round();
+    let largest = whole_steps(max, step);
+    if largest < 1.0 {
+        return None;
+    }
+    if total <= largest {
+        return Some(vec![amount]);
+    }
+    let lots = (total / largest).ceil();
+    if lots > most as f64 {
+        return None;
+    }
+    let mut rest = total % largest;
+    if rest * step < min * (1.0 - QUOTIENT_EPSILON) {
+        rest = 0.0;
+    }
+    let even = ((total - rest) / lots).floor();
+    let extra = total - rest - even * lots;
+    let mut sizes: Vec<f64> = (0..lots as usize)
+        .map(|index| even + f64::from(u8::from((index as f64) < extra)))
+        .collect();
+    if rest > 0.0 {
+        sizes.push(rest);
+    }
+    Some(sizes.into_iter().map(|n| adjust(n * step, step)).collect())
+}
+
 /// Render a number for a request parameter: shortest round-trip digits, never
 /// exponent notation.
 pub fn format(value: f64) -> String {
@@ -146,6 +212,82 @@ pub fn left_of_total(total: f64, filled: f64) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flooring_never_exceeds_the_value_and_ignores_float_noise() {
+        assert_eq!(floor_to_step(150.0 / 100.0, 1.0), 1.0);
+        assert_eq!(floor_to_step(0.1 + 0.2, 0.1), 0.3);
+        assert_eq!(floor_to_step(0.3, 0.1), 0.3, "0.3 / 0.1 is just below 3");
+        assert_eq!(floor_to_step(0.29999999, 0.1), 0.2);
+        assert_eq!(floor_to_step(0.35, 0.1), 0.3);
+        assert_eq!(floor_to_step(0.0006, 0.001), 0.0);
+        assert_eq!(floor_to_step(1e6 + 0.0015, 0.001), 1e6 + 0.001);
+        assert_eq!(floor_to_step(0.0, 0.1), 0.0);
+        assert_eq!(floor_to_step(5.5, 0.0), 5.5);
+        for step in [1e-8, 0.0001, 0.001, 0.01, 0.1, 0.5, 1.0, 5.0, 10.0, 1000.0] {
+            for n in 1..2000 {
+                let exact = f64::from(n) * step;
+                let clean = adjust(exact, step);
+                for value in [exact, exact.next_down(), exact.next_up()] {
+                    assert_eq!(floor_to_step(value, step), clean, "{value} at {step}");
+                }
+                let between = exact + step * 0.9;
+                assert_eq!(floor_to_step(between, step), clean, "{between} at {step}");
+                assert_eq!(
+                    floor_to_step(clean, step),
+                    clean,
+                    "flooring twice changes nothing"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_lots_add_up_to_the_order() {
+        let split = |amount, max, min, step| split_lots(amount, max, min, step, 10_000);
+        assert_eq!(
+            split(250.0, 100.0, 1.0, 1.0),
+            Some(vec![67.0, 67.0, 66.0, 50.0])
+        );
+        assert_eq!(split(200.0, 100.0, 1.0, 1.0), Some(vec![100.0, 100.0]));
+        assert_eq!(split(100.0, 100.0, 1.0, 1.0), Some(vec![100.0]));
+        assert_eq!(split(5.0, f64::INFINITY, 1.0, 1.0), Some(vec![5.0]));
+        assert_eq!(
+            split(201.0, 100.0, 5.0, 1.0),
+            Some(vec![67.0, 67.0, 67.0]),
+            "a remainder of 1 is below the minimum of 5"
+        );
+        assert_eq!(
+            split(10.0, 3.5, 1.0, 1.0),
+            Some(vec![3.0, 2.0, 2.0, 2.0, 1.0])
+        );
+        assert_eq!(split(10.0, 0.5, 0.0, 1.0), None);
+        assert_eq!(split_lots(30.0, 1.0, 0.0, 1.0, 10), None);
+        for step in [0.001, 0.01, 0.5, 1.0, 10.0] {
+            for max in [1u32, 2, 3, 7, 50, 333] {
+                for total in 1..900u32 {
+                    for min in [0u32, 1, 3] {
+                        let (amount, cap) = (
+                            adjust(f64::from(total) * step, step),
+                            adjust(f64::from(max) * step, step),
+                        );
+                        let lots = split(amount, cap, f64::from(min) * step, step).unwrap();
+                        let ticks: Vec<_> = lots.iter().map(|lot| (lot / step).round()).collect();
+                        let of = format!("{total} by {max}, min {min}, step {step}: {lots:?}");
+                        assert_eq!(ticks.iter().sum::<f64>(), f64::from(total), "{of}");
+                        assert!(
+                            ticks.iter().all(|t| *t >= 1.0 && *t <= f64::from(max)),
+                            "{of}"
+                        );
+                        if max >= 2 * min {
+                            let least = f64::from(min.min(total));
+                            assert!(ticks.iter().all(|t| *t >= least), "{of}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn an_amended_total_leaves_what_is_unfilled() {

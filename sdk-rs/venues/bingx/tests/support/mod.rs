@@ -46,10 +46,10 @@ pub fn engine(options: Options) -> Engine<Bingx> {
     engine
 }
 
-/// Has an unstarted engine read a one-way account: an order below the market minimum
+/// Has an unstarted engine read a one-way account: a stop of the whole position
 /// reads the mode first and is then refused unsent.
 pub fn read_one_way(engine: &mut Engine<Bingx>, now: f64) {
-    let order = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0,"price":1}"#;
+    let order = r#"{"symbol":"BTCUSDT","type":"stop_market","side":"buy","amount":0,"price":1}"#;
     engine.handle(
         now,
         Event::Command(Command::PlaceOrders {
