@@ -53,6 +53,9 @@ pub struct AlgoStore {
     pub orders_stale_symbols: Vec<Box<str>>,
     /// Account-wide order read coverage, on the engine's wall clock.
     pub account_orders_read_at: Option<f64>,
+    /// The engine's `Store::exchange_time`. Only a grid's stops use it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub exchange_time: safe_cex_engine::model::ExchangeTime,
     /// The causal order reads `orders` hold the cover of (`Store::orders_read_covers`).
     #[cfg(not(target_arch = "wasm32"))]
     pub orders_read_covers: Vec<safe_cex_engine::model::OrdersReadCover>,

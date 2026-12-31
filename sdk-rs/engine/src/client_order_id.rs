@@ -27,6 +27,32 @@ fn give_out(id: String) -> String {
     id
 }
 
+/// The time after which the exchange must refuse the stop with this ID, for those that have one.
+static EXPIRIES: Mutex<VecDeque<(u128, u64)>> = Mutex::new(VecDeque::new());
+/// How long after its expiry an ID stays listed. No stop can still wait to be sent by then. Nothing
+/// goes earlier, however many there are: a grid takes a stop for dead once its expiry has passed, so
+/// one that left without it could rest unseen.
+const EXPIRY_KEPT_MS: u64 = 600_000;
+
+/// Has the exchange refuse the grid stop with this ID if it arrives after `at`, in milliseconds of
+/// the exchange's own time. It is not an order option, so that no client can set it (lead,
+/// 2026-12-31).
+pub fn set_expiry(id: &str, at: u64) {
+    let mut expiries = EXPIRIES.lock().unwrap_or_else(PoisonError::into_inner);
+    while (expiries.front()).is_some_and(|(_, old)| old.saturating_add(EXPIRY_KEPT_MS) < at) {
+        expiries.pop_front();
+    }
+    expiries.extend(bits(id).map(|bits| (bits, at)));
+}
+
+/// The time set with [`set_expiry`].
+pub fn expiry(id: &str) -> Option<u64> {
+    let bits = bits(id)?;
+    let expiries = EXPIRIES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut latest = expiries.iter().rev();
+    latest.find(|(own, _)| *own == bits).map(|(_, at)| *at)
+}
+
 /// Whether a grid of this process gave this ID out. Anyone can send an order whose ID only starts
 /// like a grid's, and that one must not get what a grid's stop is allowed (lead, 2026-12-30).
 pub fn is_from_grid(id: &str) -> bool {
@@ -84,7 +110,21 @@ pub fn inherit_prefix(
 
 #[cfg(test)]
 mod tests {
-    use super::{first_stop_id, grid_id, inherit_prefix, is_from_grid};
+    use super::{expiry, first_stop_id, grid_id, inherit_prefix, is_from_grid, set_expiry};
+
+    #[test]
+    fn an_expiry_is_kept_until_long_after_it_has_passed() {
+        let at = 1_767_200_000_000;
+        let id = grid_id(8, 0);
+        assert_eq!(expiry(&id), None);
+        set_expiry(&id, at);
+        for later in 1..=5_000 {
+            set_expiry(&grid_id(8, later), at + u64::from(later));
+        }
+        assert_eq!(expiry(&id), Some(at));
+        set_expiry(&grid_id(8, 6_000), at + 600_001);
+        assert_eq!(expiry(&id), None);
+    }
 
     #[test]
     fn only_an_id_a_grid_gave_out_is_a_grids() {

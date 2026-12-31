@@ -41,6 +41,8 @@ pub struct Snapshot {
     pub orders_stale_symbols: Vec<Box<str>>,
     pub account_orders_read_at: Option<f64>,
     #[cfg(not(target_arch = "wasm32"))]
+    pub exchange_time: safe_cex_engine::model::ExchangeTime,
+    #[cfg(not(target_arch = "wasm32"))]
     pub orders_read_covers: Vec<safe_cex_engine::model::OrdersReadCover>,
     pub coins: Option<Vec<CoinBalance>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -114,6 +116,8 @@ pub fn project(
         account_orders_read_at: store
             .account_read_cover()
             .or_else(|| store.account_orders_listed_at()),
+        #[cfg(not(target_arch = "wasm32"))]
+        exchange_time: store.exchange_time,
         #[cfg(target_arch = "wasm32")]
         account_orders_read_at: store.account_read_cover(),
         #[cfg(not(target_arch = "wasm32"))]
@@ -186,6 +190,7 @@ pub fn apply(
     #[cfg(not(target_arch = "wasm32"))]
     {
         store.orders_read_covers = snapshot.orders_read_covers;
+        store.exchange_time = snapshot.exchange_time;
     }
     store.positions = snapshot.positions;
     store.unified_account = snapshot.unified_account;
@@ -491,6 +496,8 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             currency_balances: None,
             account_orders_read_at: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            exchange_time: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             orders_read_covers: Vec::new(),
             #[cfg(feature = "ticker-interest")]

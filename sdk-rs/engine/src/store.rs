@@ -204,6 +204,9 @@ pub struct Store {
     /// `account_orders_listed_at`.
     #[cfg(not(target_arch = "wasm32"))]
     orders_listed_at: Option<f64>,
+    /// Only a venue whose grid stops can expire keeps this (Hyperliquid).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub exchange_time: crate::model::ExchangeTime,
     /// Broad late-ACK fence: every row change advances it. Kept separate from
     /// the snapshot fence by docs/plans/RUST_ORDER_FENCE_DOMAINS.md.
     orders_revision: u64,
