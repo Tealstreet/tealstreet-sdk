@@ -1531,6 +1531,12 @@ pub fn closed_unconfirmed(symbol: &str, said: &str, triggered: bool) -> VenueErr
     error
 }
 
+/// Whether the venue answered a cancel that the order is no longer open, with no word on how it
+/// ended: what [`closed_unconfirmed`] makes.
+pub fn says_closed(error: &VenueError) -> bool {
+    error.presents && error.message.contains(FILL_UNCONFIRMED)
+}
+
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod tests {

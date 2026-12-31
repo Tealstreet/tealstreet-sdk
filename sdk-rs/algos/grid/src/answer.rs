@@ -1,7 +1,8 @@
 //! Reads engine answers into the closed outcomes in `outcome.rs`. Anything that does not say
 //! what happened is unknown.
 
-use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
+use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError, says_closed};
+use safe_cex_engine::model::{OrderSide, OrderType};
 use safe_cex_engine::write_plan::{ElementResult, LegRole};
 use serde::Deserialize;
 
@@ -109,14 +110,14 @@ pub fn placed(result: Result<String, VenueError>) -> Placed {
     }
 }
 
-/// An accepted cancel does not say whether the order filled first: engines answer an order
-/// that has already ended as a cancel that succeeded. So it is read either way.
+/// An accepted cancel does not say how much of the order filled first, so it is read either way.
 pub fn cancelled(result: Result<String, VenueError>) -> CancelOutcome {
     match result {
-        Ok(_) => CancelOutcome::AlreadyEnded,
+        Ok(_) => CancelOutcome::Confirmed,
         Err(error) if error.cause_code == Some(ErrorCause::OrderGone) => {
             CancelOutcome::AlreadyEnded
         }
+        Err(error) if says_closed(&error) => CancelOutcome::EndedUnread,
         Err(_) => CancelOutcome::Unconfirmed,
     }
 }
@@ -136,25 +137,53 @@ pub struct AttachedRow {
     pub amount: f64,
 }
 
+/// What an order is for, to tell the grid's own from one the trader made of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Content {
+    pub stop: bool,
+    pub side: OrderSide,
+    /// The trigger price of a stop.
+    pub price: f64,
+    pub amount: f64,
+}
+
 /// An order the venue found by our client ID.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found {
     pub id: String,
     pub status: Status,
     pub filled: f64,
+    /// `None` if the answer doesn't have all of it.
+    pub content: Option<Content>,
+    /// It has triggered, and its close has neither filled nor been refused yet.
+    pub triggered: bool,
     /// The orders the venue lists as this one's own.
     pub attached: Vec<AttachedRow>,
     /// The client ID its stop was sent with, while no list has shown it. The stop may not exist.
     pub stop_client_id: Option<String>,
 }
 
-/// `None` when the read failed or found nothing. Neither proves the order never existed.
-pub fn looked_up(result: Result<String, VenueError>) -> Option<Found> {
+#[derive(Clone, Debug, PartialEq)]
+pub enum Looked {
+    Found(Found),
+    /// The read worked and has no such order. That alone proves nothing: Hyperliquid can say so
+    /// for seconds about an order that is there.
+    Missing,
+    /// The read failed, or its answer can't be read.
+    Unclear,
+}
+
+pub fn looked_up(result: Result<String, VenueError>) -> Looked {
     #[derive(Deserialize)]
     struct Order {
         id: String,
         status: String,
         filled: f64,
+        #[serde(rename = "type")]
+        kind: Option<OrderType>,
+        side: Option<OrderSide>,
+        price: Option<f64>,
+        amount: Option<f64>,
     }
     #[derive(Deserialize)]
     struct Answer {
@@ -163,20 +192,40 @@ pub fn looked_up(result: Result<String, VenueError>) -> Option<Found> {
         order: Option<Order>,
         #[serde(default)]
         attached: Vec<AttachedRow>,
+        #[serde(default)]
+        triggered: bool,
         #[serde(default, rename = "attachedStopClientId")]
         stop_client_id: Option<String>,
     }
-    let answer: Answer = serde_json::from_str(&result.ok()?).ok()?;
-    let order = answer.order.filter(|_| answer.found)?;
+    let answer = result.ok();
+    let Some(answer) = answer.and_then(|text| serde_json::from_str::<Answer>(&text).ok()) else {
+        return Looked::Unclear;
+    };
+    if !answer.found {
+        return Looked::Missing;
+    }
+    let Some(order) = answer.order else {
+        return Looked::Unclear;
+    };
     let status = match order.status.as_str() {
         "open" => Status::Open,
         "closed" | "canceled" => Status::Ended,
-        _ => return None,
+        _ => return Looked::Unclear,
     };
-    Some(Found {
+    let content = || {
+        Some(Content {
+            stop: order.kind? == OrderType::StopLoss,
+            side: order.side?,
+            price: order.price?,
+            amount: order.amount?,
+        })
+    };
+    Looked::Found(Found {
+        content: content(),
         id: order.id,
         status,
         filled: order.filled,
+        triggered: answer.triggered,
         attached: answer.attached,
         stop_client_id: answer.stop_client_id,
     })
@@ -287,23 +336,40 @@ mod tests {
         ));
     }
 
+    /// Hyperliquid said that the order is no longer open. Only how it ended is not known.
     #[test]
-    fn a_read_that_finds_nothing_proves_nothing() {
+    fn an_order_that_is_no_longer_open_is_not_an_unconfirmed_cancel() {
+        use safe_cex_engine::error::{already_filled, closed_unconfirmed};
+        assert_eq!(cancelled(Ok("null".into())), CancelOutcome::Confirmed);
+        let filled = already_filled("BTC", None);
+        assert_eq!(cancelled(Err(filled)), CancelOutcome::AlreadyEnded);
+        for triggered in [true, false] {
+            let closed = closed_unconfirmed("BTC", "Hyperliquid: gone", triggered);
+            assert_eq!(cancelled(Err(closed)), CancelOutcome::EndedUnread);
+        }
+        let lost = error(Some(Outcome::Unknown), Some(ErrorKind::Timeout));
+        assert_eq!(cancelled(Err(lost)), CancelOutcome::Unconfirmed);
+    }
+
+    #[test]
+    fn a_failed_read_is_not_one_that_finds_nothing() {
         for text in [
             r#"{"found":false,"definitive":false}"#,
             r#"{"found":false,"definitive":true}"#,
-            r#"{"found":true}"#,
-            "null",
         ] {
-            assert_eq!(looked_up(Ok(text.into())), None, "{text}");
+            assert_eq!(looked_up(Ok(text.into())), Looked::Missing, "{text}");
         }
-        assert_eq!(looked_up(Err(VenueError::new("x"))), None);
-        let found = looked_up(Ok(
+        for text in [r#"{"found":true}"#, "null"] {
+            assert_eq!(looked_up(Ok(text.into())), Looked::Unclear, "{text}");
+        }
+        assert_eq!(looked_up(Err(VenueError::new("x"))), Looked::Unclear);
+        let Looked::Found(found) = looked_up(Ok(
             r#"{"found":true,"order":{"id":"7","status":"open","filled":0.5},
                 "attached":[{"id":"8","clientOrderId":"0x1","price":90,"amount":1}]}"#
                 .into(),
-        ))
-        .unwrap();
+        )) else {
+            panic!("it is there");
+        };
         assert_eq!((found.status, found.filled), (Status::Open, 0.5));
         assert_eq!(found.attached[0].id, "8");
     }

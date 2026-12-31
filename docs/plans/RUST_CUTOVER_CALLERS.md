@@ -5425,6 +5425,10 @@ them as successful `orderIds`. The successful batch result remains unchanged.
 `failure` is the error itself, so a host never has to find it again by its text;
 where the orders went one by one, `results` has each order's own result and
 `outcome` is `unknown` as soon as one part's is.
+Two cases change for scripts, on purpose. An accepted order whose settling
+throws returns its IDs instead of that error (the event has `ok: true` with the
+error beside it). When the send and settling both fail, the send's error comes
+through, and the event keeps the other as `settlingError`.
 Web, CLI and mobile host bindings share this adapter contract.
 
 Scripts catching the rejected batch and hosts consuming `HostWriteEvent` can
