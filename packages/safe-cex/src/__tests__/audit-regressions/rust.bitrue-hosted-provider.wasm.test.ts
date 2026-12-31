@@ -152,6 +152,8 @@ it.each(['remote', 'payload'] as const)(
       now: () => stamp,
       request: async ({ url, method, headers, body }) => {
         packets.push({ url, method, headers, body: typeof body === 'string' ? body : '' });
+        if (url.endsWith('/fapi/v1/time'))
+          return { status: 200, body: new TextEncoder().encode(JSON.stringify({ serverTime: stamp })) };
         const data = url.includes('/contracts')
           ? [
               {
@@ -208,7 +210,13 @@ it.each(['remote', 'payload'] as const)(
       expect(packets.some((packet) => packet.url.includes('/account'))).toBe(true);
       if (mode === 'remote') expect(sockets).toContain('wss://fapiws.bitrue.com/stream?listenKey=fixture-listen');
     });
-    for (const packet of packets) {
+    // Bitrue's clock is read without the key, and once: the answer above is all it needs.
+    const clock = packets.filter((packet) => packet.url === 'https://fapi.bitrue.com/fapi/v1/time');
+    expect(clock).toHaveLength(1);
+    expect(clock[0]).toMatchObject({ method: 'GET', body: '' });
+    expect(Object.keys(clock[0].headers).filter((name) => /^x-ch/i.test(name))).toEqual([]);
+    expect(sign.mock.calls.some(([input]) => input.wsAuth?.toSign.includes('/fapi/v1/time'))).toBe(false);
+    for (const packet of packets.filter((entry) => !clock.includes(entry))) {
       const url = new URL(packet.url);
       expect(packet.headers['X-CH-APIKEY']).toBe(key);
       expect(packet.headers['X-CH-SIGN']).toBe(

@@ -1244,6 +1244,10 @@ impl Venue for Lighter {
     ) {
         self.account.fresh_positions.retired(owner);
     }
+    /// Its list leaves out an order Lighter's rows showed cancelled.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
     fn guard_order_mutations(&self) -> bool {
         true
     }

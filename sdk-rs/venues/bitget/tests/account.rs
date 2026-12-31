@@ -192,19 +192,34 @@ fn cumulative_preparation_classic_rejects_negative_price_before_execution_dedup(
 }
 
 #[test]
-fn cumulative_preparation_classic_correction_uses_pre_observation_delivered_seed() {
+fn a_classic_fill_price_of_zero_gives_way_to_the_average_and_a_negative_one_to_none() {
+    for (fields, fills) in [
+        (r#""fillPrice":"0","priceAvg":"99""#, vec![(99.0, 0.4)]),
+        (r#""fillPrice":"98","priceAvg":"99""#, vec![(98.0, 0.4)]),
+        (r#""fillPrice":"0","priceAvg":"-1""#, vec![]),
+        (r#""fillPrice":"-1","priceAvg":"99""#, vec![]),
+        (r#""fillPrice":"98","priceAvg":"-1""#, vec![]),
+    ] {
+        let mut h = Harness::classic();
+        delivered_fills(&mut h);
+        h.private_message(&format!(
+            r#"{{"arg":{{"channel":"orders"}},"action":"update","data":[{{"orderId":"1","symbol":"BTCUSDT","size":"2","baseVolume":"0.4","accBaseVolume":"0.4",{fields},"price":"90","side":"buy","orderType":"limit","status":"partially_filled","tradeId":"one"}}]}}"#
+        ));
+        assert_eq!(delivered_fills(&mut h), fills, "{fields}");
+    }
+}
+
+#[test]
+fn a_classic_fill_without_a_price_of_its_own_is_never_priced_by_its_order() {
     let mut h = Harness::classic();
     delivered_fills(&mut h);
-    let unpriced = r#"{"arg":{"channel":"orders"},"action":"update","data":[{"orderId":"1","symbol":"BTCUSDT","size":"2","accBaseVolume":"0.4","fillPrice":"0","price":"0","side":"buy","orderType":"market","status":"partially_filled","tradeId":"correctable-cumulative"}]}"#;
+    let unpriced = r#"{"arg":{"channel":"orders"},"action":"update","data":[{"orderId":"1","symbol":"BTCUSDT","size":"2","accBaseVolume":"0.4","fillPrice":"0","price":"101","side":"buy","orderType":"limit","status":"partially_filled","tradeId":"correctable-cumulative"}]}"#;
     h.private_message(unpriced);
-    // A display observation is not evidence that a priced Fill was delivered.
     assert_eq!(h.engine.store().order("1").unwrap().filled, 0.4);
-    delivered_fills(&mut h);
+    assert_eq!(delivered_fills(&mut h), vec![(0.0, 0.4)], "not known");
     let corrected = unpriced.replace("\"fillPrice\":\"0\"", "\"fillPrice\":\"99\"");
     h.private_message(&corrected);
-    assert_eq!(delivered_fills(&mut h), vec![(99.0, 0.4)]);
-    h.private_message(&corrected);
-    assert!(delivered_fills(&mut h).is_empty());
+    assert!(delivered_fills(&mut h).is_empty(), "announced once");
 }
 
 #[test]

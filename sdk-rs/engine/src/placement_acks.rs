@@ -187,6 +187,18 @@ impl PlacementAcks {
         }
     }
 
+    /// An edit gave its order this ID, which the store does not list yet.
+    #[cfg(feature = "cancel-split")]
+    pub fn expect(&mut self, id: String, now: f64) {
+        self.acked.insert(id, now + ACK_WAIT_MS);
+    }
+
+    /// Whether `hold` would keep `command` back.
+    #[cfg(feature = "cancel-split")]
+    pub fn awaits(&self, store: &Store, command: &Command, now: f64) -> bool {
+        !self.acked.is_empty() && (self.awaited_until(&Stored::of(store), command, now)).is_some()
+    }
+
     /// Track this event's placement outcomes and fills. Non-generic and out of
     /// line, so the opted-in venue engines share one copy in a combined wasm.
     #[inline(never)]

@@ -396,6 +396,13 @@ fn conditional_cancel_all_waits_for_real_native_identity_in_a_post_write_census(
     assert_eq!(h.writes(), 0);
     h.reply(census, &protective_census(&client));
     assert_eq!(h.result(), Some("[]"));
+    // The stop was still on its way when this one came, so it stays.
+    assert_eq!(h.writes(), 0);
+    assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 8, error } if error.message == safe_cex_engine::error::KEPT_AFTER_CANCEL_ALL)));
+    h.command(Command::CancelSymbolOrders {
+        command: 9,
+        symbol: "E-BTC-USDT".into(),
+    });
     let cancel = h.take(Method::Post, "/fapi/v2/cancel");
     assert_eq!(body(&cancel)["orderId"], "456");
     assert_eq!(body(&cancel)["conditionOrder"], true);
@@ -403,7 +410,7 @@ fn conditional_cancel_all_waits_for_real_native_identity_in_a_post_write_census(
     assert!(h.notices.iter().any(|n| matches!(
         n,
         Notice::CommandDone {
-            command: 8,
+            command: 9,
             result: _
         }
     )));
@@ -466,7 +473,11 @@ fn conditional_census_superseded_by_stream_cannot_authorize_cancel_all() {
     h.collect();
     h.reply(census, &protective_census(&client));
     assert!(h.failed());
+    // Only the entry that arrived meanwhile goes, under the ID its own row gave.
+    let cancel = h.take(Method::Post, "/fapi/v2/cancel");
+    assert_eq!(body(&cancel)["orderId"], "999");
     assert_eq!(h.writes(), 0);
+    h.reply(cancel, r#"{"code":"0","data":{"orderId":999}}"#);
     assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 8, error } if error.legacy_text().contains("confirm"))));
 }
 #[test]
@@ -534,6 +545,12 @@ fn conditional_census_accepts_rewritten_zero_and_missing_client_ids_without_trus
         let census = post_write_census(&mut h);
         h.reply(census, &protective_census(client));
         assert_eq!(h.result(), Some("[]"));
+        assert_eq!(h.writes(), 0);
+        assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 8, error } if error.message == safe_cex_engine::error::KEPT_AFTER_CANCEL_ALL)));
+        h.command(Command::CancelSymbolOrders {
+            command: 9,
+            symbol: "E-BTC-USDT".into(),
+        });
         let cancel = h.take(Method::Post, "/fapi/v2/cancel");
         assert_eq!(body(&cancel)["orderId"], "456");
         assert_eq!(body(&cancel)["conditionOrder"], true);
@@ -553,6 +570,7 @@ fn complete_post_write_empty_census_proves_no_open_protection_and_releases_cance
     h.reply(census, r#"{"code":"0","data":[]}"#);
     assert_eq!(h.result(), Some("[]"));
     assert_eq!(h.writes(), 0);
+    // The answer names no order, but the complete list read after it shows that none is left.
     assert!(h.notices.iter().any(|n| matches!(
         n,
         Notice::CommandDone {
