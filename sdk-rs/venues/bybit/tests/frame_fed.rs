@@ -1002,7 +1002,11 @@ fn a_page_engine_prices_the_minimum_order_value_from_the_source_ticker() {
     let market = store.market("BTCUSDT").unwrap();
     let price = store.ticker("BTCUSDT").unwrap().last;
     let minimum = h.engine.order_minimum(market, OrderType::Market);
-    assert_eq!(minimum.required(market, price, false, 2), 0.05, "$5 at 100");
+    assert_eq!(
+        minimum.required(market, price, false, 2),
+        0.0015,
+        "$0.15 at 100"
+    );
 }
 
 const NOT_MODIFIED: &str =

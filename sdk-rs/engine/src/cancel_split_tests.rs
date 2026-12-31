@@ -35,13 +35,14 @@ fn begin(
     command: &Command,
     store: &Store,
     fenced: bool,
-    halts_unclear: bool,
+    (halts_unclear, halves): (bool, bool),
     group: impl Fn(&Order) -> CancelGroup,
     family: impl Fn(&str, Option<&Order>) -> Option<String>,
 ) -> Option<Command> {
     let shape = Shape {
         fenced,
         halts_unclear,
+        halves,
         parts: true,
         passes_cancelled: true,
         needs_row: false,
@@ -61,10 +62,20 @@ struct Rig {
 impl Rig {
     /// Orders whose IDs start alike (`a-1`, `a-2`) are one family.
     fn new(rows: Vec<Order>, max: usize, one_symbol: bool) -> Self {
-        Self::halting(rows, max, one_symbol, false)
+        Self::ruled(rows, max, one_symbol, false, false)
     }
 
     fn halting(rows: Vec<Order>, max: usize, one_symbol: bool, halts_unclear: bool) -> Self {
+        Self::ruled(rows, max, one_symbol, halts_unclear, false)
+    }
+
+    fn ruled(
+        rows: Vec<Order>,
+        max: usize,
+        one_symbol: bool,
+        halts_unclear: bool,
+        halves: bool,
+    ) -> Self {
         let mut store = Store::default();
         let asked: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
         store.set_orders(rows);
@@ -77,7 +88,7 @@ impl Rig {
             },
             &store,
             false,
-            halts_unclear,
+            (halts_unclear, halves),
             |_| CancelGroup {
                 key: 1,
                 max,
@@ -386,7 +397,7 @@ fn unlisted(rows: Vec<Order>, asked: &[(&str, &str)]) -> Rig {
         },
         &store,
         false,
-        false,
+        (false, false),
         |_| CancelGroup {
             key: 1,
             max: 20,
@@ -631,7 +642,7 @@ fn cancel_anyway_stays_so_in_every_part() {
         &command,
         &store,
         false,
-        false,
+        (false, false),
         |_| CancelGroup::ALONE,
         own,
     );
@@ -664,7 +675,7 @@ fn a_client_id_two_orders_share_is_not_told_as_missing() {
         &command,
         &store,
         false,
-        false,
+        (false, false),
         |_| CancelGroup::ALONE,
         family,
     );
@@ -826,6 +837,7 @@ fn the_last_request_of_a_cancel_all_never_asks_again_through_a_late_row() {
         let shape = Shape {
             fenced: false,
             halts_unclear: false,
+            halves: false,
             parts,
             passes_cancelled,
             needs_row: false,
@@ -880,6 +892,7 @@ fn a_cancel_all_asks_once_more_for_what_a_cancel_that_stopped_did_not_reach() {
         let shape = Shape {
             fenced: false,
             halts_unclear: false,
+            halves: false,
             parts: false,
             passes_cancelled: false,
             needs_row: false,
@@ -934,6 +947,7 @@ fn an_order_still_being_changed_when_a_cancel_stops_is_not_told_as_cancelled() {
     let shape = Shape {
         fenced: false,
         halts_unclear: false,
+        halves: false,
         parts: true,
         passes_cancelled: true,
         needs_row: false,
@@ -980,6 +994,7 @@ fn a_cancel_all_leaves_an_edit_on_another_symbol_alone() {
     let shape = Shape {
         fenced: false,
         halts_unclear: false,
+        halves: false,
         parts: false,
         passes_cancelled: true,
         needs_row: false,
@@ -987,4 +1002,29 @@ fn a_cancel_all_leaves_an_edit_on_another_symbol_alone() {
     let begun = splits.begin_all(&all, &store, &locks, true, &shape, false);
     assert!(matches!(begun, Begun::Whole));
     assert_eq!(splits.sweeps[0].covers, ["1"]);
+}
+
+/// Where the venue asks for halves, one order that something else is cancelling is found
+/// in a few steps, and the others stay together: alone, each of fifty would wait for the answer to
+/// the one before it.
+#[test]
+fn a_request_that_could_not_leave_is_halved() {
+    let ids = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let mut own = Rig::ruled(limits(&ids), 50, false, false, true);
+    let mut sent = Vec::new();
+    let result = loop {
+        let clash = own.part.contains(&"c".to_owned());
+        if !clash {
+            sent.push(own.part.concat());
+        }
+        let answer = match clash {
+            true => Err(VenueError::new("in flight").outcome(Outcome::NotSent)),
+            false => Ok("null".into()),
+        };
+        if let Some(result) = own.end(answer) {
+            break result;
+        }
+    };
+    assert_eq!(sent, ["ab", "d", "efgh"]);
+    assert_eq!(ends(&result), "yynyyyyy");
 }

@@ -148,6 +148,8 @@ struct Split {
     stopped: Option<VenueError>,
     /// `Venue::unclear_cancel_stops_the_rest`.
     halts_unclear: bool,
+    /// `Venue::halves_unsent_cancels`.
+    halves: bool,
     /// `Venue::splits_cancels`: else its free orders stay one request.
     parts: bool,
     /// What went wrong beside the orders it names, such as a cancelled entry's stop that may
@@ -321,6 +323,8 @@ pub(crate) enum Begun {
 pub(crate) struct Shape {
     pub(crate) fenced: bool,
     pub(crate) halts_unclear: bool,
+    /// `Venue::halves_unsent_cancels`.
+    pub(crate) halves: bool,
     /// `Venue::splits_cancels`.
     pub(crate) parts: bool,
     /// `Venue::symbol_cancel_passes_cancelled`.
@@ -650,6 +654,7 @@ impl Splits {
             fenced: shape.fenced,
             stopped: None,
             halts_unclear: shape.halts_unclear,
+            halves: shape.halves,
             parts: shape.parts,
             asides: Vec::new(),
             shared: None,
@@ -1931,11 +1936,19 @@ impl Split {
         });
         if self.parts && error.outcome == Some(Outcome::NotSent) && stops.is_none() {
             // Nothing went out, so the refusal may be about any one of them.
-            let families = families(&self.targets, part.iter().copied());
-            if families.len() > 1 {
+            let mut families = families(&self.targets, part.iter().copied());
+            if families.len() > 1 && !self.halves {
                 for family in families.into_iter().rev() {
                     self.queue.push_front(family);
                 }
+                return;
+            }
+            // Halves find it in a few steps and keep the others together: alone, each of fifty
+            // would wait for the answer to the one before it.
+            if families.len() > 1 {
+                let second = families.split_off(families.len().div_ceil(2));
+                self.queue.push_front(second.concat());
+                self.queue.push_front(families.concat());
                 return;
             }
         }

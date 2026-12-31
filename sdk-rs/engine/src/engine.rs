@@ -5988,6 +5988,15 @@ pub trait Venue {
     fn cancel_group(&self, _order: &crate::model::Order) -> crate::cancel_split::CancelGroup {
         crate::cancel_split::CancelGroup::ALONE
     }
+    /// Whether a part of which nothing could leave is tried again in halves rather than each family
+    /// alone. Only for a venue whose shared cancel treats every order as its own cancel would.
+    #[cfg(feature = "cancel-split")]
+    fn halves_unsent_cancels() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
     /// An unclear answer about one order leaves the cancels after it unsent.
     #[cfg(feature = "cancel-split")]
     fn unclear_cancel_stops_the_rest() -> bool
@@ -8918,6 +8927,7 @@ impl<V: Venue> Engine<V> {
                     let shape = crate::cancel_split::Shape {
                         fenced,
                         halts_unclear: V::unclear_cancel_stops_the_rest(),
+                        halves: V::halves_unsent_cancels(),
                         parts: V::splits_cancels(),
                         passes_cancelled: venue.symbol_cancel_passes_cancelled(),
                         needs_row: venue.cancel_needs_stored_order(),

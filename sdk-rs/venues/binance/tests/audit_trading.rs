@@ -1092,6 +1092,8 @@ fn an_amend_below_the_value_minimum_is_refused_before_the_cancel() {
     let mut h = ready(Variant::PortfolioMargin);
     let mut order = h.engine.store().order("maker").unwrap().clone();
     order.reduce_only = false;
+    // Worth 0.10 at the new price.
+    (order.amount, order.remaining, order.filled) = (1.0, 1.0, 0.0);
     h.engine.store_mut().upsert_order(order);
     h.requests.clear();
     h.event(Event::Command(Command::AmendOrder {
