@@ -1,0 +1,80 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const test = require('node:test');
+const scripts = path.resolve(__dirname, '../../apps/web/cypress/scripts');
+const run = (name, args, env = {}) =>
+  spawnSync(process.execPath, [path.join(scripts, name), ...args], {
+    encoding: 'utf8',
+    env: { PATH: '', ...env },
+    timeout: 5000,
+  });
+
+test('matrix and local runners reject duplicate, empty and unknown venues before spawning', () => {
+  for (const input of ['okx, okx', 'okx,', 'unknown', '', '--valid']) {
+    assert.equal(run('list-exchanges.js', [], { E2E_SELECTION: input }).status, 1);
+    const result = run('run-e2e-parallel.js', ['--exchanges', input]);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Duplicate exchange|configured exchanges/);
+  }
+  const result = run('list-exchanges.js', [], { E2E_SELECTION: 'okx, woo' });
+  assert.deepEqual(JSON.parse(result.stdout), ['okx', 'woo']);
+});
+
+test('Slack summary requires the whole matrix and successful job and download outcomes', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-report-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const report = (env = {}) =>
+    run('slack-e2e-report.js', [dir], {
+      E2E_EXPECTED_EXCHANGES: '["okx","woo"]',
+      E2E_JOB_RESULT: 'success',
+      E2E_DOWNLOAD_RESULT: 'success',
+      ...env,
+    });
+  function incomplete(result, reason) {
+    assert.equal(result.status, 1);
+    assert.match(result.stdout, reason);
+    assert.doesNotMatch(result.stdout, /E2E Tests Passed/);
+  }
+  function write(exchange, extra = {}) {
+    fs.writeFileSync(
+      path.join(dir, exchange + '.json'),
+      JSON.stringify({
+        exchange,
+        totalPassed: 1,
+        totalFailed: 0,
+        tests: [{ state: 'passed', name: 'test', duration: 10 }],
+        ...extra,
+      }),
+    );
+  }
+  incomplete(report(), /No valid results/);
+  write('okx');
+  incomplete(report(), /Missing results: woo/);
+  for (const extra of [{ partial: true }, { totalPassed: 2 }, { exchange: 'okx' }]) {
+    write('woo', extra);
+    incomplete(report(), /Invalid or partial/);
+  }
+  write('woo');
+  incomplete(report({ E2E_JOB_RESULT: 'failure' }), /Exchange job did not succeed/);
+  incomplete(report({ E2E_DOWNLOAD_RESULT: 'failure' }), /Artifact download did not succeed/);
+  incomplete(report({ E2E_EXPECTED_EXCHANGES: '{' }), /No valid exchange matrix/);
+  incomplete(report({ E2E_EXPECTED_EXCHANGES: '[]' }), /No valid exchange matrix/);
+  assert.equal(report().status, 0);
+  assert.match(report().stdout, /E2E Tests Passed/);
+  write('woo', { totalPassed: 0, totalFailed: 1, tests: [{ state: 'failed', name: 'test', duration: 50 }] });
+  const failure = report({ E2E_JOB_RESULT: 'failure' });
+  assert.equal(failure.status, 1);
+  assert.match(failure.stdout, /E2E Tests Failed/);
+  assert.doesNotMatch(failure.stdout, /incomplete/);
+});
+
+test('the workflow carries the planned matrix into reporting', () => {
+  const workflow = fs.readFileSync(path.resolve(__dirname, '../workflows/e2e.yml'), 'utf8');
+  assert.ok(workflow.includes('E2E_SELECTION: ${{ inputs.exchanges'));
+  assert.ok(workflow.includes('E2E_EXPECTED_EXCHANGES: ${{ needs.setup.outputs.matrix }}'));
+  assert.ok(workflow.includes('E2E_JOB_RESULT: ${{ needs.e2e.result }}'));
+  assert.ok(workflow.includes('E2E_DOWNLOAD_RESULT: ${{ steps.download.outcome }}'));
+});

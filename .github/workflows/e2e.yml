@@ -128,17 +128,10 @@ jobs:
 
       - name: Build exchange matrix
         id: matrix
+        env:
+          E2E_SELECTION: ${{ inputs.exchanges || 'all' }}
         run: |
-          EXCHANGES="${{ inputs.exchanges || 'all' }}"
-          if [ "$EXCHANGES" = "all" ]; then
-            # Derived from apps/web/cypress/config/exchanges.js so CI's "all"
-            # can never drift from the local runners.
-            MATRIX=$(node apps/web/cypress/scripts/list-exchanges.js)
-          elif [[ "$EXCHANGES" == *","* ]]; then
-            MATRIX=$(echo "$EXCHANGES" | jq -Rsc 'split(",") | map(gsub("^\\s+|\\s+$";""))')
-          else
-            MATRIX="[\"$EXCHANGES\"]"
-          fi
+          MATRIX=$(node apps/web/cypress/scripts/list-exchanges.js)
           echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
           echo "Matrix: $MATRIX"
 
@@ -298,6 +291,7 @@ jobs:
           node-version: '22'
 
       - name: Download per-exchange results
+        id: download
         continue-on-error: true
         uses: actions/download-artifact@v8
         with:
@@ -307,6 +301,9 @@ jobs:
 
       - name: Send Slack report
         env:
+          E2E_EXPECTED_EXCHANGES: ${{ needs.setup.outputs.matrix }}
+          E2E_DOWNLOAD_RESULT: ${{ steps.download.outcome }}
+          E2E_JOB_RESULT: ${{ needs.e2e.result }}
           SLACK_E2E_BOT_TOKEN: ${{ secrets.SLACK_E2E_BOT_TOKEN }}
           SLACK_E2E_CHANNEL_ID: ${{ secrets.SLACK_E2E_CHANNEL_ID }}
           GITHUB_RUN_ID: ${{ github.run_id }}

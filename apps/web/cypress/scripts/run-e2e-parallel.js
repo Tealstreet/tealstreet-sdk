@@ -81,7 +81,7 @@ function colorizeOutput(line, exchange) {
 }
 
 // Read valid exchanges from exchanges.js (single source of truth)
-const { VALID_EXCHANGES, DEFAULT_EXCHANGES } = require('../config/exchangeLists.js');
+const { VALID_EXCHANGES, DEFAULT_EXCHANGES, selectExchanges } = require('../config/exchangeLists.js');
 
 // Named environment shortcuts for --url flag
 const URL_ALIASES = {
@@ -155,12 +155,11 @@ for (let i = 0; i < args.length; i++) {
   const arg = args[i];
 
   if (arg === '--exchanges' && i + 1 < args.length) {
-    const exchangesArg = args[i + 1];
-    if (exchangesArg === 'all') {
-      // "all" = every configured exchange.
-      exchangeList = [...DEFAULT_EXCHANGES];
-    } else {
-      exchangeList = exchangesArg.split(',').map((e) => e.trim());
+    try {
+      exchangeList = selectExchanges(args[i + 1]);
+    } catch (error) {
+      console.error(error.message);
+      process.exit(1);
     }
     i++;
   } else if (arg === '--tests' && i + 1 < args.length) {
@@ -186,14 +185,6 @@ for (let i = 0; i < args.length; i++) {
 if (exchangeList.length === 0) {
   console.error('\n❌ Error: --exchanges flag is required\n');
   console.error('Use --help for usage information\n');
-  process.exit(1);
-}
-
-const invalidExchanges = exchangeList.filter((ex) => !VALID_EXCHANGES.includes(ex));
-if (invalidExchanges.length > 0) {
-  console.error(`\n❌ Error: Invalid exchange(s): ${invalidExchanges.join(', ')}\n`);
-  console.error('Valid exchanges:', VALID_EXCHANGES.join(', '));
-  console.error('');
   process.exit(1);
 }
 

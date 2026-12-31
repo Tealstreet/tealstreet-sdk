@@ -12,6 +12,9 @@
  *   { exchange, totalPassed, totalFailed, tests: [{ name, state, duration }] }
  *
  * Environment variables:
+ *   E2E_EXPECTED_EXCHANGES - planned matrix as JSON (required in Actions)
+ *   E2E_JOB_RESULT         - matrix job result
+ *   E2E_DOWNLOAD_RESULT    - download step outcome
  *   SLACK_E2E_BOT_TOKEN    - Slack bot token (xoxb-...)
  *   SLACK_E2E_CHANNEL_ID   - Slack channel ID
  *   GITHUB_RUN_ID          - GitHub Actions run ID
@@ -449,32 +452,62 @@ async function main() {
     process.exit(1);
   }
 
-  // Read result JSON files
+  // A failed job can leave no artifact. Never infer the denominator from
+  // just the subset that made it through the download.
+  const issues = [];
   const exchanges = [];
-  if (fs.existsSync(resultsDir)) {
-    for (const file of fs.readdirSync(resultsDir)) {
-      const filePath = path.join(resultsDir, file);
-      if (fs.statSync(filePath).isFile()) {
-        try {
-          const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-          exchanges.push(data);
-        } catch {
-          const outcome = fs.readFileSync(filePath, 'utf8').trim();
-          exchanges.push({
-            exchange: path.basename(file, path.extname(file)),
-            totalPassed: outcome === 'success' ? 1 : 0,
-            totalFailed: outcome === 'success' ? 0 : 1,
-            tests: [],
-          });
-        }
-      }
+  const seen = new Set();
+  const matrix = process.env.E2E_EXPECTED_EXCHANGES;
+  let expected;
+  if (matrix !== undefined || process.env.GITHUB_ACTIONS === 'true') {
+    try {
+      const names = JSON.parse(matrix);
+      if (
+        !Array.isArray(names) ||
+        !names.length ||
+        names.some((name) => typeof name !== 'string' || !name) ||
+        new Set(names).size !== names.length
+      )
+        throw new Error('Invalid exchange list');
+      expected = names;
+    } catch {
+      issues.push('No valid exchange matrix');
     }
   }
-
-  if (exchanges.length === 0) {
-    console.log('No result files found. Skipping Slack report.');
-    return;
+  const { E2E_JOB_RESULT: job, E2E_DOWNLOAD_RESULT: download } = process.env;
+  if (download !== undefined && download !== 'success') issues.push('Artifact download did not succeed');
+  for (const file of fs.existsSync(resultsDir) ? fs.readdirSync(resultsDir) : []) {
+    if (file === 'detailed-diagnostics.txt') continue;
+    try {
+      const data = JSON.parse(fs.readFileSync(path.join(resultsDir, file), 'utf8'));
+      const { exchange, totalPassed, totalFailed, tests } = data;
+      if (
+        typeof exchange !== 'string' ||
+        !exchange ||
+        file !== exchange + '.json' ||
+        seen.has(exchange) ||
+        (expected && !expected.includes(exchange)) ||
+        data.partial ||
+        !Array.isArray(tests) ||
+        tests.some((test) => !['passed', 'failed', 'blocked', 'skipped', 'pending'].includes(test.state)) ||
+        !Number.isSafeInteger(totalPassed) ||
+        !Number.isSafeInteger(totalFailed) ||
+        totalPassed !== tests.filter((t) => t.state === 'passed').length ||
+        totalFailed !== tests.filter((t) => ['failed', 'blocked'].includes(t.state)).length
+      ) {
+        throw new Error('Invalid exchange result');
+      }
+      exchanges.push(data);
+      seen.add(exchange);
+    } catch {
+      issues.push('Invalid or partial result: ' + file);
+    }
   }
+  if (Array.isArray(expected)) {
+    const missing = expected.filter((exchange) => !seen.has(exchange));
+    if (missing.length) issues.push('Missing results: ' + missing.join(', '));
+  }
+  if (!exchanges.length) issues.push('No valid results received');
 
   // Sort alphabetically
   exchanges.sort((a, b) => a.exchange.localeCompare(b.exchange));
@@ -490,7 +523,13 @@ async function main() {
   }
 
   const crashedSpecs = exchanges.filter((ex) => ex.totalPassed + ex.totalFailed === 0).length;
-  const allPassed = totalFailed === 0 && crashedSpecs === 0;
+  // A normal test failure already explains a red job. A red job with only
+  // passing results means the files alone are insufficient evidence.
+  if (job !== undefined && job !== 'success' && !totalFailed && !crashedSpecs) {
+    issues.push('Exchange job did not succeed');
+  }
+  const allPassed = !issues.length && totalFailed === 0 && crashedSpecs === 0;
+  if (!allPassed) process.exitCode = 1;
 
   // Build URLs
   const runUrl = `${process.env.GITHUB_SERVER_URL || 'https://github.com'}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
@@ -504,8 +543,13 @@ async function main() {
 
   // Build messages
   const blocks = buildSlackBlocks(exchanges, totalPassed, totalTests, allPassed, runUrl, cypressCloudUrl, triggerText);
-  const detailedReport = buildDetailedReport(exchanges, totalPassed, totalTests, runUrl, triggerText);
-  const summaryText = `[v3][e2e] E2E: ${totalPassed}/${totalTests} passed across ${exchanges.length} exchanges`;
+  const warning = issues.length ? 'E2E run incomplete: ' + issues.join(' | ') : '';
+  if (warning) {
+    blocks.splice(1, 0, { type: 'section', text: { type: 'plain_text', text: warning.slice(0, 2900) } });
+  }
+  const detailedReport =
+    (warning ? warning + '\n' : '') + buildDetailedReport(exchanges, totalPassed, totalTests, runUrl, triggerText);
+  const summaryText = warning || blocks[0].text.text + ` across ${exchanges.length} exchanges`;
 
   // Send to Slack — DM mode sends to a user instead of channel
   const token = process.env.SLACK_E2E_BOT_TOKEN;
@@ -544,6 +588,7 @@ async function main() {
   }
 
   // Always write to disk for GitHub artifact
+  fs.mkdirSync(resultsDir, { recursive: true });
   const reportPath = path.join(resultsDir, 'detailed-diagnostics.txt');
   fs.writeFileSync(reportPath, detailedReport);
   console.log(`Detailed report written to: ${reportPath}`);
