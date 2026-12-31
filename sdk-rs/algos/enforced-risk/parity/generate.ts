@@ -251,6 +251,15 @@ export const genPolicy = (rng: Rng): EnforcedRiskAccountPolicy => {
   };
 };
 
+/** A venue's minimum near one row's own value, so some stops fall under it. Drawn from the rows, so no other draw moves. */
+const partialMinimum = (scene: Scene, orders: readonly Order[]): Pick<BookSpec, 'partialStopMinimum'> => {
+  const row = orders.find((order) => order.reduceOnly && order.remaining > 0) ?? orders[0];
+  if (!row || orders.length % 3 === 0) return {};
+  const { market, center } = scene;
+  const value = row.remaining * (market.contractSize ?? 1) * (market.isInverse ? 1 : center);
+  return { partialStopMinimum: { long: value * 1.2, short: value * 0.9 } };
+};
+
 export const genBook = (rng: Rng, scene: Scene = genScene(rng)): BookSpec => {
   seq = 0;
   const hedged = rng.chance(0.3);
@@ -350,6 +359,7 @@ export const genBook = (rng: Rng, scene: Scene = genScene(rng)): BookSpec => {
     ...(rng.chance(0.2) ? { frozenMaxLoss: sideRecord(1, () => rng.pick([5, 50, 200, -1])) } : {}),
     ...(rng.chance(0.15) ? { autoStopMaxAdverseMoveBps: sideRecord(1, () => rng.pick([100, 500, 2000, 0])) } : {}),
     ...(rng.chance(0.4) ? { autoStopLoss: true } : {}),
+    ...partialMinimum(scene, orders),
     hooks: hooks as BookSpec['hooks'],
   };
   return rng.chance(0.45) ? tidy(rng, scene, spec) : spec;

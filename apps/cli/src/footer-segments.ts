@@ -13,6 +13,7 @@
  */
 import chalk from 'chalk';
 import { calculatePositionPnlPercent } from '@tealstreet/safe-cex/src/utils/positionPnlPercent';
+import { formatPriceAtStep, groupThousands } from '@tealstreet/utils/src/formatting/formatAtStep';
 import { G } from './console-glyphs';
 
 export type FooterConnection = 'connected' | 'connecting' | 'auth-failed' | 'failed' | 'disconnected' | 'unknown';
@@ -35,6 +36,8 @@ export interface FooterState {
   balanceTotal?: number;
   position?: FooterPosition | null;
   totalUpnl?: number;
+  /** The symbol's market, for its price step. */
+  market?: { readonly precision?: { readonly price?: number } };
   mark?: number;
   last?: number;
   fundingRate?: number;
@@ -126,9 +129,7 @@ function fmtSignedUsd(n: number): string {
   return `${n < 0 ? '-' : '+'}$${num}`;
 }
 
-function fmtPrice(n: number): string {
-  return n.toLocaleString('en-US', { maximumFractionDigits: n >= 100 ? 2 : 6 });
-}
+const fmtPrice = (n: number, market: FooterState['market']): string => groupThousands(formatPriceAtStep(n, market));
 
 function fmtSignedPct(n: number): string {
   return `${n >= 0 ? '+' : ''}${n.toFixed(2)}%`;
@@ -186,14 +187,14 @@ export function renderSegment(seg: FooterSegment, state: FooterState): string {
       if (!pos) return '';
       const color = pos.side === 'long' ? POS_GREEN : POS_RED;
       const tag = pos.side === 'long' ? 'LONG' : 'SHORT';
-      return chalk.hex(color)(`${tag} ${pos.size} @ ${fmtPrice(pos.entryPrice)}`);
+      return chalk.hex(color)(`${tag} ${pos.size} @ ${fmtPrice(pos.entryPrice, state.market)}`);
     }
 
     case 'mark':
-      return state.mark != null ? `${label('mark')} ${paint(fmtPrice(state.mark))}` : '';
+      return state.mark != null ? `${label('mark')} ${paint(fmtPrice(state.mark, state.market))}` : '';
 
     case 'last':
-      return state.last != null ? paint(fmtPrice(state.last)) : '';
+      return state.last != null ? paint(fmtPrice(state.last, state.market)) : '';
 
     case 'funding':
       return state.fundingRate != null ? `${label('fund')} ${paint(`${(state.fundingRate * 100).toFixed(4)}%`)}` : '';
