@@ -440,6 +440,8 @@ pub struct Fill {
     pub order_id: String,
     pub symbol: String,
     pub side: OrderSide,
+    /// 0 when the venue gave nothing to price it with. The fill still happened, so
+    /// it is announced; anything that adds up money must skip its price.
     pub price: f64,
     pub amount: f64,
 }

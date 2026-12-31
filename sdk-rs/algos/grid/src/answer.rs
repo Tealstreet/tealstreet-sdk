@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError, says_closed};
+use safe_cex_engine::model::{OrderSide, OrderType};
 use safe_cex_engine::write_plan::{ElementResult, LegRole};
 use serde::Deserialize;
 
@@ -162,12 +163,24 @@ pub struct AttachedRow {
     pub amount: f64,
 }
 
+/// What an order is for, to tell the grid's own from one the trader made of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Content {
+    pub stop: bool,
+    pub side: OrderSide,
+    /// The trigger price of a stop.
+    pub price: f64,
+    pub amount: f64,
+}
+
 /// An order the venue found by our client ID.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found {
     pub id: String,
     pub status: Status,
     pub filled: f64,
+    /// `None` if the answer doesn't have all of it.
+    pub content: Option<Content>,
     /// It has triggered, and its close has neither filled nor been refused yet.
     pub triggered: bool,
     /// The orders the venue lists as this one's own.
@@ -208,6 +221,11 @@ pub fn looked_up(result: Result<String, VenueError>) -> Looked {
         id: String,
         status: String,
         filled: f64,
+        #[serde(rename = "type")]
+        kind: Option<OrderType>,
+        side: Option<OrderSide>,
+        price: Option<f64>,
+        amount: Option<f64>,
     }
     #[derive(Deserialize)]
     struct Answer {
@@ -236,7 +254,16 @@ pub fn looked_up(result: Result<String, VenueError>) -> Looked {
         "closed" | "canceled" => Status::Ended,
         _ => return Looked::Unclear,
     };
+    let content = || {
+        Some(Content {
+            stop: order.kind? == OrderType::StopLoss,
+            side: order.side?,
+            price: order.price?,
+            amount: order.amount?,
+        })
+    };
     Looked::Found(Found {
+        content: content(),
         id: order.id,
         status,
         filled: order.filled,

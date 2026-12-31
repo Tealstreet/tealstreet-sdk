@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use crate::answer;
+use crate::answer::{self, Content};
 use crate::book::{
     Allowance, Effect, GridBook, Key, OnDuration, RESTORE_STOPS_MS, Saved, Settings, View,
 };
@@ -98,6 +98,8 @@ struct Inner {
     writes: Allowance,
     /// The server is letting the account go: nothing new may start.
     closing: Cell<bool>,
+    /// Another server may trade for this account by now, so nothing more is sent.
+    frozen: Cell<bool>,
     /// Newer copies of grids that run here, until those know what became of their levels.
     newer: RefCell<Vec<Newer>>,
     /// The IDs of grids that ended, here or on another device, so that an older copy can't bring
@@ -274,6 +276,7 @@ impl GridFactory {
             minted: Cell::new(0),
             writes: Allowance::default(),
             closing: Cell::new(false),
+            frozen: Cell::new(false),
             newer: RefCell::default(),
             ended: RefCell::default(),
             epochs: Cell::new(0),
@@ -330,6 +333,7 @@ impl GridFactory {
     /// nothing is cancelled.
     pub fn freeze(&self, reason: StopReason) {
         self.0.closing.set(true);
+        self.0.frozen.set(true);
         for grid in self.0.grids.borrow_mut().iter_mut() {
             grid.freeze(reason);
         }
@@ -545,7 +549,9 @@ impl Inner {
     async fn settled(&self) -> bool {
         let deadline = self.cx.now_ms() + CANCEL_ANSWER_MS as f64;
         loop {
-            if !self.grids.borrow().iter().any(GridBook::is_settling) {
+            // The answer to the cancel of an ended grid's stop is the last chance to prove its end.
+            let missing = self.leaving.borrow().iter().any(GridBook::proves_missing);
+            if !missing && !self.grids.borrow().iter().any(GridBook::is_settling) {
                 let grids = self.grids.borrow();
                 return grids.iter().all(|grid| grid.resting_ids().is_empty());
             }
@@ -963,7 +969,16 @@ impl Inner {
                 let store = self.cx.port.store();
                 let ours = |order: &&Order| order.client_order_id.as_deref() == Some(id);
                 let ours = store.orders.iter().filter(ours);
-                Some(ours.map(|order| order.id.clone()).collect())
+                let content = |order: &Order| Content {
+                    stop: order.kind == OrderType::StopLoss,
+                    side: order.side,
+                    price: order.price,
+                    amount: order.amount,
+                };
+                Some(
+                    ours.map(|order| (order.id.clone(), content(order)))
+                        .collect(),
+                )
             },
             orders_read_at: self.cx.port.store().account_orders_read_at,
             writes: &self.writes,
@@ -998,8 +1013,9 @@ impl Inner {
     }
 
     fn advance_with(self: &Rc<Self>, event: impl Fn(&mut GridBook, &View<'_>)) {
-        // Once the account is let go nothing more is sent for a grid that has ended.
-        let leaving: Vec<String> = match self.closing.get() {
+        // Grids that have ended still look for their missing stops, also while the account is being
+        // let go. Only where another server may trade already is nothing sent (lead, 2026-12-31).
+        let leaving: Vec<String> = match self.frozen.get() {
             true => Vec::new(),
             false => {
                 let leaving = self.leaving.borrow();
@@ -1035,8 +1051,8 @@ impl Inner {
         if epoch.is_some() && self.epoch(id) != epoch {
             return;
         }
-        // Once the account is let go nothing more is sent for a grid that has ended.
-        let over = self.closing.get() && self.find(id).is_err();
+        // As in `advance_with`.
+        let over = self.frozen.get() && self.find(id).is_err();
         let effects = self.with(id, |grid, view| {
             event(grid, view.now);
             if over { Vec::new() } else { grid.step(view) }
@@ -1109,7 +1125,7 @@ impl Inner {
                 let due = {
                     let grids = inner.grids.borrow();
                     let leaving = inner.leaving.borrow();
-                    let leaving = leaving.iter().filter(|_| !inner.closing.get());
+                    let leaving = leaving.iter().filter(|_| !inner.frozen.get());
                     let due = grids.iter().chain(leaving);
                     let due = due.filter_map(|grid| grid.wake_at(now));
                     let newer = inner.newer.borrow();

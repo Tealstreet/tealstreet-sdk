@@ -15,7 +15,10 @@ export class BitruePrivateWebsocket extends BaseWebSocket<BitrueExchange> {
     string,
     { filled: number; amount: number; terminal?: OrderStatus; time: number }
   >();
-  private readonly cumulativeValues = new Map<string, number>();
+  /** Each order's latest trusted total and the raw quantity it covers: it is a start to subtract from only there. */
+  private readonly cumulativeValues = new Map<string, { filled: number; value: number }>();
+  /** A total that was not above the last one trusted, as Rust's `RefusedTotal`; quantities are raw. */
+  private readonly refusedTotals = new Map<string, { filled: number; trusted: { filled: number; value: number } }>();
   getWatchdogStaleThresholdMs = () => 20_000;
 
   private listenKeyRefreshTimeoutId: NodeJS.Timeout | undefined;
@@ -129,6 +132,20 @@ export class BitruePrivateWebsocket extends BaseWebSocket<BitrueExchange> {
     return OrderStatus.Open;
   };
 
+  /** The order's total value at `filled`, unless it is missing or not above the last one trusted (Rust: `believes`). */
+  private believed = (id: string, filled: number, average: number): number | undefined => {
+    if (!(average > 0)) return undefined;
+    const total = filled * average;
+    const refusal = this.refusedTotals.get(id);
+    const trusted = refusal?.trusted ?? this.cumulativeValues.get(id);
+    if (trusted && (refusal?.filled === filled || (filled > trusted.filled && total <= trusted.value))) {
+      this.refusedTotals.set(id, { filled: Math.max(filled, refusal?.filled ?? 0), trusted });
+      return undefined;
+    }
+    if (refusal && filled > refusal.filled) this.refusedTotals.delete(id);
+    return total;
+  };
+
   handleOrderTradeUpdate = (json: WS_ORDER_TRADE_UPDATE) => {
     // Futures payloads are nested under json.o, while some streams emit flat updates.
     const update: Record<string, any> = (json as any)?.o || (json as any);
@@ -173,9 +190,9 @@ export class BitruePrivateWebsocket extends BaseWebSocket<BitrueExchange> {
     const watermark = this.orderWatermarks.get(id);
     const previous = Math.max(watermark?.filled || 0, existing?.filled || 0);
     if (existing && existing.filled > (watermark?.filled || 0)) {
-      if (Number(existing.info?.avgPrice) > 0)
-        this.cumulativeValues.set(id, (existing.filled / multiplier) * Number(existing.info.avgPrice));
-      else this.cumulativeValues.delete(id);
+      const shown = cleanFloat(existing.filled / multiplier);
+      const value = this.believed(id, shown, Number(existing.info?.avgPrice));
+      if (value !== undefined) this.cumulativeValues.set(id, { filled: shown, value });
     }
     const previousTerminal =
       watermark?.terminal ||
@@ -183,27 +200,38 @@ export class BitruePrivateWebsocket extends BaseWebSocket<BitrueExchange> {
     const terminal = [OrderStatus.Closed, OrderStatus.Canceled].includes(status);
     const time = Number((json as any).E ?? update.E ?? Date.now());
     const total = Math.max(amount, existing?.amount || 0, watermark?.amount || 0, filled);
+    const counted = cleanFloat(previous / multiplier);
+    const latest = this.cumulativeValues.get(id);
+    const start = counted === 0 ? 0 : latest?.filled === counted ? latest.value : undefined;
+    const average = Number(update.ap) > 0 ? Number(update.ap) : 0;
+    const stated = this.believed(id, rawFilled, average);
+    const refused = average > 0 && stated === undefined;
     const cumulativeValue =
-      Number(update.ap) > 0
-        ? rawFilled * Number(update.ap)
-        : Number(update.L) > 0 && filled > previous && (previous === 0 || this.cumulativeValues.has(id))
-          ? (this.cumulativeValues.get(id) || 0) + (rawFilled - previous / multiplier) * Number(update.L)
+      average > 0
+        ? stated
+        : Number(update.L) > 0 && filled > previous && start !== undefined
+          ? start + (rawFilled - counted) * Number(update.L)
           : undefined;
     if (`${update.x || ''}`.toUpperCase() === 'TRADE') {
+      const last = Number(update.l);
+      if (!watermark && !existing) {
+        // First seen here, so what it had filled may be older than the session: only this execution is new.
+        const seen = last > 0 && last <= rawFilled ? cleanFloat(rawFilled - last) : rawFilled;
+        this.incrementalFills(id, seen, seen === rawFilled ? stated : undefined);
+      }
       // A REST snapshot may already include fills that a delayed stream repeats.
-      this.incrementalFills(id, previous / multiplier, this.cumulativeValues.get(id));
+      this.incrementalFills(id, counted, start);
       const execution = this.incrementalFills(id, rawFilled, cumulativeValue);
+      // It filled even when nothing prices it: the order's average, else 0, which consumers read as unknown.
       const price =
         Number(update.L) > 0
           ? Number(update.L)
-          : (previous === 0 || this.cumulativeValues.has(id)) && cumulativeValue !== undefined && execution.qty > 0
-            ? derivedPrice(
-                cumulativeValue - (this.cumulativeValues.get(id) || 0),
-                execution.qty,
-                execution.relativeError,
-              )
-            : 0;
-      if (execution.qty > 0 && price > 0)
+          : start !== undefined && cumulativeValue !== undefined && execution.qty > 0
+            ? derivedPrice(cumulativeValue - start, execution.qty, execution.relativeError)
+            : refused
+              ? 0
+              : average;
+      if (execution.qty > 0)
         this.emitter.emit('fill', {
           id,
           side,
@@ -212,7 +240,8 @@ export class BitruePrivateWebsocket extends BaseWebSocket<BitrueExchange> {
           amount: cleanFloat(execution.qty * multiplier),
         });
     }
-    if (filled >= previous && cumulativeValue !== undefined) this.cumulativeValues.set(id, cumulativeValue);
+    if (filled >= previous && cumulativeValue !== undefined)
+      this.cumulativeValues.set(id, { filled: rawFilled, value: cumulativeValue });
     this.orderWatermarks.delete(id);
     this.orderWatermarks.set(id, {
       filled: Math.max(previous, filled),
@@ -224,6 +253,7 @@ export class BitruePrivateWebsocket extends BaseWebSocket<BitrueExchange> {
       const oldest = this.orderWatermarks.keys().next().value!;
       this.orderWatermarks.delete(oldest);
       this.cumulativeValues.delete(oldest);
+      this.refusedTotals.delete(oldest);
     }
     if (
       !terminal &&

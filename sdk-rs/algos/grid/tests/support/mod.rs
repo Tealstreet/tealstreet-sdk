@@ -160,6 +160,8 @@ pub struct Sim {
     pub peak: Cell<f64>,
     /// The venue leaves resting stops alone when the position goes flat.
     pub stops_stay: Cell<bool>,
+    /// The venue reports its fills without a price.
+    pub unpriced: Cell<bool>,
     /// Fills land without an event, as while the feed is down.
     pub silent: Cell<bool>,
     /// Checks that the last copy a client was sent names every order as it arrives.
@@ -493,7 +495,7 @@ impl Sim {
             order_id: id.to_string(),
             symbol: SYMBOL.into(),
             side: row.side,
-            price,
+            price: if self.unpriced.get() { 0.0 } else { price },
             amount,
         };
         self.publish(Change {
@@ -682,7 +684,9 @@ impl Sim {
             return Err(unknown());
         }
         let rows = self.rows.borrow();
-        let found = rows.iter().find(|(_, row)| row.client_id == client_id);
+        // An edit makes another order with the same client ID. The one that is open answers.
+        let ours = rows.iter().filter(|(_, row)| row.client_id == client_id);
+        let found = ours.max_by_key(|(id, row)| (row.open, **id));
         let Some((id, row)) = found.filter(|(id, row)| {
             !self.lookups_fail.get()
                 && self.unfound.get() != Some(**id)
@@ -713,7 +717,11 @@ impl Sim {
             .collect();
         let mut answer = json!({
             "found": true,
-            "order": {"id": id.to_string(), "status": status, "filled": row.filled},
+            "order": {
+                "id": id.to_string(), "status": status, "filled": row.filled,
+                "type": if row.kind == Kind::Stop { "stop_market" } else { "limit" },
+                "side": row.side, "price": row.price, "amount": row.amount,
+            },
         });
         if row.triggered {
             answer["triggered"] = json!(true);

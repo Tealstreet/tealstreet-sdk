@@ -1675,3 +1675,41 @@ fn an_unrelated_cancel_does_not_wait_for_a_long_scaled_order() {
         assert!(run.result(LADDER).is_ok());
     }
 }
+
+/// TEAL-1440: an order first seen part filled may be older than the session, but not one placed here.
+#[test]
+fn a_placed_orders_first_execution_is_announced_even_without_its_last_quantity() {
+    let mut h = Harness::new();
+    let listen = h.take(Method::Post, "listenKey");
+    h.reply(listen, r#"{"code":"0","data":{"listenKey":"replay-key"}}"#);
+    let socket = h
+        .sockets
+        .iter()
+        .find(|(_, url)| url.contains("fapiws.bitrue.com"))
+        .unwrap()
+        .0;
+    h.handle(700.0, Event::WsOpened { socket });
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}]"#);
+    let request = h.take(Method::Post, "/fapi/v2/order");
+    h.reply(request, r#"{"code":"0","data":{"orderId":999}}"#);
+    h.e.take_frame(h.now);
+    let mut announced = |id: u32| {
+        let text = format!(
+            r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"E_BTCUSDT","i":{id},"S":"BUY","o":"LIMIT","x":"TRADE","X":"FILLED","q":"0.003","z":"3","p":"2000","ap":"2000"}}}}"#
+        );
+        h.handle(
+            800.0,
+            Event::WsMessage {
+                socket,
+                text: &text,
+            },
+        );
+        h.e.take_frame(800.0).is_some_and(|frame| {
+            safe_cex_engine::wire::sections(frame)
+                .any(|(kind, _)| kind == safe_cex_engine::wire::section::FILLS)
+        })
+    };
+    assert!(announced(999));
+    assert!(!announced(999));
+    assert!(!announced(1000), "never seen, and not placed here");
+}

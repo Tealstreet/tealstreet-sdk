@@ -14,7 +14,7 @@ use safe_cex_engine::model::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::answer::{AttachedRow, Found, Looked, Placed, Status, StopLeg};
+use crate::answer::{AttachedRow, Content, Found, Looked, Placed, Status, StopLeg};
 use crate::ledger::Ledger;
 use crate::outcome::*;
 use crate::plan::{
@@ -86,6 +86,9 @@ const MISSING_MS: f64 = 120_000.0;
 const STOP_LIFE_MS: f64 = 10_000.0;
 /// How far past that the exchange's own time must be before a stop nothing shows is dead.
 const EXPIRY_MARGIN_MS: f64 = 5_000.0;
+/// How long the exchange may take to show the stop sent for a missing one. Until it has, the grid
+/// opens nothing; after this the trader is told (lead, 2026-12-31).
+const SHOWN_MS: f64 = 5_000.0;
 /// What the grids of one account may send at once and then each second, below the 128 and 16
 /// that the server allows a user (`venue_budget.rs`), so that a cancel by hand still gets through.
 const WRITE_BURST: f64 = 112.0;
@@ -212,9 +215,6 @@ struct Order {
     /// When the first of those look-ups was answered since one last found it.
     #[serde(skip)]
     first_missed_at: Option<f64>,
-    /// When a missing stop is cancelled by its ID, whatever else happens.
-    #[serde(skip)]
-    prove_at: Option<f64>,
     /// The exchange's time after which it must refuse this stop. Gone once the stop was there: from
     /// then on it proves nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,6 +230,14 @@ struct Order {
     /// says nothing about that (lead, 2026-12-31). Not known after a restart.
     #[serde(skip)]
     answered: bool,
+    /// When a missing stop is cancelled by its ID, whatever else happens. Saved, so that a restart
+    /// doesn't begin its two minutes again (lead, 2026-12-31).
+    #[serde(default)]
+    prove_at: Option<f64>,
+    /// The one order with its client ID is not what the grid sent: the trader edited it, so it is
+    /// theirs now, and is never cancelled (lead, 2026-12-31).
+    #[serde(default)]
+    theirs: bool,
     /// No such list came in time, and the user knows.
     #[serde(skip)]
     unproven: bool,
@@ -372,6 +380,22 @@ impl Allowance {
     }
 }
 
+/// Whose an order with the client ID of one of the grid's stops is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Whose {
+    Grids,
+    Traders,
+    Unclear,
+}
+
+/// When a missing stop taken up from a copy is cancelled: as was due, but never later than from new.
+fn until_proven(due: Option<f64>, now: f64) -> f64 {
+    due.unwrap_or(f64::MAX).min(now + MISSING_MS)
+}
+
+/// The ID of an open order, and what it is for.
+pub(crate) type ListedOrder = (String, Content);
+
 /// What the grid sees when it decides.
 pub(crate) struct View<'a> {
     pub now: f64,
@@ -380,8 +404,8 @@ pub(crate) struct View<'a> {
     pub live: f64,
     pub context: &'a dyn Fn() -> Result<PlanContext, String>,
     pub mint: &'a dyn Fn() -> String,
-    /// The IDs of the account's open orders with this client ID, if they are known.
-    pub listed: &'a dyn Fn(&str) -> Option<Vec<String>>,
+    /// The account's open orders with this client ID, if they are known: ID and content.
+    pub listed: &'a dyn Fn(&str) -> Option<Vec<ListedOrder>>,
     /// When the last complete list of the account's open orders was asked for.
     pub orders_read_at: Option<f64>,
     pub writes: &'a Allowance,
@@ -450,6 +474,10 @@ pub(crate) struct GridBook {
     told_held_back: bool,
     /// And how large it is.
     told_size: bool,
+    /// Since when a stop is missing without the exchange showing the one in its place, and whether
+    /// the user knows.
+    unshown_since: Option<f64>,
+    told_unshown: bool,
     /// Something filled while the position was being read, so that read proves nothing.
     read_outdated: bool,
     /// The server is stopping, so only the levels are cancelled.
@@ -614,6 +642,11 @@ impl Order {
         self.state != State::Ended
     }
 
+    /// Its last cancel had no answer, and the next is not due yet.
+    fn cancels_later(&self, now: f64) -> bool {
+        self.lost_cancels > 0 && self.prove_at.is_some_and(|at| now < at)
+    }
+
     /// The exchange never gave it an ID. Only its expiry or a cancel by its client ID can prove its
     /// end, and each only once it can't arrive any more.
     fn is_nameless(&self) -> bool {
@@ -630,17 +663,6 @@ impl Order {
             None => self.answered,
         };
         self.is_nameless() && self.cancel == Cancel::No && listed == Some(false) && settled
-    }
-
-    /// Whether the open orders have it: by its ID, or by its client ID while just one order has
-    /// that. An edit by the trader makes a second one (lead, 2026-12-31).
-    fn listed(&self, view: &View<'_>) -> Option<bool> {
-        let ids = (view.listed)(self.client_id.as_deref()?)?;
-        match &self.id {
-            Some(id) => Some(ids.contains(id)),
-            None if ids.len() > 1 => None,
-            None => Some(!ids.is_empty()),
-        }
     }
 
     /// That, and it isn't being cancelled: only a list says whether it is there.
@@ -712,6 +734,8 @@ impl GridBook {
             held_back_since: None,
             told_held_back: false,
             told_size: false,
+            unshown_since: None,
+            told_unshown: false,
             read_outdated: false,
             leaving: false,
             cancels_at: 0.0,
@@ -823,7 +847,7 @@ impl GridBook {
             // A missing stop stays one, with its place in the count.
             match order.state {
                 State::Ended => {}
-                State::Missing => order.prove_at = Some(now + MISSING_MS),
+                State::Missing => order.prove_at = Some(until_proven(order.prove_at, now)),
                 _ => order.state = State::Unknown,
             }
         }
@@ -944,7 +968,8 @@ impl GridBook {
                     list_after: None,
                     missed_at: None,
                     first_missed_at: None,
-                    prove_at: (order.state == State::Missing).then_some(now + MISSING_MS),
+                    prove_at: (order.state == State::Missing)
+                        .then(|| until_proven(order.prove_at, now)),
                     expired_at: None,
                     proof_at: order.expires_at.map(|_| now),
                     unproven: false,
@@ -1144,6 +1169,12 @@ impl GridBook {
                     .into(),
             );
         }
+        if self.replacement_unshown() {
+            return Err(
+                "The exchange hasn’t shown the stop that replaces a missing one yet. Try again in a moment, or stop the grid."
+                    .into(),
+            );
+        }
         if self.from_copy {
             self.allowed(&(view.context)()?)?;
         }
@@ -1270,7 +1301,8 @@ impl GridBook {
             let order = self.orders.get_mut(&key).expect("just found");
             order.from_events += fill.amount;
             let total = order.from_events;
-            self.filled(key, total, Some(fill.price), now);
+            let price = (fill.price > 0.0).then_some(fill.price);
+            self.filled(key, total, price, now);
         } else if !self.ended.iter().any(named) {
             // Its placement may not have been answered yet, or it is the user's own order.
             if self.strays.len() == KEPT_STRAY_FILLS {
@@ -1486,6 +1518,7 @@ impl GridBook {
             expired_at: None,
             proof_at: None,
             answered: false,
+            theirs: false,
             unproven: false,
         });
         self.levels[index].attached = Some(key);
@@ -1803,6 +1836,18 @@ impl GridBook {
         };
         order.reading = false;
         let found = match found {
+            Looked::Found(found)
+                if order.role == Role::Stop
+                    && order.id.is_none()
+                    && same <= 1
+                    && order.state != State::Ended =>
+            {
+                match self.whose(key, found.content, found.triggered) {
+                    Whose::Grids => Looked::Found(found),
+                    Whose::Unclear => Looked::Unclear,
+                    Whose::Traders => return self.traders(key, now),
+                }
+            }
             Looked::Found(found) if order.role == Role::Stop => {
                 match order.id.as_ref().is_none_or(|id| *id == found.id) {
                     // Which of the two it means is not known.
@@ -1814,6 +1859,7 @@ impl GridBook {
             }
             found => found,
         };
+        let order = self.order(key);
         if order.state == State::Ended {
             match found {
                 _ if order.role != Role::Stop => {}
@@ -2102,7 +2148,7 @@ impl GridBook {
                 self.mark_missing(key, wait, view.now);
             }
             let order = &self.orders[&key];
-            let listed = order.listed(view);
+            let listed = self.listed(key, view);
             // The exchange accepted it, but its look-ups found nothing. What the open orders hold
             // still covers. Without that a fresh list decides.
             if order.state == State::Live
@@ -2119,7 +2165,10 @@ impl GridBook {
             // One without an answer counts too once its look-ups have found nothing.
             let doubtful = order.state == State::Missing
                 || (order.state == State::Unknown && order.list_after.is_some());
-            if order.goes_by_client_id(listed) && self.must_prove(key, view) {
+            if order.goes_by_client_id(listed)
+                && self.needs_no_stop()
+                && !order.cancels_later(view.now)
+            {
                 self.cancel_by_client_id(key);
                 continue;
             }
@@ -2127,13 +2176,21 @@ impl GridBook {
                 && order.cancel == Cancel::No
                 && order.id.is_some()
                 && (listed != Some(true) || self.mode == Mode::Stopped)
-                && self.must_prove(key, view)
             {
-                self.cancel(key);
-                continue;
+                if self.needs_no_stop() && !order.cancels_later(view.now) {
+                    self.cancel(key);
+                    continue;
+                }
+                // `prove_missing` cancels it, once this step has sent another one for it.
+                if order.state == State::Unknown && self.unwanted(view) {
+                    self.missing(key, 0.0, view.now);
+                    continue;
+                }
             }
             if order.state == State::Missing {
-                if order.cancel != Cancel::No {
+                // Once the grid has ended, nobody waits for what the trader's order does.
+                let over = order.theirs && self.mode == Mode::Stopped;
+                if order.cancel != Cancel::No || over {
                     continue;
                 }
                 if listed == Some(true) && self.mode != Mode::Stopped {
@@ -2210,6 +2267,7 @@ impl GridBook {
     /// nor a look-up asked for since then has it. It could still rest, so this is no proof.
     fn is_expired(&mut self, key: Key, view: &View<'_>) -> bool {
         let reading_positions = self.reading_positions;
+        let listed = self.listed(key, view);
         let order = self.order(key);
         let open = order.unanswered() || order.state == State::Missing;
         let Some(expires_at) = order.expires_at.filter(|_| open && order.id.is_none()) else {
@@ -2235,7 +2293,6 @@ impl GridBook {
             return false;
         };
         let since = |at: Option<f64>| at.is_some_and(|at| at > passed);
-        let listed = order.listed(view);
         if listed == Some(false) && since(view.orders_read_at) && since(order.missed_at) {
             return true;
         }
@@ -2269,7 +2326,7 @@ impl GridBook {
             let open = |key: &Key| self.orders[key].state != State::Ended;
             if self.guard.stop_failed.is_some() || self.guard.markets.iter().any(open) {
                 self.guard.told_waiting = None;
-            } else if bare == 0.0 {
+            } else if bare == 0.0 && (self.flat() || !self.replacement_unshown()) {
                 self.guard.told_waiting = None;
                 self.tell(if self.flat() {
                     format!("The grid no longer holds the {size} {base} that waited for a stop")
@@ -2293,7 +2350,7 @@ impl GridBook {
     }
 
     /// Both miss it, which is no proof: Hyperliquid says "unknown" about orders that rest. It is
-    /// cancelled by its ID after `wait`, or as soon as [`Self::must_prove`] says so.
+    /// cancelled by its ID after `wait`, or as soon as [`Self::prove_missing`] says so.
     fn missing(&mut self, key: Key, wait: f64, now: f64) {
         if self.mark_missing(key, wait, now) {
             self.pause_for_nameless(key);
@@ -2315,10 +2372,8 @@ impl GridBook {
         order.unproven = false;
         order.list_after = None;
         order.listed_at = now;
-        if self.shown_first() {
-            for later in self.guard.stops.clone() {
-                self.order(later).stands_in |= later > key;
-            }
+        for later in self.guard.stops.clone() {
+            self.order(later).stands_in |= later > key;
         }
         true
     }
@@ -2337,29 +2392,147 @@ impl GridBook {
         }
     }
 
-    /// A missing stop goes only once a list has shown the one in its place, as when one takes over.
-    /// In a position the trader shares it goes at once.
-    fn shown_first(&self) -> bool {
-        !self.exact() && !self.maybe_shared
+    /// Nothing is left for a stop to protect, or the grid has ended.
+    fn needs_no_stop(&self) -> bool {
+        self.mode == Mode::Stopped || (self.flat() && !self.uncertain)
     }
 
-    /// Whether a stop that may be there is cancelled now: nobody needs it, or it could close what is
-    /// the trader's (lead, 2026-12-31).
-    fn must_prove(&self, key: Key, view: &View<'_>) -> bool {
-        let unwanted = self.shared
-            || self.exceeded(view)
-            || matches!(self.mode, Mode::Stopped | Mode::Stopping { close: false })
-            || (self.flat() && !self.uncertain);
-        let missing = self.orders[&key].state == State::Missing;
-        let due = self.orders[&key].prove_at.is_some_and(|at| view.now >= at);
-        // One that was refused before it left is answered at once. Without a pause it would be sent
-        // again and again.
-        if missing && !due && self.orders[&key].lost_cancels > 0 {
-            return false;
+    /// A stop that may be there could close what is the trader's, or the grid is letting go of its
+    /// position.
+    fn unwanted(&self, view: &View<'_>) -> bool {
+        self.shared || self.exceeded(view) || self.mode == Mode::Stopping { close: false }
+    }
+
+    /// Cancels the missing stops by their ID, always after another one was sent for them: two for a
+    /// moment are fine, none is not (lead, 2026-12-31). As a rule the exchange has shown that one
+    /// first. If the missing one can't wait for that, sending it is enough, also in this same step.
+    /// Only without a place for another, or if none can be sent, it goes by itself.
+    fn prove_missing(&mut self, view: &View<'_>) {
+        for key in self.guard.stops.clone() {
+            let order = &self.orders[&key];
+            let listed = self.listed(key, view);
+            let by_client_id = order.goes_by_client_id(listed);
+            if order.state != State::Missing
+                || (order.id.is_none() && !by_client_id)
+                || listed == Some(true)
+                || order.cancels_later(view.now)
+            {
+                continue;
+            }
+            // After a restart a list has to say first that it isn't there.
+            let read = view.orders_read_at.is_some_and(|at| at >= order.asked_at);
+            let due = read && order.prove_at.is_some_and(|at| view.now >= at);
+            let shown = self.bare_of(true) == Some(0.0) && !self.taking_over();
+            let waits = !(due || self.unwanted(view));
+            if shown || (!waits && (self.sent_instead() || self.none_can_go())) {
+                match by_client_id {
+                    true => self.cancel_by_client_id(key),
+                    false => self.cancel(key),
+                }
+            }
         }
-        // The one sent in its place has to be shown first.
-        let replaced = self.bare_of(true) == Some(0.0) && !self.taking_over();
-        unwanted || (missing && (due || replaced))
+    }
+
+    /// What has no stop that is there has one on its way.
+    fn sent_instead(&self) -> bool {
+        let stops = self.guard.stops.iter().map(|key| &self.orders[key]);
+        let sent: f64 = stops
+            .filter(|stop| stop.unanswered() && stop.cancel == Cancel::No)
+            .map(|stop| match stop.whole_position {
+                true => f64::INFINITY,
+                false => stop.amount,
+            })
+            .sum();
+        let half = self.market.amount_step / 2.0;
+        self.bare_of(true).is_some_and(|bare| bare < sent + half)
+    }
+
+    fn none_can_go(&self) -> bool {
+        self.stops_full()
+            || self.guard.stop_failed.is_some()
+            || self.cannot_stop(self.shared_size())
+    }
+
+    /// A stop is missing, and the exchange hasn't shown the one in its place yet.
+    fn replacement_unshown(&self) -> bool {
+        let stops = || self.guard.stops.iter().map(|key| &self.orders[key]);
+        let there = |stop: &Order| stop.unanswered() || stop.state == State::Live;
+        let named = |stop: &Order| stop.state == State::Missing && stop.id.is_some();
+        stops()
+            .any(|stop| stop.stands_in && !stop.shown && there(stop) && stop.cancel == Cancel::No)
+            || (stops().any(named) && self.bare_of(true) != Some(0.0))
+    }
+
+    /// Says so once that takes too long. The grid pauses, and can't be resumed before it is shown.
+    fn await_replacement(&mut self, now: f64) {
+        if !self.replacement_unshown() {
+            self.unshown_since = None;
+            self.told_unshown = false;
+            return;
+        }
+        let since = *self.unshown_since.get_or_insert(now);
+        if now < since + SHOWN_MS || std::mem::replace(&mut self.told_unshown, true) {
+            return;
+        }
+        for key in self.guard.stops.clone() {
+            let order = self.order(key);
+            // Said now, so not again when its lists take too long.
+            order.unproven |= order.awaits_list();
+        }
+        self.stop_unproven(true);
+    }
+
+    /// Whether the open orders have it: by its ID, or by its client ID while just one order has
+    /// that, and is what the grid sent. An edit by the trader makes another one (lead, 2026-12-31).
+    fn listed(&self, key: Key, view: &View<'_>) -> Option<bool> {
+        let order = &self.orders[&key];
+        let rows = (view.listed)(order.client_id.as_deref()?)?;
+        match (&order.id, rows.as_slice()) {
+            (Some(id), rows) => Some(rows.iter().any(|(row, _)| row == id)),
+            (None, []) => Some(false),
+            (None, [(_, content)]) => {
+                (self.whose(key, Some(*content), false) == Whose::Grids).then_some(true)
+            }
+            (None, _) => None,
+        }
+    }
+
+    /// Whether an order found by the client ID of a shared stop is the one the grid sent.
+    fn whose(&self, key: Key, found: Option<Content>, triggered: bool) -> Whose {
+        let Some(found) = found else {
+            return Whose::Unclear;
+        };
+        let order = &self.orders[&key];
+        let near = |one: f64, other: f64| (one - other).abs() <= 1e-9 * other.abs();
+        // One for the whole position has no size of its own.
+        let size = order.whole_position || near(found.amount, order.amount);
+        if found.side != self.sides().1 || !size {
+            Whose::Traders
+        } else if triggered {
+            // It no longer has a trigger price.
+            Whose::Grids
+        } else if !found.stop {
+            // The exchange's own events name neither the kind nor the trigger price.
+            Whose::Unclear
+        } else if near(found.price, order.price) {
+            Whose::Grids
+        } else {
+            Whose::Traders
+        }
+    }
+
+    /// The trader edited it, so what is there now is theirs: the grid neither counts nor cancels it.
+    /// What became of its own is not known, so it stays paused.
+    fn traders(&mut self, key: Key, now: f64) {
+        if !std::mem::replace(&mut self.order(key).theirs, true) && self.mode != Mode::Stopped {
+            self.halt(
+                StopReason::StopUnconfirmed,
+                "One of the grid’s stops was changed outside the grid, so it is yours now and the grid leaves it alone. The grid can’t be resumed. Stop it, and start a new one"
+                    .into(),
+            );
+        }
+        self.missing(key, MISSING_MS, now);
+        self.order(key).check_at = None;
     }
 
     /// It was there after all, so it counts again and goes with the others.
@@ -2449,6 +2622,7 @@ impl GridBook {
             return;
         }
         order.id = Some(id.clone());
+        order.theirs = false;
         let (mine, others): (Vec<_>, Vec<_>) =
             self.strays.drain(..).partition(|fill| fill.order_id == id);
         self.strays = others.into();
@@ -2937,6 +3111,8 @@ impl GridBook {
             self.check_position(view);
             self.maybe_shared = (self.uncertain && !self.positions_fresh) || self.exceeded(view);
             self.protect(view);
+            self.prove_missing(view);
+            self.await_replacement(view.now);
             if self.stops_first_until.is_none() {
                 self.cancel_levels(view);
             } else if !self.stops_first(view.now) {
@@ -3096,6 +3272,8 @@ impl GridBook {
                         id: id.expect("only those with an ID are settled together"),
                         status: Status::Open,
                         filled,
+                        // Not a stop, so nobody asks what it is for.
+                        content: None,
                         triggered: false,
                         attached: Vec::new(),
                         stop_client_id: None,
@@ -3358,7 +3536,11 @@ impl GridBook {
         let live = self.live_stops();
         let new = |key: &Key| self.orders[key].not_shown();
         let (new, shown): (Vec<Key>, Vec<Key>) = live.iter().map(|(key, _)| *key).partition(new);
-        if !shown.is_empty() {
+        // One sent for just the part without a stop closes nothing of the trader's.
+        let levels = (0..self.levels.len()).filter(|index| !self.attached_covers(*index));
+        let held = self.held_by(levels, 0.0).unwrap_or(0.0);
+        let sent: f64 = live.iter().map(|(_, size)| size).sum();
+        if !shown.is_empty() && sent >= held + self.market.amount_step / 2.0 {
             for key in new {
                 self.cancel(key);
             }
@@ -3682,7 +3864,7 @@ impl GridBook {
             AfterCancel::PlaceStop { size } => {
                 self.held_back_since = None;
                 let missing = |key: &Key| self.orders[key].state == State::Missing;
-                let instead = self.shown_first() && self.guard.stops.iter().any(missing);
+                let instead = self.guard.stops.iter().any(missing);
                 let key = self.send_stop(size, view);
                 let order = self.order(key);
                 (order.takes_over, order.stands_in) = (takes_over, instead);
@@ -4002,7 +4184,7 @@ impl GridBook {
         if view.now < self.paced_until || self.unanswered() || self.mode != Mode::Running {
             return;
         }
-        if self.bare_of(true) != Some(0.0) {
+        if self.bare_of(true) != Some(0.0) || self.replacement_unshown() {
             return;
         }
         let resting: f64 = self
@@ -4197,9 +4379,9 @@ impl GridBook {
             .filter(|(_, order)| matches!(order.role, Role::Close(_)))
             .filter(|(_, order)| order.state == State::Unknown && order.is_lost())
             .filter(|(_, order)| {
-                let listed = |id: &String| (view.listed)(id);
+                let listed = |id: &String| (view.listed)(id.as_str());
                 let listed = order.client_id.as_ref().and_then(listed);
-                order.id.is_none() && listed.is_some_and(|ids| ids.is_empty())
+                order.id.is_none() && listed.is_some_and(|rows| rows.is_empty())
             })
             .map(|(key, _)| *key)
             .collect();
@@ -4215,7 +4397,12 @@ impl GridBook {
     /// Whether a stop may still be there although the grid has ended. It is remembered and
     /// cancelled until the exchange proves its end (lead, 2026-12-31).
     pub(crate) fn has_missing(&self) -> bool {
-        self.any(|order| order.state == State::Missing)
+        self.any(|order| order.state == State::Missing && !order.theirs)
+    }
+
+    /// Whether the cancel of such a stop is due or out, so that its answer is worth waiting for.
+    pub(crate) fn proves_missing(&self) -> bool {
+        self.any(|order| order.state == State::Missing && order.id.is_some())
     }
 
     fn stopped(&mut self, lost_stop: bool) {
@@ -4341,6 +4528,7 @@ impl GridBook {
             expired_at: None,
             proof_at: expires_at.map(|_| view.now + STOP_LIFE_MS + EXPIRY_MARGIN_MS),
             answered: false,
+            theirs: false,
             unproven: false,
         });
         self.effects.push(Effect::Place {
@@ -4360,6 +4548,7 @@ impl GridBook {
             let missing = self.orders.values();
             let missing = missing
                 .filter(|order| order.state == State::Missing && order.cancel == Cancel::No)
+                .filter(|order| !order.theirs)
                 .flat_map(|order| [Some(order.next_list()), order.prove_at, order.proof_at]);
             return checks
                 .chain(missing.flatten())
@@ -4393,6 +4582,7 @@ impl GridBook {
             .duration_ms
             .map(|duration| self.started_at + duration);
         let grace = self.mismatch_since.map(|since| since + POSITION_GRACE_MS);
+        let unshown = self.unshown_since.map(|since| since + SHOWN_MS);
         checks
             .chain(levels)
             .chain([
@@ -4407,6 +4597,7 @@ impl GridBook {
             ])
             .chain(duration)
             .chain(grace)
+            .chain(unshown)
             .chain(stops.flatten())
             .chain(self.stops_first_until)
             .chain(self.settle.iter().map(|settle| settle.asked + SETTLE_MS))
