@@ -171,7 +171,8 @@ struct Write {
     accepted: Option<u64>,
 }
 
-/// An order that a command on several symbols named, before its row says which one it is on.
+/// An order whose row still has to say which symbol it is on, or whether it opens or closes: the
+/// command that named it had several symbols, or orders of both kinds.
 struct Stray {
     id: String,
     closes: Closes,
@@ -257,7 +258,7 @@ struct Sweep {
     crossed: Vec<CommandId>,
     /// The orders those named.
     crossing: Vec<String>,
-    /// Orders that may be on another symbol. None is asked for by ID.
+    /// Orders not told apart yet. None is asked for by ID.
     strays: Vec<Stray>,
     /// An earlier order on the symbol was unconfirmed when it began.
     uncertain: bool,
@@ -1349,7 +1350,8 @@ impl Sweep {
                 closes: write.closes,
                 crossed,
             };
-            match known {
+            let told = stray.closes != Closes::Mixed || store.order(id).is_some();
+            match known && told {
                 true => self.count(stray, store),
                 // A symbol-wide request that has not left yet reaches it, if it is on the symbol.
                 false if self.wide && !self.sent && !self.misses && !crossed => {}
@@ -1432,7 +1434,9 @@ impl Sweep {
                 }
             }
         }
-        self.unanswered |= self.unnamed || self.unnamed_stop && self.kept.is_empty();
+        // A stop that no answer named may be the unnamed one, and it stays.
+        let found = self.kept.iter().any(|id| !self.arrived.contains(id));
+        self.unanswered |= self.unnamed || self.unnamed_stop && !found;
         let (mut ids, given_up): (Vec<_>, Vec<_>) =
             (self.left(store).into_iter()).partition(|id| self.may_ask(id));
         self.doubted.extend(given_up);

@@ -917,7 +917,12 @@ holds whether or not the venue `splits_cancels`; where it doesn't, the free orde
   is still cancelled, and the caller hears one result.
 - An edit that names its symbol belongs to that symbol, also when its order has no row. An order that a
   command on several symbols named is asked for by ID only once its row shows the symbol; until then it
-  counts as unconfirmed, unless the symbol-wide request reached it.
+  counts as unconfirmed, unless the symbol-wide request reached it. The same goes for a command with
+  opening and closing orders, until the row shows which one it is.
+- A cancel by ID that names no symbol, of an order without a row, waits for a symbol's cancel under way
+  and then goes out itself: that answer says nothing about it.
+- **Not covered:** an opening order placed after a cancel-all that had nothing beside it went out, or by
+  another client after the last request by ID was made. It counts as placed after the cancel-all.
 - TxFlow names a new order only from its own rows and takes an ended one out, so one it named that has no
   row has ended. That is why it does not declare `symbol_cancel_misses_unseen`.
 - A cancel that waits asks for its host's send authority again when its turn comes.
