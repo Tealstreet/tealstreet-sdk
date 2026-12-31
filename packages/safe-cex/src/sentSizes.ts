@@ -27,8 +27,20 @@ const isSentSize = (value: unknown): value is SentSize => {
 
 const rows = answerRows('sentSizes', isSentSize);
 
-/** What the sized orders of this placement's or amend's answer went out as; empty from an engine that takes no `size`. */
-export const sentSizesOf = rows.of;
+/** The rows of an error's own `sentSizes` field. */
+export const sentSizesOfError = (error: unknown): SentSize[] => {
+  const sizes: unknown = typeof error === 'object' && error !== null ? Reflect.get(error, 'sentSizes') : undefined;
+  return Array.isArray(sizes) ? sizes.filter(isSentSize) : [];
+};
+
+/**
+ * What the sized orders of this placement's or amend's answer went out as, or of the error it failed with; empty from an
+ * engine that takes no `size`. A size on an error only says what was sent: its `elements` say what became of the order.
+ */
+export const sentSizesOf = (answer: unknown): readonly SentSize[] => {
+  const own = rows.of(answer);
+  return own.length > 0 ? own : sentSizesOfError(answer);
+};
 
 /** Puts them back on an answer that crossed a worker or a server. */
 export const withSentSizes = rows.put;

@@ -9,6 +9,7 @@ import type {
   VenueErrorDetail,
 } from '@tealstreet/safe-cex-wasm/host';
 import type { ErrorCategory } from './health/errorPatterns';
+import type { SentSize } from './sentSizes';
 
 import {
   amendTargetOf,
@@ -20,6 +21,7 @@ import {
   writeCommandOf,
   writePlanElementsOf,
 } from '@tealstreet/safe-cex-wasm/host';
+import { sentSizesOfError } from './sentSizes';
 
 // Engine reply commands that only read. A read's failure, a 120 s timeout included, names
 // which one through `readCommand` / `error_read_command` (TEALSTREET-NEXT-F3T); `command`
@@ -135,6 +137,8 @@ export type SerializedCommandError = {
   failedOrderIndex?: number;
   /** Complete validated logical outcomes, including the untouched suffix. */
   elements?: VenueErrorDetail['elements'];
+  /** What the orders sized in coins or dollars went out as, by their place in the command (`sentSizesOf`). */
+  sentSizes?: SentSize[];
   errorReported?: boolean;
 };
 
@@ -164,6 +168,8 @@ export const serializeCommandError = (value: unknown): SerializedCommandError =>
   if (amendTarget) result.amendTarget = amendTarget;
   const elements = writePlanElementsOf(source.elements);
   if (elements) result.elements = elements;
+  const sentSizes = sentSizesOfError(source);
+  if (sentSizes.length > 0) result.sentSizes = sentSizes;
   const errorReported = isErrorReported(value) ? true : source.errorReported;
   if (typeof errorReported === 'boolean') result.errorReported = errorReported;
   for (const key of ['name', 'stack', 'command', 'clientOrderId', 'receiptKey', 'venueCode', 'venueMessage'] as const) {

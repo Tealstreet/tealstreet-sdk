@@ -4045,7 +4045,14 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
             }
             data
         }
-        Err(detail) => json!({"requestId": pending.request_id, "success": false, "result": detail}),
+        Err(mut detail) => {
+            if !pending.sent_sizes.is_empty()
+                && let Some(detail) = detail.as_object_mut()
+            {
+                detail.insert("sentSizes".into(), Value::Array(pending.sent_sizes));
+            }
+            json!({"requestId": pending.request_id, "success": false, "result": detail})
+        }
     };
     out.send(envelope::msg(name, "callMethod:done", data))
 }
@@ -8563,6 +8570,33 @@ mod tests {
                 "roundedSizes":[{"index":1,"symbol":"DOGEUSDT","entered":1.5,"rounded":1.0}],
                 "sentSizes":[{"index":0,"symbol":"BTCUSD","unit":"quote","sent":500.0}]})
         );
+    }
+
+    #[test]
+    fn a_failed_placement_answers_with_the_sizes_that_were_sent() {
+        let (out, mut sent, _) = Out::channel(16);
+        let size = json!({"index":1,"symbol":"BTCUSD","unit":"quote","sent":500.0});
+        for (sizes, wanted) in [(vec![size.clone()], Some(json!([size]))), (vec![], None)] {
+            let pending = Pending {
+                request_id: "r5".into(),
+                method: "placeOrders".into(),
+                reply: methods::Reply::Result,
+                group: None,
+                incomplete: None,
+                rounded_sizes: Vec::new(),
+                sent_sizes: sizes,
+                audit: None,
+                whole_orders: None,
+                legs: Default::default(),
+            };
+            let detail = json!({"message":"Too small.","partialOrderIds":["a"]});
+            super::reply(&out, "acct", pending, Err(detail));
+            let reply: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            let data = &reply["d"]["data"];
+            assert_eq!(data["success"], false);
+            assert_eq!(data["result"]["partialOrderIds"], json!(["a"]));
+            assert_eq!(data["result"].get("sentSizes"), wanted.as_ref());
+        }
     }
 
     #[test]

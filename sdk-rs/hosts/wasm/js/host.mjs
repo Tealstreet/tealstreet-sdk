@@ -894,6 +894,8 @@ export class EngineHost {
     this.commands.delete(id);
     for (const [key, cause] of this.stageCauses) if (cause === id) this.stageCauses.delete(key);
     try { pending.clearDeadline?.(); } catch { /* A timer adapter cannot strand the caller. */ }
+    const sentSizes = pending.answerRows?.sentSizes;
+    if (rejected && sentSizes && value instanceof Error && Object.isExtensible(value)) value.sentSizes = sentSizes;
     if (rejected) pending.reject(value);
     else pending.resolve(value);
   }

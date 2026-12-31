@@ -276,6 +276,7 @@ describe('createCoreAdapter', () => {
         actualClientOrderIds: ['wire-1'],
         failedOrderIndex: 1,
         orderIdentities: [{ symbol: 'BTCUSDT', kind: 'clientOrderId', identity: 'wire-1' }],
+        sentSizes: [{ index: 0, symbol: 'BTCUSDT', unit: 'base', entered: 1.24, sent: 1.2 }],
       };
       const failure = Object.freeze(
         Object.assign(new Error('native message'), fields, { privateContext: 'not public' }),

@@ -350,6 +350,8 @@ export class ExchangeError extends Error {
   readonly totalOrderCount?: number;
   readonly failedOrderIndex?: number;
   readonly elements?: VenueErrorDetail['elements'];
+  /** The `order.size_sent` rows of the command that failed; `safe-cex` validates and reads them (`sentSizesOf`). */
+  readonly sentSizes?: readonly object[];
   readonly receiptKey?: string;
   readonly commandId?: number;
   readonly orderIdentities?: readonly OrderIdentityReceipt[];
