@@ -35,6 +35,7 @@ const KEPT_VENUE_FILES = [
   'grvt/grvt.builder.ts',
   'grvt/grvt.types.ts',
   'hyperliquid/hyperliquid.agent.ts',
+  'hyperliquid/hyperliquid.approvals.ts',
   'hyperliquid/hyperliquid.builderFee.ts',
   'hyperliquid/hyperliquid.cloid.ts',
   'hyperliquid/hyperliquid.constants.ts',
