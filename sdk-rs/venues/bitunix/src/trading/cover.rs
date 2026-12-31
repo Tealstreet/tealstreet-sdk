@@ -10,7 +10,8 @@ use safe_cex_engine::log::code;
 
 const RULES: Rules = Rules {
     venue: "Bitunix",
-    least: 0.,
+    least: |_| 0.,
+    last_resort: 0.,
     keep: 0,
 };
 /// Reads of the list before a placed stop counts as never shown.
