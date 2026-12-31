@@ -49,3 +49,11 @@ it('shows a filled part that nothing covers yet, as text alone', () => {
 it('logs it when the host has no warning listener', () => {
   expect(receive(false).log).toHaveBeenCalledOnce();
 });
+
+it('shows a resting stop that is too small as a user warning, text alone', () => {
+  const small = [{ orderId: '1', symbol: 'BTC-PERP', worth: 3.2 }, 'order.stop_too_small'] as const;
+  const { warning, log } = receive(true, ...small);
+  expect(warning).toHaveBeenCalledExactlyOnceWith('Only 1 of 2 was filled.');
+  expect(log).not.toHaveBeenCalled();
+  expect(receive(false, ...small).log).toHaveBeenCalledOnce();
+});

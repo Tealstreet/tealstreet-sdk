@@ -61,6 +61,12 @@ fills, unread brackets, shared reservation identities and multi-term reservation
 outside this proof. The `decideStopCloser` parity family and long/short functional
 regressions cover admissions and the stranding refusals that must remain.
 
+A partial stop must still be worth the venue's minimum when it fires (`Book::partial_stop_minimum`, TEAL-1424,
+Hyperliquid only). `core/small_stop.rs` judges that against everything that may be open when price reaches the stop,
+and the exact listing leaves such books to the walk. A gate sets it from `venues::partial_stop_minimum` on a side Auto
+SL does not manage. Where Auto SL does, the maintainer places a whole-position stop, which has no minimum, and only once
+a list shows it cancels its own small parts.
+
 The maintenance pass keeps a standing stop up to 5 bps closer to the market
 than the target. Clamped targets and pre-entry tightening use tick equality.
 
@@ -337,6 +343,8 @@ together can risk many times the max loss.
 
 Host messages are `host::messages::RuntimeMessage`: the web's `trade.enforced-risk-runtime-*` key, its
 params, and the English default, so a host translates them as the web does today.
+Every size in them goes through `native_size_text`, the web's `nativeSizeText`: coins, the quote currency on an inverse
+market, contracts only for quanto. Never print a native size on its own.
 
 ## The JSON boundary (`js/`, TEAL-751)
 

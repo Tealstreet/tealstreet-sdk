@@ -11,7 +11,9 @@ mod schedule;
 mod setting_slot;
 mod small_order;
 pub(crate) mod small_stop;
+pub(crate) mod small_stop_watch;
 mod stop_move;
+pub(crate) use stop_move::moves_whole_stop;
 mod unknown_telemetry;
 mod write_plan;
 
@@ -412,7 +414,8 @@ const BUILDER_UNAPPROVED: &str = "Builder fee has not been approved.";
 const BUILDER_UNCONFIRMED: &str =
     "the builder fee approval is not confirmed; approve the builder fee, then retry";
 /// Hyperliquid refuses an order worth less than this.
-pub(crate) const MIN_ORDER_VALUE: f64 = 10.0;
+pub(crate) const MIN_ORDER_VALUE: f64 =
+    safe_cex_engine::order_minimum::HYPERLIQUID_PARTIAL_STOP.value;
 /// Batched order actions weigh `1 + floor(n / 40)`: up to 39 orders cost one request, 40 cost two.
 /// https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits
 const MAX_BATCH: usize = 40;
@@ -1450,6 +1453,10 @@ impl Hyperliquid {
         }
         self.batch_queued_placements(cx);
         self.place_stop_first();
+        if let Some(held) = self.cancels_stop_while_held(cx) {
+            self.finish_trade(cx, Err(held));
+            return;
+        }
         let step = self
             .trading
             .active

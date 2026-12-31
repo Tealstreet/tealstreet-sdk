@@ -236,6 +236,9 @@ pub mod code {
     /// Part of an order filled while the rest keeps resting, and nothing covers that part yet.
     /// Hosts show it to the user. Once per order, with `orderId` and `symbol`.
     pub const ORDER_PART_UNPROTECTED: &str = "order.part_unprotected";
+    /// A resting stop now closes only part of the position and is worth too little to be carried out
+    /// when it fires. Hosts show it to the user. `smallestSize` is absent when only the whole position works.
+    pub const STOP_TOO_SMALL: &str = "order.stop_too_small";
     /// One leg of a multi-order command (bracket, close, replace) failed.
     pub const CHILD_LEG_FAILED: &str = "child_leg.failed";
     /// Existing orders were cancelled or replaced as part of a command.

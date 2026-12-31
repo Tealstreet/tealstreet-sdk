@@ -25,9 +25,6 @@ impl Venue for Probe {
     fn guard_order_mutations(&self) -> bool {
         true
     }
-    fn fence_uncertain_cancel_all(&self) -> bool {
-        true
-    }
     fn start(&mut self, cx: &mut Cx<'_, ()>) {
         if self.order_read {
             self.request = Some(cx.request(
@@ -174,7 +171,7 @@ fn read_run(reconcile: bool) -> Engine<Probe> {
     // lock state machine; the tested order read is real Engine request/response.
     e.io.core
         .order_locks
-        .acquire(&place(101), &e.store, true)
+        .acquire(&place(101), &e.store)
         .unwrap();
     e.io.core.order_locks.note_write();
     e.io.core.order_locks.finish(101, true);

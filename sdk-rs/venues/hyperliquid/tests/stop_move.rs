@@ -623,3 +623,63 @@ fn a_cancel_that_never_leaves_says_the_old_stop_is_still_open() {
     assert!(error.message.contains(told), "{}", show_error(error));
     assert_eq!(m.e.store().order("9").unwrap().status, OrderStatus::Open);
 }
+
+#[test]
+fn one_check_decides_whether_a_stop_can_be_moved_in_place() {
+    for held in [false, true] {
+        let mut row = stop(9, "80", "0", &json!(TRADERS));
+        let (mut e, s) = ready("disabled");
+        stream(&mut e, s, &row, "open");
+        if held {
+            let entry =
+                json!({"symbol":"BTC-PERP","type":"limit","side":"buy","amount":1,"price":50});
+            let orders = vec![serde_json::from_value(entry).unwrap()];
+            e.handle(
+                1900.,
+                Event::Command(Command::PlaceOrders {
+                    command: 80,
+                    orders,
+                }),
+            );
+            let actions = prepared_now(&mut e);
+            let request = writes(&actions)[0].id;
+            e.handle(
+                1901.,
+                Event::HttpFailed {
+                    request,
+                    error: "reply lost",
+                },
+            );
+            prepared_now(&mut e);
+        }
+        let amend = Command::AmendOrder {
+            command: 90,
+            id: "9".into(),
+            price: Some(75.),
+            amount: None,
+        };
+        e.handle(2000., Event::Command(amend));
+        let actions = prepared_now(&mut e);
+        assert!(failure(&actions).is_none(), "admitted: {actions:?}");
+        let read = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if kind(r) == "orderStatus" => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        row["isPositionTpsl"] = json!(false);
+        let text = json!({"status":"order","order":{"order":row,"status":"open"}}).to_string();
+        reply(&mut e, read, 200, &text);
+        let actions = prepared_now(&mut e);
+        if held {
+            assert!(writes(&actions).is_empty(), "nothing is cancelled");
+            let error = failure(&actions).unwrap();
+            assert_eq!(error.outcome, Some(Outcome::NotSent));
+            assert!(error.message.contains("The old stop is still active."));
+            assert_eq!(e.store().order("9").unwrap().status, OrderStatus::Open);
+        } else {
+            assert_eq!(action(writes(&actions)[0])["type"], "cancel");
+        }
+    }
+}
