@@ -7,6 +7,19 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-31 — #4977 raises KuCoin Spot and WOO for a cancel beside other commands
+
+The same code as in the entry below, in two modules whose caps stood closest to it (TEAL-1426). Over master `2c5ffbc7`, KuCoin
+Spot grows by 124975 B and WOO by 119529 B. 16205 B and 16233 B of that came after `7347f167`: a cancel of a whole symbol now
+leaves out what is already cancelled, goes on after a cancel that stopped partway, and says how many orders may be open. CI
+measured `eaf000a6` at the sizes below, 8564 B and 3724 B over. The caps are rule 17 on them: plus the 131072 B reserve,
+rounded up to a KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| kucoinspot | [3642740](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52902858872/job/163781970381) | 3634176 | 3774464 |
+| woo | [3934860](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52902858872/job/163781970469) | 3931136 | 4066304 |
+
 ## 2026-12-31 — #4977 raises combined for a cancel beside other commands
 
 A cancel, or a cancel of a whole symbol, now goes out beside a command that has one of its orders (TEAL-1426). The growth is
