@@ -426,6 +426,10 @@ pub(crate) struct Splits {
     writes: Vec<Write>,
     /// What those that ended left, until the venue says how it stands.
     landed: Vec<Landed>,
+    /// The orders the venue said have ended while an answer that may name them is still to come.
+    over: Vec<String>,
+    /// The order revision the store had at the last look for rows of `landed`.
+    looked: u64,
     /// The IDs edits gave orders that a cancel here still names.
     renamed: Vec<String>,
     dispatching: Option<CommandId>,
@@ -520,13 +524,37 @@ impl Splits {
     /// Lets go of the accepted orders whose state the venue has told since.
     fn catch_up(&mut self, store: &Store, locks: &OrderLocks) {
         self.landed.retain(|own| !own.shown(store));
-        let (over, landed): (Vec<_>, Vec<_>) =
-            (std::mem::take(&mut self.landed).into_iter()).partition(|own| own.listed(locks));
-        self.landed = landed;
-        for own in self.sweeps.iter_mut().filter(|_| !over.is_empty()) {
-            let over = |id: &String| over.iter().any(|own| own.id == *id);
-            own.unlisted.retain(|id| !over(id));
-            own.strays.retain(|own| !over(&own.id));
+        let listed = self.landed.iter().filter(|own| own.listed(locks));
+        let listed: Vec<String> = listed.map(|own| own.id.clone()).collect();
+        self.forget(&listed);
+    }
+
+    /// Nothing of `ids` is open any more.
+    fn forget(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.landed.retain(|own| !ids.contains(&own.id));
+        for own in &mut self.sweeps {
+            own.unlisted.retain(|id| !ids.contains(id));
+            own.strays.retain(|own| !ids.contains(&own.id));
+        }
+    }
+
+    /// After every event: a row may be gone again before the next command.
+    pub(crate) fn look(&mut self, store: &Store) {
+        if !self.landed.is_empty() && self.looked != store.orders_revision() {
+            self.looked = store.orders_revision();
+            self.landed.retain(|own| !own.shown(store));
+        }
+    }
+
+    /// The venue said that order `id` has ended. That may come before the answer that names it.
+    pub(crate) fn over(&mut self, id: &str) {
+        let id = id.to_owned();
+        self.forget(std::slice::from_ref(&id));
+        if !self.writes.is_empty() {
+            self.over.push(id);
         }
     }
 
@@ -896,6 +924,11 @@ impl Splits {
                 self.renamed.extend(ids);
             }
             self.landed.extend(write.landed(&answer, locks));
+            let over = std::mem::take(&mut self.over);
+            self.forget(&over);
+            if !self.writes.is_empty() {
+                self.over = over;
+            }
         }
         self.catch_up(store, locks);
         for own in &mut self.sweeps {

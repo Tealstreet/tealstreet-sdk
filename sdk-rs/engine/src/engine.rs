@@ -3832,6 +3832,13 @@ impl<P> Cx<'_, P> {
         self.core().notice_error(level, code, error)
     }
 
+    /// The exchange itself said that order `id` has ended, so nothing of it is open. Never for an
+    /// order that was only replaced, left out of a list or assumed to be cancelled.
+    pub fn order_ended(&mut self, _id: &str) {
+        #[cfg(feature = "cancel-split")]
+        self.io.core.cancel_splits.over(_id);
+    }
+
     /// The venue took this acknowledged order. A venue that decides after its placement
     /// answer reports each order's decision here or through [`Self::exchange_cancelled`], so a
     /// host can wait for it; an undecided row is reported through neither. Call it for every
@@ -7824,7 +7831,10 @@ impl<V: Venue> Engine<V> {
     /// What an entry point owes the store once its event is handled.
     fn settle_store(&mut self) {
         #[cfg(feature = "cancel-split")]
-        self.note_sent_cancel_alls();
+        {
+            self.note_sent_cancel_alls();
+            self.io.core.cancel_splits.look(&self.store);
+        }
         self.store
             .retain_visible_cancels(&self.io.core.visible_cancel_commands);
         self.settle_stream_gap();
@@ -12216,6 +12226,10 @@ mod streaming_tests {
                 );
                 return;
             }
+            if let Some(id) = text.strip_prefix("ended:") {
+                cx.order_ended(id);
+                return;
+            }
             #[cfg(feature = "order-locks")]
             if text == "write-order" {
                 cx.request(
@@ -13155,6 +13169,69 @@ mod streaming_tests {
             assert_eq!(sent(&mut engine).last().unwrap(), asked);
             answer(&mut engine, 2, "ok");
             assert_eq!(ended(&mut engine), [(2, "done".into())]);
+        }
+    }
+
+    /// The exchange may say that an order ended before or after it answers for it, or while the
+    /// cancel-all runs. A removed row alone says nothing of the kind.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_does_not_ask_for_an_order_the_exchange_ended() {
+        let limit = r#""type":"limit","side":"buy""#;
+        let say = |engine: &mut Engine<StreamVenue>, text: &str| {
+            let socket = SocketId(1);
+            engine.handle(1., Event::WsMessage { socket, text });
+        };
+        for (told, asked) in [
+            ("before", false),
+            ("after", false),
+            ("meanwhile", false),
+            ("beside", false),
+            ("another", true),
+            ("removed", true),
+            ("a row came and went", false),
+        ] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.scoped = false;
+            place(&mut engine, 1, limit);
+            match told {
+                "before" => say(&mut engine, "ended:8"),
+                "beside" => {
+                    cancel_all(&mut engine, 2);
+                    say(&mut engine, "ended:8");
+                }
+                _ => {}
+            }
+            answer(&mut engine, 1, "now 8");
+            match told {
+                "after" => say(&mut engine, "ended:8"),
+                "another" => say(&mut engine, "ended:7"),
+                "removed" => {
+                    engine.store.remove_orders(&["8"]);
+                    say(&mut engine, "x");
+                }
+                "a row came and went" => {
+                    list(&mut engine, "8", limit);
+                    say(&mut engine, "x");
+                    engine.store.remove_orders(&["8"]);
+                }
+                _ => {}
+            }
+            if told != "beside" {
+                cancel_all(&mut engine, 2);
+            }
+            if told == "meanwhile" {
+                say(&mut engine, "ended:8");
+            }
+            answer(&mut engine, 2, "ok");
+            let mut all = ended(&mut engine);
+            let last = sent(&mut engine).pop().unwrap();
+            assert_eq!(last, if asked { "c2:8" } else { "s2:A" }, "{told}");
+            if asked {
+                answer(&mut engine, 2, "ok");
+                all.extend(ended(&mut engine));
+            }
+            assert_eq!(all.last(), Some(&(2, "done".into())), "{told}");
         }
     }
 
