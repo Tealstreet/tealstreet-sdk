@@ -63,6 +63,13 @@ impl Run {
             |action: &&Action| matches!(action, Action::Http(r) if r.method != Method::Get);
         self.actions.iter().filter(is_write).count()
     }
+    fn asked(&self) -> Vec<&str> {
+        let asked = self.actions.iter().filter_map(|action| match action {
+            Action::Http(request) => Some(request.url.as_str()),
+            _ => None,
+        });
+        asked.collect()
+    }
     fn body(&self, path: &str) -> Value {
         serde_json::from_str(self.sent(path).body.as_deref().unwrap()).unwrap()
     }
@@ -134,7 +141,7 @@ fn the_filled_part_gets_one_stop_and_new_fills_only_theirs() {
     run.placed("50", "1");
 
     run.keep("1", &[entry("1")], &[stop("50", "110", "1")]);
-    assert!(run.done() && run.writes() == 0, "{:?}", run.actions);
+    assert!(run.done() && run.writes() == 0, "{:?}", run.asked());
     // Its mark is on the listed row, so everyone who asks what is due sees it as ours.
     let mark = run.e.store().order("50").unwrap().client_order_id.clone();
     assert!(mark.is_some_and(|mark| mark.starts_with("f9")));
@@ -190,7 +197,7 @@ fn one_the_trader_cancelled_is_never_put_back() {
     run.placed("50", "1");
     run.keep("1", &[entry("1")], &[]);
     run.history("50", "CANCELED");
-    assert!(run.done() && run.writes() == 0, "{:?}", run.actions);
+    assert!(run.done() && run.writes() == 0, "{:?}", run.asked());
 }
 
 #[test]
@@ -216,5 +223,5 @@ fn a_refused_stop_can_be_tried_again_and_a_lost_one_is_not() {
     let lost = run.result().unwrap().unwrap_err();
     assert_eq!(lost.outcome, Some(Outcome::Unknown), "{lost:?}");
     run.keep("1", &[entry("1")], &[]);
-    assert!(run.done() && run.writes() == 0, "{:?}", run.actions);
+    assert!(run.done() && run.writes() == 0, "{:?}", run.asked());
 }
