@@ -50,12 +50,14 @@ const orderEvent = (id, total, price, status = 'PART_FILLED', patch = {}) => ws(
   },
 });
 const fillId = '2334151155877155281';
+// Executions of one contract at 100, 120, 130, 140 and 170. The frame for the second comes late and the one for the
+// fourth never does; `ap` is the true average so far, which is what prices them.
 orderEvent(fillId, 1, 100);
-orderEvent(fillId, 3, 130);
-orderEvent(fillId, 3, 130);
-orderEvent(fillId, 2, 120);
-orderEvent(fillId, 5, 170, 'FILLED');
-orderEvent(fillId, 5, 170, 'FILLED');
+orderEvent(fillId, 3, 130, 'PART_FILLED', { ap: '116.666666666666666667' });
+orderEvent(fillId, 3, 130, 'PART_FILLED', { ap: '116.666666666666666667' });
+orderEvent(fillId, 2, 120, 'PART_FILLED', { ap: '110' });
+orderEvent(fillId, 5, 170, 'FILLED', { ap: '132' });
+orderEvent(fillId, 5, 170, 'FILLED', { ap: '132' });
 const payload = (patch = {}) => ({ contractName: 'E-BTC-USDT', clientOrderId: 'generated-parent', leverage: 20, price: 59000, volume: '0.004',
   type: 'LIMIT', side: 'BUY', open: 'OPEN', positionType: 1, futureModel: 'normal', ...patch });
 command({ op: 'placeOrders', orders: [{ symbol: 'E-BTC-USDT', type: 'limit', side: 'buy', amount: 0.004, price: 59000, clientOrderId: 'caller-bitrue-1' }] });

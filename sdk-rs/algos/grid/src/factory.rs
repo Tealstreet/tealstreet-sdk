@@ -20,9 +20,7 @@ use crate::outcome::{CancelOutcome, StopReason};
 use crate::pack::{UNPACKED_MAX, pack, unpack};
 use crate::plan::{GridParams, GridPlan, GridSide, PlanContext, Quote, Spacing, Terms, plan};
 
-/// The first eight hex digits of every grid order's client ID ("tsgd"), which an attached
-/// stop inherits.
-pub const CLIENT_ID_MARKER: &str = "0x74736764";
+pub const CLIENT_ID_MARKER: &str = safe_cex_engine::client_order_id::GRID_MARKER;
 /// How long a cancel has to answer (contract, section 5).
 pub const CANCEL_ANSWER_MS: u64 = 8_000;
 /// How long anything else has to answer before it counts as unknown. The engine's own wait
@@ -889,7 +887,7 @@ impl Inner {
         let nanos = (executor::now_ms() * 1e6) as u128;
         let high = self.seed.hash_one((count, nanos, 0u8));
         let low = self.seed.hash_one((count, nanos, 1u8)) as u32;
-        format!("{CLIENT_ID_MARKER}{high:016x}{low:08x}")
+        safe_cex_engine::client_order_id::grid_id(high, low)
     }
 
     fn state(&self, grid: &GridBook) -> Value {

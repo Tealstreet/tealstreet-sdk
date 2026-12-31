@@ -367,6 +367,17 @@ impl<P> Cx<'_, P> {
         self.io.end_command_entry();
     }
 
+    /// Ends a command that never reached its venue with another command's answer.
+    #[cfg(feature = "order-locks")]
+    pub(super) fn end_with(&mut self, command: CommandId, answer: Result<String, VenueError>) {
+        self.io.begin_command_entry(Some(command));
+        match answer {
+            Ok(result) => self.done(command, result),
+            Err(error) => self.fail(command, error),
+        }
+        self.io.end_command_entry();
+    }
+
     /// The caller's remaining wait, only inside this command's genuine entry
     /// callback (before or after admission, never once rejected or spent)
     /// and only for its own receipt. `None` in every borrowed callback.
