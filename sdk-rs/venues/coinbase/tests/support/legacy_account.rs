@@ -2438,7 +2438,8 @@ fn cumulative_quote_prices_and_equal_endpoint_corrections_preserve_native_units(
                 row.pop();
                 row.push_str(r#","order_configuration":{"limit_limit_gtc":{"base_size":"4","limit_price":"100"}}}"#);
             }
-            row
+            // Above every fill, as a buy's limit is.
+            row.replace("\"limit_price\":\"100\"", "\"limit_price\":\"200\"")
         };
         s.message(0, "snapshot", &format!("[{}]", row(1, "100")));
         assert!(execution_prices_and_amounts(&mut s.e).is_empty());
@@ -2458,10 +2459,12 @@ fn cumulative_quote_prices_and_equal_endpoint_corrections_preserve_native_units(
 fn a_fill_priced_from_running_averages_has_no_binary_noise() {
     let mut s = Session::new("INTX", false).ready();
     let row = |filled: &str, average: &str| {
-        user_order("averaged", "BTC-PERP-INTX", "OPEN", filled, "2").replace(
-            "\"avg_price\":\"100\"",
-            &format!("\"avg_price\":\"{average}\""),
-        )
+        user_order("averaged", "BTC-PERP-INTX", "OPEN", filled, "2")
+            .replace("\"limit_price\":\"100\"", "\"limit_price\":\"70000\"")
+            .replace(
+                "\"avg_price\":\"100\"",
+                &format!("\"avg_price\":\"{average}\""),
+            )
     };
     s.message(0, "snapshot", &format!("[{}]", row("41", "60321.4132")));
     let next = row("42", "60321.420028571428571429");
@@ -2473,10 +2476,12 @@ fn a_fill_priced_from_running_averages_has_no_binary_noise() {
 fn invalid_incremental_quote_preserves_eligibility_for_its_corrected_receipt() {
     let mut s = Session::new("INTX", false).ready();
     let row = |filled: &str, average: &str| {
-        user_order("quote-retry", "BTC-PERP-INTX", "OPEN", filled, "2").replace(
-            "\"avg_price\":\"100\"",
-            &format!("\"avg_price\":\"{average}\""),
-        )
+        user_order("quote-retry", "BTC-PERP-INTX", "OPEN", filled, "2")
+            .replace("\"limit_price\":\"100\"", "\"limit_price\":\"200\"")
+            .replace(
+                "\"avg_price\":\"100\"",
+                &format!("\"avg_price\":\"{average}\""),
+            )
     };
     s.message(0, "snapshot", &format!("[{}]", row("1", "100")));
     assert!(execution_prices_and_amounts(&mut s.e).is_empty());

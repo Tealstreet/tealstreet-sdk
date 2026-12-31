@@ -4554,6 +4554,26 @@ impl<P> Cx<'_, P> {
         self.io.core.fills.push((fill, None));
     }
 
+    /// `fill`, whose price was worked out from what its order reports rather than sent for the
+    /// fill itself. No fill is past its order's `limit`. Up to one price step past it is
+    /// rounding, so the price is the limit; further past it, the price is not this fill's.
+    pub fn within_limit(&self, fill: Fill, limit: Option<f64>) -> Fill {
+        let Some(limit) = limit else {
+            return fill;
+        };
+        let past = match fill.side {
+            OrderSide::Buy => fill.price - limit,
+            OrderSide::Sell => limit - fill.price,
+        };
+        if fill.price <= 0.0 || past <= 0.0 {
+            return fill;
+        }
+        let step = self.store.market(&fill.symbol).map(|m| m.precision.price);
+        let rounding = step.is_some_and(|step| past <= step * (1.0 + 1e-9));
+        let price = if rounding { limit } else { 0.0 };
+        Fill { price, ..fill }
+    }
+
     /// A fill held back because the price it states is no price. A corrected report announces it.
     pub fn fill_price_refused(&mut self, order_id: &str, symbol: &str) {
         self.notice(

@@ -79,8 +79,7 @@ pub struct Prepared {
     next: Cursor,
 }
 
-/// A native observation may precede identity admission; inferred quote evidence
-/// belongs only to the separately admitted delivery's `next` cursor.
+/// A native observation may precede identity admission.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PreparedObservation {
     observation: Option<Cursor>,
@@ -147,43 +146,28 @@ impl Prepared {
 }
 
 impl Cursor {
-    /// Native observed-average policy: last quantity wins by presence. A missing
-    /// direct price is the quote delta over the growth it covers, whatever part of
-    /// it `last` names, or the order's average when the earlier quote is unknown.
-    /// This is deliberately separate from the strict direct-price `Report::Last`.
-    /// Whole-interval quote inference currently requires Binary arithmetic.
-    /// Commit the observation before native dedup. After a unique Fill, only
-    /// enrich a still-live same-endpoint cursor from `delivery.next()`.
+    /// Native observed-average policy: last quantity wins by presence, else the growth. A
+    /// missing direct price is the average where [`Self::with_average`] lets it be, and
+    /// otherwise not known. One that is stated and zero waits for its correction. This is
+    /// deliberately separate from the strict direct-price `Report::Last`.
+    /// Commit the observation before native dedup.
     pub fn prepare_observed_average(
         self,
         quantity: f64,
         last: Option<f64>,
         average: Option<f64>,
         direct: Option<f64>,
-        arithmetic: Arithmetic,
     ) -> Result<PreparedObservation, Rejection> {
         nonnegative(quantity, Rejection::InvalidQuantity)?;
         if let Some(last) = last {
             nonnegative(last, Rejection::InvalidQuantity)?;
         }
-        if let Some(average) = average {
-            nonnegative(average, Rejection::InvalidValue)?;
+        for price in [average, direct].into_iter().flatten() {
+            nonnegative(price, Rejection::InvalidValue)?;
         }
-        if let Some(direct) = direct {
-            nonnegative(direct, Rejection::InvalidValue)?;
-        }
-        // Validate supplied product even for quiet/regressed/direct-priced
-        // reports. An absent or zero average is not trusted historical quote.
-        let value = finite(average.unwrap_or(0.0) * quantity)?;
-        let growth = arithmetic.subtract(quantity, self.quantity)?.max(0.0);
-        let amount = last.unwrap_or(growth);
-        // A report at the same quantity can state the value an earlier one left out.
-        let repairs = quantity == self.quantity
-            && self.value.is_none()
-            && value > 0.0
-            && self.believes(quantity, value);
-        let observation = (quantity > self.quantity || repairs)
-            .then(|| Self::seed(quantity, average.filter(|n| *n > 0.0).map(|_| value)))
+        let amount = last.unwrap_or((quantity - self.quantity).max(0.0));
+        let observation = (quantity > self.quantity)
+            .then(|| Self::seed(quantity, None))
             .transpose()?;
         if amount == 0.0 {
             return Ok(PreparedObservation {
@@ -191,41 +175,18 @@ impl Cursor {
                 delivery: None,
             });
         }
-        let price = match direct {
-            Some(price) => price,
-            None => match self.value.or((self.quantity == 0.0).then_some(0.0)) {
-                Some(previous) if growth > 0.0 => {
-                    let delta = arithmetic.subtract(value, previous)?;
-                    derived_price(delta, previous + value, growth, self.quantity + quantity)?
-                }
-                Some(_) => return Err(Rejection::Unpriced),
-                None => average.ok_or(Rejection::Unpriced)?,
-            },
-        };
-        positive_price(price)?;
-        let mut next = observation.unwrap_or(self);
-        if observation.is_some()
-            && next.value.is_none()
-            && direct.is_some()
-            && matches!(arithmetic, Arithmetic::Binary)
-            && growth > 0.0
-            && (amount - growth).abs() <= f64::EPSILON * (self.quantity + quantity)
-        {
-            // A priced last event proves the whole new interval only when it covers
-            // growth: 0.3 - 0.2 is 0.1, but not in binary. Overflow/unavailable prefix
-            // must not turn a valid direct execution into a rejected execution.
-            if let Ok(inferred) = self.direct_suffix(quantity, price) {
-                next = inferred;
-            }
+        if direct.or(average) == Some(0.0) {
+            return Err(Rejection::Unpriced);
         }
+        let prepared = Prepared {
+            amount,
+            price: direct.unwrap_or(0.0),
+            unpriced: direct.is_none(),
+            next: observation.unwrap_or(self),
+        };
         Ok(PreparedObservation {
             observation,
-            delivery: Some(Prepared {
-                amount,
-                price,
-                unpriced: false,
-                next,
-            }),
+            delivery: Some(self.with_average(prepared, Some(quantity), average)),
         })
     }
 
@@ -378,49 +339,28 @@ impl Cursor {
         }))
     }
 
-    /// `prepared` from this cursor, on a report that also states the order's running average. That is
-    /// the price of all its fills together, never of this one: a fill with no price of its own gets
-    /// what the total grew by, and only where it is that whole growth. Otherwise its price stays unknown.
-    /// The total then prices the next fill, unless it contradicts the last one trusted.
+    /// `prepared` from this cursor, on a report that also states the order's running average.
+    /// An exchange rounds that average, by its own step or, where that is not known, the
+    /// market's price step. A fill worked out from it is off by up to that step times what the
+    /// order has filled over the fill's own size. That is within one step only for a fill that
+    /// is all the order has filled, so the average prices no other, and no total is kept of it.
     pub fn with_average(
         self,
         prepared: Prepared,
         cumulative: Option<f64>,
         average: Option<f64>,
-        arithmetic: Arithmetic,
     ) -> Prepared {
-        let Some((quantity, average)) = cumulative
-            .zip(average)
-            .filter(|(quantity, average)| *quantity > self.quantity && *average > 0.0)
-        else {
-            return prepared;
-        };
-        let value = average * quantity;
-        if !value.is_finite() || !self.believes(quantity, value) {
-            let next = self.unpriced_at(quantity, true);
-            return Prepared { next, ..prepared };
-        }
-        let own = || {
-            let previous = self.value.or((self.quantity == 0.0).then_some(0.0))?;
-            let growth = arithmetic.subtract(quantity, self.quantity).ok()?;
-            let totals = self.quantity + quantity;
-            if (prepared.amount - growth).abs() > f64::EPSILON * totals {
-                return None;
-            }
-            let quote = arithmetic.subtract(value, previous).ok()?;
-            let price = derived_price(quote, previous + value, growth, totals).ok()?;
-            (price > 0.0).then_some(price)
-        };
-        let price = prepared.unpriced.then(own).flatten();
-        Prepared {
-            price: price.unwrap_or(prepared.price),
-            unpriced: prepared.unpriced && price.is_none(),
-            next: Self {
-                quantity,
-                value: Some(value),
-                ..Self::default()
+        let whole = self.quantity == 0.0
+            && cumulative.is_some_and(|quantity| {
+                (prepared.amount - quantity).abs() <= 2.0 * f64::EPSILON * quantity
+            });
+        match average.filter(|average| positive_price(*average).is_ok()) {
+            Some(price) if whole && prepared.unpriced => Prepared {
+                price,
+                unpriced: false,
+                ..prepared
             },
-            ..prepared
+            _ => prepared,
         }
     }
 
@@ -524,18 +464,6 @@ impl Cursor {
                 .value
                 .is_some_and(|value| self.believes(self.quantity, value)))
         .then_some(observation)
-    }
-
-    /// Extend a known quote anchor using a direct price for this exact suffix.
-    pub fn direct_suffix(self, quantity: f64, price: f64) -> Result<Self, Rejection> {
-        let interval = QuantityInterval::new(self.quantity, quantity)?;
-        positive_price(price)?;
-        let previous = self
-            .value
-            .or((self.quantity == 0.0).then_some(0.0))
-            .ok_or(Rejection::Unpriced)?;
-        let value = finite(previous + finite(interval.length() * price)?)?;
-        Self::seed(quantity, Some(value))
     }
 
     /// Only for native recovery/bootstrap, never healthy display observations.
@@ -852,45 +780,26 @@ impl PricedInterval {
         })
     }
 
-    /// An interval that filled with no proof of its price: the order's average so
-    /// far, or unpriced (0). Parts of it already delivered stay delivered once.
-    pub fn announced(
-        interval: QuantityInterval,
-        average: Option<f64>,
-        rounding: ExecutionRounding,
-    ) -> Self {
-        let price = average
-            .and_then(|price| rounding.apply(price).ok())
-            .filter(|price| *price > 0.0)
-            .unwrap_or(0.0);
+    /// An interval that filled at a price that is not known (0). Parts of it already
+    /// delivered stay delivered once.
+    pub fn unpriced(interval: QuantityInterval, rounding: ExecutionRounding) -> Self {
         Self {
             interval,
-            price,
+            price: 0.0,
             uniform: true,
             rounding,
         }
     }
 
-    pub fn quotes(
-        from: Cursor,
-        to: Cursor,
+    /// All an order has filled so far, at its average, and never a part of that: see
+    /// [`Cursor::with_average`].
+    pub fn whole_order(
+        quantity: f64,
+        average: f64,
         rounding: ExecutionRounding,
     ) -> Result<Self, Rejection> {
-        let interval = QuantityInterval::new(from.quantity, to.quantity)?;
-        let previous = from
-            .value
-            .or((from.quantity == 0.0).then_some(0.0))
-            .ok_or(Rejection::Unpriced)?;
-        let value = to.value.ok_or(Rejection::Unpriced)?;
-        if value < previous {
-            return Err(Rejection::ValueRegressed);
-        }
-        let price = rounding.apply(derived_price(
-            finite(value - previous)?,
-            previous + value,
-            interval.length(),
-            from.quantity + to.quantity,
-        )?)?;
+        let interval = QuantityInterval::new(0.0, quantity)?;
+        let price = rounding.apply(average)?;
         positive_price(price)?;
         Ok(Self {
             interval,
@@ -1181,195 +1090,95 @@ mod tests {
     }
 
     #[test]
-    fn a_running_average_prices_a_fill_only_by_what_the_total_grew_by() {
-        let arithmetic = Arithmetic::Binary;
+    fn a_running_average_prices_only_a_fill_that_is_all_the_order_has_filled() {
+        let first = Cursor::default();
         let known = Cursor::seed(4.0, Some(400.0)).unwrap();
-        let unknown = Cursor::seed(4.0, None).unwrap();
-        // The cursor, the fill's amount and own price, the average at 6; its price and the value kept.
-        for (cursor, amount, own, average, price, value) in [
-            (Cursor::default(), 6.0, 0.0, Some(101.0), 101.0, Some(606.0)),
-            (known, 2.0, 0.0, Some(101.0), 103.0, Some(606.0)),
-            (known, 2.0, 99.0, Some(101.0), 99.0, Some(606.0)),
-            // Another fill is in the growth, or the earlier value is not known.
-            (known, 1.0, 0.0, Some(101.0), 0.0, Some(606.0)),
-            (unknown, 2.0, 0.0, Some(101.0), 0.0, Some(606.0)),
-            // A total below the last one, or none.
-            (known, 2.0, 0.0, Some(60.0), 0.0, None),
-            (known, 2.0, 99.0, Some(60.0), 99.0, None),
-            (known, 2.0, 0.0, None, 0.0, None),
-            (known, 2.0, 0.0, Some(0.0), 0.0, None),
+        // The cursor, the fill's amount and own price, the total and its average; the fill's price.
+        for (cursor, amount, own, total, average, price) in [
+            (first, 6.0, 0.0, Some(6.0), Some(101.0), 101.0),
+            (first, 6.0, 99.0, Some(6.0), Some(101.0), 99.0),
+            // 0.1 + 0.2 is 0.3, but not in binary.
+            (first, 0.3, 0.0, Some(0.1 + 0.2), Some(101.0), 101.0),
+            // Something filled before it, whether this client saw that or not.
+            (known, 2.0, 0.0, Some(6.0), Some(101.0), 0.0),
+            (known, 2.0, 99.0, Some(6.0), Some(101.0), 99.0),
+            (first, 2.0, 0.0, Some(6.0), Some(101.0), 0.0),
+            (first, 2.0, 0.0, None, Some(101.0), 0.0),
+            (first, 6.0, 0.0, Some(6.0), None, 0.0),
+            (first, 6.0, 0.0, Some(6.0), Some(0.0), 0.0),
+            (first, 6.0, 0.0, Some(6.0), Some(f64::NAN), 0.0),
         ] {
             let report = Report::Last {
                 amount,
-                cumulative: Some(6.0),
+                cumulative: total,
                 price: own,
             };
-            let fill = cursor
-                .prepare_unpriced(report, arithmetic)
-                .unwrap()
-                .unwrap();
-            let fill = cursor.with_average(fill, Some(6.0), average, arithmetic);
-            let case = format!("{cursor:?} {amount} {own} {average:?}");
+            let fill = cursor.prepare_unpriced(report, Arithmetic::Binary);
+            let fill = cursor.with_average(fill.unwrap().unwrap(), total, average);
+            let case = format!("{cursor:?} {amount} {own} {total:?} {average:?}");
             assert_eq!((fill.price(), fill.amount()), (price, amount), "{case}");
-            assert_eq!(fill.next().quantity(), 6.0, "{case}");
-            assert_eq!(fill.next().value(), value, "{case}");
             assert_eq!(fill.unpriced, price == 0.0, "{case}");
+            assert_eq!(fill.next().value(), None, "no total is kept of an average");
         }
     }
 
     #[test]
-    fn observed_average_separates_observation_from_unique_delivery_quote() {
-        for average in [None, Some(0.0)] {
-            let prepared = Cursor::default()
-                .prepare_observed_average(1.0, Some(1.0), average, Some(100.0), Arithmetic::Binary)
-                .unwrap();
-            let observed = prepared.observation().unwrap();
-            assert_eq!(observed, Cursor::seed(1.0, None).unwrap());
-            let fill = prepared.delivery().unwrap();
-            assert_eq!((fill.price(), fill.amount()), (100.0, 1.0));
-            let unique = observed.enrich_quote(fill.next()).unwrap();
-            assert_eq!(unique.value(), Some(100.0));
-            let follow = unique
-                .prepare_observed_average(2.0, None, Some(100.0), None, Arithmetic::Binary)
-                .unwrap()
-                .delivery()
-                .unwrap();
-            assert_eq!((follow.price(), follow.amount()), (100.0, 1.0));
-            // A duplicate may install the observation but cannot install next.
-            let duplicate_follow = observed
-                .prepare_observed_average(2.0, None, Some(100.0), None, Arithmetic::Binary)
-                .unwrap()
-                .delivery()
-                .unwrap();
-            assert_eq!(duplicate_follow.price(), 100.0);
-        }
+    fn an_average_would_price_a_later_fill_further_off_than_a_price_step() {
+        // 5 at 60000, then 0.001 at 60001. The average is 60000.0002, or 60000.00 on a step of
+        // 0.01, and the total grew by 60 or by 60.0000: 60000, one hundred steps off.
+        let step = 0.01;
+        let rounded = |average: f64| (average / step).round() * step;
+        let (first, second): (f64, f64) = (5.0, 0.001);
+        let exact = (first * 60000.0 + second * 60001.0) / (first + second);
+        let worked_out = (rounded(exact) * (first + second) - 60000.0 * first) / second;
+        assert!((worked_out - 60001.0).abs() > 90.0 * step);
+        let fill = Cursor::seed(first, None)
+            .unwrap()
+            .prepare_observed_average(first + second, None, Some(rounded(exact)), None)
+            .unwrap();
+        assert_eq!(fill.delivery().unwrap().price(), 0.0);
     }
 
     #[test]
-    fn observed_average_requires_whole_growth_and_known_prefix_for_inference() {
-        for (cursor, quantity, last) in [
-            (Cursor::default(), 10.0, 1.0),
-            (Cursor::seed(1.0, None).unwrap(), 2.0, 1.0),
-            (Cursor::seed(0.2, Some(20.0)).unwrap(), 0.3, 0.09),
+    fn an_observed_average_is_announced_once_however_its_total_repeats() {
+        let observe = |cursor: Cursor, quantity, last, average, direct| {
+            let seen = cursor.prepare_observed_average(quantity, last, average, direct);
+            let seen = seen.unwrap();
+            let fill = seen.delivery().map(|fill| (fill.price(), fill.amount()));
+            (fill, seen.observation().unwrap_or(cursor))
+        };
+        let (fill, cursor) = observe(Cursor::default(), 2.0, None, Some(100.0), None);
+        assert_eq!(fill, Some((100.0, 2.0)));
+        // Again, one that is late, and one that fills nothing.
+        for (quantity, last) in [(2.0, None), (1.0, None), (3.0, Some(0.0))] {
+            let (fill, next) = observe(cursor, quantity, last, Some(90.0), None);
+            assert_eq!((fill, next.quantity()), (None, quantity.max(2.0)));
+        }
+        let (fill, cursor) = observe(cursor, 3.0, None, Some(101.0), None);
+        assert_eq!((fill, cursor.quantity()), (Some((0.0, 1.0)), 3.0));
+        // A price of its own always counts, and a last quantity wins over the growth.
+        let (fill, cursor) = observe(cursor, 5.0, Some(0.5), Some(101.0), Some(99.0));
+        assert_eq!((fill, cursor.quantity()), (Some((99.0, 0.5)), 5.0));
+        // The first report after a restart names only the last part of what it totals.
+        let (fill, _) = observe(Cursor::default(), 11.0, Some(1.0), Some(100.0), None);
+        assert_eq!(fill, Some((0.0, 1.0)));
+        // No price at all is not known; one that is stated and zero waits for its correction.
+        let (fill, _) = observe(Cursor::default(), 1.0, None, None, None);
+        assert_eq!(fill, Some((0.0, 1.0)));
+        for (average, direct) in [
+            (None, Some(0.0)),
+            (Some(100.0), Some(0.0)),
+            (Some(0.0), None),
         ] {
-            let result = cursor
-                .prepare_observed_average(
-                    quantity,
-                    Some(last),
-                    None,
-                    Some(100.0),
-                    Arithmetic::Binary,
-                )
-                .unwrap();
-            assert_eq!(result.observation().unwrap().value(), None);
-            assert_eq!(result.delivery().unwrap().next().value(), None);
-        }
-        // 0.3 - 0.2 is the reported 0.1 apart from binary noise, so 20 + 0.1 * 100 is known.
-        let covered = Cursor::seed(0.2, Some(20.0))
-            .unwrap()
-            .prepare_observed_average(0.3, Some(0.1), None, Some(100.0), Arithmetic::Binary)
-            .unwrap()
-            .delivery()
-            .unwrap()
-            .next();
-        let after = covered
-            .prepare_observed_average(0.4, None, Some(101.0), None, Arithmetic::Binary)
-            .unwrap()
-            .delivery()
-            .unwrap();
-        assert_eq!(after.price(), 104.0);
-        let quiet = Cursor::default()
-            .prepare_observed_average(1.0, Some(0.0), None, Some(100.0), Arithmetic::Binary)
-            .unwrap();
-        assert!(quiet.delivery().is_none());
-        assert_eq!(quiet.observation().unwrap().value(), None);
-    }
-
-    #[test]
-    fn observed_average_does_not_rewrite_existing_or_regressed_quote() {
-        let previous = Cursor::seed(2.0, Some(200.0)).unwrap();
-        for quantity in [0.0, 1.0, 2.0] {
-            let result = previous
-                .prepare_observed_average(
-                    quantity,
-                    Some(0.25),
-                    Some(1.0),
-                    Some(90.0),
-                    Arithmetic::Binary,
-                )
-                .unwrap();
-            assert!(result.observation().is_none());
-            let fill = result.delivery().unwrap();
             assert_eq!(
-                (fill.price(), fill.amount(), fill.next()),
-                (90.0, 0.25, previous)
+                Cursor::default().prepare_observed_average(1.0, None, average, direct),
+                Err(Rejection::Unpriced)
             );
         }
-        let average = previous
-            .prepare_observed_average(3.0, Some(1.0), Some(1.0), Some(90.0), Arithmetic::Binary)
-            .unwrap();
-        // Direct price wins even when an unused average quote regresses.
-        assert_eq!(average.observation().unwrap().value(), Some(3.0));
-        assert_eq!(average.delivery().unwrap().next().value(), Some(3.0));
-        assert!(
-            previous
-                .enrich_quote(Cursor::seed(2.0, Some(999.0)).unwrap())
-                .is_none()
-        );
-        assert!(
-            Cursor::seed(2.0, None)
-                .unwrap()
-                .enrich_quote(Cursor::seed(3.0, Some(300.0)).unwrap())
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn observed_average_preserves_arbitrary_last_and_zero_presence_policies() {
-        let previous = Cursor::seed(1.0, Some(100.0)).unwrap();
-        let fill = previous
-            .prepare_observed_average(2.0, Some(0.25), Some(110.0), None, Arithmetic::Binary)
-            .unwrap()
-            .delivery()
-            .unwrap();
-        // 220 - 100 covers one whole unit, of which this report names a quarter.
-        assert_eq!((fill.amount(), fill.price()), (0.25, 120.0));
-        let quiet = previous
-            .prepare_observed_average(2.0, Some(0.0), Some(110.0), Some(0.0), Arithmetic::Binary)
-            .unwrap();
-        assert!(quiet.delivery().is_none());
-        assert_eq!(quiet.observation().unwrap().value(), Some(220.0));
-        assert!(
-            previous
-                .prepare_observed_average(
-                    2.0,
-                    Some(1.0),
-                    Some(110.0),
-                    Some(0.0),
-                    Arithmetic::Binary
-                )
-                .is_err()
-        );
     }
 
     #[test]
     fn observed_average_rejects_supplied_invalid_values_even_when_unused() {
-        for quantity in [2.0, 3.0, 4.0] {
-            for last in [0.0, 1.0] {
-                assert!(
-                    Cursor::seed(3.0, Some(300.0))
-                        .unwrap()
-                        .prepare_observed_average(
-                            quantity,
-                            Some(last),
-                            Some(f64::MAX),
-                            Some(100.0),
-                            Arithmetic::Binary
-                        )
-                        .is_err()
-                );
-            }
-        }
         for bad in [-1.0, f64::NAN, f64::INFINITY] {
             for (quantity, last, average, direct) in [
                 (bad, Some(0.0), None, None),
@@ -1377,56 +1186,10 @@ mod tests {
                 (1.0, Some(0.0), Some(bad), Some(100.0)),
                 (1.0, Some(0.0), None, Some(bad)),
             ] {
-                assert!(
-                    Cursor::default()
-                        .prepare_observed_average(
-                            quantity,
-                            last,
-                            average,
-                            direct,
-                            Arithmetic::Binary
-                        )
-                        .is_err()
-                );
+                let seen =
+                    Cursor::default().prepare_observed_average(quantity, last, average, direct);
+                assert!(seen.is_err());
             }
-        }
-    }
-
-    #[test]
-    fn observed_average_inferred_overflow_is_best_effort_only() {
-        let previous = Cursor::seed(1.0, Some(f64::MAX)).unwrap();
-        let result = previous
-            .prepare_observed_average(2.0, Some(1.0), None, Some(f64::MAX), Arithmetic::Binary)
-            .unwrap();
-        let fill = result.delivery().unwrap();
-        assert_eq!(
-            (fill.amount(), fill.price(), fill.next().value()),
-            (1.0, f64::MAX, None)
-        );
-        assert!(
-            previous
-                .prepare_observed_average(
-                    2.0,
-                    Some(0.0),
-                    Some(f64::MAX),
-                    Some(100.0),
-                    Arithmetic::Binary
-                )
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn observed_average_nonbinary_delivery_does_not_infer_binary_quote() {
-        for arithmetic in [Arithmetic::DecimalRounded, Arithmetic::DecimalCapped20] {
-            let previous = Cursor::seed(0.2, Some(20.0)).unwrap();
-            let result = previous
-                .prepare_observed_average(0.3, None, None, Some(100.0), arithmetic)
-                .unwrap();
-            let fill = result.delivery().unwrap();
-            assert_eq!(fill.amount(), arithmetic.subtract(0.3, 0.2).unwrap());
-            assert_eq!(fill.price(), 100.0);
-            assert_eq!(fill.next().value(), None);
         }
     }
 
@@ -1738,60 +1501,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_earlier_quote_never_prices_a_fill_with_the_whole_order() {
-        // 11 filled at an average of 100; how the first 10 were priced is unknown.
-        for last in [None, Some(1.0), Some(0.25)] {
-            let unknown = Cursor::seed(10.0, None).unwrap();
-            let fill = unknown
-                .prepare_observed_average(11.0, last, Some(100.0), None, Arithmetic::Binary)
-                .unwrap()
-                .delivery()
-                .unwrap();
-            assert_eq!((fill.price(), fill.amount()), (100.0, last.unwrap_or(1.0)));
-            // The next report has both ends again: (12 * 101 - 1100) / 1.
-            let next = fill
-                .next()
-                .prepare_observed_average(12.0, None, Some(101.0), None, Arithmetic::Binary)
-                .unwrap()
-                .delivery()
-                .unwrap();
-            assert_eq!(next.price(), 112.0);
-        }
-        // The value can also arrive in a report that fills nothing: (11 * 101 - 10 * 100) / 1.
-        let repaired = Cursor::seed(10.0, None)
-            .unwrap()
-            .prepare_observed_average(10.0, None, Some(100.0), None, Arithmetic::Binary)
-            .unwrap();
-        assert!(repaired.delivery().is_none());
-        let exact = repaired
-            .observation()
-            .unwrap()
-            .prepare_observed_average(11.0, None, Some(101.0), None, Arithmetic::Binary)
-            .unwrap()
-            .delivery()
-            .unwrap();
-        assert_eq!(exact.price(), 111.0);
-        // The first report after a restart names only the last part of what it totals.
-        let restarted = Cursor::default()
-            .prepare_observed_average(11.0, Some(1.0), Some(100.0), None, Arithmetic::Binary)
-            .unwrap()
-            .delivery()
-            .unwrap();
-        assert_eq!((restarted.price(), restarted.amount()), (100.0, 1.0));
-        // No average either: no price.
-        assert_eq!(
-            Cursor::seed(10.0, None).unwrap().prepare_observed_average(
-                11.0,
-                None,
-                None,
-                None,
-                Arithmetic::Binary
-            ),
-            Err(Rejection::Unpriced)
-        );
-    }
-
-    #[test]
     fn a_fill_without_a_provable_price_is_still_announced_once() {
         let rounding = ExecutionRounding::ScaledSignificant15;
         let announce = |from: Cursor, average| {
@@ -1833,9 +1542,9 @@ mod tests {
         let mut history = IntervalHistory::new(0.0, 500).unwrap();
         let whole = QuantityInterval::new(0.0, 3.0).unwrap();
         interval_fill(&mut history, 0.0, 1.0);
-        for (average, delivered) in [(None, Some((0.0, 2.0))), (Some(100.0), None)] {
+        for delivered in [Some((0.0, 2.0)), None] {
             let fill = history
-                .prepare(PricedInterval::announced(whole, average, rounding))
+                .prepare(PricedInterval::unpriced(whole, rounding))
                 .unwrap()
                 .commit();
             assert_eq!(fill.map(|fill| (fill.price(), fill.amount())), delivered);
@@ -1856,10 +1565,6 @@ mod tests {
                 Cursor::prepare_prefix(Some(refused), 6.0, Some(total), policy),
                 Ok(None)
             );
-            let observed = refused
-                .prepare_observed_average(6.0, None, Some(total / 6.0), None, Arithmetic::Binary)
-                .unwrap();
-            assert_eq!(observed.observation(), None);
         }
         // More filled, but still not above the 400 the first four cost.
         let still = refused.announce(7.0, Some(50.0), policy).unwrap();
@@ -1921,13 +1626,7 @@ mod tests {
             assert_eq!(prepared.price(), reported);
         }
         let observed = seed
-            .prepare_observed_average(
-                401.0,
-                None,
-                Some(60321.0),
-                Some(reported),
-                Arithmetic::Binary,
-            )
+            .prepare_observed_average(401.0, None, Some(60321.0), Some(reported))
             .unwrap();
         assert_eq!(observed.delivery().unwrap().price(), reported);
     }
@@ -2151,42 +1850,25 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_vwap_cannot_price_a_partially_overlapped_or_floor_clipped_subset() {
-        let quote = |from, from_value, to, to_value| {
-            PricedInterval::quotes(
-                Cursor::seed(from, Some(from_value)).unwrap(),
-                Cursor::seed(to, Some(to_value)).unwrap(),
-                ExecutionRounding::Significant15,
-            )
-            .unwrap()
-        };
+    fn an_average_cannot_price_a_part_of_the_order_it_covers() {
+        let whole = || PricedInterval::whole_order(8.0, 100.0, ExecutionRounding::Significant15);
+        // Some of it was announced already, or is older than this session.
         let mut history = IntervalHistory::new(0.0, 500).unwrap();
         interval_fill(&mut history, 6.0, 8.0);
-        assert_eq!(
-            history.prepare(quote(4.0, 400.0, 8.0, 1000.0)).unwrap_err(),
-            Rejection::Unpriced
-        );
-        assert_eq!(history.intervals, [(6.0, 8.0)]);
-        assert_eq!(interval_fill(&mut history, 4.0, 8.0), Some((100.0, 2.0)));
-        assert!(
-            history
-                .prepare(quote(4.0, 400.0, 8.0, 1000.0))
-                .unwrap()
-                .commit()
-                .is_none()
-        );
-        let mut history = IntervalHistory::new(2.0, 500).unwrap();
-        assert_eq!(
-            history.prepare(quote(0.0, 0.0, 4.0, 400.0)).unwrap_err(),
-            Rejection::Unpriced
-        );
-        assert!(history.intervals.is_empty());
-        let delivery = history
-            .prepare(quote(2.0, 200.0, 4.0, 440.0))
-            .unwrap()
-            .commit()
-            .unwrap();
-        assert_eq!((delivery.price(), delivery.amount()), (120.0, 2.0));
+        let mut later = IntervalHistory::new(2.0, 500).unwrap();
+        for history in [&mut history, &mut later] {
+            let before = history.intervals.clone();
+            assert_eq!(
+                history.prepare(whole().unwrap()).unwrap_err(),
+                Rejection::Unpriced
+            );
+            assert_eq!(history.intervals, before);
+        }
+        let mut history = IntervalHistory::new(0.0, 500).unwrap();
+        let fill = history.prepare(whole().unwrap()).unwrap().commit().unwrap();
+        assert_eq!((fill.price(), fill.amount()), (100.0, 8.0));
+        let repeated = history.prepare(whole().unwrap()).unwrap().commit();
+        assert!(repeated.is_none(), "once");
     }
 
     #[test]
@@ -2201,37 +1883,17 @@ mod tests {
             Cursor::seed_with_average(30.0, None, Some(1e308)),
             Err(Rejection::NonFiniteArithmetic)
         );
-        assert!(
-            Cursor::seed(30.0, Some(3300.0))
-                .unwrap()
-                .direct_suffix(40.0, f64::MAX)
-                .is_err()
-        );
-        assert_eq!(
-            Cursor::seed(10.0, None).unwrap().direct_suffix(20.0, 100.0),
-            Err(Rejection::Unpriced)
-        );
-        assert_eq!(
-            Cursor::seed(10.0, Some(0.0))
-                .unwrap()
-                .direct_suffix(20.0, 100.0),
-            Err(Rejection::Unpriced),
-            "a zero quote is a missing one"
-        );
         for invalid in [0.0, -1.0, 11.0, f64::INFINITY, f64::NAN] {
             assert!(QuantityInterval::suffix(10.0, invalid, rounding).is_err());
         }
-        let from = Cursor::seed(0.0, None).unwrap();
-        let to = Cursor::seed(f64::MIN_POSITIVE, Some(f64::MAX)).unwrap();
-        assert!(PricedInterval::quotes(from, to, rounding).is_err());
-        assert!(
-            PricedInterval::quotes(
-                Cursor::seed(1.0, None).unwrap(),
-                Cursor::seed(2.0, Some(100.0)).unwrap(),
-                rounding
-            )
-            .is_err()
-        );
+        for (quantity, average) in [
+            (0.0, 100.0),
+            (1.0, 0.0),
+            (1.0, f64::INFINITY),
+            (f64::NAN, 1.0),
+        ] {
+            assert!(PricedInterval::whole_order(quantity, average, rounding).is_err());
+        }
         let mut history = IntervalHistory::new(0.0, 500).unwrap();
         let interval = QuantityInterval::suffix(0.3, 0.1, rounding).unwrap();
         let delivery = history

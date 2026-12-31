@@ -89,7 +89,7 @@ fn a_fill_priced_from_running_averages_has_no_binary_noise() {
     h.e.take_frame(0.0);
     for (qty, average) in [("41", "60321.4132"), ("42", "60321.420028571428571429")] {
         h.ws(&format!(
-            r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"100","price":"60000","createTime":"1","filledSize":"{qty}","averagePrice":"{average}","state":"partially_filled"}}]}}"#
+            r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"100","price":"70000","createTime":"1","filledSize":"{qty}","averagePrice":"{average}","state":"partially_filled"}}]}}"#
         ));
     }
     assert_eq!(
@@ -1372,7 +1372,7 @@ fn startup_rest_partial_seeds_history_but_later_rest_cannot_consume_stream_fills
     );
     let snapshot = |qty, average| {
         format!(
-            r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"10","price":"100","filledSize":"{qty}","averagePrice":"{average}","state":"partially_filled"}}]}}"#
+            r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"10","price":"70000","filledSize":"{qty}","averagePrice":"{average}","state":"partially_filled"}}]}}"#
         )
     };
     h.reply("orders-pending", &snapshot(4, 100));
@@ -1382,7 +1382,7 @@ fn startup_rest_partial_seeds_history_but_later_rest_cannot_consume_stream_fills
     assert!(executions(h.e.take_frame(START).unwrap()).is_empty());
     let event = |qty, average, updated| {
         format!(
-            r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"10","price":"100","filledSize":"{qty}","averagePrice":"{average}","state":"partially_filled","updateTime":"{updated}"}}]}}"#
+            r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"10","price":"70000","filledSize":"{qty}","averagePrice":"{average}","state":"partially_filled","updateTime":"{updated}"}}]}}"#
         )
     };
     let first = event(6, 120, START + 1.0);
@@ -1449,12 +1449,12 @@ fn startup_execution(
     state: &str,
 ) -> String {
     format!(
-        r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"{id}","orderType":"limit","side":"buy","size":"10","price":"100","filledSize":"{qty}","averagePrice":"{average}","state":"{state}","createTime":"{created}","updateTime":"{updated}"}}]}}"#
+        r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"{id}","orderType":"limit","side":"buy","size":"10","price":"70000","filledSize":"{qty}","averagePrice":"{average}","state":"{state}","createTime":"{created}","updateTime":"{updated}"}}]}}"#
     )
 }
 fn startup_orders(qty: u32, average: u32) -> String {
     format!(
-        r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"10","price":"100","filledSize":"{qty}","averagePrice":"{average}","state":"partially_filled"}}]}}"#
+        r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"10","price":"70000","filledSize":"{qty}","averagePrice":"{average}","state":"partially_filled"}}]}}"#
     )
 }
 fn finish_startup_orders(h: &mut Harness, now: f64) {
@@ -2108,7 +2108,7 @@ fn a_live_fill_its_quote_cannot_price_is_still_announced_once() {
             [(0.0, 0.002)]
         );
         // The row again, an amend at the same filled size, and an order read at it.
-        let amended = invalid.replace(r#""price":"100""#, r#""price":"101""#);
+        let amended = invalid.replace(r#""price":"70000""#, r#""price":"70001""#);
         for repeat in [&invalid, &amended] {
             h.handle(
                 START + 4.5,

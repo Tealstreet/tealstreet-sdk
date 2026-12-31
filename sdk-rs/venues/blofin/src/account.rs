@@ -113,6 +113,7 @@ impl Source {
 // Keep early observations until the first complete REST census proves a prefix.
 struct Execution {
     fill: Fill,
+    limit: Option<f64>,
     qty: f64,
     value: f64,
     contract: f64,
@@ -2912,6 +2913,7 @@ impl Blofin {
                 price: row.average_price.0,
                 amount: clean(qty * contract),
             },
+            limit: order.limit_price(),
             qty,
             value,
             contract,
@@ -3052,6 +3054,7 @@ impl Blofin {
     fn emit_execution(&mut self, cx: &mut Cx<'_, Pending>, execution: Execution) {
         let Execution {
             mut fill,
+            limit,
             qty,
             value,
             contract,
@@ -3109,8 +3112,13 @@ impl Blofin {
             cx.notice(Level::Error, code::VALUATION_UNAVAILABLE, format!("BloFin execution price unavailable for order {}: invalid incremental execution output; retained proven execution baseline", fill.order_id));
             return;
         };
-        if prepared.price() <= 0.0 {
-            let cause = if value > 0.0 {
+        fill.price = prepared.price();
+        fill.amount = prepared.amount();
+        let fill = cx.within_limit(fill, limit);
+        if fill.price <= 0.0 {
+            let cause = if prepared.price() > 0.0 {
+                "the price worked out is past the order's limit"
+            } else if value > 0.0 {
                 "the order's average does not fit its earlier fills"
             } else {
                 "no average was sent"
@@ -3122,8 +3130,6 @@ impl Blofin {
         // Provenance belongs to the bounded prefix, so it survives updates but
         // cannot outlive eviction or a replacement source's state.
         self.account.observe_live_order(&fill.order_id);
-        fill.price = prepared.price();
-        fill.amount = prepared.amount();
         #[cfg(not(target_arch = "wasm32"))]
         let (symbol, order_id) = (fill.symbol.clone(), fill.order_id.clone());
         cx.fill(fill);

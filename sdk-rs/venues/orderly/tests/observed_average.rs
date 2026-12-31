@@ -42,7 +42,7 @@ fn report(engine: &mut Driver, socket: SocketId, seq: u64, fields: &str) -> Vec<
         engine,
         socket,
         &format!(
-            r#"{{"topic":"executionreport","ts":3000,"data":{{"orderId":9007199254740993,"symbol":"PERP_BTC_USDC","type":"LIMIT","side":"BUY","status":"PARTIAL_FILLED","price":50000,"quantity":100,"seq":{seq},{fields}}}}}"#
+            r#"{{"topic":"executionreport","ts":3000,"data":{{"orderId":9007199254740993,"symbol":"PERP_BTC_USDC","type":"LIMIT","side":"BUY","status":"PARTIAL_FILLED","price":70000,"quantity":100,"seq":{seq},{fields}}}}}"#
         ),
     );
     fills(engine)
@@ -68,57 +68,86 @@ fn missing_quote_recovery(average: &str) {
             2,
             r#""totalExecutedQuantity":2,"averageExecutedPrice":100,"tradeId":2"#
         ),
-        [(100.0, 1.0)],
-        "the previous uniquely delivered whole interval already proves quote100"
+        [(0.0, 1.0)],
+        "an average prices only an order's first fill"
     );
 }
 
 #[test]
-fn missing_average_does_not_poison_next_cumulative_fill_price() {
+fn a_fill_after_one_without_an_average_is_not_known() {
     missing_quote_recovery("");
 }
 
 #[test]
-fn zero_average_does_not_poison_next_cumulative_fill_price() {
+fn a_fill_after_one_with_a_zero_average_is_not_known() {
     missing_quote_recovery(r#", "averageExecutedPrice":0"#);
 }
 
 #[test]
-fn a_partial_last_quantity_is_priced_by_the_whole_growth() {
+fn an_average_prices_only_an_orders_first_fill_however_totals_repeat() {
     let (mut engine, socket) = fresh();
-    assert_eq!(
-        report(
-            &mut engine,
-            socket,
+    for (seq, fields, delivered) in [
+        (
             1,
-            r#""totalExecutedQuantity":1,"averageExecutedPrice":100"#
+            r#""totalExecutedQuantity":1,"averageExecutedPrice":100"#,
+            vec![(100.0, 1.0)],
         ),
-        [(100.0, 1.0)]
-    );
-    assert_eq!(
-        report(
-            &mut engine,
-            socket,
+        (
             2,
-            r#""totalExecutedQuantity":2,"averageExecutedPrice":110,"executedQuantity":0.25"#
+            r#""totalExecutedQuantity":1,"averageExecutedPrice":100"#,
+            vec![],
         ),
-        [(120.0, 0.25)]
-    );
+        (
+            3,
+            r#""totalExecutedQuantity":2,"averageExecutedPrice":110,"executedQuantity":0.25"#,
+            vec![(0.0, 0.25)],
+        ),
+        (
+            4,
+            r#""totalExecutedQuantity":3,"averageExecutedPrice":111"#,
+            vec![(0.0, 1.0)],
+        ),
+        // Late, and again.
+        (
+            5,
+            r#""totalExecutedQuantity":2,"averageExecutedPrice":110"#,
+            vec![],
+        ),
+        (
+            6,
+            r#""totalExecutedQuantity":3,"averageExecutedPrice":111"#,
+            vec![],
+        ),
+        // Its own price always counts.
+        (
+            7,
+            r#""totalExecutedQuantity":4,"averageExecutedPrice":111,"executedPrice":99"#,
+            vec![(99.0, 1.0)],
+        ),
+    ] {
+        assert_eq!(report(&mut engine, socket, seq, fields), delivered, "{seq}");
+    }
 }
 
 #[test]
-fn quiet_last_zero_observes_forward_average_without_delivery() {
-    let (mut engine, socket) = fresh();
-    assert!(report(&mut engine, socket, 1, r#""totalExecutedQuantity":2,"averageExecutedPrice":110,"executedQuantity":0,"executedPrice":0"#).is_empty());
-    assert_eq!(
-        report(
-            &mut engine,
-            socket,
-            2,
-            r#""totalExecutedQuantity":3,"averageExecutedPrice":110"#
+fn a_buys_average_is_never_past_its_limit_and_its_own_price_stays() {
+    // The limit is 70000 and the price step 0.1.
+    for (fields, price) in [
+        (r#""averageExecutedPrice":70000.1"#, 70000.0),
+        (r#""averageExecutedPrice":70000.2"#, 0.0),
+        (
+            r#""averageExecutedPrice":70002,"executedPrice":70002"#,
+            70002.0,
         ),
-        [(110.0, 1.0)]
-    );
+    ] {
+        let (mut engine, socket) = fresh();
+        let fields = format!(r#""totalExecutedQuantity":1,{fields}"#);
+        assert_eq!(
+            report(&mut engine, socket, 1, &fields),
+            [(price, 1.0)],
+            "{fields}"
+        );
+    }
 }
 
 #[test]
@@ -156,7 +185,7 @@ fn equal_regressed_and_absent_cumulative_allow_last_without_replacing_quote() {
                 3,
                 r#""totalExecutedQuantity":2,"averageExecutedPrice":100,"tradeId":3"#
             ),
-            [(100.0, 1.0)]
+            [(0.0, 1.0)]
         );
     }
 }
@@ -195,7 +224,7 @@ fn blind_gap_does_not_extrapolate_direct_last_over_missing_history() {
             2,
             r#""totalExecutedQuantity":11,"averageExecutedPrice":101"#
         ),
-        [(101.0, 1.0)],
+        [(0.0, 1.0)],
         "not 111, which would price all ten earlier units at the last one's 100"
     );
 }
@@ -228,7 +257,7 @@ fn duplicate_higher_endpoint_observes_but_cannot_infer_undelivered_quote() {
             3,
             r#""totalExecutedQuantity":3,"averageExecutedPrice":110,"tradeId":8"#
         ),
-        [(110.0, 1.0)],
+        [(0.0, 1.0)],
         "not 130: a repeated trade does not price the second unit"
     );
 }
@@ -252,23 +281,8 @@ fn quiet_missing_quote_cannot_infer_undelivered_interval() {
             2,
             r#""totalExecutedQuantity":2,"averageExecutedPrice":110"#
         ),
-        [(110.0, 1.0)],
+        [(0.0, 1.0)],
         "one unit only, and not 120: the quiet report's price says nothing about the first unit"
-    );
-}
-
-#[test]
-fn unused_average_product_overflow_still_rejects_before_observation() {
-    let (mut engine, socket) = fresh();
-    assert!(report(&mut engine, socket, 1, r#""totalExecutedQuantity":2,"executedQuantity":0,"executedPrice":0,"averageExecutedPrice":1.7976931348623157e308,"tradeId":1"#).is_empty());
-    assert_eq!(
-        report(
-            &mut engine,
-            socket,
-            2,
-            r#""totalExecutedQuantity":2,"averageExecutedPrice":100,"tradeId":1"#
-        ),
-        [(100.0, 2.0)]
     );
 }
 
@@ -310,24 +324,15 @@ fn native_binary_subtraction_is_not_lot_or_decimal_rounded() {
             2,
             r#""totalExecutedQuantity":0.3,"averageExecutedPrice":100"#
         ),
-        [(100.0, amount)]
+        [(0.0, amount)]
     );
-}
-
-#[test]
-fn a_fill_priced_from_running_averages_has_no_binary_noise() {
-    let (mut engine, socket) = fresh();
-    let first = r#""totalExecutedQuantity":41,"averageExecutedPrice":60321.4132"#;
-    let next = r#""totalExecutedQuantity":42,"averageExecutedPrice":60321.420028571428571429"#;
-    assert_eq!(report(&mut engine, socket, 1, first), [(60321.4132, 41.0)]);
-    assert_eq!(report(&mut engine, socket, 2, next), [(60321.7, 1.0)]);
 }
 
 #[test]
 fn the_first_report_after_a_restart_is_not_priced_by_the_whole_order() {
     let (mut engine, socket) = fresh();
     let first = r#""totalExecutedQuantity":11,"executedQuantity":1,"averageExecutedPrice":100"#;
-    assert_eq!(report(&mut engine, socket, 1, first), [(100.0, 1.0)]);
+    assert_eq!(report(&mut engine, socket, 1, first), [(0.0, 1.0)]);
 }
 
 #[test]
@@ -350,106 +355,7 @@ fn duplicate_higher_average_observation_still_commits_before_dedup() {
             3,
             r#""totalExecutedQuantity":3,"averageExecutedPrice":110,"tradeId":8"#
         ),
-        [(110.0, 1.0)]
-    );
-}
-
-#[test]
-fn direct_price_keeps_forward_unused_regressing_average() {
-    let (mut engine, socket) = fresh();
-    assert_eq!(
-        report(
-            &mut engine,
-            socket,
-            1,
-            r#""totalExecutedQuantity":1,"averageExecutedPrice":100"#
-        ),
-        [(100.0, 1.0)]
-    );
-    assert_eq!(
-        report(
-            &mut engine,
-            socket,
-            2,
-            r#""totalExecutedQuantity":2,"averageExecutedPrice":1,"executedPrice":90"#
-        ),
-        [(90.0, 1.0)]
-    );
-    assert_eq!(
-        report(
-            &mut engine,
-            socket,
-            3,
-            r#""totalExecutedQuantity":3,"averageExecutedPrice":100"#
-        ),
-        [(298.0, 1.0)]
-    );
-}
-
-#[test]
-fn a_last_quantity_equal_to_growth_but_for_binary_noise_prices_it() {
-    let (mut engine, socket) = fresh();
-    assert_eq!(
-        report(
-            &mut engine,
-            socket,
-            1,
-            r#""totalExecutedQuantity":0.2,"averageExecutedPrice":100"#
-        ),
-        [(100.0, 0.2)]
-    );
-    assert_eq!(
-        report(
-            &mut engine,
-            socket,
-            2,
-            r#""totalExecutedQuantity":0.3,"executedQuantity":0.1,"executedPrice":100"#
-        ),
-        [(100.0, 0.1)]
-    );
-    let amount = 0.4 - 0.3;
-    assert_eq!(
-        report(
-            &mut engine,
-            socket,
-            3,
-            r#""totalExecutedQuantity":0.4,"averageExecutedPrice":101"#
-        ),
-        [(104.0, amount)],
-        "(0.4 * 101 - 0.2 * 100 - 0.1 * 100) / 0.1"
-    );
-}
-
-#[test]
-fn an_average_at_the_same_quantity_supplies_the_missing_quote() {
-    let (mut engine, socket) = fresh();
-    assert_eq!(
-        report(
-            &mut engine,
-            socket,
-            1,
-            r#""totalExecutedQuantity":10,"executedQuantity":1,"executedPrice":100"#
-        ),
-        [(100.0, 1.0)]
-    );
-    assert!(
-        report(
-            &mut engine,
-            socket,
-            2,
-            r#""totalExecutedQuantity":10,"averageExecutedPrice":100,"executedQuantity":0"#
-        )
-        .is_empty()
-    );
-    assert_eq!(
-        report(
-            &mut engine,
-            socket,
-            3,
-            r#""totalExecutedQuantity":11,"averageExecutedPrice":101"#
-        ),
-        [(111.0, 1.0)],
-        "11 * 101 - 10 * 100, both stated by the venue"
+        [(0.0, 1.0)]
     );
 }
 
@@ -463,7 +369,8 @@ fn valid_direct_price_does_not_validate_an_unused_overflowing_quotient() {
             1,
             r#""totalExecutedQuantity":1,"averageExecutedPrice":1.7976931348623157e308"#
         ),
-        [(f64::MAX, 1.0)]
+        [(0.0, 1.0)],
+        "past the order's limit"
     );
     assert_eq!(
         report(
@@ -530,7 +437,7 @@ fn native_trade_and_match_namespaces_and_late_delivery_are_retained() {
             5,
             r#""totalExecutedQuantity":6,"averageExecutedPrice":100"#
         ),
-        [(100.0, 1.0)]
+        [(0.0, 1.0)]
     );
     assert!(
         report(
@@ -544,7 +451,7 @@ fn native_trade_and_match_namespaces_and_late_delivery_are_retained() {
 }
 
 #[test]
-fn root_product_overflow_rolls_back_first_child_quote_and_identity() {
+fn an_invalid_root_rolls_back_its_first_childs_fill() {
     let (mut engine, socket) = fresh();
     let before = engine.store().orders().to_vec();
     let root = |average: &str| {
@@ -552,7 +459,7 @@ fn root_product_overflow_rolls_back_first_child_quote_and_identity() {
             r#"{{"topic":"algoexecutionreportv2","ts":4000,"data":{{"algoOrderId":100,"rootAlgoOrderId":100,"symbol":"PERP_BTC_USDC","algoType":"POSITIONAL_TP_SL","algoStatus":"NEW","childOrders":[{{"algoOrderId":101,"rootAlgoOrderId":100,"algoType":"STOP_LOSS","side":"SELL","algoStatus":"PARTIAL_FILLED","triggerPrice":49000,"quantity":3,"totalExecutedQuantity":1,"executedQuantity":1,"executedPrice":100,"tradeId":7}},{{"algoOrderId":102,"rootAlgoOrderId":100,"algoType":"TAKE_PROFIT","side":"SELL","algoStatus":"PARTIAL_FILLED","triggerPrice":55000,"quantity":3,"totalExecutedQuantity":2,"executedQuantity":1,"executedPrice":100,"averageExecutedPrice":{average},"tradeId":8}}]}}}}"#
         )
     };
-    ws(&mut engine, socket, &root("1.7976931348623157e308"));
+    ws(&mut engine, socket, &root("-1"));
     assert!(fills(&mut engine).is_empty());
     assert_eq!(engine.store().orders(), before.as_slice());
     ws(&mut engine, socket, &root("100"));
@@ -566,7 +473,7 @@ fn root_product_overflow_rolls_back_first_child_quote_and_identity() {
         socket,
         r#"{"topic":"algoexecutionreportv2","ts":5000,"data":{"algoOrderId":101,"rootAlgoOrderId":100,"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","side":"SELL","algoStatus":"PARTIAL_FILLED","triggerPrice":49000,"quantity":3,"totalExecutedQuantity":2,"averageExecutedPrice":100,"tradeId":9}}"#,
     );
-    assert_eq!(fills(&mut engine), [(100.0, 1.0)]);
+    assert_eq!(fills(&mut engine), [(0.0, 1.0)]);
 }
 
 #[test]

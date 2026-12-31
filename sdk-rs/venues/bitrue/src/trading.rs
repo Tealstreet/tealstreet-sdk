@@ -1545,7 +1545,6 @@ impl Bitrue {
                 revision: self.account.orders_revision,
                 lookup: None,
                 rows: Default::default(),
-                quotes: HashMap::new(),
                 invalid: false,
                 primary: true,
             })),
@@ -2315,7 +2314,6 @@ impl Bitrue {
             symbol,
             revision,
             rows,
-            quotes,
             invalid,
             ..
         } = census
@@ -2330,7 +2328,7 @@ impl Bitrue {
             && check(response).is_ok()
             && serde_json::from_str::<OrdersEnvelope>(response.body)
                 .is_ok_and(|v| v.data.is_empty());
-        let (_, clean) = self.apply_orders(cx, &symbol, revision, rows, quotes, schema && !invalid);
+        let (_, clean) = self.apply_orders(cx, &symbol, revision, rows, schema && !invalid);
         if clean {
             Ok(())
         } else {

@@ -195,7 +195,9 @@ export function coinbasePrivateTape({ profile = 'intx', algorithm = 'EdDSA', ven
     order('13'),
     order('21', {
       leaves_quantity: '3',
-      order_configuration: { limit_limit_gtc: { base_size: '3', limit_price: '100', post_only: false } },
+      // Above its two fills at 100 and 103.
+      limit_price: '110',
+      order_configuration: { limit_limit_gtc: { base_size: '3', limit_price: '110', post_only: false } },
     }),
   ];
   const openStage = (afterCommand = 0) => {

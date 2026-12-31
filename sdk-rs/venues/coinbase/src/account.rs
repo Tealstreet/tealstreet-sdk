@@ -2611,14 +2611,15 @@ impl Coinbase {
                 return;
             };
             anchor = prepared.next();
-            cx.fill(Fill {
+            let fill = Fill {
                 id: None,
                 order_id: o.id.clone(),
                 symbol: o.symbol.clone(),
                 side: o.side,
                 price: prepared.price(),
                 amount: prepared.amount(),
-            });
+            };
+            cx.fill(cx.within_limit(fill, o.limit_price()));
         }
         self.stream_baseline(cx, &o.id, anchor.quantity(), anchor.value().unwrap_or(0.0));
         self.trading_observed_order(cx, &o);

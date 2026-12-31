@@ -136,9 +136,9 @@ pub(crate) struct Fills {
     /// None while the order is still open.
     pub(crate) ended: Option<OrderStatus>,
     pub(crate) filled: f64,
-    /// Parts the stream itself proved, `(from, to, average)`: announced at that average, or
-    /// without a price, if their trades are not found.
-    pub(crate) proven: Vec<(f64, f64, Option<f64>)>,
+    /// Parts the stream itself proved, `(from, to)`: announced without a price if their trades
+    /// are not found.
+    pub(crate) proven: Vec<(f64, f64)>,
 }
 /// An order as a list, the stream or a placement shows it.
 #[derive(Clone, Default)]
@@ -797,7 +797,7 @@ impl Bitrue {
         }
     }
     /// The last word on an order nothing accounts for. What is proven is still announced: its
-    /// real trades, then what the stream itself showed, at the average or without a price.
+    /// real trades, then what the stream itself showed, without a price.
     fn give_up(&mut self, cx: &mut Cx<'_, Pending>, id: &str, trades: Option<&[OrderTrade]>) {
         let Some(owed) = self.account.settling.owed(id) else {
             return;
@@ -862,9 +862,9 @@ impl Bitrue {
     fn announce_proven(&mut self, cx: &mut Cx<'_, Pending>, id: &str, fills: &Fills) {
         let order = &self.account.settling.tracked[id];
         let (symbol, side) = (order.symbol.clone(), order.side);
-        for &(from, to, average) in &fills.proven {
+        for &(from, to) in &fills.proven {
             if let (Some(side), Ok(interval)) = (side, QuantityInterval::new(from, to)) {
-                let proof = PricedInterval::announced(interval, average, ROUNDING);
+                let proof = PricedInterval::unpriced(interval, ROUNDING);
                 self.deliver(cx, id, &symbol, side, None, proof);
             }
         }

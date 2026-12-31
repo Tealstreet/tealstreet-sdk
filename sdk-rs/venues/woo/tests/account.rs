@@ -1831,14 +1831,15 @@ fn execution(price: &str) -> String {
 }
 
 #[test]
-fn an_average_prices_a_fill_only_by_what_the_total_grew_by() {
+fn an_average_never_prices_a_later_fill() {
     let (mut e, socket, mut reads, _) = established_stream();
     load(&mut e, &mut reads);
     e.take_frame(60.0);
-    // What the first 0.005 cost is not known, so neither is the price of the next 0.001.
+    // 0.005 filled before this session. Even with both averages known, WOO's rounding leaves the
+    // price of a part of the order open by more than a price step.
     for (at, total, average, price, amount) in [
         (70.0, "0.006", "59000", 0.0, 0.001),
-        (71.0, "0.008", "59025", 59100.0, 0.002),
+        (71.0, "0.008", "59025", 0.0, 0.002),
     ] {
         ws(
             &mut e,

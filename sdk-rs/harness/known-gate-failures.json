@@ -9585,7 +9585,7 @@
     },
     {
       "venue": "coinbase",
-      "tapeSha256": "1f11f41fa488b5ac8e46520d38ade40fee78be069a411abf19debcc0ef1e739c",
+      "tapeSha256": "174e152caa1a5a259694ea89b4ed9dd1e58907b2a2c82096dd335a414b93df7c",
       "tape": "sdk-rs/harness/tapes/coinbase-cfm-ES256-private.jsonl",
       "diagnostics": [
         {
@@ -9998,7 +9998,7 @@
     },
     {
       "venue": "coinbase",
-      "tapeSha256": "b790eb628cdc3ebe0b3b6a0795619f3da4c4a97979420acc55b6e9e4372c158b",
+      "tapeSha256": "82c1a0ecfae92d3e2901a6f800a268388e0053b4d4f821132d1f456e89e121e9",
       "tape": "sdk-rs/harness/tapes/coinbase-spot-EdDSA-private.jsonl",
       "diagnostics": [
         {
@@ -10331,7 +10331,7 @@
     },
     {
       "venue": "coinbase",
-      "tapeSha256": "c228c4e2787d59c4deb01cfaa81942eaa0cc5d65dd927328f7d14b5aa9e9a236",
+      "tapeSha256": "2fa2be1d3f6f7c4112e9663b8b920b97c06b31dc1273373b5bd53f724954275c",
       "tape": "sdk-rs/harness/tapes/coinbase-spot-ES256-private.jsonl",
       "diagnostics": [
         {
@@ -15674,7 +15674,7 @@
     },
     {
       "venue": "coinbase",
-      "tapeSha256": "8ba91e4f434caf99e7ae9180a5d1e2da55aa52a92f3b32a08a2ff1605307ee10",
+      "tapeSha256": "4b11694f334ee383401b146d9cbd778a948007b42f8c8883f279a1a5e8b440b4",
       "tape": "sdk-rs/harness/tapes/coinbase-cfm-EdDSA-private.jsonl",
       "diagnostics": [
         {
@@ -16100,7 +16100,7 @@
     },
     {
       "venue": "coinbasespot",
-      "tapeSha256": "78c1964ae424d4f552f7fad2fcfed6955426be670ddfb5bb54dc140421d38d28",
+      "tapeSha256": "e073eb9da7eddf910acd6cb74b405759d6bbb9047102d04070f7bcbe67f463ea",
       "tape": "sdk-rs/harness/tapes/coinbasespot-spot-ES256-private.jsonl",
       "diagnostics": [
         {
@@ -16438,7 +16438,7 @@
     },
     {
       "venue": "coinbasespot",
-      "tapeSha256": "f6c071aaacef22537c9e603370756a7b2ee057896b4d9ba5a46805524bf1501b",
+      "tapeSha256": "4d7d9ee6e468ead02de7f8d0f2a607f60c27f75c64f5f0cbaa114ba223e0d2a0",
       "tape": "sdk-rs/harness/tapes/coinbasespot-spot-EdDSA-private.jsonl",
       "diagnostics": [
         {
@@ -47654,7 +47654,7 @@
     },
     {
       "venue": "bitrue",
-      "tapeSha256": "f7b7ff3f1a319d64456a63a148b65fc35ce1d3d0d88185e62c3806ab0a53cca2",
+      "tapeSha256": "472ddf4844d49c57162ba5895b9b129a384c7f5b7b4cbaeb0bb879cd36642f92",
       "tape": "sdk-rs/harness/tapes/bitrue-private.jsonl",
       "diagnostics": [
         {
@@ -47736,86 +47736,6 @@
           "divergence": "Landing TS now reports GTC while native LIMIT time-in-force is absent; at this checkpoint the lifecycle views already contain different order IDs, so this is not a same-order comparison.",
           "keys": [
             "checkpoint 2 account.orders[1].timeInForce"
-          ]
-        },
-        {
-          "divergence": "The same TS defect, on the two executions whose own frame came late or never (z=2 at 120, z=4 at 140): Rust now announces each one when the next frame shows it, at the price the averages around it give, so the list has five fills and the second one's price differs too (TEAL-1440).",
-          "keys": [
-            "checkpoint 2 account.fills[1].price",
-            "checkpoint 2 account.fills[4]",
-            "checkpoint 3 account.fills[1].price",
-            "checkpoint 3 account.fills[4]",
-            "checkpoint 4 account.fills[1].price",
-            "checkpoint 4 account.fills[4]",
-            "checkpoint 5 account.fills[1].price",
-            "checkpoint 5 account.fills[4]",
-            "checkpoint 6 account.fills[1].price",
-            "checkpoint 6 account.fills[4]",
-            "checkpoint 7 account.fills[1].price",
-            "checkpoint 7 account.fills[4]",
-            "checkpoint 8 account.fills[1].price",
-            "checkpoint 8 account.fills[4]",
-            "checkpoint 9 account.fills[1].price",
-            "checkpoint 9 account.fills[4]",
-            "checkpoint 10 account.fills[1].price",
-            "checkpoint 10 account.fills[4]",
-            "checkpoint 11 account.fills[1].price",
-            "checkpoint 11 account.fills[4]"
-          ]
-        },
-        {
-          "divergence": "Known TS defect (KNOWN_TS_FIXES.bitrue / fixBitrue): TS cumulative-delta fills price every execution since the last frame at the last L (100, 2x130, 2x170); Rust keeps the five one-contract executions (100/120/130/140/170). Final state is corrected by the audited fixer; checkpoints compare raw receiver output.",
-          "keys": [
-            "checkpoint 2 account.fills.length",
-            "checkpoint 2 account.fills[1].amount",
-            "checkpoint 2 account.fills[2].amount",
-            "checkpoint 2 account.fills[2].price",
-            "checkpoint 2 account.fills[3]",
-            "checkpoint 3 account.fills.length",
-            "checkpoint 3 account.fills[1].amount",
-            "checkpoint 3 account.fills[2].amount",
-            "checkpoint 3 account.fills[2].price",
-            "checkpoint 3 account.fills[3]",
-            "checkpoint 4 account.fills.length",
-            "checkpoint 4 account.fills[1].amount",
-            "checkpoint 4 account.fills[2].amount",
-            "checkpoint 4 account.fills[2].price",
-            "checkpoint 4 account.fills[3]",
-            "checkpoint 5 account.fills.length",
-            "checkpoint 5 account.fills[1].amount",
-            "checkpoint 5 account.fills[2].amount",
-            "checkpoint 5 account.fills[2].price",
-            "checkpoint 5 account.fills[3]",
-            "checkpoint 6 account.fills.length",
-            "checkpoint 6 account.fills[1].amount",
-            "checkpoint 6 account.fills[2].amount",
-            "checkpoint 6 account.fills[2].price",
-            "checkpoint 6 account.fills[3]",
-            "checkpoint 7 account.fills.length",
-            "checkpoint 7 account.fills[1].amount",
-            "checkpoint 7 account.fills[2].amount",
-            "checkpoint 7 account.fills[2].price",
-            "checkpoint 7 account.fills[3]",
-            "checkpoint 8 account.fills.length",
-            "checkpoint 8 account.fills[1].amount",
-            "checkpoint 8 account.fills[2].amount",
-            "checkpoint 8 account.fills[2].price",
-            "checkpoint 8 account.fills[3]",
-            "checkpoint 9 account.fills.length",
-            "checkpoint 9 account.fills[1].amount",
-            "checkpoint 9 account.fills[2].amount",
-            "checkpoint 9 account.fills[2].price",
-            "checkpoint 9 account.fills[3]",
-            "checkpoint 10 account.fills.length",
-            "checkpoint 10 account.fills[1].amount",
-            "checkpoint 10 account.fills[2].amount",
-            "checkpoint 10 account.fills[2].price",
-            "checkpoint 10 account.fills[3]",
-            "checkpoint 11 account.fills.length",
-            "checkpoint 11 account.fills[1].amount",
-            "checkpoint 11 account.fills[2].amount",
-            "checkpoint 11 account.fills[2].price",
-            "checkpoint 11 account.fills[3]"
           ]
         }
       ]

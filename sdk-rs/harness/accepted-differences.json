@@ -10289,7 +10289,7 @@
     {
       "venue": "coinbase",
       "tape": "sdk-rs/harness/tapes/coinbase-spot-ES256-private.jsonl",
-      "tapeSha256": "c228c4e2787d59c4deb01cfaa81942eaa0cc5d65dd927328f7d14b5aa9e9a236",
+      "tapeSha256": "2fa2be1d3f6f7c4112e9663b8b920b97c06b31dc1273373b5bd53f724954275c",
       "diagnostics": [
         {
           "failures": [
@@ -10363,7 +10363,7 @@
     {
       "venue": "coinbase",
       "tape": "sdk-rs/harness/tapes/coinbase-spot-EdDSA-private.jsonl",
-      "tapeSha256": "b790eb628cdc3ebe0b3b6a0795619f3da4c4a97979420acc55b6e9e4372c158b",
+      "tapeSha256": "82c1a0ecfae92d3e2901a6f800a268388e0053b4d4f821132d1f456e89e121e9",
       "diagnostics": [
         {
           "failures": [
@@ -10437,7 +10437,7 @@
     {
       "venue": "coinbasespot",
       "tape": "sdk-rs/harness/tapes/coinbasespot-spot-ES256-private.jsonl",
-      "tapeSha256": "78c1964ae424d4f552f7fad2fcfed6955426be670ddfb5bb54dc140421d38d28",
+      "tapeSha256": "e073eb9da7eddf910acd6cb74b405759d6bbb9047102d04070f7bcbe67f463ea",
       "diagnostics": [
         {
           "failures": [
@@ -10511,7 +10511,7 @@
     {
       "venue": "coinbasespot",
       "tape": "sdk-rs/harness/tapes/coinbasespot-spot-EdDSA-private.jsonl",
-      "tapeSha256": "f6c071aaacef22537c9e603370756a7b2ee057896b4d9ba5a46805524bf1501b",
+      "tapeSha256": "4d7d9ee6e468ead02de7f8d0f2a607f60c27f75c64f5f0cbaa114ba223e0d2a0",
       "diagnostics": [
         {
           "failures": [

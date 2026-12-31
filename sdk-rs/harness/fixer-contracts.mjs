@@ -89,8 +89,6 @@ export const FIXER_CONTRACTS = deepFreeze({
   hyperliquidspot: contract([], [{ path: 'requests', add: true, reorder: true, retainAll: true }]),
   // Expected TS feed set gains only the documented all-contract mini ticker.
   mexc: contract([], [{ path: 'subscriptions', add: true, reorder: true, retainAll: true }]),
-  // Exact private fixture only: legacy cumulative-delta fills become native l/L executions.
-  bitrue: contract(fills, fillArrays),
   // Expect BloFin's separate USDC account channel beside `account` (TEAL-1380).
   blofin: contract(['account.positions[].marginSize', 'account.balance.used', 'account.balance.upnl'],
     ['subscriptions', 'wsRequests'].map((path) => ({ path, add: true, reorder: true, retainAll: true }))),

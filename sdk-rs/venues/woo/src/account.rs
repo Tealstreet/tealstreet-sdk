@@ -5,7 +5,7 @@ use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::backoff::Backoff;
 use safe_cex_engine::coverage::{RowKeys, RowRepeat, RowReports};
-use safe_cex_engine::execution::{Arithmetic, Cursor, ObservedProgress};
+use safe_cex_engine::execution::{Cursor, ObservedProgress};
 use safe_cex_engine::fence::StaleGuard;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
@@ -1941,15 +1941,12 @@ impl Woo {
             if let Some(key) = key {
                 self.account.fills.insert(key, cx.now);
             }
-            let delivery = delivered.with_average(
-                prepared.delivery(),
-                cumulative,
-                r.average_executed_price,
-                Arithmetic::Binary,
-            );
+            let delivery =
+                delivered.with_average(prepared.delivery(), cumulative, r.average_executed_price);
             self.account
                 .delivered
                 .insert(order.id.clone(), delivery.next());
+            let limit = order.limit_price().filter(|_| price == 0.0);
             let fill = Fill {
                 // Without `executedQuantity` the delivery is a cumulative delta that can span
                 // several executions, so it has no single execution identity.
@@ -1961,6 +1958,7 @@ impl Woo {
                 price: delivery.price(),
                 amount: delivery.amount(),
             };
+            let fill = cx.within_limit(fill, limit);
             // REST may already include an execution whose stream report arrived late.
             let position_amount = prepared.position_amount();
             // Without a price it cannot move an entry: the venue's own position does.

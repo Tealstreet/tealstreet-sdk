@@ -2,7 +2,7 @@ use crate::{Connection, Orderly, Pending, Seed, sign, symbol, wire::*};
 use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::{RowAdmission, SnapshotBuilder};
-use safe_cex_engine::execution::{Arithmetic, Cursor, PreparedObservation};
+use safe_cex_engine::execution::{Cursor, PreparedObservation};
 use safe_cex_engine::fence::StaleGuard;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
@@ -115,7 +115,9 @@ struct PreparedFill {
     execution_id: String,
     #[cfg(not(target_arch = "wasm32"))]
     native_ids: [Option<String>; 2],
-    delivery: Option<(Fill, Cursor)>,
+    delivery: Option<Fill>,
+    /// The order's limit, for a price the report does not state itself.
+    limit: Option<f64>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 struct StopFill {
@@ -1823,7 +1825,6 @@ impl Orderly {
                 r.executed_quantity.map(|n| n.0),
                 r.average_executed_price.map(|n| n.0),
                 r.executed_price.map(|n| n.0),
-                Arithmetic::Binary,
             )
             .map_err(|_| "Orderly invalid execution quantity or price".to_string())
     }
@@ -1849,19 +1850,15 @@ impl Orderly {
             execution_id,
             #[cfg(not(target_arch = "wasm32"))]
             native_ids,
-            delivery: prepared.delivery().map(|delivery| {
-                (
-                    Fill {
-                        id: None,
-                        order_id: order.id.clone(),
-                        symbol: order.symbol.clone(),
-                        side: order.side,
-                        price: delivery.price(),
-                        amount: delivery.amount(),
-                    },
-                    delivery.next(),
-                )
+            delivery: prepared.delivery().map(|delivery| Fill {
+                id: None,
+                order_id: order.id.clone(),
+                symbol: order.symbol.clone(),
+                side: order.side,
+                price: delivery.price(),
+                amount: delivery.amount(),
             }),
+            limit: order.limit_price().filter(|_| r.executed_price.is_none()),
         })
     }
 
@@ -1915,7 +1912,7 @@ impl Orderly {
         } else {
             false
         };
-        let Some((fill, next)) = prepared.delivery else {
+        let Some(fill) = prepared.delivery else {
             return;
         };
         if duplicate {
@@ -1925,12 +1922,7 @@ impl Orderly {
         if !position_observed {
             self.account.positions_revision += 1;
         }
-        cx.fill(fill);
-        if let Some(total) = self.account.totals.get_mut(&order.id)
-            && let Some(enriched) = total.enrich_quote(next)
-        {
-            *total = enriched;
-        }
+        cx.fill(cx.within_limit(fill, prepared.limit));
     }
 
     fn remember_fill_identity(&mut self, event: String) {
