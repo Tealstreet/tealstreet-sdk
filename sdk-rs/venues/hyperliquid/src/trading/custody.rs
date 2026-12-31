@@ -15,8 +15,6 @@ use safe_cex_engine::write_plan::{
 };
 use std::borrow::Cow;
 
-/// The refusal of a write that came after its `expiresAfter` (mainnet, 2026-12-31).
-pub(super) const ACTION_EXPIRED: &str = "Action already expired";
 pub(super) const REQUESTS_USED_UP: &str = "Too many cumulative requests sent";
 /// What a request may need to reach Hyperliquid, so that an expiring one still arrives in time.
 #[cfg(not(target_arch = "wasm32"))]
@@ -952,6 +950,9 @@ const NATIVE_ERROR: safe_cex_engine::classify::CodeTable = safe_cex_engine::clas
             "Cross position does not have sufficient margin available to decrease leverage. To decrease leverage, deposit more collateral.",
             ErrorKind::Rejected,
         ),
+        // It came after its `expiresAfter`, and never becomes an order (mainnet, 2026-12-31). That
+        // says nothing against the order itself, so it may go again.
+        refusal("Action already expired", ErrorKind::Timeout),
     ],
     success: &[],
     unlisted: safe_cex_engine::classify::Verdict::Unknown(None),

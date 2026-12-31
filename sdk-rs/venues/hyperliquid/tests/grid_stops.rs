@@ -991,14 +991,16 @@ async fn a_stop_that_arrives_after_its_expiry_is_refused() {
     .await;
 }
 
-/// The refusal says that the stop came too late, not that there can't be one. So it is sent again, and
-/// nothing is closed at market.
+/// The refusal proves that the stop never becomes an order, and says nothing against it. So it is sent
+/// again without waiting.
 #[tokio::test(start_paused = true)]
 async fn a_stop_refused_as_expired_is_sent_again() {
-    let setup = |exchange: &mut Exchange| exchange.too_late = 1;
+    let setup = |exchange: &mut Exchange| (exchange.lose, exchange.too_late) = (0, 1);
     after_a_part_fill(setup, |exchange, state, warnings| {
         assert_eq!(exchange.expired, 1);
         assert_eq!(open_stops(exchange), 1);
+        // An answer that says nothing takes over three seconds.
+        assert!(exchange.longest < 1_500., "{} ms without", exchange.longest);
         assert_eq!(warnings, [""; 0]);
         assert_eq!(state["status"], "running");
         assert_eq!(state["unprotectedSize"], 0.0);
