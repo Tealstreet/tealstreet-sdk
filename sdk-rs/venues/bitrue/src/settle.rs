@@ -30,7 +30,8 @@ const MAX_PAGES: u32 = 10;
 /// Clocks differ, and a silent stream is noticed after 20 s.
 const MARGIN_MS: f64 = 60_000.0;
 /// Without a stream, each 2 s account poll reads up to this many markets with an order or a
-/// position, and one of all the others. With nothing open it is one market every fifth poll.
+/// position, and one of all the others. With nothing open and no margin locked by an order
+/// elsewhere, it is one market every fifth poll.
 const GAP_READS: usize = 2;
 const QUIET_POLLS: usize = 5;
 const ROUNDING: ExecutionRounding = ExecutionRounding::Significant15;
@@ -61,6 +62,8 @@ pub(crate) struct Settling {
     others: usize,
     limits: u32,
     paused_until: f64,
+    /// Margin is locked, so an order is open somewhere, perhaps one not seen yet.
+    pub(crate) locked: bool,
 }
 /// What an order filled before this session, which is never announced.
 #[derive(Clone, Copy, Debug)]
@@ -196,7 +199,7 @@ impl Settling {
         !self.queue.is_empty() || self.walk.is_some()
     }
     pub(crate) fn paused(&self, now: f64) -> Option<f64> {
-        (self.paused_until > now).then(|| self.paused_until - now)
+        (self.paused_until > now).then_some(self.paused_until - now)
     }
     pub(crate) fn answered(&mut self) {
         self.limits = 0;
@@ -271,7 +274,7 @@ impl Bitrue {
     pub(crate) fn placed(&mut self, now: f64, symbol: &str, mut order: Seen) {
         order.created = Some(now);
         self.track_order(now, symbol, &order, Old::Filled(0.0));
-        self.account.starts_empty(&order.id);
+        self.account.placed(&order.id);
         self.account.settling.resting.insert(order.id);
     }
     fn owe(&mut self, cx: &mut Cx<'_, Pending>, id: &str, step: Step) {
@@ -282,22 +285,17 @@ impl Bitrue {
         match &mut order.owed {
             Some(owed) => match (&mut owed.step, step) {
                 (Step::Trades(known), Step::Trades(new)) => known.add(new),
-                // Its trades wait for how it ended.
-                (Step::Trades(known), Step::Order)
-                    if known.ended.is_none() && known.proven.is_empty() =>
-                {
-                    owed.step = Step::Order
-                }
                 (Step::Order, Step::Trades(new)) if new.ended.is_some() => {
                     owed.step = Step::Trades(new)
                 }
+                // Its trades come first; the next list asks again how it ended.
                 _ => return,
             },
             None => {
                 // An order the list keeps leaving out is asked about ever less often.
-                let wait = match order.open_answers {
-                    0 => GRACE_MS,
-                    answers => RETRY.delay(answers),
+                let wait = match (&step, order.open_answers) {
+                    (Step::Order, answers @ 1..) => RETRY.delay(answers),
+                    _ => GRACE_MS,
                 };
                 order.owed = Some(Owed {
                     step,
@@ -568,8 +566,15 @@ impl Bitrue {
         refusal: &Refusal,
     ) {
         if let (Some(id), Refusal::NoOrder) = (id, refusal) {
+            // The list has the last word: it may show the order again.
+            let symbol = self.account.settling.tracked.get(id);
+            let symbol = symbol.map(|order| order.symbol.clone());
             self.unsettled(cx, id, None);
-            return self.settle_done(cx);
+            self.settle_done(cx);
+            if let Some(symbol) = symbol {
+                self.refresh_orders(cx, vec![symbol]);
+            }
+            return;
         }
         let limited = matches!(refusal, Refusal::Limited { .. });
         if let Some(id) = id {
@@ -646,7 +651,10 @@ impl Bitrue {
         let trades_known = matches!(step, Step::Trades(_));
         let what = match step {
             Step::Trades(fills) => {
-                if let Some(trades) = trades {
+                // Some trades without the rest have no known place among fills announced before,
+                // so they could repeat one.
+                let untouched = !self.account.delivered_any(id, fills.filled);
+                if let Some(trades) = trades.filter(|_| untouched) {
                     self.announce(cx, id, trades);
                 }
                 self.announce_proven(cx, id, &fills);
@@ -989,7 +997,8 @@ impl Bitrue {
         let ready = |symbol: &String| account.order_ready(symbol);
         let watched = self.watched_symbols(cx);
         let polls = account.settling.polls;
-        let quiet = watched.is_empty() && !polls.is_multiple_of(QUIET_POLLS);
+        let nothing = watched.is_empty() && !account.settling.locked;
+        let quiet = nothing && !polls.is_multiple_of(QUIET_POLLS);
         let mut next: Vec<String> = watched
             .iter()
             .cycle()

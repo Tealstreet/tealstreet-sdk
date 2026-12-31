@@ -846,12 +846,17 @@ impl IntervalHistory {
     /// How much of `(from, to]` is above the floor and was never delivered.
     pub fn undelivered(&self, from: f64, to: f64) -> f64 {
         let start = from.max(self.floor);
-        let delivered: f64 = self
-            .intervals
-            .iter()
-            .map(|&(a, b)| (b.min(to) - a.max(start)).max(0.0))
-            .sum();
-        (to - start - delivered).max(0.0)
+        (to - start - self.between(start, to)).max(0.0)
+    }
+
+    /// How much up to `to` was delivered, apart from what the floor suppresses.
+    pub fn delivered(&self, to: f64) -> f64 {
+        self.between(self.floor, to)
+    }
+
+    fn between(&self, from: f64, to: f64) -> f64 {
+        let part = |&(a, b): &(f64, f64)| (b.min(to) - a.max(from)).max(0.0);
+        self.intervals.iter().map(part).sum()
     }
 
     pub fn prepare(&mut self, proof: PricedInterval) -> Result<PreparedInterval<'_>, Rejection> {
@@ -980,6 +985,10 @@ mod tests {
         assert_eq!(history.undelivered(4.0, 10.0), 4.0);
         assert_eq!(history.undelivered(3.0, 5.0), 0.0);
         assert_eq!(history.undelivered(9.0, 1.0), 0.0);
+        assert_eq!(history.delivered(4.0), 1.0);
+        // The start was old only up to 1, so one more is open.
+        history.reopen(1.0);
+        assert_eq!(history.undelivered(0.0, 10.0), 6.0);
     }
 
     #[test]
