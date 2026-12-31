@@ -1,6 +1,8 @@
 //! Reads engine answers into the closed outcomes in `outcome.rs`. Anything that does not say
 //! what happened is unknown.
 
+use std::collections::HashMap;
+
 use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
 use safe_cex_engine::write_plan::{ElementResult, LegRole};
 use serde::Deserialize;
@@ -166,6 +168,22 @@ pub struct Found {
     pub attached: Vec<AttachedRow>,
     /// The client ID its stop was sent with, while no list has shown it. The stop may not exist.
     pub stop_client_id: Option<String>,
+}
+
+/// How much each order filled, by its ID.
+pub fn fills_read(result: Result<String, VenueError>) -> Option<HashMap<String, f64>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row {
+        order_id: String,
+        qty: f64,
+    }
+    let rows: Vec<Row> = serde_json::from_str(&result.ok()?).ok()?;
+    let mut filled = HashMap::new();
+    for row in rows {
+        *filled.entry(row.order_id).or_default() += row.qty;
+    }
+    Some(filled)
 }
 
 /// `None` when the read failed or found nothing. Neither proves the order never existed.

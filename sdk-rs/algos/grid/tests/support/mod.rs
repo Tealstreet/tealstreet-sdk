@@ -120,6 +120,12 @@ pub struct Sim {
     /// Nothing ever finds a level's stop.
     pub own_stops_hidden: Cell<bool>,
     pub lookups: Cell<u32>,
+    pub fill_reads: Cell<u32>,
+    /// Look-ups without an answer yet, and the most there ever were.
+    pub looking: Rc<Cell<(u32, u32)>>,
+    pub fills_fail: Cell<bool>,
+    /// The list of fills does not have the newest ones yet.
+    pub fills_late: Cell<bool>,
     /// How much longer the answer to a stop's look-up takes. It says what was true when asked.
     pub stop_lookups_take: Cell<u64>,
     /// How many such answers were asked for while they were slow.
@@ -591,6 +597,41 @@ impl Sim {
         Ok(answer.to_string())
     }
 
+    /// The feed tells of a fill of the level at `price`, which has already happened.
+    pub fn tell_fill(&self, price: f64, amount: f64) {
+        let id = {
+            let rows = self.rows.borrow();
+            let level = |row: &Row| row.kind == Kind::Level && row.price == price;
+            *rows.iter().find(|(_, row)| level(row)).unwrap().0
+        };
+        self.publish(Change {
+            positions: true,
+            fills: vec![Fill {
+                id: None,
+                order_id: id.to_string(),
+                symbol: SYMBOL.into(),
+                side: self.rows.borrow()[&id].side,
+                price,
+                amount,
+            }],
+            ..Change::default()
+        });
+    }
+
+    fn read_fills(&self, ids: &str) -> Result<String, VenueError> {
+        self.fill_reads.set(self.fill_reads.get() + 1);
+        if self.lookups_fail.get() || self.fills_fail.get() {
+            return Err(unknown());
+        }
+        let rows = self.rows.borrow();
+        let filled = ids.split(',').filter_map(|id| {
+            let row = &rows[&id.parse().unwrap()];
+            (row.filled > 0.0 && !self.fills_late.get())
+                .then(|| json!({"orderId": id, "qty": row.filled}))
+        });
+        Ok(json!(filled.collect::<Vec<_>>()).to_string())
+    }
+
     fn note_peak(&self) {
         let rows = self.rows.borrow();
         let resting: f64 = rows
@@ -783,6 +824,16 @@ impl AccountPort for Sim {
                     },
                 ..
             } => Some(self.look_up(client_order_id)),
+            Command::Query {
+                query:
+                    Query::Fills {
+                        order_id: Some(ids),
+                        from_ms: Some(_),
+                        limit: None,
+                        ..
+                    },
+                ..
+            } => Some(self.read_fills(ids)),
             Command::Venue {
                 action: VenueAction::ReadPositions,
                 ..
@@ -835,8 +886,24 @@ impl AccountPort for Sim {
         {
             ms += self.stops_take.borrow_mut().pop_front().unwrap_or(0);
         }
+        let looks = matches!(
+            command,
+            Command::Query {
+                query: Query::OrderByClientId { .. },
+                ..
+            }
+        );
+        let looking = looks.then(|| self.looking.clone());
+        if let Some(looking) = &looking {
+            let (at_once, most) = looking.get();
+            looking.set((at_once + 1, most.max(at_once + 1)));
+        }
         Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(ms)).await;
+            if let Some(looking) = looking {
+                let (at_once, most) = looking.get();
+                looking.set((at_once - 1, most));
+            }
             match answer {
                 Some(answer) => answer,
                 None => std::future::pending().await,

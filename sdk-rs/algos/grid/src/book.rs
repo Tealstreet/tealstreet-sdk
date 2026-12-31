@@ -5,7 +5,7 @@
 //! [`GridBook::step`] derives each level's next write from what is known now, so a late
 //! fill, a refused order and a resume all take the same path.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use safe_cex_engine::engine::Fill;
 use safe_cex_engine::model::{
@@ -56,6 +56,15 @@ const STOP_ANSWER_MS: f64 = 3_000.0;
 /// The most shared stops that have not ended, answered or not (lead, 2026-12-30). After that one
 /// must end before another goes.
 const OPEN_STOPS: usize = 3;
+/// Cancelled levels looked up alone at once.
+const LOOK_UPS: usize = 4;
+/// How long the two shared reads may take, well inside the 8 seconds a server that stops has.
+const SETTLE_MS: f64 = 2_000.0;
+/// The exchange's clock and the server's may differ by this much.
+const CLOCK_MARGIN_MS: f64 = 60_000.0;
+/// How long a level that a list of fills says bought nothing is kept, in case that list was behind:
+/// a fill that arrives in that time still gets its stop.
+const LATE_FILL_MS: f64 = 3_000.0;
 const UNCONFIRMED: &str = "we couldn’t confirm the ones the grid sent";
 /// How long a fresh list of the open orders may take to say whether a stop is there. The grid then
 /// pauses, and keeps asking.
@@ -157,6 +166,15 @@ struct Order {
     /// When it was sent, or taken up from a saved copy.
     #[serde(skip)]
     asked_at: f64,
+    /// When this copy of the grid sent it; unknown for one from a saved copy.
+    #[serde(skip)]
+    sent_at: Option<f64>,
+    /// The two shared reads of [`Settle`] did not settle it.
+    #[serde(skip)]
+    alone: bool,
+    /// When a list of fills, not a look-up, said what it filled.
+    #[serde(skip)]
+    settled_at: Option<f64>,
     /// Its look-ups found nothing. A list of the open orders asked for after this decides.
     #[serde(skip)]
     list_after: Option<f64>,
@@ -254,9 +272,26 @@ pub(crate) enum Effect {
     },
     ReadPositions,
     ReadOrders,
+    /// Everything these orders filled since `from`, in one read.
+    ReadFills {
+        ids: Vec<String>,
+        from: f64,
+    },
     Tell {
         message: String,
     },
+}
+
+fn is_cancelled(order: &Order) -> bool {
+    matches!(order.role, Role::Open(_)) && order.cancel != Cancel::No
+}
+
+/// Many cancelled levels settled by two reads instead of one for each (lead, 2026-12-31).
+struct Settle {
+    keys: Vec<Key>,
+    asked: f64,
+    /// The list of the open orders is there, and the fills are asked for.
+    listed: bool,
 }
 
 /// Counts what the account's grids send, so that stops for bare fills never run into the
@@ -361,6 +396,7 @@ pub(crate) struct GridBook {
     leaving: bool,
     /// Until then the levels to cancel again wait for each other.
     cancels_at: f64,
+    settle: Option<Settle>,
     close_retries: u32,
     close_retry_at: f64,
     close_after_closes: bool,
@@ -566,6 +602,7 @@ impl GridBook {
             read_outdated: false,
             leaving: false,
             cancels_at: 0.0,
+            settle: None,
             close_retries: 0,
             close_retry_at: 0.0,
             close_after_closes: false,
@@ -1285,6 +1322,9 @@ impl GridBook {
             replaces: false,
             takes_over: false,
             asked_at: now,
+            sent_at: None,
+            alone: false,
+            settled_at: None,
             list_after: None,
             listed_at: 0.0,
             unproven: false,
@@ -1972,6 +2012,7 @@ impl GridBook {
         order.state = State::Ended;
         order.check_at = None;
         let (role, unfilled) = (order.role, order.filled == 0.0);
+        let late = order.settled_at.is_some();
         if let (Role::Market { all }, true) = (role, unfilled) {
             // Counted as a try, so a close that never fills is not sent for ever.
             let retry = Placement::NotSent { retryable: true };
@@ -1983,7 +2024,8 @@ impl GridBook {
         let Some(attached) = self.levels[index].attached else {
             return;
         };
-        if self.order(attached).state == State::Ended {
+        // A level that turns out to be full after all kept its own stop.
+        if self.order(attached).state == State::Ended && !late {
             return;
         }
         if unfilled {
@@ -2357,6 +2399,7 @@ impl GridBook {
         self.writes_at = 0.0;
         if self.mode != Mode::Stopped {
             self.settle_stops(view);
+            self.settle_cancelled(view);
             self.run_checks(view.now);
             self.check_limits(view);
             self.check_position(view);
@@ -2391,7 +2434,7 @@ impl GridBook {
                 if self.stops_first_until.is_none() {
                     self.cancel_closes(index);
                 }
-                self.clear(index, view.live);
+                self.clear(index, view.live, view.now);
             }
             self.fit_stops(view);
             self.clear_stops(view.live);
@@ -2449,11 +2492,154 @@ impl GridBook {
         }
     }
 
+    /// Cancelled levels that are still to be proven gone, from these.
+    fn unproven(&self, keys: Vec<Key>) -> Vec<Key> {
+        let open = |key: &Key| {
+            (self.orders.get(key))
+                .is_some_and(|order| order.state != State::Ended && !order.reading)
+        };
+        keys.into_iter().filter(open).collect()
+    }
+
+    /// Looks each up alone, a few at a time.
+    fn check_alone(&mut self, keys: Vec<Key>, now: f64) {
+        for key in self.unproven(keys) {
+            let order = self.order(key);
+            order.alone = true;
+            order.check_at = Some(now);
+        }
+    }
+
+    /// A few cancelled levels are looked up. Many share one fresh list of the open orders, which
+    /// proves them gone, and then one read of their fills, which says what they bought. What those
+    /// two don't settle is looked up alone.
+    fn settle_cancelled(&mut self, view: &View<'_>) {
+        let now = view.now;
+        let Some(settle) = &self.settle else {
+            let due = |order: &Order| {
+                is_cancelled(order)
+                    && !order.alone
+                    && !order.reading
+                    && order.state != State::Ended
+                    && order.id.is_some()
+                    && order.sent_at.is_some()
+                    && order.check_at.is_some_and(|at| at <= now)
+            };
+            let orders = self.orders.iter().filter(|(_, order)| due(order));
+            let keys: Vec<Key> = orders.map(|(key, _)| *key).collect();
+            if keys.len() > LOOK_UPS {
+                for key in &keys {
+                    self.order(*key).check_at = None;
+                }
+                self.settle = Some(Settle {
+                    keys,
+                    asked: now,
+                    listed: false,
+                });
+                self.effects.push(Effect::ReadOrders);
+            }
+            return;
+        };
+        let (asked, listed) = (settle.asked, settle.listed);
+        // One asked for in the same millisecond is still newer than the cancel's answer.
+        let fresh = view.orders_read_at.is_some_and(|at| at >= asked);
+        if listed || !fresh {
+            if now >= asked + SETTLE_MS {
+                let keys = self.settle.take().expect("just seen").keys;
+                self.check_alone(keys, now);
+            }
+            return;
+        }
+        let keys = self.settle.take().expect("just seen").keys;
+        let mut gone = Vec::new();
+        for key in self.unproven(keys) {
+            let order = &self.orders[&key];
+            let (id, filled) = (order.id.clone(), order.filled);
+            match order.client_id.as_deref().and_then(|id| (view.listed)(id)) {
+                Some(false) => gone.push(key),
+                Some(true) => {
+                    let found = Found {
+                        id: id.expect("only those with an ID are settled together"),
+                        status: Status::Open,
+                        filled,
+                        attached: Vec::new(),
+                        stop_client_id: None,
+                    };
+                    self.observe(key, found, now);
+                }
+                None => self.check_alone(vec![key], now),
+            }
+        }
+        if gone.is_empty() {
+            return;
+        }
+        let orders = gone.iter().map(|key| &self.orders[key]);
+        let from = (orders.clone()).filter_map(|order| order.sent_at);
+        let from = (from.fold(now, f64::min) - CLOCK_MARGIN_MS).max(1.0);
+        let ids = orders.filter_map(|order| order.id.clone()).collect();
+        self.settle = Some(Settle {
+            keys: gone,
+            asked,
+            listed: true,
+        });
+        self.effects.push(Effect::ReadFills { ids, from });
+    }
+
+    /// What the cancelled levels `asked` for filled, by order ID, or `None` if the read failed.
+    pub(crate) fn fills_read(
+        &mut self,
+        asked: &[String],
+        fills: Option<HashMap<String, f64>>,
+        now: f64,
+    ) {
+        // An answer that came too late is not for the levels settled now.
+        let names = |key: &Key| {
+            let order = self.orders.get(key);
+            order.is_none_or(|order| order.id.as_ref().is_some_and(|id| asked.contains(id)))
+        };
+        let Some(settle) = self
+            .settle
+            .take_if(|settle| settle.listed && settle.keys.iter().all(names))
+        else {
+            return;
+        };
+        let Some(fills) = fills else {
+            self.check_alone(settle.keys, now);
+            return;
+        };
+        let half = self.market.amount_step / 2.0;
+        for key in self.unproven(settle.keys) {
+            let order = &self.orders[&key];
+            let id = order.id.as_ref().expect("asked for by ID");
+            let total = fills.get(id).copied().unwrap_or_default();
+            // The read knows less than the grid does, so it proves nothing.
+            if total < order.filled - half {
+                self.check_alone(vec![key], now);
+                continue;
+            }
+            self.filled(key, total, None, now);
+            self.ended(key, now);
+            self.order(key).settled_at = Some(now);
+        }
+    }
+
     fn run_checks(&mut self, now: f64) {
+        // Cancelled levels are looked up a few at a time, as many accounts share the exchange's
+        // request limit. Each answer makes room for the next.
+        let reading = |order: &&Order| order.reading && is_cancelled(order);
+        let mut room = LOOK_UPS.saturating_sub(self.orders.values().filter(reading).count());
         let due: Vec<Key> = self
             .orders
             .iter()
             .filter(|(_, order)| !order.reading && order.check_at.is_some_and(|at| at <= now))
+            .filter(|(_, order)| {
+                if !is_cancelled(order) {
+                    return true;
+                }
+                let fits = room > 0;
+                room = room.saturating_sub(1);
+                fits
+            })
             .map(|(key, _)| *key)
             .collect();
         for key in due {
@@ -3030,12 +3216,16 @@ impl GridBook {
     }
 
     /// Removes the stops of a level that holds nothing, then frees it to open again.
-    fn clear(&mut self, index: usize, live: f64) {
+    fn clear(&mut self, index: usize, live: f64, now: f64) {
         if self.uncertain {
             return;
         }
         let level = &self.levels[index];
         if level.open.is_none() || self.level_state(index) != LevelState::Ended {
+            return;
+        }
+        let settled = level.open.and_then(|key| self.orders[&key].settled_at);
+        if settled.is_some_and(|at| now < at + LATE_FILL_MS) {
             return;
         }
         let attached = level.attached;
@@ -3361,7 +3551,7 @@ impl GridBook {
                 for level in &mut self.levels {
                     level.closed = level.filled;
                 }
-                self.finish_flat(view.live);
+                self.finish_flat(view.live, view.now);
             }
             return;
         }
@@ -3441,9 +3631,9 @@ impl GridBook {
     }
 
     /// The stops go in the same step that proved the position gone.
-    fn finish_flat(&mut self, live: f64) {
+    fn finish_flat(&mut self, live: f64, now: f64) {
         for index in 0..self.levels.len() {
-            self.clear(index, live);
+            self.clear(index, live, now);
         }
         self.clear_stops(live);
     }
@@ -3514,6 +3704,9 @@ impl GridBook {
             replaces: false,
             takes_over: false,
             asked_at: view.now,
+            sent_at: Some(view.now),
+            alone: false,
+            settled_at: None,
             list_after: None,
             listed_at: 0.0,
             unproven: false,
@@ -3568,6 +3761,10 @@ impl GridBook {
             .chain(grace)
             .chain(stops.flatten())
             .chain(self.stops_first_until)
+            .chain(self.settle.iter().map(|settle| settle.asked + SETTLE_MS))
+            .chain(
+                (self.orders.values()).filter_map(|order| Some(order.settled_at? + LATE_FILL_MS)),
+            )
             .chain(
                 self.held_back_since
                     .into_iter()

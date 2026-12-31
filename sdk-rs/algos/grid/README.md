@@ -114,6 +114,14 @@ What the code settles where the contract leaves room:
   the server's 128 writes at once and 16 a second: a stop refused over that limit would get its
   fills closed. Moving closing orders, and enlarging a stop that already covers, leave one command
   free for each level (`may_tidy`).
+- **Many cancelled levels are settled by two shared reads, not one look-up each** (lead,
+  2026-12-31): accounts share the exchange's request limit. A fresh list of the open orders proves
+  them gone, then one read of their fills says what they bought (`Effect::ReadFills`, a window from
+  the oldest one's placement). What those don't settle within 2 s, and up to four levels at a time,
+  is looked up alone, never more than four at once. The list of fills could be behind, so a level
+  it settled is kept for 3 s: a fill that arrives then still gets its stop, and the grid can't be
+  edited or reopen that level until it is over. Levels taken from a saved copy have no known
+  placement time and are looked up alone.
 - **An order whose cancel is never answered is cancelled again only after a look-up finds it
   open.** For a closing order, or a stop another one covers for, the grid pauses and says so after
   three in a row (`LOST_CANCELS`); any other pauses it at the first. It is told once, and later

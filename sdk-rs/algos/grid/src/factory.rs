@@ -1186,6 +1186,25 @@ impl Inner {
                     // The store says when the list is there, and what it was asked after.
                     self.send(id, epoch, command, |_, _, _| {});
                 }
+                Effect::ReadFills { ids, from } => {
+                    let Ok(symbol) = self.find(id) else {
+                        continue;
+                    };
+                    let command = Command::Query {
+                        command: self.cx.port.next_command_id(),
+                        query: Query::Fills {
+                            symbol: Some(symbol),
+                            order_id: Some(ids.join(",")),
+                            from_ms: Some(from),
+                            to_ms: None,
+                            // Without a limit it holds all of them.
+                            limit: None,
+                        },
+                    };
+                    self.send(id, epoch, command, move |grid, result, now| {
+                        grid.fills_read(&ids, answer::fills_read(result), now)
+                    });
+                }
                 Effect::Tell { message } => self.warn(id, &message),
             }
         }

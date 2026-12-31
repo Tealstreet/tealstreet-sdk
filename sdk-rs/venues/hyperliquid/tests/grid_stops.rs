@@ -69,6 +69,9 @@ struct Exchange {
     longest: f64,
     most_open: usize,
     frames: Vec<Value>,
+    fills: Vec<Value>,
+    /// How often each kind of read was asked for.
+    reads: HashMap<String, usize>,
     /// The next placement never arrives, nor does an answer.
     lose: bool,
     cancels: Cancels,
@@ -227,7 +230,12 @@ impl Exchange {
             "metaAndAssetCtxs" => serde_json::from_str(PERPS).unwrap(),
             "l2Book" => json!({"coin":asked["coin"],"time":now,
                 "levels":[[{"px":"99.9","sz":"1"}],[{"px":"100.1","sz":"1"}]]}),
-            "userFillsByTime" | "userFills" => json!([]),
+            "userFillsByTime" | "userFills" => self
+                .fills
+                .iter()
+                .filter(|fill| fill["time"].as_f64() >= asked["startTime"].as_f64())
+                .cloned()
+                .collect(),
             "spotClearinghouseState" => json!({"balances":
                 [{"coin":"USDC","total":"100000","hold":"0"}]}),
             other => panic!("unexpected read {other}"),
@@ -267,9 +275,12 @@ impl Exchange {
             self.say(now, id);
         }
         self.bare.push((self.position, now));
-        self.frames.push(json!({"channel":"userFills","data":{"fills":[{"coin":"BTC","side":"B",
+        let fill = json!({"coin":"BTC","side":"B",
             "px":price,"sz":size.to_string(),"time":now,"tid":self.frames.len() + 1_000_000 * oid as usize,
-            "oid":oid,"dir":"Open Long","startPosition":before.to_string(),"closedPnl":"0","fee":"0"}]}}));
+            "oid":oid,"dir":"Open Long","startPosition":before.to_string(),"closedPnl":"0","fee":"0"});
+        self.fills.push(fill.clone());
+        self.frames
+            .push(json!({"channel":"userFills","data":{"fills":[fill]}}));
         self.look(now);
     }
 }
@@ -374,6 +385,8 @@ impl Account {
                 let answer = if request.url.ends_with("/exchange") {
                     exchange.write(now(), &body["action"])
                 } else {
+                    let kind = body["type"].as_str().unwrap().to_owned();
+                    *exchange.reads.entry(kind).or_default() += 1;
                     exchange.read(now(), &body)
                 };
                 drop(exchange);
@@ -664,6 +677,7 @@ async fn stopping(trip: f64, coins: usize, cancels: Cancels) -> (f64, f64, usize
         let mut exchange = account.exchange.borrow_mut();
         exchange.cancels = cancels;
         exchange.cancelled.clear();
+        exchange.reads.clear();
     }
     account.left.borrow_mut().clear();
 
@@ -704,6 +718,12 @@ async fn stopping(trip: f64, coins: usize, cancels: Cancels) -> (f64, f64, usize
         );
     }
     let exchange = account.exchange.borrow();
+    println!("reads: {:?}", exchange.reads);
+    if matches!(cancels, Cancels::Answered | Cancels::Unanswered) {
+        // One list and one read of the fills (two requests) a coin, no look-up of each level.
+        assert!(!exchange.reads.contains_key("orderStatus"));
+        assert!(exchange.reads.values().sum::<usize>() <= 3 * coins);
+    }
     for ids in &exchange.cancelled {
         let price = |id: &u64| exchange.rows[id].price.parse::<f64>().unwrap();
         assert!(
