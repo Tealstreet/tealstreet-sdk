@@ -17,6 +17,7 @@ import { existsSync, mkdirSync, statSync, linkSync, unlinkSync, chmodSync } from
 import { randomUUID } from 'node:crypto';
 import { getOwnedLegacyDatabase, onStorageOwnerChange, assertStorageSession } from '../storage-context';
 import { getConfigDir } from '../config';
+import type { ScriptBookUnit } from '@tealstreet/safe-cex/src/utils/scriptBook';
 import { runMigrations } from './migrations';
 import type { DataType, RecordingConfig, OrderbookSnapshot, HistoryQuery, DatabaseStats } from './types';
 import { formatBytes as formatBytesUtil } from './types';
@@ -244,14 +245,15 @@ export function insertOrderbookSnapshot(
   timestamp: number,
   bids: [number, number][],
   asks: [number, number][],
+  sizeUnit: ScriptBookUnit,
 ): void {
   const database = getDatabase();
   database
     .query(
-      `INSERT INTO orderbook_snapshots (exchange, symbol, timestamp, bids, asks)
-       VALUES (?, ?, ?, ?, ?)`,
+      `INSERT INTO orderbook_snapshots (exchange, symbol, timestamp, bids, asks, size_unit)
+       VALUES (?, ?, ?, ?, ?, ?)`,
     )
-    .run(exchange, symbol, timestamp, JSON.stringify(bids), JSON.stringify(asks));
+    .run(exchange, symbol, timestamp, JSON.stringify(bids), JSON.stringify(asks), sizeUnit);
 }
 
 /**
@@ -264,7 +266,7 @@ export function queryOrderbookSnapshots(query: HistoryQuery): OrderbookSnapshot[
 
   const rows = database
     .query(
-      `SELECT id, exchange, symbol, timestamp, bids, asks, created_at
+      `SELECT id, exchange, symbol, timestamp, bids, asks, size_unit, created_at
        FROM orderbook_snapshots
        WHERE exchange = ? AND symbol = ? AND timestamp >= ? AND timestamp <= ?
        ORDER BY timestamp ASC
@@ -277,6 +279,7 @@ export function queryOrderbookSnapshots(query: HistoryQuery): OrderbookSnapshot[
     timestamp: number;
     bids: string;
     asks: string;
+    size_unit: ScriptBookUnit | null;
     created_at: number;
   }[];
 
@@ -287,6 +290,7 @@ export function queryOrderbookSnapshots(query: HistoryQuery): OrderbookSnapshot[
     timestamp: row.timestamp,
     bids: JSON.parse(row.bids),
     asks: JSON.parse(row.asks),
+    sizeUnit: row.size_unit,
     createdAt: row.created_at,
   }));
 }
