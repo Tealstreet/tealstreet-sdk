@@ -132,11 +132,12 @@ fn the_filled_part_gets_one_stop_and_new_fills_only_theirs() {
     assert_eq!(body["slOrderType"], "MARKET");
     assert!(body.get("clientId").is_none() && body.get("tpPrice").is_none());
     run.placed("50", "1");
-    let mark = run.e.store().order("50").unwrap().client_order_id.clone();
-    assert!(mark.is_some_and(|mark| mark.starts_with("f9")));
 
     run.keep("1", &[entry("1")], &[stop("50", "110", "1")]);
     assert!(run.done() && run.writes() == 0, "{:?}", run.actions);
+    // Its mark is on the listed row, so everyone who asks what is due sees it as ours.
+    let mark = run.e.store().order("50").unwrap().client_order_id.clone();
+    assert!(mark.is_some_and(|mark| mark.starts_with("f9")));
     run.keep("2.5", &[entry("2.5")], &[stop("50", "110", "1")]);
     run.placed("51", "1.5");
 }
