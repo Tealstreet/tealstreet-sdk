@@ -932,6 +932,52 @@ fn null_id_position_stop_and_edit_resolve_from_pending_protection() {
     assert_eq!(e.store().order("pos-tpsl").unwrap().price, 43300.0);
 }
 
+/// TEAL-1409: a position's stop moves in place while another order is unconfirmed.
+#[test]
+fn a_position_stop_moves_beside_an_unconfirmed_order() {
+    let (mut e, socket) = startup();
+    event(&mut e, socket, &WS_SL.replace("100000", "43400"));
+    prepared_now(&mut e);
+    let limit = serde_json::from_str(
+        r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","price":30000,"amount":0.01}"#,
+    );
+    e.handle(
+        2.0,
+        Event::Command(Command::PlaceOrders {
+            command: 92,
+            orders: vec![limit.unwrap()],
+        }),
+    );
+    let actions = prepared_now(&mut e);
+    let lost = drive(&mut e, actions, NO_TPSL).remove(0);
+    e.handle(
+        3.0,
+        Event::HttpFailed {
+            request: lost.id,
+            error: "response lost",
+        },
+    );
+    prepared_now(&mut e);
+    e.store_mut()
+        .update_ticker("BTCUSDT", |ticker| ticker.mark = 42000.0);
+    e.handle(
+        4.0,
+        Event::Command(Command::AmendOrder {
+            command: 93,
+            id: "pos-tpsl".into(),
+            price: Some(43300.0),
+            amount: None,
+        }),
+    );
+    let actions = prepared_now(&mut e);
+    assert!(
+        actions.iter().any(
+            |a| matches!(a, Action::Http(r) if r.url.ends_with("/tpsl/position/modify_order"))
+        ),
+        "{actions:?}"
+    );
+}
+
 #[test]
 fn ambiguous_position_stop_identity_remains_unknown_without_resending() {
     for same_id in [false, true] {
