@@ -92,7 +92,7 @@ What the code settles where the contract leaves room:
   - *In a position the trader shares* a second one could close part of theirs, so the first is
     looked up, and then a fresh list of the open orders decides (`RefreshOrders`): it is there, or it
     is sent again. A list proves nothing before the command has ended, as the stop could still leave
-    until then. That can take the 20 s an answer may take, the 15 s of look-ups and the list.
+    until then. That can take the 130 s an answer may take, the 15 s of look-ups and the list.
   - The trader is told once a stop has been unconfirmed for 5 s, with the size, and once more with the
     result (`tell_waiting`; lead, 2026-12-31).
   - Only when no list comes within 8 s (`LIST_MS`) does the grid pause (`stopUnconfirmed`) and say how
@@ -110,16 +110,31 @@ What the code settles where the contract leaves room:
     limit. Without it after 8 s the grid pauses, and continues from whatever a later list says.
   - *If the user adds before that* (`keep_shown_stops`), the new one is cancelled and those the
     exchange has shown stay, so together they never close part of what is the user's.
-- **A stop has ended only when the exchange says so, or when a look-up says there is no such order and
-  a list asked for after that doesn't have it either** (`presumed_gone`; lead, 2026-12-31). Lists and
-  look-ups can both lag, and a failed look-up says nothing. Until then it keeps its place among the
-  three. If a list shows it later, it counts again and is cancelled with the others.
-- **One that only seems gone keeps its place for 2 more minutes** (`PLACE_MS`, lead, 2026-12-31),
-  unless the exchange itself says that it ended. The exchange accepted it, so it is most likely
-  there, and more than four could close too much once the user adds. Until then the grid is paused,
-  names the size that may have no stop and asks every 8 s. It isn't forgotten when the grid is
-  empty, and a grid that ends asks for one more list (`looks_once_more`, 8 s at most), cancels the
-  stop if that one has it, and tells the user if not.
+- **A stop has ended only when the exchange proves it** (lead, 2026-12-31): its placement was refused
+  (also when that answer comes after the grid gave up waiting), a fill or cancel of its exact order ID
+  is reported, or our cancel by its order ID is answered with "cancelled" or "never placed, already
+  canceled, or filled" (`stop_cancelled`). Hyperliquid's look-up says "unknown" even about orders that
+  rest, so a look-up and a later list that both miss a stop prove nothing.
+- **Such a stop is missing** (`State::Missing`): it protects nothing but keeps its place, so there are
+  never more than four that could be live. It is saved, and stays missing on another server.
+  - *With room* another goes at once. The missing one is cancelled once a list shows that one
+    (`stands_in`).
+  - *Without room* the grid pauses, names the size and asks every 8 s. After 2 minutes (`MISSING_MS`)
+    the missing one is cancelled by its ID, and the next goes first in the step that gets the answer.
+  - *It is cancelled at once* when the user adds, when the grid ends and when it holds nothing
+    (`must_prove`), and again every 8 s while that cancel has no answer.
+  - *Without an order ID* nothing can be proven. It is looked up by client ID with each list until
+    that gives its ID, and then cancelled. Until then the grid stays paused, also beside another stop,
+    and can't be resumed. A look-up counts only while at most one open order has that client ID, as an
+    edit by the user makes a second one. If it says that the order ended, it gives only the ID: the
+    cancel is the proof.
+    So one stop command that is lost on its way pauses the grid for good: nothing ever names that
+    stop. The position keeps its stop, but the pause cancels the closing orders like any other.
+  - *After the grid has ended* it is remembered (`leaving` in `factory.rs`) and treated the same. That
+    holds up neither a new grid on the market nor a shutdown. A restart of the server forgets it, as
+    clients keep no copy of a grid that ended; the user was told when it ended.
+- **A stop that fired has closed nothing yet** (`Guard::triggered`): its close can be refused. The
+  position is read first, and if it is unchanged it gets a stop again.
 - **A refused stop is dropped while another waits for its answer or covers everything**
   (`other_stop_stands`). Nothing is closed for it. The next follows after 3 s while another has
   no answer, else as soon as a part needs it. A second refusal in a row pauses the grid and names the

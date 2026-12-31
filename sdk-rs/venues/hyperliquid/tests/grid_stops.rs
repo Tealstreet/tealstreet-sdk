@@ -648,14 +648,19 @@ async fn fifty_levels(trip: f64, parts: &[f64], every: u64, lose: bool) -> (f64,
     tokio::time::sleep(Duration::from_secs(180)).await;
     let state = factory.active_grids().pop().expect("the grid runs");
     let warnings = account.warnings.borrow();
-    assert_eq!(state["status"], "running", "{warnings:?}");
+    // A stop that never got an answer has no order ID, so nothing can prove that it isn't there. The
+    // grid covers everything with another one, but stays paused (lead, 2026-12-31).
+    let status = if lose { "paused" } else { "running" };
+    assert_eq!(state["status"], status, "{warnings:?}");
     assert_eq!(state["unprotectedSize"], 0.0);
     let exchange = account.exchange.borrow();
     assert_eq!(exchange.bare, [], "part of it never got a stop");
     let filled: f64 = parts.iter().sum();
     assert!((exchange.position - filled * LEVELS as f64).abs() < 1e-6);
     let close = |row: &&Row| row.status == "open" && row.trigger.is_none() && row.reduces;
-    assert_eq!(exchange.rows.values().filter(close).count(), LEVELS);
+    // A pause cancels the closing orders.
+    let closes = if lose { 0 } else { LEVELS };
+    assert_eq!(exchange.rows.values().filter(close).count(), closes);
     let left = account.left.borrow();
     let nearest = left.windows(2).map(|pair| pair[1] - pair[0]);
     let nearest = nearest.fold(f64::MAX, f64::min);

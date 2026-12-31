@@ -540,8 +540,10 @@ sliced install with **no dependency hoisting and no leaked DOM lib** (see
    - Scripts, modules and CLI recordings read `amount` through `toScriptBook` (`src/utils/scriptBook.ts`): coins on
      OKX, MEXC and Bitrue, the exchange's own unit everywhere else. Convert there once, never in a caller.
    - Order placing, edits and closes still take the exchange's own unit, so the order forms and other callers still
-     convert. Until safe-cex takes a coin size, convert with the shared helpers in `src/utils/sizing.ts`, never by
-     hand.
+     convert. The Rust engine already takes a size in coins or dollars, but nothing sends it one yet
+     ([`sdk-rs/README.md`](../../sdk-rs/README.md#orders-sized-in-coins-or-dollars-teal-1400)). Until then, convert with
+     the shared helpers in `src/utils/sizing.ts`, never by hand: `convertFromNative…` for display, and the unrounded
+     `nativeToBase`, `nativeToQuote` and `baseToNative` for a limit or a check.
    - A book from an older server or package has only `amount`, in the exchange's unit. Fill in `amountBase` and
      `amountQuote` once with `withBookSizes` (`src/utils/bookSizes.ts`), then use those.
    - Other callers still multiply by `contractSize` too. They are being removed; add no new ones.

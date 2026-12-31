@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
+use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError, says_closed};
 use safe_cex_engine::write_plan::{ElementResult, LegRole};
 use serde::Deserialize;
 
@@ -111,16 +111,17 @@ pub fn placed(result: Result<String, VenueError>) -> Placed {
     }
 }
 
-/// An accepted cancel does not say whether the order filled first: engines answer an order
-/// that has already ended as a cancel that succeeded. So it is read either way.
-/// What one cancel of `orders` orders says about each, in the order they were named.
+/// What one cancel of `orders` orders says about each, in the order they were named. An accepted
+/// one does not say how much of the order filled first, so it is read either way.
 pub fn cancelled(result: Result<String, VenueError>, orders: usize) -> Vec<CancelOutcome> {
     let Err(error) = result else {
-        return vec![CancelOutcome::AlreadyEnded; orders];
+        return vec![CancelOutcome::Confirmed; orders];
     };
     let failed = |error: &VenueError| {
         if error.cause_code == Some(ErrorCause::OrderGone) {
             CancelOutcome::AlreadyEnded
+        } else if says_closed(error) {
+            CancelOutcome::EndedUnread
         } else if error.outcome == Some(Outcome::NotSent) {
             CancelOutcome::NotSent
         } else {
@@ -133,7 +134,7 @@ pub fn cancelled(result: Result<String, VenueError>, orders: usize) -> Vec<Cance
             .map(|row| &row.result)
     };
     let outcome = |index| match own(index) {
-        Some(ElementResult::Applied { .. }) => CancelOutcome::AlreadyEnded,
+        Some(ElementResult::Applied { .. }) => CancelOutcome::Confirmed,
         Some(ElementResult::NotSent { error: Some(own) }) => failed(own),
         Some(_) => CancelOutcome::Unconfirmed,
         // Without rows, only what never left is said of every order.
@@ -164,6 +165,8 @@ pub struct Found {
     pub id: String,
     pub status: Status,
     pub filled: f64,
+    /// It has triggered, and its close has neither filled nor been refused yet.
+    pub triggered: bool,
     /// The orders the venue lists as this one's own.
     pub attached: Vec<AttachedRow>,
     /// The client ID its stop was sent with, while no list has shown it. The stop may not exist.
@@ -210,6 +213,8 @@ pub fn looked_up(result: Result<String, VenueError>) -> Looked {
         order: Option<Order>,
         #[serde(default)]
         attached: Vec<AttachedRow>,
+        #[serde(default)]
+        triggered: bool,
         #[serde(default, rename = "attachedStopClientId")]
         stop_client_id: Option<String>,
     }
@@ -232,6 +237,7 @@ pub fn looked_up(result: Result<String, VenueError>) -> Looked {
         id: order.id,
         status,
         filled: order.filled,
+        triggered: answer.triggered,
         attached: answer.attached,
         stop_client_id: answer.stop_client_id,
     })
@@ -253,7 +259,7 @@ mod tests {
 
     #[test]
     fn each_order_of_a_cancel_has_its_own_result() {
-        use CancelOutcome::{AlreadyEnded, NotSent, Unconfirmed};
+        use CancelOutcome::{AlreadyEnded, Confirmed, NotSent, Unconfirmed};
         use safe_cex_engine::write_plan::AppliedEffect;
         let gone = || VenueError {
             cause_code: Some(ErrorCause::OrderGone),
@@ -292,7 +298,7 @@ mod tests {
         assert_eq!(
             cancelled(Err(mixed), 7),
             [
-                AlreadyEnded,
+                Confirmed,
                 AlreadyEnded,
                 NotSent,
                 Unconfirmed,
@@ -302,7 +308,7 @@ mod tests {
                 Unconfirmed,
             ]
         );
-        assert_eq!(cancelled(Ok("[]".into()), 2), [AlreadyEnded; 2]);
+        assert_eq!(cancelled(Ok("[]".into()), 2), [Confirmed; 2]);
         assert_eq!(cancelled(Err(gone()), 1), [AlreadyEnded]);
         assert_eq!(cancelled(Err(gone()), 2), [Unconfirmed; 2]);
         let refused = || Err(error(Some(Outcome::NotSent), None));
@@ -399,6 +405,21 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Hyperliquid said that the order is no longer open. Only how it ended is not known.
+    #[test]
+    fn an_order_that_is_no_longer_open_is_not_an_unconfirmed_cancel() {
+        use safe_cex_engine::error::{already_filled, closed_unconfirmed};
+        assert_eq!(cancelled(Ok("null".into()), 1), [CancelOutcome::Confirmed]);
+        let filled = already_filled("BTC", None);
+        assert_eq!(cancelled(Err(filled), 1), [CancelOutcome::AlreadyEnded]);
+        for triggered in [true, false] {
+            let closed = closed_unconfirmed("BTC", "Hyperliquid: gone", triggered);
+            assert_eq!(cancelled(Err(closed), 1), [CancelOutcome::EndedUnread]);
+        }
+        let lost = error(Some(Outcome::Unknown), Some(ErrorKind::Timeout));
+        assert_eq!(cancelled(Err(lost), 1), [CancelOutcome::Unconfirmed]);
     }
 
     #[test]

@@ -16,7 +16,9 @@ use safe_cex_algos::{
     AccountPort, AlgoCx, AlgoFactory, AlgoStore, Change, CommandFuture, Scope, Sent, executor,
 };
 use safe_cex_engine::engine::{Command, CommandId, Fill, Query, VenueAction};
-use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
+use safe_cex_engine::error::{
+    ErrorCause, ErrorKind, Outcome, VenueError, already_filled, closed_unconfirmed,
+};
 use safe_cex_engine::model::*;
 use safe_cex_engine::write_plan::{
     AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult, LegRole,
@@ -71,6 +73,8 @@ pub enum CancelFault {
     Lose,
     /// It never leaves.
     Refuse,
+    /// It goes, and the exchange only says that it is no longer open.
+    Unread,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +90,10 @@ pub struct Row {
     pub parent: Option<u64>,
     /// A stop for the whole position, whatever its size.
     pub whole: bool,
+    /// It has fired, and its close has neither filled nor been refused yet.
+    pub triggered: bool,
+    /// That close was refused. No look-up by client ID finds such an order.
+    pub refused: bool,
     side: OrderSide,
 }
 
@@ -114,6 +122,10 @@ pub struct Sim {
     pub lookups_break: Cell<bool>,
     /// The one order that no look-up finds.
     pub unfound: Cell<Option<u64>>,
+    /// No look-up finds a stop from this ID on.
+    pub unfound_from: Cell<Option<u64>>,
+    /// The one order that no list of the open orders has.
+    pub hidden: Cell<Option<u64>>,
     /// The lists of the open orders lag: they don't have a stop from this ID on.
     pub unlisted_from: Cell<Option<u64>>,
     /// When each list was asked for that `lists_fail` kept back.
@@ -217,6 +229,8 @@ impl Sim {
             waiting: false,
             parent: None,
             whole,
+            triggered: false,
+            refused: false,
             side: order.side,
         };
         self.rows.borrow_mut().insert(id, row);
@@ -231,6 +245,8 @@ impl Sim {
                 waiting: true,
                 parent: Some(id),
                 whole: false,
+                triggered: false,
+                refused: false,
                 side: match order.side {
                     OrderSide::Buy => OrderSide::Sell,
                     OrderSide::Sell => OrderSide::Buy,
@@ -369,7 +385,18 @@ impl Sim {
             Some(CancelFault::Hang) => return None,
             Some(CancelFault::Lose) => return Some(Err(unknown())),
             Some(CancelFault::Refuse) => return Some(Err(error(Outcome::NotSent, None, None))),
+            Some(CancelFault::Unread) => {
+                self.remove(id);
+                return Some(Err(closed_unconfirmed(SYMBOL, "gone", false)));
+            }
             None => {}
+        }
+        let row = self.rows.borrow()[&id].clone();
+        if row.triggered {
+            return Some(Err(closed_unconfirmed(SYMBOL, "gone", true)));
+        }
+        if !row.open && row.amount - row.filled < HALF {
+            return Some(Err(already_filled(SYMBOL, None)));
         }
         if self.fills_before_cancel.take() {
             self.silent.set(true);
@@ -470,7 +497,7 @@ impl Sim {
                 .filter(|(_, row)| row.parent.is_none() || !self.unlisted())
                 .filter(|(id, row)| {
                     let from = self.unlisted_from.get().unwrap_or(u64::MAX);
-                    row.kind != Kind::Stop || **id < from
+                    (row.kind != Kind::Stop || **id < from) && self.hidden.get() != Some(**id)
                 })
                 .map(|(id, row)| order(*id, row))
                 .collect();
@@ -516,6 +543,8 @@ impl Sim {
             waiting: false,
             parent: None,
             whole: false,
+            triggered: false,
+            refused: false,
             side: OrderSide::Sell,
         };
         self.rows.borrow_mut().insert(id, row);
@@ -524,6 +553,33 @@ impl Sim {
             ..Change::default()
         });
         id
+    }
+
+    /// The `nth` stop that was sent arrives only now. Its command still has no answer.
+    pub fn arrives(&self, nth: usize) -> u64 {
+        let stop = {
+            let sent = self.sent.borrow();
+            let mut stops = sent.iter().filter(|order| kind(order) == Kind::Stop);
+            stops.nth(nth).unwrap().clone()
+        };
+        let id = self.add(&stop, false);
+        self.publish(Change {
+            orders: true,
+            ..Change::default()
+        });
+        id
+    }
+
+    /// The stop fires. What becomes of its close is not known yet.
+    pub fn triggers(&self, id: u64) {
+        let mut rows = self.rows.borrow_mut();
+        let row = rows.get_mut(&id).unwrap();
+        (row.open, row.triggered) = (false, true);
+        drop(rows);
+        self.publish(Change {
+            orders: true,
+            ..Change::default()
+        });
     }
 
     /// Everything on the coin is cancelled by someone else.
@@ -590,11 +646,14 @@ impl Sim {
                 && self.unfound.get() != Some(**id)
                 && !(row.whole && self.whole_stops_hidden.get())
                 && !(row.parent.is_some() && self.own_stops_hidden.get())
+                && !row.refused
+                && !(row.kind == Kind::Stop
+                    && self.unfound_from.get().is_some_and(|from| **id >= from))
         }) else {
             return Ok(r#"{"found":false,"definitive":false}"#.into());
         };
         let status = match row {
-            row if row.open => "open",
+            row if row.open || row.triggered => "open",
             row if row.amount - row.filled < HALF => "closed",
             _ => "canceled",
         };
@@ -614,6 +673,9 @@ impl Sim {
             "found": true,
             "order": {"id": id.to_string(), "status": status, "filled": row.filled},
         });
+        if row.triggered {
+            answer["triggered"] = json!(true);
+        }
         if !attached.is_empty() {
             answer["attached"] = json!(attached);
         } else if row.kind == Kind::Level {
