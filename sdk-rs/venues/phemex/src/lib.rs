@@ -596,6 +596,10 @@ impl Venue for PhemexPerpetuals {
         }
     }
 
+    /// It also cancels the accepted orders it has no row of.
+    fn symbol_cancel_names_accepted(&self) -> bool {
+        true
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             reduce_only_market: true,

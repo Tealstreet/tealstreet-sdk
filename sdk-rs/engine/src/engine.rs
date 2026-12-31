@@ -4558,7 +4558,13 @@ impl<P> Cx<'_, P> {
 
     /// Queue an execution for the next frame.
     pub fn fill(&mut self, fill: Fill) {
+        self.note_fill(&fill);
         self.io.core.fills.push((fill, None));
+    }
+
+    fn note_fill(&mut self, _fill: &Fill) {
+        #[cfg(feature = "cancel-split")]
+        (self.io.core.cancel_splits).filled(&_fill.order_id, _fill.amount);
     }
 
     /// A fill held back because the price it states is no price. A corrected report announces it.
@@ -4577,6 +4583,7 @@ impl<P> Cx<'_, P> {
         financials.fee = financials.fee.filter(|v| v.is_finite());
         let financials =
             (financials.realized_pnl.is_some() || financials.fee.is_some()).then_some(financials);
+        self.note_fill(&fill);
         self.io.core.fills.push((fill, financials));
     }
 }
@@ -4732,7 +4739,6 @@ impl crate::engine::CoreCx<'_> {
             result,
             self.store,
             &self.io.core.order_locks,
-            self.now,
         ) {
             self.publish_kept_cancel(command, result);
         }
@@ -6055,6 +6061,11 @@ pub trait Venue {
     /// the exchange has a request for the whole symbol, or the venue's own list leaves such an order
     /// out or goes on past it. Elsewhere the engine names only the orders that are left, by ID.
     fn symbol_cancel_passes_cancelled(&self) -> bool {
+        false
+    }
+    /// A symbol's cancel built from the venue's own rows (`symbol_cancel_misses_unseen`) also names
+    /// every accepted order without one. Elsewhere the engine cancels such an order by its ID.
+    fn symbol_cancel_names_accepted(&self) -> bool {
         false
     }
     /// The venue puts a cancel-all ahead of its own queued placements and waits for those under way
@@ -8988,6 +8999,7 @@ impl<V: Venue> Engine<V> {
                         halves: V::halves_unsent_cancels(),
                         parts: V::splits_cancels(),
                         passes_cancelled: venue.symbol_cancel_passes_cancelled(),
+                        names_accepted: venue.symbol_cancel_names_accepted(),
                         needs_row: venue.cancel_needs_stored_order(),
                     };
                     let all = match &command {
@@ -8997,8 +9009,7 @@ impl<V: Venue> Engine<V> {
                             splits.begin_whole(*command, symbol, cx.store, locks, misses);
                             Begun::Whole
                         }
-                        _ => splits
-                            .begin_all(&command, cx.store, locks, held, &shape, misses, cx.now),
+                        _ => splits.begin_all(&command, cx.store, locks, held, &shape, misses),
                     };
                     let asked = command;
                     let command = match &all {
@@ -12105,6 +12116,7 @@ mod streaming_tests {
         scoped: bool,
         needs_stored: bool,
         passes_cancelled: bool,
+        names_accepted: bool,
         /// It has no room for another request.
         full: bool,
         commands: Vec<Command>,
@@ -12119,6 +12131,9 @@ mod streaming_tests {
         }
         fn symbol_cancel_passes_cancelled(&self) -> bool {
             self.passes_cancelled
+        }
+        fn symbol_cancel_names_accepted(&self) -> bool {
+            self.names_accepted
         }
         fn answers_cancel_with_symbols(&self) -> bool {
             true
@@ -13031,7 +13046,8 @@ mod streaming_tests {
             (limit, "a later list", None, "partial"),
             (limit, "an earlier list", Some("ok"), "partial"),
             (limit, "its cancel", None, "partial"),
-            (limit, "a minute", None, "partial"),
+            (limit, "nothing for an hour", Some("ok"), "partial"),
+            (limit, "a row of its stop", Some("ok"), "partial"),
             (market, "nothing", None, "partial"),
             (fast, "nothing", None, "partial"),
         ] {
@@ -13053,6 +13069,12 @@ mod streaming_tests {
                     list(&mut engine, "8", order);
                     end_row(&mut engine, "8");
                 }
+                "a row of its stop" => {
+                    list(&mut engine, "7", stop);
+                    engine
+                        .store
+                        .update_order("7", |row| row.parent_id = Some("8".into()));
+                }
                 "its cancel" => {
                     cancel(&mut engine, 5, &["8"]);
                     answer(&mut engine, 5, "ok");
@@ -13060,7 +13082,11 @@ mod streaming_tests {
                 _ => {}
             }
             place(&mut engine, 2, stop);
-            let at = if known == "a minute" { 61_002. } else { 2. };
+            let at = if known == "nothing for an hour" {
+                3_600_000.
+            } else {
+                2.
+            };
             let (command, symbol) = (3, "A".into());
             engine.handle(
                 at,
@@ -13109,6 +13135,132 @@ mod streaming_tests {
         }
     }
 
+    /// An answer may name a batch's orders in any order, so any of them may be the one that rests.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_asks_for_every_order_of_a_mixed_batch() {
+        for (ids, asked) in [
+            (r#"["8","9"]"#, "c2:8,9"),
+            (r#"["quick","slow"]"#, "c2:slow"),
+        ] {
+            let mut engine = with_orders(&["1"]);
+            let orders = serde_json::json!([
+                {"symbol": "A", "type": "limit", "side": "buy", "price": 80, "amount": 1,
+                    "clientOrderId": "slow"},
+                {"symbol": "A", "type": "market", "side": "buy", "amount": 2,
+                    "clientOrderId": "quick"}
+            ]);
+            let orders = serde_json::from_value(orders).unwrap();
+            engine.handle(
+                0.,
+                Event::Command(Command::PlaceOrders { command: 1, orders }),
+            );
+            answer(&mut engine, 1, ids);
+            cancel_all(&mut engine, 2);
+            answer(&mut engine, 2, "ok");
+            ended(&mut engine);
+            assert_eq!(sent(&mut engine).last().unwrap(), asked);
+            answer(&mut engine, 2, "ok");
+            assert_eq!(ended(&mut engine), [(2, "done".into())]);
+        }
+    }
+
+    /// The same with nothing else under way, where the exchange builds that request from its rows.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_alone_also_cancels_an_accepted_order_without_a_row() {
+        let limit = r#""type":"limit","side":"buy""#;
+        let fill = |amount: f64| Fill {
+            id: None,
+            order_id: "8".into(),
+            symbol: "A".into(),
+            side: OrderSide::Buy,
+            price: 80.,
+            amount,
+        };
+        // What filled before and after the answer, and the answer to the order's own cancel.
+        for (early, late, how, end) in [
+            (None, None, Some("ok"), "done"),
+            (None, None, Some("filled 8"), "done"),
+            (None, None, Some("unknown"), "Unknown"),
+            (None, None, Some("unsent"), "Unknown"),
+            (None, Some(0.4), Some("ok"), "done"),
+            (None, Some(1.), None, "done"),
+            (Some(0.4), Some(0.6), None, "done"),
+            (Some(1.), None, None, "done"),
+        ] {
+            for scoped in [true, false] {
+                let case = format!("{early:?}, {late:?}, {how:?}, scoped {scoped}");
+                let mut engine = with_orders(&["1"]);
+                engine.venue.scoped = scoped;
+                let note = |engine: &mut Engine<StreamVenue>, amount: Option<f64>| {
+                    let mut cx = Cx {
+                        now: 1.,
+                        store: &mut engine.store,
+                        io: &mut engine.io,
+                    };
+                    amount.into_iter().for_each(|amount| cx.fill(fill(amount)));
+                };
+                place(&mut engine, 1, limit);
+                note(&mut engine, early);
+                answer(&mut engine, 1, "now 8");
+                note(&mut engine, late);
+                ended(&mut engine);
+                sent(&mut engine);
+                cancel_all(&mut engine, 2);
+                assert_eq!(sent(&mut engine), ["s2:A"], "{case}");
+                answer(&mut engine, 2, "ok");
+                let mut all = ended(&mut engine);
+                let last = sent(&mut engine);
+                assert_eq!(
+                    last.first().map(String::as_str),
+                    how.map(|_| "c2:8"),
+                    "{case}"
+                );
+                if let Some(how) = how {
+                    assert!(all.is_empty(), "{case}");
+                    answer(&mut engine, 2, how);
+                    all.extend(ended(&mut engine));
+                }
+                assert_eq!(all, [(2, end.into())], "{case}");
+                assert!(sent(&mut engine).is_empty(), "{case}");
+            }
+        }
+        // An exchange that names such an order itself needs no second cancel, unless it may take the
+        // row of the order's stop for its own.
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        for leg in [false, true] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.names_accepted = true;
+            place(&mut engine, 1, limit);
+            answer(&mut engine, 1, "now 8");
+            if leg {
+                list(&mut engine, "7", stop);
+                engine
+                    .store
+                    .update_order("7", |row| row.parent_id = Some("8".into()));
+            }
+            cancel_all(&mut engine, 2);
+            answer(&mut engine, 2, "ok");
+            ended(&mut engine);
+            let last = if leg { "c2:8" } else { "s2:A" };
+            assert_eq!(sent(&mut engine).last().unwrap(), last);
+        }
+        // Size 0 is the whole position, not an order that filled.
+        let mut engine = with_orders(&["1"]);
+        let whole = r#"{"symbol":"A","type":"stop_market","side":"sell","price":80,"amount":0,"reduceOnly":true}"#;
+        let orders = vec![serde_json::from_str(whole).unwrap()];
+        engine.handle(
+            0.,
+            Event::Command(Command::PlaceOrders { command: 1, orders }),
+        );
+        answer(&mut engine, 1, "now 8");
+        cancel_all(&mut engine, 2);
+        answer(&mut engine, 2, "ok");
+        ended(&mut engine);
+        assert_eq!(sent(&mut engine).last().unwrap(), "c2:8");
+    }
+
     /// An exchange may answer with our own ID for an order it lists under another one.
     #[cfg(feature = "cancel-split")]
     #[test]
@@ -13136,16 +13288,17 @@ mod streaming_tests {
     fn cancel_all_names_no_accepted_order_of_another_coin() {
         let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
         for (ids, last, end) in [
-            (r#"["8","9"]"#, "c3:8", "done"),
-            (r#"["7","8","9"]"#, "s3:A", "Unknown"),
+            // By our own ID; or by the exchange's, which may come in any order.
+            (r#"["other","own"]"#, "c3:own", "done"),
+            (r#"["8","9"]"#, "s3:A", "Unknown"),
         ] {
             let mut engine = with_orders(&["1"]);
             engine.venue.scoped = false;
-            let order = |symbol: &str| {
+            let order = |symbol: &str, id: &str| {
                 serde_json::json!({"symbol": symbol, "type": "limit", "side": "buy",
-                    "price": 80, "amount": 1})
+                    "price": 80, "amount": 1, "clientOrderId": id})
             };
-            let orders = serde_json::json!([order("A"), order("B")]);
+            let orders = serde_json::json!([order("A", "own"), order("B", "other")]);
             engine.handle(
                 0.,
                 Event::Command(Command::PlaceOrders {
@@ -15072,6 +15225,7 @@ mod streaming_tests {
             scoped: true,
             needs_stored: false,
             passes_cancelled: true,
+            names_accepted: false,
             full: false,
             commands: Vec::new(),
         });
@@ -15114,6 +15268,7 @@ mod streaming_tests {
             scoped: true,
             needs_stored: false,
             passes_cancelled: true,
+            names_accepted: false,
             full: false,
             commands: Vec::new(),
         })
