@@ -170,6 +170,20 @@ fn a_write_before_the_catalogue_sends_nothing() {
     only(&h, "/markets");
 }
 
+fn private_socket(h: &Harness) -> safe_cex_engine::SocketId {
+    h.actions
+        .iter()
+        .find_map(|a| match a {
+            Action::WsConnect {
+                socket,
+                channel: Some(safe_cex_engine::SocketChannel::Private),
+                ..
+            } => Some(*socket),
+            _ => None,
+        })
+        .unwrap()
+}
+
 /// A data source holding one open limit order, reconciled from its private stream.
 fn source_with_open_order() -> Harness {
     let mut h = Harness::keyed(
@@ -195,18 +209,7 @@ fn source_with_open_order() -> Harness {
     );
     h.reply("/orders", r#"{"results":[]}"#);
     h.reply("/account/margin", r#"{"configs":[]}"#);
-    let socket = h
-        .actions
-        .iter()
-        .find_map(|a| match a {
-            Action::WsConnect {
-                socket,
-                channel: Some(safe_cex_engine::SocketChannel::Private),
-                ..
-            } => Some(*socket),
-            _ => None,
-        })
-        .unwrap();
+    let socket = private_socket(&h);
     h.e.handle(h.now, Event::WsOpened { socket });
     h.collect();
     h.e.handle(
@@ -221,6 +224,50 @@ fn source_with_open_order() -> Harness {
     h.collect();
     assert!(h.e.store().order("123").is_some());
     h
+}
+
+/// TEAL-1409: with another order unconfirmed, a stop of the kind Paradex edits in place still
+/// moves; the older kind would be cancelled first, so it stays.
+#[test]
+fn a_held_symbol_moves_only_the_stop_paradex_edits_in_place() {
+    for (kind, moves) in [("STOP_LOSS_MARKET", true), ("STOP_MARKET", false)] {
+        let mut source = source_with_open_order();
+        let private = private_socket(&source);
+        let row = format!(
+            r#"{{"jsonrpc":"2.0","method":"subscription","params":{{"channel":"orders.ALL","data":{{"id":"456","market":"BTC-USD-PERP","type":"{kind}","status":"UNTRIGGERED","side":"SELL","size":"2","remaining_size":"2","price":"81","trigger_price":"90","flags":["REDUCE_ONLY"],"instruction":"GTC","created_at":1700000000000,"last_updated_at":1700000000000}}}}}}"#
+        );
+        source.e.handle(
+            source.now,
+            Event::WsMessage {
+                socket: private,
+                text: &row,
+            },
+        );
+        source.collect();
+        let frame = source.e.snapshot_frame(NOW).to_vec();
+        let mut h = frame_fed();
+        h.e.apply_frame(NOW, &frame, true).unwrap();
+        h.e.hold_orders(NOW, "BTC-USD-PERP", NOW, NOW + 600_000., "456");
+        h.collect();
+        h.command(Command::AmendOrder {
+            command: 3,
+            id: "456".into(),
+            price: Some(91.),
+            amount: None,
+        });
+        if moves {
+            only(&h, "/orders/456");
+            assert_eq!(
+                h.take("/orders/456").method,
+                safe_cex_engine::Method::Put,
+                "{kind}"
+            );
+        } else {
+            assert!(h.pending.is_empty(), "{kind}: {:?}", h.pending);
+            let refusal = h.result(3).unwrap_err();
+            assert!(refusal.contains("You can add a new stop"), "{refusal}");
+        }
+    }
 }
 
 #[test]

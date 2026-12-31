@@ -18,7 +18,7 @@ import {
   Writable,
 } from '../../../types';
 import { v } from '../../../utils/get-key';
-import { cleanFloat, createIncrementalFills } from '../../../utils/incrementalFills';
+import { cleanFloat, createIncrementalFills, derivedPrice } from '../../../utils/incrementalFills';
 import { subtract } from '../../../utils/safe-math';
 import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
@@ -720,7 +720,11 @@ export class BitunixPrivateWebsocket extends BaseWebSocket<BitunixExchange> {
     }
     const execution = this.incrementalFills(previous.id, cumulative, value);
     if (!(execution.qty > 0)) return;
-    const price = execution.value !== undefined ? execution.value / execution.qty : Number(data.price);
+    // Without an average the value above was built from the reported price, which stays as reported.
+    const price =
+      average > 0 && execution.value !== undefined
+        ? derivedPrice(execution.value, execution.qty, execution.relativeError)
+        : Number(data.price);
     if (!(price > 0)) return;
     this.parent.emitter.emit('fill', {
       id: previous.id,

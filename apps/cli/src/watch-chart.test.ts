@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
 
+import { displayPriceStep } from '../../../packages/cli-core/src/utils/marketPrecision';
 import { evaluate, sourceFunction } from './deferred-test.fixture';
 
 it('shows buffered messages while a chart is waiting for its first candle', async () => {
@@ -15,6 +16,7 @@ it('shows buffered messages while a chart is waiting for its first candle', asyn
     chartTimeframe: '',
     chartLimit: 0,
     DIM: '', RESET: '',
+    displayPriceStep,
     formatWatchMessages: () => 'venue warning while waiting',
     setInterval: (fn: () => void) => { render = fn; return 1; },
     WatchMode: class {

@@ -371,14 +371,12 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
         "web.autoStopWorded" => {
             let candidate: Candidate = input.get("candidate").read().unwrap();
             let mode: GateMode = input.get("gateMode").read().unwrap();
-            let outcome = safe_cex_enforced_risk::enforce_opening_risk(
-                &book::build(input.get("book")).unwrap(),
-                &candidate,
-                mode,
-            );
-            let worded = auto_stop_wording(&outcome);
+            let book = book::build(input.get("book")).unwrap();
+            let outcome = safe_cex_enforced_risk::enforce_opening_risk(&book, &candidate, mode);
+            let market = &book.ctx.market;
+            let worded = auto_stop_wording(&outcome, market);
             object(vec![
-                ("outcome", Wire::of(&auto_stop_worded(outcome))),
+                ("outcome", Wire::of(&auto_stop_worded(outcome, market))),
                 ("worded", worded_wire(worded)),
             ])
         }

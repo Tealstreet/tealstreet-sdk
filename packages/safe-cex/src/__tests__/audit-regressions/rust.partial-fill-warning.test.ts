@@ -6,14 +6,14 @@ import { FrameStore } from '../../store/frameStore';
 const accounts: RustEngineExchange[] = [];
 afterEach(() => accounts.splice(0).forEach((exchange) => exchange.dispose()));
 
-const receive = (listen: boolean, fields: object = {}) => {
+const receive = (listen: boolean, fields: object = {}, code = 'order.partially_filled') => {
   const exchange = new RustEngineExchange('hyperliquid', { key: '', secret: '', publicDataOnly: true }, new FrameStore());
   accounts.push(exchange);
   const warning = vi.fn();
   if (listen) exchange.on('warning', warning);
   const log = vi.spyOn(exchange, 'log').mockImplementation(() => {});
   (exchange as any).receiveEvent({
-    code: 'order.partially_filled',
+    code,
     level: 'warn',
     message: 'Only 1 of 2 was filled.',
     fields,
@@ -42,4 +42,12 @@ it.each(Object.keys(partialFill))('sends the text alone when the engine gives no
 
 it('logs it when the host has no warning listener', () => {
   expect(receive(false).log).toHaveBeenCalledOnce();
+});
+
+it('shows a resting stop that is too small as a user warning, text alone', () => {
+  const small = [{ orderId: '1', symbol: 'BTC-PERP', worth: 3.2 }, 'order.stop_too_small'] as const;
+  const { warning, log } = receive(true, ...small);
+  expect(warning).toHaveBeenCalledExactlyOnceWith('Only 1 of 2 was filled.');
+  expect(log).not.toHaveBeenCalled();
+  expect(receive(false, ...small).log).toHaveBeenCalledOnce();
 });
