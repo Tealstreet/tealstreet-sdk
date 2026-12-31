@@ -674,7 +674,7 @@ async fn a_restored_grid_is_held_to_the_account_at_once() {
     .await;
 }
 
-/// Grids are closed to clients. An op sent just before the account goes from Cosigned to
+/// Plain messages never reach a grid. An op sent just before the account goes from Cosigned to
 /// Delegated must not wait in the queue and act after it (lead, 2026-12-29).
 #[tokio::test]
 async fn a_grid_op_sent_before_a_switch_to_delegated_does_nothing_after_it() {
@@ -750,7 +750,7 @@ async fn a_grid_op_sent_before_a_switch_to_delegated_does_nothing_after_it() {
                 answers += &text;
             }
             assert!(
-                answers.contains("Grids aren’t available yet"),
+                answers.contains("Grids need Delegated mode"),
                 "{op}: {answers}"
             );
         }
@@ -796,6 +796,22 @@ fn the_operator_switch_refuses_a_start_before_anything_else() {
         refusal(true, true, true).unwrap(),
         "Stop the TWAP on BTC first"
     );
+}
+
+#[test]
+fn the_operator_switch_refuses_a_restore_and_never_a_stop() {
+    for op in safe_cex_algo_grid::factory::GRID_OPS {
+        assert_eq!(op_refusal(op, true, true), None, "{op}");
+        assert_eq!(
+            op_refusal(op, true, false).is_some(),
+            *op == "grid:state",
+            "{op}"
+        );
+        for starts in [false, true] {
+            let refused = op_refusal(op, false, starts);
+            assert_eq!(refused.is_none(), *op == "grid:stop", "{op}");
+        }
+    }
 }
 
 #[tokio::test]

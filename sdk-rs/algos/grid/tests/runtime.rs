@@ -4,7 +4,7 @@
 
 mod support;
 
-use safe_cex_algo_grid::{GridParams, GridSide, StopReason};
+use safe_cex_algo_grid::{GridParams, GridSide, StopReason, UNPACKED_MAX, pack, unpack};
 use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome};
 use safe_cex_engine::model::{OrderSide, OrderType, TimeInForce};
 use serde_json::json;
@@ -1907,17 +1907,17 @@ async fn starts_are_refused_before_anything_is_sent() {
             max_loss: 10.0,
             ..params()
         };
-        refused(&with(small), "BelowMinimum");
+        refused(&with(small), "below the exchange’s minimum order");
         let tight = GridParams {
             max_loss: 100.0,
             ..params()
         };
-        refused(&with(tight), "StopInsideRange");
+        refused(&with(tight), "inside the range");
         let narrow = GridParams {
             lower: 999.0,
             ..params()
         };
-        refused(&with(narrow), "SpacingBelowFees");
+        refused(&with(narrow), "doesn’t cover the fees");
         let changed = |grid: &Grid| {
             let mut start = grid.start_json(params());
             start["plan"]["stopPrice"] = json!(700.0);
@@ -1998,10 +1998,14 @@ async fn the_range_changes_only_while_paused_and_empty() {
 
 // ---- leaving and joining a server ----
 
-/// Everything the client keeps, as it would send it back.
+/// Everything the client keeps, with the grid's copy unpacked so that a test can change it.
 fn saved(grid: &Grid) -> serde_json::Value {
     let text = json!([grid.state()]).to_string();
-    serde_json::from_str(&text).unwrap()
+    let mut kept: serde_json::Value = serde_json::from_str(&text).unwrap();
+    kept[0]["saved"] = unpack(&kept[0]["saved"], &mut UNPACKED_MAX.clone())
+        .unwrap()
+        .unwrap();
+    kept
 }
 
 #[tokio::test(start_paused = true)]
@@ -3070,7 +3074,7 @@ async fn a_grid_the_account_no_longer_allows_only_protects_until_it_does() {
             assert_eq!(grid.level_prices(), [] as [f64; 0]);
             assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
             let refused = grid.op("grid:resume", json!({"id": "g"})).unwrap_err();
-            assert!(refused.contains("StopTooCloseToLiquidation"), "{refused}");
+            assert!(refused.contains("estimated liquidation price"), "{refused}");
             status(&grid, "paused", "restoreRefused");
 
             grid.host.equity.set(100_000.0);
@@ -3107,7 +3111,8 @@ async fn a_copy_from_before_a_fee_change_or_after_a_move_is_taken_up() {
             let other =
                 safe_cex_algo_grid::factory::GridFactory::new(cx.clone(), grid.host.clone());
             use safe_cex_algos::AlgoFactory;
-            other.handle("grid:state", &kept.to_string(), &cx).unwrap();
+            let kept = json!([grid.state()]).to_string();
+            other.handle("grid:state", &kept, &cx).unwrap();
             assert_eq!(other.active_grids()[0]["reason"], "serverRestart");
             let resume = json!({"id": "g"}).to_string();
             other.handle("grid:resume", &resume, &cx).unwrap();
@@ -3240,6 +3245,150 @@ async fn a_plan_is_answered_to_the_request_that_asked() {
         assert_eq!(emits[1].1["requestId"], "r2");
         assert!(emits[1].1["error"].is_string());
         assert_eq!(grid.sim.sent.borrow().len(), 0);
+    })
+    .await;
+}
+
+/// A client's message to the server may be 64 KB at most, the rest of its frame included.
+#[tokio::test(start_paused = true)]
+async fn the_busiest_grid_still_fits_the_message_that_restores_it() {
+    run(async {
+        let grid = Grid::at(1_010.123_456_7);
+        let largest = GridParams {
+            lower: 701.123,
+            levels: 50,
+            size: 50.0,
+            max_loss: 40_000.0,
+            ..params()
+        };
+        grid.op("grid:start", grid.start_json(largest)).unwrap();
+        wait(20_000).await;
+        // Every level fills in eight parts, each with a closing order of its own.
+        for part in [0.125; 8] {
+            for price in grid.level_prices() {
+                grid.sim.execute(grid.sim.level_at(price), part);
+            }
+            wait(30_000).await;
+        }
+        let kept = saved(&grid);
+        let unpacked = kept[0]["saved"].to_string().len();
+        assert!(unpacked > 64 * 1024);
+        assert!(unpacked < UNPACKED_MAX / 4, "{unpacked} bytes");
+        let sent = grid.state()["saved"].to_string().len();
+        // Real order IDs are longer and more varied than the simulated ones.
+        assert!(sent < 32 * 1024, "{sent} bytes");
+        let held = grid.state()["inventory"].clone();
+        let grid = grid.moved();
+        grid.op("grid:state", kept).unwrap();
+        wait(60_000).await;
+        assert_eq!(grid.state()["status"], "paused");
+        assert_eq!(grid.state()["inventory"], held);
+    })
+    .await;
+}
+
+/// Sends a restore as a client does, without the test's own packing.
+fn restore(grid: &Grid, rows: serde_json::Value) -> Result<(), String> {
+    use safe_cex_algos::AlgoFactory;
+    let cx = safe_cex_algos::AlgoCx::new(grid.sim.clone(), safe_cex_algos::Scope::new());
+    grid.factory.handle("grid:state", &rows.to_string(), &cx)
+}
+
+/// JavaScript has one number type, and writes our `800.0` as `800`.
+#[tokio::test(start_paused = true)]
+async fn a_plan_with_whole_numbers_as_javascript_writes_them_starts_a_grid() {
+    fn as_javascript(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Number(number) => {
+                let float = number.as_f64().unwrap();
+                if float.fract() == 0.0 {
+                    *number = (float as i64).into();
+                }
+            }
+            serde_json::Value::Array(rows) => rows.iter_mut().for_each(as_javascript),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(as_javascript),
+            _ => {}
+        }
+    }
+    run(async {
+        let grid = Grid::at(1_010.0);
+        let mut start = grid.start_json(params());
+        as_javascript(&mut start);
+        assert!(start["plan"]["levels"][0]["open"].is_i64());
+        for (path, value) in [
+            ("/plan/levels/0/open", json!(1)),
+            ("/plan/levels/0/close", json!(1)),
+            ("/plan/levelSize", json!(1.5)),
+            ("/plan/stopPrice", json!(1)),
+            ("/plan/stopPrice", serde_json::Value::Null),
+        ] {
+            let mut changed = start.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(grid.op("grid:start", changed).is_err(), "{path}");
+        }
+        grid.op("grid:start", start).unwrap();
+        wait(3_000).await;
+        assert_eq!(grid.state()["status"], "running");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restore_that_is_broken_or_too_large_takes_up_nothing() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.op("grid:start", grid.start_json(params())).unwrap();
+        wait(3_000).await;
+        let row = json!({"id": "g", "symbol": grid.state()["symbol"], "status": "running",
+            "saved": grid.state()["saved"]});
+        let grid = grid.moved();
+        for (field, value) in [("packed", json!("AAAA")), ("revision", json!(9))] {
+            let mut broken = row.clone();
+            broken["saved"][field] = value;
+            let refused = restore(&grid, json!([broken])).unwrap_err();
+            assert!(refused.contains("couldn’t be read"), "{refused}");
+            assert!(grid.factory.active_grids().is_empty());
+        }
+        // Each alone is small enough. Together they are not, so the sound one waits too.
+        let mut half = row.clone();
+        half["id"] = json!("other");
+        half["saved"] = pack(&json!({"revision": 1, "detail": "a".repeat(UNPACKED_MAX / 2)}));
+        let refused = restore(&grid, json!([row, half, half])).unwrap_err();
+        assert!(refused.contains("one at a time"), "{refused}");
+        assert!(grid.factory.active_grids().is_empty());
+        restore(&grid, json!([row])).unwrap();
+        assert_eq!(grid.factory.active_grids().len(), 1);
+    })
+    .await;
+}
+
+/// Whether it ended here or on another device, and whichever copy comes back.
+#[tokio::test(start_paused = true)]
+async fn an_ended_grid_is_not_brought_back_by_an_older_copy() {
+    run(async {
+        for here in [true, false] {
+            let grid = Grid::at(1_010.0);
+            grid.op("grid:start", grid.start_json(params())).unwrap();
+            wait(3_000).await;
+            let old = saved(&grid);
+            let grid = if here {
+                grid.op("grid:stop", json!({"id": "g"})).unwrap();
+                grid
+            } else {
+                let grid = grid.moved();
+                let mut stopped = old.clone();
+                stopped[0]["status"] = json!("stopped");
+                grid.op("grid:state", stopped).unwrap();
+                grid
+            };
+            wait(20_000).await;
+            assert!(grid.factory.active_grids().is_empty());
+            let refused = grid.op("grid:state", old).unwrap_err();
+            assert!(refused.contains("already ended"), "{refused}");
+            assert!(grid.factory.active_grids().is_empty());
+            let again = grid.op("grid:start", grid.start_json(params()));
+            assert!(again.unwrap_err().contains("already ended"));
+        }
     })
     .await;
 }

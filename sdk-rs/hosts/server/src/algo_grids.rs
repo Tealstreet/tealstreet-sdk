@@ -15,6 +15,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+pub(crate) const GRIDS_NEED_DELEGATED: &str =
+    "Grids need Delegated mode, so they can trade while your browser is closed";
 /// Hyperliquid's limit on one account's open orders before volume raises it.
 const OPEN_ORDERS: usize = 1_000;
 /// Hyperliquid refuses a price with more significant digits, whole numbers apart.
@@ -83,8 +85,11 @@ impl Grids {
     /// Why this account can't take a grid op at all. A stop is always let through.
     pub(super) fn refusal(&self, op: &str) -> Option<&'static str> {
         let port = &self.host.port;
-        (!port.running.server_signs(port.page_signs) && op != "grid:stop")
-            .then_some("Grids need Delegated mode, so they can trade while your browser is closed")
+        op_refusal(
+            op,
+            port.running.server_signs(port.page_signs),
+            self.host.starts,
+        )
     }
 
     /// Reads the market's leverage from the venue, then answers with a `grid:plan` event.
@@ -298,6 +303,19 @@ impl GridHost for Host {
             .iter()
             .any(|twap| twap["activeMarket"]["symbol"] == symbol && twap["reduceOnly"] != true);
         start_refusal(self.starts, chase, twap, symbol)
+    }
+}
+
+/// A restored grid can place stops, so the operator's switch covers a restore as it does a start
+/// (lead, 2026-12-30). A start and a resume ask [`start_refusal`].
+fn op_refusal(op: &str, server_signs: bool, starts: bool) -> Option<&'static str> {
+    match op {
+        "grid:stop" => None,
+        _ if !server_signs => Some(GRIDS_NEED_DELEGATED),
+        "grid:state" if !starts => Some(
+            "Restoring grids is switched off for now. Check your open orders and positions: a part-filled order may have no stop",
+        ),
+        _ => None,
     }
 }
 

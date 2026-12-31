@@ -19,7 +19,7 @@ use crate::ledger::Ledger;
 use crate::outcome::*;
 use crate::plan::{
     Fees, GridParams, GridPlan, GridSide, MAX_GRID_LEVELS, MIN_GRID_LEVELS, Margin, MarketRules,
-    PlanContext, Quote, StartRefusal, Terms, plan, stop_fill_price,
+    PlanContext, Quote, Spacing, StartRefusal, Terms, plan, stop_fill_price,
 };
 use crate::reanchor::{Reanchor, ReanchorInput, moved, reanchor};
 use crate::rounding::{Round, steps, to_step};
@@ -748,7 +748,7 @@ impl GridBook {
         });
         fits.map_err(|refusal: StartRefusal| {
             let message = format!(
-                "Your account no longer allows this grid ({refusal:?}), so it can’t resume. Its stops stay and its open levels are cancelled"
+                "Your account no longer allows this grid, so it can’t resume. {refusal} Its stops stay and its open levels are cancelled"
             );
             if self.mode == Mode::Paused && self.detail != message {
                 self.halt(StopReason::RestoreRefused, message.clone());
@@ -2528,7 +2528,7 @@ impl GridBook {
                 "At this price a level would be smaller than the exchange accepts".into(),
             ),
             Reanchor::Stay(crate::StayReason::Refused(refusal)) => {
-                let refusal = format!("{refusal:?}");
+                let refusal = refusal.to_string();
                 if self.move_refused.as_ref() != Some(&refusal) {
                     self.tell(format!("The grid kept its range: {refusal}"));
                     self.move_refused = Some(refusal);
@@ -2806,8 +2806,11 @@ impl GridBook {
             "detail": self.detail,
             "lower": self.params.lower,
             "upper": self.params.upper,
+            "spacing": match self.params.spacing { Spacing::Arithmetic => "arithmetic", Spacing::Geometric => "geometric" },
             "size": self.params.size,
+            "levelSize": self.plan.level_size,
             "maxLoss": self.params.max_loss,
+            "startedAt": self.started_at,
             "reanchor": self.settings.reanchor,
             "onDuration": match self.settings.on_duration { OnDuration::Keep => "keep", OnDuration::Close => "close" },
             "durationMs": self.settings.duration_ms,

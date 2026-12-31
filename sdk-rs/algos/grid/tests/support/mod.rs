@@ -795,7 +795,13 @@ impl Grid {
         }
     }
 
-    pub fn op(&self, op: &str, data: Value) -> Result<(), String> {
+    /// A saved copy may be given unpacked, as [`saved`] returns it.
+    pub fn op(&self, op: &str, mut data: Value) -> Result<(), String> {
+        if op == "grid:state" {
+            for row in data.as_array_mut().unwrap() {
+                row["saved"] = pack(&row["saved"]);
+            }
+        }
         self.factory.handle(op, &data.to_string(), &self.cx)
     }
 

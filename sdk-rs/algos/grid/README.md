@@ -134,7 +134,9 @@ one is cancelled (`replace_whole`).
 
 **Leaving and joining a server.** `GridFactory::shutdown` pauses every grid, which cancels its
 levels and keeps the position and its stops, and waits at most 8 seconds for all of them
-together. A state frame carries `saved`, which the client sends back in `grid:state`. A
+together. A state frame carries `saved`, which the client sends back in `grid:state`. It is
+`{revision, packed}`: the copy itself is compressed (`pack.rs`), because a message holds 64 KB and
+a grid of 50 levels has a closing order for every part fill, so a busy one is far larger. A
 restored grid is always paused and trusts none of it: every order is read again, what still
 rests is cancelled, and a position it cannot account for shows `positionMismatch`. A part fill
 had no working stop while no server ran, so the grid first reads every level and gets a live
@@ -176,6 +178,11 @@ them, or if the grid ends first, the trader is told.
 **A device keeps the copy with the higher `saved.revision` of each grid ID, and never lets a frame
 with a lower one overwrite it.** While an older copy waits or is refused, its frames go to every
 device, the one with the newer copy too. No client saves copies yet; the one that will must do this.
+
+**An ended grid does not come back** (`Inner::ended`). The factory remembers the last 1,000 grids
+that ended here or that a device says were stopped, and refuses a copy or a start with that ID. A
+server restart, or a move to another server, forgets them: until something durable remembers them,
+an older copy can still bring back a grid that was stopped before that.
 
 A stop or a shutdown in the first 30 seconds of a restore also waits for the stops of part fills
 before it cancels a level, so a shutdown can end with levels still resting.
