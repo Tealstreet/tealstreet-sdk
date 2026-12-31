@@ -7,6 +7,19 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-31 — #4987 raises combined for the ApeX part fill warning
+
+The warning that a filled part of an ApeX order has no stop yet (TEAL-1431) adds 5218 B, all in the ApeX venue. Master was over
+the cap without it: `a389e3ae` measures
+[24777570 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52913641946), most of its growth from the ApeX edit that
+keeps a stop (#4984) and from orders that are never larger than entered (#4978), and #4986 had measured before those. CI measured
+`5862dd34` at the size below, 9156 B over; `c223ff7f`, merged since, leaves the module's size as it is. The cap is rule 17 on it:
+plus the 131072 B reserve, rounded up to a KiB. The family caps stay.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [24782788](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52913908410/job/163818445363) | 24773632 | 24913920 |
+
 ## 2026-12-29 — #4941 raises combined for protection that passes a write without an answer
 
 On Hyperliquid a stop loss, a target, a close or a cancel no longer waits behind a write without an answer (TEAL-1370). The
