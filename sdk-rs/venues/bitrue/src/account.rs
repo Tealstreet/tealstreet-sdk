@@ -150,6 +150,10 @@ pub enum Request {
         /// A post-Unknown reconcile snapshot: Primary-signed, Primary egress.
         primary: bool,
     },
+    /// Bitrue's clock.
+    Clock {
+        sent: f64,
+    },
     /// One order's own row, to learn how it ended.
     Settle {
         id: String,
@@ -675,7 +679,7 @@ impl Bitrue {
             return;
         }
         self.account.started = true;
-        self.account.settling.start(cx.now);
+        self.start_settling(cx);
         cx.store.set_hedged(false);
         self.acquire_listen_key(cx);
         self.refresh_account(cx);
@@ -1326,9 +1330,8 @@ impl Bitrue {
         });
         // What filled before the first row of an order this client did not know may be older
         // than this session. Its trades say.
-        let started = self.account.settling.started();
         let (old, unseen) = match announced {
-            None if start > 0.0 => (Old::Before(started), true),
+            None if start > 0.0 => (Old::SESSION, true),
             _ => (Old::Filled(0.0), false),
         };
         let seen = Seen {
@@ -2143,6 +2146,9 @@ impl Bitrue {
                             && (!p.listen_key.is_empty()
                                 || p.data.as_ref().is_some_and(|d| !d.listen_key.is_empty())))
                 })
+        } else if matches!(request, Request::Clock { .. }) {
+            // Its answer has no code to check.
+            (200..300).contains(&response.status)
         } else {
             crate::wire::check(&response).is_ok()
         };
@@ -2157,6 +2163,20 @@ impl Bitrue {
         }
         self.account.settling.answered();
         match request {
+            Request::Clock { sent } => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Time {
+                    server_time: f64,
+                }
+                let time = serde_json::from_str::<Time>(response.body).ok();
+                match time.map(|time| time.server_time) {
+                    Some(time) if time.is_finite() && time > 0.0 => {
+                        self.clock_answered(cx, sent, time)
+                    }
+                    _ => self.clock_failed(cx, false),
+                }
+            }
             Request::Settle { id } => {
                 let detail = crate::trading::order_detail(response.body, &id);
                 self.settle_order(cx, &id, detail);
@@ -2590,6 +2610,7 @@ impl Bitrue {
         code: Option<i64>,
         refusal: Refusal,
     ) {
+        let limited = matches!(refusal, Refusal::Limited { .. });
         if let Refusal::Limited { retry_after } = refusal {
             self.pause_reads(cx, retry_after);
         }
@@ -2597,7 +2618,8 @@ impl Bitrue {
         if matches!(code, Some(401 | -2014 | -2015 | -1022))
             && !matches!(
                 request,
-                Request::Brackets { .. } | Request::Keepalive { .. }
+                // The clock is read without the key.
+                Request::Brackets { .. } | Request::Keepalive { .. } | Request::Clock { .. }
             )
         {
             cx.startup_read_refused(
@@ -2656,6 +2678,7 @@ impl Bitrue {
                     self.order_finished(cx, symbol, OrderRead::Failed(reason));
                 }
             }
+            Request::Clock { .. } => self.clock_failed(cx, limited),
             Request::Settle { id } => self.settle_failed(cx, Some(&id), &refusal),
             Request::SettleTrades { .. } => self.settle_failed(cx, None, &refusal),
             _ => {}
