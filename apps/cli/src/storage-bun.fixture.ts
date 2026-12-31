@@ -84,7 +84,7 @@ if (mode === 'legacy-recording') {
     db.closeDatabase();
   } else if (mode === 'recording-units') {
     const { Database } = await import('bun:sqlite');
-    const { migrations } = await import('./record/migrations');
+    const { migrations, runMigrations } = await import('./record/migrations');
     const db = await import('./record/database');
     // A database as the previous CLI left it: schema 1, one MEXC snapshot.
     const old = new Database(db.getDatabasePath(), { create: true });
@@ -92,6 +92,10 @@ if (mode === 'legacy-recording') {
     old.exec(
       "INSERT INTO orderbook_snapshots (exchange, symbol, timestamp, bids, asks) VALUES ('mexc', 'T', 1, '[[1,200]]', '[]')",
     );
+    // An upgrade that fails halfway leaves version 1 as it was, so the next open can upgrade it.
+    old.exec("CREATE TRIGGER stop_upgrade BEFORE UPDATE ON schema_version BEGIN SELECT RAISE(ABORT, 'stopped'); END");
+    assert.throws(() => runMigrations(old), /stopped/);
+    old.exec('DROP TRIGGER stop_upgrade');
     old.close();
     db.insertOrderbookSnapshot('mexc', 'T', 2, [[1, 200]], [], 'coins');
     const read = () =>

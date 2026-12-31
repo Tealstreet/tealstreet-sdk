@@ -103,14 +103,18 @@ export function getCurrentVersion(db: Database): number {
  * Run all pending migrations
  */
 export function runMigrations(db: Database): void {
-  const currentVersion = getCurrentVersion(db);
+  // One transaction: a stop halfway must not leave a changed table at its old version.
+  db.transaction(() => {
+    const currentVersion = getCurrentVersion(db);
 
-  for (const migration of migrations) {
-    if (migration.version > currentVersion) {
-      console.log(`Running migration ${migration.version}: ${migration.name}`);
-      db.exec(migration.up);
+    for (const migration of migrations) {
+      if (migration.version > currentVersion) {
+        console.log(`Running migration ${migration.version}: ${migration.name}`);
+        // Trimmed: Bun drops an error in the last statement when blank space follows it.
+        db.exec(migration.up.trim());
+      }
     }
-  }
+  }).immediate();
 }
 
 /**
