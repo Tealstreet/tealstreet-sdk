@@ -462,6 +462,29 @@ fn an_old_unexplained_move_is_forgotten() {
     assert!((host.landed.landed("a") - 0.4).abs() < 1e-9);
 }
 
+/// A fill whose price is not known comes as 0 (TEAL-1440), which is never the worse price.
+#[test]
+fn a_fill_without_a_price_takes_the_next_one_known() {
+    for direction in DIRECTIONS {
+        let mut host = Host::new(direction, HELD);
+        for price in [0.0, 59_000.0] {
+            let fill = Fill {
+                id: None,
+                order_id: "a".into(),
+                symbol: SYMBOL.into(),
+                side: host.side(),
+                price,
+                amount: 0.2,
+            };
+            host.observe(&[fill]);
+        }
+        let heard = host.landed.heard_lots(SYMBOL);
+        assert_eq!(heard.len(), 1, "{}", direction.name);
+        assert_eq!(heard[0].price, 59_000.0, "{}", direction.name);
+        assert!((heard[0].native_size - 0.4).abs() < 1e-9);
+    }
+}
+
 /// A cancelled part-filled order's row may stay listed: its lots are not heard again.
 #[test]
 fn a_cancelled_row_that_stays_listed_counts_nothing_more() {

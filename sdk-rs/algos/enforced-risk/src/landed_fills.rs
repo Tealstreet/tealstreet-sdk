@@ -809,7 +809,11 @@ impl LandedFills {
             .entry(id.to_owned())
             .or_insert_with(|| Seen::new(side, price));
         if valid_price(Some(price)) {
-            seen.price = worse_price(side, seen.price, price);
+            // 0 is a fill whose price is not known, so any price replaces it.
+            seen.price = match valid_price(Some(seen.price)) {
+                true => worse_price(side, seen.price, price),
+                false => price,
+            };
         }
         seen.named_at = now;
         let filled = seen.filled();
