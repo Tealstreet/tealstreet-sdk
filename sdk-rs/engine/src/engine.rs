@@ -12035,6 +12035,8 @@ mod streaming_tests {
         scoped: bool,
         needs_stored: bool,
         passes_cancelled: bool,
+        /// It has no room for another request.
+        full: bool,
         commands: Vec<Command>,
     }
 
@@ -12191,7 +12193,12 @@ mod streaming_tests {
                 ..Capabilities::BASE
             }
         }
-        fn on_command(&mut self, _cx: &mut Cx<'_, Self::Pending>, command: Command) {
+        fn on_command(&mut self, cx: &mut Cx<'_, Self::Pending>, command: Command) {
+            if self.full {
+                use crate::request_context::{Error, Operation};
+                let _ = cx.reject_command_entry(Operation::Mutation, Error::Capacity);
+                return;
+            }
             match &command {
                 Command::SubscribeOrderBook { .. } => self.book_subscribers += 1,
                 Command::UnsubscribeOrderBook { .. } => {
@@ -12731,6 +12738,87 @@ mod streaming_tests {
                 all.extend(ended(&mut engine));
             }
             assert_eq!(all[1], (2, end.to_owned()), "{new}, {how}");
+        }
+    }
+
+    /// A batch on two coins names its orders, not their coins. A cancel-all of one coin asks only for
+    /// an order whose row shows that coin.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_leaves_an_order_on_another_coin_alone() {
+        let batch = |command| {
+            let order = |symbol: &str| serde_json::json!({"symbol": symbol, "type": "limit", "side": "buy", "price": 80, "amount": 1});
+            Event::Command(Command::PlaceOrders {
+                command,
+                orders: serde_json::from_value(serde_json::json!([order("A"), order("B")]))
+                    .unwrap(),
+            })
+        };
+        let entry = r#""type":"limit","side":"buy""#;
+        for (before, listed, last, end) in [
+            // This venue's request for the whole coin misses an order without a row.
+            (true, false, Some("s2:A"), "Unknown"),
+            (true, true, Some("s2:A"), "done"),
+            (false, false, None, "Unknown"),
+            (false, true, Some("c2:8"), "done"),
+        ] {
+            let case = format!("before {before}, listed {listed}");
+            let mut engine = with_orders(&["1"]);
+            if before {
+                engine.handle(0., batch(3));
+            } else {
+                amend(&mut engine, 1, "1");
+            }
+            cancel_all(&mut engine, 2);
+            if !before {
+                engine.handle(0., batch(3));
+            }
+            sent(&mut engine);
+            if before {
+                answer(&mut engine, 2, "ok");
+            }
+            if listed {
+                list(&mut engine, "8", entry);
+                let mut other = engine.store.order("8").unwrap().clone();
+                other.id = "9".into();
+                other.symbol = "B".into();
+                engine.store.upsert_order(other);
+            }
+            answer(&mut engine, 3, r#"["8","9"]"#);
+            end_row(&mut engine, "1");
+            if !before {
+                answer(&mut engine, 1, "refused");
+            }
+            let mut ends = ended(&mut engine);
+            let asked = sent(&mut engine);
+            assert_eq!(asked, Vec::from_iter(last.map(str::to_owned)), "{case}");
+            if last.is_some() {
+                answer(&mut engine, 2, "ok");
+                ends.extend(ended(&mut engine));
+            }
+            assert_eq!(ends.last(), Some(&(2, end.into())), "{case}");
+        }
+    }
+
+    /// The last request had no room, but nothing was left for it: the whole is done, and says so once.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_whose_last_request_has_no_room_still_ends() {
+        for left in [false, true] {
+            let mut engine = with_orders(&["1", "2"]);
+            amend(&mut engine, 1, "1");
+            cancel_all(&mut engine, 2);
+            answer(&mut engine, 2, "ok");
+            if !left {
+                end_row(&mut engine, "1");
+            }
+            engine.venue.full = true;
+            answer(&mut engine, 1, "now 1");
+            let ends: Vec<_> = (ended(&mut engine).into_iter())
+                .filter(|own| own.0 == 2)
+                .collect();
+            let end = if left { "Unknown" } else { "done" };
+            assert_eq!(ends, [(2, end.into())], "left {left}");
         }
     }
 
@@ -14488,6 +14576,7 @@ mod streaming_tests {
             scoped: true,
             needs_stored: false,
             passes_cancelled: true,
+            full: false,
             commands: Vec::new(),
         });
         engine.start(0.0);
@@ -14529,6 +14618,7 @@ mod streaming_tests {
             scoped: true,
             needs_stored: false,
             passes_cancelled: true,
+            full: false,
             commands: Vec::new(),
         })
     }

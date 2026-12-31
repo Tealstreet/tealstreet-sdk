@@ -171,6 +171,13 @@ struct Write {
     accepted: Option<u64>,
 }
 
+/// An order that a command on several symbols named, before its row says which one it is on.
+struct Stray {
+    id: String,
+    closes: Closes,
+    crossed: bool,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Closes {
     No,
@@ -182,6 +189,12 @@ impl Write {
     fn on(&self, symbol: &str) -> bool {
         symbol.is_empty()
             || (self.symbols.as_ref()).is_none_or(|own| own.iter().any(|name| name == symbol))
+    }
+
+    /// Whether every order it names is on `symbol`.
+    fn only_on(&self, symbol: &str) -> bool {
+        symbol.is_empty()
+            || (self.symbols.as_ref()).is_some_and(|own| own.iter().all(|name| name == symbol))
     }
 
     /// Whether a complete order list read after its answer shows all it left.
@@ -244,6 +257,8 @@ struct Sweep {
     crossed: Vec<CommandId>,
     /// The orders those named.
     crossing: Vec<String>,
+    /// Orders that may be on another symbol. None is asked for by ID.
+    strays: Vec<Stray>,
     /// An earlier order on the symbol was unconfirmed when it began.
     uncertain: bool,
     /// Some order was cancelled ahead of the last request.
@@ -861,6 +876,12 @@ impl Splits {
             || locks.uncertain(&own.symbol)
             || own.unanswered
             || (own.kept.iter()).any(|id| own.crossing.contains(id) && own.is_open(id, store))
+            // Unless the last request reached every order on the symbol.
+            || !own.strays.is_empty()
+                && !(own.stage == Stage::Last
+                    && own.wide
+                    && !own.misses
+                    && own.strays.iter().all(|stray| !stray.crossed))
             || match own.stage {
                 Stage::Whole => own.left_beside(store),
                 _ => {
@@ -1094,6 +1115,7 @@ impl Sweep {
             unnamed_stop: false,
             crossed: Vec::new(),
             crossing: Vec::new(),
+            strays: Vec::new(),
             uncertain: locks.uncertain(symbol),
             begun: false,
             by_id: false,
@@ -1167,7 +1189,11 @@ impl Sweep {
 
     /// Whether one that went out whole left an order of `beside` open, or can't tell.
     fn left_beside(&self, store: &Store) -> bool {
-        let taken = |id: &String| self.settled.contains(id) || is_over(id, store);
+        let elsewhere = |id: &String| {
+            let row = store.order(id);
+            row.is_some_and(|row| !self.symbol.is_empty() && row.symbol != self.symbol)
+        };
+        let taken = |id: &String| self.settled.contains(id) || is_over(id, store) || elsewhere(id);
         !self.beside.is_empty() || self.unnamed || !self.arrived.iter().all(taken)
     }
 
@@ -1255,6 +1281,17 @@ impl Sweep {
                 }
             }
             let own = self.covers.iter().position(|id| id == edited);
+            if let Some(id) = answer.renames().filter(|id| *id != edited)
+                && !write.only_on(&self.symbol)
+                && store.order(id).is_none()
+            {
+                self.covers.retain(|own| own != edited);
+                return self.strays.push(Stray {
+                    id: id.clone(),
+                    closes: Closes::Mixed,
+                    crossed: false,
+                });
+            }
             match (own, answer.renames()) {
                 (Some(at), Some(id)) if id != edited => {
                     self.covers[at].clone_from(id);
@@ -1305,26 +1342,54 @@ impl Sweep {
                 return;
             }
         };
+        let known = write.only_on(&self.symbol);
         for id in ids {
-            let closes = match write.closes {
-                Closes::No => false,
-                Closes::All => true,
-                Closes::Mixed => store.order(id).is_none_or(|row| closing_row(row, store)),
+            let stray = Stray {
+                id: id.clone(),
+                closes: write.closes,
+                crossed,
             };
-            self.name(id);
-            if crossed {
-                self.crossing.push(id.clone());
-            }
-            match closes {
-                true => self.kept.push(id.clone()),
-                false => self.covers.push(id.clone()),
+            match known {
+                true => self.count(stray, store),
+                // A symbol-wide request that has not left yet reaches it, if it is on the symbol.
+                false if self.wide && !self.sent && !self.misses && !crossed => {}
+                false => self.strays.push(stray),
             }
         }
         self.look(store);
     }
 
+    /// Counts a new order on this symbol: an opening one is cancelled too, any other stays.
+    fn count(&mut self, new: Stray, store: &Store) {
+        let Stray {
+            id,
+            closes,
+            crossed,
+        } = new;
+        let closes = match closes {
+            Closes::No => false,
+            Closes::All => true,
+            Closes::Mixed => store.order(&id).is_none_or(|row| closing_row(row, store)),
+        };
+        self.name(&id);
+        if crossed {
+            self.crossing.push(id.clone());
+        }
+        match closes {
+            true => self.kept.push(id),
+            false => self.covers.push(id),
+        }
+    }
+
     /// Notes which of the named orders the venue lists by now.
     fn look(&mut self, store: &Store) {
+        for stray in std::mem::take(&mut self.strays) {
+            match store.order(&stray.id) {
+                None => self.strays.push(stray),
+                Some(row) if row.symbol == self.symbol => self.count(stray, store),
+                Some(_) => {}
+            }
+        }
         self.unlisted.retain(|id| store.order(id).is_none());
     }
 
@@ -1346,6 +1411,7 @@ impl Sweep {
             if new.is_empty()
                 && self.kept.is_empty()
                 && !self.unnamed_stop
+                && self.strays.iter().all(|own| own.closes == Closes::No)
                 && !self.placed_since
                 && !self.names_more(store)
                 && locks.clear_of(&self.symbol)
