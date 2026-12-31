@@ -112,6 +112,12 @@ What the code settles where the contract leaves room:
   a list asked for after that doesn't have it either** (`presumed_gone`; lead, 2026-12-31). Lists and
   look-ups can both lag, and a failed look-up says nothing. Until then it keeps its place among the
   three. If a list shows it later, it counts again and is cancelled with the others.
+- **One that only seems gone keeps its place for 2 more minutes** (`PLACE_MS`, lead, 2026-12-31),
+  unless the exchange itself says that it ended. The exchange accepted it, so it is most likely
+  there, and more than four could close too much once the user adds. Until then the grid is paused,
+  names the size that may have no stop and asks every 8 s. It isn't forgotten when the grid is
+  empty, and a grid that ends asks for one more list (`looks_once_more`, 8 s at most), cancels the
+  stop if that one has it, and tells the user if not.
 - **A refused stop is dropped while another waits for its answer or covers everything**
   (`other_stop_stands`). Nothing is closed for it. The next follows after 3 s while another has
   no answer, else as soon as a part needs it. A second refusal in a row pauses the grid and names the

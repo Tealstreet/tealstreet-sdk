@@ -4603,8 +4603,11 @@ async fn a_stop_that_a_list_shows_late_is_back() {
                     "the shown one stays: {live:?}"
                 );
             }
-            // Every 10 s or so one more counts as gone, so another goes.
-            assert!(grid.sim.sent(Kind::Stop) <= 6);
+            assert_eq!(grid.sim.sent(Kind::Stop), 4, "never more than four");
+            assert_eq!(
+                grid.sim.told("0.3 of your position may have no stop"),
+                lag > 10_000
+            );
             assert_eq!(grid.sim.sent(Kind::Market), 0);
             grid.sim.unlisted_from.set(None);
             grid.sim.lookups_fail.set(false);
@@ -4617,6 +4620,91 @@ async fn a_stop_that_a_list_shows_late_is_back() {
         })
         .await;
     }
+}
+
+/// The grid's position is closed while a stop only seems gone. That one would close what the trader
+/// opens next, so it is not forgotten: it goes once a list shows it, or the trader is told.
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_seems_gone_is_not_forgotten_when_the_grid_is_empty() {
+    for shows in [true, false] {
+        run(async {
+            let grid = with_a_part_fill(false, vec![Fault::Lose { landed: true }]).await;
+            // The stop goes next.
+            let first = 1 + newest(&grid);
+            grid.sim.stops_stay.set(true);
+            grid.sim.unlisted_from.set(Some(first));
+            grid.sim.unfound.set(Some(first));
+            wait(25_000).await;
+            assert_eq!(grid.sim.live_stops(), [(0.4, false), (0.4, false)]);
+            grid.op("grid:stop", json!({"id": "g", "close": true}))
+                .unwrap();
+            // Only the last list has it, and that one takes 2 s.
+            grid.sim.lists_fail.set(true);
+            wait(2_000).await;
+            assert_eq!(grid.status().0, "stopping");
+            if shows {
+                grid.sim.unlisted_from.set(None);
+                grid.sim.unfound.set(None);
+                let asked = *grid.sim.lists_asked.borrow().last().unwrap();
+                grid.sim.list_arrives(asked);
+            }
+            wait(8_000).await;
+            assert_eq!(grid.status().0, "stopped");
+            let left = if shows { vec![] } else { vec![(0.4, false)] };
+            assert_eq!(grid.sim.live_stops(), left);
+            assert_eq!(
+                grid.sim
+                    .told("We couldn’t confirm one of the grid’s stops. Check"),
+                !shows
+            );
+        })
+        .await;
+    }
+}
+
+/// Look-ups and lists never have it. It keeps its place for 2 more minutes, in which the grid keeps
+/// asking every 8 s, and only then may another go (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_seems_gone_keeps_its_place_for_two_minutes() {
+    run(async {
+        let grid = before_a_take_over().await;
+        grid.sim.unlisted_from.set(Some(1 + newest(&grid)));
+        grid.sim.lookups_fail.set(true);
+        take_over(&grid).await;
+        wait(20_000).await;
+        status(&grid, "paused", "stopUnconfirmed");
+        let lists = grid.sim.lists.get();
+        let names_size = || {
+            let text = "0.3 of your position may have no stop: we couldn’t confirm";
+            let emits = grid.sim.emits.borrow();
+            emits
+                .iter()
+                .filter(|(op, data)| op == "warning" && data.to_string().contains(text))
+                .count()
+        };
+        wait(80_000).await;
+        assert_eq!(grid.sim.sent(Kind::Stop), 4);
+        assert_eq!(names_size(), 1, "said once");
+        assert!((8..=12).contains(&(grid.sim.lists.get() - lists)));
+        wait(100_000).await;
+        assert!(grid.sim.sent(Kind::Stop) > 4);
+
+        // The exchange says that it ended, which makes room at once.
+        let grid = before_a_take_over().await;
+        grid.sim.unlisted_from.set(Some(1 + newest(&grid)));
+        grid.sim.lookups_fail.set(true);
+        take_over(&grid).await;
+        let fourth = newest(&grid);
+        wait(20_000).await;
+        assert_eq!(grid.sim.sent(Kind::Stop), 4);
+        grid.sim.rows.borrow_mut().get_mut(&fourth).unwrap().open = false;
+        grid.sim.unlisted_from.set(None);
+        grid.sim.lookups_fail.set(false);
+        wait(12_000).await;
+        assert_eq!(grid.sim.sent(Kind::Stop), 5);
+        assert_eq!(grid.state()["unprotectedSize"], 0.0);
+    })
+    .await;
 }
 
 fn newest(grid: &Grid) -> u64 {

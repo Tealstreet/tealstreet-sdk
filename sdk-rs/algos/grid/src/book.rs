@@ -64,6 +64,9 @@ const LIST_MS: f64 = 8_000.0;
 /// every `LIST_MS`, as the account's grids share Hyperliquid's request limit.
 const SHOW_MS: f64 = 2_000.0;
 const SHOW_READS: usize = 4;
+/// How long a stop that only seems gone keeps its place in the count. The exchange accepted it, so
+/// it is most likely there, and more stops would protect nothing (lead, 2026-12-31).
+const PLACE_MS: f64 = 120_000.0;
 /// What the grids of one account may send at once and then each second, below the 128 and 16
 /// that the server allows a user (`venue_budget.rs`), so that a cancel by hand still gets through.
 const WRITE_BURST: f64 = 112.0;
@@ -171,6 +174,9 @@ struct Order {
     /// Ended only because a look-up and a list both missed it. If a list shows it later, it is back.
     #[serde(default)]
     presumed_gone: bool,
+    /// Until then it still counts among the stops that could be live.
+    #[serde(default)]
+    place_until: Option<f64>,
     /// No such list came in time, and the user knows.
     #[serde(skip)]
     unproven: bool,
@@ -360,6 +366,10 @@ pub(crate) struct GridBook {
     held_back_since: Option<f64>,
     /// The user knows about that part.
     told_held_back: bool,
+    /// And how large it is.
+    told_size: bool,
+    /// When a grid that is about to end asked for its last list.
+    last_look_at: Option<f64>,
     /// Something filled while the position was being read, so that read proves nothing.
     read_outdated: bool,
     close_retries: u32,
@@ -514,6 +524,11 @@ impl Order {
         self.takes_over && !self.shown && self.state == State::Live
     }
 
+    /// It could be live, so no other may take its place.
+    fn keeps_place(&self) -> bool {
+        self.state != State::Ended || self.place_until.is_some()
+    }
+
     /// That, and it isn't being cancelled: only a list says whether it is there.
     fn awaits_list(&self) -> bool {
         self.not_shown() && self.cancel == Cancel::No
@@ -579,6 +594,8 @@ impl GridBook {
             maybe_shared: false,
             held_back_since: None,
             told_held_back: false,
+            told_size: false,
+            last_look_at: None,
             read_outdated: false,
             close_retries: 0,
             close_retry_at: 0.0,
@@ -1290,6 +1307,7 @@ impl GridBook {
             lists: 0,
             missed_at: None,
             presumed_gone: false,
+            place_until: None,
             unproven: false,
         });
         self.levels[index].attached = Some(key);
@@ -1508,6 +1526,10 @@ impl GridBook {
         };
         order.reading = false;
         if order.state == State::Ended {
+            if let (true, Looked::Found(found)) = (order.presumed_gone, found) {
+                self.revive(key, now);
+                self.observe(key, found, now);
+            }
             return;
         }
         let found = match found {
@@ -1743,14 +1765,20 @@ impl GridBook {
             }
             let listed = order.client_id.as_deref().and_then(|id| (view.listed)(id));
             if order.state == State::Ended {
-                // It was there after all, so it counts again and goes with the others.
                 if order.presumed_gone && listed == Some(true) {
-                    let order = self.order(key);
-                    order.state = State::Live;
-                    order.presumed_gone = false;
-                    order.shown = true;
-                    order.cancel = Cancel::No;
-                    self.check(key, view.now, true);
+                    self.revive(key, view.now);
+                    continue;
+                }
+                let Some(until) = order.place_until else {
+                    continue;
+                };
+                if view.now >= until {
+                    self.order(key).place_until = None;
+                } else if view.now >= order.next_list() {
+                    if !order.reading {
+                        self.order(key).check_at = Some(view.now);
+                    }
+                    self.read_orders(key, view.now);
                 }
                 continue;
             }
@@ -1797,6 +1825,9 @@ impl GridBook {
                 let order = self.order(key);
                 order.list_after = None;
                 order.presumed_gone = true;
+                // One without an answer was sent long ago, so a list had the time to show it.
+                let since = if not_shown { view.now } else { order.asked_at };
+                order.place_until = Some(since + PLACE_MS);
                 self.ended(key, view.now);
                 continue;
             }
@@ -1813,11 +1844,23 @@ impl GridBook {
         }
     }
 
+    /// It was there after all, so it counts again and goes with the others.
+    fn revive(&mut self, key: Key, now: f64) {
+        let order = self.order(key);
+        order.state = State::Live;
+        order.presumed_gone = false;
+        order.place_until = None;
+        order.shown = true;
+        order.cancel = Cancel::No;
+        self.check(key, now, true);
+    }
+
     fn stop_unproven(&mut self, takes_over: bool) {
         let bare = self.unprotected();
         if bare > 0.0 && self.told_held_back {
             // Said already, about all of them.
         } else if bare > 0.0 {
+            self.told_size = true;
             self.halt(
                 StopReason::StopUnconfirmed,
                 format!(
@@ -2259,7 +2302,7 @@ impl GridBook {
     }
 
     fn stops_full(&self) -> bool {
-        let open = |key: &&Key| self.orders[key].state != State::Ended;
+        let open = |key: &&Key| self.orders[key].keeps_place();
         self.guard.stops.iter().filter(open).count() >= OPEN_STOPS
     }
 
@@ -2273,7 +2316,8 @@ impl GridBook {
         }
         self.told_held_back = true;
         // `stop_unproven` has said it.
-        if self.reason != Some(StopReason::StopUnconfirmed) {
+        if !self.told_size {
+            self.told_size = true;
             self.halt(
                 StopReason::StopUnconfirmed,
                 format!("{bare} of your position may have no stop: {why}"),
@@ -2285,7 +2329,7 @@ impl GridBook {
     /// part without. Only while the position is just the grid's: there, one more at the same price
     /// closes nothing of the user's (lead, 2026-12-31).
     fn may_take_over(&self) -> bool {
-        let open = |stop: &&Order| stop.state != State::Ended;
+        let open = |stop: &&Order| stop.keeps_place();
         let stops = self.guard.stops.iter().map(|key| &self.orders[key]);
         let open: Vec<&Order> = stops.filter(open).collect();
         open.len() == OPEN_STOPS
@@ -2566,6 +2610,7 @@ impl GridBook {
         } else {
             self.held_back_since = None;
             self.told_held_back = false;
+            self.told_size = false;
         }
         // A stop that cannot be placed must not keep the bare remainder resting.
         let failed = self.guard.stop_failed.is_some();
@@ -3096,7 +3141,8 @@ impl GridBook {
             return;
         }
         if self.held_by(0..self.levels.len(), 0.0) != Some(0.0) {
-            let old: Vec<Key> = self.guard.stops.iter().copied().filter(ended).collect();
+            let gone = |key: &Key| !self.orders[key].keeps_place();
+            let old: Vec<Key> = self.guard.stops.iter().copied().filter(gone).collect();
             for key in &old[..old.len().saturating_sub(KEPT_ENDED_STOPS)] {
                 self.guard.stops.retain(|other| other != key);
                 self.retire(*key);
@@ -3122,7 +3168,12 @@ impl GridBook {
         {
             let done = std::mem::take(&mut self.guard);
             for key in done.stops.into_iter().chain(done.markets) {
-                self.retire(key);
+                // It may still be there, and would close what the user opens next.
+                if self.orders[&key].keeps_place() {
+                    self.guard.stops.push(key);
+                } else {
+                    self.retire(key);
+                }
             }
         }
     }
@@ -3351,7 +3402,7 @@ impl GridBook {
             });
             // A stop that is due to be sent again.
             let retrying = self.guard.protect_at > view.now;
-            if !settling && !retrying {
+            if !settling && !retrying && !self.looks_once_more(view) {
                 self.stopped(self.any(lost));
             }
             return;
@@ -3390,6 +3441,9 @@ impl GridBook {
                 }
                 return;
             }
+            if self.looks_once_more(view) {
+                return;
+            }
             self.tell(format!(
                 "A position of {} is still open that the grid didn’t open. The grid’s other stops stay.",
                 view.live
@@ -3397,7 +3451,9 @@ impl GridBook {
             self.stopped(self.any(lost));
             return;
         }
-        if !self.any(|order| order.state != State::Ended && !lost(order)) {
+        if !self.any(|order| order.state != State::Ended && !lost(order))
+            && !self.looks_once_more(view)
+        {
             self.stopped(self.any(lost));
         }
     }
@@ -3426,8 +3482,23 @@ impl GridBook {
         }
     }
 
+    /// Whether a last list is on its way before the grid ends: a stop that only seemed gone may be
+    /// in it, and nothing cancels that one afterwards. It waits `LIST_MS` at most.
+    fn looks_once_more(&mut self, view: &View<'_>) -> bool {
+        let seems_gone = |key: &Key| self.orders[key].place_until.is_some();
+        let Some(key) = self.guard.stops.iter().copied().find(seems_gone) else {
+            return false;
+        };
+        let Some(since) = self.last_look_at else {
+            self.last_look_at = Some(view.now);
+            self.read_orders(key, view.now);
+            return true;
+        };
+        view.now < since + LIST_MS && view.orders_read_at.is_none_or(|at| at <= since)
+    }
+
     fn stopped(&mut self, lost_stop: bool) {
-        if lost_stop {
+        if lost_stop || self.any(|order| order.place_until.is_some()) {
             self.tell(
                 "We couldn’t confirm one of the grid’s stops. Check your open orders and position."
                     .into(),
@@ -3521,6 +3592,7 @@ impl GridBook {
             lists: 0,
             missed_at: None,
             presumed_gone: false,
+            place_until: None,
             unproven: false,
         });
         self.effects.push(Effect::Place {
@@ -3545,10 +3617,14 @@ impl GridBook {
             .flat_map(|level| [level.retry_at, level.close_rests_until]);
         let stops = self.guard.stops.iter().map(|key| &self.orders[key]);
         let stops = stops
-            .filter(|stop| stop.unanswered() || stop.awaits_list())
+            .filter(|stop| stop.unanswered() || stop.awaits_list() || stop.place_until.is_some())
             .flat_map(|stop| {
-                let listed = stop.list_after.map(|_| stop.next_list());
-                let late = stop.list_after.map(|after| after + LIST_MS);
+                let asks = stop.list_after.is_some() || stop.place_until.is_some();
+                let listed = asks.then(|| stop.next_list());
+                let late = stop
+                    .list_after
+                    .map(|after| after + LIST_MS)
+                    .or(stop.place_until);
                 [Some(stop.asked_at + STOP_ANSWER_MS), listed, late]
             });
         let duration = self
@@ -3571,6 +3647,7 @@ impl GridBook {
             .chain(grace)
             .chain(stops.flatten())
             .chain(self.stops_first_until)
+            .chain(self.last_look_at.map(|since| since + LIST_MS))
             .chain(
                 self.held_back_since
                     .into_iter()
