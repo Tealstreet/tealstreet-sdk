@@ -82,8 +82,8 @@ pub struct Request {
     command: CommandId,
     step: Step,
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl Request {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn budget_write_owned(&self) -> bool {
         !matches!(self.step, Step::Leverage { expected: None, .. })
     }

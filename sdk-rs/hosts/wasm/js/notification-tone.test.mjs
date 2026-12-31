@@ -98,25 +98,34 @@ test('both signing-failure wordings still prove no send despite a nested network
   assert.equal(isUnknownOutcome({ message: 'Signing isn’t available for this account', outcome: 'unknown' }), true);
 });
 
-// Rule 5: cleanup keeps waiting only for the same NotSent fence under either server wording.
+// Rule 5: cleanup keeps waiting only for an unconfirmed order: the older NotSent fence under either
+// wording, and the cancel-all that went out and ended Unknown.
 test('scripted cleanup recognizes old and new cancel-all fences without admitting other failures', () => {
   const source = readFileSync(new URL('../../../harness/live-smoke.mjs', import.meta.url), 'utf8');
-  const start = source.indexOf('const waitingForRead =');
+  const start = source.indexOf('const message = String(error?.message);');
   const end = source.indexOf(' { failed = true; break; }', start);
   assert.ok(start >= 0 && end > start);
   const fragment = source.slice(start, end);
-  const declarationEnd = fragment.indexOf(';') + 1;
-  const condition = fragment.slice(declarationEnd).trim().slice('if ('.length, -1);
-  const waiting = new Function('error', 'end', `${fragment.slice(0, declarationEnd)} return !(${condition});`);
-  const oldMessage = 'Placement outcome is uncertain; reconcile before cancel-all';
-  const newMessage = 'An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders.';
-  for (const message of [oldMessage, newMessage]) {
-    assert.equal(waiting({ message, outcome: 'notSent' }, Infinity), true);
-    assert.equal(waiting({ message, outcome: 'unknown' }, Infinity), false);
-    assert.equal(waiting({ message, outcome: 'rejected' }, Infinity), false);
-    assert.equal(waiting({ message, outcome: 'notSent' }, 0), false);
+  const conditionStart = fragment.lastIndexOf('if (');
+  assert.ok(conditionStart > 0);
+  const condition = fragment.slice(conditionStart + 'if ('.length, -1);
+  const waiting = new Function('error', 'end', 'pause',
+    `${fragment.slice(0, conditionStart)} return !(${condition});`);
+  const fences = {
+    'Placement outcome is uncertain; reconcile before cancel-all': 'notSent',
+    'An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders.': 'notSent',
+    'An earlier order hasn’t been confirmed and may still be open. Check your open orders.': 'unknown',
+  };
+  for (const [message, own] of Object.entries(fences)) {
+    for (const outcome of ['notSent', 'unknown', 'rejected', undefined]) {
+      assert.equal(waiting({ message, outcome }, Infinity, 100), outcome === own, `${outcome}: ${message}`);
+    }
+    assert.equal(waiting({ message, outcome: own }, 0, 100), false);
   }
-  assert.equal(waiting({ message: 'Other refusal', outcome: 'notSent' }, Infinity), false);
+  for (const outcome of ['notSent', 'unknown', 'rejected']) {
+    assert.equal(waiting({ message: 'Other refusal', outcome }, Infinity, 100), false);
+  }
+  assert.equal(waiting(undefined, Infinity, 100), false);
 });
 
 // Rule 5 (#3726): exercise the actual Rust display predicate/template; native unit tests cover the full functions in CI.

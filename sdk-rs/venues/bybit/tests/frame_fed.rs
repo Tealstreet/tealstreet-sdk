@@ -642,6 +642,60 @@ fn a_stop_amend_after_a_partial_switch_uses_the_symbols_own_mode() {
     assert!(body.contains(r#""positionIdx":0"#), "{body}");
 }
 
+/// TEAL-1409: with another BTCUSDT order unconfirmed, a whole-position stop still moves. A
+/// Partial one may fall back to cancel-then-place, so it stays, and says a new one can be added.
+#[test]
+fn a_held_symbol_moves_only_the_stop_bybit_edits_in_place() {
+    for (amount, moves) in [(0.0, true), (0.01, false)] {
+        let mut h = frame_fed();
+        load(&mut h);
+        h.engine
+            .apply_frame(h.now, &one_way_position_frame(), true)
+            .unwrap();
+        let mut orders = h.engine.store().orders().to_vec();
+        orders[0].amount = amount;
+        orders[0].remaining = amount;
+        h.engine.store_mut().set_orders(orders);
+        let now = h.now;
+        h.engine
+            .hold_orders(now, "BTCUSDT", now, now + 600_000.0, "sl-1");
+        h.collect();
+        h.command(Command::AmendOrder {
+            command: 2,
+            id: "sl-1".into(),
+            price: Some(95.0),
+            amount: None,
+        });
+        if moves {
+            h.await_request("/v5/position/trading-stop");
+            assert!(h.has_request("/v5/position/trading-stop"));
+        } else {
+            assert!(h.requests.is_empty(), "{:?}", h.paths());
+            let refusal = h.result(2).cloned().unwrap().unwrap_err();
+            assert!(refusal.contains("You can add a new stop"), "{refusal}");
+        }
+    }
+}
+
+#[test]
+fn an_entrys_stop_scope_decides_which_stops_are_known_apart() {
+    for (scope, apart) in [("order", "sl-1"), ("position", "")] {
+        let mut h = frame_fed();
+        load(&mut h);
+        h.engine
+            .apply_frame(h.now, &one_way_position_frame(), true)
+            .unwrap();
+        let entry = serde_json::json!({"symbol":"BTCUSDT","type":"limit","side":"buy",
+            "amount":0.01,"price":100,"stopLoss":90,"attachedStopScope":scope});
+        h.command(Command::PlaceOrders {
+            command: 2,
+            orders: vec![serde_json::from_value(entry).unwrap()],
+        });
+        assert!(h.result(2).is_none(), "{scope}: {:?}", h.result(2));
+        assert_eq!(h.engine.stops_apart("BTCUSDT"), apart, "{scope}");
+    }
+}
+
 #[test]
 fn a_partial_switch_names_the_symbols_that_kept_their_mode() {
     let h = partially_switched_to_hedge();

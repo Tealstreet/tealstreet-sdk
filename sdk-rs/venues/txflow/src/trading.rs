@@ -30,6 +30,9 @@ struct Job {
     command: CommandId,
     custody: Custody,
     steps: VecDeque<Step>,
+    /// A cancel-all's symbol: its orders are listed when it starts, so one that a job ahead of
+    /// it placed is among them.
+    sweep: Option<String>,
     ids: Vec<String>,
     waiting: Vec<(String, Option<String>)>,
     /// A write took effect, so a later failure cannot mean nothing happened.
@@ -152,6 +155,7 @@ impl TxFlow {
         } else {
             safe_cex_engine::request_context::Operation::Read
         };
+        let mut sweep = None;
         let (id, built) = match command {
             Command::PlaceOrders { command, orders } => (command, self.place_steps(cx, &orders)),
             Command::CancelOrders { command, ids } => {
@@ -193,19 +197,9 @@ impl TxFlow {
                 (command, refs.and_then(|refs| self.cancel_steps(cx, &refs)))
             }
             Command::CancelSymbolOrders { command, symbol } => {
-                let refs = cx
-                    .store
-                    .orders()
-                    .iter()
-                    .filter(|o| o.symbol == symbol)
-                    .map(|o| CancelOrderRef {
-                        id: o.id.clone(),
-                        symbol: o.symbol.clone(),
-                    })
-                    .collect::<Vec<_>>();
-                // A nuke sends every row: a stop left behind can still fire, and a refusal
-                // for one row must not keep the rest open.
-                (command, self.cancel_wires(&refs))
+                let steps = self.sweep_steps(cx.store, &symbol);
+                sweep = Some(symbol);
+                (command, steps)
             }
             Command::AmendOrder {
                 command,
@@ -390,6 +384,7 @@ impl TxFlow {
                     command: id,
                     custody,
                     steps,
+                    sweep,
                     ids: vec![],
                     waiting: vec![],
                     effective: false,
@@ -594,6 +589,22 @@ impl TxFlow {
         }
         self.cancel_wires(refs)
     }
+    /// Every row, as a nuke needs: a stop left behind can still fire, and a refusal for one row
+    /// must not keep the rest open.
+    fn sweep_steps(
+        &self,
+        store: &safe_cex_engine::Store,
+        symbol: &str,
+    ) -> Result<VecDeque<Step>, String> {
+        let rows = store.orders().iter().filter(|o| o.symbol == symbol);
+        let refs: Vec<_> = rows
+            .map(|o| CancelOrderRef {
+                id: o.id.clone(),
+                symbol: o.symbol.clone(),
+            })
+            .collect();
+        self.cancel_wires(&refs)
+    }
     fn cancel_wires(&self, refs: &[CancelOrderRef]) -> Result<VecDeque<Step>, String> {
         let mut wires = Vec::with_capacity(refs.len());
         for r in refs {
@@ -690,6 +701,15 @@ impl TxFlow {
         }
         if !self.trade_ready(cx) {
             return;
+        }
+        if let Some(symbol) = self.trading.active.as_mut().and_then(|j| j.sweep.take()) {
+            match self.sweep_steps(cx.store, &symbol) {
+                Ok(steps) => self.trading.active.as_mut().unwrap().steps = steps,
+                Err(error) => {
+                    self.finish_trade(cx, Err(not_sent(error)));
+                    return;
+                }
+            }
         }
         let Some(job) = self.trading.active.as_mut() else {
             self.finish_trade(cx, Err(not_sent("TxFlow active trade is missing")));

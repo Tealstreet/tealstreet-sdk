@@ -9991,14 +9991,15 @@ adapter relocation/deletion and retargets those test-only imports.
 
 ### Uncertain-placement fence (Phase A)
 
+Superseded for cancel-all and for moving a stop, here and in the venue notes below:
+[`callers/writes-beside-an-unconfirmed-order.md`](callers/writes-beside-an-unconfirmed-order.md).
+
 A placing scope that sealed Unknown marks its symbols uncertain until a fresh
 order read reconciles them. A venue that opts into
 `fence_uncertain_placements` now refuses a later `PlaceOrders` or amend on an
 uncertain symbol NotSent ("Placement outcome is uncertain; reconcile before
 placing or amending"), so a user retry cannot duplicate a possibly placed order.
-Cancel by ID stays admitted; cancel-all keeps each venue's existing
-`fence_uncertain_cancel_all` disposition (default refused until reconcile, Phemex
-admitted). A venue opts in only when `reconcile_uncertain` starts a fresh read
+Cancel by ID and cancel-all stay admitted. A venue opts in only when `reconcile_uncertain` starts a fresh read
 (or joins one dispatched after the write); without that hook the fence could
 hang, which is why the default is off. While a symbol stays uncertain the engine
 re-asks the hook with backoff (1 s doubling to 30 s, restarted by a new seal)
@@ -10022,7 +10023,7 @@ venue-local same-ID amend fence stays as is.
 Phase B (#2288) covers it: the fence no longer needs a lock scope. On an opted-in venue whose
 placements or amends hold no scope (guard flags off: Binance x4, Bybit,
 Crypto.com, BingX, ApeX, Hyperliquid, Paradex), entry still refuses a fenced
-symbol (cancel-all as its `fence_uncertain_cancel_all` declares), and every
+symbol, and every
 admitted placement or amend is marked with its symbols (all
 symbols for an amend whose symbol is unknown). An Unknown outcome on that
 command (managed, single-Context or legacy `cx.request`) fences them and queues

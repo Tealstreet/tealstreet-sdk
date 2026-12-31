@@ -3806,13 +3806,8 @@ fn transport_timeout_cancel_all_goes_out_now_and_cancels_the_late_landing_after_
         200,
         r#"{"code":0,"data":{"orderID":"old-live","ordStatus":"Canceled"}}"#,
     );
-    assert!(a.iter().any(|a| matches!(
-        a,
-        Action::Notice(Notice::CommandDone {
-            command: 172,
-            result: _
-        })
-    )));
+    assert_eq!(failure(&a).outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(failure(&a).message.contains("may still be open"));
     let (timer, wake) = latest_timer(&a).expect("read still owed");
     assert_eq!(wake, 66_000.);
     let a = at(&mut e, wake, Event::TimerFired { timer });
@@ -3907,7 +3902,8 @@ fn failed_late_cancel_is_reported_as_an_error() {
             symbol: "BTCUSDT".into(),
         }),
     );
-    assert_eq!(done(&a), Ok("[]".into()), "nothing known to cancel yet");
+    let error = done(&a).expect_err("nothing known to cancel yet");
+    assert!(error.contains("may still be open"), "{error}");
     let (timer, wake) = latest_timer(&a).unwrap();
     let a = at(&mut e, wake, Event::TimerFired { timer });
     let read = open_order_reads(&a).remove(0);
@@ -4003,7 +3999,7 @@ fn lose_then_cancel_all(
             symbol: "BTCUSDT".into(),
         }),
     );
-    assert_eq!(done(&a), Ok("[]".into()));
+    assert!(done(&a).unwrap_err().contains("may still be open"));
     latest_timer(&a).expect("read owed after signed expiry")
 }
 

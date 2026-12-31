@@ -2277,9 +2277,11 @@ fn order_read_with_a_rejected_row_does_not_clear_an_uncertain_placement() {
         }
         e.handle(
             5_009.0,
-            Event::Command(Command::CancelSymbolOrders {
+            Event::Command(Command::PlaceOrders {
                 command: 2,
-                symbol: "BTCUSDT".into(),
+                orders: vec![order(
+                    r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":39000}"#,
+                )],
             }),
         );
         let refused = prepared(&mut e, 5_009.0).iter().any(|a| {
@@ -2839,9 +2841,11 @@ fn a_rejected_row_with_a_stored_copy_still_releases_the_fence() {
         }
         e.handle(
             5_009.0,
-            Event::Command(Command::CancelSymbolOrders {
+            Event::Command(Command::PlaceOrders {
                 command: 2,
-                symbol: "BTCUSDT".into(),
+                orders: vec![order(
+                    r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":39000}"#,
+                )],
             }),
         );
         let refused = prepared(&mut e, 5_009.0).iter().any(|a| {

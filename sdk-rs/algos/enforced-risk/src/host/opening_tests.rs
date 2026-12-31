@@ -294,7 +294,7 @@ fn an_unreadable_book_is_not_past() {
 // TS (enforcedRiskGate.autoStopOwnStop): "is refused in auto stop loss wording, as an add without its own stop is"
 #[test]
 fn words_a_no_stop_refusal_as_auto_stop_loss_not_there_yet() {
-    let worded = |reason| auto_stop_worded(refused(reason, None));
+    let worded = |reason| auto_stop_worded(refused(reason, None), &linear());
     assert_eq!(
         message_of(&worded(Refusal::NoStop)),
         Some(messages::auto_no_stop_yet().text.as_str())
@@ -335,11 +335,11 @@ fn words_a_no_stop_refusal_as_auto_stop_loss_not_there_yet() {
         message_info: None,
         entries,
     };
-    let outcome = auto_stop_worded(refused(Refusal::UnknownBracket, Some(warning)));
+    let outcome = auto_stop_worded(refused(Refusal::UnknownBracket, Some(warning)), &linear());
     assert_eq!(
         message_of(&outcome),
         Some(
-            messages::auto_unstopped_entries("buy 0.1 at 60000, sell 0.25 at 61000.5")
+            messages::auto_unstopped_entries("buy 0.1 BTC at 60000, sell 0.25 BTC at 61000.5")
                 .text
                 .as_str()
         )
@@ -475,7 +475,10 @@ fn admits_at_the_core_price(book: Book) {
             );
             assert_eq!(
                 outcome,
-                auto_stop_worded(enforce_opening_risk(&book, &admitted, GateMode::Cap))
+                auto_stop_worded(
+                    enforce_opening_risk(&book, &admitted, GateMode::Cap),
+                    &book.ctx.market
+                )
             );
         }
         (
@@ -499,7 +502,10 @@ fn admits_at_the_core_price(book: Book) {
             );
             assert_eq!(
                 outcome,
-                auto_stop_worded(enforce_opening_risk(&tightened, &admitted, GateMode::Cap))
+                auto_stop_worded(
+                    enforce_opening_risk(&tightened, &admitted, GateMode::Cap),
+                    &tightened.ctx.market
+                )
             );
         }
         (OpeningDecision::Refuse { reason, .. }, AutoStopOpening::None(none)) => {
@@ -1265,29 +1271,36 @@ fn a_floor_refusal_is_worded_as_the_floors_only_where_the_gate_refuses() {
         message: "core".into(),
         message_info: None,
     });
-    assert_eq!(refused_wording(&cap, Some(0.5)), None);
+    assert_eq!(refused_wording(&cap, Some(0.5), &linear()), None);
     assert_eq!(
-        refused_wording(&refused(Refusal::NoStop, None), Some(0.5)),
-        auto_stop_wording(&refused(Refusal::NoStop, None))
+        refused_wording(&refused(Refusal::NoStop, None), Some(0.5), &linear()),
+        auto_stop_wording(&refused(Refusal::NoStop, None), &linear())
     );
-    assert!(auto_stop_wording(&refused(Refusal::NoStop, None)).is_some());
+    assert!(auto_stop_wording(&refused(Refusal::NoStop, None), &linear()).is_some());
     assert_eq!(
-        refused_wording(&refused(Refusal::ExceedsMaxLoss, None), Some(0.5)),
+        refused_wording(
+            &refused(Refusal::ExceedsMaxLoss, None),
+            Some(0.5),
+            &linear()
+        ),
         Some(messages::auto_no_fit_distance(0.5))
     );
     assert_eq!(
-        refused_wording(&refused(Refusal::ExceedsMaxLoss, None), None),
+        refused_wording(&refused(Refusal::ExceedsMaxLoss, None), None, &linear()),
         None
     );
     assert_eq!(
-        refused_wording(&refused(Refusal::OverRisked, None), Some(0.5)),
+        refused_wording(&refused(Refusal::OverRisked, None), Some(0.5), &linear()),
         Some(messages::auto_no_fit_distance(0.5))
     );
     // auto stop loss's own reasons keep their words
     for reason in [Refusal::NotFullyStopped, Refusal::RestingNeedsStop] {
-        let worded = auto_stop_wording(&refused(reason, None));
+        let worded = auto_stop_wording(&refused(reason, None), &linear());
         assert!(worded.is_some(), "{reason:?}");
-        assert_eq!(refused_wording(&refused(reason, None), Some(0.5)), worded);
+        assert_eq!(
+            refused_wording(&refused(reason, None), Some(0.5), &linear()),
+            worded
+        );
     }
     // review A of #4414: the gate's other refusals on the real book are not the floor's
     for reason in [
@@ -1298,7 +1311,7 @@ fn a_floor_refusal_is_worded_as_the_floors_only_where_the_gate_refuses() {
         Refusal::NoPrice,
     ] {
         assert_eq!(
-            refused_wording(&refused(reason, None), Some(0.5)),
+            refused_wording(&refused(reason, None), Some(0.5), &linear()),
             None,
             "{reason:?}"
         );

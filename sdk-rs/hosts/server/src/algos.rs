@@ -2840,6 +2840,11 @@ pub(crate) async fn run_with_identity(
                 use safe_cex_exec::native::CancelAllScope;
                 match sweep_handle.capabilities().cancel_all {
                     CancelAll::Native => CancelAllScope::Native,
+                    CancelAll::EachOpenSymbol | CancelAll::EachPlacedSymbol
+                        if placed.incomplete() =>
+                    {
+                        CancelAllScope::SomeSymbols(placed.symbols())
+                    }
                     CancelAll::EachOpenSymbol | CancelAll::EachPlacedSymbol => {
                         CancelAllScope::Symbols(placed.symbols())
                     }
