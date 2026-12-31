@@ -1814,7 +1814,7 @@ fn auto_worded(outcome: Outcome, book: &Book, admitted: &Candidate, mode: GateMo
             )
         );
     if !by_venue {
-        return auto_stop_worded(outcome);
+        return auto_stop_worded(outcome, &book.ctx.market);
     }
     enforce_opening_risk(book, admitted, mode)
 }

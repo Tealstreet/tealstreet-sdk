@@ -343,6 +343,8 @@ together can risk many times the max loss.
 
 Host messages are `host::messages::RuntimeMessage`: the web's `trade.enforced-risk-runtime-*` key, its
 params, and the English default, so a host translates them as the web does today.
+Every size in them goes through `native_size_text`, the web's `nativeSizeText`: coins, the quote currency on an inverse
+market, contracts only for quanto. Never print a native size on its own.
 
 ## The JSON boundary (`js/`, TEAL-751)
 

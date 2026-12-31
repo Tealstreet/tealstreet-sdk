@@ -624,9 +624,10 @@ const FAMILIES: Record<string, Family> = {
     run: (rng) => {
       const book = genBook(rng);
       const input = drawn({ book, candidate: genCandidate(rng, book), gateMode: rng.pick(['cap', 'refuse']) });
-      const outcome = enforceOpeningRisk(buildBook(input.book), input.candidate as never, input.gateMode as never);
+      const built = buildBook(input.book);
+      const outcome = enforceOpeningRisk(built, input.candidate as never, input.gateMode as never);
       spoken.clear();
-      const worded = (opening.autoStopWorded as (o: unknown) => unknown)(outcome);
+      const worded = (opening.autoStopWorded as (o: unknown, market: unknown) => unknown)(outcome, built.ctx.market);
       return { input, output: { outcome: worded, worded: wordedOf(worded) } };
     },
   },

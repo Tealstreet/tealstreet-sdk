@@ -1158,29 +1158,20 @@ fn beta_an_old_inflight_read_cannot_clear_a_new_uncertain_write() {
         .unwrap();
     assert_ne!(old.id, fresh.id);
     reply(&mut e, &old, r#"{"error":[],"result":{"open":{}}}"#);
-    e.handle(
-        NOW,
-        Event::Command(Command::CancelSymbolOrders {
-            command: 83,
-            symbol: "XBT/USD".into(),
-        }),
-    );
+    let retry = |command| {
+        let mut order = opts("limit", 49.);
+        order.symbol = "XBT/USD".into();
+        let orders = vec![order];
+        Event::Command(Command::PlaceOrders { command, orders })
+    };
+    e.handle(NOW, retry(83));
     let actions = e.drain_plain().collect::<Vec<_>>();
     assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed {command:83, error}) if error.message.contains("confirm") && error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
     reply(&mut e, &fresh, r#"{"error":[],"result":{"open":{}}}"#);
     reply(&mut e, &old, r#"{"error":[],"result":{"open":{}}}"#);
-    e.handle(
-        NOW,
-        Event::Command(Command::CancelSymbolOrders {
-            command: 84,
-            symbol: "XBT/USD".into(),
-        }),
-    );
-    assert!(
-        e.drain_plain()
-            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 84, .. })))
-    );
+    e.handle(NOW, retry(84));
+    assert!(requests(&mut e).iter().any(|r| r.url.ends_with("AddOrder")));
 }
 
 #[test]

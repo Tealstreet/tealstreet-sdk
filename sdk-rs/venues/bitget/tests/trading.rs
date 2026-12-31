@@ -1210,7 +1210,7 @@ fn retained_conditional_cancels_require_their_own_semantic_ack() {
 }
 
 #[test]
-fn ambiguous_placement_ack_cannot_be_followed_by_false_empty_cancel_all_success() {
+fn an_empty_cancel_all_after_an_ambiguous_placement_ack_does_not_end_as_done() {
     let mut h = Harness::classic();
     h.engine.store_mut().set_orders(vec![]);
     place(&mut h, vec![limit()]);
@@ -1225,11 +1225,15 @@ fn ambiguous_placement_ack_cannot_be_followed_by_false_empty_cancel_all_success(
         command: 2,
         symbol: "BTCUSDT".into(),
     });
+    let (request, sent) = body(&mut h, "/batch-cancel-orders");
+    let named = &sent["orderIdList"];
+    let answer = json!({"code":"00000","data":{"successList":named,"failureList":[]}});
+    h.reply(request, 200, &answer.to_string());
+    let (_, result) = h.done.iter().find(|(id, _)| *id == 2).unwrap();
+    let error = result.as_ref().unwrap_err();
     assert!(
-        h.done
-            .iter()
-            .any(|(id, result)| *id == 2 && result.is_err()),
-        "a missing native ID must not mean the order was never placed"
+        error.contains("may still be open"),
+        "a missing native ID must not mean the order was never placed: {error}"
     );
 }
 

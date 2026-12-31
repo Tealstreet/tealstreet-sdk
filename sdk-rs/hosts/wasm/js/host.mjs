@@ -664,7 +664,7 @@ export class EngineHost {
   }
 
   // Preserve native argument counts without per-message closures or rest arrays.
-  invoke(fn, a, b, c, d) {
+  invoke(fn, a, b, c, d, e) {
     this.assertHttpHandoffIdle();
     if (!this.checkAlgoOwner()) return;
     try {
@@ -695,7 +695,8 @@ export class EngineHost {
         case 2: result = fn.call(this.engine, a); break;
         case 3: result = fn.call(this.engine, a, b); break;
         case 4: result = fn.call(this.engine, a, b, c); break;
-        default: result = fn.call(this.engine, a, b, c, d); break;
+        case 5: result = fn.call(this.engine, a, b, c, d); break;
+        default: result = fn.call(this.engine, a, b, c, d, e); break;
       }
       if (this.engine.failed?.()) {
         this.failEngine(new Error('Engine resource identities exhausted'));
@@ -958,17 +959,25 @@ export class EngineHost {
     return this.invoke(this.engine.unansweredOrders) ?? undefined;
   }
 
+  /** The stops and take profits on one of those symbols that are none of its unanswered orders;
+   * empty when it cannot tell, disposed, or on an older build. */
+  stopsApart(symbol) {
+    if (this.disposed || typeof this.engine.stopsApart !== 'function') return [];
+    return this.invoke(this.engine.stopsApart, symbol).split(',').filter(Boolean);
+  }
+
   /** Whether a group of requests is being handed off: until that returns, most calls throw. */
   get handingOffHttp() { return Boolean(this.managedHttp?.groupHandoff); }
 
   /** Hold one symbol an earlier engine's `unansweredOrders` named, whose order may still land for
    * `landsInMs`, until the data source sends orders read after both that and this call, or until
-   * `endsInMs`. `false`, holding nothing, on an older build or a disposed engine. */
-  holdOrders(symbol, landsInMs, endsInMs) {
+   * `endsInMs`. Of its stops only those in `apart`, that engine's `stopsApart`, may move meanwhile.
+   * `false`, holding nothing, on an older build or a disposed engine. */
+  holdOrders(symbol, landsInMs, endsInMs, apart = []) {
     this.assertHttpHandoffIdle();
     if (this.disposed || typeof this.engine.holdOrders !== 'function') return false;
     const now = this.transport.now();
-    this.run(this.invoke(this.engine.holdOrders, symbol, now + landsInMs, now + endsInMs, now));
+    this.run(this.invoke(this.engine.holdOrders, symbol, now + landsInMs, now + endsInMs, now, apart.join(',')));
     return true;
   }
 
