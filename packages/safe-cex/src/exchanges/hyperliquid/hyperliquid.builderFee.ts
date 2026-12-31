@@ -44,100 +44,6 @@ export type { HyperliquidBuilderConfig } from './hyperliquid.constants';
 export const DEFAULT_BUILDER_FEE_TENTHS_BPS = TEALSTREET_BUILDER_FEE;
 export const DEFAULT_BUILDER_FEE_RATE = builderFeeRateFromTenthsBps(DEFAULT_BUILDER_FEE_TENTHS_BPS);
 
-// Network configurations for automatic switching
-const ARBITRUM_ONE_CHAIN = {
-  chainId: '0xa4b1', // 42161
-  chainName: 'Arbitrum One',
-  nativeCurrency: {
-    name: 'Ether',
-    symbol: 'ETH',
-    decimals: 18,
-  },
-  rpcUrls: ['https://arb1.arbitrum.io/rpc'],
-  blockExplorerUrls: ['https://arbiscan.io'],
-};
-
-const ARBITRUM_SEPOLIA_CHAIN = {
-  chainId: '0x66eee', // 421614
-  chainName: 'Arbitrum Sepolia',
-  nativeCurrency: {
-    name: 'Ether',
-    symbol: 'ETH',
-    decimals: 18,
-  },
-  rpcUrls: ['https://sepolia-rollup.arbitrum.io/rpc'],
-  blockExplorerUrls: ['https://sepolia.arbiscan.io'],
-};
-
-/**
- * Switch the wallet to the correct network for Hyperliquid signing
- *
- * @param testnet - Whether to switch to testnet (Arbitrum Sepolia) or mainnet (Arbitrum One)
- * @returns True if the network was switched successfully, false otherwise
- */
-async function switchToCorrectNetwork(
-  testnet: boolean,
-  assertCurrent: () => void,
-): Promise<{ success: boolean; error?: string }> {
-  if (typeof window === 'undefined' || !window.ethereum) {
-    return { success: false, error: 'No Ethereum wallet detected' };
-  }
-
-  const targetChain = testnet ? ARBITRUM_SEPOLIA_CHAIN : ARBITRUM_ONE_CHAIN;
-  const targetChainId = targetChain.chainId;
-
-  // Helper to try switching
-  const trySwitch = async (): Promise<boolean> => {
-    assertCurrent();
-    try {
-      await window!.ethereum!.request({
-        method: 'wallet_switchEthereumChain',
-        params: [{ chainId: targetChainId }],
-      });
-    } catch {
-      assertCurrent();
-      return false;
-    }
-    assertCurrent();
-    return true;
-  };
-
-  // Helper to try adding chain
-  const tryAddChain = async (): Promise<boolean> => {
-    assertCurrent();
-    try {
-      await window!.ethereum!.request({
-        method: 'wallet_addEthereumChain',
-        params: [targetChain],
-      });
-    } catch {
-      assertCurrent();
-      return false;
-    }
-    assertCurrent();
-    return true;
-  };
-
-  // First attempt: try switching directly
-  if (await trySwitch()) {
-    return { success: true };
-  }
-
-  // Second attempt: try adding the chain, then switch
-  if (await tryAddChain()) {
-    // After adding, try switching again
-    if (await trySwitch()) {
-      return { success: true };
-    }
-  }
-
-  // If both failed, return helpful error message
-  return {
-    success: false,
-    error: `Please manually switch to ${targetChain.chainName} in your wallet before approving`,
-  };
-}
-
 /**
  * Check if a user has approved builder fee for a specific builder
  *
@@ -214,6 +120,7 @@ export async function checkBuilderFeeApproved(
  * @param maxFeeRate - The maximum fee rate to approve (e.g., "0.01%")
  * @param testnet - Whether to use testnet configuration
  * @param nonce - Optional nonce (defaults to current timestamp)
+ * @param chainId - The chain to sign for (defaults to Arbitrum). Everybody who signs one message must use the same
  * @returns The signature components (r, s, v) and nonce
  */
 export async function signBuilderFeeApproval(
@@ -222,11 +129,12 @@ export async function signBuilderFeeApproval(
   maxFeeRate: string = DEFAULT_BUILDER_FEE_RATE,
   testnet: boolean = false,
   nonce?: number,
+  chainId?: number,
 ): Promise<{ signature: Signature; nonce: number }> {
   const actualNonce = nonce ?? Date.now();
   const { domain, types, message } = approvalTypedData(
     { type: 'approveBuilderFee', maxFeeRate, builder: builderAddress },
-    { nonce: actualNonce, testnet },
+    { nonce: actualNonce, testnet, chainId },
   );
 
   // Sign the typed data
@@ -249,6 +157,7 @@ export async function signBuilderFeeApproval(
  * @param nonce - The nonce used in signing
  * @param signature - The signature components
  * @param testnet - Whether to use testnet API
+ * @param chainId - The chain that was signed for (defaults to Arbitrum)
  * @returns The result of the approval submission
  */
 export async function submitBuilderFeeApproval(
@@ -257,11 +166,13 @@ export async function submitBuilderFeeApproval(
   nonce: number,
   signature: Signature,
   testnet: boolean = false,
+  chainId?: number,
 ): Promise<BuilderFeeApprovalResult> {
   try {
     const result = await postApproval({ type: 'approveBuilderFee', builder: builderAddress, maxFeeRate }, signature, {
       nonce,
       testnet,
+      chainId,
     });
 
     if (result.status === 'err') {
@@ -356,16 +267,6 @@ export async function approveBuilderFeeWithBrowserWallet(
 
   try {
     assertCurrent();
-    // Switch to the correct network before signing
-    const networkResult = await switchToCorrectNetwork(testnet, assertCurrent);
-    assertCurrent();
-    if (!networkResult.success) {
-      return {
-        success: false,
-        message: networkResult.error || 'Failed to switch to the correct network',
-      };
-    }
-
     // Create provider and get signer
     const wallet = window!.ethereum!;
     // Ethers can defer another wallet mutation inside getSigner/signTypedData.
@@ -396,13 +297,23 @@ export async function approveBuilderFeeWithBrowserWallet(
       };
     }
 
-    // Sign the approval
+    // Hyperliquid takes any chain, so the wallet stays on the one it is on.
+    const { chainId } = await provider.getNetwork();
     assertCurrent();
-    const { signature, nonce } = await signBuilderFeeApproval(signer, builder, maxFeeRate, testnet);
+
+    // Sign the approval
+    const { signature, nonce } = await signBuilderFeeApproval(
+      signer,
+      builder,
+      maxFeeRate,
+      testnet,
+      undefined,
+      Number(chainId),
+    );
 
     // Submit to Hyperliquid
     assertCurrent();
-    const result = await submitBuilderFeeApproval(builder, maxFeeRate, nonce, signature, testnet);
+    const result = await submitBuilderFeeApproval(builder, maxFeeRate, nonce, signature, testnet, Number(chainId));
     assertCurrent();
 
     if (result.success) {

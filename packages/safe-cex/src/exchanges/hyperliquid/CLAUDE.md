@@ -203,7 +203,7 @@ it reads `frontendOpenOrders` at startup, on each order refresh and every 10 s.
 | `hyperliquid.utils.ts`       | `symbolToCoin()` (display symbol to API coin format), `calculatePricePrecision()` (CCXT-compatible price precision algorithm).                                                                                                                                                                                      |
 | `hyperliquid.errors.ts`      | `HyperliquidAPIError` class and `handleApiError()` utility.                                                                                                                                                                                                                                                         |
 | `hyperliquid.rateLimiter.ts` | Shared weighted REST limiter (1200 weight/minute) plus request-weight classification for `/info` and `/exchange`.                                                                                                                                                                                                   |
-| `hyperliquid.agent.ts`       | Agent wallet (API wallet) creation and approval via browser wallet (MetaMask). Handles EIP-712 `ApproveAgent` signing, network switching (Arbitrum One / Sepolia).                                                                                                                                                  |
+| `hyperliquid.agent.ts`       | Agent wallet (API wallet) creation and approval via browser wallet (MetaMask). Handles EIP-712 `ApproveAgent` signing on the chain the wallet is on.                                                                                                                                                                |
 | `hyperliquid.approvals.ts`   | The messages of `ApproveAgent` and `ApproveBuilderFee`, and sending them. No wallet and no `ethers`: `hyperliquid.agent.ts`, `hyperliquid.builderFee.ts` and the browser client share it.                                                                                                                           |
 | `hyperliquid.builderFee.ts`  | Builder fee approval and checking. EIP-712 `ApproveBuilderFee` signing, `checkBuilderFeeApproved()` REST check, `approveBuilderFeeWithBrowserWallet()` full browser flow.                                                                                                                                           |
 | `hyperliquid.cross-cache.ts` | Cross-context singleton cache for order identification and fill deduplication. Uses `sessionStorage` + `BroadcastChannel` for cross-worker/iframe synchronization. Manages the cloid placement records, pre-placement cache, pending orders cache, and seen fills set.                                                                      |
@@ -339,8 +339,8 @@ Resilience contract:
 Agent wallets are limited-permission wallets that can trade on behalf of the main wallet but cannot withdraw or transfer funds. Created via `hyperliquid.agent.ts`:
 
 1. Generate random `ethers.Wallet` locally
-2. Switch browser wallet to correct Arbitrum network (One for mainnet, Sepolia for testnet)
-3. Sign `ApproveAgent` message with main wallet via `signTypedData`
+2. Read the chain that the browser wallet is on. Hyperliquid takes any, so never ask the wallet to switch
+3. Sign `ApproveAgent` message with main wallet via `signTypedData`, for that chain
 4. Submit to Hyperliquid `/exchange` with action type `approveAgent`
 5. Return agent address + private key
 
