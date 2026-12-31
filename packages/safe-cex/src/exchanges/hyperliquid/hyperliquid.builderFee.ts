@@ -259,7 +259,7 @@ export async function submitBuilderFeeApproval(
   testnet: boolean = false,
 ): Promise<BuilderFeeApprovalResult> {
   try {
-    const result = await postApproval({ type: 'approveBuilderFee', maxFeeRate, builder: builderAddress }, signature, {
+    const result = await postApproval({ type: 'approveBuilderFee', builder: builderAddress, maxFeeRate }, signature, {
       nonce,
       testnet,
     });

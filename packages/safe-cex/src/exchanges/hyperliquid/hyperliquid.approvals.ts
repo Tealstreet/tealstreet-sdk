@@ -60,21 +60,23 @@ export async function postApproval(
   context: ApprovalContext,
   signal?: AbortSignal,
 ): Promise<{ status?: string; response?: unknown }> {
+  const { type, ...fields } = approval;
   const { nonce, testnet } = context;
   const response = await fetch(`${testnet ? BASE_URLS.TESTNET : BASE_URLS.PRODUCTION}/exchange`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       action: {
-        ...approval,
+        type,
         hyperliquidChain: testnet ? 'Testnet' : 'Mainnet',
         signatureChainId: `0x${chainOf(context).toString(16)}`,
+        ...fields,
         nonce,
       },
       signature,
       nonce,
     }),
-    signal,
+    ...(signal && { signal }),
   });
   return (await response.json()) as { status?: string; response?: unknown };
 }
