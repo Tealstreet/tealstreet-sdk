@@ -213,6 +213,7 @@ describe('createCoreAdapter', () => {
           summary: 'placeOrders 2x BTCUSDT',
           ok: false,
           error: 'second leg response lost',
+          failure,
           partialOrderIds: ['accepted-1'],
           outcome: 'unknown',
         },
@@ -256,6 +257,7 @@ describe('createCoreAdapter', () => {
           summary: 'placeOrders 2x BTCUSDT',
           ok: false,
           error: failure.message,
+          failure,
         },
       ]);
     });
@@ -327,6 +329,7 @@ describe('createCoreAdapter', () => {
         expect(partial.partialOrderCount).toBe(2);
         expect(partial.totalOrderCount).toBe(3);
         expect(writes[0]).toMatchObject({ ok: false, partialOrderCount: 2, totalOrderCount: 3 });
+        expect(writes[0].failure).toBe(failure);
         expect(Object.isFrozen(partial.partialOrderIds)).toBe(true);
         ids.push('not-part-of-this-failure');
         expect(partial.partialOrderIds).toEqual(['accepted-1', 'accepted-2']);
