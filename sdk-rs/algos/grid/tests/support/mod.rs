@@ -118,6 +118,10 @@ pub struct Sim {
     pub stop_lookups_take: Cell<u64>,
     /// How many such answers were asked for while they were slow.
     pub slow_stop_lookups: Cell<u32>,
+    /// How much longer the answer to each next stop takes.
+    pub stops_take: RefCell<VecDeque<u64>>,
+    /// No read of the positions succeeds.
+    pub positions_fail: Cell<bool>,
     /// How much longer the answer to a market close takes.
     pub closes_take: Cell<u64>,
     /// The most the grid ever held or could have come to hold.
@@ -422,6 +426,44 @@ impl Sim {
         });
     }
 
+    /// A stop that is not the grid's. Returns its ID.
+    pub fn others_stop(&self, client_id: &str, price: f64, amount: f64) -> u64 {
+        let id = self.next();
+        let row = Row {
+            client_id: client_id.into(),
+            kind: Kind::Stop,
+            price,
+            amount,
+            filled: 0.0,
+            open: true,
+            waiting: false,
+            parent: None,
+            whole: false,
+            side: OrderSide::Sell,
+        };
+        self.rows.borrow_mut().insert(id, row);
+        self.publish(Change {
+            orders: true,
+            ..Change::default()
+        });
+        id
+    }
+
+    /// Everything on the coin is cancelled by someone else.
+    pub fn cancel_all(&self) {
+        for (id, _) in [Kind::Level, Kind::Close, Kind::Stop]
+            .map(|of| self.open(of))
+            .concat()
+        {
+            self.remove(id);
+            self.rows.borrow_mut().get_mut(&id).unwrap().open = false;
+        }
+        self.publish(Change {
+            orders: true,
+            ..Change::default()
+        });
+    }
+
     /// `(size, for the whole position)` of every live stop that can fire.
     pub fn live_stops(&self) -> Vec<(f64, bool)> {
         let stops = self.open(Kind::Stop);
@@ -694,6 +736,10 @@ impl AccountPort for Sim {
             Command::Venue {
                 action: VenueAction::ReadPositions,
                 ..
+            } if self.positions_fail.get() => Some(Err(unknown())),
+            Command::Venue {
+                action: VenueAction::ReadPositions,
+                ..
             } => Some(Ok("null".into())),
             Command::Venue {
                 action: VenueAction::RefreshOrders { symbols: None },
@@ -733,6 +779,11 @@ impl AccountPort for Sim {
             && kind(&orders[0]) == Kind::Market
         {
             ms += self.closes_take.get();
+        }
+        if let Command::PlaceOrders { orders, .. } = &command
+            && kind(&orders[0]) == Kind::Stop
+        {
+            ms += self.stops_take.borrow_mut().pop_front().unwrap_or(0);
         }
         Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(ms)).await;

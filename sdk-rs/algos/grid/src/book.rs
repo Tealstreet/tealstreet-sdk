@@ -53,8 +53,10 @@ const KEPT_ENDED_STOPS: usize = 8;
 /// How long the shared stop may go without an answer before it is looked up, and before another is
 /// sent while the position is only the grid's (lead, 2026-12-30).
 const STOP_ANSWER_MS: f64 = 3_000.0;
-/// The most shared stops without an answer. After that only proof makes room for another.
-const UNANSWERED_STOPS: usize = 3;
+/// The most shared stops that have not ended, answered or not (lead, 2026-12-30). After that one
+/// must end before another goes.
+const OPEN_STOPS: usize = 3;
+const UNCONFIRMED: &str = "we couldn’t confirm the ones the grid sent";
 /// How long a fresh list of the open orders may take to say whether a stop is there. The grid then
 /// pauses, and keeps asking.
 const LIST_MS: f64 = 8_000.0;
@@ -139,6 +141,10 @@ struct Order {
     /// Sent to replace a stop that would also close part of what the user added. That one
     /// still covers the fill if this one fails.
     replaces: bool,
+    /// The one stop above `OPEN_STOPS`: once the exchange has shown it, it takes over from the
+    /// live ones.
+    #[serde(default)]
+    takes_over: bool,
     /// When it was sent, or taken up from a saved copy.
     #[serde(skip)]
     asked_at: f64,
@@ -185,6 +191,9 @@ struct Guard {
     stops: Vec<Key>,
     markets: Vec<Key>,
     stop_retries: u32,
+    /// Refused in a row while another stop waited for its answer.
+    #[serde(skip)]
+    stops_dropped: u32,
     #[serde(skip)]
     protect_at: f64,
     /// The stop could not be placed, and why.
@@ -326,6 +335,14 @@ pub(crate) struct GridBook {
     read_positions_at: f64,
     /// A position read that began after the last change to what the grid holds.
     positions_fresh: bool,
+    /// The position may hold more than the grid does: it is larger, or was not read since a
+    /// restart or a dropped stream. No new or larger stop may then count on it being only the
+    /// grid's, and `shared` follows once that has lasted (lead, 2026-12-30).
+    maybe_shared: bool,
+    /// Since when a part has no stop and none may be sent.
+    held_back_since: Option<f64>,
+    /// The user knows about that part.
+    told_held_back: bool,
     /// Something filled while the position was being read, so that read proves nothing.
     read_outdated: bool,
     close_retries: u32,
@@ -527,6 +544,9 @@ impl GridBook {
             reading_positions: false,
             read_positions_at: 0.0,
             positions_fresh: false,
+            maybe_shared: false,
+            held_back_since: None,
+            told_held_back: false,
             read_outdated: false,
             close_retries: 0,
             close_retry_at: 0.0,
@@ -1139,7 +1159,14 @@ impl GridBook {
                         }
                         self.outdate_positions();
                     }
-                    Role::Stop => self.guard.stop_retries = 0,
+                    Role::Stop => {
+                        self.guard.stop_retries = 0;
+                        self.guard.stops_dropped = 0;
+                        self.told_held_back = false;
+                        if self.orders[&key].takes_over {
+                            self.check(key, now, true);
+                        }
+                    }
                     Role::Close(index) => self.levels[index].refusals = 0,
                     Role::Attached(_) | Role::Leftover => {}
                 }
@@ -1163,6 +1190,16 @@ impl GridBook {
                     Role::Stop if placement == Placement::Unknown => {}
                     Role::Stop if replaces => {
                         self.replacement_failed(placement, amount, &reason, now)
+                    }
+                    // Another one covers, or may. Once that is known, `protect` decides again
+                    // (lead, 2026-12-30).
+                    Role::Stop if self.other_stop_stands() => {
+                        self.guard.protect_at = now + STOP_ANSWER_MS;
+                        self.guard.stops_dropped += 1;
+                        // Once may be chance. After that the part has been without for too long.
+                        if self.guard.stops_dropped > 1 {
+                            self.held_back(0.0, UNCONFIRMED, now);
+                        }
                     }
                     Role::Stop => self.stop_failed(placement, reason, now),
                     Role::Market { all } => self.market_failed(all, placement, &reason, now),
@@ -1211,6 +1248,7 @@ impl GridBook {
             rested: false,
             whole_position: false,
             replaces: false,
+            takes_over: false,
             asked_at: now,
             list_after: None,
             listed_at: 0.0,
@@ -1665,7 +1703,9 @@ impl GridBook {
 
     fn stop_unproven(&mut self) {
         let bare = self.unprotected();
-        if bare > 0.0 {
+        if bare > 0.0 && self.told_held_back {
+            // Said already, about all of them.
+        } else if bare > 0.0 {
             self.halt(
                 StopReason::StopUnconfirmed,
                 format!(
@@ -2037,6 +2077,9 @@ impl GridBook {
         if self.exact() {
             return self.exact_size().map(|(size, _)| size);
         }
+        if self.maybe_shared {
+            return self.held_by(all.filter(loose), self.own_excess());
+        }
         if part == Some(0.0) {
             return part;
         }
@@ -2061,11 +2104,11 @@ impl GridBook {
 
     /// What the levels' own stops would close beyond what their levels hold.
     fn own_excess(&self) -> f64 {
-        if !self.shared {
+        if !self.shared && !self.maybe_shared {
             return 0.0;
         }
         let all = 0..self.levels.len();
-        all.filter(|index| self.own_too_large(*index))
+        all.filter(|index| self.own_exceeds(*index))
             .filter_map(|index| {
                 let stop = &self.orders[&self.levels[index].attached?];
                 Some(stop.amount - stop.filled - self.held(index)?)
@@ -2092,6 +2135,62 @@ impl GridBook {
         keys.any(|key| self.orders[key].state == state)
     }
 
+    /// Another shared stop is waiting for its answer, or is live and covers everything.
+    fn other_stop_stands(&self) -> bool {
+        let mut stops = self.guard.stops.iter().map(|key| &self.orders[key]);
+        stops.any(Order::unanswered)
+            || (!self.live_stops().is_empty() && self.bare_of(false) == Some(0.0))
+    }
+
+    fn stops_full(&self) -> bool {
+        let open = |key: &&Key| self.orders[key].state != State::Ended;
+        self.guard.stops.iter().filter(open).count() >= OPEN_STOPS
+    }
+
+    /// A part has no stop and none may be sent now. After `wait` the grid pauses and names the
+    /// size, while whatever it waits for is still being asked for (lead, 2026-12-30).
+    fn held_back(&mut self, wait: f64, why: &str, now: f64) {
+        let since = *self.held_back_since.get_or_insert(now);
+        let bare = self.unprotected();
+        if self.told_held_back || bare <= 0.0 || now < since + wait {
+            return;
+        }
+        self.told_held_back = true;
+        // `stop_unproven` has said it.
+        if self.reason != Some(StopReason::StopUnconfirmed) {
+            self.halt(
+                StopReason::StopUnconfirmed,
+                format!("{bare} of your position may have no stop: {why}"),
+            );
+        }
+    }
+
+    /// Whether one stop more than `OPEN_STOPS` may go, to take over from live ones that leave a
+    /// part without. Only while the position is just the grid's: there, one more at the same price
+    /// closes nothing of the user's (lead, 2026-12-31).
+    fn may_take_over(&self) -> bool {
+        let open = |stop: &&Order| stop.state != State::Ended;
+        let stops = self.guard.stops.iter().map(|key| &self.orders[key]);
+        let open: Vec<&Order> = stops.filter(open).collect();
+        open.len() == OPEN_STOPS
+            && !self.exact()
+            && !self.maybe_shared
+            && !open.iter().any(|stop| stop.takes_over && stop.unanswered())
+            && !self.live_stops().is_empty()
+    }
+
+    /// The exchange accepted the stop that takes over, but has not shown it yet. Until it has,
+    /// the ones it replaces stay.
+    fn taking_over(&self, view: &View<'_>) -> bool {
+        let shown = |stop: &Order| {
+            let id = stop.client_id.as_deref();
+            stop.rested || id.and_then(|id| (view.listed)(id)) == Some(true)
+        };
+        let live = self.live_stops();
+        let mut live = live.iter().map(|(key, _)| &self.orders[key]);
+        live.any(|stop| stop.takes_over && !shown(stop))
+    }
+
     /// Whether another shared stop must wait for the ones without an answer. While the position is
     /// only the grid's, two at the same price do no harm and a part without one does, so another
     /// goes after a while. In a shared one the second would also close what the user has, so the
@@ -2103,11 +2202,7 @@ impl GridBook {
             .map(|stop| stop.asked_at)
             .collect();
         let last = sent.iter().copied().fold(f64::MIN, f64::max);
-        !sent.is_empty()
-            && (self.exact()
-                || self.exceeded(view)
-                || sent.len() >= UNANSWERED_STOPS
-                || view.now < last + STOP_ANSWER_MS)
+        !sent.is_empty() && (self.exact() || self.maybe_shared || view.now < last + STOP_ANSWER_MS)
     }
 
     /// Whole lots within both the grid's inventory and the live position, rounded down: a
@@ -2160,6 +2255,7 @@ impl GridBook {
             self.run_checks(view.now);
             self.check_limits(view);
             self.check_position(view);
+            self.maybe_shared = (self.uncertain && !self.positions_fresh) || self.exceeded(view);
             self.protect(view);
             if self.stops_first_until.is_none() {
                 self.cancel_levels(view);
@@ -2363,6 +2459,9 @@ impl GridBook {
         }
         if self.bare_of(false) != Some(0.0) {
             self.stop_bare(view);
+        } else {
+            self.held_back_since = None;
+            self.told_held_back = false;
         }
         // A stop that cannot be placed must not keep the bare remainder resting.
         let failed = self.guard.stop_failed.is_some();
@@ -2377,10 +2476,14 @@ impl GridBook {
                 MissingStop::CancelUnprotectedLevel => {
                     if !self.levels[index].condemned {
                         self.levels[index].condemned = true;
-                        let open = self.plan.levels[index].open;
-                        self.tell(format!(
-                            "The level at {open} lost its stop, so it is being cancelled"
-                        ));
+                        // Its stop goes with it when the grid cancels it.
+                        let leaves = |key: Key| self.orders[&key].cancel != Cancel::No;
+                        if !self.levels[index].open.is_some_and(leaves) {
+                            let open = self.plan.levels[index].open;
+                            self.tell(format!(
+                                "The level at {open} lost its stop, so it is being cancelled"
+                            ));
+                        }
                     }
                 }
                 MissingStop::PlaceStopThenCancelLevel => self.levels[index].condemned |= failed,
@@ -2393,7 +2496,11 @@ impl GridBook {
     fn fit_stops(&mut self, view: &View<'_>) {
         // While fills may be missing, what the grid holds is not known.
         let open = |key: &Key| self.orders[key].state != State::Ended;
-        if self.closing() || self.uncertain || self.guard.markets.iter().any(open) {
+        if self.closing()
+            || self.uncertain
+            || self.guard.markets.iter().any(open)
+            || self.taking_over(view)
+        {
             return;
         }
         if self.exact() {
@@ -2479,13 +2586,17 @@ impl GridBook {
         !again.is_empty()
     }
 
-    /// A level's own stop is for more than the level still holds, as part of it was closed.
+    /// That is too large, as the user shares the position.
     fn own_too_large(&self, index: usize) -> bool {
+        self.shared && self.own_exceeds(index)
+    }
+
+    /// A level's own stop is for more than the level still holds, as part of it was closed.
+    fn own_exceeds(&self, index: usize) -> bool {
         let left = |key: Key| self.orders[&key].amount - self.orders[&key].filled;
         let stop = self.levels[index].attached.map(left);
         let held = self.held(index).filter(|held| *held > 0.0);
-        self.shared
-            && self.attached_covers(index)
+        self.attached_covers(index)
             && held
                 .zip(stop)
                 .is_some_and(|(held, stop)| stop > held + self.market.amount_step / 2.0)
@@ -2588,6 +2699,7 @@ impl GridBook {
     fn replace_stop(&mut self, size: f64, view: &View<'_>) {
         // One that has no answer may be live, so no second one is sent.
         if self.guard.replace_failed
+            || self.stops_full()
             || view.now < self.guard.protect_at
             || self.protection(State::Sending)
             || self.protection(State::Unknown)
@@ -2667,6 +2779,11 @@ impl GridBook {
             }
             return;
         }
+        let takes_over = self.may_take_over();
+        if self.stops_full() && !takes_over {
+            self.held_back(STOP_ANSWER_MS, UNCONFIRMED, view.now);
+            return;
+        }
         if self.stop_unanswered(view) || self.stop_paced(view) {
             return;
         }
@@ -2682,7 +2799,10 @@ impl GridBook {
             AfterCancel::PlaceStop { .. } if self.cannot_stop(size) => self.tell_bare(),
             // It would cover the whole position, which may hold more than the grid's part.
             // `check_position` settles that first.
-            AfterCancel::PlaceStop { size } if self.too_small(size) && self.exceeded(view) => {}
+            AfterCancel::PlaceStop { size } if self.too_small(size) && self.maybe_shared => {
+                self.held_back(LIST_MS, "we’re still reading your position", view.now);
+                return;
+            }
             // One for the whole position still covers, so nothing is closed if this one fails.
             AfterCancel::PlaceStop { size }
                 if self.live_stops().iter().any(|stop| stop.1.is_infinite()) =>
@@ -2692,7 +2812,9 @@ impl GridBook {
                 }
             }
             AfterCancel::PlaceStop { size } => {
-                self.send_stop(size, view);
+                self.held_back_since = None;
+                let key = self.send_stop(size, view);
+                self.order(key).takes_over = takes_over;
             }
             // After a restore every stop is unknown until it is read, so look first.
             AfterCancel::PauseAndWarn if self.stops_first_until.is_some() => {}
@@ -3271,6 +3393,7 @@ impl GridBook {
             rested: false,
             whole_position: whole,
             replaces: false,
+            takes_over: false,
             asked_at: view.now,
             list_after: None,
             listed_at: 0.0,
@@ -3321,6 +3444,11 @@ impl GridBook {
             .chain(grace)
             .chain(stops.flatten())
             .chain(self.stops_first_until)
+            .chain(
+                self.held_back_since
+                    .into_iter()
+                    .flat_map(|since| [since + STOP_ANSWER_MS, since + LIST_MS]),
+            )
             .filter(|at| *at > now)
             .min_by(f64::total_cmp)
     }

@@ -3,7 +3,7 @@
 //! goes out beside it. Whatever arrives for a job first brings that job back to the active place.
 use super::*;
 use safe_cex_engine::Store;
-use safe_cex_engine::client_order_id::GRID_MARKER;
+use safe_cex_engine::client_order_id::is_from_grid;
 
 /// Jobs under way at once: one ordinary and three that passed it. With the setting slot that is
 /// five writes, one short of the six connections a browser opens to one host.
@@ -180,9 +180,8 @@ impl Job {
     /// only on purpose, when the first has no answer and one too many does less harm than none
     /// (lead, 2026-12-30).
     fn places_like(&self, order: &PlaceOrderOpts) -> bool {
-        let marked = |id: &str| id.starts_with(GRID_MARKER);
-        if order.kind == OrderType::StopLoss && order.client_order_id.as_deref().is_some_and(marked)
-        {
+        let grids = order.client_order_id.as_deref().is_some_and(is_from_grid);
+        if order.kind == OrderType::StopLoss && grids {
             return false;
         }
         let (placed, _) = self.written();
