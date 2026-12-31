@@ -5422,6 +5422,9 @@ original identity.
 The failed host write event stays `ok: false` with its existing error string,
 and carries the same partial IDs, outcome and valid counts. It does not expose
 them as successful `orderIds`. The successful batch result remains unchanged.
+`failure` is the error itself, so a host never has to find it again by its text;
+where the orders went one by one, `results` has each order's own result and
+`outcome` is `unknown` as soon as one part's is.
 Web, CLI and mobile host bindings share this adapter contract.
 
 Scripts catching the rejected batch and hosts consuming `HostWriteEvent` can
