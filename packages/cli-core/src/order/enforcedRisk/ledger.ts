@@ -8,7 +8,7 @@ import type {
   SentBrackets,
 } from './policy';
 
-import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
+import { fillNativeSize } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
 import { OrderSide, OrderStatus, OrderType } from '@tealstreet/safe-cex/src/types';
 import { createEvidenceReads } from '@tealstreet/script-api-core/src/order/evidenceReads';
 import { cliTradeSpec, nativeRemainingOf } from './book';
@@ -58,6 +58,10 @@ interface UnprovenFills {
   from: number | null;
   moved: number;
   heardAt: number;
+  /** False once one was sized by a stand-in price, or not at all: then no move proves them, only a read. */
+  exact: boolean;
+  /** One had no size at all. */
+  unsized: boolean;
 }
 const unproven = new Map<string, UnprovenFills>();
 let countsProven: ((account: string) => void) | undefined;
@@ -500,7 +504,7 @@ const judgeUnproven = (account: string, exchange: ExchangeLike) => {
     const noise = 1e-9 * (Math.abs(position ?? 0) + Math.abs(held.moved));
     // flat proves it too, but not where the fills are still to show
     const closed = position === 0 && held.from !== null && held.from !== 0;
-    if (closed || (movedBy !== null && Math.abs(movedBy - held.moved) <= noise)) proven.push(key);
+    if (closed || (held.exact && movedBy !== null && Math.abs(movedBy - held.moved) <= noise)) proven.push(key);
     else symbols.add(held.symbol);
   }
   return { symbols: [...symbols], proven };
@@ -518,6 +522,7 @@ export const unprovenCliFills = (account: string, exchange: ExchangeLike): strin
   return symbols;
 };
 
+/** A `move` of 0 is a fill nothing could size: answers whether it is the first of them. */
 const noteUnproven = (
   account: string,
   symbol: string,
@@ -525,13 +530,18 @@ const noteUnproven = (
   move: number,
   from: number | null,
   heardAt: number,
-) => {
+  exact: boolean,
+): boolean => {
   const key = `${tradeKey(account, symbol)}\u0000${leg}`;
   const held = unproven.get(key);
+  const first = move === 0 && !held?.unsized;
   if (held) {
     held.moved += move;
     held.heardAt = heardAt;
-  } else unproven.set(key, { account, symbol, leg, from, moved: move, heardAt });
+    held.exact &&= exact;
+    held.unsized ||= move === 0;
+  } else unproven.set(key, { account, symbol, leg, from, moved: move, heardAt, exact, unsized: move === 0 });
+  return first;
 };
 
 /**
@@ -539,6 +549,8 @@ const noteUnproven = (
  * units record none (`fillEventUnits`).
  */
 export const noteCliFill = (account: string, exchange: ExchangeLike, fill: OrderFillEvent): void => {
+  // the rows as they were: an order that left with this fill still says at what price it was
+  const left = watches.get(account)?.orders ?? [];
   // a store step that fails never loses the fill
   followCliStore(account, exchange);
   const watch = watchOf(account, exchange);
@@ -546,13 +558,13 @@ export const noteCliFill = (account: string, exchange: ExchangeLike, fill: Order
   // a list asked for after a gap holds what was heard before it, never what was heard in it, the same moment included
   const heardAt = current ? now() : Math.max(now(), watch.currentAt + 1);
   if (current) watch.currentAt = heardAt;
-  const units = fillEventUnits(exchange.name);
   const market = marketOf(exchange, fill.symbol);
-  if (!units || !market || !(fill.amount > 0) || !(fill.price > 0)) return;
-  const contractSize = market.contractSize || 1;
-  const nativeSize =
-    units === 'native' ? fill.amount : (market.isInverse ? fill.amount * fill.price : fill.amount) / contractSize;
-  if (!Number.isFinite(nativeSize) || nativeSize <= 0) return;
+  if (!market) return;
+  const order = [...(exchange.store?.orders ?? []), ...left].find((o) => o.id === fill.orderId);
+  const ticker = exchange.store?.tickers?.find((t) => t.symbol === fill.symbol);
+  const filled = fillNativeSize(exchange.name, market, fill, [order?.price, ticker?.mark, ticker?.last]);
+  if (!filled) return;
+  const { size: nativeSize, exact } = filled;
   const { legs } = provenLegs(exchange, fill.symbol, market);
   const hedged = isHedgedTrade({
     positions: (exchange.store?.positions ?? []).filter((p) => p.symbol === fill.symbol),
@@ -569,7 +581,8 @@ export const noteCliFill = (account: string, exchange: ExchangeLike, fill: Order
   }
   // a hedge short grows by sells
   const grows = (leg === 'short') === (fill.side === OrderSide.Sell);
-  noteUnproven(account, fill.symbol, leg, grows ? nativeSize : -nativeSize, legs[leg], heardAt);
+  const move = grows ? nativeSize : -nativeSize;
+  const firstUnsized = noteUnproven(account, fill.symbol, leg, move, legs[leg], heardAt, exact);
   stepCliLedger(account, {
     op: 'recordFill',
     event: {
@@ -584,7 +597,9 @@ export const noteCliFill = (account: string, exchange: ExchangeLike, fill: Order
     },
     positionBefore: legs[leg],
   });
-  scheduleCliVenueReads(account);
+  // nothing counts for it, so the position is read as soon as a read can prove it
+  if (firstUnsized) venueReads.soon(account, 1);
+  else scheduleCliVenueReads(account);
 };
 
 /** Rule 3: absorb fills the store position now holds. Run before every gate read. */

@@ -114,6 +114,10 @@ whether the position holds a lot, it counts beside it: twice puts the stop too n
   order's fill comes, a read asked for after it lands, or the side closes. Time never ends that. The resident asks the
   exchange itself where it has such a read; elsewhere the engine's own next dated read proves it. Not covered: an equal
   order from elsewhere whose position update comes after our fill, which looks exactly like our own.
+  **An inverse fill without a price keeps its size (TEAL-1448).** A stand-in price sizes it (`fill_native_size`; TS
+  `fillNativeSize`), and its price stays 0. As the size is not certain, the side counts as unread until a positions read
+  asked for after the fill, which also drops the stand-in's size for the row's own. With no price at all nothing counts
+  for it, so the exchange is asked at once. The CLI's ledger does the same.
 - **The CLI** keeps the ledger itself, so it passes no `LandedFills`. Its gate opens a send's fill journal from the position
   the store proves (`reserve_from_proven`), and its Auto SL reads the same ledger. It holds a loosening more simply than
   the web and the box: any fill it hears holds it until the position moves by it, a read asked for after it lands, or the
