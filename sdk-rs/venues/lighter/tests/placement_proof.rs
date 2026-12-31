@@ -850,3 +850,90 @@ fn a_late_empty_answer_keeps_the_next_order_read() {
     let out = drain_at(&mut e, &mut timers, at);
     assert_eq!(terminal(&out), Some(Ok(format!("[\"{id}\"]"))), "{out:?}");
 }
+
+/// Lighter's stream may tell all of an order before or after the transaction's answer, which names only
+/// our client index. Cancel all then asks for nothing that ended, and for all that is left.
+#[test]
+fn cancel_all_knows_an_order_that_ended_before_its_answer() {
+    for (status, filled, left, rests) in [
+        ("filled", "0.2", "0", false),
+        ("canceled", "0.1", "0.1", false),
+        ("open", "0.1", "0.1", true),
+    ] {
+        for before in [true, false] {
+            let case = format!("{status}, before {before}");
+            let mut opts = options();
+            opts.testnet = true;
+            let (mut e, socket, mut timers) = ready_tracked(opts);
+            e.store_mut().remove_orders(&["42"]);
+            e.handle(
+                NOW,
+                Event::Command(Command::PlaceOrders {
+                    command: 7,
+                    orders: vec![serde_json::from_value(limit()).unwrap()],
+                }),
+            );
+            let nonce = find(&drain(&mut e, &mut timers), "nextNonce").unwrap();
+            reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+            let send = find(&drain(&mut e, &mut timers), "sendTx").unwrap();
+            let id = {
+                let body = send.body.as_deref().unwrap();
+                let at = body.split("ClientOrderIndex%22%3A").nth(1).unwrap();
+                at.split('%').next().unwrap().to_owned()
+            };
+            let tell = |e: &mut Engine<Lighter>, timers: &mut Timers| {
+                message(e, socket, NOW, &streamed(77, &id, false, "open"));
+                drain(e, timers);
+                let last = streamed(77, &id, false, status)
+                    .replace(
+                        r#""filled_base_amount":"0""#,
+                        &format!(r#""filled_base_amount":"{filled}""#),
+                    )
+                    .replace(
+                        r#""remaining_base_amount":"0.2""#,
+                        &format!(r#""remaining_base_amount":"{left}""#),
+                    );
+                message(e, socket, NOW + 1.0, &last);
+                drain(e, timers);
+            };
+            if before {
+                tell(&mut e, &mut timers);
+            }
+            reply(&mut e, &send, 200, r#"{"code":200,"tx_hash":"0xplaced"}"#);
+            let out = drain(&mut e, &mut timers);
+            let proof = find(&out, "/api/v1/accountOrders?").unwrap();
+            if !before {
+                tell(&mut e, &mut timers);
+            }
+            reply(&mut e, &proof, 200, &rows(&id, status, filled));
+            let out = drain(&mut e, &mut timers);
+            assert_eq!(terminal(&out), Some(Ok(format!("[\"{id}\"]"))), "{case}");
+            let symbol = "ETH".into();
+            e.handle(
+                NOW,
+                Event::Command(Command::CancelSymbolOrders { command: 8, symbol }),
+            );
+            let mut out = drain(&mut e, &mut timers);
+            if let Some(read) = find(&out, "nextNonce") {
+                reply(&mut e, &read, 200, r#"{"code":200,"nonce":20}"#);
+                out.extend(drain(&mut e, &mut timers));
+            }
+            let sent = find(&out, "sendTx").and_then(|r| r.body);
+            assert_eq!(sent.is_some(), rests, "{case}: {sent:?}");
+            assert!(
+                // Lighter takes either number.
+                sent.is_none_or(|body| ["77", id.as_str()]
+                    .iter()
+                    .any(|own| body.contains(&format!("%22Index%22%3A{own}%2C")))),
+                "{case}"
+            );
+            let ends = |a: &Action| match a {
+                Action::Notice(Notice::CommandDone { command: 8, .. }) => Some(true),
+                Action::Notice(Notice::CommandFailed { command: 8, .. }) => Some(false),
+                _ => None,
+            };
+            let end = out.iter().find_map(ends);
+            assert_eq!(end, (!rests).then_some(true), "{case}");
+        }
+    }
+}

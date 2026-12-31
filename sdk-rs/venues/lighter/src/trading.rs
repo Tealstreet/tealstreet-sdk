@@ -2001,6 +2001,13 @@ impl Lighter {
                             // Known before the stream names its native id: the
                             // heal snapshot can drop this row first.
                             let placed = p.order.id.clone();
+                            // The stream may have told all of it before this answer.
+                            let native = self.account.client_orders.get(&placed);
+                            if native.is_some_and(|native| {
+                                *native != placed && self.account_order_terminal(native)
+                            }) {
+                                continue;
+                            }
                             self.note_client_order(&placed, &placed);
                             self.account
                                 .unnamed_placements

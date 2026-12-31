@@ -2690,6 +2690,9 @@ impl Okx {
                     if terminal {
                         self.trading.forget_link(native_id);
                     }
+                    if matches!(row.state, "filled" | "canceled" | "mmp_canceled") {
+                        cx.order_ended(native_id);
+                    }
                     // cancelSource 31: the post-only order would take liquidity.
                     // https://www.okx.com/docs-v5/en/#order-book-trading-trade-ws-order-channel
                     if row.state == "canceled"
