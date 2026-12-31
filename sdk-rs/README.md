@@ -911,6 +911,9 @@ holds whether or not the venue `splits_cancels`; where it doesn't, the free orde
 - Where the venue doesn't lock its orders, the symbol-wide request goes first, and by ID what the
   commands under way leave after it. What was placed before that request left is covered by it. Beside
   a stop or closing order still being placed, which it could catch, it goes by ID from the start.
+- Where a request found an order already gone, that order's proof ends the request, not the whole: the rest
+  is still cancelled, and the caller hears one result.
+- An edit that names its symbol belongs to that symbol, also when its order has no row.
 - TxFlow names a new order only from its own rows and takes an ended one out, so one it named that has no
   row has ended. That is why it does not declare `symbol_cancel_misses_unseen`.
 - A cancel that waits asks for its host's send authority again when its turn comes.

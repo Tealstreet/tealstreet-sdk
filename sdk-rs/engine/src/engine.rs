@@ -11874,6 +11874,20 @@ mod streaming_tests {
             if let Some(completion) = text.strip_prefix("complete:") {
                 let (id, status) = completion.split_once(':').unwrap();
                 let id = id.parse().unwrap();
+                #[cfg(feature = "gone-orders")]
+                if let Some((end, order)) = status
+                    .split_once(' ')
+                    .filter(|own| matches!(own.0, "gone" | "filled"))
+                {
+                    use crate::gone_order::OrderEnd;
+                    let end = match end {
+                        "filled" => OrderEnd::Filled(None),
+                        _ => OrderEnd::Cancelled,
+                    };
+                    cx.cancel_found_gone(id, order, Some(end));
+                    cx.done(id, "[]".into());
+                    return;
+                }
                 if status == "ok" {
                     cx.done(id, "[]".into());
                 } else if let Some(now) = status.strip_prefix("now ") {
@@ -12596,6 +12610,67 @@ mod streaming_tests {
         assert_eq!(sent(&mut engine), ["c2:1,9"]);
         answer(&mut engine, 2, "ok");
         assert_eq!(ended(&mut engine), [(2, "done".into())]);
+    }
+
+    /// The proof of a gone order ends one request of a cancel-all, never the whole while an order is
+    /// still to be cancelled.
+    #[cfg(all(feature = "cancel-split", feature = "gone-orders"))]
+    #[test]
+    fn a_cancel_all_ends_once_when_an_order_was_already_gone() {
+        for how in ["gone 2", "filled 2"] {
+            let mut engine = with_orders(&["1", "2"]);
+            amend(&mut engine, 1, "1");
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine), ["a1:1", "c2:2"]);
+            answer(&mut engine, 2, how);
+            assert!(ended(&mut engine).is_empty(), "{how}");
+            answer(&mut engine, 1, "now 1");
+            assert_eq!(ended(&mut engine), [(1, "done".into())], "{how}");
+            assert_eq!(sent(&mut engine), ["s2:A"], "{how}");
+            answer(&mut engine, 2, "ok");
+            assert_eq!(ended(&mut engine), [(2, "done".into())], "{how}");
+        }
+    }
+
+    /// One that a cancel beside it ended counts, when the rest is refused.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_refused_after_a_cancel_beside_it_is_not_told_as_refused() {
+        let mut engine = with_orders(&["1", "2"]);
+        cancel(&mut engine, 1, &["1"]);
+        amend(&mut engine, 2, "2");
+        cancel_all(&mut engine, 3);
+        assert_eq!(sent(&mut engine), ["c1:1", "a2:2"]);
+        answer(&mut engine, 1, "ok");
+        answer(&mut engine, 2, "now 2");
+        assert_eq!(ended(&mut engine).len(), 2);
+        assert_eq!(sent(&mut engine), ["s3:A"]);
+        answer(&mut engine, 3, "refused");
+        assert_eq!(ended(&mut engine), [(3, "Unknown".into())]);
+    }
+
+    /// A cancel that joined the last request hears what the exchange said of its order, not what
+    /// the cancel-all tells of others.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_beside_the_last_request_hears_its_own_order() {
+        let mut engine = with_orders(&["1"]);
+        amend(&mut engine, 1, "1");
+        cancel_all(&mut engine, 2);
+        place(
+            &mut engine,
+            3,
+            r#""type":"stop_loss","side":"sell","reduceOnly":true"#,
+        );
+        answer(&mut engine, 3, "now 9");
+        answer(&mut engine, 1, "now 1");
+        assert_eq!(ended(&mut engine).len(), 2);
+        assert_eq!(sent(&mut engine).last().unwrap(), "c2:1");
+        cancel(&mut engine, 4, &["1"]);
+        answer(&mut engine, 2, "ok");
+        let ends = ended(&mut engine);
+        assert!(ends.contains(&(4, "done".into())), "{ends:?}");
+        assert!(!ends.contains(&(2, "done".into())), "{ends:?}");
     }
 
     /// An opening order accepted while the last request by ID runs is cancelled before the whole ends.

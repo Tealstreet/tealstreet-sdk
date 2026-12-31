@@ -920,3 +920,71 @@ fn a_cancel_all_asks_once_more_for_what_a_cancel_that_stopped_did_not_reach() {
         }
     }
 }
+
+/// A cancel that stops while another order of it is still being changed says that one was not sent.
+#[test]
+fn an_order_still_being_changed_when_a_cancel_stops_is_not_told_as_cancelled() {
+    let mut store = Store::default();
+    store.set_orders(limits(&["a", "b"]));
+    let (mut splits, locks) = (Splits::default(), OrderLocks::default());
+    let cancel = Command::CancelOrders {
+        command: COMMAND,
+        ids: vec!["a".into(), "b".into()],
+    };
+    let shape = Shape {
+        fenced: false,
+        halts_unclear: false,
+        parts: true,
+        passes_cancelled: true,
+        needs_row: false,
+    };
+    let edit = |id: &str, _: &str| {
+        (id == "a").then_some(Busy {
+            command: 1,
+            cancels: false,
+        })
+    };
+    let group = |_: &Order| CancelGroup::ALONE;
+    let begun = splits.begin(&cancel, &store, shape, edit, group, |_, _| None);
+    assert!(matches!(begun, Begun::Part(first) if named(&first) == ["b"]));
+    let limit = VenueError::new("Slow down")
+        .kind(ErrorKind::RateLimited)
+        .outcome(Outcome::NotSent);
+    let Terminal::Ends(Err(error)) = splits.terminal(COMMAND, Err(limit), &store, &locks) else {
+        panic!("it stops with the reason");
+    };
+    let rows = error.elements.expect("one result for each order").0;
+    assert_eq!(rows.len(), 2);
+    let unsent = |row: &ElementOutcome| matches!(row.result, ElementResult::NotSent { .. });
+    assert!(rows.iter().all(unsent));
+}
+
+/// An edit that names its symbol keeps out of another symbol's cancel-all, also without a row.
+#[test]
+fn a_cancel_all_leaves_an_edit_on_another_symbol_alone() {
+    let mut store = Store::default();
+    store.set_orders(vec![row("1", "A", OrderType::Limit)]);
+    let (mut splits, locks) = (Splits::default(), OrderLocks::default());
+    let edit = Command::AmendOrderWithSymbol {
+        command: 1,
+        id: "9".into(),
+        symbol: "B".into(),
+        price: Some(1.),
+        amount: None,
+    };
+    splits.admitted(&edit, &store);
+    let all = Command::CancelSymbolOrders {
+        command: 2,
+        symbol: "A".into(),
+    };
+    let shape = Shape {
+        fenced: false,
+        halts_unclear: false,
+        parts: false,
+        passes_cancelled: true,
+        needs_row: false,
+    };
+    let begun = splits.begin_all(&all, &store, &locks, true, &shape, false);
+    assert!(matches!(begun, Begun::Whole));
+    assert_eq!(splits.sweeps[0].covers, ["1"]);
+}
