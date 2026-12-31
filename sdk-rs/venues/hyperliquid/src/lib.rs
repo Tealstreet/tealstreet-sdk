@@ -1543,13 +1543,13 @@ impl Venue for Hyperliquid {
         true
     }
 
-    fn share_cancel(
+    fn cancel_asked_again(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         running: CommandId,
         asked: &Command,
-    ) -> bool {
-        Hyperliquid::share_cancel(self, cx, running, asked)
+    ) {
+        self.hurry_cancel(cx, running, asked);
     }
 
     /// A whole-position stop: the new one is listed before the old one goes

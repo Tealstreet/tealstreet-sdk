@@ -5561,9 +5561,32 @@ fn rejected_execution_price_protection(before_dispatch: bool, status: &str, fill
     }
 }
 
+/// A fill without a price moves the order like any other: it is part-filled now, so an edit is refused.
 #[test]
-fn rejected_execution_price_fences_an_edit_before_dispatch() {
-    rejected_execution_price_protection(true, "PARTIALLY_FILLED", "0.1");
+fn a_part_fill_holds_an_edit_back_whether_or_not_it_had_a_price() {
+    for price in ["0", "58900"] {
+        let mut h = Harness::ready();
+        h.requests.clear();
+        let update = serde_json::json!({"e":"TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000_u64,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"PARTIALLY_FILLED","q":"0.2","z":"0.1","p":"59000","ap":price,"ps":"BOTH","f":"GTC"}});
+        h.message(&update.to_string());
+        assert_eq!(h.engine.store().order(ORDER_ID).unwrap().filled, 0.1);
+        h.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(58500.0),
+            amount: None,
+        }));
+        finish_protection_price_reads(&mut h);
+        let sent = |r: &HttpRequest| r.url.contains("/trade/cancelReplace");
+        assert!(!h.requests.iter().any(sent), "{price}");
+        let (_, error) = h.failures.iter().find(|(id, _)| *id == 89).unwrap();
+        assert!(
+            error.message.contains("exactly reconciled unfilled order"),
+            "{price}: {}",
+            error.message
+        );
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    }
 }
 
 #[test]

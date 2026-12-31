@@ -1901,14 +1901,16 @@ impl Woo {
         let fresh = key
             .as_ref()
             .is_none_or(|k| !self.account.fills.contains_key(k));
-        let price = r
-            .executed_price
-            .or(r.average_executed_price)
-            .unwrap_or(order.price);
+        let price = r.executed_price.or(r.average_executed_price).unwrap_or(0.0);
         let prepared =
             if fresh && matches!(status, "FILLED" | "PARTIAL_FILLED" | "PARTIALLY_FILLED") {
                 observed.and_then(|observed| {
                     let delivered = Cursor::seed(execution_baseline, None).ok()?;
+                    // One that is sent and invalid waits for a correction; one left out is not known.
+                    let sent = r.executed_price.or(r.average_executed_price);
+                    if sent.is_some_and(|price| price <= 0.0) {
+                        return None;
+                    }
                     observed
                         .prepare(delivered, key.as_ref().and(r.executed_quantity), price)
                         .ok()
@@ -1955,7 +1957,8 @@ impl Woo {
             };
             // REST may already include an execution whose stream report arrived late.
             let position_amount = prepared.position_amount();
-            if position_amount > 0.0 {
+            // Without a price it cannot move an entry: the venue's own position does.
+            if position_amount > 0.0 && fill.price > 0.0 {
                 self.account_optimistic_fill(cx, &fill, position_amount);
             } else {
                 self.account.refresh_attempt = 0;
