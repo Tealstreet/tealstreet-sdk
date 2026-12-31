@@ -109,6 +109,8 @@ export interface HostWriteEvent {
   /** The original error, beside its text in `error`: what became of each order can be on it (`elements`). A script
    *  whose batch was placed in part catches a `ScriptBatchOrderError` instead, with this as its `cause`. */
   readonly failure?: unknown;
+  /** Beside a failed write only: settling its reservation failed too. The write's own error stays in `failure`. */
+  readonly settlingError?: string;
   /** Every order's own result, where the orders were sent one by one. Then `outcome` is `unknown` if any part's is. */
   readonly results?: readonly BatchOrderResult[];
   /** SDK-reported IDs on a failed batch; an `unknown` outcome remains uncertain. */

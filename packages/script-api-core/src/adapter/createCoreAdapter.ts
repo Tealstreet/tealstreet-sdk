@@ -261,10 +261,14 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     },
   });
 
-  /** Settles an admission's reservation with the send's own outcome, success or failure. */
+  /**
+   * Settles an admission's reservation with the send's own outcome, success or failure. A failed send throws its own
+   * error whatever settling does; a settling error then only goes into `note`, for the observer.
+   */
   const settled = async (
     send: () => Promise<readonly string[] | undefined>,
     settle: ((outcome: { ids?: readonly string[]; error?: unknown }) => void) | undefined,
+    note: { settlingError?: string },
   ): Promise<{
     readonly orderIds: readonly string[];
     readonly settling?: Pick<HostWriteEvent, 'error' | 'failure'>;
@@ -273,7 +277,11 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     try {
       ids = await send();
     } catch (error) {
-      settle?.({ error });
+      try {
+        settle?.({ error });
+      } catch (settlingError) {
+        note.settlingError = messageOf(settlingError);
+      }
       throw error;
     }
     const orderIds = Object.freeze((ids ?? []).slice());
@@ -321,12 +329,13 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
   /** What the observer is told of orders sent one by one, when a part of them failed. */
   const partFailure = (
     results: readonly BatchOrderResult[],
-    failure: { readonly error: unknown } | undefined,
+    failure: { readonly error: unknown; readonly settlingError?: string } | undefined,
   ): Partial<HostWriteEvent> =>
     failure
       ? {
           error: messageOf(failure.error),
           failure: failure.error,
+          ...(failure.settlingError !== undefined && { settlingError: failure.settlingError }),
           results,
           ...(results.some((row) => row.parts.some((part) => part.outcome === 'unknown')) && { outcome: 'unknown' }),
         }
@@ -527,6 +536,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       const placeOrder = requireMethod(exchange, 'placeOrder', account);
       const cuts: ReducedOrderCut[] = [];
       const summary = `placeOrder ${opts.symbol} ${opts.side} ${opts.amount}`;
+      const note: { settlingError?: string } = {};
       let isObserved = false;
       /** Tells the observer first: an order whose only part failed then throws what that part threw. */
       const answer = ({ result, failure }: Awaited<ReturnType<typeof acknowledged>>): PlaceOrderResult => {
@@ -567,12 +577,13 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           );
         }
         const settle = admitted?.reserve();
-        const { orderIds, settling } = await settled(() => placeOrder(admitted?.orders[0] ?? clamped), settle);
+        const { orderIds, settling } = await settled(() => placeOrder(admitted?.orders[0] ?? clamped), settle, note);
         observe('placeOrder', account, sizedSummary(summary, admitted, cuts), true, { orderIds, ...settling });
         const sizing = admitted?.sizing?.[0];
         return { orderIds, ...(sizing ? { sizing } : {}), ...(cuts[0] ? { cut: cuts[0] } : {}) };
       } catch (error) {
-        if (!isObserved) observe('placeOrder', account, summary, false, { error: messageOf(error), failure: error });
+        if (!isObserved)
+          observe('placeOrder', account, summary, false, { error: messageOf(error), failure: error, ...note });
         throw error;
       }
     },
@@ -582,6 +593,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       const placeOrders = requireMethod(exchange, 'placeOrders', account);
       const cuts: ReducedOrderCut[] = [];
       const summary = `placeOrders ${orders.length}x ${orders[0]?.symbol ?? ''}`.trim();
+      const note: { settlingError?: string } = {};
       try {
         const policy = host.openingOrderPolicy?.(account);
         if (policy) {
@@ -640,6 +652,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         const { orderIds, settling } = await settled(
           () => placeOrders(admitted ? [...admitted.orders] : payload),
           settle,
+          note,
         );
         observe('placeOrders', account, sizedSummary(summary, admitted, cuts), true, { orderIds, ...settling });
         return {
@@ -652,6 +665,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         observe('placeOrders', account, summary, false, {
           error: messageOf(error),
           failure: error,
+          ...note,
           ...(partial && {
             partialOrderIds: partial.partialOrderIds,
             ...(partial.outcome !== undefined && { outcome: partial.outcome }),
