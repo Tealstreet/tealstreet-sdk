@@ -2912,3 +2912,61 @@ fn cancel_all_asks_for_a_stop_limit_that_triggered_before_its_answer() {
         );
     }
 }
+
+/// A stop-limit that triggered before it was listed can be cancelled by its ID until a complete list,
+/// asked for a minute later, shows no order under it. Else such orders would pile up for good.
+#[test]
+fn an_order_that_triggered_unseen_is_let_go_once_a_later_list_leaves_it_out() {
+    let none = r#"{"code":"00000","data":{"list":[]}}"#;
+    let unreadable = r#"{"code":"00000","data":{"list":[{"orderId":"X","symbol":"BTCUSDT","category":"USDT-FUTURES","qty":"1","side":"buy","orderType":"new-type","orderStatus":"live"}]}}"#;
+    // Answers the order lists that were asked for, the regular ones with `normal`.
+    let list = |h: &mut Harness, normal: &str| {
+        while let Some(at) = (h.requests.iter()).position(|r| r.url.contains("/unfilled-")) {
+            let read = h.requests.remove(at);
+            let strategy = read.url.contains("/unfilled-strategy-orders");
+            let body = match strategy {
+                true => r#"{"code":"00000","data":[]}"#,
+                false => normal,
+            };
+            h.reply(read.id, 200, body);
+        }
+    };
+    for (wait, normal, kept) in [
+        (30_000.0, none, true),
+        (61_000.0, unreadable, true),
+        (61_000.0, none, false),
+    ] {
+        let mut h = uta();
+        h.command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![
+                serde_json::from_value(
+                    json!({"symbol":"BTCUSDT","type":"stop_market","side":"sell",
+                    "amount":0.01,"price":79,"triggerPrice":80,"reduceOnly":true}),
+                )
+                .unwrap(),
+            ],
+        });
+        let first = h.take("/place-strategy-order");
+        h.private_message(r#"{"arg":{"topic":"strategy-order"},"data":[{"category":"usdt-futures","orderId":"S1","symbol":"BTCUSDT","qty":"0.01","stopLoss":"80","slOrderType":"limit","slLimitPrice":"79","side":"sell","posSide":"long","status":"triggered"}]}"#);
+        h.reply(first.id, 200, r#"{"code":"00000","data":{"orderId":"S1"}}"#);
+        list(&mut h, none);
+        h.now += wait;
+        h.command(Command::Venue {
+            command: 2,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        });
+        assert!(h.requests.iter().any(|r| r.url.contains("/unfilled-")));
+        list(&mut h, normal);
+        h.requests.clear();
+        h.command(Command::CancelOrders {
+            command: 3,
+            ids: vec!["S1".into()],
+        });
+        let asks = h
+            .requests
+            .iter()
+            .any(|r| r.url.contains("cancel-strategy-order"));
+        assert_eq!(asks, kept, "after {wait} ms: {:?}", h.failures);
+    }
+}
