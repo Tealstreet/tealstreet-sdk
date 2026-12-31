@@ -662,12 +662,12 @@ fn amend_replaces_the_open_size_guarded_by_its_fill() {
     assert!(h.e.store().order("o-7").is_none());
     assert_eq!(h.e.store().order("o-9").unwrap().price, 2910.);
 
-    // An off-step size is refused before anything is signed, as placement refuses it.
+    // An off-step price is refused before anything is signed, as placement refuses it.
     h.command(Command::AmendOrder {
         command: 16,
         id: "o-9".into(),
-        price: None,
-        amount: Some(0.5006),
+        price: Some(2910.0001),
+        amount: None,
     });
     let error = h.failed(16).unwrap();
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
@@ -682,9 +682,11 @@ fn amend_replaces_the_open_size_guarded_by_its_fill() {
         command: 17,
         id: "o-9".into(),
         price: Some(2915.),
-        amount: None,
+        amount: Some(0.6006),
     });
     let request = h.take("/private/replace");
+    let body: serde_json::Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["amount"], "0.6", "a new size rounds down (TEAL-1400)");
     h.answer(
         &request,
         200,

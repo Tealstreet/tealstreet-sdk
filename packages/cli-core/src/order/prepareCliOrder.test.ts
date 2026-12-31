@@ -41,7 +41,7 @@ describe('prepareCliOrder', () => {
       type: OrderType.Market,
       amount: 1.23456,
     });
-    expect(out.amount).toBe(1.235);
+    expect(out.amount).toBe(1.234);
   });
 
   it('refuses a size that rounds below the lot step instead of sending it', () => {

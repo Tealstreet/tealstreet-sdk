@@ -29,6 +29,7 @@ import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { inverseUnrealizedPnlInQuote } from '../inverseUnrealizedPnl';
+import { orderSize } from '../orderSizes';
 import { BITGET_UTA_VARIANT_UNSUPPORTED_MESSAGE, BitgetExchange } from './bitget.exchange';
 
 /**
@@ -436,7 +437,7 @@ export class BitgetInverseExchange extends BitgetExchange {
 
     if (opts.type === OrderType.TrailingStopLoss && opts.price) {
       const price = adjust(opts.price, market.precision.price);
-      const amount = adjust(opts.amount, market.precision.amount);
+      const amount = orderSize(opts, market.precision.amount);
 
       const ticker = this.store.tickersBySymbol[opts.symbol];
       if (!ticker) throw new Error(`Ticker ${opts.symbol} not found`);

@@ -923,6 +923,7 @@ pub enum StopEditRefusal {
     InvalidFeeOrBuffer,
     StopNotFound,
     NotReduceOnly,
+    StopCoversLess,
     PastMarket,
     UnknownBracket,
     RemovesEntryStop,
@@ -1044,6 +1045,10 @@ pub struct OpeningAmend {
     pub to_native_size: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_limit_price: Option<f64>,
+    /// The host knows that here a stop that is part of the order, or that is listed at size 0, covers a new size after a
+    /// part fill too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_follows_part_fill: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1057,6 +1062,7 @@ pub enum OpeningAmendRefusal {
 #[serde(rename_all = "camelCase")]
 pub enum OpeningAmendOrderRefusal {
     OrderNotFound,
+    StopCoversLess,
     NotOpeningOrder,
 }
 
