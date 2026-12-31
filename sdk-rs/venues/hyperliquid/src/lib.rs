@@ -1449,6 +1449,10 @@ impl Venue for Hyperliquid {
     fn splits_cancels() -> bool {
         true
     }
+    /// A cancel in one coin waits for the one before it, so fifty alone would take seconds.
+    fn halves_unsent_cancels() -> bool {
+        true
+    }
     /// One signed action cancels any number of orders and answers for each.
     fn cancel_group(
         &self,

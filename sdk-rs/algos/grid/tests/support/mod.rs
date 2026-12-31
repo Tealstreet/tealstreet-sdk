@@ -21,7 +21,7 @@ use safe_cex_engine::error::{
 };
 use safe_cex_engine::model::*;
 use safe_cex_engine::write_plan::{
-    Element, ElementOutcome, ElementOutcomes, ElementResult, LegRole,
+    AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult, LegRole,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -71,6 +71,8 @@ pub enum CancelFault {
     Hang,
     /// The answer is lost and the order stays.
     Lose,
+    /// It never leaves.
+    Refuse,
     /// It goes, and the exchange only says that it is no longer open.
     Unread,
 }
@@ -109,6 +111,10 @@ pub struct Sim {
     pub emits: RefCell<Vec<(String, Value)>>,
     pub faults: RefCell<Vec<(Kind, VecDeque<Fault>)>>,
     pub cancel_faults: RefCell<Vec<(Kind, VecDeque<CancelFault>)>>,
+    /// How many orders each cancel command named.
+    pub cancels: RefCell<Vec<usize>>,
+    /// Every order a cancel named, in that order.
+    pub cancelled: RefCell<Vec<u64>>,
     /// How long a cancel waits behind other writes before it leaves.
     pub cancels_wait: Cell<u64>,
     /// No look-up finds the order, or with `lookups_break` none is answered.
@@ -134,6 +140,12 @@ pub struct Sim {
     /// Nothing ever finds a level's stop.
     pub own_stops_hidden: Cell<bool>,
     pub lookups: Cell<u32>,
+    pub fill_reads: Cell<u32>,
+    /// Look-ups without an answer yet, and the most there ever were.
+    pub looking: Rc<Cell<(u32, u32)>>,
+    pub fills_fail: Cell<bool>,
+    /// The list of fills does not have the newest ones yet.
+    pub fills_late: Cell<bool>,
     /// How much longer the answer to a stop's look-up takes. It says what was true when asked.
     pub stop_lookups_take: Cell<u64>,
     /// How many such answers were asked for while they were slow.
@@ -325,13 +337,56 @@ impl Sim {
         self.writes.borrow_mut().push((executor::now_ms(), what));
     }
 
+    /// One command, answered as the engine does: with each order's own result if one failed.
+    fn cancel_all(&self, ids: impl Iterator<Item = u64>) -> Option<Result<String, VenueError>> {
+        let answers: Vec<_> = ids.map(|id| self.cancel(id)).collect();
+        let mut answers: Vec<_> = answers.into_iter().collect::<Option<_>>()?;
+        if answers.len() == 1 {
+            return answers.pop();
+        }
+        let Some(first) = answers.iter().find_map(|answer| answer.as_ref().err()) else {
+            return answers.pop();
+        };
+        let mut failed = first.clone();
+        failed.cause_code = None;
+        let rows = answers
+            .into_iter()
+            .enumerate()
+            .map(|(index, answer)| ElementOutcome {
+                element: Element {
+                    index,
+                    client_order_id: None,
+                    role: None,
+                },
+                result: match answer {
+                    Ok(_) => ElementResult::Applied {
+                        effect: AppliedEffect::Cancel,
+                        target_order_id: None,
+                        position_key: None,
+                    },
+                    Err(error) if error.outcome == Some(Outcome::Unknown) => {
+                        ElementResult::Unknown {
+                            error: Box::new(error),
+                        }
+                    }
+                    Err(error) => ElementResult::NotSent {
+                        error: Some(Box::new(error)),
+                    },
+                },
+            });
+        failed.elements = Some(Box::new(ElementOutcomes(rows.collect())));
+        Some(Err(failed))
+    }
+
     /// `None` never answers.
     fn cancel(&self, id: u64) -> Option<Result<String, VenueError>> {
         let of = self.rows.borrow()[&id].kind;
         self.wrote(format!("cancel {of:?}"));
+        self.cancelled.borrow_mut().push(id);
         match Self::take(&self.cancel_faults, of) {
             Some(CancelFault::Hang) => return None,
             Some(CancelFault::Lose) => return Some(Err(unknown())),
+            Some(CancelFault::Refuse) => return Some(Err(error(Outcome::NotSent, None, None))),
             Some(CancelFault::Unread) => {
                 self.remove(id);
                 return Some(Err(closed_unconfirmed(SYMBOL, "gone", false)));
@@ -530,7 +585,7 @@ impl Sim {
     }
 
     /// Everything on the coin is cancelled by someone else.
-    pub fn cancel_all(&self) {
+    pub fn someone_cancels_all(&self) {
         for (id, _) in [Kind::Level, Kind::Close, Kind::Stop]
             .map(|of| self.open(of))
             .concat()
@@ -636,6 +691,41 @@ impl Sim {
             answer["attachedStopClientId"] = json!(stop_client_id(*id));
         }
         Ok(answer.to_string())
+    }
+
+    /// The feed tells of a fill of the level at `price`, which has already happened.
+    pub fn tell_fill(&self, price: f64, amount: f64) {
+        let id = {
+            let rows = self.rows.borrow();
+            let level = |row: &Row| row.kind == Kind::Level && row.price == price;
+            *rows.iter().find(|(_, row)| level(row)).unwrap().0
+        };
+        self.publish(Change {
+            positions: true,
+            fills: vec![Fill {
+                id: None,
+                order_id: id.to_string(),
+                symbol: SYMBOL.into(),
+                side: self.rows.borrow()[&id].side,
+                price,
+                amount,
+            }],
+            ..Change::default()
+        });
+    }
+
+    fn read_fills(&self, ids: &str) -> Result<String, VenueError> {
+        self.fill_reads.set(self.fill_reads.get() + 1);
+        if self.lookups_fail.get() || self.fills_fail.get() {
+            return Err(unknown());
+        }
+        let rows = self.rows.borrow();
+        let filled = ids.split(',').filter_map(|id| {
+            let row = &rows[&id.parse().unwrap()];
+            (row.filled > 0.0 && !self.fills_late.get())
+                .then(|| json!({"orderId": id, "qty": row.filled}))
+        });
+        Ok(json!(filled.collect::<Vec<_>>()).to_string())
     }
 
     fn note_peak(&self) {
@@ -819,8 +909,9 @@ impl AccountPort for Sim {
                 own_orders: true,
                 ..
             } => {
-                assert_eq!(orders[0].symbol, SYMBOL);
-                self.cancel(orders[0].id.parse().unwrap())
+                assert!(orders.iter().all(|order| order.symbol == SYMBOL));
+                self.cancels.borrow_mut().push(orders.len());
+                self.cancel_all(orders.iter().map(|order| order.id.parse().unwrap()))
             }
             Command::Query {
                 query:
@@ -829,6 +920,16 @@ impl AccountPort for Sim {
                     },
                 ..
             } => Some(self.look_up(client_order_id)),
+            Command::Query {
+                query:
+                    Query::Fills {
+                        order_id: Some(ids),
+                        from_ms: Some(_),
+                        limit: None,
+                        ..
+                    },
+                ..
+            } => Some(self.read_fills(ids)),
             Command::Venue {
                 action: VenueAction::ReadPositions,
                 ..
@@ -878,8 +979,24 @@ impl AccountPort for Sim {
         {
             ms += self.stops_take.borrow_mut().pop_front().unwrap_or(0);
         }
+        let looks = matches!(
+            command,
+            Command::Query {
+                query: Query::OrderByClientId { .. },
+                ..
+            }
+        );
+        let looking = looks.then(|| self.looking.clone());
+        if let Some(looking) = &looking {
+            let (at_once, most) = looking.get();
+            looking.set((at_once + 1, most.max(at_once + 1)));
+        }
         Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(ms)).await;
+            if let Some(looking) = looking {
+                let (at_once, most) = looking.get();
+                looking.set((at_once - 1, most));
+            }
             match answer {
                 Some(answer) => answer,
                 None => std::future::pending().await,
