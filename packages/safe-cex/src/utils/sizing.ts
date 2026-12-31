@@ -6,11 +6,31 @@ import { diagnosticConsole } from './diagnosticRedaction';
 import { nativeAmountRules } from './nativeAmountRules';
 import { adjust } from './safe-math';
 
+type SizeMarket = Pick<Market, 'contractSize' | 'isInverse'>;
+
 /** `down` for the size of an opening order, which may not exceed what was entered (TEAL-1400). */
 export type SizeRounding = 'nearest' | 'down';
 
 const toStep = (size: number, market: Market, rounding: SizeRounding): number =>
   (rounding === 'down' ? roundToNearestMultipleDown : adjust)(size, market.precision.amount);
+
+/**
+ * What `size` native units are worth, unrounded. The `convertFromNative…` helpers below round for display, so a
+ * limit, a check or a step works from these. A linear unit is a fixed amount of base, an inverse one of quote; `price`
+ * turns one into the other and is not read where it isn't needed.
+ */
+export const nativeToBase = (size: number, market: SizeMarket, price?: number): number => {
+  const amount = size * (market.contractSize || 1);
+  return market.isInverse ? amount / (price ?? NaN) : amount;
+};
+export const nativeToQuote = (size: number, market: SizeMarket, price?: number): number => {
+  const amount = size * (market.contractSize || 1);
+  return market.isInverse ? amount : amount * (price ?? NaN);
+};
+
+/** The native units `size` base is worth, unrounded: a number of contracts that may not be whole. */
+export const baseToNative = (size: number, market: SizeMarket, price?: number): number =>
+  (market.isInverse ? size * (price ?? NaN) : size) / (market.contractSize || 1);
 
 export const convertFromQuoteSizeToNative = (
   quoteSize: number,
@@ -45,25 +65,11 @@ export const convertFromBaseSizeToNative = (
   return toStep(quoteSize / contractSize, market, rounding);
 };
 
-export const convertFromNativeSizeToQuote = (size: number, market: Market, price: number): number => {
-  const contractSize = market.contractSize || 1;
-  // inverse are already sized in quote
-  if (market.isInverse) {
-    return roundToDefaultPrecision(size * contractSize);
-  }
-  const baseSize = size * contractSize;
-  return roundToDefaultPrecision(baseSize * price);
-};
+export const convertFromNativeSizeToQuote = (size: number, market: Market, price: number): number =>
+  roundToDefaultPrecision(nativeToQuote(size, market, price));
 
-export const convertFromNativeSizeToBase = (size: number, market: Market, price: number): number => {
-  const contractSize = market.contractSize || 1;
-  // linear are already sized in base
-  if (!market.isInverse) {
-    return roundToDefaultPrecision(size * contractSize);
-  }
-  const quoteSize = size * contractSize;
-  return roundToDefaultPrecision(quoteSize / price);
-};
+export const convertFromNativeSizeToBase = (size: number, market: Market, price: number): number =>
+  roundToDefaultPrecision(nativeToBase(size, market, price));
 
 export const convertMarginToSizeCurrency = (
   margin: number,

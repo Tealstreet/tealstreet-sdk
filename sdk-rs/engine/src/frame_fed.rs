@@ -27,6 +27,8 @@ pub fn is_write(command: &Command) -> bool {
     matches!(
         command,
         Command::PlaceOrders { .. }
+            | Command::PlaceSizedOrders { .. }
+            | Command::AmendOrderSize { .. }
             | Command::CancelOrders { .. }
             | Command::CancelOrdersWithoutStop { .. }
             | Command::CancelOrdersWithSymbols { .. }
