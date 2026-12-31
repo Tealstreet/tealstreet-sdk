@@ -1,8 +1,12 @@
 {
-  "app": "58.26",
-  "sdkCommit": "e70672d622fba7a8f3b60d4c4716a2a4bb8d0aaf",
+  "app": "58.37",
+  "sdkCommit": "cc2928597ff9a7cc84206c900235dcf201b235b5",
   "oldest": {
     "app": "58.0",
     "sdkCommit": "2d17405d38a1d17f1b571acfef925e73e4857a5a"
+  },
+  "oldestInUse": {
+    "app": "53.1",
+    "sdkCommit": "f6449b5a783de947764af62b17ecf0c12b73bb0a"
   }
 }
