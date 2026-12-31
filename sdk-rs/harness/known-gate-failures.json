@@ -9585,7 +9585,7 @@
     },
     {
       "venue": "coinbase",
-      "tapeSha256": "174e152caa1a5a259694ea89b4ed9dd1e58907b2a2c82096dd335a414b93df7c",
+      "tapeSha256": "1f11f41fa488b5ac8e46520d38ade40fee78be069a411abf19debcc0ef1e739c",
       "tape": "sdk-rs/harness/tapes/coinbase-cfm-ES256-private.jsonl",
       "diagnostics": [
         {
@@ -9998,7 +9998,7 @@
     },
     {
       "venue": "coinbase",
-      "tapeSha256": "82c1a0ecfae92d3e2901a6f800a268388e0053b4d4f821132d1f456e89e121e9",
+      "tapeSha256": "b790eb628cdc3ebe0b3b6a0795619f3da4c4a97979420acc55b6e9e4372c158b",
       "tape": "sdk-rs/harness/tapes/coinbase-spot-EdDSA-private.jsonl",
       "diagnostics": [
         {
@@ -10331,7 +10331,7 @@
     },
     {
       "venue": "coinbase",
-      "tapeSha256": "2fa2be1d3f6f7c4112e9663b8b920b97c06b31dc1273373b5bd53f724954275c",
+      "tapeSha256": "c228c4e2787d59c4deb01cfaa81942eaa0cc5d65dd927328f7d14b5aa9e9a236",
       "tape": "sdk-rs/harness/tapes/coinbase-spot-ES256-private.jsonl",
       "diagnostics": [
         {
@@ -15674,7 +15674,7 @@
     },
     {
       "venue": "coinbase",
-      "tapeSha256": "4b11694f334ee383401b146d9cbd778a948007b42f8c8883f279a1a5e8b440b4",
+      "tapeSha256": "8ba91e4f434caf99e7ae9180a5d1e2da55aa52a92f3b32a08a2ff1605307ee10",
       "tape": "sdk-rs/harness/tapes/coinbase-cfm-EdDSA-private.jsonl",
       "diagnostics": [
         {
@@ -16100,7 +16100,7 @@
     },
     {
       "venue": "coinbasespot",
-      "tapeSha256": "e073eb9da7eddf910acd6cb74b405759d6bbb9047102d04070f7bcbe67f463ea",
+      "tapeSha256": "78c1964ae424d4f552f7fad2fcfed6955426be670ddfb5bb54dc140421d38d28",
       "tape": "sdk-rs/harness/tapes/coinbasespot-spot-ES256-private.jsonl",
       "diagnostics": [
         {
@@ -16438,7 +16438,7 @@
     },
     {
       "venue": "coinbasespot",
-      "tapeSha256": "4d7d9ee6e468ead02de7f8d0f2a607f60c27f75c64f5f0cbaa114ba223e0d2a0",
+      "tapeSha256": "f6c071aaacef22537c9e603370756a7b2ee057896b4d9ba5a46805524bf1501b",
       "tape": "sdk-rs/harness/tapes/coinbasespot-spot-EdDSA-private.jsonl",
       "diagnostics": [
         {
@@ -47654,7 +47654,7 @@
     },
     {
       "venue": "bitrue",
-      "tapeSha256": "472ddf4844d49c57162ba5895b9b129a384c7f5b7b4cbaeb0bb879cd36642f92",
+      "tapeSha256": "522376009fe108ae1c19e8da9cef9c9bb7ec34e175e762d925d4a487af352cd1",
       "tape": "sdk-rs/harness/tapes/bitrue-private.jsonl",
       "diagnostics": [
         {

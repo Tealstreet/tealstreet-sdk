@@ -223,14 +223,12 @@ impl Cursor {
         Ok(Some(next))
     }
 
-    /// Bind an average to its cumulative quantity. A report without one is priced
-    /// by `fallback`, which leaves the quote unknown: it may be an order's limit
-    /// price, and a quote built from it would misprice every later fill.
+    /// Bind an average to its cumulative quantity: the fill is priced by what the total grew
+    /// by, and not at all where the earlier total is unknown.
     pub fn prepare_average(
         self,
         quantity: f64,
-        average: Option<f64>,
-        fallback: Option<f64>,
+        average: f64,
         arithmetic: Arithmetic,
     ) -> Result<Option<Prepared>, Rejection> {
         nonnegative(quantity, Rejection::InvalidQuantity)?;
@@ -246,17 +244,10 @@ impl Cursor {
                 arithmetic,
             );
         }
-        let price = match average {
-            Some(average) => {
-                nonnegative(average, Rejection::InvalidValue)?;
-                CumulativePrice::Value {
-                    cumulative: Some(finite(average * quantity)?),
-                    // With no value for the earlier part, the order's own average is the
-                    // only price known to cover the new part.
-                    fallback: (self.quantity > 0.0 && self.value.is_none()).then_some(average),
-                }
-            }
-            None => CumulativePrice::Direct(fallback.ok_or(Rejection::Unpriced)?),
+        nonnegative(average, Rejection::InvalidValue)?;
+        let price = CumulativePrice::Value {
+            cumulative: Some(finite(average * quantity)?),
+            fallback: None,
         };
         self.prepare(Report::Cumulative { quantity, price }, arithmetic)
     }
@@ -375,10 +366,9 @@ impl Cursor {
         }
     }
 
-    /// A fill no two totals can price, which still happened: at the order's average
-    /// so far, or unpriced. An average whose total is not above the last trusted one,
-    /// or is beyond any price above it, contradicts it, so it prices neither this fill
-    /// nor, repeated, the next one.
+    /// A fill no two totals can price, which still happened: without a price, never at the
+    /// order's average so far. That average's total starts the next fill, unless it is not
+    /// above the last trusted one, or is beyond any price above it: then it contradicts it.
     /// A missing average is no contradiction: the same quantity may still state it.
     pub fn announce(
         self,
@@ -392,16 +382,16 @@ impl Cursor {
             return Err(Rejection::InvalidQuantity);
         }
         let stated = average.filter(|price| *price > 0.0 && (*price * quantity).is_finite());
-        let priced = stated.filter(|price| {
+        let believed = stated.filter(|price| {
             // An increase too steep to be a price at all contradicts the earlier total too.
             let grown = price * quantity - self.trusted();
             self.believes(quantity, price * quantity) && (grown / amount).is_finite()
         });
         Ok(Prepared {
             amount,
-            price: priced.unwrap_or(0.0),
-            unpriced: priced.is_none(),
-            next: match priced {
+            price: 0.0,
+            unpriced: true,
+            next: match believed {
                 Some(price) => Self::seed(quantity, Some(price * quantity))?,
                 None => self.unpriced_at(quantity, stated.is_some()),
             },
@@ -1459,7 +1449,7 @@ mod tests {
         let running = (lots * average + last * price) / total;
         Cursor::seed(lots, Some(average * lots))
             .unwrap()
-            .prepare_average(total, Some(running), None, Arithmetic::Binary)
+            .prepare_average(total, running, Arithmetic::Binary)
             .unwrap()
             .unwrap()
             .price()
@@ -1514,7 +1504,8 @@ mod tests {
         let unknown = Cursor::seed(4.0, None).unwrap();
         let known = Cursor::seed(4.0, Some(400.0)).unwrap();
         let next = Cursor::seed(6.0, Some(720.0)).unwrap();
-        assert_eq!(announce(unknown, Some(120.0)), (120.0, 0.002, next));
+        // The average covers the first four too, so it is not this fill's price.
+        assert_eq!(announce(unknown, Some(120.0)), (0.0, 0.002, next));
         // 6 at 50 is less than the first 4 cost, so 50 is no price either.
         assert_eq!(
             announce(known, Some(50.0)),
@@ -1573,9 +1564,9 @@ mod tests {
             Cursor::prepare_prefix(Some(refused), 7.0, Some(350.0), policy),
             Err(Rejection::ValueRegressed)
         );
-        // Consistent again: the average prices this one, and the next is exact.
+        // Consistent again: it does not price this one, but the next is exact.
         let fits = still.next().announce(8.0, Some(130.0), policy).unwrap();
-        assert_eq!((fits.price(), fits.next().value()), (130.0, Some(1040.0)));
+        assert_eq!((fits.price(), fits.next().value()), (0.0, Some(1040.0)));
 
         // An average that was only missing can still come, if it fits.
         let missing = known.announce(6.0, None, policy).unwrap().next();
@@ -1606,11 +1597,6 @@ mod tests {
     fn a_reported_price_is_never_rounded() {
         let reported = 60321.700000000004;
         let seed = Cursor::seed(400.0, Some(400.0 * 60321.413256789)).unwrap();
-        let suffix = seed
-            .prepare_average(401.0, None, Some(reported), Arithmetic::Binary)
-            .unwrap()
-            .unwrap();
-        assert_eq!(suffix.price(), reported);
         for price in [
             CumulativePrice::Direct(reported),
             CumulativePrice::Value {
@@ -1638,17 +1624,10 @@ mod tests {
     }
 
     #[test]
-    fn an_average_extends_the_quote_and_a_direct_price_leaves_it_unknown() {
-        let seed = Cursor::seed(1.0, Some(100.0)).unwrap();
-        let direct = seed
-            .prepare_average(2.0, None, Some(112.0), Arithmetic::Binary)
-            .unwrap()
-            .unwrap();
-        assert_eq!((direct.amount(), direct.price()), (1.0, 112.0));
-        assert_eq!(direct.next(), Cursor::seed(2.0, None).unwrap());
+    fn an_average_extends_the_quote() {
         let average = Cursor::seed(2.0, Some(212.0))
             .unwrap()
-            .prepare_average(3.0, Some(110.0), Some(999.0), Arithmetic::Binary)
+            .prepare_average(3.0, 110.0, Arithmetic::Binary)
             .unwrap()
             .unwrap();
         assert_eq!((average.amount(), average.price()), (1.0, 118.0));
@@ -1659,7 +1638,7 @@ mod tests {
     fn rounded_execution_keeps_unrounded_cumulative_quote_and_quantity() {
         let seed = Cursor::seed(1.0, Some(100.0)).unwrap();
         let raw = seed
-            .prepare_average(1.4, Some(1000.1), None, Arithmetic::Binary)
+            .prepare_average(1.4, 1000.1, Arithmetic::Binary)
             .unwrap()
             .unwrap();
         let rounded = raw.rounded(ExecutionRounding::Significant15).unwrap();
@@ -1670,39 +1649,27 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_quote_takes_the_average_and_other_rejections_use_no_fallback() {
+    fn an_average_never_prices_a_fill_whose_earlier_quote_is_unknown() {
         let missing = Cursor::seed(1.0, None).unwrap();
-        let average = missing
-            .prepare_average(2.0, Some(110.0), Some(100.0), Arithmetic::Binary)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            (average.price(), average.next().value()),
-            (110.0, Some(220.0))
-        );
-        for (average, fallback) in [(Some(0.0), Some(100.0)), (None, None)] {
+        for average in [110.0, 0.0] {
             assert_eq!(
-                missing.prepare_average(2.0, average, fallback, Arithmetic::Binary),
+                missing.prepare_average(2.0, average, Arithmetic::Binary),
                 Err(Rejection::Unpriced)
             );
         }
         let seed = Cursor::seed(1.0, Some(100.0)).unwrap();
         for average in [f64::NAN, f64::INFINITY, -1.0, 1e308] {
             assert!(
-                seed.prepare_average(2.0, Some(average), Some(100.0), Arithmetic::Binary)
+                seed.prepare_average(2.0, average, Arithmetic::Binary)
                     .is_err()
             );
         }
-        assert!(
-            seed.prepare_average(2.0, None, Some(f64::INFINITY), Arithmetic::Binary)
-                .is_err()
-        );
         assert_eq!(
-            seed.prepare_average(1.0, Some(f64::NAN), None, Arithmetic::Binary),
+            seed.prepare_average(1.0, f64::NAN, Arithmetic::Binary),
             Ok(None)
         );
         assert_eq!(
-            seed.prepare_average(0.5, Some(100.0), None, Arithmetic::Binary),
+            seed.prepare_average(0.5, 100.0, Arithmetic::Binary),
             Err(Rejection::QuantityRegressed)
         );
     }

@@ -1647,11 +1647,11 @@ the venue reported. A venue that rounds its own average loses more than this can
 
 **A fill is priced from totals only when both ends are known (TEAL-1440).** After a reload or a reconnect the
 earlier part of an order can have an amount but no value. Dividing the whole order's value by the new amount
-showed 400 on an order trading at 100. On BloFin `Cursor` then uses the order's average so far, and the
-following report has both ends again. A total at or below the last trusted one is REFUSED, which is not the same as unknown: neither
-it nor its average prices anything, and it stays refused, however it is repeated (stream, amend, order read), until
+showed 400 on an order trading at 100. Such a fill is "not known", never at the order's average so far, and the
+following report has both ends again. A total at or below the last trusted one is REFUSED, which is not the same as
+unknown: neither it nor its average prices anything, and it stays refused, however it is repeated (stream, amend, order read), until
 more has filled and the total fits again. BloFin, Bitrue, BingX, Backpack, HyroTrader, Bitget classic, KuCoin,
-KuCoin Spot, WOO, Orderly, Coinbase and Bitunix announce a fill even when nothing prices it (`Cursor::prepare_unpriced`; Bitunix's
+KuCoin Spot, WOO, Orderly and Bitunix announce a fill even when nothing prices it (`Cursor::prepare_unpriced`; Bitunix's
 `settle.rs`, once its trade has not come in 30 seconds, or in 15 minutes without an answer), with
 `price: 0`, which means "price not known": a consumer that adds up money must skip that price, never the fill. Each
 amount is announced once, so a price that arrives later only starts the next fill. Never fill the gap with the
@@ -1669,9 +1669,10 @@ one read by request cannot price the first stream fill either. Bitunix (`sdk-rs/
 digits and Coinbase's is finer than the price step, so both still price every fill from totals. A price sent for the fill
 itself is never touched.
 
-**A worked-out price is never past its order's limit.** `Cx::within_limit` takes one up to a price step past it as the
-limit, and one further past it as "not known": it proves the total covers something else, such as fills from before the
-limit was changed. Weex states each fill's own value and size, so it is not checked.
+**A price taken from an average is never past its order's limit.** `Cx::within_limit` takes one up to a price step past
+it as the limit, and one further past it as "not known": the average then covers something else. Never use it on a price
+that was sent for the fill or follows exactly from two totals (BloFin, Coinbase, HyroTrader with `cumExecValue`): the limit
+may have been changed between the fill and its report.
 
 **`fillEventUnits.ts` lists the venues whose event is VERIFIED** — one
 execution, in `native` (placement) or `base` units. A venue absent there emits a

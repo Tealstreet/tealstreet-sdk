@@ -1535,9 +1535,18 @@ impl BybitLinear {
                 fallback: None,
             },
         };
-        let average = finite(float_of(&row.avg_price));
+        // Only a price taken from the average is held to the order's limit: one the values
+        // state is exact, also when the limit was changed since.
+        let limit = (present(&row.order_type) == Some("Limit")).then(|| or_zero(&row.price));
+        let (average, mut limit) = (
+            finite(float_of(&row.avg_price)),
+            limit.filter(|price| *price > 0.0),
+        );
         let prepared = match previous.prepare_unpriced(report, Arithmetic::DecimalRounded) {
-            Ok(Some(prepared)) => previous.with_average(prepared, Some(quantity), average),
+            Ok(Some(prepared)) => {
+                limit = limit.filter(|_| prepared.price() == 0.0);
+                previous.with_average(prepared, Some(quantity), average)
+            }
             Ok(None) => {
                 // Nothing new filled, but this report may state the value an earlier one left out.
                 let stated = Cursor::seed(quantity, finite(float_of(&row.cum_exec_value)));
@@ -1566,8 +1575,7 @@ impl BybitLinear {
             price: prepared.price(),
             amount: prepared.amount(),
         };
-        let limit = (present(&row.order_type) == Some("Limit")).then(|| or_zero(&row.price));
-        cx.fill(cx.within_limit(fill, limit.filter(|price| *price > 0.0)));
+        cx.fill(cx.within_limit(fill, limit));
         self.store_hyro_fill_cursor(cx, &row.order_id, prepared.next());
         true
     }

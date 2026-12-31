@@ -486,8 +486,7 @@ fn a_hyro_average_prices_only_an_orders_first_fill() {
 }
 
 #[test]
-fn a_hyro_buy_is_never_priced_past_its_limit() {
-    // The limit is 120. What the value grew by says 130 for the last part.
+fn only_a_hyro_price_taken_from_the_average_is_held_to_the_limit() {
     let mut h = startup(Variant::Hyrotrader);
     handshake(&mut h);
     hyro_snapshot(&mut h);
@@ -497,8 +496,22 @@ fn a_hyro_buy_is_never_priced_past_its_limit() {
         &hyro_fill_frame("PartiallyFilled", "0.5", "50"),
     );
     assert_eq!(emitted_fills(&mut h), vec![(100.0, 0.5)]);
+    // It bought at 130 before its limit was lowered to 120, and is reported after that.
     h.message("/v5/private", &hyro_fill_frame("Filled", "1", "115"));
-    assert_eq!(emitted_fills(&mut h), vec![(0.0, 0.5)]);
+    assert_eq!(emitted_fills(&mut h), vec![(130.0, 0.5)]);
+
+    for (average, price) in [("120", 120.0), ("120.1", 120.0), ("121", 0.0)] {
+        let mut h = startup(Variant::Hyrotrader);
+        handshake(&mut h);
+        hyro_snapshot(&mut h);
+        emitted_fills(&mut h);
+        let row = hyro_fill_frame("PartiallyFilled", "0.5", "0").replace(
+            "\"avgPrice\":\"106\"",
+            &format!("\"avgPrice\":\"{average}\""),
+        );
+        h.message("/v5/private", &row);
+        assert_eq!(emitted_fills(&mut h), vec![(price, 0.5)], "{average}");
+    }
 }
 
 #[test]
@@ -523,8 +536,7 @@ fn a_hyro_fill_priced_from_executed_value_has_no_binary_noise() {
     hyro_snapshot(&mut h);
     emitted_fills(&mut h);
     // 361.9302 / 0.006 is 60321.700000000004 in binary.
-    let frame = hyro_fill_frame("PartiallyFilled", "0.006", "361.9302")
-        .replace("\"price\":\"120\"", "\"price\":\"70000\"");
+    let frame = hyro_fill_frame("PartiallyFilled", "0.006", "361.9302");
     h.message("/v5/private", &frame);
     assert_eq!(emitted_fills(&mut h), vec![(60321.7, 0.006)]);
 }

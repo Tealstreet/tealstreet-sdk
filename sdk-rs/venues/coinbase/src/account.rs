@@ -2599,7 +2599,7 @@ impl Coinbase {
                 return;
             };
             let prepared = Cursor::seed(previous, Some(old_value)).and_then(|cursor| {
-                cursor.prepare_average(o.filled, Some(mapped.average), None, Arithmetic::Binary)
+                cursor.prepare_average(o.filled, mapped.average, Arithmetic::Binary)
             });
             let Ok(Some(prepared)) = prepared else {
                 cx.notice(
@@ -2611,15 +2611,14 @@ impl Coinbase {
                 return;
             };
             anchor = prepared.next();
-            let fill = Fill {
+            cx.fill(Fill {
                 id: None,
                 order_id: o.id.clone(),
                 symbol: o.symbol.clone(),
                 side: o.side,
                 price: prepared.price(),
                 amount: prepared.amount(),
-            };
-            cx.fill(cx.within_limit(fill, o.limit_price()));
+            });
         }
         self.stream_baseline(cx, &o.id, anchor.quantity(), anchor.value().unwrap_or(0.0));
         self.trading_observed_order(cx, &o);

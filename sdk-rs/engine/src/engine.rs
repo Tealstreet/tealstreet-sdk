@@ -4561,9 +4561,10 @@ impl<P> Cx<'_, P> {
         self.io.core.fills.push((fill, None));
     }
 
-    /// `fill`, whose price was worked out from what its order reports rather than sent for the
-    /// fill itself. No fill is past its order's `limit`. Up to one price step past it is
-    /// rounding, so the price is the limit; further past it, the price is not this fill's.
+    /// `fill`, whose price was taken from its order's rounded average. No fill is past its
+    /// order's `limit`. Up to one price step past it is rounding, so the price is the limit;
+    /// further past it, the price is not this fill's. Never for a price that is sent for the
+    /// fill or follows exactly from two totals: the limit may have been changed since.
     pub fn within_limit(&self, fill: Fill, limit: Option<f64>) -> Fill {
         let Some(limit) = limit else {
             return fill;
