@@ -176,14 +176,88 @@ fn an_ended_entry_is_looked_at_only_while_our_stop_rests() {
         due.finished(command, None, now);
     }
     assert_eq!(ask(&mut due, &store, 1e9), (vec![], None));
-    assert!(due.0.is_empty());
 
     let mut due = CoverDue::default();
     store.set_orders(vec![entry(4.0), leg()]);
     ask(&mut due, &store, 0.0);
     store.set_orders(vec![]);
     assert_eq!(ask(&mut due, &store, 1.0), (vec![], None));
+    // One whose answer was lost turns up after all.
+    store.set_orders(vec![ours()]);
+    assert_eq!(ask(&mut due, &store, 60_000.0), (vec![], Some(61_000.0)));
+    assert_eq!(ask(&mut due, &store, 61_000.0), (one(false), None));
+    store.set_orders(vec![]);
+    assert_eq!(ask(&mut due, &store, 1.0 + LATE_MS), (vec![], None));
     assert!(due.0.is_empty());
+}
+
+#[test]
+fn a_second_separate_stop_or_a_closed_position_makes_the_entry_due_once() {
+    let mut late = ours();
+    late.id = "5".into();
+    let position = |contracts| crate::model::Position {
+        id: "p".into(),
+        symbol: "AUSDT".into(),
+        side: crate::model::PositionSide::Long,
+        entry_price: 100.0,
+        notional: 0.0,
+        leverage: 1.0,
+        margin_type: None,
+        position_mode: None,
+        unrealized_pnl: 0.0,
+        realized_pnl: None,
+        contracts,
+        liquidation_price: 0.0,
+        margin_size: None,
+        last_update: None,
+    };
+    // Also where a stop on the whole position covers the part.
+    for beside in [leg(), whole(95.0)] {
+        let rows = |more: &[Order]| {
+            let mut rows = vec![entry(4.0), leg(), beside.clone(), ours()];
+            rows.dedup_by(|a, b| a.id == b.id);
+            rows.extend_from_slice(more);
+            rows
+        };
+        let mut due = CoverDue::default();
+        let mut store = book(rows(&[]));
+        store.set_positions(vec![position(4.0)]);
+        store.set_loaded(|loaded| loaded.positions = true);
+        ask(&mut due, &store, 0.0);
+        due.asked(1, "1");
+        due.finished(1, None, 1_000.0);
+        assert_eq!(ask(&mut due, &store, 2_000.0), (vec![], None));
+
+        store.set_orders(rows(std::slice::from_ref(&late)));
+        assert_eq!(ask(&mut due, &store, 3_000.0), (vec![], Some(4_000.0)));
+        assert_eq!(ask(&mut due, &store, 4_000.0), (one(false), None));
+        due.asked(2, "1");
+        due.finished(2, None, 4_000.0);
+        assert_eq!(ask(&mut due, &store, 1e6), (vec![], None), "once");
+
+        store.set_positions(vec![]);
+        assert_eq!(ask(&mut due, &store, 1e6), (vec![], Some(1e6 + SETTLE_MS)));
+        due.asked(3, "1");
+        due.finished(3, None, 2e6);
+        assert_eq!(ask(&mut due, &store, 3e6), (vec![], None), "once");
+    }
+}
+
+#[test]
+fn a_new_fill_is_due_at_once_while_an_earlier_stop_is_unknown() {
+    let mut due = CoverDue::default();
+    ask(&mut due, &book(vec![entry(4.0), leg()]), 0.0);
+    due.asked(1, "1");
+    due.finished(1, Some(&failed(Outcome::Unknown)), 1_000.0);
+    let more = book(vec![entry(6.0), leg()]);
+    assert_eq!(ask(&mut due, &more, 1_100.0), (vec![], Some(2_100.0)));
+    // Also one that came while the earlier stop was still waited for.
+    let mut due = CoverDue::default();
+    ask(&mut due, &book(vec![entry(4.0), leg()]), 0.0);
+    due.asked(1, "1");
+    ask(&mut due, &more, 1_100.0);
+    due.finished(1, Some(&failed(Outcome::Unknown)), 9_000.0);
+    assert_eq!(ask(&mut due, &more, 9_000.0), (one(false), None));
 }
 
 #[test]
