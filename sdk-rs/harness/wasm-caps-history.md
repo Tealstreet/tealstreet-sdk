@@ -7,16 +7,15 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-## 2026-12-31 — #4808 raises combined for a stop on the filled part of a waiting order
+## 2026-12-31 — #4804 raises combined for a filled part's own stop before a cancel
 
-The engine can now give the filled part of a waiting order its own stop, on Hyperliquid and BloFin (TEAL-1292, on top of
-#4804). The growth is the shared `cover` module with its rules and messages, and each venue's reads. CI measured `b94bad56`
-at the size below, 12273 B over. The cap is rule 17 on that: plus the 131072 B reserve, rounded up to a KiB. #4817, which
-says when such a stop is due, measured 24736275 B and fits. The family caps stay.
+A cancel of a partly filled order now places the filled part's stop first on BloFin too, from the engine's shared `cover`
+module (TEAL-1292). CI measured `a651477c`, merged with master `a34ea83c`, at the size below, 2213 B over. The cap is
+rule 17 on that: plus the 131072 B reserve, rounded up to a KiB. The family caps stay.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | [24720369](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52894927570/job/163756055938) | 24708096 | 24851456 |
+| combined | [24710309](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52904621212/job/163787749080) | 24708096 | 24842240 |
 
 ## 2026-12-29 — #4941 raises combined for protection that passes a write without an answer
 
