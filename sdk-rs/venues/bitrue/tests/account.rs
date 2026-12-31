@@ -613,6 +613,16 @@ fn private_deltas_preserve_authoritative_child_parent_direction_and_reference() 
 }
 
 #[test]
+fn a_fill_priced_from_running_averages_has_no_binary_noise() {
+    let mut h = Harness::new();
+    h.seed();
+    for (z, average) in [(41, "60321.4132"), (42, "60321.420028571428571429")] {
+        h.ws(&format!(r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"9000","z":"{z}","p":"99","ap":"{average}"}}}}"#));
+    }
+    assert_eq!(h.fills(), [(60321.4132, 410.0), (60321.7, 10.0)]);
+}
+
+#[test]
 fn rest_progress_reseeds_the_quote_basis_before_an_average_only_execution() {
     let mut h = Harness::new();
     h.seed();
