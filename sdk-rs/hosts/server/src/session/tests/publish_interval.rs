@@ -446,6 +446,7 @@ async fn resnapshot_keeps_rate_and_stops_the_old_pending_publication() {
                         group: None,
                         incomplete: None,
                         rounded_sizes: Vec::new(),
+                        sent_sizes: Vec::new(),
                         audit: None,
                         whole_orders: None,
                         legs: Default::default(),

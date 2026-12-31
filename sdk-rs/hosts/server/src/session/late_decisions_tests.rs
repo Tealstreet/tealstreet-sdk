@@ -21,6 +21,7 @@ impl Client {
                 group: None,
                 incomplete: None,
                 rounded_sizes: Vec::new(),
+                sent_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
                 legs: Default::default(),
