@@ -77,6 +77,15 @@ describe('createIncrementalFills', () => {
     expect(suffixPrice(57, 60321.413256789, 3, 60321.700001)).toBe(60321.700001);
   });
 
+  it('gives no value while the value before this execution is unknown', () => {
+    for (const unknown of [undefined, 0]) {
+      const executed = createIncrementalFills();
+      executed('o', 10, unknown);
+      expect(executed('o', 11, 1100)).toEqual({ qty: 1 });
+      expect(executed('o', 12, 1212)).toMatchObject({ qty: 1, value: 112 });
+    }
+  });
+
   it('forgets the oldest orders past its bound', () => {
     const executed = createIncrementalFills(2);
     executed('a', 1);

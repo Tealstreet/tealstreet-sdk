@@ -440,6 +440,22 @@ fn hyro_order_fill_deltas_use_executed_value_and_ignore_duplicates() {
 }
 
 #[test]
+fn a_hyro_report_without_a_value_does_not_misprice_the_next_fill() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    emitted_fills(&mut h);
+    // The frame's average is 106 throughout.
+    h.message(
+        "/v5/private",
+        &hyro_fill_frame("PartiallyFilled", "0.4", "0"),
+    );
+    assert_eq!(emitted_fills(&mut h), vec![(106.0, 0.4)]);
+    h.message("/v5/private", &hyro_fill_frame("Filled", "1", "106"));
+    assert_eq!(emitted_fills(&mut h), vec![(106.0, 0.6)]);
+}
+
+#[test]
 fn a_hyro_fill_priced_from_executed_value_has_no_binary_noise() {
     let mut h = startup(Variant::Hyrotrader);
     handshake(&mut h);

@@ -61,6 +61,22 @@ fn reconcile_order_snapshot(e: &mut TestEngine, at: f64, body: &str) {
     }
 }
 
+fn reconcile_order_snapshot_after_update(e: &mut TestEngine, s: SocketId, price: &str) {
+    event(
+        e,
+        s,
+        r#"{"ch":"order","data":{"event":"CREATE","symbol":"BTCUSDT","orderId":"other","side":"BUY","type":"LIMIT","qty":"1","price":"90","dealAmount":"0"}}"#,
+    );
+    e.take_market_frame(100.0);
+    reconcile_order_snapshot(
+        e,
+        1100.0,
+        &format!(
+            r#"{{"code":0,"data":{{"orderList":[{{"symbol":"BTCUSDT","orderId":"held","side":"BUY","orderType":"LIMIT","qty":"5","price":"{price}","tradeQty":"2"}}]}}}}"#
+        ),
+    );
+}
+
 #[test]
 fn reconciliation_cannot_consume_a_market_execution_awaiting_metadata() {
     let (mut e, s) = startup();
@@ -173,6 +189,31 @@ fn ordinary_reconciliation_still_advances_the_execution_baseline() {
 }
 
 #[test]
+fn a_part_filled_order_read_without_an_average_never_misprices_the_next_fill() {
+    // Two of five filled before this session, and Bitunix lists no average for it.
+    for price in ["100", "0"] {
+        let (mut e, s) = startup();
+        reconcile_order_snapshot_after_update(&mut e, s, price);
+        for (deal, average) in [("3", "90"), ("4", "91")] {
+            event(
+                &mut e,
+                s,
+                &format!(
+                    r#"{{"ch":"order","data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"held","side":"BUY","dealAmount":"{deal}","averagePrice":"{average}"}}}}"#
+                ),
+            );
+        }
+        let side = OrderSide::Buy as u32;
+        assert_eq!(
+            observed_fills(&mut e),
+            // The average first; then both ends are known: 4 * 91 - 3 * 90.
+            [(side, 90.0, 1.0), (side, 94.0, 1.0)],
+            "order price {price}"
+        );
+    }
+}
+
+#[test]
 fn partial_metadata_recovery_keeps_the_highest_deferred_execution_pending() {
     let (mut e, s) = startup();
     e.take_frame(0.0);
@@ -269,7 +310,8 @@ fn explicit_execution_price_and_cumulative_average_override_parent_fallback() {
         observed_fills(&mut e),
         [
             (OrderSide::Buy as u32, 112.0, 1.0),
-            (OrderSide::Buy as u32, 118.0, 1.0),
+            // The earlier part's value is unknown, so the order's average, not a guess.
+            (OrderSide::Buy as u32, 110.0, 1.0),
         ]
     );
 }
@@ -300,7 +342,7 @@ fn late_sparse_buy_executions_advance_terminals_once_without_rewinding_state() {
         observed_fills(&mut e),
         [
             (OrderSide::Buy as u32, 100.0, 1.0),
-            (OrderSide::Buy as u32, 130.0, 1.0),
+            (OrderSide::Buy as u32, 110.0, 1.0),
         ]
     );
     let row = e.store().order("one").unwrap();

@@ -84,7 +84,7 @@ fn zero_average_does_not_poison_next_cumulative_fill_price() {
 }
 
 #[test]
-fn arbitrary_last_keeps_native_quote_delta_quotient() {
+fn a_partial_last_quantity_is_priced_by_the_whole_growth() {
     let (mut engine, socket) = fresh();
     assert_eq!(
         report(
@@ -102,7 +102,7 @@ fn arbitrary_last_keeps_native_quote_delta_quotient() {
             2,
             r#""totalExecutedQuantity":2,"averageExecutedPrice":110,"executedQuantity":0.25"#
         ),
-        [(480.0, 0.25)]
+        [(120.0, 0.25)]
     );
 }
 
@@ -195,7 +195,7 @@ fn blind_gap_does_not_extrapolate_direct_last_over_missing_history() {
             2,
             r#""totalExecutedQuantity":11,"averageExecutedPrice":100"#
         ),
-        [(1100.0, 1.0)]
+        [(100.0, 1.0)]
     );
 }
 
@@ -227,7 +227,7 @@ fn duplicate_higher_endpoint_observes_but_cannot_infer_undelivered_quote() {
             3,
             r#""totalExecutedQuantity":3,"averageExecutedPrice":100,"tradeId":8"#
         ),
-        [(300.0, 1.0)]
+        [(100.0, 1.0)]
     );
 }
 
@@ -321,6 +321,13 @@ fn a_fill_priced_from_running_averages_has_no_binary_noise() {
 }
 
 #[test]
+fn the_first_report_after_a_restart_is_not_priced_by_the_whole_order() {
+    let (mut engine, socket) = fresh();
+    let first = r#""totalExecutedQuantity":11,"executedQuantity":1,"averageExecutedPrice":100"#;
+    assert_eq!(report(&mut engine, socket, 1, first), [(100.0, 1.0)]);
+}
+
+#[test]
 fn duplicate_higher_average_observation_still_commits_before_dedup() {
     let (mut engine, socket) = fresh();
     assert_eq!(
@@ -405,7 +412,7 @@ fn exact_binary_growth_does_not_use_epsilon_to_infer_quote() {
             3,
             r#""totalExecutedQuantity":0.4,"averageExecutedPrice":100"#
         ),
-        [(400.0, amount)]
+        [(100.0, amount)]
     );
 }
 
@@ -437,7 +444,7 @@ fn equal_endpoint_average_cannot_repair_an_unobserved_quote() {
             3,
             r#""totalExecutedQuantity":11,"averageExecutedPrice":100"#
         ),
-        [(1100.0, 1.0)]
+        [(100.0, 1.0)]
     );
 }
 
