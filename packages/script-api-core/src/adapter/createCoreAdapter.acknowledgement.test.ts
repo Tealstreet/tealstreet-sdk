@@ -645,6 +645,40 @@ describe('acknowledged program dispatch', () => {
     }
   });
 
+  describe.each(['policy', 'admission'] as const)('a single order through the %s', (through) => {
+    const placeOne = async (error: Error) => {
+      const f = fixture(through === 'policy' ? policy((orders) => orders.map((order) => allowed(order))) : undefined);
+      if (through === 'admission')
+        f.host.admitOpeningOrders = (_account, orders) => ({
+          orders,
+          reserve: () => () => {},
+          beforeSend: async () => {},
+        });
+      f.placeOrder.mockRejectedValueOnce(error);
+      const onWrite = vi.fn();
+      await expect(createCoreAdapter({ ...f.host, onWrite }).placeOrder(limit(), 'main')).rejects.toBe(error);
+      expect(onWrite).toHaveBeenCalledOnce();
+      return onWrite.mock.calls[0][0];
+    };
+
+    it.each([
+      ['a dropped connection', new Error('socket closed')],
+      ['a timeout', Object.assign(new Error('Request timed out'), { name: 'TimeoutError' })],
+    ])('a lost answer is reported as unknown: %s', async (_label, error) => {
+      const event = await placeOne(error);
+      expect(event).toMatchObject({ ok: false, outcome: 'unknown', error: error.message, orderIds: [] });
+      expect(event.failure).toBe(error);
+      expect(event.results[0].parts).toMatchObject([{ kind: 'opening', outcome: 'unknown' }]);
+    });
+
+    it('a refusal keeps its own outcome', async () => {
+      const event = await placeOne(Object.assign(new Error('Too small'), { outcome: 'rejected' }));
+      expect(event).toMatchObject({ ok: false, error: 'Too small' });
+      expect(event).not.toHaveProperty('outcome');
+      expect(event.results[0].parts).toMatchObject([{ outcome: 'rejected' }]);
+    });
+  });
+
   it('owner replacement withholds openings without discarding an earlier close receipt', async () => {
     const ack = deferred();
     const f = fixture(policy((orders) => orders.map((order) => allowed(order, () => ack.promise))));

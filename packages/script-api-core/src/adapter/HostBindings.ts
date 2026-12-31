@@ -96,7 +96,9 @@ export interface HostAccount {
 }
 
 /** What the write observer is told. One shape for every verb, so a host that
- *  logs writes does not need a branch per method. */
+ *  logs writes does not need a branch per method. `ok: true` can still carry
+ *  `error`, `failure` and `results`: the order was accepted, and only settling
+ *  its reservation failed. So read `ok` and `outcome`, never whether they are there. */
 export interface HostWriteEvent {
   readonly method: string;
   readonly account: string;
@@ -104,7 +106,8 @@ export interface HostWriteEvent {
   readonly ok: boolean;
   readonly orderIds?: readonly string[];
   readonly error?: string;
-  /** What this write threw, beside its text in `error`: what became of each order can be on it (`elements`). */
+  /** The original error, beside its text in `error`: what became of each order can be on it (`elements`). A script
+   *  whose batch was placed in part catches a `ScriptBatchOrderError` instead, with this as its `cause`. */
   readonly failure?: unknown;
   /** Every order's own result, where the orders were sent one by one. Then `outcome` is `unknown` if any part's is. */
   readonly results?: readonly BatchOrderResult[];
