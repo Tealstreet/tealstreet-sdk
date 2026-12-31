@@ -21,8 +21,8 @@ export const derivedPrice = (numerator: number, denominator: number, relativeErr
   return Number(price.toFixed(Math.min(Math.max(decimals, 0), 100))) || price;
 };
 
-/** Up to three half-ulp errors in each total, over the difference they leave. */
-const quotientError = (value: number, valueTotals: number, qty: number, qtyTotals: number): number =>
+/** Up to three half-ulp errors in each total (both endpoints added up), over the difference they leave. */
+export const quotientError = (value: number, valueTotals: number, qty: number, qtyTotals: number): number =>
   1.5 * Number.EPSILON * (valueTotals / value + qtyTotals / qty + 1);
 
 const decimalsOf = (n: number): number | undefined => {

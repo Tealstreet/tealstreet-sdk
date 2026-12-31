@@ -2,12 +2,14 @@ import type { Market, OrderFillEvent } from '../../types';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import weexFillPrices from '../../../../../sdk-rs/venues/weex/tests/fixtures/fill-prices.json';
 import { FrameStore } from '../../store/frameStore';
 import { createIncrementalFills, derivedPrice } from '../../utils/incrementalFills';
 import { nativeFixture } from '../cutover/nativeFixture';
 import { AsterDEXExchange } from '../reference/asterdex/asterdex.exchange';
 import { BybitExchange } from '../reference/bybit/bybit.exchange';
 import { BybitInverseExchange } from '../reference/bybit/bybitinverse.exchange';
+import { WeexExchange } from '../reference/weex/weex.exchange';
 
 // A fill event reports THIS execution. Consumers add them up (the chaser,
 // provisional positions), so a cumulative amount double-counts every partial.
@@ -153,6 +155,21 @@ describe('Bybit fill events', () => {
       [0.1, 83578.8],
       [0.058, 83578.8],
     ]);
+  });
+});
+
+describe('WEEX fill events', () => {
+  // No tape covers WEEX fills; the Rust engine's account tests read the same file.
+  it.each(weexFillPrices)('prices $fillValue over $fillSize at $price', ({ fillValue, fillSize, price }) => {
+    const store = new FrameStore();
+    const exchange = new WeexExchange('weex', { key: 'k', secret: 's', passphrase: 'p' }, store);
+    exchanges.push(exchange);
+    const fills: OrderFillEvent[] = [];
+    exchange.on('fill', (fill: OrderFillEvent) => fills.push(fill));
+    (exchange as any).privateWebsocket.handleFills({
+      d: [{ id: '1', orderId: '42', symbol: 'BTCUSDT', orderSide: 'BUY', fillSize, fillValue }],
+    });
+    expect(fills.map((fill) => fill.price)).toEqual([price]);
   });
 });
 
