@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { adjust } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { DEFAULT_AMOUNT_PRECISION, DEFAULT_PRICE_PRECISION } from '@tealstreet/utils/src/currency/currencyUtils';
-import { amountPrecisionOf, pricePrecisionOf } from './marketPrecision';
+import { amountPrecisionOf, pricePrecisionOf, displayPriceStep } from './marketPrecision';
 
 describe('the failure these helpers exist to prevent', () => {
   it('adjust() returns NaN for a zero step', () => {
@@ -57,5 +57,18 @@ describe('amountPrecisionOf', () => {
 
   it('always yields a step adjust() can use', () => {
     expect(adjust(1.23456789, amountPrecisionOf(undefined))).toBe(1.23456789);
+  });
+});
+
+describe('displayPriceStep', () => {
+  it('is the market step when there is one', () => {
+    expect(displayPriceStep({ precision: { price: 0.5 } }, 0.00001234)).toBe(0.5);
+  });
+
+  it('is cents or six significant digits with no market, whichever is finer', () => {
+    expect(displayPriceStep(undefined, 60321.7)).toBe(0.01);
+    expect(displayPriceStep(undefined, 0.00001234)).toBe(1e-8);
+    expect(displayPriceStep(undefined, 100, 0.00001234, undefined, null)).toBe(1e-8);
+    expect(displayPriceStep(undefined)).toBe(0.01);
   });
 });

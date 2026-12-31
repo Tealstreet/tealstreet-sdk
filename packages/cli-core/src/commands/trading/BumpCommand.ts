@@ -4,6 +4,7 @@ import { runOrderLegs } from '../../order/orderOutcome';
 import { prepareCliAmendPrice } from '../../order/prepareCliOrder';
 import { OrderStatus, OrderType, OrderSide } from '@tealstreet/safe-cex/src/types';
 import { formatPriceCompact } from '@tealstreet/utils/src/formatting';
+import { displayPriceStep } from '../../utils/marketPrecision';
 
 /**
  * `bump <amount>` and friends — shift open limit orders by a price delta.
@@ -142,7 +143,7 @@ export class BumpCommand extends TradingBaseCommand {
     }
 
     const market = exchange.store?.markets?.find((m) => m.symbol === targetSymbol);
-    const pricePrecision = market?.precision?.price;
+    const pricePrecision = displayPriceStep(market, amount, ...targetOrders.map((order) => order.price));
     const direction = amount > 0 ? 'up' : 'down';
     const formattedAmount = formatPriceCompact(Math.abs(amount), pricePrecision);
     this.printInfo(
