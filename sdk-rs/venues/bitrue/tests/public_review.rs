@@ -20,7 +20,7 @@ struct Params {
     #[serde(default)]
     top: Option<u32>,
     #[serde(default, rename = "endIdx")]
-    end_idx: Option<String>,
+    end_idx: Option<u64>,
 }
 fn requests(actions: &[Action]) -> Vec<Sent> {
     actions
@@ -151,7 +151,8 @@ fn subscribed_candles_keep_routing_after_reconnect() {
 }
 #[test]
 fn different_trade_limits_are_serialized_and_mismatched_reply_ids_are_ignored() {
-    let (mut e, socket) = boot();
+    let (mut e, _) = boot();
+    let socket = support::open_history(&mut e, 2.0);
     trades(&mut e, 1, 1);
     let first_actions: Vec<_> = drain(&mut e, 2.0).collect();
     let first = requests(&first_actions).remove(0);
@@ -200,11 +201,12 @@ fn different_trade_limits_are_serialized_and_mismatched_reply_ids_are_ignored() 
 }
 #[test]
 fn different_candle_windows_do_not_share_the_first_response() {
-    let (mut e, socket) = boot();
+    let (mut e, _) = boot();
+    let socket = support::open_history(&mut e, 2.0);
     candles(&mut e, 2.0, 1, Some(1704067200000.0));
     let actions: Vec<_> = drain(&mut e, 2.0).collect();
     let first = requests(&actions).remove(0);
-    assert_eq!(first.params.end_idx.as_deref(), Some("1704067200"));
+    assert_eq!(first.params.end_idx, Some(1704067200));
     candles(&mut e, 2.0, 2, Some(1704153600000.0));
     assert!(requests(&drain(&mut e, 2.0).collect::<Vec<_>>()).is_empty());
     message(
@@ -219,7 +221,7 @@ fn different_candle_windows_do_not_share_the_first_response() {
     let actions: Vec<_> = drain(&mut e, 3.0).collect();
     assert_eq!(completions(&actions)[0].0, 1);
     let second = requests(&actions).remove(0);
-    assert_eq!(second.params.end_idx.as_deref(), Some("1704153600"));
+    assert_eq!(second.params.end_idx, Some(1704153600));
     let tomorrow = CANDLE.replace("2024-01-01", "2024-01-02");
     message(
         &mut e,
@@ -238,7 +240,8 @@ fn different_candle_windows_do_not_share_the_first_response() {
 }
 #[test]
 fn timed_out_reads_close_the_socket_and_late_responses_cannot_resolve_a_new_read() {
-    let (mut e, socket) = boot();
+    let (mut e, _) = boot();
+    let socket = support::open_history(&mut e, 2.0);
     candles(&mut e, 2.0, 1, None);
     let actions: Vec<_> = drain(&mut e, 2.0).collect();
     let timer: TimerId = actions
@@ -258,8 +261,14 @@ fn timed_out_reads_close_the_socket_and_late_responses_cannot_resolve_a_new_read
             .iter()
             .any(|a| matches!(a,Action::WsClose{socket:s}if *s==socket))
     );
-    let next = reconnect(&mut e, actions, 5002.0);
     candles(&mut e, 6003.0, 2, None);
+    let next = drain(&mut e, 6003.0)
+        .find_map(|a| match a {
+            Action::WsConnect { socket, .. } => Some(socket),
+            _ => None,
+        })
+        .expect("the next read opens a new connection");
+    e.handle(6003.0, Event::WsOpened { socket: next });
     let sent: Vec<_> = drain(&mut e, 6003.0).collect();
     let cb = requests(&sent).remove(0).params.cb_id;
     message(
@@ -285,7 +294,8 @@ fn timed_out_reads_close_the_socket_and_late_responses_cannot_resolve_a_new_read
 }
 #[test]
 fn rejected_candle_history_never_returns_an_authoritative_empty_list() {
-    let (mut e, socket) = boot();
+    let (mut e, _) = boot();
+    let socket = support::open_history(&mut e, 2.0);
     candles(&mut e, 2.0, 1, None);
     drain(&mut e, 2.0).for_each(drop);
     message(
@@ -303,7 +313,8 @@ fn rejected_candle_history_never_returns_an_authoritative_empty_list() {
 fn malformed_candle_dates_reject_empty_and_mixed_history_before_window_filtering() {
     let invalid = CANDLE.replace("2024-01-01", "2024-02-30");
     for rows in [invalid.clone(), format!("{CANDLE},{invalid}")] {
-        let (mut e, socket) = boot();
+        let (mut e, _) = boot();
+        let socket = support::open_history(&mut e, 2.0);
         candles(&mut e, 2.0, 1, Some(1704067260000.0));
         drain(&mut e, 2.0).for_each(drop);
         message(

@@ -13,7 +13,23 @@ Heartbeats remain server initiated. Public replies preserve the existing
 literal and numeric pong forms; private replies preserve the server timestamp.
 Each private recovery POSTs a fresh futures listen key. Session generations
 fence late responses and cancel old keepalives. Public reconnects retain
-subscription ownership, retire pending socket reads, and invalidate books.
+subscription ownership and invalidate books.
+
+## Candle and trade history (TEAL-1442)
+
+Bitrue serves both only over its WebSocket. Its REST `klines` ignores every date
+parameter and returns the newest 300 rows, so it cannot page back. The reads use a
+connection of their own (`src/reads.rs`) because hosts keep the public feed closed
+(the candle server) or shared (hosted accounts):
+
+- One connection per engine, opened by the first read and closed after 30 s idle.
+  There is no reconnect: a dropped connection fails its reads, and the next one dials.
+- An answer names only its channel, with no request ID. So each channel has one request out at
+  a time, and a read unanswered after 5 s closes the connection, failing what waits on it.
+- `endIdx` is the last candle's time in seconds, as a JSON number. Bitrue drops the
+  connection when it is a string. It is ignored without `pageSize`.
+- `tests/fixtures/candle-history.json` is a recorded answer; the TypeScript reference
+  (`bitrue.ws-history.ts`) is tested on the same file.
 
 ## Standalone signing codecs
 

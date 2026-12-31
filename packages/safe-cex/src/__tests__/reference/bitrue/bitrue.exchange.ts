@@ -60,6 +60,7 @@ import {
   ORDER_TYPE,
 } from './bitrue.types';
 import { reverseWsSymbol } from './bitrue.utils';
+import { BitrueHistoryWebsocket } from './bitrue.ws-history';
 import { BitruePrivateWebsocket } from './bitrue.ws-private';
 import { BitruePublicWebsocket } from './bitrue.ws-public';
 
@@ -73,6 +74,7 @@ export class BitrueExchange extends BaseExchange {
   unlimitedXHR: Axios;
 
   publicWebsocket: BitruePublicWebsocket;
+  historyWebsocket: BitrueHistoryWebsocket;
   privateWebsocket: BitruePrivateWebsocket;
 
   prioritySymbols = new Set<string>();
@@ -81,13 +83,6 @@ export class BitrueExchange extends BaseExchange {
   grafanaEndpointsPeriodic = GRAFANA_ENDPOINTS_PERIODIC;
   grafanaEndpointsEvery = GRAFANA_ENDPOINTS_EVERY;
 
-  recentWsRequests: Record<
-    string,
-    {
-      time: number;
-      data: Candle[];
-    }
-  > = {};
   private fastPrivateRefreshTimeoutId: NodeJS.Timeout | undefined;
   private pendingOrderRefreshSymbols = new Set<string>();
   private isFastPrivateRefreshRunning = false;
@@ -107,6 +102,7 @@ export class BitrueExchange extends BaseExchange {
     this.unlimitedXHR = createAPI(opts, this);
 
     this.publicWebsocket = new BitruePublicWebsocket(this);
+    this.historyWebsocket = new BitrueHistoryWebsocket(this);
     this.privateWebsocket = new BitruePrivateWebsocket(this);
     this.emitter.on('fill', this.handleFillForFastRefresh);
   }
@@ -298,6 +294,7 @@ export class BitrueExchange extends BaseExchange {
     this.emitter.off('fill', this.handleFillForFastRefresh);
     super.dispose();
     this.publicWebsocket.dispose();
+    this.historyWebsocket.dispose();
     this.privateWebsocket.dispose();
   };
 
@@ -1129,36 +1126,19 @@ export class BitrueExchange extends BaseExchange {
   };
 
   fetchOHLCV = async (opts: OHLCVOptions) => {
-    // assume we ar ein worker if there is a ws instance
-    if (this.publicWebsocket.ws) {
-      const topic = this.publicWebsocket.formatKlineTopic(opts.symbol, opts.interval);
-
-      if (this.recentWsRequests[topic] && Date.now() - this.recentWsRequests[topic].time < 10_000) {
-        return this.recentWsRequests[topic].data;
-      }
-
-      let i = 0;
-      while (this.publicWebsocket.ws.readyState !== 1) {
-        i++;
-        if (i > 100) {
-          throw new Error('fetchOHLCV: websocket not connected');
-        }
-        await sleep(100);
-      }
-      const rawCandles = await this.publicWebsocket.makeRequest(topic);
-      const candles = this.publicWebsocket.mapKline(rawCandles, opts.symbol);
-      this.recentWsRequests[topic] = {
-        time: Date.now(),
-        data: candles,
-      };
-      return candles;
-
-      //   else need to call method in worker
-    } else {
-      const _opts: any = [opts];
-      const candles: Candle[] = await this.callMethodInWorker('fetchOHLCV', ..._opts);
-      return candles;
-    }
+    const { from = -Infinity, to } = opts;
+    const limit = Math.min(Math.max(opts.limit ?? 300, 1), 300);
+    const reply = await this.historyWebsocket.request(
+      this.publicWebsocket.formatKlineTopic(opts.symbol, opts.interval),
+      { pageSize: limit, ...(to === undefined ? {} : { endIdx: Math.floor(to / 1000) }) },
+    );
+    if (reply.status && reply.status !== 'ok') throw new Error('Bitrue candle request rejected');
+    return this.publicWebsocket
+      .mapKline(reply.data, opts.symbol)
+      .filter(({ timestamp }) => timestamp * 1000 >= from && timestamp * 1000 <= (to ?? Infinity))
+      .sort((a, b) => a.timestamp - b.timestamp)
+      .filter(({ timestamp }, i, rows) => timestamp !== rows[i - 1]?.timestamp)
+      .slice(-limit);
   };
 
   private formatCreateOrder = (opts: PlaceOrderOpts) => {

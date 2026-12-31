@@ -3,6 +3,7 @@ use safe_cex_engine::ControlFrame;
 mod account;
 mod codes;
 mod history;
+mod reads;
 pub mod sign;
 mod trading;
 mod wire;
@@ -151,22 +152,6 @@ enum Channel {
     Book(String),
     Candle(String, Interval),
 }
-enum SocketReadKind {
-    Candles {
-        from: Option<f64>,
-        to: Option<f64>,
-        limit: u32,
-    },
-    Trades {
-        limit: u32,
-    },
-}
-struct SocketRead {
-    context: Context,
-    symbol: String,
-    kind: SocketReadKind,
-    timer: TimerId,
-}
 pub struct Bitrue {
     options: Options,
     account: account::Account,
@@ -176,7 +161,7 @@ pub struct Bitrue {
     channels: HashMap<String, Channel>,
     books: HashMap<String, DepthState>,
     candles: HashMap<(String, Interval), u32>,
-    reads: HashMap<String, Vec<SocketRead>>,
+    reads: reads::Reads,
     startup_retry: safe_cex_engine::startup::Backoff<()>,
     // Contracts rejected as malformed; owned exposure there holds the snapshot.
     malformed_markets: HashSet<String>,
@@ -187,8 +172,9 @@ pub struct Bitrue {
 struct Params<'a> {
     channel: &'a str,
     cb_id: &'a str,
+    /// Seconds, as a number: Bitrue drops the connection on a string.
     #[serde(skip_serializing_if = "Option::is_none", rename = "endIdx")]
-    end_idx: Option<String>,
+    end_idx: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "pageSize")]
     page_size: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,7 +265,7 @@ impl Bitrue {
             channels: HashMap::new(),
             books: HashMap::new(),
             candles: HashMap::new(),
-            reads: HashMap::new(),
+            reads: Default::default(),
             startup_retry: Default::default(),
             malformed_markets: HashSet::new(),
             reread_stalls: 0,
@@ -693,7 +679,7 @@ impl Bitrue {
                 params: Params {
                     channel,
                     cb_id: "engine",
-                    end_idx: end.map(|v| (v / 1000.0).floor().to_string()),
+                    end_idx: end.map(|v| (v / 1000.0).floor() as u64),
                     page_size: size,
                     top,
                 },
@@ -720,159 +706,20 @@ impl Bitrue {
             t.ask = 0.0;
         });
     }
-    fn socket_read_policy() -> Policy {
-        Policy {
-            operation: Operation::Read,
-            credential: None,
-            timeout_ms: 5000,
-            pacing: None,
-            retry: RetryPolicy::Never,
-        }
+}
+/// Bitrue pings; whether `message` was one, now answered.
+fn answer_ping(cx: &mut Cx<'_, Pending>, socket: SocketId, message: &Message<'_>) -> bool {
+    if message.ping.is_none() && message.event != "ping" {
+        return false;
     }
-    fn send_socket_read(&self, cx: &mut Cx<'_, Pending>, channel: &str) {
-        let Some(read) = self.reads.get(channel).and_then(|v| v.first()) else {
-            return;
-        };
-        if cx.validate_http_context(&read.context).is_err() {
-            return;
-        }
-        let Some(socket) = self.public.socket.filter(|_| self.public.open) else {
-            return;
-        };
-        let (end_idx, page_size, top) = match &read.kind {
-            SocketReadKind::Candles { to, limit, .. } => (
-                to.map(|v| (v / 1000.0).floor().to_string()),
-                Some((*limit).min(300)),
-                None,
-            ),
-            SocketReadKind::Trades { limit } => (None, None, Some(*limit)),
-        };
-        let id = format!("engine-{}", read.timer.0);
+    cx.send(socket, ControlFrame::heartbeat("pong"));
+    if let Some(ping) = message.ping {
         cx.send(
             socket,
-            ControlFrame::subscription(
-                serde_json::to_string(&Subscription {
-                    event: "req",
-                    params: Params {
-                        channel,
-                        cb_id: &id,
-                        end_idx,
-                        page_size,
-                        top,
-                    },
-                })
-                .unwrap(),
-            ),
+            ControlFrame::heartbeat(format!(r#"{{"pong":{}}}"#, ping.get())),
         );
     }
-    fn public_read(&mut self, cx: &mut Cx<'_, Pending>, channel: String, read: SocketRead) {
-        if self.reads.values().map(Vec::len).sum::<usize>() >= 32 {
-            cx.clear_timer(read.timer);
-            let _ = cx.fail_context(&read.context, "Too many Bitrue public requests");
-            return;
-        }
-        let queue = self.reads.entry(channel.clone()).or_default();
-        queue.push(read);
-        if queue.len() == 1 {
-            self.send_socket_read(cx, &channel);
-        }
-    }
-    fn public_trades(&mut self, cx: &mut Cx<'_, Pending>, symbol: String, limit: Option<u32>) {
-        let Ok(context) = cx.admit_http_command(Self::socket_read_policy()) else {
-            return;
-        };
-        let Some(symbol) = self.resolve_symbol(cx, &symbol) else {
-            let _ = cx.fail_context(&context, "Unknown Bitrue market");
-            return;
-        };
-        if !self.public.open {
-            let _ = cx.fail_context(&context, "Bitrue public socket not connected");
-            return;
-        }
-        let limit = limit.unwrap_or(100).clamp(1, 300);
-        let timer = cx.set_timer(5000.0);
-        self.public_read(
-            cx,
-            topic(&symbol, "trade_ticker"),
-            SocketRead {
-                context,
-                symbol,
-                kind: SocketReadKind::Trades { limit },
-                timer,
-            },
-        );
-    }
-    fn reply(&mut self, cx: &mut Cx<'_, Pending>, message: &Message<'_>, text: &str) {
-        let Some(queue) = self.reads.get_mut(message.channel.as_ref()) else {
-            return;
-        };
-        if queue.is_empty() {
-            return;
-        }
-        if !message.cb_id.is_empty() && message.cb_id != format!("engine-{}", queue[0].timer.0) {
-            return;
-        }
-        if cx.validate_http_context(&queue[0].context).is_err() {
-            return;
-        }
-        let read = queue.remove(0);
-        {
-            cx.clear_timer(read.timer);
-            let multiplier = cx
-                .store
-                .market(&read.symbol)
-                .map_or(1.0, |m| m.precision.amount);
-            let result = match read.kind {
-                SocketReadKind::Trades { limit } => {
-                    history::trade_result(&read.symbol, multiplier, text, limit)
-                }
-                SocketReadKind::Candles { from, to, limit } => {
-                    if !message.status.is_empty() && message.status != "ok" {
-                        Err("Bitrue candle request rejected".to_owned())
-                    } else {
-                        message
-                            .data
-                            .ok_or_else(|| "Missing Bitrue candle data".to_owned())
-                            .and_then(|data| {
-                                let rows: Vec<CandleWire<'_>> =
-                                    serde_json::from_str(data.get()).map_err(|e| e.to_string())?;
-                                let candles = rows
-                                    .iter()
-                                    .map(|row| {
-                                        candle(row, multiplier).ok_or_else(|| {
-                                            "Malformed Bitrue candle timestamp".to_owned()
-                                        })
-                                    })
-                                    .collect::<Result<Vec<_>, _>>()?;
-                                let mut result: Vec<_> = candles
-                                    .into_iter()
-                                    .filter(|c| {
-                                        from.is_none_or(|f| c.timestamp * 1000.0 >= f)
-                                            && to.is_none_or(|t| c.timestamp * 1000.0 <= t)
-                                    })
-                                    .collect();
-                                safe_cex_engine::model::sort_candles_by_time(&mut result);
-                                result.dedup_by(|a, b| a.timestamp == b.timestamp);
-                                if result.len() > limit as usize {
-                                    result.drain(..result.len() - limit as usize);
-                                }
-                                serde_json::to_string(&result).map_err(|e| e.to_string())
-                            })
-                    }
-                }
-            };
-            match result {
-                Ok(data) => {
-                    let _ = cx.done_context(&read.context, data);
-                }
-                Err(error) => {
-                    let _ = cx.fail_context(&read.context, error);
-                }
-            };
-        }
-        self.reads.retain(|_, v| !v.is_empty());
-        self.send_socket_read(cx, &message.channel);
-    }
+    true
 }
 impl Venue for Bitrue {
     /// Spot `exchangeInfo` `orders_user_seconds`: 200 in 10 s per user. Futures publish no number.
@@ -988,7 +835,7 @@ impl Venue for Bitrue {
         self.markets(cx);
     }
     fn on_open(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId) {
-        if self.account_open(cx, socket) {
+        if self.account_open(cx, socket) || self.reads_opened(cx, socket) {
             return;
         }
         if self.public.socket != Some(socket) {
@@ -1026,7 +873,7 @@ impl Venue for Bitrue {
         }
     }
     fn on_message(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId, text: &str) {
-        if self.account_message(cx, socket, text) {
+        if self.account_message(cx, socket, text) || self.reads_message(cx, socket, text) {
             return;
         }
         if self.public.socket != Some(socket) || !self.public.open {
@@ -1036,18 +883,7 @@ impl Venue for Bitrue {
             return;
         };
         self.public.supervisor.received(cx.now);
-        if message.ping.is_some() || message.event == "ping" {
-            cx.send(socket, ControlFrame::heartbeat("pong"));
-            if let Some(ping) = message.ping {
-                cx.send(
-                    socket,
-                    ControlFrame::heartbeat(format!(r#"{{"pong":{}}}"#, ping.get())),
-                );
-            }
-            return;
-        }
-        if message.event_rep == "rep" {
-            self.reply(cx, &message, text);
+        if answer_ping(cx, socket, &message) {
             return;
         }
         let data = match message.tick {
@@ -1130,7 +966,7 @@ impl Venue for Bitrue {
         }
     }
     fn on_close(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId, _code: u16) {
-        if self.account_close(cx, socket) {
+        if self.account_close(cx, socket) || self.reads_closed(cx, socket) {
             return;
         }
         if self.public.socket != Some(socket) {
@@ -1139,12 +975,6 @@ impl Venue for Bitrue {
         self.public.socket = None;
         self.public.open = false;
         self.channels.clear();
-        for reads in self.reads.drain().map(|(_, v)| v) {
-            for read in reads {
-                cx.clear_timer(read.timer);
-                let _ = cx.fail_context(&read.context, "Bitrue public socket disconnected");
-            }
-        }
         for (symbol, state) in &mut self.books {
             state.book.clear();
             state.received = false;
@@ -1431,7 +1261,7 @@ impl Venue for Bitrue {
         }
     }
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
-        if self.account_timer(cx, timer) {
+        if self.account_timer(cx, timer) || self.reads_timer(cx, timer) {
             return;
         }
         if self.startup_retry.on_timer(timer).is_some() {
@@ -1465,18 +1295,6 @@ impl Venue for Bitrue {
                 let channel = topic(&symbol, "depth_step0");
                 self.channels.insert(channel.clone(), Channel::Book(symbol));
                 self.subscription(cx, "sub", &channel, None, None, None);
-            }
-            return;
-        }
-        if self
-            .reads
-            .values()
-            .any(|reads| reads.iter().any(|r| r.timer == timer))
-        {
-            // A reply without cb_id cannot be attributed after a timeout.
-            if let Some(socket) = self.public.socket {
-                cx.close(socket);
-                self.on_close(cx, socket, 1006);
             }
         }
     }
@@ -1577,45 +1395,7 @@ impl Venue for Bitrue {
                 limit,
                 from_ms,
                 to_ms,
-            } => {
-                let Ok(context) = cx.admit_http_command(Self::socket_read_policy()) else {
-                    return;
-                };
-                let Some(mapped) = interval(i) else {
-                    let _ = cx.fail_context(&context, i.unsupported("Bitrue"));
-                    return;
-                };
-                let Some(symbol) = self.resolve_symbol(cx, &symbol) else {
-                    let _ = cx.fail_context(&context, "Unknown Bitrue market");
-                    return;
-                };
-                if !self.public.open {
-                    let _ = cx.fail_context(&context, "Bitrue public socket not connected");
-                    return;
-                }
-                if from_ms.is_some_and(|v| !v.is_finite())
-                    || to_ms.is_some_and(|v| !v.is_finite())
-                    || matches!((from_ms,to_ms),(Some(f),Some(t))if f>t)
-                {
-                    let _ = cx.fail_context(&context, "Invalid candle range");
-                    return;
-                }
-                let timer = cx.set_timer(5000.0);
-                self.public_read(
-                    cx,
-                    topic(&symbol, &format!("kline_{mapped}")),
-                    SocketRead {
-                        context,
-                        symbol,
-                        kind: SocketReadKind::Candles {
-                            from: from_ms,
-                            to: to_ms,
-                            limit: limit.unwrap_or(300).clamp(1, 300),
-                        },
-                        timer,
-                    },
-                );
-            }
+            } => self.fetch_candles(cx, &symbol, i, limit, (from_ms, to_ms)),
             Command::Query { command, query } => self.history_query(cx, command, query),
             command => {
                 if !self.account_command(cx, &command) {

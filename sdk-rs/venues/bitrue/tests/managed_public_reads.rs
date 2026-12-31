@@ -29,7 +29,8 @@ fn boot() -> (Engine<Bitrue>, SocketId) {
         .unwrap();
     e.handle(2., Event::WsOpened { socket });
     drain(&mut e, 2.).for_each(drop);
-    (e, socket)
+    let history = support::open_history(&mut e, 2.);
+    (e, history)
 }
 fn trades(e: &mut Engine<Bitrue>, now: f64, command: u32) {
     e.handle(
