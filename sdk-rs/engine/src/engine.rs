@@ -12800,6 +12800,46 @@ mod streaming_tests {
         }
     }
 
+    /// An order whose row arrives while the last request is out was not in it, so it is cancelled by ID
+    /// before the whole is done.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_asks_for_an_order_whose_row_arrives_during_its_last_request() {
+        for over in [false, true] {
+            let mut engine = with_orders(&["1"]);
+            let order = |symbol: &str| serde_json::json!({"symbol": symbol, "type": "limit", "side": "buy", "price": 80, "amount": 1});
+            let orders = serde_json::json!([order("A"), order("B")]);
+            engine.handle(
+                0.,
+                Event::Command(Command::PlaceOrders {
+                    command: 1,
+                    orders: serde_json::from_value(orders).unwrap(),
+                }),
+            );
+            cancel_all(&mut engine, 2);
+            answer(&mut engine, 2, "ok");
+            answer(&mut engine, 1, r#"["8","9"]"#);
+            assert_eq!(ended(&mut engine), [(1, "done".into())]);
+            assert_eq!(sent(&mut engine).last().unwrap(), "s2:A");
+            list(&mut engine, "8", r#""type":"limit","side":"buy""#);
+            let mut other = engine.store.order("8").unwrap().clone();
+            other.id = "9".into();
+            other.symbol = "B".into();
+            engine.store.upsert_order(other);
+            if over {
+                end_row(&mut engine, "8");
+            }
+            answer(&mut engine, 2, "ok");
+            if !over {
+                assert!(ended(&mut engine).is_empty(), "8 may still be open");
+                assert_eq!(sent(&mut engine), ["c2:8"]);
+                answer(&mut engine, 2, "ok");
+            }
+            assert_eq!(ended(&mut engine), [(2, "done".into())], "over {over}");
+            assert!(sent(&mut engine).is_empty());
+        }
+    }
+
     /// The last request had no room, but nothing was left for it: the whole is done, and says so once.
     #[cfg(feature = "cancel-split")]
     #[test]

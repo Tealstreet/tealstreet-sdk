@@ -1383,7 +1383,10 @@ impl Sweep {
 
     /// Notes which of the named orders the venue lists by now.
     fn look(&mut self, store: &Store) {
-        for stray in std::mem::take(&mut self.strays) {
+        // The request the venue has now was made from its rows, and this one had none yet.
+        let missed = self.wide && self.misses && self.stage == Stage::Last;
+        for mut stray in std::mem::take(&mut self.strays) {
+            stray.crossed |= missed;
             match store.order(&stray.id) {
                 None => self.strays.push(stray),
                 Some(row) if row.symbol == self.symbol => self.count(stray, store),
@@ -1412,6 +1415,7 @@ impl Sweep {
                 && self.kept.is_empty()
                 && !self.unnamed_stop
                 && self.strays.iter().all(|own| own.closes == Closes::No)
+                && self.crossing.is_empty()
                 && !self.placed_since
                 && !self.names_more(store)
                 && locks.clear_of(&self.symbol)
