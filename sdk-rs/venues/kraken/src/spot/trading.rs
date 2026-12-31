@@ -40,7 +40,7 @@ pub struct Trading {
     waiting: bool,
     /// The next order of a long placement waits for its turn (`order_limit`).
     turn: Option<TimerId>,
-    /// The last long placement's (symbol, id)s: its rows can still be on their way.
+    /// The accepted orders' (symbol, id)s whose rows can still be on their way.
     placed: Vec<(String, String)>,
 }
 impl Trading {
@@ -428,13 +428,11 @@ impl KrakenSpot {
                     if r.txid.is_empty() || r.txid.iter().any(String::is_empty) {
                         return Err(unproven("Kraken Spot empty placement txid"));
                     }
-                    if job.ladder {
-                        if job.ids.is_empty() {
-                            self.trading.placed.clear();
-                        }
-                        let own = |id: &String| (receipt.symbol.clone(), id.clone());
-                        self.trading.placed.extend(r.txid.iter().map(own));
-                    }
+                    self.trading.placed.retain(|(_, id)| {
+                        cx.store.order(id).is_none() && !self.account.terminal.contains(id)
+                    });
+                    let own = |id: &String| (receipt.symbol.clone(), id.clone());
+                    self.trading.placed.extend(r.txid.iter().map(own));
                     job.ids.extend(r.txid);
                 }
                 Step::Amend { id, .. } => {
