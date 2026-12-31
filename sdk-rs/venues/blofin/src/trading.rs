@@ -4648,6 +4648,31 @@ impl Blofin {
             self.refresh_account(cx);
         }
     }
+    fn read_cover_again(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        mut active: Active,
+        request: &Request,
+        read: &cover::CoverRead,
+    ) {
+        let step = cover::read_step(read.clone());
+        let next = serial(&step);
+        active.job.steps.push_front(step);
+        let plan = active.plan.clone().expect("live Plan");
+        match cx.continue_serial_plan_after(
+            &plan,
+            &request.slot,
+            &request.context,
+            VERIFY_PAUSE_MS,
+            next,
+        ) {
+            Ok(()) => self.trading.active = Some(active),
+            Err(reason) => {
+                let error = VenueError::new(reason.venue_error().message);
+                self.end(cx, active, Some((&request.slot, &request.context)), error)
+            }
+        }
+    }
     /// A call failed before or after release; a released write is Unknown.
     pub(crate) fn trade_call_failed(
         &mut self,
@@ -4719,7 +4744,8 @@ impl Blofin {
             let _ = cx.finish_plan_failed_call(&plan, &request.slot, &request.context);
         } else if let Effect::Cover(read) = &request.step.effect {
             match self.cover_answer(cx, &mut active.job, read, None) {
-                Ok(_) => {
+                Ok(true) => return self.read_cover_again(cx, active, &request, read),
+                Ok(false) => {
                     let at = At::Data(&request.slot, &request.context);
                     return self.drive(cx, active, at);
                 }
@@ -4880,25 +4906,7 @@ impl Blofin {
         if let Effect::Cover(read) = &request.step.effect {
             return match self.cover_answer(cx, &mut active.job, read, Some(&response)) {
                 Ok(false) => self.drive(cx, active, At::Data(&request.slot, &request.context)),
-                Ok(true) => {
-                    let step = cover::read_step(read.clone());
-                    let next = serial(&step);
-                    active.job.steps.push_front(step);
-                    let plan = active.plan.clone().expect("live Plan");
-                    match cx.continue_serial_plan_after(
-                        &plan,
-                        &request.slot,
-                        &request.context,
-                        VERIFY_PAUSE_MS,
-                        next,
-                    ) {
-                        Ok(()) => self.trading.active = Some(active),
-                        Err(reason) => {
-                            let error = VenueError::new(reason.venue_error().message);
-                            self.end(cx, active, current, error)
-                        }
-                    }
-                }
+                Ok(true) => self.read_cover_again(cx, active, &request, read),
                 Err(error) => self.end(cx, active, current, error),
             };
         }
