@@ -319,7 +319,7 @@ fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evalu
             .unwrap_or(&Value::Null);
         // A stop that protects a position is never cut short; a Spot buy opens like any other.
         Placement::sized(&target, side, &args[i], !spot_buy)
-            .as_exit()
+            .for_exit()
             .size(store, market, last, lot_step(store, market))?
     } else {
         0.

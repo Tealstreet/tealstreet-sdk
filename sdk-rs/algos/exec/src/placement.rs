@@ -230,7 +230,7 @@ impl Placement {
             post_only: false,
         }
     }
-    pub(crate) fn as_exit(self) -> Self {
+    pub(crate) fn for_exit(self) -> Self {
         Self { exit: true, ..self }
     }
     pub(crate) fn prepare(&self, store: &Value) -> Result<Value, String> {
