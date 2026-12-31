@@ -140,6 +140,7 @@ pub fn apply(state: &Reservations, op: &Wire) -> Res<Result<Reservations, Reserv
                 op.get("asOf").num()?,
                 &op.get("positions").read()?,
                 &op.get("held").read::<Vec<String>>()?,
+                op.maybe("read")?.unwrap_or(false),
             )
         }
         other => return Err(format!("unknown reservation op {other}")),

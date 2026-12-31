@@ -1,4 +1,54 @@
 //! Prefix continuity for independently minted bracket identities.
+use std::collections::VecDeque;
+use std::sync::{Mutex, PoisonError};
+
+/// The first eight hex digits of every grid order's client ID ("tsgd"), which an attached
+/// stop inherits. A venue also tells a grid's waiting writes from the trader's own by it.
+pub const GRID_MARKER: &str = "0x74736764";
+/// How the client ID of a grid's stop starts when it covers something no stop covers yet. No
+/// other order a grid places has this ninth digit (`grid_id`).
+pub const GRID_FIRST_STOP: &str = "0x74736764f";
+
+/// The last IDs that grids of this process gave out. A venue asks when the order reaches it, right
+/// after, so only the latest matter; they are random, so accounts can share the list.
+static GIVEN_OUT: Mutex<VecDeque<u128>> = Mutex::new(VecDeque::new());
+const KEPT_IDS: usize = 4_096;
+
+fn bits(id: &str) -> Option<u128> {
+    u128::from_str_radix(id.strip_prefix("0x")?, 16).ok()
+}
+
+fn give_out(id: String) -> String {
+    let mut given = GIVEN_OUT.lock().unwrap_or_else(PoisonError::into_inner);
+    if given.len() == KEPT_IDS {
+        given.pop_front();
+    }
+    given.extend(bits(&id));
+    id
+}
+
+/// Whether a grid of this process gave this ID out. Anyone can send an order whose ID only starts
+/// like a grid's, and that one must not get what a grid's stop is allowed (lead, 2026-12-30).
+pub fn is_from_grid(id: &str) -> bool {
+    id.starts_with(GRID_MARKER)
+        && bits(id).is_some_and(|bits| {
+            let given = GIVEN_OUT.lock().unwrap_or_else(PoisonError::into_inner);
+            given.iter().rev().any(|own| *own == bits)
+        })
+}
+
+/// A grid order's client ID from 96 random bits.
+pub fn grid_id(high: u64, low: u32) -> String {
+    give_out(format!(
+        "{GRID_MARKER}{:016x}{low:08x}",
+        high & (u64::MAX >> 1)
+    ))
+}
+
+/// The same ID for a stop that covers something no stop covers yet.
+pub fn first_stop_id(id: &str) -> String {
+    give_out(format!("{GRID_FIRST_STOP}{}", &id[GRID_FIRST_STOP.len()..]))
+}
 
 /// Keep a caller's namespace while retaining fresh random suffix bytes within the native length limit.
 /// Hex cloids retain eight hex prefix digits; other ASCII IDs retain at most eight characters.
@@ -34,7 +84,16 @@ pub fn inherit_prefix(
 
 #[cfg(test)]
 mod tests {
-    use super::inherit_prefix;
+    use super::{first_stop_id, grid_id, inherit_prefix, is_from_grid};
+
+    #[test]
+    fn only_an_id_a_grid_gave_out_is_a_grids() {
+        let id = grid_id(7, 9);
+        let stop = first_stop_id(&id);
+        assert!(is_from_grid(&id) && is_from_grid(&stop));
+        assert!(!is_from_grid("0x74736764f00000000000000000000001"));
+        assert!(!is_from_grid("0x74736764"));
+    }
 
     #[test]
     fn keeps_hex_format_and_a_fresh_92_bit_suffix() {

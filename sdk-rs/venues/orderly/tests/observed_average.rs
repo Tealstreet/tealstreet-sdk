@@ -84,7 +84,7 @@ fn zero_average_does_not_poison_next_cumulative_fill_price() {
 }
 
 #[test]
-fn arbitrary_last_keeps_native_quote_delta_quotient() {
+fn a_partial_last_quantity_is_priced_by_the_whole_growth() {
     let (mut engine, socket) = fresh();
     assert_eq!(
         report(
@@ -102,7 +102,7 @@ fn arbitrary_last_keeps_native_quote_delta_quotient() {
             2,
             r#""totalExecutedQuantity":2,"averageExecutedPrice":110,"executedQuantity":0.25"#
         ),
-        [(480.0, 0.25)]
+        [(120.0, 0.25)]
     );
 }
 
@@ -193,9 +193,10 @@ fn blind_gap_does_not_extrapolate_direct_last_over_missing_history() {
             &mut engine,
             socket,
             2,
-            r#""totalExecutedQuantity":11,"averageExecutedPrice":100"#
+            r#""totalExecutedQuantity":11,"averageExecutedPrice":101"#
         ),
-        [(1100.0, 1.0)]
+        [(101.0, 1.0)],
+        "not 111, which would price all ten earlier units at the last one's 100"
     );
 }
 
@@ -225,9 +226,10 @@ fn duplicate_higher_endpoint_observes_but_cannot_infer_undelivered_quote() {
             &mut engine,
             socket,
             3,
-            r#""totalExecutedQuantity":3,"averageExecutedPrice":100,"tradeId":8"#
+            r#""totalExecutedQuantity":3,"averageExecutedPrice":110,"tradeId":8"#
         ),
-        [(300.0, 1.0)]
+        [(110.0, 1.0)],
+        "not 130: a repeated trade does not price the second unit"
     );
 }
 
@@ -248,9 +250,10 @@ fn quiet_missing_quote_cannot_infer_undelivered_interval() {
             &mut engine,
             socket,
             2,
-            r#""totalExecutedQuantity":2,"averageExecutedPrice":100"#
+            r#""totalExecutedQuantity":2,"averageExecutedPrice":110"#
         ),
-        [(200.0, 1.0)]
+        [(110.0, 1.0)],
+        "one unit only, and not 120: the quiet report's price says nothing about the first unit"
     );
 }
 
@@ -307,8 +310,24 @@ fn native_binary_subtraction_is_not_lot_or_decimal_rounded() {
             2,
             r#""totalExecutedQuantity":0.3,"averageExecutedPrice":100"#
         ),
-        [((30.0 - 20.0) / amount, amount)]
+        [(100.0, amount)]
     );
+}
+
+#[test]
+fn a_fill_priced_from_running_averages_has_no_binary_noise() {
+    let (mut engine, socket) = fresh();
+    let first = r#""totalExecutedQuantity":41,"averageExecutedPrice":60321.4132"#;
+    let next = r#""totalExecutedQuantity":42,"averageExecutedPrice":60321.420028571428571429"#;
+    assert_eq!(report(&mut engine, socket, 1, first), [(60321.4132, 41.0)]);
+    assert_eq!(report(&mut engine, socket, 2, next), [(60321.7, 1.0)]);
+}
+
+#[test]
+fn the_first_report_after_a_restart_is_not_priced_by_the_whole_order() {
+    let (mut engine, socket) = fresh();
+    let first = r#""totalExecutedQuantity":11,"executedQuantity":1,"averageExecutedPrice":100"#;
+    assert_eq!(report(&mut engine, socket, 1, first), [(100.0, 1.0)]);
 }
 
 #[test]
@@ -368,7 +387,7 @@ fn direct_price_keeps_forward_unused_regressing_average() {
 }
 
 #[test]
-fn exact_binary_growth_does_not_use_epsilon_to_infer_quote() {
+fn a_last_quantity_equal_to_growth_but_for_binary_noise_prices_it() {
     let (mut engine, socket) = fresh();
     assert_eq!(
         report(
@@ -394,14 +413,15 @@ fn exact_binary_growth_does_not_use_epsilon_to_infer_quote() {
             &mut engine,
             socket,
             3,
-            r#""totalExecutedQuantity":0.4,"averageExecutedPrice":100"#
+            r#""totalExecutedQuantity":0.4,"averageExecutedPrice":101"#
         ),
-        [(40.0 / amount, amount)]
+        [(104.0, amount)],
+        "(0.4 * 101 - 0.2 * 100 - 0.1 * 100) / 0.1"
     );
 }
 
 #[test]
-fn equal_endpoint_average_cannot_repair_an_unobserved_quote() {
+fn an_average_at_the_same_quantity_supplies_the_missing_quote() {
     let (mut engine, socket) = fresh();
     assert_eq!(
         report(
@@ -426,9 +446,10 @@ fn equal_endpoint_average_cannot_repair_an_unobserved_quote() {
             &mut engine,
             socket,
             3,
-            r#""totalExecutedQuantity":11,"averageExecutedPrice":100"#
+            r#""totalExecutedQuantity":11,"averageExecutedPrice":101"#
         ),
-        [(1100.0, 1.0)]
+        [(111.0, 1.0)],
+        "11 * 101 - 10 * 100, both stated by the venue"
     );
 }
 

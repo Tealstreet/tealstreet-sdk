@@ -1496,6 +1496,10 @@ impl Venue for BinanceFutures {
             _ => safe_cex_engine::model::TriggerEntries::Unsupported,
         }
     }
+    /// The request names the symbol alone, and `-2011` (nothing is open) is done as well.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
     fn splits_cancels() -> bool {
         true
     }
@@ -1511,6 +1515,10 @@ impl Venue for BinanceFutures {
 
     fn display_name(&self) -> Option<&str> {
         Some("Binance")
+    }
+    // `closePosition`. Portfolio Margin sends a sized stop instead.
+    fn close_stops_ignore_size(&self) -> bool {
+        matches!(self.options.variant, Variant::UsdM | Variant::CoinM)
     }
     // Futures `limits.amount.min` is max(LOT_SIZE, MARKET_LOT_SIZE) minQty; MARKET_LOT_SIZE
     // binds market orders only, so other kinds take LOT_SIZE, or the step where it is unknown.

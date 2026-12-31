@@ -2200,13 +2200,26 @@ fn cancelled_in_flight(put_back: bool, by_id: bool, answer: (u16, &str)) -> Harn
         let user = h.pending.remove(index);
         h.respond(user, 204, "");
     }
-    // A cancel-all beside an edit still without an answer is not confirmed.
-    assert_eq!(h.result(14).is_ok(), by_id);
+    // Cancel all also waits for what the change it met leaves.
+    let ended = |h: &Harness| {
+        h.actions.iter().any(|a| {
+            matches!(
+                a,
+                safe_cex_engine::Action::Notice(
+                    safe_cex_engine::Notice::CommandDone { command: 14, .. }
+                        | safe_cex_engine::Notice::CommandFailed { command: 14, .. }
+                )
+            )
+        })
+    };
+    assert_eq!(ended(&h), by_id);
     let payload: Payload = serde_json::from_str(sent.body.as_deref().unwrap()).unwrap();
     let body = serde_json::json!({"id":"124","client_id":payload.client_id}).to_string();
     h.respond(sent, 201, &body);
     let follow = take_method(&mut h, Method::Delete, "/orders/124");
     h.respond(follow, answer.0, answer.1);
+    let unanswered = answer.0 == 503;
+    assert_eq!(h.result(14).is_ok(), by_id || !unanswered);
     assert_eq!(order_posts(&h), 0);
     assert!(!h.pending.iter().any(|r| r.method == Method::Delete));
     h
@@ -3718,16 +3731,16 @@ fn expire_cancel_proof(h: &mut Harness) {
     h.e.handle(h.now, Event::TimerFired { timer });
     h.collect();
     assert_eq!(order_posts(h), 0);
-    assert_eq!(
-        h.failures.last().unwrap().outcome,
-        Some(safe_cex_engine::Outcome::Unknown)
-    );
-    assert_eq!(h.failures.last().unwrap().protection, None);
+    // The change's own failure; a cancel all that waited for it ends after it.
+    let own = h
+        .failures
+        .iter()
+        .rfind(|error| error.message != safe_cex_engine::error::UNCERTAIN_AFTER_CANCEL_ALL);
+    let own = own.unwrap();
+    assert_eq!(own.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(own.protection, None);
     assert!(
-        h.failures
-            .last()
-            .unwrap()
-            .message
+        own.message
             .contains("Check your open orders and position before adding protection")
     );
 }
@@ -4524,7 +4537,6 @@ fn a_terminal_proof_cannot_override_an_observed_fill_or_a_new_cancel() {
                 h.respond(stop_cancel, 204, "");
                 let user_cancel = take_method(&mut h, Method::Delete, "/orders?market=");
                 h.respond(user_cancel, 200, r#"{"message":"cancel requests queued"}"#);
-                assert!(h.result(14).unwrap_err().contains("may still be open"));
             }
             _ => unreachable!(),
         }
@@ -4535,6 +4547,10 @@ fn a_terminal_proof_cannot_override_an_observed_fill_or_a_new_cancel() {
         );
         assert_eq!(order_posts(&h), 0, "{observed}");
         expire_cancel_proof(&mut h);
+        if observed == "symbol-cancel" {
+            // It waited for a change that nobody could confirm.
+            assert!(h.result(14).unwrap_err().contains("may still be open"));
+        }
     }
 }
 
@@ -4608,13 +4624,8 @@ fn assert_batch_refusal(h: &Harness, command: u32, accepted: Vec<String>, messag
 fn parity_later_native_rule_violations_reach_the_venue_after_the_first_batch() {
     // Legacy TS: packages/safe-cex/src/__tests__/reference/paradex/paradex.exchange.ts:1574-1593,1683-1713,1949-1965.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: paradex | trading.rs:423/ten-row-batch-and-serial-placement
-    for (amount, price) in [
-        (0.5, 100.0),
-        (1.05, 100.0),
-        (6.0, 100.0),
-        (1.0, 100.05),
-        (0.01, 100.0),
-    ] {
+    // A row below the minimum left this list with TEAL-1400: the engine refuses its batch, see the next test.
+    for (amount, price) in [(6.0, 100.0), (1.0, 100.05)] {
         let mut h = private();
         parity_market_limits(&mut h, 1.0);
         h.receipt_trace.clear();
@@ -4665,6 +4676,32 @@ fn parity_later_native_rule_violations_reach_the_venue_after_the_first_batch() {
                 .all(|request| request.method == Method::Get)
         );
     }
+}
+
+#[test]
+fn a_batch_with_a_row_below_the_minimum_sends_nothing() {
+    let mut h = private();
+    parity_market_limits(&mut h, 1.0);
+    h.receipt_trace.clear();
+    let mut good = opts(OrderType::Limit);
+    good.client_order_id = None;
+    good.amount = 1.0;
+    let mut orders = vec![good.clone(); 10];
+    orders.push(PlaceOrderOpts {
+        amount: 0.5,
+        ..good
+    });
+    place(&mut h, 91, orders);
+    let error = h.result(91).unwrap_err();
+    assert!(
+        error.contains("none of the 11 orders were sent. Use fewer orders or a larger total."),
+        "{error}"
+    );
+    assert!(
+        !h.receipt_trace
+            .iter()
+            .any(|entry| matches!(entry, ReceiptTrace::Http(_)))
+    );
 }
 
 #[test]

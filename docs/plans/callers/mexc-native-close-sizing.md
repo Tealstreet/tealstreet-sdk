@@ -29,7 +29,7 @@ must also carry it:
 ```ts
 roundMarketCloseSize(nativeAmount, market, exchange.name);
 roundMarketOrderSize(nativeAmount, market, { reduceOnly: true, exchangeName: exchange.name });
-roundOrderSizeToNearest(nativeAmount, market, exchange.name);
+sendableOrderSize(nativeAmount, order, market, exchange.name);
 downSizeReduceOrder(market, order, positions, restingOrders, price, { exchangeName: exchange.name });
 ```
 

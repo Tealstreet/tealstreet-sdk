@@ -49,7 +49,8 @@ test('Bitrue rejects unsigned private reads and writes; signatures bind exact ro
       }),
     /signature/,
   );
-  assert.doesNotThrow(() => venue.validateRequest({ method: 'GET', url: base + '/fapi/v1/contracts', headers: {} }));
+  for (const path of ['/fapi/v1/contracts', '/fapi/v1/time'])
+    assert.doesNotThrow(() => venue.validateRequest({ method: 'GET', url: base + path, headers: {} }));
   const timestamp = String(Date.now()),
     method = 'POST',
     path = '/fapi/v2/order',

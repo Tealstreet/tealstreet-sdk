@@ -1448,7 +1448,7 @@ fn writeplan_rejected_middle_lot_reports_every_element() {
     h.reply(r#"{"code":100400,"msg":"bad quantity"}"#);
     assert_eq!(
         accept_parity_payload(&mut h, "later-lot")["quantity"],
-        6.667
+        6.666
     );
     assert_eq!(accept_parity_payload(&mut h, "last-lot")["quantity"], 1.);
     let rows = h.failures[0].elements.as_ref().unwrap();
@@ -1489,7 +1489,7 @@ fn writeplan_signature_refusal_after_accepted_prefix_never_resends() {
     h.reply(r#"{"code":100001,"msg":"Signature verification failed"}"#);
     assert_eq!(
         accept_parity_payload(&mut h, "later-lot")["quantity"],
-        6.667
+        6.666
     );
     assert_eq!(accept_parity_payload(&mut h, "last-lot")["quantity"], 1.);
     let rows = h.failures[0].elements.as_ref().unwrap();
@@ -1513,7 +1513,7 @@ fn writeplan_all_valid_control_places_every_lot_once() {
     );
     assert_eq!(
         accept_parity_payload(&mut h, "accepted-third-lot")["quantity"],
-        6.667
+        6.666
     );
     assert_eq!(
         accept_parity_payload(&mut h, "accepted-last-lot")["quantity"],
@@ -2067,13 +2067,13 @@ fn split_quantities_match_the_independently_rounded_ts_lots() {
         ..opts()
     }]);
     let mut total = 0.0;
-    for (id, expected) in [6.667, 6.667, 6.667, 5.001].into_iter().enumerate() {
+    for (id, expected) in [6.667, 6.667, 6.666, 5.001].into_iter().enumerate() {
         let q: Quantity = serde_json::from_str(h.body()).unwrap();
         assert_eq!(q.quantity, expected);
         total += q.quantity;
         h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{id}}}}}"#));
     }
-    assert!((total - 25.002).abs() < 1e-10);
+    assert!((total - 25.001).abs() < 1e-10);
     assert!(h.done[0].is_ok());
 }
 #[test]
@@ -2085,7 +2085,7 @@ fn every_split_entry_is_receipted_but_trigger_children_still_omit_identity() {
         ..opts()
     }]);
     let mut actual = std::collections::HashSet::new();
-    for (index, quantity) in [6.667, 6.667, 6.667, 5., 25.].into_iter().enumerate() {
+    for (index, quantity) in [6.667, 6.667, 6.666, 5., 25.].into_iter().enumerate() {
         let payload: serde_json::Value = serde_json::from_str(h.body()).unwrap();
         assert_eq!(payload["quantity"], quantity);
         if index < 4 {
@@ -2288,14 +2288,14 @@ fn entry_and_bracket_lots_share_the_exact_ts_allocation() {
     }]);
     // TS formatCreateOrder splits only the entry; each attached child uses amount.
     let mut total = 0.;
-    for (lot, expected) in [6.667, 6.667, 6.667, 5.001].into_iter().enumerate() {
+    for (lot, expected) in [6.667, 6.667, 6.666, 5.001].into_iter().enumerate() {
         let body = accept_parity_payload(&mut h, &format!("entry-{lot}"));
         assert_eq!(body["type"], "LIMIT");
         assert_eq!(body["quantity"], expected);
         assert!(body["clientOrderId"].is_string());
         total += body["quantity"].as_f64().unwrap();
     }
-    assert!((total - 25.002_f64).abs() < 1e-10);
+    assert!((total - 25.001_f64).abs() < 1e-10);
     for (name, trigger) in [("stop", 90.), ("take-profit", 110.)] {
         let body = accept_parity_payload(&mut h, name);
         assert_eq!(body["type"], "TRIGGER_MARKET");

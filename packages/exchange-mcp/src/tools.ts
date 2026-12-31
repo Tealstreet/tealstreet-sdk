@@ -24,7 +24,7 @@ import { createCoreAdapter } from '@tealstreet/script-api-core/src/adapter/creat
 import {
   assertCloseLikeOrderAmount,
   assertSendableOrderSize,
-  roundOrderSizeToNearest,
+  sendableOrderSize,
 } from '@tealstreet/script-api-core/src/order/orderPricing';
 
 type Shape = z.ZodRawShape;
@@ -88,7 +88,7 @@ const prepareAmendAmount = (exchange: Exchange, order: Order, amount: number): n
   const market = exchange.store.markets.find((m) => m.symbol === symbol);
   if (!market) throw new Error(`Market not found for ${symbol}`);
   assertCloseLikeOrderAmount(amount, order, market, exchange.name);
-  const rounded = roundOrderSizeToNearest(amount, market, exchange.name);
+  const rounded = sendableOrderSize(amount, order, market, exchange.name);
   assertSendableOrderSize(amount, rounded, order);
   return rounded;
 };

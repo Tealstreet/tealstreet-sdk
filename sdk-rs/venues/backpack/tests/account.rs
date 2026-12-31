@@ -234,6 +234,55 @@ fn duplicate_execution_emits_one_fill_and_never_regresses_order_state() {
     );
 }
 
+#[test]
+fn a_fill_without_its_own_price_is_not_known_and_never_the_orders_price() {
+    for (field, price) in [("", 0.0), (r#""L":"139.5","#, 139.5)] {
+        let (mut e, socket) = ready();
+        e.handle(1000.0, Event::WsOpened { socket });
+        seed_requests(&mut e, 1000.0);
+        e.take_frame(1000.0);
+        let fill = format!(
+            r#"{{"e":"orderFill","i":"123","E":3000000,"X":"Filled","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"140","q":"5","z":"5","l":"5",{field}"t":999,"f":"GTC"}}"#
+        );
+        ws(&mut e, socket, "account.orderUpdate", &fill);
+        let frame = e.take_market_frame(2000.0).unwrap();
+        let (_, fills) = safe_cex_engine::wire::sections(frame)
+            .find(|(kind, _)| *kind == safe_cex_engine::wire::section::FILLS)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(fills[..4].try_into().unwrap()), 1);
+        let number = |at: usize| f64::from_le_bytes(fills[at..at + 8].try_into().unwrap());
+        assert_eq!((number(16), number(24)), (price, 5.0));
+    }
+}
+
+#[test]
+fn a_negative_price_is_refused_out_loud_and_its_correction_announced_once() {
+    let (mut e, socket) = ready();
+    e.handle(1000.0, Event::WsOpened { socket });
+    seed_requests(&mut e, 1000.0);
+    e.take_frame(1000.0);
+    let fill = |price| {
+        format!(
+            r#"{{"e":"orderFill","i":"123","E":3000000,"X":"Filled","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"140","q":"5","z":"5","l":"5","L":"{price}","t":999,"f":"GTC"}}"#
+        )
+    };
+    let announced = |e: &mut Driver| {
+        let frame = e.take_market_frame(2000.0)?;
+        let fills = safe_cex_engine::wire::section::FILLS;
+        let (_, fills) = safe_cex_engine::wire::sections(frame).find(|(kind, _)| *kind == fills)?;
+        Some(f64::from_le_bytes(fills[16..24].try_into().unwrap()))
+    };
+    e.drain_actions().for_each(drop);
+    ws(&mut e, socket, "account.orderUpdate", &fill("-1"));
+    assert_eq!(announced(&mut e), None);
+    let said = |a: &Action| format!("{a:?}").contains("fill of order 123");
+    assert_eq!(e.drain_actions().filter(said).count(), 1);
+    ws(&mut e, socket, "account.orderUpdate", &fill("139.5"));
+    assert_eq!(announced(&mut e), Some(139.5));
+    ws(&mut e, socket, "account.orderUpdate", &fill("139.5"));
+    assert_eq!(announced(&mut e), None);
+}
+
 // AGT-83: the native trade id `t` is the fill identity; a row without one keeps the order id.
 #[test]
 fn trade_id_is_the_fill_identity_and_equal_partials_stay_distinct() {

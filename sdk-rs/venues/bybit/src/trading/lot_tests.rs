@@ -69,11 +69,10 @@ fn check_lots(variant: Variant, single: bool) {
                     opts.stop_loss = stop_loss;
                     let lots = venue.format_lots(cx, &opts).unwrap();
                     let quantities = if variant.is_inverse() {
-                        // KNOWN-ISSUE: legacy TS under-allocates (sum 2 of requested 5); kept for exact TS parity per Sam's decision
+                        // Inverse is cut to the market's maximum first.
                         &["2"][..]
                     } else {
-                        // KNOWN-ISSUE: legacy TS under-allocates (sum 4 of requested 5); kept for exact TS parity per Sam's decision
-                        &["1", "1", "1", "1"][..]
+                        &["2", "1", "1", "1"][..]
                     };
                     assert_eq!(lots.len(), quantities.len());
                     let mut total = 0.;
@@ -111,7 +110,7 @@ fn check_lots(variant: Variant, single: bool) {
                         );
                         assert_eq!(sent.tpsl_mode.as_deref(), partial.then_some("Partial"));
                     }
-                    assert_eq!(total, if variant.is_inverse() { 2. } else { 4. });
+                    assert_eq!(total, if variant.is_inverse() { 2. } else { 5. });
                 },
             );
             seeded_engine(probe).start(1000.);

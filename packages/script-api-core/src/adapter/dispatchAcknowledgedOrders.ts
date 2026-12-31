@@ -92,7 +92,8 @@ export const dispatchAcknowledgedOrders = async ({
   classify = classifyExposure,
 }: DispatchInputs): Promise<{
   readonly result: AcknowledgedOrdersResult;
-  readonly failure?: { readonly error: unknown };
+  /** `settlingError` is there when a part failed and settling a reservation failed as well. */
+  readonly failure?: { readonly error: unknown; readonly settlingError?: string };
 }> => {
   const intent = capturePlacementIntent();
   const results: OrderPartResult[][] = orders.map(() => []);
@@ -100,6 +101,8 @@ export const dispatchAcknowledgedOrders = async ({
   const pending: Promise<void>[] = [];
   const closingCredit = new Map<string, number>();
   let firstFailure: { error: unknown } | undefined;
+  /** Kept apart: it never stands in for the error of a part that failed. */
+  let settlingFailure: { error: unknown } | undefined;
   let settleBatch: ReturnType<HostOpeningAdmission['reserve']> | undefined;
   let sharedAcknowledgement: Promise<void | readonly (HostAdmittedOpening | undefined)[]> | undefined;
 
@@ -124,9 +127,11 @@ export const dispatchAcknowledgedOrders = async ({
     ) {
       throw notSent('Opening admission changed the order identity or increased its size');
     }
-    const order = prepare(admitted, part.index);
+    // An opening size rounds down, so noise below a lot would cost the whole lot: it is added back first.
+    const lots = (amount: number) => prepare({ ...admitted, amount: amount + 1e-14 * scale }, part.index);
+    const order = lots(admitted.amount);
     // and never more whole lots than its part
-    const partLots = prepare({ ...admitted, amount: part.order.amount }, part.index).amount;
+    const partLots = lots(part.order.amount).amount;
     if ((order.amount > admitted.amount && !noise(order.amount, admitted.amount)) || order.amount > partLots)
       throw notSent('Opening admission increased the order size');
     if (
@@ -199,7 +204,7 @@ export const dispatchAcknowledgedOrders = async ({
     } catch (error) {
       if (settled) {
         // Ledger publication cannot turn an accepted venue receipt into a second failed part.
-        firstFailure ??= { error };
+        settlingFailure ??= { error };
         const parts = results[part.index];
         parts[parts.length - 1] = Object.freeze({
           ...parts[parts.length - 1],
@@ -210,7 +215,7 @@ export const dispatchAcknowledgedOrders = async ({
       try {
         settle?.({ error: sent ? error : notSent(messageOf(error)) });
       } catch (settlementError) {
-        firstFailure ??= { error: settlementError };
+        settlingFailure ??= { error: settlementError };
       }
       fail(effective, error, sent);
     }
@@ -361,9 +366,13 @@ export const dispatchAcknowledgedOrders = async ({
         });
       }
     } catch (error) {
-      firstFailure ??= { error };
+      settlingFailure ??= { error };
     }
   }
+  const failure =
+    firstFailure && settlingFailure
+      ? { ...firstFailure, settlingError: messageOf(settlingFailure.error) }
+      : (firstFailure ?? settlingFailure);
   return {
     result: Object.freeze({
       orderIds,
@@ -372,6 +381,6 @@ export const dispatchAcknowledgedOrders = async ({
         ? { sizing: Object.freeze([...(batchAdmission?.sizing ?? sizing)]) }
         : {}),
     }),
-    ...(firstFailure ? { failure: firstFailure } : {}),
+    ...(failure ? { failure } : {}),
   };
 };

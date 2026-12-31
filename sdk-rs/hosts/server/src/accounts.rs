@@ -6041,6 +6041,9 @@ pub mod testing {
         auto_stop: Option<crate::resident_auto_stop::Gate>,
     ) -> Arc<Account> {
         *account.algo_owner.lock().unwrap() = Some(Arc::downgrade(&account));
+        // As `build` does. Without it every grid op but a stop is refused as a change of signer.
+        let generation = signing_generation(&account.signing);
+        account.running.set_signing_generation(generation);
         let owner = account.algo_owner.clone();
         let (emit, broadcast) = algo_reach(owner);
         tokio::task::spawn_local(crate::algos::run_with_identity(

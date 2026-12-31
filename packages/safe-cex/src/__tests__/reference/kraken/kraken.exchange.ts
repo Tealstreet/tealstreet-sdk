@@ -48,6 +48,7 @@ import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize } from '../orderSizes';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, replacing } from '../stopEntryLegs';
 import { createAPI } from './kraken.api';
 import { ENDPOINTS } from './kraken.types';
@@ -477,7 +478,7 @@ export class KrakenExchange extends BaseExchange {
       }
 
       // Round size to market tick size precision (e.g. precision.amount = 1 means whole numbers only)
-      const size = adjust(opts.amount, market.precision.amount);
+      const size = orderSize(opts, market.precision.amount);
 
       const body: Record<string, any> = {
         orderType,

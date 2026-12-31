@@ -9,7 +9,9 @@ out anyway (TEAL-1409). Earlier plans that say otherwise describe the state befo
 `fence_uncertain_cancel_all` is gone. A cancel-all cannot reach an order that has not arrived yet, so
 one sent beside an unconfirmed order never ends as done: it fails with outcome `unknown` and "An earlier
 order hasn’t been confirmed and may still be open", even when the exchange answers success. The orders
-it did cancel leave the book as usual. This is the engine's own answer, so web, scripts, the CLI and
+it did cancel leave the book as usual. One that meets a command without an answer yet waits for it first
+(`sdk-rs/README.md`, "A cancel beside other commands on the same orders"). This is the engine's own
+answer, so web, scripts, the CLI and
 Delegated all get it, as does a nuke's account-wide cancel. The fence stays. Phemex alone still cancels
 an order that lands afterwards.
 

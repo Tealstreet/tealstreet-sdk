@@ -3,7 +3,8 @@
 mod support;
 
 use safe_cex_engine::error::ErrorKind;
-use safe_cex_engine::log::code::CHILD_LEG_FAILED;
+use safe_cex_engine::log::code::{CHILD_LEG_FAILED, STOP_TOO_SMALL};
+use safe_cex_engine::model::PositionSide;
 use safe_cex_engine::{Action, Command, Engine, Event, LogEvent, Notice, Outcome, VenueError};
 use safe_cex_venue_hyperliquid::Hyperliquid;
 use serde_json::{Value, json};
@@ -74,22 +75,42 @@ fn auto_entry(take_profit: Value) -> Value {
 #[test]
 fn a_partial_stop_under_ten_dollars_is_refused_before_sending() {
     let target = json!({"symbol":"BTC-PERP","type":"take_profit_market","side":"sell","amount":0.04,"price":120,"reduceOnly":true});
-    for (name, held, orders, leg, worth) in [
-        ("stop", 2., json!([stop(0.04)]), "stop loss", "$3.20"),
-        ("target", 2., json!([target]), "take profit", "$4.80"),
+    for (name, held, orders, leg, worth, needed, works) in [
+        (
+            "stop",
+            2.,
+            json!([stop(0.04)]),
+            "stop loss",
+            "$3.20",
+            "$11.12",
+            "0.139 BTC ($11.12)",
+        ),
+        (
+            "target",
+            2.,
+            json!([target]),
+            "take profit",
+            "$4.80",
+            "$10.10",
+            "0.08417 BTC ($10.10)",
+        ),
         (
             "entry's own stop",
             2.,
             json!([entry("BTC-PERP", 0.11, 95., 80.)]),
             "stop loss",
             "$8.80",
+            "$11.12",
+            "0.139 BTC ($11.12)",
         ),
         (
             "stop that covers half of what a market entry makes",
-            0.04,
-            json!([market(0.04), stop(0.04)]),
+            0.1,
+            json!([market(0.1), stop(0.1)]),
             "stop loss",
-            "$3.20",
+            "$8.00",
+            "$11.12",
+            "0.139 BTC ($11.12)",
         ),
         (
             "all but a limit that closes the rest and may rest",
@@ -97,6 +118,8 @@ fn a_partial_stop_under_ten_dollars_is_refused_before_sending() {
             json!([closing_limit(1.96), stop(0.04)]),
             "stop loss",
             "$3.20",
+            "$11.12",
+            "0.139 BTC ($11.12)",
         ),
         (
             "one of two entries, each with its own stop",
@@ -107,6 +130,8 @@ fn a_partial_stop_under_ten_dollars_is_refused_before_sending() {
             ]),
             "stop loss",
             "$9.00",
+            "$11.12",
+            "0.0742 ETH ($11.13)",
         ),
         (
             "trader's target on an entry with Auto SL's stop",
@@ -115,6 +140,8 @@ fn a_partial_stop_under_ten_dollars_is_refused_before_sending() {
             json!([auto_entry(json!(85))]),
             "take profit",
             "$9.35",
+            "$10.10",
+            "0.11883 BTC ($10.10)",
         ),
     ] {
         let sent = place(&mut holding(held), orders);
@@ -122,10 +149,18 @@ fn a_partial_stop_under_ten_dollars_is_refused_before_sending() {
         let refusal = sent.refusal.expect(name);
         assert_eq!(refusal.outcome, Some(Outcome::NotSent), "{name}");
         assert_eq!(refusal.kind, Some(ErrorKind::InvalidInput), "{name}");
+        // no size below the position would do where `works` is empty
+        let advice = if works.is_empty() {
+            "Have it close the whole position.".to_owned()
+        } else {
+            format!(
+                "The smallest size that works here is {works}. Make it larger, or have it close the whole position."
+            )
+        };
         assert_eq!(
             refusal.message,
             format!(
-                "Hyperliquid needs a {leg} that closes part of a position to be worth at least $10 at its trigger price. This one is worth {worth}, so nothing was sent. Make it larger, or have it close the whole position."
+                "Hyperliquid needs a {leg} that closes part of a position to be worth at least {needed} at its trigger price. This one is worth {worth}, so nothing was sent. {advice}"
             ),
             "{name}"
         );
@@ -137,7 +172,7 @@ fn a_stop_hyperliquid_would_carry_out_is_sent() {
     let mut auto_stop = stop(0.04);
     auto_stop["clientOrderId"] = json!(AUTO_STOP_ID);
     for (name, held, orders) in [
-        ("worth ten dollars", 2., json!([stop(0.125)])),
+        ("worth enough", 2., json!([stop(0.139)])),
         ("closes the whole position", 0.04, json!([stop(0.04)])),
         ("whole-position stop", 2., json!([stop(0.)])),
         ("Auto SL's own", 2., json!([auto_stop])),
@@ -163,7 +198,7 @@ fn scoped(amount: f64) -> Value {
 /// Hyperliquid is sent a scoped stop's size even when that is the whole position.
 #[test]
 fn a_stop_scoped_to_its_order_keeps_its_size_and_so_its_minimum() {
-    for (held, amount) in [(2., 2.), (0.125, 0.125), (0.5, 1.)] {
+    for (held, amount) in [(2., 2.), (0.139, 0.139), (0.5, 1.)] {
         let mut engine = holding(held);
         let command = Command::PlaceOrders {
             command: 77,
@@ -184,9 +219,9 @@ fn a_stop_scoped_to_its_order_keeps_its_size_and_so_its_minimum() {
         ("all of it", 0.04, json!([scoped(0.04)]), "$3.20"),
         (
             "all of it once the market entry fills",
-            0.04,
-            json!([market(0.04), scoped(0.08)]),
-            "$6.40",
+            0.02,
+            json!([market(0.1), scoped(0.12)]),
+            "$9.60",
         ),
     ] {
         let sent = place(&mut holding(held), orders);
@@ -311,7 +346,7 @@ fn stream(engine: &mut Engine<Hyperliquid>, socket: safe_cex_engine::SocketId, r
 #[test]
 fn a_move_that_would_land_under_ten_dollars_keeps_the_old_stop() {
     const TRADER_ID: &str = "0x11111111111111111111111111111111";
-    const PART: &str = "at least $10 at its trigger price. This one is worth";
+    const PART: &str = "at least $11.12 at its trigger price. This one is worth";
     const UNSURE: &str = "Your position list is out of date, and this stop loss is worth";
     // The old stop is 0.04 @ 80.
     for (client, held, is_known, price, amount, refused) in [
@@ -478,4 +513,194 @@ fn an_ordinary_end_of_a_resting_stop_is_not_reported() {
     ] {
         assert!(fired("Stop Market", true, status).is_empty(), "{status}");
     }
+}
+
+/// Each case at the least that works, and one size step below it: which way price moves to the trigger
+/// decides the minimum, not the side.
+#[test]
+fn each_kind_of_partial_stop_has_its_own_minimum() {
+    for (kind, side, short, enough) in [
+        ("stop_market", "sell", 0.11119, 0.1112),
+        ("take_profit_market", "sell", 0.10099, 0.101),
+        ("stop_market", "buy", 0.10099, 0.101),
+        ("take_profit_market", "buy", 0.11119, 0.1112),
+    ] {
+        for (amount, is_sent) in [(short, false), (enough, true)] {
+            let mut engine = holding(2.);
+            if side == "buy" {
+                engine
+                    .store_mut()
+                    .update_positions(|position| position.side = PositionSide::Short);
+            }
+            let order = json!({"symbol":"BTC-PERP","type":kind,"side":side,"amount":amount,"price":100,"reduceOnly":true});
+            let sent = place(&mut engine, json!([order]));
+            assert_eq!(
+                sent.write, is_sent,
+                "{kind} {side} {amount}: {:?}",
+                sent.refusal
+            );
+        }
+    }
+}
+
+/// An entry goes out rounded down (TEAL-1400), and its stop is worth what that size is worth.
+#[test]
+fn the_stop_of_an_entry_is_judged_at_the_size_that_is_sent() {
+    // At 80 a partial stop needs 0.139: 0.138999 is sent as 0.13899, not as the nearest 0.139.
+    let sent = place(
+        &mut holding(2.),
+        json!([entry("BTC-PERP", 0.138999, 95., 80.)]),
+    );
+    assert!(!sent.write);
+    let refusal = sent.refusal.expect("a stop too small to be carried out");
+    assert!(refusal.message.contains("worth $11.11"), "{refusal:?}");
+    let sent = place(
+        &mut holding(2.),
+        json!([entry("BTC-PERP", 0.139009, 95., 80.)]),
+    );
+    assert!(sent.write, "{:?}", sent.refusal);
+}
+
+/// A batch without its too small entry (TEAL-1400) is held to the minimum of a partial stop as any other.
+#[test]
+fn a_batch_sent_in_part_keeps_the_minimum_of_a_partial_stop() {
+    let close =
+        json!({"symbol":"BTC-PERP","type":"market","side":"sell","amount":1,"reduceOnly":true});
+    let nothing =
+        json!({"symbol":"ETH-PERP","type":"limit","side":"buy","amount":0.00001,"price":150});
+    for (size, is_sent) in [(0.04, false), (0.5, true)] {
+        let sent = place(&mut holding(2.), json!([close, nothing, stop(size)]));
+        assert_eq!(sent.write, is_sent, "{size}: {:?}", sent.refusal);
+        if let Some(refusal) = sent.refusal {
+            assert_eq!(refusal.outcome, Some(Outcome::NotSent));
+            assert!(
+                refusal.message.contains("so it wasn't sent."),
+                "{refusal:?}"
+            );
+            assert!(refusal.message.contains("worth $3.20"), "{refusal:?}");
+        }
+    }
+}
+
+#[test]
+fn auto_stop_losss_own_partial_stop_under_the_minimum_closes_the_whole_position() {
+    let mut order = stop(0.04);
+    order["clientOrderId"] = json!(AUTO_STOP_ID);
+    let mut engine = holding(2.);
+    let command = Command::PlaceOrders {
+        command: 77,
+        orders: serde_json::from_value(json!([order])).unwrap(),
+    };
+    engine.handle(2000., Event::Command(command));
+    let write = prepared_now(&mut engine).into_iter().find_map(|a| match a {
+        Action::Http(r) if r.url.ends_with("/exchange") => r.body,
+        _ => None,
+    });
+    let body: Value = serde_json::from_str(&write.expect("a write")).unwrap();
+    assert_eq!(body["action"]["orders"][0]["s"], json!("0"));
+    assert_eq!(body["action"]["grouping"], json!("positionTpsl"));
+}
+
+fn hold(
+    engine: &mut Engine<Hyperliquid>,
+    socket: safe_cex_engine::SocketId,
+    size: &str,
+    time: u64,
+) {
+    let state = json!({"assetPositions":[{"position":{"coin":"BTC","szi":size,"entryPx":"100","positionValue":"4","unrealizedPnl":"0","liquidationPx":"50","marginUsed":"1","leverage":{"type":"cross","value":10}}}],"marginSummary":{"accountValue":"1000","totalMarginUsed":"1"},"time":time});
+    let frame = json!({"channel":"clearinghouseState","data":{"dex":"","user":"x","clearinghouseState":state}});
+    message(engine, socket, time as f64, &frame.to_string());
+}
+
+fn told(engine: &mut Engine<Hyperliquid>) -> Vec<LogEvent> {
+    engine
+        .drain_actions()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::Event(event)) if event.code == STOP_TOO_SMALL => Some(event),
+            _ => None,
+        })
+        .collect()
+}
+
+fn told_once_grown_to(size: &str) -> LogEvent {
+    let (mut engine, socket) = ready("disabled");
+    hold(&mut engine, socket, "0.04", 2000);
+    let row = resting("0x11111111111111111111111111111111");
+    stream(&mut engine, socket, json!([{"order":row,"status":"open"}]));
+    assert!(told(&mut engine).is_empty(), "it covers everything");
+    hold(&mut engine, socket, size, 3000);
+    let events = told(&mut engine);
+    assert_eq!(events.len(), 1);
+    hold(&mut engine, socket, "3", 4000);
+    assert!(told(&mut engine).is_empty(), "once");
+    // it stands, with today's advice, while the stop is too small, and not once it covers all
+    let standing = engine.standing_notices();
+    assert_eq!(standing.len(), 1);
+    assert!(standing[0].message.contains("The smallest size"));
+    hold(&mut engine, socket, "0.04", 5000);
+    assert!(engine.standing_notices().is_empty());
+    hold(&mut engine, socket, "3", 6000);
+    assert!(told(&mut engine).is_empty(), "still once");
+    assert_eq!(engine.standing_notices().len(), 1);
+    assert_eq!(engine.store().order("9").unwrap().remaining, 0.04);
+    events.into_iter().next().unwrap()
+}
+
+#[test]
+fn a_stop_the_position_outgrew_is_told_once_and_left_alone() {
+    const TEXT: &str = "Your BTC-PERP stop loss at 80 closes only part of your position and is worth $3.20. Hyperliquid can refuse it when it fires.";
+    let event = told_once_grown_to("2");
+    assert_eq!(
+        event.message,
+        format!(
+            "{TEXT} The smallest size that works here is 0.139 BTC ($11.12). Make it larger, or have it close the whole position."
+        )
+    );
+    assert!(event.fields.contains(&("smallestSize", 0.139.into())));
+    assert!(event.fields.contains(&("base", "BTC".into())));
+    // no size below 0.08 would do
+    let event = told_once_grown_to("0.08");
+    assert_eq!(
+        event.message,
+        format!("{TEXT} Have it close the whole position.")
+    );
+    assert!(!event.fields.iter().any(|(name, _)| *name == "smallestSize"));
+}
+
+/// Sent unchecked while the list was out of date: judged when it is current again.
+#[test]
+fn a_stop_sent_on_an_out_of_date_list_is_told_once_the_list_is_current() {
+    let (mut engine, socket) = ready("disabled");
+    engine.store_mut().invalidate_positions();
+    let row = resting("0x11111111111111111111111111111111");
+    stream(&mut engine, socket, json!([{"order":row,"status":"open"}]));
+    assert!(told(&mut engine).is_empty(), "nothing is known yet");
+    hold(&mut engine, socket, "2", 3000);
+    assert_eq!(told(&mut engine).len(), 1);
+}
+
+/// Auto SL puts a whole-position stop in place of its own; one it leaves behind is told.
+#[test]
+fn auto_stop_losss_own_small_stop_is_told_only_when_it_stays() {
+    let (mut engine, socket) = ready("disabled");
+    hold(&mut engine, socket, "2", 2000);
+    let row = resting(AUTO_STOP_ID);
+    stream(&mut engine, socket, json!([{"order":row,"status":"open"}]));
+    let actions: Vec<Action> = engine.drain_actions().collect();
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::Event(e)) if e.code == STOP_TOO_SMALL))
+    );
+    let timer = actions.iter().find_map(|a| match a {
+        Action::SetTimer { timer, at_ms } if *at_ms == 31_500. => Some(*timer),
+        _ => None,
+    });
+    engine.handle(
+        31_500.,
+        Event::TimerFired {
+            timer: timer.expect("a later look"),
+        },
+    );
+    assert_eq!(told(&mut engine).len(), 1);
 }

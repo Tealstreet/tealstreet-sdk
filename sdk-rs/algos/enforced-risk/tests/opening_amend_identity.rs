@@ -36,6 +36,7 @@ fn book(side: PositionSide) -> Book {
         reduce_only_market: true,
         attached_stop_on_resting: false,
         entry_stop_refused: None,
+        partial_stop_minimum: None,
         entry_stop_replacement_of: None,
         bracket_stop_of: Some(Rc::new(|_| Some(None))),
         known_stops_of: None,
@@ -79,6 +80,7 @@ fn opening_amend_preserves_identity_keyed_reservation_metadata() {
             to_price: original.price,
             to_native_size: 1.0,
             to_limit_price: None,
+            stop_follows_part_fill: false,
         };
         for mode in [AmendMode::Refuse, AmendMode::Snap] {
             assert_eq!(

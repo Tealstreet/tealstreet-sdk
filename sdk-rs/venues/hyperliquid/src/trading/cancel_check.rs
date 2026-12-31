@@ -89,7 +89,7 @@ impl Hyperliquid {
             }
             return false;
         }
-        if let Err(error) = self.settle_trade_write(cx, context) {
+        if let Err(error) = self.settle_trade_write(cx, context, AMEND_READ_MS) {
             self.finish_trade(cx, Err(error));
             return true;
         }

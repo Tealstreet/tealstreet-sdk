@@ -489,6 +489,10 @@ impl Venue for KrakenSpot {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
+    /// Its list goes on past an order Kraken says is gone (`sweep_goes_on`).
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
     fn guard_order_mutations(&self) -> bool {
         true
     }

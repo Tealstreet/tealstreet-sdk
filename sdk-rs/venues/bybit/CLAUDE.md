@@ -82,3 +82,7 @@ protective-ID support is surveyed in packages/safe-cex/CLIENT_ORDER_IDS.md; this
 
 A partial position-mode switch holds the new mode only on symbols that moved, and its command
 error names the kept ones. See [`README.md`](README.md#partial-position-mode-switch).
+
+**A partly filled entry's attached stop already works (TEAL-1292, live on linear).** Bybit lists a stop for exactly
+the filled part in the same millisecond, and keeps it when the rest is cancelled. So `attached_stop_starts_when_whole`
+stays false here, and `CoverFilledPart` is refused: it would add a second stop. Pin: `partial_stops/part_filled_entry.rs`.

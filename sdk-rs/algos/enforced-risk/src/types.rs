@@ -446,6 +446,9 @@ pub struct Book {
     pub reduce_only_market: bool,
     pub attached_stop_on_resting: bool,
     pub entry_stop_refused: Option<EntryStopRefused>,
+    /// `partialStopMinimum`: per position side, what a stop loss closing only part of the position must be worth at its
+    /// trigger price (`partial_stop_minimum`).
+    pub partial_stop_minimum: Option<PerSide>,
     pub entry_stop_replacement_of: Option<OrderHook<Option<EntryStopReplacement>>>,
     /// `number | null | undefined`: `None` undefined, `Some(None)` null.
     pub bracket_stop_of: Option<OrderHook<Option<Option<f64>>>>,
@@ -479,6 +482,7 @@ impl fmt::Debug for Book {
             .field("reduce_only_market", &self.reduce_only_market)
             .field("attached_stop_on_resting", &self.attached_stop_on_resting)
             .field("entry_stop_refused", &self.entry_stop_refused)
+            .field("partial_stop_minimum", &self.partial_stop_minimum)
             .field(
                 "entry_stop_replacement_of",
                 &hook(self.entry_stop_replacement_of.is_some()),
@@ -919,6 +923,7 @@ pub enum StopEditRefusal {
     InvalidFeeOrBuffer,
     StopNotFound,
     NotReduceOnly,
+    StopCoversLess,
     PastMarket,
     UnknownBracket,
     RemovesEntryStop,
@@ -1040,6 +1045,10 @@ pub struct OpeningAmend {
     pub to_native_size: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_limit_price: Option<f64>,
+    /// The host knows that here a stop that is part of the order, or that is listed at size 0, covers a new size after a
+    /// part fill too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_follows_part_fill: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1053,6 +1062,7 @@ pub enum OpeningAmendRefusal {
 #[serde(rename_all = "camelCase")]
 pub enum OpeningAmendOrderRefusal {
     OrderNotFound,
+    StopCoversLess,
     NotOpeningOrder,
 }
 

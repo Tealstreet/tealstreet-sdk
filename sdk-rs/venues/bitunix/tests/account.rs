@@ -1,7 +1,7 @@
 //! Documented account/position/order/TPSL envelopes and repository Bitunix contracts.
 mod support;
 use safe_cex_engine::model::{MarginType, OrderSide, OrderStatus};
-use safe_cex_engine::{Action, Event, Notice};
+use safe_cex_engine::{Action, Event, Notice, SocketId};
 use support::*;
 
 fn observed_fills(e: &mut TestEngine) -> Vec<(u32, f64, f64)> {
@@ -59,6 +59,22 @@ fn reconcile_order_snapshot(e: &mut TestEngine, at: f64, body: &str) {
             },
         );
     }
+}
+
+fn reconcile_order_snapshot_after_update(e: &mut TestEngine, s: SocketId, price: &str) {
+    event(
+        e,
+        s,
+        r#"{"ch":"order","data":{"event":"CREATE","symbol":"BTCUSDT","orderId":"other","side":"BUY","type":"LIMIT","qty":"1","price":"90","dealAmount":"0"}}"#,
+    );
+    e.take_market_frame(100.0);
+    reconcile_order_snapshot(
+        e,
+        1100.0,
+        &format!(
+            r#"{{"code":0,"data":{{"orderList":[{{"symbol":"BTCUSDT","orderId":"held","side":"BUY","orderType":"LIMIT","qty":"5","price":"{price}","tradeQty":"2"}}]}}}}"#
+        ),
+    );
 }
 
 #[test]
@@ -136,8 +152,59 @@ fn ordinary_reconciliation_still_advances_the_execution_baseline() {
         );
     }
     assert_eq!(
-        observed_fills(&mut e),
+        settled_fills(&mut e, 1202.0, &[("one", "2", "150"), ("one", "1", "75")]),
         [(OrderSide::Sell as u32, 75.0, 1.0)]
+    );
+}
+
+#[test]
+fn a_part_filled_order_read_without_an_average_never_misprices_the_next_fill() {
+    // Two of five filled before this session, and Bitunix lists no average for it.
+    for price in ["100", "0"] {
+        let (mut e, s) = startup();
+        reconcile_order_snapshot_after_update(&mut e, s, price);
+        for (deal, average) in [("3", "90"), ("4", "91")] {
+            event(
+                &mut e,
+                s,
+                &format!(
+                    r#"{{"ch":"order","data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"held","side":"BUY","dealAmount":"{deal}","averagePrice":"{average}"}}}}"#
+                ),
+            );
+        }
+        let side = OrderSide::Buy as u32;
+        let trades = [
+            ("held", "2", "80"),
+            ("held", "1", "89"),
+            ("held", "1", "94"),
+        ];
+        assert_eq!(
+            settled_fills(&mut e, 100.0, &trades),
+            [(side, 89.0, 1.0), (side, 94.0, 1.0)],
+            "order price {price}"
+        );
+    }
+}
+
+#[test]
+fn an_average_without_its_quantity_announces_nothing() {
+    let (mut e, s) = startup();
+    e.take_frame(0.0);
+    for fields in [
+        r#""averagePrice":"200""#,
+        r#""dealAmount":"2","averagePrice":"150""#,
+    ] {
+        event(
+            &mut e,
+            s,
+            &format!(
+                r#"{{"ch":"order","data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","side":"SELL",{fields}}}}}"#
+            ),
+        );
+    }
+    assert_eq!(
+        settled_fills(&mut e, 100.0, &[("one", "1", "200"), ("one", "1", "100")]),
+        [(OrderSide::Sell as u32, 100.0, 1.0)]
     );
 }
 
@@ -149,7 +216,7 @@ fn partial_metadata_recovery_keeps_the_highest_deferred_execution_pending() {
         100.0,
         Event::WsMessage {
             socket: s,
-            text: r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","dealAmount":"2"}}"#,
+            text: r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","ctime":"2025-04-05T16:05:39Z","dealAmount":"2"}}"#,
         },
     );
     assert!(observed_fills(&mut e).is_empty());
@@ -157,7 +224,7 @@ fn partial_metadata_recovery_keeps_the_highest_deferred_execution_pending() {
         200.0,
         Event::WsMessage {
             socket: s,
-            text: r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","dealAmount":"1","side":"BUY","averagePrice":"125"}}"#,
+            text: r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","ctime":"2025-04-05T16:05:39Z","dealAmount":"1","side":"BUY","averagePrice":"125"}}"#,
         },
     );
     assert_eq!(
@@ -169,7 +236,7 @@ fn partial_metadata_recovery_keeps_the_highest_deferred_execution_pending() {
         1100.0,
         r#"{"code":0,"data":{"orderList":[{"symbol":"BTCUSDT","orderId":"unknown","side":"BUY","orderType":"MARKET","qty":"3","price":"0","tradeQty":"2","avgPrice":"125"}]}}"#,
     );
-    let complete = r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","dealAmount":"2","averagePrice":"125"}}"#;
+    let complete = r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","ctime":"2025-04-05T16:05:39Z","dealAmount":"2","averagePrice":"125"}}"#;
     for at in [1201.0, 1202.0] {
         e.handle(
             at,
@@ -179,9 +246,10 @@ fn partial_metadata_recovery_keeps_the_highest_deferred_execution_pending() {
             },
         );
     }
+    let trades = [("unknown", "1", "125"), ("unknown", "1", "125.1")];
     assert_eq!(
-        observed_fills(&mut e),
-        [(OrderSide::Buy as u32, 125.0, 1.0)]
+        settled_fills(&mut e, 1202.0, &trades),
+        [(OrderSide::Buy as u32, 125.1, 1.0)]
     );
 }
 
@@ -198,8 +266,8 @@ fn sparse_buy_updates_and_closes_use_reconciled_parent_execution_fields() {
         event(&mut e, s, &text);
         event(&mut e, s, &text);
         assert_eq!(
-            observed_fills(&mut e),
-            [(OrderSide::Buy as u32, 100.0, 1.0)],
+            settled_fills(&mut e, 100.0, &[("one", "1", "100"), ("one", "1", "99")]),
+            [(OrderSide::Buy as u32, 99.0, 1.0)],
             "{kind}",
         );
         let row = e.store().order("one").unwrap();
@@ -219,7 +287,7 @@ fn sparse_buy_updates_and_closes_use_reconciled_parent_execution_fields() {
 }
 
 #[test]
-fn explicit_execution_price_and_cumulative_average_override_parent_fallback() {
+fn a_later_fill_is_priced_by_its_trade_and_never_by_an_order_price_or_average() {
     let (mut e, s) = startup();
     e.store_mut()
         .update_order("one", |row| row.side = OrderSide::Buy);
@@ -234,11 +302,17 @@ fn explicit_execution_price_and_cumulative_average_override_parent_fallback() {
         s,
         r#"{"ch":"order","data":{"event":"CLOSE","symbol":"BTCUSDT","orderId":"one","dealAmount":"3","averagePrice":"110","price":"999","orderStatus":"FILLED"}}"#,
     );
+    assert!(observed_fills(&mut e).is_empty(), "nothing is guessed");
+    let trades = [
+        ("one", "1", "100"),
+        ("one", "1", "111"),
+        ("one", "1", "119"),
+    ];
     assert_eq!(
-        observed_fills(&mut e),
+        settled_fills(&mut e, 100.0, &trades),
         [
-            (OrderSide::Buy as u32, 112.0, 1.0),
-            (OrderSide::Buy as u32, 118.0, 1.0),
+            (OrderSide::Buy as u32, 111.0, 1.0),
+            (OrderSide::Buy as u32, 119.0, 1.0),
         ]
     );
 }
@@ -265,11 +339,12 @@ fn late_sparse_buy_executions_advance_terminals_once_without_rewinding_state() {
     let close = r#"{"ch":"order","data":{"event":"CLOSE","symbol":"BTCUSDT","orderId":"one","dealAmount":"3","averagePrice":"110","orderStatus":"FILLED","mtime":"2025-04-05T16:05:41Z"}}"#;
     event(&mut e, s, close);
     event(&mut e, s, close);
+    let trades = [("one", "1", "100"), ("one", "1", "99"), ("one", "1", "98")];
     assert_eq!(
-        observed_fills(&mut e),
+        settled_fills(&mut e, 100.0, &trades),
         [
-            (OrderSide::Buy as u32, 100.0, 1.0),
-            (OrderSide::Buy as u32, 130.0, 1.0),
+            (OrderSide::Buy as u32, 99.0, 1.0),
+            (OrderSide::Buy as u32, 98.0, 1.0),
         ]
     );
     let row = e.store().order("one").unwrap();
@@ -289,17 +364,58 @@ fn unknown_sparse_executions_wait_for_metadata_without_consuming_the_watermark()
             &mut e,
             s,
             &format!(
-                r#"{{"ch":"order","data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","dealAmount":"2"{fields}}}}}"#
+                r#"{{"ch":"order","data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","ctime":"2025-04-05T16:05:39Z","dealAmount":"2"{fields}}}}}"#
             ),
         );
         assert!(observed_fills(&mut e).is_empty(), "{fields}");
-        let complete = r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","dealAmount":"2","side":"BUY","averagePrice":"125"}}"#;
+        let complete = r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","ctime":"2025-04-05T16:05:39Z","dealAmount":"2","side":"BUY","averagePrice":"125"}}"#;
         event(&mut e, s, complete);
         event(&mut e, s, complete);
         assert_eq!(
             observed_fills(&mut e),
             [(OrderSide::Buy as u32, 125.0, 2.0)],
             "{fields}",
+        );
+    }
+}
+
+#[test]
+fn a_first_sighting_announces_nothing_that_may_be_older_than_the_session() {
+    let started = 1_743_869_140_000.0; // 2025-04-05T16:05:40Z
+    for (created, first) in [
+        ("", vec![]),
+        (r#","ctime":"2025-04-05T16:05:39Z""#, vec![]),
+        (
+            r#","ctime":"2025-04-05T16:05:41Z""#,
+            vec![(OrderSide::Buy as u32, 110.0, 3.0)],
+        ),
+    ] {
+        let mut e = engine(Options {
+            key: Some("key".into()),
+            secret: Some("secret".into()),
+            ..Options::default()
+        });
+        assert!(e.sync_host_time(-1000.0, started));
+        let (mut e, s) = startup_with_engine(e);
+        e.take_frame(0.0);
+        let update = |deal: u32, average: u32| {
+            format!(
+                r#"{{"ch":"order","data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unseen","side":"BUY","dealAmount":"{deal}","averagePrice":"{average}"{created}}}}}"#
+            )
+        };
+        event(&mut e, s, &update(3, 110));
+        event(&mut e, s, &update(3, 110));
+        assert_eq!(observed_fills(&mut e), first, "{created}");
+        // It is the starting point either way.
+        event(&mut e, s, &update(4, 115));
+        assert_eq!(
+            settled_fills(
+                &mut e,
+                100.0,
+                &[("unseen", "3", "110"), ("unseen", "1", "130")]
+            ),
+            [(OrderSide::Buy as u32, 130.0, 1.0)],
+            "{created}"
         );
     }
 }
@@ -326,8 +442,8 @@ fn an_unknown_sparse_create_cannot_supply_a_fabricated_side_to_later_fills() {
         r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","dealAmount":"1","price":"120","side":"BUY"}}"#,
     );
     assert_eq!(
-        observed_fills(&mut e),
-        [(OrderSide::Buy as u32, 120.0, 1.0)]
+        settled_fills(&mut e, 100.0, &[("unknown", "1", "119")]),
+        [(OrderSide::Buy as u32, 119.0, 1.0)]
     );
 }
 
@@ -389,8 +505,8 @@ fn a_known_sparse_create_merges_execution_quantity_without_replacing_parent_iden
     event(&mut e, s, create);
     event(&mut e, s, create);
     assert_eq!(
-        observed_fills(&mut e),
-        [(OrderSide::Buy as u32, 101.0, 1.0)]
+        settled_fills(&mut e, 100.0, &[("one", "1", "100"), ("one", "1", "99")]),
+        [(OrderSide::Buy as u32, 99.0, 1.0)]
     );
     let row = e.store().order("one").unwrap();
     assert_eq!(
@@ -506,14 +622,14 @@ fn advancing_late_terminal_fill_survives_cancel_without_rewinding_time() {
         ),
         (OrderStatus::Closed, 3.25, 0.0, 105.0, time)
     );
-    let frame = e.take_market_frame(100.0).unwrap();
-    let fills: Vec<_> = safe_cex_engine::wire::sections(frame)
-        .filter(|(kind, _)| *kind == 11)
-        .collect();
-    assert_eq!(fills.len(), 1);
     // REST baseline 1 -> canceled 2 -> late update 2.5 -> late close 3 -> 3.25.
     // Replaying the intermediate update must not emit a fifth execution.
-    assert_eq!(u32::from_le_bytes(fills[0].1[..4].try_into().unwrap()), 4);
+    let trades = ["1", "1", "0.5", "0.5", "0.25"].map(|quantity| ("one", quantity, "105"));
+    let amounts: Vec<_> = settled_fills(&mut e, 100.0, &trades)
+        .into_iter()
+        .map(|(_, _, amount)| amount)
+        .collect();
+    assert_eq!(amounts, [1.0, 0.5, 0.5, 0.25]);
 }
 
 #[test]
@@ -942,25 +1058,10 @@ fn incremental_fills_use_rest_baseline_and_dedupe_repeated_updates() {
     let update = r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","side":"Sell","qty":"3","dealAmount":"2","averagePrice":"150"}}"#;
     event(&mut e, s, update);
     event(&mut e, s, update);
-    let bytes = e.take_market_frame(100.0).unwrap();
-    let mut at = 16;
-    let mut found = 0;
-    while at < bytes.len() {
-        let kind = u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
-        let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
-        let payload = &bytes[at + 8..at + 8 + size];
-        if kind == 11 {
-            assert_eq!(u32::from_le_bytes(payload[..4].try_into().unwrap()), 1);
-            assert_eq!(
-                f64::from_le_bytes(payload[16..24].try_into().unwrap()),
-                200.0
-            );
-            assert_eq!(f64::from_le_bytes(payload[24..32].try_into().unwrap()), 1.0);
-            found += 1;
-        }
-        at += 8 + size;
-    }
-    assert_eq!(found, 1);
+    assert_eq!(
+        settled_fills(&mut e, 100.0, &[("one", "1", "140"), ("one", "1", "160")]),
+        [(OrderSide::Sell as u32, 160.0, 1.0)]
+    );
 }
 
 #[test]
@@ -1068,18 +1169,28 @@ fn candle_interest_reads_symbol_leverage_and_margin_mode_once() {
 }
 
 #[test]
-fn live_fill_price_and_amount_drop_binary_noise() {
+fn live_fill_amounts_drop_binary_noise() {
     let (mut e, s) = startup();
     e.take_frame(0.0);
-    // REST baseline is 1 @ 100; (1.4 * 1000.1 - 100) / (1.4 - 1) is 3250.3500000000004 / 0.3999999999999999 raw.
-    event(
-        &mut e,
-        s,
-        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","side":"Sell","qty":"3","dealAmount":"1.4","averagePrice":"1000.1"}}"#,
-    );
+    // The amounts are 1.2 - 1 and 1.4 - 1.2.
+    for (deal, average) in [("1.2", "100"), ("1.4", "1000.1")] {
+        event(
+            &mut e,
+            s,
+            &format!(
+                r#"{{"ch":"order","data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","side":"Sell","qty":"3","dealAmount":"{deal}","averagePrice":"{average}"}}}}"#
+            ),
+        );
+    }
+    let side = OrderSide::Sell as u32;
+    let trades = [
+        ("one", "1", "100"),
+        ("one", "0.2", "100"),
+        ("one", "0.2", "100.3"),
+    ];
     assert_eq!(
-        observed_fills(&mut e),
-        [(OrderSide::Sell as u32, 3250.35, 0.4)]
+        settled_fills(&mut e, 100.0, &trades),
+        [(side, 100.0, 0.2), (side, 100.3, 0.2)]
     );
 }
 

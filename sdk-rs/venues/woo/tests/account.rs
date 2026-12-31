@@ -1823,6 +1823,105 @@ fn unpriced_last_without_cumulative_does_not_double_count_the_correction() {
     }
 }
 
+/// A report of 0.001 more on the resting order, with the price fields given.
+fn execution(price: &str) -> String {
+    format!(
+        r#"{{"topic":"executionreport","data":{{"symbol":"PERP_BTC_USDT","orderId":9007199254740993,"status":"PARTIALLY_FILLED","side":"BUY","type":"LIMIT","price":59500,"quantity":0.02,"totalExecutedQuantity":0.006,"executedQuantity":0.001,{price}"tradeId":"priced-later"}}}}"#
+    )
+}
+
+#[test]
+fn an_average_prices_a_fill_only_by_what_the_total_grew_by() {
+    let (mut e, socket, mut reads, _) = established_stream();
+    load(&mut e, &mut reads);
+    e.take_frame(60.0);
+    // What the first 0.005 cost is not known, so neither is the price of the next 0.001.
+    for (at, total, average, price, amount) in [
+        (70.0, "0.006", "59000", 0.0, 0.001),
+        (71.0, "0.008", "59025", 59100.0, 0.002),
+    ] {
+        ws(
+            &mut e,
+            socket,
+            at,
+            &execution(&format!(r#""averageExecutedPrice":{average},"#))
+                .replace(r#""executedQuantity":0.001,"#, "")
+                .replace("0.006", total)
+                .replace("priced-later", total),
+        );
+        let fills = fill_values(&mut e);
+        assert_eq!(fills.len(), 1, "{total}");
+        assert_eq!(fills[0].0, price, "{total}");
+        assert!((fills[0].1 - amount).abs() < 1e-12, "{total}");
+    }
+}
+
+#[test]
+fn a_fill_that_states_no_price_is_announced_once_without_one() {
+    let (mut e, socket, mut reads, _) = established_stream();
+    load(&mut e, &mut reads);
+    e.take_frame(60.0);
+    ws(&mut e, socket, 70.0, &execution(""));
+    assert_eq!(fill_values(&mut e), [(0.0, 0.001)], "never the order's");
+    ws(
+        &mut e,
+        socket,
+        71.0,
+        &execution(r#""executedPrice":59000,"#),
+    );
+    assert!(fill_values(&mut e).is_empty());
+}
+
+#[test]
+fn a_fill_price_that_is_sent_and_not_positive_waits_for_its_correction() {
+    for price in ["0", "-1"] {
+        for field in ["executedPrice", "averageExecutedPrice"] {
+            let (mut e, socket, mut reads, _) = established_stream();
+            load(&mut e, &mut reads);
+            e.take_frame(60.0);
+            ws(
+                &mut e,
+                socket,
+                70.0,
+                &execution(&format!(r#""{field}":{price},"#)),
+            );
+            assert!(fill_values(&mut e).is_empty(), "{field} {price}");
+            let corrected = execution(r#""executedPrice":59000,"#);
+            ws(&mut e, socket, 71.0, &corrected);
+            let fills = fill_values(&mut e);
+            assert_eq!(fills.len(), 1, "{field} {price}");
+            assert_eq!(fills[0].0, 59000.0);
+            ws(&mut e, socket, 72.0, &corrected);
+            assert!(fill_values(&mut e).is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_fill_without_a_price_has_the_position_read_and_never_guesses_its_entry() {
+    for (price, read) in [("", true), (r#""executedPrice":59000,"#, false)] {
+        let (mut e, socket, mut reads, _) = established_stream();
+        load(&mut e, &mut reads);
+        e.drain_actions().for_each(drop);
+        let before = e.store().positions()[0].clone();
+        ws(&mut e, socket, 70.0, &execution(price));
+        let after = &e.store().positions()[0];
+        let same = after.contracts == before.contracts && after.entry_price == before.entry_price;
+        assert_eq!(same, read, "only a price moves the entry");
+        // Either way the exchange's own position follows at once.
+        let timer = e.drain_actions().find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if at_ms <= 70.0 => Some(timer),
+            _ => None,
+        });
+        let timer = timer.expect("a read at once");
+        e.handle(70.0, Event::TimerFired { timer });
+        let mut asked = requests(&mut e);
+        let positions = take(&mut asked, "/v3/positions");
+        response(&mut e, &positions, 71.0, &POS.replace("0.01,", "0.011,"));
+        assert_eq!(e.store().positions()[0].contracts, 0.011);
+    }
+}
+
 // Private reads start before the ticker seed. A stop read then cannot be
 // classified; when the seed lands mid-read, the stop is re-read at once
 // instead of staying invisible until the next poll.

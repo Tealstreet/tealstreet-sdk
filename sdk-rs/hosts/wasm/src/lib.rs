@@ -1729,8 +1729,12 @@ impl WasmEngine {
     /// Health counters as JSON (`safe_cex_engine::Health`, camelCase).
     pub fn health(&self) -> String {
         let h = self.inner.health();
+        let time = |at: Option<f64>| {
+            at.filter(|at| at.is_finite())
+                .map_or_else(|| "null".to_owned(), |at| at.to_string())
+        };
         format!(
-            r#"{{"wsOpened":{},"wsClosed":{},"reconnects":{},"authFailures":{},"httpFailures":{},"rateLimited":{},"snapshotsDiscarded":{},"rowsSkipped":{},"lastPrivateMessage":{}}}"#,
+            r#"{{"wsOpened":{},"wsClosed":{},"reconnects":{},"authFailures":{},"httpFailures":{},"rateLimited":{},"snapshotsDiscarded":{},"rowsSkipped":{},"lastPrivateMessage":{},"positionsRequestedAt":{}}}"#,
             h.ws_opened,
             h.ws_closed,
             h.reconnects,
@@ -1739,9 +1743,12 @@ impl WasmEngine {
             h.rate_limited,
             h.snapshots_discarded,
             h.rows_skipped,
-            h.last_private_message_ms
-                .filter(|at| at.is_finite())
-                .map_or_else(|| "null".to_owned(), |at| at.to_string())
+            time(h.last_private_message_ms),
+            time(
+                self.inner
+                    .store()
+                    .and_then(safe_cex_engine::Store::positions_requested_at),
+            )
         )
     }
 
@@ -3137,7 +3144,7 @@ mod tests {
                     venue,
                 ) || any(&OKX, venue),
                 refuses_resting_entry_legs: any(&["paradex", "binancespot", "krakenspot"], venue),
-                attached_stop_starts_when_whole: venue == "hyperliquid",
+                attached_stop_starts_when_whole: any(&["blofin", "hyperliquid"], venue),
                 linked_sell_exits: any(&["okxspot", "okxdemospot"], venue),
                 links_resting_exits: any(&["okxspot", "okxdemospot"], venue),
                 reduce_only_market: any(
@@ -3916,7 +3923,7 @@ mod tests {
             health,
             serde_json::json!({"wsOpened":1,"wsClosed":2,"reconnects":3,"authFailures":4,
                 "httpFailures":5,"rateLimited":6,"snapshotsDiscarded":7,"rowsSkipped":8,
-                "lastPrivateMessage":1_700_000_000_123u64})
+                "lastPrivateMessage":1_700_000_000_123u64,"positionsRequestedAt":null})
         );
     }
 

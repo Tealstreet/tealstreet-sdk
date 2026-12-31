@@ -7,8 +7,10 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../Com
 import type { ExchangeLike } from '../../types';
 import { formatOrderBaseSize } from '../../utils/formatBaseSize';
 import { GREEN, RED, YELLOW, CYAN, RESET, DIM, BOLD } from './colors';
+import { awaitCliAlgoFillSizes } from '../../order/enforcedRisk/gate';
 import { ORDER_NUMBER } from '../../order/orderNumber';
 import { refuseOptionChase, startCliChase } from '../../order/startCliChase';
+import { displayPriceStep } from '../../utils/marketPrecision';
 
 /**
  * Chase watch mode parameters - returned when watch mode is requested
@@ -193,12 +195,12 @@ export function formatChaserStatus(
 
   const market = exchange.store?.markets?.find((m) => m.symbol === options.symbol);
   const ticker = exchange.store?.tickers?.find((t) => t.symbol === options.symbol);
-  const pricePrecision = market?.precision?.price;
   const amountPrecision = market?.precision?.amount;
 
   // Get current order info
   const currentOrders = exchange.store?.orders?.filter((o) => instance.currentOrderIds.includes(o.id)) ?? [];
   const openOrder = currentOrders.find((o) => o.status === OrderStatus.Open);
+  const pricePrecision = displayPriceStep(market, ticker?.last, openOrder?.price);
 
   const sideColor = options.side === OrderSide.Buy ? GREEN : RED;
   const sideStr = options.side === OrderSide.Buy ? 'BUY' : 'SELL';
@@ -340,6 +342,7 @@ export class ChaseCommand extends TradingBaseCommand {
       reduceOnly ? 'position' : 'balance',
     );
     if (!reduceOnly) this.enforceFatfinger(ctx, symbol, size);
+    await awaitCliAlgoFillSizes(exchange, { symbol, reduceOnly, kind: 'chase' });
     return startCliChase(exchange, { symbol, side, nativeSize: size, reduceOnly, terminate });
   }
 
