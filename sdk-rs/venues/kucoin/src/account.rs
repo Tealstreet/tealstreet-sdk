@@ -1494,6 +1494,7 @@ impl Kucoin {
                 OrderStatus::Canceled | OrderStatus::Closed
             ) {
                 self.account_order_terminal(cx, &orders[0].id);
+                cx.order_ended(&orders[0].id);
                 return;
             }
             let parent_id = orders[0].id.clone();

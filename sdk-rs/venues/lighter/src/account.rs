@@ -2892,13 +2892,15 @@ impl Lighter {
                         .order_source
                         .insert(order.id.clone(), order.last_update);
                     // Only an accepted terminal frame ends the order's records.
+                    let client_index = client_order_index(row);
                     if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
                         self.account.modify_executed.remove(&order.id);
                         self.account.frame_times.remove(&order.id);
+                        // The placement's answer names the client index.
+                        cx.order_ended(client_index.as_deref().unwrap_or(&order.id));
                     } else {
                         self.note_order_write(&order.id, venue_time);
                     }
-                    let client_index = client_order_index(row);
                     let group_leg = client_index
                         .as_deref()
                         .and_then(|index| Some((index, self.group_leg(index)?)));
@@ -2961,6 +2963,18 @@ impl Lighter {
                         self.protection.complex.remove(&order.id);
                         self.account.suppressed.insert(order.id.clone());
                         self.account.records.remove(&order.id);
+                        // The row its answer made, under the client index, ends with it.
+                        if let Some(client) = client_index.as_deref()
+                            && client != order.id
+                            && cx.store.order(client).is_some_and(|own| {
+                                own.client_order_id.is_none()
+                                    && own.symbol == order.symbol
+                                    && own.side == order.side
+                                    && own.amount == order.amount
+                            })
+                        {
+                            cx.store.remove_orders(&[client]);
+                        }
                         if order.status == OrderStatus::Canceled {
                             cx.store.remove_orders(&[&order.id]);
                         } else {
