@@ -2,6 +2,7 @@
 //! stop left uncancelled, and the page that is told.
 use super::*;
 use safe_cex_engine::model::{OrderSide, OrderType};
+use safe_cex_engine::write_plan::ElementResult;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -515,8 +516,18 @@ impl Settle {
         match std::mem::replace(&mut self.watched, Watched::Other) {
             Watched::Cancel(ids) => {
                 book.cancel_answered();
-                if result.is_ok() {
-                    book.cancelled.extend(ids);
+                // One command can cancel many, and each has its own result.
+                let applied = |index: usize| match result {
+                    Ok(_) => true,
+                    Err(error) => (error.elements.iter().flat_map(|rows| rows.iter())).any(|row| {
+                        row.element.index == index
+                            && matches!(row.result, ElementResult::Applied { .. })
+                    }),
+                };
+                let ids = ids.into_iter().enumerate();
+                let ids: Vec<_> = ids.filter(|(index, _)| applied(*index)).collect();
+                if !ids.is_empty() {
+                    book.cancelled.extend(ids.into_iter().map(|(_, id)| id));
                     while !book.stopping && book.cancelled.len() > CANCELS_KEPT_BEFORE_STOP {
                         book.cancelled.pop_front();
                     }
@@ -641,6 +652,43 @@ mod tests {
             .settled(&failed(Outcome::Unknown));
         drop(orders.watch(&cancel("c")));
         assert_eq!(left(&orders), [Some("b".into()), Some("c".into())]);
+    }
+
+    /// A grid cancels all its levels in one command.
+    #[test]
+    fn of_one_cancel_only_the_orders_that_were_not_cancelled_are_left() {
+        use safe_cex_engine::write_plan::{
+            AppliedEffect, Element, ElementOutcome, ElementOutcomes,
+        };
+        let orders = OwnOrders::default();
+        orders.begin_stop(&[], &twap(&["a", "b"]), &AlgoStore::default());
+        let cancel = Command::CancelOrders {
+            command: 2,
+            ids: vec!["a".into(), "b".into()],
+        };
+        let mut error = VenueError::new("no").outcome(Outcome::Unknown);
+        let results = [
+            ElementResult::Applied {
+                effect: AppliedEffect::Cancel,
+                target_order_id: None,
+                position_key: None,
+            },
+            ElementResult::Unknown {
+                error: Box::new(error.clone()),
+            },
+        ];
+        let rows = results.into_iter().enumerate();
+        let rows = rows.map(|(index, result)| ElementOutcome {
+            element: Element {
+                index,
+                client_order_id: None,
+                role: None,
+            },
+            result,
+        });
+        error.elements = Some(Box::new(ElementOutcomes(rows.collect())));
+        orders.watch(&cancel).settled(&Err(error));
+        assert_eq!(left(&orders), [Some("b".into())]);
     }
 
     #[test]
