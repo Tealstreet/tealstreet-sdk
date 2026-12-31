@@ -1629,8 +1629,12 @@ provisional positions), so a running total counts every partial again. Bybit
 (linear, inverse, spot), Bitrue and BloFin report running totals and convert
 through `utils/incrementalFills`. Bybit prices each execution from its traded
 value (`qty / value` on inverse, where value is coin); BloFin derives cumulative
-value from `filledSize × averagePrice`. A replayed frame emits nothing, and a
-worker restart reports an already-part-filled order's total once.
+value from `filledSize × averagePrice`. A replayed frame emits nothing.
+
+**The first sight of an order sets where its fills start (TEAL-1440).** What it had already filled may be older
+than the session, so Bitrue, BloFin and Bitunix announce none of it unless something proves the order new: it was
+seen unfilled, this client placed it, or its creation time is inside the session. Where the frame states its own last
+quantity (Bitrue `l`), that much is new.
 
 **A price worked out from running totals goes through one rounding rule (TEAL-1438):**
 `derived_price` in `sdk-rs/engine/src/execution.rs`, and `derivedPrice` in `utils/incrementalFills` for the
@@ -1640,6 +1644,16 @@ Coinbase, Bitrue (no last price) and Orderly (no execution price) reach it throu
 Weex calls it with its fill value and size. Never divide a value by a quantity in a venue, and never pass a price
 the venue reported. A venue that truncates its own average loses more than this can restore, so messages still
 round to the market's step.
+
+**A fill is priced from totals only when both ends are known (TEAL-1440).** After a reload or a reconnect the
+earlier part of an order can have an amount but no value. Dividing the whole order's value by the new amount
+showed 400 on an order trading at 100. `Cursor` then uses the order's average so far, and the following report
+has both ends again. A total at or below the last trusted one is REFUSED, which is not the same as unknown: neither
+it nor its average prices anything, and it stays refused, however it is repeated (stream, amend, order read), until
+more has filled and the total fits again. BloFin and Bitrue announce a fill even when nothing prices it, with
+`price: 0`, which means "price not known": a consumer that adds up money must skip that price, never the fill. Each
+amount is announced once, so a price that arrives later only starts the next fill. Never fill the gap with the
+order's limit price, and never read a value of zero as known.
 
 **`fillEventUnits.ts` lists the venues whose event is VERIFIED** — one
 execution, in `native` (placement) or `base` units. A venue absent there emits a

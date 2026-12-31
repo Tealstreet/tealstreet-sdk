@@ -1,6 +1,7 @@
 //! Close, native protective orders and price-only amendments.
 use crate::placement::{
-    Placement, n, native_position, nearest, number, prepare_order, prepare_order_and_cut, price,
+    Placement, lot_step, n, native_position, nearest, number, prepare_order, prepare_order_and_cut,
+    price,
 };
 use crate::{Action, Evaluation, done, failed, priced, resolve, rows};
 use safe_cex_algos::{AlgoCx, AlgoStore, amend_command, cancel_command};
@@ -204,10 +205,7 @@ pub(crate) fn prepare_close(
                 store,
                 market,
                 n(priced(store, symbol), "last"),
-                market["precision"]["amount"]
-                    .as_f64()
-                    .filter(|n| *n != 0.)
-                    .unwrap_or(1e-8),
+                lot_step(store, market),
             )?
             .abs()
             .min(full)
@@ -319,15 +317,10 @@ fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evalu
             .iter()
             .find(|m| m["symbol"] == target)
             .unwrap_or(&Value::Null);
-        Placement::sized(&target, side, &args[i], false).size(
-            store,
-            market,
-            last,
-            market["precision"]["amount"]
-                .as_f64()
-                .filter(|n| *n != 0.)
-                .unwrap_or(1e-8),
-        )?
+        // A stop that protects a position is never cut short; a Spot buy opens like any other.
+        Placement::sized(&target, side, &args[i], !spot_buy)
+            .for_exit()
+            .size(store, market, last, lot_step(store, market))?
     } else {
         0.
     };

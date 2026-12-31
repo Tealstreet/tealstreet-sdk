@@ -183,8 +183,9 @@ a new `tpslId`, with no client id. `sourceOrderId`, on the census and the
 `standalone`, as Orderly's do: Auto SL knows the stop of an entry it sent and places
 no second one, while the stop stays the position's own, with its own edit and cancel.
 OKX needs no such link, as its legs are separate orders under client ids derived from
-the entry's. A row with no `sourceOrderId` names no entry and is never matched to one by
-price or size: Auto SL then treats the stop as the trader's. TS published neither field.
+the entry's. A row with no `sourceOrderId` is never matched to an entry by
+price or size: Auto SL then treats the stop as the trader's. One that carries an `orderId` instead (not documented,
+never seen live) names that order as `parentId`, without `standalone`. TS published neither field.
 
 PARITY-EXCEPTION (AGT-46): TS refused reduce-only triggers; the port sends them
 on order-algo with the documented string `reduceOnly: "true"` and lists reduce-only

@@ -47,7 +47,7 @@ fn result<'a>(p: &'a Port, id: &str) -> &'a Value {
         .1
 }
 #[test]
-fn equal_swarm_fires_every_slice_concurrently_and_absorbs_lot_remainder() {
+fn equal_swarm_fires_every_slice_concurrently_and_spreads_the_lots_left_over() {
     let mut p = port();
     let mut e = Exec::default();
     e.handle(&req("swarm buy $500 into 3", "r"), &mut p);
@@ -57,7 +57,7 @@ fn equal_swarm_fires_every_slice_concurrently_and_absorbs_lot_remainder() {
         .iter()
         .map(|c| c.2[0]["amount"].as_f64().unwrap())
         .collect();
-    assert_eq!(sizes, vec![0.003, 0.003, 0.004]);
+    assert_eq!(sizes, vec![0.004, 0.003, 0.003]);
     assert!(p.events.iter().all(|(op, _)| op != "exec-result"));
     for (i, id) in [(2, "third"), (0, "first"), (1, "second")] {
         e.complete(p.calls[i].0, Ok(json!([id])), &mut p);
@@ -78,7 +78,7 @@ fn irregular_weights_match_ts_distribution_and_keep_exact_total_after_rounding()
         .iter()
         .map(|c| c.2[0]["amount"].as_f64().unwrap())
         .collect();
-    assert_eq!(sizes, vec![0.002, 0.006, 0.004]);
+    assert_eq!(sizes, vec![0.003, 0.005, 0.004]);
 }
 #[test]
 fn mixed_unknown_and_success_keep_only_fulfilled_native_ids_and_never_retry_failed_slice() {

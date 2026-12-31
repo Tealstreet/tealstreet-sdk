@@ -4,7 +4,7 @@
 
 mod support;
 
-use safe_cex_algo_grid::{GridParams, GridSide, StopReason};
+use safe_cex_algo_grid::{GridParams, GridSide, StopReason, UNPACKED_MAX, pack, unpack};
 use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome};
 use safe_cex_engine::model::{OrderSide, OrderType, TimeInForce};
 use serde_json::json;
@@ -117,6 +117,69 @@ async fn a_round_trip_removes_the_stop_before_the_level_goes_back() {
     .await;
 }
 
+/// The loss of a stop's and of a market close's fill, without a price as with one.
+#[tokio::test(start_paused = true)]
+async fn stop_and_market_fills_without_a_price_book_the_same_loss() {
+    run(async {
+        let stopped = async |unpriced| {
+            let grid = position_wide_stop().await;
+            wait(1_000).await;
+            grid.sim.unpriced.set(unpriced);
+            let stops = grid.sim.open(Kind::Stop);
+            let stop = stops.iter().find(|(_, row)| row.whole).unwrap().0;
+            // In two parts, so the first must not end it.
+            grid.sim.execute(stop, 0.1);
+            grid.sim.execute(stop, 0.2);
+            wait(20_000).await;
+            status(&grid, "stopped", "maxLoss");
+            grid.state()["realizedPnl"].as_f64().unwrap()
+        };
+        let closed = async |unpriced| {
+            let grid = Grid::at(1_010.0);
+            grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
+            grid.sim.fail(Kind::Stop, vec![busy(); 4]);
+            grid.sim.fail_cancel(Kind::Level, [CancelFault::Hang]);
+            grid.start();
+            wait(50).await;
+            grid.sim.unpriced.set(unpriced);
+            grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+            wait(5_000).await;
+            assert!(grid.sim.sent(Kind::Market) > 0, "closed at market");
+            grid.state()["realizedPnl"].as_f64().unwrap()
+        };
+        let (with, without) = (stopped(false).await, stopped(true).await);
+        assert!(
+            with < 0.0 && (with - without).abs() < 1e-9,
+            "{with} {without}"
+        );
+        let (with, without) = (closed(false).await, closed(true).await);
+        assert!(
+            with != 0.0 && (with - without).abs() < 1e-9,
+            "{with} {without}"
+        );
+    })
+    .await;
+}
+
+/// Booked at each order's own price, never at zero: a round trip earns what a priced one does.
+#[tokio::test(start_paused = true)]
+async fn fills_without_a_price_do_not_corrupt_the_profit() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.unpriced.set(true);
+        grid.sim.trade_to(1_000.0);
+        wait(500).await;
+        assert_eq!(grid.state()["inventory"], 1.0);
+        grid.sim.trade_to(1_030.0);
+        wait(2_000).await;
+        let state = grid.state();
+        assert_eq!(state["inventory"], 0.0);
+        let pnl = state["realizedPnl"].as_f64().unwrap();
+        assert!((pnl - 24.595).abs() < 1e-9, "{pnl}");
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_short_grid_mirrors_a_long_one() {
     run(async {
@@ -151,23 +214,116 @@ async fn a_partial_fill_closes_once_it_reaches_the_minimum() {
         assert_eq!(grid.sim.open(Kind::Close).len(), 0, "worth 5, minimum 10");
         grid.sim.execute(level, 0.4);
         wait(500).await;
-        let closes = grid.sim.open(Kind::Close);
-        assert_eq!((closes.len(), closes[0].1.amount), (1, 0.405));
+        assert_eq!(close_sizes(&grid), [0.405]);
         grid.sim.execute(level, 1.0);
         wait(500).await;
-        let total: f64 = grid
-            .sim
-            .open(Kind::Close)
-            .iter()
-            .map(|(_, r)| r.amount)
-            .sum();
-        assert!((total - 1.0).abs() < 1e-9);
+        assert_eq!(close_sizes(&grid), [0.405], "it rests a while first");
+        wait(2_000).await;
+        assert_eq!(close_sizes(&grid), [1.0], "one for all of it");
         assert_eq!(grid.sim.sent(Kind::Level), 5, "not bought again");
     })
     .await;
 }
 
-/// Section 13, case 2.
+/// What each open closing order still has to trade.
+fn close_sizes(grid: &Grid) -> Vec<f64> {
+    let closes = grid.sim.open(Kind::Close);
+    let left = |row: &Row| ((row.amount - row.filled) * 1_000.0).round() / 1_000.0;
+    closes.iter().map(|(_, row)| left(row)).collect()
+}
+
+/// A level that bought 0.4 and then 0.3, with a closing order for the first part.
+async fn bought_more() -> Grid {
+    let grid = resting().await;
+    let level = grid.sim.level_at(1_000.0);
+    grid.sim.execute(level, 0.4);
+    wait(2_500).await;
+    assert_eq!(close_sizes(&grid), [0.4]);
+    grid
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_level_filling_in_many_parts_replaces_its_close_only_now_and_then() {
+    run(async {
+        let grid = resting().await;
+        let level = grid.sim.level_at(1_000.0);
+        let mut most_stops = 0;
+        for _ in 0..40 {
+            grid.sim.execute(level, 0.025);
+            wait(100).await;
+            assert!(grid.sim.open(Kind::Close).len() <= 1);
+            most_stops = most_stops.max(grid.sim.live_stops().len());
+        }
+        println!("{most_stops} stops at once");
+        wait(5_000).await;
+        assert_eq!(close_sizes(&grid), [1.0]);
+        // Four seconds of fills, and two seconds between two orders.
+        let sent = grid.sim.sent(Kind::Close);
+        assert!((2..=4).contains(&sent), "{sent} closing orders");
+    })
+    .await;
+}
+
+/// What it traded before it went is not closed a second time.
+#[tokio::test(start_paused = true)]
+async fn a_close_that_filled_in_part_is_replaced_by_what_is_left() {
+    run(async {
+        let grid = bought_more().await;
+        // Nobody hears of this fill until the order is read.
+        grid.sim.silent.set(true);
+        grid.sim.execute(grid.sim.open(Kind::Close)[0].0, 0.1);
+        grid.sim.silent.set(false);
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(3_000).await;
+        assert_eq!(close_sizes(&grid), [0.6]);
+        assert!((grid.sim.position.get() - 0.6).abs() < 1e-9);
+    })
+    .await;
+}
+
+/// It may still rest, so it is looked up, and no second one goes out meanwhile.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_cancel_of_a_close_is_looked_up_before_another_is_placed() {
+    run(async {
+        for fault in [CancelFault::Hang, CancelFault::Lose] {
+            let grid = bought_more().await;
+            grid.sim.fail_cancel(Kind::Close, [fault]);
+            grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+            wait(500).await;
+            assert_eq!(grid.sim.sent(Kind::Close), 1);
+            for _ in 0..200 {
+                wait(100).await;
+                assert!(grid.sim.open(Kind::Close).len() <= 1);
+            }
+            assert_eq!(close_sizes(&grid), [0.7]);
+            assert_eq!(grid.state()["status"], "running");
+        }
+        // Nothing ever says whether it went.
+        let grid = bought_more().await;
+        grid.sim.fail_cancel(Kind::Close, [CancelFault::Lose]);
+        grid.sim.lookups_fail.set(true);
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(60_000).await;
+        assert_eq!(grid.sim.sent(Kind::Close), 1, "never a second one");
+        assert_eq!(grid.state()["status"], "paused");
+    })
+    .await;
+}
+
+/// What the level gains can be too small for an order, but not once it is part of one. What a
+/// replaced order would leave too small stays with the stop.
+#[tokio::test(start_paused = true)]
+async fn a_part_too_small_for_its_own_order_joins_the_resting_one() {
+    run(async {
+        let grid = bought_more().await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.005);
+        wait(3_000).await;
+        assert_eq!(close_sizes(&grid), [0.405]);
+        assert_eq!(grid.state()["unprotectedSize"], 0.0);
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_trend_through_the_range_ends_at_the_ceiling() {
     run(async {
@@ -1907,17 +2063,17 @@ async fn starts_are_refused_before_anything_is_sent() {
             max_loss: 10.0,
             ..params()
         };
-        refused(&with(small), "BelowMinimum");
+        refused(&with(small), "below the exchange’s minimum order");
         let tight = GridParams {
             max_loss: 100.0,
             ..params()
         };
-        refused(&with(tight), "StopInsideRange");
+        refused(&with(tight), "inside the range");
         let narrow = GridParams {
             lower: 999.0,
             ..params()
         };
-        refused(&with(narrow), "SpacingBelowFees");
+        refused(&with(narrow), "doesn’t cover the fees");
         let changed = |grid: &Grid| {
             let mut start = grid.start_json(params());
             start["plan"]["stopPrice"] = json!(700.0);
@@ -1998,10 +2154,14 @@ async fn the_range_changes_only_while_paused_and_empty() {
 
 // ---- leaving and joining a server ----
 
-/// Everything the client keeps, as it would send it back.
+/// Everything the client keeps, with the grid's copy unpacked so that a test can change it.
 fn saved(grid: &Grid) -> serde_json::Value {
     let text = json!([grid.state()]).to_string();
-    serde_json::from_str(&text).unwrap()
+    let mut kept: serde_json::Value = serde_json::from_str(&text).unwrap();
+    kept[0]["saved"] = unpack::<serde_json::Value>(&kept[0]["saved"], &mut UNPACKED_MAX.clone())
+        .unwrap()
+        .unwrap();
+    kept
 }
 
 #[tokio::test(start_paused = true)]
@@ -3070,7 +3230,7 @@ async fn a_grid_the_account_no_longer_allows_only_protects_until_it_does() {
             assert_eq!(grid.level_prices(), [] as [f64; 0]);
             assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
             let refused = grid.op("grid:resume", json!({"id": "g"})).unwrap_err();
-            assert!(refused.contains("StopTooCloseToLiquidation"), "{refused}");
+            assert!(refused.contains("estimated liquidation price"), "{refused}");
             status(&grid, "paused", "restoreRefused");
 
             grid.host.equity.set(100_000.0);
@@ -3107,7 +3267,8 @@ async fn a_copy_from_before_a_fee_change_or_after_a_move_is_taken_up() {
             let other =
                 safe_cex_algo_grid::factory::GridFactory::new(cx.clone(), grid.host.clone());
             use safe_cex_algos::AlgoFactory;
-            other.handle("grid:state", &kept.to_string(), &cx).unwrap();
+            let kept = json!([grid.state()]).to_string();
+            other.handle("grid:state", &kept, &cx).unwrap();
             assert_eq!(other.active_grids()[0]["reason"], "serverRestart");
             let resume = json!({"id": "g"}).to_string();
             other.handle("grid:resume", &resume, &cx).unwrap();
@@ -3240,6 +3401,378 @@ async fn a_plan_is_answered_to_the_request_that_asked() {
         assert_eq!(emits[1].1["requestId"], "r2");
         assert!(emits[1].1["error"].is_string());
         assert_eq!(grid.sim.sent.borrow().len(), 0);
+    })
+    .await;
+}
+
+/// A client's message to the server may be 64 KB at most, the rest of its frame included.
+#[tokio::test(start_paused = true)]
+async fn the_busiest_grid_still_fits_the_message_that_restores_it() {
+    run(async {
+        let grid = Grid::at(1_010.123_456_7);
+        let largest = GridParams {
+            lower: 701.123,
+            levels: 50,
+            size: 50.0,
+            max_loss: 40_000.0,
+            ..params()
+        };
+        grid.op("grid:start", grid.start_json(largest)).unwrap();
+        wait(20_000).await;
+        // Every level fills in eight parts, and each time a larger closing order takes over.
+        for part in [0.125; 8] {
+            for price in grid.level_prices() {
+                grid.sim.execute(grid.sim.level_at(price), part);
+            }
+            wait(30_000).await;
+        }
+        let kept = saved(&grid);
+        assert_eq!(grid.sim.open(Kind::Close).len(), 50, "one for each level");
+        let unpacked = kept[0]["saved"].to_string().len();
+        assert!(unpacked > 64 * 1024);
+        assert!(unpacked < UNPACKED_MAX / 4, "{unpacked} bytes");
+        let sent = grid.state()["saved"].to_string().len();
+        // Real order IDs are longer and more varied than the simulated ones.
+        assert!(sent < 32 * 1024, "{sent} bytes");
+        let held = grid.state()["inventory"].clone();
+        let grid = grid.moved();
+        grid.op("grid:state", kept).unwrap();
+        wait(60_000).await;
+        assert_eq!(grid.state()["status"], "paused");
+        assert_eq!(grid.state()["inventory"], held);
+    })
+    .await;
+}
+
+/// Sends a restore as a client does, without the test's own packing.
+fn restore(grid: &Grid, rows: serde_json::Value) -> Result<(), String> {
+    use safe_cex_algos::AlgoFactory;
+    let cx = safe_cex_algos::AlgoCx::new(grid.sim.clone(), safe_cex_algos::Scope::new());
+    grid.factory.handle("grid:state", &rows.to_string(), &cx)
+}
+
+/// JavaScript has one number type, and writes our `800.0` as `800`.
+#[tokio::test(start_paused = true)]
+async fn a_plan_with_whole_numbers_as_javascript_writes_them_starts_a_grid() {
+    fn as_javascript(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Number(number) => {
+                let float = number.as_f64().unwrap();
+                if float.fract() == 0.0 {
+                    *number = (float as i64).into();
+                }
+            }
+            serde_json::Value::Array(rows) => rows.iter_mut().for_each(as_javascript),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(as_javascript),
+            _ => {}
+        }
+    }
+    run(async {
+        let grid = Grid::at(1_010.0);
+        let mut start = grid.start_json(params());
+        as_javascript(&mut start);
+        assert!(start["plan"]["levels"][0]["open"].is_i64());
+        for (path, value) in [
+            ("/plan/levels/0/open", json!(1)),
+            ("/plan/levels/0/close", json!(1)),
+            ("/plan/levelSize", json!(1.5)),
+            ("/plan/stopPrice", json!(1)),
+            ("/plan/stopPrice", serde_json::Value::Null),
+        ] {
+            let mut changed = start.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(grid.op("grid:start", changed).is_err(), "{path}");
+        }
+        grid.op("grid:start", start).unwrap();
+        wait(3_000).await;
+        assert_eq!(grid.state()["status"], "running");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restore_that_is_broken_or_too_large_takes_up_nothing() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.op("grid:start", grid.start_json(params())).unwrap();
+        wait(3_000).await;
+        let row = json!({"id": "g", "symbol": grid.state()["symbol"], "status": "running",
+            "saved": grid.state()["saved"]});
+        let grid = grid.moved();
+        for (field, value) in [("packed", json!("AAAA")), ("revision", json!(9))] {
+            let mut broken = row.clone();
+            broken["saved"][field] = value;
+            let refused = restore(&grid, json!([broken])).unwrap_err();
+            assert!(refused.contains("couldn’t be read"), "{refused}");
+            assert!(grid.factory.active_grids().is_empty());
+        }
+        // Each alone is small enough. Together they are not, so the sound one waits too.
+        let mut half = row.clone();
+        half["id"] = json!("other");
+        half["saved"] = pack(&json!({"revision": 1, "detail": "a".repeat(UNPACKED_MAX / 2)}));
+        let refused = restore(&grid, json!([row, half, half])).unwrap_err();
+        assert!(refused.contains("one at a time"), "{refused}");
+        assert!(grid.factory.active_grids().is_empty());
+        restore(&grid, json!([row])).unwrap();
+        assert_eq!(grid.factory.active_grids().len(), 1);
+    })
+    .await;
+}
+
+/// Whether it ended here or on another device, and whichever copy comes back.
+#[tokio::test(start_paused = true)]
+async fn an_ended_grid_is_not_brought_back_by_an_older_copy() {
+    run(async {
+        for here in [true, false] {
+            let grid = Grid::at(1_010.0);
+            grid.op("grid:start", grid.start_json(params())).unwrap();
+            wait(3_000).await;
+            let old = saved(&grid);
+            let grid = if here {
+                grid.op("grid:stop", json!({"id": "g"})).unwrap();
+                grid
+            } else {
+                let grid = grid.moved();
+                let mut stopped = old.clone();
+                stopped[0]["status"] = json!("stopped");
+                grid.op("grid:state", stopped).unwrap();
+                grid
+            };
+            wait(20_000).await;
+            assert!(grid.factory.active_grids().is_empty());
+            let refused = grid.op("grid:state", old).unwrap_err();
+            assert!(refused.contains("already ended"), "{refused}");
+            assert!(grid.factory.active_grids().is_empty());
+            let again = grid.op("grid:start", grid.start_json(params()));
+            assert!(again.unwrap_err().contains("already ended"));
+        }
+    })
+    .await;
+}
+
+/// Before this, each part fill had a closing order of its own. An older copy can hold several.
+#[tokio::test(start_paused = true)]
+async fn a_restored_level_with_several_closes_ends_with_one() {
+    run(async {
+        for lost in [false, true] {
+            let grid = bought_more().await;
+            let mut kept = saved(&grid);
+            let copy = &mut kept[0]["saved"];
+            let level = copy["levels"].as_array().unwrap().iter();
+            let index = level.clone().position(|level| level["filled"] == 0.4);
+            let index = index.unwrap();
+            let first = copy["levels"][index]["closes"][0].clone();
+            let orders = copy["orders"].as_array_mut().unwrap();
+            let at = orders.iter().position(|row| row[0] == first).unwrap();
+            // The first of the two closes 0.2, and so does the second.
+            orders[at][1]["amount"] = json!(0.2);
+            let mut second = orders[at].clone();
+            let client_id = format!("0x74736764{:024x}", 0xabc);
+            second[0] = json!(9_999);
+            second[1]["id"] = json!("9999");
+            second[1]["client_id"] = json!(client_id);
+            orders.push(second);
+            copy["levels"][index]["closes"] = json!([first, 9_999]);
+            {
+                let id = grid.sim.open(Kind::Close)[0].0;
+                let mut rows = grid.sim.rows.borrow_mut();
+                let row = rows.get_mut(&id).unwrap();
+                row.amount = 0.2;
+                let mut second = row.clone();
+                second.client_id = client_id;
+                rows.insert(9_999, second);
+            }
+            assert_eq!(close_sizes(&grid), [0.2, 0.2]);
+            let grid = grid.moved();
+            if lost {
+                grid.sim.fail_cancel(Kind::Close, [CancelFault::Lose]);
+            }
+            grid.op("grid:state", kept).unwrap();
+            wait(30_000).await;
+            let _ = grid.op("grid:resume", json!({"id": "g"}));
+            for _ in 0..300 {
+                wait(100).await;
+                let resting: f64 = close_sizes(&grid).iter().sum();
+                assert!(resting <= 0.4 + 1e-9, "{resting} would close too much");
+            }
+            assert_eq!(close_sizes(&grid), [0.4]);
+        }
+    })
+    .await;
+}
+
+/// The copy is from before the last closing order. A second one could close too much.
+#[tokio::test(start_paused = true)]
+async fn a_close_the_copy_does_not_know_keeps_the_grid_from_resuming() {
+    run(async {
+        let grid = bought_more().await;
+        let kept = saved(&grid);
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(3_000).await;
+        assert_eq!(close_sizes(&grid), [0.7]);
+        let grid = grid.moved();
+        grid.op("grid:state", kept).unwrap();
+        wait(20_000).await;
+        let refused = grid.op("grid:resume", json!({"id": "g"})).unwrap_err();
+        assert!(refused.contains("sell 0.7 at 1025"), "{refused}");
+        assert_eq!(close_sizes(&grid), [0.7]);
+    })
+    .await;
+}
+
+/// Every order a grid sends is in the copy that left before it.
+#[tokio::test(start_paused = true)]
+async fn the_saved_copy_names_an_order_before_it_is_sent() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.saved_first.set(true);
+        grid.start();
+        wait(5_000).await;
+        for part in [0.4, 0.3, 0.3] {
+            grid.sim.execute(grid.sim.level_at(1_000.0), part);
+            wait(3_000).await;
+        }
+        assert_eq!(close_sizes(&grid), [1.0]);
+        assert_eq!(grid.sim.sent(Kind::Close), 3);
+    })
+    .await;
+}
+
+/// The server goes away once the old closing order is gone and before the next one is sent.
+#[tokio::test(start_paused = true)]
+async fn a_crash_between_the_cancel_and_the_new_close_leaves_one_close() {
+    run(async {
+        let grid = bought_more().await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        while !grid.sim.open(Kind::Close).is_empty() {
+            wait(1).await;
+        }
+        assert_eq!(grid.sim.sent(Kind::Close), 1);
+        let kept = saved(&grid);
+        let grid = grid.moved();
+        grid.op("grid:state", kept).unwrap();
+        wait(20_000).await;
+        assert!(grid.sim.live_stops().iter().map(|stop| stop.0).sum::<f64>() >= 0.7 - 1e-9);
+        grid.op("grid:resume", json!({"id": "g"})).unwrap();
+        wait(10_000).await;
+        assert_eq!(close_sizes(&grid), [0.7]);
+        assert_eq!(grid.sim.sent(Kind::Close), 2);
+    })
+    .await;
+}
+
+/// It filled just before the cancel arrived, and that news comes only with the read.
+#[tokio::test(start_paused = true)]
+async fn a_close_that_filled_before_its_cancel_is_not_closed_again() {
+    run(async {
+        let grid = bought_more().await;
+        grid.sim.fills_before_cancel.set(true);
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(5_000).await;
+        assert_eq!(close_sizes(&grid), [0.3]);
+        assert!((grid.sim.position.get() - 0.3).abs() < 1e-9);
+        assert_eq!(grid.state()["status"], "running");
+        assert!(grid.sim.wrote_cancel_of(Kind::Close));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_close_without_an_answer_is_looked_up_first() {
+    run(async {
+        // It landed: the grid finds it and carries on.
+        for fault in [Fault::Lose { landed: true }, Fault::Hang] {
+            let grid = bought_more().await;
+            grid.sim.fail(Kind::Close, [fault]);
+            grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+            wait(30_000).await;
+            assert_eq!(close_sizes(&grid), [0.7]);
+            assert_eq!(grid.sim.sent(Kind::Close), 2);
+            assert_eq!(grid.state()["status"], "running");
+        }
+        // It is never found. It could still arrive, so no other is sent and the trader is told.
+        let grid = bought_more().await;
+        grid.sim.fail(Kind::Close, [Fault::Lose { landed: false }]);
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(60_000).await;
+        assert_eq!(grid.sim.sent(Kind::Close), 2);
+        assert_eq!(grid.state()["status"], "paused");
+        assert_ne!(grid.state()["reasonDetail"], "");
+        // One proven unsent is tried again, and after five in a row the trader is told.
+        let grid = bought_more().await;
+        grid.sim.fail(Kind::Close, vec![busy(); 5]);
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(60_000).await;
+        assert_eq!(grid.sim.sent(Kind::Close), 6);
+        status(&grid, "paused", "refusedRepeatedly");
+    })
+    .await;
+}
+
+/// Too little is left for a new order, so the one that rests is not given up for it.
+#[tokio::test(start_paused = true)]
+async fn a_close_is_kept_when_what_is_left_is_too_small_for_a_new_one() {
+    run(async {
+        let grid = bought_more().await;
+        grid.sim.execute(grid.sim.open(Kind::Close)[0].0, 0.396);
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.003);
+        wait(30_000).await;
+        assert_eq!(close_sizes(&grid), [0.004]);
+        assert!(!grid.sim.wrote_cancel_of(Kind::Close));
+        // A post-only one would be refused once the price is past it.
+        let sent = grid.sim.sent.borrow();
+        let mut closes = sent.iter().filter(|order| kind(order) == Kind::Close);
+        assert!(closes.all(|order| order.time_in_force.is_none()));
+    })
+    .await;
+}
+
+/// The server allows a user 16 writes a second after a burst of 128, and other work needs some.
+#[tokio::test(start_paused = true)]
+async fn fifty_busy_levels_stay_within_the_request_limits() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.op(
+            "grid:start",
+            grid.start_json(GridParams {
+                levels: 50,
+                size: 50.0,
+                max_loss: 40_000.0,
+                ..params()
+            }),
+        )
+        .unwrap();
+        wait(30_000).await;
+        let levels: Vec<u64> = grid
+            .sim
+            .open(Kind::Level)
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(levels.len(), 50);
+        // Every level fills in a part each second.
+        for part in [0.3, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1] {
+            for level in &levels {
+                grid.sim.execute(*level, part);
+            }
+            wait(1_000).await;
+        }
+        let from = now_ms();
+        let closes = |grid: &Grid| {
+            let writes = grid.sim.writes.borrow();
+            let of = |what: &str| what.contains("Close");
+            writes
+                .iter()
+                .filter(|(at, what)| *at >= from && of(what))
+                .count()
+        };
+        wait(10_000).await;
+        let busy = closes(&grid);
+        println!("{busy} closing writes in 10 s");
+        assert!(busy <= 45, "{busy} writes in 10 seconds");
+        wait(60_000).await;
+        assert_eq!(close_sizes(&grid), [1.0; 50], "each ends at its full size");
+        assert_eq!(grid.state()["status"], "running");
     })
     .await;
 }

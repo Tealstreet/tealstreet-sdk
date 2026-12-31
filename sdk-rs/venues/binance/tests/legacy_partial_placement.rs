@@ -31,27 +31,14 @@ fn ready(variant: Variant) -> Harness {
 }
 
 #[test]
-// KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: binance | batch-chunking/audit trading.rs:1468
-// TS: packages/safe-cex/src/__tests__/reference/binance/binancespot.exchange.ts:467-470,576-594.
-// The first order lands before the below-minimum second order is sent and refused.
-fn spot_native_minimum_is_not_a_new_whole_plan_gate() {
+// Until TEAL-1400 the first order landed before the second was sent and refused. The engine now
+// refuses the batch when an opening row is below the minimum.
+fn a_spot_row_below_the_minimum_refuses_its_batch_unsent() {
     let mut h = ready(Variant::Spot);
     h.event(Event::Command(Command::PlaceOrders {
         command: 77,
         orders: serde_json::from_str(r#"[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":5,"price":100},{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":2,"price":100}]"#).unwrap(),
     }));
-    let first = h.take("/api/v3/order");
-    assert_eq!(first.method, Method::Post);
-    assert!(first.url.contains("quantity=5&"));
-    h.reply(first.id, 200, "", r#"{"orderId":1}"#);
-    let last = h.take("/api/v3/order");
-    assert!(last.url.contains("quantity=2&"));
-    h.reply(
-        last.id,
-        400,
-        "",
-        r#"{"code":-1013,"msg":"Filter failure: LOT_SIZE"}"#,
-    );
     assert!(h.result(77).unwrap().is_err());
     assert!(
         h.requests

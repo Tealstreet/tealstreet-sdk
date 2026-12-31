@@ -189,6 +189,28 @@ describe('Bitunix TS/Rust parity regressions', () => {
     expect(fills).toEqual([{ id: 'order-1', side: OrderSide.Buy, symbol: 'ETHUSDT', price: 2999, amount: 0.6 }]);
   });
 
+  it('(2) prices a fill at the average when the known fill has none, never from the limit price', () => {
+    const exchange = createExchange();
+    applyReferenceFixture(
+      exchange.store,
+      { orders: [storedOrder({ filled: 0.4, remaining: 0.6, info: { orderId: 'order-1' } })] },
+      exchange.store.markets.map((row) => row.symbol),
+    );
+    const fills = captureFills(exchange);
+
+    exchange.privateWebsocket.onMessage({
+      data: wsOrderFrame('UPDATE', { dealAmount: '0.6', averagePrice: '2900' }),
+    } as MessageEvent);
+    exchange.privateWebsocket.onMessage({
+      data: wsOrderFrame('CLOSE', { dealAmount: '1', averagePrice: '2902', orderStatus: 'FILLED' }),
+    } as MessageEvent);
+
+    expect(fills.map((fill) => [fill.price, fill.amount])).toEqual([
+      [2900, 0.2],
+      [2905, 0.4],
+    ]);
+  });
+
   it('(3) REST orders set tp/sl trigger types only when tpPrice/slPrice exist', async () => {
     const exchange = createExchange();
     const orders = await fetchRegularOrders(exchange, [

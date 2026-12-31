@@ -385,7 +385,7 @@ describe('SellCommand', () => {
       const order = (exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls[0][0];
       expect(order.type).toBe(OrderType.Limit);
       expect(order.price).toBe(51000);
-      expect(order.amount).toBe(0.02);
+      expect(order.amount).toBe(0.019);
     });
 
     it('end-to-end: `sell 1000$ best` best-quote with suffix size', async () => {

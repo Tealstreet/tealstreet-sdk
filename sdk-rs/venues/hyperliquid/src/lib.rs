@@ -1527,6 +1527,15 @@ impl Venue for Hyperliquid {
         true
     }
 
+    fn share_cancel(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        running: CommandId,
+        asked: &Command,
+    ) -> bool {
+        Hyperliquid::share_cancel(self, cx, running, asked)
+    }
+
     /// A whole-position stop: the new one is listed before the old one goes
     /// (`trading/stop_move.rs`). Sized stops and take profits cancel first.
     fn moves_stop_in_place(
@@ -2365,6 +2374,9 @@ impl Venue for Hyperliquid {
     ) {
         self.discard_history_owner(owner);
         self.account.fresh_positions.retired(owner);
+    }
+    fn standing_notices(&self) -> Vec<safe_cex_engine::LogEvent> {
+        self.account.small_stops.standing()
     }
     fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
         self.settle_retired_setting(cx);

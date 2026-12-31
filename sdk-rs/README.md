@@ -872,15 +872,90 @@ Only a venue that refuses with `notSent` before anything went out may turn it on
 that way is tried again order by order. Binance, BingX, Bitget, BloFin, Bybit, Derive, Hyperliquid
 and OKX have it.
 
-## Stop sizes that round to zero (TEAL-1165)
+## Opening orders are never larger than entered (TEAL-1400)
+
+Before any venue sees it, the engine rounds the size of every order that can open or grow a position DOWN to the
+step in `Venue::order_minimum`, for a placement and for an amend's new size (`order_minimum::round_openings_down`,
+`round_amend_down`). Under one step, or under the minimum after rounding, it is refused with the minimum-size message.
+
+- **What keeps its size:** an order that can only reduce, and size 0. Rounding one of those down could leave part of a
+  position open or unprotected. `can_only_reduce` (`position-math`; TypeScript `canOnlyReduce` in `packages/math`) is the
+  one rule for it, used by the checks and the rounding alike: `reduceOnly`, `close`, and stop-loss, take-profit and
+  trailing orders or a linked pair of them. On Spot only a stop, take profit or trailing stop that sells is one.
+  Spot buy stops are rounded down like other buys.
+- **Scaled orders never add up to more than the size entered:** the hosted CLI (`algos/exec`) sizes every row with
+  `safe_cex_num::order::sendable_size`, never a rule of its own.
+- **A size on a step goes on bit for bit**, float noise included (`num::on_step`, relative 1e-12, the same as the TS
+  `roundToNearestMultipleDown`). So a full close sent as a plain order keeps the exact count.
+- **An amend of an order the store has not seen** may be of a stop, so its size is left alone, except on Spot, which
+  holds no position (KuCoin Spot names the market in the amend). A price-only amend
+  sends no size.
+- **Lots:** `num::split_lots` splits an order above the venue's maximum. The lots add up to exactly the order, for
+  closing orders too: steps that do not divide evenly go one each to the first lots, and a remainder below the
+  minimum is spread over them. The legacy TypeScript allocation it replaces could send more or less than the order.
+- **Telling the user:** the answer to a placement or an amend carries every size that was cut, as a non-enumerable
+  `roundedSizes` on its order IDs: `{ index, symbol, entered, rounded }`. Read it with `roundedSizesOf(answer)`
+  (safe-cex); an order not listed went out as entered. It crosses the worker and the exchange server beside
+  `completeness`. It comes from the engine event `order.size_rounded`, which passes every log level. DELEGATED receipts
+  do not carry it. A form can know the size beforehand from `sendableOrderSize` (`script-api-core`); a caller that
+  already rounded gets no entry, because nothing was cut. The event itself only goes to the log, on the server and in the browser; callers get the answer.
+- **Opt-out:** `Venue::rounds_openings_down` is off for Bitrue only, whose step is in coins while its orders go out
+  in contracts and whose order units were never measured live (TEAL-1113). Its size check and lots stay as they were.
+
+A new venue must state its step in the order's own unit in `order_minimum` and split through `split_lots`.
+
+## Orders sized in coins or dollars (TEAL-1400)
+
+`amount` is the venue's own unit, contracts on many markets, and never means anything else. An order may leave it out
+and carry `size` instead; `engine/src/order_size.rs` turns that into the venue's units once, before anything else in the
+engine reads the command. **Nothing sends it yet.**
+
+- `size: {"unit": "base", "value": 0.05}`: coins, on a linear market.
+- `size: {"unit": "quote", "value": 500}`: dollars, on an inverse market. A contract there is a fixed number of dollars,
+  so a coin size would move with the price. Each market takes only its own unit; the forms convert the other one.
+- `size: {"unit": "position"}`: the whole position, on a stop, take profit, trailing stop, reduce-only or `close`
+  order. The engine uses the position's exact count and refuses when it does not know it.
+
+An opening order's value is rounded down to the venue's step. An order that only reduces a position goes to the nearest
+step, so a stop or close is never cut short. **On Spot everything rounds down**, stops and take profits too: there is no
+position to leave open, and an order may never ask for more than was entered. When nothing is left, the order is refused
+with the smallest step. A size too small to send is judged by the rule plain amounts have (next section), and
+the refusal names coins or dollars; a plain amount beside it keeps its own unit. `size` and `amount` together do not decode. An edit
+of an order the store has not seen may be of a stop or of an opening order, so off Spot it is refused where the two
+rules give different sizes.
+
+- **An edit is a command of its own**, `amendOrderSize {id, symbol, size, price?}`, with the order's new total. An older
+  engine ignores an unknown field on `amendOrder`, so it would change the price and silently leave the size.
+- **The answer** is the event `order.size_sent`, at any log level: `command`, `index`, `symbol`, `unit`, `sent` and
+  `entered`, which is absent for the whole position. A dollar value on a linear market is left to the reader, which
+  knows the price. It is told when the venue gets the command, so not for an order or edit the engine refuses or
+  leaves out, nor for a stop whose size the venue ignores. A sized order gets no `order.size_rounded`, which counts
+  the venue's units.
+- **An older engine or server refuses a sized order**, because `amount` is missing. `hosts/native` refuses both
+  commands until its audits, fences and own-placement records read them.
+- **Refused:** options, which are counted in contracts, and venues whose step is not known to be in the order's unit
+  (`Venue::rounds_openings_down`, Bitrue only).
+
+Every size conversion divides by `Market.contractSize`, so an adapter must publish what one unit of `amount` is worth.
+
+## Sizes that round to zero (TEAL-1165, TEAL-1400)
 
 Many venues read a stop or take profit of size 0 as the whole position. The engine
-(`engine/src/order_minimum.rs`) therefore refuses a command `notSent`, before any venue
-sees it, when a stop, take profit or trailing stop has a non-zero size that rounds to 0,
-or when any row's size is negative or not finite. One such row refuses its whole batch.
-An explicit 0 still means the whole position, and `close: true` rows are exempt because
-their amount is not the size sent. Other rows below the venue minimum keep the older rule:
-a batch with any sendable row goes to the venue.
+(`engine/src/order_minimum.rs`) therefore refuses a placement or an amend `notSent`, before any
+venue sees it, when a size rounds to 0 at the venue's step, or is negative or not finite. This holds for
+every order kind, whatever `reduceOnly` or `close` says, and one such row refuses its whole batch. The one
+exception is a stop loss or take profit marked `close` where `Venue::close_stops_ignore_size` says that the
+venue closes the whole position whatever the size (Binance USD-M and COIN-M, BingX).
+**Size 0 has one meaning:** the caller typed it for the whole position, on a stop, take profit or trailing
+stop, or on a plain `close` order where `Venue::closes_whole_without_size` says so (MEXC). On any other
+order, 0 is refused too. Code that sizes a stop itself must send its real size
+and never a 0 it got by rounding: the engine cannot tell that from the sign.
+An opening order below the venue minimum refuses its whole batch, its stops and take profits too: they belong
+together. The message names the smallest size. When the batch also holds a plain limit or market close that stands on
+its own, the closes and stops that do are sent and nothing else is (`engine/src/held_openings.rs`): the answer is then
+an error whose `elements` say what became of each order. No order names its entry, so one that closes what an unsent
+order would open (same market, opposite side) counts as its exit and stays with it; a plain market close never does. A batch of closing orders only keeps the older rule: with any
+sendable row, it goes to the venue.
 
 ## Independent cascade cleanup (TEAL-362)
 
