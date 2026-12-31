@@ -1791,7 +1791,7 @@ fn the_filled_part_keeps_its_stop() {
                 done(&actions) && writes(&actions).is_empty(),
                 "the trader's choice"
             );
-            let text = "1 of your BTC-PERP buy at 99 has filled. The filled part has no stop. Add one now.";
+            let text = "1 of your BTC-PERP order has filled and has no stop. Place a stop for 1.";
             assert_eq!(said(&actions), text);
             let actions = after(&mut run, 1., cover());
             let actions = past(&mut run, &actions, &filled("2", &[]), &ended);
@@ -1819,42 +1819,63 @@ fn the_filled_part_keeps_its_stop() {
     assert_eq!(gone[0], gone[1]);
 }
 
-#[test]
-fn the_filled_part_keeps_its_stop_only_while_the_position_is_as_large() {
-    // What the read and the stream then say of a position of 2.
-    for (read, streamed, again) in [("2", "2", true), ("1", "2", false), ("2", "1", false)] {
-        let cloid = kept(&mut started());
-        let mut run = started();
-        let both = [twin(50, "1", &cloid), twin(51, "1", &cloid)];
-        assert_eq!(looks(&mut run, &filled("2", &both), &[]), (None, vec![50]));
+/// Up to one of two separate stops that was taken back beside a position of 2, and what both were.
+fn trimmed() -> (Run, [Value; 2]) {
+    let cloid = kept(&mut started());
+    let mut run = started();
+    let both = [twin(50, "1", &cloid), twin(51, "1", &cloid)];
+    let looked = looks(&mut run, &filled("2", &both), &[]);
+    assert_eq!(looked, (None, vec![50]));
+    (run, both)
+}
+/// A look this much later that finds no separate stop.
+fn finds_none(run: &mut Run, ms: f64, held: &str, history: &[Value]) -> Vec<Action> {
+    let actions = after(run, ms, cover());
+    past_held(run, &actions, &filled("2", &[]), history, held)
+}
 
-        // Its history says nothing of the other one yet.
-        hold(&mut run, streamed);
-        let actions = after(&mut run, 1_000., cover());
-        let actions = past_held(&mut run, &actions, &filled("2", &[]), &[], read);
-        if again {
-            run.separate(&actions, "1");
-            continue;
+#[test]
+fn the_filled_part_keeps_its_stop_beside_a_position_as_large() {
+    // The history says nothing of the other one yet.
+    let (mut run, _) = trimmed();
+    let actions = finds_none(&mut run, 1_000., "2", &[]);
+    run.separate(&actions, "1");
+}
+
+#[test]
+fn the_filled_part_beside_a_smaller_position_waits_for_the_history() {
+    // What the read and the stream say of the position, which one alone can show.
+    for (held, streamed) in [("1", "2"), ("2", "1"), ("1", "1")] {
+        for end in ["filled", "canceled", "canceled late", "none"] {
+            let (mut run, both) = trimmed();
+            hold(&mut run, streamed);
+            let actions = finds_none(&mut run, 1_000., held, &[]);
+            let error = failure(&actions).expect("it is asked again");
+            assert_eq!(error.outcome, Some(Outcome::NotSent));
+            assert!(writes(&actions).is_empty() && said(&actions).is_empty());
+
+            let mut other = both[1].clone();
+            if end == "filled" {
+                other["sz"] = "0".into();
+            }
+            let mut history = vec![update(&both[0], "canceled", 3.)];
+            if end != "none" {
+                history.push(update(&other, end.trim_end_matches(" late"), 4.));
+            }
+            let is_late = matches!(end, "canceled late" | "none");
+            let wait = if is_late { 61_000. } else { 5_000. };
+            let actions = finds_none(&mut run, wait, held, &history);
+            if end == "canceled" {
+                run.separate(&actions, "1");
+                continue;
+            }
+            assert!(done(&actions) && writes(&actions).is_empty(), "{end}");
+            assert_eq!(said(&actions).contains("has no stop"), is_late, "{end}");
+            // Told once.
+            let actions = finds_none(&mut run, 1_000., held, &history);
+            assert!(done(&actions) && writes(&actions).is_empty(), "{end}");
+            assert_eq!(said(&actions), "", "{end}");
         }
-        assert!(
-            done(&actions) && writes(&actions).is_empty(),
-            "{read} {streamed}"
-        );
-        assert_eq!(said(&actions), "");
-        // Nor does a later look place one, once the history says that it fired.
-        let mut closed = both[1].clone();
-        closed["sz"] = "0".into();
-        let history = [
-            update(&both[0], "canceled", 3.),
-            update(&closed, "filled", 4.),
-        ];
-        hold(&mut run, "1");
-        let actions = after(&mut run, 1_000., cover());
-        let actions = past_held(&mut run, &actions, &filled("2", &[]), &history, "1");
-        assert!(
-            done(&actions) && writes(&actions).is_empty(),
-            "{read} {streamed}"
-        );
     }
 }
 

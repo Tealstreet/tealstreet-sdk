@@ -135,6 +135,13 @@ struct Unseen {
     /// What the smaller stops it was to replace hold.
     retires: f64,
 }
+struct Trimmed {
+    at: f64,
+    /// The position then.
+    held: f64,
+    /// The client IDs of the stops that were to stay.
+    stays: Vec<String>,
+}
 #[derive(Default)]
 struct Known {
     /// Sizes by client ID.
@@ -154,9 +161,8 @@ struct Known {
     told_open: f64,
     /// What the smaller stops held that a larger one replaced.
     replaced: f64,
-    /// When an extra stop was last taken back here, and the position then. Another client may have
-    /// taken the other.
-    trimmed: Option<(f64, f64)>,
+    /// The last time an extra stop was taken back here. Another client may have taken the other.
+    trimmed: Option<Trimmed>,
     /// The entry's own attached stop.
     own: String,
     read_at: Option<f64>,
@@ -991,18 +997,34 @@ impl Cover {
             && held > 0.
             && known.unseen.is_empty()
             && let Some(now) = looked
-            && let Some((at, before)) = known.trimmed.take()
+            && let Some(trimmed) = known.trimmed.take()
         {
-            // The one that was to stay went right after: no one meant the part to have none. Seen
-            // later than that it can be the trader's own cancel, so it is only told. Beside a smaller
-            // position it has fired, whether the history says so yet or not.
-            let fired = left < before - step / 2.;
-            let is_cancelled = |tag| known.ends.get(tag) == Some(&End::Cancelled);
-            gone_since = match fired {
-                true => known.sizes.keys().all(is_cancelled),
-                false => now - at > LAND_MS,
-            };
-            if !fired && !gone_since {
+            // The one that was to stay is gone too. Gone right after, no one meant the part to have
+            // none; seen later, it can be the trader's own cancel, so that is only told. Beside a
+            // smaller position it may have fired, and only the history says which.
+            let ends: Vec<_> = trimmed
+                .stays
+                .iter()
+                .map(|tag| known.ends.get(tag))
+                .collect();
+            let has_fired = ends
+                .iter()
+                .any(|end| matches!(end, Some(End::Fired { .. })));
+            let is_cancelled = ends.iter().all(|end| *end == Some(&End::Cancelled));
+            let is_late = now - trimmed.at > LAND_MS;
+            let has_shrunk = left < trimmed.held - step / 2.;
+            if has_shrunk && !has_fired && !is_cancelled && !is_late {
+                if self.keeps() {
+                    let reason = format!(
+                        "{} has not said yet how its separate stop ended",
+                        self.rules.venue
+                    );
+                    self.keep(&part, &reason);
+                }
+                known.trimmed = Some(trimmed);
+            } else if !has_fired && is_late {
+                gone_since = true;
+            } else if !has_fired {
                 known.replaced = known.sizes.values().sum::<f64>() - known.fired();
             }
         }
@@ -1019,9 +1041,13 @@ impl Cover {
             true => (most - (fired - sure - seen).max(0.)).max(0.),
             false => 0.,
         };
-        if gone_since && standing < need.min(held) - step / 2. {
-            let (filled, named) = (part.filled, part.named());
-            let text = format!("{filled} of your {named} has filled. {NO_STOP}");
+        let bare = lot_floor((need.min(held) - standing).max(0.), step);
+        if gone_since && bare > 0. {
+            // Word for word as ApeX says it, so hosts have it in every language.
+            let text = format!(
+                "{bare} of your {} order has filled and has no stop. Place a stop for {bare}.",
+                part.entry.symbol
+            );
             self.said.push((Level::Warn, text));
         }
         let standing = match self
@@ -1041,7 +1067,12 @@ impl Cover {
                 let mut going = part.clone();
                 part.ours.retain(|(id, ..)| !leaving.contains(id));
                 if !part.ours.is_empty() {
-                    known.trimmed = looked.map(|at| (at, left));
+                    let stays = part.ours.iter().map(|(_, tag, ..)| tag.clone()).collect();
+                    known.trimmed = looked.map(|at| Trimmed {
+                        at,
+                        held: left,
+                        stays,
+                    });
                 }
                 going.extra = Some(extra_text(&part, held));
                 going.leaving = leaving;
@@ -1830,7 +1861,6 @@ fn ended_result(error: &VenueError) -> ElementResult {
         ElementResult::NotSent { error: Some(told) }
     }
 }
-const NO_STOP: &str = "The filled part has no stop. Add one now.";
 const TAKE_PROFIT_GONE: &str =
     " Its take profit was cancelled with the order, so add one if you still want it.";
 fn cancelled_text(part: &Part, stop: &str) -> String {
@@ -1892,7 +1922,7 @@ pub fn bare_after_cut(
         .sum::<f64>();
     (stored_position(store, symbol, side) > 0. && covered < filled * (1. - 1e-9)).then(|| {
         format!(
-            "Your {symbol} order was cancelled after {filled} of {size} filled, and its stop was cancelled with it. {NO_STOP}"
+            "Your {symbol} order was cancelled after {filled} of {size} filled, and its stop was cancelled with it. The filled part has no stop. Add one now."
         )
     })
 }
