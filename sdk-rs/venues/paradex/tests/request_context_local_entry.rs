@@ -26,9 +26,6 @@ impl Venue for Probe {
     fn guard_order_mutations(&self) -> bool {
         self.inner.guard_order_mutations()
     }
-    fn fence_uncertain_cancel_all(&self) -> bool {
-        self.inner.fence_uncertain_cancel_all()
-    }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
         self.inner.start(cx)
     }

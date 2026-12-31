@@ -88,7 +88,7 @@ fn refused(path: Path) {
         Path::Lots | Path::Normalized => vec![
             ("LIMIT", 6.667, Some(2.)),
             ("LIMIT", 6.667, Some(2.)),
-            ("LIMIT", 6.667, Some(2.)),
+            ("LIMIT", 6.666, Some(2.)),
             ("LIMIT", 1., Some(2.)),
         ],
         Path::MissingReference => vec![

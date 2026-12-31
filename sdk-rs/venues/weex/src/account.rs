@@ -6,6 +6,7 @@ use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::backoff::Backoff;
 use safe_cex_engine::credential_selection::CredentialRole;
+use safe_cex_engine::execution::derived_price;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
@@ -1091,6 +1092,10 @@ impl WeexFutures {
             "fill" => {
                 if let Ok(rows) = serde_json::from_str::<Vec<FillRow<'_>>>(data.get()) {
                     for row in rows {
+                        let (value, size) = (row.fill_value, row.fill_size);
+                        let Ok(price) = derived_price(value, value, size, size) else {
+                            continue;
+                        };
                         if row.id.is_empty()
                             || row.order_id.is_empty()
                             || row.symbol.is_empty()
@@ -1117,7 +1122,7 @@ impl WeexFutures {
                                     order_id: row.order_id.to_string(),
                                     symbol: row.symbol.to_string(),
                                     side,
-                                    price: row.fill_value / row.fill_size,
+                                    price,
                                     amount: row.fill_size,
                                 },
                                 FillFinancials {

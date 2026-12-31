@@ -12,7 +12,7 @@ const IMPLAUSIBLE_RATIO: f64 = 10.0;
 
 /// A leg named after the order it belongs to (`{id}__tp`, `{id}_sl`, as in
 /// `order_locks`), or one naming the order it is part of.
-fn attached(store: &Store, order: &crate::model::Order) -> bool {
+pub(crate) fn attached(store: &Store, order: &crate::model::Order) -> bool {
     const LEG_SUFFIXES: [&str; 8] = [
         "__stop_loss",
         "__take_profit",

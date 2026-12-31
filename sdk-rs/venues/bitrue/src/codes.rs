@@ -1,3 +1,4 @@
+use crate::settle::Refusal;
 use safe_cex_engine::classify::{
     self, CodeTable, Intent, Key, Native, NativeCode, Released, Row, Verdict,
 };
@@ -114,6 +115,26 @@ struct Envelope<'a> {
     code: &'a serde_json::value::RawValue,
     #[serde(borrow, default)]
     msg: std::borrow::Cow<'a, str>,
+}
+
+/// Bitrue's documented "Order does not exist". Every other refusal of a read is about this
+/// client or Bitrue itself, not about the order.
+const NO_ORDER: i64 = -2013;
+
+/// Limits come as a status or as a body code, and either may carry the other's place.
+pub(crate) fn read_refusal(response: &Response<'_>, body: Option<i64>) -> Refusal {
+    if matches!(response.status, 403 | 418 | 429) {
+        let retry_after = classify::retry_after_ms(response);
+        return Refusal::Limited { retry_after };
+    }
+    body_refusal(body)
+}
+pub(crate) fn body_refusal(body: Option<i64>) -> Refusal {
+    match body {
+        Some(-1003 | 403 | 418 | 429) => Refusal::Limited { retry_after: None },
+        Some(NO_ORDER) => Refusal::NoOrder,
+        _ => Refusal::Other,
+    }
 }
 
 pub fn resend(response: &Response<'_>) -> bool {

@@ -1019,6 +1019,9 @@ impl Venue for Bingx {
     fn display_name(&self) -> Option<&str> {
         Some("BingX")
     }
+    fn close_stops_ignore_size(&self) -> bool {
+        true
+    }
     /// Its native trigger kind decides, and it refuses a trigger that fires before canceling.
     fn judges_protective_amend(
         &self,
@@ -1086,6 +1089,10 @@ impl Venue for Bingx {
     }
 
     fn cancel_needs_stored_order(&self) -> bool {
+        true
+    }
+    /// Its cancel of a symbol is the exchange's own request.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
         true
     }
 

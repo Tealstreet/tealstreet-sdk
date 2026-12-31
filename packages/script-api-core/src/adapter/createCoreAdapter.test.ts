@@ -213,6 +213,7 @@ describe('createCoreAdapter', () => {
           summary: 'placeOrders 2x BTCUSDT',
           ok: false,
           error: 'second leg response lost',
+          failure,
           partialOrderIds: ['accepted-1'],
           outcome: 'unknown',
         },
@@ -256,6 +257,7 @@ describe('createCoreAdapter', () => {
           summary: 'placeOrders 2x BTCUSDT',
           ok: false,
           error: failure.message,
+          failure,
         },
       ]);
     });
@@ -327,6 +329,7 @@ describe('createCoreAdapter', () => {
         expect(partial.partialOrderCount).toBe(2);
         expect(partial.totalOrderCount).toBe(3);
         expect(writes[0]).toMatchObject({ ok: false, partialOrderCount: 2, totalOrderCount: 3 });
+        expect(writes[0].failure).toBe(failure);
         expect(Object.isFrozen(partial.partialOrderIds)).toBe(true);
         ids.push('not-part-of-this-failure');
         expect(partial.partialOrderIds).toEqual(['accepted-1', 'accepted-2']);
@@ -564,10 +567,8 @@ describe('createCoreAdapter', () => {
     ).rejects.toThrow(/below the venue lot step/);
   });
 
-  it('rounds size DOWN on hyperliquid SPOT and to nearest on its perps', async () => {
-    // Rounding a spot buy up can exceed the balance held; the perps on the same
-    // connection must keep rounding to nearest. Venue AND market, never either
-    // alone.
+  it('rounds an opening size DOWN on hyperliquid spot and perps alike', async () => {
+    // TEAL-1400: no opening order goes out larger than entered.
     const spot = fakeHost({ exchangeName: 'hyperliquid', findMarket: () => market({ isSpot: true }) });
     await createCoreAdapter(spot.host).placeOrder(
       { symbol: 'BTCUSDT', side: 'buy', type: OrderType.Limit, amount: 1.29, price: 60_000 } as never,
@@ -580,7 +581,7 @@ describe('createCoreAdapter', () => {
       { symbol: 'BTCUSDT', side: 'buy', type: OrderType.Limit, amount: 1.29, price: 60_000 } as never,
       'main',
     );
-    expect(perp.placeOrder.mock.calls[0][0].amount).toBe(1.3);
+    expect(perp.placeOrder.mock.calls[0][0].amount).toBe(1.2);
   });
 
   it('rounds every price field, not only the order price', async () => {
@@ -696,6 +697,21 @@ describe('createCoreAdapter', () => {
     const sent = updateOrder.mock.calls[0][0] as { update: Record<string, unknown> };
     expect(sent.update).toEqual({ price: 60_000.5 });
     expect('amount' in sent.update).toBe(false);
+  });
+
+  // TEAL-1400: an edit may not make an opening order larger than entered; a close or a stop keeps the nearest step.
+  it.each([
+    ['opening limit', {}, 1.2],
+    ['reduce-only limit', { reduceOnly: true }, 1.3],
+    ['stop-loss', { type: OrderType.StopLoss }, 1.3],
+  ])('rounds the new size of an amended %s', async (_, over, sent) => {
+    const updateOrder = vi.fn(async () => undefined);
+    const { host } = fakeHost({
+      getExchange: fixedExchange({ name: 'binance', updateOrder } as never),
+      getStore: () => ({ orders: [order({ reduceOnly: false, ...over })], markets: [market()] }) as never,
+    });
+    await createCoreAdapter(host).updateOrder('o1', { update: { amount: 1.29 } } as never, 'main');
+    expect(updateOrder.mock.calls[0]).toMatchObject([{ update: { amount: sent } }]);
   });
 
   it('hands a rounded amend to the host lifetime boundary without a raw write', async () => {

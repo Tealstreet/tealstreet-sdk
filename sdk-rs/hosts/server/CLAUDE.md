@@ -23,6 +23,11 @@ native host replays them to every client that joins after they were told, right 
 snapshot, so a client that was away still learns which orders hold Auto SL. `orders.readable`
 clears one; a client rebuilds its set from a join's replay.
 
+A notice in `Engine::standing_notices` (a resting stop too small, TEAL-1424) is replayed to every client that joins
+while its cause stands, until one client proves it: the session pings right after it, and the Pong ends the replay
+(`AccountHandle::notice_heard`). What a socket was told lives in its `out::Delivery`, across snapshots, so no socket is
+told twice. A suspended phone's open socket is no proof, and the algo host never counts as a listener.
+
 Read the repository root `AGENTS.md` and this directory's `DESIGN.md` before
 changing server behavior. Validate scoped Rust changes with
 `cargo test -p safe-cex-exchange-server` and
@@ -511,7 +516,6 @@ and registration binding remain compatible with older clients. After attach,
 both modes use the native `auth.rejected` engine event with its kind, venue code
 and scrubbed message. The private diagnostic excludes the venue message.
 
-
 ## TWAP restore binding
 
 Native TWAP restore authority carries both the verified owner and generation.
@@ -616,7 +620,6 @@ clones. Replacing or retiring that registration also retires its order receipts;
 successful same-resident re-verification follows the same replacement lifecycle.
 Existing method/signing envelopes retain their lifecycle. Sequence exhaustion
 signals reconnect without wrapping the counter.
-
 
 ## DELEGATED action frames v1
 
@@ -743,13 +746,15 @@ in tealstreet-next, sections 8 to 10). What is easy to break:
 - **Clients restore from the last `activeGrids` frame**, so it is flushed before the engine ends.
   `Grids::publish` also runs on the recount, since a grid can pause with no feed change.
 - **Each pause has its own notification key.** A grid can pause many times under one id.
-- **Grids are closed to clients**: every `grid:*` op but `grid:stop` is refused as it arrives, in
-  both modes (`GRIDS_OPEN` in `algos.rs`), not when it is handled, as the account can go from
-  COSIGNED to DELEGATED while it waits. `TEALSTREET_GRID_STARTS` is the operator's switch for
-  starts and does not cover a restore. DELEGATED sessions keep refusing them until the typed v1
-  actions exist (step 5).
+- **Only the typed v1 actions reach a grid** (`full_writes/grid.rs`, advertised as
+  `delegatedGridV1`). In a plain `msg` frame every `grid:*` op but `grid:stop` is refused as it
+  arrives (`untyped_grid_refusal`), not when it is handled, as the account can go from COSIGNED to
+  DELEGATED while it waits. `TEALSTREET_GRID_STARTS` is the operator's switch for starts,
+  resumes and restores. It does not change the flag. It is off unless it is `1`, until traders
+  can start grids; then the default goes back to on. Tests set `Running::grid_starts` instead. Off, a grid that ran before a restart can't come back to put
+  a stop on its part fills, so do not turn it off while traders have grids.
 - **An op that waited through a change of signer is refused** and the trader is asked to send it
-  again (`Running::outlived`, by `Account::signing_generation`). This stays once grids are open.
+  again (`Running::outlived`, by `Account::signing_generation`).
 
 Not modelled: Hyperliquid's margin tiers for very large positions. Maintenance is taken as half the
 initial margin at the market's highest leverage.
@@ -908,7 +913,6 @@ resident-level shutdown to cover them. Build transitions only through
 field, and never log the token. Contract, env vars and delivery semantics:
 `DELEGATED_RETENTION.md` "Host notification lane".
 
-
 ## Reconnect resume needs the in-band proof
 
 TEAL-376: the resume id is not a secret, so `resume=<id>` alone never resumes
@@ -1037,6 +1041,7 @@ Order/action receipt messages and algo interruption notices use plain wording
 and at most one action; typed outcomes and receipt fields remain unchanged.
 Proof-check details stay in `partial.proof_failed` diagnostics rather than the
 Bybit action message. Cancel-warning cleanup still recognizes retained old text.
+
 ## Venue rejections in typed action outcomes
 
 `order_actions::settle` treats an engine `rejected` error with no partial
@@ -1090,7 +1095,6 @@ idle lease reclamation, and sticky memory-lock health detail. Keep final quota
 checks atomic with publication and mode upgrade; never select a live account
 for capacity replacement. Socket-local topic/registration bounds remain separate.
 
-
 ## Per-user venue budgets and notification fairness
 
 `venue_budget` owns host-only request allowances, separately from admission
@@ -1100,6 +1104,16 @@ probes force startup, and write-owned read prerequisites use the write reserve.
 Preserve typed rateLimited/notSent refusals before handoff and existing partial
 outcome rules. Fill eviction and retry trimming stay within their owner;
 lifecycle notices retain priority over fills at total capacity within the user cap.
+
+## Box lease (shadow)
+
+`src/box_lease.rs` records what one lease for the whole box would have done; per-user
+leases decide. Never read its state from admission, sending, signing, events or the
+per-user lease: that would give a shadow authority. Count a lapse's effect outside its
+lock, since that takes the account locks. Contract: `DESIGN.md` "Box lease (shadow)".
+
+`return-home` asks have their own request budget; keep every proof a connect waits for off it.
+Set the released-idle mark only inside `idle_release_guarded`'s latch section, never after it.
 
 ## Resident movement guards (TEAL-659 prerequisite)
 

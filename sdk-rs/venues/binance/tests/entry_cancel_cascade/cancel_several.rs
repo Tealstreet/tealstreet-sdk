@@ -646,3 +646,80 @@ fn a_large_cancel_cut_short_tells_each_order_its_own_result() {
         );
     }
 }
+
+/// Order 81 rests and a stop is still being placed when the whole symbol is cancelled: 81 goes by ID
+/// at once, and its row is back after that. Returns the stop's request.
+fn cancel_all_beside_a_stop() -> (Harness, safe_cex_engine::HttpRequest) {
+    let mut h = resting(81..82);
+    let rows = h.engine.store().orders().to_vec();
+    let stop = r#"{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0.01,"price":80,"reduceOnly":true}"#;
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 8,
+        orders: vec![serde_json::from_str(stop).unwrap()],
+    }));
+    let stop = h.take("/fapi/v1/algoOrder");
+    h.event(Event::Command(Command::CancelSymbolOrders {
+        command: 9,
+        symbol: "BTCUSDT".into(),
+    }));
+    assert!(!h.has_request("/fapi/v1/allOpenOrders"));
+    let first = h.take("/fapi/v1/order");
+    assert_eq!(first.method, Method::Delete);
+    assert_eq!(param(&first.url, "orderId").as_deref(), Some("81"));
+    h.reply(first.id, 200, "", &accepted("81"));
+    h.engine.store_mut().set_orders(rows);
+    (h, stop)
+}
+
+/// The requests for the whole symbol also reach an order that isn't in the list yet.
+#[test]
+fn a_cancel_all_reaches_an_order_that_is_not_listed_yet() {
+    let (mut h, stop) = cancel_all_beside_a_stop();
+    h.reply(
+        stop.id,
+        400,
+        "",
+        r#"{"code":-4045,"msg":"Reach max stop order limit."}"#,
+    );
+    assert!(matches!(h.result(8), Some(Err(_))));
+    for path in ["/fapi/v1/allOpenOrders", "/fapi/v1/algoOpenOrders"] {
+        let cancel = h.take(path);
+        assert_eq!(cancel.method, Method::Delete);
+        assert_eq!(param(&cancel.url, "symbol").as_deref(), Some("BTCUSDT"));
+        h.reply(cancel.id, 200, "", r#"{"code":200,"msg":"success"}"#);
+    }
+    assert!(matches!(h.result(9), Some(Ok(_))), "{:?}", h.failures);
+}
+
+/// The requests for the whole symbol would take the new stop too.
+#[test]
+fn a_cancel_all_names_only_its_orders_when_a_stop_was_placed_meanwhile() {
+    let (mut h, stop) = cancel_all_beside_a_stop();
+    h.reply(stop.id, 200, "", r#"{"algoId":2146761}"#);
+    for path in ["/fapi/v1/allOpenOrders", "/fapi/v1/algoOpenOrders"] {
+        assert!(!h.has_request(path), "{path}");
+    }
+    assert_eq!(
+        failure(&h).message,
+        safe_cex_engine::error::KEPT_AFTER_CANCEL_ALL
+    );
+}
+
+/// A stop without an answer may be there, so the requests for the whole symbol do not go out.
+#[test]
+fn a_cancel_all_beside_a_stop_that_timed_out_spares_it() {
+    let (mut h, stop) = cancel_all_beside_a_stop();
+    h.event(Event::HttpFailed {
+        request: stop.id,
+        error: "timed out",
+    });
+    for path in ["/fapi/v1/allOpenOrders", "/fapi/v1/algoOpenOrders"] {
+        assert!(!h.has_request(path), "{path}");
+    }
+    let error = failure(&h);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(
+        error.message,
+        safe_cex_engine::error::UNCERTAIN_AFTER_CANCEL_ALL
+    );
+}

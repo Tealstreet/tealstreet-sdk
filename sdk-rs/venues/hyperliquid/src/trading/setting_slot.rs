@@ -24,6 +24,9 @@ impl Job {
             _ => None,
         })
     }
+    pub(super) fn changes_setting(&self) -> bool {
+        self.setting_symbol().is_some()
+    }
     /// Whether this could open or grow a position in `symbol`, an amend of such an order too.
     /// Only what Hyperliquid is told to reduce with cannot: a sized stop without that can open.
     fn may_open(&self, symbol: &str, closes: beside::Closes<'_>) -> bool {

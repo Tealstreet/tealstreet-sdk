@@ -4,7 +4,10 @@
 use std::rc::Rc;
 
 use super::fixtures::*;
-use super::maintainer::{Action, MaintainerState, SendResult, WHOLE_PENDING_MS};
+use super::maintainer::{
+    Action, Event, FIRST_STOP_READ_WAIT_MS, MaintainerState, OrdersRead, SendResult,
+    UNSEEN_STOP_READ_MS, WHOLE_PENDING_MS,
+};
 use super::messages;
 use crate::types::{Order, OrderSide, PositionSide, WorkingEntry};
 
@@ -293,4 +296,110 @@ fn no_other_venue_gathers() {
     world.set_orders(vec![sized("a", 0.5, 57_000.0), sized("b", 0.5, 57_500.0)]);
     world.pass();
     assert!(world.placed().iter().all(|(_, amount)| *amount > 0.0));
+}
+
+/// A partial stop must still be worth $10 when it fires (TEAL-1424). Both rest at the right price, so nothing moves them.
+#[test]
+fn a_small_part_gives_way_to_a_whole_stop_placed_first() {
+    for mut world in worlds() {
+        world.set_orders(vec![
+            sized("a", 0.9999, 58_000.0),
+            sized("b", 0.0001, 58_000.0),
+        ]);
+        run(&mut world, 3_000.0);
+        assert_eq!(wrote(&world), [PLACED], "the parts stay until it is listed");
+        list_whole(&mut world);
+        world.advance(WHOLE_PENDING_MS);
+        run(&mut world, 60_000.0);
+        assert_eq!(wrote(&world), [PLACED, "cancel a b"]);
+        assert!(world.warnings().is_empty());
+    }
+}
+
+#[test]
+fn a_part_worth_enough_at_the_end_of_its_range_stays() {
+    // $11.60, and small beside a stop that closes the whole position by itself
+    for sizes in [[0.9998, 0.0002], [1.0, 0.0002], [1.0, 0.0001]] {
+        for mut world in worlds() {
+            world.set_orders(vec![
+                sized("a", sizes[0], 58_000.0),
+                sized("b", sizes[1], 58_000.0),
+            ]);
+            run(&mut world, 30_000.0);
+            assert!(
+                !wrote(&world).iter().any(|write| write == PLACED),
+                "{sizes:?}: {:?}",
+                wrote(&world)
+            );
+        }
+    }
+}
+
+/// A host that reads the orders before a first stop waits once: its read covers, or 3 s pass. A small part resting
+/// on the side must not start that wait over at each pass.
+#[test]
+fn a_small_part_never_holds_the_whole_stop_back_on_a_host_that_reads_orders_first() {
+    for covers in [true, false] {
+        for maintainer in [
+            MaintainerState::default(),
+            MaintainerState::arriving_by_id(),
+        ] {
+            let [mut world, _] = worlds();
+            world.maintainer = maintainer.reading_before_first_stop();
+            world.set_orders(vec![
+                sized("a", 0.9999, 58_000.0),
+                sized("b", 0.0001, 58_000.0),
+            ]);
+            world.pass();
+            assert!(wrote(&world).is_empty(), "the orders are read first");
+            let asked = |world: &World| -> Vec<u64> {
+                let reads = world.events.iter().filter_map(|event| match event {
+                    Event::ReadOrders { read, .. } => Some(*read),
+                    _ => None,
+                });
+                reads.collect()
+            };
+            let first = asked(&world)[0];
+            if covers {
+                world.orders_read = Box::new(move |read| {
+                    if read == first {
+                        OrdersRead::Covers
+                    } else {
+                        OrdersRead::Pending
+                    }
+                });
+                run(&mut world, 500.0);
+            } else {
+                run(&mut world, FIRST_STOP_READ_WAIT_MS + 1_000.0);
+            }
+            assert_eq!(wrote(&world), [PLACED], "covers: {covers}");
+            assert!(asked(&world).iter().all(|read| *read == first), "one wait");
+        }
+    }
+}
+
+/// No update arrives after the whole stop is sent, so the only looks at the side are those it asks for itself.
+#[test]
+fn a_quiet_side_looks_again_for_the_whole_stop_it_sent_beside_a_small_part() {
+    for mut world in worlds() {
+        world.set_orders(vec![
+            sized("a", 0.9999, 58_000.0),
+            sized("b", 0.0001, 58_000.0),
+        ]);
+        let sent_at = world.now;
+        world.pass();
+        assert_eq!(wrote(&world), [PLACED]);
+        world.events.clear();
+        world.pass();
+        while wrote(&world).len() == 1 {
+            let look = world.recheck().expect("another look");
+            // a page looks for an unlisted stop longer than a host whose stops arrive by id
+            assert!(world.now - sent_at <= UNSEEN_STOP_READ_MS + WHOLE_PENDING_MS);
+            world.events.clear();
+            world.advance(look);
+            world.pass();
+        }
+        assert_eq!(wrote(&world), [PLACED, PLACED], "it never was listed");
+        assert!(world.now - sent_at >= WHOLE_PENDING_MS);
+    }
 }

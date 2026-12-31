@@ -186,17 +186,23 @@ export async function runLiveSmoke({ venue, profile, transport, write, symbol, t
     let failed = false;
     for (const symbol of symbols) {
       if (!symbol) { failed = true; continue; }
-      // An Unknown write fences cancel-all (NotSent) until a fresh order read reconciles it.
+      // Beside a write without an answer, cancel-all goes out and ends Unknown: that order may still
+      // arrive. Read the open orders again, then cancel what they show. Only a cancel-all that a fresh
+      // read lets end as done counts.
       const end = performance.now() + timeoutMs;
-      for (;;) {
+      for (let pause = 100; ; pause = Math.min(pause * 2, 2000)) {
         try { await command({ op: 'cancelSymbolOrders', symbol }); break; }
         catch (error) {
-          // Rule 5: retain the old/new display aliases for this existing NotSent wait.
-          const waitingForRead = String(error?.message).includes('reconcile before cancel-all') ||
-            String(error?.message) === 'An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders.';
-          if (error?.outcome !== 'notSent' || !waitingForRead ||
-              performance.now() >= end) { failed = true; break; }
-          await sleep(25);
+          // Older engines hold cancel-all back unsent instead, under either of two wordings.
+          const message = String(error?.message);
+          const waitingForRead = error?.outcome === 'unknown'
+            ? message === 'An earlier order hasn’t been confirmed and may still be open. Check your open orders.'
+            : error?.outcome === 'notSent' && (message.includes('reconcile before cancel-all') ||
+              message === 'An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders.');
+          if (!waitingForRead || performance.now() + pause >= end) { failed = true; break; }
+          // A venue that cannot be asked reads them by itself.
+          await command({ op: 'refreshOrders', symbols: [symbol] }).catch(() => {});
+          await sleep(pause);
         }
       }
     }

@@ -291,6 +291,8 @@ test('a large re-run is paged at 50 jobs until the required coverage job appears
   await assertCertified({ api: big.api, repo: REPO, sha: SHA, sleep: noSleep });
 });
 
+const listing = (page) => `/repos/${REPO}/releases?per_page=100&page=${page}`;
+
 test('a release whose pin already carries the fingerprint is found, so the same inputs publish once', async () => {
   const releases = [
     { tag_name: 'rust-beta-wasm-ccccccccccc', draft: true, assets: [{ name: 'rust-beta-wasm.pin.json', browser_download_url: 'u/c' }] },
@@ -301,12 +303,45 @@ test('a release whose pin already carries the fingerprint is found, so the same 
   const pins = { 'u/b': { inputs: { fingerprint: 'old' } }, 'u/a': { inputs: { fingerprint: 'new' } } };
   const fetched = [];
   const fetchImpl = async (url) => { fetched.push(url); return Response.json(pins[url]); };
-  const { api } = fakeApi({ [`GET /repos/${REPO}/releases?per_page=30`]: { status: 200, json: releases } });
+  const { api } = fakeApi({ [`GET ${listing(1)}`]: { status: 200, json: releases } });
   assert.equal(await publishedFingerprint({ api, repo: REPO, fingerprint: 'new', fetchImpl }), TAG);
   assert.deepEqual(fetched, ['u/b', 'u/a'], 'drafts and foreign tags are never read');
   assert.equal(await publishedFingerprint({ api, repo: REPO, fingerprint: 'none', fetchImpl }), undefined);
-  const error = fakeApi({ [`GET /repos/${REPO}/releases?per_page=30`]: { status: 403, json: null } });
+  const error = fakeApi({ [`GET ${listing(1)}`]: { status: 403, json: null } });
   await assert.rejects(publishedFingerprint({ api: error.api, repo: REPO, fingerprint: 'new', fetchImpl }), /HTTP 403/);
+});
+
+// The engine of cosigned-client 0.1.2 was the 33rd newest release a day later, so its pack found none.
+test('a fingerprint behind the first page of releases is found, and a missing page is never an absence', async () => {
+  const release = (n) => ({
+    tag_name: `rust-beta-wasm-${n.toString(16).padStart(11, '0')}`,
+    assets: [{ name: 'rust-beta-wasm.pin.json', browser_download_url: `u/${n}` }],
+  });
+  const first = Array.from({ length: 100 }, (_, n) => release(n));
+  const fetchImpl = async (url) => Response.json({ inputs: { fingerprint: `f${url}` } });
+  const find = (pages, fingerprint) => publishedFingerprint({ ...fakeApi(pages), repo: REPO, fingerprint, fetchImpl });
+  const pages = {
+    [`GET ${listing(1)}`]: { status: 200, json: first },
+    [`GET ${listing(2)}`]: { status: 200, json: [release(100), release(101)] },
+  };
+  assert.equal(await find(pages, 'fu/101'), release(101).tag_name);
+  assert.equal(await find(pages, 'fu/102'), undefined);
+  assert.equal(await find({ ...pages, [`GET ${listing(2)}`]: { status: 200, json: [] } }, 'fu/101'), undefined);
+  await assert.rejects(find({ ...pages, [`GET ${listing(2)}`]: { status: 502, json: null } }, 'fu/101'), /HTTP 502/);
+});
+
+test('a pin that cannot be read fails the lookup unless a newer release already matched', async () => {
+  const pins = [1, 2].map((n) => ({
+    tag_name: `rust-beta-wasm-0000000000${n}`,
+    assets: [{ name: 'rust-beta-wasm.pin.json', browser_download_url: `u/${n}` }],
+  }));
+  const { api } = fakeApi({ [`GET ${listing(1)}`]: { status: 200, json: pins } });
+  const fetchImpl = async (url) => {
+    if (url === 'u/2') throw new Error('stalled');
+    return Response.json({ inputs: { fingerprint: 'newest' } });
+  };
+  assert.equal(await publishedFingerprint({ api, repo: REPO, fingerprint: 'newest', fetchImpl }), pins[0].tag_name);
+  await assert.rejects(publishedFingerprint({ api, repo: REPO, fingerprint: 'other', fetchImpl }), /stalled/);
 });
 
 // rust-beta-wasm-f5ea907ebd5: its master run finished at 09:46, after 18d192329cd was released.
@@ -349,7 +384,7 @@ test('an early release and its completed-workflow fallback publish the same inpu
   const { api, calls } = fakeApi({
     [`GET ${runsPath}`]: () => ({ status: 200, json: { workflow_runs: [run({ status: published ? 'completed' : 'in_progress', conclusion: published ? 'failure' : null })] } }),
     [`GET ${jobsPath(7)}`]: { status: 200, json: { jobs: [job('Rust / required coverage')] } },
-    [`GET /repos/${REPO}/releases?per_page=30`]: () => ({ status: 200, json: published
+    [`GET ${listing(1)}`]: () => ({ status: 200, json: published
       ? [{ tag_name: TAG, assets: [{ name: 'rust-beta-wasm.pin.json', browser_download_url: 'https://example.invalid/pin' }] }] : [] }),
     [`POST /repos/${REPO}/git/refs`]: { status: 201, json: {} },
     [`GET ${refPath}`]: () => tagCreated ? { status: 200, json: { object: { type: 'commit', sha: SHA } } } : { status: 404 },

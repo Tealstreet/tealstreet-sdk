@@ -26,6 +26,7 @@ pub(crate) mod entry_stop;
 pub(crate) mod exact;
 pub(crate) mod exposure;
 pub(crate) mod opening_amend;
+pub(crate) mod small_stop;
 pub(crate) mod stop_edit;
 pub(crate) mod walk_trade;
 

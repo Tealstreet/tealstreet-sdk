@@ -44,7 +44,6 @@ pub struct Trading {
     placed: Vec<(String, String)>,
 }
 impl Trading {
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn command(&self) -> Option<CommandId> {
         self.active.as_ref().map(|job| job.command)
     }

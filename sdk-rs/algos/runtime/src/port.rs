@@ -15,6 +15,10 @@ use crate::AlgoStore;
 #[cfg(not(target_arch = "wasm32"))]
 pub type CommandAuthority = std::sync::Arc<dyn Fn() -> Option<AuthorityGuard> + Send + Sync>;
 
+/// Called when a command's write leaves ([`AccountPort::cancel_own_orders`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub type Sent = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// Keeps a [`CommandAuthority`] in force while it lives (the engine's `AuthorityGuard`).
 #[cfg(not(target_arch = "wasm32"))]
 pub type AuthorityGuard = Box<dyn std::any::Any + Send>;
@@ -84,9 +88,19 @@ pub trait AccountPort {
     /// A stopped algo's cancel of orders it placed itself. `reduces` names the symbol whose
     /// position they can only reduce. A port with a time limit may still send the ones that
     /// only remove risk after it (TEAL-1034).
+    /// `sent` hears when the cancel leaves this server, as it can wait behind other writes first.
+    /// It may be called more than once. A port that cannot tell calls it at once.
     #[cfg(not(target_arch = "wasm32"))]
-    fn cancel_own_orders(&self, command: Command, reduces: Option<&str>) -> CommandFuture {
+    fn cancel_own_orders(
+        &self,
+        command: Command,
+        reduces: Option<&str>,
+        sent: Option<Sent>,
+    ) -> CommandFuture {
         let _ = reduces;
+        if let Some(sent) = sent {
+            sent();
+        }
         self.command(command)
     }
     /// The venue's capability record: which cancel and amend forms it accepts.

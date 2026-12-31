@@ -3,7 +3,14 @@ import type { Order } from '@tealstreet/safe-cex/src/types';
 import { describe, expect, it } from 'vitest';
 
 import { OrderSide, OrderStatus, OrderStopScope, OrderType } from '@tealstreet/safe-cex/src/types';
-import { attachedLegEntry, attachedStopLegOf, isAttachedOrder, isRestingEntryLeg } from './attachedLegs';
+import {
+  attachedLegEntry,
+  attachedStopLegOf,
+  followsItsEntry,
+  isAttachedOrder,
+  isRestingEntryLeg,
+  isWaitingEntryLeg,
+} from './attachedLegs';
 
 const order = (overrides: Partial<Order>): Order =>
   ({
@@ -83,6 +90,25 @@ describe('isRestingEntryLeg', () => {
     ['the parent is itself a child', { parentId: 'group' }],
   ])('is false when %s', (_name, change) => {
     expect(isRestingEntryLeg(leg, [{ ...entry, ...change }, leg])).toBe(false);
+  });
+
+  it('of an entry whose cancel is unanswered is told apart: it may still fill', () => {
+    const cancelling = { ...entry, status: OrderStatus.Canceling };
+    expect(isRestingEntryLeg(leg, [cancelling, leg])).toBe(false);
+    expect(isWaitingEntryLeg(leg, [cancelling, leg])).toBe(true);
+    expect(isWaitingEntryLeg(leg, [{ ...entry, status: OrderStatus.Closed }, leg])).toBe(false);
+    const standalone = { ...leg, extra: { stopScope: OrderStopScope.Standalone } };
+    expect(isWaitingEntryLeg(standalone, [entry, standalone])).toBe(false);
+  });
+
+  it('follows its entry only as the row the SDK builds from it, and while nothing has filled', () => {
+    const own = { ...leg, id: 'e__stop_loss', parentId: 'e' };
+    for (const row of [own, { ...own, reduceOnly: false }]) {
+      expect(followsItsEntry(row, entry)).toBe(true);
+      expect(followsItsEntry(row, { ...entry, filled: 0.0005 })).toBe(false);
+    }
+    for (const over of [{ parentId: undefined }, { id: 'e__sl' }, { id: 'child' }, { id: 'tpsl__stop_loss' }])
+      expect(followsItsEntry({ ...own, ...over }, entry)).toBe(false);
   });
 
   it('is false for a standalone stop and for a child order that could open a position', () => {

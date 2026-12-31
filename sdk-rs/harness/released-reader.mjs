@@ -159,8 +159,18 @@ export async function appAt(commit, app = 'the released app') {
       try {
         // BaseExchange.applyWorkerFrameBuffer runs these steps and only logs what they throw.
         const frame = new Frame(record.buffer.slice(record.byteOffset, record.byteOffset + record.byteLength));
-        const capabilities = exchange.validateSourceFrameMetadata(frame);
-        if (capabilities) exchange.adoptEngineCapabilities(capabilities);
+        if (exchange.validateSourceFrameMetadata) {
+          const capabilities = exchange.validateSourceFrameMetadata(frame);
+          if (capabilities) exchange.adoptEngineCapabilities(capabilities);
+        } else {
+          // An app without that step (53.1) only logs a capability it cannot read, and still loads the account.
+          try {
+            const capabilities = frame.capabilities();
+            if (capabilities) exchange.adoptEngineCapabilities(capabilities);
+          } catch (error) {
+            console.warn(`Not fatal there: ${refusal(record, error, app)}`);
+          }
+        }
         store.ingest(frame, { snapshot });
         return store.candles(frame);
       } catch (error) {

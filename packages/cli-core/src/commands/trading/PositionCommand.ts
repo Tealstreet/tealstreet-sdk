@@ -9,6 +9,7 @@ import {
   calculateTotalNotional,
 } from '@tealstreet/safe-cex/src/utils/leverage';
 import { calculatePositionPnlPercent } from '@tealstreet/safe-cex/src/utils/positionPnlPercent';
+import { displayPriceStep } from '../../utils/marketPrecision';
 
 /**
  * Position command - shows current position for a symbol.
@@ -59,8 +60,8 @@ export class PositionCommand extends BaseCommand {
 
     const ticker = tickers.find((t) => t.symbol === targetSymbol);
     const market = markets.find((m) => m.symbol === targetSymbol);
-    const pricePrecision = market?.precision?.price;
     const markPrice = ticker?.mark ?? ticker?.last ?? 0;
+    const pricePrecision = displayPriceStep(market, position.entryPrice, markPrice);
 
     const sideStr = position.side === PositionSide.Long ? 'LONG' : 'SHORT';
     const pnlSign = position.unrealizedPnl >= 0 ? '+' : '';

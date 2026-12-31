@@ -290,7 +290,7 @@ fn legacy_ts_above_max_sends_one_payload_and_surfaces_native_refusal() {
             "1000001000000",
             "500000500000",
         ),
-        (5.125, 5.0, 2.0, "5130000", "2565000"),
+        (5.125, 5.0, 2.0, "5120000", "2560000"),
     ] {
         for side in [OrderSide::Buy, OrderSide::Sell] {
             let mut h = H::new();
@@ -347,16 +347,12 @@ fn legacy_ts_to_fixed_precision_and_midpoints_precede_builder_rounding() {
     // TS packages/safe-cex/src/__tests__/reference/polymarket/polymarket.exchange.ts:660.
     // Precision is decimal digits, not a step.
     for (amount, precision, maximum, shares, collateral) in [
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 5 of requested 5.005);
-        // kept for exact TS parity per Sam's decision.
         (5.005, 2.0, 5.0, "5000000", "2500000"),
-        (5.125, 2.0, 10.0, "5130000", "2565000"),
-        (5.25, 1.0, 10.0, "5300000", "2650000"),
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 5.12 of requested 5.129);
-        // kept for exact TS parity per Sam's decision (official builder floors to 2dp).
+        (5.125, 2.0, 10.0, "5120000", "2560000"),
+        (5.25, 1.0, 10.0, "5200000", "2600000"),
         (5.129, 3.0, 10.0, "5120000", "2560000"),
-        (5.6, 0.001, 10.0, "6000000", "3000000"),
-        (6.5, 0.0, 10.0, "7000000", "3500000"),
+        (5.6, 0.001, 10.0, "5000000", "2500000"),
+        (6.5, 0.0, 10.0, "6000000", "3000000"),
     ] {
         let mut h = H::new();
         h.e.store_mut().update_markets(|market| {
@@ -688,8 +684,8 @@ fn placement_matches_official_json_v2_and_independent_typed_data_and_hmac() {
     assert_eq!(o["timestamp"], "1700000000123");
     assert_eq!(o["maker"], ADDRESS);
     assert_eq!(o["signer"], ADDRESS);
-    assert_eq!(o["makerAmount"], "2924100");
-    assert_eq!(o["takerAmount"], "5130000");
+    assert_eq!(o["makerAmount"], "2918400");
+    assert_eq!(o["takerAmount"], "5120000");
     assert_eq!(o["expiration"], "0");
     assert_eq!(o["side"], "BUY");
     assert_eq!(o["signatureType"], 0);
@@ -1069,12 +1065,10 @@ fn price_tick_and_ts_decimal_share_rounding_precede_official_builder_rounding() 
     // TS reference/polymarket/polymarket.exchange.ts:659-660 aligns price to the tick
     // and uses Number(amount.toFixed(precision.amount)) for shares.
     for (raw_size, expected_shares, expected_collateral) in [
-        (5.999, "6000000", "3180000"),
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 5 of requested 5.005);
-        // kept for exact TS parity per Sam's decision.
+        (5.999, "5990000", "3174700"),
         (5.005, "5000000", "2650000"),
-        (5.125, "5130000", "2718900"),
-        (5.129, "5130000", "2718900"),
+        (5.125, "5120000", "2713600"),
+        (5.129, "5120000", "2713600"),
     ] {
         let mut h = H::new();
         let mut metadata = h.e.store().prediction_markets().unwrap().to_vec();
@@ -1958,11 +1952,11 @@ fn aggregation_keeps_unknown_warning_and_stops_after_a_refusal() {
 }
 
 #[test]
-fn review_a_size_that_rounds_to_the_minimum_at_two_decimals_is_sent() {
-    // precision.amount is a decimal count (2), not a 2-share step: 4.999 -> 5.00 shares.
+fn review_a_size_that_rounds_down_to_the_minimum_at_two_decimals_is_sent() {
+    // precision.amount is a decimal count (2), not a 2-share step: 5.009 -> 5.00 shares.
     let mut h = H::new();
     let mut input = order();
-    input.amount = 4.999;
+    input.amount = 5.009;
     h.command(Command::PlaceOrders {
         command: 1,
         orders: vec![input],

@@ -10,7 +10,6 @@ import dayjs from 'dayjs';
 import chunk from 'lodash/chunk';
 import omit from 'lodash/omit';
 import orderBy from 'lodash/orderBy';
-import times from 'lodash/times';
 import { forEachSeries, mapSeries } from 'p-iteration';
 
 import { sleep } from '@tealstreet/sleep/src/sleep';
@@ -71,12 +70,13 @@ import { inverseObj } from '../../../utils/inverseObj';
 import { loop } from '../../../utils/loop';
 import { mergeUpdatesUsingLastUpdate } from '../../../utils/mergeUpdatesUsingLastUpdate';
 import { omitUndefined } from '../../../utils/omitUndefined';
-import { adjust, divide, subtract } from '../../../utils/safe-math';
+import { adjust, subtract } from '../../../utils/safe-math';
 import { isUnknownOutcome } from '../../../utils/unknownSendOutcome';
 import { virtualClock } from '../../../utils/virtualClock';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { compareClosedPnlTimes } from '../closed-pnl-sort';
 import { inverseUnrealizedPnlInQuote } from '../inverseUnrealizedPnl';
+import { orderSize, splitLots } from '../orderSizes';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, stopEntryLegsRefusal } from '../stopEntryLegs';
 import { createAPI } from './bybit.api';
 import { mapBybitClosedPnl } from './bybit.closed-pnl';
@@ -1632,13 +1632,11 @@ export class BybitInverseExchange extends BaseExchange {
       // For Bybit inverse perpetuals:
       // - Each contract = $1 USD
       // - opts.amount should already be in USD contracts
-      // - Just ensure it's an integer
-      amount = Math.round(opts.amount);
-
-      // Ensure we meet minimum order size requirement
+      // - A size below the minimum is refused, never raised to it (TEAL-1400)
+      amount = orderSize(opts, 1);
       const minOrderQty = market.limits.amount.min || 1;
       if (amount < minOrderQty) {
-        amount = minOrderQty;
+        throw new Error(`Order size ${opts.amount} is below Bybit's minimum of ${minOrderQty} for ${opts.symbol}`);
       }
 
       // Ensure we don't exceed maximum order size
@@ -1650,7 +1648,7 @@ export class BybitInverseExchange extends BaseExchange {
       this.log(`BybitInverse order: input amount=${opts.amount}, USD contracts=${amount}, symbol=${opts.symbol}`);
     } else {
       // For linear contracts, apply precision adjustment
-      amount = adjust(opts.amount, pAmount);
+      amount = orderSize(opts, pAmount);
     }
 
     const price = opts.price ? adjust(opts.price, pPrice) : null;
@@ -1717,22 +1715,9 @@ export class BybitInverseExchange extends BaseExchange {
       ...orderExecutionParams,
     });
 
-    // For inverse contracts, we work with integer USD values
-    const lots = amount > maxSize ? Math.ceil(divide(amount, maxSize)) : 1;
-    let rest: number;
-    let lotSize: number;
+    const { lots, rest } = splitLots(amount, maxSize, market.limits.amount.min, pAmount);
 
-    if (market.isInverse) {
-      // For inverse, keep everything as integers
-      rest = amount > maxSize ? Math.floor(amount % maxSize) : 0;
-      lotSize = Math.floor(divide(subtract(amount, rest), lots));
-    } else {
-      // For linear contracts, use precision adjustment
-      rest = amount > maxSize ? adjust(amount % maxSize, pAmount) : 0;
-      lotSize = adjust(divide(subtract(amount, rest), lots), pAmount);
-    }
-
-    const payloads = times(lots, (idx) => {
+    const payloads = lots.map((lotSize, idx) => {
       // We want to remove stopLoss and takeProfit from the rest of the orders
       // because they are already set on the first one
       const payload = idx > 0 ? omit(req, ['stopLoss', 'takeProfit', 'slTriggerBy', 'tpTriggerBy']) : req;
@@ -1788,7 +1773,7 @@ export class BybitInverseExchange extends BaseExchange {
     }
 
     const pAmount = market.precision.amount;
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount);
 
     const calculatedAmount = amount && amount !== 0 ? amount : undefined;
 
@@ -2062,13 +2047,11 @@ export class BybitInverseExchange extends BaseExchange {
         // For Bybit inverse perpetuals:
         // - Each contract = $1 USD
         // - opts.amount should already be in USD contracts
-        // - Just ensure it's an integer
-        amount = Math.round(opts.amount);
-
-        // Ensure we meet minimum order size requirement
+        // - A size below the minimum is refused, never raised to it (TEAL-1400)
+        amount = orderSize(opts, 1);
         const minOrderQty = market.limits.amount.min || 1;
         if (amount < minOrderQty) {
-          amount = minOrderQty;
+          throw new Error(`Order size ${opts.amount} is below Bybit's minimum of ${minOrderQty} for ${opts.symbol}`);
         }
 
         // Ensure we don't exceed maximum order size
@@ -2078,7 +2061,7 @@ export class BybitInverseExchange extends BaseExchange {
         }
       } else {
         // For linear contracts, apply precision adjustment
-        amount = adjust(opts.amount, pAmount);
+        amount = orderSize(opts, pAmount);
       }
       const price = opts.price ? adjust(opts.price, pPrice) : null;
       const stopLoss = opts.stopLoss ? adjust(opts.stopLoss, pPrice) : null;

@@ -20,7 +20,6 @@ pub struct Trading {
     deferred_failures: Vec<(safe_cex_engine::request_context::Context, VenueError)>,
 }
 impl Trading {
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn command(&self) -> Option<CommandId> {
         self.active.as_ref().map(|job| job.command)
     }
@@ -74,7 +73,6 @@ pub struct Request {
     settings_revision: u64,
     pub(super) context: Option<safe_cex_engine::request_context::Context>,
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl Request {
     pub(super) fn budget_write_owned(&self) -> bool {
         !self.step.is_read()

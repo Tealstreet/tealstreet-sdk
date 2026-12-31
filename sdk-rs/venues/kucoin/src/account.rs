@@ -1440,13 +1440,9 @@ impl Kucoin {
                 .entry(orders[0].id.clone())
                 .or_default();
             *watermark = watermark.max(row.filled_size.get());
-            // Like TS, a match without matchPrice executes at the order price.
-            let match_price = if row.match_price.get() > 0.0 {
-                row.match_price.get()
-            } else {
-                row.price.get()
-            };
-            if row.match_size.get() > 0.0 && match_price > 0.0 {
+            // A match without a price of its own is not known, whatever the order's price is.
+            let match_price = row.match_price.get();
+            if row.match_size.get() > 0.0 && match_price >= 0.0 {
                 let key = if row.trade_id.is_empty() {
                     #[derive(Deserialize)]
                     struct Stamp<'a> {

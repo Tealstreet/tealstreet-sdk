@@ -80,6 +80,15 @@ mod legacy {
             #[serde(default, rename = "withoutStop")]
             without_stop: bool,
         },
+        #[cfg(feature = "command-cover-filled-part")]
+        CoverFilledPart {
+            command: u32,
+            id: String,
+        },
+        #[cfg(feature = "command-cover-filled-part")]
+        FilledPartsDue {
+            command: u32,
+        },
         CancelVisibleOrder {
             command: u32,
             order: Box<crate::model::Order>,
@@ -96,6 +105,14 @@ mod legacy {
             price: Option<f64>,
             #[serde(default)]
             amount: Option<f64>,
+        },
+        AmendOrderSize {
+            command: u32,
+            id: String,
+            symbol: String,
+            size: crate::order_size::OrderSize,
+            #[serde(default)]
+            price: Option<f64>,
         },
         #[cfg(feature = "command-kucoinspot")]
         AmendOrderWithSymbol {
@@ -339,6 +356,13 @@ mod legacy {
                     true => Self::CancelOrdersWithoutStop { command, ids },
                     false => Self::CancelOrders { command, ids },
                 },
+                #[cfg(feature = "command-cover-filled-part")]
+                CommandIn::CoverFilledPart { command, id } => Self::CoverFilledPart { command, id },
+                #[cfg(feature = "command-cover-filled-part")]
+                CommandIn::FilledPartsDue { command } => Self::Venue {
+                    command,
+                    action: crate::VenueAction::FilledPartsDue,
+                },
                 CommandIn::CancelVisibleOrder { command, order } => {
                     Self::CancelVisibleOrder { command, order }
                 }
@@ -360,6 +384,19 @@ mod legacy {
                     id,
                     price,
                     amount,
+                },
+                CommandIn::AmendOrderSize {
+                    command,
+                    id,
+                    symbol,
+                    size,
+                    price,
+                } => Self::AmendOrderSize {
+                    command,
+                    id,
+                    symbol,
+                    size,
+                    price,
                 },
                 #[cfg(feature = "command-kucoinspot")]
                 CommandIn::AmendOrderWithSymbol {
@@ -822,6 +859,14 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
         ("symbol", r#""BTCUSDT""#),
         ("limit", "50"),
     ]);
+    #[cfg(feature = "command-cover-filled-part")]
+    all.push(vec![
+        ("op", r#""coverFilledPart""#),
+        ("command", "31"),
+        ("id", r#""a""#),
+    ]);
+    #[cfg(feature = "command-cover-filled-part")]
+    all.push(vec![("op", r#""filledPartsDue""#), ("command", "32")]);
     #[cfg(feature = "command-referrer")]
     all.push(vec![("op", r#""ensureReferrer""#), ("command", "12")]);
     #[cfg(feature = "command-schedule-cancel")]

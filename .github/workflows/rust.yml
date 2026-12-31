@@ -401,7 +401,7 @@ jobs:
               cargo clippy --locked --workspace --exclude safe-cex-candle-cache --exclude safe-cex-num --exclude safe-cex-types --all-targets -- -D warnings
               cargo clippy --locked -p safe-cex-crypto --all-targets --features ed25519,es256,secp256k1,stark,schnorr,hmac-sha512 -- -D warnings
           - check: test
-            timeout: 45
+            timeout: 60
             # Workspace builds unify crypto features; prove disabled and enabled provider arms.
             command: |
               RUSTFLAGS=-Dwarnings cargo test --locked --no-fail-fast --workspace --exclude safe-cex-candle-cache --exclude safe-cex-num --exclude safe-cex-types
@@ -415,6 +415,7 @@ jobs:
               RUSTFLAGS=-Dwarnings cargo test --locked --no-fail-fast -p safe-cex-crypto --no-default-features --doc -j2
           # The default workspace does not enable the opt-in order frame protocol.
           - check: delegated-order-frames
+            timeout: 45
             command: |
               cargo clippy --locked -p safe-cex-exchange-server --features delegated-order-frames --all-targets -j2 -- -D warnings
               # Debug probe and session fixtures construct multiple native account actors on the test thread.

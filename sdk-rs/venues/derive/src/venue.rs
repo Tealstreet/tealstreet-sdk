@@ -682,6 +682,11 @@ impl Venue for Derive {
             safe_cex_engine::AddressSetupSlots::Primary
         }
     }
+    /// `cancel_by_instrument` "cancels every open order for a subaccount on a single instrument"
+    /// (docs.derive.xyz), and the stops after it leave out those already cancelled.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
     /// One request cancels one order, so the engine sends each as its own part.
     fn splits_cancels() -> bool {
         true

@@ -20,6 +20,9 @@ const ALLOWED: &[&str] = &[
     "log::code",
     "write_plan",
     "command::decode_command",
+    // TEAL-1400: the engine's own rounding of an opening size, so an algo knows what its order
+    // rests at. It takes numbers, never the Store.
+    "num::floor_to_step",
     "Capabilities",
     "capabilities",
     "order_minimum::OrderMinimum",

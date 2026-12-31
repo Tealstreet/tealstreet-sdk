@@ -68,6 +68,24 @@ function frames(records) {
     .filter((r) => r.type === 'ws' && r.url.includes('-ws-user.'))
     .map((r) => ({ record: r, message: parse(r.text) }));
 }
+const decimal = (value) => {
+  const [, sign, whole, fraction = ''] = /^(-?)(\d+)(?:\.(\d+))?$/.exec(String(value)) ?? [];
+  assert.ok(whole, 'invalid Coinbase oracle decimal');
+  return { units: BigInt(sign + whole + fraction), places: fraction.length };
+};
+// The new suffix's price from the tape's own decimals, in exact arithmetic: doubles would put 103.00000000000001 on a
+// 103 execution. Contract size cancels out, so wire quantities serve every product family.
+const suffixPrice = (previous, next) => {
+  const [a0, q0, a1, q1] = [previous.average, previous.quantity, next.average, next.quantity].map(decimal);
+  const averages = Math.max(a0.places, a1.places);
+  const quantities = Math.max(q0.places, q1.places);
+  const at = (value, places) => value.units * 10n ** BigInt(places - value.places);
+  const quote = at(a1, averages) * at(q1, quantities) - at(a0, averages) * at(q0, quantities);
+  const suffix = at(q1, quantities) - at(q0, quantities);
+  assert.ok(quote > 0n && suffix > 0n, 'invalid incremental fill oracle');
+  // Thirty more digits than the inputs carry, far past a double.
+  return Number(`${(quote * 10n ** 30n) / suffix}e-${averages + 30}`);
+};
 function correctFills(account, records, markets) {
   const totals = new Map(),
     values = new Map();
@@ -86,8 +104,9 @@ function correctFills(account, records, markets) {
         const factor = scale(product),
           quantity = number(row.cumulative_quantity) * factor;
         const average = number(row.avg_price || 0);
+        const wire = { average: row.avg_price || 0, quantity: row.cumulative_quantity };
         if (event.type === 'snapshot') {
-          snapshot.set(row.order_id, { quantity, average });
+          snapshot.set(row.order_id, { quantity, average, wire });
           continue;
         }
         if (row.status === 'FILLED')
@@ -101,11 +120,12 @@ function correctFills(account, records, markets) {
         const previous = totals.get(row.order_id) ?? snapshot.get(row.order_id)?.quantity ?? (complete ? 0 : undefined);
         if (previous !== undefined && quantity > previous) {
           assert.ok(average > 0, 'missing cumulative fill price oracle');
-          const oldValue =
-            previous === 0 ? 0 : (values.get(row.order_id) ?? snapshot.get(row.order_id)?.average * previous);
-          assert.ok(Number.isFinite(oldValue), 'missing previous cumulative fill value oracle');
-          const price = (average * quantity - oldValue) / (quantity - previous);
-          assert.ok(price > 0 && Number.isFinite(price), 'invalid incremental fill oracle');
+          const old =
+            previous === 0
+              ? { average: 0, quantity: 0 }
+              : (values.get(row.order_id) ?? snapshot.get(row.order_id)?.wire);
+          assert.ok(old && number(old.quantity) * factor === previous, 'missing previous cumulative fill value oracle');
+          const price = suffixPrice(old, wire);
           expected.push({
             id: row.order_id,
             symbol: row.product_id,
@@ -116,13 +136,13 @@ function correctFills(account, records, markets) {
         }
         if (previous === undefined || quantity >= previous) {
           totals.set(row.order_id, quantity);
-          values.set(row.order_id, quantity * average);
+          values.set(row.order_id, wire);
         }
       }
       if (event.type === 'snapshot' && rows.length < 50) {
         for (const [id, row] of snapshot) {
           totals.set(id, Math.max(totals.get(id) ?? 0, row.quantity));
-          if (row.average > 0) values.set(id, row.quantity * row.average);
+          if (row.average > 0) values.set(id, row.wire);
         }
         snapshot = new Map();
         complete = true;

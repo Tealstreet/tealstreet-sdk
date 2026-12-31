@@ -279,7 +279,8 @@ pub struct OrderRow<'a> {
     pub tpsl_id: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     pub algo_id: Str<'a>,
-    /// On a TP/SL row, the entry whose attached leg became it when the entry filled.
+    /// On a TP/SL row, the entry whose attached leg became it when that entry filled whole; `orderId` is
+    /// absent then (live 2026-12-27).
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     pub source_order_id: Str<'a>,
     #[serde(borrow, default)]

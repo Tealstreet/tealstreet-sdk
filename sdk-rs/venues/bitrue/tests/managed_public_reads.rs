@@ -29,7 +29,8 @@ fn boot() -> (Engine<Bitrue>, SocketId) {
         .unwrap();
     e.handle(2., Event::WsOpened { socket });
     drain(&mut e, 2.).for_each(drop);
-    (e, socket)
+    let history = support::open_history(&mut e, 2.);
+    (e, history)
 }
 fn trades(e: &mut Engine<Bitrue>, now: f64, command: u32) {
     e.handle(
@@ -78,6 +79,11 @@ fn terminal(actions: &[Action]) -> Vec<(u32, bool)> {
         })
         .collect()
 }
+fn closed(actions: &[Action], socket: SocketId) -> bool {
+    actions
+        .iter()
+        .any(|a| matches!(a, Action::WsClose { socket: closed } if *closed == socket))
+}
 fn deadline(actions: &[Action], at: f64) -> TimerId {
     actions
         .iter()
@@ -85,7 +91,7 @@ fn deadline(actions: &[Action], at: f64) -> TimerId {
             Action::SetTimer { timer, at_ms } if *at_ms == at => Some(*timer),
             _ => None,
         })
-        .expect("native queue-inclusive read deadline")
+        .expect("a read timer")
 }
 
 #[test]
@@ -103,11 +109,7 @@ fn late_ws_reply_cannot_publish_success_before_the_timer_is_delivered() {
     e.handle(5003., Event::TimerFired { timer });
     let actions = drain(&mut e, 5003.).collect::<Vec<_>>();
     assert_eq!(terminal(&actions), vec![(71, false)]);
-    assert!(
-        actions
-            .iter()
-            .any(|a| matches!(a, Action::WsClose { socket: closed } if *closed == socket))
-    );
+    assert!(!closed(&actions, socket), "nothing else waits for it");
     reply(&mut e, socket, 5004., &cb);
     assert!(terminal(&drain(&mut e, 5004.).collect::<Vec<_>>()).is_empty());
 }
@@ -120,19 +122,22 @@ fn expired_fifo_reply_cannot_dispatch_the_next_queued_owner() {
     let timer = deadline(&actions, 5002.);
     trades(&mut e, 3., 73);
     let queued = drain(&mut e, 3.).collect::<Vec<_>>();
-    deadline(&queued, 5003.);
+    deadline(&queued, 30_003.);
     assert!(!queued.iter().any(|a| matches!(a, Action::WsSend { .. })));
     reply(&mut e, socket, 5004., &cb);
     let late = drain(&mut e, 5004.).collect::<Vec<_>>();
     assert!(terminal(&late).is_empty());
     assert!(
         !late.iter().any(|a| matches!(a, Action::WsSend { .. })),
-        "expired first owner cannot advance the FIFO onto another expired owner"
+        "an expired owner's reply cannot advance the FIFO"
     );
     e.handle(5004., Event::TimerFired { timer });
-    let mut done = terminal(&drain(&mut e, 5004.).collect::<Vec<_>>());
-    done.sort_unstable();
-    assert_eq!(done, vec![(72, false), (73, false)]);
+    let actions = drain(&mut e, 5004.).collect::<Vec<_>>();
+    assert_eq!(terminal(&actions), vec![(72, false)]);
+    assert!(
+        closed(&actions, socket),
+        "the queued one needs a new connection"
+    );
 }
 #[test]
 fn fifo_correlation_duplicate_and_id_reuse_keep_independent_completions() {
@@ -187,12 +192,10 @@ fn unrelated_admission_after_expiry_cannot_erase_the_original_timer_owner() {
     trades(&mut e, 5003., 77);
     drain(&mut e, 5003.).for_each(drop);
     e.handle(5003., Event::TimerFired { timer });
-    let mut done = terminal(&drain(&mut e, 5003.).collect::<Vec<_>>());
-    done.sort_unstable();
     assert_eq!(
-        done,
-        vec![(76, false), (77, false)],
-        "each original owner must retain its terminal authority"
+        terminal(&drain(&mut e, 5003.).collect::<Vec<_>>()),
+        vec![(76, false)],
+        "the timer reports its own read, and the other one still waits"
     );
 }
 #[test]
@@ -211,9 +214,10 @@ fn repeated_id_after_expiry_cannot_steal_the_delayed_timer_completion() {
     trades(&mut e, 5003., 79);
     drain(&mut e, 5003.).for_each(drop);
     e.handle(5003., Event::TimerFired { timer });
-    let mut done = terminal(&drain(&mut e, 5003.).collect::<Vec<_>>());
-    done.sort_unstable();
-    assert_eq!(done, vec![(78, false), (79, false)]);
+    assert_eq!(
+        terminal(&drain(&mut e, 5003.).collect::<Vec<_>>()),
+        vec![(78, false)]
+    );
 }
 #[test]
 fn exact_deadline_candle_reply_waits_for_native_timeout_cleanup() {
@@ -240,23 +244,51 @@ fn exact_deadline_candle_reply_waits_for_native_timeout_cleanup() {
     );
 }
 #[test]
-fn first_timeout_still_fails_live_siblings_on_both_channels() {
+fn a_timeout_fails_only_its_own_read_and_the_queued_one_goes_out_again() {
     let (mut e, socket) = boot();
     trades(&mut e, 2., 81);
     let timer = deadline(&drain(&mut e, 2.).collect::<Vec<_>>(), 5002.);
     trades(&mut e, 3., 82);
     drain(&mut e, 3.).for_each(drop);
     candles(&mut e, 4., 83);
-    drain(&mut e, 4.).for_each(drop);
+    let cb = request(&drain(&mut e, 4.).collect::<Vec<_>>());
     e.handle(5002., Event::TimerFired { timer });
     let actions = drain(&mut e, 5002.).collect::<Vec<_>>();
-    let mut done = terminal(&actions);
-    done.sort_unstable();
-    assert_eq!(done, vec![(81, false), (82, false), (83, false)]);
+    assert_eq!(terminal(&actions), vec![(81, false)]);
     assert!(
-        actions
-            .iter()
-            .any(|a| matches!(a, Action::WsClose { socket: closed } if *closed == socket))
+        !closed(&actions, socket),
+        "read 83 still waits for its answer"
+    );
+
+    let text = format!(
+        r#"{{"event_rep":"rep","channel":"market_e_btcusdt_kline_1min","cb_id":"{cb}","data":[]}}"#
+    );
+    let text = &text;
+    e.handle(5003., Event::WsMessage { socket, text });
+    let actions = drain(&mut e, 5003.).collect::<Vec<_>>();
+    assert_eq!(terminal(&actions), vec![(83, true)]);
+    assert!(closed(&actions, socket));
+    let redial = actions.iter().find_map(|a| match a {
+        Action::SetTimer { timer, at_ms } if (5753. ..=6003.).contains(at_ms) => Some(*timer),
+        _ => None,
+    });
+    e.handle(
+        6003.,
+        Event::TimerFired {
+            timer: redial.expect("one backoff"),
+        },
+    );
+    let next = drain(&mut e, 6003.).find_map(|a| match a {
+        Action::WsConnect { socket, .. } => Some(socket),
+        _ => None,
+    });
+    let socket = next.expect("a new connection for read 82");
+    e.handle(6004., Event::WsOpened { socket });
+    let cb = request(&drain(&mut e, 6004.).collect::<Vec<_>>());
+    reply(&mut e, socket, 6005., &cb);
+    assert_eq!(
+        terminal(&drain(&mut e, 6005.).collect::<Vec<_>>()),
+        vec![(82, true)]
     );
 }
 #[test]

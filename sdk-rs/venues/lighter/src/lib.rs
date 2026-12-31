@@ -1244,6 +1244,10 @@ impl Venue for Lighter {
     ) {
         self.account.fresh_positions.retired(owner);
     }
+    /// Its list leaves out an order Lighter's rows showed cancelled.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
     fn guard_order_mutations(&self) -> bool {
         true
     }
@@ -1256,6 +1260,23 @@ impl Venue for Lighter {
     // amend may wait for that read instead of duplicating an unproven one.
     fn fence_uncertain_placements(&self) -> bool {
         true
+    }
+    /// One `ModifyOrder` while the stop waits on the mark price; any other edit cancels first.
+    fn moves_stop_in_place(
+        &self,
+        _store: &safe_cex_engine::Store,
+        order: &safe_cex_engine::model::Order,
+        _amount: Option<f64>,
+    ) -> bool {
+        use safe_cex_engine::model::OrderType;
+        (self.protection.originals.get(&order.id)).is_some_and(|original| {
+            original.observed == *order
+                && original.waiting_mark
+                && matches!(
+                    (order.kind, original.native.order_type),
+                    (OrderType::StopLoss, 2 | 3) | (OrderType::TakeProfit, 4 | 5)
+                )
+        })
     }
 
     type Pending = Pending;

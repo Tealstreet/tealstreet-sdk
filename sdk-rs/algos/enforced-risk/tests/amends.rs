@@ -27,7 +27,7 @@ fn book(side: PositionSide, entry: bool) -> Book {
         positions:vec![serde_json::from_value(json!({"symbol":"SYM","side":side,"entryPrice":100,"contracts":1,"notional":100,"extra":{"contractsNative":1}})).unwrap()],
         positions_loaded:true,
         orders:rows.into_iter().map(|row| Rc::new(serde_json::from_value(row).unwrap())).collect(),
-        native_remaining:Rc::new(|row: &Rc<Order>| row.remaining), reference_price:Some(100.0),lot_step:Some(0.25),planned_stops:None,farthest_brackets:PerSide::default(),reduce_only_market:true,attached_stop_on_resting:false,entry_stop_refused:None,entry_stop_replacement_of:None,bracket_stop_of:Some(Rc::new(|_| Some(None))),known_stops_of:None,bracket_unread_of:None,leg_of:None,worst_fill_of:None,extra_entries:None,reservation_of:None,frozen_max_loss:None,auto_stop_max_adverse_move_bps:None,auto_stop_loss:false,
+        native_remaining:Rc::new(|row: &Rc<Order>| row.remaining), reference_price:Some(100.0),lot_step:Some(0.25),planned_stops:None,farthest_brackets:PerSide::default(),reduce_only_market:true,attached_stop_on_resting:false,entry_stop_refused:None,partial_stop_minimum:None,entry_stop_replacement_of:None,bracket_stop_of:Some(Rc::new(|_| Some(None))),known_stops_of:None,bracket_unread_of:None,leg_of:None,worst_fill_of:None,extra_entries:None,reservation_of:None,frozen_max_loss:None,auto_stop_max_adverse_move_bps:None,auto_stop_loss:false,
     }
 }
 
@@ -146,7 +146,7 @@ fn property_book(
         orders,
         native_remaining:Rc::new(|row: &Rc<Order>| row.remaining), reference_price:Some(60_000.0),lot_step:Some(0.001),planned_stops:None,
         farthest_brackets:if long { PerSide { long: Some(record), short: None } } else { PerSide { long: None, short: Some(at(record)) } },
-        reduce_only_market:true,attached_stop_on_resting:false,entry_stop_refused:None,entry_stop_replacement_of:None,
+        reduce_only_market:true,attached_stop_on_resting:false,entry_stop_refused:None,partial_stop_minimum:None,entry_stop_replacement_of:None,
         bracket_stop_of:Some(Rc::new(move |row: &Rc<Order>| if row.id == stopless { Some(None) } else { None })),
         known_stops_of:None,bracket_unread_of:None,leg_of:None,worst_fill_of:None,extra_entries:None,reservation_of:None,frozen_max_loss:None,auto_stop_max_adverse_move_bps:None,auto_stop_loss:false,
     }
@@ -322,6 +322,7 @@ fn larger_entry_is_capped_and_smaller_same_terms_pass_without_positions() {
             to_price: price,
             to_native_size: 4.0,
             to_limit_price: None,
+            stop_follows_part_fill: false,
         };
         assert!(
             matches!(decide_opening_amend(&book,&amend,AmendMode::Refuse),OpeningAmendDecision::Cap(cap) if cap.adjusted==safe_cex_enforced_risk::messages::AmendAdjusted::Size && cap.native_size==2.0)

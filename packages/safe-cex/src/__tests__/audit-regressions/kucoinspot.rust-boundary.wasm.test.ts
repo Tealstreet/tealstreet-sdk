@@ -204,7 +204,7 @@ it.each([false, true])(
         symbol: 'BTC-USDT',
         orderId: 'uncached-id',
         newPrice: '95.3',
-        newSize: '1.235',
+        newSize: '1.234',
       });
       await bounded(exchange.cancelOrders([uncached]));
       expect(requests.at(-1)!.url).toBe('https://api.kucoin.com/api/v1/hf/orders/uncached-id?symbol=BTC-USDT');
@@ -228,7 +228,7 @@ it.each([false, true])(
         type: 'limit',
         side: 'buy',
         price: '100.3',
-        size: '1.235',
+        size: '1.234',
         timeInForce: 'GTC',
       });
       expect(await bounded(exchange.getAccount())).toEqual({

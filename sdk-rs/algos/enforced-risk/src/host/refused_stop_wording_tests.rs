@@ -36,9 +36,22 @@ fn a_refused_first_stop_says_the_position_has_none() {
     let (key, text) = warned("bybit", Vec::new(), failed("Invalid price.", false, false));
     assert_eq!(key, "auto-part-uncovered");
     assert!(
-        text.contains("1 of 1 has no stop loss (Invalid price). Auto"),
+        text.contains("1 BTC of 1 BTC has no stop loss (Invalid price). Auto"),
         "{text}"
     );
+}
+
+#[test]
+fn a_position_held_in_contracts_is_told_in_coins() {
+    let mut world = World::new();
+    world.exchange = "bybit".into();
+    world.set_orders(Vec::new());
+    world.market.contract_size = Some(0.001);
+    world.venue = Box::new(|_, _| failed("Invalid price.", false, false));
+    world.pass();
+    let text = &world.warnings()[0].text;
+    // 1 BTC, which the exchange lists as 1,000 contracts
+    assert!(text.contains("1 BTC of 1 BTC has no stop loss"), "{text}");
 }
 
 #[test]

@@ -256,7 +256,8 @@ export interface EngineHandlers {
   onCommandProgress?(event: CommandProgress): void;
   /** Structured events at or above the engine's `logLevel` option, plus semantic
    * history.incomplete markers and the ws.public_unavailable / ws.public_recovered
-   * pair regardless of level; Info+ also reach `onLog` when this is absent. */
+   * pair regardless of level; Info+ also reach `onLog` when this is absent. `order.size_rounded`
+   * and `order.size_sent` only ever reach `onLog`: the answer carries their sizes. */
   onEvent?(event: EngineEvent): void;
   /** A socket opened, received its first frame, or closed; never per frame. */
   onSocketChange?(): void;
@@ -567,6 +568,8 @@ export interface EngineHealth {
   rowsSkipped: number;
   /** Engine clock of the newest private-socket frame; null before the first. */
   lastPrivateMessage: number | null;
+  /** Engine clock when the last read that proved the positions was asked for; null while none has. */
+  positionsRequestedAt?: number | null;
 }
 
 /** Optional SDK helpers declared by the venue before asynchronous engine startup. */
@@ -637,8 +640,10 @@ export interface WasmEngineLike {
   heldOrders?(): string | undefined;
   /** Symbols the engine replacing this one must hold, comma-joined; absent on older builds. */
   unansweredOrders?(): string | undefined;
-  /** Hold one symbol; the times are on the host clock. */
-  holdOrders?(symbol: string, landsBy: number, endsAt: number, now: number): string;
+  /** Stops on one of those symbols that are none of its unanswered orders, comma-joined; absent on older builds. */
+  stopsApart?(symbol: string): string;
+  /** Hold one symbol; the times are on the host clock. An older build ignores `apart`. */
+  holdOrders?(symbol: string, landsBy: number, endsAt: number, now: number, apart?: string): string;
   /** Venue state kept across an engine restart for one account scope. */
   exportRestartState?(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope: 0 applied, a negated refusal applies nothing. */
@@ -741,8 +746,11 @@ export class EngineHost {
   /** Whether a group of requests is being handed off: until that returns, most calls throw. */
   readonly handingOffHttp: boolean;
   /** Hold one of those symbols until the data source sends orders read after its order can no longer
-   * land (`landsInMs`), or until `endsInMs`; false on an older build. */
-  holdOrders(symbol: string, landsInMs: number, endsInMs: number): boolean;
+   * land (`landsInMs`), or until `endsInMs`; false on an older build. Only the stops in `apart` may
+   * move meanwhile. */
+  holdOrders(symbol: string, landsInMs: number, endsInMs: number, apart?: string[]): boolean;
+  /** The stops on one of those symbols that are none of its unanswered orders; empty when it cannot tell. */
+  stopsApart(symbol: string): string[];
   /** Venue state to keep for `scope` (the account) across an engine restart. */
   exportRestartState(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope; false applies nothing. */

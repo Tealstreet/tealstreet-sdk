@@ -180,6 +180,30 @@ describe('createStandaloneCoreAdapter', () => {
     );
   });
 
+  it('gives a script MEXC sizes in coins, converted once', async () => {
+    const level = (price: number) => ({ price, amount: 20, total: 20, amountBase: 200, amountQuote: price * 200 });
+    const exchange = {
+      name: 'mexc',
+      listenOrderBook: (_symbol: string, callback: (book: OrderBook) => void) => {
+        callback({ bids: [level(2)], asks: [level(3)] });
+        return () => {};
+      },
+    };
+    const cache = new ScriptOrderbookCache({ getExchange: () => exchange } as unknown as ExchangeManager, {
+      firstSnapshotTimeoutMs: 1,
+      idleTtlMs: 60_000,
+    });
+    // The second read is served from the cache.
+    for (let read = 0; read < 2; read++) {
+      const book = await cache.get('PEPEUSDT', { account: 'acct' });
+      expect([book?.bids[0], book?.asks[0]].map((side) => [side?.amount, side?.total])).toEqual([
+        [200, 200],
+        [200, 200],
+      ]);
+    }
+    cache.disposeAll();
+  });
+
   it('rebuilds orderbook subscriptions when the account exchange is replaced', async () => {
     const unsubscribeFirst = vi.fn();
     const unsubscribeSecond = vi.fn();

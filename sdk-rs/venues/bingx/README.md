@@ -196,12 +196,9 @@ triggers STOP, TAKE_PROFIT and TRIGGER_LIMIT (placed on BingX itself; they map t
 stop-loss/take-profit) refuse `notSent` before any request with static,
 user-facing text, as do trigger size changes. NX groups those texts as a warning.
 
-Lot allocation follows `bingx.exchange.ts:1544-1564`: take
-`ceil(amount / maxQty)` equal rounded lots, then append the rounded native
-remainder when nonzero. Each quantity is rounded independently, so their sum
-can differ from the normalized requested amount. Recording tests in
-`tests/trading/allocation.rs` pin the six audited sequences, including integer,
-half-step and thousandth-step cases.
+The lots of an order above the maximum come from the shared `num::split_lots` and add up to exactly the order
+(TEAL-1400). Recording tests in `tests/trading/allocation.rs` pin six sequences, including integer, half-step and
+thousandth-step cases.
 
 Attached SL and TP each send once at the normalized entry amount, independently
 of the entry lots (`bingx.exchange.ts:1567-1595`). Failure text counts accepted

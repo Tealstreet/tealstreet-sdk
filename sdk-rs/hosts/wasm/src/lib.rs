@@ -205,8 +205,20 @@ trait AnyEngine {
     fn unanswered_orders(&self) -> Option<String> {
         None
     }
+    /// `Engine::stops_apart`: the stops on `symbol` that are none of those orders.
+    fn stops_apart(&self, _symbol: &str) -> String {
+        String::new()
+    }
     /// `Engine::hold_orders`: `""` is the account.
-    fn hold_orders(&mut self, _now: f64, _symbol: &str, _lands_by: f64, _ends_at: f64) {}
+    fn hold_orders(
+        &mut self,
+        _now: f64,
+        _symbol: &str,
+        _lands_by: f64,
+        _ends_at: f64,
+        _apart: &str,
+    ) {
+    }
     /// `Engine::export_restart_state`: venue state kept across a restart.
     fn export_restart_state(&mut self, _scope: &str) -> Option<Vec<u8>> {
         None
@@ -441,8 +453,11 @@ impl<V: Venue> AnyEngine for Engine<V> {
     fn unanswered_orders(&self) -> Option<String> {
         Engine::unanswered_orders(self)
     }
-    fn hold_orders(&mut self, now: f64, symbol: &str, lands_by: f64, ends_at: f64) {
-        Engine::hold_orders(self, now, symbol, lands_by, ends_at);
+    fn stops_apart(&self, symbol: &str) -> String {
+        Engine::stops_apart(self, symbol)
+    }
+    fn hold_orders(&mut self, now: f64, symbol: &str, lands_by: f64, ends_at: f64, apart: &str) {
+        Engine::hold_orders(self, now, symbol, lands_by, ends_at, apart);
     }
     fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
         Engine::export_restart_state(self, scope)
@@ -1608,11 +1623,27 @@ impl WasmEngine {
 
     /// Hold one symbol an earlier engine's `unansweredOrders` named (`""`: the account) until
     /// the data source sends orders from a read made after this call and after `landsBy`, or
-    /// until `endsAt`. All three on the host clock.
+    /// until `endsAt`. All three on the host clock. `apart` is that engine's `stopsApart`; an
+    /// older host gives none.
     #[wasm_bindgen(js_name = holdOrders)]
-    pub fn hold_orders(&mut self, symbol: &str, lands_by: f64, ends_at: f64, now: f64) -> String {
-        self.inner.hold_orders(now, symbol, lands_by, ends_at);
+    pub fn hold_orders(
+        &mut self,
+        symbol: &str,
+        lands_by: f64,
+        ends_at: f64,
+        now: f64,
+        apart: Option<String>,
+    ) -> String {
+        let apart = apart.unwrap_or_default();
+        self.inner
+            .hold_orders(now, symbol, lands_by, ends_at, &apart);
         self.flush()
+    }
+
+    /// Stops and take profits on `symbol` that are none of its unanswered orders, comma-joined.
+    #[wasm_bindgen(js_name = stopsApart)]
+    pub fn stops_apart(&self, symbol: &str) -> String {
+        self.inner.stops_apart(symbol)
     }
 
     /// Venue state the host keeps for `scope` (its account) across an engine
@@ -1672,8 +1703,12 @@ impl WasmEngine {
     /// Health counters as JSON (`safe_cex_engine::Health`, camelCase).
     pub fn health(&self) -> String {
         let h = self.inner.health();
+        let time = |at: Option<f64>| {
+            at.filter(|at| at.is_finite())
+                .map_or_else(|| "null".to_owned(), |at| at.to_string())
+        };
         format!(
-            r#"{{"wsOpened":{},"wsClosed":{},"reconnects":{},"authFailures":{},"httpFailures":{},"rateLimited":{},"snapshotsDiscarded":{},"rowsSkipped":{},"lastPrivateMessage":{}}}"#,
+            r#"{{"wsOpened":{},"wsClosed":{},"reconnects":{},"authFailures":{},"httpFailures":{},"rateLimited":{},"snapshotsDiscarded":{},"rowsSkipped":{},"lastPrivateMessage":{},"positionsRequestedAt":{}}}"#,
             h.ws_opened,
             h.ws_closed,
             h.reconnects,
@@ -1682,9 +1717,12 @@ impl WasmEngine {
             h.rate_limited,
             h.snapshots_discarded,
             h.rows_skipped,
-            h.last_private_message_ms
-                .filter(|at| at.is_finite())
-                .map_or_else(|| "null".to_owned(), |at| at.to_string())
+            time(h.last_private_message_ms),
+            time(
+                self.inner
+                    .store()
+                    .and_then(safe_cex_engine::Store::positions_requested_at),
+            )
         )
     }
 
@@ -3080,7 +3118,7 @@ mod tests {
                     venue,
                 ) || any(&OKX, venue),
                 refuses_resting_entry_legs: any(&["paradex", "binancespot", "krakenspot"], venue),
-                attached_stop_starts_when_whole: venue == "hyperliquid",
+                attached_stop_starts_when_whole: any(&["blofin", "hyperliquid"], venue),
                 linked_sell_exits: any(&["okxspot", "okxdemospot"], venue),
                 links_resting_exits: any(&["okxspot", "okxdemospot"], venue),
                 reduce_only_market: any(
@@ -3859,7 +3897,7 @@ mod tests {
             health,
             serde_json::json!({"wsOpened":1,"wsClosed":2,"reconnects":3,"authFailures":4,
                 "httpFailures":5,"rateLimited":6,"snapshotsDiscarded":7,"rowsSkipped":8,
-                "lastPrivateMessage":1_700_000_000_123u64})
+                "lastPrivateMessage":1_700_000_000_123u64,"positionsRequestedAt":null})
         );
     }
 

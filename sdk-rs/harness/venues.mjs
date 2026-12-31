@@ -1522,7 +1522,7 @@ export const VENUES = {
         !fields['x-ch-apikey'] &&
         method === 'GET' &&
         parsed.hostname === 'fapi.bitrue.com' &&
-        parsed.pathname === '/fapi/v1/contracts'
+        ['/fapi/v1/contracts', '/fapi/v1/time'].includes(parsed.pathname)
       )
         return;
       if (ArrayBuffer.isView(body) || body instanceof ArrayBuffer) body = new TextDecoder().decode(body);

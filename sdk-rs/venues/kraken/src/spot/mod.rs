@@ -489,6 +489,10 @@ impl Venue for KrakenSpot {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
+    /// Its list goes on past an order Kraken says is gone (`sweep_goes_on`).
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
     fn guard_order_mutations(&self) -> bool {
         true
     }
@@ -507,7 +511,6 @@ impl Venue for KrakenSpot {
     }
 
     type Pending = Pending;
-    #[cfg(not(target_arch = "wasm32"))]
     fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
         match pending {
             Pending::Private(request) if request.kind.is_trade() => self.trading.command(),

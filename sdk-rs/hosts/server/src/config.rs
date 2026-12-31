@@ -167,6 +167,7 @@ pub struct Config {
     pub account_flush: Duration,
     pub access: Option<crate::access::Config>,
     pub router_lease: crate::router_lease::Config,
+    pub box_lease: crate::box_lease::Mode,
     pub idle_release_ttl: Duration,
 }
 
@@ -203,6 +204,18 @@ impl Config {
         if !(20_000..=3_600_000).contains(&router_lease_ms) {
             return Err("TEALSTREET_ROUTER_LEASE_MS must be between 20000 and 3600000".into());
         }
+        let router_lease = crate::router_lease::Config::parse(
+            var("TEALSTREET_ROUTER_BOX_ID"),
+            var("TEALSTREET_BOX"),
+            u64::try_from(router_lease_ms)
+                .map_err(|_| "TEALSTREET_ROUTER_LEASE_MS is out of range")?,
+            var("TEALSTREET_ROUTER_LEASE_ENFORCE").as_deref(),
+            var("TEALSTREET_ROUTER_LEASE_ENABLE_GRACE_UNTIL").as_deref(),
+        )?;
+        let box_lease = crate::box_lease::Mode::parse(
+            var("TEALSTREET_BOX_LEASE").as_deref(),
+            router_lease.box_id.as_deref(),
+        )?;
         Ok(Self {
             port: u16::try_from(number("TEALSTREET_PORT", 23456)?)
                 .map_err(|_| "TEALSTREET_PORT is out of range".to_owned())?,
@@ -214,14 +227,8 @@ impl Config {
             idle_timeout: Duration::from_secs(30),
             resume_grace: Duration::from_secs(60),
             account_flush: Duration::from_millis(60),
-            router_lease: crate::router_lease::Config::parse(
-                var("TEALSTREET_ROUTER_BOX_ID"),
-                var("TEALSTREET_BOX"),
-                u64::try_from(router_lease_ms)
-                    .map_err(|_| "TEALSTREET_ROUTER_LEASE_MS is out of range")?,
-                var("TEALSTREET_ROUTER_LEASE_ENFORCE").as_deref(),
-                var("TEALSTREET_ROUTER_LEASE_ENABLE_GRACE_UNTIL").as_deref(),
-            )?,
+            router_lease,
+            box_lease,
             idle_release_ttl,
             access: crate::access::Config::parse(
                 var("TEALSTREET_ACCESS_TEAM_DOMAIN").as_deref(),
@@ -256,17 +263,16 @@ pub(crate) fn resident_auto_stop_from_env() -> Result<bool, String> {
     )
 }
 
-/// Whether grids may start or resume on this box. Startup-only; on by default, `0` refuses
-/// both. Grids already running are left alone: a drain stops those.
+/// Whether grids may start, resume or be restored on this box. Startup-only, and off by default
+/// until traders can start grids (lead, 2026-12-30). The default goes back to on in the same
+/// release: a server without it could not bring grids back after a restart. Grids already
+/// running are left alone: a drain stops those.
 pub(crate) fn grid_starts_from_env() -> Result<bool, String> {
     parse_grid_starts(std::env::var("TEALSTREET_GRID_STARTS").ok().as_deref())
 }
 
 fn parse_grid_starts(value: Option<&str>) -> Result<bool, String> {
-    match value {
-        None | Some("") => Ok(true),
-        value => parse_switch("TEALSTREET_GRID_STARTS", value),
-    }
+    parse_switch("TEALSTREET_GRID_STARTS", value)
 }
 
 fn parse_resident_auto_stop(value: Option<&str>) -> Result<bool, String> {
@@ -423,10 +429,11 @@ mod tests {
     }
 
     #[test]
-    fn grid_starts_are_default_on_and_strict() {
+    fn grid_starts_are_default_off_and_strict() {
         for (value, expected) in [
-            (None, true),
-            (Some(""), true),
+            // Flipped from on (lead, 2026-12-30), until traders can start grids.
+            (None, false),
+            (Some(""), false),
             (Some("0"), false),
             (Some("1"), true),
         ] {

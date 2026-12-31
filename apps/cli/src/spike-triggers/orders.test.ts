@@ -60,8 +60,8 @@ beforeEach(() => {
 
 describe('a spike rule’s orders', () => {
   it('sends the order rounded, and says the size it sent', async () => {
-    await expect(sendMarket(action())).resolves.toMatchObject({ ids: ['o1'], sent: 0.013 });
-    expect(the.exchange.placeOrder.mock.calls[0][0]).toMatchObject({ side: 'buy', amount: 0.013, reduceOnly: false });
+    await expect(sendMarket(action())).resolves.toMatchObject({ ids: ['o1'], sent: 0.012 });
+    expect(the.exchange.placeOrder.mock.calls[0][0]).toMatchObject({ side: 'buy', amount: 0.012, reduceOnly: false });
   });
 
   it.each([
@@ -153,7 +153,7 @@ describe('a spike rule’s orders', () => {
       the.state.ceiling = 1.5;
       await sendMarket(action());
       expect(placeOrder).toHaveBeenCalledTimes(1);
-      whileWaiting = () => void (the.exchange.store.tickers[0].last = 120);
+      whileWaiting = () => void (the.exchange.store.tickers[0].last = 130);
       await expect(sendMarket(action())).rejects.toMatchObject({
         outcome: 'notSent',
         message: expect.stringContaining('Max allowed order size is $1.5'),

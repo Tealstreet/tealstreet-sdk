@@ -61,6 +61,7 @@ import type {
   CallableMethodsInWorker,
   EngineSnapshot,
   ExchangeCapabilities,
+  FilledPartsDue,
   OHLCVFrameRejection,
   OrderBookFrameRejection,
 } from '../base';
@@ -485,6 +486,9 @@ const isFreshPositionsRead = (body: unknown): body is FreshPositionsRead => {
     )
   );
 };
+/** The engine's own words (`UNCERTAIN_AFTER_CANCEL_ALL`), for a cancel-all that had no coin to ask it about. */
+const UNCONFIRMED_AFTER_CANCEL_ALL =
+  'An earlier order hasn’t been confirmed and may still be open. Check your open orders.';
 const NUKE_ORDERS_MAY_REMAIN =
   'Not all orders were confirmed cancelled, including triggers and TP/SL. Check your open orders.';
 const NUKE_UNSEEN_ORDERS =
@@ -593,7 +597,14 @@ const sameSymbols = (a: readonly string[] | undefined, b: readonly string[]) =>
   a !== undefined && a.length === b.length && a.every((symbol, index) => symbol === b[index]);
 
 /** Rust-only engine methods (not on BaseExchange) a mirror forwards whole. */
-const RUST_FORWARDED_METHODS = ['fetchStpMode', 'changeStpMode', 'fetchOrderBook', 'readPositions'] as const;
+const RUST_FORWARDED_METHODS = [
+  'fetchStpMode',
+  'changeStpMode',
+  'fetchOrderBook',
+  'readPositions',
+  'filledPartsDue',
+  'coverFilledPart',
+] as const;
 
 /** A frame-fed mirror signs and sends these itself; everything else still goes to the account's data source. */
 const FRAME_FED_WRITES: ReadonlySet<string> = new Set([
@@ -614,6 +625,9 @@ const FRAME_FED_WRITES: ReadonlySet<string> = new Set([
   'changeStpMode',
   'changeAccountTier',
   'scheduleCancel',
+  // A read, but only the engine that sends the covers knows which are due.
+  'filledPartsDue',
+  'coverFilledPart',
 ]);
 
 /**
@@ -2755,6 +2769,7 @@ export class RustEngineExchange extends BaseExchange {
           if (this.engineFailure || !this.host) throw this.engineFailure ?? new Error('no engine');
           return this.host.unansweredOrders?.();
         },
+        stopsApart: (coin) => this.host?.stopsApart?.(coin),
         hold: this.holdEarlierOrder,
         took: () => this.askForLaterSnapshot(SOURCE_ORDERS_FIRST_PAUSE_MS),
         waitMs: this.commandTimeoutMs,
@@ -3823,6 +3838,16 @@ export class RustEngineExchange extends BaseExchange {
       this.emitter.emit('warning', event.message, ...(partialFill ? [partialFill] : []));
       return;
     }
+    // Its order is on the `engine-event` above; this is the text every host shows.
+    if (event.code === 'order.part_unprotected' && this.emitter.hasListeners('warning')) {
+      this.emitter.emit('warning', event.message);
+      return;
+    }
+    // The amounts are on the `engine-event` above; this is its text, for a host that does not read the code.
+    if (event.code === 'order.stop_too_small' && this.emitter.hasListeners('warning')) {
+      this.emitter.emit('warning', event.message);
+      return;
+    }
     if (event.level === 'error')
       this.emitAndLogError(
         event.code === 'ws.public_unavailable'
@@ -4217,11 +4242,16 @@ export class RustEngineExchange extends BaseExchange {
   }
 
   /** Hold a coin an earlier page engine of this account left without an answer. */
-  private holdEarlierOrder = (coin: string, landsInMs: number, endsInMs: number): boolean | 'busy' => {
+  private holdEarlierOrder = (
+    coin: string,
+    landsInMs: number,
+    endsInMs: number,
+    apart?: string[],
+  ): boolean | 'busy' => {
     if (!this.host || this.isDisposed || this.engineFailure) return false;
     if (this.host.handingOffHttp) return 'busy';
     try {
-      return this.host.holdOrders?.(coin, landsInMs, endsInMs) ?? false;
+      return this.host.holdOrders?.(coin, landsInMs, endsInMs, apart) ?? false;
     } catch (error) {
       this.log(`${this.name} could not hold an earlier unanswered order: ${String(error)}`, LogSeverity.Warning);
       return false;
@@ -4513,6 +4543,21 @@ export class RustEngineExchange extends BaseExchange {
         undefined,
         cancelRequestId,
       );
+  };
+
+  /**
+   * The partly filled entries due a stop of their own, where the attached one starts only once the entry
+   * has filled whole (`attachedStopStartsWhenWhole`, TEAL-1292). Only the holder of the account's Auto SL lease asks.
+   */
+  filledPartsDue = (): Promise<FilledPartsDue> => this.command<FilledPartsDue>({ op: 'filledPartsDue' }, { report: false });
+
+  /**
+   * Gives one entry's filled part that stop. The engine reads the venue again first and may place nothing.
+   * The caller reports a failure, and never sends an unknown one again (`filledPartsDue` leaves it out).
+   */
+  coverFilledPart = async (id: string): Promise<void> => {
+    const assertCurrent = this.capturePageWriteAdmission('coverFilledPart', [id]);
+    await this.command({ op: 'coverFilledPart', id }, { report: false, assertCurrent });
   };
 
   cancelSymbolOrders = async (symbol: string) => {
@@ -4861,6 +4906,9 @@ export class RustEngineExchange extends BaseExchange {
   /** Engine health counters; undefined before the engine starts or after disposal. */
   getHealth = (): EngineHealth | undefined => (this.host && !this.isDisposed ? this.host.health() : undefined);
 
+  /** The engine's clock now: the one `getHealth()` dates with. It follows the server's time, not `Date.now()`. */
+  engineTime = (): number => this.engineNow();
+
   // Without an engine (a main-thread mirror) the open-order lookup still answers, non-definitively.
   // Unreported: it settles a send whose answer was lost, so its caller owns that unknown outcome
   // and a raw read failure beside it read as the order failing (TEAL-797).
@@ -4885,6 +4933,7 @@ export class RustEngineExchange extends BaseExchange {
     }
     // Native current orders, not a JS store that can lag the engine's flush; frames can
     // lag placement ACKs, so attempted scopes stay for the account's lifetime.
+    const held = this.coinsHeldForCancelAll();
     const orders = capabilities.cancelAll === 'eachOpenSymbol' ? await this.fetchOrders() : this.store.orders;
     assertCurrent();
     await this.cancelEachSymbol(
@@ -4893,13 +4942,32 @@ export class RustEngineExchange extends BaseExchange {
         ...orders.map((order) => order.symbol),
         ...this.store.orders.map((order) => order.symbol),
         ...this.attemptedPlacementSymbols,
+        // Coins held since an earlier page: their order may be listed nowhere, and must not pass for cancelled.
+        ...held.filter((coin) => coin !== WHOLE_ACCOUNT),
         ...alsoSymbols,
       ]),
     );
+    if (!held.includes(WHOLE_ACCOUNT)) return;
+    // The held order's coin is unknown, so no cancel above could speak for it.
+    const error = new ExchangeError(UNCONFIRMED_AFTER_CANCEL_ALL, {
+      message: UNCONFIRMED_AFTER_CANCEL_ALL,
+      outcome: 'unknown',
+    });
+    this.reportCommandError(error);
+    throw error;
+  };
+
+  /** Coins whose order has no answer yet; an engine that cannot tell may hold any of them. */
+  private coinsHeldForCancelAll = (): string[] => {
+    try {
+      return this.host?.unansweredOrders?.()?.split(',') ?? [];
+    } catch {
+      return [WHOLE_ACCOUNT];
+    }
   };
 
   private cancelEachSymbol = async (assertCurrent: () => void, symbols: Set<string>) => {
-    const failures: string[] = [];
+    const failures: Array<{ symbol: string; error: unknown }> = [];
     for (const symbol of symbols) {
       assertCurrent();
       if (this.isDisposed) continue;
@@ -4907,10 +4975,19 @@ export class RustEngineExchange extends BaseExchange {
         await this.cancelSymbolOrders(symbol);
       } catch (error) {
         // A rejected scope must not prevent cancellation of later live orders.
-        failures.push(`${symbol}: ${error instanceof Error ? error.message : String(error)}`);
+        failures.push({ symbol, error });
       }
     }
-    if (failures.length) throw new Error(`${this.name} cancel-all failed: ${failures.join('; ')}`);
+    if (!failures.length) return;
+    const outcomes = failures.map(({ error }) => classifiedError(error)?.outcome);
+    // Nothing failed: every order known was cancelled, and the one reason why it is not confirmed says it all.
+    const [{ error: first }] = failures;
+    const sameReason = failures.every(({ error }) => errorMessage(error) === errorMessage(first));
+    if (sameReason && outcomes.every((outcome) => outcome === 'unknown')) throw first;
+    const reasons = failures.map(({ symbol, error }) => `${symbol}: ${errorMessage(error)}`).join('; ');
+    const message = `${this.name} cancel-all failed: ${reasons}`;
+    if (!outcomes.includes('unknown')) throw new Error(message);
+    throw new ExchangeError(message, { message, outcome: 'unknown' });
   };
 
   /** Identity reads leave failure visibility to their caller. */

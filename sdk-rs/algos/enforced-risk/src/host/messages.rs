@@ -4,10 +4,11 @@
 
 use std::collections::BTreeMap;
 
-use safe_cex_num::{js_number_string, js_to_precision, number_from_string};
+use safe_cex_num::js_number_string;
 use serde::Serialize;
 
-use crate::types::PositionSide;
+use crate::native_size_text::native_size_text;
+use crate::types::{Market, PositionSide};
 
 /// A runtime message: TS `riskText(key, defaultValue, values)`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -701,18 +702,13 @@ pub fn auto_move_failed(
     )
 }
 
-/// TS sizeText. A native size as text, without binary float noise.
-fn size_text(size: f64) -> Param {
-    let digits = js_to_precision(size, 12.0).expect("precision is in 1..=100");
-    Param::Text(js_number_string(number_from_string(&digits)))
-}
-
 /// TS: riskMessages.autoPartUncovered.
 pub fn auto_part_uncovered(
     symbol: &str,
     side: PositionSide,
     uncovered: f64,
     size: f64,
+    market: &Market,
     reason: Param,
 ) -> RuntimeMessage {
     runtime(
@@ -721,8 +717,11 @@ pub fn auto_part_uncovered(
         [
             ("symbol", text(symbol)),
             ("side", risk_side(side).into()),
-            ("uncovered", size_text(uncovered)),
-            ("size", size_text(size)),
+            (
+                "uncovered",
+                Param::Text(native_size_text(uncovered, market)),
+            ),
+            ("size", Param::Text(native_size_text(size, market))),
             ("reason", reason),
         ],
     )
@@ -1013,7 +1012,14 @@ mod tests {
             auto_move_failed("S", side, 1.0, reason()),
             auto_place_refused("S", side, 1.0, reason()),
             auto_move_unanswered(),
-            auto_part_uncovered("S", side, 0.1, 0.3, reason()),
+            auto_part_uncovered(
+                "S",
+                side,
+                0.1,
+                0.3,
+                &super::super::fixtures::market(),
+                reason(),
+            ),
             auto_stop_too_large("S", side, reason()),
             auto_leftover_stop("S", side, 1.0, reason()),
             auto_unneeded_stop("S", side, 1.0, reason()),

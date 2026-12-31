@@ -462,6 +462,29 @@ fn an_old_unexplained_move_is_forgotten() {
     assert!((host.landed.landed("a") - 0.4).abs() < 1e-9);
 }
 
+/// A fill whose price is not known comes as 0 (TEAL-1440), which is never the worse price.
+#[test]
+fn a_fill_without_a_price_takes_the_next_one_known() {
+    for direction in DIRECTIONS {
+        let mut host = Host::new(direction, HELD);
+        for price in [0.0, 59_000.0] {
+            let fill = Fill {
+                id: None,
+                order_id: "a".into(),
+                symbol: SYMBOL.into(),
+                side: host.side(),
+                price,
+                amount: 0.2,
+            };
+            host.observe(&[fill]);
+        }
+        let heard = host.landed.heard_lots(SYMBOL);
+        assert_eq!(heard.len(), 1, "{}", direction.name);
+        assert_eq!(heard[0].price, 59_000.0, "{}", direction.name);
+        assert!((heard[0].native_size - 0.4).abs() < 1e-9);
+    }
+}
+
 /// A cancelled part-filled order's row may stay listed: its lots are not heard again.
 #[test]
 fn a_cancelled_row_that_stays_listed_counts_nothing_more() {
@@ -1136,5 +1159,234 @@ fn an_unlisted_position_leaves_the_other_markets_proven_after_a_reconnect() {
                 host.assert_counts(0.0, &case);
             }
         }
+    }
+}
+
+/// A venue whose fills come in coins, on an inverse market of 100 USD a contract (TEAL-1448).
+impl Host {
+    fn inverse(venue: &str, direction: Direction) -> Host {
+        let mut host = Host::new(direction, 0.0);
+        host.store.venue = venue.into();
+        let market = host.store.markets.get_mut(SYMBOL).unwrap();
+        market.is_inverse = Some(true);
+        market.contract_size = Some(100.0);
+        host.store.tickers.clear();
+        host.landed = LandedFills::default();
+        host.hold_contracts(HELD);
+        host.observe(&[]);
+        host
+    }
+
+    fn hold_contracts(&mut self, contracts: f64) {
+        self.hold(contracts);
+        self.store.positions[0].notional = contracts * 100.0;
+    }
+
+    fn prices(&mut self, mark: f64, last: f64) {
+        let ticker = engine::Ticker {
+            symbol: SYMBOL.into(),
+            mark,
+            last,
+            ..engine::Ticker::default()
+        };
+        self.store.tickers.insert(SYMBOL.into(), ticker);
+    }
+
+    /// The coins `contracts` are worth at `price`, filled with no price stated.
+    fn unpriced(&self, contracts: f64, price: f64) -> Fill {
+        self.fill("a", 0.0, contracts * 100.0 / price)
+    }
+
+    fn heard(&self) -> Vec<(f64, f64)> {
+        let lots = self.landed.heard_lots(SYMBOL);
+        let shown = |size: f64| (size * 1e6).round() / 1e6;
+        lots.iter()
+            .map(|lot| (lot.price, shown(lot.native_size)))
+            .collect()
+    }
+
+    fn unread(&self) -> bool {
+        let side = if self.direction.long {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        self.landed.count_may_be_low(SYMBOL, side)
+    }
+
+    /// A positions read asked for now, which finds `contracts`.
+    fn read_contracts(&mut self, contracts: f64) {
+        self.hold_contracts(contracts);
+        self.store.positions_requested_at = Some(self.clock);
+        self.observe(&[]);
+    }
+}
+
+const COIN_FILLS: [&str; 4] = ["okx", "kucoin", "blofin", "mexc"];
+
+#[test]
+fn an_inverse_fill_without_a_price_keeps_its_size_until_the_position_is_read() {
+    for venue in COIN_FILLS {
+        for direction in DIRECTIONS {
+            let when = format!("{venue} {}", direction.name);
+            let mut host = Host::inverse(venue, direction);
+            host.row("a", 60_000.0, 10.0, 0.0);
+            host.prices(50_000.0, 40_000.0);
+            host.observe(&[]);
+            assert!(!host.unread(), "{when}");
+            // the row leaves with its fill: its own price still sizes it, and prices nothing
+            host.row("a", 60_000.0, 10.0, 10.0);
+            let fill = host.unpriced(10.0, 60_000.0);
+            host.observe(&[fill]);
+            assert_eq!(host.heard(), [(0.0, 10.0)], "{when}");
+            assert!(host.unread(), "{when}: a size by a stand-in is not certain");
+            assert_eq!(host.landed.ask_due(), Some(host.clock + 1_500.0));
+            // a position that moved by something else does not settle it, a read does
+            host.hold_contracts(HELD + 9.0);
+            host.observe(&[]);
+            assert!(host.unread(), "{when}");
+            host.read_contracts(HELD + 10.0);
+            assert!(host.heard().is_empty(), "{when}");
+            assert!(!host.unread(), "{when}");
+            assert_eq!(host.landed.ask_due(), None, "{when}");
+        }
+    }
+}
+
+#[test]
+fn a_stand_in_price_is_the_rows_then_the_mark_then_the_last() {
+    for venue in COIN_FILLS {
+        for (row, mark, last, by) in [
+            (Some(60_000.0), 50_000.0, 40_000.0, 60_000.0),
+            (Some(0.0), 50_000.0, 40_000.0, 50_000.0),
+            (None, 50_000.0, 40_000.0, 50_000.0),
+            (None, 0.0, 40_000.0, 40_000.0),
+        ] {
+            let mut host = Host::inverse(venue, DIRECTIONS[0]);
+            host.prices(mark, last);
+            if let Some(price) = row {
+                host.row("a", price, 10.0, 0.0);
+                host.observe(&[]);
+                host.row("a", price, 10.0, 10.0);
+            }
+            let fill = host.unpriced(10.0, by);
+            host.observe(&[fill]);
+            assert_eq!(host.heard(), [(0.0, 10.0)], "{venue} {row:?} {mark} {last}");
+        }
+    }
+}
+
+#[test]
+fn an_inverse_fill_no_price_can_size_has_the_position_read_at_once() {
+    for venue in COIN_FILLS {
+        for direction in DIRECTIONS {
+            let when = format!("{venue} {}", direction.name);
+            let mut host = Host::inverse(venue, direction);
+            let fill = host.unpriced(10.0, 60_000.0);
+            assert!(host.observe(&[fill]), "{when}");
+            assert!(host.heard().is_empty() && host.unread(), "{when}");
+            assert_eq!(host.landed.ask_due(), Some(host.clock), "{when}");
+            assert!(host.landed.take_ask(host.clock));
+            // no fill after it brings the next one forward
+            let fill = host.unpriced(1.0, 60_000.0);
+            host.observe(&[fill]);
+            assert_eq!(host.landed.ask_due(), Some(host.clock - 1.0 + 3_000.0));
+            // a read asked for before the fill proves nothing about it
+            host.store.positions_requested_at = Some(host.clock - 1.0);
+            host.observe(&[]);
+            assert!(host.unread(), "{when}");
+            host.read_contracts(HELD + 11.0);
+            assert!(!host.unread(), "{when}");
+            assert_eq!(host.landed.ask_due(), None, "{when}");
+        }
+    }
+}
+
+/// Only an inverse market needs a price to size a fill.
+#[test]
+fn a_linear_fill_without_a_price_is_sized_exactly() {
+    for venue in ["okx", "kucoin", "blofin", "mexc", "bybit"] {
+        let mut host = Host::new(DIRECTIONS[0], HELD);
+        host.store.venue = venue.into();
+        host.store.tickers.clear();
+        let fill = host.fill("a", 0.0, 0.4);
+        host.observe(&[fill]);
+        assert_eq!(host.heard(), [(0.0, 0.4)], "{venue}");
+        assert!(!host.unread(), "{venue}");
+    }
+}
+
+/// The row's own count replaces a stand-in's once the position was read, so the next fill counts in full.
+#[test]
+fn a_stand_in_leaves_nothing_behind_once_the_position_is_read() {
+    let mut host = Host::inverse("okx", DIRECTIONS[0]);
+    host.row("a", 60_000.0, 20.0, 0.0);
+    host.observe(&[]);
+    // sized at 60,000 it reads 10.4 contracts, and the row says 10
+    let fill = host.unpriced(10.4, 60_000.0);
+    host.row("a", 60_000.0, 20.0, 10.0);
+    host.observe(&[fill]);
+    host.read_contracts(HELD + 10.0);
+    assert!((host.landed.landed("a") - 10.0).abs() < 1e-9);
+    host.row("a", 60_000.0, 20.0, 20.0);
+    let fill = host.fill("a", 60_000.0, 10.0 * 100.0 / 60_000.0);
+    host.observe(&[fill]);
+    assert_eq!(host.heard(), [(60_000.0, 10.0)]);
+}
+
+/// Another order's update may show first. Only an answer asked for after the fill settles its size, and a store that
+/// dates no read takes it from the host (`note_read`).
+#[test]
+fn only_an_answer_asked_for_after_the_fill_confirms_it_where_no_read_is_dated() {
+    for direction in DIRECTIONS {
+        for sized in [true, false] {
+            let when = format!("{} {sized}", direction.name);
+            let mut host = Host::inverse("okx", direction);
+            if sized {
+                host.prices(60_000.0, 0.0);
+            }
+            let fill = host.unpriced(10.0, 60_000.0);
+            host.observe(&[fill]);
+            let heard = host.clock;
+            host.hold_contracts(HELD + 3.0);
+            host.observe(&[]);
+            assert!(host.unread(), "{when}: another order's update");
+            for (asked, answer) in [
+                (heard - 1.0, SidePosition::Open),
+                (heard + 1.0, SidePosition::Unlisted),
+            ] {
+                host.landed.note_read(asked, &|_, _| answer);
+                host.observe(&[]);
+                assert!(host.unread(), "{when}");
+            }
+            host.hold_contracts(HELD + 13.0);
+            host.landed.note_read(heard, &|_, _| SidePosition::Open);
+            host.observe(&[]);
+            assert!(!host.unread() && host.heard().is_empty(), "{when}");
+        }
+    }
+}
+
+#[test]
+fn a_fill_nothing_sizes_is_asked_for_at_once_whatever_an_earlier_read_waits_for() {
+    for direction in DIRECTIONS {
+        let mut host = Host::inverse("okx", direction);
+        host.prices(60_000.0, 0.0);
+        let fill = host.unpriced(1.0, 60_000.0);
+        host.observe(&[fill]);
+        for _ in 0..5 {
+            let due = host.landed.ask_due().unwrap();
+            assert!(host.landed.take_ask(due));
+        }
+        assert!(host.landed.ask_due().unwrap() > host.clock + 30_000.0);
+        host.store.tickers.clear();
+        let fill = host.unpriced(1.0, 60_000.0);
+        host.observe(&[fill]);
+        assert_eq!(
+            host.landed.ask_due(),
+            Some(host.clock),
+            "{}",
+            direction.name
+        );
     }
 }

@@ -91,6 +91,56 @@ fn replacement(e: &mut Engine<Lighter>, t: &mut Timers) -> HttpRequest {
     );
     request(e, NOW + 100.0, "sendTx")
 }
+/// TEAL-1409: beside an unconfirmed order a stop waiting on the mark price moves with one
+/// `ModifyOrder`; any other would be cancelled first, so it stays.
+#[test]
+fn a_stop_waiting_on_the_mark_moves_beside_an_unconfirmed_order() {
+    for (status, moves) in [("mark-price", true), ("untriggered", false)] {
+        let (mut e, feeds, mut timers) = boot();
+        let mut row = original();
+        row["trigger_status"] = json!(status);
+        let list = json!({"channel":"account_all_orders", "orders":[row]});
+        message(&mut e, feeds.private, NOW, &list.to_string());
+        drain_at(&mut e, &mut vec![], NOW);
+        let buy = json!({"symbol":"ETH","type":"limit","side":"buy","amount":1,"price":90});
+        e.handle(
+            NOW,
+            Event::Command(Command::PlaceOrders {
+                command: 7,
+                orders: vec![serde_json::from_value(buy).unwrap()],
+            }),
+        );
+        let nonce = request(&mut e, NOW, "nextNonce");
+        reply_at(&mut e, NOW, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+        let send = request(&mut e, NOW, "sendTx");
+        reply_at(&mut e, NOW, &send, 503, r#"{"code":500,"message":"down"}"#);
+        drain_at(&mut e, &mut timers, NOW);
+        amend(&mut e, NOW);
+        let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        let refusal = out.iter().find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 8, error }) => Some(&error.message),
+            _ => None,
+        });
+        if moves {
+            assert_eq!(refusal, None, "{status}");
+            let nonce = out.iter().find_map(|a| match a {
+                Action::Http(r) if r.url.contains("nextNonce") => Some(r.clone()),
+                _ => None,
+            });
+            reply_at(
+                &mut e,
+                NOW,
+                &nonce.unwrap(),
+                200,
+                r#"{"code":200,"nonce":11}"#,
+            );
+            let modify = request(&mut e, NOW, "sendTx");
+            assert!(modify.body.unwrap().contains("tx_type=17"));
+        } else {
+            assert!(refusal.unwrap().contains("You can add a new stop"));
+        }
+    }
+}
 #[test]
 fn missing_exact_original_refuses_terminally_as_a_warning_until_recaptured() {
     for missing in ["order_expiry", "client_order_index", "order_flags"] {

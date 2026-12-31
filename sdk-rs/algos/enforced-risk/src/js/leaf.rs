@@ -120,6 +120,10 @@ fn answer(family: &str, input: &Wire) -> Res<Wire> {
                     )),
                 ),
                 (
+                    "partialStopMinimum",
+                    Wire::of(&venues::partial_stop_minimum(venue)),
+                ),
+                (
                     "marketEntryStopLimit",
                     Wire::Num(venues::market_entry_stop_limit(
                         venue,

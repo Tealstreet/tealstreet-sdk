@@ -9,6 +9,7 @@ import {
   isDelegatedAction,
   isDelegatedActionResult,
   isDelegatedFullWriteAction,
+  isDelegatedGridAction,
 } from './delegatedActions';
 import { DelegatedActivationError, requireDelegatedAction, requireDelegatedActivation } from './delegatedActivation';
 import { unsupportedAlgoAmendField } from './delegatedAlgoActions';
@@ -148,6 +149,9 @@ export interface OutboxConnection extends OutboxScope {
   capabilities: DelegatedActivationCapabilities & {
     delegatedFullWriteActionsV1?: boolean;
     delegatedFullWriteLedgerV1?: boolean;
+    /** The box's grid ops. Needed on top of the full writes, as is the router's flag below. */
+    delegatedGridV1?: boolean;
+    delegatedGridLedgerV1?: boolean;
   };
   instanceId?: string;
   /**
@@ -962,7 +966,10 @@ export class DelegatedOutbox {
       (!action ||
         !isDelegatedFullWriteAction(action) ||
         (connection.capabilities.delegatedFullWriteActionsV1 === true &&
-          connection.capabilities.delegatedFullWriteLedgerV1 === true))
+          connection.capabilities.delegatedFullWriteLedgerV1 === true)) &&
+      (!action ||
+        !isDelegatedGridAction(action) ||
+        (connection.capabilities.delegatedGridV1 === true && connection.capabilities.delegatedGridLedgerV1 === true))
     );
   }
 

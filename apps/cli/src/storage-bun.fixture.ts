@@ -71,7 +71,7 @@ if (mode === 'legacy-recording') {
       config: null,
       active: true,
     });
-    db.insertOrderbookSnapshot('bybit', 'TEST', 1, [[1, 2]], [[3, 4]]);
+    db.insertOrderbookSnapshot('bybit', 'TEST', 1, [[1, 2]], [[3, 4]], 'exchange');
     const aPath = db.getDatabasePath();
     login('B');
     assert.equal(db.getRecordings().length, 0);
@@ -81,6 +81,35 @@ if (mode === 'legacy-recording') {
     login('A');
     assert.equal(db.getRecordings()[0]?.active, true);
     assert.equal(db.countOrderbookSnapshots('bybit', 'TEST'), 1);
+    db.closeDatabase();
+  } else if (mode === 'recording-units') {
+    const { Database } = await import('bun:sqlite');
+    const { migrations, runMigrations } = await import('./record/migrations');
+    const db = await import('./record/database');
+    // A database as the previous CLI left it: schema 1, one MEXC snapshot.
+    const old = new Database(db.getDatabasePath(), { create: true });
+    old.exec(migrations[0].up);
+    old.exec(
+      "INSERT INTO orderbook_snapshots (exchange, symbol, timestamp, bids, asks) VALUES ('mexc', 'T', 1, '[[1,200]]', '[]')",
+    );
+    // An upgrade that fails halfway leaves version 1 as it was, so the next open can upgrade it.
+    old.exec("CREATE TRIGGER stop_upgrade BEFORE UPDATE ON schema_version BEGIN SELECT RAISE(ABORT, 'stopped'); END");
+    assert.throws(() => runMigrations(old), /stopped/);
+    old.exec('DROP TRIGGER stop_upgrade');
+    old.close();
+    db.insertOrderbookSnapshot('mexc', 'T', 2, [[1, 200]], [], 'coins');
+    const read = () =>
+      db.queryOrderbookSnapshots({ dataType: 'orderbook', exchange: 'mexc', symbol: 'T', from: 0, to: 9 });
+    assert.deepEqual(
+      read().map(({ bids, sizeUnit }) => ({ bids, sizeUnit })),
+      [
+        { bids: [[1, 200]], sizeUnit: null },
+        { bids: [[1, 200]], sizeUnit: 'coins' },
+      ],
+    );
+    // Opening it again must not migrate twice.
+    db.closeDatabase();
+    assert.equal(read().length, 2);
     db.closeDatabase();
   } else if (mode === 'scripts') {
     const scripts = await import('./scripts-store');
