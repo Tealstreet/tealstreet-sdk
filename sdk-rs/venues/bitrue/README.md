@@ -37,6 +37,27 @@ connection of their own (`src/reads.rs`) because hosts keep the public feed clos
 - `tests/fixtures/candle-history.json` is a recorded answer; the TypeScript reference
   (`bitrue.ws-history.ts`) is tested on the same file.
 
+## Fills and order ends (TEAL-1447)
+
+`src/settle.rs` gives every order a known end and announces every fill once:
+
+- An order that leaves the open orders without an event is looked up after 2 s: `GET /fapi/v2/order`
+  for its status, then `GET /fapi/v2/myTrades` when any of it filled. A part fill that a list shows
+  first is priced from `myTrades` too.
+- Trades go through the delivered-interval ledger the stream uses (`Account::execution`), in the
+  same arithmetic. An amount both report is announced once, whichever comes first.
+- What an order filled before its market's first list is old and is never announced.
+- Bitrue has served trade quantities in contracts and in coins. A trade counts only when its price
+  and quote amount prove the unit, and an order's trades only when they add up to its filled amount.
+- Five answers that settle nothing (about 30 s) report the order as not known, once, as
+  `order.partially_filled`, which hosts show. A limit or an outage does not count as an answer.
+- While the account stream is down, the 2 s account poll also reads the open orders of up to two
+  markets with an order or a position, and of one other market, in turn: at most 90 a minute.
+- Look-ups share the order reads' lane, one at a time and 200 ms apart: at most 300 a minute
+  together. Bitrue publishes no number for its futures limit.
+
+The answers are built from Bitrue's documentation; none was recorded from a live account.
+
 ## Standalone signing codecs
 
 Bitrue futures uses HMAC-SHA256, rendered as lowercase hex, over the exact

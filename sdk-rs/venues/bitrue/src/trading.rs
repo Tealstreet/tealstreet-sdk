@@ -355,6 +355,14 @@ fn positive(value: f64, label: &str) -> Result<(), String> {
         Err(format!("Bitrue {label} must be positive"))
     }
 }
+/// An order's status and filled quantity from its own row; none for a row that shows neither.
+pub(crate) fn order_end(body: &str, id: &str) -> Option<(OrderStatus, f64)> {
+    let Reply { data } = serde_json::from_str::<Reply<OneOrMany<Detail<'_>>>>(body).ok()?;
+    let detail = data.one().ok()?;
+    let filled = detail.executed_qty?.0;
+    (detail.order_id.to_string() == id && filled.is_finite() && filled >= 0.0)
+        .then(|| crate::account::order_status(&detail.status).map(|status| (status, filled)))?
+}
 fn terminal(status: OrderStatus) -> bool {
     matches!(status, OrderStatus::Closed | OrderStatus::Canceled)
 }
@@ -2432,6 +2440,7 @@ impl Bitrue {
                         target.id = id.clone();
                         self.trading.acknowledged.insert(id.clone(), target);
                     }
+                    self.track_order(&id, &target.contract, *conditional, 0.0);
                     if !conditional {
                         work.ids.push(id.clone());
                     }
@@ -2456,7 +2465,7 @@ impl Bitrue {
                         .forget_lost_orders(&ended.iter().map(String::as_str).collect::<Vec<_>>());
                     self.account.orders_revision += 1;
                     for id in &ended {
-                        self.remember_terminal(id);
+                        self.own_cancel_ended(cx, id);
                         if cx
                             .store
                             .order(id)

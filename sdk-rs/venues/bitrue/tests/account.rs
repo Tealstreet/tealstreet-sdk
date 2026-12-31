@@ -20,6 +20,8 @@ struct Harness {
     private: SocketId,
     /// The stream's opening asks for the account again, behind the read already out.
     opening_read: bool,
+    /// It also reads the first market's orders again, whose list went out before it.
+    opening_orders: bool,
     reopened: i32,
     now: f64,
     order_z: u32,
@@ -41,6 +43,7 @@ impl Harness {
             actions: vec![],
             private: SocketId(0),
             opening_read: true,
+            opening_orders: true,
             reopened: 0,
             now: 0.0,
             order_z: 0,
@@ -108,6 +111,15 @@ impl Harness {
     fn reply(&mut self, path: &str, body: &str) {
         let r = self.take(path);
         self.respond(r, body);
+        if path.starts_with("/openOrders") && std::mem::take(&mut self.opening_orders) {
+            let again = self.now + 200.0;
+            let armed = |a: &Action| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms == again);
+            if self.actions.iter().any(armed) {
+                self.fire_at(again);
+                let r = self.take(path);
+                self.respond(r, body);
+            }
+        }
         if path == "/account" && std::mem::take(&mut self.opening_read) {
             let r = self.take(path);
             self.respond(r, body);
@@ -992,7 +1004,7 @@ fn failed_symbol_finishes_initial_order_sweep_and_retries_without_clearing_known
     h.reply("/account", EMPTY);
     h.reply("/openOrders?contractName=E-BTC-USDT", ORDER);
     assert!(!h.e.store().loaded().orders);
-    h.fire_at(200.0);
+    h.fire_at(400.0);
     h.reply(
         "/openOrders?contractName=E-ETH-USDT",
         r#"{"code":"-1","msg":"symbol unavailable"}"#,
@@ -1025,7 +1037,7 @@ fn a_persistently_failing_symbol_backs_off_to_a_cap_and_resets_on_success() {
     let mut h = Harness::with_market(&markets);
     h.reply("/account", EMPTY);
     h.reply(BTC, ORDER);
-    h.fire_at(200.0);
+    h.fire_at(400.0);
     h.reply(ETH, FAILED);
     for delay in [
         500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0, 30_000.0, 30_000.0,
@@ -1076,7 +1088,7 @@ fn failed_symbol_order_read_retries_are_jittered() {
     let mut h = Harness::with_market(&markets);
     h.reply("/account", EMPTY);
     h.reply("/openOrders?contractName=E-BTC-USDT", ORDER);
-    h.fire_at(200.0);
+    h.fire_at(400.0);
     h.reply(ETH, FAILED);
     let nominal = [500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0];
     let mut delays = Vec::new();
@@ -1689,7 +1701,10 @@ fn a_reopened_stream_lists_orders_of_held_markets_first() {
     assert_eq!(h.e.store().positions().len(), 1);
     let first = h.take("/openOrders");
     assert!(first.url.contains("AAA"), "catalogue order: {}", first.url);
-    h.respond(first, r#"{"code":"0","data":[]}"#);
+    h.respond(first, NONE);
+    h.fire_at(h.now + 200.0);
+    h.opening_orders = false;
+    h.reply("/openOrders", NONE);
     h.fire_at(h.now + 200.0);
     h.reply("/openOrders", ORDER);
     assert!(h.e.store().loaded().orders);
@@ -1802,5 +1817,468 @@ fn an_account_update_has_the_list_read_again_even_when_it_cannot_be_decoded() {
         h.reply("/account", POSITION);
         assert_eq!(h.e.store().positions().len(), 1);
         assert!(h.e.store().positions_complete(), "{event}");
+    }
+}
+
+/// TEAL-1447: what happened while the account stream was down.
+mod gap {
+    use super::*;
+    use safe_cex_engine::LogEvent;
+    const ID: &str = "2334151155877155281";
+    const ACCEPTED: &str = r#"{"code":"0","data":{"orderId":2334151155877155281}}"#;
+    const KEY_REFUSED: &str = r#"{"code":503,"msg":"SERVICE_ERROR"}"#;
+
+    /// Bitrue's answers: `list` for BTC's open orders (other markets have none), `order` for one order, `trades` for its trades.
+    #[derive(Clone)]
+    struct Venue {
+        list: String,
+        order: String,
+        trades: String,
+        key: &'static str,
+        /// To a placement or a cancel.
+        write: &'static str,
+    }
+    impl Default for Venue {
+        fn default() -> Self {
+            Self {
+                list: NONE.into(),
+                order: r#"{"code":"-2013","msg":"Order does not exist"}"#.into(),
+                trades: NONE.into(),
+                key: r#"{"code":200,"data":{"listenKey":"next-key"}}"#,
+                write: ACCEPTED,
+            }
+        }
+    }
+    fn row(status: &str, filled: u32) -> String {
+        format!(
+            r#"{{"code":"0","data":[{{"orderId":{ID},"contractName":"E-BTC-USDT","type":"LIMIT","side":"BUY","status":"{status}","action":"OPEN","price":100,"origQty":100,"executedQty":{filled}}}]}}"#
+        )
+    }
+    /// `(contracts, price)` in the order they traded; a contract is ten coins here.
+    fn trades(rows: &[(u32, u32)]) -> String {
+        let rows: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (qty, price))| {
+                let (id, amount, time) = (i + 9, qty * 10 * price, 1_678_426_306_000_u64 + i as u64);
+                format!(
+                    r#"{{"tradeId":{id},"price":{price},"qty":{qty},"amount":{amount},"contractName":"E-BTC-USDT","side":"BUY","fee":"0.1","bidId":{ID},"askId":77,"ctime":{time}}}"#
+                )
+            })
+            .rev()
+            .collect();
+        format!(r#"{{"code":"0","data":[{}]}}"#, rows.join(","))
+    }
+    impl Harness {
+        /// Answers every request as `venue` does and fires every timer, for `ms`. Returns the paths.
+        fn run(&mut self, ms: f64, venue: &Venue) -> Vec<String> {
+            let until = self.now + ms;
+            let mut asked = Vec::new();
+            loop {
+                while !self.pending.is_empty() {
+                    let request = self.pending.remove(0);
+                    let url = request.url.to_string();
+                    let btc = url.contains("E-BTC-USDT");
+                    let answer = [
+                        ("listenKey", venue.key),
+                        ("/openOrders", if btc { &venue.list } else { NONE }),
+                        ("/v2/order?", &venue.order),
+                        ("/myTrades", &venue.trades),
+                        ("/v2/order", venue.write),
+                        ("/v2/cancel", venue.write),
+                        ("/account", EMPTY),
+                    ];
+                    let (_, body) = answer.iter().find(|(path, _)| url.contains(path)).unwrap();
+                    asked.push(url);
+                    self.respond(request, body);
+                }
+                self.open_new_stream();
+                if !self.pending.is_empty() {
+                    continue;
+                }
+                let cleared = |id| {
+                    let same =
+                        |a: &Action| matches!(a, Action::ClearTimer { timer } if *timer == id);
+                    self.actions.iter().any(same)
+                };
+                let next = self
+                    .actions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, a)| match a {
+                        Action::SetTimer { timer, at_ms }
+                            if *at_ms <= until && !cleared(*timer) =>
+                        {
+                            Some((i, *timer, *at_ms))
+                        }
+                        _ => None,
+                    });
+                let Some((i, timer, at)) = next.min_by(|a, b| a.2.total_cmp(&b.2)) else {
+                    self.now = until;
+                    return asked;
+                };
+                self.actions.remove(i);
+                self.now = self.now.max(at);
+                self.e.handle(self.now, Event::TimerFired { timer });
+                self.collect();
+            }
+        }
+        fn open_new_stream(&mut self) {
+            let new = self.actions.iter().rev().find_map(|a| match a {
+                Action::WsConnect { socket, url, .. } if url.contains("listenKey") => Some(*socket),
+                _ => None,
+            });
+            if let Some(socket) = new.filter(|new| *new != self.private) {
+                self.private = socket;
+                self.e.handle(self.now, Event::WsOpened { socket });
+                self.collect();
+            }
+        }
+        fn command(&mut self, command: Command) {
+            self.e.handle(self.now, Event::Command(command));
+            self.collect();
+        }
+        fn drop_stream(&mut self) {
+            let socket = self.private;
+            self.e
+                .handle(self.now, Event::WsClosed { socket, code: 1006 });
+            self.collect();
+        }
+        fn announced(&mut self) -> Vec<(f64, f64)> {
+            self.fills()
+        }
+        fn not_known(&self) -> Vec<&LogEvent> {
+            let notices = self.actions.iter().filter_map(|a| match a {
+                Action::Notice(Notice::Event(event)) => Some(event),
+                _ => None,
+            });
+            notices
+                .filter(|event| event.code == "order.partially_filled")
+                .collect()
+        }
+    }
+    /// A quiet account with one resting order of ten contracts, its stream up.
+    fn resting() -> Harness {
+        let mut h = Harness::new();
+        h.seed();
+        let venue = Venue {
+            list: ORDER.into(),
+            ..Venue::default()
+        };
+        h.run(1_000.0, &venue);
+        assert_eq!(h.e.store().orders().len(), 1);
+        assert!(h.announced().is_empty());
+        h
+    }
+
+    #[test]
+    fn a_whole_fill_in_the_gap_is_announced_once_trade_by_trade() {
+        let mut h = resting();
+        h.drop_stream();
+        let venue = Venue {
+            order: row("FILLED", 100),
+            trades: trades(&[(4, 101), (6, 103)]),
+            ..Venue::default()
+        };
+        h.run(5_000.0, &venue);
+        assert_eq!(h.announced(), [(101.0, 40.0), (103.0, 60.0)]);
+        assert!(h.not_known().is_empty());
+        // The stream repeats the last trade late.
+        h.order_z = 4;
+        h.order(10, "FILLED", "LIMIT", 103);
+        h.run(20_000.0, &venue);
+        assert!(h.announced().is_empty());
+        assert!(h.not_known().is_empty());
+    }
+
+    #[test]
+    fn a_part_fill_in_the_gap_is_announced_once_and_the_order_goes_on() {
+        let mut h = resting();
+        h.order(2, "PART_FILLED", "LIMIT", 111);
+        assert_eq!(h.announced(), [(111.0, 20.0)]);
+        h.drop_stream();
+        let venue = Venue {
+            list: row("PART_FILLED", 50),
+            trades: trades(&[(2, 111), (3, 112)]),
+            ..Venue::default()
+        };
+        h.run(5_000.0, &venue);
+        assert_eq!(h.announced(), [(112.0, 30.0)]);
+        h.run(60_000.0, &venue);
+        assert!(h.announced().is_empty(), "read again, not announced again");
+        h.order_z = 5;
+        h.order(6, "PART_FILLED", "LIMIT", 113);
+        assert_eq!(h.announced(), [(113.0, 10.0)]);
+        assert_eq!(h.e.store().orders()[0].filled, 60.0);
+        assert!(h.not_known().is_empty());
+    }
+
+    #[test]
+    fn the_stream_and_the_look_up_share_what_each_saw() {
+        let mut h = resting();
+        h.drop_stream();
+        let still_open = Venue {
+            list: ORDER.into(),
+            ..Venue::default()
+        };
+        h.run(1_500.0, &still_open);
+        // Three contracts traded in the gap; the stream shows only the last seven.
+        h.order_z = 3;
+        h.order(10, "FILLED", "LIMIT", 104);
+        assert_eq!(h.announced(), [(104.0, 70.0)]);
+        let venue = Venue {
+            order: row("FILLED", 100),
+            trades: trades(&[(3, 101), (7, 104)]),
+            ..Venue::default()
+        };
+        h.run(5_000.0, &venue);
+        assert_eq!(h.announced(), [(101.0, 30.0)]);
+        assert!(h.not_known().is_empty());
+    }
+
+    #[test]
+    fn a_cancel_in_the_gap_ends_the_order_without_a_fill() {
+        let mut h = resting();
+        h.drop_stream();
+        let venue = Venue {
+            order: row("CANCELED", 0),
+            ..Venue::default()
+        };
+        let asked = h.run(3_500.0, &venue);
+        assert_eq!(h.e.store().orders()[0].status, OrderStatus::Canceled);
+        assert!(!asked.iter().any(|url| url.contains("myTrades")));
+        assert!(h.announced().is_empty() && h.not_known().is_empty());
+    }
+
+    #[test]
+    fn a_cancel_after_a_part_fill_in_the_gap_announces_the_part() {
+        let mut h = resting();
+        h.drop_stream();
+        let venue = Venue {
+            order: row("CANCELED", 30),
+            trades: trades(&[(3, 99)]),
+            ..Venue::default()
+        };
+        h.run(5_000.0, &venue);
+        assert_eq!(h.announced(), [(99.0, 30.0)]);
+        assert!(h.not_known().is_empty());
+    }
+
+    #[test]
+    fn orders_are_read_at_a_modest_pace_while_the_listen_key_keeps_failing() {
+        let markets: Vec<_> = (0..40)
+            .map(|i| MARKET.replace("E-BTC-USDT", &format!("E-A{i:02}-USDT")))
+            .map(|market| market.trim_matches(['[', ']']).to_owned())
+            .chain([MARKET.trim_matches(['[', ']']).to_owned()])
+            .collect();
+        let mut h = Harness::with_market(&format!("[{}]", markets.join(",")));
+        h.opening_orders = false;
+        let mut venue = Venue {
+            list: NONE.into(),
+            ..Venue::default()
+        };
+        h.run(30_000.0, &venue);
+        h.order(0, "NEW", "LIMIT", 100);
+        h.drop_stream();
+        venue.key = KEY_REFUSED;
+        venue.list = ORDER.into();
+        let asked = h.run(180_000.0, &venue);
+        let reads = asked
+            .iter()
+            .filter(|url| !url.contains("listenKey"))
+            .count();
+        assert!((265..=275).contains(&reads), "{reads} in three minutes");
+        let btc = asked
+            .iter()
+            .filter(|url| url.contains("E-BTC-USDT"))
+            .count();
+        assert!(btc >= 85, "the market with an order every 2 seconds: {btc}");
+        let others: std::collections::HashSet<_> =
+            asked.iter().filter(|url| url.contains("E-A")).collect();
+        assert_eq!(others.len(), 40, "and all the others in turn");
+
+        venue.order = row("FILLED", 100);
+        venue.trades = trades(&[(10, 100)]);
+        venue.list = NONE.into();
+        h.run(8_000.0, &venue);
+        assert_eq!(h.announced(), [(100.0, 100.0)], "without a stream");
+    }
+    #[test]
+    fn an_order_bitrue_does_not_account_for_is_reported_once_as_not_known() {
+        let cases = [
+            (
+                "no such order",
+                Venue::default(),
+                "whether it filled is not known",
+            ),
+            (
+                "trades that do not add up",
+                Venue {
+                    order: row("FILLED", 100),
+                    trades: trades(&[(4, 101)]),
+                    ..Venue::default()
+                },
+                "the amount or price is not known",
+            ),
+            (
+                "a trade whose amount fits neither unit",
+                Venue {
+                    order: row("FILLED", 100),
+                    trades: trades(&[(10, 101)]).replace("10100", "555"),
+                    ..Venue::default()
+                },
+                "the amount or price is not known",
+            ),
+        ];
+        for (case, venue, words) in cases {
+            let mut h = resting();
+            h.drop_stream();
+            h.run(120_000.0, &venue);
+            assert!(h.announced().is_empty(), "{case}");
+            let [event] = h.not_known()[..] else {
+                panic!("{case}: {:?}", h.not_known());
+            };
+            assert!(event.message.contains(words), "{case}: {}", event.message);
+            let id = event.fields.iter().find(|(name, _)| *name == "orderId");
+            assert!(format!("{id:?}").contains(ID));
+        }
+    }
+
+    #[test]
+    fn a_limit_or_an_outage_is_waited_out_instead_of_reported() {
+        let mut h = resting();
+        h.drop_stream();
+        let mut venue = Venue {
+            order: r#"{"code":"429","msg":"Request frequency exceeds the limit"}"#.into(),
+            trades: trades(&[(10, 101)]),
+            ..Venue::default()
+        };
+        let asked = h.run(300_000.0, &venue);
+        let looked_up = asked
+            .iter()
+            .filter(|url| url.contains("/v2/order?"))
+            .count();
+        assert!((5..=20).contains(&looked_up), "{looked_up} in five minutes");
+        assert!(h.not_known().is_empty());
+        venue.order = row("FILLED", 100);
+        h.run(40_000.0, &venue);
+        assert_eq!(h.announced(), [(101.0, 100.0)]);
+    }
+
+    #[test]
+    fn what_filled_before_this_client_started_is_never_announced() {
+        let mut h = Harness::new();
+        h.reply("/account", EMPTY);
+        h.reply("/openOrders", &row("PART_FILLED", 40));
+        h.drop_stream();
+        let venue = Venue {
+            order: row("FILLED", 100),
+            trades: trades(&[(4, 90), (6, 95)]),
+            ..Venue::default()
+        };
+        h.run(6_000.0, &venue);
+        assert_eq!(h.announced(), [(95.0, 60.0)]);
+    }
+
+    #[test]
+    fn an_order_placed_while_the_stream_is_down_has_its_fills_announced() {
+        let mut h = Harness::new();
+        h.seed();
+        let mut venue = Venue {
+            key: KEY_REFUSED,
+            ..Venue::default()
+        };
+        // Long enough to report the order of `seed` as not known.
+        h.run(1_000.0, &venue);
+        h.drop_stream();
+        h.run(150_000.0, &venue);
+        h.actions.clear();
+        h.e.store_mut().update_setting("E-BTC-USDT", |setting| {
+            setting.leverage = 20.0;
+            setting.margin_type = Some(MarginType::Cross);
+        });
+        venue.trades = trades(&[(1, 100), (1, 102)]).replace(ID, "555");
+        venue.order = row("FILLED", 20).replace(ID, "555");
+        venue.write = r#"{"code":"0","data":{"orderId":555}}"#;
+        let orders =
+            r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":20,"price":105}]"#;
+        h.command(Command::PlaceOrders {
+            command: 7,
+            orders: serde_json::from_str(orders).unwrap(),
+        });
+        h.run(6_000.0, &venue);
+        assert_eq!(h.announced(), [(100.0, 10.0), (102.0, 10.0)]);
+        assert!(h.not_known().is_empty());
+    }
+
+    #[test]
+    fn this_clients_cancel_still_announces_what_filled_unseen_before_it() {
+        for down in [true, false] {
+            let mut h = resting();
+            let venue = Venue {
+                list: ORDER.into(),
+                key: KEY_REFUSED,
+                ..Venue::default()
+            };
+            if down {
+                h.drop_stream();
+                h.run(3_000.0, &venue);
+            }
+            h.command(Command::CancelOrders {
+                command: 8,
+                ids: vec![ID.into()],
+            });
+            let venue = Venue {
+                order: row("CANCELED", 30),
+                trades: trades(&[(3, 99)]),
+                key: KEY_REFUSED,
+                ..Venue::default()
+            };
+            if !down {
+                h.run(500.0, &venue);
+                h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"CANCELED","X":"CANCELED","q":"100","z":"3","p":"100"}}"#);
+            }
+            h.run(6_000.0, &venue);
+            assert_eq!(h.announced(), [(99.0, 30.0)], "stream down: {down}");
+            assert!(h.not_known().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_failed_first_list_does_not_make_an_old_fill_new() {
+        let mut h = Harness::new();
+        h.reply("/account", EMPTY);
+        h.opening_orders = false;
+        h.reply("/openOrders", r#"{"code":"-1","msg":"unavailable"}"#);
+        let venue = Venue {
+            list: row("PART_FILLED", 40),
+            trades: trades(&[(4, 90)]),
+            ..Venue::default()
+        };
+        h.run(20_000.0, &venue);
+        assert_eq!(h.e.store().orders()[0].filled, 40.0);
+        assert!(h.announced().is_empty());
+        h.drop_stream();
+        let venue = Venue {
+            order: row("FILLED", 100),
+            trades: trades(&[(4, 90), (6, 95)]),
+            ..Venue::default()
+        };
+        h.run(8_000.0, &venue);
+        assert_eq!(h.announced(), [(95.0, 60.0)]);
+    }
+
+    #[test]
+    fn a_stream_that_shows_everything_causes_no_look_up() {
+        let mut h = resting();
+        h.order(4, "PART_FILLED", "LIMIT", 111);
+        h.order(10, "FILLED", "LIMIT", 112);
+        let asked = h.run(30_000.0, &Venue::default());
+        assert!(
+            !asked
+                .iter()
+                .any(|url| url.contains("myTrades") || url.contains("/v2/order?"))
+        );
+        assert_eq!(h.announced(), [(111.0, 40.0), (112.0, 60.0)]);
     }
 }

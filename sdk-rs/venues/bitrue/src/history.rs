@@ -4,6 +4,7 @@
 use crate::wire::{Number, Text, check};
 use crate::{Bitrue, Job, Pending};
 use safe_cex_engine::history::{HistoryRows, ReadCompletion, ReadHistoryRows};
+use safe_cex_engine::model::{Market, OrderSide};
 use safe_cex_engine::request_context::Context;
 use safe_cex_engine::request_context::{Operation, Policy, RetryPolicy};
 use safe_cex_engine::selected_read::ReadRoot;
@@ -101,6 +102,50 @@ struct Execution {
     maker: Option<bool>,
     #[serde(skip)]
     time_ms: f64,
+}
+
+/// One trade of an order, counted in contracts.
+pub struct OrderTrade {
+    pub(crate) id: String,
+    pub(crate) time: f64,
+    pub(crate) side: OrderSide,
+    pub(crate) price: f64,
+    pub(crate) contracts: f64,
+}
+/// The row as a trade of `order_id`, none for another order's. Bitrue has served quantities in
+/// contracts and in coins, so one is taken only where price and quote amount prove which.
+pub(crate) fn order_trade(
+    item: &str,
+    market: &Market,
+    order_id: &str,
+) -> Result<Option<OrderTrade>, ()> {
+    let row: Fill<'_> = serde_json::from_str(item).map_err(|_| ())?;
+    if !row.contract_name.is_empty() && *row.contract_name != market.id {
+        return Ok(None);
+    }
+    let (side, id) = match side(&row.side).ok_or(())? {
+        "buy" => (OrderSide::Buy, row.bid_id),
+        _ => (OrderSide::Sell, row.ask_id),
+    };
+    if **id.as_ref().ok_or(())? != *order_id {
+        return Ok(None);
+    }
+    let scale = market.contract_size.unwrap_or(market.precision.amount);
+    let (price, qty, coins) = (row.price.0, row.qty.0, row.amount.0 / row.price.0);
+    let near = |value: f64| (value - coins).abs() <= 1e-3 * coins;
+    let contracts = if near(qty * scale) { qty } else { qty / scale };
+    let whole = contracts.round();
+    let proven = near(whole * scale) && (contracts - whole).abs() <= 1e-6 * whole;
+    if price <= 0.0 || !coins.is_finite() || whole < 1.0 || !proven || !valid_id(&row.trade_id) {
+        return Err(());
+    }
+    Ok(Some(OrderTrade {
+        id: row.trade_id.to_string(),
+        time: time_ms(row.ctime.0),
+        side,
+        price,
+        contracts: whole,
+    }))
 }
 
 fn encode_executions(rows: &[Execution]) -> Result<String, VenueError> {

@@ -730,6 +730,17 @@ impl IntervalHistory {
         })
     }
 
+    /// How much of `(from, to]` is above the floor and was never delivered.
+    pub fn undelivered(&self, from: f64, to: f64) -> f64 {
+        let start = from.max(self.floor);
+        let delivered: f64 = self
+            .intervals
+            .iter()
+            .map(|&(a, b)| (b.min(to) - a.max(start)).max(0.0))
+            .sum();
+        (to - start - delivered).max(0.0)
+    }
+
     pub fn prepare(&mut self, proof: PricedInterval) -> Result<PreparedInterval<'_>, Rejection> {
         let start = proof.interval.start.max(self.floor);
         let end = proof.interval.end;
@@ -842,6 +853,21 @@ fn positive_price(price: f64) -> Result<(), Rejection> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undelivered_counts_the_holes_above_the_floor_and_the_start() {
+        let mut history = IntervalHistory::new(2.0, 10).unwrap();
+        assert_eq!(history.undelivered(0.0, 10.0), 8.0);
+        for (from, to) in [(3.0, 5.0), (8.0, 9.0)] {
+            let interval = QuantityInterval::new(from, to).unwrap();
+            let proof = PricedInterval::uniform(interval, 100.0, ExecutionRounding::Binary);
+            history.prepare(proof.unwrap()).unwrap().commit();
+        }
+        assert_eq!(history.undelivered(0.0, 10.0), 5.0);
+        assert_eq!(history.undelivered(4.0, 10.0), 4.0);
+        assert_eq!(history.undelivered(3.0, 5.0), 0.0);
+        assert_eq!(history.undelivered(9.0, 1.0), 0.0);
+    }
 
     #[test]
     fn observed_average_separates_observation_from_unique_delivery_quote() {
