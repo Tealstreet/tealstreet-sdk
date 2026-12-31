@@ -12,7 +12,7 @@ import { ENABLE_RECONNECTING_WEBSOCKET } from '../../../config/config';
 import { BaseWebSocket } from '../../../exchanges/base.ws';
 import { BASE_WS_URL, FETCH_POSITION_RESPONSE } from '../../../exchanges/blofin/blofin.types';
 import { resolveTransportRouting } from '../../../transport/registry';
-import { cleanFloat, createIncrementalFills } from '../../../utils/incrementalFills';
+import { createIncrementalFills, derivedPrice } from '../../../utils/incrementalFills';
 import { roundUSD } from '../../../utils/roundUSD';
 import { multiply, subtract } from '../../../utils/safe-math';
 import { virtualClock } from '../../../utils/virtualClock';
@@ -318,7 +318,7 @@ export class BlofinPrivateWebsocket extends BaseWebSocket<BlofinExchange> {
                 side: orders[0].side,
                 symbol: orders[0].symbol,
                 // This execution's own price, not the order's running average.
-                price: fill.value ? cleanFloat(fill.value / fill.qty) : averagePrice,
+                price: fill.value ? derivedPrice(fill.value, fill.qty, fill.relativeError) : averagePrice,
                 amount: multiply(fill.qty, contractSize),
                 timestamp,
               });

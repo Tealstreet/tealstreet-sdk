@@ -113,6 +113,30 @@ const ENTRY_STOP_REFUSED: Readonly<Partial<Record<ExchangeName, EntryKinds>>> = 
 export const isCoinbaseDrbPerp = (market: Pick<Market, 'id' | 'symbol'>): boolean =>
   [market.id, market.symbol].some((name) => /(-PERP-INTX|_USDC-PERPETUAL)$/.test(name ?? ''));
 
+/** Hyperliquid tests its $10 minimum again as a stop fires, at the market price then, and closes at up to 10% past it. */
+const HYPERLIQUID_MINIMUM = 10;
+const HYPERLIQUID_FIRED_LIMIT_DISTANCE = 0.1;
+/** A small margin, because the exchange values the order at the market price. */
+const HYPERLIQUID_MARGIN = 0.01;
+/** In whole cents, less float noise, which would cost a whole one. */
+const upToCents = (value: number) => Math.ceil(value * 100 - 1e-6) / 100;
+
+/**
+ * Per position side, what a stop loss closing only part of the position must be worth at its trigger price for the venue
+ * to carry it out; undefined where no such minimum is known (TEAL-1424). A long's stop fires as price falls, so it needs
+ * enough left at the end of its range. Hosts pass it as the book's `partialStopMinimum` where auto stop loss does not
+ * run: that one keeps a stop for the whole position, which has no minimum.
+ */
+export const partialStopMinimum = (
+  exchangeName: string | undefined,
+): { readonly long: number; readonly short: number } | undefined =>
+  exchangeName === 'hyperliquid'
+    ? {
+        long: upToCents(HYPERLIQUID_MINIMUM / (1 - HYPERLIQUID_FIRED_LIMIT_DISTANCE)),
+        short: upToCents(HYPERLIQUID_MINIMUM * (1 + HYPERLIQUID_MARGIN)),
+      }
+    : undefined;
+
 /** Which entries the venue's engine refuses when they carry a stop loss; hosts pass it as the book's `entryStopRefused`. */
 export const entryStopRefusedOn = (
   exchangeName: string | undefined,

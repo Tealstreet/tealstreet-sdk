@@ -463,6 +463,14 @@ impl Cover {
     pub fn names(&self, id: &str) -> bool {
         self.named.contains(id)
     }
+    /// Whether it is looking after this order now: the separate stop, or the smaller one it replaces.
+    pub fn handles(&self, order: &Order) -> bool {
+        self.now.as_ref().is_some_and(|part| {
+            let small = part.smaller.as_ref().map(|(id, _)| id);
+            (part.placed.iter().chain(small))
+                .any(|id| order.client_order_id.as_ref() == Some(id) || order.id == *id)
+        })
+    }
     /// The markets it may still write to.
     pub fn symbols(&self) -> impl Iterator<Item = &str> {
         let part = self.judged.iter().chain(&self.parts);
