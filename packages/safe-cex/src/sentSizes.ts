@@ -1,9 +1,11 @@
 import { answerRows } from './answerRows';
 
 /**
- * What an order sized in coins or dollars went out as (TEAL-1400), in the unit it was entered in: coins (`base`), or
- * dollars (`quote`) on an inverse market. `entered` is absent for a whole position; `index` is the order's place in the
- * command. An order the engine refused or left out is not listed, nor is one sized by `amount`.
+ * The size of an order sized in coins or dollars (TEAL-1400), in the unit it was entered in: coins (`base`), or dollars
+ * (`quote`) on an inverse market. On an answer, these are the orders that went out. On an error, they are the sizes
+ * prepared for sending, and there are none when nothing was sent (`sentSizesOfError`). `entered` is absent for a whole
+ * position; `index` is the order's place in the command. An order the engine refused or left out is not listed, nor is
+ * one sized by `amount`.
  */
 export type SentSize = {
   readonly index: number;

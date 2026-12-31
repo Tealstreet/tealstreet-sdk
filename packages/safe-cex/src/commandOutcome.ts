@@ -137,7 +137,8 @@ export type SerializedCommandError = {
   failedOrderIndex?: number;
   /** Complete validated logical outcomes, including the untouched suffix. */
   elements?: VenueErrorDetail['elements'];
-  /** What the orders sized in coins or dollars went out as, by their place in the command (`sentSizesOf`). */
+  /** Sizes in coins or dollars, by the order's place in the command. On an answer, these are the orders that went out. On
+   *  an error, as here, they are the sizes prepared for sending, and none when nothing was sent (`sentSizesOfError`). */
   sentSizes?: SentSize[];
   errorReported?: boolean;
 };
