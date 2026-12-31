@@ -4660,6 +4660,8 @@ impl crate::engine::CoreCx<'_> {
         command: CommandId,
         result: Result<String, VenueError>,
     ) {
+        #[cfg(feature = "order-locks")]
+        self.io.core.order_locks.answer(command, &result);
         #[cfg(feature = "cancel-split")]
         let result = match self.io.core.cancel_splits.proven(command, result) {
             crate::cancel_split::Proven::Whole(result) => result,
@@ -4985,6 +4987,15 @@ impl crate::engine::CoreCx<'_> {
                 Err(error)
             }
         };
+        // A cancel that waits for this one gets this part's own answer, or the proof of an order
+        // found gone once that is read (`publish_gone_cancel`).
+        #[cfg(all(feature = "order-locks", feature = "gone-orders"))]
+        let proves = result.is_ok() && self.io.core.gone_orders.found(command);
+        #[cfg(all(feature = "order-locks", not(feature = "gone-orders")))]
+        let proves = false;
+        #[cfg(feature = "order-locks")]
+        let shared =
+            (!proves && self.io.core.order_locks.followed(command)).then(|| result.clone());
         // The caller hears only the last part of a split cancel (TEAL-1306).
         #[cfg(feature = "cancel-split")]
         let held = if self.cancel_part_proves(command, &result) {
@@ -5002,6 +5013,16 @@ impl crate::engine::CoreCx<'_> {
             && let Some(present) = self.io.core.write_failure_text
         {
             error.message = present(error);
+        }
+        #[cfg(feature = "order-locks")]
+        if let Some(mut shared) = shared {
+            if sealed_failure
+                && let Err(error) = &mut shared
+                && let Some(present) = self.io.core.write_failure_text
+            {
+                error.message = present(error);
+            }
+            self.io.core.order_locks.answer(command, &shared);
         }
         // Presentation sees the final journal outcome, including engine-owned
         // failures; it cannot change evidence, partial IDs or reconciliation.
@@ -5144,6 +5165,11 @@ impl crate::engine::CoreCx<'_> {
         #[cfg(feature = "gone-orders")]
         self.gone_orders().forget(command);
         let result = self.io.core.held_openings.finish(command, result);
+        // Without a proof to wait for after all, this is the answer.
+        #[cfg(feature = "order-locks")]
+        if !held {
+            self.io.core.order_locks.answer(command, &result);
+        }
         // Still untold: the engine refused the command, so its sizes never went out.
         self.io.core.untold_sizes.take(Some(command));
         let notice = match result {
@@ -5948,6 +5974,20 @@ pub trait Venue {
     #[cfg(feature = "cancel-split")]
     fn acknowledged_cancel_family(&self, _id: &str) -> Option<String> {
         None
+    }
+    /// `asked` cancels exactly the orders the cancel `running` already does. `true` lets it wait
+    /// for that answer, which is then its own; `false` refuses it as in flight. The venue may
+    /// also move `running` ahead of other work here.
+    fn share_cancel(
+        &mut self,
+        _cx: &mut Cx<'_, Self::Pending>,
+        _running: CommandId,
+        _asked: &Command,
+    ) -> bool
+    where
+        Self: Sized,
+    {
+        false
     }
     /// `guard_order_mutations` for one command, for a venue that serializes only
     /// the mutations whose own steps (such as a cancel-then-replace) must not overlap.
@@ -9017,6 +9057,17 @@ impl<V: Venue> Engine<V> {
                     {
                         return;
                     }
+                    if let Some(running) = cx.io.core.order_locks.same_cancel(&command, cx.store)
+                        && let Some(id) = command.completion_id()
+                    {
+                        // Noted first: the venue may end `running` at once.
+                        let receipt = cx.io.core.command_waits.receipt_of(&command);
+                        cx.io.core.order_locks.follow(id, running, receipt);
+                        if self.venue.share_cancel(&mut cx, running, &command) {
+                            return;
+                        }
+                        cx.io.core.order_locks.unfollow(id);
+                    }
                     if (!matches!(command, Command::PlaceOrders { .. })
                         || self.venue.guard_pending_placements())
                         && let Err(refusal) = cx
@@ -9340,6 +9391,8 @@ impl<V: Venue> Engine<V> {
             io: &mut self.io,
         });
         #[cfg(feature = "order-locks")]
+        self.finish_followers(now);
+        #[cfg(feature = "order-locks")]
         let ready = self.io.core.order_locks.ready();
         #[cfg(feature = "order-locks")]
         for (.., receipt) in &ready {
@@ -9388,6 +9441,27 @@ impl<V: Venue> Engine<V> {
         #[cfg(feature = "order-locks")]
         self.reconcile_uncertain(now);
         self.restore_shared_tickers(false, now);
+    }
+
+    /// Ends each cancel that waited for another one's answer, with that answer.
+    #[cfg(feature = "order-locks")]
+    fn finish_followers(&mut self, now: f64) {
+        let answered = self.io.core.order_locks.answered();
+        for own in &answered {
+            self.io.core.command_waits.batch(own.receipt);
+        }
+        for own in answered {
+            let Some(answer) = own.answer else { continue };
+            let carried = Some((own.command, own.receipt));
+            let outer = self.io.core.command_waits.carry(carried);
+            let mut cx = Cx {
+                now,
+                store: &mut self.store,
+                io: &mut self.io,
+            };
+            cx.end_with(own.command, answer);
+            self.io.core.command_waits.carry(outer);
+        }
     }
 
     /// Publish settled cancels, ask the venue for the next gone order's status and re-arm
