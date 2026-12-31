@@ -1331,13 +1331,10 @@ impl Sweep {
         let ids = match answer {
             Answer::Orders(ids) => ids,
             Answer::Refused => return,
-            Answer::Unnamed if write.closes == Closes::No => {
-                self.unnamed = true;
-                self.unanswered |= crossed;
-                return;
-            }
+            // `Mixed` counts as both.
             Answer::Unnamed => {
-                self.unnamed_stop = true;
+                self.unnamed |= write.closes != Closes::All;
+                self.unnamed_stop |= write.closes != Closes::No;
                 self.unanswered |= crossed;
                 return;
             }

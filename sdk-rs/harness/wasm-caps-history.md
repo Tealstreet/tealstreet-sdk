@@ -7,6 +7,19 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-31 — #4804 raises combined for a filled part's own stop before a cancel
+
+A cancel of a partly filled order now places the filled part's stop first on BloFin too, from the engine's shared `cover`
+module (TEAL-1292). Master `f7a52fd5` measures
+[25030312 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52977806203/job/164029774034), 15704 B under its cap; #4804
+adds 68889 B. CI measured `c76be3bb`, which has that master merged in, at the size below, 53185 B over. The cap is rule 17 on
+that: plus the 131072 B reserve, rounded up to a KiB. #5005 raised the cap to 25161728
+meanwhile, and the higher one stays. The family caps are the bot's from #5005.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [25099201](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52980362543/job/164038121867) | 25046016 | 25230336 |
+
 ## 2026-12-31 — #4977 raises Bitrue and Kraken after another merge of master
 
 With master `1b64b665` merged in, CI measured `5aa5e186` at the sizes below. That master measures
