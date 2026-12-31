@@ -263,6 +263,12 @@ export interface ReducedOrderCut {
   readonly reason: string;
 }
 
+export interface UpdateOrderResult {
+  /** The order's new total as sent, fills included, in the unit the edit's `amount` is in. An edit rounds a size to the
+   *  market's step, so it can differ from the one asked for. Absent when the edit changed no size. */
+  readonly sentSize?: number;
+}
+
 export interface PlaceOrderResult {
   readonly orderIds: readonly string[];
   readonly sizing?: OpeningOrderSizing;
@@ -426,7 +432,9 @@ export interface CoreExchange {
   cancelOrder(orderId: string, opts?: { account?: string; symbol?: string }): Promise<void>;
   /** As `cancelOrder`: any order that filled first, or whose end is unconfirmed, rejects the whole call. */
   cancelOrders(filter: CancelFilter, opts?: { account?: string }): Promise<{ canceled: number }>;
-  updateOrder(orderId: string, patch: UpdateOrderPatch, opts?: { account?: string }): Promise<void>;
+  /** A new size on an order that opens rounds down to the market's step, on one that only closes to the nearest;
+   *  `sentSize` is what went out. */
+  updateOrder(orderId: string, patch: UpdateOrderPatch, opts?: { account?: string }): Promise<UpdateOrderResult>;
   /** Move the stop loss attached to a resting entry (TEAL-541). It is an `updateOrder` of the attached stop's own
    *  row, so the host's amend checks apply; refused when the entry carries no attached stop (adding one is not
    *  supported). */

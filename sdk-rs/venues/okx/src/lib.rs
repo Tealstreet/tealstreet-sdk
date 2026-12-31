@@ -1223,6 +1223,10 @@ impl Venue for Okx {
         }
     }
 
+    /// It also cancels the accepted orders it has no row of.
+    fn symbol_cancel_names_accepted(&self) -> bool {
+        true
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         if self.is_spot() {
             return safe_cex_engine::Capabilities {

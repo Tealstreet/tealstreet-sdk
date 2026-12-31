@@ -44,6 +44,7 @@ fn begin(
         halts_unclear,
         halves,
         parts: true,
+        names_accepted: false,
         passes_cancelled: true,
         needs_row: false,
     };
@@ -839,6 +840,7 @@ fn the_last_request_of_a_cancel_all_never_asks_again_through_a_late_row() {
             halts_unclear: false,
             halves: false,
             parts,
+            names_accepted: false,
             passes_cancelled,
             needs_row: false,
         };
@@ -894,6 +896,7 @@ fn a_cancel_all_asks_once_more_for_what_a_cancel_that_stopped_did_not_reach() {
             halts_unclear: false,
             halves: false,
             parts: false,
+            names_accepted: false,
             passes_cancelled: false,
             needs_row: false,
         };
@@ -949,6 +952,7 @@ fn an_order_still_being_changed_when_a_cancel_stops_is_not_told_as_cancelled() {
         halts_unclear: false,
         halves: false,
         parts: true,
+        names_accepted: false,
         passes_cancelled: true,
         needs_row: false,
     };
@@ -996,6 +1000,7 @@ fn a_cancel_all_leaves_an_edit_on_another_symbol_alone() {
         halts_unclear: false,
         halves: false,
         parts: false,
+        names_accepted: false,
         passes_cancelled: true,
         needs_row: false,
     };
