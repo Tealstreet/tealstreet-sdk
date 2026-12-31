@@ -13,10 +13,12 @@ use std::time::Duration;
 use safe_cex_algo_grid::factory::{GridFactory, GridHost, plan_json};
 use safe_cex_algo_grid::*;
 use safe_cex_algos::{
-    AccountPort, AlgoCx, AlgoFactory, AlgoStore, Change, CommandFuture, Scope, executor,
+    AccountPort, AlgoCx, AlgoFactory, AlgoStore, Change, CommandFuture, Scope, Sent, executor,
 };
 use safe_cex_engine::engine::{Command, CommandId, Fill, Query, VenueAction};
-use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
+use safe_cex_engine::error::{
+    ErrorCause, ErrorKind, Outcome, VenueError, already_filled, closed_unconfirmed,
+};
 use safe_cex_engine::model::*;
 use safe_cex_engine::write_plan::{
     Element, ElementOutcome, ElementOutcomes, ElementResult, LegRole,
@@ -46,7 +48,7 @@ pub fn kind(order: &PlaceOrderOpts) -> Kind {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum Fault {
     /// Proven not placed.
     Refuse(Outcome, Option<ErrorKind>, Option<ErrorCause>),
@@ -60,13 +62,17 @@ pub enum Fault {
     MissStop,
     /// The order lands and the port never answers.
     Hang,
+    /// It never lands and the port never answers.
+    Vanish,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CancelFault {
     Hang,
     /// The answer is lost and the order stays.
     Lose,
+    /// It goes, and the exchange only says that it is no longer open.
+    Unread,
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +88,10 @@ pub struct Row {
     pub parent: Option<u64>,
     /// A stop for the whole position, whatever its size.
     pub whole: bool,
+    /// It has fired, and its close has neither filled nor been refused yet.
+    pub triggered: bool,
+    /// That close was refused. No look-up by client ID finds such an order.
+    pub refused: bool,
     side: OrderSide,
 }
 
@@ -99,7 +109,24 @@ pub struct Sim {
     pub emits: RefCell<Vec<(String, Value)>>,
     pub faults: RefCell<Vec<(Kind, VecDeque<Fault>)>>,
     pub cancel_faults: RefCell<Vec<(Kind, VecDeque<CancelFault>)>>,
+    /// How long a cancel waits behind other writes before it leaves.
+    pub cancels_wait: Cell<u64>,
+    /// No look-up finds the order, or with `lookups_break` none is answered.
     pub lookups_fail: Cell<bool>,
+    pub lookups_break: Cell<bool>,
+    /// The one order that no look-up finds.
+    pub unfound: Cell<Option<u64>>,
+    /// No look-up finds a stop from this ID on.
+    pub unfound_from: Cell<Option<u64>>,
+    /// The one order that no list of the open orders has.
+    pub hidden: Cell<Option<u64>>,
+    /// The lists of the open orders lag: they don't have a stop from this ID on.
+    pub unlisted_from: Cell<Option<u64>>,
+    /// When each list was asked for that `lists_fail` kept back.
+    pub lists_asked: RefCell<Vec<f64>>,
+    /// No list of the open orders ever comes.
+    pub lists_fail: Cell<bool>,
+    pub lists: Cell<u32>,
     /// Only a stop for the whole position is never found.
     pub whole_stops_hidden: Cell<bool>,
     /// The open orders never list a level's stop.
@@ -111,6 +138,10 @@ pub struct Sim {
     pub stop_lookups_take: Cell<u64>,
     /// How many such answers were asked for while they were slow.
     pub slow_stop_lookups: Cell<u32>,
+    /// How much longer the answer to each next stop takes.
+    pub stops_take: RefCell<VecDeque<u64>>,
+    /// No read of the positions succeeds.
+    pub positions_fail: Cell<bool>,
     /// How much longer the answer to a market close takes.
     pub closes_take: Cell<u64>,
     /// The most the grid ever held or could have come to hold.
@@ -188,6 +219,8 @@ impl Sim {
             waiting: false,
             parent: None,
             whole,
+            triggered: false,
+            refused: false,
             side: order.side,
         };
         self.rows.borrow_mut().insert(id, row);
@@ -202,6 +235,8 @@ impl Sim {
                 waiting: true,
                 parent: Some(id),
                 whole: false,
+                triggered: false,
+                refused: false,
                 side: match order.side {
                     OrderSide::Buy => OrderSide::Sell,
                     OrderSide::Sell => OrderSide::Buy,
@@ -235,6 +270,7 @@ impl Sim {
             Some(Fault::LoseBare) => (with_stop, answer) = (false, Some(unknown())),
             Some(Fault::RefuseStop) => (with_stop, answer) = (false, Some(VenueError::default())),
             Some(Fault::MissStop) => with_stop = false,
+            Some(Fault::Vanish) => return None,
             Some(Fault::Hang) => {
                 self.add(order, true);
                 self.note_peak();
@@ -296,7 +332,18 @@ impl Sim {
         match Self::take(&self.cancel_faults, of) {
             Some(CancelFault::Hang) => return None,
             Some(CancelFault::Lose) => return Some(Err(unknown())),
+            Some(CancelFault::Unread) => {
+                self.remove(id);
+                return Some(Err(closed_unconfirmed(SYMBOL, "gone", false)));
+            }
             None => {}
+        }
+        let row = self.rows.borrow()[&id].clone();
+        if row.triggered {
+            return Some(Err(closed_unconfirmed(SYMBOL, "gone", true)));
+        }
+        if !row.open && row.amount - row.filled < HALF {
+            return Some(Err(already_filled(SYMBOL, None)));
         }
         if self.fills_before_cancel.take() {
             self.silent.set(true);
@@ -395,6 +442,10 @@ impl Sim {
                 .iter()
                 .filter(|(_, row)| row.open)
                 .filter(|(_, row)| row.parent.is_none() || !self.unlisted())
+                .filter(|(id, row)| {
+                    let from = self.unlisted_from.get().unwrap_or(u64::MAX);
+                    (row.kind != Kind::Stop || **id < from) && self.hidden.get() != Some(**id)
+                })
                 .map(|(id, row)| order(*id, row))
                 .collect();
             store.positions = position(self.position.get()).into_iter().collect();
@@ -407,11 +458,88 @@ impl Sim {
         }
     }
 
+    /// The answer to a list that was asked for then.
+    pub fn list_arrives(&self, asked: f64) {
+        self.store.borrow_mut().account_orders_read_at = Some(asked);
+        self.publish(Change {
+            orders: true,
+            orders_read: true,
+            ..Change::default()
+        });
+    }
+
     /// The trader changes the position outside the grid.
     pub fn trader_adds(&self, amount: f64) {
         self.position.set(self.position.get() + amount);
         self.publish(Change {
             positions: true,
+            ..Change::default()
+        });
+    }
+
+    /// A stop that is not the grid's. Returns its ID.
+    pub fn others_stop(&self, client_id: &str, price: f64, amount: f64) -> u64 {
+        let id = self.next();
+        let row = Row {
+            client_id: client_id.into(),
+            kind: Kind::Stop,
+            price,
+            amount,
+            filled: 0.0,
+            open: true,
+            waiting: false,
+            parent: None,
+            whole: false,
+            triggered: false,
+            refused: false,
+            side: OrderSide::Sell,
+        };
+        self.rows.borrow_mut().insert(id, row);
+        self.publish(Change {
+            orders: true,
+            ..Change::default()
+        });
+        id
+    }
+
+    /// The `nth` stop that was sent arrives only now. Its command still has no answer.
+    pub fn arrives(&self, nth: usize) -> u64 {
+        let stop = {
+            let sent = self.sent.borrow();
+            let mut stops = sent.iter().filter(|order| kind(order) == Kind::Stop);
+            stops.nth(nth).unwrap().clone()
+        };
+        let id = self.add(&stop, false);
+        self.publish(Change {
+            orders: true,
+            ..Change::default()
+        });
+        id
+    }
+
+    /// The stop fires. What becomes of its close is not known yet.
+    pub fn triggers(&self, id: u64) {
+        let mut rows = self.rows.borrow_mut();
+        let row = rows.get_mut(&id).unwrap();
+        (row.open, row.triggered) = (false, true);
+        drop(rows);
+        self.publish(Change {
+            orders: true,
+            ..Change::default()
+        });
+    }
+
+    /// Everything on the coin is cancelled by someone else.
+    pub fn cancel_all(&self) {
+        for (id, _) in [Kind::Level, Kind::Close, Kind::Stop]
+            .map(|of| self.open(of))
+            .concat()
+        {
+            self.remove(id);
+            self.rows.borrow_mut().get_mut(&id).unwrap().open = false;
+        }
+        self.publish(Change {
+            orders: true,
             ..Change::default()
         });
     }
@@ -427,6 +555,16 @@ impl Sim {
     /// Whether the open orders were read yet.
     pub fn orders_loaded(&self, loaded: bool) {
         self.store.borrow_mut().loaded.as_mut().unwrap().orders = loaded;
+    }
+
+    /// The stream had a gap, and the account was not listed again yet.
+    pub fn orders_stale(&self, stale: bool) {
+        self.store
+            .borrow_mut()
+            .loaded
+            .as_mut()
+            .unwrap()
+            .orders_stale = stale;
     }
 
     pub fn reconnect(&self) {
@@ -445,17 +583,26 @@ impl Sim {
 
     fn look_up(&self, client_id: &str) -> Result<String, VenueError> {
         self.lookups.set(self.lookups.get() + 1);
+        if self.lookups_break.get() {
+            return Err(unknown());
+        }
         let rows = self.rows.borrow();
-        let found = rows.iter().find(|(_, row)| row.client_id == client_id);
-        let Some((id, row)) = found.filter(|(_, row)| {
+        // An edit makes another order with the same client ID. The one that is open answers.
+        let ours = rows.iter().filter(|(_, row)| row.client_id == client_id);
+        let found = ours.max_by_key(|(id, row)| (row.open, **id));
+        let Some((id, row)) = found.filter(|(id, row)| {
             !self.lookups_fail.get()
+                && self.unfound.get() != Some(**id)
                 && !(row.whole && self.whole_stops_hidden.get())
                 && !(row.parent.is_some() && self.own_stops_hidden.get())
+                && !row.refused
+                && !(row.kind == Kind::Stop
+                    && self.unfound_from.get().is_some_and(|from| **id >= from))
         }) else {
             return Ok(r#"{"found":false,"definitive":false}"#.into());
         };
         let status = match row {
-            row if row.open => "open",
+            row if row.open || row.triggered => "open",
             row if row.amount - row.filled < HALF => "closed",
             _ => "canceled",
         };
@@ -473,8 +620,15 @@ impl Sim {
             .collect();
         let mut answer = json!({
             "found": true,
-            "order": {"id": id.to_string(), "status": status, "filled": row.filled},
+            "order": {
+                "id": id.to_string(), "status": status, "filled": row.filled,
+                "type": if row.kind == Kind::Stop { "stop_market" } else { "limit" },
+                "side": row.side, "price": row.price, "amount": row.amount,
+            },
         });
+        if row.triggered {
+            answer["triggered"] = json!(true);
+        }
         if !attached.is_empty() {
             answer["attached"] = json!(attached);
         } else if row.kind == Kind::Level {
@@ -678,7 +832,24 @@ impl AccountPort for Sim {
             Command::Venue {
                 action: VenueAction::ReadPositions,
                 ..
+            } if self.positions_fail.get() => Some(Err(unknown())),
+            Command::Venue {
+                action: VenueAction::ReadPositions,
+                ..
             } => Some(Ok("null".into())),
+            Command::Venue {
+                action: VenueAction::RefreshOrders { symbols: None },
+                ..
+            } => {
+                self.lists.set(self.lists.get() + 1);
+                let asked = executor::now_ms() + 0.5;
+                if self.lists_fail.get() {
+                    self.lists_asked.borrow_mut().push(asked);
+                } else {
+                    self.list_arrives(asked);
+                }
+                Some(Ok("null".into()))
+            }
             other => panic!("the grid must not send {other:?}"),
         };
         let mut ms = 10;
@@ -702,12 +873,32 @@ impl AccountPort for Sim {
         {
             ms += self.closes_take.get();
         }
+        if let Command::PlaceOrders { orders, .. } = &command
+            && kind(&orders[0]) == Kind::Stop
+        {
+            ms += self.stops_take.borrow_mut().pop_front().unwrap_or(0);
+        }
         Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(ms)).await;
             match answer {
                 Some(answer) => answer,
                 None => std::future::pending().await,
             }
+        })
+    }
+    fn cancel_own_orders(
+        &self,
+        command: Command,
+        _: Option<&str>,
+        sent: Option<Sent>,
+    ) -> CommandFuture {
+        let (waits, answer) = (self.cancels_wait.get(), self.command(command));
+        Box::pin(async move {
+            if waits > 0 {
+                tokio::time::sleep(Duration::from_millis(waits)).await;
+            }
+            sent.expect("the grid asks when it leaves")();
+            answer.await
         })
     }
     fn emit(&self, op: &str, data: String) {

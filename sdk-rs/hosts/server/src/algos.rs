@@ -1241,7 +1241,12 @@ impl AccountPort for GuardedActionPort {
             Some(Arc::new(move || guard.check())),
         )
     }
-    fn cancel_own_orders(&self, command: Command, reduces: Option<&str>) -> CommandFuture {
+    fn cancel_own_orders(
+        &self,
+        command: Command,
+        reduces: Option<&str>,
+        sent: Option<safe_cex_algos::Sent>,
+    ) -> CommandFuture {
         let removes_risk = cancel_removes_risk(&self.port.store.borrow(), &command, reduces);
         let checked = if removes_risk {
             self.guard.check_cleanup()
@@ -1260,7 +1265,8 @@ impl AccountPort for GuardedActionPort {
         } else {
             Arc::new(move || guard.check())
         };
-        self.port.dispatch_command(command, true, None, Some(fence))
+        let fence = telling(sent, Some(fence));
+        self.port.dispatch_command(command, true, None, fence)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         self.port.capabilities()
@@ -1268,6 +1274,21 @@ impl AccountPort for GuardedActionPort {
     fn emit(&self, op: &str, data: String) {
         self.port.emit(op, data);
     }
+}
+
+/// `fence`, which is asked right before each write leaves, also telling `sent` when it lets one go.
+fn telling(
+    sent: Option<safe_cex_algos::Sent>,
+    fence: Option<safe_cex_native::CommandFence>,
+) -> Option<safe_cex_native::CommandFence> {
+    let Some(sent) = sent else {
+        return fence;
+    };
+    Some(Arc::new(move || {
+        fence.as_ref().map_or(Ok(()), |check| check())?;
+        sent();
+        Ok(())
+    }))
 }
 
 impl AccountPort for Port {
@@ -4639,6 +4660,23 @@ mod tests {
                 account.handle.dispose();
             })
             .await;
+    }
+
+    /// A grid gives a cancel its time to answer from here on, so only a write that leaves counts.
+    #[test]
+    fn a_write_that_leaves_is_told_and_a_refused_one_is_not() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let told = Arc::new(AtomicUsize::new(0));
+        let tell = told.clone();
+        let sent: safe_cex_algos::Sent = Arc::new(move || {
+            tell.fetch_add(1, Ordering::SeqCst);
+        });
+        let refuses: safe_cex_native::CommandFence = Arc::new(|| Err("ended"));
+        let fence = telling(Some(sent.clone()), Some(refuses)).unwrap();
+        assert_eq!((fence(), told.load(Ordering::SeqCst)), (Err("ended"), 0));
+        let fence = telling(Some(sent), None).unwrap();
+        assert_eq!((fence(), told.load(Ordering::SeqCst)), (Ok(()), 1));
+        assert!(telling(None, None).is_none());
     }
 
     /// TEAL-872 (Claude r1): the algo port hands a command's host authority to the account with
