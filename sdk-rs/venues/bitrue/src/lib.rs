@@ -474,8 +474,13 @@ impl Bitrue {
             pacing: None,
             retry: RetryPolicy::Never,
         };
-        let Ok(context) = cx.http_context_with_egress(Scope::Background, policy, Egress::Primary)
-        else {
+        // The clock is nobody's own, so its read takes the public route like other venues'.
+        let context = if matches!(pending.job, Job::Account(account::Request::Clock { .. })) {
+            cx.http_context(Scope::Background, policy)
+        } else {
+            cx.http_context_with_egress(Scope::Background, policy, Egress::Primary)
+        };
+        let Ok(context) = context else {
             return self.on_request_failed(
                 cx,
                 pending,
