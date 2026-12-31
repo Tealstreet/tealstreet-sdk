@@ -82,7 +82,7 @@ impl NukeCleanup {
                 }
                 _ => Vec::new(),
             };
-            let sent = self.port.cancel_own_orders(command, reduces);
+            let sent = self.port.cancel_own_orders(command, reduces, None);
             let error = match executor::timeout(answer_ms, sent).await {
                 Ok(Ok(done)) => {
                     self.cancelled.borrow_mut().extend(ids);

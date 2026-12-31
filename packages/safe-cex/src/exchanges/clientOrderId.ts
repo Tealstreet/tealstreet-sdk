@@ -1,4 +1,5 @@
 import { roundedSizesOf, withRoundedSizes } from '../roundedSizes';
+import { sentSizesOf, withSentSizes } from '../sentSizes';
 import type { Order, PlaceOrderOpts } from '../types';
 
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
@@ -146,10 +147,14 @@ export const replacementClientOrderIdOf = (orderIds: unknown): string | undefine
 /** `updateOrder`'s result across a worker bridge, where array properties may not survive. */
 export type WorkerOrderIds = { orderIds: string[]; clientOrderId?: string };
 
+/** A copy with the sizes the original carries. */
+const copyIds = <T>(ids: readonly T[]): T[] =>
+  withSentSizes(withRoundedSizes([...ids], roundedSizesOf(ids)), sentSizesOf(ids));
+
 export const encodeWorkerOrderIds = (orderIds: string[]): WorkerOrderIds => {
   const clientOrderId = replacementClientOrderIdOf(orderIds);
   return {
-    orderIds: withRoundedSizes([...orderIds], roundedSizesOf(orderIds)),
+    orderIds: copyIds(orderIds),
     ...(clientOrderId ? { clientOrderId } : {}),
   };
 };
@@ -172,7 +177,7 @@ export const decodeWorkerOrderIds = (result: unknown): ReplacementOrderIds => {
   const rawIds = 'orderIds' in result ? result.orderIds : undefined;
   const clientOrderId = 'clientOrderId' in result ? result.clientOrderId : undefined;
   const orderIds: unknown[] | undefined = Array.isArray(rawIds)
-    ? withRoundedSizes([...rawIds], roundedSizesOf(rawIds))
+    ? copyIds(rawIds)
     : undefined;
   if (!orderIds || !orderIds.every((id): id is string => typeof id === 'string')
     || (clientOrderId !== undefined && typeof clientOrderId !== 'string'))

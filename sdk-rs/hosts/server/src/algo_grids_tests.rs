@@ -892,7 +892,7 @@ async fn a_disposal_cancels_the_levels_and_leaves_a_paused_grid_to_restore() {
             .mark_disposal(crate::accounts::Disposal::NoClient48h);
         account.dispose();
         account.ended().await;
-        assert_eq!(account.script.count("cancel"), 2);
+        assert_eq!(account.script.count("cancel"), 1, "one for both levels");
         let row = account.row("paused").await;
         assert_eq!(row["reason"], "noClient48h");
         let text = account.text();
@@ -949,7 +949,7 @@ async fn a_user_drain_pauses_the_grid_and_does_not_wait_for_it() {
         account.users.box_draining(true);
         assert_eq!(account.row("paused").await["reason"], "serverRestart");
         account.idle().await;
-        assert_eq!(account.script.count("cancel"), 2);
+        assert_eq!(account.script.count("cancel"), 1, "one for both levels");
         // The paused grid is still listed, for an owner that would release an idle user.
         assert!(account.running.jobs().0[0].parked);
         assert_eq!(account.pushes().len(), 1);
@@ -1010,7 +1010,7 @@ async fn a_nuke_ends_the_grid_and_names_it() {
         let done = account.heard("callMethod:done").await;
         assert_eq!(done["success"], true, "{done}");
         assert_eq!(done["result"]["stoppedGrids"], json!(["g"]), "{done}");
-        assert_eq!(account.script.count("cancel"), 2);
+        assert_eq!(account.script.count("cancel"), 1, "one for both levels");
         account.idle().await;
     })
     .await;

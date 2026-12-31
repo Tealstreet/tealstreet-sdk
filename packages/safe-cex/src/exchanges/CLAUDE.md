@@ -1634,7 +1634,9 @@ value from `filledSize × averagePrice`. A replayed frame emits nothing.
 **The first sight of an order sets where its fills start (TEAL-1440).** What it had already filled may be older
 than the session, so Bitrue, BloFin and Bitunix announce none of it unless something proves the order new: it was
 seen unfilled, this client placed it, or its creation time is inside the session. Where the frame states its own last
-quantity (Bitrue `l`), that much is new.
+quantity (Bitrue `l`), that much is new. Bitrue then looks up the order's trades, whose times tell old from new
+(TEAL-1447). This is the Rust engine. Of the TypeScript references only Bitrue's does the same: BloFin's announces
+everything an order had filled at first sight, and Bitunix's everything beyond what an order read showed.
 
 **A price worked out from running totals goes through one rounding rule (TEAL-1438):**
 `derived_price` in `sdk-rs/engine/src/execution.rs`, and `derivedPrice` in `utils/incrementalFills` for the

@@ -750,7 +750,7 @@ fn the_minimum_order_value_follows_the_catalogue_and_its_refresh() {
         let market = h.engine.store().market(symbol).unwrap();
         h.engine.order_minimum(market, OrderType::Market).value
     };
-    assert_eq!(value(&h, "BTCUSDT"), 5.0);
+    assert_eq!(value(&h, "BTCUSDT"), 0.15);
     assert_eq!(value(&h, "ETHUSDT"), 0.0, "the row publishes none");
     refresh(&mut h, 30);
     h.respond("status=PreLaunch", 200, PRELAUNCH);
@@ -758,7 +758,7 @@ fn the_minimum_order_value_follows_the_catalogue_and_its_refresh() {
         "/v5/market/instruments-info",
         200,
         &page(&["BTCUSDT", "NEWUSDT"], "", "")
-            .replace(r#""minNotionalValue":"5""#, r#""minNotionalValue":"7""#),
+            .replace(r#""minNotionalValue":"0.15""#, r#""minNotionalValue":"7""#),
     );
     assert!(h.result(30).unwrap().is_ok());
     assert_eq!(value(&h, "BTCUSDT"), 7.0);
@@ -775,7 +775,7 @@ fn the_minimum_order_value_follows_the_catalogue_and_its_refresh() {
             "/v5/market/instruments-info",
             200,
             &page(&["BTCUSDT", "NEWUSDT"], "", "").replace(
-                r#""minNotionalValue":"5""#,
+                r#""minNotionalValue":"0.15""#,
                 &format!(r#""minNotionalValue":"{published}""#),
             ),
         );
@@ -784,4 +784,21 @@ fn the_minimum_order_value_follows_the_catalogue_and_its_refresh() {
         assert_eq!(h.engine.store().catalogue_changed_since(mark), changed);
     }
     assert_eq!(value(&h, "BTCUSDT"), 9.0);
+
+    // The published value refuses an opening order before anything is sent. This one buys 0.01 at 100.
+    let place = |h: &mut Harness, command| {
+        h.command(Command::PlaceOrders {
+            command,
+            orders: vec![support::order()],
+        });
+    };
+    h.engine.store_mut().set_positions(Vec::new());
+    h.engine.store_mut().reconcile_positions(true);
+    place(&mut h, 40);
+    let refused = h.result(40).unwrap().clone().unwrap_err();
+    assert_eq!(
+        refused,
+        "This order is worth $1.00, and Bybit's minimum is $9. The smallest size that works here is 0.09 BTC."
+    );
+    assert!(!h.has_request("/v5/order/create"));
 }

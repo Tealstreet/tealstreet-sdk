@@ -7,6 +7,7 @@ import { WORKER_FORWARDED_METHODS, WORKER_OPTIONAL_METHODS } from '../../exchang
 import { encodeWorkerOrderIds } from '../../exchanges/clientOrderId';
 import { historyCompletenessOf } from '../../historyCompleteness';
 import { roundedSizesOf } from '../../roundedSizes';
+import { sentSizesOf } from '../../sentSizes';
 import { diagnosticConsole } from '../../utils/diagnosticRedaction';
 import { runWithWriteTiming, WriteTiming } from '../../writeTiming';
 import { StoreWorkerPayload } from '../StoreWorkerPayload';
@@ -33,6 +34,7 @@ export class CallMethodHandler extends BaseHandler {
   private replySuccess = (requestId: string, result: unknown, timing?: WriteTiming) => {
     const completeness = historyCompletenessOf(result);
     const roundedSizes = roundedSizesOf(result);
+    const sentSizes = sentSizesOf(result);
     this._ctx.postMessage({
       op: 'callMethod:done',
       data: {
@@ -41,6 +43,7 @@ export class CallMethodHandler extends BaseHandler {
         success: true,
         ...(completeness ? { completeness } : {}),
         ...(roundedSizes.length > 0 ? { roundedSizes } : {}),
+        ...(sentSizes.length > 0 ? { sentSizes } : {}),
         ...(timing ? { timing: timing.marks } : {}),
       },
     });
