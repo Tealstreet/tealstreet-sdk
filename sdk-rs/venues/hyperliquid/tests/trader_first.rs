@@ -523,15 +523,36 @@ fn a_refused_cancel_is_refused_for_the_trader_too() {
     assert!(!error(&run, 3).message.contains("in flight"));
 }
 
-/// Only what the grid cancels is shared: the trader's own second cancel is refused as before.
+/// The trader's own second cancel gets the first one's answer too.
 #[test]
-fn the_traders_own_second_cancel_is_still_refused() {
+fn the_traders_own_second_cancel_gets_the_first_ones_answer() {
     let mut run = Run::new(100.);
     run.send(cancel(TRADER, "9", false));
     run.send(cancel(2, "9", false));
     run.later(1_000.);
-    let second = run.results.iter().find(|own| own.0 == 2).unwrap();
-    assert!(second.1.as_ref().unwrap_err().message.contains("in flight"));
+    assert_eq!(run.writes.len(), 1);
+    assert_eq!(run.results.len(), 2);
+    run.all_done();
+}
+
+/// Cancel all takes the grid's waiting cancels along: they go ahead of its other writes.
+#[test]
+fn a_cancel_all_hurries_the_cancels_the_grid_already_sends() {
+    let mut run = Run::new(100.);
+    run.grid_stops("ETH", 1);
+    run.grid_stops_from("BTC", 10, 3);
+    run.send(cancel(200, "505", true));
+    run.later(50.);
+    let before = run.writes.len();
+    run.send(Command::CancelSymbolOrders {
+        command: TRADER,
+        symbol: "BTC-PERP".into(),
+    });
+    run.later(20_000.);
+    let named: Vec<_> = (0..run.writes.len())
+        .filter(|write| run.action(*write).to_string().contains("505"))
+        .collect();
+    assert_eq!(named, [before], "one write, the next to leave");
 }
 
 /// A script sends more than Hyperliquid's writes allow, for 20 s, in the grid's coin or another.

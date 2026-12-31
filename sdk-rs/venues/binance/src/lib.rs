@@ -1496,6 +1496,10 @@ impl Venue for BinanceFutures {
             _ => safe_cex_engine::model::TriggerEntries::Unsupported,
         }
     }
+    /// The request names the symbol alone, and `-2011` (nothing is open) is done as well.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
     fn splits_cancels() -> bool {
         true
     }

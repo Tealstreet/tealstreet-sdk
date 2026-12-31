@@ -4100,7 +4100,7 @@ impl BitunixFutures {
                     .account
                     .filled
                     .get(parent)
-                    .is_some_and(|(filled, _)| row.trade_qty.0 < *filled)
+                    .is_some_and(|filled| row.trade_qty.0 < *filled)
             {
                 return Err(unread("The filled total is stale or invalid".into()));
             }

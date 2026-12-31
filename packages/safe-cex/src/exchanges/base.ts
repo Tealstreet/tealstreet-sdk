@@ -374,6 +374,13 @@ export type EngineSnapshot = {
   frame: ArrayBuffer;
 };
 
+/** `filledPartsDue`'s answer: what to send now, and when to ask again if no order changes before (epoch ms). */
+export type FilledPartsDue = {
+  /** `again`: it failed before, and the trader was told. */
+  readonly due: readonly { readonly id: string; readonly again: boolean }[];
+  readonly next: number | null;
+};
+
 /** Methods a main-thread Rust mirror forwards whole to its worker's engine. */
 export const WORKER_FORWARDED_METHODS = [
   'refreshMarkets',
@@ -427,6 +434,8 @@ export const WORKER_OPTIONAL_METHODS = [
   // Rust-only engine methods a mirror forwards whole.
   'fetchStpMode',
   'changeStpMode',
+  'filledPartsDue',
+  'coverFilledPart',
   'fetchOrderBook',
   // A mirror answers these from its frame-fed rails and asks the worker only for a venue read.
   'fetchSymbolMaxLeverage',

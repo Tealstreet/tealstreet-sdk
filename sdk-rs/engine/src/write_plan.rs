@@ -138,6 +138,14 @@ impl WritePlan {
         }
     }
 
+    /// One more logical element, planned after the first writes were answered.
+    pub fn push(&mut self, element: Element) {
+        self.journal.push(ElementOutcome {
+            element,
+            result: ElementResult::NotSent { error: None },
+        });
+    }
+
     /// Record exactly the supplied fact, including after an earlier refusal.
     /// An unknown index is a reporting error and grants no dispatch authority.
     pub fn record(&mut self, index: usize, result: ElementResult) -> Result<(), PlanError> {

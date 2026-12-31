@@ -225,6 +225,22 @@ fn api_key(request: &HttpRequest) -> Option<&str> {
 }
 
 #[test]
+fn the_clock_is_read_once_at_login_unsigned_and_over_the_public_route() {
+    let mut h = Harness::keyed();
+    h.reply("/contracts", MARKET);
+    assert_eq!(h.count("/fapi/v1/time"), 1);
+    let request = h.take("/fapi/v1/time");
+    assert_eq!(h.intent(&request), RoutingIntent::Public);
+    assert_eq!(request.url, "https://fapi.bitrue.com/fapi/v1/time");
+    let signed = |name: &str| name.to_ascii_uppercase().starts_with("X-CH");
+    assert!(!request.headers.iter().any(|(name, _)| signed(name)));
+    assert!(request.signer_headers.is_empty());
+    h.respond(&request, 200, r#"{"serverTime":1700000000000}"#);
+    h.fire_timers_until(60_000.0);
+    assert_eq!(h.count("/fapi/v1/time"), 0);
+}
+
+#[test]
 fn keyed_markets_are_a_managed_primary_catalog_read_with_native_headers() {
     let mut h = Harness::keyed();
     let request = h.take("/contracts");

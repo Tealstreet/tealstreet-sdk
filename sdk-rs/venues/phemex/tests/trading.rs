@@ -3018,7 +3018,7 @@ fn non_success_write_keeps_typed_native_diagnostics_without_proving_rejection() 
 }
 
 #[test]
-fn queued_cancel_all_continues_after_proven_rejection() {
+fn a_cancel_all_beside_a_placement_cancels_the_resting_order_at_once_and_ends_after_it() {
     let mut e = rejection_engine(vec![live_row("old-live")]);
     let a = command(
         &mut e,
@@ -3035,7 +3035,11 @@ fn queued_cancel_all_continues_after_proven_rejection() {
             symbol: "BTCUSDT".into(),
         },
     );
-    assert!(writes(&a).is_empty());
+    let cancel = writes(&a)
+        .into_iter()
+        .find(|r| r.method == Method::Delete)
+        .expect("the resting order does not wait for the placement");
+    assert_eq!(p(&cancel, "orderID").as_deref(), Some("old-live"));
     assert!(!a.iter().any(|a| matches!(
         a,
         Action::Notice(
@@ -3049,11 +3053,7 @@ fn queued_cancel_all_continues_after_proven_rejection() {
         a,
         Action::Notice(Notice::CommandFailed { command: 111, .. })
     )));
-    let cancel = writes(&a)
-        .into_iter()
-        .find(|r| r.method == Method::Delete)
-        .expect("queued cancel proceeds after known rejection");
-    assert_eq!(p(&cancel, "orderID").as_deref(), Some("old-live"));
+    assert!(writes(&a).is_empty());
     let a = respond(
         &mut e,
         &cancel,
@@ -3066,6 +3066,97 @@ fn queued_cancel_all_continues_after_proven_rejection() {
             result: _
         })
     )));
+}
+
+/// A batch on two coins is still being placed. Phemex's cancel of a coin names the order it
+/// acknowledged there. Its row arrives meanwhile, so it is asked for once more, and Phemex's word that
+/// it is gone ends the whole well.
+#[test]
+fn a_cancel_all_beside_a_batch_on_two_coins_ends_when_its_order_is_gone() {
+    let (mut e, socket) = authenticated("OneWay");
+    let mut other = e.store().market("BTCUSDT").unwrap().clone();
+    (other.id, other.symbol) = ("ETHUSDT".into(), "ETHUSDT".into());
+    let markets = [e.store().markets().to_vec(), vec![other]].concat();
+    e.store_mut().set_markets(markets);
+    let row = |symbol: &str| {
+        json!({"symbol":symbol,"currency":"USDT","posMode":"OneWay","posSide":"Merged",
+            "size":"0","leverageRr":"-10","crossMargin":true})
+    };
+    let positions = [row("BTCUSDT"), row("ETHUSDT")];
+    for frame in [
+        json!({"type":"snapshot","orders_p":[live_row("old-live")]}),
+        json!({"type":"incremental","positions_p":positions}),
+    ] {
+        let text = frame.to_string();
+        let text = &text;
+        e.handle(1000., Event::WsMessage { socket, text });
+    }
+    e.drain_actions().for_each(drop);
+    let mut eth = opts("caller-eth");
+    eth.symbol = "ETHUSDT".into();
+    let placed = command(
+        &mut e,
+        Command::PlaceOrders {
+            command: 111,
+            orders: vec![opts("caller-btc"), eth],
+        },
+    );
+    let mut queue = writes(&placed);
+    assert!(!queue.is_empty());
+    let mut seen = command(
+        &mut e,
+        Command::CancelSymbolOrders {
+            command: 112,
+            symbol: "BTCUSDT".into(),
+        },
+    );
+    queue.extend(writes(&seen));
+    let mut cancelled = Vec::new();
+    while let Some(request) = queue.pop() {
+        let reply = match p(&request, "orderID") {
+            Some(id) if request.method == Method::Get => gone_order(&id, "Canceled", "0"),
+            Some(id) if cancelled.contains(&id) => {
+                cancelled.push(id);
+                json!({"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null})
+            }
+            Some(id) => {
+                if id == "native-BTCUSDT" {
+                    let mut listed = order(&id);
+                    listed.client_order_id = Some("caller-btc".into());
+                    e.store_mut().upsert_order(listed);
+                }
+                let row = json!({"code":0,"data":{"orderID":id,"ordStatus":"Canceled"}});
+                cancelled.push(id);
+                row
+            }
+            None => {
+                let symbol = p(&request, "symbol").unwrap();
+                let mut row = ack(&request, &format!("native-{symbol}"));
+                row["data"]["symbol"] = json!(symbol);
+                row
+            }
+        };
+        let next = respond(&mut e, &request, reply);
+        let asks = |r: &HttpRequest| r.method != Method::Get || r.url.contains("by-order-id");
+        queue.extend(requests(&next).into_iter().filter(asks));
+        seen.extend(next);
+    }
+    assert_eq!(cancelled, ["old-live", "native-BTCUSDT", "native-BTCUSDT"]);
+    let ends: Vec<_> = (seen.iter())
+        .filter(|a| {
+            matches!(
+                a,
+                Action::Notice(
+                    Notice::CommandDone { command: 112, .. }
+                        | Notice::CommandFailed { command: 112, .. }
+                )
+            )
+        })
+        .collect();
+    assert!(
+        matches!(ends[..], [Action::Notice(Notice::CommandDone { .. })]),
+        "{ends:?}"
+    );
 }
 
 #[test]

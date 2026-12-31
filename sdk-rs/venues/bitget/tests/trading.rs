@@ -1909,10 +1909,14 @@ fn a_replacement_refused_after_the_cancel_says_the_order_is_gone() {
 #[test]
 fn an_amend_below_the_venue_minimum_value_is_refused_before_any_cancel() {
     let mut h = Harness::classic();
+    // Worth 0.10 at the new price.
+    let mut order = h.engine.store().order("1").unwrap().clone();
+    (order.amount, order.remaining, order.filled) = (1.0, 1.0, 0.0);
+    h.engine.store_mut().upsert_order(order);
     h.command(Command::AmendOrder {
         command: 1,
         id: "1".into(),
-        price: Some(1.0),
+        price: Some(0.1),
         amount: None,
     });
     let error = h.done[0].1.clone().unwrap_err();

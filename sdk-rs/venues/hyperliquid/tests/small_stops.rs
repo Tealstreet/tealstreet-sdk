@@ -105,12 +105,12 @@ fn a_partial_stop_under_ten_dollars_is_refused_before_sending() {
         ),
         (
             "stop that covers half of what a market entry makes",
-            0.04,
-            json!([market(0.04), stop(0.04)]),
+            0.1,
+            json!([market(0.1), stop(0.1)]),
             "stop loss",
-            "$3.20",
+            "$8.00",
             "$11.12",
-            "",
+            "0.139 BTC ($11.12)",
         ),
         (
             "all but a limit that closes the rest and may rest",
@@ -219,9 +219,9 @@ fn a_stop_scoped_to_its_order_keeps_its_size_and_so_its_minimum() {
         ("all of it", 0.04, json!([scoped(0.04)]), "$3.20"),
         (
             "all of it once the market entry fills",
-            0.04,
-            json!([market(0.04), scoped(0.08)]),
-            "$6.40",
+            0.02,
+            json!([market(0.1), scoped(0.12)]),
+            "$9.60",
         ),
     ] {
         let sent = place(&mut holding(held), orders);

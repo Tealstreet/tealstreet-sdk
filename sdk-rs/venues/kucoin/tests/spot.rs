@@ -2445,6 +2445,17 @@ fn cumulative_fallback_does_not_consume_non_match_display_progress() {
 }
 
 #[test]
+fn a_match_that_leaves_its_price_out_is_not_known_and_never_the_order_price() {
+    let mut h = H::new(true);
+    let mut event = cumulative_match("order-1", 0.7);
+    event.as_object_mut().unwrap().remove("matchPrice");
+    h.ws(true, "/spotMarket/tradeOrdersV2", event);
+    let fills = h.fill_rows();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].0, 0.0);
+    assert!((fills[0].1 - 0.2).abs() < 1e-12);
+}
+#[test]
 fn cumulative_fallback_preserves_presence_based_selected_fields_and_retry() {
     let mut h = H::new(true);
     let mut event = cumulative_match("order-1", 0.7);

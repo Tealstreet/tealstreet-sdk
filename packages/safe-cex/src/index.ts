@@ -283,6 +283,7 @@ export {
   type ExchangeAccountCredentialInput,
   type ExchangeAccountCredentialSchema,
 } from './accounts/buildExchangeAccountConfig';
+export { invalidAccountField, type InvalidAccountField } from './accounts/invalidAccountField';
 export { accountToExchangeOptions, createExchangeFromAccount } from './createExchangeFromAccount';
 export type {
   ExchangeAccountConfig,
@@ -471,7 +472,7 @@ export {
 } from './exchanges/txflow/txflow.agent';
 export type { TxflowAgentOptions, TxflowAgentApproval, TxflowAgentAuthorization } from './exchanges/txflow/txflow.agent';
 
-export type { OHLCVFrameRejection, OrderBookFrameRejection } from './exchanges/base';
+export type { FilledPartsDue, OHLCVFrameRejection, OrderBookFrameRejection } from './exchanges/base';
 export {
   attachedStopStartsWhenWhole,
   enforcesReduceOnly,

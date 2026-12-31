@@ -483,19 +483,19 @@ fn a_hyro_fill_priced_from_executed_value_has_no_binary_noise() {
 }
 
 #[test]
-fn cumulative_preparation_hyro_unpriced_report_keeps_corrected_fill_eligible() {
+fn a_hyro_fill_without_a_price_is_not_known_and_its_value_prices_the_next() {
     let mut h = startup(Variant::Hyrotrader);
     handshake(&mut h);
     hyro_snapshot(&mut h);
     emitted_fills(&mut h);
     let unpriced = hyro_fill_frame("PartiallyFilled", "0.4", "0")
-        .replace("\"price\":\"120\"", "\"price\":\"0\"")
         .replace("\"avgPrice\":\"106\"", "\"avgPrice\":\"0\"");
     h.message("/v5/private", &unpriced);
-    assert!(emitted_fills(&mut h).is_empty());
+    // Not 120, which is only what the order asked for.
+    assert_eq!(emitted_fills(&mut h), vec![(0.0, 0.4)]);
     let corrected = hyro_fill_frame("PartiallyFilled", "0.4", "40");
     h.message("/v5/private", &corrected);
-    assert_eq!(emitted_fills(&mut h), vec![(100.0, 0.4)]);
+    assert!(emitted_fills(&mut h).is_empty(), "announced once");
     h.message("/v5/private", &corrected);
     assert!(emitted_fills(&mut h).is_empty());
     h.message("/v5/private", &hyro_fill_frame("Filled", "1", "106"));

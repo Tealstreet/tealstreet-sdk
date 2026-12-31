@@ -1461,10 +1461,10 @@ fn a_refused_write_signature_is_not_sent_and_reports_no_unknown() {
     assert!(unknown_support::unknown_events(&out).is_empty());
 }
 
-/// Cancel all waits its turn behind a placement: it names what rests when it starts, so the
-/// order that placement added is cancelled too, and its answer is then done.
+/// Cancel all beside a placement takes what rests already, then the order that placement added, and
+/// its answer is then done.
 #[test]
-fn a_waiting_cancel_all_names_the_order_placed_ahead_of_it() {
+fn a_cancel_all_beside_a_placement_takes_the_order_it_added_too() {
     let mut e = engine();
     resting_order(&mut e);
     place(&mut e, 7, vec![limit("first")]);
@@ -1498,26 +1498,38 @@ fn a_waiting_cancel_all_names_the_order_placed_ahead_of_it() {
             .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. }))),
         "{out:?}"
     );
-    let cancel = (out.into_iter())
-        .find_map(|a| match a {
-            Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
-            _ => None,
-        })
-        .expect("the cancel");
-    let body: Value = serde_json::from_str(cancel.body.as_ref().unwrap()).unwrap();
-    let mut named: Vec<_> = (body["action"]["cancels"].as_array().unwrap().iter())
-        .map(|own| own["o"].as_u64().unwrap())
-        .collect();
-    named.sort_unstable();
-    assert_eq!(named, [11, 99]);
-    account_support::reply_at(
-        &mut e,
-        &cancel,
-        now,
-        200,
-        r#"{"status":"ok","confirm":"executed","code":0,"data":{"type":"CancelOrder","data":{"statuses":["success"]}}}"#,
-    );
-    let out: Vec<_> = e.drain_plain().collect();
+    let names = |cancel: &HttpRequest| {
+        let body: Value = serde_json::from_str(cancel.body.as_ref().unwrap()).unwrap();
+        let cancels = body["action"]["cancels"].as_array().unwrap().clone();
+        let mut named: Vec<_> = (cancels.iter())
+            .map(|own| own["o"].as_u64().unwrap())
+            .collect();
+        named.sort_unstable();
+        named
+    };
+    let mut asked = Vec::new();
+    let (mut out, mut now) = (out, now);
+    for _ in 0..2 {
+        let cancel = (out.into_iter())
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+                _ => None,
+            })
+            .expect("a cancel");
+        asked.push(names(&cancel));
+        now += 1_000.;
+        account_support::reply_at(
+            &mut e,
+            &cancel,
+            now,
+            200,
+            r#"{"status":"ok","confirm":"executed","code":0,"data":{"type":"CancelOrder","data":{"statuses":["success"]}}}"#,
+        );
+        out = e.drain_plain().collect();
+    }
+    // The order that rested goes first, and never again, though its row is still listed.
+    assert!(e.store().order("99").is_some());
+    assert_eq!(asked, [vec![99], vec![11]]);
     assert!(
         out.iter()
             .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 8, .. }))),

@@ -2250,7 +2250,8 @@ async fn the_range_changes_only_while_paused_and_empty() {
         let error = grid.op("grid:update", update.clone()).unwrap_err();
         assert!(error.contains("Pause the grid"), "{error}");
         grid.op("grid:pause", json!({"id": "g"})).unwrap();
-        wait(1_000).await;
+        // The levels are kept for 3 seconds, in case a fill of one is still on its way.
+        wait(4_000).await;
         grid.op("grid:update", update).unwrap();
         grid.op("grid:resume", json!({"id": "g"})).unwrap();
         wait(3_000).await;
@@ -2281,7 +2282,8 @@ async fn a_shutdown_cancels_the_levels_and_keeps_the_position_and_its_stops() {
         assert!(grid.factory.shutdown(StopReason::ServerRestart).await);
         status(&grid, "paused", "serverRestart");
         assert_eq!(grid.level_prices(), [] as [f64; 0]);
-        assert_eq!(grid.sim.open(Kind::Close).len(), 0);
+        // They can only reduce the position (lead, 2026-12-31).
+        assert_eq!(grid.sim.open(Kind::Close).len(), 2);
         assert_eq!(grid.sim.position.get(), 1.4);
         assert_eq!(grid.sim.sent(Kind::Market), 0);
         let stopped: f64 = grid.sim.live_stops().iter().map(|(size, _)| size).sum();
@@ -2331,6 +2333,206 @@ async fn a_cancel_has_its_eight_seconds_once_it_left() {
         })
         .await;
     }
+}
+
+/// A server that stops has 8 seconds, and each command leaves Hyperliquid's engine 334 ms after
+/// the last (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_cancels_every_level_in_one_command_the_nearest_first() {
+    run(async {
+        let grid = resting().await;
+        let mut levels = grid.level_prices();
+        levels.sort_by(|a, b| b.total_cmp(a));
+        assert!(grid.factory.shutdown(StopReason::ServerRestart).await);
+        assert_eq!(*grid.sim.cancels.borrow(), [levels.len()]);
+        let named = grid.sim.cancelled.borrow();
+        let price = |id: &u64| grid.sim.rows.borrow()[id].price;
+        assert_eq!(named.iter().map(price).collect::<Vec<_>>(), levels);
+    })
+    .await;
+}
+
+/// Many accounts share the exchange's request limit (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn cancelled_levels_are_settled_by_one_list_and_one_read_of_the_fills() {
+    run(async {
+        let paused = async |set: fn(&Grid)| {
+            let grid = resting().await;
+            grid.sim.lookups.set(0);
+            grid.sim.lists.set(0);
+            grid.sim.looking.set((0, 0));
+            set(&grid);
+            grid.factory.pause_all(StopReason::OwnerMoved);
+            grid
+        };
+        let reads = |grid: &Grid| {
+            let sim = &grid.sim;
+            (sim.lists.get(), sim.fill_reads.get(), sim.lookups.get())
+        };
+
+        let grid = paused(|_| {}).await;
+        wait(1_000).await;
+        assert!(grid.level_prices().is_empty());
+        assert_eq!(reads(&grid), (1, 1, 0));
+        assert_eq!(warnings(&grid), 0);
+
+        // What a level bought in the meantime is known, also when no fill was announced.
+        let grid = paused(|grid| {
+            grid.sim.silent.set(true);
+            grid.sim.execute(grid.sim.level_at(1_000.0), 0.4);
+            grid.sim.silent.set(false);
+        })
+        .await;
+        wait(1_000).await;
+        assert_eq!(
+            grid.sim.live_stops().iter().map(|stop| stop.0).sum::<f64>(),
+            0.4
+        );
+        assert_eq!(reads(&grid).0, 1);
+        assert_eq!(reads(&grid).1, 1);
+
+        // A fill the read did not have yet still counts, and has its one stop.
+        for amount in [0.4, f64::INFINITY] {
+            let grid = resting().await;
+            let id = grid.sim.level_at(1_000.0);
+            let amount = amount.min(grid.sim.rows.borrow()[&id].amount);
+            grid.sim.fills_late.set(true);
+            grid.sim.silent.set(true);
+            grid.sim.execute(id, amount);
+            grid.sim.silent.set(false);
+            grid.factory.pause_all(StopReason::OwnerMoved);
+            wait(2_000).await;
+            assert_eq!(grid.sim.fill_reads.get(), 1);
+            grid.sim.tell_fill(1_000.0, amount);
+            wait(3_000).await;
+            let stops = grid.sim.live_stops();
+            assert_eq!(
+                stops.iter().map(|stop| stop.0).sum::<f64>(),
+                amount,
+                "{stops:?}"
+            );
+            assert_eq!(grid.state()["unprotectedSize"], 0.0);
+        }
+
+        // Without the fills, and without the list, each is looked up, a few at a time.
+        let grid = paused(|grid| grid.sim.fills_fail.set(true)).await;
+        wait(1_000).await;
+        assert_eq!(reads(&grid), (1, 1, 5));
+        assert_eq!(grid.sim.looking.get(), (0, 4));
+
+        let grid = paused(|grid| grid.sim.lists_fail.set(true)).await;
+        wait(1_900).await;
+        assert_eq!(reads(&grid), (1, 0, 0));
+        wait(1_000).await;
+        assert_eq!(reads(&grid), (1, 0, 5));
+        assert_eq!(grid.sim.looking.get(), (0, 4));
+        assert_eq!(warnings(&grid), 0);
+    })
+    .await;
+}
+
+/// One order's own trouble says nothing about the others.
+#[tokio::test(start_paused = true)]
+async fn each_level_of_one_cancel_has_its_own_result() {
+    run(async {
+        let grid = resting().await;
+        let levels = grid.level_prices().len();
+        grid.sim.fail_cancel(Kind::Level, [CancelFault::Lose]);
+        grid.factory.pause_all(StopReason::OwnerMoved);
+        wait(500).await;
+        assert_eq!(grid.level_prices().len(), 1);
+        wait(20_000).await;
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+        assert_eq!(*grid.sim.cancels.borrow(), [levels, 1]);
+
+        // The trader hears about a lost answer once, not once for each level.
+        let grid = resting().await;
+        grid.sim.fail_cancel(Kind::Level, [CancelFault::Lose; 5]);
+        grid.factory.pause_all(StopReason::OwnerMoved);
+        wait(500).await;
+        assert!(
+            grid.sim
+                .told("We couldn’t confirm that 5 levels were cancelled")
+        );
+        let warned = |(op, _): &&(String, serde_json::Value)| op == "warning";
+        assert_eq!(grid.sim.emits.borrow().iter().filter(warned).count(), 1);
+        wait(20_000).await;
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+
+        // One that filled first is not a failure.
+        let grid = resting().await;
+        grid.sim.fills_before_cancel.set(true);
+        grid.factory.pause_all(StopReason::OwnerMoved);
+        wait(5_000).await;
+        assert_eq!(*grid.sim.cancels.borrow(), [levels]);
+        status(&grid, "paused", "ownerMoved");
+        assert_eq!(grid.state()["inventory"], 1.0);
+        assert_eq!(grid.state()["unprotectedSize"], 0.0);
+    })
+    .await;
+}
+
+/// The trader is cancelling one level at that moment. That is tried again soon, without a word,
+/// and the levels tried again go together too.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_that_never_left_is_tried_again_in_one_command() {
+    run(async {
+        let grid = resting().await;
+        let levels = grid.level_prices().len();
+        grid.sim
+            .fail_cancel(Kind::Level, vec![CancelFault::Refuse; levels]);
+        grid.factory.pause_all(StopReason::OwnerMoved);
+        wait(1_000).await;
+        assert_eq!(*grid.sim.cancels.borrow(), [levels, levels]);
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+        assert!(!grid.sim.told("couldn’t confirm"));
+
+        // It isn't tried for ever before the trader hears of it.
+        let grid = resting().await;
+        grid.sim
+            .fail_cancel(Kind::Level, vec![CancelFault::Refuse; 9 * levels]);
+        grid.factory.pause_all(StopReason::OwnerMoved);
+        wait(2_500).await;
+        assert!(
+            grid.sim
+                .told("We couldn’t confirm that 5 levels were cancelled")
+        );
+    })
+    .await;
+}
+
+/// The cancel never arrives before the server is gone. The restored grid finds the levels and
+/// cancels them before anything else, and a resume waits for that.
+#[tokio::test(start_paused = true)]
+async fn levels_a_restart_left_open_are_cancelled_first_after_it() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.4);
+        wait(1_000).await;
+        let levels = grid.level_prices().len();
+        grid.sim
+            .fail_cancel(Kind::Level, vec![CancelFault::Hang; levels]);
+        assert!(!grid.factory.shutdown(StopReason::ServerRestart).await);
+        assert_eq!(grid.level_prices().len(), levels);
+        let kept = saved(&grid);
+        let grid = grid.moved();
+        grid.sim.cancels.borrow_mut().clear();
+        let before = grid.sim.writes.borrow().len();
+        grid.op("grid:state", kept).unwrap();
+        wait(1_000).await;
+        assert_eq!(*grid.sim.cancels.borrow().first().unwrap(), levels);
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+        let wrote = grid.sim.writes.borrow();
+        assert!(
+            wrote[before..]
+                .iter()
+                .all(|(_, what)| what.starts_with("cancel ")),
+            "{wrote:?}"
+        );
+        assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
+        status(&grid, "paused", "serverRestart");
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -2599,10 +2801,15 @@ async fn a_restored_part_fill_has_its_stop_looked_up_before_any_warning() {
             grid.op("grid:state", kept).unwrap();
             wait(60_000).await;
             assert!(!grid.sim.told("We couldn’t confirm"));
-            // The open orders list it, so it protects even while no look-up finds it. The one too
-            // many went, as the answer to its cancel says (lead, 2026-12-31).
+            // The open orders list it, so it protects even while no look-up finds it. The closing
+            // order stays through a restart, and no look-up finds that either.
             assert_eq!(grid.state()["unprotectedSize"], 0.0);
-            status(&grid, "paused", "serverRestart");
+            let reason = if found {
+                "serverRestart"
+            } else {
+                "stopUnconfirmed"
+            };
+            status(&grid, "paused", reason);
             assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
         }
     })
@@ -3527,6 +3734,12 @@ async fn a_nuke_ends_every_grid_and_names_what_may_rest() {
             let grid = resting().await;
             if hang {
                 grid.sim.fail_cancel(Kind::Level, [CancelFault::Hang]);
+                // The levels share the lost answer, and those that leave the list are read.
+                grid.sim.publish(Change {
+                    orders: true,
+                    ..Change::default()
+                });
+                wait(100).await;
             }
             let done = grid.factory.stop_for_nuke().await;
             assert_eq!(done.stopped, ["g"]);
@@ -4334,6 +4547,7 @@ async fn a_stop_without_an_answer_is_followed_by_another_after_three_seconds() {
             wait(200_000).await;
             assert_eq!(grid.sim.live_stops(), [(0.4, false)], "{fault:?}");
             assert_eq!(grid.sim.sent(Kind::Stop), 2, "{fault:?}");
+            assert!(!grid.sim.told("confirmed"), "it had one after 3 seconds");
             // The first has turned up, and the grid runs on. One that the exchange never named may
             // still arrive, so the grid pauses beside the second (lead, 2026-12-31).
             if matches!(fault, Fault::Hang) {
@@ -4385,7 +4599,11 @@ async fn at_most_three_stops_wait_for_an_answer_at_once() {
         let told = "0.4 of your position may have no stop: we couldn’t confirm the ones";
         assert!(grid.sim.told(told));
         wait(111_000).await;
-        assert_eq!(warnings(&grid), 1, "said once");
+        assert_eq!(
+            warnings(&grid),
+            2,
+            "first that it is late, then this, each once"
+        );
         assert_eq!(stops_left(&grid), [0.0, 3_000.0, 6_000.0]);
         assert_eq!(grid.state()["unprotectedSize"], 0.4);
         // The exchange’s own refusal is proof, however late it comes.
@@ -4403,20 +4621,29 @@ async fn at_most_three_stops_wait_for_an_answer_at_once() {
 async fn in_a_shared_position_a_stop_proven_absent_is_sent_again() {
     run(async {
         let grid = with_a_part_fill(true, vec![Fault::Lose { landed: false }]).await;
-        wait(14_000).await;
+        // Told after 5 seconds, and once more with the result (lead, 2026-12-31).
+        wait(4_900).await;
+        assert!(!grid.sim.told("confirmed"));
+        wait(200).await;
+        assert!(grid.sim.told("The stop for 0.4 BTC isn’t confirmed yet"));
+        wait(8_900).await;
+        assert!(!grid.sim.told("The stop for 0.4 BTC is confirmed"));
         assert_eq!(grid.sim.sent(Kind::Stop), 1, "it is looked up first");
-        assert_eq!(grid.sim.lists.get(), 0);
+        // The cancelled levels read a list of their own.
+        grid.sim.lists.set(0);
         wait(3_000).await;
         // The second list is to show the other one, now also in a shared position.
         assert_eq!((grid.sim.lists.get(), grid.sim.sent(Kind::Stop)), (2, 2));
         assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
         assert_eq!(grid.state()["unprotectedSize"], 0.0);
         assert!(!grid.sim.told("may have no stop"));
+        assert!(grid.sim.told("The stop for 0.4 BTC is confirmed"));
 
         // Without an answer to the command it may still leave, so not even a list proves it.
         let grid = with_a_part_fill(true, vec![Fault::Vanish]).await;
         wait(125_000).await;
-        assert_eq!((grid.sim.lists.get(), grid.sim.sent(Kind::Stop)), (0, 1));
+        // The one list is the cancelled levels' own.
+        assert_eq!((grid.sim.lists.get(), grid.sim.sent(Kind::Stop)), (1, 1));
         wait(30_000).await;
         assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
         assert_eq!(grid.sim.sent(Kind::Stop), 2);
@@ -4852,7 +5079,7 @@ async fn a_missing_stop_that_turns_up_after_the_grid_has_ended_is_cancelled() {
             };
             grid.op("grid:stop", json!({"id": "g", "close": true}))
                 .unwrap();
-            wait(10_000).await;
+            wait(12_000).await;
             assert_eq!(grid.status().0, "stopped");
             assert!(
                 grid.sim
@@ -5076,15 +5303,18 @@ async fn a_missing_stop_goes_once_the_exchange_shows_the_one_in_its_place() {
         let resumed = grid.op("grid:resume", json!({"id": "g"}));
         assert!(resumed.unwrap_err().contains("hasn’t shown the stop"));
         wait(4_000).await;
-        assert_eq!(warnings(&grid), 1);
+        // The other is for when it has no answer after a second.
+        assert!(grid.sim.told("The stop for 0.4 BTC isn’t confirmed yet"));
+        assert_eq!(warnings(&grid), 2);
         // It takes too long, so the trader is told.
         wait(1_200).await;
         status(&grid, "paused", "stopUnconfirmed");
-        assert_eq!(warnings(&grid), 2);
+        assert_eq!(warnings(&grid), 3);
         let resumed = grid.op("grid:resume", json!({"id": "g"}));
         assert!(resumed.unwrap_err().contains("hasn’t shown the stop"));
         wait(1_500).await;
-        assert_eq!(warnings(&grid), 2, "said once");
+        assert_eq!(warnings(&grid), 3, "said once");
+        assert!(!grid.sim.told("The stop for 0.4 BTC is confirmed"));
         assert_eq!(cancels(&grid), 0);
         assert_eq!(grid.sim.live_stops(), [(0.4, false), (0.4, false)]);
         assert_eq!(grid.sim.sent(Kind::Level), levels);
@@ -5194,11 +5424,11 @@ async fn a_missing_stop_makes_room_after_two_minutes() {
         assert!(detail(&grid).starts_with(named), "{}", detail(&grid));
         assert!((8..=22).contains(&(grid.sim.lists.get() - lists)));
 
-        // The first two cancels get no answer, and the stop keeps its place all that time.
-        let lost = [CancelFault::Lose, CancelFault::Hang];
+        // One cancel never leaves and two get no answer. The stop keeps its place all that time.
+        let lost = [CancelFault::Refuse, CancelFault::Lose, CancelFault::Hang];
         grid.sim.fail_cancel(Kind::Stop, lost);
         let from = now_ms();
-        while cancels(&grid) < 3 {
+        while cancels(&grid) < 4 {
             wait(1).await;
             assert_eq!(grid.sim.sent(Kind::Stop), 4);
             assert!(now_ms() < from + 100_000.0, "{}", cancels(&grid));
@@ -5443,7 +5673,11 @@ async fn stops_refused_again_and_again_are_not_silent() {
         status(&grid, "paused", "stopUnconfirmed");
         assert!(grid.sim.told("0.4 of your position may have no stop"));
         wait(12_000).await;
-        assert_eq!(warnings(&grid), 1);
+        assert_eq!(
+            warnings(&grid),
+            2,
+            "first that it is late, then this, each once"
+        );
         wait(60_000).await;
         assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
         assert_eq!(grid.state()["unprotectedSize"], 0.0);
@@ -5471,10 +5705,11 @@ async fn a_second_stop_refused_while_the_first_has_no_answer_is_dropped() {
             assert_eq!(stops_left(&grid).len(), 3, "{refused:?}");
             assert_eq!(grid.sim.live_stops(), [(0.4, false)], "{refused:?}");
             wait(200_000).await;
-            // Only the first one, which the exchange never named, is said.
+            // That it is late and then confirmed, and that the exchange never named the first.
+            assert!(grid.sim.told("The stop for 0.4 BTC is confirmed"));
             status(&grid, "paused", "stopUnconfirmed");
             assert_eq!(grid.sim.sent(Kind::Market), 0, "{refused:?}");
-            assert_eq!(warnings(&grid), 1, "{refused:?}");
+            assert_eq!(warnings(&grid), 3, "{refused:?}");
         }
     })
     .await;
@@ -5613,7 +5848,7 @@ async fn after_the_trader_cancels_everything_the_fills_get_a_stop_again() {
             ..Change::default()
         });
         wait(5_000).await;
-        grid.sim.cancel_all();
+        grid.sim.someone_cancels_all();
         assert_eq!(grid.sim.live_stops(), []);
         wait(20_000).await;
         assert_eq!(stopped_size(&grid), 0.4);

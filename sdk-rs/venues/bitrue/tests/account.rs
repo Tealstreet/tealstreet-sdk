@@ -39,6 +39,9 @@ impl Harness {
     }
     /// `streaming`: the key's signer can open the account stream.
     fn build(market: &str, streaming: bool) -> Self {
+        Self::start_at(0.0, market, streaming, streaming)
+    }
+    fn start_at(now: f64, market: &str, streaming: bool, open: bool) -> Self {
         let mut e = support::engine(Options {
             key: Some("key".into()),
             secret: Some("secret".into()),
@@ -48,7 +51,7 @@ impl Harness {
             let policy = safe_cex_engine::signing_policy::PrivateFeedPolicy::RestOnly;
             e.set_private_feed_policy(policy).unwrap();
         }
-        e.start(0.0);
+        e.start(now);
         let mut h = Self {
             e,
             pending: vec![],
@@ -59,13 +62,13 @@ impl Harness {
             held: None,
             pinged: 0.0,
             reopened: 0,
-            now: 0.0,
+            now,
             order_z: 0,
         };
         h.collect();
         h.reply("/contracts", market);
-        if !streaming {
-            assert!(!h.pending.iter().any(|r| r.url.contains("listenKey")));
+        if !open {
+            assert!(streaming || !h.pending.iter().any(|r| r.url.contains("listenKey")));
             h.opening_read = false;
             h.opening_orders = false;
             return h;
@@ -92,7 +95,7 @@ impl Harness {
             })
             .unwrap();
         // The engine takes nothing from a connection its host has not opened.
-        h.e.handle(0.0, Event::WsOpened { socket: h.private });
+        h.e.handle(now, Event::WsOpened { socket: h.private });
         h.collect();
         h
     }
@@ -2047,6 +2050,10 @@ mod gap {
         key: &'static str,
         /// To a placement or a cancel.
         write: &'static str,
+        /// Bitrue's clock against this computer's.
+        ahead: f64,
+        /// The answer to a read of its clock instead, as `(status, body)`.
+        clock: Option<(u16, &'static str)>,
     }
     impl Default for Venue {
         fn default() -> Self {
@@ -2060,6 +2067,8 @@ mod gap {
                 account: EMPTY,
                 key: r#"{"code":200,"data":{"listenKey":"next-key"}}"#,
                 write: ACCEPTED,
+                ahead: 0.0,
+                clock: None,
             }
         }
     }
@@ -2159,7 +2168,15 @@ mod gap {
                     let request = self.pending.remove(at);
                     let url = request.url.to_string();
                     let btc = url.contains("E-BTC-USDT");
+                    let time = format!(
+                        r#"{{"serverTime":{},"timezone":"China Standard Time"}}"#,
+                        self.now + venue.ahead
+                    );
                     let answer = [
+                        (
+                            "/v1/time",
+                            venue.clock.map_or(time.as_str(), |(_, body)| body),
+                        ),
                         ("listenKey", venue.key),
                         ("/openOrders", if btc { &venue.list } else { NONE }),
                         ("/v2/order?", &venue.order(&url)),
@@ -2171,8 +2188,9 @@ mod gap {
                     let (_, body) = answer.iter().find(|(path, _)| url.contains(path)).unwrap();
                     let read = ["/openOrders", "/v2/order?", "/myTrades"];
                     let read = read.iter().any(|path| url.contains(path));
+                    let clock = venue.clock.filter(|_| url.contains("/v1/time"));
                     asked.push(url);
-                    match venue.refused.filter(|_| read) {
+                    match venue.refused.filter(|_| read).or(clock) {
                         Some((status, body)) => self.respond_with(status, request, body),
                         None => self.respond(request, body),
                     }
@@ -2508,6 +2526,207 @@ mod gap {
         };
         h.run(6_000.0, &venue);
         assert_eq!(h.announced(), [(95.0, 60.0)]);
+    }
+
+    /// A session at `DAY` whose account stream never opens: Bitrue refuses it, or none is wanted.
+    fn without_a_stream(refused: bool) -> (Harness, Venue) {
+        let mut h = Harness::start_at(DAY as f64, MARKET, refused, false);
+        h.pinged = h.now;
+        let venue = Venue {
+            key: KEY_REFUSED,
+            ..Venue::default()
+        };
+        (h, venue)
+    }
+
+    /// An order placed elsewhere that filled whole before any list or event showed it.
+    #[test]
+    fn without_a_stream_at_all_an_order_never_seen_is_announced_from_the_position_it_moved() {
+        for (at_start, refused) in [(true, true), (false, true), (true, false), (false, false)] {
+            let (mut h, mut venue) = without_a_stream(refused);
+            if !at_start {
+                h.run(120_000.0, &venue);
+            }
+            let at = h.now as u64 + 500;
+            venue.book = vec![
+                trade(1, "554", "BUY", 3, 90, DAY - 1_000),
+                trade(2, "555", "BUY", 4, 101, at),
+                trade(3, "555", "BUY", 6, 103, at + 1),
+            ];
+            venue.account = POSITION;
+            h.run(1_000.0, &venue);
+            h.run(60_000.0, &venue);
+            assert_eq!(
+                h.announced(),
+                [(101.0, 40.0), (103.0, 60.0)],
+                "{at_start} {refused}"
+            );
+            // Closed again, and nothing is held any more.
+            venue
+                .book
+                .push(trade(4, "556", "SELL", 10, 104, h.now as u64 + 1));
+            venue.account = EMPTY;
+            let asked = h.run(60_000.0, &venue);
+            assert_eq!(h.announced(), [(104.0, 100.0)], "{at_start} {refused}");
+            let searched = asked.iter().filter(|url| url.contains("/myTrades"));
+            assert!(searched.count() <= 3, "only after a change");
+            assert!(h.not_known().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_stream_that_never_comes_back_does_not_hide_an_order_never_seen() {
+        let mut h = Harness::new();
+        h.seed();
+        let mut venue = Venue::listing(ORDER.into());
+        h.run(1_000.0, &venue);
+        h.drop_stream();
+        venue.key = KEY_REFUSED;
+        h.run(300_000.0, &venue);
+        venue.book = vec![trade(1, "555", "BUY", 10, 101, h.now as u64 + 500)];
+        venue.account = POSITION;
+        h.run(20_000.0, &venue);
+        assert_eq!(h.announced(), [(101.0, 100.0)]);
+        h.run(60_000.0, &venue);
+        assert!(h.announced().is_empty(), "once");
+    }
+
+    #[test]
+    fn old_and_new_fills_are_told_apart_by_bitrues_clock() {
+        for ahead in [-15_000.0, 0.0, 15_000.0] {
+            let (mut h, mut venue) = without_a_stream(true);
+            venue.ahead = ahead;
+            let start = (DAY as f64 + ahead) as u64;
+            venue.book = vec![
+                trade(1, "555", "BUY", 4, 101, start - 500),
+                trade(2, "555", "BUY", 6, 103, start + 500),
+            ];
+            venue.account = POSITION;
+            h.run(60_000.0, &venue);
+            assert_eq!(h.announced(), [(103.0, 60.0)], "{ahead}");
+        }
+    }
+
+    #[test]
+    fn a_clock_that_stays_unreadable_only_delays_the_search() {
+        let (mut h, mut venue) = without_a_stream(true);
+        venue.clock = Some((200, "{}"));
+        venue.book = vec![trade(1, "555", "BUY", 10, 101, DAY + 500)];
+        venue.account = POSITION;
+        let asked = h.run(180_000.0, &venue);
+        assert_eq!(h.announced(), [(101.0, 100.0)]);
+        // Five in about 30 s, and one a minute from then on.
+        assert_eq!(clock_reads(&asked), 7);
+    }
+
+    fn clock_reads(asked: &[String]) -> usize {
+        let clock = asked.iter().filter(|url| url.contains("/v1/time"));
+        clock.count()
+    }
+    /// Two orders filled around the start of a session on Bitrue's clock, 15 s ahead of this one.
+    fn around_the_start() -> (Harness, Venue) {
+        let (h, mut venue) = without_a_stream(true);
+        venue.ahead = 15_000.0;
+        venue.book = vec![
+            trade(1, "555", "BUY", 4, 101, DAY + 14_500),
+            trade(2, "556", "BUY", 6, 103, DAY + 15_500),
+        ];
+        (h, venue)
+    }
+
+    #[test]
+    fn a_limit_on_reading_the_clock_is_waited_out_and_never_leads_to_this_computers() {
+        let (mut h, mut venue) = around_the_start();
+        venue.clock = Some((429, "{}"));
+        venue.account = POSITION;
+        let asked = h.run(600_000.0, &venue);
+        // At once, then after 5, 10, 20 and 40 s, and once a minute from then on.
+        let reads = clock_reads(&asked);
+        assert!((10..=15).contains(&reads), "{reads}");
+        assert!(h.announced().is_empty(), "nothing is judged by a guess");
+        venue.clock = None;
+        h.run(70_000.0, &venue);
+        assert_eq!(h.announced(), [(103.0, 60.0)]);
+        assert!(h.not_known().is_empty());
+    }
+
+    #[test]
+    fn a_limit_on_anything_holds_the_clock_back_too() {
+        for limited in [false, true] {
+            let (mut h, mut venue) = around_the_start();
+            venue.clock = Some((200, "{}"));
+            venue.account = POSITION;
+            // The search waits for the clock, whose second failure is waited out until 36 s.
+            assert_eq!(clock_reads(&h.run(33_000.0, &venue)), 2);
+            venue.refused = limited.then_some((429, "{}"));
+            assert_eq!(clock_reads(&h.run(2_500.0, &venue)), 0);
+            let reads = clock_reads(&h.run(1_500.0, &venue));
+            assert_eq!(reads, usize::from(!limited));
+        }
+    }
+
+    /// What this computer's clock already judged stays announced, once. The rest goes by Bitrue's.
+    #[test]
+    fn bitrues_clock_takes_over_when_it_can_be_read_again() {
+        let (mut h, mut venue) = around_the_start();
+        venue.clock = Some((200, "{}"));
+        venue.account = POSITION;
+        h.run(70_000.0, &venue);
+        assert_eq!(h.announced(), [(101.0, 40.0), (103.0, 60.0)]);
+        venue.clock = None;
+        assert_eq!(clock_reads(&h.run(60_000.0, &venue)), 1);
+        // An order first seen now: part of it filled before the session, by Bitrue's clock only.
+        venue.book.push(trade(3, ID, "BUY", 1, 104, DAY + 14_800));
+        venue.book.push(trade(4, ID, "BUY", 3, 105, DAY + 15_800));
+        venue.list = row("PART_FILLED", 40);
+        let asked = h.run(300_000.0, &venue);
+        assert_eq!(h.announced(), [(105.0, 30.0)]);
+        assert_eq!(clock_reads(&asked), 0, "read once");
+    }
+
+    #[test]
+    fn how_an_order_ended_is_asked_without_the_clock_and_its_trades_wait_for_it() {
+        for (order, filled) in [("CANCELED", 0), ("FILLED", 100)] {
+            let mut h = Harness::new();
+            h.held = Some("/v1/time");
+            h.seed();
+            h.run(1_000.0, &Venue::listing(ORDER.into()));
+            h.drop_stream();
+            let venue = Venue {
+                order: row(order, filled),
+                trades: trades(&[(10, 101)]),
+                ..Venue::default()
+            };
+            let asked = h.run(5_000.0, &venue);
+            assert!(asked.iter().any(|url| url.contains("/v2/order?")));
+            let ended = h.e.store().order(ID).map(|order| order.status);
+            let known = (filled == 0).then_some(OrderStatus::Canceled);
+            assert_eq!(ended, known, "{order}");
+            assert!(!asked.iter().any(|url| url.contains("/myTrades")));
+            h.held = None;
+            h.run(5_000.0, &venue);
+            let fills: &[_] = if filled > 0 { &[(101.0, 100.0)] } else { &[] };
+            assert_eq!(h.announced(), fills, "{order}");
+        }
+    }
+
+    #[test]
+    fn a_refused_clock_read_says_nothing_about_the_key() {
+        let refusals = [
+            (401, "{}"),
+            (400, r#"{"code":-2015,"msg":"Invalid API-key"}"#),
+        ];
+        for clock in refusals {
+            let mut h = Harness::new();
+            let request = h.take("/v1/time");
+            h.respond_with(clock.0, request, clock.1);
+            let refused = |a: &Action| format!("{a:?}").contains("refused the API key");
+            assert!(!h.actions.iter().any(refused), "{clock:?}");
+            // The account read says it.
+            let request = h.take("/account");
+            h.respond_with(clock.0, request, clock.1);
+            assert!(h.actions.iter().any(refused), "{clock:?}");
+        }
     }
 
     #[test]

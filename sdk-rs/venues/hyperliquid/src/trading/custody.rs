@@ -77,6 +77,10 @@ impl Custody {
     pub(super) fn owner(&self) -> safe_cex_engine::request_context::Owner {
         self.preflight.owner()
     }
+    /// The answered write not settled yet.
+    pub(super) fn answered(&self) -> Option<Context> {
+        self.context.clone()
+    }
     pub(super) fn parked(&self) -> bool {
         self.wait.is_some()
     }
@@ -107,11 +111,16 @@ impl Hyperliquid {
             );
             return;
         }
+        if let Some(error) = self.setup_refusal() {
+            cx.refuse_command(Operation::Mutation, job.amend_error(error));
+            return;
+        }
         let selected = self.credentials.select(CredentialRole::Mutation);
         let authority = match selected {
             Ok((selection, identity)) if !self.options.public_data_only => {
                 if let Err(error) = identity.verified_signing_address() {
-                    cx.refuse_command(Operation::Mutation, job.amend_error(error.venue_error()));
+                    let error = self.signing_refusal(error.venue_error(), job.changes_setting());
+                    cx.refuse_command(Operation::Mutation, job.amend_error(error));
                     return;
                 }
                 selection.authority(identity)
@@ -133,7 +142,8 @@ impl Hyperliquid {
                 algorithm: Algorithm::Secp256k1Digest,
             }],
         ) {
-            cx.refuse_command(Operation::Mutation, job.amend_error(error.venue_error()));
+            let error = self.signing_refusal(error.venue_error(), job.changes_setting());
+            cx.refuse_command(Operation::Mutation, job.amend_error(error));
             return;
         }
         let remaining = match cx.command_wait() {
@@ -319,6 +329,7 @@ impl Hyperliquid {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         context: &Context,
+        bound: f64,
     ) -> Result<(), VenueError> {
         let custody = self
             .trading
@@ -329,8 +340,8 @@ impl Hyperliquid {
         let (Some(plan), Some(slot)) = (&custody.plan, &custody.slot) else {
             return Err(safe_cex_engine::request_context::Error::State.venue_error());
         };
-        // The amend's own bound ends first; the engine's only backs it up.
-        let bound = AMEND_READ_MS as u32 + 1_000;
+        // The caller's own bound ends first; the engine's only backs it up.
+        let bound = bound as u32 + 1_000;
         let wait = cx
             .serial_plan_settle_wait(plan, slot, context, bound)
             .map_err(|e| e.venue_error())?;
@@ -520,13 +531,14 @@ impl Hyperliquid {
         action: &Action,
         effect: Effect,
     ) -> Result<(), VenueError> {
+        let setting = effect.changes_setting();
         let (_, identity, claim) = self
             .credentials
             .select_with_nonce(
                 CredentialRole::Mutation,
                 &safe_cex_engine::nonce::HYPERLIQUID_AGENT,
             )
-            .map_err(|e| e.sign_error().venue_error())?;
+            .map_err(|e| self.signing_refusal(e.sign_error().venue_error(), setting))?;
         let recipe = sign::dispatch::Exchange::new(
             identity,
             claim,
@@ -535,7 +547,7 @@ impl Hyperliquid {
             self.options.vault.clone().filter(|vault| !vault.is_empty()),
             self.options.testnet,
         )
-        .map_err(|e| e.venue_error())?;
+        .map_err(|e| self.signing_refusal(e.venue_error(), setting))?;
         let url = recipe.url().to_owned();
         let authority = self
             .credentials
@@ -1136,6 +1148,7 @@ impl Hyperliquid {
             return;
         }
         self.restore_cancel(cx, &request.effect);
+        error = self.signing_refusal(error, request.effect.changes_setting());
         if error.outcome.is_none()
             && matches!(error.kind, Some(ErrorKind::Network | ErrorKind::Timeout))
         {

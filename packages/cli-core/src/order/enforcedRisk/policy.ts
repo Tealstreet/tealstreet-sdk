@@ -319,6 +319,8 @@ export type ReservationOp =
       readonly asOf: number;
       readonly positions: ReservationLegPositions;
       readonly held: readonly string[];
+      /** There was no gap: `positions` come from a read asked for after `asOf`. */
+      readonly read?: true;
     };
 
 /** The ledger refused the step and is unchanged (crate `ReservationError`). */

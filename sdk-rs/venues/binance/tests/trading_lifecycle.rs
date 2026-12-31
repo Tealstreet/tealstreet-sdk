@@ -372,6 +372,25 @@ fn spot_cancel_all_preserves_a_new_incarnation_outside_its_original_native_targe
     }
 }
 
+/// Binance answers so when nothing is open on the symbol.
+#[test]
+fn a_spot_cancel_all_that_finds_nothing_open_is_done() {
+    let mut h = ready(Variant::Spot);
+    h.event(Event::Command(Command::CancelSymbolOrders {
+        command: 95,
+        symbol: "BTCUSDT".into(),
+    }));
+    let cancel = h.take("/api/v3/openOrders");
+    assert_eq!(cancel.method, safe_cex_engine::Method::Delete);
+    h.reply(
+        cancel.id,
+        400,
+        "",
+        r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+    );
+    assert!(h.result(95).is_some_and(|result| result.is_ok()));
+}
+
 #[test]
 fn concurrent_amendment_cannot_cancel_and_replace_the_same_original_twice() {
     for variant in [Variant::Spot, Variant::CoinM] {

@@ -1372,7 +1372,7 @@ fn conditional_amount_replacement_preserves_trigger_and_execution() {
 }
 
 #[test]
-fn overlapping_cancel_rejects_and_late_failure_cannot_rollback_the_retry() {
+fn an_overlapping_cancel_shares_the_first_answer_and_a_late_failure_cannot_roll_back_the_retry() {
     let mut e = engine();
     e.store_mut().upsert_order(order("1", OrderType::Limit));
     let actions = command(
@@ -1391,9 +1391,13 @@ fn overlapping_cancel_rejects_and_late_failure_cannot_rollback_the_retry() {
         },
     );
     assert!(writes(&actions).is_empty());
-    assert!(actions.iter().any(|action| matches!(action,
-        Action::Notice(Notice::CommandFailed { command: 2, error })
-        if error.legacy_text() == "Order amendment or cancellation is already in flight")));
+    let ended = |actions: &[Action], id| {
+        actions.iter().any(|action| {
+            matches!(action, Action::Notice(Notice::CommandFailed { command, error })
+                if *command == id && error.outcome == Some(safe_cex_engine::Outcome::Unknown))
+        })
+    };
+    assert!(!ended(&actions, 2));
     assert_eq!(e.store().order("1").unwrap().status, OrderStatus::Canceling);
     e.handle(
         1002.0,
@@ -1404,9 +1408,7 @@ fn overlapping_cancel_rejects_and_late_failure_cannot_rollback_the_retry() {
     );
     let actions = e.drain_actions().collect::<Vec<_>>();
     assert!(writes(&actions).is_empty());
-    assert!(actions.iter().any(|action| matches!(action,
-        Action::Notice(Notice::CommandFailed { command: 1, error })
-        if error.message == "first timeout" && error.outcome == Some(safe_cex_engine::Outcome::Unknown))));
+    assert!(ended(&actions, 1) && ended(&actions, 2), "{actions:?}");
     assert_eq!(e.store().order("1").unwrap().status, OrderStatus::Open);
     let actions = command(
         &mut e,

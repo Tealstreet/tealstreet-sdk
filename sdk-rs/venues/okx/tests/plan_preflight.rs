@@ -1022,8 +1022,8 @@ fn a_batch_that_also_closes_sends_the_close_and_names_the_orders_it_left_out() {
     assert_eq!(
         error.message,
         "Order size 1 contract is below OKX's minimum of 4 contracts. That is the BTCUSDT order, so \
-         none of the 2 opening orders were sent. Use fewer orders or a larger total. The other \
-         orders were sent."
+         none of the 2 opening orders on that market were sent. Use fewer orders or a larger total. \
+         The other orders were sent."
     );
     let elements = error.elements.as_ref().expect("each order's result");
     assert!(matches!(&elements[0].result, ElementResult::NotSent { .. }));

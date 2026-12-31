@@ -339,6 +339,14 @@ impl Hyperliquid {
             }
             self.schedule_orders(cx);
         }
+        if self
+            .trading
+            .active
+            .as_ref()
+            .is_some_and(|job| job.linked_entry)
+        {
+            self.move_legs(cx, &source.id, resting.then_some(id.as_str()));
+        }
         if let Some(job) = self.trading.active.as_mut() {
             if job.linked_entry {
                 self.account.native_linked_orders.insert(id.clone());
