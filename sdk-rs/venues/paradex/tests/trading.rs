@@ -4608,7 +4608,8 @@ fn assert_batch_refusal(h: &Harness, command: u32, accepted: Vec<String>, messag
 fn parity_later_native_rule_violations_reach_the_venue_after_the_first_batch() {
     // Legacy TS: packages/safe-cex/src/__tests__/reference/paradex/paradex.exchange.ts:1574-1593,1683-1713,1949-1965.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: paradex | trading.rs:423/ten-row-batch-and-serial-placement
-    for (amount, price) in [(0.5, 100.0), (6.0, 100.0), (1.0, 100.05)] {
+    // A row below the minimum left this list with TEAL-1400: the engine refuses its batch, see the next test.
+    for (amount, price) in [(6.0, 100.0), (1.0, 100.05)] {
         let mut h = private();
         parity_market_limits(&mut h, 1.0);
         h.receipt_trace.clear();
@@ -4659,6 +4660,32 @@ fn parity_later_native_rule_violations_reach_the_venue_after_the_first_batch() {
                 .all(|request| request.method == Method::Get)
         );
     }
+}
+
+#[test]
+fn a_batch_with_a_row_below_the_minimum_sends_nothing() {
+    let mut h = private();
+    parity_market_limits(&mut h, 1.0);
+    h.receipt_trace.clear();
+    let mut good = opts(OrderType::Limit);
+    good.client_order_id = None;
+    good.amount = 1.0;
+    let mut orders = vec![good.clone(); 10];
+    orders.push(PlaceOrderOpts {
+        amount: 0.5,
+        ..good
+    });
+    place(&mut h, 91, orders);
+    let error = h.result(91).unwrap_err();
+    assert!(
+        error.contains("none of the 11 orders were sent. Use fewer orders or a larger total."),
+        "{error}"
+    );
+    assert!(
+        !h.receipt_trace
+            .iter()
+            .any(|entry| matches!(entry, ReceiptTrace::Http(_)))
+    );
 }
 
 #[test]
