@@ -2366,6 +2366,9 @@ impl Venue for Hyperliquid {
         self.discard_history_owner(owner);
         self.account.fresh_positions.retired(owner);
     }
+    fn standing_notices(&self) -> Vec<safe_cex_engine::LogEvent> {
+        self.account.small_stops.standing()
+    }
     fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
         self.settle_retired_setting(cx);
         self.resume_after_retirement(cx);
