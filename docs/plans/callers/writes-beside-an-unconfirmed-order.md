@@ -40,6 +40,12 @@ neither knows of any. Otherwise it is the coins of both, a side only where they 
 the page engine, which first takes over what earlier ones left unanswered. The server answers within the account's read
 permits, refusing past them, which reads as `cannotTell`.
 
+**It lists what the engine's own cancel-all is unsure of, from the same record.** Besides writes without an
+answer, that is a coin with an accepted order that has no row yet, and a coin whose cancel-all ended `Unknown`.
+The first goes once the exchange shows the order, says it ended, or answers a newer complete order list; the
+second once such a list arrives. Both come without a side. A cancel-all that ends `Unknown` stays `Unknown`
+whatever this answer says: an empty list never overrules it.
+
 **The answer covers one page and its worker or server, not other open tabs.** Each tab's engine knows only the orders it
 sent. Never show an empty answer as "nothing unconfirmed anywhere".
 

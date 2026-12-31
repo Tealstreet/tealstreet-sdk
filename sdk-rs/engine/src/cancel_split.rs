@@ -426,6 +426,8 @@ pub(crate) struct Splits {
     writes: Vec<Write>,
     /// What those that ended left, until the venue says how it stands.
     landed: Vec<Landed>,
+    /// The symbols (empty: the account) whose cancel-all ended Unknown, until a complete list asked for in this epoch or later.
+    doubts: Vec<(String, u64)>,
     /// The IDs edits gave orders that a cancel here still names.
     renamed: Vec<String>,
     dispatching: Option<CommandId>,
@@ -519,6 +521,7 @@ impl Splits {
 
     /// Lets go of the accepted orders whose state the venue has told since.
     fn catch_up(&mut self, store: &Store, locks: &OrderLocks) {
+        (self.doubts).retain(|(on, since)| !locks.listed_since(on, *since));
         self.landed.retain(|own| !own.shown(store));
         let (over, landed): (Vec<_>, Vec<_>) =
             (std::mem::take(&mut self.landed).into_iter()).partition(|own| own.listed(locks));
@@ -528,6 +531,34 @@ impl Splits {
             own.unlisted.retain(|id| !over(id));
             own.strays.retain(|own| !over(&own.id));
         }
+    }
+
+    /// The symbols (empty: the account) on which an accepted order has no row yet, or a cancel-all
+    /// ended Unknown: what the next cancel-all would not be sure of either.
+    pub(crate) fn unconfirmed(&self, store: &Store, locks: &OrderLocks) -> Vec<String> {
+        let account = [String::new()];
+        let landed = (self.landed.iter()).filter(|own| !own.shown(store) && !own.listed(locks));
+        let doubts = (self.doubts.iter()).filter(|(on, since)| !locks.listed_since(on, *since));
+        let mut on: Vec<String> = landed
+            .flat_map(|own| own.symbols.as_deref().unwrap_or(&account).to_vec())
+            .chain(doubts.map(|(on, _)| on.clone()))
+            .collect();
+        on.sort();
+        on.dedup();
+        on
+    }
+
+    /// A cancel-all on `symbol` ended with `result`.
+    fn doubt(&mut self, symbol: String, result: &Result<String, VenueError>, locks: &OrderLocks) {
+        if (result.as_ref()).is_err_and(|error| error.outcome == Some(Outcome::Unknown)) {
+            self.doubts.retain(|(on, _)| *on != symbol);
+            self.doubts.push((symbol, locks.token() + 1));
+        }
+    }
+
+    /// Whether something waits for a list newer than any asked for in epoch `at`.
+    pub(crate) fn wants_newer(&self, at: u64) -> bool {
+        self.doubts.iter().any(|(_, since)| *since > at)
     }
 
     /// The venue accepted a request of `command` in epoch `at`.
@@ -987,7 +1018,8 @@ impl Splits {
             own.stage = Stage::Waiting;
             // The cancel-all itself went first: its failure is the answer.
             if own.wide && result.is_err() {
-                self.sweeps.swap_remove(at);
+                let own = self.sweeps.swap_remove(at);
+                self.doubt(own.symbol, &result, locks);
                 return Terminal::Ends(result);
             }
             if own.by_id {
@@ -1047,7 +1079,7 @@ impl Splits {
             Some(verdict) if result.is_ok() && !unsure => Err(verdict),
             _ => result,
         };
-        Terminal::Ends(match result {
+        let result = match result {
             // Every order it knew is cancelled, but "done" would say nothing is left open.
             Ok(_) if unsure => Err(unconfirmed()),
             Ok(_) if own.kept.iter().any(|id| own.is_open(id, store)) => {
@@ -1064,7 +1096,9 @@ impl Splits {
                 Err(unconfirmed())
             }
             result => result,
-        })
+        };
+        self.doubt(own.symbol, &result, locks);
+        Terminal::Ends(result)
     }
 
     fn split_terminal(

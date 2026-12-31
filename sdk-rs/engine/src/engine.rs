@@ -4756,6 +4756,16 @@ impl crate::engine::CoreCx<'_> {
         ) {
             self.publish_kept_cancel(command, result);
         }
+        self.date_cancel_doubts();
+    }
+
+    /// An order list asked for from now on settles what a cancel-all could not be sure of.
+    #[cfg(feature = "cancel-split")]
+    fn date_cancel_doubts(&mut self) {
+        let core = &mut *self.io.core;
+        if core.cancel_splits.wants_newer(core.order_locks.token()) {
+            core.order_locks.advance();
+        }
     }
 
     /// `command` gives up its orders with `result`, its own part's where it goes out in parts.
@@ -4975,12 +4985,14 @@ impl crate::engine::CoreCx<'_> {
         command: CommandId,
         result: Result<String, VenueError>,
     ) -> Option<Result<String, VenueError>> {
-        match self.io.core.cancel_splits.terminal(
+        let terminal = self.io.core.cancel_splits.terminal(
             command,
             result,
             self.store,
             &self.io.core.order_locks,
-        ) {
+        );
+        self.date_cancel_doubts();
+        match terminal {
             crate::cancel_split::Terminal::Ends(result) => Some(result),
             crate::cancel_split::Terminal::Held => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -7486,10 +7498,23 @@ impl<V: Venue> Engine<V> {
 
     /// The coins (`""`: the account) with a placement or amend that has no answer yet, or whose
     /// answer was lost and no fresh order read has settled it, each with the side of those orders
-    /// where all of them are known to share one. `None` where this venue's engine cannot tell.
+    /// where all of them are known to share one. So is a coin whose accepted order has no row yet, and
+    /// one whose cancel-all ended Unknown, both from the record that cancel-all itself decides by.
+    /// `None` where this venue's engine cannot tell.
     pub fn unconfirmed_orders(&self) -> Option<Vec<(String, Option<crate::model::OrderSide>)>> {
         #[cfg(feature = "order-locks")]
-        return self.io.core.order_locks.unconfirmed();
+        {
+            let known = self.io.core.order_locks.unconfirmed();
+            #[cfg(feature = "cancel-split")]
+            let known = {
+                let core = &self.io.core;
+                let more = core
+                    .cancel_splits
+                    .unconfirmed(&self.store, &core.order_locks);
+                crate::order_locks::with_symbols(known, more)
+            };
+            known
+        }
         #[cfg(not(feature = "order-locks"))]
         None
     }
@@ -13134,6 +13159,84 @@ mod streaming_tests {
             assert_eq!(all.last(), Some(&(3, end.to_owned())), "{case}");
             assert!(engine.store.order("9").is_some());
         }
+    }
+
+    /// What makes a cancel-all end Unknown is in the list of coins to check, before it and after.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn the_coin_of_an_accepted_order_without_a_row_is_listed_as_unconfirmed() {
+        let limit = r#""type":"limit","side":"buy""#;
+        let coin = |name: &str| Some(vec![(name.to_owned(), None)]);
+        // What the exchange says of the order next, and whether the coin is still listed then.
+        for (known, still) in [
+            ("nothing", true),
+            ("its row", false),
+            ("its fill at once", false),
+            ("an earlier list", true),
+            ("a later list", false),
+        ] {
+            let mut engine = with_orders(&["1"]);
+            assert_eq!(engine.unconfirmed_orders(), Some(vec![]));
+            let early = engine.io.core.order_locks.token();
+            place(&mut engine, 1, limit);
+            let core = &mut engine.io.core;
+            (core.cancel_splits).accepted(1, || core.order_locks.advance());
+            answer(&mut engine, 1, "now 8");
+            ended(&mut engine);
+            assert_eq!(engine.unconfirmed_orders(), coin("A"), "{known}");
+            let locks = &mut engine.io.core.order_locks;
+            let later = locks.token();
+            match known {
+                "its row" => list(&mut engine, "8", limit),
+                "its fill at once" => {
+                    list(&mut engine, "8", limit);
+                    engine.store.update_order("8", |row| {
+                        row.status = crate::model::OrderStatus::Closed;
+                    });
+                }
+                "an earlier list" => locks.reconciled(Some("A"), early),
+                "a later list" => locks.reconciled(Some("A"), later),
+                _ => {}
+            }
+            let listed = if still { coin("A") } else { Some(vec![]) };
+            assert_eq!(engine.unconfirmed_orders(), listed, "{known}");
+        }
+    }
+
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_that_ends_unknown_leaves_its_coin_listed_until_a_newer_list() {
+        let limit = r#""type":"limit","side":"buy""#;
+        let mut engine = with_orders(&["1"]);
+        place(&mut engine, 1, limit);
+        let core = &mut engine.io.core;
+        (core.cancel_splits).accepted(1, || core.order_locks.advance());
+        answer(&mut engine, 1, "now 8");
+        place(
+            &mut engine,
+            2,
+            r#""type":"stop_market","side":"sell","reduceOnly":true"#,
+        );
+        cancel_all(&mut engine, 3);
+        answer(&mut engine, 3, "ok");
+        answer(&mut engine, 2, "refused");
+        let mut all = ended(&mut engine);
+        while !all.iter().any(|own| own.0 == 3) {
+            answer(&mut engine, 3, "unknown");
+            all.extend(ended(&mut engine));
+        }
+        assert_eq!(all.last(), Some(&(3, "Unknown".to_owned())));
+        // Even once the order itself is known to have ended.
+        list(&mut engine, "8", limit);
+        end_row(&mut engine, "8");
+        let coin = Some(vec![("A".to_owned(), None)]);
+        assert_eq!(engine.unconfirmed_orders(), coin);
+        let locks = &mut engine.io.core.order_locks;
+        let newer = locks.token();
+        locks.reconciled(Some("A"), newer - 1);
+        assert_eq!(engine.unconfirmed_orders(), coin, "asked for too early");
+        engine.io.core.order_locks.reconciled(Some("A"), newer);
+        assert_eq!(engine.unconfirmed_orders(), Some(vec![]));
     }
 
     /// The same for the ID an edit gave: its old row may still be listed, and is not asked for.

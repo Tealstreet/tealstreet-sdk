@@ -79,6 +79,26 @@ pub(crate) struct Busy {
     pub cancels: bool,
 }
 
+/// `known` with these symbols too, whose orders' side is not known. Beside an engine that cannot
+/// tell, one of them means that an order is unconfirmed and nobody knows how many more.
+#[cfg(feature = "cancel-split")]
+pub(crate) fn with_symbols(
+    known: Option<Vec<(String, Option<OrderSide>)>>,
+    more: Vec<String>,
+) -> Option<Vec<(String, Option<OrderSide>)>> {
+    let Some(mut known) = known else {
+        return (!more.is_empty()).then(|| vec![(String::new(), None)]);
+    };
+    for symbol in more {
+        match known.iter_mut().find(|(own, _)| *own == symbol) {
+            Some((_, side)) => *side = None,
+            None => known.push((symbol, None)),
+        }
+    }
+    known.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(known)
+}
+
 /// `held`: `None` for a mark that blocks nothing.
 fn seal(marks: &mut HashMap<String, Mark>, symbol: &str, epoch: u64, held: Option<&Held>) {
     let mark = marks.entry(symbol.to_owned()).or_insert(Mark {
