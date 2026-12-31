@@ -1516,6 +1516,10 @@ impl Venue for BinanceFutures {
     fn display_name(&self) -> Option<&str> {
         Some("Binance")
     }
+    // `closePosition`. Portfolio Margin sends a sized stop instead.
+    fn close_stops_ignore_size(&self) -> bool {
+        matches!(self.options.variant, Variant::UsdM | Variant::CoinM)
+    }
     // Futures `limits.amount.min` is max(LOT_SIZE, MARKET_LOT_SIZE) minQty; MARKET_LOT_SIZE
     // binds market orders only, so other kinds take LOT_SIZE, or the step where it is unknown.
     // Spot's NOTIONAL has `applyMinToMarket` true on every symbol (live, 2026-12-22): not read.

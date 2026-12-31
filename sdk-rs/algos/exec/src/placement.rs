@@ -12,6 +12,8 @@ pub(crate) struct Placement {
     best: bool,
     stop: Option<String>,
     reduce: bool,
+    /// A stop loss or take profit.
+    exit: bool,
     post_only: bool,
 }
 pub(crate) fn number(text: &str) -> Option<f64> {
@@ -119,6 +121,7 @@ pub(crate) fn parse(
             best,
             stop: stop.clone(),
             reduce,
+            exit: false,
             post_only: args.iter().any(|a| a == "po"),
         })
         .collect())
@@ -153,6 +156,19 @@ pub(crate) fn adjust(value: f64, step: f64) -> f64 {
     }
     let factor = 10f64.powi(decimals);
     js_round(rounded * factor) / factor
+}
+/// `value` rounded down to a multiple of `step`, as every opening order is (TEAL-1400).
+pub(crate) fn floor(value: f64, step: f64) -> f64 {
+    safe_cex_num::order::floor_to_step(value, step)
+}
+/// The step of an order's amount. MEXC states it in coins while its orders count contracts.
+pub(crate) fn lot_step(store: &Value, market: &Value) -> f64 {
+    let step = positive(n(&market["precision"], "amount"), 1e-8);
+    if store["venue"] == "mexc" {
+        step / positive(n(market, "contractSize"), 1.)
+    } else {
+        step
+    }
 }
 pub(crate) fn native_position(position: &Value, market: &Value) -> Result<f64, String> {
     safe_cex_position_math::native_position_size(
@@ -210,8 +226,12 @@ impl Placement {
             best: false,
             stop: None,
             reduce,
+            exit: false,
             post_only: false,
         }
+    }
+    pub(crate) fn for_exit(self) -> Self {
+        Self { exit: true, ..self }
     }
     pub(crate) fn prepare(&self, store: &Value) -> Result<Value, String> {
         let symbol = &self.symbol;
@@ -252,7 +272,7 @@ impl Placement {
         {
             return Err("Account connection is degraded (private data stream is stale) — refusing to open or increase exposure. Wait for reconnect (run `health`); close / cancel / reduce-only orders stay allowed.".into());
         }
-        let lot = positive(n(&market["precision"], "amount"), 1e-8);
+        let lot = lot_step(store, market);
         let amount = self.size(store, market, last, lot)?;
         if amount <= 0. || !amount.is_finite() {
             return Err(format!(
@@ -280,11 +300,19 @@ impl Placement {
         let size = self.size.trim();
         let inverse = market["isInverse"] == true;
         let contract = positive(n(market, "contractSize"), 1.);
+        // An opening size rounds down, one that reduces to the nearest lot (TEAL-1400).
+        let reduces = safe_cex_position_math::can_only_reduce(
+            self.reduce,
+            self.exit,
+            market["isSpot"] == true,
+            self.side == "sell",
+        );
+        let round = if reduces { adjust } else { floor };
         let from_notional = |notional: f64| -> Result<f64, String> {
             if inverse {
-                Ok(adjust(notional / contract, lot))
+                Ok(round(notional / contract, lot))
             } else if last != 0. {
-                Ok(adjust(notional / last / contract, lot))
+                Ok(round(notional / last / contract, lot))
             } else {
                 Err("Price data is not available yet for a symbol".into())
             }
@@ -326,7 +354,7 @@ impl Placement {
                         self.symbol
                     )
                 })?;
-            Ok(adjust(native_position(p, market)? * pct / 100., lot))
+            Ok(round(native_position(p, market)? * pct / 100., lot))
         } else {
             let balance = store
                 .get("balance")
@@ -469,7 +497,7 @@ pub(crate) fn prepare_order_and_cut(
         .ok_or_else(|| format!("Market not found for {symbol}"))?;
     let ticker = priced(store, &symbol);
     tradfi_preflight(store, market)?;
-    let lot = positive(n(&market["precision"], "amount"), 1e-8);
+    let lot = lot_step(store, market);
     let tick = positive(n(&market["precision"], "price"), 0.01);
     let amount = n(&order, "amount");
     let infinity = amount == 0.
@@ -483,26 +511,23 @@ pub(crate) fn prepare_order_and_cut(
             store["venue"].as_str().unwrap_or("this venue")
         ));
     }
-    let reduce_market = order["reduceOnly"] == true && order["type"] == "market";
-    let down = market["isSpot"] == true
-        && matches!(
+    let spot = market["isSpot"] == true;
+    let reduce_market = order["reduceOnly"] == true && order["type"] == "market" && !spot;
+    let down =
+        spot && matches!(
             store["venue"].as_str(),
             Some("hyperliquid" | "hyperliquidspot")
-        )
-        && !reduce_market;
-    let quotient = amount / lot;
-    let closest = js_round(quotient);
-    let mut rounded = if down {
-        clean(
-            (if (quotient - closest).abs() <= quotient.abs().max(1.) * 1e-12 {
-                closest
-            } else {
-                quotient.floor()
-            }) * lot,
-        )
-    } else {
-        nearest(amount, lot)
-    };
+        ) && !reduce_market;
+    let reduces = safe_cex_position_math::can_only_reduce(
+        order["reduceOnly"] == true || order["close"] == true,
+        matches!(
+            order["type"].as_str(),
+            Some("stop_market" | "take_profit_market" | "trailing_stop_market")
+        ),
+        spot,
+        order["side"] == "sell",
+    );
+    let mut rounded = safe_cex_num::order::sendable_size(amount, lot, reduces, down);
     if rounded <= 0. && reduce_market {
         // Raw only to close a whole leftover, and only a current list proves it is whole (TEAL-1044).
         if amount > 0. && store["loaded"]["positionsStale"] == true {

@@ -7054,27 +7054,12 @@ fn sized_payloads_at(
     if !max.is_finite() || max <= 0.0 {
         return Err("Binance quantity limit must permit a positive lot".into());
     }
-    // Legacy allocation, including independently rounded equal lots and remainder:
-    // reference/binance/binance.exchange.ts:1830-1844, binancespot.exchange.ts:535-547,
-    // binanceinverse.exchange.ts:919-924 and binancepm.exchange.ts:901-913.
-    let split = amount > max;
-    let count = if split { (amount / max).ceil() } else { 1.0 };
-    if count > 10000.0 {
-        return Err("Binance order requires too many native lots".into());
-    }
-    let rest = if split {
-        num::adjust(amount % max, step)
-    } else {
-        0.0
-    };
-    let lot_size = num::adjust((amount - rest) / count, step);
-    let mut out = Vec::new();
-    for _ in 0..count as usize {
-        out.push(with_quantity(params, at, lot_size));
-    }
-    if rest > 0.0 {
-        out.push(with_quantity(params, at, rest));
-    }
+    let lots = num::split_lots(amount, max, 0.0, step, 10_000)
+        .ok_or("Binance order requires too many native lots")?;
+    let out = lots
+        .into_iter()
+        .map(|quantity| with_quantity(params, at, quantity))
+        .collect();
     Ok(out)
 }
 

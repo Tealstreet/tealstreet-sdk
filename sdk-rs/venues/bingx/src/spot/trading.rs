@@ -240,21 +240,14 @@ impl BingxSpot {
             })?),
             _ => None,
         };
-        let mut quantities = vec![amount];
-        if amount > m.limits.amount.max {
-            let lots = (amount / m.limits.amount.max).ceil();
-            let count = lots
-                .to_string()
-                .parse::<usize>()
-                .map_err(|_| not_sent("Spot lot count exceeds addressable storage"))?;
-            let rest =
-                safe_cex_engine::num::adjust(amount % m.limits.amount.max, m.precision.amount);
-            let lot = safe_cex_engine::num::adjust((amount - rest) / lots, m.precision.amount);
-            quantities = vec![lot; count];
-            if rest != 0. {
-                quantities.push(rest);
-            }
-        }
+        let quantities = safe_cex_engine::num::split_lots(
+            amount,
+            m.limits.amount.max,
+            m.limits.amount.min,
+            m.precision.amount,
+            10_000,
+        )
+        .ok_or_else(|| not_sent("Spot order requires too many lots"))?;
         if o.client_order_id.is_some() && quantities.len() != 1 {
             return Err(not_sent(
                 "Spot caller clientOrderId requires one native order",

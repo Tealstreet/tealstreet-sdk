@@ -1545,7 +1545,14 @@ impl BybitLinear {
         let prepared = match previous.prepare(report, Arithmetic::DecimalRounded) {
             Ok(Some(prepared)) => prepared,
             Ok(None) => {
-                self.store_hyro_fill_cursor(cx, &row.order_id, previous);
+                // Nothing new filled, but this report may state the value an earlier one left out.
+                let stated = Cursor::seed_with_average(
+                    quantity,
+                    finite(float_of(&row.cum_exec_value)),
+                    finite(float_of(&row.avg_price)),
+                );
+                let cursor = stated.ok().and_then(|stated| previous.enrich_quote(stated));
+                self.store_hyro_fill_cursor(cx, &row.order_id, cursor.unwrap_or(previous));
                 return true;
             }
             Err(Rejection::ValueRegressed) => {

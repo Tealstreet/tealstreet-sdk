@@ -45,6 +45,14 @@ pub fn native_position_size(position: &NativeSizeInputs, market: &NativeSizeMark
     Some(amount)
 }
 
+/// Whether an order can only reduce a position (TEAL-1400): it is `flagged` reduce-only or close, or
+/// it is an `exit` (stop loss, take profit, trailing stop, or a linked pair of them). Spot holds no
+/// position, so the flags mean nothing there and only an exit that sells counts. TypeScript:
+/// `canOnlyReduce`.
+pub fn can_only_reduce(flagged: bool, exit: bool, spot: bool, sells: bool) -> bool {
+    if spot { exit && sells } else { flagged || exit }
+}
+
 /// Native numeric callers retain NaN for unknown valuation, including with a zero balance.
 pub fn calculate_position_account_leverage(notional: f64, balance: f64) -> f64 {
     if !notional.is_finite() || !balance.is_finite() {

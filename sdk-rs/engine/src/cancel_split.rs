@@ -2,7 +2,7 @@
 //! refusal about one order never keeps another from its cancel. The parts share the command
 //! ID and run one after another; the caller gets one terminal with every order's own result.
 use crate::error::{ErrorKind, Outcome, Partial, VenueError, with_detail};
-use crate::model::{CancelOrderRef, Order};
+use crate::model::{CancelOrderRef, Order, PlaceOrderOpts};
 use crate::order_locks::{Busy, OrderLocks};
 use crate::write_plan::{AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult};
 use crate::{Command, CommandId, Store};
@@ -354,7 +354,8 @@ pub(crate) fn withdrawn() -> VenueError {
 impl Splits {
     /// Notes a placement or edit that passed entry.
     pub(crate) fn admitted(&mut self, asked: &Command, store: &Store) {
-        use crate::order_minimum::closing;
+        let closing =
+            |own: &PlaceOrderOpts| crate::order_minimum::closing(own, store.market(&own.symbol));
         let write = match asked {
             Command::PlaceOrders { command, orders } => Write {
                 command: *command,
@@ -1066,8 +1067,8 @@ fn is_over(id: &str, store: &Store) -> bool {
 }
 
 /// A row that can only reduce a position.
-fn closing_row(row: &Order) -> bool {
-    row.reduce_only || row.close == Some(true) || crate::order_minimum::protective(row.kind)
+fn closing_row(row: &Order, store: &Store) -> bool {
+    crate::order_minimum::resting_closing(row, store.market(&row.symbol))
 }
 
 impl Sweep {
@@ -1265,7 +1266,10 @@ impl Sweep {
                 (None, Some(id)) if id != edited && !self.kept.contains(id) => {
                     self.name(id);
                     self.renamed.push(id.clone());
-                    if store.order(edited).is_some_and(closing_row) {
+                    if store
+                        .order(edited)
+                        .is_some_and(|row| closing_row(row, store))
+                    {
                         self.kept.push(id.clone());
                     } else {
                         self.covers.push(id.clone());
@@ -1305,7 +1309,7 @@ impl Sweep {
             let closes = match write.closes {
                 Closes::No => false,
                 Closes::All => true,
-                Closes::Mixed => store.order(id).is_none_or(closing_row),
+                Closes::Mixed => store.order(id).is_none_or(|row| closing_row(row, store)),
             };
             self.name(id);
             if crossed {
@@ -1352,7 +1356,7 @@ impl Sweep {
                 return Some(Command::CancelSymbolOrders { command, symbol });
             }
             for row in new {
-                match closing_row(row) {
+                match closing_row(row, store) {
                     true => self.kept.push(row.id.clone()),
                     false => self.covers.push(row.id.clone()),
                 }

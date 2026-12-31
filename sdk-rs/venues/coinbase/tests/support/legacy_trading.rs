@@ -903,7 +903,7 @@ fn legacy_ts_above_max_create_is_one_payload_and_surfaces_venue_refusal() {
         (12., 5., 1., "12"),
         (10., 5., 1., "10"),
         (7., 3., 0.5, "7"),
-        (1.0005, 0.3, 0.001, "1.001"),
+        (1.0005, 0.3, 0.001, "1"),
     ] {
         let mut s = Session::new("DEFAULT", false).ready();
         s.e.store_mut().update_markets(|market| {

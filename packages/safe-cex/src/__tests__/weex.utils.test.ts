@@ -185,7 +185,7 @@ describe('WEEX order payload formatting', () => {
       positionSide: 'LONG',
       type: 'LIMIT',
       timeInForce: 'GTC',
-      quantity: '0.1235',
+      quantity: '0.1234',
       price: '78123.5',
     });
     expect(payload.newClientOrderId).toMatch(/^ts/);

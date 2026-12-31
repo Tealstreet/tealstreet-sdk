@@ -24,8 +24,9 @@ import {
   usdSizeAmount,
 } from '../../order/orderTokens';
 
-// MEXC's published step is in coins. Order preparation rounds an opening size by contracts, but refuses a closing one
-// that isn't whole contracts, so that is rounded down here. It must not reach 0, a stop's whole position (TEAL-1207).
+// An opening size rounds down, so no more is ordered than was entered (TEAL-1400). MEXC's published step is in coins:
+// order preparation refuses a closing size that isn't whole contracts, so that is rounded down here too. It must not
+// reach 0, a stop's whole position (TEAL-1207).
 const roundParsedSize = (
   exchange: ExchangeLike,
   market: Market,
@@ -34,9 +35,8 @@ const roundParsedSize = (
   closing = false,
 ): number => {
   const rules = nativeAmountRules(market, exchange.name);
-  if (roundDown) return roundToNearestMultipleDown(raw, rules.step);
+  if (roundDown || !closing) return roundToNearestMultipleDown(raw, rules.step);
   if (rules.basePerContract === undefined) return adjust(raw, amountPrecisionOf(market));
-  if (!closing) return raw;
   const size = roundToNearestMultipleDown(raw, rules.step);
   assertSendableOrderSize(raw, size, { symbol: market.symbol, type: OrderType.Market });
   return size;
@@ -246,7 +246,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
    *        which also rounds a MEXC size down to whole contracts.
    * @param price resolved order price; omitted for market-price sizing.
    * @param sizeFraction share of the requested size, applied before lot rounding.
-   * @param roundDown floor scale shares so lot rounding cannot exceed the allocation.
+   * @param roundDown floor a closing size too: a scale share must not exceed its allocation.
    */
   protected parseSizeAndConvertIfUsd(
     exchange: ExchangeLike,
@@ -259,7 +259,9 @@ export abstract class TradingBaseCommand extends BaseCommand {
     sizeFraction = 1,
     roundDown = false,
   ): number {
-    const closing = defaultPercentScope === 'position';
+    // Spot holds no position, so a size there rounds down whatever the order is flagged (TEAL-1400).
+    const isSpot = exchange.store?.markets?.find((market) => market.symbol === symbol)?.isSpot === true;
+    const closing = defaultPercentScope === 'position' && !isSpot;
     const parsed = parseOrderSize(size, { allowPercent: allowPercentage, defaultPercentScope });
     if (!parsed.ok) {
       throw new Error(
