@@ -398,7 +398,7 @@ fn unknown_sparse_execution_gets_rest_metadata_without_consuming_its_pending_fil
         socket,
         4100.0,
         "order",
-        r#"{"event":"UPDATE","symbol":"BTCUSDT","orderId":"Z","dealAmount":"2"}"#,
+        r#"{"event":"UPDATE","symbol":"BTCUSDT","orderId":"Z","ctime":"2025-04-05T16:05:39Z","dealAmount":"2"}"#,
     );
     assert!(observed_fills(&mut e).is_empty());
     let events = e
@@ -436,7 +436,7 @@ fn unknown_sparse_execution_gets_rest_metadata_without_consuming_its_pending_fil
         socket,
         4600.0,
         "order",
-        r#"{"event":"UPDATE","symbol":"BTCUSDT","orderId":"Z","dealAmount":"2"}"#,
+        r#"{"event":"UPDATE","symbol":"BTCUSDT","orderId":"Z","ctime":"2025-04-05T16:05:39Z","dealAmount":"2"}"#,
     );
     assert_eq!(observed_fills(&mut e), vec![(1, 120.0, 2.0)]);
     ws(
@@ -444,7 +444,7 @@ fn unknown_sparse_execution_gets_rest_metadata_without_consuming_its_pending_fil
         socket,
         4700.0,
         "order",
-        r#"{"event":"UPDATE","symbol":"BTCUSDT","orderId":"Z","dealAmount":"2"}"#,
+        r#"{"event":"UPDATE","symbol":"BTCUSDT","orderId":"Z","ctime":"2025-04-05T16:05:39Z","dealAmount":"2"}"#,
     );
     assert!(observed_fills(&mut e).is_empty());
 }
@@ -961,7 +961,7 @@ fn exhaustion_between_initial_halves_never_publishes_native_or_store_snapshot_ro
             socket,
             300.0,
             "order",
-            r#"{"event":"UPDATE","symbol":"BTCUSDT","orderId":"A","side":"SELL","price":"100","qty":"3","dealAmount":"2"}"#,
+            r#"{"event":"UPDATE","symbol":"BTCUSDT","orderId":"A","ctime":"2025-04-05T16:05:39Z","side":"SELL","price":"100","qty":"3","dealAmount":"2"}"#,
         );
         assert_eq!(
             observed_fills(&mut e),
