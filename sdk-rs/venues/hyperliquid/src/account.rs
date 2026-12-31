@@ -1431,7 +1431,12 @@ impl Hyperliquid {
         id: &str,
         check: crate::trading::AmendRead,
     ) {
-        let (Some(user), Ok(oid)) = (self.user(), id.parse::<u64>()) else {
+        // `orderStatus` takes either, and a cancel by client ID has nothing else.
+        let oid = match id.parse::<u64>() {
+            Ok(oid) => Some(serde_json::Value::from(oid)),
+            Err(_) => valid_cloid(id).then(|| id.into()),
+        };
+        let (Some(user), Some(oid)) = (self.user(), oid) else {
             self.cancel_check_read(cx, id, check, Err("the account is not resolved"));
             return;
         };
@@ -2158,7 +2163,10 @@ impl Hyperliquid {
                 let row = serde_json::from_str::<Lookup>(raw)
                     .ok()
                     .and_then(|lookup| lookup.order)
-                    .filter(|row| row.order.oid.to_string() == id);
+                    .filter(|row| {
+                        row.order.oid.to_string() == id
+                            || row.order.cloid.as_deref() == Some(id.as_str())
+                    });
                 let read = row
                     .as_ref()
                     .map(|row| (row.status.as_ref(), row.order.orig_sz, row.order.sz))
@@ -4684,12 +4692,12 @@ pub(crate) fn infer(row: &OrderRow<'_>) -> (OrderType, f64) {
         (OrderType::Market, 0.0)
     }
 }
-fn order_status_body(user: &str, oid: u64) -> String {
+fn order_status_body(user: &str, oid: impl Serialize) -> String {
     #[derive(Serialize)]
-    struct Read<'a> {
+    struct Read<'a, T> {
         r#type: &'static str,
         user: &'a str,
-        oid: u64,
+        oid: T,
     }
     serde_json::to_string(&Read {
         r#type: "orderStatus",

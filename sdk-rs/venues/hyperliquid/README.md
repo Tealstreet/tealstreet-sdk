@@ -567,6 +567,23 @@ never guessed onto an asset:
 "Open orders are still loading" while the store's orders are unloaded, otherwise
 "isn’t among your open orders".
 
+## A grid's stop: expiry and cancel by client ID
+
+- **Only a grid's own shared stop can carry `expiresAfter`.** The server sets it for a client ID
+  (`client_order_id::set_expiry`), so no client can ask for one. The check of the signed statement
+  admits it only on an action with one reduce-only `sl` order whose client ID has `GRID_MARKER`. Every
+  other action is signed and sent as before, byte for byte.
+- **The hash** ends in `0x00` and the expiry as eight big-endian bytes, after the vault part. The
+  vectors in `sign.rs` were computed with `harness/hyperliquid-protocol.mjs`.
+- **It never leaves within a second of its expiry** (`EXPIRY_LEAD_MS`). Then it counts as not sent.
+- **`Store::exchange_time`** is the newest `time` of the account's state, and only one within a minute
+  of our clock counts. It also notes when Hyperliquid last said that the account is out of requests.
+- **A device that signs for the server** checks the same statement. One with an older version refuses a
+  stop with an expiry.
+- **`cancelByCloid`** goes only for an `own_orders` cancel of an ID with `GRID_MARKER` that no open
+  order has. Its result is read by the same client ID, and an unknown order counts as ended, not as
+  cancelled.
+
 ## Cancelling a partly filled entry (TEAL-1267)
 
 An entry's attached stop (`normalTpsl` child) works only once the entry has filled whole, and

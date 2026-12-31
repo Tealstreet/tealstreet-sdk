@@ -559,6 +559,11 @@ struct CancelWire {
     o: u64,
 }
 #[derive(Serialize)]
+struct CancelByCloidWire {
+    asset: u32,
+    cloid: String,
+}
+#[derive(Serialize)]
 #[serde(tag = "type")]
 enum Action {
     #[serde(rename = "scheduleCancel")]
@@ -575,6 +580,9 @@ enum Action {
     },
     #[serde(rename = "cancel")]
     Cancel { cancels: Vec<CancelWire> },
+    /// Of a grid's stop whose order ID the exchange never gave.
+    #[serde(rename = "cancelByCloid")]
+    CancelByCloid { cancels: Vec<CancelByCloidWire> },
     /// Never carries `always_place` (`a`): it can place after a failed cancel, and HL
     /// refuses an action hashed with `a: false`.
     #[serde(rename = "batchModify")]
@@ -772,6 +780,13 @@ impl Hyperliquid {
                             Ok(order) => Ok(order.clone()),
                             // The stand-in is cancelled by oid, which a client ID is not.
                             Err(_) if own_orders && !valid_cloid(&named.id) => {
+                                Ok(named.limit_stand_in())
+                            }
+                            // A grid's stop that the exchange never named goes by its client ID,
+                            // but not while open orders have that: which one is meant isn't sure.
+                            Err(_)
+                                if own_orders && self.names_unlisted_grid_order(cx, &named.id) =>
+                            {
                                 Ok(named.limit_stand_in())
                             }
                             Err(error) => Err(error),
@@ -1834,6 +1849,25 @@ impl Hyperliquid {
                     },
                 ))
             }
+            // Only `names_unlisted_grid_order` gives a cancel an order whose ID is a client ID.
+            Step::Cancel(orders) if orders.iter().any(|order| valid_cloid(&order.id)) => {
+                let cancels = orders
+                    .iter()
+                    .map(|order| {
+                        if !valid_cloid(&order.id) {
+                            return Err("A cancel names either order IDs or client IDs".into());
+                        }
+                        Ok(CancelByCloidWire {
+                            asset: *self
+                                .assets
+                                .get(&order.symbol)
+                                .ok_or("Unknown cancel market")?,
+                            cloid: order.id.clone(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok((Action::CancelByCloid { cancels }, Effect::Cancel(orders)))
+            }
             Step::Cancel(orders) => {
                 let cancels = orders
                     .iter()
@@ -2489,6 +2523,12 @@ impl Hyperliquid {
                 self.unmatched_client_id(cx, id, "cancelled")
                     .unwrap_or_else(|| unreconciled_cancel(cx.store, id))
             })
+    }
+    fn names_unlisted_grid_order(&self, cx: &Cx<'_, Pending>, id: &str) -> bool {
+        let same = |order: &Order| order.client_order_id.as_deref() == Some(id);
+        valid_cloid(id)
+            && id.starts_with(safe_cex_engine::client_order_id::GRID_MARKER)
+            && !cx.store.orders().iter().any(same)
     }
     /// Why a cloid names no single open order, when the account can tell (TEAL-1121).
     fn unmatched_client_id(&self, cx: &Cx<'_, Pending>, id: &str, done: &str) -> Option<String> {
