@@ -57,7 +57,9 @@ impl Hyperliquid {
     /// A write's signing failure as the trader reads it. What no setting explains (credentials
     /// replaced meanwhile, a lost signing handover, an unusable clock) is over by the next try.
     pub(crate) fn signing_refusal(&self, error: VenueError, setting: bool) -> VenueError {
-        if error.message != SignError::InvalidRequest.to_string() {
+        if error.outcome != Some(Outcome::NotSent)
+            || error.message != SignError::InvalidRequest.to_string()
+        {
             return error;
         }
         VenueError {
@@ -85,6 +87,14 @@ mod tests {
             let told = venue.signing_refusal(invalid.clone(), setting);
             assert_eq!(told.message, message);
             assert_eq!((told.kind, told.outcome), (invalid.kind, invalid.outcome));
+        }
+        // "Wasn't sent" is never said of a write that may have been.
+        for outcome in [None, Some(Outcome::Unknown), Some(Outcome::Rejected)] {
+            let error = VenueError {
+                outcome,
+                ..invalid.clone()
+            };
+            assert_eq!(venue.signing_refusal(error.clone(), false), error);
         }
         for other in [SignError::Unavailable, SignError::MissingKey] {
             let error = other.venue_error();
