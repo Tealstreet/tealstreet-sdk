@@ -11,7 +11,8 @@ pub(super) use safe_cex_engine::cover::{Purpose, Stage, Stops};
 
 const RULES: Rules = Rules {
     venue: "BloFin",
-    least: 0.,
+    least: |_| 0.,
+    last_resort: 0.,
     keep: BROKER.len(),
 };
 

@@ -603,10 +603,11 @@ for what is not covered yet. The engine never sends it by itself. The holder of 
 - One of ours that **fired** is looked at again: it can meet the rest of the trader's own order, which counts as
   filled while the position stays. What it left open gets one more stop, once, and only while the price has not
   reached it; otherwise the trader is told what is still open without a stop.
-- Fills are collected, and told once, until a stop is worth the partial minimum at its trigger ($11.12 for a long, $10.10 for
-  a short; "Small stops and take profits" below). A cancel places from $10 on, since nothing more fills after it.
-  When one of ours is too small to run beside a
-  larger position, it is cancelled and one stop takes its size and the new fills. It protected nothing by then.
+- Fills are collected, and told once, until a stop is worth the partial minimum at its trigger ($11.12 for a long, $10.10
+  for a short; "Small stops and take profits" below), or closes the whole position, which has no minimum. A cancel places
+  from $10 on: nothing more fills after it, and one that may be refused beats none.
+- A partial stop worth less than that minimum, whoever placed it, does not count as cover. One of ours is replaced: the
+  larger one is placed and listed first, and only then is the smaller one cancelled. The trader's own are never cancelled.
 - A whole-position stop on the list means nothing is placed.
 - Once the entry has filled whole and its own stop is listed, the separate ones are cancelled.
 - A cancel of the same entry waits for a stop still being placed, and counts it.
