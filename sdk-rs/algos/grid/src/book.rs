@@ -1157,7 +1157,8 @@ impl GridBook {
             let order = self.orders.get_mut(&key).expect("just found");
             order.from_events += fill.amount;
             let total = order.from_events;
-            self.filled(key, total, Some(fill.price), now);
+            let price = (fill.price > 0.0).then_some(fill.price);
+            self.filled(key, total, price, now);
         } else if !self.ended.iter().any(named) {
             // Its placement may not have been answered yet, or it is the user's own order.
             if self.strays.len() == KEPT_STRAY_FILLS {
