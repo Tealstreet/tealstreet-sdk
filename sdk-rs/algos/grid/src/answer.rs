@@ -186,8 +186,17 @@ pub fn fills_read(result: Result<String, VenueError>) -> Option<HashMap<String, 
     Some(filled)
 }
 
-/// `None` when the read failed or found nothing. Neither proves the order never existed.
-pub fn looked_up(result: Result<String, VenueError>) -> Option<Found> {
+#[derive(Clone, Debug, PartialEq)]
+pub enum Looked {
+    Found(Found),
+    /// The read worked and has no such order. That alone proves nothing: Hyperliquid can say so
+    /// for seconds about an order that is there.
+    Missing,
+    /// The read failed, or its answer can't be read.
+    Unclear,
+}
+
+pub fn looked_up(result: Result<String, VenueError>) -> Looked {
     #[derive(Deserialize)]
     struct Order {
         id: String,
@@ -204,14 +213,22 @@ pub fn looked_up(result: Result<String, VenueError>) -> Option<Found> {
         #[serde(default, rename = "attachedStopClientId")]
         stop_client_id: Option<String>,
     }
-    let answer: Answer = serde_json::from_str(&result.ok()?).ok()?;
-    let order = answer.order.filter(|_| answer.found)?;
+    let answer = result.ok();
+    let Some(answer) = answer.and_then(|text| serde_json::from_str::<Answer>(&text).ok()) else {
+        return Looked::Unclear;
+    };
+    if !answer.found {
+        return Looked::Missing;
+    }
+    let Some(order) = answer.order else {
+        return Looked::Unclear;
+    };
     let status = match order.status.as_str() {
         "open" => Status::Open,
         "closed" | "canceled" => Status::Ended,
-        _ => return None,
+        _ => return Looked::Unclear,
     };
-    Some(Found {
+    Looked::Found(Found {
         id: order.id,
         status,
         filled: order.filled,
@@ -385,22 +402,24 @@ mod tests {
     }
 
     #[test]
-    fn a_read_that_finds_nothing_proves_nothing() {
+    fn a_failed_read_is_not_one_that_finds_nothing() {
         for text in [
             r#"{"found":false,"definitive":false}"#,
             r#"{"found":false,"definitive":true}"#,
-            r#"{"found":true}"#,
-            "null",
         ] {
-            assert_eq!(looked_up(Ok(text.into())), None, "{text}");
+            assert_eq!(looked_up(Ok(text.into())), Looked::Missing, "{text}");
         }
-        assert_eq!(looked_up(Err(VenueError::new("x"))), None);
-        let found = looked_up(Ok(
+        for text in [r#"{"found":true}"#, "null"] {
+            assert_eq!(looked_up(Ok(text.into())), Looked::Unclear, "{text}");
+        }
+        assert_eq!(looked_up(Err(VenueError::new("x"))), Looked::Unclear);
+        let Looked::Found(found) = looked_up(Ok(
             r#"{"found":true,"order":{"id":"7","status":"open","filled":0.5},
                 "attached":[{"id":"8","clientOrderId":"0x1","price":90,"amount":1}]}"#
                 .into(),
-        ))
-        .unwrap();
+        )) else {
+            panic!("it is there");
+        };
         assert_eq!((found.status, found.filled), (Status::Open, 0.5));
         assert_eq!(found.attached[0].id, "8");
     }

@@ -4730,29 +4730,178 @@ async fn a_late_list_still_settles_the_stop_that_takes_over() {
     .await;
 }
 
-/// The trader adds while a fourth stop takes over. Four together could close part of what is
-/// theirs, so the ones too many go, but never below the grid's own part (lead, 2026-12-31).
+/// Three have been sent, of which one is live for 0.4, and the next one takes over for 0.7.
+async fn before_a_take_over() -> Grid {
+    let faults = vec![Fault::Vanish, Fault::Hang, Fault::Vanish];
+    let grid = with_a_part_fill(false, faults).await;
+    wait(6_500).await;
+    assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
+    grid
+}
+
+async fn take_over(grid: &Grid) {
+    grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+    while grid.sim.sent(Kind::Stop) < 4 {
+        wait(1).await;
+    }
+}
+
+/// Lets the lists of the open orders arrive `take` ms after each was asked for.
+async fn with_slow_lists(grid: &Grid, take: f64, ms: u64) {
+    for _ in 0..ms / 10 {
+        wait(10).await;
+        let due = |asked: &f64| *asked + take <= safe_cex_algos::executor::now_ms();
+        let ready: Vec<f64> = {
+            let mut asked = grid.sim.lists_asked.borrow_mut();
+            let ready = asked.iter().copied().filter(due).collect();
+            asked.retain(|asked| !due(asked));
+            ready
+        };
+        for asked in ready {
+            grid.sim.list_arrives(asked);
+        }
+    }
+}
+
+/// The next list is asked for before a slow one is there, which must not make that one too old
+/// (lead, 2026-12-31).
 #[tokio::test(start_paused = true)]
-async fn stops_too_many_go_once_the_trader_adds_during_a_take_over() {
-    for after in [0, 5, 15, 30, 100, 1_000] {
+async fn slow_lists_still_show_the_stop_that_takes_over() {
+    for (take, state) in [(3_000.0, "running"), (10_000.0, "paused")] {
         run(async {
-            let faults = vec![Fault::Vanish, Fault::Hang, Fault::Vanish];
-            let grid = with_a_part_fill(false, faults).await;
-            wait(6_500).await;
+            let grid = before_a_take_over().await;
+            grid.sim.lists_fail.set(true);
+            take_over(&grid).await;
+            with_slow_lists(&grid, take, 9_500).await;
+            assert_eq!(grid.status().0, state, "{take}");
+            let stays = take > 9_000.0;
+            assert_eq!(grid.sim.live_stops().len(), 1 + usize::from(stays));
+            with_slow_lists(&grid, take, 10_000).await;
+            assert_eq!(grid.sim.live_stops(), [(0.7, false)], "{take}");
+            assert_eq!(grid.sim.sent(Kind::Stop), 4);
+            assert_eq!(grid.state()["unprotectedSize"], 0.0);
+        })
+        .await;
+    }
+}
+
+/// Look-ups find it open each time, which doesn't start the count of the lists again. All accounts
+/// share the request limit, so a paused grid asks every 8 s (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn lists_are_asked_for_less_often_once_the_grid_is_paused() {
+    run(async {
+        let grid = before_a_take_over().await;
+        grid.sim.lists_fail.set(true);
+        grid.sim.lists.set(0);
+        take_over(&grid).await;
+        wait(9_500).await;
+        status(&grid, "paused", "stopUnconfirmed");
+        let first = grid.sim.lists.get();
+        assert!((3..=5).contains(&first), "{first}");
+        wait(80_000).await;
+        let later = grid.sim.lists.get() - first;
+        assert!((8..=11).contains(&later), "{later}");
+        assert_eq!(grid.sim.live_stops(), [(0.4, false), (0.7, false)]);
+    })
+    .await;
+}
+
+/// The lists and look-ups lag behind the accepted stop. For a few seconds that changes nothing.
+/// Later it counts as gone, and when a list has it after all, it is back and goes with the grid
+/// (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_a_list_shows_late_is_back() {
+    for lag in [5_000, 40_000] {
+        run(async {
+            let grid = before_a_take_over().await;
+            grid.sim.unlisted_from.set(Some(1 + newest(&grid)));
+            grid.sim.lookups_fail.set(true);
             grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
-            while grid.sim.sent(Kind::Stop) < 4 {
-                wait(1).await;
+            for _ in 0..lag / 10 {
+                wait(10).await;
+                let live = grid.sim.live_stops();
+                assert!(
+                    live.contains(&(0.4, false)),
+                    "the shown one stays: {live:?}"
+                );
             }
+            // Every 14 s one more counts as gone, so another goes. The first does so 6 s sooner than
+            // before the levels shared their look-ups, which makes it 7 instead of 6.
+            assert!(grid.sim.sent(Kind::Stop) <= 7);
+            assert_eq!(grid.sim.sent(Kind::Market), 0);
+            grid.sim.unlisted_from.set(None);
+            grid.sim.lookups_fail.set(false);
+            wait(30_000).await;
+            assert_eq!(grid.sim.live_stops(), [(0.7, false)], "{lag}");
+            grid.op("grid:stop", json!({"id": "g", "close": true}))
+                .unwrap();
+            wait(30_000).await;
+            assert_eq!(grid.sim.live_stops(), [], "{lag}");
+        })
+        .await;
+    }
+}
+
+fn newest(grid: &Grid) -> u64 {
+    *grid.sim.rows.borrow().keys().last().unwrap()
+}
+
+/// A failed look-up says nothing, so with a list that lags it doesn't prove that a stop is gone:
+/// not the one that takes over, nor one without an answer (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn a_failed_look_up_never_proves_a_stop_gone() {
+    run(async {
+        let grid = before_a_take_over().await;
+        grid.sim.unlisted_from.set(Some(1 + newest(&grid)));
+        grid.sim.lookups_break.set(true);
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(100_000).await;
+        assert_eq!(grid.sim.sent(Kind::Stop), 4, "never a fifth");
+        assert_eq!(grid.sim.live_stops(), [(0.4, false), (0.7, false)]);
+        status(&grid, "paused", "stopUnconfirmed");
+
+        let grid = with_a_part_fill(true, vec![Fault::Lose { landed: true }]).await;
+        grid.sim.unlisted_from.set(Some(newest(&grid)));
+        grid.sim.lookups_break.set(true);
+        wait(100_000).await;
+        assert_eq!(grid.sim.sent(Kind::Stop), 1);
+        assert!(grid.sim.told("0.4 of your position may have no stop"));
+        grid.sim.lookups_break.set(false);
+        wait(10_000).await;
+        assert_eq!(grid.state()["unprotectedSize"], 0.0);
+        assert_eq!(grid.sim.sent(Kind::Stop), 1);
+    })
+    .await;
+}
+
+/// The trader adds while a fourth stop takes over. Four together could close part of what is
+/// theirs, so the new one goes unless a list has shown it. What was shown stays (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn the_trader_adding_during_a_take_over_leaves_only_stops_that_were_shown() {
+    for (after, slow) in [0, 5, 15, 30, 100, 1_000]
+        .into_iter()
+        .flat_map(|after| [(after, false), (after, true)])
+    {
+        run(async {
+            let grid = before_a_take_over().await;
+            grid.sim.lists_fail.set(slow);
+            take_over(&grid).await;
             wait(after).await;
             grid.sim.trader_adds(5.0);
-            for _ in 0..400 {
+            for at in 0..400 {
                 wait(5).await;
                 let stops: f64 = grid.sim.live_stops().iter().map(|stop| stop.0).sum();
-                assert!(stops > 0.39, "{after}: {stops}");
+                assert!(stops > 0.39, "{after} {slow}: {stops}");
+                assert!(at < 20 || stops < 0.71, "{after} {slow} {at}: {stops}");
             }
-            assert_eq!(grid.sim.live_stops(), [(0.7, false)], "{after}");
-            wait(30_000).await;
-            assert_eq!(grid.sim.live_stops(), [(0.7, false)], "{after}");
+            if slow {
+                assert_eq!(grid.sim.live_stops(), [(0.4, false)], "{after}");
+            }
+            grid.sim.lists_fail.set(false);
+            // The first two commands end after 130 seconds, which makes room for the right one.
+            wait(200_000).await;
+            assert_eq!(grid.sim.live_stops(), [(0.7, false)], "{after} {slow}");
+            assert_eq!(grid.state()["unprotectedSize"], 0.0);
         })
         .await;
     }
