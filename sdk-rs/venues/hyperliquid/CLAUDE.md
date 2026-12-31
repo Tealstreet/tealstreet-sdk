@@ -165,6 +165,11 @@ An attached bracket keeps its legs at the full size after a partial entry (live 
 The cap is measured from mid (spot) or mark (perps), so a book whose best price is further away
 refuses a market order. `isMarket` triggers carry no `tif` to set.
 
+**A partial stop must still be worth $10 when it fires (TEAL-1424).** Hyperliquid tests it at the market price of that
+moment, so one that fires as price falls needs $11.12 at its trigger and any other $10.10; one that closes the whole position has no
+minimum. `trading/small_stop.rs` is the one check and `trading/small_stop_watch.rs` tells the trader when a position
+outgrows a resting stop; neither changes the trader's order. Table and rules: README "Small stops and take profits".
+
 **Referral code (`ensureReferrer`, capability `referrer`, perps only, Rust engine only: the
 legacy TS venue never set it).** It is a signed write no user asked for, so `trading/referrer.rs`
 holds four rules; do not relax one without the lead.

@@ -134,6 +134,7 @@ pub fn build(spec: &Wire) -> Res<Book> {
         reduce_only_market: spec.get("reduceOnlyMarket").is_true(),
         attached_stop_on_resting: spec.get("attachedStopOnResting").is_true(),
         entry_stop_refused: spec.maybe("entryStopRefused")?,
+        partial_stop_minimum: spec.maybe("partialStopMinimum")?,
         entry_stop_replacement_of,
         bracket_stop_of,
         known_stops_of,
@@ -271,6 +272,10 @@ pub fn out(book: &Book) -> Wire {
     put(
         "entryStopRefused",
         book.entry_stop_refused.as_ref().map(Wire::of),
+    );
+    put(
+        "partialStopMinimum",
+        book.partial_stop_minimum.as_ref().map(Wire::of),
     );
     put(
         "extraEntries",

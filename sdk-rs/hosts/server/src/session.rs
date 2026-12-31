@@ -92,6 +92,8 @@ struct Audit {
 struct Group {
     remaining: usize,
     failures: Vec<String>,
+    /// Some leg was not confirmed.
+    unknown: bool,
     unknown_cause: Result<Option<String>, ()>,
 }
 
@@ -100,7 +102,17 @@ impl Group {
         Self {
             remaining,
             failures: Vec::new(),
+            unknown: false,
             unknown_cause: Ok(None),
+        }
+    }
+
+    /// A cancel-all that reports an order still being confirmed, however its legs end.
+    fn unconfirmed(remaining: usize) -> Self {
+        Self {
+            failures: vec![safe_cex_engine::error::UNCERTAIN_AFTER_CANCEL_ALL.to_owned()],
+            unknown: true,
+            ..Self::new(remaining)
         }
     }
 }
@@ -3237,7 +3249,15 @@ impl Session {
                 }
             }
         }
-        let group = (plans.len() > 1).then(|| Arc::new(Mutex::new(Group::new(plans.len()))));
+        let unlisted = method == "cancelAllOrders"
+            && account.handle.capabilities().cancel_all != CancelAll::Native
+            && account.placed.incomplete();
+        let group = if unlisted {
+            Some(Group::unconfirmed(plans.len()))
+        } else {
+            (plans.len() > 1).then(|| Group::new(plans.len()))
+        }
+        .map(|group| Arc::new(Mutex::new(group)));
         for plan in plans {
             match plan {
                 Plan::Reply(result) => {
@@ -3909,9 +3929,11 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
             let mut group = group.lock().unwrap();
             group.remaining -= 1;
             if let Err(error) = &outcome {
-                group
-                    .failures
-                    .push(error["message"].as_str().unwrap_or("failed").to_owned());
+                group.unknown |= error["outcome"] == "unknown";
+                let message = error["message"].as_str().unwrap_or("failed").to_owned();
+                if !group.failures.contains(&message) {
+                    group.failures.push(message);
+                }
                 if let Some(code) = crate::order_contract::unknown_cause(error) {
                     match &group.unknown_cause {
                         Ok(None) => group.unknown_cause = Ok(Some(code.to_owned())),
@@ -3925,6 +3947,9 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
             }
             if group.failures.is_empty() {
                 Ok(Value::Null)
+            } else if group.failures == [safe_cex_engine::error::UNCERTAIN_AFTER_CANCEL_ALL] {
+                // Nothing failed: the one reason why it is not confirmed says it all.
+                Err(failure_detail("Error", &group.failures[0], true))
             } else {
                 let mut detail = failure_detail(
                     "Error",
@@ -3937,7 +3962,7 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
                         },
                         group.failures.join("; ")
                     ),
-                    false,
+                    group.unknown,
                 );
                 if matches!(pending.reply, methods::Reply::Action { .. })
                     && let Ok(Some(code)) = &group.unknown_cause
@@ -4400,6 +4425,10 @@ fn notice_to_msg(
                 } else {
                     json!([notice["message"]])
                 };
+                let _ = out.send(envelope::msg(name, "warning", data));
+            } else if notice["code"] == "order.stop_too_small" {
+                // Text alone: older apps read the code as nothing and still show this.
+                let data = json!([notice["message"]]);
                 let _ = out.send(envelope::msg(name, "warning", data));
             }
         }
@@ -8179,6 +8208,16 @@ mod tests {
             json!({"type":"event","level":"warn","code":"order.partially_filled","message":"m"});
         notice_to_msg(&out, "acct", &partial, &pending);
         sent.try_recv().unwrap();
+        let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(warning["d"]["op"], "warning");
+        assert_eq!(warning["d"]["data"], json!(["m"]));
+
+        // So is a resting stop too small to be carried out, as text alone (TEAL-1424).
+        let small = json!({"type":"event","level":"warn","code":"order.stop_too_small","message":"m",
+            "fields":{"orderId":"1","worth":3.2}});
+        notice_to_msg(&out, "acct", &small, &pending);
+        let event: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(event["d"]["data"]["fields"]["worth"], 3.2);
         let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert_eq!(warning["d"]["op"], "warning");
         assert_eq!(warning["d"]["data"], json!(["m"]));

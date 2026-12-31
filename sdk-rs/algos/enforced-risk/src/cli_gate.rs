@@ -38,7 +38,7 @@ use crate::types::{
     OrderStatus, OrderType, Outcome, PerSide, Position, PositionMode, PositionSide, Refusal,
     Send as SendPart, SendReserve, SentOutcome, StopState, WorkingEntry,
 };
-use crate::venues::{entry_stop_refused_on, market_entry_stop_limit};
+use crate::venues::{entry_stop_refused_on, market_entry_stop_limit, partial_stop_minimum};
 
 /// TS: CliEnforcedRiskSettingsRead. `known`: the signed-in user's synced setting as last read;
 /// `off`: not signed in, or never read for this user.
@@ -610,6 +610,7 @@ pub fn build_cli_enforced_risk_book(
         reduce_only_market: trade.reduce_only_market,
         attached_stop_on_resting: false,
         entry_stop_refused: None,
+        partial_stop_minimum: None,
         entry_stop_replacement_of: None,
         bracket_stop_of: None,
         known_stops_of: None,
@@ -1077,6 +1078,8 @@ fn decide_algo_start(
             now: at,
         };
         read.book = state.with_frozen_max_loss(&read.book, saved, false);
+    } else {
+        read.book.partial_stop_minimum = partial_stop_minimum(scene.exchange_name);
     }
     let decided = algo_decision(scene, &read.book, input);
     let start = |outcome: AlgoStarted, ledger: Reservations| Gated {
@@ -1628,6 +1631,18 @@ fn decide_cli_order(
         scene.exchange_name,
         &scene.trade.market.symbol,
     ));
+    let has_auto_stop = auto_stop.as_ref().is_some_and(|host| {
+        host.state.auto_stop_active_for_side(
+            governed.account,
+            Some(&scene.trade.market),
+            scene.exchange_name,
+            position_side(order.side),
+        )
+    });
+    // Auto SL keeps a whole-position stop there, which has no minimum, in place of its own small ones
+    if !has_auto_stop {
+        read.book.partial_stop_minimum = partial_stop_minimum(scene.exchange_name);
+    }
     let decided = order_decision(scene, &governed, &read, order, auto_stop);
     let mut state = read.ledger;
     let outcome = match decided {
@@ -1799,7 +1814,7 @@ fn auto_worded(outcome: Outcome, book: &Book, admitted: &Candidate, mode: GateMo
             )
         );
     if !by_venue {
-        return auto_stop_worded(outcome);
+        return auto_stop_worded(outcome, &book.ctx.market);
     }
     enforce_opening_risk(book, admitted, mode)
 }

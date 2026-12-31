@@ -1,4 +1,5 @@
 //! Bounded startup diagnostics; no request text, URLs, identities or rows are retained.
+//! A public retry's own error text leaves the engine only as `request.failed`'s `reason` field.
 use crate::{ErrorKind, VenueError, log::Value};
 
 /// Native request membership, declared before issuing a startup read.
