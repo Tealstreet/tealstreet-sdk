@@ -18,6 +18,9 @@ struct Harness {
     pending: Vec<HttpRequest>,
     actions: Vec<Action>,
     private: SocketId,
+    /// The stream's opening asks for the account again, behind the read already out.
+    opening_read: bool,
+    reopened: i32,
     now: f64,
     order_z: u32,
 }
@@ -37,6 +40,8 @@ impl Harness {
             pending: vec![],
             actions: vec![],
             private: SocketId(0),
+            opening_read: true,
+            reopened: 0,
             now: 0.0,
             order_z: 0,
         };
@@ -63,6 +68,9 @@ impl Harness {
                 _ => None,
             })
             .unwrap();
+        // The engine takes nothing from a connection its host has not opened.
+        h.e.handle(0.0, Event::WsOpened { socket: h.private });
+        h.collect();
         h
     }
     fn collect(&mut self) {
@@ -100,6 +108,40 @@ impl Harness {
     fn reply(&mut self, path: &str, body: &str) {
         let r = self.take(path);
         self.respond(r, body);
+        if path == "/account" && std::mem::take(&mut self.opening_read) {
+            let r = self.take(path);
+            self.respond(r, body);
+        }
+    }
+    /// Drops the private stream; its backoff, a new listen key and a new socket follow.
+    fn reopen(&mut self) {
+        let socket = self.private;
+        self.e
+            .handle(self.now, Event::WsClosed { socket, code: 1006 });
+        self.collect();
+        self.fire_retry(1_000.0 * 2_f64.powi(self.reopened));
+        self.reopened += 1;
+        self.reply(
+            "listenKey",
+            r#"{"code":200,"data":{"listenKey":"next-key"}}"#,
+        );
+        self.private = self
+            .actions
+            .iter()
+            .rev()
+            .find_map(|a| match a {
+                Action::WsConnect { socket, url, .. } if url.ends_with("next-key") => Some(*socket),
+                _ => None,
+            })
+            .expect("a new private socket");
+        assert_ne!(self.private, socket);
+        self.e.handle(
+            self.now,
+            Event::WsOpened {
+                socket: self.private,
+            },
+        );
+        self.collect();
     }
     fn seed(&mut self) {
         self.reply("/account", EMPTY);
@@ -122,6 +164,11 @@ impl Harness {
         self.ws(&format!(r#"{{"e":"ORDER_TRADE_UPDATE","E":{},"o":{{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"{kind}","x":"TRADE","X":"{status}","q":"100","z":"{z}","l":"{last}","p":"100","ap":"101","L":"{price}"}}}}"#,self.now+1.0));
     }
     fn fire_at(&mut self, at: f64) {
+        // Bitrue's pings keep a stream alive that would otherwise count as silent.
+        while at - self.now > 5_100.0 {
+            self.now += 5_000.0;
+            self.ws(r#"{"event":"ping","ts":"1"}"#);
+        }
         let i = self
             .actions
             .iter()
@@ -268,6 +315,8 @@ fn account_positions_and_settings_are_authoritative_and_missing_schema_is_not_em
 #[test]
 fn a_newer_balance_event_invalidates_an_older_account_snapshot() {
     let mut h = Harness::new();
+    // Answered one by one here.
+    h.opening_read = false;
     h.ws(r#"{"e":"ACCOUNT_UPDATE"}"#);
     h.reply("/account", POSITION);
     assert!(h.e.store().positions().is_empty());
@@ -278,6 +327,8 @@ fn a_newer_balance_event_invalidates_an_older_account_snapshot() {
 #[test]
 fn steady_balance_events_cannot_starve_the_account_snapshot() {
     let mut h = Harness::new();
+    // Answered one by one here.
+    h.opening_read = false;
     for _ in 0..2 {
         h.ws(r#"{"e":"ACCOUNT_UPDATE"}"#);
         h.reply("/account", POSITION);
@@ -388,13 +439,7 @@ impl Harness {
     /// Reopens the private stream, which re-reads the account and open orders; returns its logs.
     fn reread(&mut self, account: Option<&str>, orders: Option<&str>) -> Vec<String> {
         self.actions.clear();
-        self.e.handle(
-            self.now,
-            Event::WsOpened {
-                socket: self.private,
-            },
-        );
-        self.collect();
+        self.reopen();
         if let Some(body) = account {
             self.reply("/account", body);
         }
@@ -723,7 +768,8 @@ fn private_subscription_rejection_and_followup_failures_never_log_echoed_credent
                 .to_string(),
         );
         assert_stream_notices_are_safe(&h);
-        h.private_retry(2_000.0);
+        // The listen key's own backoff: the stream itself failed once.
+        h.private_retry(1_000.0);
         let request = h.take("listenKey");
         h.e.handle(
             h.now,
@@ -1120,8 +1166,7 @@ fn a_persistently_failing_symbol_backs_off_to_a_cap_and_resets_on_success() {
     )));
 
     // A fresh failure after recovery starts again from the initial delay.
-    h.e.handle(h.now, Event::WsOpened { socket: h.private });
-    h.collect();
+    h.reopen();
     h.reply("/account", EMPTY);
     h.reply(BTC, ORDER);
     h.fire_at(h.now + 200.0);
@@ -1758,8 +1803,7 @@ fn a_reopened_stream_lists_orders_of_held_markets_first() {
     h.reply("/openOrders", ORDER);
     assert!(h.e.store().loaded().orders);
 
-    h.e.handle(h.now, Event::WsOpened { socket: h.private });
-    h.collect();
+    h.reopen();
     let first = h.take("/openOrders");
     assert!(first.url.contains("BTC"), "{}", first.url);
 }
