@@ -4558,13 +4558,7 @@ impl<P> Cx<'_, P> {
 
     /// Queue an execution for the next frame.
     pub fn fill(&mut self, fill: Fill) {
-        self.note_fill(&fill);
         self.io.core.fills.push((fill, None));
-    }
-
-    fn note_fill(&mut self, _fill: &Fill) {
-        #[cfg(feature = "cancel-split")]
-        (self.io.core.cancel_splits).filled(&_fill.order_id, _fill.amount);
     }
 
     /// A fill held back because the price it states is no price. A corrected report announces it.
@@ -4583,7 +4577,6 @@ impl<P> Cx<'_, P> {
         financials.fee = financials.fee.filter(|v| v.is_finite());
         let financials =
             (financials.realized_pnl.is_some() || financials.fee.is_some()).then_some(financials);
-        self.note_fill(&fill);
         self.io.core.fills.push((fill, financials));
     }
 }
@@ -13170,59 +13163,48 @@ mod streaming_tests {
     #[test]
     fn cancel_all_alone_also_cancels_an_accepted_order_without_a_row() {
         let limit = r#""type":"limit","side":"buy""#;
-        let fill = |amount: f64| Fill {
-            id: None,
-            order_id: "8".into(),
-            symbol: "A".into(),
-            side: OrderSide::Buy,
-            price: 80.,
-            amount,
-        };
-        // What filled before and after the answer, and the answer to the order's own cancel.
-        for (early, late, how, end) in [
-            (None, None, Some("ok"), "done"),
-            (None, None, Some("filled 8"), "done"),
-            (None, None, Some("unknown"), "Unknown"),
-            (None, None, Some("unsent"), "Unknown"),
-            (None, Some(0.4), Some("ok"), "done"),
-            (None, Some(1.), None, "done"),
-            (Some(0.4), Some(0.6), None, "done"),
-            (Some(1.), None, None, "done"),
+        // Whether part of it filled, and the answer to the order's own cancel.
+        for (filled, how, end) in [
+            (false, "ok", "done"),
+            (false, "filled 8", "done"),
+            (false, "unknown", "Unknown"),
+            (false, "unsent", "Unknown"),
+            // A fill may be in coins, more of them than the order has contracts.
+            (true, "ok", "done"),
         ] {
             for scoped in [true, false] {
-                let case = format!("{early:?}, {late:?}, {how:?}, scoped {scoped}");
+                let case = format!("{filled}, {how}, scoped {scoped}");
                 let mut engine = with_orders(&["1"]);
                 engine.venue.scoped = scoped;
-                let note = |engine: &mut Engine<StreamVenue>, amount: Option<f64>| {
+                let mut own = market("A");
+                own.contract_size = Some(10.);
+                engine.store.set_markets(vec![own]);
+                place(&mut engine, 1, limit);
+                answer(&mut engine, 1, "now 8");
+                if filled {
                     let mut cx = Cx {
                         now: 1.,
                         store: &mut engine.store,
                         io: &mut engine.io,
                     };
-                    amount.into_iter().for_each(|amount| cx.fill(fill(amount)));
-                };
-                place(&mut engine, 1, limit);
-                note(&mut engine, early);
-                answer(&mut engine, 1, "now 8");
-                note(&mut engine, late);
+                    cx.fill(Fill {
+                        id: None,
+                        order_id: "8".into(),
+                        symbol: "A".into(),
+                        side: OrderSide::Buy,
+                        price: 80.,
+                        amount: 4.,
+                    });
+                }
                 ended(&mut engine);
                 sent(&mut engine);
                 cancel_all(&mut engine, 2);
                 assert_eq!(sent(&mut engine), ["s2:A"], "{case}");
                 answer(&mut engine, 2, "ok");
-                let mut all = ended(&mut engine);
-                let last = sent(&mut engine);
-                assert_eq!(
-                    last.first().map(String::as_str),
-                    how.map(|_| "c2:8"),
-                    "{case}"
-                );
-                if let Some(how) = how {
-                    assert!(all.is_empty(), "{case}");
-                    answer(&mut engine, 2, how);
-                    all.extend(ended(&mut engine));
-                }
-                assert_eq!(all, [(2, end.into())], "{case}");
+                assert!(ended(&mut engine).is_empty(), "{case}");
+                assert_eq!(sent(&mut engine), ["c2:8"], "{case}");
+                answer(&mut engine, 2, how);
+                assert_eq!(ended(&mut engine), [(2, end.into())], "{case}");
                 assert!(sent(&mut engine).is_empty(), "{case}");
             }
         }
@@ -13246,19 +13228,6 @@ mod streaming_tests {
             let last = if leg { "c2:8" } else { "s2:A" };
             assert_eq!(sent(&mut engine).last().unwrap(), last);
         }
-        // Size 0 is the whole position, not an order that filled.
-        let mut engine = with_orders(&["1"]);
-        let whole = r#"{"symbol":"A","type":"stop_market","side":"sell","price":80,"amount":0,"reduceOnly":true}"#;
-        let orders = vec![serde_json::from_str(whole).unwrap()];
-        engine.handle(
-            0.,
-            Event::Command(Command::PlaceOrders { command: 1, orders }),
-        );
-        answer(&mut engine, 1, "now 8");
-        cancel_all(&mut engine, 2);
-        answer(&mut engine, 2, "ok");
-        ended(&mut engine);
-        assert_eq!(sent(&mut engine).last().unwrap(), "c2:8");
     }
 
     /// An exchange may answer with our own ID for an order it lists under another one.

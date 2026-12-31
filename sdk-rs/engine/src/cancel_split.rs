@@ -179,7 +179,6 @@ struct Placed {
     /// It can only reduce a position.
     closes: bool,
     rests: bool,
-    amount: f64,
 }
 
 /// An order an answer named that no row shows yet.
@@ -191,19 +190,9 @@ struct Landed {
     symbols: Option<Vec<String>>,
     /// A complete list asked for since shows it, unless it has ended.
     accepted: u64,
-    /// Its size not filled yet; `None`: unknown.
-    left: Option<f64>,
 }
 
 impl Landed {
-    fn fill(&mut self, amount: f64) {
-        self.left = self.left.map(|left| match left - amount {
-            // What the sum of its fills may differ by.
-            rest if rest <= left * 1e-9 => 0.,
-            rest => rest,
-        });
-    }
-
     /// Its own row names it, under this ID or another. A leg's row says nothing about its entry.
     fn shown(&self, store: &Store) -> bool {
         let own = |row: &Order| {
@@ -253,20 +242,18 @@ impl Write {
     fn landed(self, answer: &Answer, locks: &OrderLocks) -> Vec<Landed> {
         // A list asked for before now may have been read too early.
         let accepted = self.accepted.unwrap_or_else(|| locks.token() + 1);
-        let new = |id: &String, was, symbols, left: Option<f64>| Landed {
+        let new = |id: &String, was, symbols| Landed {
             id: id.clone(),
             was,
             symbols,
             accepted,
-            // 0 stands for the whole position.
-            left: left.filter(|own| *own > 0.),
         };
         let Answer::Orders(ids) = answer else {
             return Vec::new();
         };
         if let Some(edited) = self.edits {
             let id = answer.renames().filter(|id| **id != edited);
-            return Vec::from_iter(id.map(|id| new(id, Some(edited), self.symbols, None)));
+            return Vec::from_iter(id.map(|id| new(id, Some(edited), self.symbols)));
         }
         if self.places.iter().all(|own| !own.rests) {
             return Vec::new();
@@ -276,17 +263,11 @@ impl Write {
             let own = |own: &&Placed| own.client_id.as_ref() == Some(id);
             self.places.iter().find(own)
         };
-        let size = self.places[0].amount;
-        let alike = ids.len() == self.places.len()
-            && self
-                .places
-                .iter()
-                .all(|own| own.amount.to_bits() == size.to_bits());
         ids.iter()
             .filter(|id| named(id).is_none_or(|own| own.rests))
-            .map(|id| match named(id) {
-                Some(own) => new(id, None, Some(vec![own.symbol.clone()]), Some(own.amount)),
-                None => new(id, None, self.symbols.clone(), alike.then_some(size)),
+            .map(|id| {
+                let symbols = named(id).map(|own| vec![own.symbol.clone()]);
+                new(id, None, symbols.or_else(|| self.symbols.clone()))
             })
             .collect()
     }
@@ -445,8 +426,6 @@ pub(crate) struct Splits {
     writes: Vec<Write>,
     /// What those that ended left, until the venue says how it stands.
     landed: Vec<Landed>,
-    /// What filled while an answer is still to come, by order ID.
-    fills: Vec<(String, f64)>,
     /// The IDs edits gave orders that a cancel here still names.
     renamed: Vec<String>,
     dispatching: Option<CommandId>,
@@ -501,7 +480,6 @@ impl Splits {
                         client_id: own.client_order_id.clone(),
                         closes: closing(own),
                         rests: rests(own),
-                        amount: own.amount,
                     })
                     .collect(),
                 accepted: None,
@@ -542,23 +520,13 @@ impl Splits {
     /// Lets go of the accepted orders whose state the venue has told since.
     fn catch_up(&mut self, store: &Store, locks: &OrderLocks) {
         self.landed.retain(|own| !own.shown(store));
-        let (over, landed): (Vec<_>, Vec<_>) = (std::mem::take(&mut self.landed).into_iter())
-            .partition(|own| own.listed(locks) || own.left.is_some_and(|left| left < 1e-12));
+        let (over, landed): (Vec<_>, Vec<_>) =
+            (std::mem::take(&mut self.landed).into_iter()).partition(|own| own.listed(locks));
         self.landed = landed;
         for own in self.sweeps.iter_mut().filter(|_| !over.is_empty()) {
             let over = |id: &String| over.iter().any(|own| own.id == *id);
             own.unlisted.retain(|id| !over(id));
             own.strays.retain(|own| !over(&own.id));
-        }
-    }
-
-    /// `amount` of order `id` filled.
-    pub(crate) fn filled(&mut self, id: &str, amount: f64) {
-        if !self.writes.is_empty() {
-            self.fills.push((id.to_owned(), amount));
-        }
-        for own in self.landed.iter_mut().filter(|own| own.id == id) {
-            own.fill(amount);
         }
     }
 
@@ -927,15 +895,7 @@ impl Splits {
                 let ids: Vec<String> = ids.iter().filter(still).cloned().collect();
                 self.renamed.extend(ids);
             }
-            let mut landed = write.landed(&answer, locks);
-            for (id, amount) in &self.fills {
-                let own = landed.iter_mut().filter(|own| own.id == *id);
-                own.for_each(|own| own.fill(*amount));
-            }
-            self.landed.extend(landed);
-            if self.writes.is_empty() {
-                self.fills.clear();
-            }
+            self.landed.extend(write.landed(&answer, locks));
         }
         self.catch_up(store, locks);
         for own in &mut self.sweeps {
