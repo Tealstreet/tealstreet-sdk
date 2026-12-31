@@ -14,6 +14,8 @@ pub(crate) struct OrderLocks {
     cancel_alls: Vec<CancelAll>,
     /// Symbols (`""`: every symbol) a fresh order read must still speak for.
     uncertain: HashMap<String, Mark>,
+    /// Cancels that wait for the answer of one already running for the same orders.
+    followers: Vec<Follower>,
     /// Exclusive Unknown seals, used only by authoritative single-order proofs.
     #[cfg(feature = "order-command-proofs")]
     uncertain_commands: Vec<(u64, CommandId)>,
@@ -30,6 +32,14 @@ pub(crate) struct OrderLocks {
     /// Scopes held by repair roots, keyed by root rather than any CommandId.
     #[cfg(feature = "repair-mutations")]
     repairs: Vec<(u64, Scope)>,
+}
+
+/// A cancel that gets the answer of the cancel `leader`, with the caller-wait receipt it carries.
+pub(crate) struct Follower {
+    pub command: CommandId,
+    leader: CommandId,
+    pub receipt: Option<u64>,
+    pub answer: Option<Result<String, VenueError>>,
 }
 
 /// Clears on an order read newer than `epoch`.
@@ -331,6 +341,49 @@ impl OrderLocks {
     pub fn contains(&self, command: CommandId) -> bool {
         self.active.iter().any(|(id, _)| *id == command)
             || self.waiting.iter().any(|(id, ..)| *id == command)
+            || self.followers.iter().any(|own| own.command == command)
+    }
+
+    /// The running cancel that names exactly the orders `command` cancels.
+    pub fn same_cancel(&self, command: &Command, store: &Store) -> Option<CommandId> {
+        // A cancel is admitted the same way whatever the position is covered by.
+        let (_, scope) = scope_of(command, store, Admission::default())?;
+        if !scope.cancel_only || scope.ids.is_empty() || self.followers.len() >= ACTIVE_SCOPES {
+            return None;
+        }
+        let within = |ids: &[String], all: &[String]| ids.iter().all(|id| all.contains(id));
+        (self.active.iter())
+            .find(|(_, held)| {
+                held.cancel_only && within(&scope.ids, &held.ids) && within(&held.ids, &scope.ids)
+            })
+            .map(|(leader, _)| *leader)
+    }
+    pub fn follow(&mut self, command: CommandId, leader: CommandId, receipt: Option<u64>) {
+        self.followers.push(Follower {
+            command,
+            leader,
+            receipt,
+            answer: None,
+        });
+    }
+    pub fn unfollow(&mut self, command: CommandId) {
+        self.followers.retain(|own| own.command != command);
+    }
+    pub fn followed(&self, leader: CommandId) -> bool {
+        (self.followers.iter()).any(|own| own.leader == leader && own.answer.is_none())
+    }
+    /// The leader's answer is every follower's, which `answered` then hands out.
+    pub fn answer(&mut self, leader: CommandId, result: &Result<String, VenueError>) {
+        for own in &mut self.followers {
+            if own.leader == leader && own.answer.is_none() {
+                own.answer = Some(result.clone());
+            }
+        }
+    }
+    pub fn answered(&mut self) -> Vec<Follower> {
+        (self.followers)
+            .extract_if(.., |own| own.answer.is_some())
+            .collect()
     }
 
     /// Admission for a command that holds no lock scope: a placement or amend
@@ -681,6 +734,7 @@ impl OrderLocks {
     /// Caller-wait receipts the deferred commands carry.
     pub fn carries(&self, receipt: u64) -> bool {
         self.waiting.iter().any(|(.., held)| *held == Some(receipt))
+            || (self.followers.iter()).any(|own| own.receipt == Some(receipt))
     }
 
     pub fn ready(&mut self) -> Vec<(Command, Option<u64>)> {

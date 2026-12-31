@@ -1877,24 +1877,20 @@ fn parity_mixed_placements_keep_the_market_minimum_exemption() {
 }
 
 #[test]
-fn parity_limit_lots_keep_legacy_remainder_allocation_and_tail_merge() {
+fn limit_lots_add_up_and_spread_a_small_tail() {
     // Legacy TS: packages/safe-cex/src/__tests__/reference/lighter/lighter.exchange.ts:2483-2507.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: lighter | trading.rs:2109/max-qty-splitting-allocation-and-tail
-    // KNOWN-ISSUE: legacy TS over-allocates (sum 9 of requested 8); kept for exact TS parity per Sam's decision.
     let sizes = parity_serial_sizes(
         parity_engine_with_limits(1.0, 5.0, 1.0),
         vec![parity_order(OrderType::Limit, 8.0)],
     );
-    assert_eq!(sizes, [3, 3, 3]);
-    assert_eq!(sizes.iter().sum::<u64>(), 9);
+    assert_eq!(sizes, [3, 2, 3]);
 
-    // KNOWN-ISSUE: legacy TS over-allocates (sum 18 of requested 17); kept for exact TS parity per Sam's decision.
     let sizes = parity_serial_sizes(
         parity_engine_with_limits(3.0, 5.0, 1.0),
         vec![parity_order(OrderType::Limit, 17.0)],
     );
-    assert_eq!(sizes, [4, 4, 4, 6]);
-    assert_eq!(sizes.iter().sum::<u64>(), 18);
+    assert_eq!(sizes, [5, 4, 4, 4], "a tail of 2 is below the minimum of 3");
 }
 
 #[test]
@@ -1902,7 +1898,7 @@ fn parity_all_non_market_lots_validate_minimums_before_the_first_request() {
     // Legacy TS: packages/safe-cex/src/__tests__/reference/lighter/lighter.exchange.ts:2491-2507.
     parity_refuses(
         parity_engine_with_limits(4.0, 5.0, 1.0),
-        vec![parity_order(OrderType::Limit, 8.0)],
+        vec![parity_order(OrderType::Limit, 11.0)],
     );
 }
 
@@ -1968,18 +1964,18 @@ fn after_failure_market_lot_refusal_stops_later_exempt_lots() {
     let first = begin(&mut e, vec![parity_order(OrderType::Market, 8.)]);
     assert_eq!(wire(&first)["BaseAmount"], 3);
     let second = after_failure_next(&mut e, &first);
-    assert_eq!(wire(&second)["BaseAmount"], 3);
+    assert_eq!(wire(&second)["BaseAmount"], 2);
     after_failure_stops(&mut e, &second);
 }
 
 #[test]
-fn after_failure_allocation_refusal_stops_the_legacy_oversized_tail() {
+fn after_failure_allocation_refusal_stops_the_later_lots() {
     // Legacy TS: packages/safe-cex/src/__tests__/reference/lighter/lighter.exchange.ts:2627-2655.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: lighter | trading.rs:2109/max-qty-splitting-allocation-and-tail
-    // TS lighter.exchange.ts:2483-2499,2627-2655: [4,4,4,6], abort before the tail.
+    // The lots are [5,4,4,4]; abort before the last ones.
     let mut e = parity_engine_with_limits(3., 5., 1.);
     let first = begin(&mut e, vec![parity_order(OrderType::Limit, 17.)]);
-    assert_eq!(wire(&first)["BaseAmount"], 4);
+    assert_eq!(wire(&first)["BaseAmount"], 5);
     let second = after_failure_next(&mut e, &first);
     assert_eq!(wire(&second)["BaseAmount"], 4);
     after_failure_stops(&mut e, &second);

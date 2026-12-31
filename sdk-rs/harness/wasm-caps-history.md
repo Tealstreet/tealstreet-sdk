@@ -7,15 +7,31 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-## 2026-12-31 — #4804 raises combined for a filled part's own stop before a cancel
+## 2026-12-31 — #4973 raises combined for a trader's action that goes before a grid's writes
 
-A cancel of a partly filled order now places the filled part's stop first on BloFin too, from the engine's shared `cover`
-module (TEAL-1292). CI measured `a651477c`, merged with master `a34ea83c`, at the size below, 2213 B over. The cap is
-rule 17 on that: plus the 131072 B reserve, rounded up to a KiB. The family caps stay.
+On Hyperliquid a trader's own action now leaves before every write of a grid that has not left yet. The growth is 27376 B:
+the Hyperliquid venue's choice of the next write and its limits, and the engine's order locks, which let a repeated cancel
+share the answer of one already under way. Master `172c92a9` measures
+[24777570 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52914329102/job/163820172873), itself 3938 B over the
+cap that #4986 set, and CI measured `d4868692` merged into it at the size below, 31314 B over. The cap is rule 17 on that:
+plus the 131072 B reserve, rounded up to a KiB. The family caps are the bot's from #4986.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | [24710309](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52904621212/job/163787749080) | 24708096 | 24842240 |
+| combined | [24804946](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52914650311/job/163821061289) | 24773632 | 24936448 |
+
+## 2026-12-31 — #4992 raises combined for Bitrue history on managed sockets
+
+Bitrue reads candle and trade history over a connection of its own, and its price and account streams moved to the engine's
+managed sockets with it (TEAL-1442). Master `c223ff7f` measures
+[24777570 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52915912717/job/163824776292), already 3938 B over; #4992
+adds 25549 B, all in the Bitrue venue: the history queue with its timers, and the three managed connections. CI measured
+`4c22142c` at the size below, 29487 B over. The cap is rule 17 on that: plus the 131072 B reserve, rounded up to a KiB. The
+family caps stay.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [24803119](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52916320231/job/163826123933) | 24773632 | 24934400 |
 
 ## 2026-12-29 — #4941 raises combined for protection that passes a write without an answer
 

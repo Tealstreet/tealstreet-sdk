@@ -102,6 +102,14 @@ mod legacy {
             #[serde(default)]
             amount: Option<f64>,
         },
+        AmendOrderSize {
+            command: u32,
+            id: String,
+            symbol: String,
+            size: crate::order_size::OrderSize,
+            #[serde(default)]
+            price: Option<f64>,
+        },
         #[cfg(feature = "command-kucoinspot")]
         AmendOrderWithSymbol {
             command: u32,
@@ -367,6 +375,19 @@ mod legacy {
                     id,
                     price,
                     amount,
+                },
+                CommandIn::AmendOrderSize {
+                    command,
+                    id,
+                    symbol,
+                    size,
+                    price,
+                } => Self::AmendOrderSize {
+                    command,
+                    id,
+                    symbol,
+                    size,
+                    price,
                 },
                 #[cfg(feature = "command-kucoinspot")]
                 CommandIn::AmendOrderWithSymbol {

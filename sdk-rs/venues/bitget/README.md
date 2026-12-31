@@ -134,13 +134,10 @@ pending Sam's decision; the current pins deliberately retain the Rust result.
 A native amend refusal releases its cancel/replace fallback only for 40922 (see
 [Refused native modifies](#refused-native-modifies-teal-31)). A rejected
 UTA protective replacement still attempts the original stop once; a refused
-restore ends the sequence. A row that rounds below one lot is not sent, and the
-rest of the batch is. PARITY-EXCEPTION: legacy TS (`bitget.exchange.ts:1997,2003`)
-silently omitted that row and resolved with the other IDs. Rust reports it in the
-terminal error ("Order size … is below Bitget's smallest order step of …",
-`kind=invalidInput`, with no outcome after partial success), because every failed
-action needs a visible outcome. When every row is below its minimum, the engine
-refuses the command before it reaches Bitget (`engine/src/order_minimum.rs`).
+restore ends the sequence. A row that rounds below one lot refuses its
+whole batch unsent (TEAL-1400). PARITY-EXCEPTION: legacy TS (`bitget.exchange.ts:1997,2003`)
+silently omitted that row and resolved with the other IDs. The engine refuses it, and a command
+whose every row is below its minimum, before it reaches Bitget (`engine/src/order_minimum.rs`).
 These rules add no whole-plan sizing gate or tail rebalancing.
 
 `CancelOrdersWithSymbols` cancels an id the store holds no row for only when the
@@ -452,9 +449,8 @@ band check narrows that before the write.
 
 A stop or take profit with a size is sent with that size even when the SDK sees no position
 yet, or one under a lot. Only a typed 0 means the whole position. The
-engine's `order_minimum` refuses a lone stop, or an edit, whose size rounds to 0; a command
-that mixes one with an entry passes that check, so `place_calls` refuses all of it. The
-entry never goes out without its stop.
+engine's `order_minimum` refuses an edit, or a whole command, with a size that rounds to 0, and
+`place_calls` checks again after queued work. The entry never goes out without its stop.
 
 The typed size is kept because an entry sent just before the stop can fill first, and a
 whole-position stop would then close all of it. While the side is flat Bitget refuses both kinds with `31008`.

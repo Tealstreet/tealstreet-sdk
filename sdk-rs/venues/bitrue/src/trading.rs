@@ -2427,6 +2427,7 @@ impl Bitrue {
             } => match serde_json::from_str::<Reply<Identity<'_>>>(response.body) {
                 Ok(reply) if !reply.data.order_id.is_empty() => {
                     let id = reply.data.order_id.to_string();
+                    self.account.placed(&id);
                     if !protective && cx.store.order(&id).is_none() {
                         let mut target = target.clone();
                         target.id = id.clone();

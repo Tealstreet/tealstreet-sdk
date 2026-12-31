@@ -1745,8 +1745,11 @@ impl Venue for Grvt {
             | Command::FetchOptionChains { .. }
             | Command::FetchAccountGreeks { .. } => Self::unsupported_command(cx, Operation::Read),
             // Only AmendOrderWithSymbol and SetStpMode reach here. The rest went to `trade_command`
-            // above (CancelOrdersWithSymbols and CancelOrdersWithoutStop as CancelOrders); this match is exhaustive.
+            // above (CancelOrdersWithSymbols and CancelOrdersWithoutStop as CancelOrders), the sized ones
+            // as the plain command the engine made of them; this match is exhaustive.
             Command::CancelOrdersWithSymbols { .. }
+            | Command::PlaceSizedOrders { .. }
+            | Command::AmendOrderSize { .. }
             | Command::CancelVisibleOrder { .. }
             | Command::AmendOrderWithSymbol { .. }
             | Command::SetStpMode { .. }

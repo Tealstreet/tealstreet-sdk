@@ -692,7 +692,14 @@ impl Chase {
         let filled = self.filled_by(order_id);
         let state = self.state.borrow();
         let rests = match (state.placed.get(order_id), step) {
-            (Some(placed), Some(step)) if step.is_finite() && step > 0.0 => adjust(*placed, step),
+            // An opening order is sent rounded down (TEAL-1400), a reduce-only one to the nearest step.
+            (Some(placed), Some(step)) if step.is_finite() && step > 0.0 => {
+                if self.options.reduce_only() {
+                    adjust(*placed, step)
+                } else {
+                    safe_cex_engine::num::floor_to_step(*placed, step)
+                }
+            }
             (Some(placed), _) => *placed,
             (None, _) => state.row_amounts.get(order_id).copied().unwrap_or(0.0),
         };

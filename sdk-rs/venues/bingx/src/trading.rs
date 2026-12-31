@@ -3658,25 +3658,8 @@ fn split(amount: f64, max: f64, step: f64) -> Result<Vec<f64>, String> {
     if max <= 0.0 || max.is_nan() {
         return Err("Invalid market maximum quantity".into());
     }
-    if amount <= max {
-        return Ok(vec![amount]);
-    }
-    // Legacy TS: bingx.exchange.ts:1544-1564. Round equal lots and the native
-    // remainder independently; do not redistribute their rounding difference.
-    let lots = (amount / max).ceil();
-    if lots > 10_000.0 {
-        return Err("Order would require too many lots".into());
-    }
-    let rest = num::adjust(amount % max, step);
-    let size = num::adjust((amount - rest) / lots, step);
-    if !size.is_finite() || size <= 0.0 {
-        return Err("Split order rounds to zero".into());
-    }
-    let mut result = vec![size; lots as usize];
-    if rest > 0.0 {
-        result.push(rest);
-    }
-    Ok(result)
+    num::split_lots(amount, max, 0.0, step, 10_000)
+        .ok_or_else(|| "Order would require too many lots".into())
 }
 
 fn decode(call: &Call, data: &Data<'_>, absent: bool) -> Result<Vec<String>, VenueError> {

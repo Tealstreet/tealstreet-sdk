@@ -9,15 +9,12 @@ Position-mode changes use the single linear/USDT request from both TS adapters,
 discarding the requested symbol (`bybitinverse.exchange.ts:2318–2335`). Success
 and refusal have no per-coin continuation.
 
-Perpetual lot quantities follow `reference/bybit/bybit.exchange.ts:2718–2731`:
-emit `ceil(amount / max)` equal rounded lots, then the rounded remainder. This
-preserves TS rounding even when the emitted total differs from the requested
-amount: `26 / 5 / 1` emits `[4, 4, 4, 4, 4, 4, 1]`. Spot's separate allocation
-change is tracked in PR #3358; its allocation is unchanged in this branch.
+Lot quantities come from the shared `num::split_lots` and add up to exactly the order (TEAL-1400): `26 / 5 / 1`
+emits `[5, 4, 4, 4, 4, 4, 1]`, on perpetuals and Spot alike.
 The first equal lot and the remainder carry the original TP/SL fields; middle
 equal lots omit them, including the last lot when there is no remainder.
-Inverse follows `bybitinverse.exchange.ts:1523–1541`: round and clamp the amount
-to the native minimum/maximum before allocation. Thus `25.6 / 10` emits `[10]`.
+Inverse clamps the amount to the native maximum before allocation, so `25.6 / 10` emits `[10]`. An amount below the
+minimum is refused, never raised to it (TEAL-1400).
 
 Every ordinary and Hyro mutation has logical indices in the passive shared
 `WritePlan::new/record/attach` journal. It holds no payload, admission callback,

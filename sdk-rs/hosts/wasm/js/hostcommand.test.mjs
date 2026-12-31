@@ -832,6 +832,31 @@ test('a history.incomplete event naming the command marks its rows incomplete', 
 });
 
 
+test('a rounded opening size rides the order IDs of its own command (TEAL-1400)', async () => {
+  const events = [];
+  const logs = [];
+  const r = rig({}, {}, { onEvent: (event) => events.push(event.code), onLog: (...line) => logs.push(line) });
+  const cut = r.host.command({ op: 'placeOrders' });
+  const whole = r.host.command({ op: 'placeOrders' });
+  const amend = r.host.command({ op: 'amendOrder' });
+  const rounded = (command, index) => ({ op: 'event', level: 'info', code: 'order.size_rounded', message: 'cut',
+    fields: { command, index, symbol: 'DOGEUSDT', entered: 1.5, rounded: 1 } });
+  r.host.run(JSON.stringify([
+    rounded(1, 0), rounded(1, 2), rounded(3, 0),
+    { op: 'done', command: 1, result: '["a","b","c"]' },
+    { op: 'done', command: 2, result: '["d"]' },
+    { op: 'done', command: 3, result: '{"orderIds":["e"],"clientOrderId":"x"}' },
+  ]));
+  const size = (index) => ({ index, symbol: 'DOGEUSDT', entered: 1.5, rounded: 1 });
+  const ids = await cut;
+  assert.deepEqual(ids.roundedSizes, [size(0), size(2)]);
+  assert.deepEqual(Object.keys(ids), ['0', '1', '2'], 'still plain order IDs to existing callers');
+  assert.equal((await whole).roundedSizes, undefined);
+  assert.deepEqual((await amend).orderIds.roundedSizes, [size(0)]);
+  assert.ok(!events.includes('order.size_rounded'), 'no listener is told');
+  assert.deepEqual(logs, Array.from({ length: 3 }, () => ['info', 'cut']));
+});
+
 test("an incomplete event's closed reason code rides the rows, never its message", async () => {
   const r = rig();
   const reasoned = r.host.command({ op: 'fetchFills' });
