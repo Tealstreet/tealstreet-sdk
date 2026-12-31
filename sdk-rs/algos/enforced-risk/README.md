@@ -315,6 +315,12 @@ kind. A refused or unknown placement changes nothing. `web.gatheredStops` draws 
 `web.repeatedAdds` plays the nine rounds the web pins, then drawn ones, against a simulated venue with late lists and answers. Its
 oracle throws if the web itself leaves the side bare, cancels early, or does not end on one whole stop at the max loss.
 
+A nearer whole stop never waits for a farther one no list shows yet (TEAL-1441, the web's `onlyFartherOnTheWay`): it goes out
+beside it, three on their way at most, and a refused one waits as any refused move. So several whole stops may rest for a while.
+The side keeps one (`keep_one_whole`): the farthest of those at the auto price or nearer, else the nearest. The others are extras
+that go in consolidation, never moved, or each would send one more. A host that finds two at its first look holds
+loosening for 15 s, since the host before it may have just placed the nearer.
+
 A move the venue accepted and that never shows is told as well (TEAL-1080): 15 s after the side's stop is first seen past the auto
 price with nothing left to send (`Event::CheckPastLossAfter`), it warns `auto_stop_past` and retries like a failed move.
 

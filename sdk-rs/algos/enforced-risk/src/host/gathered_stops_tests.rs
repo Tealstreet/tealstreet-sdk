@@ -403,3 +403,155 @@ fn a_quiet_side_looks_again_for_the_whole_stop_it_sent_beside_a_small_part() {
         assert!(world.now - sent_at >= WHOLE_PENDING_MS);
     }
 }
+
+/// Each whole stop is answered with an id of its own, and listed only by [`list_at`].
+fn worlds_listing_late() -> [World; 2] {
+    worlds().map(|mut world| {
+        world.venue = Box::new(|action, orders| match action {
+            Action::PlaceStop { price, .. } => SendResult::Done {
+                ids: vec![format!("{price}")],
+            },
+            Action::Cancel { orders: gone } => {
+                orders.retain(|row| !gone.iter().any(|o| o.id == row.id));
+                ok_venue(action, orders)
+            }
+            _ => ok_venue(action, orders),
+        });
+        world
+    })
+}
+
+fn list_at(world: &mut World, price: f64) {
+    world.orders.push(Rc::new(stop(&format!("{price}"), price)));
+}
+
+fn listed(world: &World) -> Vec<&str> {
+    world.orders.iter().map(|o| o.id.as_str()).collect()
+}
+
+/// The first whole stop is on its way when the plan moves to 58,500.
+fn needing_a_nearer_one() -> [World; 2] {
+    worlds_listing_late().map(|mut world| {
+        world.pass();
+        assert_eq!(wrote(&world), [PLACED]);
+        world.advance(500.0);
+        world.pricing.price.set(58_500.0);
+        world
+    })
+}
+
+const NEARER: &str = "place 0 at 58500";
+
+/// TEAL-1441: a nearer stop does not wait for a farther one that no list shows yet.
+#[test]
+fn a_nearer_stop_goes_out_beside_a_farther_one_on_its_way() {
+    for mut world in needing_a_nearer_one() {
+        world.pass();
+        assert_eq!(wrote(&world), [PLACED, NEARER], "the old ones stay");
+        run(&mut world, 3_000.0);
+        assert_eq!(world.sent.len(), 2, "{:?}", wrote(&world));
+        list_at(&mut world, 58_500.0);
+        run(&mut world, 30_000.0);
+        assert_eq!(listed(&world), ["58500"]);
+        // the first one shows after all: it goes, and nothing is placed for it
+        list_at(&mut world, 58_000.0);
+        run(&mut world, 30_000.0);
+        assert_eq!(listed(&world), ["58500"]);
+        assert_eq!(world.placed().len(), 2, "{:?}", wrote(&world));
+        assert!(world.warnings().is_empty());
+    }
+}
+
+#[test]
+fn a_farther_one_listed_first_waits_for_the_nearer_one_and_sends_none() {
+    for mut world in needing_a_nearer_one() {
+        world.pass();
+        list_at(&mut world, 58_000.0);
+        run(&mut world, 4_000.0);
+        assert_eq!(listed(&world), ["58000"], "the old ones may go for it");
+        list_at(&mut world, 58_500.0);
+        run(&mut world, 30_000.0);
+        assert_eq!(listed(&world), ["58500"]);
+        assert_eq!(world.placed().len(), 2, "{:?}", wrote(&world));
+    }
+}
+
+#[test]
+fn a_nearer_stop_goes_out_beside_a_first_one_on_its_way() {
+    for mut world in worlds_listing_late() {
+        world.set_orders(Vec::new());
+        world.pass();
+        assert_eq!(wrote(&world), [PLACED]);
+        world.advance(500.0);
+        world.pricing.price.set(58_500.0);
+        run(&mut world, 3_000.0);
+        assert_eq!(wrote(&world), [PLACED, NEARER]);
+        list_at(&mut world, 58_000.0);
+        list_at(&mut world, 58_500.0);
+        run(&mut world, 30_000.0);
+        assert_eq!(listed(&world), ["58500"]);
+        assert_eq!(world.placed().len(), 2, "{:?}", wrote(&world));
+    }
+}
+
+#[test]
+fn a_farther_stop_never_goes_out_beside_one_on_its_way() {
+    for mut world in needing_a_nearer_one() {
+        world.pricing.price.set(57_900.0);
+        run(&mut world, 5_000.0);
+        assert_eq!(wrote(&world), [PLACED]);
+    }
+}
+
+#[test]
+fn stops_on_their_way_do_not_pile_up() {
+    for mut world in worlds_listing_late() {
+        for step in 0..8 {
+            world.pricing.price.set(58_000.0 + 100.0 * f64::from(step));
+            world.pass();
+            world.advance(500.0);
+        }
+        assert_eq!(world.placed().len(), 3, "{:?}", wrote(&world));
+        assert!(world.cancelled().is_empty());
+    }
+}
+
+#[test]
+fn a_refused_nearer_stop_waits_as_any_refused_move() {
+    for mut world in needing_a_nearer_one() {
+        world.venue = Box::new(|_, _| SendResult::Failed {
+            message: "no".into(),
+            may_have_taken_effect: false,
+            fields: Default::default(),
+        });
+        run(&mut world, 1_500.0);
+        assert_eq!(wrote(&world), [PLACED, NEARER], "not at every look");
+        assert_eq!(world.warnings().len(), 1);
+        run(&mut world, 2_000.0);
+        assert_eq!(wrote(&world), [PLACED, NEARER, NEARER]);
+        assert_eq!(listed(&world), ["a", "b"]);
+    }
+}
+
+/// Another host left two whole stops: the nearer is kept, the farther removed, and none is placed.
+#[test]
+fn a_new_host_keeps_the_nearer_of_two_whole_stops() {
+    for mut world in worlds() {
+        world.set_orders(vec![stop("1", 58_000.0), stop("2", 58_500.0)]);
+        world.pricing.price.set(58_500.0);
+        run(&mut world, 30_000.0);
+        assert_eq!(wrote(&world), ["cancel 1"]);
+    }
+}
+
+/// It may not know yet what the nearer one was placed for, so that one is loosened no sooner than any.
+#[test]
+fn a_new_host_holds_the_nearer_of_two_whole_stops_before_it_loosens() {
+    for mut world in worlds() {
+        world.set_orders(vec![stop("1", 58_000.0), stop("2", 58_500.0)]);
+        run(&mut world, 14_500.0);
+        assert!(world.sent.is_empty(), "{:?}", wrote(&world));
+        run(&mut world, 15_000.0);
+        assert_eq!(wrote(&world), ["cancel 2"]);
+    }
+}
