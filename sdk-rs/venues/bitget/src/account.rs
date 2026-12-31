@@ -224,6 +224,9 @@ pub struct Account {
     position_connection_seen: bool,
     position_repair_owed: bool,
     terminal: HashMap<String, f64>,
+    /// Those of them that only triggered, so far as Bitget said, and when. One may rest on under the
+    /// same ID, so its placement's answer still gives it a cancel route.
+    fired: HashMap<String, f64>,
     opened: HashMap<String, f64>,
     pub plans: HashMap<String, String>,
     pub trailing: HashMap<String, (String, f64)>,
@@ -2814,7 +2817,15 @@ impl BitgetFutures {
                                     .terminal
                                     .insert(order.id.clone(), cx.now + 10_000.0);
                                 self.account.opened.remove(&order.id);
-                                cx.order_ended(&order.id);
+                                // One that triggered may rest on under the same ID.
+                                if order.status == OrderStatus::Canceled
+                                    || matches!(status, "filled" | "full_fill")
+                                {
+                                    self.account.fired.remove(&order.id);
+                                    cx.order_ended(&order.id);
+                                } else if cx.store.order(&order.id).is_none() {
+                                    self.account.fired.insert(order.id.clone(), cx.now);
+                                }
                                 // A first sight of a terminal row (a post-only that crossed) still shows.
                                 if cx.store.order(&order.id).is_none()
                                     && order
@@ -3072,6 +3083,19 @@ impl BitgetFutures {
             .terminal
             .get(id)
             .is_some_and(|until| *until > now)
+    }
+
+    /// Bitget said that this order is over, not just that it triggered.
+    pub(crate) fn order_ended(&self, id: &str) -> bool {
+        self.order_terminal(id) && !self.account.fired.contains_key(id)
+    }
+
+    /// Drops what neither an order in `waits`, whose row is still to come, nor one that is still to
+    /// be answered needs.
+    pub(crate) fn prune_fired(&mut self, waits: &[String], now: f64) {
+        self.account
+            .fired
+            .retain(|id, at| waits.contains(id) || now - *at < 60_000.0);
     }
 
     pub(crate) fn order_terminal(&self, id: &str) -> bool {

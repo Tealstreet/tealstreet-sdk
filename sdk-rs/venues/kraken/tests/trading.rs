@@ -2890,3 +2890,39 @@ fn a_stops_trigger_type_reads_back_as_the_one_sent() {
         );
     }
 }
+
+/// Only a reason that Kraken documents as an end is taken for one. After any other, such as an edit's
+/// or a triggered stop's, cancel all still asks for the order.
+#[test]
+fn cancel_all_asks_for_an_order_unless_kraken_said_that_it_ended() {
+    for (reason, asked) in [
+        ("full_fill", false),
+        ("cancelled_by_user", false),
+        ("edited_by_user", true),
+        ("stop_order_triggered", true),
+    ] {
+        let (mut e, socket) = ready();
+        place(&mut e, vec![limit()]);
+        let first = http(&mut e, "sendorder");
+        let told = json!({"feed":"open_orders","order_id":"new","is_cancel":true,"reason":reason});
+        message(&mut e, socket, NOW, &told.to_string());
+        ack(&mut e, &first, "new", "placed");
+        let stop = json!({"symbol":"PF_XBTUSD","type":"stop_market","side":"sell","amount":0.1,
+            "price":90,"reduceOnly":true});
+        let orders = vec![opts(stop)];
+        command(&mut e, Command::PlaceOrders { command: 8, orders });
+        let second = http(&mut e, "sendorder");
+        let symbol = "PF_XBTUSD".into();
+        command(&mut e, Command::CancelSymbolOrders { command: 9, symbol });
+        ack(&mut e, &second, "stop", "placed");
+        let sent: Vec<_> = safe_cex_engine::test_support::prepared_actions(&mut e, NOW)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Http(r) if r.url.contains("cancel") => r.body,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent.len(), usize::from(asked), "{reason}: {sent:?}");
+        assert!(sent.iter().all(|body| body.contains("new")), "{sent:?}");
+    }
+}

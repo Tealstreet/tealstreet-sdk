@@ -2963,6 +2963,18 @@ impl Lighter {
                         self.protection.complex.remove(&order.id);
                         self.account.suppressed.insert(order.id.clone());
                         self.account.records.remove(&order.id);
+                        // The row its answer made, under the client index, ends with it.
+                        if let Some(client) = client_index.as_deref()
+                            && client != order.id
+                            && cx.store.order(client).is_some_and(|own| {
+                                own.client_order_id.is_none()
+                                    && own.symbol == order.symbol
+                                    && own.side == order.side
+                                    && own.amount == order.amount
+                            })
+                        {
+                            cx.store.remove_orders(&[client]);
+                        }
                         if order.status == OrderStatus::Canceled {
                             cx.store.remove_orders(&[&order.id]);
                         } else {

@@ -1461,7 +1461,26 @@ impl Kraken {
             cx.store.remove_orders(&[id]);
         } else {
             self.account_order_removed(cx, id);
-            cx.order_ended(id);
+            // Kraken documents no reason for an edit, so only those it does document as an end count.
+            // https://docs.kraken.com/api/docs/futures-api/websocket/open_orders
+            if matches!(
+                reason,
+                "full_fill"
+                    | "cancelled_by_user"
+                    | "cancelled_by_admin"
+                    | "liquidation"
+                    | "contract_expired"
+                    | "not_enough_margin"
+                    | "market_inactive"
+                    | "dead_man_switch"
+                    | "ioc_order_failed_because_it_would_not_be_executed"
+                    | "post_order_failed_because_it_would_filled"
+                    | "post_order_failed_because_it_would_be_filled"
+                    | "would_execute_self"
+                    | "would_not_reduce_position"
+            ) {
+                cx.order_ended(id);
+            }
         }
     }
     fn map_order(&self, cx: &Cx<'_, Pending>, row: OrderWire<'_>) -> Result<Order, &'static str> {

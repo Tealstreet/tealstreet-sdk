@@ -169,6 +169,8 @@ struct Write {
     edits: Option<String>,
     /// The orders it places, in turn.
     places: Vec<Placed>,
+    /// `Splits::told` when it began: an earlier end is of no order it places.
+    began: u64,
     /// When the venue last accepted a request of it: a list read since shows what that left.
     accepted: Option<u64>,
 }
@@ -427,8 +429,11 @@ pub(crate) struct Splits {
     writes: Vec<Write>,
     /// What those that ended left, until the venue says how it stands.
     landed: Vec<Landed>,
-    /// The orders the venue said have ended while an answer that may name them is still to come.
-    over: Vec<String>,
+    /// The orders the venue said have ended while an answer that may name them is still to come, each
+    /// with its number among all it said.
+    over: Vec<(u64, String)>,
+    /// How many ends the venue has told.
+    told: u64,
     /// The IDs edits gave orders that a cancel here still names.
     renamed: Vec<String>,
     dispatching: Option<CommandId>,
@@ -485,6 +490,7 @@ impl Splits {
                         rests: rests(own),
                     })
                     .collect(),
+                began: self.told,
                 accepted: None,
             },
             Command::AmendOrder { command, id, .. }
@@ -504,6 +510,7 @@ impl Splits {
                         .map(|symbol| vec![symbol]),
                     edits: Some(id.clone()),
                     places: Vec::new(),
+                    began: self.told,
                     accepted: None,
                 }
             }
@@ -545,7 +552,8 @@ impl Splits {
         let id = id.to_owned();
         self.forget(std::slice::from_ref(&id));
         if !self.writes.is_empty() {
-            self.over.push(id);
+            self.over.push((self.told, id));
+            self.told += 1;
         }
     }
 
@@ -915,11 +923,12 @@ impl Splits {
                 self.renamed.extend(ids);
             }
             self.landed.extend(write.landed(&answer, locks));
-            let over = std::mem::take(&mut self.over);
+            let over: Vec<String> = self.over.iter().map(|(_, id)| id.clone()).collect();
             self.forget(&over);
-            if !self.writes.is_empty() {
-                self.over = over;
-            }
+            // Only a write that was under way when it was told may yet name one.
+            let oldest = self.writes.iter().map(|own| own.began).min();
+            self.over
+                .retain(|(at, _)| oldest.is_some_and(|began| *at >= began));
         }
         self.catch_up(store, locks);
         for own in &mut self.sweeps {
