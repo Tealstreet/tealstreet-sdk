@@ -437,6 +437,34 @@ fn client_id_lookup_is_pure_and_misses_are_never_definitive() {
     let miss = result(&mut e);
     assert_eq!(miss["definitive"], false);
 }
+/// A stop that fired is still "open" here, but its close may yet be refused, so the answer says so.
+#[test]
+fn client_id_lookup_names_a_stop_that_has_triggered() {
+    let (mut e, _) = ready("disabled");
+    for (status, triggered) in [("triggered", Some(true)), ("open", None)] {
+        query(
+            &mut e,
+            Query::OrderByClientId {
+                symbol: "BTC-PERP".into(),
+                client_order_id: "0x00000000000000000000000000000001".into(),
+            },
+        );
+        let r = read(&mut e);
+        let row = r#"{"status":"order","order":{"order":{"coin":"BTC","oid":9,"cloid":"0x00000000000000000000000000000001","side":"A","limitPx":"80","triggerPx":"90","isTrigger":true,"reduceOnly":true,"origSz":"1","sz":"1","orderType":"Stop Market"},"status":"STATUS"}}"#;
+        reply(&mut e, &r, 200, &row.replace("STATUS", status));
+        let found = result(&mut e);
+        assert_eq!(found["order"]["status"], "open", "{found}");
+        assert_eq!(found["triggered"].as_bool(), triggered, "{found}");
+        // A grid compares these with what it sent before it takes the order for its own.
+        let order = &found["order"];
+        assert_eq!(order["type"], "stop_market", "{found}");
+        assert_eq!(order["side"], "sell", "{found}");
+        assert_eq!(
+            (&order["price"], &order["amount"]),
+            (&serde_json::json!(90.0), &serde_json::json!(1.0))
+        );
+    }
+}
 #[test]
 fn execution_limit_sorts_by_original_milliseconds_before_serialized_seconds() {
     let (mut e, _) = ready("disabled");

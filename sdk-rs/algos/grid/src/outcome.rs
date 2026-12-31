@@ -113,6 +113,8 @@ pub enum CancelOutcome {
     Confirmed,
     /// The venue says the order already ended.
     AlreadyEnded,
+    /// The venue says the order is no longer open, but not whether it filled.
+    EndedUnread,
     /// Unknown, or no answer within 8 seconds.
     Unconfirmed,
 }
@@ -140,9 +142,15 @@ pub fn level_cancel(
     match outcome {
         CancelOutcome::Confirmed => CancelAction::Ended,
         CancelOutcome::AlreadyEnded => CancelAction::ReadOrder,
-        CancelOutcome::Unconfirmed if closing_for_loss => CancelAction::KeepWatching,
-        CancelOutcome::Unconfirmed if !has_stop => CancelAction::PauseUnprotected,
-        CancelOutcome::Unconfirmed => CancelAction::Pause(StopReason::UnknownOutcome),
+        CancelOutcome::Unconfirmed | CancelOutcome::EndedUnread if closing_for_loss => {
+            CancelAction::KeepWatching
+        }
+        CancelOutcome::Unconfirmed | CancelOutcome::EndedUnread if !has_stop => {
+            CancelAction::PauseUnprotected
+        }
+        CancelOutcome::Unconfirmed | CancelOutcome::EndedUnread => {
+            CancelAction::Pause(StopReason::UnknownOutcome)
+        }
     }
 }
 
@@ -267,11 +275,13 @@ pub fn stop_gone(level: LevelState, inventory: Option<f64>) -> MissingStop {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StopAction {
     Retry,
+    /// It may exist, so it is looked up. The grid goes on: it pauses only when neither that nor a
+    /// fresh list of the open orders says whether the stop is there (lead, 2026-12-30).
+    LookUp,
     /// Keep any old stop, cancel the opening levels, place none and pause with
-    /// `stopUnconfirmed`. `look_up` when the stop may exist, `warn` when part of the fill
-    /// has no other stop and the user must be told the position may be unprotected.
+    /// `stopUnconfirmed`. `warn` when part of the fill has no other stop and the user must be
+    /// told the position may be unprotected.
     PauseUnconfirmed {
-        look_up: bool,
         warn: bool,
     },
     /// The stop is proven not placed, a retry cannot help or has not, and nothing else
@@ -285,21 +295,17 @@ pub enum StopAction {
 
 /// A separate stop that was not placed. `retries` counts those already made and `uncovered`
 /// is the fill no other stop covers. Only a stop that a retry could place is retried: the
-/// fill has no stop while it waits. An unknown outcome is looked up, never resent, and
-/// never leads to a close.
+/// fill has no stop while it waits. An unknown outcome is looked up and never leads to a
+/// close by itself.
 pub fn separate_stop(placement: Placement, retries: u32, uncovered: Option<f64>) -> StopAction {
     match placement {
-        Placement::Unknown => StopAction::PauseUnconfirmed {
-            look_up: true,
-            warn: uncovered != Some(0.0),
-        },
+        Placement::Unknown => StopAction::LookUp,
         Placement::NotSent { retryable: true } if retries < CLOSE_RETRIES => StopAction::Retry,
         Placement::NotSent { .. } | Placement::PostOnlyCross | Placement::Rejected => {
             match uncovered {
                 Some(size) if size > 0.0 => StopAction::CloseThenPause { size },
                 // An amount that is not known cannot be closed safely.
                 _ => StopAction::PauseUnconfirmed {
-                    look_up: false,
                     warn: uncovered != Some(0.0),
                 },
             }
@@ -347,10 +353,7 @@ mod tests {
             );
             assert_eq!(
                 separate_stop(Placement::Unknown, count, Some(0.0)),
-                StopAction::PauseUnconfirmed {
-                    look_up: true,
-                    warn: false
-                }
+                StopAction::LookUp
             );
         }
     }
@@ -499,10 +502,7 @@ mod tests {
             );
             assert_eq!(
                 separate_stop(Placement::Rejected, 0, amount),
-                StopAction::PauseUnconfirmed {
-                    look_up: false,
-                    warn: true
-                }
+                StopAction::PauseUnconfirmed { warn: true }
             );
         }
     }
@@ -545,7 +545,7 @@ mod tests {
 
     #[test]
     fn only_a_proven_refusal_closes_and_only_what_is_uncovered() {
-        let pause = |look_up, warn| StopAction::PauseUnconfirmed { look_up, warn };
+        let pause = |warn| StopAction::PauseUnconfirmed { warn };
         let dropped = Placement::NotSent { retryable: true };
         for retries in 0..3 {
             assert_eq!(
@@ -565,16 +565,13 @@ mod tests {
                 separate_stop(refused, retries, uncovered(1.0, 0.6, 0.1)),
                 StopAction::CloseThenPause { size: 0.4 }
             );
-            assert_eq!(
-                separate_stop(refused, retries, Some(0.0)),
-                pause(false, false)
-            );
-            assert_eq!(separate_stop(refused, retries, None), pause(false, true));
+            assert_eq!(separate_stop(refused, retries, Some(0.0)), pause(false));
+            assert_eq!(separate_stop(refused, retries, None), pause(true));
         }
         for open in [Some(0.4), None] {
             assert_eq!(
                 separate_stop(Placement::Unknown, 3, open),
-                pause(true, true)
+                StopAction::LookUp
             );
         }
     }

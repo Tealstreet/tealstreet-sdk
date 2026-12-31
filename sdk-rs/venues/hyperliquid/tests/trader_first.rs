@@ -1,7 +1,7 @@
 //! The trader's own actions go ahead of a grid's waiting writes (`trading/trader_first.rs`).
 mod support;
 
-use safe_cex_engine::client_order_id::{GRID_MARKER, first_stop_id};
+use safe_cex_engine::client_order_id::{self, GRID_MARKER, first_stop_id};
 use safe_cex_engine::model::CancelOrderRef;
 use safe_cex_engine::{
     Action, Command, Engine, Event, HttpRequest, Notice, Response, SocketId, TimerId, VenueError,
@@ -14,8 +14,9 @@ use support::*;
 const GAP: f64 = 340.;
 const TRADER: u32 = 1;
 
+/// The same ID each time, given out as a grid's own are.
 fn grid_id(n: u32) -> String {
-    format!("{GRID_MARKER}{n:024x}")
+    client_order_id::grid_id(0, n)
 }
 
 /// One account, long 2 BTC, whose every write is answered `answers` ms after it left. A write
@@ -326,6 +327,59 @@ fn a_lost_answer_does_not_hold_up_a_grids_stops() {
     assert_eq!(run.writes[1].0, 3000.);
 }
 
+/// A grid sends a second stop only on purpose, once the first has gone unanswered too long. It then
+/// leaves at once, while the trader's own like stop still waits: that one could be a second copy.
+#[test]
+fn a_grids_second_stop_passes_its_first_without_an_answer() {
+    let mut run = Run::new(100.);
+    run.lost = Some(0);
+    run.grid_stops_from("BTC", 0, 1);
+    run.later(3_000.);
+    run.place(TRADER, stop("BTC", 1.));
+    run.grid_stops_from("BTC", 1, 1);
+    run.later(1_100.);
+    assert_eq!(run.writes.len(), 2);
+    let second = run.action(1);
+    assert_eq!(second["orders"].as_array().unwrap().len(), 1);
+    assert_eq!(second["orders"][0]["c"], grid_id(1));
+    let done: Vec<u32> = run.results.iter().map(|(command, _)| *command).collect();
+    assert_eq!(done, [101], "only the second is answered");
+}
+
+/// Every cancel or closing order before it would leave the grid's fills without a stop for another
+/// 334 ms. A market close protects more, and the trader's own action still goes first.
+#[test]
+fn a_grids_stop_goes_ahead_of_what_the_grid_only_tidies() {
+    let limit = |n: u32| {
+        json!({"symbol":"BTC-PERP","type":"limit","side":"sell","amount":0.1,"price":120 + n,
+            "reduceOnly":true,"clientOrderId":grid_id(60 + n)})
+    };
+    let mut run = Run::new(100.);
+    run.grid_cancels();
+    run.place(160, limit(0));
+    run.send(cancel(TRADER, "9", false));
+    run.grid_stops("BTC", 1);
+    run.later(20_000.);
+    // The first cancel had left already.
+    assert_eq!(run.trader("\"o\":9}"), 1);
+    assert_eq!(run.trader(&grid_id(0)), 2);
+    assert!(run.trader(&grid_id(60)) > 2);
+    run.all_done();
+
+    let mut run = Run::new(100.);
+    run.grid_cancels();
+    let mut close = stop("BTC", 0.5);
+    close["type"] = json!("market");
+    close["price"] = json!(100);
+    close["triggerPrice"] = json!(null);
+    close["clientOrderId"] = json!(grid_id(70));
+    run.place(170, close);
+    run.grid_stops("BTC", 1);
+    run.later(20_000.);
+    assert!(run.trader(&grid_id(70)) < run.trader(&grid_id(0)));
+    run.all_done();
+}
+
 /// With four trades out and none answered nothing more may leave. So a grid stops at three, and
 /// the trader's action takes the fourth place, in a coin nothing under way is about.
 #[test]
@@ -591,4 +645,23 @@ fn a_chase_holds_up_a_first_stop_for_a_second_at_most() {
             }
         }
     }
+}
+
+/// The first eight digits alone prove nothing: anyone can send them. Such a stop waits behind the
+/// trader's own like order without an answer, as every other does (lead, 2026-12-30).
+#[test]
+fn an_id_that_only_looks_like_a_grids_gets_no_grid_rights() {
+    let mut run = Run::new(100.);
+    run.lost = Some(0);
+    run.grid_stops_from("BTC", 0, 1);
+    run.later(3_000.);
+    let mut copied = stop("BTC", 1.);
+    copied["clientOrderId"] = json!(format!("{GRID_MARKER}f00000000000000000badc0de"));
+    run.place(TRADER, copied);
+    run.later(1_100.);
+    assert_eq!(
+        run.writes.len(),
+        1,
+        "it could be a second copy of the first"
+    );
 }
