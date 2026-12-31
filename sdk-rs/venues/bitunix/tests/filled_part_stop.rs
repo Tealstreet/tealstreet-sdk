@@ -107,7 +107,7 @@ impl Run {
         let ack = json!({"code":0,"data":{"orderId":id,"clientId":null},"msg":"Success"});
         self.answer(&self.sent(PLACE), &ack.to_string());
         let shown = listed(&[stop(id, "110", size)]);
-        self.answer(&self.sent("/tpsl/get_pending_orders?symbol="), &shown);
+        self.answer(&self.sent("/tpsl/get_pending_orders?limit="), &shown);
         assert!(self.done(), "{:?}", self.result());
     }
     fn history(&mut self, id: &str, status: &str) {
