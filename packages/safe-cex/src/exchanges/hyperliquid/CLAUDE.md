@@ -341,6 +341,7 @@ Agent wallets are limited-permission wallets that can trade on behalf of the mai
 
 1. Generate random `ethers.Wallet` locally
 2. Read the chain that the browser wallet is on. Hyperliquid takes any, so never ask the wallet to switch
+   (`answeringWallet` first gives what a wallet answers by itself 10 s: `ethers` would ask for the chain without end)
 3. Sign `ApproveAgent` message with main wallet via `signTypedData`, for that chain
 4. Submit to Hyperliquid `/exchange` with action type `approveAgent`
 5. Return agent address + private key

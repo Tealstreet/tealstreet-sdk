@@ -43,8 +43,8 @@ function creation(stage: Stage, testnet = false, guarded = true, agentName?: str
     if (fails) throw new Error('synthetic wallet refusal');
     return value;
   };
-  // Nothing but the provider may reach the wallet: no request to switch or add a chain.
-  const request = vi.fn(async () => null);
+  // Beside the provider, only this question may reach the wallet: no request to switch or add a chain.
+  const request = vi.fn(async (_question: { method: string }) => '0x2105');
   const signer = {
     getAddress: vi.fn(() => step('address', ADDRESS)),
     signTypedData: vi.fn((...args: unknown[]) => {
@@ -155,7 +155,7 @@ describe.each([false, true])('agent creation testnet=%s', (testnet) => {
       legacy.release.resolve();
       expect(await legacy.result).toEqual(guardedResult);
       expect(JSON.stringify(guarded.wire)).toBe(JSON.stringify(legacy.wire));
-      expect(guarded.request).not.toHaveBeenCalled();
+      expect(guarded.request).toHaveBeenCalledExactlyOnceWith({ method: 'eth_chainId' });
       expect(guardedResult).toEqual({
         success: true,
         message: 'Agent wallet created successfully',
