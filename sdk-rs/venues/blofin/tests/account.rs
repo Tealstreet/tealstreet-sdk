@@ -82,6 +82,22 @@ fn cumulative_fills_emit_execution_deltas_and_prices_once() {
 }
 
 #[test]
+fn a_fill_reported_after_a_limit_change_keeps_its_exact_price() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.e.take_frame(0.0);
+    // It bought at 130, and its limit was lowered to 110 before the report.
+    for (limit, qty, average) in [("130", "0.1", "100"), ("110", "0.3", "120")] {
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"123","orderType":"limit","side":"buy","size":"10","price":"{limit}","createTime":"1","filledSize":"{qty}","averagePrice":"{average}","state":"partially_filled"}}]}}"#
+        ));
+    }
+    let fills = executions(h.e.take_frame(2.0).unwrap());
+    assert_eq!(fills, [(100.0, 0.0001), (130.0, 0.0002)]);
+}
+
+#[test]
 fn a_fill_priced_from_running_averages_has_no_binary_noise() {
     let mut h = Harness::new();
     h.open_private();
@@ -1712,8 +1728,8 @@ fn startup_missing_quote_basis_does_not_invent_a_suffix_price() {
     finish_startup_orders(&mut h, START + 4.0);
     assert_eq!(
         executions(h.e.take_frame(START + 4.0).unwrap()),
-        [(120.0, 0.002)],
-        "the order's own average, never the whole value over the new part"
+        [(0.0, 0.002)],
+        "neither the order's average nor the whole value over the new part"
     );
     let live = startup_execution(
         "123",
@@ -1945,7 +1961,7 @@ fn first_old_order_after_empty_startup_census_never_assumes_a_zero_prefix() {
 }
 
 #[test]
-fn a_fill_after_a_missing_quote_is_announced_at_the_average_and_the_next_is_exact() {
+fn a_fill_after_a_missing_quote_is_not_known_and_the_next_is_exact() {
     const START: f64 = 1_700_000_000_000.0;
     let mut h = Harness::new_at(START);
     h.open_private();
@@ -1969,10 +1985,10 @@ fn a_fill_after_a_missing_quote_is_announced_at_the_average_and_the_next_is_exac
         },
     );
     h.collect();
-    // Four filled before at an unknown value: the two new ones take the order's average.
+    // Four filled before at an unknown value, which the average covers too.
     assert_eq!(
         executions(h.e.take_frame(START + 4.0).unwrap()),
-        [(120.0, 0.002)]
+        [(0.0, 0.002)]
     );
     h.handle(
         START + 5.0,
@@ -2152,7 +2168,7 @@ fn a_live_fill_its_quote_cannot_price_is_still_announced_once() {
         h.collect();
         assert_eq!(
             executions(h.e.take_frame(START + 10_006.0).unwrap()),
-            [(130.0, 0.002)],
+            [(0.0, 0.002)],
             "no repeat makes the refused or missing total a start to subtract from"
         );
         let suffix = startup_execution("123", 10, 140, START - 100.0, START + 10_007.0, "filled");
@@ -2211,7 +2227,7 @@ fn decreasing_quote_cannot_price_the_next_execution_from_the_rejected_value() {
             .unwrap_or_default();
     assert_eq!(
         fills,
-        [(0.0, 0.002), (130.0, 0.002)],
+        [(0.0, 0.002), (0.0, 0.002)],
         "both are announced, and neither is priced from the total that went down"
     );
 }
@@ -2344,7 +2360,7 @@ fn unpriceable_pre_session_quote_advances_only_the_quiet_historical_quantity_flo
         h.collect();
         assert_eq!(
             executions(h.e.take_frame(START + 5.0).unwrap()),
-            [(130.0, 0.002)],
+            [(0.0, 0.002)],
             "only 6..8 is new: historical quantity 4..6 is never announced as live"
         );
         let suffix = startup_execution("123", 10, 140, START - 100.0, START + 6.0, "filled");
@@ -2843,8 +2859,8 @@ fn a_correction_after_an_incremental_price_overflow_announces_nothing_again() {
     }
     assert_eq!(
         executions(h.e.take_frame(1.0).unwrap()),
-        [(110.0, 0.0005), (160.0, 0.0005)],
-        "the average until two totals fit again, then their difference"
+        [(0.0, 0.0005), (160.0, 0.0005)],
+        "not known until two totals fit again, then their difference"
     );
 }
 

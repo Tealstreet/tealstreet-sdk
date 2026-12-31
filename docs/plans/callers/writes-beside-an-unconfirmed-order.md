@@ -20,6 +20,38 @@ and `cancelAllOrders` add every coin they placed on, and a page adds the coins i
 holds the whole account, that order's coin is unknown: the coins it does know are cancelled, and
 `cancelAllOrders` still fails with the same words and outcome.
 
+### A cancel by id asks instead
+
+Cancelling listed orders by id cannot say anything about an order in no list. Such a caller cancels first,
+then asks `fetchUnconfirmedOrders`, which cancels nothing:
+
+- `{ kind: 'coins', coins: [{ symbol, side? }] }`: every coin with a placement or edit that is still without
+  an answer, or whose answer was lost and that no fresh order read has settled. `side` is there only where
+  all of the coin's unconfirmed orders are known to have it; an entry with its own stop or take profit names none.
+- `{ kind: 'account' }`: there is one, on a coin nobody knows.
+- `{ kind: 'cannotTell' }`: proves nothing. An engine, worker or server from before this answers so (a server
+  refuses the method by name), and so does every venue that does not track lost answers
+  (`fence_uncertain_placements` is false).
+
+A page that sends its own manual orders asks two engines, since its worker or server sends the account's chases and
+TWAPs: `account` from either wins. Where one cannot tell (it refuses, or gives no answer within 5 s) and the other knows of a
+coin, the answer is `account`: something is not confirmed, and nobody knows how much more. It is `cannotTell` only when
+neither knows of any. Otherwise it is the coins of both, a side only where they agree. After a reload it waits for
+the page engine, which first takes over what earlier ones left unanswered. The server answers within the account's read
+permits, refusing past them, which reads as `cannotTell`.
+
+**It lists what the engine's own cancel-all is unsure of, from the same record.** Besides writes without an
+answer, that is a coin with an accepted order that has no row yet, and a coin whose cancel-all ended `Unknown`.
+The first goes once the exchange shows the order, says it ended, or answers a newer complete order list; the
+second once such a list arrives. Both come without a side. A cancel-all that ends `Unknown` stays `Unknown`
+whatever this answer says: an empty list never overrules it.
+
+**The answer covers one page and its worker or server, not other open tabs.** Each tab's engine knows only the orders it
+sent. Never show an empty answer as "nothing unconfirmed anywhere".
+
+It is a new method and adds no field to a frame or to the capability record, so a released client never sees it.
+`mayHoldUnconfirmedOrder` in `packages/safe-cex/src/unconfirmedOrders.ts` compares an answer with a cancel's coins and side.
+
 ## A stop that only closes may move
 
 The engine lets an edit through when all of this holds:

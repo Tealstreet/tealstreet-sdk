@@ -51,6 +51,7 @@ export type {
   Timeframe,
   UpdateOrderOpts,
   UpdateOrderPatch,
+  UpdateOrderResult,
 } from './api/CoreApi.types';
 
 export {

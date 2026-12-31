@@ -47654,7 +47654,7 @@
     },
     {
       "venue": "bitrue",
-      "tapeSha256": "f7b7ff3f1a319d64456a63a148b65fc35ce1d3d0d88185e62c3806ab0a53cca2",
+      "tapeSha256": "522376009fe108ae1c19e8da9cef9c9bb7ec34e175e762d925d4a487af352cd1",
       "tape": "sdk-rs/harness/tapes/bitrue-private.jsonl",
       "diagnostics": [
         {
@@ -47737,92 +47737,12 @@
           "keys": [
             "checkpoint 2 account.orders[1].timeInForce"
           ]
-        },
-        {
-          "divergence": "The same TS defect, on the two executions whose own frame came late or never (z=2 at 120, z=4 at 140): Rust now announces each one when the next frame shows it, at the price the averages around it give, so the list has five fills and the second one's price differs too (TEAL-1440).",
-          "keys": [
-            "checkpoint 2 account.fills[1].price",
-            "checkpoint 2 account.fills[4]",
-            "checkpoint 3 account.fills[1].price",
-            "checkpoint 3 account.fills[4]",
-            "checkpoint 4 account.fills[1].price",
-            "checkpoint 4 account.fills[4]",
-            "checkpoint 5 account.fills[1].price",
-            "checkpoint 5 account.fills[4]",
-            "checkpoint 6 account.fills[1].price",
-            "checkpoint 6 account.fills[4]",
-            "checkpoint 7 account.fills[1].price",
-            "checkpoint 7 account.fills[4]",
-            "checkpoint 8 account.fills[1].price",
-            "checkpoint 8 account.fills[4]",
-            "checkpoint 9 account.fills[1].price",
-            "checkpoint 9 account.fills[4]",
-            "checkpoint 10 account.fills[1].price",
-            "checkpoint 10 account.fills[4]",
-            "checkpoint 11 account.fills[1].price",
-            "checkpoint 11 account.fills[4]"
-          ]
-        },
-        {
-          "divergence": "Known TS defect (KNOWN_TS_FIXES.bitrue / fixBitrue): TS cumulative-delta fills price every execution since the last frame at the last L (100, 2x130, 2x170); Rust keeps the five one-contract executions (100/120/130/140/170). Final state is corrected by the audited fixer; checkpoints compare raw receiver output.",
-          "keys": [
-            "checkpoint 2 account.fills.length",
-            "checkpoint 2 account.fills[1].amount",
-            "checkpoint 2 account.fills[2].amount",
-            "checkpoint 2 account.fills[2].price",
-            "checkpoint 2 account.fills[3]",
-            "checkpoint 3 account.fills.length",
-            "checkpoint 3 account.fills[1].amount",
-            "checkpoint 3 account.fills[2].amount",
-            "checkpoint 3 account.fills[2].price",
-            "checkpoint 3 account.fills[3]",
-            "checkpoint 4 account.fills.length",
-            "checkpoint 4 account.fills[1].amount",
-            "checkpoint 4 account.fills[2].amount",
-            "checkpoint 4 account.fills[2].price",
-            "checkpoint 4 account.fills[3]",
-            "checkpoint 5 account.fills.length",
-            "checkpoint 5 account.fills[1].amount",
-            "checkpoint 5 account.fills[2].amount",
-            "checkpoint 5 account.fills[2].price",
-            "checkpoint 5 account.fills[3]",
-            "checkpoint 6 account.fills.length",
-            "checkpoint 6 account.fills[1].amount",
-            "checkpoint 6 account.fills[2].amount",
-            "checkpoint 6 account.fills[2].price",
-            "checkpoint 6 account.fills[3]",
-            "checkpoint 7 account.fills.length",
-            "checkpoint 7 account.fills[1].amount",
-            "checkpoint 7 account.fills[2].amount",
-            "checkpoint 7 account.fills[2].price",
-            "checkpoint 7 account.fills[3]",
-            "checkpoint 8 account.fills.length",
-            "checkpoint 8 account.fills[1].amount",
-            "checkpoint 8 account.fills[2].amount",
-            "checkpoint 8 account.fills[2].price",
-            "checkpoint 8 account.fills[3]",
-            "checkpoint 9 account.fills.length",
-            "checkpoint 9 account.fills[1].amount",
-            "checkpoint 9 account.fills[2].amount",
-            "checkpoint 9 account.fills[2].price",
-            "checkpoint 9 account.fills[3]",
-            "checkpoint 10 account.fills.length",
-            "checkpoint 10 account.fills[1].amount",
-            "checkpoint 10 account.fills[2].amount",
-            "checkpoint 10 account.fills[2].price",
-            "checkpoint 10 account.fills[3]",
-            "checkpoint 11 account.fills.length",
-            "checkpoint 11 account.fills[1].amount",
-            "checkpoint 11 account.fills[2].amount",
-            "checkpoint 11 account.fills[2].price",
-            "checkpoint 11 account.fills[3]"
-          ]
         }
       ]
     },
     {
       "venue": "paradex",
-      "tapeSha256": "1fe909038ebd1f53b516425279e200946c0f0b640a594e69d3268fa0c5bc5153",
+      "tapeSha256": "8d3828729ce7422f00367441bfdea671f9abb7e967e0090c3bfe8160ff1ee17e",
       "tape": "sdk-rs/harness/tapes/paradex-private.jsonl",
       "diagnostics": [
         {

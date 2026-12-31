@@ -748,7 +748,10 @@ impl Derive {
             };
             match order.status {
                 OrderStatus::Open => cx.store.upsert_order(order),
-                _ => cx.store.remove_orders(&[order.id.as_str()]),
+                _ => {
+                    cx.store.remove_orders(&[order.id.as_str()]);
+                    cx.order_ended(&order.id);
+                }
             }
         }
     }

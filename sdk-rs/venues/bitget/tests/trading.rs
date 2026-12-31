@@ -2858,3 +2858,57 @@ fn a_close_order_reduces_in_both_position_modes() {
         );
     }
 }
+
+/// An order that triggered may rest on, so cancel all still asks for one that triggered before its
+/// placement was answered. One that Bitget calls filled has ended.
+#[test]
+fn cancel_all_asks_for_a_stop_limit_that_triggered_before_its_answer() {
+    for (told, asked) in [
+        ("triggered", true),
+        ("executed", true),
+        ("success", true),
+        ("filled", false),
+    ] {
+        let mut h = uta();
+        let place = |command: u32, price: f64| Command::PlaceOrders {
+            command,
+            orders: vec![
+                serde_json::from_value(
+                    json!({"symbol":"BTCUSDT","type":"stop_market","side":"sell",
+                    "amount":0.01,"price":price,"triggerPrice":80,"reduceOnly":true}),
+                )
+                .unwrap(),
+            ],
+        };
+        let row = |status: &str| {
+            format!(
+                r#"{{"arg":{{"topic":"strategy-order"}},"data":[{{"category":"usdt-futures","orderId":"S1","symbol":"BTCUSDT","qty":"0.01","stopLoss":"80","slOrderType":"limit","slLimitPrice":"79","side":"sell","posSide":"long","status":"{status}"}}]}}"#
+            )
+        };
+        h.command(place(1, 79.0));
+        let first = h.take("/place-strategy-order");
+        h.private_message(&row(told));
+        h.reply(first.id, 200, r#"{"code":"00000","data":{"orderId":"S1"}}"#);
+        h.private_message(&row("live"));
+        h.command(place(2, 78.0));
+        let second = h.take("/place-strategy-order");
+        h.command(Command::CancelSymbolOrders {
+            command: 3,
+            symbol: "BTCUSDT".into(),
+        });
+        h.reply(
+            second.id,
+            200,
+            r#"{"code":"00000","data":{"orderId":"S2"}}"#,
+        );
+        let cancels: Vec<_> = (h.requests.iter())
+            .filter(|r| r.url.contains("cancel"))
+            .map(|r| r.body.clone().unwrap())
+            .collect();
+        assert_eq!(cancels.len(), usize::from(asked), "{told}: {cancels:?}");
+        assert!(
+            cancels.iter().all(|body| body.contains("S1")),
+            "{cancels:?}"
+        );
+    }
+}
