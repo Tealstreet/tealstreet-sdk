@@ -31,10 +31,11 @@ let ops: {
 /** What the fake crate leaves in the ledger: `holdUnlisted` reserves each row that left, `currentList` lets go. */
 let sends: { sendId: string; symbol: string; side: string; venueOrderIds: string[]; clientIds: string[] }[] = [];
 let refuseSteps: string | undefined;
+let hedged = false;
 
 vi.mock('./policy', () => ({
   EMPTY_RESERVATIONS: { sends: [], journals: [] },
-  isHedgedTrade: () => false,
+  isHedgedTrade: () => hedged,
   isWorkingOpeningRow: (row: Order) => row.status === 'open',
   legPositions: (positions: readonly Position[]) => {
     const net = positions.reduce((sum, p) => sum + p.contracts, 0);
@@ -76,6 +77,7 @@ beforeEach(() => {
   ops = [];
   sends = [];
   refuseSteps = undefined;
+  hedged = false;
   readPositions = vi.fn(async () => ({ open: [], skipped: [] }));
   exchange = {
     name: 'binance',
@@ -173,6 +175,34 @@ describe('a fill that states no price (TEAL-1448)', () => {
     expect(readPositions).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     expect(readPositions).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['kucoin', 'mexc'])('is settled on %s by a read asked for after it, whatever the position did', (name) => {
+    let readAt: number | undefined;
+    inverse(name, { tickers: [{ symbol: MARKET.symbol, mark: 50_000, last: 50_000 }] });
+    Object.assign(exchange, { capabilities: {}, getHealth: () => ({ positionsRequestedAt: readAt }) });
+    fillOf(1_000 / 50_000);
+    const heard = Date.now();
+    for (const [size, asked, open] of [
+      [11, undefined, true],
+      [0.5, heard - 5, true],
+      [0.5, heard, true],
+      [0.5, heard + 5, false],
+    ] as const) {
+      contracts = size;
+      readAt = asked;
+      expect(unproven()).toEqual(open ? [MARKET.symbol] : []);
+    }
+    expect(ops).toContainEqual(expect.objectContaining({ op: 'currentList', read: true, held: [], asOf: heard + 4 }));
+  });
+
+  it('books a hedge close on its own side though its order leaves with it', () => {
+    hedged = true;
+    exchange.store!.orders = [{ ...row, reduceOnly: true }];
+    trackCliExchange(ACCOUNT, exchange);
+    exchange.store!.orders = [];
+    fillOf(2);
+    expect(recorded()).toEqual([expect.objectContaining({ leg: 'short', nativeSize: 2 })]);
   });
 
   it('counts in full on a linear market, which needs no price', () => {

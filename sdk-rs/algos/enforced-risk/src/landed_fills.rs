@@ -457,7 +457,7 @@ impl LandedFills {
             |symbol: &str| loaded.positions && !stale && store.positions_complete_for(symbol);
         #[cfg(not(target_arch = "wasm32"))]
         let requested_at = store.positions_requested_at;
-        // the wasm hosts' store carries no read time: a leg is proven there by its position alone
+        // the wasm hosts' projected store dates no read: there the host hands in the exchange's answer (`note_read`)
         #[cfg(target_arch = "wasm32")]
         let requested_at: Option<f64> = None;
         let asked = requested_at.filter(|at| self.asked != Some(*at));

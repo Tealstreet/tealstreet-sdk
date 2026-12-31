@@ -60,6 +60,8 @@ export interface ExchangeLike {
   /** A positions read issued by this call, in the store when it resolves; only with `capabilities.freshPositions`. */
   readPositions?: () => Promise<PositionList>;
   capabilities?: { freshPositions?: boolean };
+  /** `positionsRequestedAt`: when the last read that proved the shown positions was asked for, on this process's clock. */
+  getHealth?: () => { readonly positionsRequestedAt?: number | null } | undefined;
   store?: {
     markets?: Market[];
     orders?: Order[];

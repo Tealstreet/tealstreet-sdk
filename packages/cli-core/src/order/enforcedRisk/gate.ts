@@ -407,12 +407,36 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
   const gate = gateFor(exchange, opening);
   if (!gate) return undefined;
   const autoStop = opening && autoStopActive(gate, exchange, order.symbol, order.side);
-  if (autoStop || (opening && gate.account && uncertainCliFill(gate.account, order.symbol)))
+  if (autoStop || (waitsForFillSize(order) && gate.account && uncertainCliFill(gate.account, order.symbol)))
     return { deferred: true, autoStop, market, order };
   if (opening) refuseUpdating(gate);
   const sendId = `cli-send:${++sendSeq}`;
   const outcome = decide(() => cliAdmitOrder(admitInputOf(exchange, market, gate, order, sendId)), opening);
   return outcome && applyAdmission(gate, exchange, order, sendId, outcome);
+};
+
+/** A close never waits for a fill's size, nor does a stop or take profit, sent reduce-only or not. */
+const waitsForFillSize = (order: PlaceOrderOpts): boolean =>
+  !(order.reduceOnly || order.close) &&
+  order.type !== OrderType.StopLoss &&
+  order.type !== OrderType.TakeProfit &&
+  order.type !== OrderType.TrailingStopLoss;
+
+/** Why an opening may be refused or cut now and not in a moment. */
+const fillSizePending = (symbol: string) =>
+  `The size of your last ${symbol} fill is not confirmed yet. Try again in a moment.`;
+
+/** The answer to an opening the wait ran out on: what refuses or cuts it may be the stand-in size, so it says so. */
+const withFillSizePending = (
+  account: string | undefined,
+  symbol: string,
+  outcome: CliAdmitOutcome,
+): CliAdmitOutcome => {
+  if (!account || !uncertainCliFill(account, symbol)) return outcome;
+  const note = fillSizePending(symbol);
+  if (outcome.kind === 'refused') return { ...outcome, message: `${outcome.message} ${note}` };
+  if (outcome.kind !== 'admitted' || !outcome.sizing) return outcome;
+  return { ...outcome, sizing: { ...outcome.sizing, reason: `${outcome.sizing.reason} ${note}` } };
 };
 
 /** The most an opening waits for the size of the last fill on its symbol to be confirmed. */
@@ -422,10 +446,7 @@ const FILL_SIZE_WAIT_MS = 2_000;
 const refuseUnsized = (exchange: ExchangeLike, market: Market, gate: Gate, algo?: 'chase' | 'TWAP'): void => {
   if (!gate.account || uncertainCliFill(gate.account, market.symbol) !== 'unsized') return;
   if (decide(() => cliGovernedAccount(baseOf(exchange, market, gate)), true, algo)?.kind !== 'governed') return;
-  refuse(
-    `Not ${algo ? 'started' : 'sent'}. The size of your last ${market.symbol} fill is not confirmed yet. ` +
-      'Try again in a moment.',
-  );
+  refuse(`Not ${algo ? 'started' : 'sent'}. ${fillSizePending(market.symbol)}`);
 };
 
 /**
@@ -439,14 +460,22 @@ const admitAtSend = async (
 ): Promise<Admitted | undefined> => {
   const waiting = gateFor(exchange, true);
   if (!waiting) return undefined;
-  if (waiting.account) await awaitCliFillSizes(waiting.account, exchange, order.symbol, until);
+  const waits = waitsForFillSize(order);
+  if (waits && waiting.account) await awaitCliFillSizes(waiting.account, exchange, order.symbol, until);
   const gate = gateFor(exchange, true);
   if (!gate) return undefined;
-  refuseUnsized(exchange, market, gate);
+  if (waits) refuseUnsized(exchange, market, gate);
   const sendId = `cli-send:${++sendSeq}`;
   // read fresh at each call: the maintainer reads it again after its tighten, then admits and holds in one step
   const inputOf = () => decide(() => admitInputOf(exchange, market, gate, order, sendId, opening), true)!;
-  const apply = (outcome: CliAdmitOutcome) => applyAdmission(gate, exchange, order, sendId, outcome);
+  const apply = (outcome: CliAdmitOutcome) =>
+    applyAdmission(
+      gate,
+      exchange,
+      order,
+      sendId,
+      waits ? withFillSizePending(gate.account, order.symbol, outcome) : outcome,
+    );
   const { autoStop } = gate.host;
   if (autoStop && gate.account && (ownedStop || autoStopActive(gate, exchange, order.symbol, order.side))) {
     try {
@@ -1053,9 +1082,11 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
     input.kind,
   );
   if (!outcome || outcome.kind === 'ungoverned') return input.nativeSize;
+  const uncertain = !input.reduceOnly && gate.account && uncertainCliFill(gate.account, input.symbol);
+  const pending = uncertain ? ` ${fillSizePending(input.symbol)}` : '';
   if (outcome.kind === 'refused') {
     if (outcome.ledger && gate.account) keepLedger(gate.account, exchange, outcome.ledger);
-    return refuse(outcome.message);
+    return refuse(`${outcome.message}${pending}`);
   }
   const account = holdLedger(gate.account, exchange, outcome.ledger);
   if (outcome.reserved) {
@@ -1070,6 +1101,6 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
       before: new Set(runningTwapIds(exchange)),
     });
   }
-  if (outcome.report) gate.host.report(outcome.report);
+  if (outcome.report) gate.host.report(`${outcome.report}${pending}`);
   return outcome.nativeSize;
 };

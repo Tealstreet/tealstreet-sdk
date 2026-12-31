@@ -1421,17 +1421,147 @@ describe('an opening waits until the size of the last fill is confirmed', () => 
     await waited;
   });
 
-  it('goes by the position moving its way on an exchange that has no such read', async () => {
-    const place = vi.fn(async () => ['venue-1']);
-    const exchange = inverseExchange('kucoin');
-    exchange.placeOrder = place;
-    unpricedFill(exchange);
-    const sent = send(exchange, buy());
-    await vi.advanceTimersByTimeAsync(500);
-    expect(place).not.toHaveBeenCalled();
-    held = 10;
-    await vi.advanceTimersByTimeAsync(50);
-    await sent;
-    expect(place).toHaveBeenCalledTimes(1);
+  describe('on an exchange that is not asked, by the read it dates', () => {
+    let readAt: number | undefined;
+    const dated = (name: string, hedged = false) => {
+      const exchange = Object.assign(inverseExchange(name), { getHealth: () => ({ positionsRequestedAt: readAt }) });
+      const row = (side: PositionSide, size: number) => ({
+        ...openPosition(side, size, 60_000),
+        contracts: size / 600,
+        notional: size * 100,
+        ...(hedged ? { positionMode: PositionMode.Hedged } : {}),
+      });
+      const show = (long: number, short = 0) =>
+        Object.defineProperty(exchange.store!, 'positions', {
+          configurable: true,
+          value: [
+            ...(long > 0 ? [row(PositionSide.Long, long)] : []),
+            ...(short > 0 ? [row(PositionSide.Short, short)] : []),
+          ],
+        });
+      return { exchange, show };
+    };
+    const fillOf = (exchange: ExchangeLike, side: OrderSide, contracts: number) =>
+      noteCliEnforcedRiskFill(exchange, {
+        symbol: MARKET.symbol,
+        side,
+        price: 0,
+        amount: (contracts * 100) / 60_000,
+        orderId: `elsewhere-${side}`,
+      } as OrderFillEvent);
+
+    beforeEach(() => {
+      readAt = undefined;
+    });
+
+    it.each(
+      // MEXC takes no inverse order from the CLI: its fills are tested on the ledger
+      ['kucoin'].flatMap((name) =>
+        [
+          {
+            held: 4,
+            fills: [
+              [OrderSide.Buy, 2],
+              [OrderSide.Sell, 1],
+            ],
+            left: 5,
+          },
+          { held: 4, fills: [[OrderSide.Buy, 2]], left: 3 },
+          {
+            held: 4,
+            fills: [
+              [OrderSide.Buy, 2],
+              [OrderSide.Sell, 2],
+            ],
+            left: 4,
+          },
+          { held: 4, fills: [[OrderSide.Sell, 1]], left: 3 },
+        ].flatMap((fills) => [true, false].map((priced) => ({ name, priced, ...fills }))),
+      ) as { name: string; priced: boolean; held: number; fills: [OrderSide, number][]; left: number }[],
+    )(
+      'settles every fill before it on $name: $held to $left, priced $priced',
+      async ({ name, priced, held, fills, left }) => {
+        const place = vi.fn(async () => ['venue-1']);
+        const { exchange, show } = dated(name);
+        exchange.placeOrder = place;
+        show(held);
+        const { tickers } = exchange.store!;
+        if (!priced) exchange.store!.tickers = [];
+        for (const [side, contracts] of fills) fillOf(exchange, side, contracts);
+        exchange.store!.tickers = tickers;
+        const heard = Date.now();
+        const sent = send(exchange, buy({ amount: 1 }));
+        await vi.advanceTimersByTimeAsync(300);
+        show(left);
+        readAt = heard - 1; // asked for before the fills
+        await vi.advanceTimersByTimeAsync(300);
+        expect(place).not.toHaveBeenCalled();
+        readAt = heard + 100;
+        await vi.advanceTimersByTimeAsync(25);
+        await sent;
+        expect(place).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ amount: 1 }));
+        // and nothing is left to wait for, or to count beside the position
+        const next = prepareCliOrder(exchange, buy({ amount: 1 }));
+        expect(next.amount).toBe(1);
+        expect(cliLedgerOf(ACCOUNT).journals.flatMap((journal) => journal.fills)).toEqual([]);
+      },
+    );
+
+    it.each([
+      { side: OrderSide.Sell, hedged: false },
+      { side: OrderSide.Sell, hedged: true },
+      { side: OrderSide.Buy, hedged: true },
+    ])('confirms a $side opening beside its own side, hedge mode $hedged', async ({ side, hedged }) => {
+      const place = vi.fn(async () => ['venue-1']);
+      const { exchange, show } = dated('kucoin', hedged);
+      exchange.placeOrder = place;
+      const short = side === OrderSide.Sell;
+      const held = (size: number) => (short ? show(0, size) : show(size));
+      exchange.store!.orders = [stopOrder(short ? PositionSide.Short : PositionSide.Long, short ? 61_000 : 59_000)];
+      held(4);
+      fillOf(exchange, side, 2);
+      const sent = send(exchange, buy({ side, amount: 1 }));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(place).not.toHaveBeenCalled();
+      held(6);
+      readAt = Date.now();
+      await vi.advanceTimersByTimeAsync(25);
+      await sent;
+      expect(place).toHaveBeenCalledTimes(1);
+    });
   });
+
+  it('says why when the wait ran out and the order is cut or refused', async () => {
+    answer = undefined;
+    const note = 'The size of your last BTCUSDT fill is not confirmed yet. Try again in a moment.';
+    const exchange = inverseExchange();
+    unpricedFill(exchange);
+    const cut = send(exchange, buy({ amount: 500 }));
+    await vi.advanceTimersByTimeAsync(2_000);
+    await cut;
+    expect(report).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`^Sized down from 500 .*${note}$`)));
+    held = 100;
+    const refused = expect(send(exchange, buy())).rejects.toThrow(
+      new RegExp(`^Not sent\\. The trade already .*${note}$`),
+    );
+    await vi.advanceTimersByTimeAsync(2_000);
+    await refused;
+  });
+
+  it.each([OrderType.StopLoss, OrderType.TakeProfit])(
+    'never makes a %s wait that is not marked reduce-only',
+    async (type) => {
+      answer = undefined;
+      const exchange = inverseExchange('okx', []);
+      unpricedFill(exchange);
+      const price = type === OrderType.StopLoss ? 59_000 : 61_000;
+      let settled = false;
+      void Promise.resolve()
+        .then(() => send(exchange, buy({ type, side: OrderSide.Sell, price })))
+        .finally(() => (settled = true))
+        .catch((error: Error) => expect(error.message).not.toContain('not confirmed yet'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toBe(true);
+    },
+  );
 });
