@@ -136,8 +136,8 @@ What the code settles where the contract leaves room:
     So one stop command that is lost on its way pauses the grid for good: nothing ever names that
     stop. The position keeps its stop, but the pause cancels the closing orders like any other.
   - **A grid stop that the trader edited belongs to the trader from then on.** So before the grid takes
-    an order ID over it compares side, size and trigger price with what it sent (`whose`). If they
-    differ it neither counts nor cancels that order, says so and stays paused.
+    an order ID over it compares side, size and trigger price with what it sent (`whose`), the price
+    to within half a tick, as the exchange may round it. If they differ it neither counts nor cancels that order, says so and stays paused.
   - *After the grid has ended* it is remembered (`leaving` in `factory.rs`) and treated the same. That
     doesn't hold up a new grid on the market. It goes on while the account is let go, and a shutdown
     waits up to 8 s for a cancel, but not for a stop without an ID. After a freeze nothing is sent, as
