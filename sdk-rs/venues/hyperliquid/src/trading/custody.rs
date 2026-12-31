@@ -526,7 +526,7 @@ impl Hyperliquid {
         action: &Action,
         effect: Effect,
     ) -> Result<(), VenueError> {
-        let setting = matches!(effect, Effect::Leverage { .. });
+        let setting = effect.changes_setting();
         let (_, identity, claim) = self
             .credentials
             .select_with_nonce(
@@ -1143,7 +1143,7 @@ impl Hyperliquid {
             return;
         }
         self.restore_cancel(cx, &request.effect);
-        error = self.signing_refusal(error, matches!(request.effect, Effect::Leverage { .. }));
+        error = self.signing_refusal(error, request.effect.changes_setting());
         if error.outcome.is_none()
             && matches!(error.kind, Some(ErrorKind::Network | ErrorKind::Timeout))
         {
