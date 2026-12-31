@@ -170,6 +170,7 @@ impl Hyperliquid {
         let ready = self.trading.active.is_none()
             && self.trading.beside.is_empty()
             && self.trading.queue.is_empty()
+            && !job.waiting()
             && !self.setting_holds(&job, std::iter::empty())
             && !(job.grid && self.gap_left(cx.now) > 0.);
         let intent_timer = cx.set_timer(f64::from(remaining));
@@ -809,6 +810,10 @@ impl Hyperliquid {
             let mut job = self.trading.queue.remove(index).unwrap();
             job.custody.as_mut().unwrap().intent_timer = None;
             self.finish_trade_owner(cx, &job, Err(intent_expired()), UnknownReporter::Venue);
+            // Orders may have waited for this change, or the next one may be due.
+            if job.changes_setting() {
+                self.pump_beside(cx);
+            }
             return true;
         }
         let times = |job: &Job| {

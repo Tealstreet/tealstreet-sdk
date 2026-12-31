@@ -1435,6 +1435,9 @@ fn change_leverage(run: &mut Run) -> HttpRequest {
         leverage: 7.,
         side: None,
     });
+    let read = read(&actions, "activeAssetData").expect("the margin mode is read first");
+    let body = unchanged_setting(&run.e, &read);
+    let actions = run.answer(&read, &body);
     let sent = writes(&actions);
     assert_eq!(sent.len(), 1, "{actions:?}");
     assert_eq!(action(&sent[0])["type"], "updateLeverage");

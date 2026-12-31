@@ -648,7 +648,15 @@ fn settings_and_schedule_controls_have_journaled_runtime_refusals() {
     for (command, refusal) in commands {
         let mut engine = configured();
         engine.handle(2000., Event::Command(command));
-        let actions = prepared_now(&mut engine);
+        let mut actions = prepared_now(&mut engine);
+        if let Some(Action::Http(read)) = (actions.iter())
+            .find(|a| matches!(a, Action::Http(r) if support::reads_setting(r)))
+            .cloned()
+        {
+            let body = support::unchanged_setting(&engine, &read);
+            reply(&mut engine, &read, 200, &body);
+            actions = prepared_now(&mut engine);
+        }
         let requests: Vec<_> = actions
             .iter()
             .filter_map(|action| match action {

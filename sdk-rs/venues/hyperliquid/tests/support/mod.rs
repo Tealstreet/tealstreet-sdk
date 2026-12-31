@@ -540,6 +540,22 @@ pub fn prepared_now<V: safe_cex_engine::Venue>(engine: &mut Engine<V>) -> Vec<Ac
     output
 }
 
+/// Whether this is a read of one coin's leverage and margin mode.
+#[allow(dead_code)]
+pub fn reads_setting(r: &HttpRequest) -> bool {
+    r.url.ends_with("/info") && kind(r) == "activeAssetData"
+}
+/// The account's answer to `reads_setting` when it agrees with the store.
+#[allow(dead_code)]
+pub fn unchanged_setting<V: safe_cex_engine::Venue>(e: &Engine<V>, r: &HttpRequest) -> String {
+    let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+    let coin = body["coin"].as_str().unwrap();
+    let symbol = format!("{}-PERP", coin.to_uppercase().replace(':', "|"));
+    let own = e.store().setting(&symbol).expect("a known coin");
+    let isolated = own.margin_type == Some(safe_cex_engine::model::MarginType::Isolated);
+    let kind = if isolated { "isolated" } else { "cross" };
+    serde_json::json!({"coin":coin,"leverage":{"type":kind,"value":own.leverage}}).to_string()
+}
 /// Deliver only emitted timers through the supplied horizon; never invent a wake.
 pub fn advance_packet_timers<V: safe_cex_engine::Venue>(
     engine: &mut Engine<V>,
@@ -847,4 +863,10 @@ pub fn subscribe_amend_quote(e: &mut Engine<Hyperliquid>, socket: SocketId, at: 
 }
 pub fn amend_quote(e: &mut Engine<Hyperliquid>, socket: SocketId, at: f64) {
     message(e, socket, at, &serde_json::json!({"channel":"bbo","data":{"coin":"BTC","time":at,"bbo":[{"px":"99","sz":"1","n":1},{"px":"101","sz":"1","n":1}]}}).to_string());
+}
+/// The coin a read names.
+#[allow(dead_code)]
+pub fn coin(r: &HttpRequest) -> String {
+    let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+    body["coin"].as_str().unwrap().to_owned()
 }

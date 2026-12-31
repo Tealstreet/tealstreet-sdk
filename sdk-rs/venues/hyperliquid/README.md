@@ -56,6 +56,18 @@ asks its source. Until that read lands, an engine that reads its own account ref
 change. A page refuses only the other kind, however long it takes, because it may have no address to
 read with; setting the unknown one again ends that. A proven refusal leaves a page as it was before.
 
+**A leverage or margin change first reads the half it was not given** (`trading/setting_read.rs`, TEAL-1470).
+`activeAssetData` for the account being changed says what is in force; the store only says what was last heard,
+and is never sent. The read goes out when nothing before the change can hold it back any more. Until the answer
+the change waits in the queue: everything passes it that would pass a sent one, and only orders that could open
+its coin wait. No answer in 5 s, a failed read or an unreadable one ends the change `NotSent`
+(`CHANGE_NOT_SENT`), and those orders then go out, since nothing changed. An answer that disagrees with a change
+confirmed less than 2 s ago is asked for again after 300 ms, because HL's reads can lag its writes; one older than
+2 s when the change's turn comes is read again. No read goes out for a change that is refused anyway, or for the
+leverage of an isolated-only market. A page without its account's address looks that up first (`userRole`).
+Builder-exchange (HIP-3) markets have no `activeAssetData` feed, but the read answers for them (checked 2026-12-31
+against live positions). A flat one that allows cross is therefore changed as the account has it, not isolated as TS did.
+
 **A write without an answer does not hold up protection** (`trading/beside.rs`, TEAL-1370). Trades
 still leave one at a time in the order asked, except that these go out while an earlier one is
 unanswered or still reading: reduce-only orders, stops and targets that only close, moves
