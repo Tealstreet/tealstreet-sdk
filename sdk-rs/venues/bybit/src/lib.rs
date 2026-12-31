@@ -644,18 +644,21 @@ pub(crate) fn venue_error(response: &Response<'_>) -> Option<(i64, String)> {
     }
 }
 
-/// Bybit's servers failed, which refuses nothing: a 5xx that names no reason, or Bybit's own
-/// 10000 (server timeout) and 10016 (server error) under any status.
+/// How long to wait at least before asking again, for a reply that refuses nothing: Bybit's
+/// servers failed (a 5xx that names no reason, 10000, 10016) or it limits our requests (10006,
+/// 10018, 429, and 403 without a code, its ten-minute IP ban). `None` when the reply is final.
 /// https://bybit-exchange.github.io/docs/v5/error
-pub(crate) fn is_server_error(response: &Response<'_>) -> bool {
-    match serde_json::from_str::<Status>(response.body)
+pub(crate) fn unanswered_pause_ms(response: &Response<'_>, now: f64) -> Option<f64> {
+    let code = serde_json::from_str::<Status>(response.body)
         .ok()
-        .and_then(|status| status.ret_code)
-    {
-        Some(10000 | 10016) => true,
-        None | Some(0) => (500..600).contains(&response.status),
-        Some(_) => false,
-    }
+        .and_then(|status| status.ret_code);
+    let least = match code {
+        Some(10018) => 10_000.0,
+        Some(10000 | 10006 | 10016) => 0.0,
+        None | Some(0) if matches!(response.status, 403 | 418 | 429 | 500..=599) => 0.0,
+        _ => return None,
+    };
+    Some(venue_rate_limit_pause_ms(response, now).max(least))
 }
 
 pub(crate) fn venue_rate_limit_pause_ms(response: &Response<'_>, now: f64) -> f64 {

@@ -5,8 +5,8 @@ use crate::sign::Query;
 use crate::venue_state::category_code;
 use crate::wire::*;
 use crate::{
-    AccountRead, BybitLinear, Category, Channel, Pending, Rest, Then, is_server_error, leverage,
-    venue_error,
+    AccountRead, BybitLinear, Category, Channel, Pending, Rest, Then, leverage,
+    unanswered_pause_ms, venue_error,
 };
 use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
@@ -23,7 +23,7 @@ use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::{Cx, ErrorKind, Fill, Response, SocketId, Store, TimerId, VenueError, num};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// Account info that got no answer, or a server error, is read again after this wait, doubling to the cap.
+/// Account info that got no answer (`unanswered_pause_ms`) is read again after this wait, doubling to the cap.
 const ACCOUNT_INFO_RETRY_MIN_MS: f64 = 5_000.0;
 /// Orders can still be sent and cancelled while the account is unread, so the trader must know.
 const ROWS_MAY_BE_MISSING: &str = "Your positions and open orders may be missing until this works.";
@@ -453,8 +453,8 @@ pub struct AccountState {
     /// The wait before reading account info again after it got no answer; 0 when answered.
     info_retry_ms: f64,
     info_retry_timer: Option<TimerId>,
-    /// What the trader was last told about this outage: a server error, or no answer.
-    info_told: Option<bool>,
+    /// Whether the trader was told that the account can't be read, until it is answered.
+    info_told: bool,
     tick_timer: Option<TimerId>,
     partial_stop_refresh: Option<TimerId>,
     /// The order census an amend ack owes, once a replica has caught up (TEAL-226).
@@ -3749,23 +3749,28 @@ impl BybitLinear {
                             // Public data still loads; the private failure is an Error.
                             // No answer is not a refusal, and markets may still be loading.
                             None => {
-                                if response.as_ref().map_or(true, is_server_error) {
+                                let pause = match &response {
+                                    Ok(response) => {
+                                        unanswered_pause_ms(response, cx.protocol_now())
+                                    }
+                                    Err(_) => Some(0.0),
+                                };
+                                if let Some(pause) = pause {
                                     // Nothing of the account loads until its margin mode and
                                     // type are read: an assumed one names the wrong wallet.
-                                    let wait = (self.account.info_retry_ms * 2.0).clamp(
+                                    let backoff = (self.account.info_retry_ms * 2.0).clamp(
                                         ACCOUNT_INFO_RETRY_MIN_MS,
                                         ACCOUNT_INFO_RETRY_MAX_MS,
                                     );
-                                    self.account.info_retry_ms = wait;
-                                    self.account.info_retry_timer = Some(cx.set_timer(wait));
+                                    self.account.info_retry_ms = backoff;
+                                    // Asking during Bybit's IP ban can prolong it.
+                                    self.account.info_retry_timer =
+                                        Some(cx.set_timer(backoff.max(pause)));
                                     self.set_account_read(AccountRead::Unread);
                                     self.release_leverage(cx, Err(leverage::unread()));
-                                    // Once per outage, and again when its kind changes. An
-                                    // answer ends it.
-                                    let told = Some(response.is_ok());
-                                    if self.account.info_told != told {
-                                        self.account.info_told = told;
-                                        let reason = message.trim_end_matches('.');
+                                    // Once per outage, whatever fails during it. An answer ends it.
+                                    if !std::mem::replace(&mut self.account.info_told, true) {
+                                        let reason = message.trim_end_matches(['.', '!']);
                                         let text = format!(
                                             "Bybit could not read this account: {reason}. {ROWS_MAY_BE_MISSING}"
                                         );
@@ -3792,7 +3797,7 @@ impl BybitLinear {
                     }
                 }
                 self.account.info_retry_ms = 0.0;
-                self.account.info_told = None;
+                self.account.info_told = false;
                 self.set_account_read(AccountRead::Settled);
                 self.startup.account_info = true;
                 let classic = self.account.classic;

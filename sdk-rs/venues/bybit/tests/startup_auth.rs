@@ -756,12 +756,18 @@ fn a_held_leverage_answer_is_refused_when_the_account_read_fails_or_is_slow() {
     }
 }
 
-/// One notice per outage: again only when no answer turns into a server error, or back.
+/// One notice per outage, whatever fails during it.
 #[test]
-fn an_outage_is_told_once_until_its_kind_changes() {
+fn an_outage_is_told_once() {
     let mut h = started_after_a_server_error("Service Unavailable");
     let mut wait = 5_000.0;
-    let mut fail = |h: &mut Harness, answer: Option<(u16, &str)>| {
+    for answer in [
+        Some((502, "Bad Gateway")),
+        None,
+        Some((200, r#"{"retCode":10016,"retMsg":"Server error"}"#)),
+        None,
+        Some((503, "Service Unavailable")),
+    ] {
         h.advance(wait);
         wait = (wait * 2.0_f64).min(60_000.0);
         let request = h.take("/v5/account/info").id;
@@ -772,35 +778,70 @@ fn an_outage_is_told_once_until_its_kind_changes() {
                 error: "Relay or network request timed out",
             }),
         }
-    };
-    fail(&mut h, Some((502, "Bad Gateway")));
-    fail(
-        &mut h,
-        Some((200, r#"{"retCode":10016,"retMsg":"Server error"}"#)),
-    );
+    }
     assert_eq!(unread_notices(&h), 1);
-    fail(&mut h, None);
-    fail(&mut h, None);
-    assert_eq!(unread_notices(&h), 2);
-    fail(&mut h, Some((503, "Service Unavailable")));
-    assert_eq!(unread_notices(&h), 3);
+    assert_unread_notice(&h, "HTTP 503");
+}
+
+/// The notice names the reason and says what may be missing, and claims no refusal.
+fn assert_unread_notice(h: &Harness, reason: &str) {
+    let told = format!(
+        "Bybit could not read this account: {reason}. Your positions and open orders may be missing until this works."
+    );
+    let errors = errors(h);
     assert!(
-        errors(&h)
-            .iter()
-            .filter(|(_, message)| message.contains("Bybit could not read this account"))
-            .all(|(_, message)| message
-                .ends_with("Your positions and open orders may be missing until this works.")),
-        "{:?}",
-        errors(&h)
+        errors.iter().any(|(_, message)| *message == told),
+        "{errors:?}"
     );
     for false_claim in ["rejected", "trading is unavailable"] {
         assert!(
-            errors(&h)
+            errors
                 .iter()
                 .all(|(_, message)| !message.contains(false_claim)),
-            "{:?}",
-            errors(&h)
+            "{errors:?}"
         );
+    }
+}
+
+/// Our server starts many accounts from one address, so a limit is no answer about the account.
+/// Asking during Bybit's ten-minute IP ban can prolong it.
+#[test]
+fn a_rate_limited_account_read_waits_and_is_made_again() {
+    for (status, body, reason, pause) in [
+        (
+            200,
+            r#"{"retCode":10006,"retMsg":"Too many visits!"}"#,
+            "Too many visits",
+            10_000.0,
+        ),
+        (
+            200,
+            r#"{"retCode":10018,"retMsg":"Exceeded the IP Rate Limit."}"#,
+            "Exceeded the IP Rate Limit",
+            10_000.0,
+        ),
+        (429, "Too Many Requests", "HTTP 429", 10_000.0),
+        (403, "Forbidden", "HTTP 403", 600_000.0),
+    ] {
+        let mut h = private();
+        h.respond("/v5/account/fee-rate", 200, support::FEE_RATES);
+        h.load_public();
+        h.respond("/v5/account/info", status, body);
+        assert_unread_notice(&h, reason);
+        h.advance(pause - 1.0);
+        for path in ACCOUNT_READS {
+            assert!(!h.has_request(path), "{status} {body}: {path}");
+        }
+        assert!(!h.has_request("/v5/account/info"), "{status} {body}");
+        h.advance(1.0);
+        h.respond("/v5/account/info", 200, CLASSIC_ISOLATED);
+        let wallet = h.take("/v5/account/wallet-balance");
+        assert!(
+            wallet.url.contains("accountType=CONTRACT"),
+            "{}",
+            wallet.url
+        );
+        assert_eq!(unread_notices(&h), 1);
     }
 }
 

@@ -231,10 +231,12 @@ restart of the account or the shared public feed:
 ## The account's margin mode and type at start (TEAL-1463)
 
 `/v5/account/info` comes first, because the wallet and settle coins to read depend on it.
-No answer, a 5xx in which Bybit names no reason, or Bybit's own 10000 (server timeout) and
+No answer, a 5xx in which Bybit names no reason, and Bybit's own 10000 (server timeout) and
 10016 (server error) leave both unknown: the read is made again after 5 s, doubling to 60 s.
-"Bybit could not read this account" is said once per outage, and again when no answer turns
-into a server error or back. Until one is answered nothing of the account loads (private feed,
+So does a rate limit (10006, 10018, 429), and a 403 without a code: Bybit's ten-minute IP ban,
+which asking sooner can prolong, or a blocked country. Those wait `venue_rate_limit_pause_ms`
+if that is longer. "Bybit could not read this account", with the first reason, is said once
+until the read is answered. Until one is answered nothing of the account loads (private feed,
 wallet, orders, positions), so the notice says that rows may be missing. Orders and cancels are
 still sent: they carry neither the mode nor the type. A leverage answer names the margin mode,
 so during the first read it waits for it, 5 s at most, and after a failed one it is refused.
