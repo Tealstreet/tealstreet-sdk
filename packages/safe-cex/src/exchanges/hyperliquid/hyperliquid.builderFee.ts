@@ -25,6 +25,11 @@ import { BASE_URLS, BuilderFeeApprovalResult, BuilderFeeCheckResult, Signature }
 
 // Re-export for public API
 export {
+  APPROVE_BUILDER_FEE_TYPES,
+  HYPERLIQUID_BUILDER_DOMAIN,
+  HYPERLIQUID_BUILDER_DOMAIN_TESTNET,
+} from './hyperliquid.approvals';
+export {
   builderFeeRateFromTenthsBps,
   getBuilderAddress,
   resolveHyperliquidBuilder,

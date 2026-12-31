@@ -13,6 +13,8 @@ import { ethers } from 'ethers';
 import { approvalTypedData, postApproval } from './hyperliquid.approvals';
 import { Signature } from './hyperliquid.types';
 
+export { APPROVE_AGENT_TYPES } from './hyperliquid.approvals';
+
 // Window.ethereum is declared globally in src/env.d.ts (EthereumProvider)
 
 export interface AgentWalletCreationResult {
