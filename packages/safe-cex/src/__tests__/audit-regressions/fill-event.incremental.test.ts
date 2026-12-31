@@ -86,6 +86,16 @@ describe('createIncrementalFills', () => {
     }
   });
 
+  it('keeps a value that went down refused until more has filled and it fits again', () => {
+    const executed = createIncrementalFills();
+    executed('o', 4, 400);
+    expect(executed('o', 6, 300)).toEqual({ qty: 2, refused: true });
+    for (const repeat of [300, 401, 720]) expect(executed('o', 6, repeat)).toEqual({ qty: 0 });
+    expect(executed('o', 7, 350)).toEqual({ qty: 1, refused: true });
+    expect(executed('o', 8, 1040)).toEqual({ qty: 1 });
+    expect(executed('o', 10, 1400)).toMatchObject({ qty: 2, value: 360 });
+  });
+
   it('takes a missing value from a later report of the same amount', () => {
     const executed = createIncrementalFills();
     executed('o', 10);
