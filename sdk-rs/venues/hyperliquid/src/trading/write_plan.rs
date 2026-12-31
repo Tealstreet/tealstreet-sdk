@@ -251,7 +251,7 @@ impl Journal {
     }
 
     /// How each order's own cancel ended, by order ID, for the orders one was sent for.
-    pub(super) fn cancelled(&self) -> HashMap<&str, ElementResult> {
+    pub(super) fn cancelled(&self) -> HashMap<String, ElementResult> {
         let writes = self.cancels.iter().flat_map(|(write, ids)| {
             let rows = self.writes[*write].outcomes();
             ids.iter().zip(rows)
@@ -262,7 +262,7 @@ impl Journal {
             {
                 error.message = ENGINE_UNKNOWN_TEXT.into();
             }
-            (id.as_str(), row.result)
+            (id.clone(), row.result)
         });
         told.collect()
     }

@@ -573,7 +573,8 @@ never guessed onto an asset:
 An entry's attached stop (`normalTpsl` child) works only once the entry has filled whole, and
 Hyperliquid cancels it with a partly filled entry (mainnet 2026-12-27; evidence in
 `docs/plans/callers/teal-478-attached-stop-scope.md`). So `CancelOrders` and
-`CancelOrdersWithSymbols` protect the filled part first (`src/trading/cover.rs`):
+`CancelOrdersWithSymbols` protect the filled part first. The engine's `cover` module decides and words it, for BloFin too; the
+reads, writes and waits here are in `src/trading/cover.rs`:
 
 1. Orders that need nothing go at once. An opening perp limit in a market with a sized stop resting on
    the other side, or any such limit while the order list is unloaded or stale, is read first:
@@ -598,9 +599,12 @@ the command fails with a message that names what was cancelled and contains `CAN
 a person, and an unknown stop is never sent again. `Command::CancelOrdersWithoutStop` (wire
 `cancelOrders` with `withoutStop: true`) is the trader's "cancel anyway". A filled part worth
 under $10 at the stop's price is cancelled with a notice and gets no stop: Hyperliquid would accept one
-and refuse it only when it fires (TEAL-1298). What fills during the cancel is valued the same way. When
+and refuse it only when it fires (TEAL-1298), unless it closes the whole position by itself. For the same
+reason a stop that small on the list counts as none. What fills during the cancel is valued the same way. When
 the first part was too small, both parts are valued together: one stop for all of it if that is enough,
 else the notice names all that has no stop.
+A separate stop under $10 that was the whole position stops counting once more fills. One stop for all of it is
+placed then, and the small one is cancelled only when that is listed.
 
 **Each order of the cancel has its own result, found by its order ID** (TEAL-1306, `Cover::outcomes`):
 the journal has one row per write, and a separate stop's comes before its entry's cancel. A stop that
@@ -853,7 +857,7 @@ the 10% and the margin are read from `safe_cex_engine::order_minimum::HYPERLIQUI
   that joins while the stop still is too small, until one client has heard it. So an entry's stop is fine while that entry is the whole position, and an
   add that makes it a small part is told.
 - The stop for an entry's filled part (`trading/cover.rs`) is still placed from $10 at its trigger: one that may be
-  refused beats none.
+  refused beats none. While a cancel looks after such a stop, the watch above says nothing about it.
 - A resting stop or take profit that the venue refuses as it fires raises `child_leg.failed` with
   `fired: true`, `orderType`, `reduceOnly` and, for a value refusal, `minimumValue` (`MIN_ORDER_VALUE`), so
   hosts need no minimum of their own. The message gives the reason in plain words; `status` keeps

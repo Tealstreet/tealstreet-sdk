@@ -2,6 +2,7 @@
 //! filled part a stop of its own first, and is sent only once a list shows it.
 mod support;
 use safe_cex_engine::error::{CANCEL_HELD, ErrorCause};
+use safe_cex_engine::log::code::STOP_TOO_SMALL;
 use safe_cex_engine::request_context::{Error, HttpAction, Prepared};
 use safe_cex_engine::write_plan::ElementResult;
 use safe_cex_engine::{
@@ -1071,6 +1072,81 @@ fn a_request_limit_on_the_others_leaves_an_unread_entry_unsent() {
     assert!(writes(&actions).is_empty());
 }
 
+/// A standing stop worth under $10 is listed and then rejected when it fires, unless it closes the
+/// whole position (live 2026-12-27), so it protects nothing.
+#[test]
+fn a_standing_stop_too_small_to_fire_does_not_count() {
+    let mut run = started();
+    let actions = run.cancel(&["9"]);
+    let mut rows = part(&legs());
+    rows.push(stop(12, "85", "0.1", TRADERS));
+    let actions = run.judge(&actions, &rows, "1");
+    run.separate(&actions, "1");
+}
+
+/// The position as the stream tells it.
+fn hold(run: &mut Run, size: &str) -> Vec<Action> {
+    let now = safe_cex_engine::test_support::dispatch_now(&run.e);
+    let state = json!({"assetPositions":[{"position":{"coin":"BTC","szi":size,"entryPx":"100",
+        "positionValue":"4","unrealizedPnl":"0","liquidationPx":"50","marginUsed":"1",
+        "leverage":{"type":"cross","value":10}}}],
+        "marginSummary":{"accountValue":"1000","totalMarginUsed":"1"},"time":now as u64});
+    let frame = json!({"channel":"clearinghouseState",
+        "data":{"dex":"","user":"x","clearinghouseState":state}});
+    message(&mut run.e, run.s, now, &frame.to_string());
+    let actions = run.settle();
+    run.keep(actions)
+}
+/// How often the trader was told that a resting stop is too small for the position.
+fn outgrown(actions: &[Action]) -> usize {
+    let is_told = |a: &&Action| matches!(a, Action::Notice(Notice::Event(event)) if event.code == STOP_TOO_SMALL);
+    actions.iter().filter(is_told).count()
+}
+
+#[test]
+fn a_late_fill_moves_a_small_whole_position_to_one_stop_and_no_warning_comes_between() {
+    for is_refused in [false, true] {
+        let mut run = started();
+        let mut seen = hold(&mut run, "0.1");
+        let actions = run.cancel(&["9"]);
+        let rows = [entry(9, "2.9", &legs()), legs()[0].clone()];
+        let actions = run.judge(&actions, &rows, "0.1");
+        let (place, small) = run.separate(&actions, "0.1");
+        seen.extend(run.answer(&place, RESTING));
+        let shown = run.show(&stop(50, "80", "0.1", &small));
+        assert_eq!(cancelled_ids(&writes(&shown)[0]), [9]);
+        seen.extend(hold(&mut run, "0.3"));
+        let actions = run.answer(&writes(&shown)[0], CANCELLED);
+        let last = read(&actions, "orderStatus").unwrap();
+        let actions = run.answer(&last, &ended("canceled", "2.7"));
+        let (place, all) = run.separate(&actions, "0.3");
+        assert_eq!(outgrown(&seen), 0, "it is being replaced");
+        if is_refused {
+            let actions = run.answer(&place, &refused("Invalid TP/SL price. asset=0"));
+            assert!(done(&actions), "{actions:?}");
+            let told = said(&actions);
+            assert!(told.contains("A stop for all of it was refused"), "{told}");
+            assert_eq!(outgrown(&actions), 1, "it stays, so it is told at once");
+            assert_eq!(outgrown(&hold(&mut run, "0.3")), 0, "and once");
+            continue;
+        }
+        seen.extend(run.answer(&place, &RESTING.replace("50", "51")));
+        let shown = run.show(&stop(51, "80", "0.3", &all));
+        assert_eq!(cancelled_ids(&writes(&shown)[0]), [50], "only now");
+        // Told with the answer to that cancel, when nothing is left to go wrong.
+        let ended = run.answer(&writes(&shown)[0], CANCELLED);
+        assert!(done(&ended), "{ended:?}");
+        let told = said(&ended);
+        assert!(
+            told.contains("0.3 filled. A separate stop at 80 covers"),
+            "{told}"
+        );
+        seen.extend(shown);
+        seen.extend(ended);
+        assert_eq!(outgrown(&seen), 0);
+    }
+}
+
 /// The other order's cancel goes first, so by place its result would be the entry's.
 #[test]
 fn a_cancel_never_sent_keeps_each_orders_own_result() {
@@ -1111,7 +1187,7 @@ fn an_entry_whose_cancel_was_never_sent_gets_no_second_stop() {
     assert_eq!(results(&error), ["notSent", "applied"]);
     let covered = "A separate stop at 80 covers the 1 that had filled";
     assert!(error.message.contains(covered), "{}", error.message);
-    assert!(error.message.contains("may still be open"));
+    assert!(error.message.contains("so it is still open"));
 }
 
 /// The same with a filled part too small for a stop: told once, with one result per order.
@@ -1129,7 +1205,7 @@ fn a_small_part_whose_cancel_was_never_sent_is_told_once() {
     assert_eq!(results(&error), ["notSent", "applied"]);
     let bare = "The 0.1 that had filled is too small for a stop on Hyperliquid, so it has no stop";
     assert_eq!(error.message.matches(bare).count(), 1, "{}", error.message);
-    assert!(error.message.contains("may still be open"));
+    assert!(error.message.contains("so it is still open"));
 }
 
 /// An unclear answer about one order leaves the entry its turn, with its stop first (TEAL-1306).

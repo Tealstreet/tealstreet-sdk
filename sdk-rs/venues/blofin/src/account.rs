@@ -1314,7 +1314,7 @@ impl Blofin {
             }
         }
     }
-    fn source(o: &OrderRow<'_>) -> Source {
+    pub(crate) fn source(o: &OrderRow<'_>) -> Source {
         let [(tp, tp_order_price, tp_type), (sl, sl_order_price, sl_type)] =
             [false, true].map(|sl| {
                 crate::wire::attached_leg(&o.attach_algo_orders, sl).map_or((0.0, 0.0, ""), |a| {
@@ -1385,7 +1385,11 @@ impl Blofin {
             }),
         }
     }
-    fn map_position(&self, cx: &Cx<'_, Pending>, p: &PositionRow<'_>) -> Option<Position> {
+    pub(crate) fn map_position(
+        &self,
+        cx: &Cx<'_, Pending>,
+        p: &PositionRow<'_>,
+    ) -> Option<Position> {
         if !p.inst_type.is_empty() && !p.inst_type.eq_ignore_ascii_case("SWAP") {
             return None;
         }
@@ -2515,6 +2519,7 @@ impl Blofin {
                         if let Some(qty) = filled {
                             row.filled_size = qty;
                         }
+                        self.note_cut_entry(cx, &row);
                         let mut orders = self.map_orders(cx, &row);
                         // One TP/SL order is stored as one row per leg; hosts know it by its own id.
                         let placed_id = match orders.first() {

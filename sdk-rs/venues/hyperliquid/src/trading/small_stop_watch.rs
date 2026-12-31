@@ -62,7 +62,7 @@ impl Hyperliquid {
             let Some(held) = position_it_splits(cx.store, order) else {
                 continue;
             };
-            if self.waits_for_entry(cx.store, order) {
+            if self.waits_for_entry(cx.store, order) || self.handles_stop(order) {
                 continue;
             }
             let short = Shortfall::of(

@@ -3118,7 +3118,7 @@ mod tests {
                     venue,
                 ) || any(&OKX, venue),
                 refuses_resting_entry_legs: any(&["paradex", "binancespot", "krakenspot"], venue),
-                attached_stop_starts_when_whole: venue == "hyperliquid",
+                attached_stop_starts_when_whole: any(&["blofin", "hyperliquid"], venue),
                 linked_sell_exits: any(&["okxspot", "okxdemospot"], venue),
                 links_resting_exits: any(&["okxspot", "okxdemospot"], venue),
                 reduce_only_market: any(

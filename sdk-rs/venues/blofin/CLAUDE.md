@@ -90,3 +90,9 @@ added at face value, so a coin such as BTC held there is not priced. Pinned by `
 **The first balance is a REST read's (TEAL-1133).** A `positions` push carries the margin in use and PnL, an
 `account` or `usdc-account` push the equity; neither alone is a balance. Until an account's own read lands, its
 pushes leave it alone and do not make that read stale.
+
+**A partly filled entry has no stop, and cancelling it drops the one it was placed with (TEAL-1292).** A cancel
+places a separate reduce-only stop for the filled part and is sent only once `orders-tpsl-pending` shows it. The
+decisions and texts are the engine's `cover` module, shared with Hyperliquid: change them there, never here
+(`trading/cover.rs` has only BloFin's reads and writes). Test suites that cancel a limit answer its `orders-pending?instId=`
+read through `support::take`. README "Cancelling a partly filled entry".

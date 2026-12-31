@@ -11,6 +11,7 @@ pub mod classify;
 pub mod client_order_id;
 pub mod command;
 mod control_frame;
+pub mod cover;
 pub mod coverage;
 pub mod credential_selection;
 pub mod credentials;
