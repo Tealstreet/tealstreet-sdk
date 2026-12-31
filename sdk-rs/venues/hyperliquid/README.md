@@ -757,6 +757,29 @@ one egress, including a public candle read with a two-second deadline during
 bootstrap and a concurrent critical amend read. A critical read can still consume
 the reserved headroom; staging grants no candle priority over reconciliation.
 
+## A saved setting nothing can be signed with (TEAL-1452)
+
+Hyperliquid's reads take an address in any mix of upper and lower case, and need no private key. So an account
+whose vault has a wrong checksum, or whose private key has the wrong length, loads and shows its orders while
+nothing it asks for can be signed. `setup_problem.rs` names the field: once as an `error` notice while the account
+loads, and again on every refused write, `notSent`.
+
+| Saved value | Result |
+| --- | --- |
+| vault in lower case, upper case or with its right checksum, with or without `0x` | signs, sent as saved |
+| spaces around the vault | left out, then as above |
+| vault in mixed case with a wrong checksum, or not an address | "The vault address of this account isn't valid." |
+| no main wallet, and an API wallet field that holds a vault with a wrong checksum | "The API wallet address of this account isn't valid." |
+| private key of 40, 62 or 66 digits, zero, or outside the curve | "The private key of this account isn't valid." |
+| private key with a space, an odd number of digits or no hex | the same words, but the account can't start |
+
+- It refuses exactly what signing refuses. A wrong checksum in the main wallet, or in an API wallet field that
+  names the agent, never kept an order from going out and is not mentioned.
+- The engine that reads the account gives the notice. A page's frame-fed engine only refuses.
+- A signing failure that no setting explains (credentials replaced while a write waits, a lost signing handover,
+  an unusable clock) reads "The order wasn't sent. Please try again."
+- Forms ask `invalidAccountField` (safe-cex) before they save, which judges a vault and a key the same way.
+
 ## Stop-entry brackets (AGT-115)
 
 `wires` groups legs (`normalTpsl`) only with a limit or market entry. A stop or take-profit

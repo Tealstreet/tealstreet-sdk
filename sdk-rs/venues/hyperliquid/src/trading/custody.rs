@@ -107,11 +107,16 @@ impl Hyperliquid {
             );
             return;
         }
+        if let Some(error) = self.setup_refusal() {
+            cx.refuse_command(Operation::Mutation, job.amend_error(error));
+            return;
+        }
         let selected = self.credentials.select(CredentialRole::Mutation);
         let authority = match selected {
             Ok((selection, identity)) if !self.options.public_data_only => {
                 if let Err(error) = identity.verified_signing_address() {
-                    cx.refuse_command(Operation::Mutation, job.amend_error(error.venue_error()));
+                    let error = self.signing_refusal(error.venue_error(), job.changes_setting());
+                    cx.refuse_command(Operation::Mutation, job.amend_error(error));
                     return;
                 }
                 selection.authority(identity)
@@ -133,7 +138,8 @@ impl Hyperliquid {
                 algorithm: Algorithm::Secp256k1Digest,
             }],
         ) {
-            cx.refuse_command(Operation::Mutation, job.amend_error(error.venue_error()));
+            let error = self.signing_refusal(error.venue_error(), job.changes_setting());
+            cx.refuse_command(Operation::Mutation, job.amend_error(error));
             return;
         }
         let remaining = match cx.command_wait() {
@@ -520,13 +526,14 @@ impl Hyperliquid {
         action: &Action,
         effect: Effect,
     ) -> Result<(), VenueError> {
+        let setting = matches!(effect, Effect::Leverage { .. });
         let (_, identity, claim) = self
             .credentials
             .select_with_nonce(
                 CredentialRole::Mutation,
                 &safe_cex_engine::nonce::HYPERLIQUID_AGENT,
             )
-            .map_err(|e| e.sign_error().venue_error())?;
+            .map_err(|e| self.signing_refusal(e.sign_error().venue_error(), setting))?;
         let recipe = sign::dispatch::Exchange::new(
             identity,
             claim,
@@ -535,7 +542,7 @@ impl Hyperliquid {
             self.options.vault.clone().filter(|vault| !vault.is_empty()),
             self.options.testnet,
         )
-        .map_err(|e| e.venue_error())?;
+        .map_err(|e| self.signing_refusal(e.venue_error(), setting))?;
         let url = recipe.url().to_owned();
         let authority = self
             .credentials
@@ -1136,6 +1143,7 @@ impl Hyperliquid {
             return;
         }
         self.restore_cancel(cx, &request.effect);
+        error = self.signing_refusal(error, matches!(request.effect, Effect::Leverage { .. }));
         if error.outcome.is_none()
             && matches!(error.kind, Some(ErrorKind::Network | ErrorKind::Timeout))
         {

@@ -116,7 +116,8 @@ pub fn derive(statement: &str, account: &Account<'_>) -> Result<[u8; 32], SignEr
     }
     let same_vault = match (decoded.vault_address, account.vault) {
         (None, None) => true,
-        (Some(stated), Some(own)) => stated.eq_ignore_ascii_case(own),
+        // The server's engine leaves out spaces around the saved vault.
+        (Some(stated), Some(own)) => stated.eq_ignore_ascii_case(own.trim()),
         _ => false,
     };
     if !same_vault {
