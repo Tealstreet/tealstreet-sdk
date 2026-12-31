@@ -20,6 +20,19 @@ plus the 131072 B reserve, rounded up to a KiB. The family caps are the bot's fr
 | --- | ---: | ---: | ---: |
 | combined | [24804946](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52914650311/job/163821061289) | 24773632 | 24936448 |
 
+## 2026-12-31 — #4992 raises combined for Bitrue history on managed sockets
+
+Bitrue reads candle and trade history over a connection of its own, and its price and account streams moved to the engine's
+managed sockets with it (TEAL-1442). Master `c223ff7f` measures
+[24777570 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52915912717/job/163824776292), already 3938 B over; #4992
+adds 25549 B, all in the Bitrue venue: the history queue with its timers, and the three managed connections. CI measured
+`4c22142c` at the size below, 29487 B over. The cap is rule 17 on that: plus the 131072 B reserve, rounded up to a KiB. The
+family caps stay.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [24803119](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52916320231/job/163826123933) | 24773632 | 24934400 |
+
 ## 2026-12-29 — #4941 raises combined for protection that passes a write without an answer
 
 On Hyperliquid a stop loss, a target, a close or a cancel no longer waits behind a write without an answer (TEAL-1370). The

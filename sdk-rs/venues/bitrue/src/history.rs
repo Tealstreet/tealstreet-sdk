@@ -165,7 +165,7 @@ impl Bitrue {
                     symbol,
                     client_order_id,
                 } => self.lookup_order(cx, symbol, client_order_id),
-                Query::PublicTrades { symbol, limit } => self.public_trades(cx, symbol, limit),
+                Query::PublicTrades { symbol, limit } => self.public_trades(cx, &symbol, limit),
                 Query::OrderHistory { .. } => {
                     let Ok(context) = cx.admit_http_command(local_read_policy()) else {
                         return;

@@ -2,9 +2,9 @@
 //! `exchange-pool.ts`: one resident per venue, LRU past the cap, an idle sweep,
 //! and in-flight requests holding a resident against eviction.
 //!
-//! Engines run public-only with the public feed disabled, so no venue socket is
-//! opened; startup still loads markets, which many venues need to resolve a
-//! candle instrument.
+//! Engines run public-only with the public feed disabled, so no feed socket is
+//! opened (Bitrue opens one for candle reads and closes it when idle); startup
+//! still loads markets, which many venues need to resolve a candle instrument.
 
 use safe_cex_engine::model::Market;
 use safe_cex_engine::wire::{section, sections};
