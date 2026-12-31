@@ -2,12 +2,13 @@ import type { OemsContext, OemsMarketRef, OemsOrderRef, OemsPositionRef } from '
 import type { OemsIntent, OemsIntentKind, OemsOrderScope, OemsPlan, OemsPositionScope } from './intent.types';
 import type { OemsWriteMethod } from './surface';
 
-import { roundCloseSize, roundToStep } from '@tealstreet/script-api-core/src/order/rounding';
+import { floorToStep, roundCloseSize, roundToStep } from '@tealstreet/script-api-core/src/order/rounding';
 import {
   assertCloseLikeOrderAmount,
   venueUsesBaseAmountRails,
 } from '@tealstreet/script-api-core/src/order/orderPricing';
 import { sameNativeAmount } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
+import { canOnlyReduce } from '@tealstreet/math/src/canOnlyReduce';
 import { isSpotBuy } from '@tealstreet/script-api-core/src/order/spotBuy';
 
 const nativeAmountProblem = (
@@ -689,7 +690,8 @@ const resolvePlace = (
     out.reasons.push(amountProblem);
     return out;
   }
-  const amount = roundToStep(step.amount, market.amountStep);
+  // As the host sends it: an opening order rounds down (TEAL-1400).
+  const amount = (step.reduceOnly ? roundToStep : floorToStep)(step.amount, market.amountStep);
   if (!(amount > 0)) {
     out.reasons.push(`${trim(step.amount)} ${step.symbol} rounds to zero at this market's lot step`);
     return out;
@@ -866,7 +868,8 @@ const resolveStop = (
     out.reasons.push(amountProblem);
     return out;
   }
-  const amount = roundToStep(step.amount, market.amountStep);
+  // A Spot buy opens like any other, so it rounds down; a stop that protects is never cut short (TEAL-1400).
+  const amount = (spotBuy ? floorToStep : roundToStep)(step.amount, market.amountStep);
   if (!(amount > 0)) {
     out.reasons.push(`${trim(step.amount)} ${step.symbol} rounds to zero at this market's lot step`);
     return out;
@@ -970,16 +973,21 @@ const resolveAmend = (
     return out;
   }
 
-  // Round to NEAREST for an amend even where placement rounds down: truncating
-  // a resting order's size is a change the user did not ask for.
+  // As the host sends it: a new size on an opening order rounds down, so an edit can't make it larger than
+  // entered (TEAL-1400). A stop or a reducing order takes the nearest step.
+  const reduces = canOnlyReduce(
+    order.reduceOnly || !!order.closesPosition,
+    /stop|profit/.test(order.type),
+    market.isSpot,
+    order.side === 'sell',
+  );
+  const toLots = reduces ? roundToStep : floorToStep;
   const amountProblem = hasAmount ? nativeAmountProblem(context, market, step.amount, order) : undefined;
   if (amountProblem) {
     out.reasons.push(amountProblem);
     return out;
   }
-  const value = hasPrice
-    ? roundToStep(step.price, market.priceStep)
-    : roundToStep(step.amount as number, market.amountStep);
+  const value = hasPrice ? roundToStep(step.price, market.priceStep) : toLots(step.amount as number, market.amountStep);
   if (!(value > 0)) {
     out.reasons.push(`the amended ${hasPrice ? 'price' : 'amount'} rounds to zero`);
     return out;
@@ -1008,7 +1016,7 @@ const resolveAmend = (
       out.reasons.push(totalProblem);
       return out;
     }
-    update = { amount: roundToStep(value + nativeFilled, market.amountStep) };
+    update = { amount: toLots(value + nativeFilled, market.amountStep) };
   }
   const next = 'price' in update ? { ...current, price: update.price } : { ...current, total: update.amount };
   const fatFingerProblem = amendFatFingerProblem(context, market, order, current, next);

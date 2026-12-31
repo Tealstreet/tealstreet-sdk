@@ -256,7 +256,8 @@ export interface EngineHandlers {
   onCommandProgress?(event: CommandProgress): void;
   /** Structured events at or above the engine's `logLevel` option, plus semantic
    * history.incomplete markers and the ws.public_unavailable / ws.public_recovered
-   * pair regardless of level; Info+ also reach `onLog` when this is absent. */
+   * pair regardless of level; Info+ also reach `onLog` when this is absent. `order.size_rounded`
+   * only ever reaches `onLog`: the answer carries its sizes. */
   onEvent?(event: EngineEvent): void;
   /** A socket opened, received its first frame, or closed; never per frame. */
   onSocketChange?(): void;

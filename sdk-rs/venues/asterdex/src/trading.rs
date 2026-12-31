@@ -2612,7 +2612,7 @@ impl AsterDex {
             .map(|lot| lot.max)
             .filter(|max| *max > 0.0)
             .unwrap_or(market.limits.amount.max);
-        let max = num::adjust(max, step);
+        let max = num::floor_to_step(max, step);
         let min = market_lot.map_or(0.0, |lot| lot.min);
         let mut quantities = Vec::new();
         let mut remaining = amount;

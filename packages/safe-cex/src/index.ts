@@ -76,6 +76,8 @@ export type {
   OutboxSnapshot,
   OutboxCompaction,
 } from './delegatedOutbox';
+export { roundedSizesOf } from './roundedSizes';
+export type { RoundedSize } from './roundedSizes';
 export { historyCompletenessOf, withHistoryCompleteness, copyHistoryCompleteness } from './historyCompleteness';
 export { describeStoppedAlgos, nukeWarning } from './nukeResult';
 export type { HistoryCompleteness, HistoricalRows } from './historyCompleteness';

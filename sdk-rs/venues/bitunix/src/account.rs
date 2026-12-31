@@ -148,7 +148,8 @@ pub struct Read {
     pub order_newer: RowAdmission<String>,
     pub native: Vec<(String, NativeOrder)>,
     pub invalid: bool,
-    pub baselines: Vec<(String, (f64, f64))>,
+    /// Filled quantity and its value, when the row gives an average.
+    pub baselines: Vec<(String, (f64, Option<f64>))>,
     /// A Primary order snapshot after an uncertain write.
     pub reconcile: bool,
     /// `order_read_epoch` at dispatch: a release clears only marks it saw.
@@ -339,7 +340,9 @@ pub struct AccountState {
     fills_read: Option<f64>,
     pub tifs: HashMap<String, TimeInForce>,
     pub reduces: HashMap<String, bool>,
-    pub filled: HashMap<String, (f64, f64)>,
+    /// The venue's clock and the engine's when this account started.
+    started: (f64, f64),
+    pub filled: HashMap<String, (f64, Option<f64>)>,
     pub pending_executions: HashMap<String, f64>,
     pub login_answered: bool,
     /// The private socket's login succeeded since it last opened.
@@ -360,6 +363,12 @@ impl AccountState {
                 }
             })
             .unwrap_or(id)
+    }
+    /// Whether the venue says an order was created after this account started. The start
+    /// is held as an age too, so a later clock correction moves it as well.
+    fn created_in_session(&self, cx: &Cx<'_, Pending>, created: f64) -> bool {
+        let (utc, now) = self.started;
+        created > 0.0 && created >= utc.min(cx.protocol_now() - (cx.now - now))
     }
 }
 /// The TS Bitunix tick (exchange metadata): balance every tick, the full
@@ -470,6 +479,7 @@ impl BitunixFutures {
             })
             .collect();
         cx.store.set_settings(settings);
+        self.account.started = (cx.protocol_now(), cx.now);
         self.connect_feed(cx, Feed::Private);
         self.read_axis(cx, Axis::Balance);
         self.read_axis(cx, Axis::Positions);
@@ -1224,12 +1234,8 @@ impl BitunixFutures {
                         o.order_id.to_string(),
                         (
                             o.trade_qty.0,
-                            o.trade_qty.0
-                                * if o.average_price.0 > 0.0 {
-                                    o.average_price.0
-                                } else {
-                                    o.price.0
-                                },
+                            // Never the order's limit price: fills may have beaten it.
+                            (o.average_price.0 > 0.0).then_some(o.trade_qty.0 * o.average_price.0),
                         ),
                     ));
                 }
@@ -1711,7 +1717,9 @@ impl BitunixFutures {
                 continue;
             }
             let previous = self.account.filled.entry(id).or_insert(baseline);
-            if baseline.0 > previous.0 {
+            let states_value =
+                baseline.0 == previous.0 && previous.1.is_none() && baseline.1.is_some();
+            if baseline.0 > previous.0 || states_value {
                 *previous = baseline;
             }
         }
@@ -2271,6 +2279,30 @@ impl BitunixFutures {
                 let tpsl = m.ch == "tpsl";
                 if let Ok(o) = serde_json::from_str::<OrderRow<'_>>(text) {
                     let raw = o.order_id.as_ref();
+                    // Seen here before anything filled, or created since: every fill is new.
+                    let known_start = tpsl
+                        || o.event == "CREATE"
+                        || self.account.filled.contains_key(raw)
+                        || self.account.pending_executions.contains_key(raw)
+                        || cx
+                            .store
+                            .orders()
+                            .iter()
+                            .any(|row| self.account.native_order_id(&row.id, false) == raw)
+                        || self.account.created_in_session(cx, time_ms(&o.ctime));
+                    if !known_start && let Some(filled) = o.deal_amount.filter(|n| n.0 >= 0.0) {
+                        // What it had filled may be older than the session: the next fill starts here.
+                        let value =
+                            (o.average_price.0 > 0.0).then_some(filled.0 * o.average_price.0);
+                        self.account
+                            .filled
+                            .insert(raw.to_owned(), (filled.0, value));
+                    } else if !tpsl && o.event == "CREATE" {
+                        self.account
+                            .filled
+                            .entry(raw.to_owned())
+                            .or_insert((0.0, None));
+                    }
                     let emitted = self.account.filled.get(raw).map_or(0.0, |v| v.0);
                     let (filled, updated, closed) = cx
                         .store
@@ -2500,8 +2532,22 @@ impl BitunixFutures {
                         }
                     }
                     if !tpsl {
-                        let previous = self.account.filled.get(raw).copied().unwrap_or((0.0, 0.0));
+                        let previous = self.account.filled.get(raw).copied().unwrap_or((0.0, None));
+                        // An average without its own quantity cannot value the one known before.
+                        let stated = cumulative.is_some();
                         let cumulative = cumulative.unwrap_or(previous.0);
+                        if stated
+                            && cumulative > 0.0
+                            && cumulative == previous.0
+                            && previous.1.is_none()
+                            && o.average_price.0 > 0.0
+                        {
+                            // Nothing new filled, but the value the order list left out is known now.
+                            self.account.filled.insert(
+                                raw.to_owned(),
+                                (cumulative, Some(cumulative * o.average_price.0)),
+                            );
+                        }
                         if cumulative > previous.0 {
                             let side = if o.side.eq_ignore_ascii_case("BUY") {
                                 Some(OrderSide::Buy)
@@ -2518,7 +2564,7 @@ impl BitunixFutures {
                                 Some(o.price.0)
                             }
                             .filter(|price| price.is_finite() && *price > 0.0);
-                            let prepared = Cursor::seed(previous.0, Some(previous.1))
+                            let prepared = Cursor::seed(previous.0, previous.1)
                                 .and_then(|cursor| {
                                     cursor.prepare_average(
                                         cumulative,
@@ -2535,11 +2581,8 @@ impl BitunixFutures {
                                         .transpose()
                                 })
                                 .ok()
-                                .flatten()
-                                .and_then(|prepared| {
-                                    prepared.next().value().map(|cost| (prepared, cost))
-                                });
-                            if let Some((side, (prepared, cost))) = side.zip(prepared) {
+                                .flatten();
+                            if let Some((side, prepared)) = side.zip(prepared) {
                                 cx.fill(Fill {
                                     id: None,
                                     order_id: o.order_id.to_string(),
@@ -2548,9 +2591,10 @@ impl BitunixFutures {
                                     price: prepared.price(),
                                     amount: prepared.amount(),
                                 });
+                                let next = prepared.next();
                                 self.account
                                     .filled
-                                    .insert(raw.to_owned(), (prepared.next().quantity(), cost));
+                                    .insert(raw.to_owned(), (next.quantity(), next.value()));
                                 if self
                                     .account
                                     .pending_executions

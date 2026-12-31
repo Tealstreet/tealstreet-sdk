@@ -959,24 +959,10 @@ impl BybitLinear {
         let p_price = market.precision.price;
         let p_amount = market.precision.amount;
         let adjust_price = |p: f64| num::adjust(p, p_price);
-        let amount = if self.category_for(&opts.symbol) == Category::Inverse {
-            // reference/bybit/bybitinverse.exchange.ts:1523-1541 clamps before allocation.
-            let mut amount = opts.amount.round();
-            let minimum = if market.limits.amount.min != 0.0 {
-                market.limits.amount.min
-            } else {
-                1.0
-            };
-            if amount < minimum {
-                amount = minimum;
-            }
-            if market.limits.amount.max != 0.0 && amount > market.limits.amount.max {
-                amount = market.limits.amount.max;
-            }
-            amount
-        } else {
-            num::adjust(opts.amount, p_amount)
-        };
+        let mut amount = num::adjust(opts.amount, p_amount);
+        if category == Category::Inverse && market.limits.amount.max != 0.0 {
+            amount = amount.min(market.limits.amount.max);
+        }
         if !amount.is_finite() || amount <= 0.0 {
             return Err("Order quantity must be finite and positive".into());
         }
@@ -1054,41 +1040,24 @@ impl BybitLinear {
         {
             return Err("Order prices must be finite and positive".into());
         }
-        let mut sizes = Vec::new();
-        let mut remainder_index = None;
         if amount / max > 1000.0 {
             return Err("Order exceeds the safe split bound".into());
         }
         if !self.variant.is_spot() && amount > max && num::adjust(max, p_amount) != max {
             return Err("Market maximum quantity is not aligned to quantity precision".into());
         }
-        // Both TS products use equal main lots plus the rounded remainder.
-        // In whole steps where the maximum has them: `152.7 % 50.9` leaves a step that is not there.
-        let (whole, largest, unit) = if num::adjust(max, p_amount) == max {
-            (
-                (amount / p_amount).round(),
-                (max / p_amount).round(),
-                p_amount,
-            )
-        } else {
-            (amount, max, 1.0)
-        };
-        let lots = if amount > max {
-            (whole / largest).ceil() as usize
-        } else {
-            1
-        };
-        let rest = if amount > max {
-            num::adjust(whole % largest * unit, p_amount)
-        } else {
+        let minimum = if self.variant.is_spot() {
             0.0
+        } else {
+            market.limits.amount.min
         };
-        let lot_size = num::adjust((amount - rest) / lots as f64, p_amount);
-        sizes.resize(lots, lot_size);
-        if rest != 0.0 {
-            remainder_index = Some(sizes.len());
-            sizes.push(rest);
-        }
+        let sizes = num::split_lots(amount, max, minimum, p_amount, 1000)
+            .ok_or("Order exceeds the safe split bound")?;
+        // Position-scoped legs go on the first lot and on the remainder, when there is one.
+        let steps = |value: f64| (value / p_amount).round();
+        let whole_lots = (steps(amount) / steps(num::floor_to_step(max, p_amount))).ceil();
+        let remainder_index =
+            (sizes.len() > 1 && sizes.len() as f64 > whole_lots).then(|| sizes.len() - 1);
         if !self.variant.is_spot() {
             if sizes.iter().any(|qty| *qty < market.limits.amount.min) {
                 return Err("Order split contains a lot below the market minimum".into());

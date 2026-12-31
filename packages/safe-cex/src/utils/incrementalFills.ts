@@ -1,5 +1,11 @@
-/** `relativeError` is how far `value / qty` may be off, for `derivedPrice`; set whenever `value` is. */
-export type IncrementalFill = { qty: number; value?: number; relativeError?: number };
+/**
+ * `relativeError` is how far `value / qty` may be off, for `derivedPrice`; set whenever `value` is. `refused` means the
+ * reported total was not above the last one trusted, so neither it nor its average prices this fill.
+ */
+export type IncrementalFill = { qty: number; value?: number; relativeError?: number; refused?: true };
+
+/** `floor` is the last value trusted while `value` is unknown. A refused total stays refused until more has filled. */
+type Seen = { qty: number; value?: number; floor: number; refused: boolean };
 
 /**
  * Drops binary float noise from arithmetic on venue numbers (a cumulative
@@ -47,26 +53,37 @@ const subtractDecimals = (a: number, b: number): number => {
 /**
  * Turns a venue's CUMULATIVE per-order fill (filled so far, and optionally the
  * traded value so far) into what THIS frame executed. A replayed or older frame
- * yields nothing. Starts empty, so after a restart the first frame of an order
- * that was already partly filled reports everything filled so far, once.
+ * yields nothing. `value` is set only when both ends of this execution's traded
+ * value are known; without it, price the fill at the order's average. Starts
+ * empty, so after a restart the first frame of an order that was already partly
+ * filled reports everything filled so far, once.
  */
 export const createIncrementalFills = (maxOrders = 500) => {
-  const seen = new Map<string, { qty: number; value: number }>();
+  const seen = new Map<string, Seen>();
 
   return (orderId: string, cumulativeQty: number, cumulativeValue?: number): IncrementalFill => {
-    const previous = seen.get(orderId) ?? { qty: 0, value: 0 };
+    const previous: Seen = seen.get(orderId) ?? { qty: 0, value: 0, floor: 0, refused: false };
     const qty = subtractDecimals(cumulativeQty, previous.qty);
+    const trusted = previous.value ?? previous.floor;
+    // Nothing fills for free: a zero value is a missing one.
+    const total = cumulativeValue !== undefined && cumulativeValue > 0 ? cumulativeValue : undefined;
+    const believed = total !== undefined && total > trusted ? total : undefined;
+    // A report that fills nothing can still state the value an earlier one left out, unless that value was refused.
+    if (qty === 0 && previous.value === undefined && !previous.refused) previous.value = believed;
     if (!(qty > 0)) return { qty: 0 };
 
+    const refused = total !== undefined && believed === undefined;
     seen.delete(orderId);
-    seen.set(orderId, { qty: cumulativeQty, value: cumulativeValue ?? previous.value });
+    seen.set(orderId, { qty: cumulativeQty, value: believed, floor: trusted, refused });
     for (const id of seen.keys()) {
       if (seen.size <= maxOrders) break;
       seen.delete(id);
     }
-    const value = cumulativeValue === undefined ? undefined : subtractDecimals(cumulativeValue, previous.value);
-    if (cumulativeValue === undefined || value === undefined || !(value > 0)) return { qty };
-    const relativeError = quotientError(value, previous.value + cumulativeValue, qty, previous.qty + cumulativeQty);
+    if (refused) return { qty, refused };
+    if (believed === undefined || previous.value === undefined) return { qty };
+    const value = subtractDecimals(believed, previous.value);
+    if (!(value > 0)) return { qty };
+    const relativeError = quotientError(value, previous.value + believed, qty, previous.qty + cumulativeQty);
     return { qty, value, relativeError };
   };
 };

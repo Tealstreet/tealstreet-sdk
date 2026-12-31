@@ -1,4 +1,4 @@
-import { roundToNearestMultiple } from '@tealstreet/math/src/roundToNearestMultiple';
+import { roundToNearestMultiple, roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestMultiple';
 
 /**
  * The order-sizing arithmetic, in the one place it is defined.
@@ -23,6 +23,10 @@ import { roundToNearestMultiple } from '@tealstreet/math/src/roundToNearestMulti
 export const roundToStep = (value: number, step: number): number =>
   step > 0 ? roundToNearestMultiple(value, step) : value;
 
+/** Only for a size that opens or grows a position (TEAL-1400): a stop or a close rounded down can leave part of it open. */
+export const floorToStep = (value: number, step: number): number =>
+  step > 0 ? roundToNearestMultipleDown(value, step) : value;
+
 /**
  * The market-order sizing rule, for both the preview and the host.
  *
@@ -40,6 +44,7 @@ export const roundToStep = (value: number, step: number): number =>
  * Round-DOWN is not here. `shouldRoundSizeDown` is venue-specific, needs
  * `apps/web`'s exchange metadata, and applies to limit placement rather than to
  * market orders — `roundOrderSize` in `orderPricing.ts` owns it.
+ * An opening order takes `floorToStep` instead.
  */
 export const roundMarketOrderSize = (
   value: number,

@@ -63,10 +63,7 @@ pub(crate) fn prepare(
         return Err(safe_cex_algos::option_refusal("Swarm", &target));
     }
     let last = n(priced(store, &target), "last");
-    let lot = market["precision"]["amount"]
-        .as_f64()
-        .filter(|n| *n != 0.)
-        .unwrap_or(1e-8);
+    let lot = crate::placement::lot_step(store, market);
     let sized = if reduce && size.ends_with('%') {
         format!("{size}pos")
     } else {
@@ -89,14 +86,19 @@ pub(crate) fn prepare(
         });
     }
     let sum = weights.iter().sum::<f64>();
-    let mut slices: Vec<_> = weights
+    // Whole lots that never add up to more than the total (TEAL-1400), as `SwarmCommand.distribute`:
+    // the lots left over go one each to the first slices.
+    let lots = (crate::placement::floor(total, lot) / lot).round();
+    let shares: Vec<f64> = weights.iter().map(|w| (w / sum * lots).floor()).collect();
+    let left = lots - shares.iter().sum::<f64>();
+    let slices: Vec<_> = shares
         .iter()
-        .map(|w| crate::placement::adjust(w / sum * total, lot))
+        .enumerate()
+        .map(|(index, share)| {
+            let extra = f64::from(u8::from((index as f64) < left));
+            crate::placement::adjust((share + extra) * lot, lot)
+        })
         .collect();
-    let sum = slices.iter().sum::<f64>();
-    let delta = crate::placement::adjust(total - sum, lot);
-    let last = slices.len() - 1;
-    slices[last] = crate::placement::adjust(slices[last] + delta, lot);
     if slices.iter().any(|n| *n <= 0.) {
         return Err(format!(
             "swarm: total size too small to split into {count} (precision {lot})"

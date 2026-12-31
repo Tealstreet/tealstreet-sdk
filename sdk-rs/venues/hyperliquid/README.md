@@ -76,6 +76,28 @@ of such a stop, and cancels. Before, every coin waited up to 20 s for one lost a
 - Hyperliquid's 334 ms gap between writes still holds. One that would only wait for that gap stays
   queued until it is over, so closes asked for together still share one action.
 
+**The trader's own actions go ahead of a grid's waiting writes** (`trading/trader_first.rs`). A grid
+can queue dozens at once, and a manual cancel or stop in its coin left only after all of them.
+- A grid's write is a placement whose client IDs all carry `GRID_MARKER`, or a cancel sent with
+  `own_orders` that names only such orders. Everything else counts as the trader's: the app, scripts,
+  the other algos, and the trader's own cancel of a grid's order.
+- A trader's action is queued ahead of every grid write that has not left. That equals having asked a
+  moment earlier. The trader's own actions keep their order.
+- A grid's write stays queued until the 334 ms gap is over, so what is asked for in between still goes
+  first. An action therefore takes the next write; if it may not pass one under way in its coin, it
+  waits for that answer too, but not for another grid write.
+- To keep it so, a grid's writes also hold back while a trader's action only waits for an answer, up
+  to `TURN_MS` after the last write. After that the answer is taken as lost and a grid's stops go on.
+- A grid's stop for something no stop covers yet (its client ID starts with `GRID_FIRST_STOP`) lets the
+  trader's actions go first for `STOP_WAIT_MS`, so a script that never stops sending cannot hold it up.
+  It then takes the next write, even past what the trader asked for in the same coin, and the trader's
+  actions take the one after it. Everything else of a grid's keeps waiting.
+- A trader's cancel of exactly the orders a grid is already cancelling sends nothing: it gets that
+  cancel's answer (`Venue::share_cancel`), and if that still waits it now goes as the trader's own.
+- A grid uses at most three of the four places under way, but for such a stop once it is due.
+- A cancel that first gives a filled part its own stop still reads before it cancels, and the grid's
+  writes in that coin wait for it.
+
 One job is active; the others wait in `Trading::beside` with their own timers and reads. Every
 callback (answer, failure, read, timer, ready, retirement) first brings its own job back to the active
 place (`bring_job`, `bring_amend`, `bring_timer`). A new callback that uses the active job must too.
@@ -191,7 +213,10 @@ rows, so its outcome comes from those rows alone; nothing infers attribution
   then never joins either, since that ID refuses the whole action (TEAL-48); it
   goes alone and only it is refused. The first job that does not qualify ends the
   batch, so queue order holds. Stops are the exception: they already leave before an order in
-  another coin, so they join past one too.
+  another coin, so they join past one too. **Since 2026-12-30 that also holds while another write has
+  no answer yet, for every account, with or without a grid:** a stop then joins past queued orders that
+  must wait for that answer. Before, the first of those ended the batch, and the stops behind it left
+  one at a time. A stop still never joins past a job about its own coin that could go now.
 - A follower's caller deadline must not be earlier than the founder's, because the
   founder's deadline gates the shared release. Once adopted, the engine completes
   it, and the venue clears its own intent timer.
@@ -207,7 +232,7 @@ rows, so its outcome comes from those rows alone; nothing infers attribution
 change, and take 2 writes and +0.8 s after it. The first command still lands at
 +0.4 s.
 
-Stops share since 2026-12-31 because like stops of one coin never pass each other
+Stops share since 2026-12-30 because like stops of one coin never pass each other
 (`trading/beside.rs`): the 50 stops of a grid whose levels all fill at once took 50 writes,
 and the last left after 16 s. It now leaves in the third write, after 0.7 s. That Hyperliquid
 takes several stops in one action is proven live (2026-12-30): each gets an answer of its own, in the
@@ -218,9 +243,10 @@ A request Hyperliquid cannot read (HTTP 422) is refused whole, and so is every r
 A row's answer names its client ID. When one names another order than the one sent in its place,
 nothing says which answer belongs to which order, so every row is Unknown (`answers_match`).
 
-**A stop or take profit whose size rounds to 0 is refused** (`small_stop::no_size`), when the command
-arrives and again as its row is built. Hyperliquid takes a size of 0 as the whole position. Only an
-order that asks for no size at all is sent that way.
+**An order whose size rounds to 0 is refused** by the engine when the command arrives, with its attached
+legs and its batch (`order_minimum::placement_refusal`). A stop or take profit is checked once more as its
+row is built (`small_stop::no_size`), which also covers the stops the SDK makes itself. Hyperliquid takes a
+size of 0 as the whole position. Only a stop that asks for no size at all is sent that way.
 
 ## Order stream protection evidence
 
@@ -823,7 +849,8 @@ the 10% and the margin are read from `safe_cex_engine::order_minimum::HYPERLIQUI
   has outgrown, one sent while the list was out of date and one placed elsewhere are each told once
   (`order.stop_too_small`, with the amounts as fields), with the size that works. It never changes an order, and judges
   nothing until the position list is current. Auto SL's own is told only if it is still there after 30 s, since Auto SL
-  puts a whole-position stop in its place. So an entry's stop is fine while that entry is the whole position, and an
+  puts a whole-position stop in its place. A hosted account replays the notice (`Venue::standing_notices`) to a client
+  that joins while the stop still is too small, until one client has heard it. So an entry's stop is fine while that entry is the whole position, and an
   add that makes it a small part is told.
 - The stop for an entry's filled part (`trading/cover.rs`) is still placed from $10 at its trigger: one that may be
   refused beats none. While a cancel looks after such a stop, the watch above says nothing about it.

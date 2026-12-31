@@ -1,12 +1,35 @@
 //! Portable order arithmetic from script-api-core/src/order.
-use crate::{add, handle_rounding_error, math_round, sizing::base_to_native_contracts, subtract};
+use crate::{
+    add, round_to_nearest_multiple, round_to_nearest_multiple_down,
+    sizing::base_to_native_contracts, subtract,
+};
 use safe_cex_types::{Market, PositionSide};
 
 pub fn round_to_step(value: f64, step: f64) -> f64 {
     if step > 0.0 {
-        handle_rounding_error(math_round(value / step) * step)
+        round_to_nearest_multiple(value, step)
     } else {
         value
+    }
+}
+
+/// Only for a size that opens or grows a position (TEAL-1400): a stop or a close rounded down can
+/// leave part of it open.
+pub fn floor_to_step(value: f64, step: f64) -> f64 {
+    if step > 0.0 {
+        round_to_nearest_multiple_down(value, step)
+    } else {
+        value
+    }
+}
+
+/// The size that is sent for an entered `value`: an order that can only reduce goes to the nearest
+/// step, every other one down. `reduces_down`: the venue refuses a sell above the balance.
+pub fn sendable_size(value: f64, step: f64, reduces: bool, reduces_down: bool) -> f64 {
+    if reduces && !reduces_down {
+        round_to_step(value, step)
+    } else {
+        floor_to_step(value, step)
     }
 }
 

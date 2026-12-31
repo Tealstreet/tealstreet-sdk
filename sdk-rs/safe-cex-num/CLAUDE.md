@@ -344,6 +344,9 @@ Original feeder/oracle bytes stay unchanged; see tests/CARDINALITY_AUDIT.md.
 spot-rounding rules. `order_policy` supplies their Market-shaped adapters and
 shared preparation/clamp operations. Generic Borrow/BorrowMut inputs retain
 venue extensions without serialization; clamp diagnostics use an injected logger.
+`round_opening_size_down` is only for a size that opens; `round_order_size` never means
+"down", since a stop or close cut short leaves a position open (TEAL-1400). A
+change to `rounding.ts` or `orderPricing.ts` changes these two files with it.
 The two metadata predicates consume only a frozen stock projection in
 `order_metadata.rs`, not a full ExchangeMetadata port. Unknown infinity-stop
 names error; inherited Object.prototype entries return undefined (`None`);

@@ -299,9 +299,9 @@ Consequences that look like bugs and are not:
   all of them, and a wrong one refuses every order on a whole venue. So
   `limitsComparable` skips the check where the units may differ, and the venue
   does the refusing. Losing the nicer message is the right thing to lose.
-- **The preview rounds to NEAREST everywhere.** `shouldRoundSizeDown` is
-  venue-specific and lives in `apps/web`, so on those venues the preview can sit
-  one lot step above what is placed.
+- **The preview rounds as the host does (TEAL-1400):** an opening order down, a
+  `reduceOnly` one to the nearest step. Only a Hyperliquid Spot sell marked
+  `reduceOnly` differs: the host rounds it down (`shouldRoundSizeDown`).
 
 The context carries `fatFingerNotional` for the same reason: the host ENFORCES
 it by throwing from inside the order path, so without it here an over-size

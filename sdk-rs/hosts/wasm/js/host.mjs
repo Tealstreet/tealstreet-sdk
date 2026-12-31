@@ -2026,13 +2026,20 @@ export class EngineHost {
             operation: fields.historyOperation, kind: fields.historyFailureKind, venueCode: fields.historyVenueCode,
           }) : undefined;
         }
+        // TEAL-1400: the answer to a placement or an amend says which sizes were cut to the venue's step.
+        // The event's own text is the engine's, in English, so it goes to the log and to no listener.
+        const logged = code === 'order.size_rounded';
+        if (logged && pending) {
+          const { index, symbol, entered, rounded } = fields;
+          (pending.roundedSizes ??= []).push({ index, symbol, entered, rounded });
+        }
         const event = { level, code, message, fields };
         let callbackFailure;
-        try { pending?.onEvent?.(event); }
+        try { if (!logged) pending?.onEvent?.(event); }
         catch (cause) { callbackFailure = new CommandDiagnosticCallbackError(cause); }
-        const handler = this.handlers.onEvent ? 'onEvent' : 'onLog';
+        const handler = this.handlers.onEvent && !logged ? 'onEvent' : 'onLog';
         try {
-          if (this.handlers.onEvent) this.handlers.onEvent(event);
+          if (handler === 'onEvent') this.handlers.onEvent(event);
           else if (level !== 'debug') this.handlers.onLog?.(level === 'warn' ? 'warning' : level, message);
         } catch (cause) { callbackFailure ??= new HostObserverCallbackError(cause, handler, code); }
         // A broken observer cannot skip a later native completion.
@@ -2116,6 +2123,11 @@ export class EngineHost {
             Object.defineProperty(result, 'incomplete', { value: true, writable: true, configurable: true });
             if (typeof pending.incomplete === 'string') Object.defineProperty(result, 'incompleteReason', { value: pending.incomplete, writable: true, configurable: true });
             if (pending.historyFailure) Object.defineProperty(result, 'historyFailure', { value: pending.historyFailure, writable: true, configurable: true });
+          }
+          if (pending.roundedSizes) {
+            const ids = Array.isArray(result) ? result : result?.orderIds;
+            if (Array.isArray(ids))
+              Object.defineProperty(ids, 'roundedSizes', { value: pending.roundedSizes, writable: true, configurable: true });
           }
           // A soft-shape read (OKX candles) answers [] after its request failed; say so, and whether it was transient.
           if (pending.firstCommandError !== undefined && Array.isArray(result)) {

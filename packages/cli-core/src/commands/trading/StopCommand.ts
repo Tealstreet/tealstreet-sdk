@@ -182,8 +182,11 @@ export class StopCommand extends TradingBaseCommand {
         );
       }
 
+      // A Spot buy opens like any other, so it rounds down; a stop that protects is never cut short (TEAL-1400).
+      const protects = !(side && isSpotBuy(targetMarket, side));
+      const usd = hasExplicitSize ? this.parseUsdAmount(args[sizePosition]) : 0;
       let sizedAmount = hasExplicitSize
-        ? this.notionalToSize(exchange, targetSymbol, this.parseUsdAmount(args[sizePosition]), limitPrice, false, true)
+        ? this.notionalToSize(exchange, targetSymbol, usd, limitPrice, false, protects)
         : undefined;
       // Exchanges run a whole-position stop at market only, so a limit stop is sized to the position (TEAL-1178).
       if (!hasExplicitSize && triggerPrice !== prepareCliAmendPrice(exchange, targetSymbol, limitPrice)) {
