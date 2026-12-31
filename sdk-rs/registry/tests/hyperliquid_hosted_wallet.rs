@@ -68,7 +68,7 @@ fn device_signs_the_statement_exactly_as_local_signing() {
             (Some(VAULT), true),
         ] {
             let nonce = 1_700_000_000_123;
-            let statement = sign::statement::encode(&json, nonce, vault, !testnet).unwrap();
+            let statement = sign::statement::encode(&json, nonce, vault, None, !testnet).unwrap();
             let device = sign_ws(
                 venue,
                 &account(vault, testnet),

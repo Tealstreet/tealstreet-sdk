@@ -589,6 +589,29 @@ enum Action {
         leverage: u32,
     },
 }
+impl Action {
+    /// The time after which Hyperliquid must refuse it: only for a grid's own shared stop, which
+    /// always goes alone. Without one the action is signed and sent as before.
+    fn expiry(&self) -> Result<Option<u64>, VenueError> {
+        use safe_cex_engine::client_order_id::expiry;
+        let Self::Order { orders, .. } = self else {
+            return Ok(None);
+        };
+        let own = |order: &OrderWire| expiry(&order.c);
+        match orders.as_slice() {
+            [order] => match &order.t {
+                WireType::Trigger { trigger } if order.r && trigger.tpsl == "sl" => Ok(own(order)),
+                _ => Ok(None),
+            },
+            // The others would expire with it, and without it the grid could take a stop that
+            // rests for dead.
+            all if all.iter().any(|order| own(order).is_some()) => Err(not_sent(
+                "A stop that expires can’t be sent with other orders",
+            )),
+            _ => Ok(None),
+        }
+    }
+}
 #[derive(Deserialize)]
 struct Reply<'a> {
     #[serde(borrow)]
@@ -2021,6 +2044,8 @@ impl Hyperliquid {
             }
         });
         self.note_builder_refusal(cx, &parsed);
+        #[cfg(not(target_arch = "wasm32"))]
+        note_requests_refused(cx, &parsed);
         let (kind, statuses) = match parsed {
             Ok(s) => s,
             Err(e) => {
@@ -3168,6 +3193,23 @@ impl ReplyError {
         }
     }
 }
+/// The account has used up its requests. Each write that arrives after its expiry would cost five.
+#[cfg(not(target_arch = "wasm32"))]
+fn note_requests_refused(
+    cx: &mut Cx<'_, Pending>,
+    parsed: &Result<(String, Vec<Status>), ReplyError>,
+) {
+    let refused = |text: &str| text.starts_with(custody::REQUESTS_USED_UP);
+    let refused = match parsed {
+        Ok((_, statuses)) => statuses
+            .iter()
+            .any(|status| matches!(status, Status::Error { error } if refused(error))),
+        Err(error) => refused(&error.message),
+    };
+    if refused {
+        cx.store.exchange_time.requests_refused_at = Some(cx.now);
+    }
+}
 fn parse_reply(raw: &str) -> Result<(String, Vec<Status>), ReplyError> {
     let reply = serde_json::from_str::<Reply>(raw)
         .map_err(|_| ReplyError::uncertain("Invalid response from Hyperliquid API"))?;
@@ -3683,7 +3725,7 @@ mod signing_tests {
         let vault = "0x1719884eb866cb12b2287399b15f7db5e7d775ea";
         let derive = |action: &str, vault: Option<&str>| {
             let json = serde_json::value::RawValue::from_string(action.into()).unwrap();
-            let statement = sign::statement::encode(&json, 7, vault, true).unwrap();
+            let statement = sign::statement::encode(&json, 7, vault, None, true).unwrap();
             sign::statement::derive(
                 &statement,
                 &sign::statement::Account {
@@ -3724,7 +3766,8 @@ mod signing_tests {
                     continue;
                 }
                 for nonce in [0, 1_700_000_000_123, u64::MAX] {
-                    let statement = sign::statement::encode(&json, nonce, vault, mainnet).unwrap();
+                    let statement =
+                        sign::statement::encode(&json, nonce, vault, None, mainnet).unwrap();
                     let local = sign::agent_digest(
                         sign::action_hash(&action, vault, nonce).unwrap(),
                         mainnet,
@@ -3789,6 +3832,37 @@ mod signing_tests {
                 sign::statement::derive(&refused, &account).is_err(),
                 "{refused}"
             );
+        }
+    }
+
+    #[test]
+    fn only_one_grid_stop_may_carry_an_expiry() {
+        let account = sign::statement::Account {
+            mainnet: true,
+            vault: None,
+        };
+        let stop = r#"{"a":5,"b":false,"p":"90","s":"0.13","r":true,"t":{"trigger":{"isMarket":true,"triggerPx":"100","tpsl":"sl"}},"c":"0x74736764f00000000000000000000001"}"#;
+        let derive = |orders: &str, expiry: &str| {
+            let statement = format!(
+                r#"{{"kind":"l1","action":{{"type":"order","orders":[{orders}],"grouping":"na"}},"nonce":1{expiry},"isMainnet":true}}"#
+            );
+            sign::statement::derive(&statement, &account)
+        };
+        let expiry = r#","expiresAfter":2"#;
+        let signed = derive(stop, expiry).unwrap();
+        // The device signs the very time it was shown.
+        assert_ne!(signed, derive(stop, "").unwrap());
+        assert_ne!(signed, derive(stop, r#","expiresAfter":3"#).unwrap());
+        for other in [
+            stop.replace(r#""r":true"#, r#""r":false"#),
+            stop.replace(r#""sl""#, r#""tp""#),
+            stop.replace("0x74736764", "0x74736173"),
+            stop.replace(r#","c":"0x74736764f00000000000000000000001""#, ""),
+            format!("{stop},{stop}"),
+            String::new(),
+        ] {
+            assert!(derive(&other, "").is_ok(), "{other}");
+            assert!(derive(&other, expiry).is_err(), "{other}");
         }
     }
 }

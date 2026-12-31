@@ -15,7 +15,10 @@ use safe_cex_engine::write_plan::{
 };
 use std::borrow::Cow;
 
-const REQUESTS_USED_UP: &str = "Too many cumulative requests sent";
+pub(super) const REQUESTS_USED_UP: &str = "Too many cumulative requests sent";
+/// What a request may need to reach Hyperliquid, so that an expiring one still arrives in time.
+#[cfg(not(target_arch = "wasm32"))]
+const EXPIRY_LEAD_MS: f64 = 1_000.;
 const CANCEL_UNKNOWN: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
 
@@ -527,6 +530,7 @@ impl Hyperliquid {
                 &safe_cex_engine::nonce::HYPERLIQUID_AGENT,
             )
             .map_err(|e| e.sign_error().venue_error())?;
+        let expires_after = action.expiry()?;
         let recipe = sign::dispatch::Exchange::new(
             identity,
             claim,
@@ -535,7 +539,8 @@ impl Hyperliquid {
             self.options.vault.clone().filter(|vault| !vault.is_empty()),
             self.options.testnet,
         )
-        .map_err(|e| e.venue_error())?;
+        .map_err(|e| e.venue_error())?
+        .expiring(expires_after);
         let url = recipe.url().to_owned();
         let authority = self
             .credentials
@@ -634,6 +639,17 @@ impl Hyperliquid {
             (!job.effective).then_some(job.amend_deadline.map_or(custody.intent_deadline, |at| {
                 at.min(custody.intent_deadline)
             }));
+        // It never leaves once its own expiry is near: Hyperliquid would refuse it, and counts that
+        // as five requests.
+        #[cfg(not(target_arch = "wasm32"))]
+        let intent_deadline = match expires_after {
+            Some(at) => {
+                let time = cx.store.exchange_time;
+                let expired = at as f64 - time.at + time.seen_at - EXPIRY_LEAD_MS;
+                Some(intent_deadline.map_or(expired, |deadline| deadline.min(expired)))
+            }
+            None => intent_deadline,
+        };
         // A stop move's cancel follows its listed new stop, not the amend's sizing (TEAL-797).
         let cancel_deadline = if matches!(&effect, Effect::Cancel(_)) && job.stop_move.is_none() {
             job.amend_deadline

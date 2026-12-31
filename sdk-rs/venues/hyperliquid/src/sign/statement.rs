@@ -1,6 +1,7 @@
 //! The structured L1 preimage a remote signer re-derives its digest from.
 //! The device never signs a digest it did not compute from an allowed action.
 use super::{action_hash_encoded, agent_digest};
+use safe_cex_engine::client_order_id::GRID_MARKER;
 use safe_cex_engine::signing::SignError;
 use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,8 @@ struct Encoded<'a> {
     nonce: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     vault_address: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_after: Option<u64>,
     is_mainnet: bool,
 }
 
@@ -81,6 +84,7 @@ pub fn encode(
     action: &RawValue,
     nonce: u64,
     vault: Option<&str>,
+    expires_after: Option<u64>,
     mainnet: bool,
 ) -> Result<String, SignError> {
     serde_json::to_string(&Encoded {
@@ -88,6 +92,7 @@ pub fn encode(
         action,
         nonce,
         vault_address: vault,
+        expires_after,
         is_mainnet: mainnet,
     })
     .map_err(|_| SignError::InvalidRequest)
@@ -107,8 +112,7 @@ pub fn derive(statement: &str, account: &Account<'_>) -> Result<[u8; 32], SignEr
     }
     let statement: Node = serde_json::from_str(statement).map_err(|_| SignError::InvalidRequest)?;
     let decoded = Decoded::read(&statement).ok_or(SignError::InvalidRequest)?;
-    // Expiring actions are never issued by the engine; refuse rather than guess.
-    if decoded.kind != "l1" || decoded.expires_after.is_some() {
+    if decoded.kind != "l1" {
         return Err(SignError::Unsupported);
     }
     if decoded.is_mainnet != account.mainnet {
@@ -136,9 +140,43 @@ pub fn derive(statement: &str, account: &Account<'_>) -> Result<[u8; 32], SignEr
         [(_, Node::Str(kind))] if ALLOWED_ACTIONS.contains(&kind.as_str()) => {}
         _ => return Err(SignError::Unsupported),
     }
-    let hash = action_hash_encoded(&action.msgpack(), decoded.vault_address, decoded.nonce)
-        .map_err(|_| SignError::InvalidRequest)?;
+    // This refused every expiry until the engine gave one to a grid's own shared stop. Anything
+    // else with one is still not the engine's, so it is refused rather than guessed at.
+    if decoded.expires_after.is_some() && !is_one_grid_stop(fields) {
+        return Err(SignError::Unsupported);
+    }
+    let hash = action_hash_encoded(
+        &action.msgpack(),
+        decoded.vault_address,
+        decoded.nonce,
+        decoded.expires_after,
+    )
+    .map_err(|_| SignError::InvalidRequest)?;
     Ok(agent_digest(hash, decoded.is_mainnet))
+}
+
+/// One order, and that a reduce-only stop-loss with a grid's client ID.
+fn is_one_grid_stop(action: &[(String, Node)]) -> bool {
+    fn get<'a>(node: &'a Node, name: &str) -> Option<&'a Node> {
+        let Node::Map(fields) = node else { return None };
+        fields
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value)
+    }
+    let field = |name: &str| action.iter().find(|(key, _)| key == name);
+    let is_order = matches!(field("type"), Some((_, Node::Str(kind))) if kind == "order");
+    let Some((_, Node::Seq(orders))) = field("orders") else {
+        return false;
+    };
+    let [order] = orders.as_slice() else {
+        return false;
+    };
+    let trigger = get(order, "t").and_then(|kind| get(kind, "trigger"));
+    is_order
+        && get(order, "r") == Some(&Node::Bool(true))
+        && matches!(get(order, "c"), Some(Node::Str(id)) if id.starts_with(GRID_MARKER))
+        && matches!(trigger.and_then(|t| get(t, "tpsl")), Some(Node::Str(kind)) if kind == "sl")
 }
 
 /// Exactly `{type: "setReferrer", code: "TEALSTREET"}`, and never on a vault's behalf.

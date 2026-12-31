@@ -3000,6 +3000,11 @@ impl Hyperliquid {
             cx.record_socket_topic(&["@clearinghouseState|||", user, "|", dex, "|||"]);
         }
         let source_time = state.server_time.or(state.time);
+        // Hyperliquid's own clock, which nothing else here reads: `protocol_now` is ours.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(time) = source_time {
+            cx.store.exchange_time.see(time, cx.now);
+        }
         // An answer older than the list already applied is ignored whole, so that list keeps its
         // proof. A fill the list does not show yet takes the proof away as before.
         if let (Some(time), Some(&listed)) = (source_time, self.account.state_time.get(dex))
