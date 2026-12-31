@@ -646,6 +646,14 @@ entries } }` names every entry the trader can cancel (working rows and
   (`noPrice`); the reducing part itself still always goes through in cap mode
   (R3). Accepted limitation: one-way: resting entries never earn closing
   credit, so an entry that would in fact close can cap or refuse an opening.
+- **A waiting entry's own stop is never the position's** (`isWaitingEntryLeg`, TEAL-1404). BloFin, Bitrue, KuCoin,
+  Bitunix and Phemex list it as a stop row of its own. The walk and `exactVenueWorlds` skip it, also in an edit of
+  that stop itself, which is priced once, through its entry (`pricesEntryStop`). A row marked standalone is never one.
+  The crate's `is_waiting_entry_leg` is the same rule.
+  It says where its entry's stop rests (`listedStopOf`): an entry whose own row and reservation name none is priced at
+  it, and one listed farther than they say counts there. `listedSizeOf` is its size, its
+  entry's where the row is part of that entry (`followsItsEntry`: by what the row is, never by exchange name, and only until the entry starts to fill);
+  `decideOpeningAmend` and `decideStopEdit` refuse with `stopCoversLess` by it.
 - **Hedge mode: a working row's leg comes from the host's `legOf`** (TEAL-487).
   A Binance hedge closer (a sell on the long leg) is not reduce-only, so
   without it a long's take profit reads as a short entry and over-refuses
@@ -1165,10 +1173,10 @@ entries } }` names every entry the trader can cancel (working rows and
   host has folded it yet; a missing record stays missing (an unread entry
   still refuses). The host still folds the new stop into its durable record
   when it sends the amend.
-The TEAL-479/512 absent-capability digest baseline includes TEAL-736's exact-world
-correction for duplicate known-bracket evidence. Both 40k seeds were compared
-against the old core and a control containing only that correction; new admits
-were bounded by the independent venue walk before refreshing the digests.
+  The TEAL-479/512 absent-capability digest baseline includes TEAL-736's exact-world
+  correction for duplicate known-bracket evidence. Both 40k seeds were compared
+  against the old core and a control containing only that correction; new admits
+  were bounded by the independent venue walk before refreshing the digests.
 
 - **An accepted replacement can resolve an unread entry stop (TEAL-479).**
   The host supplies `entryStopReplacementOf(row)` with `scope: 'order'` and

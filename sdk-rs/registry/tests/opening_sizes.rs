@@ -277,7 +277,6 @@ impl Visit for Sized<'_> {
         let rules = safe_cex_engine::order_size::Rules {
             minimum: &|market: &Market, kind: OrderType| venue.order_minimum(market, kind),
             sizes: venue.size_rules(),
-            spot_closes_down: venue.rounds_spot_closes_down(),
             quantity_units: venue.capabilities().quantity_units as u32,
         };
         let mut checked = 0;
@@ -348,6 +347,66 @@ fn a_size_in_coins_or_dollars_is_the_amount_a_form_works_out_today() {
         let checked = build(name, public(name), Some(entropy), Sized(name))
             .unwrap_or_else(|error| panic!("{name}: {}", error.message));
         assert_eq!(checked, 400, "{name}");
+    }
+}
+
+/// On Spot no sized order asks for more than was entered, and one with nothing left is refused.
+#[test]
+fn a_sized_spot_exit_never_asks_for_more_than_entered() {
+    struct SpotExit<'a>(&'a str);
+    impl Visit for SpotExit<'_> {
+        type Output = ();
+        fn visit<V: Venue + 'static>(self, engine: Engine<V>) {
+            let (name, venue) = (self.0, engine.venue());
+            let rules = safe_cex_engine::order_size::Rules {
+                minimum: &|market: &Market, kind: OrderType| venue.order_minimum(market, kind),
+                sizes: venue.size_rules(),
+                quantity_units: venue.capabilities().quantity_units as u32,
+            };
+            let mut listed = market(None, false, 0.01);
+            listed.is_spot = Some(true);
+            let mut store = Store::default();
+            store.set_markets(vec![listed]);
+            for kind in ["stop_market", "take_profit_market", "trailing_stop_market"] {
+                let listed = store.market("BTCUSDT").unwrap();
+                let step = venue
+                    .order_minimum(listed, order(kind, 1.0, false).kind)
+                    .step;
+                for (steps, sent) in [
+                    (0.6, None),
+                    (0.99, None),
+                    (1.6, Some(1.0)),
+                    (5.6, Some(5.0)),
+                ] {
+                    let json = serde_json::json!({
+                        "op": "placeOrders", "command": 1, "orders": [{
+                            "symbol": "BTCUSDT", "type": kind, "side": "sell", "price": 90,
+                            "size": {"unit": "base", "value": steps * step},
+                        }],
+                    });
+                    let command = decode_command(&json.to_string()).unwrap();
+                    let Command::PlaceSizedOrders { orders, .. } = command else {
+                        panic!("{name}: not sized")
+                    };
+                    let resolved = rules.resolve(&store, orders);
+                    let of = format!("{name} {kind} {steps}: {resolved:?}");
+                    match (resolved, sent) {
+                        (Ok((orders, _)), Some(sent)) => {
+                            assert!((orders[0].amount / step - sent).abs() < 1e-9, "{of}");
+                        }
+                        (Err(error), None) => {
+                            assert_eq!(error.outcome, Some(Outcome::NotSent), "{of}");
+                        }
+                        _ => panic!("{of}"),
+                    }
+                }
+            }
+        }
+    }
+    for name in VENUES.iter().copied().filter(|name| supported(name)) {
+        let entropy = safe_cex_engine::test_support::seeded_entropy(1400);
+        build(name, public(name), Some(entropy), SpotExit(name))
+            .unwrap_or_else(|error| panic!("{name}: {}", error.message));
     }
 }
 

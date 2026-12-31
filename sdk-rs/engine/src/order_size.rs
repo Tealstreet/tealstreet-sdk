@@ -4,13 +4,13 @@
 //! is rounded down, never larger than entered; one that only reduces goes to the nearest step, as
 //! `sendableOrderSize` does, so a stop or close is never cut short. A size too small to send is
 //! judged by the rule plain amounts have, `order_minimum`.
-use crate::Command;
 use crate::error::VenueError;
 use crate::model::{Market, OrderSide, OrderType, PlaceOrderOpts, PositionSide};
 use crate::order_minimum::{
     OrderMinimum, SizeRules, closing, protective, refusal, resting_closing, worth,
 };
 use crate::store::Store;
+use crate::{Command, CommandId};
 use serde::{Deserialize, Deserializer, de};
 use serde_json::value::RawValue;
 
@@ -108,13 +108,50 @@ pub struct SentSize {
     pub sent: f64,
 }
 
+/// Which orders of which commands named a size, and what they go out as, until the venue gets the
+/// command: the engine may still refuse it or make it wait, and only an order that goes out has a
+/// sent size.
+#[derive(Default)]
+pub(crate) struct UntoldSizes(Vec<Settled>);
+
+pub(crate) struct Settled {
+    pub(crate) command: CommandId,
+    /// The places in the command of the orders that named a size.
+    pub(crate) sized: Vec<usize>,
+    pub(crate) told: Vec<SentSize>,
+}
+
+impl UntoldSizes {
+    #[cfg(all(test, feature = "order-locks"))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The orders that named a size of a `command` that has waited since.
+    pub(crate) fn sized(&self, command: Option<CommandId>) -> &[usize] {
+        let waiting = (self.0.iter()).find(|settled| Some(settled.command) == command);
+        waiting.map_or(&[], |settled| &settled.sized)
+    }
+
+    pub(crate) fn keep(&mut self, settled: Settled) {
+        // A repeated ID leaves the live command's alone.
+        if !(self.0.iter()).any(|known| known.command == settled.command) {
+            self.0.push(settled);
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn take(&mut self, command: Option<CommandId>) -> Vec<SentSize> {
+        let at = (self.0.iter()).position(|settled| Some(settled.command) == command);
+        at.map_or_else(Vec::new, |at| self.0.swap_remove(at).told)
+    }
+}
+
 /// What a venue says about its sizes.
 pub struct Rules<'a> {
     pub minimum: &'a dyn Fn(&Market, OrderType) -> OrderMinimum,
     /// `rounds_down` also says whether the step is known to be in the order's own unit.
     pub sizes: SizeRules<'a>,
-    /// `Venue::rounds_spot_closes_down`.
-    pub spot_closes_down: bool,
     /// The venue's `QuantityUnits`, as positions are held in the Store.
     pub quantity_units: u32,
 }
@@ -301,10 +338,11 @@ impl Rules<'_> {
         let nearest = crate::num::adjust(exact, minimum.step);
         let spot = market.is_spot == Some(true);
         let closes = row.closing.unwrap_or(!spot);
-        let to_nearest = closes && !(spot && self.spot_closes_down);
+        // Spot has no position a close could leave open, and may never ask for more than entered.
+        let to_nearest = closes && !spot;
         let amount = match row.closing {
             _ if self.sizes.ignores_size(row.kind, row.close) => {
-                return Ok((exact, tell(Some(entered), entered)));
+                return Ok((exact, None));
             }
             // It may be a stop, which must not shrink, or an opening order, which must not grow.
             None if !spot && nearest != down => {
@@ -317,13 +355,17 @@ impl Rules<'_> {
             _ => down,
         };
         let sizes = SizeRules {
-            in_coins: true,
+            in_coins: &[0],
             ..self.sizes
         };
-        let too_small = |closes| refusal(market, minimum, exact, closes, &sizes);
-        if let Some(reason) = too_small(to_nearest) {
-            // Only what the engine's own check refuses too may be left to it.
-            return if row.placed && too_small(closes).is_some() {
+        // A close is held to one step only.
+        let least = OrderMinimum {
+            amount: if closes { f64::NAN } else { minimum.amount },
+            ..minimum
+        };
+        if let Some(reason) = refusal(market, least, exact, to_nearest, &sizes) {
+            // Where the engine's check of placements refuses it too, that decides what the batch does.
+            return if row.placed && refusal(market, minimum, exact, closes, &sizes).is_some() {
                 Ok((exact, None))
             } else {
                 Err(reason)
