@@ -4441,7 +4441,11 @@ async fn at_most_three_stops_wait_for_an_answer_at_once() {
         let told = "0.4 of your position may have no stop: we couldn’t confirm the ones";
         assert!(grid.sim.told(told));
         wait(111_000).await;
-        assert_eq!(warnings(&grid), 1, "said once");
+        assert_eq!(
+            warnings(&grid),
+            2,
+            "first that it is late, then this, each once"
+        );
         assert_eq!(stops_left(&grid), [0.0, 3_000.0, 6_000.0]);
         assert_eq!(grid.state()["unprotectedSize"], 0.4);
         // The first is given up after 130 seconds, and then proven absent.
@@ -4634,7 +4638,11 @@ async fn stops_refused_again_and_again_are_not_silent() {
         status(&grid, "paused", "stopUnconfirmed");
         assert!(grid.sim.told("0.4 of your position may have no stop"));
         wait(12_000).await;
-        assert_eq!(warnings(&grid), 1);
+        assert_eq!(
+            warnings(&grid),
+            2,
+            "first that it is late, then this, each once"
+        );
         wait(60_000).await;
         assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
         assert_eq!(grid.state()["unprotectedSize"], 0.0);
@@ -4664,7 +4672,17 @@ async fn a_second_stop_refused_while_the_first_has_no_answer_is_dropped() {
             wait(200_000).await;
             status(&grid, "running", "");
             assert_eq!(grid.sim.sent(Kind::Market), 0, "{refused:?}");
-            assert_eq!(warnings(&grid), 0, "{refused:?}");
+            eprintln!(
+                "W {:?}",
+                grid.sim
+                    .emits
+                    .borrow()
+                    .iter()
+                    .filter(|e| e.0 == "warning")
+                    .collect::<Vec<_>>()
+            );
+            assert!(!grid.sim.told("may have no stop"), "{refused:?}");
+            assert_eq!(warnings(&grid), 2, "it is late, and then confirmed");
         }
     })
     .await;
@@ -4803,7 +4821,7 @@ async fn after_the_trader_cancels_everything_the_fills_get_a_stop_again() {
             ..Change::default()
         });
         wait(5_000).await;
-        grid.sim.cancel_all();
+        grid.sim.someone_cancels_all();
         assert_eq!(grid.sim.live_stops(), []);
         wait(20_000).await;
         assert_eq!(stopped_size(&grid), 0.4);

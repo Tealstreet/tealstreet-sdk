@@ -63,8 +63,10 @@ impl Rig {
             },
             &store,
             false,
-            halts_unclear,
-            halves,
+            SplitRules {
+                halts_unclear,
+                halves,
+            },
             |_| CancelGroup {
                 key: 1,
                 max,
@@ -366,8 +368,7 @@ fn unlisted(rows: Vec<Order>, asked: &[(&str, &str)]) -> Rig {
         },
         &store,
         false,
-        false,
-        false,
+        SplitRules::default(),
         |_| CancelGroup {
             key: 1,
             max: 20,
@@ -608,8 +609,7 @@ fn cancel_anyway_stays_so_in_every_part() {
         &command,
         &store,
         false,
-        false,
-        false,
+        SplitRules::default(),
         |_| CancelGroup::ALONE,
         own,
     );
@@ -638,8 +638,7 @@ fn a_client_id_two_orders_share_is_not_told_as_missing() {
         &command,
         &store,
         false,
-        false,
-        false,
+        SplitRules::default(),
         |_| CancelGroup::ALONE,
         family,
     );
@@ -681,8 +680,9 @@ fn a_stop_kept_for_a_part_filled_entry_is_told_in_the_apps_words() {
     assert_eq!(message, text);
 }
 
-/// Where the venue asks for halves, one order that something else is cancelling is found in a few steps, and the others stay
-/// together: alone, each of fifty would wait for the answer to the one before it.
+/// Where the venue asks for halves, one order that something else is cancelling is found
+/// in a few steps, and the others stay together: alone, each of fifty would wait for the answer to
+/// the one before it.
 #[test]
 fn a_request_that_could_not_leave_is_halved() {
     let ids = ["a", "b", "c", "d", "e", "f", "g", "h"];

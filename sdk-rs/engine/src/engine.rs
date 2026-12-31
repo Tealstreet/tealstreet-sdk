@@ -8749,14 +8749,15 @@ impl<V: Venue> Engine<V> {
                     #[cfg(target_arch = "wasm32")]
                     let fenced = false;
                     let splits = &mut cx.io.core.cancel_splits;
-                    let halts = V::unclear_cancel_stops_the_rest();
-                    let halves = V::halves_unsent_cancels();
+                    let rules = crate::cancel_split::SplitRules {
+                        halts_unclear: V::unclear_cancel_stops_the_rest(),
+                        halves: V::halves_unsent_cancels(),
+                    };
                     let family = |id: &str, row: Option<&crate::model::Order>| match row {
                         Some(order) => venue.cancel_family(order),
                         None => venue.acknowledged_cancel_family(id),
                     };
-                    let first =
-                        splits.begin(&command, cx.store, fenced, halts, halves, group, family);
+                    let first = splits.begin(&command, cx.store, fenced, rules, group, family);
                     first.unwrap_or(command)
                 } else {
                     command

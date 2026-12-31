@@ -499,7 +499,7 @@ impl Sim {
     }
 
     /// Everything on the coin is cancelled by someone else.
-    pub fn cancel_all(&self) {
+    pub fn someone_cancels_all(&self) {
         for (id, _) in [Kind::Level, Kind::Close, Kind::Stop]
             .map(|of| self.open(of))
             .concat()

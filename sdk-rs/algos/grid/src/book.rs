@@ -1804,7 +1804,8 @@ impl GridBook {
             let stop = &self.orders[key];
             stop.unanswered() && !stop.unproven && view.now >= stop.asked_at + STOP_NOTICE_MS
         };
-        if bare > 0.0 && self.guard.stops.iter().any(late) {
+        // `held_back` says more, so nothing is added to that.
+        if bare > 0.0 && !self.told_held_back && self.guard.stops.iter().any(late) {
             self.guard.told_waiting = Some(bare);
             self.tell(format!(
                 "The stop for {bare} {base} isn’t confirmed yet. We’re checking"
