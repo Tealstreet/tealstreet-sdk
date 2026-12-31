@@ -810,7 +810,7 @@ fn stop_loss_is_a_mark_trigger_with_a_band_scaled_limit() {
 }
 
 #[test]
-fn cancel_by_symbol_reaches_a_stop_placed_ahead_of_it_in_the_queue() {
+fn cancel_by_symbol_leaves_a_stop_still_being_placed_and_reaches_it_later() {
     let mut h = Harness::new();
     h.command(Command::PlaceOrders {
         command: 30,
@@ -831,6 +831,15 @@ fn cancel_by_symbol_reaches_a_stop_placed_ahead_of_it_in_the_queue() {
         &format!(r#"{{"result":{{"order":{STOP},"trades":[]}}}}"#),
     );
     assert_eq!(h.done(30), Some(r#"["s-1"]"#));
+    assert_eq!(
+        h.failed(31).unwrap().message,
+        safe_cex_engine::error::KEPT_AFTER_CANCEL_ALL
+    );
+    // The next one reaches it, though the store may still have no row for it.
+    h.command(Command::CancelSymbolOrders {
+        command: 32,
+        symbol: "ETHUSDC".into(),
+    });
     let request = h.take("/private/cancel_by_instrument");
     h.answer(&request, 200, r#"{"result":0}"#);
     let request = h.take("/private/cancel_trigger_order");
@@ -849,7 +858,7 @@ fn cancel_by_symbol_reaches_a_stop_placed_ahead_of_it_in_the_queue() {
             )
         ),
     );
-    assert_eq!(h.done(31), Some("[]"));
+    assert_eq!(h.done(32), Some("[]"));
     assert!(h.e.store().order("s-1").is_none());
 }
 

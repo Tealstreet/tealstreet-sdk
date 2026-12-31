@@ -787,3 +787,22 @@ fn a_very_large_cancel_sends_every_one() {
     v.cancel(&ids).unwrap();
     assert_eq!(v.sent, ids);
 }
+
+/// An order Lighter's rows showed cancelled is left out of a later cancel by symbol, although a late
+/// list has its row again (`symbol_cancel_passes_cancelled`).
+#[test]
+fn a_cancel_by_symbol_leaves_out_an_order_already_cancelled_whose_row_is_back() {
+    let mut v = Venue::new(&[43])
+        .ends(42, "canceled", "0")
+        .ends(43, "canceled", "0");
+    let rows = v.engine.store().orders().to_vec();
+    v.cancel(&[42]).unwrap();
+    assert_eq!(v.sent, [42]);
+    v.engine.store_mut().set_orders(rows);
+    v.run(Command::CancelSymbolOrders {
+        command: OWNER,
+        symbol: "ETH".into(),
+    })
+    .unwrap();
+    assert_eq!(v.sent, [42, 43]);
+}

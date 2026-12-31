@@ -2,7 +2,8 @@
 //! refusal about one order never keeps another from its cancel. The parts share the command
 //! ID and run one after another; the caller gets one terminal with every order's own result.
 use crate::error::{ErrorKind, Outcome, Partial, VenueError, with_detail};
-use crate::model::{CancelOrderRef, Order};
+use crate::model::{CancelOrderRef, Order, PlaceOrderOpts};
+use crate::order_locks::{Busy, OrderLocks};
 use crate::write_plan::{AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult};
 use crate::{Command, CommandId, Store};
 use std::collections::VecDeque;
@@ -80,6 +81,8 @@ enum Why {
     Refused(String),
     NotSent(String),
     Unconfirmed,
+    /// An edit before it was not confirmed.
+    Changed,
     /// Found gone: what its own status proves, in the words of `gone_order` (TEAL-1262).
     Gone(String),
     /// Kept by its venue so its filled part keeps a stop (`CANCEL_HELD`), in the venue's words.
@@ -114,6 +117,15 @@ struct Target {
     behind: Vec<usize>,
     /// Found gone and then read as cancelled, which may be after a partial fill.
     gone: bool,
+    /// Another command has the order: its cancel ends this one too, an edit goes first.
+    busy: Option<Busy>,
+    /// The entry it is an attached stop-loss or take-profit of.
+    entry: Option<String>,
+    /// An edit of it, or of the entry it belongs to, had no answer or none that names the order
+    /// it left, so a cancel accepted after that proves nothing.
+    hidden: bool,
+    /// The ID it had before an edit gave it this one.
+    was: Option<String>,
     ending: Option<Ending>,
 }
 
@@ -134,26 +146,183 @@ struct Split {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fenced: bool,
     stopped: Option<VenueError>,
-    rules: SplitRules,
+    /// `Venue::unclear_cancel_stops_the_rest`.
+    halts_unclear: bool,
+    /// `Venue::halves_unsent_cancels`.
+    halves: bool,
+    /// `Venue::splits_cancels`: else its free orders stay one request.
+    parts: bool,
     /// What went wrong beside the orders it names, such as a cancelled entry's stop that may
     /// still be open.
     asides: Vec<VenueError>,
+    /// The failure of the cancel that already had the one order this names, in its own words.
+    shared: Option<VenueError>,
     done: Option<String>,
 }
 
-/// How the venue wants the parts after a failed one.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct SplitRules {
-    /// `Venue::unclear_cancel_stops_the_rest`.
-    pub halts_unclear: bool,
+/// A placement or an edit under way.
+struct Write {
+    command: CommandId,
+    /// The symbols it names; `None`: unknown.
+    symbols: Option<Vec<String>>,
+    /// The order it changes; `None`: it places new ones.
+    edits: Option<String>,
+    /// What it places can only reduce a position. A placement of both kinds counts as `Mixed`.
+    closes: Closes,
+    /// When the venue last accepted a request of it: a list read since shows what that left.
+    accepted: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Closes {
+    No,
+    Mixed,
+    All,
+}
+
+impl Write {
+    fn on(&self, symbol: &str) -> bool {
+        symbol.is_empty()
+            || (self.symbols.as_ref()).is_none_or(|own| own.iter().any(|name| name == symbol))
+    }
+
+    /// Whether a complete order list read after its answer shows all it left.
+    fn listed(&self, locks: &OrderLocks) -> bool {
+        let Some((at, symbols)) = self.accepted.zip(self.symbols.as_ref()) else {
+            return false;
+        };
+        symbols.iter().all(|symbol| locks.listed_since(symbol, at))
+    }
+}
+
+/// A cancel-all, and all that is known of what it runs beside.
+///
+/// With nothing in its way it goes out as it came (`Stage::Whole`). Else, where the venue locks its
+/// orders or a stop is still being placed, the free ones are cancelled by ID at once and the rest
+/// once `beside` has answered: with the symbol's own cancel-all when nothing was placed meanwhile,
+/// else by ID. Elsewhere the cancel-all itself goes first, and by ID what `beside` left after it.
+struct Sweep {
+    command: CommandId,
+    symbol: String,
+    /// It arrived under its host's send authority.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fenced: bool,
+    /// The commands it waits for: those under way when it began.
+    beside: Vec<CommandId>,
+    /// The orders it cancels, under the IDs they have now: open when it began, or opening ones
+    /// placed by `beside` or since.
+    covers: Vec<String>,
+    /// Those only an answer has named, also of `kept`, until the venue lists them: any other one
+    /// without a row has ended.
+    unlisted: Vec<String>,
+    /// The IDs only an answer gave: of new orders, and of edited ones.
+    arrived: Vec<String>,
+    /// Those of edited orders.
+    renamed: Vec<String>,
+    /// Those of them the symbol-wide request was still to reach when they were placed.
+    reached: Vec<String>,
+    /// The orders its first request names.
+    asked: Vec<String>,
+    /// Those an answer to it, or to a cancel beside it, proved cancelled. None is asked for again.
+    settled: Vec<String>,
+    /// Those such an answer left open: not asked for again either, but only a row ends them.
+    doubted: Vec<String>,
+    /// The IDs some of those had before an edit.
+    were: Vec<String>,
+    /// Stops, take-profits and closing orders placed by `beside` or since. They stay.
+    kept: Vec<String>,
+    /// Something was placed after it began, so a symbol-wide request could reach that too.
+    placed_since: bool,
+    /// An order of `beside` or since has no answer, or none that names its order.
+    unanswered: bool,
+    /// One was accepted without a readable ID: only the symbol's own cancel-all is sure to
+    /// reach it.
+    unnamed: bool,
+    /// The same for a stop or closing order, which stays: its row says so once it is listed.
+    unnamed_stop: bool,
+    /// An earlier order on the symbol was unconfirmed when it began.
+    uncertain: bool,
+    /// Some order was cancelled ahead of the last request.
+    begun: bool,
+    /// Its first request names orders, as a symbol-wide one can't go out beside the others.
+    by_id: bool,
+    /// The request the venue has is symbol-wide.
+    wide: bool,
+    /// Its first request was seen to leave: a venue may keep it queued.
+    sent: bool,
+    /// `Capabilities::symbol_cancel_misses_unseen`.
+    misses: bool,
+    /// `Venue::splits_cancels`: no order of a cancel by ID keeps another from its own.
+    parts: bool,
+    /// `Venue::symbol_cancel_passes_cancelled`.
+    passes_cancelled: bool,
+    /// `Venue::cancel_needs_stored_order`.
+    needs_row: bool,
+    /// Every order asked for by ID, each time.
+    asks: Vec<String>,
+    /// Where a cancel by ID stopped: it goes last the next time, so it stops no other again.
+    stopped_at: Vec<String>,
+    /// The request the venue has ends with the proof of its gone orders.
+    proving: bool,
+    /// What that proof said of a symbol-wide first request: the rest is still cancelled first.
+    verdict: Option<VenueError>,
+    stage: Stage,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    /// The venue has it as it came, and nothing follows.
+    Whole,
+    /// The venue has the first request: the free orders' cancel, or the cancel-all itself.
+    First,
+    Waiting,
+    /// The venue has the last request.
+    Last,
+}
+
+/// What is due next.
+pub(crate) enum Next {
+    Send(Command),
+    /// Nothing is left to send: the command ends.
+    Ends(CommandId, Result<String, VenueError>),
+}
+
+/// How a cancel goes on from entry.
+pub(crate) enum Begun {
+    /// As it came.
+    Whole,
+    /// With this first part.
+    Part(Command),
+    /// Nothing to send until another command ends.
+    Waits,
+}
+
+/// How a venue takes a cancel's orders.
+pub(crate) struct Shape {
+    pub(crate) fenced: bool,
+    pub(crate) halts_unclear: bool,
     /// `Venue::halves_unsent_cancels`.
-    pub halves: bool,
+    pub(crate) halves: bool,
+    /// `Venue::splits_cancels`.
+    pub(crate) parts: bool,
+    /// `Venue::symbol_cancel_passes_cancelled`.
+    pub(crate) passes_cancelled: bool,
+    /// `Venue::cancel_needs_stored_order`.
+    pub(crate) needs_row: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Splits {
     active: Vec<Split>,
+    sweeps: Vec<Sweep>,
+    /// Every placement and edit under way.
+    writes: Vec<Write>,
+    /// The IDs edits gave orders that a cancel here still names.
+    renamed: Vec<String>,
     dispatching: Option<CommandId>,
+    /// Orders of cancels that ended at their venue and wait for a gone order's proof.
+    #[cfg(feature = "gone-orders")]
+    gone: Vec<(CommandId, Vec<String>)>,
 }
 
 /// What a venue's terminal means for its command.
@@ -181,17 +350,175 @@ pub(crate) fn withdrawn() -> VenueError {
 }
 
 impl Splits {
-    /// Takes a cancel of several orders over and returns its first part; `None` leaves the
-    /// command as it is.
+    /// Notes a placement or edit that passed entry.
+    pub(crate) fn admitted(&mut self, asked: &Command, store: &Store) {
+        let closing =
+            |own: &PlaceOrderOpts| crate::order_minimum::closing(own, store.market(&own.symbol));
+        let write = match asked {
+            Command::PlaceOrders { command, orders } => Write {
+                command: *command,
+                symbols: Some(orders.iter().map(|own| own.symbol.clone()).collect()),
+                edits: None,
+                closes: match (orders.iter().any(closing), orders.iter().all(closing)) {
+                    (_, true) => Closes::All,
+                    (true, _) => Closes::Mixed,
+                    _ => Closes::No,
+                },
+                accepted: None,
+            },
+            Command::AmendOrder { command, id, .. }
+            | Command::AmendOrderWithSymbol { command, id, .. } => {
+                let said = match asked {
+                    Command::AmendOrderWithSymbol { symbol, .. } if !symbol.is_empty() => {
+                        Some(symbol.clone())
+                    }
+                    _ => None,
+                };
+                Write {
+                    command: *command,
+                    symbols: (store.last_known_order(id))
+                        .or_else(|| store.last_known_order(crate::order_locks::native(id)))
+                        .map(|row| row.symbol.clone())
+                        .or(said)
+                        .map(|symbol| vec![symbol]),
+                    edits: Some(id.clone()),
+                    closes: Closes::No,
+                    accepted: None,
+                }
+            }
+            _ => return,
+        };
+        for own in self.sweeps.iter_mut().filter(|own| own.follows(&write)) {
+            own.placed_since |= write.edits.is_none();
+        }
+        self.writes.push(write);
+    }
+
+    /// The venue accepted a request of `command` in epoch `at`.
+    pub(crate) fn accepted(&mut self, command: CommandId, at: impl FnOnce() -> u64) {
+        if let Some(write) = self.writes.iter_mut().find(|own| own.command == command) {
+            write.accepted = Some(at());
+        }
+    }
+
+    /// Notes a cancel-all on `symbol` (empty: the account) that goes out as it came, whatever it
+    /// runs beside.
+    pub(crate) fn begin_whole(
+        &mut self,
+        command: CommandId,
+        symbol: &str,
+        store: &Store,
+        locks: &OrderLocks,
+        misses: bool,
+    ) {
+        let mut own = Sweep::new(command, symbol, misses, locks);
+        let writes = self.writes.iter().filter(|write| write.on(symbol));
+        own.beside = writes.map(|write| write.command).collect();
+        own.covers = open_on(symbol, store).map(|row| row.id.clone()).collect();
+        self.sweeps.push(own);
+    }
+
+    /// The cancel-alls whose symbol-wide first request has not been seen to leave.
+    pub(crate) fn unsent(&self) -> Vec<CommandId> {
+        let waits = |own: &&Sweep| own.wide && !own.sent;
+        self.sweeps
+            .iter()
+            .filter(waits)
+            .map(|own| own.command)
+            .collect()
+    }
+
+    pub(crate) fn sent(&mut self, command: CommandId) {
+        for own in self.sweeps.iter_mut().filter(|own| own.command == command) {
+            own.sent = true;
+        }
+    }
+
+    /// Takes a cancel-all over when other commands have some of its orders, or place new ones.
+    /// `locked`: the venue's orders are locked, so the cancel-all cannot go out beside those.
+    pub(crate) fn begin_all(
+        &mut self,
+        command: &Command,
+        store: &Store,
+        locks: &OrderLocks,
+        locked: bool,
+        shape: &Shape,
+        misses: bool,
+    ) -> Begun {
+        let Command::CancelSymbolOrders { command, symbol } = command else {
+            return Begun::Whole;
+        };
+        if self.sweeps.iter().any(|own| own.command == *command) {
+            return Begun::Whole;
+        }
+        let writes = self.writes.iter().filter(|own| own.on(symbol));
+        // A stop still being placed must not be caught by a request for the whole symbol.
+        let by_id = locked || writes.clone().any(|own| own.closes != Closes::No);
+        let mut beside: Vec<CommandId> = writes.clone().map(|own| own.command).collect();
+        // An order that is being changed counts whatever its row says meanwhile.
+        let mut covers: Vec<String> = writes.filter_map(|own| own.edits.clone()).collect();
+        covers.extend(open_on(symbol, store).map(|own| own.id.clone()));
+        covers.sort_unstable();
+        covers.dedup();
+        if locked {
+            beside.extend(locks.cancels_on(symbol));
+        }
+        let mut own = Sweep::new(*command, symbol, misses, locks);
+        own.fenced = shape.fenced;
+        own.parts = shape.parts;
+        own.passes_cancelled = shape.passes_cancelled;
+        own.needs_row = shape.needs_row;
+        own.covers = covers;
+        if beside.is_empty() && !(locked && locks.repairs_on(symbol)) {
+            self.sweeps.push(own);
+            return Begun::Whole;
+        }
+        let free: Vec<String> = match by_id {
+            true => free(symbol, store, locks).collect(),
+            false => Vec::new(),
+        };
+        let waits = by_id && free.is_empty();
+        own.beside = beside;
+        own.asked.clone_from(&free);
+        own.asks.clone_from(&free);
+        own.by_id = by_id;
+        own.wide = !by_id;
+        own.stage = if waits { Stage::Waiting } else { Stage::First };
+        self.sweeps.push(own);
+        match (by_id, waits) {
+            (_, true) => Begun::Waits,
+            (false, _) => Begun::Whole,
+            (true, _) => Begun::Part(Command::CancelOrders {
+                command: *command,
+                ids: free,
+            }),
+        }
+    }
+
+    /// Takes a cancel by ID over where it goes out in parts, or where another command has one
+    /// of its orders.
     pub(crate) fn begin(
         &mut self,
         command: &Command,
         store: &Store,
-        fenced: bool,
-        rules: SplitRules,
+        shape: Shape,
+        busy: impl Fn(&str, &str) -> Option<Busy>,
         group: impl Fn(&Order) -> CancelGroup,
         family: impl Fn(&str, Option<&Order>) -> Option<String>,
-    ) -> Option<Command> {
+    ) -> Begun {
+        self.take(command, store, shape, busy, group, family)
+            .unwrap_or(Begun::Whole)
+    }
+
+    fn take(
+        &mut self,
+        command: &Command,
+        store: &Store,
+        shape: Shape,
+        busy: impl Fn(&str, &str) -> Option<Busy>,
+        group: impl Fn(&Order) -> CancelGroup,
+        family: impl Fn(&str, Option<&Order>) -> Option<String>,
+    ) -> Option<Begun> {
         let id = command.completion_id()?;
         if self.active.iter().any(|split| split.command == id) {
             return None;
@@ -208,7 +535,8 @@ impl Splits {
             ),
             _ => return None,
         };
-        if asked.len() < 2 {
+        let any_busy = asked.iter().any(|(id, symbol)| busy(id, symbol).is_some());
+        if !any_busy && (asked.len() < 2 || !shape.parts) {
             return None;
         }
         let mut targets: Vec<Target> = asked
@@ -227,6 +555,10 @@ impl Splits {
                     shared: shared(store, id),
                     behind: Vec::new(),
                     gone: false,
+                    busy: busy(id, symbol),
+                    entry: entry_of(id, row),
+                    hidden: false,
+                    was: None,
                     ending: None,
                 }
             })
@@ -237,10 +569,11 @@ impl Splits {
         }
         // An order named twice gets one cancel, and both places its result.
         let first = |at: &usize| (0..*at).all(|own| targets[own].id != targets[*at].id);
+        let free = |at: &usize| targets[*at].busy.is_none() && first(at);
         let mut parts: Vec<(CancelGroup, Vec<usize>)> = Vec::new();
         let (last, own): (Vec<_>, Vec<_>) = families(
             &targets,
-            (0..targets.len()).filter(|at| targets[*at].known && first(at)),
+            (0..targets.len()).filter(|at| targets[*at].known && free(at)),
         )
         .into_iter()
         .partition(|family| family.iter().any(|at| !targets[*at].behind.is_empty()));
@@ -273,10 +606,15 @@ impl Splits {
         let mut queue = VecDeque::from(parts);
         queue.extend(
             (0..targets.len())
-                .filter(|at| !targets[*at].known && first(at))
+                .filter(|at| !targets[*at].known && free(at))
                 .map(|at| vec![at]),
         );
         queue.extend(last);
+        if !shape.parts {
+            let whole: Vec<usize> = (0..targets.len()).filter(free).collect();
+            queue = VecDeque::from([whole]);
+            queue.retain(|part| !part.is_empty());
+        }
         self.active.push(Split {
             command: id,
             named,
@@ -286,39 +624,144 @@ impl Splits {
             running: Vec::new(),
             proving: false,
             loaded: store.loaded().orders,
-            fenced,
+            fenced: shape.fenced,
             stopped: None,
-            rules,
+            halts_unclear: shape.halts_unclear,
+            halves: shape.halves,
+            parts: shape.parts,
             asides: Vec::new(),
+            shared: None,
             done: None,
         });
-        self.active.last_mut().and_then(|split| split.next(store))
+        let first = self.active.last_mut()?.next(store, &busy);
+        Some(first.map_or(Begun::Waits, Begun::Part))
+    }
+
+    /// Whether what the venue answers `command` may be only part of what its caller hears.
+    pub(crate) fn has(&self, command: CommandId) -> bool {
+        self.active.iter().any(|split| split.command == command)
+            || self.sweeps.iter().any(|own| own.command == command)
+    }
+
+    /// The running cancels that `command` waits for.
+    pub(crate) fn shared(&self, command: CommandId) -> Vec<CommandId> {
+        let split = self.active.iter().find(|split| split.command == command);
+        let sweep = self.sweeps.iter().find(|own| own.command == command);
+        let mut running: Vec<CommandId> = (split.iter())
+            .flat_map(|split| &split.targets)
+            .filter_map(|target| target.busy)
+            .filter(|busy| busy.cancels)
+            .map(|busy| busy.command)
+            .chain((sweep.iter()).flat_map(|own| own.beside.iter().copied()))
+            .filter(|own| self.writes.iter().all(|write| write.command != *own))
+            .collect();
+        running.sort_unstable();
+        running.dedup();
+        running
     }
 
     /// Whether `command` waits here for its next part or for the proof of a gone order, so a
     /// new one may not reuse its ID.
     pub(crate) fn waits(&self, command: CommandId) -> bool {
         self.dispatching != Some(command)
-            && self.active.iter().any(|split| {
+            && (self.active.iter().any(|split| {
                 split.command == command && (split.running.is_empty() || split.proving)
-            })
+            }) || (self.sweeps.iter())
+                .any(|own| own.command == command && (own.stage == Stage::Waiting || own.proving)))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn fenced(&self, command: CommandId) -> bool {
-        let mut own = self.active.iter().filter(|s| s.command == command);
-        own.next().is_some_and(|split| split.fenced)
+        let split = self.active.iter().find(|s| s.command == command);
+        let sweep = self.sweeps.iter().find(|own| own.command == command);
+        split.is_some_and(|split| split.fenced) || sweep.is_some_and(|own| own.fenced)
     }
 
-    pub(crate) fn ready(&self) -> bool {
-        self.active.iter().any(|split| split.running.is_empty())
+    pub(crate) fn ready(&self, locks: &OrderLocks) -> bool {
+        self.active.iter().any(Split::due) || self.sweeps.iter().any(|own| own.due(locks))
     }
 
-    /// The next part to dispatch. `dispatched` ends the dispatch it opens.
-    pub(crate) fn next(&mut self, store: &Store) -> Option<Command> {
-        let split = self.active.iter_mut().find(|s| s.running.is_empty())?;
-        self.dispatching = Some(split.command);
-        split.next(store)
+    /// What is due next. `dispatched` ends the dispatch it opens.
+    pub(crate) fn next(&mut self, store: &Store, locks: &OrderLocks) -> Option<Next> {
+        let busy = |id: &str, symbol: &str| locks.busy(id, symbol, store);
+        for split in self.active.iter_mut().filter(|split| split.due()) {
+            if let Some(part) = split.next(store, &busy) {
+                self.dispatching = Some(split.command);
+                return Some(Next::Send(part));
+            }
+        }
+        let at = self.sweeps.iter().position(|own| own.due(locks))?;
+        let own = &mut self.sweeps[at];
+        let command = own.command;
+        own.look(store);
+        own.stage = Stage::Last;
+        let last = own.last(store, locks);
+        self.dispatching = Some(command);
+        Some(match last {
+            Some(last) => Next::Send(last),
+            None => {
+                self.dispatching = None;
+                match self.sweep_terminal(command, Ok("[]".into()), store, locks) {
+                    Terminal::Ends(result) => Next::Ends(command, result),
+                    Terminal::Held => unreachable!("the last request's terminal"),
+                }
+            }
+        })
+    }
+
+    /// `command`, which had `named` orders, ended with `result`. Returns the cancels that ended
+    /// with it.
+    pub(crate) fn ended(
+        &mut self,
+        command: CommandId,
+        named: &[String],
+        result: &Result<String, VenueError>,
+        store: &Store,
+        locks: &OrderLocks,
+    ) -> Vec<(CommandId, Result<String, VenueError>)> {
+        let answer = Answer::of(result);
+        let write = self.writes.iter().any(|own| own.command == command);
+        if !write {
+            for own in self.sweeps.iter_mut().filter(|own| own.hears(command)) {
+                own.hear(named, result);
+            }
+        }
+        if let Some(at) = self.writes.iter().position(|own| own.command == command) {
+            let write = self.writes.swap_remove(at);
+            let listed = write.listed(locks);
+            for own in self.sweeps.iter_mut().filter(|own| own.follows(&write)) {
+                own.note(&write, &answer, listed, store);
+            }
+            if let (Some(_), Answer::Orders(ids)) = (&write.edits, &answer) {
+                let still = |id: &&String| {
+                    self.active.iter().any(|own| own.waits_for(command))
+                        || self.sweeps.iter().any(|own| own.covers.contains(id))
+                };
+                let ids: Vec<String> = ids.iter().filter(still).cloned().collect();
+                self.renamed.extend(ids);
+            }
+        }
+        for own in &mut self.sweeps {
+            own.beside.retain(|id| *id != command);
+            own.look(store);
+        }
+        let mut finished = Vec::new();
+        for at in (0..self.active.len()).rev() {
+            let id = self.active[at].command;
+            if self.active[at].other_ended(command, named, result, &answer)
+                && self.active[at].running.is_empty()
+                && let Terminal::Ends(result) = self.go_on(at, store)
+                && let Terminal::Ends(result) = self.sweep_terminal(id, result, store, locks)
+            {
+                finished.push((id, result));
+            }
+        }
+        finished
+    }
+
+    /// The new IDs of edited orders that a cancel still names, once.
+    pub(crate) fn renamed(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.renamed)
     }
 
     pub(crate) fn dispatched(&mut self) {
@@ -330,6 +773,126 @@ impl Splits {
         &mut self,
         command: CommandId,
         result: Result<String, VenueError>,
+        store: &Store,
+        locks: &OrderLocks,
+    ) -> Terminal {
+        match self.split_terminal(command, result, store) {
+            Terminal::Ends(result) => self.sweep_terminal(command, result, store, locks),
+            held => held,
+        }
+    }
+
+    fn sweep_terminal(
+        &mut self,
+        command: CommandId,
+        result: Result<String, VenueError>,
+        store: &Store,
+        locks: &OrderLocks,
+    ) -> Terminal {
+        let Some(at) = self.sweeps.iter().position(|own| own.command == command) else {
+            return Terminal::Ends(result);
+        };
+        let own = &mut self.sweeps[at];
+        own.look(store);
+        if own.wide && result.is_ok() {
+            // What the symbol-wide request took is cancelled for a cancel-all beside it too.
+            let taken = own.taken();
+            own.doubted.clear();
+            own.settled.extend(taken.iter().cloned());
+            for other in self.sweeps.iter_mut().filter(|own| own.hears(command)) {
+                let covers = |id: &&String| other.covers.contains(id);
+                let settled: Vec<String> = taken.iter().filter(covers).cloned().collect();
+                other.begun |= !settled.is_empty();
+                other.settled.extend(settled);
+            }
+        }
+        let own = &mut self.sweeps[at];
+        if own.stage == Stage::First {
+            own.begun |= match &result {
+                Ok(_) => true,
+                Err(error) => {
+                    let mut rows = error.elements.iter().flat_map(|rows| rows.iter());
+                    stopped_partway(error) || rows.any(|row| cancelled(&row.result))
+                }
+            };
+            own.stage = Stage::Waiting;
+            // The cancel-all itself went first: its failure is the answer.
+            if own.wide && result.is_err() {
+                self.sweeps.swap_remove(at);
+                return Terminal::Ends(result);
+            }
+            if own.by_id {
+                let asked = std::mem::take(&mut own.asked);
+                own.hear(&asked, &result);
+            }
+            return Terminal::Held;
+        }
+        if own.stage == Stage::Last && !own.wide {
+            let asked = std::mem::take(&mut own.asked);
+            own.hear(&asked, &result);
+            // What it did not get to still has its turn, once.
+            if result.as_ref().map_or_else(stopped_partway, |_| true) && own.askable(store) {
+                own.begun = true;
+                own.stage = Stage::Waiting;
+                return Terminal::Held;
+            }
+        }
+        let mut own = self.sweeps.swap_remove(at);
+        // One that began meanwhile and has no answer yet may still open an order.
+        let since = |write: &Write| write.edits.is_none() && write.on(&own.symbol);
+        let unsure = own.uncertain
+            || locks.uncertain(&own.symbol)
+            || own.unanswered
+            || match own.stage {
+                Stage::Whole => own.left_beside(store),
+                _ => {
+                    own.placed_since && self.writes.iter().any(since)
+                        // The order an edit replaced is still there.
+                        || own.were.iter().any(|id| is_listed(id, store))
+                        || own.doubted.iter().any(|id| own.is_open(id, store))
+                }
+            };
+        let unconfirmed =
+            || VenueError::new(crate::error::UNCERTAIN_AFTER_CANCEL_ALL).outcome(Outcome::Unknown);
+        let result = match result {
+            // Some went out before, so the whole was neither refused nor unsent.
+            Err(error) if own.begun && (not_done(&error) || stopped_partway(&error)) => {
+                match own.left(store).len() {
+                    0 => Ok("[]".into()),
+                    count => Err(left_open(count, &own.symbol, error)),
+                }
+            }
+            result => result,
+        };
+        let result = match own.verdict.take() {
+            Some(verdict) if result.is_ok() && !unsure => Err(verdict),
+            _ => result,
+        };
+        Terminal::Ends(match result {
+            // Every order it knew is cancelled, but "done" would say nothing is left open.
+            Ok(_) if unsure => Err(unconfirmed()),
+            Ok(_) if own.kept.iter().any(|id| own.is_open(id, store)) => {
+                let mut kept = VenueError::new(crate::error::KEPT_AFTER_CANCEL_ALL);
+                kept.presents = true;
+                Err(kept)
+            }
+            // Nothing went out, but an earlier order may still arrive.
+            Err(error)
+                if own.stage != Stage::Whole
+                    && error.outcome == Some(Outcome::NotSent)
+                    && unsure =>
+            {
+                Err(unconfirmed())
+            }
+            result => result,
+        })
+    }
+
+    fn split_terminal(
+        &mut self,
+        command: CommandId,
+        result: Result<String, VenueError>,
+        store: &Store,
     ) -> Terminal {
         let Some(at) = self.active.iter().position(|s| s.command == command) else {
             return Terminal::Ends(result);
@@ -339,14 +902,30 @@ impl Splits {
             return Terminal::Ends(result.map_err(|error| split.in_callers_order(error)));
         }
         self.active[at].settle(result);
-        self.go_on(at)
+        self.go_on(at, store)
+    }
+
+    #[cfg(feature = "gone-orders")]
+    pub(crate) fn keep_named(&mut self, command: CommandId, named: Vec<String>) {
+        self.gone.push((command, named));
+    }
+
+    #[cfg(feature = "gone-orders")]
+    pub(crate) fn named_gone(&mut self, command: CommandId) -> Vec<String> {
+        let at = self.gone.iter().position(|(own, _)| *own == command);
+        at.map_or_else(Vec::new, |at| self.gone.swap_remove(at).1)
     }
 
     /// The part `command` has at its venue ends with the proof of its gone orders.
     #[cfg(feature = "gone-orders")]
     pub(crate) fn prove(&mut self, command: CommandId) -> bool {
-        let split = self.active.iter_mut().find(|s| s.command == command);
-        split.map(|split| split.proving = true).is_some()
+        if let Some(split) = self.active.iter_mut().find(|s| s.command == command) {
+            split.proving = true;
+            return true;
+        }
+        let more = |own: &&mut Sweep| own.command == command && own.stage != Stage::Whole;
+        let sweep = self.sweeps.iter_mut().find(more);
+        sweep.map(|own| own.proving = true).is_some()
     }
 
     #[cfg(feature = "gone-orders")]
@@ -354,23 +933,492 @@ impl Splits {
         &mut self,
         command: CommandId,
         result: Result<String, VenueError>,
+        store: &Store,
+        locks: &OrderLocks,
     ) -> Proven {
         let mut active = self.active.iter();
         let Some(at) = active.position(|split| split.command == command && split.proving) else {
-            return Proven::Whole(result);
+            let proves = |own: &&mut Sweep| own.command == command && own.proving;
+            let Some(own) = self.sweeps.iter_mut().find(proves) else {
+                return Proven::Whole(result);
+            };
+            own.proving = false;
+            let result = match result {
+                Err(verdict) if own.wide && own.stage == Stage::First => {
+                    own.verdict = Some(verdict);
+                    Ok(String::new())
+                }
+                result => result,
+            };
+            return Proven::Part(self.sweep_terminal(command, result, store, locks));
         };
         self.active[at].proving = false;
         self.active[at].settle_proven(result);
-        Proven::Part(self.go_on(at))
+        Proven::Part(match self.go_on(at, store) {
+            Terminal::Ends(result) => self.sweep_terminal(command, result, store, locks),
+            held => held,
+        })
     }
 
-    fn go_on(&mut self, at: usize) -> Terminal {
+    fn go_on(&mut self, at: usize, store: &Store) -> Terminal {
         self.active[at].keep_stops();
-        if self.active[at].stopped.is_none() && !self.active[at].queue.is_empty() {
+        self.active[at].doubt_edits(store);
+        if self.active[at].goes_on() {
             return Terminal::Held;
         }
         Terminal::Ends(self.active.swap_remove(at).join())
     }
+}
+
+/// What a placement or edit says about its orders.
+enum Answer {
+    /// It never had one, or one that proves nothing.
+    Lost,
+    /// It was accepted without a readable ID.
+    Unnamed,
+    /// The venue has none of what it asked for: an edited order is as it was.
+    Refused,
+    /// The orders it has now.
+    Orders(Vec<String>),
+}
+
+impl Answer {
+    fn of(result: &Result<String, VenueError>) -> Self {
+        let ids = match result {
+            Ok(data) => crate::exchange_cancel::venue_ids(data),
+            Err(error) if error.outcome == Some(Outcome::Unknown) => return Self::Lost,
+            Err(error) => {
+                (error.partial.as_ref()).map_or_else(Vec::new, |own| own.order_ids.clone())
+            }
+        };
+        match result {
+            _ if !ids.is_empty() => Self::Orders(ids),
+            Err(error) if error.outcome.is_some() => Self::Refused,
+            // Its old order is gone and nothing stands in its place.
+            Err(error) if error.protection == Some(crate::error::Protection::Unprotected) => {
+                Self::Refused
+            }
+            Err(_) => Self::Lost,
+            Ok(_) => Self::Unnamed,
+        }
+    }
+
+    /// The one ID an edited order has now; several are lots or legs, and none says which it is.
+    fn renames(&self) -> Option<&String> {
+        match self {
+            Self::Orders(ids) => ids.first().filter(|_| ids.len() == 1),
+            _ => None,
+        }
+    }
+
+    /// The edited order may stand under an ID nobody named.
+    fn hides(&self) -> bool {
+        !matches!(self, Self::Refused) && self.renames().is_none()
+    }
+}
+
+/// The open orders on `symbol` (empty: every symbol).
+fn open_on<'a>(symbol: &'a str, store: &'a Store) -> impl Iterator<Item = &'a Order> + Clone {
+    (store.orders().iter())
+        .filter(move |order| symbol.is_empty() || order.symbol == *symbol)
+        .filter(|order| order.status == crate::model::OrderStatus::Open)
+}
+
+/// Those that no command has.
+fn free<'a>(
+    symbol: &'a str,
+    store: &'a Store,
+    locks: &'a OrderLocks,
+) -> impl Iterator<Item = String> + 'a {
+    let listed = |id: &str| store.order(id).is_some();
+    open_on(symbol, store)
+        // Its entry's cancel ends an attached leg.
+        .filter(move |order| !order.attached_to().is_some_and(listed))
+        .filter(|order| locks.busy(&order.id, &order.symbol, store).is_none())
+        .map(|order| order.id.clone())
+}
+
+fn is_listed(id: &str, store: &Store) -> bool {
+    (store.order(id)).is_some_and(|row| row.status == crate::model::OrderStatus::Open)
+}
+
+/// The venue says this order has ended.
+fn is_over(id: &str, store: &Store) -> bool {
+    use crate::model::OrderStatus::{Canceled, Closed};
+    (store.order(id)).is_some_and(|row| matches!(row.status, Canceled | Closed))
+}
+
+/// A row that can only reduce a position.
+fn closing_row(row: &Order, store: &Store) -> bool {
+    crate::order_minimum::resting_closing(row, store.market(&row.symbol))
+}
+
+impl Sweep {
+    fn new(command: CommandId, symbol: &str, misses: bool, locks: &OrderLocks) -> Self {
+        Self {
+            command,
+            symbol: symbol.to_owned(),
+            fenced: false,
+            beside: Vec::new(),
+            covers: Vec::new(),
+            unlisted: Vec::new(),
+            arrived: Vec::new(),
+            renamed: Vec::new(),
+            reached: Vec::new(),
+            asked: Vec::new(),
+            settled: Vec::new(),
+            doubted: Vec::new(),
+            were: Vec::new(),
+            kept: Vec::new(),
+            placed_since: false,
+            unanswered: false,
+            unnamed: false,
+            unnamed_stop: false,
+            uncertain: locks.uncertain(symbol),
+            begun: false,
+            by_id: false,
+            wide: true,
+            sent: false,
+            misses,
+            parts: false,
+            passes_cancelled: false,
+            needs_row: false,
+            asks: Vec::new(),
+            stopped_at: Vec::new(),
+            proving: false,
+            verdict: None,
+            stage: Stage::Whole,
+        }
+    }
+
+    /// Whether what `write` leaves is this cancel-all's to know: that under way when it began,
+    /// and, unless it went out whole, what began since.
+    fn follows(&self, write: &Write) -> bool {
+        self.beside.contains(&write.command) || self.stage != Stage::Whole && write.on(&self.symbol)
+    }
+
+    /// Whether the answer to cancel `command` is about its orders too: one beside it when it
+    /// began, or since.
+    fn hears(&self, command: CommandId) -> bool {
+        self.command != command && (self.beside.contains(&command) || self.stage != Stage::Whole)
+    }
+
+    /// A cancel of `named` ended with `result`.
+    fn hear(&mut self, named: &[String], result: &Result<String, VenueError>) {
+        let partway = result.as_ref().err().is_some_and(stopped_partway);
+        let whole = result.as_ref().is_err_and(|error| error.elements.is_none());
+        if whole && named.len() > 1 {
+            let ended = |id: &&String| result_for(id, named, result).is_err();
+            self.stopped_at.extend(named.iter().find(ended).cloned());
+        }
+        for id in named.iter().filter(|id| self.covers.contains(id)) {
+            match result_for(id, named, result) {
+                Ok(_) => {
+                    self.settled.push(id.clone());
+                    self.begun = true;
+                }
+                // It filled before its cancel, so nothing of it is left.
+                Err(error) if filled_first(&error) => self.settled.push(id.clone()),
+                // It says which orders it cancelled before it stopped, so the rest had no turn.
+                Err(_) if partway => {}
+                Err(error) if matches!(error.outcome, Some(Outcome::Unknown) | None) => {
+                    self.doubted.push(id.clone());
+                }
+                // Refused, or never sent: it may be asked again.
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// The orders a symbol-wide request that went well has ended.
+    fn taken(&self) -> Vec<String> {
+        let unseen = |id: &&String| {
+            self.stage == Stage::Last && !(self.misses && self.unlisted.contains(id))
+                || !self.arrived.contains(id)
+        };
+        let reached = self.reached.iter().filter(|_| self.sent && !self.misses);
+        (self.covers.iter().filter(unseen))
+            .chain(reached)
+            .cloned()
+            .collect()
+    }
+
+    /// Whether one that went out whole left an order of `beside` open, or can't tell.
+    fn left_beside(&self, store: &Store) -> bool {
+        let taken = |id: &String| self.settled.contains(id) || is_over(id, store);
+        !self.beside.is_empty() || self.unnamed || !self.arrived.iter().all(taken)
+    }
+
+    /// Whether the symbol-wide request does worse than one by ID: it would miss an order without a
+    /// row, or name one that is already cancelled.
+    fn names_more(&self, store: &Store) -> bool {
+        let unlisted = |id: &String| self.unlisted.contains(id);
+        let listed = |id: &String| store.order(id).is_some();
+        !self.passes_cancelled && self.settled.iter().any(listed)
+            || self.misses
+                && (self.renamed.iter().any(unlisted)
+                    || self.parts && self.arrived.iter().any(unlisted))
+    }
+
+    /// The orders it covers that nothing has ended.
+    fn left(&self, store: &Store) -> Vec<String> {
+        let listed = |id: &str| store.order(id).is_some();
+        let mut ids: Vec<String> = Vec::new();
+        for id in &self.covers {
+            // Its entry's cancel ends an attached leg.
+            let row = store.order(id);
+            let leg = row.is_some_and(|row| row.attached_to().is_some_and(listed));
+            // An edit of an order without a row may turn out to be on another symbol.
+            let apart = row.is_some_and(|row| !self.symbol.is_empty() && row.symbol != self.symbol);
+            if self.is_open(id, store)
+                && !leg
+                && !apart
+                && !self.settled.contains(id)
+                && !ids.contains(id)
+            {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
+
+    /// Whether order `id` may be asked for by ID: twice at most, and never after a lost answer.
+    fn may_ask(&self, id: &String) -> bool {
+        !self.doubted.contains(id) && self.asks.iter().filter(|own| *own == id).count() < 2
+    }
+
+    fn askable(&self, store: &Store) -> bool {
+        self.left(store).iter().any(|id| self.may_ask(id))
+    }
+
+    fn is_open(&self, id: &str, store: &Store) -> bool {
+        if store.order(id).is_none() {
+            return self.unlisted.iter().any(|own| own == id);
+        }
+        !is_over(id, store)
+    }
+
+    /// Notes the IDs an answer gave.
+    fn name(&mut self, id: &str) {
+        self.arrived.push(id.to_owned());
+        self.unlisted.push(id.to_owned());
+        if self.wide && !self.sent {
+            self.reached.push(id.to_owned());
+        }
+    }
+
+    fn due(&self, locks: &OrderLocks) -> bool {
+        self.stage == Stage::Waiting && self.beside.is_empty() && !locks.repairs_on(&self.symbol)
+    }
+
+    /// `write` ended with `answer`.
+    /// `listed`: a complete list read since it was accepted shows what it left.
+    fn note(&mut self, write: &Write, answer: &Answer, listed: bool, store: &Store) {
+        if listed && matches!(answer, Answer::Unnamed) {
+            return;
+        }
+        if self.stage == Stage::Whole {
+            match answer {
+                Answer::Orders(ids) => ids.iter().for_each(|id| self.name(id)),
+                Answer::Refused => {}
+                Answer::Unnamed => self.unnamed = true,
+                Answer::Lost => self.unanswered = true,
+            }
+            return self.look(store);
+        }
+        if let Some(edited) = &write.edits {
+            if let Some(id) = answer.renames() {
+                for own in self.kept.iter_mut().filter(|own| *own == edited) {
+                    own.clone_from(id);
+                }
+            }
+            let own = self.covers.iter().position(|id| id == edited);
+            match (own, answer.renames()) {
+                (Some(at), Some(id)) if id != edited => {
+                    self.covers[at].clone_from(id);
+                    self.name(id);
+                    self.renamed.push(id.clone());
+                    self.were.push(edited.clone());
+                }
+                // One that arrived since, and has another ID now.
+                (None, Some(id)) if id != edited && !self.kept.contains(id) => {
+                    self.name(id);
+                    self.renamed.push(id.clone());
+                    if store
+                        .order(edited)
+                        .is_some_and(|row| closing_row(row, store))
+                    {
+                        self.kept.push(id.clone());
+                    } else {
+                        self.covers.push(id.clone());
+                        self.were.push(edited.clone());
+                    }
+                }
+                (_, Some(_)) => {}
+                _ => {
+                    self.unanswered |= matches!(answer, Answer::Lost);
+                    self.unnamed |= answer.hides();
+                }
+            }
+            return;
+        }
+        let ids = match answer {
+            Answer::Orders(ids) => ids,
+            Answer::Refused => return,
+            Answer::Unnamed if write.closes == Closes::No => {
+                self.unnamed = true;
+                return;
+            }
+            Answer::Unnamed => {
+                self.unnamed_stop = true;
+                return;
+            }
+            Answer::Lost => {
+                self.unanswered = true;
+                return;
+            }
+        };
+        for id in ids {
+            let closes = match write.closes {
+                Closes::No => false,
+                Closes::All => true,
+                Closes::Mixed => store.order(id).is_none_or(|row| closing_row(row, store)),
+            };
+            self.name(id);
+            match closes {
+                true => self.kept.push(id.clone()),
+                false => self.covers.push(id.clone()),
+            }
+        }
+        self.look(store);
+    }
+
+    /// Notes which of the named orders the venue lists by now.
+    fn look(&mut self, store: &Store) {
+        self.unlisted.retain(|id| store.order(id).is_none());
+    }
+
+    /// The last request, or `None` when nothing is left to cancel.
+    fn last(&mut self, store: &Store, locks: &OrderLocks) -> Option<Command> {
+        let command = self.command;
+        self.wide = false;
+        if self.by_id {
+            let own = |id: &str| {
+                let id = crate::order_locks::native(id);
+                (self.covers.iter().chain(&self.were))
+                    .any(|own| crate::order_locks::native(own) == id)
+            };
+            // Placed by someone else meanwhile, or an edit's order whose ID it did not say.
+            let new: Vec<&Order> = open_on(&self.symbol, store)
+                .filter(|row| !own(&row.id) && !row.attached_to().is_some_and(own))
+                .filter(|row| !self.kept.contains(&row.id))
+                .collect();
+            if new.is_empty()
+                && self.kept.is_empty()
+                && !self.unnamed_stop
+                && !self.placed_since
+                && !self.names_more(store)
+                && locks.clear_of(&self.symbol)
+            {
+                self.unanswered |= self.misses && self.unnamed;
+                self.wide = true;
+                let symbol = self.symbol.clone();
+                return Some(Command::CancelSymbolOrders { command, symbol });
+            }
+            for row in new {
+                match closing_row(row, store) {
+                    true => self.kept.push(row.id.clone()),
+                    false => self.covers.push(row.id.clone()),
+                }
+            }
+        }
+        self.unanswered |= self.unnamed || self.unnamed_stop && self.kept.is_empty();
+        let (mut ids, given_up): (Vec<_>, Vec<_>) =
+            (self.left(store).into_iter()).partition(|id| self.may_ask(id));
+        self.doubted.extend(given_up);
+        let listed = |id: &String| store.order(id).is_some();
+        // One whose row may never come goes in a request of its own.
+        if self.needs_row && !self.parts && ids.iter().any(listed) {
+            ids.retain(listed);
+        }
+        ids.sort_by_key(|id| self.stopped_at.contains(id));
+        self.asked.clone_from(&ids);
+        self.asks.extend(ids.iter().cloned());
+        (!ids.is_empty()).then_some(Command::CancelOrders { command, ids })
+    }
+}
+
+/// Refused, or never sent.
+fn not_done(error: &VenueError) -> bool {
+    matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
+}
+
+/// A cancel by ID that names the orders it cancelled before it stopped, and no other's result.
+fn stopped_partway(error: &VenueError) -> bool {
+    error.elements.is_none()
+        && (error.partial.as_ref()).is_some_and(|partial| !partial.order_ids.is_empty())
+}
+
+/// How a cancel-all ends that cancelled some of its orders and not the last `count`.
+fn left_open(count: usize, symbol: &str, mut error: VenueError) -> VenueError {
+    let said = unconfirmed_text(count, symbol);
+    error
+        .venue_message
+        .get_or_insert_with(|| error.message.clone().into());
+    error.message = said;
+    error.outcome = Some(Outcome::Unknown);
+    error.cause_code = None;
+    error.partial = None;
+    error.elements = None;
+    error.presents = true;
+    error
+}
+
+/// What the cancel that named `named` proves about order `id`.
+fn result_for(
+    id: &str,
+    named: &[String],
+    result: &Result<String, VenueError>,
+) -> Result<String, VenueError> {
+    let error = match result {
+        Ok(data) => return Ok(data.clone()),
+        Err(error) => error,
+    };
+    let own = |row: &&ElementOutcome| match &row.result {
+        ElementResult::Applied {
+            target_order_id: Some(own),
+            ..
+        } => own == id,
+        _ => named.get(row.element.index).is_some_and(|own| own == id),
+    };
+    if stopped_partway(error)
+        && (error.partial.as_ref())
+            .is_some_and(|partial| partial.order_ids.iter().any(|own| own == id))
+    {
+        return Ok(String::new());
+    }
+    let row = (error.elements.as_ref()).and_then(|rows| rows.iter().find(own));
+    match row.map(|row| &row.result) {
+        Some(result) if cancelled(result) => Ok(String::new()),
+        // The whole says it in the venue's fuller words.
+        _ if named.len() == 1 => Err(error.clone()),
+        Some(
+            ElementResult::NotSent { error: Some(own) } | ElementResult::Unknown { error: own },
+        ) => Err((**own).clone()),
+        Some(ElementResult::NotSent { error: None }) => {
+            Err(error.clone().outcome(Outcome::NotSent))
+        }
+        _ => Err(error.clone()),
+    }
+}
+
+/// The entry order `id` is an attached leg of. The ID itself says so only where no row names one.
+fn entry_of(id: &str, row: Option<&Order>) -> Option<String> {
+    if let Some(row) = row.filter(|row| row.parent_id.is_some()) {
+        return row.attached_to().map(str::to_owned);
+    }
+    let native = crate::order_locks::native(id);
+    (native != id).then(|| native.to_owned())
 }
 
 fn shared(store: &Store, id: &str) -> bool {
@@ -524,8 +1572,122 @@ fn stop_reason(stop: &VenueError) -> String {
 }
 
 impl Split {
-    fn next(&mut self, store: &Store) -> Option<Command> {
-        self.running = self.queue.pop_front()?;
+    fn due(&self) -> bool {
+        self.running.is_empty() && self.stopped.is_none() && !self.queue.is_empty()
+    }
+
+    fn goes_on(&self) -> bool {
+        let waits = |cancels: bool| {
+            (self.targets.iter()).any(|own| own.busy.is_some_and(|busy| busy.cancels || !cancels))
+        };
+        match self.stopped {
+            None => !self.queue.is_empty() || waits(false),
+            // A cancel on its way still ends its order.
+            Some(_) => waits(true),
+        }
+    }
+
+    /// The command another one's order waited for ended; whether this cancel waited for it.
+    fn other_ended(
+        &mut self,
+        command: CommandId,
+        named: &[String],
+        result: &Result<String, VenueError>,
+        answer: &Answer,
+    ) -> bool {
+        let mut waited = false;
+        for at in 0..self.targets.len() {
+            let Some(busy) = self.targets[at].busy.filter(|own| own.command == command) else {
+                continue;
+            };
+            waited = true;
+            self.targets[at].busy = None;
+            // One named twice ends with the first.
+            if self.targets[..at]
+                .iter()
+                .any(|own| own.id == self.targets[at].id)
+            {
+                continue;
+            }
+            if busy.cancels {
+                match result_for(&self.targets[at].id, named, result) {
+                    Ok(data) => {
+                        self.done.get_or_insert(data);
+                        self.targets[at].ending = Some(Ending::Cancelled);
+                    }
+                    // The other cancel kept it for its stop; this one does not ask for that.
+                    Err(error) if self.without_stop && held(&error) => {
+                        self.queue.push_back(vec![at]);
+                    }
+                    Err(error) if self.targets.len() == 1 => self.shared = Some(error),
+                    Err(error) => self.targets[at].ending = Some(self.failed(at, error)),
+                }
+                continue;
+            }
+            // An edit of another order of its family, or a cancel of one, says nothing of it;
+            // one of its entry may have moved its legs along.
+            let target = &mut self.targets[at];
+            let is_own = named.contains(&target.id);
+            if is_own && let Some(id) = answer.renames() {
+                if *id != target.id {
+                    let old = std::mem::replace(&mut target.id, id.clone());
+                    target.was = Some(old.clone());
+                    for own in self.targets.iter_mut().filter(|own| own.id == old) {
+                        own.id.clone_from(id);
+                    }
+                }
+            } else if is_own {
+                target.hidden = answer.hides();
+            } else if let Some(entry) = target.entry.as_ref().filter(|own| named.contains(own)) {
+                target.hidden = match answer {
+                    Answer::Refused => false,
+                    _ => answer.renames().is_none_or(|id| id != entry),
+                };
+            }
+            self.queue.push_back(vec![at]);
+        }
+        waited
+    }
+
+    /// A cancel accepted after an edit is done only when that edit said which order it left, and
+    /// the one it replaced is gone.
+    fn doubt_edits(&mut self, store: &Store) {
+        let open = |id: &str| {
+            let row = store.order(id);
+            row.is_some_and(|row| row.status == crate::model::OrderStatus::Open)
+        };
+        for at in 0..self.targets.len() {
+            let target = &self.targets[at];
+            if matches!(target.ending, Some(Ending::Cancelled))
+                && (target.hidden || target.was.as_deref().is_some_and(open))
+            {
+                let mut doubt = VenueError::new(String::new()).outcome(Outcome::Unknown);
+                doubt.message = said(&Why::Changed, &[target]);
+                doubt.presents = true;
+                self.targets[at].ending = Some(Ending::Failed(Why::Changed, Box::new(doubt)));
+            }
+        }
+    }
+
+    fn waits_for(&self, command: CommandId) -> bool {
+        (self.targets.iter()).any(|own| own.busy.is_some_and(|busy| busy.command == command))
+    }
+
+    fn next(
+        &mut self,
+        store: &Store,
+        busy: &impl Fn(&str, &str) -> Option<Busy>,
+    ) -> Option<Command> {
+        while self.running.is_empty() {
+            let part = self.queue.pop_front()?;
+            for at in part {
+                let target = &self.targets[at];
+                self.targets[at].busy = busy(&target.id, &target.symbol);
+                if self.targets[at].busy.is_none() {
+                    self.running.push(at);
+                }
+            }
+        }
         self.loaded = store.loaded().orders;
         for at in &self.running {
             let target = &mut self.targets[*at];
@@ -579,6 +1741,7 @@ impl Split {
     fn answers_whole(&self, result: &Result<String, VenueError>) -> bool {
         let id = |at: &usize| &*self.targets[*at].id;
         self.running.len() == self.targets.len()
+            && !(self.targets.iter()).any(|own| own.hidden || own.was.is_some())
             && match result {
                 Ok(_) => true,
                 Err(error) => error.elements.as_ref().is_some_and(|rows| {
@@ -660,12 +1823,12 @@ impl Split {
             });
             let whole = rows.is_empty() && error.outcome == Some(Outcome::Unknown);
             let whole = (whole && unclear(&error)).then(|| error.clone());
-            row.or(whole).filter(|_| self.rules.halts_unclear)
+            row.or(whole).filter(|_| self.halts_unclear)
         });
-        if error.outcome == Some(Outcome::NotSent) && stops.is_none() {
+        if self.parts && error.outcome == Some(Outcome::NotSent) && stops.is_none() {
             // Nothing went out, so the refusal may be about any one of them.
             let mut families = families(&self.targets, part.iter().copied());
-            if families.len() > 1 && !self.rules.halves {
+            if families.len() > 1 && !self.halves {
                 for family in families.into_iter().rev() {
                     self.queue.push_front(family);
                 }
@@ -680,7 +1843,7 @@ impl Split {
                 return;
             }
         }
-        let again = if stops.is_none() {
+        let again = if self.parts && stops.is_none() {
             self.never_begun(&part, &rows)
         } else {
             Vec::new()
@@ -875,10 +2038,18 @@ impl Split {
     }
 
     fn join(mut self) -> Result<String, VenueError> {
-        let unsent: Vec<usize> = std::mem::take(&mut self.queue)
+        if let Some(error) = self.shared {
+            return Err(error);
+        }
+        let mut unsent: Vec<usize> = std::mem::take(&mut self.queue)
             .into_iter()
             .flatten()
             .collect();
+        // It stopped before these had their turn: their edit is still under way.
+        unsent.extend((0..self.targets.len()).filter(|at| {
+            let own = &self.targets[*at];
+            own.busy.is_some() && own.ending.is_none()
+        }));
         if let Some(stop) = &self.stopped {
             let mut cause = VenueError::new(stop_reason(stop)).outcome(Outcome::NotSent);
             cause.kind = stop.kind;
@@ -1004,17 +2175,29 @@ impl Split {
 /// How many order IDs one sentence lists.
 const LISTED: usize = 3;
 
-fn said(why: &Why, rows: &[&Target]) -> String {
-    let count = rows.len();
-    let symbol = match rows[0].symbol.as_str() {
+/// `count` orders on `symbol` (empty: unknown) as a sentence names them, and their pronoun.
+fn theirs(count: usize, symbol: &str) -> (String, &'static str) {
+    let symbol = match symbol {
         "" => String::new(),
         symbol => format!("{symbol} "),
     };
-    let (theirs, they) = if count == 1 {
+    if count == 1 {
         (format!("your {symbol}order"), "it")
     } else {
         (format!("{count} of your {symbol}orders"), "they")
-    };
+    }
+}
+
+fn unconfirmed_text(count: usize, symbol: &str) -> String {
+    let (theirs, they) = theirs(count, symbol);
+    format!(
+        "We couldn’t confirm the cancel of {theirs}, so {they} may still be open. Check your open orders and fills before trying again."
+    )
+}
+
+fn said(why: &Why, rows: &[&Target]) -> String {
+    let count = rows.len();
+    let (theirs, they) = theirs(count, &rows[0].symbol);
     match why {
         Why::Refused(reason) => with_detail(
             &format!("The cancel of {theirs} was refused, so {they} may still be open"),
@@ -1025,9 +2208,11 @@ fn said(why: &Why, rows: &[&Target]) -> String {
             reason,
         ),
         Why::Gone(text) | Why::Held(text) => text.clone(),
-        Why::Unconfirmed => format!(
-            "We couldn’t confirm the cancel of {theirs}, so {they} may still be open. Check your open orders and fills before trying again."
+        Why::Changed if count == 1 => "This order’s change hasn’t been confirmed, so it may still be open. Check your open orders.".to_owned(),
+        Why::Changed => format!(
+            "The changes of {theirs} haven’t been confirmed, so {they} may still be open. Check your open orders."
         ),
+        Why::Unconfirmed => unconfirmed_text(count, &rows[0].symbol),
         Why::Shared(id) => format!(
             "More than one open order has the client ID {id}, so nothing was sent for it. Use the order in Open Orders."
         ),

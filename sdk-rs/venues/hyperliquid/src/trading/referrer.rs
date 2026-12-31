@@ -175,7 +175,6 @@ impl Hyperliquid {
                 batch: None,
                 grid: false,
                 asked_at: cx.now,
-                shared_cancel: false,
                 result: Some("set"),
             },
         );

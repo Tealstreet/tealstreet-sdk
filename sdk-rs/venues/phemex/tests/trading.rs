@@ -3018,7 +3018,7 @@ fn non_success_write_keeps_typed_native_diagnostics_without_proving_rejection() 
 }
 
 #[test]
-fn queued_cancel_all_continues_after_proven_rejection() {
+fn a_cancel_all_beside_a_placement_cancels_the_resting_order_at_once_and_ends_after_it() {
     let mut e = rejection_engine(vec![live_row("old-live")]);
     let a = command(
         &mut e,
@@ -3035,7 +3035,11 @@ fn queued_cancel_all_continues_after_proven_rejection() {
             symbol: "BTCUSDT".into(),
         },
     );
-    assert!(writes(&a).is_empty());
+    let cancel = writes(&a)
+        .into_iter()
+        .find(|r| r.method == Method::Delete)
+        .expect("the resting order does not wait for the placement");
+    assert_eq!(p(&cancel, "orderID").as_deref(), Some("old-live"));
     assert!(!a.iter().any(|a| matches!(
         a,
         Action::Notice(
@@ -3049,11 +3053,7 @@ fn queued_cancel_all_continues_after_proven_rejection() {
         a,
         Action::Notice(Notice::CommandFailed { command: 111, .. })
     )));
-    let cancel = writes(&a)
-        .into_iter()
-        .find(|r| r.method == Method::Delete)
-        .expect("queued cancel proceeds after known rejection");
-    assert_eq!(p(&cancel, "orderID").as_deref(), Some("old-live"));
+    assert!(writes(&a).is_empty());
     let a = respond(
         &mut e,
         &cancel,

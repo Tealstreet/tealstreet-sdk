@@ -876,6 +876,56 @@ Only a venue that refuses with `notSent` before anything went out may turn it on
 that way is tried again order by order. Binance, BingX, Bitget, BloFin, Bybit, Derive, Hyperliquid
 and OKX have it.
 
+## A cancel beside other commands on the same orders (TEAL-1426)
+
+With `cancel-split`, a cancel is never refused because another command has one of its orders. This
+holds whether or not the venue `splits_cancels`; where it doesn't, the free orders stay one request.
+
+- **An order that is already being cancelled** isn't sent again: the new cancel gets that result.
+  `Venue::cancel_asked_again` lets a venue move a cancel that still waits in its own queue to where
+  the new one would stand.
+- **An order that is being changed** is cancelled once that change is answered, under the ID it has
+  then. A cancel follows its own order only: an edit of another order of its bracket never renames
+  it. A stop-loss or take-profit finds its entry by its row's parent, and by its ID only where no row
+  names one: an edit that gave the entry another ID may have moved it along. The cancel is done only
+  when the edit named the order it left and the one it replaced is gone; else it ends `unknown`.
+- **`CancelSymbolOrders`** remembers the orders open when it began and the commands under way then.
+  `cancel_split::Sweep` is the one record of that, also for one that goes out as it came and for
+  `CancelAccountOrders`. Where the venue locks its orders, the free ones are cancelled by ID at once
+  and the rest once those commands have answered. The symbol-wide request is used for that only when
+  nothing was placed on the symbol meanwhile and nothing is unlisted that it would miss; else the
+  rest goes by ID. It also goes by ID while a row still lists an order that is already cancelled,
+  unless the venue declares `Venue::symbol_cancel_passes_cancelled`: then its cancel of a symbol is the
+  exchange's own request, or its own list leaves such an order out or goes on past it.
+- **No order that is confirmed cancelled is asked for again**, whatever its row still says: an answer to
+  its first request, or to a cancel beside it or begun since, takes it out. One whose cancel had no
+  answer isn't asked for again by ID either: its row ends it, or the cancel-all ends `unknown`. A refused
+  one is asked for once more, and so is one that a cancel by ID did not reach before it stopped
+  (`partial.order_ids` names those it cancelled). The order it stopped at then goes last.
+- Once some orders were cancelled, a refused or unsent rest never makes the whole refused: it is done if
+  their rows show the rest ended, else `unknown`, and says how many orders may still be open.
+- **An opening order placed or still being placed while it runs is cancelled too. A stop, take-profit
+  or closing order placed or still being placed then stays**, whoever placed it, and the cancel-all
+  says so (`KEPT_AFTER_CANCEL_ALL`, no outcome: the others are cancelled). The symbol-wide request
+  isn't sent once something new was placed.
+- A command without an answer, one of those or one that began since, ends the cancel-all `unknown`
+  (`UNCERTAIN_AFTER_CANCEL_ALL`), as does an earlier order that is still unconfirmed. An accepted one
+  that named no order does so too, unless a complete order list asked for after that answer shows what
+  it left (`Cx::orders_reconciled`).
+- Where the venue doesn't lock its orders, the symbol-wide request goes first, and by ID what the
+  commands under way leave after it. What was placed before that request left is covered by it. Beside
+  a stop or closing order still being placed, which it could catch, it goes by ID from the start.
+- Where a request found an order already gone, that order's proof ends the request, not the whole: the rest
+  is still cancelled, and the caller hears one result.
+- An edit that names its symbol belongs to that symbol, also when its order has no row.
+- TxFlow names a new order only from its own rows and takes an ended one out, so one it named that has no
+  row has ended. That is why it does not declare `symbol_cancel_misses_unseen`.
+- A cancel that waits asks for its host's send authority again when its turn comes.
+- Two changes to one order still exclude each other.
+
+Orderly, GRVT and Polymarket have neither feature: their cancel-all goes straight out. No venue builds
+with `order-locks` alone; there a cancel-all still waits for placements, and reports nothing beside.
+
 ## Opening orders are never larger than entered (TEAL-1400)
 
 Before any venue sees it, the engine rounds the size of every order that can open or grow a position DOWN to the

@@ -367,17 +367,6 @@ impl<P> Cx<'_, P> {
         self.io.end_command_entry();
     }
 
-    /// Ends a command that never reached its venue with another command's answer.
-    #[cfg(feature = "order-locks")]
-    pub(super) fn end_with(&mut self, command: CommandId, answer: Result<String, VenueError>) {
-        self.io.begin_command_entry(Some(command));
-        match answer {
-            Ok(result) => self.done(command, result),
-            Err(error) => self.fail(command, error),
-        }
-        self.io.end_command_entry();
-    }
-
     /// The caller's remaining wait, only inside this command's genuine entry
     /// callback (before or after admission, never once rejected or spent)
     /// and only for its own receipt. `None` in every borrowed callback.
@@ -550,12 +539,16 @@ impl crate::engine::CoreCx<'_> {
             reason.venue_error()
         };
         #[cfg(feature = "cancel-split")]
+        let part = Err(error.clone());
+        #[cfg(feature = "cancel-split")]
         let (held, error) = match self.cancel_part_ended(command, Err(error)) {
             Some(Err(error)) => (false, error),
             _ => (true, VenueError::new(String::new())),
         };
         #[cfg(not(feature = "cancel-split"))]
         let held = false;
+        #[cfg(feature = "cancel-split")]
+        self.cancel_names_ended(command, &part);
         #[cfg(feature = "order-locks")]
         {
             self.io.core.order_locks.finish(command, true);
