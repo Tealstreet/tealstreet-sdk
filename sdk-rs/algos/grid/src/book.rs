@@ -19,7 +19,7 @@ use crate::ledger::Ledger;
 use crate::outcome::*;
 use crate::plan::{
     Fees, GridParams, GridPlan, GridSide, MAX_GRID_LEVELS, MIN_GRID_LEVELS, Margin, MarketRules,
-    PlanContext, Quote, Spacing, StartRefusal, Terms, plan, stop_fill_price,
+    PlanContext, Quote, Spacing, StartRefusal, Terms, plan,
 };
 use crate::reanchor::{Reanchor, ReanchorInput, moved, reanchor};
 use crate::rounding::{Round, steps, to_step};
@@ -2215,18 +2215,10 @@ impl GridBook {
         )
     }
 
-    fn least(&self, price: f64) -> f64 {
-        let market = &self.market;
-        let least = market
-            .min_amount
-            .max(market.min_notional / (price * market.contract_size));
-        to_step(least, market.amount_step, Round::Up).max(market.amount_step)
-    }
-
     /// A stop of this size could be accepted and then refused when it fires.
     fn too_small(&self, amount: f64) -> bool {
-        let price = stop_fill_price(self.params.side, self.plan.stop_price);
-        amount < self.least(price) - self.market.amount_step / 2.0
+        let least = (self.market).least_stop(self.params.side, self.plan.stop_price);
+        amount < least - self.market.amount_step / 2.0
     }
 
     fn exceeded(&self, view: &View<'_>) -> bool {
@@ -2801,7 +2793,6 @@ impl GridBook {
             // `check_position` settles that first.
             AfterCancel::PlaceStop { size } if self.too_small(size) && self.maybe_shared => {
                 self.held_back(LIST_MS, "we’re still reading your position", view.now);
-                return;
             }
             // One for the whole position still covers, so nothing is closed if this one fails.
             AfterCancel::PlaceStop { size }
@@ -3045,7 +3036,7 @@ impl GridBook {
         let taken: f64 = self.levels.iter().map(|level| resting(&level.closes)).sum();
         let price = self.plan.levels[index].close;
         let size = self.closable(wanted, view.live - (taken - rests));
-        let least = self.least(price);
+        let least = self.market.least_order(price);
         // What is still to fill must not end up too small to close on its own.
         let rest = match self.level_state(index) {
             LevelState::Ended => 0.0,

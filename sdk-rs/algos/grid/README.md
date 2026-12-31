@@ -1,8 +1,9 @@
 # Dynamic grid
 
 `safe-cex-algo-grid` is the Strategy Bots grid. The contract is
-`docs/plans/STRATEGY_BOTS_PHASE0_CONTRACT_v1.md` in tealstreet-next. **No host registers it
-yet**, so no user can start one, and it has only run against a simulated exchange.
+`docs/plans/STRATEGY_BOTS_PHASE0_CONTRACT_v1.md` in tealstreet-next. The exchange server
+runs it (`hosts/server/src/algo_grids.rs`), with starts switched off (`TEALSTREET_GRID_STARTS`), so no
+user can start one yet. It has only run against a simulated exchange.
 
 - `plan`, `reanchor` and `outcome` are pure: level prices, the equal level size, the one
   stop price, re-anchoring and what each order answer means.
@@ -21,8 +22,9 @@ What the code settles where the contract leaves room:
 - **The stop price rounds towards the market**, so rounding never takes the loss at the
   stop past `max_loss`. Fees assume maker entries and a taker stop.
 - **The venue minimum is checked at the cheapest planned order**, closes and stops
-  included. No reduce-only exemption is assumed. A long's stop is measured 10% below its
-  trigger, the slippage Hyperliquid allows when it fires, and a short's 1% below (lead, 2026-12-31).
+  included. No reduce-only exemption is assumed. A stop must be worth
+  what the engine asks of one that closes part of a position (`HYPERLIQUID_PARTIAL_STOP`: $11.12 at
+  a long's trigger, $10.10 at a short's), so the engine never refuses one the plan allowed.
   An unknown minimum (0) refuses the start.
 - **On isolated margin the stop is checked against the outermost level filled alone**: a
   long's highest open, a short's lowest. That is the worst of any set of fills. No other
@@ -85,8 +87,8 @@ What the code settles where the contract leaves room:
   trader whose own actions go first, a server restart, or an exchange that is down.
 - **A shared stop without an answer** (`settle_stops`; lead, 2026-12-30):
   - *While the position is only the grid's*, another one with its own client ID follows after 3 s
-    (`STOP_ANSWER_MS`), with at most three unanswered at once (`UNANSWERED_STOPS`). Two stops at the
-    same price do no harm there. When the first turns up, the smaller of the two is cancelled.
+    (`STOP_ANSWER_MS`). Two stops at the same price do no harm there. When the first turns up, the
+    smaller of the two is cancelled.
   - *In a position the trader shares* a second one could close part of theirs, so the first is
     looked up, and then a fresh list of the open orders decides (`RefreshOrders`): it is there, or it
     is sent again. A list proves nothing before the command has ended, as the stop could still leave
@@ -94,6 +96,18 @@ What the code settles where the contract leaves room:
   - Only when no list comes within 8 s (`LIST_MS`) does the grid pause (`stopUnconfirmed`) and say how
     much of the position may have no stop. It keeps asking, and a list that comes later still leads to
     a stop.
+- **At most three shared stops that have not ended, answered or not** (`OPEN_STOPS`; lead,
+  2026-12-31). A part that waits 3 s for room pauses the grid, which names the size and keeps asking.
+  - *One more may take over* (`may_take_over`) when live ones leave a part without: only while the
+    position is just the grid's, and one at a time. The live ones go once the exchange has shown the
+    new one, never before. If that one gets no answer either there is no fifth.
+- **A refused stop is dropped while another waits for its answer or covers everything**
+  (`other_stop_stands`). Nothing is closed for it. The next follows after 3 s, and a second refusal in
+  a row pauses the grid and names the size. A live one that covers only part doesn't count: then the
+  part without one is closed, as for any refused stop.
+- **The position counts as shared for every new or larger stop as soon as it is larger than what the
+  grid holds** (`maybe_shared`), before `check_position` has settled why. After a restart it counts as
+  shared until it was read afresh.
 - **Commands count against `Allowance`**, which the account's grids share and which stays under
   the server's 128 writes at once and 16 a second: a stop refused over that limit would get its
   fills closed. Moving closing orders, and enlarging a stop that already covers, leave one command

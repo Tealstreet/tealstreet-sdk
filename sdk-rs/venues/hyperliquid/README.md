@@ -79,8 +79,9 @@ of such a stop, and cancels. Before, every coin waited up to 20 s for one lost a
 
 **The trader's own actions go ahead of a grid's waiting writes** (`trading/trader_first.rs`). A grid
 can queue dozens at once, and a manual cancel or stop in its coin left only after all of them.
-- A grid's write is a placement whose client IDs all carry `GRID_MARKER`, or a cancel sent with
-  `own_orders` that names only such orders. Everything else counts as the trader's: the app, scripts,
+- A grid's write is a placement whose client IDs this server all gave to a grid (`is_from_grid`; the
+  marker alone can be copied), or a cancel sent with `own_orders` that names only orders with
+  `GRID_MARKER`. Everything else counts as the trader's: the app, scripts,
   the other algos, and the trader's own cancel of a grid's order.
 - A trader's action is queued ahead of every grid write that has not left. That equals having asked a
   moment earlier. The trader's own actions keep their order.
