@@ -6,14 +6,34 @@ import type { Signature } from './hyperliquid.types';
 
 import { BASE_URLS } from './hyperliquid.types';
 
-const ARBITRUM_ONE = 42161;
-const ARBITRUM_SEPOLIA = 421614;
+/** The domain that is signed (EIP-712), by default on Arbitrum One. */
+export const HYPERLIQUID_BUILDER_DOMAIN = {
+  name: 'HyperliquidSignTransaction',
+  version: '1',
+  chainId: 42161,
+  verifyingContract: '0x0000000000000000000000000000000000000000' as const,
+};
 
-/** The signed fields between `hyperliquidChain` and `nonce`, in the order that Hyperliquid hashes them. */
-const FIELDS = {
-  approveAgent: { name: 'ApproveAgent', agentAddress: 'address', agentName: 'string' },
-  approveBuilderFee: { name: 'ApproveBuilderFee', maxFeeRate: 'string', builder: 'address' },
-} as const;
+/** For the test network, by default on Arbitrum Sepolia. */
+export const HYPERLIQUID_BUILDER_DOMAIN_TESTNET = { ...HYPERLIQUID_BUILDER_DOMAIN, chainId: 421614 };
+
+/** Hyperliquid hashes the fields in this order. The web app's multisig page builds its own message from the second one. */
+export const APPROVE_AGENT_TYPES = {
+  'HyperliquidTransaction:ApproveAgent': [
+    { name: 'hyperliquidChain', type: 'string' },
+    { name: 'agentAddress', type: 'address' },
+    { name: 'agentName', type: 'string' },
+    { name: 'nonce', type: 'uint64' },
+  ],
+};
+export const APPROVE_BUILDER_FEE_TYPES = {
+  'HyperliquidTransaction:ApproveBuilderFee': [
+    { name: 'hyperliquidChain', type: 'string' },
+    { name: 'maxFeeRate', type: 'string' },
+    { name: 'builder', type: 'address' },
+    { name: 'nonce', type: 'uint64' },
+  ],
+};
 
 export type HyperliquidApproval =
   | { type: 'approveAgent'; agentAddress: string; agentName: string }
@@ -27,28 +47,20 @@ export interface ApprovalContext {
   chainId?: number;
 }
 
-const chainOf = ({ testnet, chainId = testnet ? ARBITRUM_SEPOLIA : ARBITRUM_ONE }: ApprovalContext) => chainId;
+function domainOf({ testnet, chainId }: ApprovalContext) {
+  const domain = testnet ? HYPERLIQUID_BUILDER_DOMAIN_TESTNET : HYPERLIQUID_BUILDER_DOMAIN;
+  return chainId === undefined ? domain : { ...domain, chainId };
+}
 
 /** What the main wallet signs for this approval (EIP-712). */
 export function approvalTypedData(approval: HyperliquidApproval, context: ApprovalContext) {
   const { type, ...values } = approval;
-  const { name, ...fields } = FIELDS[type];
-  const primaryType = `HyperliquidTransaction:${name}`;
-  const types = {
-    [primaryType]: Object.entries({ hyperliquidChain: 'string', ...fields, nonce: 'uint64' }).map(([field, kind]) => ({
-      name: field,
-      type: kind as string,
-    })),
-  };
+  const types: Record<string, { name: string; type: string }[]> =
+    type === 'approveAgent' ? APPROVE_AGENT_TYPES : APPROVE_BUILDER_FEE_TYPES;
   return {
-    domain: {
-      name: 'HyperliquidSignTransaction',
-      version: '1',
-      chainId: chainOf(context),
-      verifyingContract: '0x0000000000000000000000000000000000000000',
-    },
+    domain: domainOf(context),
     types,
-    primaryType,
+    primaryType: Object.keys(types)[0]!,
     message: { hyperliquidChain: context.testnet ? 'Testnet' : 'Mainnet', ...values, nonce: context.nonce },
   };
 }
@@ -69,7 +81,7 @@ export async function postApproval(
       action: {
         type,
         hyperliquidChain: testnet ? 'Testnet' : 'Mainnet',
-        signatureChainId: `0x${chainOf(context).toString(16)}`,
+        signatureChainId: `0x${domainOf(context).chainId.toString(16)}`,
         ...fields,
         nonce,
       },
