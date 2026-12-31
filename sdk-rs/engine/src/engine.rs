@@ -13422,7 +13422,7 @@ mod streaming_tests {
         assert_eq!(engine.venue.commands.len(), 4);
     }
 
-    #[cfg(feature = "cancel-split")]
+    #[cfg(feature = "order-locks")]
     #[test]
     fn a_resent_batch_leaves_nothing_behind_of_the_orders_it_would_not_send() {
         let mut engine = frame_engine();
@@ -13452,7 +13452,7 @@ mod streaming_tests {
         assert_eq!(engine.io.core.held_openings.len(), 0);
     }
 
-    #[cfg(feature = "order-locks")]
+    #[cfg(feature = "cancel-split")]
     #[test]
     fn cancel_all_after_a_failed_sent_place_goes_out_and_says_what_it_cannot_reach() {
         let mut engine = frame_engine();
