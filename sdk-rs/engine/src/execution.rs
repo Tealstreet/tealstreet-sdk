@@ -378,6 +378,52 @@ impl Cursor {
         }))
     }
 
+    /// `prepared` from this cursor, on a report that also states the order's running average. That is
+    /// the price of all its fills together, never of this one: a fill with no price of its own gets
+    /// what the total grew by, and only where it is that whole growth. Otherwise its price stays unknown.
+    /// The total then prices the next fill, unless it contradicts the last one trusted.
+    pub fn with_average(
+        self,
+        prepared: Prepared,
+        cumulative: Option<f64>,
+        average: Option<f64>,
+        arithmetic: Arithmetic,
+    ) -> Prepared {
+        let Some((quantity, average)) = cumulative
+            .zip(average)
+            .filter(|(quantity, average)| *quantity > self.quantity && *average > 0.0)
+        else {
+            return prepared;
+        };
+        let value = average * quantity;
+        if !value.is_finite() || !self.believes(quantity, value) {
+            let next = self.unpriced_at(quantity, true);
+            return Prepared { next, ..prepared };
+        }
+        let own = || {
+            let previous = self.value.or((self.quantity == 0.0).then_some(0.0))?;
+            let growth = arithmetic.subtract(quantity, self.quantity).ok()?;
+            let totals = self.quantity + quantity;
+            if (prepared.amount - growth).abs() > f64::EPSILON * totals {
+                return None;
+            }
+            let quote = arithmetic.subtract(value, previous).ok()?;
+            let price = derived_price(quote, previous + value, growth, totals).ok()?;
+            (price > 0.0).then_some(price)
+        };
+        let price = prepared.unpriced.then(own).flatten();
+        Prepared {
+            price: price.unwrap_or(prepared.price),
+            unpriced: prepared.unpriced && price.is_none(),
+            next: Self {
+                quantity,
+                value: Some(value),
+                ..Self::default()
+            },
+            ..prepared
+        }
+    }
+
     /// Move to `quantity` without a value for it, keeping the last trusted one to
     /// judge later totals by. `refused` when a total was reported and not believed.
     pub fn unpriced_at(self, quantity: f64, refused: bool) -> Self {
@@ -1132,6 +1178,43 @@ mod tests {
         // The start was old only up to 1, so one more is open.
         history.reopen(1.0);
         assert_eq!(history.undelivered(0.0, 10.0), 6.0);
+    }
+
+    #[test]
+    fn a_running_average_prices_a_fill_only_by_what_the_total_grew_by() {
+        let arithmetic = Arithmetic::Binary;
+        let known = Cursor::seed(4.0, Some(400.0)).unwrap();
+        let unknown = Cursor::seed(4.0, None).unwrap();
+        // The cursor, the fill's amount and own price, the average at 6; its price and the value kept.
+        for (cursor, amount, own, average, price, value) in [
+            (Cursor::default(), 6.0, 0.0, Some(101.0), 101.0, Some(606.0)),
+            (known, 2.0, 0.0, Some(101.0), 103.0, Some(606.0)),
+            (known, 2.0, 99.0, Some(101.0), 99.0, Some(606.0)),
+            // Another fill is in the growth, or the earlier value is not known.
+            (known, 1.0, 0.0, Some(101.0), 0.0, Some(606.0)),
+            (unknown, 2.0, 0.0, Some(101.0), 0.0, Some(606.0)),
+            // A total below the last one, or none.
+            (known, 2.0, 0.0, Some(60.0), 0.0, None),
+            (known, 2.0, 99.0, Some(60.0), 99.0, None),
+            (known, 2.0, 0.0, None, 0.0, None),
+            (known, 2.0, 0.0, Some(0.0), 0.0, None),
+        ] {
+            let report = Report::Last {
+                amount,
+                cumulative: Some(6.0),
+                price: own,
+            };
+            let fill = cursor
+                .prepare_unpriced(report, arithmetic)
+                .unwrap()
+                .unwrap();
+            let fill = cursor.with_average(fill, Some(6.0), average, arithmetic);
+            let case = format!("{cursor:?} {amount} {own} {average:?}");
+            assert_eq!((fill.price(), fill.amount()), (price, amount), "{case}");
+            assert_eq!(fill.next().quantity(), 6.0, "{case}");
+            assert_eq!(fill.next().value(), value, "{case}");
+            assert_eq!(fill.unpriced, price == 0.0, "{case}");
+        }
     }
 
     #[test]

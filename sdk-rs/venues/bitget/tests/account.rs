@@ -210,6 +210,24 @@ fn a_classic_fill_price_of_zero_gives_way_to_the_average_and_a_negative_one_to_n
 }
 
 #[test]
+fn a_classic_average_prices_a_fill_only_by_what_the_total_grew_by() {
+    let mut h = Harness::classic();
+    delivered_fills(&mut h);
+    // The third row's total holds a fill that never came; from its value on they are priced again.
+    for (total, average, price) in [
+        ("0.5", "99", 99.0),
+        ("1", "100", 101.0),
+        ("2", "101", 0.0),
+        ("2.5", "102", 106.0),
+    ] {
+        h.private_message(&format!(
+            r#"{{"arg":{{"channel":"orders"}},"action":"update","data":[{{"orderId":"1","symbol":"BTCUSDT","size":"4","baseVolume":"0.5","accBaseVolume":"{total}","priceAvg":"{average}","price":"110","side":"buy","orderType":"limit","status":"partially_filled","tradeId":"{total}"}}]}}"#
+        ));
+        assert_eq!(delivered_fills(&mut h), vec![(price, 0.5)], "{total}");
+    }
+}
+
+#[test]
 fn a_classic_fill_without_a_price_of_its_own_is_never_priced_by_its_order() {
     let mut h = Harness::classic();
     delivered_fills(&mut h);
