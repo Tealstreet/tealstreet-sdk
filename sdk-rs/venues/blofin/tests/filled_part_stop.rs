@@ -691,6 +691,8 @@ fn a_whole_filled_entrys_own_stop_replaces_the_separate_ones() {
         run.read("orders-tpsl-pending?", &list(&stops));
         if own {
             run.cancelled(&["50"]);
+        } else {
+            run.read("account/positions?", &position("10"));
         }
         assert!(run.done(), "{:?}", run.failure());
         assert_eq!(run.posts(), 1 + usize::from(own));
@@ -757,6 +759,82 @@ fn a_lost_separate_stop_that_landed_or_may_be_left_out_is_never_sent_again() {
             assert_eq!(run.posts(), 1, "{late}");
         }
     }
+}
+
+/// The second of two separate stops for the same part.
+fn twin(id: &str, client: &Value) -> Value {
+    let client = format!("{}{id:0>6}", &client.as_str().unwrap()[..26]);
+    ours(id, "4", &client.into())
+}
+
+#[test]
+fn a_separate_stop_that_landed_late_leaves_one_that_covers_the_part() {
+    for takes_over in [false, true] {
+        let mut run = resting();
+        let client = kept(&mut run);
+        if takes_over {
+            run = resting();
+        }
+        let before = run.posts();
+        let traders = stop("60", "2", "56000", "");
+        let both = [
+            ours("50", "4", &client),
+            twin("51", &client),
+            traders.clone(),
+        ];
+        keep(&mut run);
+        looked(&mut run, "4", &both, takes_over.then_some(&[][..]));
+        let (request, ids) = run.cancels();
+        assert!(ids == ["50"] || ids == ["51"], "{ids:?}");
+        let rows = list(&[json!({"tpslId":ids[0],"code":"0"})]);
+        run.h.respond(request, &rows);
+        assert!(run.done(), "{:?}", run.failure());
+        assert_eq!(run.posts(), before + 1);
+        assert!(run.said().contains("The extra one was cancelled"));
+
+        let index = usize::from(ids[0] == "50");
+        let mut over = both[1 - index].clone();
+        over["state"] = "canceled".into();
+        keep(&mut run);
+        let rows = [both[index].clone(), traders];
+        looked(&mut run, "7", &rows, Some(&[over]));
+        assert_eq!(run.placed("70")["size"], "3");
+    }
+}
+
+#[test]
+fn a_late_separate_stop_goes_after_its_entry_or_position_has_ended() {
+    for (state, filled, held, expected) in [
+        ("partially_canceled", "4", "4", 1),
+        ("partially_canceled", "4", "0", 2),
+        ("filled", "10", "10", 0),
+        ("filled", "10", "0", 2),
+    ] {
+        let mut run = resting();
+        let client = kept(&mut run);
+        let rows: Value = serde_json::from_str(&position(held)).unwrap();
+        let frame = json!({"arg":{"channel":"positions"},"data":rows["data"]});
+        run.h.ws(&frame.to_string());
+        keep(&mut run);
+        run.read("orders-pending?", &list(&[]));
+        run.ended(filled, state);
+        let both = [ours("50", "4", &client), twin("51", &client)];
+        run.read("orders-tpsl-pending?", &list(&both));
+        run.read("account/positions?", &position(held));
+        if expected > 0 {
+            assert_eq!(run.cancels().1.len(), expected, "{state} {held}");
+        } else {
+            assert!(run.done(), "{:?}", run.failure());
+        }
+    }
+}
+
+#[test]
+fn a_new_fill_gets_its_stop_while_an_earlier_one_is_unknown() {
+    let (mut run, _) = lost();
+    keep(&mut run);
+    looked(&mut run, "7", &[], Some(&[]));
+    assert_eq!(run.placed("51")["size"], "3");
 }
 
 fn edit(run: &mut Run, price: f64) {

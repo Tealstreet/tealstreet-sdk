@@ -780,9 +780,19 @@ impl Hyperliquid {
                     self.cover_closed(cx, orig - open);
                     return;
                 };
+                (entry.price, entry.amount) = (price, orig);
+                let symbol = entry.symbol.clone();
                 if status == "filled" {
-                    (entry.price, entry.amount) = (price, orig);
-                    cover.plan.filled_whole(entry, &resting, stops);
+                    cover.plan.filled_whole(entry, resting, stops);
+                } else {
+                    cover.plan.ended(entry, orig - open, resting);
+                }
+                // What it leaves of its separate stops takes the position to judge.
+                if !cover.plan.judged.is_empty() {
+                    let dex = self.dex_of(cx, &symbol).to_owned();
+                    if let Some(cover) = self.cover() {
+                        cover.dexes.push_front(dex);
+                    }
                 }
                 self.read_judgement(cx);
             }
