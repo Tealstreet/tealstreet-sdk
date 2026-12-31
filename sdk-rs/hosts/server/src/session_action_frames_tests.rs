@@ -1584,6 +1584,7 @@ async fn cancel_all_reports_when_an_order_is_still_being_confirmed() {
                 reply: methods::Reply::Unit,
                 group: Some(group.clone()),
                 incomplete: None,
+                rounded_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
                 legs: Default::default(),

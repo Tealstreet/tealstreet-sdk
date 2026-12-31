@@ -97,7 +97,8 @@ pub fn only_reduces(order: &PlaceOrderOpts, market: &Market) -> bool {
     safe_cex_position_math::can_only_reduce(
         order.reduce_only == Some(true) || order.close == Some(true),
         is_stop_like_order_type(order.r#type) || is_linked_exit_pair(order),
-        market.is_spot == Some(true) && order.side == OrderSide::Buy,
+        market.is_spot == Some(true),
+        order.side == OrderSide::Sell,
     )
 }
 
@@ -310,7 +311,8 @@ pub fn prepare_order<T: Borrow<PlaceOrderOpts> + BorrowMut<PlaceOrderOpts> + Clo
     context: OrderPolicyContext<'_>,
 ) -> Result<T, ScriptValidationError> {
     let opts = input.borrow();
-    let amount = if opts.reduce_only == Some(true) && opts.r#type == OrderType::Market {
+    let spot = context.market.is_spot == Some(true);
+    let amount = if opts.reduce_only == Some(true) && opts.r#type == OrderType::Market && !spot {
         round_market_order_size(opts.amount, context.market, true)
     } else {
         sendable_order_size(opts.amount, opts, context.market, context.exchange_name)

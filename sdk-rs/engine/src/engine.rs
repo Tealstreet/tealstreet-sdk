@@ -2450,6 +2450,7 @@ struct IoCore {
     /// Setting commands in flight: a venue may issue its request after the dispatch window,
     /// so the request registry alone cannot say a command was a setting.
     setting_commands: std::collections::HashSet<CommandId>,
+    held_openings: crate::held_openings::HeldOpenings,
     /// Writes no user asked for (Hyperliquid's setReferrer): their terminal is silent.
     #[cfg(feature = "command-referrer")]
     background_writes: std::collections::HashSet<CommandId>,
@@ -2783,6 +2784,7 @@ impl Default for IoCore {
             #[cfg(feature = "order-locks")]
             order_locks: crate::order_locks::OrderLocks::default(),
             setting_commands: Default::default(),
+            held_openings: Default::default(),
             #[cfg(feature = "command-referrer")]
             background_writes: Default::default(),
             #[cfg(feature = "order-locks")]
@@ -5120,6 +5122,7 @@ impl crate::engine::CoreCx<'_> {
         };
         #[cfg(feature = "gone-orders")]
         self.gone_orders().forget(command);
+        let result = self.io.core.held_openings.finish(command, result);
         let notice = match result {
             Ok(result) => Notice::CommandDone { command, result },
             Err(error) => {
@@ -8844,15 +8847,18 @@ impl<V: Venue> Engine<V> {
                     close_stops_ignore_size: self.venue.close_stops_ignore_size(),
                     venue: self.venue.display_name(),
                 };
-                let below_minimum = match &command {
+                let below_minimum = match &mut command {
                     Command::PlaceOrders { command, orders } => {
-                        crate::order_minimum::placement_refusal(
-                            cx.store,
-                            orders,
-                            minimum,
-                            &size_rules,
-                        )
-                        .map(|reason| (*command, reason))
+                        use crate::order_minimum::{PlacementRefusal, placement_refusal};
+                        match placement_refusal(cx.store, orders, minimum, &size_rules) {
+                            Some(PlacementRefusal::Whole(reason)) => Some((*command, reason)),
+                            Some(PlacementRefusal::Openings { reason, openings }) => {
+                                let held = &mut cx.io.core.held_openings;
+                                held.hold(*command, orders, reason, openings);
+                                None
+                            }
+                            None => None,
+                        }
                     }
                     Command::AmendOrder {
                         command,
@@ -8877,7 +8883,7 @@ impl<V: Venue> Engine<V> {
                     } => crate::order_minimum::amend_refusal(
                         cx.store,
                         id,
-                        Some(symbol),
+                        Some(symbol.as_str()),
                         *amount,
                         minimum,
                         &size_rules,

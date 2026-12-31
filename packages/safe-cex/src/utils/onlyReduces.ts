@@ -21,5 +21,6 @@ export const onlyReduces = (order: ReducingOrder, isSpot?: boolean): boolean =>
   canOnlyReduce(
     !!(order.reduceOnly || order.close),
     EXITS.includes(order.type) || isLinkedExitPair(order),
-    isSpot === true && order.side === OrderSide.Buy,
+    isSpot === true,
+    order.side === OrderSide.Sell,
   );

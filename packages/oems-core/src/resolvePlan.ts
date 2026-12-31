@@ -869,7 +869,7 @@ const resolveStop = (
     return out;
   }
   // A Spot buy opens like any other, so it rounds down; a stop that protects is never cut short (TEAL-1400).
-  const amount = (canOnlyReduce(false, true, spotBuy) ? roundToStep : floorToStep)(step.amount, market.amountStep);
+  const amount = (spotBuy ? floorToStep : roundToStep)(step.amount, market.amountStep);
   if (!(amount > 0)) {
     out.reasons.push(`${trim(step.amount)} ${step.symbol} rounds to zero at this market's lot step`);
     return out;
@@ -978,7 +978,8 @@ const resolveAmend = (
   const reduces = canOnlyReduce(
     order.reduceOnly || !!order.closesPosition,
     /stop|profit/.test(order.type),
-    isSpotBuy(market, order.side),
+    market.isSpot,
+    order.side === 'sell',
   );
   const toLots = reduces ? roundToStep : floorToStep;
   const amountProblem = hasAmount ? nativeAmountProblem(context, market, step.amount, order) : undefined;

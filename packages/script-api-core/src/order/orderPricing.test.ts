@@ -143,10 +143,19 @@ describe('sendableOrderSize', () => {
     expect(sendableOrderSize(0.16, { ...pair, triggerPrice: 100 }, market({ isSpot: true }), 'okx')).toBe(0.1);
   });
 
-  it('still rounds a hyperliquid spot sell down: it may not exceed the balance', () => {
-    const order = { type: OrderType.Limit, reduceOnly: true } as PlaceOrderOpts;
-    expect(sendableOrderSize(1.09, order, market({ isSpot: true }), 'hyperliquid')).toBe(1);
-    expect(sendableOrderSize(1.09, order, market({ isSpot: true }), 'bybitspot')).toBe(1.1);
+  it('rounds every spot order down but a stop or take profit that sells', () => {
+    const size = (order: Partial<PlaceOrderOpts>, name = 'bybitspot') =>
+      sendableOrderSize(1.09, order as PlaceOrderOpts, market({ isSpot: true }), name);
+    for (const flags of [{}, { reduceOnly: true }, { close: true }]) {
+      for (const type of [OrderType.Limit, OrderType.Market]) {
+        expect(size({ type, side: OrderSide.Buy, ...flags })).toBe(1);
+        expect(size({ type, side: OrderSide.Sell, ...flags })).toBe(1);
+      }
+      expect(size({ type: OrderType.StopLoss, side: OrderSide.Buy, ...flags })).toBe(1);
+      expect(size({ type: OrderType.StopLoss, side: OrderSide.Sell, ...flags })).toBe(1.1);
+      // Hyperliquid refuses a sell above the balance.
+      expect(size({ type: OrderType.StopLoss, side: OrderSide.Sell, ...flags }, 'hyperliquid')).toBe(1);
+    }
   });
 });
 

@@ -995,6 +995,46 @@ fn refusal(engine: &mut Engine<Okx>, rows: Vec<Value>) -> String {
     error.message.clone()
 }
 #[test]
+fn a_batch_that_also_closes_sends_the_close_and_names_the_orders_it_left_out() {
+    use safe_cex_engine::write_plan::ElementResult;
+    let mut close = limit(5.);
+    (close["side"], close["reduceOnly"]) = (json!("sell"), json!(true));
+    let mut engine = ready(instrument());
+    let output = submit(&mut engine, vec![limit(4.), close, limit(1.)]);
+    let mut transport = ScriptedTransport::default();
+    let sent = transport.record(&output);
+    let [request] = sent.as_slice() else {
+        panic!("one write: {sent:?}")
+    };
+    let body = request.body.as_deref().expect("body");
+    assert_eq!(body.matches("\"instId\"").count(), 1, "{body}");
+    assert!(body.contains("\"side\":\"sell\""), "{body}");
+    reply(
+        &mut engine,
+        &Action::Http(request.clone()),
+        r#"{"code":"0","data":[{"ordId":"closing","sCode":"0"}]}"#,
+        6.,
+    );
+    let results = terminals(&prepared(&mut engine, 6.), 17);
+    let [Err(error)] = results.as_slice() else {
+        panic!("one answer: {results:?}")
+    };
+    assert_eq!(
+        error.message,
+        "Order size 1 contract is below OKX's minimum of 4 contracts. That is the BTCUSDT order, so \
+         none of the 2 opening orders were sent. Use fewer orders or a larger total. The other \
+         orders were sent."
+    );
+    let elements = error.elements.as_ref().expect("each order's result");
+    assert!(matches!(&elements[0].result, ElementResult::NotSent { .. }));
+    assert!(
+        matches!(&elements[1].result, ElementResult::Placed { order_ids } if order_ids == &["closing"])
+    );
+    assert!(matches!(&elements[2].result, ElementResult::NotSent { .. }));
+    assert_eq!(transport.write_count(), 1);
+}
+
+#[test]
 fn an_order_below_the_contract_minimum_is_refused_before_any_request() {
     for (amount, row) in [(3.0, limit(3.)), (0.4, limit(0.4))] {
         let mut engine = ready(thousand_per_contract());

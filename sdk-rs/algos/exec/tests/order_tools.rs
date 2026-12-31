@@ -267,6 +267,15 @@ fn a_spot_buy_stop_is_sized_down_and_a_protective_stop_to_the_nearest_step() {
     assert_eq!(amounts(stop, spot).unwrap(), [0.001]);
     assert_eq!(amounts(stop, short).unwrap(), [0.002]);
 }
+#[test]
+fn a_reduce_only_spot_order_rounds_down_and_a_spot_stop_sell_to_the_nearest_step() {
+    let spot = |store: &mut Value| store["markets"][0]["isSpot"] = json!(true);
+    // A little over one and a half steps.
+    for command in ["sell $78 reduce", "sell $78 at 51000 reduce", "buy $78"] {
+        assert_eq!(amounts(command, spot).unwrap(), [0.001], "{command}");
+    }
+    assert_eq!(amounts("stop sell $78 at 49000", spot).unwrap(), [0.002]);
+}
 /// MEXC states its step in coins, while an order counts contracts of `contractSize` coins.
 #[test]
 fn a_mexc_order_is_sized_in_contracts() {

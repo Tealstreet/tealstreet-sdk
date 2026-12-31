@@ -12,6 +12,8 @@ pub(crate) struct Placement {
     best: bool,
     stop: Option<String>,
     reduce: bool,
+    /// A stop loss or take profit.
+    exit: bool,
     post_only: bool,
 }
 pub(crate) fn number(text: &str) -> Option<f64> {
@@ -119,6 +121,7 @@ pub(crate) fn parse(
             best,
             stop: stop.clone(),
             reduce,
+            exit: false,
             post_only: args.iter().any(|a| a == "po"),
         })
         .collect())
@@ -223,8 +226,12 @@ impl Placement {
             best: false,
             stop: None,
             reduce,
+            exit: false,
             post_only: false,
         }
+    }
+    pub(crate) fn as_exit(self) -> Self {
+        Self { exit: true, ..self }
     }
     pub(crate) fn prepare(&self, store: &Value) -> Result<Value, String> {
         let symbol = &self.symbol;
@@ -294,7 +301,13 @@ impl Placement {
         let inverse = market["isInverse"] == true;
         let contract = positive(n(market, "contractSize"), 1.);
         // An opening size rounds down, one that reduces to the nearest lot (TEAL-1400).
-        let round = if self.reduce { adjust } else { floor };
+        let reduces = safe_cex_position_math::can_only_reduce(
+            self.reduce,
+            self.exit,
+            market["isSpot"] == true,
+            self.side == "sell",
+        );
+        let round = if reduces { adjust } else { floor };
         let from_notional = |notional: f64| -> Result<f64, String> {
             if inverse {
                 Ok(round(notional / contract, lot))
@@ -498,20 +511,21 @@ pub(crate) fn prepare_order_and_cut(
             store["venue"].as_str().unwrap_or("this venue")
         ));
     }
-    let reduce_market = order["reduceOnly"] == true && order["type"] == "market";
-    let down = market["isSpot"] == true
-        && matches!(
+    let spot = market["isSpot"] == true;
+    let reduce_market = order["reduceOnly"] == true && order["type"] == "market" && !spot;
+    let down =
+        spot && matches!(
             store["venue"].as_str(),
             Some("hyperliquid" | "hyperliquidspot")
-        )
-        && !reduce_market;
+        ) && !reduce_market;
     let reduces = safe_cex_position_math::can_only_reduce(
         order["reduceOnly"] == true || order["close"] == true,
         matches!(
             order["type"].as_str(),
             Some("stop_market" | "take_profit_market" | "trailing_stop_market")
         ),
-        market["isSpot"] == true && order["side"] == "buy",
+        spot,
+        order["side"] == "sell",
     );
     let mut rounded = safe_cex_num::order::sendable_size(amount, lot, reduces, down);
     if rounded <= 0. && reduce_market {

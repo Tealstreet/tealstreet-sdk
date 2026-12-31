@@ -881,7 +881,8 @@ step in `Venue::order_minimum`, for a placement and for an amend's new size (`or
 - **What keeps its size:** an order that can only reduce, and size 0. Rounding one of those down could leave part of a
   position open or unprotected. `can_only_reduce` (`position-math`; TypeScript `canOnlyReduce` in `packages/math`) is the
   one rule for it, used by the checks and the rounding alike: `reduceOnly`, `close`, and stop-loss, take-profit and
-  trailing orders or a linked pair of them. Spot buy stops are rounded down like other buys.
+  trailing orders or a linked pair of them. On Spot only a stop, take profit or trailing stop that sells is one.
+  Spot buy stops are rounded down like other buys.
 - **Scaled orders never add up to more than the size entered:** the hosted CLI (`algos/exec`) sizes every row with
   `safe_cex_num::order::sendable_size`, never a rule of its own.
 - **A size on a step goes on bit for bit**, float noise included (`num::on_step`, relative 1e-12, the same as the TS
@@ -897,7 +898,7 @@ step in `Venue::order_minimum`, for a placement and for an amend's new size (`or
   (safe-cex); an order not listed went out as entered. It crosses the worker and the exchange server beside
   `completeness`. It comes from the engine event `order.size_rounded`, which passes every log level. DELEGATED receipts
   do not carry it. A form can know the size beforehand from `sendableOrderSize` (`script-api-core`); a caller that
-  already rounded gets no entry, because nothing was cut. The server keeps the event itself; clients get only the answer.
+  already rounded gets no entry, because nothing was cut. The server and the browser host keep the event itself; callers get only the answer.
 - **Opt-out:** `Venue::rounds_openings_down` is off for Bitrue only, whose step is in coins while its orders go out
   in contracts and whose order units were never measured live (TEAL-1113). Its size check and lots stay as they were.
 
@@ -915,9 +916,11 @@ venue closes the whole position whatever the size (Binance USD-M and COIN-M, Bin
 stop, or on a plain `close` order where `Venue::closes_whole_without_size` says so (MEXC). On any other
 order, 0 is refused too. Code that sizes a stop itself must send its real size
 and never a 0 it got by rounding: the engine cannot tell that from the sign.
-An opening row below the venue minimum also refuses its whole batch, so a scaled order never goes out in part; the
-message names the smallest size and says to use fewer orders or a larger total. A batch that also closes a position
-is not held up by it, and stops and closes keep the older rule: with any sendable row, the batch goes to the venue.
+An opening order below the venue minimum refuses its whole batch, its stops and take profits too: they belong
+together. The message names the smallest size. When the batch also closes a position by a plain limit or market order,
+the closes and stops are sent and none of the opening orders is (`engine/src/held_openings.rs`): the answer is then an
+error whose `elements` say what became of each order. A batch of closing orders only keeps the older rule: with any
+sendable row, it goes to the venue.
 
 ## Independent cascade cleanup (TEAL-362)
 

@@ -2027,9 +2027,11 @@ export class EngineHost {
           }) : undefined;
         }
         // TEAL-1400: the answer to a placement or an amend says which sizes were cut to the venue's step.
-        if (code === 'order.size_rounded' && pending) {
+        // Only the answer: the event's own text is the engine's, in English.
+        if (code === 'order.size_rounded') {
           const { index, symbol, entered, rounded } = fields;
-          (pending.roundedSizes ??= []).push({ index, symbol, entered, rounded });
+          if (pending) (pending.roundedSizes ??= []).push({ index, symbol, entered, rounded });
+          break;
         }
         const event = { level, code, message, fields };
         let callbackFailure;

@@ -255,7 +255,7 @@ export interface EngineHandlers {
    * Complete events are idempotent and may repeat for duplicate native done. */
   onCommandProgress?(event: CommandProgress): void;
   /** Structured events at or above the engine's `logLevel` option, plus semantic
-   * history.incomplete and order.size_rounded markers and the ws.public_unavailable / ws.public_recovered
+   * history.incomplete markers and the ws.public_unavailable / ws.public_recovered
    * pair regardless of level; Info+ also reach `onLog` when this is absent. */
   onEvent?(event: EngineEvent): void;
   /** A socket opened, received its first frame, or closed; never per frame. */

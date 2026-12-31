@@ -3715,7 +3715,7 @@ export class HyperliquidExchange extends BaseExchange {
 
     const coin = symbolToCoin(market.symbol);
     // Adjust size to market precision (matches CCXT approach)
-    const orderSize = sizeOfOrder(opts, market.precision.amount);
+    const orderSize = sizeOfOrder(opts, market.precision.amount, market.isSpot);
 
     const orderWire = orderRequestToOrderWire(
       {
@@ -3981,7 +3981,7 @@ export class HyperliquidExchange extends BaseExchange {
       // (closer to oracle, avoids "price too far from oracle" rejections).
       const basePrice = this.getOrderBasePrice(market, 'market order');
       const coin = symbolToCoin(market.symbol);
-      const size = sizeOfOrder(opts, nAmount);
+      const size = sizeOfOrder(opts, nAmount, market.isSpot);
       const limitPx = basePrice * (opts.side === OrderSide.Buy ? 1.05 : 0.95);
 
       const orderWire = orderRequestToOrderWire(
@@ -4146,7 +4146,7 @@ export class HyperliquidExchange extends BaseExchange {
       const basePrice = this.getOrderBasePrice(market, `${opts.type} order`);
 
       // Adjust size to market precision (matches CCXT approach)
-      const orderSize = opts.amount === 0 ? 0 : sizeOfOrder(opts, market.precision.amount);
+      const orderSize = opts.amount === 0 ? 0 : sizeOfOrder(opts, market.precision.amount, market.isSpot);
       const usePositionTpsl = this.shouldUsePositionTpsl(opts, market, orderSize);
       const wireSize = usePositionTpsl ? 0 : orderSize;
       const triggerPrice = Number(opts.price);
