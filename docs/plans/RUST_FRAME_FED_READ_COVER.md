@@ -253,6 +253,10 @@ wait, or the moment its answer was given up on.
   the entries that carry its id or its wallet. The engine holds a Web Lock of the
   entry's name while it lives. A new engine copies every entry of its account and removes one
   only once it gets that lock.
+- **Each coin carries the stops that are not the unanswered order** (`Engine::stops_apart`,
+  TEAL-1409), as an optional fourth part of its stored row. Only those may move while the coin is
+  held. It is left out while a write is still out and once the engine can no longer answer; a coin
+  without it, as an older release stores, lets no stop move.
 
 The new engine passes each coin to `Engine::hold_orders`, marked at that moment or at the time
 its order could still land, whichever is later, so only a read sent a grace after that lifts it;

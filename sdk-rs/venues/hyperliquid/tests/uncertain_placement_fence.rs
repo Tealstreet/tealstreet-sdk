@@ -186,9 +186,14 @@ fn unknown_then_stale_then_fresh(spot: bool, reply: ReconcileReply) {
             symbol: symbol.into(),
         }),
     );
-    refused(
-        &prepared_now(&mut engine).into_iter().collect::<Vec<_>>(),
-        106,
+    // Cancel-all has nothing known to cancel, says what it cannot reach, and lifts nothing.
+    let cancelled = prepared_now(&mut engine);
+    assert!(
+        cancelled
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 106, error })
+            if error.outcome == Some(Outcome::Unknown) && error.message.contains("may still be open"))),
+        "{cancelled:?}"
     );
     let initial_orders = if matches!(reply, ReconcileReply::TrailingUpdate) {
         json!([trailing_row("95")]).to_string()

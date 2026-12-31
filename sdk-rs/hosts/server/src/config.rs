@@ -167,6 +167,7 @@ pub struct Config {
     pub account_flush: Duration,
     pub access: Option<crate::access::Config>,
     pub router_lease: crate::router_lease::Config,
+    pub box_lease: crate::box_lease::Mode,
     pub idle_release_ttl: Duration,
 }
 
@@ -203,6 +204,18 @@ impl Config {
         if !(20_000..=3_600_000).contains(&router_lease_ms) {
             return Err("TEALSTREET_ROUTER_LEASE_MS must be between 20000 and 3600000".into());
         }
+        let router_lease = crate::router_lease::Config::parse(
+            var("TEALSTREET_ROUTER_BOX_ID"),
+            var("TEALSTREET_BOX"),
+            u64::try_from(router_lease_ms)
+                .map_err(|_| "TEALSTREET_ROUTER_LEASE_MS is out of range")?,
+            var("TEALSTREET_ROUTER_LEASE_ENFORCE").as_deref(),
+            var("TEALSTREET_ROUTER_LEASE_ENABLE_GRACE_UNTIL").as_deref(),
+        )?;
+        let box_lease = crate::box_lease::Mode::parse(
+            var("TEALSTREET_BOX_LEASE").as_deref(),
+            router_lease.box_id.as_deref(),
+        )?;
         Ok(Self {
             port: u16::try_from(number("TEALSTREET_PORT", 23456)?)
                 .map_err(|_| "TEALSTREET_PORT is out of range".to_owned())?,
@@ -214,14 +227,8 @@ impl Config {
             idle_timeout: Duration::from_secs(30),
             resume_grace: Duration::from_secs(60),
             account_flush: Duration::from_millis(60),
-            router_lease: crate::router_lease::Config::parse(
-                var("TEALSTREET_ROUTER_BOX_ID"),
-                var("TEALSTREET_BOX"),
-                u64::try_from(router_lease_ms)
-                    .map_err(|_| "TEALSTREET_ROUTER_LEASE_MS is out of range")?,
-                var("TEALSTREET_ROUTER_LEASE_ENFORCE").as_deref(),
-                var("TEALSTREET_ROUTER_LEASE_ENABLE_GRACE_UNTIL").as_deref(),
-            )?,
+            router_lease,
+            box_lease,
             idle_release_ttl,
             access: crate::access::Config::parse(
                 var("TEALSTREET_ACCESS_TEAM_DOMAIN").as_deref(),

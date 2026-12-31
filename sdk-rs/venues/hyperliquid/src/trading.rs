@@ -13,6 +13,7 @@ mod small_order;
 pub(crate) mod small_stop;
 pub(crate) mod small_stop_watch;
 mod stop_move;
+pub(crate) use stop_move::moves_whole_stop;
 mod unknown_telemetry;
 mod write_plan;
 
@@ -1452,6 +1453,10 @@ impl Hyperliquid {
         }
         self.batch_queued_placements(cx);
         self.place_stop_first();
+        if let Some(held) = self.cancels_stop_while_held(cx) {
+            self.finish_trade(cx, Err(held));
+            return;
+        }
         let step = self
             .trading
             .active

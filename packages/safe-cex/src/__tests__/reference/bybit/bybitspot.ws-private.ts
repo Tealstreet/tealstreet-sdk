@@ -13,7 +13,7 @@ import { getTransport, resolveTransportRouting } from '../../../transport/regist
 import { isWsRelayEnabled } from '../../../transport/tealstreet/wsRelay';
 import { OrderStatus, Writable } from '../../../types';
 import { v } from '../../../utils/get-key';
-import { cleanFloat, createIncrementalFills } from '../../../utils/incrementalFills';
+import { createIncrementalFills, derivedPrice } from '../../../utils/incrementalFills';
 import { virtualClock } from '../../../utils/virtualClock';
 import { WsDirectFallback } from '../../../utils/wsDirectFallback';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
@@ -201,7 +201,7 @@ export class BybitPrivateWebsocket extends BaseWebSocket<BybitSpotExchange> {
             side: orders[0].side,
             symbol: orders[0].symbol,
             // This execution's own price where the traded value allows; else the order's average.
-            price: fill.value ? cleanFloat(fill.value / fill.qty) : executed.price,
+            price: fill.value ? derivedPrice(fill.value, fill.qty, fill.relativeError) : executed.price,
             amount: fill.qty,
           });
         }
