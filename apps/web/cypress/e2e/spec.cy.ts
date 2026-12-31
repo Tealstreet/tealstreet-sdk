@@ -784,11 +784,42 @@ const ensureOpenOrdersLengthForE2E = (length: number, timeout = 30000) => {
   });
 };
 
+// Validate the same snapshot the mutation consumes, including on retries. Cleanup
+// cancels orders before closing positions, so both operations must check both lists.
+const allowForeignFlatten = String(Cypress.env('allowForeignFlatten')) === 'true';
+
+const cleanupSnapshot = (win: any): Record<string, any> => {
+  const snap = win.__getStoreSnapshot?.();
+  const account = getAccount().name;
+  if (!snap || Object.keys(snap).length !== 1 || !Object.prototype.hasOwnProperty.call(snap, account)) {
+    throw new Error('Refusing cleanup: expected only the configured test account');
+  }
+  const data = snap[account];
+  if (!symbol || !Array.isArray(data?.orders) || !Array.isArray(data?.positions)) {
+    throw new Error('Refusing cleanup: missing test symbol, orders or positions');
+  }
+  for (const order of data.orders) {
+    if (!order?.status || (order.status === 'open' && order.symbol !== symbol)) {
+      throw new Error('Refusing cleanup: unknown order state or open order outside the test symbol');
+    }
+  }
+  for (const position of data.positions) {
+    if (!Number.isFinite(position?.contracts) || !position.symbol || !['long', 'short'].includes(position.side)) {
+      throw new Error('Refusing cleanup: invalid position state');
+    }
+    if (position.contracts !== 0 && position.symbol !== symbol) {
+      if (!allowForeignFlatten) throw new Error('Refusing cleanup: position outside the test symbol');
+      console.warn('[flatten:foreign] manual maintenance enabled for', position.symbol);
+    }
+  }
+  return snap;
+};
+
 const closeAllPositionsViaController = () => {
   cy.window({ log: false }).then((win) => {
     const eac = (win as any).exchangeAccountController;
-    if (!eac || typeof eac.getExchanges !== 'function') return;
-    const snap = (win as any).__getStoreSnapshot?.() || {};
+    if (!eac || typeof eac.getExchanges !== 'function') throw new Error('Cleanup controller unavailable');
+    const snap = cleanupSnapshot(win);
     type Item = { acct: string; symbol: string; side: string; contracts: number };
     const items: Item[] = [];
     for (const [acct, data] of Object.entries(snap)) {
@@ -802,14 +833,14 @@ const closeAllPositionsViaController = () => {
     if (items.length === 0) return;
     cy.task('log', `[flatten] closing ${items.length} position(s) via controller`);
     const exchanges = eac.getExchanges();
-    if (!exchanges) return;
+    if (!exchanges) throw new Error('Cleanup exchanges unavailable');
     const logs: string[] = [];
     return cy
       .wrap(
         Promise.all(
           items.map(async ({ acct, symbol, side, contracts }) => {
             const exch = typeof exchanges.get === 'function' ? exchanges.get(acct) : (exchanges as any)[acct];
-            if (!exch || typeof exch.placeOrder !== 'function') return;
+            if (!exch || typeof exch.placeOrder !== 'function') throw new Error('Cleanup exchange unavailable');
 
             const amount = nativeCloseSize(exch, symbol, side);
             if (amount === undefined) {
@@ -852,59 +883,18 @@ const closeAllPositionsViaController = () => {
   });
 };
 
-// closeAllPositionsViaController is symbol-agnostic — it closes EVERY position on
-// EVERY registered account. On a shared or human-used account that silently
-// liquidates real positions: adding Kraken to the matrix closed an unrelated
-// PF_HYPEUSD long sitting on +$18. Refuse to trade anything outside the
-// configured test symbol and make the operator deal with it deliberately.
-// Deliberate one-off account maintenance: `allow_foreign_flatten` on a manual
-// workflow_dispatch lets the suite clear leftover dust through the real app
-// instead of hand-rolled REST (which bypasses the proxy/tunnel routing that
-// IP-whitelisted keys require). Actions renders an unset/false boolean input as
-// '' / 'false' — both truthy as strings — so compare explicitly. Never set this
-// on the nightly.
-const allowForeignFlatten = String(Cypress.env('allowForeignFlatten')) === 'true';
-
-const assertNoForeignPositions = () => {
-  cy.window({ log: false }).then((win) => {
-    const snap = (win as any).__getStoreSnapshot?.() || {};
-    const foreign = Object.entries(snap as any).flatMap(([acct, data]: [string, any]) =>
-      (data?.positions || [])
-        .filter((p: any) => p.contracts && p.contracts !== 0 && p.symbol !== symbol)
-        .map((p: any) => `${acct}:${p.symbol} ${p.side ?? ''} ${p.contracts}`),
-    );
-    if (foreign.length === 0) return;
-
-    if (allowForeignFlatten) {
-      cy.task(
-        'log',
-        `[flatten:foreign] allow_foreign_flatten is ON — closing ${foreign.length} position(s) ` +
-          `outside the test symbol (${symbol}): ${foreign.join(', ')}`,
-      );
-      return;
-    }
-
-    throw new Error(
-      `Refusing to flatten: ${foreign.length} position(s) outside the test symbol (${symbol}) — ` +
-        `${foreign.join(', ')}. This account is not clean; closing these would trade real size. ` +
-        `Clear them deliberately before running e2e against it.`,
-    );
-  });
-};
-
 const flattenPositions = () => {
   cy.log('Flattening positions');
   if (slowUpdateExtraWaitTime > 0) cy.wait(slowUpdateExtraWaitTime);
 
   recoverHostedSymbolPositionsForE2E();
-  assertNoForeignPositions();
   closeAllPositionsViaController();
   cy.wait(actionWaitTime);
 
   const flattenTimeout = (exchangeConfig.exchange === 'paradex' ? 60000 : 30000) + slowUpdateExtraWaitTime * 2;
   const retryFlattenUntil = (deadline: number): Cypress.Chainable<void> =>
     cy.window({ log: false }).then((win) => {
-      const snap = (win as any).__getStoreSnapshot?.() || {};
+      const snap = cleanupSnapshot(win);
       const positions = Object.values(snap as any).flatMap((a: any) =>
         (a?.positions || []).filter((p: any) => p.contracts && p.contracts !== 0),
       ) as any[];
@@ -919,7 +909,7 @@ const flattenPositions = () => {
   retryFlattenUntil(Date.now() + flattenTimeout);
 
   cy.window({ log: false, timeout: flattenTimeout }).should((win) => {
-    const snap = (win as any).__getStoreSnapshot?.() || {};
+    const snap = cleanupSnapshot(win);
     const positions = Object.values(snap as any).flatMap((a: any) =>
       (a?.positions || []).filter((p: any) => p.contracts && p.contracts !== 0),
     ) as any[];
@@ -927,15 +917,14 @@ const flattenPositions = () => {
   });
 };
 
-// Cancel every open order across every account by going directly through the
-// controller. Bypasses the OpenOrders UI entirely — no tab switching, no
-// row-render race, no popconfirm timing. The controller is mounted on window
+// Cancel open test orders through the controller. This bypasses the open-order UI.
+// The controller is mounted on window
 // in Cypress (gated by `window.Cypress` in exchangeAccountController).
 const cancelAllOrdersViaController = () => {
   cy.window({ log: false }).then((win) => {
     const eac = (win as any).exchangeAccountController;
-    if (!eac || typeof eac.getExchanges !== 'function') return;
-    const snap = (win as any).__getStoreSnapshot?.() || {};
+    if (!eac || typeof eac.getExchanges !== 'function') throw new Error('Cleanup controller unavailable');
+    const snap = cleanupSnapshot(win);
     const byAccount: { [acct: string]: any[] } = {};
     for (const [acct, data] of Object.entries(snap)) {
       const orders = ((data as any)?.orders || []).filter((o: any) => o.status === 'open');
@@ -948,12 +937,12 @@ const cancelAllOrdersViaController = () => {
       `[flatten] cancelling ${total} open order(s) across ${Object.keys(byAccount).length} account(s) via controller`,
     );
     const exchanges = eac.getExchanges();
-    if (!exchanges) return;
+    if (!exchanges) throw new Error('Cleanup exchanges unavailable');
     return cy.wrap(
       Promise.all(
         Object.entries(byAccount).map(async ([acct, orders]) => {
           const exch = typeof exchanges.get === 'function' ? exchanges.get(acct) : (exchanges as any)[acct];
-          if (!exch || typeof exch.cancelOrders !== 'function') return;
+          if (!exch || typeof exch.cancelOrders !== 'function') throw new Error('Cleanup exchange unavailable');
           try {
             await exch.cancelOrders(orders);
           } catch (err: any) {
@@ -1030,7 +1019,7 @@ const flattenOrders = () => {
   // re-issues the cancel against whatever's still flagged open in the store.
   const retry = (left: number) => {
     cy.window({ log: false }).then((win) => {
-      const snap = (win as any).__getStoreSnapshot?.() || {};
+      const snap = cleanupSnapshot(win);
       const open = getOpenOrdersForCleanup(snap);
       if (open.length === 0) return;
       cy.task('log', `[flatten] retry: ${open.length} order(s) still open (${left} attempts left)`);
@@ -1052,7 +1041,7 @@ const flattenOrders = () => {
   // exchanges' private WS can lag the actual exchange state by 10-20s.
   recoverHostedOpenOrdersForE2E();
   cy.window({ log: false, timeout: 45000 }).should((win) => {
-    const snap = (win as any).__getStoreSnapshot?.() || {};
+    const snap = cleanupSnapshot(win);
     const open = getOpenOrdersForCleanup(snap);
     expect(open.length, 'open orders remaining after cleanup').to.eq(0);
   });

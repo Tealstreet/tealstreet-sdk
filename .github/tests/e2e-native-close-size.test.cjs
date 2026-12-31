@@ -49,7 +49,7 @@ test('unknown or invalid native sizes refuse even when base and notional sizes a
   assert.equal(nativeSize(otherSide), undefined);
 });
 
-function runClose(name, contractsNative) {
+function runClose(name, contractsNative, options = {}) {
   const orders = [];
   const logs = [];
   const pending = [];
@@ -58,11 +58,12 @@ function runClose(name, contractsNative) {
     orders.push(order);
     return ['synthetic-order'];
   };
+  exch.cancelOrders = async (batch) => orders.push(...batch);
   const accountName = 'synthetic-account';
   const eac = { getExchanges: () => new Map([[accountName, exch]]) };
   const win = {
     exchangeAccountController: eac,
-    __getStoreSnapshot: () => ({ [accountName]: { positions: [position(contractsNative)] } }),
+    __getStoreSnapshot: options.snapshot || (() => ({ [accountName]: { orders: [], positions: [position(contractsNative)] } })),
   };
   const cy = {
     window: () => ({
@@ -77,7 +78,10 @@ function runClose(name, contractsNative) {
       logs.push(message);
     },
   };
-  runInNewContext(`${sizeHelper}; ${declaration(name)}; ${name}('long');`, {
+  const guard = source.slice(source.indexOf('const allowForeignFlatten ='), source.indexOf('const closeAllPositionsViaController ='));
+  runInNewContext(`${sizeHelper}; ${guard}; ${declaration(name)}; ${name}('long');`, {
+    Cypress: { env: () => options.maintenance },
+    getAccount: () => ({ name: accountName }),
     cy,
     symbol: 'BTCUSDT',
     exchangeConfig: { exchange: 'paradex' },
@@ -117,4 +121,50 @@ test('Paradex close submits the exact native size when known', async () => {
   assert.equal(result.orders.length, 1);
   assert.equal(result.orders[0].amount, 1.375);
   assert.equal(result.orders[0].reduceOnly, true);
+});
+
+
+const snapshot = (overrides = {}) => ({
+  'synthetic-account': { orders: [{ status: 'open', symbol: 'BTCUSDT' }], positions: [position(1)], ...overrides },
+});
+
+for (const action of ['cancelAllOrdersViaController', 'closeAllPositionsViaController']) {
+  test(action + ' checks account, orders and positions before any mutation', async () => {
+    for (const state of [
+      null, {}, { other: snapshot()['synthetic-account'] }, { ...snapshot(), other: {} },
+      snapshot({ orders: null }), snapshot({ positions: undefined }),
+      snapshot({ positions: [{ ...position(1), contracts: null }] }),
+      snapshot({ positions: [position(1), { ...position(1), symbol: 'OTHER' }] }),
+      snapshot({ orders: [{ status: 'open', symbol: 'OTHER' }] }),
+    ]) {
+      const result = runClose(action, 1, { snapshot: () => state, maintenance: 'false' });
+      await assert.rejects(result.done, /Refusing cleanup/);
+      assert.equal(result.orders.length, 0);
+    }
+  });
+
+  test(action + ' revalidates a changed account on the next attempt', async () => {
+    let state = snapshot();
+    const options = { snapshot: () => state };
+    const first = runClose(action, 1, options);
+    await first.done;
+    assert.equal(first.orders.length, 1);
+    state = snapshot({ orders: [{ status: 'open', symbol: 'OTHER' }] });
+    const retry = runClose(action, 1, options);
+    await assert.rejects(retry.done, /Refusing cleanup/);
+    assert.equal(retry.orders.length, 0);
+  });
+}
+
+test('maintenance permits foreign positions only, never another account or unrelated orders', async () => {
+  const action = 'cancelAllOrdersViaController';
+  const run = (state) => runClose(action, 1, { snapshot: () => state, maintenance: 'true' });
+  const allowed = run(snapshot({ positions: [{ ...position(1), symbol: 'OTHER' }] }));
+  await allowed.done;
+  assert.equal(allowed.orders.length, 1);
+  for (const state of [{ ...snapshot(), other: {} }, snapshot({ orders: [{ status: 'open', symbol: 'OTHER' }] })]) {
+    const denied = run(state);
+    await assert.rejects(denied.done, /Refusing cleanup/);
+    assert.equal(denied.orders.length, 0);
+  }
 });
