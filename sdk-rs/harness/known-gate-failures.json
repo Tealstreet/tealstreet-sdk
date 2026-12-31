@@ -47654,7 +47654,7 @@
     },
     {
       "venue": "bitrue",
-      "tapeSha256": "c898fd3c2ca3f8ed6548ed738bf457d61b418fb191bb9852d0f635bfcba2f1c1",
+      "tapeSha256": "3087308243e389d3000d1735f8282edf7a0780e861add560cd485a9b9403ca8a",
       "tape": "sdk-rs/harness/tapes/bitrue-private.jsonl",
       "diagnostics": [
         {
@@ -47739,7 +47739,32 @@
           ]
         },
         {
-          "divergence": "Known TS defect (KNOWN_TS_FIXES.bitrue / fixBitrue): TS cumulative-delta fills assign the z=4 gap to the last L and drop the late z=2 execution; Rust keeps the four raw one-contract l/L executions (100/130/120/170). Final state is corrected by the audited fixer; checkpoints compare raw receiver output.",
+          "divergence": "The same TS defect, on the two executions whose own frame came late or never (z=2 at 120, z=4 at 140): Rust now announces each one when the next frame shows it, at the price the averages around it give, so the list has five fills and the second one's price differs too (TEAL-1440).",
+          "keys": [
+            "checkpoint 2 account.fills[1].price",
+            "checkpoint 2 account.fills[4]",
+            "checkpoint 3 account.fills[1].price",
+            "checkpoint 3 account.fills[4]",
+            "checkpoint 4 account.fills[1].price",
+            "checkpoint 4 account.fills[4]",
+            "checkpoint 5 account.fills[1].price",
+            "checkpoint 5 account.fills[4]",
+            "checkpoint 6 account.fills[1].price",
+            "checkpoint 6 account.fills[4]",
+            "checkpoint 7 account.fills[1].price",
+            "checkpoint 7 account.fills[4]",
+            "checkpoint 8 account.fills[1].price",
+            "checkpoint 8 account.fills[4]",
+            "checkpoint 9 account.fills[1].price",
+            "checkpoint 9 account.fills[4]",
+            "checkpoint 10 account.fills[1].price",
+            "checkpoint 10 account.fills[4]",
+            "checkpoint 11 account.fills[1].price",
+            "checkpoint 11 account.fills[4]"
+          ]
+        },
+        {
+          "divergence": "Known TS defect (KNOWN_TS_FIXES.bitrue / fixBitrue): TS cumulative-delta fills price every execution since the last frame at the last L (100, 2x130, 2x170); Rust keeps the five one-contract executions (100/120/130/140/170). Final state is corrected by the audited fixer; checkpoints compare raw receiver output.",
           "keys": [
             "checkpoint 2 account.fills.length",
             "checkpoint 2 account.fills[1].amount",

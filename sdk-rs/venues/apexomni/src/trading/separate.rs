@@ -280,7 +280,7 @@ impl Trading {
             vec![]
         }
     }
-    fn is_editing(&self, entry: &str) -> bool {
+    pub(crate) fn is_editing(&self, entry: &str) -> bool {
         let mut active = self.active.iter();
         active.any(|job| job.edit.entry == entry)
     }
