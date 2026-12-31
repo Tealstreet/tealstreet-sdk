@@ -469,6 +469,8 @@ pub struct Account {
     pub(crate) referrer_sealed: bool,
     /// The saved address is a sub-account (`userRole`), whose referral is its master's.
     pub(crate) sub_account: bool,
+    /// The trader was told which saved setting keeps this account from signing.
+    pub(crate) setup_problem_told: bool,
     pub(crate) small_stops: crate::trading::small_stop_watch::SmallStopWatch,
 }
 #[derive(Default, PartialEq, Eq)]
@@ -1047,6 +1049,7 @@ impl Hyperliquid {
             return;
         }
         self.account.started = true;
+        self.report_setup_problem(cx);
         if !self.options.public_data_only
             && let Some(actual) = self.sealed_agent()
         {
@@ -1976,6 +1979,7 @@ impl Hyperliquid {
                     cx.clear_timer(t);
                 }
                 self.apply_role(raw);
+                self.report_setup_problem(cx);
                 if self.user().is_some() {
                     self.private_bootstrap(cx);
                 } else {

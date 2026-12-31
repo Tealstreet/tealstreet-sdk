@@ -1831,6 +1831,32 @@ fn execution(price: &str) -> String {
 }
 
 #[test]
+fn an_average_prices_a_fill_only_by_what_the_total_grew_by() {
+    let (mut e, socket, mut reads, _) = established_stream();
+    load(&mut e, &mut reads);
+    e.take_frame(60.0);
+    // What the first 0.005 cost is not known, so neither is the price of the next 0.001.
+    for (at, total, average, price, amount) in [
+        (70.0, "0.006", "59000", 0.0, 0.001),
+        (71.0, "0.008", "59025", 59100.0, 0.002),
+    ] {
+        ws(
+            &mut e,
+            socket,
+            at,
+            &execution(&format!(r#""averageExecutedPrice":{average},"#))
+                .replace(r#""executedQuantity":0.001,"#, "")
+                .replace("0.006", total)
+                .replace("priced-later", total),
+        );
+        let fills = fill_values(&mut e);
+        assert_eq!(fills.len(), 1, "{total}");
+        assert_eq!(fills[0].0, price, "{total}");
+        assert!((fills[0].1 - amount).abs() < 1e-12, "{total}");
+    }
+}
+
+#[test]
 fn a_fill_that_states_no_price_is_announced_once_without_one() {
     let (mut e, socket, mut reads, _) = established_stream();
     load(&mut e, &mut reads);
