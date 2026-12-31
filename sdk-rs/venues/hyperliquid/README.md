@@ -625,8 +625,10 @@ for what is not covered yet. The engine never sends it by itself. The holder of 
 `filledPartsDue` and sends it: the hosted resident (`hosts/server/DESIGN.md`) or the web page.
 
 - An entry is due about 1 s after a fill, on a current order list only, unless a whole-position stop as near is
-  listed. A refused or unknown one is due again after 5 s, doubling. After the entry ends
-  it is due up to three times while a separate stop rests, so its own stop can take over.
+  listed. A refused or unknown one is due again after 5 s, doubling; a further fill is due at once. After the
+  entry ends it is due up to three times while a separate stop rests, so its own stop can take over. It is due once
+  more when our stops add up to more than has filled, when one turns up within 10 min of the end, and when the position
+  has closed.
 - A dormant attached leg names its entry in `parentId`, from the entry's `children`, until that entry has filled
   whole or is no longer listed. A client reads from it that the stop still waits.
 
@@ -638,6 +640,11 @@ for what is not covered yet. The engine never sends it by itself. The holder of 
   then fails with "may still be open" instead of ending as done (`NotSent`, as it sends nothing itself). It stops counting only once an order list and `historicalOrders`, both asked for after it was sent,
   miss it twice, 60 s apart; `orderStatus` alone never proves it. A full history (2,000 orders) must reach back a minute
   before the send. The part then gets its stop. A cancel, and on BloFin an edit, waits for the same proof.
+- Should it land after all, or two clients have placed one each, ours can add up to more than has filled. The extra
+  ones are cancelled and the trader is told, once those that stay are listed and cover the whole filled part. Where no
+  choice of them fits, one for all of it is listed first. Once the position is closed, by the read and by the stream, all
+  of ours go. The trader's own stops are never cancelled. A client that takes over sees this from the venue's rows alone
+  while the entry rests; it cannot name the entry of a stop that lands after both the entry's end and the handover.
 - One of ours that **fired** is looked at again: it can meet the rest of the trader's own order, which counts as
   filled while the position stays. What it left open gets one more stop, once, and only while the price has not
   reached it; otherwise the trader is told what is still open without a stop.
