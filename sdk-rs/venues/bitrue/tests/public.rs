@@ -234,7 +234,8 @@ fn public_ping_echoes_numeric_token() {
 }
 #[test]
 fn candle_history_uses_singapore_time_and_filters_requested_window() {
-    let (mut e, socket) = boot();
+    let (mut e, _) = boot();
+    let socket = support::open_history(&mut e, 2.0);
     e.handle(
         2.0,
         Event::Command(Command::FetchCandles {
@@ -272,7 +273,8 @@ fn candle_history_uses_singapore_time_and_filters_requested_window() {
 }
 #[test]
 fn candle_history_sorts_stably_and_keeps_the_first_duplicate_timestamp() {
-    let (mut e, socket) = boot();
+    let (mut e, _) = boot();
+    let socket = support::open_history(&mut e, 2.0);
     e.handle(
         2.0,
         Event::Command(Command::FetchCandles {

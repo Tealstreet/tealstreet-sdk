@@ -2981,14 +2981,12 @@ impl BitgetFutures {
             raw.filled_qty,
             raw.acc_fill_sz,
         ]);
-        let price = first(&[
-            raw.fill_price,
-            raw.price_avg,
-            raw.avg_price,
-            raw.price,
-            raw.px,
-        ])
-        .unwrap_or(order.price);
+        // The first that is stated: 0 states none, and a negative one makes the report invalid.
+        let prices = [raw.fill_price, raw.price_avg, raw.avg_price].map(|n| n.0.unwrap_or(0.0));
+        let invalid = prices.into_iter().find(|price| *price < 0.0);
+        let [own, averages @ ..] = prices;
+        let price = invalid.unwrap_or(own);
+        let average = averages.into_iter().find(|price| *price > 0.0);
         let report = if let Some(amount) = raw.base_volume.0 {
             Report::Last {
                 amount,
@@ -3001,9 +2999,10 @@ impl BitgetFutures {
                 price: CumulativePrice::Direct(price),
             }
         };
-        let Ok(Some(prepared)) = previous.prepare(report, Arithmetic::Binary) else {
+        let Ok(Some(prepared)) = previous.prepare_unpriced(report, Arithmetic::Binary) else {
             return;
         };
+        let prepared = previous.with_average(prepared, cumulative, average);
         let execution = first_text(&[&raw.trade_id.text(), &raw.exec_id.text()]).to_owned();
         let key = if execution.is_empty() {
             format!(
@@ -3019,14 +3018,16 @@ impl BitgetFutures {
         if !self.remember_execution(key) {
             return;
         }
-        cx.fill(Fill {
+        let fill = Fill {
             id: (raw.base_volume.0.is_some() && !execution.is_empty()).then_some(execution),
             order_id: order.id.clone(),
             symbol: order.symbol.clone(),
             side: order.side,
             price: prepared.price(),
             amount: prepared.amount(),
-        });
+        };
+        let limit = order.limit_price().filter(|_| own == 0.0);
+        cx.fill(cx.within_limit(fill, limit));
         self.account
             .filled
             .insert(order.id.clone(), (prepared.next(), cx.now));

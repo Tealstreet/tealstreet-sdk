@@ -51,6 +51,7 @@ export type {
   Timeframe,
   UpdateOrderOpts,
   UpdateOrderPatch,
+  UpdateOrderResult,
 } from './api/CoreApi.types';
 
 export {
@@ -161,9 +162,11 @@ export {
   roundMarketCloseSize,
   roundPercentageCloseSize,
   roundMarketOrderSize,
+  roundOpeningSizeDown,
   roundOrderPrice,
   roundOrderSize,
   roundOrderSizeToNearest,
+  sendableOrderSize,
   venueAutoDownsizesReduceOrders,
   venueUsesBaseAmountRails,
   venueSupportsInfinityStops,

@@ -440,6 +440,96 @@ fn hyro_order_fill_deltas_use_executed_value_and_ignore_duplicates() {
 }
 
 #[test]
+fn a_hyro_report_without_a_value_does_not_misprice_the_next_fill() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    emitted_fills(&mut h);
+    // The frame's average is 106 throughout.
+    h.message(
+        "/v5/private",
+        &hyro_fill_frame("PartiallyFilled", "0.4", "0"),
+    );
+    assert_eq!(emitted_fills(&mut h), vec![(106.0, 0.4)]);
+    h.message("/v5/private", &hyro_fill_frame("Filled", "1", "106"));
+    assert_eq!(emitted_fills(&mut h), vec![(0.0, 0.6)], "not the average");
+}
+
+#[test]
+fn a_hyro_average_prices_only_an_orders_first_fill() {
+    let without_value = |quantity: &str, average: &str| {
+        hyro_fill_frame("PartiallyFilled", quantity, "0")
+            .replace("\"cumExecValue\":\"0\",", "")
+            .replace(
+                "\"avgPrice\":\"106\"",
+                &format!("\"avgPrice\":\"{average}\""),
+            )
+    };
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    emitted_fills(&mut h);
+    for (quantity, average, fills) in [
+        ("0.4", "100", vec![(100.0, 0.4)]),
+        ("0.4", "100", vec![]),
+        ("0.6", "101", vec![(0.0, 0.6 - 0.4)]),
+        ("0.4", "100", vec![]),
+    ] {
+        h.message("/v5/private", &without_value(quantity, average));
+        let emitted = emitted_fills(&mut h);
+        assert_eq!(emitted.len(), fills.len(), "{quantity}");
+        for (fill, expected) in emitted.iter().zip(&fills) {
+            assert_eq!(fill.0, expected.0, "{quantity}");
+            assert!((fill.1 - expected.1).abs() < 1e-12, "{quantity}");
+        }
+    }
+}
+
+#[test]
+fn only_a_hyro_price_taken_from_the_average_is_held_to_the_limit() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    emitted_fills(&mut h);
+    h.message(
+        "/v5/private",
+        &hyro_fill_frame("PartiallyFilled", "0.5", "50"),
+    );
+    assert_eq!(emitted_fills(&mut h), vec![(100.0, 0.5)]);
+    // It bought at 130 before its limit was lowered to 120, and is reported after that.
+    h.message("/v5/private", &hyro_fill_frame("Filled", "1", "115"));
+    assert_eq!(emitted_fills(&mut h), vec![(130.0, 0.5)]);
+
+    for (average, price) in [("120", 120.0), ("120.1", 120.0), ("121", 0.0)] {
+        let mut h = startup(Variant::Hyrotrader);
+        handshake(&mut h);
+        hyro_snapshot(&mut h);
+        emitted_fills(&mut h);
+        let row = hyro_fill_frame("PartiallyFilled", "0.5", "0").replace(
+            "\"avgPrice\":\"106\"",
+            &format!("\"avgPrice\":\"{average}\""),
+        );
+        h.message("/v5/private", &row);
+        assert_eq!(emitted_fills(&mut h), vec![(price, 0.5)], "{average}");
+    }
+}
+
+#[test]
+fn a_hyro_value_stated_later_makes_the_next_fill_exact() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    emitted_fills(&mut h);
+    for (value, fills) in [("0", vec![(106.0, 0.4)]), ("40", vec![])] {
+        let frame = hyro_fill_frame("PartiallyFilled", "0.4", value);
+        h.message("/v5/private", &frame);
+        assert_eq!(emitted_fills(&mut h), fills);
+    }
+    h.message("/v5/private", &hyro_fill_frame("Filled", "1", "106"));
+    assert_eq!(emitted_fills(&mut h), vec![(110.0, 0.6)]);
+}
+
+#[test]
 fn a_hyro_fill_priced_from_executed_value_has_no_binary_noise() {
     let mut h = startup(Variant::Hyrotrader);
     handshake(&mut h);
@@ -452,19 +542,19 @@ fn a_hyro_fill_priced_from_executed_value_has_no_binary_noise() {
 }
 
 #[test]
-fn cumulative_preparation_hyro_unpriced_report_keeps_corrected_fill_eligible() {
+fn a_hyro_fill_without_a_price_is_not_known_and_its_value_prices_the_next() {
     let mut h = startup(Variant::Hyrotrader);
     handshake(&mut h);
     hyro_snapshot(&mut h);
     emitted_fills(&mut h);
     let unpriced = hyro_fill_frame("PartiallyFilled", "0.4", "0")
-        .replace("\"price\":\"120\"", "\"price\":\"0\"")
         .replace("\"avgPrice\":\"106\"", "\"avgPrice\":\"0\"");
     h.message("/v5/private", &unpriced);
-    assert!(emitted_fills(&mut h).is_empty());
+    // Not 120, which is only what the order asked for.
+    assert_eq!(emitted_fills(&mut h), vec![(0.0, 0.4)]);
     let corrected = hyro_fill_frame("PartiallyFilled", "0.4", "40");
     h.message("/v5/private", &corrected);
-    assert_eq!(emitted_fills(&mut h), vec![(100.0, 0.4)]);
+    assert!(emitted_fills(&mut h).is_empty(), "announced once");
     h.message("/v5/private", &corrected);
     assert!(emitted_fills(&mut h).is_empty());
     h.message("/v5/private", &hyro_fill_frame("Filled", "1", "106"));
@@ -543,7 +633,7 @@ fn cumulative_seed_hyro_unavailable_average_does_not_invent_zero_quote() {
     h.respond("/v5/account/wallet-balance", 200, WALLET);
     assert!(emitted_fills(&mut h).is_empty());
     h.message("/v5/private", &hyro_fill_frame("Filled", "1", "106"));
-    assert_eq!(emitted_fills(&mut h), vec![(106.0, 0.6)]);
+    assert_eq!(emitted_fills(&mut h), vec![(0.0, 0.6)]);
 }
 
 #[test]

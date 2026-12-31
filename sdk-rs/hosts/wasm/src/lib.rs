@@ -205,6 +205,10 @@ trait AnyEngine {
     fn unanswered_orders(&self) -> Option<String> {
         None
     }
+    /// `Engine::unconfirmed_orders`, as `unconfirmedOrders` names them.
+    fn unconfirmed_orders(&self) -> Option<String> {
+        None
+    }
     /// `Engine::stops_apart`: the stops on `symbol` that are none of those orders.
     fn stops_apart(&self, _symbol: &str) -> String {
         String::new()
@@ -452,6 +456,21 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn unanswered_orders(&self) -> Option<String> {
         Engine::unanswered_orders(self)
+    }
+    fn unconfirmed_orders(&self) -> Option<String> {
+        let mut named = String::new();
+        for (symbol, side) in Engine::unconfirmed_orders(self)? {
+            if !named.is_empty() {
+                named.push(',');
+            }
+            named.push(match side {
+                Some(safe_cex_engine::model::OrderSide::Buy) => '+',
+                Some(safe_cex_engine::model::OrderSide::Sell) => '-',
+                None => '=',
+            });
+            named.push_str(&symbol);
+        }
+        Some(named)
     }
     fn stops_apart(&self, symbol: &str) -> String {
         Engine::stops_apart(self, symbol)
@@ -1621,6 +1640,13 @@ impl WasmEngine {
         self.inner.unanswered_orders()
     }
 
+    /// Symbols (`""`: the account) with an order that has no answer yet or lost it, comma-joined,
+    /// each after its side: `+` buy, `-` sell, `=` not known. `undefined` when this cannot tell.
+    #[wasm_bindgen(js_name = unconfirmedOrders)]
+    pub fn unconfirmed_orders(&self) -> Option<String> {
+        self.inner.unconfirmed_orders()
+    }
+
     /// Hold one symbol an earlier engine's `unansweredOrders` named (`""`: the account) until
     /// the data source sends orders from a read made after this call and after `landsBy`, or
     /// until `endsAt`. All three on the host clock. `apart` is that engine's `stopsApart`; an
@@ -1703,8 +1729,12 @@ impl WasmEngine {
     /// Health counters as JSON (`safe_cex_engine::Health`, camelCase).
     pub fn health(&self) -> String {
         let h = self.inner.health();
+        let time = |at: Option<f64>| {
+            at.filter(|at| at.is_finite())
+                .map_or_else(|| "null".to_owned(), |at| at.to_string())
+        };
         format!(
-            r#"{{"wsOpened":{},"wsClosed":{},"reconnects":{},"authFailures":{},"httpFailures":{},"rateLimited":{},"snapshotsDiscarded":{},"rowsSkipped":{},"lastPrivateMessage":{}}}"#,
+            r#"{{"wsOpened":{},"wsClosed":{},"reconnects":{},"authFailures":{},"httpFailures":{},"rateLimited":{},"snapshotsDiscarded":{},"rowsSkipped":{},"lastPrivateMessage":{},"positionsRequestedAt":{}}}"#,
             h.ws_opened,
             h.ws_closed,
             h.reconnects,
@@ -1713,9 +1743,12 @@ impl WasmEngine {
             h.rate_limited,
             h.snapshots_discarded,
             h.rows_skipped,
-            h.last_private_message_ms
-                .filter(|at| at.is_finite())
-                .map_or_else(|| "null".to_owned(), |at| at.to_string())
+            time(h.last_private_message_ms),
+            time(
+                self.inner
+                    .store()
+                    .and_then(safe_cex_engine::Store::positions_requested_at),
+            )
         )
     }
 
@@ -3890,7 +3923,7 @@ mod tests {
             health,
             serde_json::json!({"wsOpened":1,"wsClosed":2,"reconnects":3,"authFailures":4,
                 "httpFailures":5,"rateLimited":6,"snapshotsDiscarded":7,"rowsSkipped":8,
-                "lastPrivateMessage":1_700_000_000_123u64})
+                "lastPrivateMessage":1_700_000_000_123u64,"positionsRequestedAt":null})
         );
     }
 

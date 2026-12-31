@@ -376,6 +376,16 @@ export class ApexOmniPrivateWebsocket extends BaseWebSocket<ApexOmniExchange> {
 
   handleOrderTopic = (data: WsZkAccountsV3Message['contents']['orders'], snapshot = false) => {
     if (!data.some((order) => order.status === 'CANCELED')) this.throttleFetchOrders();
+    // A new socket's first frame lists every live order, so a leg it lacks has ended. One with
+    // a row that cannot be read proves nothing.
+    const readable = (order: (typeof data)[number]) => {
+      try {
+        return this.parent.mapOrder(order).length > 0;
+      } catch {
+        return false;
+      }
+    };
+    if (snapshot && data.every(readable)) this.parent.positionLegs.clear();
     data.forEach((order) => {
       let orders;
       try {
@@ -385,6 +395,9 @@ export class ApexOmniPrivateWebsocket extends BaseWebSocket<ApexOmniExchange> {
         return;
       }
       if (orders.length === 0) return;
+      const live = ['PENDING', 'OPEN', 'UNTRIGGERED'].includes(order.status);
+      if (live && v(order, 'isPositionTpsl')) this.parent.positionLegs.add(String(order.id));
+      else if ((order.status as string) !== 'CANCELING') this.parent.positionLegs.delete(String(order.id));
       const price = parseFloat(v(order, 'price'));
       const amount = parseFloat(v(order, 'size'));
       if (order.status === 'FILLED' && price <= 0 && amount <= 0) return;
@@ -433,6 +446,7 @@ export class ApexOmniPrivateWebsocket extends BaseWebSocket<ApexOmniExchange> {
 
       if (order.status === 'FILLED' || order.status === 'CANCELED' || order.status === 'EXPIRED') {
         this.terminalOrderIds.add(order.id);
+        if (order.status === 'FILLED') this.parent.separateLegs.filled(String(order.id));
         if (this.terminalOrderIds.size > 8192)
           this.terminalOrderIds.delete(this.terminalOrderIds.values().next().value!);
         const terminal = order.status === 'CANCELED' ? OrderStatus.Canceled : OrderStatus.Closed;

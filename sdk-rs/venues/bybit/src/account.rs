@@ -1161,12 +1161,7 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         unpriced_tpsl,
         price_typed,
         terminal,
-        fill_cursor: Cursor::seed_with_average(
-            filled,
-            finite(float_of(&o.cum_exec_value)),
-            finite(float_of(&o.avg_price)),
-        )
-        .ok(),
+        fill_cursor: Cursor::seed(filled, finite(float_of(&o.cum_exec_value))).ok(),
     })
 }
 
@@ -1537,15 +1532,26 @@ impl BybitLinear {
             quantity,
             price: CumulativePrice::Value {
                 cumulative: finite(float_of(&row.cum_exec_value)),
-                fallback: finite(float_of(&row.avg_price))
-                    .filter(|price| *price > 0.0)
-                    .or_else(|| finite(float_of(&row.price)).filter(|price| *price > 0.0)),
+                fallback: None,
             },
         };
-        let prepared = match previous.prepare(report, Arithmetic::DecimalRounded) {
-            Ok(Some(prepared)) => prepared,
+        // Only a price taken from the average is held to the order's limit: one the values
+        // state is exact, also when the limit was changed since.
+        let limit = (present(&row.order_type) == Some("Limit")).then(|| or_zero(&row.price));
+        let (average, mut limit) = (
+            finite(float_of(&row.avg_price)),
+            limit.filter(|price| *price > 0.0),
+        );
+        let prepared = match previous.prepare_unpriced(report, Arithmetic::DecimalRounded) {
+            Ok(Some(prepared)) => {
+                limit = limit.filter(|_| prepared.price() == 0.0);
+                previous.with_average(prepared, Some(quantity), average)
+            }
             Ok(None) => {
-                self.store_hyro_fill_cursor(cx, &row.order_id, previous);
+                // Nothing new filled, but this report may state the value an earlier one left out.
+                let stated = Cursor::seed(quantity, finite(float_of(&row.cum_exec_value)));
+                let cursor = stated.ok().and_then(|stated| previous.enrich_quote(stated));
+                self.store_hyro_fill_cursor(cx, &row.order_id, cursor.unwrap_or(previous));
                 return true;
             }
             Err(Rejection::ValueRegressed) => {
@@ -1553,22 +1559,23 @@ impl BybitLinear {
                 return false;
             }
             Err(Rejection::QuantityRegressed) => return false,
-            // A valid observation can update native order/protocol state while
-            // leaving this unpriced execution eligible for a corrected report.
+            // A valid observation can update native order/protocol state while its
+            // execution stays eligible for a corrected report.
             Err(_) => return true,
         };
         let Some(side) = order_side(row.side.as_deref()) else {
             return true;
         };
         // A cumulative order-row delta has no native execution identity.
-        cx.fill(Fill {
+        let fill = Fill {
             id: None,
             order_id: row.order_id.to_string(),
             symbol: row.symbol.to_string(),
             side,
             price: prepared.price(),
             amount: prepared.amount(),
-        });
+        };
+        cx.fill(cx.within_limit(fill, limit));
         self.store_hyro_fill_cursor(cx, &row.order_id, prepared.next());
         true
     }

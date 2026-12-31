@@ -182,9 +182,8 @@ fn body(request: &HttpRequest) -> &str {
 fn perp_split_protects_every_lot_with_partial_legs() {
     // TEAL-478: a Partial leg covers only its own lot, so every lot carries one, not only the
     // first and the remainder (reference/bybit/bybit.exchange.ts:2723-2731, whose legs were Full).
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 25 of requested 26); kept for exact TS parity per Sam's decision
     for (amount, expected, sum) in [
-        (26., &["4", "4", "4", "4", "4", "4", "1"][..], 25.),
+        (26., &["5", "4", "4", "4", "4", "4", "1"][..], 26.),
         (10., &["5", "5"][..], 10.),
     ] {
         let mut h = ready(Variant::Linear);
@@ -453,29 +452,26 @@ fn assert_allocation_quantities(
 }
 
 #[test]
-fn perp_lot_allocation_matches_legacy_ts_audit() {
-    // reference/bybit/bybit.exchange.ts:2718-2731, including rounded totals below the requested amount.
+fn perp_lot_allocation_adds_up() {
+    // reference/bybit/bybit.exchange.ts:2718-2731, whose lots now add up to the order (TEAL-1400).
     for (amount, max, step, expected, expected_sum) in [
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 25 of requested 26); kept for exact TS parity per Sam's decision
         (
             26.0,
             5.0,
             1.0,
-            &["4", "4", "4", "4", "4", "4", "1"][..],
-            25.,
+            &["5", "4", "4", "4", "4", "4", "1"][..],
+            26.,
         ),
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 10 of requested 11); kept for exact TS parity per Sam's decision
-        (11.0, 5.0, 1.0, &["3", "3", "3", "1"][..], 10.),
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 11 of requested 12); kept for exact TS parity per Sam's decision
-        (12.0, 5.0, 1.0, &["3", "3", "3", "2"][..], 11.),
+        (11.0, 5.0, 1.0, &["4", "3", "3", "1"][..], 11.),
+        (12.0, 5.0, 1.0, &["4", "3", "3", "2"][..], 12.),
         (10.0, 5.0, 1.0, &["5", "5"][..], 10.),
         (7.0, 3.0, 0.5, &["2", "2", "2", "1"][..], 7.),
         (
             1.0005,
             0.3,
             0.001,
-            &["0.225", "0.225", "0.225", "0.225", "0.101"][..],
-            1.001,
+            &["0.225", "0.225", "0.225", "0.225", "0.1"][..],
+            1.,
         ),
     ] {
         assert_allocation_quantities(Variant::Linear, amount, max, step, expected, expected_sum);
@@ -483,28 +479,25 @@ fn perp_lot_allocation_matches_legacy_ts_audit() {
 }
 
 #[test]
-fn spot_lot_allocation_retains_incoming_spot_parity() {
+fn spot_lot_allocation_adds_up() {
     for (amount, max, step, expected, expected_sum) in [
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 25 of requested 26); kept for exact TS parity per Sam's decision
         (
             26.0,
             5.0,
             1.0,
-            &["4", "4", "4", "4", "4", "4", "1"][..],
-            25.,
+            &["5", "4", "4", "4", "4", "4", "1"][..],
+            26.,
         ),
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 10 of requested 11); kept for exact TS parity per Sam's decision
-        (11.0, 5.0, 1.0, &["3", "3", "3", "1"][..], 10.),
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 11 of requested 12); kept for exact TS parity per Sam's decision
-        (12.0, 5.0, 1.0, &["3", "3", "3", "2"][..], 11.),
+        (11.0, 5.0, 1.0, &["4", "3", "3", "1"][..], 11.),
+        (12.0, 5.0, 1.0, &["4", "3", "3", "2"][..], 12.),
         (10.0, 5.0, 1.0, &["5", "5"][..], 10.),
         (7.0, 3.0, 0.5, &["2", "2", "2", "1"][..], 7.),
         (
             1.0005,
             0.3,
             0.001,
-            &["0.225", "0.225", "0.225", "0.225", "0.101"][..],
-            1.001,
+            &["0.225", "0.225", "0.225", "0.225", "0.1"][..],
+            1.,
         ),
     ] {
         assert_allocation_quantities(Variant::Spot, amount, max, step, expected, expected_sum);
@@ -516,7 +509,7 @@ fn managed_split_market_close_accepts_server_echoes_without_caller_ids() {
     // Equal TS lots plus remainder under the 500-unit market cap.
     for (amount, quantities) in [
         (900.0, &["250", "250", "400"][..]),
-        (1400.0, &["333.333", "333.333", "333.333", "400"][..]),
+        (1400.0, &["333.334", "333.333", "333.333", "400"][..]),
     ] {
         let mut h = ready(Variant::Demo);
         let mut opts = order("BTCUSDT", amount);
@@ -535,15 +528,11 @@ fn managed_split_market_close_accepts_server_echoes_without_caller_ids() {
                 .collect::<Vec<_>>(),
             quantities
         );
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 1399.999 of requested 1400); kept for exact TS parity per Sam's decision
         let total: f64 = children
             .iter()
             .map(|child| child["qty"].as_str().unwrap().parse::<f64>().unwrap())
             .sum();
-        assert_eq!(
-            safe_cex_engine::num::adjust(total, 0.001),
-            if amount == 1400. { 1399.999 } else { 900. }
-        );
+        assert_eq!(safe_cex_engine::num::adjust(total, 0.001), amount);
         assert!(
             children
                 .iter()
@@ -707,7 +696,6 @@ fn outcome(h: &Harness, command: u32) -> Option<safe_cex_engine::Outcome> {
 #[test]
 fn second_review_inverse_clamps_to_ts_maximum() {
     // reference/bybit/bybitinverse.exchange.ts:1523-1541 clamps before :1614-1636 allocates.
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 10 of requested 25.6); kept for exact TS parity per Sam's decision
     let mut h = ready(Variant::Inverse);
     place(&mut h, 1, vec![order("BTCUSD", 25.6)]);
     let mode = h.take("/v5/position/list");
@@ -871,11 +859,9 @@ fn spot_ts_parity_does_not_preflight_small_main_lots_or_off_grid_caps() {
             "0.01",
             "1190.0005",
             1190.02,
-            vec!["595.001", "595.001", "0.019"],
-            1190.021,
+            vec!["595", "595", "0.02"],
+            1190.02,
         ),
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 0 of requested 0.002); kept for exact TS parity per Sam's decision
-        ("0.0001", "0.0004", 0.002, vec!["0"; 5], 0.0),
     ] {
         let mut h = spot_split_plan_market(minimum, maximum);
         place(&mut h, 196, vec![protected_spot_split_order(amount)]);
@@ -6144,12 +6130,12 @@ fn market_quantity_cap_splits_each_reduce_only_child_but_keeps_the_limit_cap() {
         (
             OrderType::Market,
             false,
-            vec![333.333, 333.333, 333.333, 100.0],
+            vec![333.334, 333.333, 333.333, 100.0],
         ),
         (
             OrderType::Market,
             true,
-            vec![333.333, 333.333, 333.333, 100.0],
+            vec![333.334, 333.333, 333.333, 100.0],
         ),
         (OrderType::Limit, false, vec![1100.0]),
     ] {
@@ -7596,7 +7582,8 @@ fn spot_split_limit_entries_follow_legacy_protection_attachment() {
             let protected = index % 4 == 0 || index % 4 == 3;
             assert_eq!(sent.get("takeProfit").is_some(), protected);
             assert_eq!(sent.get("tpOrderType").is_some(), protected);
-            assert_eq!(sent["qty"], if index % 4 == 3 { "120" } else { "793.333" });
+            let expected = ["793.334", "793.333", "793.333", "120"][index % 4];
+            assert_eq!(sent["qty"], expected);
             let id = format!("spot-{index}");
             h.reply(
                 request.id,
@@ -7689,11 +7676,10 @@ fn spot_ts_parity_batch_keeps_prefix_before_a_missing_market() {
 #[test]
 fn spot_ts_parity_protects_only_first_main_lot_and_remainder() {
     // TS reference/bybit/bybitspot.exchange.ts:833-841 omits brackets after main lot zero.
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 2499.999 of requested 2500); kept for exact TS parity per Sam's decision
     let mut h = ready(Variant::Spot);
     place(&mut h, 193, vec![protected_spot_split_order(2500.0)]);
     let mut sum = 0.0;
-    for (i, qty) in ["793.333", "793.333", "793.333", "120"].iter().enumerate() {
+    for (i, qty) in ["793.334", "793.333", "793.333", "120"].iter().enumerate() {
         let request = h.take("/v5/order/create");
         let wire: serde_json::Value = serde_json::from_str(body(&request)).unwrap();
         assert_eq!(wire["qty"], *qty);
@@ -7709,7 +7695,7 @@ fn spot_ts_parity_protects_only_first_main_lot_and_remainder() {
         );
     }
     assert!(matches!(h.result(193), Some(Ok(_))));
-    assert!((sum - 2499.999).abs() < 1e-9, "sum {sum}, requested 2500");
+    assert!((sum - 2500.0).abs() < 1e-9, "sum {sum}, requested 2500");
     assert!(!h.has_request("/v5/order/create"));
 }
 
@@ -7928,7 +7914,6 @@ fn inverse_create_keeps_legacy_integer_clamp_before_allocation() {
     let request = h.take("/v5/order/create-batch");
     assert!(body(&request).contains("\"category\":\"inverse\""));
     // reference/bybit/bybitinverse.exchange.ts rounds and clamps before allocation.
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 10 of requested 25.6); kept for exact TS parity per Sam's decision
     let wire: serde_json::Value = serde_json::from_str(body(&request)).unwrap();
     let quantities: Vec<_> = wire["request"]
         .as_array()
@@ -8567,8 +8552,8 @@ fn an_order_below_the_minimum_quantity_is_refused_before_any_request() {
             h.paths()
         );
     }
-    // At the minimum, and rounding up to it, the order is sent unchanged.
-    for amount in [0.01, 0.0095] {
+    // At the minimum, and rounding down to it, the order is sent.
+    for amount in [0.01, 0.0106] {
         let mut h = minimum_harness();
         place(&mut h, 1, vec![order("BTCUSDT", amount)]);
         resolve_mode(&mut h, "BTCUSDT");
@@ -8631,10 +8616,9 @@ fn an_amend_below_the_minimum_quantity_is_refused_before_any_request() {
 
 // Inverse sizes are USD contracts with qtyStep = minOrderQty = 1. TS
 // (bybitinverse.exchange.ts:1628-1650) rounded and raised a size under 0.5 to one
-// contract; the engine now refuses it, so the raise is reached only by closing rows
-// and mixed batches. A size of 0.5 or more still rounds to one contract and is sent.
+// contract. Nothing is raised any more (TEAL-1400): under one contract is refused.
 #[test]
-fn an_inverse_size_under_half_a_contract_is_refused_instead_of_raised_to_one() {
+fn an_inverse_size_under_one_contract_is_refused_instead_of_raised() {
     let mut h = ready(Variant::Inverse);
     place(&mut h, 1, vec![order("BTCUSD", 0.4)]);
     assert_eq!(
@@ -8651,16 +8635,12 @@ fn an_inverse_size_under_half_a_contract_is_refused_instead_of_raised_to_one() {
         "Order size 0.4 contracts is below Bybit's smallest order step of 1 contract."
     );
 
-    let mut h = ready(Variant::Inverse);
-    place(&mut h, 1, vec![order("BTCUSD", 0.6)]);
-    let mode = h.take("/v5/position/list");
-    h.reply(
-        mode.id,
-        200,
-        r#"{"retCode":0,"result":{"list":[{"symbol":"BTCUSD","positionIdx":0}]}}"#,
+    place(&mut h, 3, vec![order("BTCUSD", 0.6)]);
+    assert_eq!(
+        refusal(&h, 3),
+        "Order size 0.6 contracts is below Bybit's minimum of 1 contract."
     );
-    let sent = h.take("/v5/order/create");
-    assert!(body(&sent).contains("\"qty\":\"1\""), "{}", body(&sent));
+    assert!(!h.has_request("/v5/order/"), "{:?}", h.paths());
 }
 
 /// One resting `o1` BTCUSDT limit, as an order frame carries it; `extra` is spliced in.

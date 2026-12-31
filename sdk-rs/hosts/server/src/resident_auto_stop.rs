@@ -3967,7 +3967,8 @@ impl Resident {
             self.account, error.message
         ));
         let sent = error.outcome != Some(Outcome::NotSent);
-        // A retry that fails again says nothing new; an unknown one is never retried.
+        // A retry that is refused again says nothing new. After an unknown one the retry sends
+        // nothing while that may still land; another unknown one is another stop.
         if sent && !(part.again && error.outcome == Some(Outcome::Rejected)) {
             self.port.emit("warning", json!(error.message).to_string());
         }

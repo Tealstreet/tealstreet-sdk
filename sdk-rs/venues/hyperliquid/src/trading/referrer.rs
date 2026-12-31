@@ -173,6 +173,8 @@ impl Hyperliquid {
                 cover: None,
                 fills: None,
                 batch: None,
+                grid: false,
+                asked_at: cx.now,
                 result: Some("set"),
             },
         );

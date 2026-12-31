@@ -94,7 +94,7 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN`                    | unset          | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md`                                                                  |
 | `TEALSTREET_DELEGATED_ORDER_FRAMES`                                             | `0`            | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup                                                                               |
 | `TEALSTREET_RESIDENT_AUTO_STOP`                                                 | `1`            | Startup switch for the DELEGATED resident's Auto SL maintainer (TEAL-835, "Resident Auto SL" below): on by default, `0` off; other nonempty values refuse startup. Writes only once a client reports its whole risk policy                                              |
-| `TEALSTREET_GRID_STARTS`                                                        | `1`            | Startup switch for starting and resuming grids: on by default, `0` refuses both; other nonempty values refuse startup. A running grid is left alone: a drain pauses those                                                                                               |
+| `TEALSTREET_GRID_STARTS`                                                        | unset          | Startup switch for starting, resuming and restoring grids: only `1` allows them, until traders can start grids, when the default goes back to on; other nonempty values refuse startup. A running grid is left alone: a drain pauses those |
 | `EXCHANGE_ALERT_SLACK_WEBHOOK_URL`, `EXCHANGE_ALERT_CRITICAL_SLACK_WEBHOOK_URL` | unset          | Deferred past cutover. Accepted and ignored                                                                                                                                                                                                                             |
 
 The production image compiles the `delegated-order-frames` feature but keeps its
@@ -2007,8 +2007,9 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   their own (`VenueAction::FilledPartsDue`, `sdk-rs/engine/src/cover_due.rs`) and sends one
   `CoverFilledPart` at a time, Auto SL on or off. It needs a delivered policy and goes out under the
   same checks, admission and authority as an Auto SL write (`may_send`), so a client that writes the
-  account stops it. A failure is a `warning` to the clients: an unknown one is never sent again, a
-  refused one is told once and tried again later, and one that was not sent is only logged.
+  account stops it. A failure is a `warning` to the clients. A refused or unknown one is told once
+  and tried again later; the command itself never sends a second stop while the first may still land. One
+  that was not sent is only logged.
 - **Risk events (TEAL-984).** A stop placement that fails sends `risk.autoStop.failed`
   `{symbol, side, reason}` (T1 the stop price) over the event link
   (`AlgoNotify::push_risk`; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons

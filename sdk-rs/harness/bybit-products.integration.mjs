@@ -300,7 +300,7 @@ for (const inverse of [false, true]) for (const options of [false, true]) {
         assert.deepEqual(await reference.exchange.placeOrders([order]), expected);
         const written = [native.requests, reference.requests].map((rows) => JSON.parse(rows.filter((r) => new URL(r.url).pathname === '/v5/order/create').at(-1).body));
         assert.deepEqual(written[0], written[1]);
-        assert.equal(written[0].category, 'option'); assert.equal(written[0].qty, '0.02'); assert.equal(written[0].orderLinkId, order.clientOrderId);
+        assert.equal(written[0].category, 'option'); assert.equal(written[0].qty, '0.01'); assert.equal(written[0].orderLinkId, order.clientOrderId);
         if (iv === undefined) assert.equal(written[0].price, '1000'); else { assert.equal(written[0].orderIv, '0.45'); assert(!Object.hasOwn(written[0], 'price')); }
         payloads.push(written[0]);
       }

@@ -84,8 +84,8 @@ describe('MEXC orders that close, sized in dollars or percent (TEAL-1207)', () =
 
   it.each([
     ['reduce', 130],
-    ['', 130.8],
-  ])('starts a TWAP with whole contracts only when it closes: "%s"', async (reduce, total) => {
+    ['', 130],
+  ])('starts a TWAP with whole contracts: "%s"', async (reduce, total) => {
     const { run } = mexc();
     const result = await run(`twap sell 1308$ into 10 over 60 ${reduce}`.trim());
     const task = result.taskAction as unknown as { params: { params: { totalSize: number } } };
@@ -115,9 +115,9 @@ describe('MEXC orders that close, sized in dollars or percent (TEAL-1207)', () =
     expect(sent(placeOrder)).toEqual([expect.objectContaining({ type: OrderType.StopLoss, amount: 0 })]);
   });
 
-  it('still rounds an opening order to the nearest contract', async () => {
+  it('rounds an opening order down to a whole contract', async () => {
     const { run, placeOrder } = mexc();
     await run('buy $1308');
-    expect(sent(placeOrder)).toEqual([expect.objectContaining({ amount: 131 })]);
+    expect(sent(placeOrder)).toEqual([expect.objectContaining({ amount: 130 })]);
   });
 });

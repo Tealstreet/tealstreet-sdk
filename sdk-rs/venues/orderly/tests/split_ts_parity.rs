@@ -69,78 +69,65 @@ fn assert_ts_split(amount: f64, max: f64, step: f64, expected: &[f64], sum: f64)
     );
     assert!(
         (quantities.iter().sum::<f64>() - sum).abs() < 1e-10,
-        "TS sum {sum}: {quantities:?}"
+        "sum {sum}: {quantities:?}"
     );
     assert_eq!(completions, 1);
 }
 
 #[test]
-fn ts_split_26_5_1_preserves_legacy_underallocation() {
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 25 of requested 26); kept for exact TS parity per Sam's decision
-    assert_ts_split(26., 5., 1., &[4., 4., 4., 4., 4., 4., 1.], 25.);
+fn split_26_5_1_adds_up() {
+    assert_ts_split(26., 5., 1., &[5., 4., 4., 4., 4., 4., 1.], 26.);
 }
 #[test]
-fn ts_split_11_5_1_preserves_legacy_underallocation() {
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 10 of requested 11); kept for exact TS parity per Sam's decision
-    assert_ts_split(11., 5., 1., &[3., 3., 3., 1.], 10.);
+fn split_11_5_1_adds_up() {
+    assert_ts_split(11., 5., 1., &[4., 3., 3., 1.], 11.);
 }
 #[test]
-fn ts_split_12_5_1_preserves_legacy_underallocation() {
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 11 of requested 12); kept for exact TS parity per Sam's decision
-    assert_ts_split(12., 5., 1., &[3., 3., 3., 2.], 11.);
+fn split_12_5_1_adds_up() {
+    assert_ts_split(12., 5., 1., &[4., 3., 3., 2.], 12.);
 }
 #[test]
-fn ts_split_41_20_fractional_preserves_complete_legacy_sequence() {
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 40.999 of requested 41); kept for exact TS parity per Sam's decision
-    assert_ts_split(41., 20., 0.001, &[13.333, 13.333, 13.333, 1.], 40.999);
+fn split_41_20_fractional_adds_up() {
+    assert_ts_split(41., 20., 0.001, &[13.334, 13.333, 13.333, 1.], 41.);
 }
+/// TS answered these with success and no order, or with the remainder alone.
 #[test]
-fn ts_split_above_lodash_count_boundary_sends_no_equal_lots() {
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 0 of requested 10000000000000000); kept for exact TS parity per Sam's decision
-    assert_ts_split(10_000_000_000_000_000., 1., 1., &[], 0.);
-}
-#[test]
-fn ts_split_above_lodash_count_boundary_keeps_separate_remainder() {
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 0.25 of requested 10000000000000000); kept for exact TS parity per Sam's decision
-    assert_ts_split(10_000_000_000_000_000., 0.75, 0.25, &[0.25], 0.25);
-}
-#[test]
-fn ts_split_rounding_overflow_sends_no_orders() {
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 0 of requested 1e308); kept for exact TS parity per Sam's decision
-    assert_ts_split(1., 20., 0.001, &[1.], 1.);
-    let (mut e, _) = ready();
-    actions(&mut e);
-    e.handle(
-        2000.,
-        Event::Command(Command::PlaceOrders {
-            command: 902,
-            orders: serde_json::from_value(json!([{
-                "symbol":"BTCUSDC", "type":"limit", "side":"buy", "amount":1e308, "price":60000
-            }]))
-            .unwrap(),
-        }),
-    );
-    let out = actions(&mut e);
-    let writes: Vec<_> = out
-        .iter()
-        .filter_map(|action| match action {
-            Action::Http(request) if request.method != Method::Get => Some(request),
-            _ => None,
-        })
-        .collect();
-    assert!(writes.is_empty(), "TS emits no overflow orders: {writes:?}");
-    let completions: Vec<_> = out
-        .iter()
-        .filter_map(|action| match action {
-            Action::Notice(Notice::CommandDone {
+fn a_size_that_needs_too_many_lots_is_refused_and_sends_nothing() {
+    for (amount, max, step) in [
+        (10_000_000_000_000_000., 1., 1.),
+        (10_000_000_000_000_000., 0.75, 0.25),
+        (1e308, 20., 0.001),
+    ] {
+        let (mut e, _) = ready();
+        actions(&mut e);
+        e.store_mut().update_markets(|market| {
+            market.precision.amount = step;
+            market.limits.amount.min = step;
+            market.limits.amount.max = max;
+        });
+        e.handle(
+            2000.,
+            Event::Command(Command::PlaceOrders {
                 command: 902,
-                result,
-            }) => Some(result),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(completions.len(), 1);
-    assert_eq!(*completions[0], "[]");
+                orders: serde_json::from_value(json!([{
+                    "symbol":"BTCUSDC", "type":"limit", "side":"buy", "amount":amount, "price":60000
+                }]))
+                .unwrap(),
+            }),
+        );
+        let out = actions(&mut e);
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get))
+        );
+        assert!(
+            out.iter().any(|a| matches!(
+                a,
+                Action::Notice(Notice::CommandFailed { command: 902, .. })
+            )),
+            "{amount}: {out:?}"
+        );
+    }
 }
 #[test]
 fn ts_split_exact_multiple_control() {
@@ -152,13 +139,7 @@ fn ts_split_half_step() {
 }
 #[test]
 fn ts_split_fractional_rounding() {
-    assert_ts_split(
-        1.0005,
-        0.3,
-        0.001,
-        &[0.225, 0.225, 0.225, 0.225, 0.101],
-        1.001,
-    );
+    assert_ts_split(1.0005, 0.3, 0.001, &[0.225, 0.225, 0.225, 0.225, 0.1], 1.);
 }
 #[test]
 fn ts_split_under_limit_control() {
@@ -170,9 +151,8 @@ fn ts_split_does_not_add_a_hundred_lot_limit() {
 }
 
 #[test]
-fn ts_split_sends_a_below_minimum_tail_and_surfaces_native_refusal() {
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 25 of requested 26); kept for exact TS parity per Sam's decision
-    // TS :1073-1106 sends the below-minimum tail, then stops on the venue refusal.
+fn split_spreads_a_below_minimum_tail_and_surfaces_native_refusal() {
+    // The tail of 1 is below the minimum of 2, so it joins the other lots (TEAL-1400).
     let (mut e, _) = ready();
     actions(&mut e);
     e.store_mut().update_markets(|market| {
@@ -191,7 +171,7 @@ fn ts_split_sends_a_below_minimum_tail_and_surfaces_native_refusal() {
         }),
     );
     let mut quantities = vec![];
-    for index in 0..7 {
+    for index in 0..6 {
         let out = actions(&mut e);
         let writes: Vec<_> = out
             .into_iter()
@@ -208,7 +188,7 @@ fn ts_split_sends_a_below_minimum_tail_and_surfaces_native_refusal() {
         let request = &writes[0];
         let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         quantities.push(body["order_quantity"].as_f64().unwrap());
-        if index == 6 {
+        if index == 5 {
             reply(
                 &mut e,
                 request,
@@ -224,8 +204,8 @@ fn ts_split_sends_a_below_minimum_tail_and_surfaces_native_refusal() {
             );
         }
     }
-    assert_eq!(quantities, [4., 4., 4., 4., 4., 4., 1.]);
-    assert_eq!(quantities.iter().sum::<f64>(), 25.);
+    assert_eq!(quantities, [5., 5., 4., 4., 4., 4.]);
+    assert_eq!(quantities.iter().sum::<f64>(), 26.);
     let out = actions(&mut e);
     assert!(
         !out.iter()
@@ -243,5 +223,5 @@ fn ts_split_sends_a_below_minimum_tail_and_surfaces_native_refusal() {
         .collect();
     assert_eq!(failures.len(), 1);
     assert!(failures[0].message.contains("below native minimum"));
-    assert_eq!(failures[0].partial.as_ref().unwrap().order_ids.len(), 6);
+    assert_eq!(failures[0].partial.as_ref().unwrap().order_ids.len(), 5);
 }

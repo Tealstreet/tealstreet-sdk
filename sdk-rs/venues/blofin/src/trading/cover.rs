@@ -4,7 +4,7 @@
 use super::*;
 use crate::wire::{OrderRow, PositionRow};
 use safe_cex_engine::cover::{
-    self as engine_cover, Attached, Closed, End, Failed, Guard, Next, Past, Proof, Rules,
+    self as engine_cover, Attached, Closed, End, Failed, Guard, Looked, Next, Past, Proof, Rules,
 };
 
 pub(super) use safe_cex_engine::cover::{Purpose, Stage, Stops};
@@ -71,6 +71,8 @@ pub(super) struct Cover {
     tries: u8,
     /// The separate stop's native ID.
     tpsl: Option<String>,
+    /// When the judging read now out was first asked for.
+    asked: f64,
 }
 impl Cover {
     pub(super) fn new(purpose: Purpose, entries: Vec<(Order, Target)>, owed: &Owed) -> Self {
@@ -95,6 +97,7 @@ impl Cover {
             sources: HashMap::new(),
             tries: 0,
             tpsl: None,
+            asked: 0.,
         }
     }
     pub(super) fn cancels(&self) -> bool {
@@ -292,7 +295,10 @@ impl Blofin {
             };
             let step = match cover.plan.stage {
                 Stage::Judging => match cover.reads.front().cloned() {
-                    Some(read) => read_step(read),
+                    Some(read) => {
+                        cover.asked = cx.now;
+                        read_step(read)
+                    }
                     None => {
                         // The cancels before this were the replaced and unneeded orders' own.
                         if cover.plan.cancels() {
@@ -329,7 +335,7 @@ impl Blofin {
                     cover.tpsl = None;
                     cover.tries = 0;
                     let stops = &mut self.trading.separate_stops;
-                    let next = cover.plan.next(cx.store, stops, |_| minted(cx));
+                    let next = cover.plan.next(cx.store, stops, cx.now, |_| minted(cx));
                     tell(cx, &mut cover.plan);
                     match next {
                         Next::Done => {
@@ -655,7 +661,7 @@ impl Blofin {
         if cover.rows.iter().any(|(entry, source)| match entry.status {
             OrderStatus::Open => entry.filled > 0. && source.sl > 0.,
             OrderStatus::Closed => cover.plan.keeps(),
-            _ => false,
+            _ => cover.plan.keeps() && entry.filled > 0.,
         }) {
             cover.reads.push_front(CoverRead::Stops(inst));
         } else {
@@ -685,6 +691,7 @@ impl Blofin {
             stops.extend(listed.map(|stop| (stop, row.source_order_id.to_string())));
         }
         cover.reads.pop_front();
+        cover.plan.list = Looked::list(cover.asked, read.len() >= PAGE);
         self.judge_entries(cover, inst, stops);
         if !cover.plan.judged.is_empty() {
             cover.reads.push_front(CoverRead::Position(inst.into()));
@@ -731,8 +738,16 @@ impl Blofin {
                 })
             })
             .collect();
+        #[derive(Deserialize)]
+        struct Dated {
+            #[serde(default, rename = "createTime")]
+            created: crate::wire::Number,
+        }
+        let dated = rows::<Dated>(response).unwrap_or_default();
+        let times = dated.iter().map(|row| row.created.0);
+        let looked = Looked::past(cover.asked, read.len() >= PAGE, times);
         let known = &mut self.trading.separate_stops;
-        cover.plan.history(&stops, known, cx.now);
+        cover.plan.history(&stops, looked, known, cx.now);
         true
     }
     fn judge_entries(&mut self, cover: &mut Cover, inst: &str, stops: Vec<(Order, String)>) {
@@ -766,7 +781,10 @@ impl Blofin {
             if live.status != OrderStatus::Open {
                 if cover.plan.keeps() && live.status == OrderStatus::Closed {
                     let known = &mut self.trading.separate_stops;
-                    cover.plan.filled_whole(live, &guards, known);
+                    cover.plan.filled_whole(live, guards, known);
+                } else if cover.plan.keeps() {
+                    let filled = live.filled;
+                    cover.plan.ended(live, filled, guards);
                 } else {
                     cover.plan.plain(entry);
                 }
@@ -823,7 +841,7 @@ impl Blofin {
         let Some(cover) = job.cover.as_mut() else {
             return true;
         };
-        let entry = cover.plan.shown(cx.store);
+        let entry = cover.plan.shown(cx.store, &mut self.trading.separate_stops);
         self.trading
             .told_cut
             .extend(entry.iter().map(|entry| entry.id.clone()));
@@ -861,7 +879,10 @@ impl Blofin {
             _ => ended.filled,
         };
         let known = &mut self.trading.separate_stops;
-        match cover.plan.closed(total, step, known, |_| minted(cx)) {
+        match cover
+            .plan
+            .closed(total, step, known, cx.now, |_| minted(cx))
+        {
             Closed::Whole => job.steps.push_back(read_step(CoverRead::Own(inst.clone()))),
             Closed::Next => {}
             Closed::Place(stop) => {

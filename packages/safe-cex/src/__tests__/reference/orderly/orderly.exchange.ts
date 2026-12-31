@@ -4,7 +4,6 @@ import type { StoreData } from '../../../generated/StoreData';
 import rateLimit from 'axios-rate-limit';
 import cloneDeep from 'lodash/cloneDeep';
 import sumBy from 'lodash/sumBy';
-import times from 'lodash/times';
 import uniqBy from 'lodash/uniqBy';
 import { forEachSeries, mapSeries } from 'p-iteration';
 
@@ -40,6 +39,7 @@ import { adjust, subtract } from '../../../utils/safe-math';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize, splitLots } from '../orderSizes';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs } from '../stopEntryLegs';
 import { createAPI } from './orderly.api';
 import {
@@ -1097,7 +1097,7 @@ export class OrderlyExchange extends BaseExchange {
     const pPrice = market.precision.price;
     const pAmount = market.precision.amount;
 
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount);
 
     const price = opts.price ? adjust(opts.price, pPrice) : null;
     const type = inverseObj(ORDER_TYPE)[opts.type];
@@ -1126,11 +1126,8 @@ export class OrderlyExchange extends BaseExchange {
       client_order_id: callerClientOrderId,
     });
 
-    const lots = amount > maxSize ? Math.ceil(amount / maxSize) : 1;
-    const rest = amount > maxSize ? adjust(amount % maxSize, pAmount) : 0;
-
-    const lotSize = adjust((amount - rest) / lots, pAmount);
-    const payloads = times(lots, () => {
+    const { lots, rest } = splitLots(amount, maxSize, market.limits.amount.min, pAmount);
+    const payloads = lots.map((lotSize) => {
       return { ...req, order_quantity: lotSize };
     });
 

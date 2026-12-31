@@ -66,6 +66,8 @@ struct Seen {
     /// Credited against the move so far; proven, but reckoned anew on every change.
     credit: f64,
     resting: bool,
+    /// Some of `heard` was sized by a stand-in price: a read settles it, and its row's own count replaces it.
+    guessed: bool,
     /// When a row or a fill last named it: a row that drops out for a moment is still the same order.
     named_at: f64,
 }
@@ -82,6 +84,7 @@ impl Seen {
             landed: 0.0,
             credit: 0.0,
             resting: false,
+            guessed: false,
             named_at: f64::NEG_INFINITY,
         }
     }
@@ -147,6 +150,13 @@ struct Leg {
     gap: bool,
     /// The last list said what this leg holds.
     listed: bool,
+    /// When a fill was last heard whose size its price would have told, and that had none (TEAL-1448). What the leg
+    /// holds counts as unread until a positions read asked for after it.
+    unsized_at: Option<f64>,
+    /// Nothing sized one of them, so the exchange was asked at once.
+    asked_at_once: bool,
+    /// When the exchange's own answer about this leg was asked for: `observe` takes it in with the rows it brought.
+    answered: Option<f64>,
 }
 
 impl Leg {
@@ -300,6 +310,8 @@ impl Leg {
     /// A complete positions read asked for at `asked` holds every lot seen by then. A credit is dropped first: it
     /// proves an amount, not an order, and could stand beside the same lots read under another.
     fn read(&mut self, asked: f64) {
+        self.unsized_at = self.unsized_at.filter(|at| *at > asked);
+        self.asked_at_once &= self.unsized_at.is_some();
         for seen in self.orders.values_mut() {
             let held = seen
                 .since
@@ -309,6 +321,12 @@ impl Leg {
             seen.credit = 0.0;
             seen.landed = seen.landed.max(held);
             seen.matched = seen.matched.max(held);
+            if self.unsized_at.is_none() && std::mem::take(&mut seen.guessed) && seen.shown > 0.0 {
+                seen.heard = seen.heard.min(seen.shown);
+                seen.landed = seen.landed.min(seen.shown);
+                seen.matched = seen.matched.min(seen.shown);
+                seen.since.retain(|(size, _)| *size <= seen.shown);
+            }
         }
         self.lots.retain(|lot| lot.at > asked);
         self.start = self.position;
@@ -385,20 +403,48 @@ struct Row {
     native_filled: Option<f64>,
 }
 
-/// TS: the CLI ledger's `noteCliFill`. A fill's native size; `None` where the venue's event is unverified.
-fn native_fill(venue: &str, market: &Market, fill: &Fill) -> Option<f64> {
+/// TS: FillNativeSize.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FillSize {
+    Exact(f64),
+    /// By a stand-in for the price the fill does not state.
+    Guess(f64),
+    /// It filled, and nothing says how much.
+    Unknown,
+}
+
+/// TS: fillNativeSize. `None` where the venue's event is unverified. A fill in coins on an inverse market takes a
+/// price to size: its own, else the first of `known`, which prices nothing else.
+fn fill_native_size(
+    venue: &str,
+    market: &Market,
+    fill: &Fill,
+    known: &[Option<f64>],
+) -> Option<FillSize> {
+    let units = fill_event_units(venue)?;
+    if !(fill.amount.is_finite() && fill.amount > 0.0) {
+        return None;
+    }
     let contract = market
         .contract_size
         .filter(|size| *size > 0.0)
         .unwrap_or(1.0);
-    let size = match fill_event_units(venue)? {
-        FillEventUnits::Native => fill.amount,
-        FillEventUnits::Base if market.is_inverse == Some(true) => {
-            fill.amount * fill.price / contract
+    let own = valid_price(Some(fill.price)).then_some(fill.price);
+    Some(match units {
+        FillEventUnits::Native => FillSize::Exact(fill.amount),
+        FillEventUnits::Base if market.is_inverse != Some(true) => {
+            FillSize::Exact(fill.amount / contract)
         }
-        FillEventUnits::Base => fill.amount / contract,
-    };
-    (size.is_finite() && size > 0.0).then_some(size)
+        FillEventUnits::Base => {
+            let size = |price: f64| fill.amount * price / contract;
+            let stand_in = known.iter().flatten().find(|p| valid_price(Some(**p)));
+            match (own, stand_in) {
+                (Some(price), _) => FillSize::Exact(size(price)),
+                (None, Some(price)) => FillSize::Guess(size(*price)),
+                (None, None) => FillSize::Unknown,
+            }
+        }
+    })
 }
 
 impl LandedFills {
@@ -411,7 +457,7 @@ impl LandedFills {
             |symbol: &str| loaded.positions && !stale && store.positions_complete_for(symbol);
         #[cfg(not(target_arch = "wasm32"))]
         let requested_at = store.positions_requested_at;
-        // the wasm hosts' store carries no read time: a leg is proven there by its position alone
+        // the wasm hosts' projected store dates no read: there the host hands in the exchange's answer (`note_read`)
         #[cfg(target_arch = "wasm32")]
         let requested_at: Option<f64> = None;
         let asked = requested_at.filter(|at| self.asked != Some(*at));
@@ -452,7 +498,7 @@ impl LandedFills {
                 leg.restart();
             }
             leg.credit(key.leg());
-            if let Some(asked) = asked {
+            for asked in [asked, leg.answered.take()].into_iter().flatten() {
                 leg.read(asked);
                 leg.credit(key.leg());
             }
@@ -480,10 +526,13 @@ impl LandedFills {
         } else {
             self.current_since = None;
         }
+        // a leg with a fill of unknown size is asked for in any case; else
         // flat, there is no stop to hold and nothing worth asking for; a current list that leaves out what a gap hid
         // may never say more by itself
         let asks = |leg: &Leg| {
-            (leg.low.is_some() || (current && leg.gap)) && leg.position.is_some_and(|at| at != 0.0)
+            leg.unsized_at.is_some()
+                || (leg.low.is_some() || (current && leg.gap))
+                    && leg.position.is_some_and(|at| at != 0.0)
         };
         if !self.legs.values().any(asks) && (!current || self.unlisted.is_empty()) {
             self.ask = None;
@@ -496,7 +545,8 @@ impl LandedFills {
                 && leg.position == Some(0.0)
                 && leg.start == Some(0.0)
                 && leg.orders.is_empty()
-                && leg.lots.is_empty())
+                && leg.lots.is_empty()
+                && leg.unsized_at.is_none())
         });
         if loaded.positions {
             self.complete = loaded.positions_complete && !stale;
@@ -616,6 +666,10 @@ impl LandedFills {
                 LegKey::Long => &both[..1],
                 LegKey::Short => &both[1..],
             };
+            let listed = |side: &PositionSide| answer(symbol, *side) != SidePosition::Unlisted;
+            if leg.unsized_at.is_some_and(|at| at <= asked_at) && sides.iter().all(listed) {
+                leg.answered = Some(asked_at);
+            }
             if leg.gap && flat(symbol, sides) {
                 leg.gap = false;
                 leg.position = Some(0.0);
@@ -772,10 +826,18 @@ impl LandedFills {
             );
         }
         for fill in fills.iter().filter(|fill| fill.symbol == symbol) {
-            let Some(size) = native_fill(&store.venue, market, fill) else {
+            let row = rows.iter().find(|row| row.order.id == fill.order_id);
+            let left = (self.resting).get(&(symbol.to_owned(), fill.order_id.clone()));
+            let ticker = store.tickers.get(symbol);
+            let known = [
+                row.map(|row| row.order.price),
+                left.map(|left| left.order.price),
+                ticker.map(|ticker| ticker.mark),
+                ticker.map(|ticker| ticker.last),
+            ];
+            let Some(size) = fill_native_size(&store.venue, market, fill, &known) else {
                 continue;
             };
-            let row = rows.iter().find(|row| row.order.id == fill.order_id);
             let side = match fill.side {
                 safe_cex_engine::model::OrderSide::Buy => OrderSide::Buy,
                 safe_cex_engine::model::OrderSide::Sell => OrderSide::Sell,
@@ -783,8 +845,20 @@ impl LandedFills {
             let closes =
                 row.is_some_and(|row| row.order.reduce_only || row.order.close == Some(true));
             let key = LegKey::of(hedged, side, closes);
+            let guessed = !matches!(size, FillSize::Exact(_));
+            if guessed && let Some(leg) = self.legs.get_mut(&(symbol.to_owned(), key)) {
+                leg.unsized_at = Some(now);
+                if size == FillSize::Unknown && !std::mem::replace(&mut leg.asked_at_once, true) {
+                    // nothing counts for it: asked at once whatever an earlier read waits for, but once for several
+                    self.ask = Some((now, 0));
+                }
+            }
+            let (FillSize::Exact(size) | FillSize::Guess(size)) = size else {
+                continue;
+            };
             self.see(symbol, key, &fill.order_id, side, fill.price, now, |seen| {
                 seen.heard += size;
+                seen.guessed |= guessed;
                 seen.resting = row.is_some_and(|row| WORKING_ENTRY.contains(&row.order.status));
             });
         }
@@ -809,7 +883,11 @@ impl LandedFills {
             .entry(id.to_owned())
             .or_insert_with(|| Seen::new(side, price));
         if valid_price(Some(price)) {
-            seen.price = worse_price(side, seen.price, price);
+            // 0 is a fill whose price is not known, so any price replaces it.
+            seen.price = match valid_price(Some(seen.price)) {
+                true => worse_price(side, seen.price, price),
+                false => price,
+            };
         }
         seen.named_at = now;
         let filled = seen.filled();
@@ -857,6 +935,8 @@ impl LandedFills {
                         start,
                         changed_at: old.changed_at,
                         gap: old.gap,
+                        unsized_at: old.unsized_at,
+                        asked_at_once: old.asked_at_once,
                         ..Leg::default()
                     });
                 leg.lots
@@ -868,15 +948,16 @@ impl LandedFills {
 
     /// TS: countMayBeLow. The side's count may leave out an order the exchange holds: its stop may move nearer,
     /// never farther. So it is on every side while the positions list is out of date: an order gone from the rows may
-    /// have filled unheard.
+    /// have filled unheard. A leg that heard a fill of unknown size is no better known until it is read.
     pub fn count_may_be_low(&self, symbol: &str, side: PositionSide) -> bool {
         let long = side == PositionSide::Long;
         self.legs.iter().any(|((of, key), leg)| {
+            let unread = leg.gap || leg.unsized_at.is_some();
             of == symbol
                 && match key {
-                    LegKey::Net => leg.gap || leg.low == Some(if long { 1.0 } else { -1.0 }),
-                    LegKey::Long => long && (leg.gap || leg.low == Some(1.0)),
-                    LegKey::Short => !long && (leg.gap || leg.low == Some(1.0)),
+                    LegKey::Net => unread || leg.low == Some(if long { 1.0 } else { -1.0 }),
+                    LegKey::Long => long && (unread || leg.low == Some(1.0)),
+                    LegKey::Short => !long && (unread || leg.low == Some(1.0)),
                 }
         })
     }
@@ -939,7 +1020,11 @@ impl LandedFills {
                     .orders
                     .iter()
                     .map(|(id, seen)| (id.clone(), seen.landed + seen.credit, seen.waiting()));
-                (leg.gap, leg.low, orders.collect())
+                (
+                    leg.gap || leg.unsized_at.is_some(),
+                    leg.low,
+                    orders.collect(),
+                )
             })
             .collect();
         (self.unlisted.len(), legs)

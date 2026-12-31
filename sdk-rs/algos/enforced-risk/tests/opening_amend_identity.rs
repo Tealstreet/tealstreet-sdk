@@ -80,6 +80,7 @@ fn opening_amend_preserves_identity_keyed_reservation_metadata() {
             to_price: original.price,
             to_native_size: 1.0,
             to_limit_price: None,
+            stop_follows_part_fill: false,
         };
         for mode in [AmendMode::Refuse, AmendMode::Snap] {
             assert_eq!(

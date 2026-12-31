@@ -990,13 +990,13 @@ impl<'a> Sizing<'a> {
         }
     }
 
-    /// `roundParsedSize` without `roundDown`.
-    fn round(&self, raw: f64) -> f64 {
-        if self.base_rails() {
-            raw
-        } else {
-            let precision = self.market.precision.amount;
-            safe_cex_engine::num::adjust(raw, if precision > 0.0 { precision } else { 1e-8 })
+    /// `roundParsedSize`: down for an opening size (TEAL-1400), to the nearest step for a close.
+    /// MEXC's close goes to the engine as it is.
+    fn round(&self, raw: f64, closing: bool) -> f64 {
+        match closing {
+            false => safe_cex_engine::num::floor_to_step(raw, self.step()),
+            true if self.base_rails() => raw,
+            true => safe_cex_engine::num::adjust(raw, self.step()),
         }
     }
 
@@ -1105,16 +1105,17 @@ impl<'a> Sizing<'a> {
         price: Option<f64>,
     ) -> Result<f64, Reason> {
         let inverse = self.market.is_inverse == Some(true);
+        let closing = default_scope == Scope::Position;
         let amount = match *size {
             OrderSize::Usd { usd } => {
                 if !(usd.is_finite() && usd > 0.0) {
                     return Err(Reason::InvalidSize);
                 }
                 if inverse {
-                    self.round(usd / self.contract_size())
+                    self.round(usd / self.contract_size(), closing)
                 } else {
                     let base = usd / self.conversion_price(price)?;
-                    self.round(base / self.contract_size())
+                    self.round(base / self.contract_size(), closing)
                 }
             }
             OrderSize::Percent { percent, scope, .. } => {
@@ -1132,7 +1133,7 @@ impl<'a> Sizing<'a> {
                             })
                             .ok_or(Reason::NoPosition)?;
                         let full = self.native_position(position)?;
-                        if default_scope == Scope::Position {
+                        if closing {
                             // `roundPercentageCloseSize`: 100% keeps the exact native size.
                             let percent = percent.min(100.0);
                             if percent == 100.0 {
@@ -1144,7 +1145,7 @@ impl<'a> Sizing<'a> {
                                 )
                             }
                         } else {
-                            self.round(full * percent / 100.0)
+                            self.round(full * percent / 100.0, closing)
                         }
                     }
                     Scope::Balance => {
@@ -1160,10 +1161,10 @@ impl<'a> Sizing<'a> {
                             .map_or(1.0, |p| p.leverage);
                         let notional = balance.free * leverage * percent / 100.0;
                         if inverse {
-                            self.round(notional / self.contract_size())
+                            self.round(notional / self.contract_size(), closing)
                         } else {
                             let base = notional / self.conversion_price(price)?;
-                            self.round(base / self.contract_size())
+                            self.round(base / self.contract_size(), closing)
                         }
                     }
                 }

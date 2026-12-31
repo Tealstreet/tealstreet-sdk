@@ -7732,7 +7732,7 @@
     {
       "venue": "paradex",
       "tape": "sdk-rs/harness/tapes/paradex-private.jsonl",
-      "tapeSha256": "1fe909038ebd1f53b516425279e200946c0f0b640a594e69d3268fa0c5bc5153",
+      "tapeSha256": "8d3828729ce7422f00367441bfdea671f9abb7e967e0090c3bfe8160ff1ee17e",
       "diagnostics": [
         {
           "failures": [
@@ -11335,7 +11335,7 @@
     {
       "venue": "cryptocom",
       "tape": "sdk-rs/harness/tapes/cryptocom-private.jsonl",
-      "tapeSha256": "62119668def8c4b62d86061205ad9ab8fdc37cfe184ccb18e22f8903139b170f",
+      "tapeSha256": "e6d1369234f882d1a9cd34a1660251a409e9ecae16c2d1695a6b825addb2a827",
       "diagnostics": [
         {
           "failures": [

@@ -175,6 +175,8 @@ struct PendingFill {
     filled: f64,
     /// Price times amount over the merged fills, for T1's average price.
     notional: f64,
+    /// A merged fill had no price, so `notional` misses it and gives no average.
+    unpriced: bool,
     /// The venue's update time of the order row after its latest fill (ms).
     occurred_at: Option<u64>,
     /// The order row (amount, filled) right after its latest fill applied, if
@@ -187,6 +189,13 @@ struct PendingFill {
     /// or once a fill without its own execution id merged in.
     tokens: Option<Vec<String>>,
     due: Instant,
+}
+
+impl PendingFill {
+    fn average_price(&self) -> Option<f64> {
+        (self.filled > 0.0 && self.notional > 0.0 && !self.unpriced)
+            .then(|| self.notional / self.filled)
+    }
 }
 
 /// The order's own record proves its size was met; fill amounts never do.
@@ -488,6 +497,7 @@ impl Tap {
                     side: fill.side,
                     filled: 0.0,
                     notional: 0.0,
+                    unpriced: false,
                     occurred_at: None,
                     row: None,
                     identities: Identities::default(),
@@ -515,6 +525,8 @@ impl Tap {
                 entry.filled += fill.amount;
                 if fill.price.is_finite() && fill.price > 0.0 {
                     entry.notional += fill.price * fill.amount;
+                } else {
+                    entry.unpriced = true;
                 }
             }
             entry.row = row(store, &fill.symbol, &fill.order_id);
@@ -600,9 +612,7 @@ impl Tap {
                 },
                 t1: T1::Present(FillT1 {
                     quantity,
-                    average_price: quantity
-                        .filter(|_| fill.notional > 0.0)
-                        .map(|quantity| fill.notional / quantity),
+                    average_price: fill.average_price(),
                     fee: None,
                     realized_pnl: None,
                 }),
@@ -1052,6 +1062,14 @@ impl<P: AccountPort + 'static> AccountPort for RejectTap<P> {
     ) -> CommandFuture {
         let target = placement_target(&command);
         self.tap_rejection(target, self.port.command_with_authority(command, authority))
+    }
+    fn cancel_own_orders(
+        &self,
+        command: Command,
+        reduces: Option<&str>,
+        sent: Option<safe_cex_algos::Sent>,
+    ) -> CommandFuture {
+        self.port.cancel_own_orders(command, reduces, sent)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         self.port.capabilities()

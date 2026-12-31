@@ -165,7 +165,7 @@ fn an_unlisted_text_stays_unknown_for_every_order_shape() {
 fn each_order_in_one_answer_is_judged_on_its_own() {
     let plain = |price: f64| json!({"symbol":"BTC-PERP","type":"limit","side":"buy","amount":3,"price":price});
     let (action, error) = refused(
-        place(vec![plain(90.), plain(3.), plain(89.)]),
+        place(vec![plain(90.), plain(4.), plain(89.)]),
         &rows(&json!([{"resting":{"oid":91}}, {"error":NO_MARGIN}, {"error":"new words"}])),
     );
     assert_eq!(action["orders"].as_array().expect("orders").len(), 3);

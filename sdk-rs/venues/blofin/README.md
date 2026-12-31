@@ -183,8 +183,9 @@ a new `tpslId`, with no client id. `sourceOrderId`, on the census and the
 `standalone`, as Orderly's do: Auto SL knows the stop of an entry it sent and places
 no second one, while the stop stays the position's own, with its own edit and cancel.
 OKX needs no such link, as its legs are separate orders under client ids derived from
-the entry's. A row with no `sourceOrderId` names no entry and is never matched to one by
-price or size: Auto SL then treats the stop as the trader's. TS published neither field.
+the entry's. A row with no `sourceOrderId` is never matched to an entry by
+price or size: Auto SL then treats the stop as the trader's. One that carries an `orderId` instead (not documented,
+never seen live) names that order as `parentId`, without `standalone`. TS published neither field.
 
 PARITY-EXCEPTION (AGT-46): TS refused reduce-only triggers; the port sends them
 on order-algo with the documented string `reduceOnly: "true"` and lists reduce-only
@@ -423,11 +424,13 @@ hosted resident or the web page.
 - Its `clientOrderId` is the 16-character default BrokerID, `f9`, a hash of the entry's ID and a random rest. Any
   client can tell from BloFin's own rows what the filled part was given.
 - One the trader cancelled (`orders-tpsl-history`, the newest 100 of the instrument, asked at most once a minute per
-  entry, and at once when one of ours leaves the list) still counts as given, so none is put back. A lost answer counts too, so none is sent
-  twice. A definite refusal does not count.
+  entry, and at once when one of ours leaves the list) still counts as given, so none is put back. A definite refusal does not
+  count. One whose answer was lost follows the Hyperliquid README's rule: it counts until both lists miss it twice, 60 s
+  apart. BloFin refuses a request signed longer ago (152405), and a full page of 100 may leave a stop out.
 - One of ours that **fired** is looked at again: it can meet the rest of the trader's own order, which counts as
   filled while the position stays. What it left open gets one more stop, once, and only while the price has not
   reached it; otherwise the trader is told what is still open without a stop.
+- Extra stops, a closed position and a stop that goes right after an extra one follow the Hyperliquid README's rules too.
 - A whole-position stop on the list means nothing is placed.
 - Once the entry has filled whole and BloFin lists its own stop (`sourceOrderId`), the separate ones are cancelled.
 

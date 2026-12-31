@@ -1,4 +1,4 @@
-import type { ExchangeName } from '../types';
+import type { ExchangeName, Market, OrderFillEvent } from '../types';
 
 /**
  * The unit of `OrderFillEvent.amount`, for venues whose fill event is VERIFIED
@@ -39,5 +39,36 @@ const FILL_EVENT_UNITS: Partial<Record<ExchangeName, 'native' | 'base'>> = {
 
 export const fillEventUnits = (exchangeName: string): 'native' | 'base' | undefined =>
   FILL_EVENT_UNITS[exchangeName as ExchangeName];
+
+export interface FillNativeSize {
+  /** In the unit orders are placed in; 0 when nothing says how much filled. */
+  readonly size: number;
+  /** False when a stand-in sized it, or nothing could: it holds only until the position is read. */
+  readonly exact: boolean;
+}
+
+const isPrice = (price: number | undefined): price is number =>
+  price !== undefined && Number.isFinite(price) && price > 0;
+
+/**
+ * A fill's size in the unit orders are placed in; undefined for a venue whose fill event is unverified. A fill in
+ * coins on an inverse market takes a price to size: its own, else the first valid of `known`. That stand-in is for the
+ * size alone, never the fill's price. A fill without a price still happened, so it never counts as nothing.
+ */
+export const fillNativeSize = (
+  exchangeName: string,
+  market: Pick<Market, 'contractSize' | 'isInverse'>,
+  fill: Pick<OrderFillEvent, 'amount' | 'price'>,
+  known: readonly (number | undefined)[],
+): FillNativeSize | undefined => {
+  const units = fillEventUnits(exchangeName);
+  if (!units || !(Number.isFinite(fill.amount) && fill.amount > 0)) return undefined;
+  if (units === 'native') return { size: fill.amount, exact: true };
+  const contractSize = market.contractSize || 1;
+  if (!market.isInverse) return { size: fill.amount / contractSize, exact: true };
+  const exact = isPrice(fill.price);
+  const price = exact ? fill.price : known.find(isPrice);
+  return { size: price === undefined ? 0 : (fill.amount * price) / contractSize, exact };
+};
 
 export const FILL_EVENT_UNIT_VENUES = Object.keys(FILL_EVENT_UNITS);

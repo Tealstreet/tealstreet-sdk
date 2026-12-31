@@ -9,7 +9,9 @@ use std::rc::Rc;
 use safe_cex_num::{math_max, math_min};
 
 use crate::core::exposure::is_working_opening_order;
-use crate::types::{Order, OrderHook, OrderSide, OrderStatus, OrderType, PositionSide, PtrKey};
+use crate::types::{
+    Order, OrderHook, OrderSide, OrderStatus, OrderStopScope, OrderType, PositionSide, PtrKey,
+};
 
 const LEG_TYPES: [OrderType; 2] = [OrderType::StopLoss, OrderType::TakeProfit];
 /// The core's `WORKING_STOP`: a leg being cancelled protects nothing, so it gives its entry no level.
@@ -44,6 +46,62 @@ pub fn attached_leg_entry(order: &Order, orders: &[Rc<Order>]) -> Option<Rc<Orde
     let same_size =
         (order.amount - entry.amount).abs() <= math_max(order.amount, entry.amount) * 1e-9;
     same_size.then(|| Rc::clone(entry))
+}
+
+/// TS: isWaitingEntryLeg. The stop or take profit of an entry still waiting in `orders`, or whose cancel is unanswered:
+/// it closes only what that entry fills, so it is never the open position's own. KuCoin and Bitunix name the entry only
+/// in the leg's id. A child row that is not reduce-only may guard a partly filled entry, unless it is the SDK's copy of
+/// the entry's own fields. A row marked standalone is the position's, though it still names a just-filled entry.
+pub fn is_waiting_entry_leg(order: &Order, orders: &[Rc<Order>]) -> bool {
+    let scope = order.extra.as_ref().and_then(|extra| extra.stop_scope);
+    if !LEG_TYPES.contains(&order.order_type) || scope == Some(OrderStopScope::Standalone) {
+        return false;
+    }
+    let entry_id = if is_child_row(order) {
+        order.parent_id.as_deref()
+    } else {
+        order
+            .id
+            .rsplit_once("__")
+            .map(|(id, _)| id)
+            .filter(|id| !id.is_empty())
+    };
+    let Some(entry_id) = entry_id else {
+        return false;
+    };
+    let entry_copy = matches!(
+        order.id.strip_prefix(entry_id),
+        Some("__stop_loss" | "__take_profit")
+    );
+    if !order.reduce_only && !entry_copy {
+        return false;
+    }
+    orders
+        .iter()
+        .find(|row| row.id == entry_id)
+        .is_some_and(|entry| {
+            !is_child_row(entry)
+                && matches!(
+                    entry.status,
+                    OrderStatus::Open
+                        | OrderStatus::Creating
+                        | OrderStatus::Updating
+                        | OrderStatus::Canceling
+                )
+                && entry.symbol == order.symbol
+                && entry.side != order.side
+                && !entry.reduce_only
+                && entry.close != Some(true)
+        })
+}
+
+/// TS: followsItsEntry. Whether `stop` is the SDK's row for a stop that is part of `entry` itself, not an order of its
+/// own (its id is made from the entry's, which it names as its parent), so a new size of the entry is the stop's too.
+/// Only while nothing of the entry has filled. The README lists what was checked on which exchange.
+pub fn follows_its_entry(stop: &Order, entry: &Order) -> bool {
+    stop.parent_id.as_ref() == Some(&entry.id)
+        && stop.id.strip_prefix(entry.id.as_str()) == Some("__stop_loss")
+        && entry.filled == 0.0
 }
 
 /// TS: isWorkingOpeningRow. The core's working opening order, never an entry's attached leg.

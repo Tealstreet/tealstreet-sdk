@@ -751,14 +751,13 @@ fn legacy_split_tail_below_native_minimum_is_not_newly_refused() {
 }
 
 #[test]
-fn legacy_later_native_batch_row_is_not_prevalidated_against_minimum() {
+fn a_later_native_batch_follows_the_first_one() {
     // TS okx.exchange.ts:2290-2315: pin released native writes, without a new gate.
-    // The engine's minimum gate refuses only a command whose every row is below it;
-    // OKX reports this row's own refusal after the valid rows.
+    // Until TEAL-1400 this row could be below the minimum. The engine now refuses such a batch.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: okx | trading.rs:723 later-row/20-row batch boundary
     let mut engine = ready(instrument());
     let mut rows = vec![limit(5.); 20];
-    rows.push(limit(1.));
+    rows.push(limit(4.));
     let output = submit(&mut engine, rows);
     let mut transport = ScriptedTransport::default();
     let first = transport.record(&output);
@@ -780,18 +779,21 @@ fn legacy_later_native_batch_row_is_not_prevalidated_against_minimum() {
         panic!("later native batch")
     };
     let body: Value = serde_json::from_str(request.body.as_deref().expect("body")).expect("JSON");
-    assert_eq!(body[0]["sz"], "1");
+    assert_eq!(body[0]["sz"], "4");
     assert_eq!(transport.write_count(), 2);
 }
 
 #[test]
 fn a_lone_order_below_the_minimum_is_refused_before_any_write() {
-    // OKX refuses a size below minSz; when every row is below it there is nothing to send.
+    // OKX refuses a size below minSz, so a batch that holds one is not sent.
     not_sent(&mut ready(instrument()), vec![limit(1.)]);
-    assert_eq!(
-        refusal(&mut ready(instrument()), vec![limit(1.), limit(3.)]),
-        "Order size 1 contract is below OKX's minimum of 4 contracts."
-    );
+    for rows in [vec![limit(1.), limit(3.)], vec![limit(5.), limit(1.)]] {
+        assert_eq!(
+            refusal(&mut ready(instrument()), rows),
+            "Order size 1 contract is below OKX's minimum of 4 contracts. That is the BTCUSDT order, \
+             so none of the 2 orders were sent. Use fewer orders or a larger total."
+        );
+    }
 }
 
 #[test]
@@ -992,6 +994,46 @@ fn refusal(engine: &mut Engine<Okx>, rows: Vec<Value>) -> String {
     assert_eq!(error.kind, Some(ErrorKind::InvalidInput));
     error.message.clone()
 }
+#[test]
+fn a_batch_that_also_closes_sends_the_close_and_names_the_orders_it_left_out() {
+    use safe_cex_engine::write_plan::ElementResult;
+    let close =
+        json!({"symbol":"BTCUSDT","type":"market","side":"sell","amount":5,"reduceOnly":true});
+    let mut engine = ready(instrument());
+    let output = submit(&mut engine, vec![limit(4.), close, limit(1.)]);
+    let mut transport = ScriptedTransport::default();
+    let sent = transport.record(&output);
+    let [request] = sent.as_slice() else {
+        panic!("one write: {sent:?}")
+    };
+    let body = request.body.as_deref().expect("body");
+    assert_eq!(body.matches("\"instId\"").count(), 1, "{body}");
+    assert!(body.contains("\"side\":\"sell\""), "{body}");
+    reply(
+        &mut engine,
+        &Action::Http(request.clone()),
+        r#"{"code":"0","data":[{"ordId":"closing","sCode":"0"}]}"#,
+        6.,
+    );
+    let results = terminals(&prepared(&mut engine, 6.), 17);
+    let [Err(error)] = results.as_slice() else {
+        panic!("one answer: {results:?}")
+    };
+    assert_eq!(
+        error.message,
+        "Order size 1 contract is below OKX's minimum of 4 contracts. That is the BTCUSDT order, so \
+         none of the 2 opening orders on that market were sent. Use fewer orders or a larger total. \
+         The other orders were sent."
+    );
+    let elements = error.elements.as_ref().expect("each order's result");
+    assert!(matches!(&elements[0].result, ElementResult::NotSent { .. }));
+    assert!(
+        matches!(&elements[1].result, ElementResult::Placed { order_ids } if order_ids == &["closing"])
+    );
+    assert!(matches!(&elements[2].result, ElementResult::NotSent { .. }));
+    assert_eq!(transport.write_count(), 1);
+}
+
 #[test]
 fn an_order_below_the_contract_minimum_is_refused_before_any_request() {
     for (amount, row) in [(3.0, limit(3.)), (0.4, limit(0.4))] {

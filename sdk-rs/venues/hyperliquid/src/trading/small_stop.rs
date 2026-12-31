@@ -12,6 +12,7 @@
 use super::*;
 use safe_cex_engine::Store;
 use safe_cex_engine::order_minimum::HYPERLIQUID_PARTIAL_STOP;
+use safe_cex_engine::order_worth::round_up;
 
 /// The client ID namespace of Auto SL's own stops: `AUTO_STOP_CLOID_PREFIX` in enforced-risk.
 const AUTO_STOP_PREFIX: &str = "0x74736173";
@@ -48,7 +49,7 @@ impl Shortfall {
         if worth <= 0. || worth >= needed * (1. - 1e-9) {
             return None;
         }
-        let smallest = small_order::round_up(needed / price, step);
+        let smallest = round_up(needed / price, step);
         Some(Self {
             worth,
             needed,
@@ -216,12 +217,6 @@ pub(super) fn is_known(store: &Store) -> bool {
 
 fn holds_closable(store: &Store, order: &PlaceOrderOpts, step: f64) -> bool {
     closable(store, &[], &order.symbol, order.side, step) > 0.
-}
-
-/// Whether `order` could close a position, seen or not: Hyperliquid lets one under $10 close a
-/// whole one.
-pub(super) fn may_close(store: &Store, order: &PlaceOrderOpts, step: f64) -> bool {
-    !is_known(store) || holds_closable(store, order, step)
 }
 
 fn is_auto_stop(order: &PlaceOrderOpts) -> bool {

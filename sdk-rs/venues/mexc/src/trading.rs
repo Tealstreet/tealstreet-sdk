@@ -2345,6 +2345,12 @@ const WRITE_CODES: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
+        // "Trading forbidden" and "Open forbidden": MEXC has restricted the account.
+        Row {
+            key: Key::Range(6001, 6002),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
     ],
     success: &[Key::Int(0)],
     unlisted: Verdict::Unknown(None),

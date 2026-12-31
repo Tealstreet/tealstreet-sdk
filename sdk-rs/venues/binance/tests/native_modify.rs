@@ -986,13 +986,15 @@ fn a_size_at_or_below_the_filled_amount_is_refused_before_sending() {
                 Some(Outcome::NotSent),
                 "{variant:?} {amount}"
             );
-            assert_eq!(
-                error.message,
+            let of = symbol(variant);
+            let expected = if amount == 0.0 {
+                format!("Order size 0 for {of} is not a valid size.")
+            } else {
                 format!(
-                    "Your {} order was not changed: its size must exceed the 2 already filled",
-                    symbol(variant)
+                    "Your {of} order was not changed: its size must exceed the 2 already filled"
                 )
-            );
+            };
+            assert_eq!(error.message, expected);
             assert_eq!(row(&h).status, OrderStatus::Open);
         }
     }

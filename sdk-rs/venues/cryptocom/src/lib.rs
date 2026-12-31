@@ -523,6 +523,10 @@ impl Cryptocom {
 }
 
 impl Venue for Cryptocom {
+    /// Its cancel of a symbol is the exchange's own request.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
     /// Every command write is a managed request its command owns (TEAL-872).
     fn fences_command_writes() -> bool {
         true

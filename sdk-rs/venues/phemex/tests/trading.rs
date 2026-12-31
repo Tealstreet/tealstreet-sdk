@@ -483,16 +483,16 @@ fn unsupported_shared_commands_complete_with_error_without_io() {
 
 #[test]
 fn split_orders_are_sequential_legacy_sized_and_unique() {
-    assert_legacy_equal_lots(
+    assert_split_lots(
         2.123,
         1.,
         0.001,
-        &["0.667", "0.667", "0.667", "0.123"],
-        2.124,
+        &["0.667", "0.667", "0.666", "0.123"],
+        2.123,
     );
 }
 
-fn assert_legacy_equal_lots(amount: f64, max: f64, step: f64, expected: &[&str], sum: f64) {
+fn assert_split_lots(amount: f64, max: f64, step: f64, expected: &[&str], sum: f64) {
     // packages/safe-cex/src/__tests__/reference/phemex/phemex.exchange.ts:1372-1384.
     let mut e = engine();
     let mut markets = e.store().markets().to_vec();
@@ -541,41 +541,38 @@ fn assert_legacy_equal_lots(amount: f64, max: f64, step: f64, expected: &[&str],
 }
 
 #[test]
-fn legacy_equal_lots_26_step_1() {
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 25 of requested 26); kept for exact TS parity per Sam's decision
-    assert_legacy_equal_lots(26., 5., 1., &["4", "4", "4", "4", "4", "4", "1"], 25.);
+fn split_lots_26_step_1() {
+    assert_split_lots(26., 5., 1., &["5", "4", "4", "4", "4", "4", "1"], 26.);
 }
 
 #[test]
-fn legacy_equal_lots_11_step_1() {
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 10 of requested 11); kept for exact TS parity per Sam's decision
-    assert_legacy_equal_lots(11., 5., 1., &["3", "3", "3", "1"], 10.);
+fn split_lots_11_step_1() {
+    assert_split_lots(11., 5., 1., &["4", "3", "3", "1"], 11.);
 }
 
 #[test]
-fn legacy_equal_lots_12_step_1() {
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 11 of requested 12); kept for exact TS parity per Sam's decision
-    assert_legacy_equal_lots(12., 5., 1., &["3", "3", "3", "2"], 11.);
+fn split_lots_12_step_1() {
+    assert_split_lots(12., 5., 1., &["4", "3", "3", "2"], 12.);
 }
 
 #[test]
-fn legacy_equal_lots_10_exact_multiple() {
-    assert_legacy_equal_lots(10., 5., 1., &["5", "5"], 10.);
+fn split_lots_10_exact_multiple() {
+    assert_split_lots(10., 5., 1., &["5", "5"], 10.);
 }
 
 #[test]
-fn legacy_equal_lots_7_half_step() {
-    assert_legacy_equal_lots(7., 3., 0.5, &["2", "2", "2", "1"], 7.);
+fn split_lots_7_half_step() {
+    assert_split_lots(7., 3., 0.5, &["2", "2", "2", "1"], 7.);
 }
 
 #[test]
-fn legacy_equal_lots_normalize_to_thousandth_step() {
-    assert_legacy_equal_lots(
+fn split_lots_normalize_to_thousandth_step() {
+    assert_split_lots(
         1.0005,
         0.3,
         0.001,
-        &["0.225", "0.225", "0.225", "0.225", "0.101"],
-        1.001,
+        &["0.225", "0.225", "0.225", "0.225", "0.1"],
+        1.,
     );
 }
 
@@ -623,7 +620,7 @@ fn assert_split_refusals(refused: &[usize]) {
     let mut accepted = Vec::new();
     let mut clients = Vec::new();
     let mut quantities = Vec::new();
-    for (index, quantity) in ["0.667", "0.667", "0.667", "0.123"].iter().enumerate() {
+    for (index, quantity) in ["0.667", "0.667", "0.666", "0.123"].iter().enumerate() {
         let sent = writes(&actions);
         assert_eq!(
             sent.len(),
@@ -655,7 +652,7 @@ fn assert_split_refusals(refused: &[usize]) {
     }
     assert_eq!(
         safe_cex_engine::num::adjust(quantities.iter().sum(), 0.001),
-        2.124
+        2.123
     );
     assert!(writes(&actions).is_empty());
     let error = failure(&actions);
@@ -759,7 +756,7 @@ fn assert_split_unknown(unknown: usize, body: Value) {
     );
     let mut client_ids = Vec::new();
     let mut accepted = Vec::new();
-    for (index, quantity) in ["0.667", "0.667", "0.667", "0.123"]
+    for (index, quantity) in ["0.667", "0.667", "0.666", "0.123"]
         .iter()
         .enumerate()
         .take(unknown + 1)
@@ -2169,7 +2166,7 @@ fn decimal_maximum_accepts_one_exact_caller_order_without_oversized_lots() {
             orders: vec![o],
         },
     );
-    assert_eq!(p(&writes(&a)[0], "orderQtyRq").as_deref(), Some("0.2"));
+    assert_eq!(p(&writes(&a)[0], "orderQtyRq").as_deref(), Some("0.1"));
 }
 
 #[test]
@@ -3021,7 +3018,7 @@ fn non_success_write_keeps_typed_native_diagnostics_without_proving_rejection() 
 }
 
 #[test]
-fn queued_cancel_all_continues_after_proven_rejection() {
+fn a_cancel_all_beside_a_placement_cancels_the_resting_order_at_once_and_ends_after_it() {
     let mut e = rejection_engine(vec![live_row("old-live")]);
     let a = command(
         &mut e,
@@ -3038,7 +3035,11 @@ fn queued_cancel_all_continues_after_proven_rejection() {
             symbol: "BTCUSDT".into(),
         },
     );
-    assert!(writes(&a).is_empty());
+    let cancel = writes(&a)
+        .into_iter()
+        .find(|r| r.method == Method::Delete)
+        .expect("the resting order does not wait for the placement");
+    assert_eq!(p(&cancel, "orderID").as_deref(), Some("old-live"));
     assert!(!a.iter().any(|a| matches!(
         a,
         Action::Notice(
@@ -3052,11 +3053,7 @@ fn queued_cancel_all_continues_after_proven_rejection() {
         a,
         Action::Notice(Notice::CommandFailed { command: 111, .. })
     )));
-    let cancel = writes(&a)
-        .into_iter()
-        .find(|r| r.method == Method::Delete)
-        .expect("queued cancel proceeds after known rejection");
-    assert_eq!(p(&cancel, "orderID").as_deref(), Some("old-live"));
+    assert!(writes(&a).is_empty());
     let a = respond(
         &mut e,
         &cancel,
@@ -3069,6 +3066,97 @@ fn queued_cancel_all_continues_after_proven_rejection() {
             result: _
         })
     )));
+}
+
+/// A batch on two coins is still being placed. Phemex's cancel of a coin names the order it
+/// acknowledged there. Its row arrives meanwhile, so it is asked for once more, and Phemex's word that
+/// it is gone ends the whole well.
+#[test]
+fn a_cancel_all_beside_a_batch_on_two_coins_ends_when_its_order_is_gone() {
+    let (mut e, socket) = authenticated("OneWay");
+    let mut other = e.store().market("BTCUSDT").unwrap().clone();
+    (other.id, other.symbol) = ("ETHUSDT".into(), "ETHUSDT".into());
+    let markets = [e.store().markets().to_vec(), vec![other]].concat();
+    e.store_mut().set_markets(markets);
+    let row = |symbol: &str| {
+        json!({"symbol":symbol,"currency":"USDT","posMode":"OneWay","posSide":"Merged",
+            "size":"0","leverageRr":"-10","crossMargin":true})
+    };
+    let positions = [row("BTCUSDT"), row("ETHUSDT")];
+    for frame in [
+        json!({"type":"snapshot","orders_p":[live_row("old-live")]}),
+        json!({"type":"incremental","positions_p":positions}),
+    ] {
+        let text = frame.to_string();
+        let text = &text;
+        e.handle(1000., Event::WsMessage { socket, text });
+    }
+    e.drain_actions().for_each(drop);
+    let mut eth = opts("caller-eth");
+    eth.symbol = "ETHUSDT".into();
+    let placed = command(
+        &mut e,
+        Command::PlaceOrders {
+            command: 111,
+            orders: vec![opts("caller-btc"), eth],
+        },
+    );
+    let mut queue = writes(&placed);
+    assert!(!queue.is_empty());
+    let mut seen = command(
+        &mut e,
+        Command::CancelSymbolOrders {
+            command: 112,
+            symbol: "BTCUSDT".into(),
+        },
+    );
+    queue.extend(writes(&seen));
+    let mut cancelled = Vec::new();
+    while let Some(request) = queue.pop() {
+        let reply = match p(&request, "orderID") {
+            Some(id) if request.method == Method::Get => gone_order(&id, "Canceled", "0"),
+            Some(id) if cancelled.contains(&id) => {
+                cancelled.push(id);
+                json!({"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null})
+            }
+            Some(id) => {
+                if id == "native-BTCUSDT" {
+                    let mut listed = order(&id);
+                    listed.client_order_id = Some("caller-btc".into());
+                    e.store_mut().upsert_order(listed);
+                }
+                let row = json!({"code":0,"data":{"orderID":id,"ordStatus":"Canceled"}});
+                cancelled.push(id);
+                row
+            }
+            None => {
+                let symbol = p(&request, "symbol").unwrap();
+                let mut row = ack(&request, &format!("native-{symbol}"));
+                row["data"]["symbol"] = json!(symbol);
+                row
+            }
+        };
+        let next = respond(&mut e, &request, reply);
+        let asks = |r: &HttpRequest| r.method != Method::Get || r.url.contains("by-order-id");
+        queue.extend(requests(&next).into_iter().filter(asks));
+        seen.extend(next);
+    }
+    assert_eq!(cancelled, ["old-live", "native-BTCUSDT", "native-BTCUSDT"]);
+    let ends: Vec<_> = (seen.iter())
+        .filter(|a| {
+            matches!(
+                a,
+                Action::Notice(
+                    Notice::CommandDone { command: 112, .. }
+                        | Notice::CommandFailed { command: 112, .. }
+                )
+            )
+        })
+        .collect();
+    assert!(
+        matches!(ends[..], [Action::Notice(Notice::CommandDone { .. })]),
+        "{ends:?}"
+    );
 }
 
 #[test]

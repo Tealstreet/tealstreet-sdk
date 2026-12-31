@@ -478,6 +478,9 @@ Accepted long-lived jobs keep their account scope; queued admission and EXEC
 continuations keep their captured registration/deadline fences. The complete
 closed payload/outcome contract is in `docs/plans/callers/delegated-action-frames.md`.
 LOCAL and COSIGNED method forwarding is unchanged.
+Typed `grid:*` ops (`delegatedGridActions.ts`) also need `delegatedGridV1` (box) and
+`delegatedGridLedgerV1` (router). A device keeps the saved copy with the higher `revision`
+of each grid ID; an older one from another device must never overwrite it.
 
 AGT-97 uses shared Rust `chaser:amend`/`twap:amend` with typed v1 `{id,update}`.
 Chaser permits limitPrice/offset/maxAttempts; TWAP permits intervalMs/remainingSlices.
@@ -537,8 +540,10 @@ sliced install with **no dependency hoisting and no leaked DOM lib** (see
    - Scripts, modules and CLI recordings read `amount` through `toScriptBook` (`src/utils/scriptBook.ts`): coins on
      OKX, MEXC and Bitrue, the exchange's own unit everywhere else. Convert there once, never in a caller.
    - Order placing, edits and closes still take the exchange's own unit, so the order forms and other callers still
-     convert. Until safe-cex takes a coin size, convert with the shared helpers in `src/utils/sizing.ts`, never by
-     hand.
+     convert. The Rust engine already takes a size in coins or dollars, but nothing sends it one yet
+     ([`sdk-rs/README.md`](../../sdk-rs/README.md#orders-sized-in-coins-or-dollars-teal-1400)). Until then, convert with
+     the shared helpers in `src/utils/sizing.ts`, never by hand: `convertFromNative…` for display, and the unrounded
+     `nativeToBase`, `nativeToQuote` and `baseToNative` for a limit or a check.
    - A book from an older server or package has only `amount`, in the exchange's unit. Fill in `amountBase` and
      `amountQuote` once with `withBookSizes` (`src/utils/bookSizes.ts`), then use those.
    - Other callers still multiply by `contractSize` too. They are being removed; add no new ones.
@@ -2224,7 +2229,8 @@ really dropped.
 `cause_code: ORDER_FENCED`** (engine `ErrorCause::OrderFenced`, TEAL-929). Cancel-all is never refused: it
 goes out, then rejects with outcome `unknown` because the unconfirmed order may still be open, and a stop that only closes may
 move where the exchange edits it in place (TEAL-1409,
-`docs/plans/callers/writes-beside-an-unconfirmed-order.md`). A fenced refusal is
+`docs/plans/callers/writes-beside-an-unconfirmed-order.md`). A cancel by id says nothing about such an order: ask
+`fetchUnconfirmedOrders` after it (it cancels nothing, never rejects, and `cannotTell` proves nothing). A fenced refusal is
 always `notSent`, and the same order may be sent again once orders are re-read.
 Match the code, not the message. Only break-even's replacement stop retries on it.
 A plain cancel that finds its order already gone never fences; it only asks for the read (TEAL-1279).

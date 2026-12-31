@@ -777,6 +777,52 @@ fn cancel_anyway_sends_no_stop() {
     assert!(done(&run.answer(&sent[0], CANCELLED)));
 }
 
+/// The trader's cancel sends nothing while a grid's own of the same order runs, but what they chose
+/// about the stop still counts.
+#[test]
+fn cancel_anyway_beside_a_grids_own_cancel_is_still_the_traders_choice() {
+    // Also when the trader first cancelled as usual.
+    for (without_stop, usual) in [(false, false), (true, false), (true, true)] {
+        let mut level = entry(9, "2", &legs());
+        level["cloid"] = format!(
+            "{}{:024x}",
+            safe_cex_engine::client_order_id::GRID_MARKER,
+            1
+        )
+        .into();
+        let own_stop = stop(10, "80", "3", TRADERS);
+        let mut run = Run::new(&[level.clone(), own_stop.clone()]);
+        let sent = run.send(Command::CancelOrdersWithSymbols {
+            command: 80,
+            orders: vec![safe_cex_engine::model::CancelOrderRef {
+                id: "9".into(),
+                symbol: "BTC-PERP".into(),
+            }],
+            own_orders: true,
+        });
+        assert_eq!(writes(&sent).len(), 1);
+        let ids = vec!["9".into()];
+        if usual {
+            let ids = ids.clone();
+            run.send(Command::CancelOrders { command: 85, ids });
+        }
+        let command = 90;
+        let actions = run.send(if without_stop {
+            Command::CancelOrdersWithoutStop { command, ids }
+        } else {
+            Command::CancelOrders { command, ids }
+        });
+        assert!(writes(&actions).is_empty() && failure(&actions).is_none());
+        let ended = [
+            update(&level, "canceled", 5.),
+            update(&own_stop, "canceled", 5.),
+        ];
+        let s = run.s;
+        let told = format!("{:?}", stream(&mut run.e, s, &ended));
+        assert_eq!(told.contains("no stop"), !without_stop, "{told}");
+    }
+}
+
 #[test]
 fn a_stop_cancelled_with_its_entry_is_not_replaced() {
     let mut run = Run::new(&[
@@ -1472,6 +1518,15 @@ fn keep(run: &mut Run) -> Vec<Action> {
 }
 /// The history read, when one is due, then the position.
 fn past(run: &mut Run, actions: &[Action], rows: &[Value], history: &[Value]) -> Vec<Action> {
+    past_held(run, actions, rows, history, "2")
+}
+fn past_held(
+    run: &mut Run,
+    actions: &[Action],
+    rows: &[Value],
+    history: &[Value],
+    held: &str,
+) -> Vec<Action> {
     assert!(writes(actions).is_empty());
     let orders = read(actions, "frontendOpenOrders").expect("the open orders are read");
     let mut next = run.answer(&orders, &json!(rows).to_string());
@@ -1480,7 +1535,10 @@ fn past(run: &mut Run, actions: &[Action], rows: &[Value], history: &[Value]) ->
         next = run.answer(&request, &json!(history).to_string());
     }
     match read(&next, "clearinghouseState") {
-        Some(state) => run.answer(&state, STATE),
+        Some(state) => {
+            let held = STATE.replace(r#""szi":"2""#, &format!(r#""szi":"{held}""#));
+            run.answer(&state, &held)
+        }
         None => next,
     }
 }
@@ -1581,12 +1639,39 @@ fn a_whole_position_stop_needs_no_separate_one() {
     assert!(done(&actions) && writes(&actions).is_empty());
 }
 
-#[test]
-fn an_unconfirmed_separate_stop_is_never_sent_again() {
+fn cover() -> Command {
+    Command::CoverFilledPart {
+        command: 90,
+        id: "9".into(),
+    }
+}
+/// A command this much later. After a minute, what was sent before can no longer land unseen.
+fn after(run: &mut Run, ms: f64, command: Command) -> Vec<Action> {
+    let now = safe_cex_engine::test_support::dispatch_now(&run.e);
+    run.e.handle(now + ms, Event::Command(command));
+    let actions = run.settle();
+    run.keep(actions)
+}
+/// Up to a separate stop whose answer is lost. Its client ID.
+fn lost() -> (Run, String) {
     let mut run = started();
     let actions = keep(&mut run);
     let actions = past(&mut run, &actions, &filled("2", &[]), &[]);
-    let (place, _) = run.separate(&actions, "1");
+    let (place, cloid) = run.separate(&actions, "1");
+    reply(&mut run.e, &place, 500, "");
+    let actions = run.settle();
+    let actions = run.keep(actions);
+    assert_eq!(failure(&actions).unwrap().outcome, Some(Outcome::Unknown));
+    run.later(1_000.);
+    (run, cloid)
+}
+
+#[test]
+fn an_unconfirmed_separate_stop_is_sent_again_only_once_it_can_no_longer_land() {
+    let mut run = started();
+    let actions = keep(&mut run);
+    let actions = past(&mut run, &actions, &filled("2", &[]), &[]);
+    let (place, first) = run.separate(&actions, "1");
     run.answer(&place, RESTING);
     let error = failure(&run.later(30_000.)).expect("it was never listed");
     assert!(
@@ -1594,9 +1679,396 @@ fn an_unconfirmed_separate_stop_is_never_sent_again() {
         "{}",
         error.message
     );
-    let actions = keep(&mut run);
+    for _ in 0..2 {
+        let actions = after(&mut run, 1., cover());
+        let actions = past(&mut run, &actions, &filled("2", &[]), &[]);
+        let error = failure(&actions).expect("it may still land");
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "by this command");
+        assert!(
+            error.message.contains("may still be open"),
+            "{}",
+            error.message
+        );
+        assert!(writes(&actions).is_empty() && !done(&actions));
+    }
+    let actions = after(&mut run, 60_000., cover());
     let actions = past(&mut run, &actions, &filled("2", &[]), &[]);
+    let (_, second) = run.separate(&actions, "1");
+    assert_ne!(first, second);
+}
+
+#[test]
+fn a_lost_separate_stop_that_landed_or_ended_after_all_is_never_sent_again() {
+    for late in [Some("open"), Some("canceled"), Some("filled"), None] {
+        let (mut run, cloid) = lost();
+        let mut ours = stop(50, "80", "1", &cloid);
+        if late == Some("filled") {
+            ours["sz"] = "0".into();
+        }
+        let (listed, history) = match late {
+            Some("open") => (vec![ours], vec![]),
+            Some(status) => (vec![], vec![update(&ours, status, 3.)]),
+            // As many rows as Hyperliquid returns, all newer than the stop.
+            None => {
+                let other = update(&stop(7, "80", "1", TRADERS), "canceled", 9e15);
+                (vec![], vec![other; 2_000])
+            }
+        };
+        for _ in 0..2 {
+            let actions = after(&mut run, 60_000., cover());
+            let actions = past(&mut run, &actions, &filled("2", &listed), &history);
+            assert!(writes(&actions).is_empty(), "{late:?}");
+            assert_eq!(done(&actions), late.is_some(), "{late:?}: {actions:?}");
+        }
+    }
+}
+
+const LATE: &str = "0x11111111f90000000000000000000000";
+/// A stop of ours for entry 9, with the mark of `like`.
+fn twin(oid: u64, size: &str, like: &str) -> Value {
+    let cloid = format!("{}{oid:0>12}", &like[..22]);
+    assert_eq!(cloid.len(), LATE.len());
+    stop(oid, "80", size, &cloid)
+}
+
+#[test]
+fn a_separate_stop_that_landed_late_leaves_one_that_covers_the_part() {
+    // This client, and another one that takes over and knows neither.
+    for takes_over in [false, true] {
+        let mut run = started();
+        let cloid = kept(&mut run);
+        if takes_over {
+            run = started();
+        }
+        let ours = stop(50, "80", "1", &cloid);
+        let traders = stop(60, "85", "0.5", TRADERS);
+        let both = [ours.clone(), twin(51, "1", &cloid), traders.clone()];
+        let actions = after(&mut run, 1., cover());
+        let actions = past(&mut run, &actions, &filled("2", &both), &[]);
+        let sent = writes(&actions);
+        assert_eq!(sent.len(), 1, "{actions:?}");
+        let gone = cancelled_ids(&sent[0]);
+        assert!(gone == [50] || gone == [51], "{gone:?}");
+        let actions = run.answer(&sent[0], CANCELLED);
+        assert!(done(&actions) && writes(&actions).is_empty());
+        assert!(said(&actions).contains("The extra one was cancelled"));
+
+        // A further fill then gets its own, though more was sent than has filled before.
+        let (left, over) = match gone == [50] {
+            true => (both[1].clone(), &both[0]),
+            false => (both[0].clone(), &both[1]),
+        };
+        let ended = [update(over, "canceled", 3.)];
+        let actions = after(&mut run, 1., cover());
+        let rows = filled("1.5", &[left, traders]);
+        let actions = past(&mut run, &actions, &rows, &ended);
+        run.separate(&actions, "0.5");
+    }
+}
+
+#[test]
+fn the_filled_part_keeps_its_stop() {
+    let mut gone = Vec::new();
+    for reversed in [false, true] {
+        let cloid = kept(&mut started());
+        let mut run = started();
+        let mut both = [twin(50, "1", &cloid), twin(51, "1", &cloid)];
+        if reversed {
+            both.reverse();
+        }
+        let actions = after(&mut run, 1., cover());
+        let actions = past(&mut run, &actions, &filled("2", &both), &[]);
+        gone.push(cancelled_ids(&writes(&actions)[0]));
+        run.answer(&writes(&actions)[0], CANCELLED);
+
+        // The other one goes too, right after or much later.
+        let ended: Vec<_> = both.iter().map(|own| update(own, "canceled", 3.)).collect();
+        let wait = if reversed { 61_000. } else { 1_000. };
+        let actions = after(&mut run, wait, cover());
+        let actions = past(&mut run, &actions, &filled("2", &[]), &ended);
+        if reversed {
+            assert!(
+                done(&actions) && writes(&actions).is_empty(),
+                "the trader's choice"
+            );
+            let text = "1 of your BTC-PERP order has filled and has no stop. Place a stop for 1.";
+            assert_eq!(said(&actions), text);
+            let actions = after(&mut run, 1., cover());
+            let actions = past(&mut run, &actions, &filled("2", &[]), &ended);
+            assert!(done(&actions) && writes(&actions).is_empty());
+            assert_eq!(said(&actions), "", "once");
+            continue;
+        }
+        let (place, cloid) = run.separate(&actions, "1");
+        run.answer(&place, RESTING);
+        let again = stop(52, "80", "1", &cloid);
+        assert!(done(&run.show(&again)));
+        // Once only: the trader takes that one back too, and nothing more is sent.
+        let mut all = ended.clone();
+        all.push(update(&again, "canceled", 4.));
+        for wait in [1., 61_000.] {
+            let actions = after(&mut run, wait, cover());
+            let actions = past(&mut run, &actions, &filled("2", &[]), &all);
+            assert!(done(&actions) && writes(&actions).is_empty(), "{wait}");
+        }
+        // It counts like any other: a further fill gets only its own.
+        let actions = after(&mut run, 1., cover());
+        let actions = past(&mut run, &actions, &filled("1.5", &[again]), &ended);
+        run.separate(&actions, "0.5");
+    }
+    assert_eq!(gone[0], gone[1]);
+}
+
+/// Up to one of two separate stops that was taken back beside a position of 2, and what both were.
+fn trimmed() -> (Run, [Value; 2]) {
+    let cloid = kept(&mut started());
+    let mut run = started();
+    let both = [twin(50, "1", &cloid), twin(51, "1", &cloid)];
+    let looked = looks(&mut run, &filled("2", &both), &[]);
+    assert_eq!(looked, (None, vec![50]));
+    (run, both)
+}
+/// A look this much later that finds no separate stop.
+fn finds_none(run: &mut Run, ms: f64, held: &str, history: &[Value]) -> Vec<Action> {
+    let actions = after(run, ms, cover());
+    past_held(run, &actions, &filled("2", &[]), history, held)
+}
+
+#[test]
+fn the_filled_part_keeps_its_stop_beside_a_position_as_large() {
+    // The history says nothing of the other one yet.
+    let (mut run, _) = trimmed();
+    let actions = finds_none(&mut run, 1_000., "2", &[]);
+    run.separate(&actions, "1");
+}
+
+#[test]
+fn the_filled_part_beside_a_smaller_position_waits_for_the_history() {
+    // What the read and the stream say of the position, which one alone can show.
+    for (held, streamed) in [("1", "2"), ("2", "1"), ("1", "1")] {
+        for end in ["filled", "canceled", "canceled late", "none"] {
+            let (mut run, both) = trimmed();
+            hold(&mut run, streamed);
+            let actions = finds_none(&mut run, 1_000., held, &[]);
+            let error = failure(&actions).expect("it is asked again");
+            assert_eq!(error.outcome, Some(Outcome::NotSent));
+            assert!(writes(&actions).is_empty() && said(&actions).is_empty());
+
+            let mut other = both[1].clone();
+            if end == "filled" {
+                other["sz"] = "0".into();
+            }
+            let mut history = vec![update(&both[0], "canceled", 3.)];
+            if end != "none" {
+                history.push(update(&other, end.trim_end_matches(" late"), 4.));
+            }
+            let is_late = matches!(end, "canceled late" | "none");
+            let wait = if is_late { 61_000. } else { 5_000. };
+            let actions = finds_none(&mut run, wait, held, &history);
+            if end == "canceled" {
+                run.separate(&actions, "1");
+                continue;
+            }
+            assert!(done(&actions) && writes(&actions).is_empty(), "{end}");
+            assert_eq!(said(&actions).contains("has no stop"), is_late, "{end}");
+            // Told once.
+            let actions = finds_none(&mut run, 1_000., held, &history);
+            assert!(done(&actions) && writes(&actions).is_empty(), "{end}");
+            assert_eq!(said(&actions), "", "{end}");
+        }
+    }
+}
+
+/// One look by a client: the stop it places, if any, and those it cancels.
+fn looks(run: &mut Run, rows: &[Value], history: &[Value]) -> (Option<String>, Vec<u64>) {
+    let actions = after(run, 1., cover());
+    let actions = past(run, &actions, rows, history);
+    let Some(sent) = writes(&actions).first().cloned() else {
+        assert!(done(&actions), "{actions:?}");
+        return (None, Vec::new());
+    };
+    if action(&sent)["type"] == "cancel" {
+        let ids = cancelled_ids(&sent);
+        let ok = vec!["success"; ids.len()];
+        let body = json!({"status":"ok","response":{"type":"cancel","data":{"statuses":ok}}});
+        assert!(done(&run.answer(&sent, &body.to_string())));
+        return (None, ids);
+    }
+    let order = &action(&sent)["orders"][0];
+    let (cloid, size) = (order["c"].as_str().unwrap(), order["s"].as_str().unwrap());
+    run.answer(&sent, RESTING);
+    let shown = run.show(&stop(60, "80", size, cloid));
+    if let Some(request) = writes(&shown).first() {
+        let ok = vec!["success"; cancelled_ids(request).len()];
+        let body = json!({"status":"ok","response":{"type":"cancel","data":{"statuses":ok}}});
+        assert!(done(&run.answer(request, &body.to_string())));
+        return (Some(cloid.to_owned()), cancelled_ids(request));
+    }
+    assert!(done(&shown));
+    (Some(cloid.to_owned()), Vec::new())
+}
+
+#[test]
+fn a_client_that_takes_over_ends_with_one_separate_stop() {
+    // The first client's stop is on its way and nowhere to be seen when the second one looks.
+    let first = kept(&mut started());
+    let mut second = started();
+    let (own, gone) = looks(&mut second, &filled("2", &[]), &[]);
+    assert!(gone.is_empty());
+    let both = [
+        stop(50, "80", "1", &first),
+        stop(60, "80", "1", &own.unwrap()),
+    ];
+    let (placed, gone) = looks(&mut second, &filled("2", &both), &[]);
+    assert_eq!((placed, gone.len()), (None, 1));
+
+    // And back again: the first one knows only its own and finds the one that is left.
+    let left = both
+        .iter()
+        .find(|row| row["oid"] != gone[0])
+        .unwrap()
+        .clone();
+    let over = both.iter().find(|row| row["oid"] == gone[0]).unwrap();
+    let ended = [update(over, "canceled", 3.)];
+    let mut back = started();
+    let nothing = (None, Vec::new());
+    let rows = filled("2", std::slice::from_ref(&left));
+    assert_eq!(looks(&mut back, &rows, &ended), nothing);
+    let (more, _) = looks(&mut back, &filled("1.5", &[left]), &ended);
+    assert!(more.is_some(), "a further fill gets its own");
+}
+
+#[test]
+fn a_restart_in_the_middle_of_a_replacement_ends_with_one_separate_stop() {
+    let cloid = kept(&mut started());
+    let two = [twin(50, "1", &cloid), twin(51, "1", &cloid)];
+    let (all, gone) = looks(&mut started(), &filled("1.5", &two), &[]);
+    assert_eq!(gone, [50, 51]);
+    let all = stop(52, "80", "1.5", &all.unwrap());
+
+    // Restarted once the new one is listed, before the old ones went, and between those.
+    for rest in [&two[..], &two[..1]] {
+        let mut rows = rest.to_vec();
+        rows.push(all.clone());
+        let went = two[rest.len()..].iter();
+        let ended: Vec<_> = went.map(|own| update(own, "canceled", 3.)).collect();
+        let (placed, gone) = looks(&mut started(), &filled("1.5", &rows), &ended);
+        assert_eq!(placed, None);
+        assert_eq!(gone.len(), rest.len());
+        assert!(!gone.contains(&52));
+    }
+    // Restarted before it was listed: the second new one replaces the old ones, and one of the two goes.
+    let mut run = started();
+    let (again, gone) = looks(&mut run, &filled("1.5", &two), &[]);
+    assert_eq!(gone, [50, 51]);
+    let both = [all, stop(60, "80", "1.5", &again.unwrap())];
+    let ended: Vec<_> = two.iter().map(|own| update(own, "canceled", 3.)).collect();
+    let (placed, gone) = looks(&mut run, &filled("1.5", &both), &ended);
+    assert_eq!((placed, gone.len()), (None, 1));
+}
+
+#[test]
+fn extra_separate_stops_that_do_not_fit_are_replaced_by_one_that_is_listed_first() {
+    let mut run = started();
+    let cloid = kept(&mut run);
+    let ours = [stop(50, "80", "1", &cloid), twin(51, "1", &cloid)];
+    let actions = after(&mut run, 1., cover());
+    let actions = past(&mut run, &actions, &filled("1.5", &ours), &[]);
+    let (place, all) = run.separate(&actions, "1.5");
+    let accepted = run.answer(&place, RESTING);
+    assert!(writes(&accepted).is_empty(), "both stay until it is listed");
+    let shown = run.show(&stop(52, "80", "1.5", &all));
+    let sent = writes(&shown);
+    assert_eq!(cancelled_ids(&sent[0]), [50, 51]);
+    let two =
+        r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success","success"]}}}"#;
+    assert!(done(&run.answer(&sent[0], two)));
+}
+
+#[test]
+fn a_late_separate_stop_goes_after_its_entry_or_position_has_ended() {
+    for (status, open, held, expected) in [
+        ("canceled", "2", "2", 1),
+        ("filled", "0", "3", 0),
+        ("canceled", "2", "0", 2),
+        ("filled", "0", "0", 2),
+    ] {
+        let mut run = started();
+        let cloid = kept(&mut run);
+        let ours = [stop(50, "80", "1", &cloid), twin(51, "1", &cloid)];
+        hold(&mut run, held);
+        let actions = after(&mut run, 1., cover());
+        let orders = read(&actions, "frontendOpenOrders").unwrap();
+        let actions = run.answer(&orders, &json!(ours).to_string());
+        let last = read(&actions, "orderStatus").expect("how it ended");
+        let mut actions = run.answer(&last, &ended(status, open));
+        if let Some(history) = read(&actions, "historicalOrders") {
+            actions = run.answer(&history, "[]");
+        }
+        let state = read(&actions, "clearinghouseState").expect("the position");
+        let body = STATE.replace(r#""szi":"2""#, &format!(r#""szi":"{held}""#));
+        let actions = run.answer(&state, &body);
+        let gone: Vec<_> = writes(&actions).iter().flat_map(cancelled_ids).collect();
+        assert_eq!(gone.len(), expected, "{status} {held}: {actions:?}");
+    }
+}
+
+#[test]
+fn a_closed_position_takes_the_separate_stops_of_a_resting_entry_and_a_further_fill_gets_its_own() {
+    let mut run = started();
+    let cloid = kept(&mut run);
+    let ours = stop(50, "80", "1", &cloid);
+    let rows = filled("2", std::slice::from_ref(&ours));
+    // One of the two alone can be behind.
+    let actions = after(&mut run, 1., cover());
+    let actions = past_held(&mut run, &actions, &rows, &[], "0");
     assert!(done(&actions) && writes(&actions).is_empty());
+    hold(&mut run, "0");
+    let actions = after(&mut run, 1., cover());
+    let actions = past_held(&mut run, &actions, &rows, &[], "0");
+    let sent = writes(&actions);
+    assert_eq!(cancelled_ids(&sent[0]), [50]);
+    let actions = run.answer(&sent[0], CANCELLED);
+    assert!(said(&actions).contains("Your position is closed"));
+    let actions = after(&mut run, 1., cover());
+    let over = [update(&ours, "canceled", 3.)];
+    let actions = past_held(&mut run, &actions, &filled("1.5", &[]), &over, "0.5");
+    run.separate(&actions, "0.5");
+}
+
+#[test]
+fn a_new_fill_gets_its_stop_while_an_earlier_one_is_unknown() {
+    let (mut run, first) = lost();
+    let actions = after(&mut run, 1., cover());
+    let actions = past(&mut run, &actions, &filled("1.5", &[]), &[]);
+    let (place, second) = run.separate(&actions, "0.5");
+    run.answer(&place, RESTING);
+    let more = stop(50, "80", "0.5", &second);
+    let error = failure(&run.show(&more)).expect("the first may still land");
+    assert!(error.message.contains("may still be open"));
+
+    // It does: nothing is extra, and nothing is missing.
+    let rows = filled("1.5", &[more, stop(51, "80", "1", &first)]);
+    let actions = after(&mut run, 1., cover());
+    let actions = past(&mut run, &actions, &rows, &[]);
+    assert!(done(&actions) && writes(&actions).is_empty());
+}
+
+#[test]
+fn a_cancel_after_a_lost_separate_stop_waits_until_that_can_no_longer_land() {
+    let (mut run, _) = lost();
+    let cancel = || Command::CancelOrders {
+        command: 90,
+        ids: vec!["9".into()],
+    };
+    let actions = after(&mut run, 1., cancel());
+    let actions = past(&mut run, &actions, &filled("2", &[]), &[]);
+    let error = failure(&actions).expect("the order is kept");
+    assert!(error.message.contains(CANCEL_HELD), "{}", error.message);
+    assert!(writes(&actions).is_empty());
+    let actions = after(&mut run, 60_000., cancel());
+    let actions = past(&mut run, &actions, &filled("2", &[]), &[]);
+    run.separate(&actions, "1");
 }
 
 #[test]
@@ -1795,7 +2267,9 @@ fn a_whole_filled_entrys_own_stop_replaces_the_separate_ones() {
             assert_eq!(cancelled_ids(&sent[0]), [50]);
             assert!(done(&run.answer(&sent[0], CANCELLED)));
         } else {
-            assert!(done(&actions));
+            let state = read(&actions, "clearinghouseState").unwrap();
+            let actions = run.answer(&state, STATE);
+            assert!(done(&actions) && writes(&actions).is_empty());
         }
     }
 }

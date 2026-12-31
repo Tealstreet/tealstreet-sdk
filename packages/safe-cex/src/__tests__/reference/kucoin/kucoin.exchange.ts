@@ -43,6 +43,7 @@ import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize } from '../orderSizes';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, replacing } from '../stopEntryLegs';
 import { createAPI } from './kucoin.api';
 import {
@@ -920,7 +921,7 @@ export class KucoinExchange extends BaseExchange {
 
     const pPrice = market.precision.price;
     const pAmount = market.precision.amount;
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount);
     const price = opts.price && opts.type !== OrderType.Market ? adjust(opts.price, pPrice) : undefined;
 
     // KuCoin uses "limit" and "market" for orderType
@@ -985,7 +986,7 @@ export class KucoinExchange extends BaseExchange {
       side: opts.side === OrderSide.Buy ? 'buy' : 'sell',
       type: 'market',
       reduceOnly: opts.reduceOnly ?? true,
-      ...(isFullPositionStop ? { closeOrder: true } : { size: `${adjust(opts.amount, market.precision.amount)}` }),
+      ...(isFullPositionStop ? { closeOrder: true } : { size: `${orderSize(opts, market.precision.amount)}` }),
     };
 
     if (opts.type === OrderType.TakeProfit && opts.price) {

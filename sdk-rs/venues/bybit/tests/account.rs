@@ -1213,7 +1213,7 @@ fn ambiguous_batch_responses_never_resend_creates() {
 }
 
 #[test]
-fn a_split_uses_legacy_rounded_quantities_and_partial_brackets_on_every_lot() {
+fn a_split_adds_up_and_has_partial_brackets_on_every_lot() {
     #[derive(serde::Deserialize)]
     struct Batch {
         request: Vec<Item>,
@@ -1241,15 +1241,14 @@ fn a_split_uses_legacy_rounded_quantities_and_partial_brackets_on_every_lot() {
             .iter()
             .map(|row| row.qty.as_str())
             .collect::<Vec<_>>(),
-        ["7", "7", "7", "5"]
+        ["7", "7", "6", "5"]
     );
     let total: f64 = batch
         .request
         .iter()
         .map(|row| row.qty.parse::<f64>().unwrap())
         .sum();
-    // KNOWN-ISSUE: legacy TS over-allocates (sum 26 of requested 25); kept for exact TS parity per Sam's decision
-    assert_eq!(total, 26.0);
+    assert_eq!(total, 25.0);
     // TEAL-478: each lot's Partial stop covers only that lot, so every lot carries one.
     assert!(batch.request.iter().all(|row| {
         row.stop_loss.as_deref() == Some("85000") && row.tpsl_mode.as_deref() == Some("Partial")

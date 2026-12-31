@@ -2,6 +2,7 @@
 use crate::{EngineOptions, VenueError, invalid};
 use safe_cex_crypto::signer::{LocalIdentity, LocalSetup, LocalSigner, Secret};
 use safe_cex_engine::signing::{CredentialSetupPolicy, Identities, KeyPresence, Provider};
+use safe_cex_venue_hyperliquid::INVALID_PRIVATE_KEY;
 
 const INVALID: &str = "Invalid Hyperliquid local signer setup";
 
@@ -27,12 +28,20 @@ fn install(
     {
         return Err(invalid(INVALID));
     }
+    // With nothing else supplied, only the private key itself can be refused.
+    let key_only = (setup.primary.as_ref())
+        .is_some_and(|primary| primary.key.presence() == KeyPresence::Absent);
+    let refused = if key_only {
+        INVALID_PRIVATE_KEY
+    } else {
+        INVALID
+    };
     let (signer, identities, facts) = LocalSigner::from_setup_with_facts(
         setup,
         policy,
         crate::signer_setup_public_data_only(options),
     )
-    .map_err(|_| invalid(INVALID))?;
+    .map_err(|_| invalid(refused))?;
     // A public account address is never a supplied provider credential.
     if facts.primary_key() != KeyPresence::Absent {
         return Err(invalid(INVALID));
@@ -143,7 +152,7 @@ mod tests {
                 let result = |setup: Result<(Provider, Identities), VenueError>| match setup {
                     Ok((provider, identities)) => address(&provider, &identities),
                     Err(error) => {
-                        assert_eq!(error.message, INVALID);
+                        assert_eq!(error.message, INVALID_PRIVATE_KEY);
                         assert!(!format!("{error:?}").contains(scalar));
                         None
                     }
@@ -182,7 +191,7 @@ mod tests {
                 .err()
                 .unwrap();
             assert!(invalid_options.passphrase.is_none());
-            assert_eq!(error.message, INVALID);
+            assert_eq!(error.message, INVALID_PRIVATE_KEY);
             assert!(!format!("{error:?}").contains("ignored-passphrase-sentinel"));
         }
     }
@@ -238,7 +247,7 @@ mod tests {
                     .err()
                     .unwrap()
                     .message,
-                INVALID
+                INVALID_PRIVATE_KEY
             );
             assert_eq!(
                 crate::local_signer_from_json_for_mode(
@@ -249,7 +258,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .message,
-                INVALID
+                INVALID_PRIVATE_KEY
             );
         }
     }

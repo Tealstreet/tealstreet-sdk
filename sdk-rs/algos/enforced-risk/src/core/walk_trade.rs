@@ -11,9 +11,10 @@ use safe_cex_num::{js_number_string, math_max, math_max_of, math_min, math_min_o
 
 use super::entry_stop::{cancellable_entries, cancelled_with, may_rest, same_entry};
 use super::exposure::{
-    LOSS_SIDE_STOP, WORKING_STOP, entry_side_of, farther_of, is_working_opening_order,
-    merge_sorted, orders_at_tie, remembered, resolve_max_loss, taker_fee_of, valid_or_undefined,
-    valid_price, valid_size, walk_to_flat,
+    LOSS_SIDE_STOP, WORKING_STOP, entry_side_of, farther_of, is_partly_stopped,
+    is_working_opening_order, listed_size_of, listed_stop_of, merge_sorted, orders_at_tie,
+    prices_entry_stop, remembered, resolve_max_loss, taker_fee_of, valid_or_undefined, valid_price,
+    valid_size, waiting_entry_stops, walk_to_flat,
 };
 use super::small_stop::{Part, SmallStops};
 use super::{
@@ -22,6 +23,7 @@ use super::{
     SidePosition, TradeModel, WalkEntry, WalkItem, WalkRole, WalkStop, WalkedLeg,
     js_comparator_order,
 };
+use crate::attached_legs::is_waiting_entry_leg;
 use crate::currency::{RiskCurrencyContext, pnl_in_risk_currency, position_value_in_risk_currency};
 use crate::settings::EnforcedPolicy;
 use crate::types::{
@@ -1686,6 +1688,7 @@ pub(crate) fn walk_trade(
     let mut override_stop_priced = false;
     let mut override_stop_protects_nothing = false;
     // the host's record: the farthest an unread bracket may be
+    let entry_stops = waiting_entry_stops(book);
     let recorded = if is_long {
         book.farthest_brackets.long
     } else {
@@ -1729,6 +1732,19 @@ pub(crate) fn walk_trade(
             // of every known bracket the reservation holds
             let reserved = book.bracket_stop_of.as_ref().and_then(|of| of(order));
             let row_stop = valid_or_undefined(order.stop_loss);
+            let named = farther_of(side, row_stop, valid_or_undefined(reserved.flatten()));
+            // a stop row of its own says it too, as Bybit's folded one does; a venue may show a move there first
+            let shown = farther_of(
+                side,
+                named,
+                listed_stop_of(side, order, &entry_stops, options.stop_override.as_ref()),
+            );
+            let native_size = (book.native_remaining)(order);
+            // its own stop closes only its own size: the rest has none
+            let partly = is_partly_stopped(
+                listed_size_of(book, order, &entry_stops, options.stop_override.as_ref()),
+                native_size,
+            );
             let known_stops: Vec<f64> = row_stop
                 .into_iter()
                 .chain(
@@ -1738,10 +1754,10 @@ pub(crate) fn walk_trade(
                         .into_iter()
                         .flatten(),
                 )
+                .chain(shown.filter(|_| shown != named || partly))
                 .filter(|known| valid_price(Some(*known)))
                 .collect();
-            let shown = farther_of(side, row_stop, valid_or_undefined(reserved.flatten()));
-            let stop: Option<Option<f64>> = if reserved == Some(None) {
+            let stop: Option<Option<f64>> = if reserved == Some(None) || partly {
                 Some(None)
             } else {
                 shown.map(|shown| {
@@ -1753,7 +1769,6 @@ pub(crate) fn walk_trade(
                 })
             };
             let worst_fill = book.worst_fill_of.as_ref().and_then(|of| of(order));
-            let native_size = (book.native_remaining)(order);
             let source = EntrySource::Order(order.clone());
             let read_at = unread_at(&source);
             let (stop, known_stops, bracket_unread) = if let Some(at) = brackets_at(&source) {
@@ -1821,6 +1836,11 @@ pub(crate) fn walk_trade(
             .stop_override
             .as_ref()
             .filter(|stop_override| stop_override.order_id == order.id);
+        // it closes only what its entry fills, so it is that entry's, not the position's (TEAL-1404)
+        let is_entry_leg = is_waiting_entry_leg(order, &book.orders);
+        if is_entry_leg && stop_override.is_none() {
+            continue;
+        }
         let overridden_size = stop_override.and_then(|stop_override| stop_override.native_size);
         let full = match overridden_size {
             None => order.close == Some(true) || order.amount == 0.0,
@@ -1840,6 +1860,14 @@ pub(crate) fn walk_trade(
         // an unreadable stop is unknown, never dropped: dropping it can hand the side to a planned stop
         if !valid_price(Some(own_trigger)) {
             walk.note(ModelUnknown::NoPrice);
+            continue;
+        }
+        if is_entry_leg {
+            if stop_override
+                .is_some_and(|to| prices_entry_stop(book, entry_side, &entry_stops, order, to))
+            {
+                override_stop_priced = true;
+            }
             continue;
         }
         // At or past the market a stop fires at once: before anything on the walk, at the market (TEAL-495). Only a

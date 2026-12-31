@@ -76,6 +76,10 @@ export type {
   OutboxSnapshot,
   OutboxCompaction,
 } from './delegatedOutbox';
+export { roundedSizesOf } from './roundedSizes';
+export type { RoundedSize } from './roundedSizes';
+export { sentSizesOf } from './sentSizes';
+export type { SentSize } from './sentSizes';
 export { historyCompletenessOf, withHistoryCompleteness, copyHistoryCompleteness } from './historyCompleteness';
 export { describeStoppedAlgos, nukeWarning } from './nukeResult';
 export type { HistoryCompleteness, HistoricalRows } from './historyCompleteness';
@@ -279,6 +283,7 @@ export {
   type ExchangeAccountCredentialInput,
   type ExchangeAccountCredentialSchema,
 } from './accounts/buildExchangeAccountConfig';
+export { invalidAccountField, type InvalidAccountField } from './accounts/invalidAccountField';
 export { accountToExchangeOptions, createExchangeFromAccount } from './createExchangeFromAccount';
 export type {
   ExchangeAccountConfig,

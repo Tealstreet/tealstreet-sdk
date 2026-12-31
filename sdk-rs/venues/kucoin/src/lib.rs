@@ -1017,6 +1017,10 @@ impl Venue for Kucoin {
     ) -> safe_cex_engine::order_minimum::OrderMinimum {
         safe_cex_engine::order_minimum::OrderMinimum::of_contract_market(market)
     }
+    /// Its cancel of a symbol is the exchange's own request.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
     fn guard_order_mutations(&self) -> bool {
         true
     }

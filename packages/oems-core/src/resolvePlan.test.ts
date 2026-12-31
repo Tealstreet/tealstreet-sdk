@@ -540,6 +540,11 @@ describe('place_stop_loss', () => {
       expect(result.commands[0].preview).toMatch(/ordinary spot buy/);
     });
 
+    it('rounds down like other buys', () => {
+      expect(resolve(buy(0.015)).commands[0].args).toMatchObject([{ amount: 0.01 }, 'binance-main']);
+      expect(resolve(buy(0.006)).rejections[0].reason).toMatch(/rounds to zero/);
+    });
+
     it('keeps the limits of an ordinary buy', () => {
       expect(resolve(buy(40)).rejections[0].reason).toMatch(/fat-finger/);
       expect(resolve(buy(6_000), { fatFingerNotional: 0 }).rejections[0].reason).toMatch(/maximum/);
@@ -587,6 +592,21 @@ describe('amend_order', () => {
     const result = resolve(plan({ kind: 'amend_order', account: 'binance-main', orderId: 'o1', price: 57_999.96 }));
     expect(result.commands[0].args).toEqual(['o1', { update: { price: 58_000 } }, 'binance-main']);
     expect(Object.keys(requireRecord(requireRecord(result.commands[0].args[1]).update))).toEqual(['price']);
+  });
+
+  it('rounds a new size down on an opening order, and to the nearest step on a stop or a reducing one', () => {
+    const size = (over: object) => {
+      const [market] = context().markets.filter((row) => row.symbol === context().orders[0].symbol);
+      const amount = market.amountStep * 5.9;
+      const result = resolve(plan({ kind: 'amend_order', account: 'binance-main', orderId: 'o1', amount }), {
+        orders: [{ ...context().orders[0], filled: 0, reduceOnly: false, ...over }],
+      });
+      const { update } = result.commands[0].args[1] as { update: { amount: number } };
+      return update.amount / market.amountStep;
+    };
+    expect(size({ type: 'limit' })).toBeCloseTo(5, 8);
+    expect(size({ type: 'limit', reduceOnly: true })).toBeCloseTo(6, 8);
+    expect(size({ type: 'stop_market' })).toBeCloseTo(6, 8);
   });
 
   it('sends the engine a total, so the size asked for is what stays open after a part fill', () => {

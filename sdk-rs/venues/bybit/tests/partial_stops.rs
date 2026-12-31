@@ -1683,9 +1683,9 @@ fn review_dk2_definitively_refused_restore_is_serialized_as_unprotected_and_does
 }
 
 /// While an edit of a Partial stop is in flight, a cancel of that stop (or of every
-/// order on its symbol) waits its turn as refused, so a later put-back cannot undo it.
+/// order on its symbol) waits its turn, so a later put-back cannot undo it.
 #[test]
-fn a_cancel_of_a_stop_whose_edit_is_in_flight_is_refused_before_it_is_sent() {
+fn a_cancel_of_a_stop_whose_edit_is_in_flight_waits_for_that_edit() {
     for cancel in [
         Command::CancelOrders {
             command: 92,
@@ -1700,6 +1700,7 @@ fn a_cancel_of_a_stop_whose_edit_is_in_flight_is_refused_before_it_is_sent() {
         set_reference_prices(&mut h, 79130.0, 79130.0);
         amend(&mut h, Some(79124.9), None);
         let first_cancel = h.take(profile.cancel_path());
+        let all = matches!(cancel, Command::CancelSymbolOrders { .. });
         h.command(cancel);
         assert!(
             !h.requests
@@ -1708,13 +1709,29 @@ fn a_cancel_of_a_stop_whose_edit_is_in_flight_is_refused_before_it_is_sent() {
             "{:?}",
             h.requests.iter().map(|r| &r.url).collect::<Vec<_>>()
         );
-        assert!(matches!(h.result(92), Some(Err(_))));
+        assert!(h.result(92).is_none());
         let original = h.engine.store().order("partial").unwrap().clone();
         h.reply(first_cancel.id, 200, r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"partial"},"retExtInfo":{"list":[{"code":0,"msg":"OK"}]}}"#);
         confirm_partial_reads(&mut h, profile, &original);
         let replacement = h.take("/v5/position/trading-stop");
         h.reply(replacement.id, 200, OK);
         assert!(matches!(h.result(91), Some(Ok(_))));
+        h.advance(1_000.);
+        if all {
+            let sent = h.take("/v5/order/cancel-all");
+            h.reply(
+                sent.id,
+                200,
+                r#"{"retCode":0,"retMsg":"OK","result":{"list":[],"success":"1"}}"#,
+            );
+            assert!(matches!(h.result(92), Some(Ok(_))), "{:?}", h.result(92));
+            continue;
+        }
+        // Bybit gives the new stop another ID and does not say which: no "done" for that one.
+        let sent = h.take("/v5/order/cancel-batch");
+        h.reply(sent.id, 200, r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"orderId":"partial"}]},"retExtInfo":{"list":[{"code":0,"msg":"OK"}]}}"#);
+        let error = h.result(92).unwrap().as_ref().unwrap_err();
+        assert!(error.contains("may still be open"), "{error}");
     }
 }
 

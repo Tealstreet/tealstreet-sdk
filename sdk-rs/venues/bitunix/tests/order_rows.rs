@@ -582,16 +582,25 @@ fn held_bad_raw_does_not_consume_fill_baseline_while_healthy_peer_baseline_advan
     for (now, text) in [
         (
             4200.0,
-            r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"A","dealAmount":"2","averagePrice":"150"}}"#,
+            r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"A","ctime":"2025-04-05T16:05:39Z","dealAmount":"2","averagePrice":"150"}}"#,
         ),
         (
             4300.0,
-            r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"B","dealAmount":"3","averagePrice":"250"}}"#,
+            r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"B","ctime":"2025-04-05T16:05:39Z","dealAmount":"3","averagePrice":"250"}}"#,
         ),
     ] {
         e.handle(now, Event::WsMessage { socket, text });
-        assert_eq!(fill_quantities(&mut e, now), [1.0]);
     }
+    let trades = [
+        ("A", "1", "150"),
+        ("A", "1", "150"),
+        ("B", "2", "250"),
+        ("B", "1", "251"),
+    ];
+    assert_eq!(
+        settled_fills(&mut e, 4300.0, &trades),
+        [(1, 150.0, 1.0), (1, 251.0, 1.0)]
+    );
 }
 
 // A LIMIT-executed stop rests its limit at the old trigger: moving the trigger re-sent that

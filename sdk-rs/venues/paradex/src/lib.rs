@@ -95,6 +95,10 @@ impl Paradex {
 }
 
 impl Venue for Paradex {
+    /// Paradex has a cancel of a whole market, and a stop it no longer has counts as cancelled.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
         // JWT renewal serves queued writes even when a polling read triggered it.

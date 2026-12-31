@@ -1887,6 +1887,53 @@ fn a_symbol_cancel_never_sends_the_account_wide_cancel() {
     assert!(!requests(&mut e).iter().any(|r| r.url.contains("CancelAll")));
 }
 
+/// Its row can still be on its way.
+#[test]
+fn a_symbol_cancel_names_a_single_order_that_was_just_accepted() {
+    let (mut e, _, _) = ready(false);
+    e.handle(
+        NOW,
+        Event::Command(Command::PlaceOrders {
+            command: 87,
+            orders: vec![opts("limit", 99.)],
+        }),
+    );
+    let place = requests(&mut e).pop().unwrap();
+    reply(
+        &mut e,
+        &place,
+        r#"{"error":[],"result":{"txid":["NEW-1"]}}"#,
+    );
+    assert!(done(&mut e, 87).is_ok());
+    assert!(e.store().order("NEW-1").is_none());
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 88,
+            symbol: "XBT/USD".into(),
+        }),
+    );
+    let (mut named, mut ended) = (Vec::new(), false);
+    while !ended {
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        assert!(!actions.is_empty(), "{named:?}");
+        for action in actions {
+            match action {
+                Action::Http(cancel) => {
+                    assert!(cancel.url.ends_with("/0/private/CancelOrder"));
+                    named.push(cancel.body.clone().unwrap());
+                    reply(&mut e, &cancel, r#"{"error":[],"result":{"count":1}}"#);
+                }
+                Action::Notice(Notice::CommandDone { command: 88, .. }) => ended = true,
+                Action::Notice(Notice::CommandFailed { error, .. }) => panic!("{error:?}"),
+                _ => {}
+            }
+        }
+    }
+    let of_new = named.iter().filter(|body| body.contains("NEW-1")).count();
+    assert_eq!(of_new, 1, "{named:?}");
+}
+
 fn queued_write_after_native_failure(case: &str, body: &str, unknown: bool) {
     use safe_cex_engine::{Method, Outcome};
     let (mut e, _, _) = ready(false);

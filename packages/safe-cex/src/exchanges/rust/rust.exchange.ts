@@ -206,6 +206,12 @@ import {
   rustPublicFeedIdentity,
   serveInProcessPublicData,
 } from './publicFeed';
+import {
+  mergeUnconfirmedOrders,
+  readUnconfirmedOrders,
+  UNCONFIRMED_AFTER_CANCEL_ALL,
+  type UnconfirmedOrders,
+} from '../../unconfirmedOrders';
 import { HeldOrdersKeeper, heldOrdersAccount, WHOLE_ACCOUNT, type HeldWrite } from './heldOrders';
 import { restartStateScope, restoreRestartState, saveRestartState } from './restartState';
 import { RUST_SOCKET_STALE_MS, RustSocketHandle } from './rustSockets';
@@ -486,9 +492,8 @@ const isFreshPositionsRead = (body: unknown): body is FreshPositionsRead => {
     )
   );
 };
-/** The engine's own words (`UNCERTAIN_AFTER_CANCEL_ALL`), for a cancel-all that had no coin to ask it about. */
-const UNCONFIRMED_AFTER_CANCEL_ALL =
-  'An earlier order hasn’t been confirmed and may still be open. Check your open orders.';
+/** The worker or server answers from memory; one that takes longer cannot tell. */
+const UNCONFIRMED_SOURCE_WAIT_MS = 5_000;
 const NUKE_ORDERS_MAY_REMAIN =
   'Not all orders were confirmed cancelled, including triggers and TP/SL. Check your open orders.';
 const NUKE_UNSEEN_ORDERS =
@@ -3838,6 +3843,11 @@ export class RustEngineExchange extends BaseExchange {
       this.emitter.emit('warning', event.message, ...(partialFill ? [partialFill] : []));
       return;
     }
+    // Its order is on the `engine-event` above; this is the text every host shows.
+    if (event.code === 'order.part_unprotected' && this.emitter.hasListeners('warning')) {
+      this.emitter.emit('warning', event.message);
+      return;
+    }
     // The amounts are on the `engine-event` above; this is its text, for a host that does not read the code.
     if (event.code === 'order.stop_too_small' && this.emitter.hasListeners('warning')) {
       this.emitter.emit('warning', event.message);
@@ -4901,6 +4911,9 @@ export class RustEngineExchange extends BaseExchange {
   /** Engine health counters; undefined before the engine starts or after disposal. */
   getHealth = (): EngineHealth | undefined => (this.host && !this.isDisposed ? this.host.health() : undefined);
 
+  /** The engine's clock now: the one `getHealth()` dates with. It follows the server's time, not `Date.now()`. */
+  engineTime = (): number => this.engineNow();
+
   // Without an engine (a main-thread mirror) the open-order lookup still answers, non-definitively.
   // Unreported: it settles a send whose answer was lost, so its caller owns that unknown outcome
   // and a raw read failure beside it read as the order failing (TEAL-797).
@@ -4955,6 +4968,55 @@ export class RustEngineExchange extends BaseExchange {
       return this.host?.unansweredOrders?.()?.split(',') ?? [];
     } catch {
       return [WHOLE_ACCOUNT];
+    }
+  };
+
+  /**
+   * Coins with an order the exchange has not confirmed, asked of every engine that sends this account's writes:
+   * the page's own sends manual ones, its worker or server the chases and TWAPs. It never rejects: an older server
+   * or worker, one that gives no answer, or an exchange whose orders are not tracked, `cannotTell`. It speaks for this
+   * page and its worker or server only: an empty answer says nothing of an order another open tab sent.
+   */
+  fetchUnconfirmedOrders = async (): Promise<UnconfirmedOrders> => {
+    if (!this.routesToWorker) return this.pageUnconfirmedOrders();
+    const source = this.sourceUnconfirmedOrders();
+    if (!this.isWorkerMirror || this.isDelegatedMirror || this.isPublicDataOnly) return source;
+    // Asked at once where it can be: an order answered while the source replies was still unconfirmed now.
+    const page = this.frameFedSettled ? this.pageUnconfirmedOrders() : this.pageUnconfirmedOnceLoaded();
+    return mergeUnconfirmedOrders(...(await Promise.all([page, source])));
+  };
+
+  /** After a reload the page engine still has to take over what earlier ones left unanswered. */
+  private pageUnconfirmedOnceLoaded = async (): Promise<UnconfirmedOrders> => {
+    try {
+      await this.untilFrameFedSettled('fetchUnconfirmedOrders');
+    } catch {
+      return { kind: 'cannotTell' };
+    }
+    return this.pageUnconfirmedOrders();
+  };
+
+  private pageUnconfirmedOrders = (): UnconfirmedOrders => {
+    // Where the page engine cannot send, the worker or server sends every write.
+    if (this.isWorkerMirror && this.pageWriteSupported === false) return { kind: 'coins', coins: [] };
+    try {
+      return readUnconfirmedOrders(this.host?.unconfirmedOrders?.());
+    } catch {
+      return { kind: 'cannotTell' };
+    }
+  };
+
+  private sourceUnconfirmedOrders = async (): Promise<UnconfirmedOrders> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), UNCONFIRMED_SOURCE_WAIT_MS);
+    });
+    try {
+      return readUnconfirmedOrders(await Promise.race([this.callWorker('fetchUnconfirmedOrders'), late]));
+    } catch {
+      return { kind: 'cannotTell' };
+    } finally {
+      clearTimeout(timer);
     }
   };
 

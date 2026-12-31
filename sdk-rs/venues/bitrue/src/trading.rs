@@ -345,6 +345,8 @@ struct Detail<'a> {
     trigger_type: Option<Number>,
     #[serde(default)]
     trigger_price_type: Option<Number>,
+    #[serde(default)]
+    transact_time: Option<Number>,
     #[serde(borrow, default)]
     child_orders: Option<Vec<Detail<'a>>>,
 }
@@ -354,6 +356,32 @@ fn positive(value: f64, label: &str) -> Result<(), String> {
     } else {
         Err(format!("Bitrue {label} must be positive"))
     }
+}
+/// An order's own row; none for one that shows no status or quantity.
+pub(crate) fn order_detail(body: &str, id: &str) -> Option<crate::settle::Detail> {
+    let Reply { data } = serde_json::from_str::<Reply<OneOrMany<Detail<'_>>>>(body).ok()?;
+    let row = data.one().ok()?;
+    let executed = row.executed_qty?.0;
+    if row.order_id.to_string() != id || !executed.is_finite() || executed < 0.0 {
+        return None;
+    }
+    Some(crate::settle::Detail {
+        status: crate::account::order_status(&row.status)?,
+        // As in the open-order list, where a stop shows its size as executed.
+        executed: match (row.condition_order, row.orig_qty) {
+            (Some(true), Some(size)) if executed == 0.0 => size.0,
+            _ => executed,
+        },
+        side: match &*row.side {
+            "BUY" => Some(OrderSide::Buy),
+            "SELL" => Some(OrderSide::Sell),
+            _ => None,
+        },
+        created: row
+            .transact_time
+            .map(|time| time.0)
+            .filter(|time| *time > 0.0),
+    })
 }
 fn terminal(status: OrderStatus) -> bool {
     matches!(status, OrderStatus::Closed | OrderStatus::Canceled)
@@ -1517,7 +1545,6 @@ impl Bitrue {
                 revision: self.account.orders_revision,
                 lookup: None,
                 rows: Default::default(),
-                quotes: HashMap::new(),
                 invalid: false,
                 primary: true,
             })),
@@ -2287,7 +2314,6 @@ impl Bitrue {
             symbol,
             revision,
             rows,
-            quotes,
             invalid,
             ..
         } = census
@@ -2302,7 +2328,7 @@ impl Bitrue {
             && check(response).is_ok()
             && serde_json::from_str::<OrdersEnvelope>(response.body)
                 .is_ok_and(|v| v.data.is_empty());
-        let (_, clean) = self.apply_orders(cx, &symbol, revision, rows, quotes, schema && !invalid);
+        let (_, clean) = self.apply_orders(cx, &symbol, revision, rows, schema && !invalid);
         if clean {
             Ok(())
         } else {
@@ -2432,6 +2458,12 @@ impl Bitrue {
                         target.id = id.clone();
                         self.trading.acknowledged.insert(id.clone(), target);
                     }
+                    let placed = crate::settle::Seen {
+                        id: id.clone(),
+                        conditional: *conditional,
+                        ..Default::default()
+                    };
+                    self.placed(cx.now, &target.contract, placed);
                     if !conditional {
                         work.ids.push(id.clone());
                     }
@@ -2456,7 +2488,7 @@ impl Bitrue {
                         .forget_lost_orders(&ended.iter().map(String::as_str).collect::<Vec<_>>());
                     self.account.orders_revision += 1;
                     for id in &ended {
-                        self.remember_terminal(id);
+                        self.own_cancel_ended(cx, id);
                         if cx
                             .store
                             .order(id)

@@ -847,6 +847,10 @@ impl Venue for WeexFutures {
     ) -> Option<safe_cex_engine::AuthOutcome> {
         self.account_auth(pending, response)
     }
+    /// Its cancel of a symbol is the exchange's own request.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
 
     fn guard_order_mutations(&self) -> bool {
         true

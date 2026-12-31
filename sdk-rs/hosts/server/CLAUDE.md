@@ -23,6 +23,11 @@ native host replays them to every client that joins after they were told, right 
 snapshot, so a client that was away still learns which orders hold Auto SL. `orders.readable`
 clears one; a client rebuilds its set from a join's replay.
 
+A notice in `Engine::standing_notices` (a resting stop too small, TEAL-1424) is replayed to every client that joins
+while its cause stands, until one client proves it: the session pings right after it, and the Pong ends the replay
+(`AccountHandle::notice_heard`). What a socket was told lives in its `out::Delivery`, across snapshots, so no socket is
+told twice. A suspended phone's open socket is no proof, and the algo host never counts as a listener.
+
 Read the repository root `AGENTS.md` and this directory's `DESIGN.md` before
 changing server behavior. Validate scoped Rust changes with
 `cargo test -p safe-cex-exchange-server` and
@@ -741,13 +746,15 @@ in tealstreet-next, sections 8 to 10). What is easy to break:
 - **Clients restore from the last `activeGrids` frame**, so it is flushed before the engine ends.
   `Grids::publish` also runs on the recount, since a grid can pause with no feed change.
 - **Each pause has its own notification key.** A grid can pause many times under one id.
-- **Grids are closed to clients**: every `grid:*` op but `grid:stop` is refused as it arrives, in
-  both modes (`GRIDS_OPEN` in `algos.rs`), not when it is handled, as the account can go from
-  COSIGNED to DELEGATED while it waits. `TEALSTREET_GRID_STARTS` is the operator's switch for
-  starts and does not cover a restore. DELEGATED sessions keep refusing them until the typed v1
-  actions exist (step 5).
+- **Only the typed v1 actions reach a grid** (`full_writes/grid.rs`, advertised as
+  `delegatedGridV1`). In a plain `msg` frame every `grid:*` op but `grid:stop` is refused as it
+  arrives (`untyped_grid_refusal`), not when it is handled, as the account can go from COSIGNED to
+  DELEGATED while it waits. `TEALSTREET_GRID_STARTS` is the operator's switch for starts,
+  resumes and restores. It does not change the flag. It is off unless it is `1`, until traders
+  can start grids; then the default goes back to on. Tests set `Running::grid_starts` instead. Off, a grid that ran before a restart can't come back to put
+  a stop on its part fills, so do not turn it off while traders have grids.
 - **An op that waited through a change of signer is refused** and the trader is asked to send it
-  again (`Running::outlived`, by `Account::signing_generation`). This stays once grids are open.
+  again (`Running::outlived`, by `Account::signing_generation`).
 
 Not modelled: Hyperliquid's margin tiers for very large positions. Maintenance is taken as half the
 initial margin at the market's highest leverage.
