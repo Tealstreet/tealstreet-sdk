@@ -44,6 +44,9 @@ export const isDelegatedFullWriteAction = (action: DelegatedAction): boolean =>
   (action.kind === 'cancel' && action.order.type !== undefined) ||
   (action.kind === 'cancelAll' && action.symbols !== undefined) ||
   (action.kind === 'amend' && action.update.amount === 0);
+/** Typed grid ops, which the box and the router attest on top of the full writes. */
+export const isDelegatedGridAction = (action: DelegatedAction): boolean =>
+  action.kind === 'algo' && action.op.startsWith('grid:');
 export type DelegatedActionOutcome =
   | { outcome: 'applied'; result: DelegatedActionResult; error: null }
   | { outcome: 'unsupported'; result: null; error: { message: string; outcome: 'unsupported' } }
