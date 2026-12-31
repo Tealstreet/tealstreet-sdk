@@ -575,6 +575,11 @@ spam into a single `Transport: <reason>` line.
 
 ## API log / observability pipeline (verbose → `requestsLogAtom` → artifact)
 
+The SDK mirror publishes only files staged by `scripts/stage-artifacts.js` after a successful
+sanitization step, even for a failed test. This redacts configured credential strings and
+their JSON/URL representations. Never rely on it to scrub arbitrary session tokens or
+fragments. Keep secrets out of diagnostics at source.
+
 Each spec dumps captured exchange traffic to
 `cypress/logs/<exchange>-api.log`, uploaded as the
 `e2e-api-logs-<exchange>` artifact (3-day retention). The flow:

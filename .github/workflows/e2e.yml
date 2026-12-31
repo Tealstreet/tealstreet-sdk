@@ -223,58 +223,31 @@ jobs:
             --browser chrome \
             $RECORD_FLAG
 
-      # This repo is public, so artifacts are downloadable by anyone. The API
-      # logs carry account API keys and passphrases verbatim, and GitHub only
-      # masks the whole secret blob, so replace every credential value first.
-      - name: Redact credentials from logs and results
-        if: always()
+      # Preserve failure diagnostics, but never publish the working directories.
+      - name: Stage sanitized diagnostics
+        id: sanitize
+        if: always() && !cancelled()
         working-directory: apps/web
-        run: |
-          node -e '
-            const fs = require("fs"), path = require("path");
-            const values = new Set();
-            const labels = new Set(["name", "color", "exchange"]);
-            const walk = (o, key) => {
-              if (typeof o === "string") { if (o.length >= 8 && !labels.has(key)) values.add(o); }
-              else if (Array.isArray(o)) o.forEach((v) => walk(v, key));
-              else if (o && typeof o === "object") for (const [k, v] of Object.entries(o)) walk(v, k);
-            };
-            walk(JSON.parse(fs.readFileSync("cypress.env.json", "utf8")));
-            for (const dir of ["cypress/logs", "cypress/results"]) {
-              if (!fs.existsSync(dir)) continue;
-              for (const name of fs.readdirSync(dir)) {
-                const file = path.join(dir, name);
-                let text = fs.readFileSync(file, "utf8");
-                for (const v of values) text = text.split(v).join("[redacted]");
-                fs.writeFileSync(file, text);
-              }
-            }
-          '
-
-      - name: Collect results
-        if: always()
-        run: |
-          mkdir -p results
-          if [ -d "apps/web/cypress/results" ]; then
-            cp apps/web/cypress/results/*.json results/ 2>/dev/null || true
-            cp apps/web/cypress/results/*.txt results/ 2>/dev/null || true
-          fi
+        env:
+          EXCHANGE: ${{ matrix.exchange }}
+          CYPRESS_ENV_JSON: ${{ secrets.CYPRESS_ENV_JSON }}
+        run: node cypress/scripts/stage-artifacts.js "$RUNNER_TEMP/e2e-sanitized"
 
       - name: Upload results
-        if: always()
+        if: always() && !cancelled() && steps.sanitize.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
           name: e2e-results-${{ matrix.exchange }}
-          path: results/
+          path: ${{ runner.temp }}/e2e-sanitized/results/
           retention-days: 1
           if-no-files-found: ignore
 
       - name: Upload API logs
-        if: always()
+        if: always() && !cancelled() && steps.sanitize.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
           name: e2e-api-logs-${{ matrix.exchange }}
-          path: apps/web/cypress/logs/*-api.log
+          path: ${{ runner.temp }}/e2e-sanitized/logs/
           retention-days: 3
           if-no-files-found: ignore
 
