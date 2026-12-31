@@ -53,6 +53,7 @@ import { adjust, subtract } from '../../../utils/safe-math';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize } from '../orderSizes';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, replacing } from '../stopEntryLegs';
 import { createAPI } from './apexomni.api';
 import { provenRefusal, SeparateLegs } from './apexomni.separateLegs';
@@ -1415,7 +1416,7 @@ export class ApexOmniExchange extends BaseExchange {
     const pPrice = market.precision.price;
     const pAmount = market.precision.amount;
 
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount);
     if (
       !Number.isFinite(amount) ||
       amount <= 0 ||

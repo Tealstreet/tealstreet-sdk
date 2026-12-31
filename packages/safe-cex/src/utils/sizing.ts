@@ -6,14 +6,25 @@ import { diagnosticConsole } from './diagnosticRedaction';
 import { nativeAmountRules } from './nativeAmountRules';
 import { adjust } from './safe-math';
 
-export const convertFromQuoteSizeToNative = (quoteSize: number, market: Market, price: number): number => {
+/** `down` for the size of an opening order, which may not exceed what was entered (TEAL-1400). */
+export type SizeRounding = 'nearest' | 'down';
+
+const toStep = (size: number, market: Market, rounding: SizeRounding): number =>
+  (rounding === 'down' ? roundToNearestMultipleDown : adjust)(size, market.precision.amount);
+
+export const convertFromQuoteSizeToNative = (
+  quoteSize: number,
+  market: Market,
+  price: number,
+  rounding: SizeRounding = 'nearest',
+): number => {
   const contractSize = market.contractSize || 1;
   // inverse are already sized in quote
   if (market.isInverse) {
-    return adjust(quoteSize / contractSize, market.precision.amount);
+    return toStep(quoteSize / contractSize, market, rounding);
   }
   const baseSize = quoteSize / price;
-  return adjust(baseSize / contractSize, market.precision.amount);
+  return toStep(baseSize / contractSize, market, rounding);
 };
 
 export const convertFromBaseSizeToNative = (
@@ -21,16 +32,17 @@ export const convertFromBaseSizeToNative = (
   market: Market,
   price: number,
   exchangeName?: string,
+  rounding: SizeRounding = 'nearest',
 ): number => {
   const rules = nativeAmountRules(market, exchangeName);
   if (rules.basePerContract !== undefined) return baseSize / rules.basePerContract;
   const contractSize = market.contractSize || 1;
   // linear are already sized in base
   if (!market.isInverse) {
-    return adjust(baseSize / contractSize, market.precision.amount);
+    return toStep(baseSize / contractSize, market, rounding);
   }
   const quoteSize = baseSize * price;
-  return adjust(quoteSize / contractSize, market.precision.amount);
+  return toStep(quoteSize / contractSize, market, rounding);
 };
 
 export const convertFromNativeSizeToQuote = (size: number, market: Market, price: number): number => {

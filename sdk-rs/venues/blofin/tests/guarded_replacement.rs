@@ -885,10 +885,10 @@ fn partially_accepted_split_replacement_never_puts_back_the_old_remainder() {
     edit_stop(&mut h, 56000.0);
     let replacement = to_replacement(&mut h);
     let rows = body(&replacement);
-    // TS:2199-2220 rounds (6 - 1) / 2 to 3 and appends remainder 1.
+    // (6 - 1) in two lots, then the remainder of 1: together the 6 being replaced.
     assert_eq!(rows.as_array().unwrap().len(), 3);
     assert_eq!(rows[0]["size"], "3");
-    assert_eq!(rows[1]["size"], "3");
+    assert_eq!(rows[1]["size"], "2");
     assert_eq!(rows[2]["size"], "1");
     h.respond_batch(replacement, r#"{"code":"2","data":[{"orderId":"100","code":"0"},{"orderId":"0","code":"103003","msg":"refused"},{"orderId":"0","code":"103003","msg":"refused"}]}"#);
     let error = failure(&h).expect("partial replacement");

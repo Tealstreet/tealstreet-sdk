@@ -236,6 +236,10 @@ pub mod code {
     /// Part of an order filled while the rest keeps resting, and nothing covers that part yet.
     /// Hosts show it to the user. Once per order, with `orderId` and `symbol`.
     pub const ORDER_PART_UNPROTECTED: &str = "order.part_unprotected";
+    /// An opening order's size was cut to the venue's step, with its `command`, `index` in it,
+    /// `symbol`, and `entered` and `rounded` in order-amount units (TEAL-1400). Hosts put it on
+    /// the command's answer, so it passes every log level.
+    pub const ORDER_SIZE_ROUNDED: &str = "order.size_rounded";
     /// A resting stop now closes only part of the position and is worth too little to be carried out
     /// when it fires. Hosts show it to the user. `smallestSize` is absent when only the whole position works.
     pub const STOP_TOO_SMALL: &str = "order.stop_too_small";

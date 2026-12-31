@@ -90,7 +90,8 @@ before it leaves your machine:
 | ------------------- | ------------------------------------------------------------------------------- |
 | a limit price       | rounded to the market's tick size                                                |
 | a stop `trigger`    | rounded to the market's tick size                                                |
-| a size              | rounded to the market's lot step                                                 |
+| the size of an opening order | rounded **down** to the market's lot step                               |
+| the size of a closing order  | rounded to the nearest lot step                                         |
 | a size below one lot | **rejected** — `order size 0.0004 rounds to 0 for 'BTCUSDT'`                    |
 
 A `reduce`-only market close is the one exception to the last row: a residual
@@ -99,12 +100,10 @@ closed rather than becoming uncloseable.
 
 Three rules follow from the venue rather than from your input:
 
-- **Hyperliquid spot sizes round DOWN**, not to nearest, so a buy can never ask
-  for more base than the wallet holds. Perps on the same connection still round
-  to nearest.
+- **On Hyperliquid spot every size rounds DOWN**, a sell too, so an order can
+  never ask for more than the wallet holds.
 - **On MEXC, an order that closes rounds DOWN to whole contracts.** This covers
-  `close`, `reduce` and a stop with a size, in dollars or percent. Opening orders
-  still round to nearest.
+  `close`, `reduce` and a stop with a size, in dollars or percent.
 - **On nine venues a `reduce`-only order is shrunk** against the reduce-only
   orders already resting ahead of it, which they would otherwise reject:
   bitunix, weex, mexc, bitget, bitrue, woo, hyperliquid, grvt and coinbase.

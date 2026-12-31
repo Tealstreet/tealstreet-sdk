@@ -4186,6 +4186,7 @@ dependencies = [
  "safe-cex-chaser",
  "safe-cex-enforced-risk",
  "safe-cex-engine",
+ "safe-cex-num",
  "safe-cex-position-math",
  "serde_json",
  "tokio",

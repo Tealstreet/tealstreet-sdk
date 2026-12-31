@@ -53,7 +53,7 @@ import {
   roundMarketCloseSize,
   roundPercentageCloseSize,
   roundOrderPrice,
-  roundOrderSizeToNearest,
+  sendableOrderSize,
 } from '../order/orderPricing';
 import { nativePositionSize } from '../order/positionSizing';
 import { attachedStopLegOf } from '../order/attachedLegs';
@@ -362,8 +362,9 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       const order = (host.getStore(account)?.orders ?? []).find((candidate) => candidate.id === orderId);
       if (!order) throw new Error(`updateOrder: no order with id '${orderId}' on account '${account}'`);
       const market = requireMarket(order.symbol, account);
-      // Amends round to NEAREST for both fields, never the placement rule:
-      // truncating a resting order's size is a change nobody asked for.
+      // A new size follows the placement rule (TEAL-1400): on an opening order it rounds
+      // down, so an edit can't make the order larger than entered. A price-only amend
+      // sends no size, so the resting one stays exactly as it is.
       const update = patch.update;
       const rounded: { price?: number; amount?: number } = { ...update };
       // A key present and `undefined` is not the same as an absent key: the
@@ -381,7 +382,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       }
       if ('amount' in update && update.amount !== undefined) {
         assertCloseLikeOrderAmount(update.amount, order, market, exchange.name);
-        const amount = roundOrderSizeToNearest(update.amount, market, exchange.name);
+        const amount = sendableOrderSize(update.amount, order, market, exchange.name);
         assertSendableOrderSize(update.amount, amount, order);
         rounded.amount = amount;
       }

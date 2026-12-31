@@ -63,17 +63,13 @@ Native lot rebalancing, whole-plan filter refusals and new fail-stop rules are
 outside this parity change. Engine-owned transport classification remains in
 place. Binance does not adopt `WritePlan` as a dispatch gate.
 
-Maximum-size splitting copies the reference allocator exactly: it emits
-`ceil(amount / max)` equal rounded lots followed by a separately rounded remainder.
-It does not correct rounding loss or a remainder below the native minimum.
-`legacy_lot_allocation` records all four profiles' wire quantities for 26/5/1
-(`4,4,4,4,4,4,1`), 22/10/2 (`6,6,6,2`), and a below-minimum remainder
-12/5/1 (`3,3,3,2`), where the inputs are amount/maximum/step.
+An order above the maximum is split by the shared `num::split_lots` (TEAL-1400), so its lots add up to exactly the
+order. `legacy_lot_allocation` records all four profiles' wire quantities for 26/5/1 (`5,4,4,4,4,4,1`), 22/10/2
+(`8,6,6,2`), and 12/5/1 (`4,3,3,2`), where the inputs are amount/maximum/step. A remainder below the native minimum
+is still sent as its own lot.
 
 Attached Spot and COIN-M SL/TP children each keep the whole adjusted intent
-quantity. For amount 11/max 5/step 1, the primary entry is `[3,3,3,1]` (sum 10),
-while SL and TP are each `[11]`. The kept entry under-allocation does not change
-attached protection quantities; standalone stops retain the primary split policy.
+quantity. For amount 11/max 5/step 1, the primary entry is `[4,3,3,1]`, while SL and TP are each `[11]`; standalone stops retain the primary split policy.
 
 A Spot limit order, IOC and FOK included, refuses attached SL/TP before anything is sent
 (`refusesRestingEntryLegs`, TEAL-1285): the children are orders of their own, sent without
