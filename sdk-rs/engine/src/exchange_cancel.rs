@@ -243,6 +243,18 @@ impl ManagedOrders {
 /// The ids in a placement or amend completion's result: a JSON array of strings, one string, or
 /// Hyperliquid's replacement (`orderIds`, `clientOrderId`). Any other shape names none.
 pub fn result_ids(result: &str) -> Vec<String> {
+    let (mut ids, client) = named_in(result);
+    ids.extend(client);
+    ids
+}
+
+/// `result_ids` without the caller's own ID: what the venue calls the orders now.
+#[cfg(feature = "cancel-split")]
+pub(crate) fn venue_ids(result: &str) -> Vec<String> {
+    named_in(result).0
+}
+
+fn named_in(result: &str) -> (Vec<String>, Option<String>) {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Replacement {
@@ -251,12 +263,10 @@ pub fn result_ids(result: &str) -> Vec<String> {
     }
     serde_json::from_str::<Vec<String>>(result)
         .or_else(|_| serde_json::from_str::<String>(result).map(|id| vec![id]))
+        .map(|ids| (ids, None))
         .or_else(|_| {
-            serde_json::from_str::<Replacement>(result).map(|replacement| {
-                let mut ids = replacement.order_ids;
-                ids.push(replacement.client_order_id);
-                ids
-            })
+            serde_json::from_str::<Replacement>(result)
+                .map(|own| (own.order_ids, Some(own.client_order_id)))
         })
         .unwrap_or_default()
 }

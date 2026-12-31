@@ -1652,10 +1652,12 @@ earlier part of an order can have an amount but no value. Dividing the whole ord
 showed 400 on an order trading at 100. `Cursor` then uses the order's average so far, and the following report
 has both ends again. A total at or below the last trusted one is REFUSED, which is not the same as unknown: neither
 it nor its average prices anything, and it stays refused, however it is repeated (stream, amend, order read), until
-more has filled and the total fits again. BloFin and Bitrue announce a fill even when nothing prices it, with
+more has filled and the total fits again. BloFin, Bitrue, BingX, Backpack, HyroTrader, Bitget classic, KuCoin,
+KuCoin Spot, WOO and Bitunix announce a fill even when nothing prices it (`Cursor::prepare_unpriced`), with
 `price: 0`, which means "price not known": a consumer that adds up money must skip that price, never the fill. Each
 amount is announced once, so a price that arrives later only starts the next fill. Never fill the gap with the
-order's limit price, and never read a value of zero as known.
+order's own price, which says at worst and not at what, and never read a value of zero as known. A Bitunix market
+order waits for the event that prices it.
 
 **`fillEventUnits.ts` lists the venues whose event is VERIFIED** — one
 execution, in `native` (placement) or `base` units. A venue absent there emits a
@@ -1663,6 +1665,9 @@ terminal total (BingX, ApeX, Coinbase), two events per execution (Lighter),
 string sizes or algo totals (WOO, Orderly), a cumulative fallback (Bitget,
 KuCoin Spot) or an unchecked unit, and the web builds no provisional position
 from it. Verify a venue before listing it; do not list one to turn the feature on.
+`fillNativeSize` there is the one conversion to placement units. A fill in coins on an inverse market needs a price
+to size, so one without a price takes a stand-in for its size alone (the order row's, then the mark, then the last;
+TEAL-1448). Never show or store that as the fill's price, and never count such a fill as nothing.
 
 ## Rust leverage and position-mode commands
 

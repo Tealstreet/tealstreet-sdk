@@ -486,7 +486,7 @@ fn a_stop_move_keeps_its_order_and_lets_other_protection_pass() {
     assert!(!run.sent().iter().any(|sent| sent.starts_with("cancel")));
     run.answer(1, &resting(33));
     run.later(1000.);
-    assert_eq!(run.outcome(2), Some(Outcome::NotSent));
+    assert!(run.result(2).is_none(), "it waits for the move");
     assert_eq!(run.sent()[3..], ["sl BTC 80"], "the second stop, as before");
     run.answer(3, &resting(34));
     run.later(1000.);
@@ -494,6 +494,7 @@ fn a_stop_move_keeps_its_order_and_lets_other_protection_pass() {
     run.answer(4, CANCELLED);
     run.later(1000.);
     assert!(run.result(1).unwrap().is_ok(), "{:?}", run.result(1));
+    assert_eq!(run.sent()[5..], ["cancel BTC 12"], "the moved stop");
     run.nonces_differ();
 }
 
@@ -688,4 +689,52 @@ fn a_stop_goes_once_the_engine_ends_the_like_stop_before_it() {
     run.answer_status(0, 503, "");
     run.later(1000.);
     assert_eq!(run.sent()[2..], ["sl BTC 85"]);
+}
+
+/// TEAL-1426: a cancel that still waits in the queue is not sent twice, and cancel all takes
+/// the free orders, that one and the entry it waits behind.
+#[test]
+fn a_cancel_all_beside_waiting_writes_cancels_each_order_once() {
+    let mut run = Run::new();
+    run.show(
+        json!({"coin":"BTC","oid":7,"side":"B","limitPx":"80","origSz":"1","sz":"1",
+        "reduceOnly":false,"orderType":"Limit","tif":"Alo"}),
+    );
+    run.place(1, entry("BTC"));
+    run.send(cancel(2, "9"));
+    run.send(cancel(3, "9"));
+    run.send(Command::CancelSymbolOrders {
+        command: 4,
+        symbol: "BTC-PERP".into(),
+    });
+    run.later(1000.);
+    assert_eq!(run.sent(), ["order BTC 95"], "the coin's cancels wait");
+    let placed = run.action(0)["orders"][0]["c"].clone();
+    run.show(
+        json!({"coin":"BTC","oid":31,"side":"B","limitPx":"95","origSz":"1","sz":"1",
+        "reduceOnly":false,"orderType":"Limit","tif":"Gtc","cloid":placed}),
+    );
+    run.answer(0, &resting(31));
+    let mut answered = 1;
+    for _ in 0..20 {
+        run.later(500.);
+        while answered < run.writes.len() {
+            let rows = run.action(answered)["cancels"].as_array().unwrap().len();
+            let statuses = vec!["success"; rows];
+            let body =
+                json!({"status":"ok","response":{"type":"cancel","data":{"statuses":statuses}}});
+            run.answer(answered, &body.to_string());
+            answered += 1;
+        }
+    }
+    let mut named: Vec<u64> = (1..run.writes.len())
+        .flat_map(|write| run.action(write)["cancels"].as_array().unwrap().clone())
+        .map(|row| row["o"].as_u64().unwrap())
+        .collect();
+    named.sort_unstable();
+    assert_eq!(named, [7, 9, 31]);
+    for command in 1..=4 {
+        run.ok(command);
+    }
+    run.nonces_differ();
 }
