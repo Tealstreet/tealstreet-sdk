@@ -30,6 +30,8 @@ const venue = {
   sent: [] as Body[],
   /** What happens to the next approvals: taken, taken without an answer, or lost on the way. */
   fate: [] as ('answer lost' | 'lost')[],
+  /** Runs after each approval that was taken, as something on another device. */
+  onTaken: () => {},
   /** The words of the next refusal. */
   refusal: undefined as string | undefined,
   isDown: false,
@@ -58,6 +60,7 @@ function take(action: Body, signature: { r: string; s: string; v: number }) {
     venue.agents = venue.agents.filter(({ name: other }) => other !== agent);
     venue.agents.push({ name: agent!, address: action.agentAddress, validUntil: Number(until) });
   }
+  venue.onTaken();
   return { status: 'ok', response: { type: 'default' } };
 }
 
@@ -81,7 +84,16 @@ function answer(question: Body) {
 
 beforeEach(() => {
   vi.useFakeTimers({ now: NOW });
-  Object.assign(venue, { role: 'user', signers: null, fee: 0, agents: [], sent: [], fate: [], isDown: false });
+  Object.assign(venue, {
+    role: 'user',
+    signers: null,
+    fee: 0,
+    agents: [],
+    sent: [],
+    fate: [],
+    isDown: false,
+    onTaken: () => {},
+  });
   venue.refusal = undefined;
   vi.stubGlobal('fetch', async (url: string, { body }: { body: string }) => {
     if (venue.isDown) throw new TypeError('Failed to fetch');
@@ -197,7 +209,7 @@ describe('prepareHyperliquidApprovals', () => {
     it('replaces one of the same name only when told to', async () => {
       venue.agents = [other('app')];
       await expect(prepare()).rejects.toMatchObject({ code: 'nameTaken', apiWallets: [other('app')] });
-      const prepared = await named({ replaces: 'app' });
+      const prepared = await named({ replaces: other('app') });
       const { options } = await settled(prepared.submit(await sign(prepared)));
       expect(venue.agents).toEqual([{ name: 'app', address: options!.key, validUntil }]);
     });
@@ -206,17 +218,92 @@ describe('prepareHyperliquidApprovals', () => {
       venue.agents = ['one', 'two', 'three'].map((name) => other(name));
       const error = { code: 'noFreeApiWallet', apiWallets: venue.agents };
       await expect(prepare()).rejects.toMatchObject(error);
-      await expect(named({ replaces: 'gone' })).rejects.toMatchObject(error);
-      const prepared = await named({ replaces: 'two' });
+      await expect(named({ replaces: other('gone') })).rejects.toMatchObject(error);
+      const prepared = await named({ replaces: other('two') });
       await settled(prepared.submit(await sign(prepared)));
       expect(venue.agents.map(({ name }) => name)).toEqual(['one', 'three', 'two']);
     });
 
     it('does not count those that have run out, and keeps its own name if the chosen one is gone', async () => {
       venue.agents = [other('one'), other('two'), other('app', NOW - 1)];
-      const { requests } = await named({ replaces: 'gone' });
+      const { requests } = await named({ replaces: other('gone') });
       expect(requests[1]!.typedData.message.agentName).toBe(`app valid_until ${validUntil}`);
       expect((await readHyperliquidApprovals(ACCOUNT)).apiWallets.map(({ name }) => name)).toEqual(['one', 'two']);
+    });
+
+    describe('and another device that connects meanwhile', () => {
+      const elsewhere = (name: string) => ({ name, address: `0x${'3'.repeat(40)}`, validUntil: NOW + DAY });
+      const isTaken = (approved: string) => ({
+        code: 'nameTaken',
+        apiWallets: [elsewhere('app')],
+        message: `This account has another API wallet called "app". A new one with that name makes its key stop working.${approved}`,
+      });
+
+      it('replaces nothing that took the name after the messages were made', async () => {
+        const prepared = await prepare();
+        const signatures = await sign(prepared);
+        venue.onTaken = () => (venue.agents = [elsewhere('app')]);
+        const error = isTaken(' The fee is approved already, but no API wallet.');
+        await expect(settled(prepared.submit(signatures))).rejects.toMatchObject(error);
+        expect(venue.sent.map(({ type }) => type)).toEqual(['approveBuilderFee']);
+        // Nor with a second try. New messages need the visitor's word, and only one signature.
+        await expect(settled(prepared.submit(signatures))).rejects.toMatchObject(error);
+        venue.onTaken = () => {};
+        const again = await named({ replaces: elsewhere('app') });
+        expect(again.requests.map(({ kind }) => kind)).toEqual(['apiWallet']);
+        const { options } = await settled(again.submit(await sign(again)));
+        expect(venue.agents).toEqual([{ name: 'app', address: options!.key, validUntil }]);
+      });
+
+      it.each(['before the messages are made', 'before they are sent'])(
+        'replaces only the one that the visitor saw, not another of that name: %s',
+        async (when) => {
+          venue.fee = 10;
+          venue.agents = [other('app')];
+          const take = () => (venue.agents = [elsewhere('app')]);
+          if (when === 'before the messages are made') {
+            take();
+            await expect(named({ replaces: other('app') })).rejects.toMatchObject(isTaken(''));
+          } else {
+            const prepared = await named({ replaces: other('app') });
+            const signatures = await sign(prepared);
+            take();
+            await expect(settled(prepared.submit(signatures))).rejects.toMatchObject(isTaken(''));
+          }
+          expect(venue.sent).toEqual([]);
+          expect(venue.agents).toEqual([elsewhere('app')]);
+        },
+      );
+
+      it('stops when the last free place is gone', async () => {
+        venue.agents = [other('one'), other('two')];
+        const prepared = await prepare();
+        const signatures = await sign(prepared);
+        venue.agents.push(elsewhere('three'));
+        await expect(settled(prepared.submit(signatures))).rejects.toMatchObject({
+          code: 'noFreeApiWallet',
+          message: expect.stringContaining('The fee is approved already, but no API wallet.'),
+        });
+        expect(venue.sent).toHaveLength(1);
+      });
+
+      it('goes on with the same signatures if it could not read the names', async () => {
+        const prepared = await prepare();
+        const signatures = await sign(prepared);
+        venue.onTaken = () => {
+          let asked = 0;
+          const real = fetch;
+          vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+            if (String(init.body).includes('extraAgents') && ++asked === 1) throw new TypeError('Failed to fetch');
+            return real(url, init);
+          });
+          venue.onTaken = () => {};
+        };
+        await expect(settled(prepared.submit(signatures))).rejects.toMatchObject({ code: 'unclear' });
+        expect(venue.sent).toHaveLength(1);
+        await settled(prepared.submit(signatures));
+        expect(venue.sent.map(({ type }) => type)).toEqual(['approveBuilderFee', 'approveAgent']);
+      });
     });
   });
 });

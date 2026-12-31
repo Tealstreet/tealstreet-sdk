@@ -66,8 +66,8 @@ export interface PrepareHyperliquidApprovals {
     name: string;
     /** In milliseconds, at most 180 days ahead. After that its key stops working by itself. */
     validUntil: number;
-    /** The name of an API wallet whose key may stop working. The new one takes over that name. */
-    replaces?: string;
+    /** The API wallet that the visitor chose, as they saw it: its key may stop working. The new one takes over its name. */
+    replaces?: Pick<HyperliquidApiWallet, 'name' | 'address'>;
   };
 }
 
@@ -96,9 +96,9 @@ export type HyperliquidApprovalErrorCode =
   | 'multisig'
   /** The address is an API wallet, a sub-account or a vault, which cannot approve anything. */
   | 'notAWallet'
-  /** An API wallet has this name. To go on, name it in `replaces`. */
+  /** Another API wallet has this name, maybe only since the messages were made. To go on, give it as `replaces`. */
   | 'nameTaken'
-  /** All names are in use. To go on, name one of `apiWallets` in `replaces`. */
+  /** All names are in use. To go on, give one of `apiWallets` as `replaces`. */
   | 'noFreeApiWallet'
   /** Not every request was signed. Nothing was sent. */
   | 'signatureMissing'
@@ -119,7 +119,7 @@ export class HyperliquidApprovalError extends Error {
   constructor(
     readonly code: HyperliquidApprovalErrorCode,
     message: string,
-    /** With `nameTaken` and `noFreeApiWallet`: those that `replaces` can name. */
+    /** With `nameTaken` and `noFreeApiWallet`: those that `replaces` can be. */
     readonly apiWallets?: HyperliquidApiWallet[],
   ) {
     super(message);
@@ -144,6 +144,10 @@ async function info<T>(question: object): Promise<T> {
   }
 }
 
+const namedApiWallets = async (user: string): Promise<HyperliquidApiWallet[]> =>
+  (await info<HyperliquidApiWallet[]>({ type: 'extraAgents', user }))
+    .filter(({ validUntil }) => validUntil > Date.now())
+    .map(({ name, address, validUntil }) => ({ name, address, validUntil }));
 const roleOf = (user: string) => info<{ role?: string; data?: { user?: string } }>({ type: 'userRole', user });
 const isFeeApproved = async (user: string) =>
   Number(await info({ type: 'maxBuilderFee', user, builder: TEALSTREET_BUILDER_ADDRESS_MAINNET.toLowerCase() })) >=
@@ -152,14 +156,11 @@ const isFeeApproved = async (user: string) =>
 async function read(account: string) {
   const user = account.toLowerCase();
   if (!/^0x[0-9a-f]{40}$/.test(user)) throw new TypeError(`${account} is not an address`);
-  const [{ role }, feeApproved, listed] = await Promise.all([
+  const [{ role }, feeApproved, apiWallets] = await Promise.all([
     roleOf(user),
     isFeeApproved(user),
-    info<HyperliquidApiWallet[]>({ type: 'extraAgents', user }),
+    namedApiWallets(user),
   ]);
-  const apiWallets = listed
-    .filter(({ validUntil }) => validUntil > Date.now())
-    .map(({ name, address, validUntil }) => ({ name, address, validUntil }));
   return { role, state: { hasDeposit: role !== 'missing', feeApproved, apiWallets } };
 }
 
@@ -168,20 +169,28 @@ export async function readHyperliquidApprovals(account: string): Promise<Hyperli
   return (await read(account)).state;
 }
 
-/** The name that the new API wallet gets. Hyperliquid replaces the one that has the same name. */
-function nameFor({ name, replaces }: { name: string; replaces?: string }, apiWallets: HyperliquidApiWallet[]): string {
-  const has = (wanted: string) => apiWallets.some(({ name: other }) => other === wanted);
-  if (replaces !== undefined && has(replaces)) return replaces;
-  if (has(name))
+/**
+ * Throws if an API wallet with this name would replace one that the visitor did not choose, or if there is no room for it.
+ * `done` says what is approved already.
+ */
+function checkName(
+  name: string,
+  chosen: { name: string; address: string } | undefined,
+  apiWallets: HyperliquidApiWallet[],
+  done = '',
+): void {
+  const holder = apiWallets.find((other) => other.name === name);
+  if (holder && holder.name === chosen?.name && same(holder.address, chosen.address)) return;
+  if (holder)
     throw new HyperliquidApprovalError(
       'nameTaken',
-      `This account has an API wallet called "${name}". A new one with that name makes its key stop working.`,
+      `This account has another API wallet called "${name}". A new one with that name makes its key stop working.${done}`,
       apiWallets,
     );
-  if (apiWallets.length < MOST_NAMED) return name;
+  if (apiWallets.length < MOST_NAMED) return;
   throw new HyperliquidApprovalError(
     'noFreeApiWallet',
-    `Hyperliquid allows ${MOST_NAMED} API wallets with a name, and this account uses all of them.`,
+    `Hyperliquid allows ${MOST_NAMED} API wallets with a name, and this account uses all of them.${done}`,
     apiWallets,
   );
 }
@@ -221,6 +230,12 @@ export async function prepareHyperliquidApprovals({
       'This account is a multisig at Hyperliquid, so one signature is not enough.',
     );
 
+  // One that is gone by now leaves its name to nobody, so the new one keeps its own.
+  const { replaces } = apiWallet ?? {};
+  const name =
+    replaces && state.apiWallets.some((other) => other.name === replaces.name) ? replaces.name : apiWallet?.name;
+  if (name !== undefined) checkName(name, replaces, state.apiWallets);
+
   const secret = hexlify(crypto.getRandomValues(new Uint8Array(32)));
   const key = computeAddress(secret).toLowerCase();
   const wanted: { kind: HyperliquidApprovalRequest['kind']; approval: HyperliquidApproval }[] = [];
@@ -239,7 +254,7 @@ export async function prepareHyperliquidApprovals({
       approval: {
         type: 'approveAgent',
         agentAddress: key,
-        agentName: `${nameFor(apiWallet, state.apiWallets)} valid_until ${apiWallet.validUntil}`,
+        agentName: `${name} valid_until ${apiWallet.validUntil}`,
       },
     });
   // Hyperliquid takes each nonce of an account only once.
@@ -291,9 +306,24 @@ export async function prepareHyperliquidApprovals({
     return signature;
   }
 
+  /** Without an answer, the same signatures can go on where this stopped. */
+  const inBetween = <T>(question: Promise<T>) =>
+    question.catch(() => {
+      throw new HyperliquidApprovalError(
+        'unclear',
+        'Hyperliquid did not answer in between, so not all approvals were sent. Try again with the same signatures.',
+      );
+    });
+
   async function send(step: (typeof steps)[number], signature: Signature): Promise<void> {
     const wasSent = step.wasSent;
-    if (wasSent && (await isApproved(step.kind))) return;
+    if (wasSent && (await inBetween(isApproved(step.kind)))) return;
+    const done = step !== steps[0] ? ' The fee is approved already, but no API wallet.' : '';
+    // Another device may have connected since the visitor saw the names, and this would end its key without a word.
+    if (step.kind === 'apiWallet') {
+      const others = (await inBetween(namedApiWallets(user))).filter(({ address }) => !same(key, address));
+      checkName(name!, replaces, others, done);
+    }
     step.wasSent = true;
     const { r, s, v } = signature;
     // Without an answer it may have arrived, and then it shows soon.
@@ -304,7 +334,7 @@ export async function prepareHyperliquidApprovals({
       const words = String(answer.response);
       refusal = words.startsWith('Must deposit')
         ? new HyperliquidApprovalError('noDeposit', 'This account has no money at Hyperliquid yet. Deposit first.')
-        : new HyperliquidApprovalError('refused', `Hyperliquid refused: ${words}`);
+        : new HyperliquidApprovalError('refused', `Hyperliquid refused: ${words}${done}`);
       throw refusal;
     }
     if (await shows(step.kind)) return;
