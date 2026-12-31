@@ -2603,6 +2603,10 @@ impl Blofin {
                                 self.account.amend_fences.remove(&order.id);
                                 let first_terminal = !self.account.terminal.contains(&order.id);
                                 self.account.remember_terminal(&order.id);
+                                // `effective`: it triggered, and may rest on under the same ID.
+                                if row.state != "effective" {
+                                    cx.order_ended(&order.id);
+                                }
                                 self.account.sources.remove(&order.id);
                                 self.account.source_written.remove(&order.id);
                                 // BloFin accepts a reduce-only order with nothing to reduce and then
@@ -3111,7 +3115,7 @@ impl Blofin {
         };
         if prepared.price() <= 0.0 {
             let cause = if value > 0.0 {
-                "the order's average does not fit its earlier fills"
+                "the order's average does not say what this part of it cost"
             } else {
                 "no average was sent"
             };

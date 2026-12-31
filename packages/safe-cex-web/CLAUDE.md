@@ -100,6 +100,11 @@ Usage is in [`README.md`](README.md).
   Refuse only on an answer that settles it; anything else adds the account with `keyUnchecked`. The
   account's own wallet key is refused, because it can withdraw. Each read (two with `vault`) weighs 60 of
   the 1200 a minute that Hyperliquid allows an address, outside the engine's own count.
+- **The approvals are the only messages for a visitor's main wallet** (`hyperliquidApprovals.ts`; the messages and
+  the sending are safe-cex's `hyperliquid.approvals.ts`, which our own web app's functions use too). This client never
+  holds that wallet: the app asks it. Never add a message that moves funds. No option takes a builder or a rate.
+  `submit` checks every signature before it sends the first, and after a lost answer it asks what is approved before
+  it sends one again. Hyperliquid replaces an API wallet by name, so a used name needs the visitor's word (`replaces`).
 - **`orderRouteOpen` / `onOrderRoute` report the trade tunnel's own connection** (`orderRoute.ts`): open and
   signed in. They inform the page and must never gate an order. Only a request signs that connection in,
   so the route signs in again by itself whenever it reopens. It is `undefined`, not `false`, until a first
@@ -143,6 +148,8 @@ node --import tsx npm/test-sleep.mts                          # an order whose a
   package without Hyperliquid needs another source.
 - **It offers `hyperliquid` only**, one account for perps and spot (`enableSpotMarkets: true`). `hyperliquidspot`
   is not in its `ExchangeName` and is refused at run time (`requireOffered` in `npm/src/index.ts`).
+- **What only one venue has goes into its own subpath:** `npm/src/hyperliquid.ts` is part of `/hyperliquid`, and
+  `build.mjs` adds the venue itself. The build fails if that subpath loads the engine at once.
 - **Adding a venue:** add its names to `ExchangeName` in `npm/src/index.ts`, its wasm family to `VENUES`
   in `npm/build.mjs`, a row to the README's venue table, and a live test. Each is its own import, so an
   app's build holds only the venues it uses; every packaged venue is still downloaded by `npm install`.

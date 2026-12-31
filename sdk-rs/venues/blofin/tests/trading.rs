@@ -6614,3 +6614,42 @@ fn an_entry_with_a_trigger_is_a_trigger_order() {
         assert_eq!(p["reduceOnly"], "true");
     }
 }
+
+/// `effective` says that an order triggered, not that it is over: it may rest on. Told before the
+/// placement is answered, cancel all still asks for it. A filled one it leaves alone.
+#[test]
+fn cancel_all_asks_for_a_stop_that_took_effect_before_its_answer() {
+    for (state, asked) in [("effective", true), ("filled", false)] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        let order = r#"[{"symbol":"BTCUSDT","type":"conditional","side":"sell","amount":1,"triggerPrice":55000,"reduceOnly":true,"price":54900}]"#;
+        place(&mut h, order);
+        let first = h.take("order-algo");
+        h.ws(&format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","algoId":"501","orderType":"trigger","side":"sell","size":"1","triggerPrice":"55000","orderPrice":"54900","triggerPriceType":"last","marginMode":"cross","positionSide":"net","reduceOnly":"true","state":"{state}"}}]}}"#));
+        h.respond(first, r#"{"code":"0","data":{"algoId":"501","code":"0"}}"#);
+        let orders = serde_json::from_str(order).unwrap();
+        h.handle(
+            1.0,
+            Event::Command(Command::PlaceOrders { command: 8, orders }),
+        );
+        h.collect();
+        let second = h.take("order-algo");
+        let symbol = "BTCUSDT".into();
+        h.handle(
+            1.0,
+            Event::Command(Command::CancelSymbolOrders { command: 9, symbol }),
+        );
+        h.collect();
+        h.respond(second, r#"{"code":"0","data":{"algoId":"502","code":"0"}}"#);
+        let cancels: Vec<_> = (h.pending.iter())
+            .filter(|r| r.url.contains("cancel"))
+            .map(|r| r.body.clone().unwrap())
+            .collect();
+        assert_eq!(cancels.len(), usize::from(asked), "{state}: {cancels:?}");
+        assert!(
+            cancels.iter().all(|body| body.contains("501")),
+            "{cancels:?}"
+        );
+    }
+}

@@ -926,6 +926,7 @@ impl KucoinSpot {
                 }
             }
             cx.store.remove_orders(&[&order.id]);
+            cx.order_ended(&order.id);
         } else {
             cx.store.upsert_order(order);
         }

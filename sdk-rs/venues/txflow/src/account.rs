@@ -1294,6 +1294,7 @@ impl TxFlow {
                         self.account.terminal.insert(o.id.clone());
                         self.account.terminal_queue.push_back(o.id.clone());
                         cx.store.remove_orders(&[&o.id]);
+                        cx.order_ended(&o.id);
                     } else {
                         cx.store.upsert_order(o);
                     }
