@@ -1679,6 +1679,18 @@ impl ReporterHarness {
     }
 }
 
+/// The CLI confirms a fill's size by this date: nothing else can on MEXC (TEAL-1450). It is one poll old,
+/// as the balance and orders of the poll before landed after its positions.
+#[test]
+fn every_positions_poll_moves_the_date_on_to_the_poll_before() {
+    let mut h = ReporterHarness::new();
+    for _ in 0..3 {
+        let before = h.now;
+        h.cycle(REPORTER_ASSET, POSITION);
+        assert_eq!(h.engine.store().positions_requested_at(), Some(before));
+    }
+}
+
 #[test]
 fn reporter_clean_coin_namespace_does_not_rearm_position_or_anonymous_keys() {
     let mut h = ReporterHarness::new();

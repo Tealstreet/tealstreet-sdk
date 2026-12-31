@@ -10,7 +10,7 @@ import { formatPrice } from '@tealstreet/utils/src/formatting/formatPrice';
 import { formatValue } from '@tealstreet/utils/src/formatting/formatValue';
 import type { TwapTaskParams } from '../../types';
 import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
-import { gateCliAlgoStart } from '../../order/enforcedRisk/gate';
+import { awaitCliAlgoFillSizes, gateCliAlgoStart } from '../../order/enforcedRisk/gate';
 import { missingMarketMessage } from '../../order/requireCliMarket';
 
 type TwapChasePolicy = Pick<TwapTaskParams, 'useChaserOrders' | 'timeoutPct' | 'timeoutAction' | 'failAction'>;
@@ -153,7 +153,7 @@ export class TwapCommand extends TradingBaseCommand {
    *
    * Defaults from spec: timeout 50% market, fail market.
    */
-  private handleChaseBuySell(ctx: CommandContext): CommandResult {
+  private async handleChaseBuySell(ctx: CommandContext): Promise<CommandResult> {
     const args = this.getRawArgs(ctx);
     const sideStr = args[2]?.toLowerCase();
     if (sideStr !== 'buy' && sideStr !== 'sell') {
@@ -332,7 +332,11 @@ export class TwapCommand extends TradingBaseCommand {
   /**
    * Handle twap buy/sell command
    */
-  private handleBuySell(ctx: CommandContext, side: OrderSide, chasePolicy?: TwapChasePolicy): CommandResult {
+  private async handleBuySell(
+    ctx: CommandContext,
+    side: OrderSide,
+    chasePolicy?: TwapChasePolicy,
+  ): Promise<CommandResult> {
     const exchange = ctx.exchange;
     if (!exchange) {
       return this.error('Not connected to exchange');
@@ -440,6 +444,7 @@ export class TwapCommand extends TradingBaseCommand {
     // (Sam, 2026-12-13): its slices are not gated one by one
     let totalSize: number;
     try {
+      await awaitCliAlgoFillSizes(exchange, { symbol, reduceOnly, kind: 'TWAP' });
       totalSize = gateCliAlgoStart(exchange, {
         symbol,
         side,

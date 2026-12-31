@@ -5,6 +5,8 @@ vi.mock('../../../packages/safe-cex/src/exchanges/rust/betaVenues', async (impor
   );
 });
 
+import type { AccountConfig } from './config';
+
 import { afterEach, expect, it, vi } from 'vitest';
 
 import { formatAccountMonitorOutput } from '@tealstreet/cli-core/src/commands/trading/MonitorCommand';
@@ -20,7 +22,7 @@ import {
 import { virtualClock } from '../../../packages/safe-cex/src/utils/virtualClock';
 import { setDefaultTransport } from '../../../packages/safe-cex/src/transport/registry';
 import { directTransport } from '../../../packages/safe-cex/src/transport/direct';
-import { createExchangeFromConfig, startExchange, stopExchange } from './exchange-factory';
+import { createExchangeFromConfig, getSupportedExchangeNames, startExchange, stopExchange } from './exchange-factory';
 
 vi.mock('../../../packages/safe-cex/src/utils/virtualClock', async (original) => {
   const actual = await original<typeof import('../../../packages/safe-cex/src/utils/virtualClock')>();
@@ -76,4 +78,18 @@ it('starts a saved account through the CLI factory and reads native account stat
   expect(fixture.requests.some((request) => request.endsWith('/portfolios/replay-portfolio'))).toBe(true);
   expect(fixture.sockets).toContain('wss://advanced-trade-ws-user.coinbase.com');
   expect(fixture.failures).toEqual([]);
+  // The max loss check confirms a fill's size by this date, on this clock (TEAL-1450).
+  expect(exchange.getHealth()?.positionsRequestedAt).toBeLessThanOrEqual(exchange.engineTime());
 }, 15000);
+
+it.each(getSupportedExchangeNames())('builds %s on the engine that dates its positions reads', async (name) => {
+  exchange = (await createExchangeFromConfig({
+    name,
+    exchange: name as AccountConfig['exchange'],
+    apiKey: '',
+    apiSecret: '',
+  })) as RustEngineExchange;
+  expect(exchange).toBeInstanceOf(RustEngineExchange);
+  expect(exchange.getHealth).toBeTypeOf('function');
+  expect(exchange.engineTime()).toBeTypeOf('number');
+});

@@ -568,6 +568,8 @@ export interface EngineHealth {
   rowsSkipped: number;
   /** Engine clock of the newest private-socket frame; null before the first. */
   lastPrivateMessage: number | null;
+  /** Engine clock when the last read that proved the positions was asked for; null while none has. */
+  positionsRequestedAt?: number | null;
 }
 
 /** Optional SDK helpers declared by the venue before asynchronous engine startup. */
