@@ -1,5 +1,22 @@
 //! Prefix continuity for independently minted bracket identities.
 
+/// The first eight hex digits of every grid order's client ID ("tsgd"), which an attached
+/// stop inherits. A venue also tells a grid's waiting writes from the trader's own by it.
+pub const GRID_MARKER: &str = "0x74736764";
+/// How the client ID of a grid's stop starts when it covers something no stop covers yet. No
+/// other order a grid places has this ninth digit (`grid_id`).
+pub const GRID_FIRST_STOP: &str = "0x74736764f";
+
+/// A grid order's client ID from 96 random bits.
+pub fn grid_id(high: u64, low: u32) -> String {
+    format!("{GRID_MARKER}{:016x}{low:08x}", high & (u64::MAX >> 1))
+}
+
+/// The same ID for a stop that covers something no stop covers yet.
+pub fn first_stop_id(id: &str) -> String {
+    format!("{GRID_FIRST_STOP}{}", &id[GRID_FIRST_STOP.len()..])
+}
+
 /// Keep a caller's namespace while retaining fresh random suffix bytes within the native length limit.
 /// Hex cloids retain eight hex prefix digits; other ASCII IDs retain at most eight characters.
 /// The entry still carries the caller ID verbatim, and each child has its own identity.

@@ -949,7 +949,8 @@ impl GridBook {
             let order = self.orders.get_mut(&key).expect("just found");
             order.from_events += fill.amount;
             let total = order.from_events;
-            self.filled(key, total, Some(fill.price), now);
+            let price = (fill.price > 0.0).then_some(fill.price);
+            self.filled(key, total, price, now);
         } else if !self.ended.iter().any(named) {
             // Its placement may not have been answered yet, or it is the user's own order.
             if self.strays.len() == KEPT_STRAY_FILLS {
@@ -2707,10 +2708,14 @@ impl GridBook {
     }
 
     fn send(&mut self, role: Role, price: f64, amount: f64, view: &View<'_>) -> Key {
-        let client_id = (view.mint)();
         let (opening, reducing) = self.sides();
         let open = matches!(role, Role::Open(_));
         let stop = matches!(role, Role::Stop(_));
+        let mut client_id = (view.mint)();
+        if stop {
+            // What it is for has no stop yet, so the venue lets it wait for less long.
+            client_id = safe_cex_engine::client_order_id::first_stop_id(&client_id);
+        }
         // A stop worth less than the minimum can be accepted and then refused when it fires,
         // so only one for the whole position is sure to work (contract, section 12).
         let whole = stop && self.too_small(amount);

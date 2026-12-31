@@ -1527,6 +1527,15 @@ impl Venue for Hyperliquid {
         true
     }
 
+    fn cancel_asked_again(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        running: CommandId,
+        asked: &Command,
+    ) {
+        self.hurry_cancel(cx, running, asked);
+    }
+
     /// A whole-position stop: the new one is listed before the old one goes
     /// (`trading/stop_move.rs`). Sized stops and take profits cancel first.
     fn moves_stop_in_place(

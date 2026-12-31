@@ -1,7 +1,9 @@
 //! An order whose rounded size is below the market's smallest order is refused
 //! before any venue sees it. Venues refuse it anyway (Bybit's "orderQty will be
 //! truncated to zero"), or the size rounds to nothing; neither is worth a request.
+use crate::Command;
 use crate::error::{ErrorKind, Outcome, VenueError};
+use crate::held_openings::Held;
 use crate::model::{Market, Order, OrderSide, OrderType, PlaceOrderOpts};
 use crate::store::Store;
 
@@ -166,12 +168,21 @@ impl OrderMinimums {
     }
 }
 
-fn per_contract(market: &Market, value: f64) -> f64 {
-    let contract = market
+/// What one unit of an order amount is worth: base, or quote on an inverse market.
+fn contract_size(market: &Market) -> f64 {
+    market
         .contract_size
         .filter(|size| size.is_finite() && *size > 0.0)
-        .unwrap_or(1.0);
-    crate::num::significant15(value / contract)
+        .unwrap_or(1.0)
+}
+
+pub(crate) fn per_contract(market: &Market, value: f64) -> f64 {
+    crate::num::significant15(value / contract_size(market))
+}
+
+/// What `amount` is worth in the currency the market is sized in.
+pub(crate) fn worth(market: &Market, amount: f64) -> f64 {
+    crate::num::significant15(amount * contract_size(market))
 }
 
 /// Rounded sizes this close to the minimum (relative) count as meeting it.
@@ -181,7 +192,7 @@ const TOLERANCE: f64 = 1e-9;
 /// only reduce a position: they are held to one amount step but not to the
 /// minimum, because a position smaller than the minimum can be closed on venues
 /// that allow it, and the engine cannot tell a full close of it from a partial one.
-fn refusal(
+pub(crate) fn refusal(
     market: &Market,
     minimum: OrderMinimum,
     amount: f64,
@@ -202,8 +213,17 @@ fn refusal(
     if rounded >= required * (1.0 - TOLERANCE) {
         return None;
     }
+    let inverse = market.is_inverse == Some(true);
+    let in_coins = !rules.in_coins.is_empty();
     let size = |value: f64| {
         let unit = match minimum.contracts {
+            _ if in_coins => {
+                return format!(
+                    "{} {}",
+                    crate::num::format(worth(market, value)),
+                    if inverse { &market.quote } else { &market.base }
+                );
+            }
             true if value == 1.0 => "contract",
             true => "contracts",
             false => market.base.as_str(),
@@ -216,13 +236,11 @@ fn refusal(
     // A contract minimum also names its currency value, so a base-sized entry is recognisable.
     let value = market
         .contract_size
-        .filter(|size| minimum.contracts && size.is_finite() && *size > 0.0 && *size != 1.0)
+        .filter(|size| {
+            !in_coins && minimum.contracts && size.is_finite() && *size > 0.0 && *size != 1.0
+        })
         .map_or_else(String::new, |size| {
-            let currency = if market.is_inverse == Some(true) {
-                &market.quote
-            } else {
-                &market.base
-            };
+            let currency = if inverse { &market.quote } else { &market.base };
             let value = crate::num::format(crate::num::significant15(required * size));
             format!(" ({value} {currency})")
         });
@@ -250,12 +268,15 @@ pub struct SizeRules<'a> {
     pub sizeless_close: bool,
     /// `Venue::close_stops_ignore_size`.
     pub close_stops_ignore_size: bool,
+    /// The places in the command of the orders the trader sized in coins or dollars (`order_size`),
+    /// so that a refusal of one names those.
+    pub in_coins: &'a [usize],
     pub venue: Option<&'a str>,
 }
 
 impl SizeRules<'_> {
     /// Whether the venue closes the whole position with this order, whatever its size says.
-    fn ignores_size(&self, kind: OrderType, close: Option<bool>) -> bool {
+    pub(crate) fn ignores_size(&self, kind: OrderType, close: Option<bool>) -> bool {
         self.close_stops_ignore_size
             && close == Some(true)
             && matches!(kind, OrderType::StopLoss | OrderType::TakeProfit)
@@ -278,7 +299,7 @@ fn rounds_to_nothing(amount: f64, step: f64, nearest: bool) -> bool {
 }
 
 /// Kinds a venue reads as covering the whole position when their size is 0.
-fn protective(kind: OrderType) -> bool {
+pub(crate) fn protective(kind: OrderType) -> bool {
     matches!(
         kind,
         OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
@@ -458,12 +479,21 @@ pub fn placement_refusal(
             return None;
         }
         let market = store.market(&order.symbol)?;
+        let sized = |at: &&usize| orders.get(**at).is_some_and(|row| std::ptr::eq(row, order));
+        let own = SizeRules {
+            in_coins: rules
+                .in_coins
+                .iter()
+                .find(sized)
+                .map_or(&[], std::slice::from_ref),
+            ..*rules
+        };
         refusal(
             market,
             minimum(market, order.kind),
             order.amount,
             closing(order, Some(market)),
-            rules,
+            &own,
         )
     };
     let nothing = |order: &&PlaceOrderOpts| {
@@ -583,6 +613,50 @@ pub fn amend_refusal(
     )
 }
 
+/// Checks every size of `command` and rounds its opening orders down. `Err` refuses the command;
+/// otherwise what a placement leaves out and what was rounded. One copy serves every venue: the
+/// generic checks above would each be compiled for each of them.
+#[inline(never)]
+pub(crate) fn settle_command(
+    store: &Store,
+    command: &mut Command,
+    minimum: &dyn Fn(&Market, OrderType) -> OrderMinimum,
+    rules: &SizeRules<'_>,
+) -> Result<(Option<Held>, Vec<RoundedSize>), VenueError> {
+    // An amend names the market where the venue's does.
+    let (id, symbol, amount) = match command {
+        Command::PlaceOrders { command, orders } => {
+            let held = match placement_refusal(store, orders, minimum, rules) {
+                Some(PlacementRefusal::Whole(reason)) => return Err(refused(reason)),
+                Some(PlacementRefusal::Part { reason, unsent }) => {
+                    Some(Held::take(*command, orders, reason, unsent))
+                }
+                None => None,
+            };
+            let rounded = if rules.rounds_down {
+                round_openings_down(store, orders, minimum)
+            } else {
+                Vec::new()
+            };
+            return Ok((held, rounded));
+        }
+        Command::AmendOrder { id, amount, .. } => (id.as_str(), None, amount),
+        Command::AmendOrderWithSymbol {
+            id, symbol, amount, ..
+        } => (id.as_str(), Some(symbol.as_str()), amount),
+        _ => return Ok((None, Vec::new())),
+    };
+    if let Some(reason) = amend_refusal(store, id, symbol, *amount, minimum, rules) {
+        return Err(refused(reason));
+    }
+    let rounded = if rules.rounds_down {
+        round_amend_down(store, id, symbol, amount, minimum)
+    } else {
+        None
+    };
+    Ok((None, rounded.into_iter().collect()))
+}
+
 /// The refusal as the caller sees it: invalid input, and nothing was sent.
 pub fn refused(reason: String) -> VenueError {
     VenueError::new(reason)
@@ -599,6 +673,7 @@ mod tests {
         rounds_down: true,
         sizeless_close: false,
         close_stops_ignore_size: false,
+        in_coins: &[],
         venue: None,
     };
     fn rules(venue: &str) -> SizeRules<'_> {
@@ -1211,6 +1286,7 @@ mod tests {
     fn a_close_stop_is_sent_where_the_venue_ignores_its_size() {
         let ignoring = SizeRules {
             close_stops_ignore_size: true,
+            in_coins: &[],
             ..rules("Binance")
         };
         let check = |rows: &[PlaceOrderOpts]| {

@@ -26,8 +26,6 @@ export class BitruePublicWebsocket extends BaseWebSocket<BitrueExchange> {
   messageHandlers: MessageHandlers = {};
   private tickerSymbols = new Set<string>();
 
-  resolveRequests: Record<string, ((data: any) => void)[]> = {};
-
   private resolveMarketSymbol = (symbol: string) => {
     if (this.parent.store.marketsBySymbol[symbol]) {
       return symbol;
@@ -209,14 +207,8 @@ export class BitruePublicWebsocket extends BaseWebSocket<BitrueExchange> {
         }
         return;
       }
-      // {"event_rep":"rep","channel":"market_e_wifusdt_kline_30min","data":[{"amount":10423.6281,"close":2.8494,"ds":"2024-06-08
       if (json.ping !== undefined || json.event === 'ping') {
         this.handlePingEvent(json);
-      } else if (json.event_rep === 'rep') {
-        if (this.resolveRequests[json.channel]) {
-          this.resolveRequests[json.channel].forEach((resolve) => resolve(json));
-          this.resolveRequests[json.channel] = [];
-        }
       } else {
         // console.log(json);
         const handlers = this.messageHandlers[json.channel];
@@ -253,24 +245,6 @@ export class BitruePublicWebsocket extends BaseWebSocket<BitrueExchange> {
         this.parent.store.markets.map((row) => row.symbol),
       );
     })();
-  };
-
-  makeRequest = (topic: string): any => {
-    return new Promise((resolve, reject) => {
-      const rejectTimeout = setTimeout(() => {
-        this.resolveRequests[topic] = [];
-        reject(new Error('Request timeout'));
-      }, 5000);
-      const resolveHandler = (data: any) => {
-        clearTimeout(rejectTimeout);
-        resolve(data.data);
-      };
-      if (!this.resolveRequests[topic]) {
-        this.resolveRequests[topic] = [];
-      }
-      this.resolveRequests[topic].push(resolveHandler);
-      this.send(JSON.stringify({ event: 'req', params: { channel: topic, cb_id: nanoid() } }));
-    });
   };
 
   listenOrderBook = (symbol: string, callback: (orderBook: OrderBook) => void) => {
