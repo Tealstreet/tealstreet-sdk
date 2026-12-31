@@ -784,4 +784,21 @@ fn the_minimum_order_value_follows_the_catalogue_and_its_refresh() {
         assert_eq!(h.engine.store().catalogue_changed_since(mark), changed);
     }
     assert_eq!(value(&h, "BTCUSDT"), 9.0);
+
+    // The published value refuses an opening order before anything is sent. This one buys 0.01 at 100.
+    let place = |h: &mut Harness, command| {
+        h.command(Command::PlaceOrders {
+            command,
+            orders: vec![support::order()],
+        });
+    };
+    h.engine.store_mut().set_positions(Vec::new());
+    h.engine.store_mut().reconcile_positions(true);
+    place(&mut h, 40);
+    let refused = h.result(40).unwrap().clone().unwrap_err();
+    assert_eq!(
+        refused,
+        "This order is worth $1.00, and Bybit's minimum is $9. The smallest size that works here is 0.09 BTC."
+    );
+    assert!(!h.has_request("/v5/order/create"));
 }

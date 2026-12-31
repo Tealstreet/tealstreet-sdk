@@ -62,7 +62,8 @@ fn an_entry_worth_under_ten_dollars_is_refused_before_it_is_sent() {
         (
             eth("limit", "sell", 0.0333, Some(300.)),
             "order is worth $9.99",
-            "0.0334",
+            // Enough at the market too, which is 200.
+            "0.05",
         ),
         (
             eth("stop_market", "buy", 0.03, Some(300.)),

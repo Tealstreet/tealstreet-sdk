@@ -9,12 +9,17 @@ use safe_cex_engine::order_worth::{TooLittle, too_little};
 /// Why none of `orders` can be placed, if every one is an entry worth too little. A batch with one
 /// order Hyperliquid may take is left to Hyperliquid.
 pub(super) fn refusal(store: &Store, orders: &[PlaceOrderOpts]) -> Option<String> {
-    let mut small = orders.iter().map(|order| worth_too_little(store, order));
-    let first = small.next()??;
-    if !small.all(|small| small.is_some()) {
-        return None;
+    let small: Option<Vec<_>> = (orders.iter())
+        .map(|order| worth_too_little(store, order))
+        .collect();
+    let mut small = small?.into_iter();
+    let (order, mut first) = (orders.first()?, small.next()?);
+    // The size named has to do for every order of its market.
+    for (other, needs) in orders[1..].iter().zip(small) {
+        if other.symbol == order.symbol {
+            first.smallest = first.smallest.max(needs.smallest);
+        }
     }
-    let order = &orders[0];
     let (what, at) = match order.kind {
         OrderType::StopLoss | OrderType::TakeProfit => (
             small_stop::trigger_word(order.kind, false),

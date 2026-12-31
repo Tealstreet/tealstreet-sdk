@@ -513,7 +513,15 @@ pub fn placement_refusal(
         let market = store.market(&order.symbol)?;
         let least = minimum(market, order.kind);
         let amount = sent(order.amount, least.step, false);
-        let small = crate::order_worth::too_little(store, order, amount, least)?;
+        let mut small = crate::order_worth::too_little(store, order, amount, least)?;
+        // The trader sends the whole ladder again, so the size named has to do for each of its orders.
+        for other in orders {
+            if other.symbol == order.symbol && !closes(other) {
+                let least = minimum(market, other.kind);
+                small.smallest =
+                    (small.smallest).max(crate::order_worth::enough(store, other, least));
+            }
+        }
         Some(small.refusal(market, least.value, rules))
     };
     // The first opening order below the minimum of each market.
@@ -1308,6 +1316,38 @@ mod tests {
         let mut reducing = small;
         reducing.reduce_only = Some(true);
         assert_eq!(check(&[good, reducing]), None);
+    }
+
+    #[test]
+    fn the_size_named_works_for_every_order_of_the_ladder() {
+        let mut store = Store::default();
+        store.set_markets(vec![market(0.001, 0.001)]);
+        store.set_positions(Vec::new());
+        store.reconcile_positions(true);
+        let five = |market: &Market, _| OrderMinimum {
+            value: 5.0,
+            ..OrderMinimum::of_market(market)
+        };
+        let ladder = |amount| {
+            [90.0, 85.0, 80.0].map(|price| {
+                let mut order = row("BTCUSDT", "limit", amount, false);
+                order.price = Some(price);
+                order
+            })
+        };
+        let check =
+            |rows: &[PlaceOrderOpts]| placement_refusal(&store, rows, five, &rules("Bybit"));
+        // 0.056 would do for the first order, and be worth 4.48 at 80.
+        assert_eq!(
+            all(check(&ladder(0.055))).as_deref(),
+            Some(
+                "This order is worth $4.95, and Bybit's minimum is $5. The smallest size that works \
+                 here is 0.063 BTC. That is the BTCUSDT order, so none of the 3 orders were sent. \
+                 Use fewer orders or a larger total."
+            )
+        );
+        assert!(check(&ladder(0.062)).is_some());
+        assert_eq!(check(&ladder(0.063)), None);
     }
 
     #[test]

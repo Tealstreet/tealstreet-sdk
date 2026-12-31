@@ -1,7 +1,10 @@
 //! An opening order worth less than its exchange takes (`OrderMinimum::value`), judged so that only
 //! one the exchange would surely refuse is refused here (TEAL-1400).
-use crate::model::{Market, OrderSide, OrderType, PlaceOrderOpts, PositionSide, Ticker};
+use crate::model::{
+    Market, OrderSide, OrderType, PlaceOrderOpts, PositionSide, StopTriggerType, Ticker,
+};
 use crate::order_minimum::{OrderMinimum, SizeRules, worth};
+use crate::protective_amend::fresh_reference;
 use crate::store::Store;
 
 /// Spot exchanges may value a market order at an average of the last minutes.
@@ -17,8 +20,8 @@ pub struct TooLittle {
 }
 
 /// `Some` when `amount`, as sent, is worth less than `minimum` at every price the exchange may
-/// value `order` at. An order that could close a position is left to the exchange, and so is one
-/// whose price is not known.
+/// value `order` at. Left to the exchange: an order that could close a position, every sell on
+/// Spot, and one whose worth depends on a market price that is unknown or not fresh.
 #[inline(never)]
 pub fn too_little(
     store: &Store,
@@ -38,7 +41,8 @@ pub fn too_little(
     {
         return None;
     }
-    let (lowest, highest, rounding) = value_prices(store, market, order)?;
+    let prices = value_prices(store, market, order)?;
+    let (highest, rounding) = prices.highest?;
     if amount >= minimum.amount_at(market, highest * rounding) * (1.0 - 1e-9) {
         return None;
     }
@@ -46,7 +50,19 @@ pub fn too_little(
         worth: crate::num::significant15(
             minimum.value * amount / minimum.amount_at(market, highest),
         ),
-        smallest: round_up(minimum.required(market, lowest, false, 1), minimum.step),
+        smallest: enough(store, order, minimum),
+    })
+}
+
+/// A size of `order` that is enough at every known price the exchange may value it at, in
+/// order-amount units. Orders of one market are resent together, so a refusal names the largest.
+pub fn enough(store: &Store, order: &PlaceOrderOpts, minimum: OrderMinimum) -> f64 {
+    let prices = store.market(&order.symbol).and_then(|market| {
+        let prices = value_prices(store, market, order)?;
+        Some((market, prices.lowest))
+    });
+    prices.map_or(0.0, |(market, lowest)| {
+        round_up(minimum.required(market, lowest, false, 1), minimum.step)
     })
 }
 
@@ -85,34 +101,52 @@ impl TooLittle {
     }
 }
 
-/// Whether `order` could close a position, seen or not: exchanges let a small close through.
+/// Whether `order` could close a position, seen or not: exchanges let a small close through. On
+/// Spot that is every sell.
 fn may_close(store: &Store, market: &Market, order: &PlaceOrderOpts) -> bool {
     let closed = match order.side {
         OrderSide::Buy => PositionSide::Short,
         OrderSide::Sell => PositionSide::Long,
     };
-    market.is_spot != Some(true)
-        && (!store.positions_complete_for(&order.symbol)
+    if market.is_spot == Some(true) {
+        order.side == OrderSide::Sell
+    } else {
+        !store.positions_complete_for(&order.symbol)
             || store.loaded().positions_stale
             || store.positions().iter().any(|position| {
                 position.symbol == order.symbol
                     && position.side == closed
                     && position.contracts != 0.0
-            }))
+            })
+    }
 }
 
-/// The lowest and highest price the exchange may value `order` at, and how much higher still its
-/// own reading may be. A limit order that crosses the book may count at the market instead of at
-/// its limit (Hyperliquid, live 2026-12-28), so a sell never counts for less than the market.
-fn value_prices(store: &Store, market: &Market, order: &PlaceOrderOpts) -> Option<(f64, f64, f64)> {
+struct ValuePrices {
+    /// The lowest known price the exchange may value the order at.
+    lowest: f64,
+    /// The highest one, and how much higher still the exchange's own reading may be. `None` when
+    /// that is a market price and the one here is not fresh.
+    highest: Option<(f64, f64)>,
+}
+
+/// The prices the exchange may value `order` at. Some value a limit order at its own price, others
+/// at the market when it crosses the book (Hyperliquid, live 2026-12-28), so both count.
+fn value_prices(store: &Store, market: &Market, order: &PlaceOrderOpts) -> Option<ValuePrices> {
     let ticker = store.ticker(&order.symbol).and_then(market_prices);
+    let is_fresh = [StopTriggerType::MarkPrice, StopTriggerType::LastPrice]
+        .into_iter()
+        .any(|price| fresh_reference(store, &order.symbol, price, store.clock()).is_some());
+    let fresh = ticker.filter(|_| is_fresh);
     if order.kind == OrderType::Market && order.trigger_price.is_none() {
         let average = if market.is_spot == Some(true) {
             SPOT_AVERAGE
         } else {
             1.0
         };
-        return ticker.map(|(lowest, highest)| (lowest, highest, average));
+        return ticker.map(|(lowest, _)| ValuePrices {
+            lowest,
+            highest: fresh.map(|(_, highest)| (highest, average)),
+        });
     }
     let known = |price: &f64| price.is_finite() && *price > 0.0;
     let own = [order.price, order.trigger_price]
@@ -120,23 +154,17 @@ fn value_prices(store: &Store, market: &Market, order: &PlaceOrderOpts) -> Optio
         .flatten()
         .filter(known);
     let (lowest, highest) = own.fold(None, widen)?;
+    let or_market = ticker.map_or(lowest, |(market, _)| lowest.min(market));
     let (lowest, highest) = match (order.kind, order.trigger_price, order.side) {
-        (OrderType::StopLoss | OrderType::TakeProfit, ..) => (lowest, highest),
-        (OrderType::Limit, None, OrderSide::Buy) => (
-            ticker.map_or(lowest, |(market, _)| lowest.min(market)),
-            highest,
-        ),
-        (OrderType::Limit, None, OrderSide::Sell) => {
-            let (low, high) = ticker?;
-            (lowest.max(low), highest.max(high))
-        }
-        _ => {
-            let (low, high) = ticker?;
-            (lowest.min(low), highest.max(high))
-        }
+        (OrderType::StopLoss | OrderType::TakeProfit, ..) => (lowest, Some(highest)),
+        (OrderType::Limit, None, OrderSide::Buy) => (or_market, Some(highest)),
+        _ => (or_market, fresh.map(|(_, market)| highest.max(market))),
     };
     let tick = Some(market.precision.price).filter(known).unwrap_or(0.0);
-    Some((lowest, highest, PRICE_ROUNDING + tick / highest))
+    Some(ValuePrices {
+        lowest,
+        highest: highest.map(|highest| (highest, PRICE_ROUNDING + tick / highest)),
+    })
 }
 
 /// Which market price an exchange reads is not always published, so all of them count.
@@ -203,17 +231,22 @@ mod tests {
         }
     }
 
-    fn small(store: &Store, kind: &str, side: &str, price: f64, amount: f64) -> bool {
-        let order: PlaceOrderOpts = serde_json::from_value(serde_json::json!({
+    fn order(kind: &str, side: &str, price: f64, amount: f64) -> PlaceOrderOpts {
+        serde_json::from_value(serde_json::json!({
             "symbol": "A", "type": kind, "side": side, "amount": amount, "price": price,
         }))
-        .unwrap();
-        let market = store.market("A").unwrap();
-        let minimum = OrderMinimum {
+        .unwrap()
+    }
+
+    fn ten(store: &Store) -> OrderMinimum {
+        OrderMinimum {
             value: 10.0,
-            ..OrderMinimum::of_market(market)
-        };
-        too_little(store, &order, amount, minimum).is_some()
+            ..OrderMinimum::of_market(store.market("A").unwrap())
+        }
+    }
+
+    fn small(store: &Store, kind: &str, side: &str, price: f64, amount: f64) -> bool {
+        too_little(store, &order(kind, side, price, amount), amount, ten(store)).is_some()
     }
 
     #[test]
@@ -227,6 +260,7 @@ mod tests {
             ("limit", "sell", 50.0, 0.1, false),
             ("limit", "sell", 200.0, 0.05, false),
             ("market", "buy", 50.0, 0.09, true),
+            ("market", "sell", 50.0, 0.09, true),
             ("market", "sell", 50.0, 0.1, false),
         ] {
             let found = small(&perp, kind, side, price, amount);
@@ -234,7 +268,43 @@ mod tests {
         }
         // 0.092 is worth 9.57 at 104, and 10.05 at an average that is 5% higher.
         assert!(small(&perp, "market", "buy", 0.0, 0.092));
-        assert!(!small(&store(true, "USDT"), "market", "buy", 0.0, 0.092));
+        let spot = store(true, "USDT");
+        assert!(!small(&spot, "market", "buy", 0.0, 0.092));
+        assert!(small(&spot, "market", "buy", 0.0, 0.09));
+        for kind in ["market", "limit"] {
+            assert!(!small(&spot, kind, "sell", 50.0, 0.01), "{kind}");
+        }
+    }
+
+    #[test]
+    fn only_a_fresh_market_price_counts() {
+        let mut store = store(false, "USDT");
+        let cases = [("market", "buy"), ("market", "sell"), ("limit", "sell")];
+        for (seconds, wanted) in [(5.0, true), (5.1, false)] {
+            store.set_clock(seconds * 1_000.0);
+            for (kind, side) in cases {
+                let found = small(&store, kind, side, 50.0, 0.09);
+                assert_eq!(found, wanted, "{kind} {side} after {seconds} s");
+            }
+            // A buy limit never counts for more than its own price.
+            assert!(small(&store, "limit", "buy", 50.0, 0.19));
+        }
+        store.observe_ticker_fields("A", 1 << 2);
+        assert!(small(&store, "market", "sell", 50.0, 0.09), "seen again");
+    }
+
+    #[test]
+    fn the_size_named_is_enough_at_the_lowest_price() {
+        let store = store(false, "USDT");
+        for (kind, side, price, wanted) in [
+            ("limit", "buy", 80.0, 0.13),
+            ("limit", "sell", 80.0, 0.13),
+            ("limit", "sell", 200.0, 0.1),
+            ("market", "sell", 0.0, 0.1),
+        ] {
+            let order = order(kind, side, price, 0.01);
+            assert_eq!(enough(&store, &order, ten(&store)), wanted, "{kind} {side}");
+        }
     }
 
     #[test]
