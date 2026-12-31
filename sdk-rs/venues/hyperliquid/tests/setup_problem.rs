@@ -271,3 +271,19 @@ fn a_page_engine_refuses_with_the_same_words_and_adds_no_second_notice() {
     );
     assert!(rig.writes.is_empty());
 }
+
+/// Starting an engine seals its key check, so the check is always over when the account loads: a bad
+/// key can't come to light behind the notice. Hosts wait for it (`prepareAddressSetup`, the native server's `run`).
+#[test]
+fn a_key_check_never_ends_after_the_account_started_to_load() {
+    let (provider, identities) = support::agent(&"0".repeat(64));
+    let mut engine = safe_cex_engine::test_support::seeded_engine(Hyperliquid::new(Options {
+        credentials: identities.primary.clone(),
+        ..account(None)
+    }));
+    engine.set_signer(Some(provider)).unwrap();
+    engine.set_identities(identities).unwrap();
+    engine.start(1000.);
+    assert!(engine.initialize_address_nonce(1001.).is_err());
+    assert!(engine.reinitialize_address_nonce(1001.).is_err());
+}
