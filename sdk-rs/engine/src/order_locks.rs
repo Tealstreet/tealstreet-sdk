@@ -1348,19 +1348,19 @@ mod unconfirmed_tests {
     use OrderSide::{Buy, Sell};
 
     /// Admits a placement of `(symbol, side)` orders, as a command that holds no scope does.
-    fn place(locks: &mut OrderLocks, command: CommandId, orders: serde_json::Value) {
-        let command = Command::PlaceOrders {
-            command,
-            orders: serde_json::from_value(orders).unwrap(),
-        };
+    fn place(locks: &mut OrderLocks, command: CommandId, orders: Vec<PlaceOrderOpts>) {
+        let command = Command::PlaceOrders { command, orders };
         let closes = Admission {
             only_closes: true,
             ..Admission::default()
         };
         (locks.admit_unscoped(&command, &Store::default(), closes)).unwrap();
     }
-    fn limit(symbol: &str, side: &str) -> serde_json::Value {
-        serde_json::json!({"symbol": symbol, "type": "limit", "side": side, "amount": 1, "price": 1})
+    fn limit(symbol: &str, side: &str) -> PlaceOrderOpts {
+        let order = format!(
+            r#"{{"symbol":"{symbol}","type":"limit","side":"{side}","amount":1,"price":1}}"#
+        );
+        serde_json::from_str(&order).unwrap()
     }
     fn told(locks: &OrderLocks) -> Vec<(String, Option<OrderSide>)> {
         locks.unconfirmed().unwrap()
@@ -1370,8 +1370,8 @@ mod unconfirmed_tests {
     fn a_write_is_unconfirmed_from_its_send_until_its_answer_or_a_fresh_read() {
         let mut locks = OrderLocks::fencing_placements(true);
         assert_eq!(told(&locks), []);
-        place(&mut locks, 1, serde_json::json!([limit("BTC", "buy")]));
-        place(&mut locks, 2, serde_json::json!([limit("ETH", "sell")]));
+        place(&mut locks, 1, vec![limit("BTC", "buy")]);
+        place(&mut locks, 2, vec![limit("ETH", "sell")]);
         let both = [("BTC".to_owned(), Some(Buy)), ("ETH".into(), Some(Sell))];
         assert_eq!(told(&locks), both, "in flight");
         locks.settle_mark(1, false);
@@ -1384,21 +1384,21 @@ mod unconfirmed_tests {
     #[test]
     fn a_side_is_named_only_where_every_order_of_the_coin_has_it() {
         let mut locks = OrderLocks::fencing_placements(true);
-        place(&mut locks, 1, serde_json::json!([limit("BTC", "buy")]));
+        place(&mut locks, 1, vec![limit("BTC", "buy")]);
         locks.settle_mark(1, true);
-        place(&mut locks, 2, serde_json::json!([limit("BTC", "buy")]));
+        place(&mut locks, 2, vec![limit("BTC", "buy")]);
         assert_eq!(told(&locks), [("BTC".to_owned(), Some(Buy))]);
         locks.settle_mark(2, true);
         assert_eq!(told(&locks), [("BTC".to_owned(), Some(Buy))]);
-        place(&mut locks, 3, serde_json::json!([limit("BTC", "sell")]));
+        place(&mut locks, 3, vec![limit("BTC", "sell")]);
         assert_eq!(told(&locks), [("BTC".to_owned(), None)]);
         locks.settle_mark(3, true);
         assert_eq!(told(&locks), [("BTC".to_owned(), None)]);
 
         // An entry's own stop is an order on the other side.
         let mut with_stop = limit("ETH", "buy");
-        with_stop["stopLoss"] = 0.5.into();
-        place(&mut locks, 4, serde_json::json!([with_stop]));
+        with_stop.stop_loss = Some(0.5);
+        place(&mut locks, 4, vec![with_stop]);
         assert!(told(&locks).contains(&("ETH".to_owned(), None)));
     }
 
