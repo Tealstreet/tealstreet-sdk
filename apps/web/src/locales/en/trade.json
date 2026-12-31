@@ -81,6 +81,7 @@
     "placement-batch-too-small-hint": "Use fewer orders or a larger total.",
     "placement-batch-entry-not-sent": "That is the {{symbol}} order, so it wasn't sent.",
     "placement-batch-entries-not-sent": "That is the {{symbol}} order, so none of the {{total}} opening orders on that market were sent.",
+    "placement-batch-none-sent": "That is the {{symbol}} order, so none of the {{total}} orders were sent.",
     "placement-batch-exits-not-sent": "Closes, stops and take profits that may belong to an unsent order weren't sent either.",
     "placement-batch-others-sent": "The other orders were sent.",
     "demo-mode-banner": "Demo Mode - Trading on Bybit Demo with default demo account. Sign in to trade with your own account.",
