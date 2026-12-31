@@ -117,11 +117,13 @@ pub fn settled_fills(
     now: f64,
     trades: &[(&str, &str, &str)],
 ) -> Vec<(u32, f64, f64)> {
-    let rows: Vec<_> = (trades.iter().enumerate())
+    // As Bitunix lists them: newest first, in whole seconds, with IDs that say nothing.
+    let rows: Vec<_> = (trades.iter().enumerate().rev())
         .map(|(n, (order, quantity, price))| {
             format!(
-                r#"{{"tradeId":"t{n}","orderId":"{order}","symbol":"BTCUSDT","qty":"{quantity}","price":"{price}","ctime":"{}"}}"#,
-                1_700_000_000_000 + n
+                r#"{{"tradeId":"{}","orderId":"{order}","symbol":"BTCUSDT","qty":"{quantity}","price":"{price}","ctime":"{}"}}"#,
+                (n + 3) * 7_919 % 101,
+                1_700_000_000_000 + n * 1_000
             )
         })
         .collect();

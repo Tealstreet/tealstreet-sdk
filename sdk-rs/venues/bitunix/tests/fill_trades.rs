@@ -13,6 +13,8 @@ struct Harness {
     now: f64,
     timers: Vec<(TimerId, f64)>,
     looked: Vec<HttpRequest>,
+    /// The open orders Bitunix lists; its other account reads stay unanswered.
+    listed: String,
 }
 impl Harness {
     fn new() -> Self {
@@ -23,6 +25,7 @@ impl Harness {
             now: 100.0,
             timers: Vec::new(),
             looked: Vec::new(),
+            listed: String::new(),
         };
         h.collect();
         h.fills();
@@ -32,6 +35,21 @@ impl Harness {
         for action in safe_cex_engine::test_support::prepared_actions(&mut self.engine, self.now) {
             match action {
                 Action::Http(request) if request.url.contains(TRADES) => self.looked.push(request),
+                Action::Http(request)
+                    if !self.listed.is_empty() && request.url.contains("get_pending_orders") =>
+                {
+                    let body = if request.url.contains("/tpsl/") {
+                        r#"{"code":0,"data":[]}"#.into()
+                    } else {
+                        format!(r#"{{"code":0,"data":{{"orderList":[{}]}}}}"#, self.listed)
+                    };
+                    self.respond(&request, 200, &body);
+                }
+                Action::WsConnect { socket, url, .. } if url.contains("/private/") => {
+                    self.socket = socket;
+                    self.engine.handle(self.now, Event::WsOpened { socket });
+                    self.collect();
+                }
                 Action::SetTimer { timer, at_ms } => {
                     self.timers.retain(|(known, _)| *known != timer);
                     self.timers.push((timer, at_ms));
@@ -213,6 +231,140 @@ fn one_look_up_answers_for_every_fill_that_waits() {
     assert_eq!(fills, expected);
 }
 
+/// Live 2026-12-31: times are whole seconds, IDs are random, and the list gives one second's trades
+/// in another order from one read to the next. An order works through the book, so a buy pays more
+/// with each trade.
+#[test]
+fn neither_the_lists_order_nor_the_ids_say_which_trade_came_first() {
+    let rows = [
+        trade("1043", "a", 5_000, "1", "60002"),
+        trade("99871", "a", 6_000, "1", "59990"),
+        trade("20", "a", 5_000, "1", "60001"),
+        trade("777", "a", 5_000, "1", "60000"),
+    ];
+    for turn in 0..rows.len() {
+        let mut h = Harness::new();
+        h.create("a", 5_000);
+        for total in ["1", "2", "3", "4"] {
+            h.total("a", 5_000, total, "60000");
+        }
+        h.fills();
+        h.wait(500.0);
+        let mut listed = rows.clone();
+        listed.rotate_left(turn);
+        h.answer(&listed);
+        assert_eq!(
+            h.fills(),
+            [
+                known("20", "a", 1.0, 60001.0),
+                known("1043", "a", 1.0, 60002.0),
+                known("99871", "a", 1.0, 59990.0)
+            ]
+        );
+    }
+}
+
+#[test]
+fn an_earlier_trade_that_is_listed_late_costs_no_later_one_its_price() {
+    let mut h = Harness::new();
+    h.create("a", 5_000);
+    for total in ["1", "2", "3"] {
+        h.total("a", 5_000, total, "60000");
+    }
+    h.fills();
+    h.wait(500.0);
+    let (t1, t2, t3) = (
+        trade("t1", "a", 5_000, "1", "60000"),
+        trade("t2", "a", 6_000, "1", "60001"),
+        trade("t3", "a", 7_000, "1", "60002"),
+    );
+    h.answer(&[t3.clone(), t1.clone()]);
+    assert!(h.fills().is_empty());
+    h.wait(2_000.0);
+    h.answer(&[t3, t2, t1]);
+    assert_eq!(
+        h.fills(),
+        [
+            known("t2", "a", 1.0, 60001.0),
+            known("t3", "a", 1.0, 60002.0)
+        ]
+    );
+    h.wait(120_000.0);
+    assert!(h.looked.is_empty() && h.fills().is_empty(), "once");
+}
+
+#[test]
+fn only_the_part_whose_trade_never_comes_has_no_price() {
+    // It stays away for good, or is listed after it was given up on.
+    for late in [false, true] {
+        let mut h = Harness::new();
+        h.create("a", 5_000);
+        for total in ["1", "2", "4"] {
+            h.total("a", 5_000, total, "60000");
+        }
+        h.fills();
+        let mut rows = vec![
+            trade("t3", "a", 7_000, "2", "60002"),
+            trade("t1", "a", 5_000, "1", "60000"),
+        ];
+        let mut fills = Vec::new();
+        while fills.is_empty() && h.now < 60_000.0 {
+            h.wait(500.0);
+            if h.now == 5_100.0 {
+                // A later fill does not wait longer for it, nor is it given up on with it.
+                h.total("a", 5_000, "5", "60000");
+            }
+            if !h.looked.is_empty() {
+                h.answer(&rows);
+                fills = h.fills();
+            }
+        }
+        assert_eq!(h.now, 30_100.0);
+        assert_eq!(fills, [known("t3", "a", 2.0, 60002.0), unknown("a", 1.0)]);
+        rows.insert(0, trade("t4", "a", 8_000, "1", "60003"));
+        if late {
+            rows.push(trade("t2", "a", 6_000, "1", "60001"));
+        }
+        h.wait(5_000.0);
+        h.answer(&rows);
+        assert_eq!(h.fills(), [known("t4", "a", 1.0, 60003.0)], "late {late}");
+    }
+}
+
+#[test]
+fn a_fill_that_waits_through_a_reconnect_is_announced_exactly_once() {
+    let mut h = Harness::new();
+    h.create("a", 5_000);
+    h.total("a", 5_000, "1", "60000");
+    h.total("a", 5_000, "2", "60000");
+    h.fills();
+    h.listed = r#"{"symbol":"BTCUSDT","orderId":"a","side":"BUY","orderType":"LIMIT","qty":"10","price":"60000","tradeQty":"2","avgPrice":"60000"}"#.into();
+    let old = h.socket;
+    h.engine.handle(
+        h.now,
+        Event::WsClosed {
+            socket: old,
+            code: 1006,
+        },
+    );
+    h.collect();
+    h.wait(400.0);
+    assert!(h.fills().is_empty());
+    // The look-up goes out whether or not the stream is back.
+    h.wait(5_000.0);
+    assert_ne!(h.socket, old, "reconnected");
+    h.total("a", 5_000, "2", "60000");
+    let rows = [
+        trade("t2", "a", 6_000, "1", "60001"),
+        trade("t1", "a", 5_000, "1", "60000"),
+    ];
+    h.answer(&rows);
+    assert_eq!(h.fills(), [known("t2", "a", 1.0, 60001.0)]);
+    h.total("a", 5_000, "2", "60000");
+    h.wait(10_000.0);
+    assert!(h.looked.is_empty() && h.fills().is_empty(), "once");
+}
+
 #[test]
 fn look_ups_are_never_closer_than_two_seconds() {
     let mut h = Harness::new();
@@ -240,7 +392,7 @@ fn look_ups_are_never_closer_than_two_seconds() {
 }
 
 #[test]
-fn trades_up_to_a_total_the_stream_stated_are_announced_and_the_rest_waits() {
+fn trades_are_announced_once_they_add_up_to_the_last_total_and_no_further() {
     let mut h = Harness::new();
     h.create("a", 5_000);
     h.total("a", 5_000, "1", "60000");
@@ -254,13 +406,7 @@ fn trades_up_to_a_total_the_stream_stated_are_announced_and_the_rest_waits() {
         trade("t1", "a", 5_100, "1", "60000"),
     ];
     h.answer(&first);
-    assert_eq!(
-        h.fills(),
-        [
-            known("t2", "a", 0.5, 60001.0),
-            known("t3", "a", 1.5, 60002.0)
-        ]
-    );
+    assert!(h.fills().is_empty());
     h.wait(2_000.0);
     // Its last trade is there now, and one the stream has not told of yet.
     let mut rows = vec![
@@ -269,7 +415,14 @@ fn trades_up_to_a_total_the_stream_stated_are_announced_and_the_rest_waits() {
     ];
     rows.extend(first);
     h.answer(&rows);
-    assert_eq!(h.fills(), [known("t4", "a", 1.0, 60003.0)]);
+    assert_eq!(
+        h.fills(),
+        [
+            known("t2", "a", 0.5, 60001.0),
+            known("t3", "a", 1.5, 60002.0),
+            known("t4", "a", 1.0, 60003.0)
+        ]
+    );
     h.total("a", 5_000, "5", "60000");
     h.wait(2_000.0);
     h.answer(&rows);
@@ -369,7 +522,11 @@ fn a_full_page_is_read_on_and_a_row_that_moves_to_the_next_counts_once() {
         .chain([trade("t2", "a", 5_200, "0.01", "60002")])
         .collect();
     h.answer(&newer);
-    assert!(h.fills().is_empty());
+    // Pages are a quarter of a second apart, and a new fill does not disturb them.
+    h.wait(200.0);
+    h.total("a", 5_000, "2", "60000");
+    assert!(h.looked.is_empty() && h.fills().is_empty());
+    h.wait(50.0);
     assert!(h.looked[0].url.contains("skip=100"), "{}", h.looked[0].url);
     h.answer(&[
         trade("t2", "a", 5_200, "0.01", "60002"),

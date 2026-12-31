@@ -1108,6 +1108,9 @@ impl BitunixFutures {
             self.account.filled.retain(|id, _| {
                 self.account.terminal.contains_key(id) || cx.store.order(id).is_some()
             });
+            self.settling.retain(|id| {
+                self.account.terminal.contains_key(id) || cx.store.order(id).is_some()
+            });
             // Deferred metadata follows the same bounded lifetime as execution watermarks.
             self.account.pending_executions.retain(|id, _| {
                 self.account.terminal.contains_key(id) || cx.store.order(id).is_some()
