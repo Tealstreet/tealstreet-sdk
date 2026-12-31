@@ -1,7 +1,7 @@
 //! Market-shaped order policy; arithmetic stays in `order`.
 use crate::{
-    NativeSizeInputs, NativeSizeMarket, handle_rounding_error, js_number_string, math_min,
-    math_round, native_position_size, order,
+    NativeSizeInputs, NativeSizeMarket, js_number_string, math_min, native_position_size, order,
+    round_to_nearest_multiple as nearest, round_to_nearest_multiple_down as nearest_down,
 };
 use safe_cex_types::{
     Market, Order, OrderSide, OrderStatus, OrderType, PlaceOrderOpts, Position, PositionMode,
@@ -35,15 +35,6 @@ impl std::error::Error for ScriptValidationError {}
 fn truthy(value: f64) -> bool {
     value != 0.0 && !value.is_nan()
 }
-fn nearest(value: f64, step: f64) -> f64 {
-    handle_rounding_error(math_round(value / step) * step)
-}
-fn nearest_down(value: f64, step: f64) -> f64 {
-    let quotient = value / step;
-    let rounded = math_round(quotient);
-    let exact = (quotient - rounded).abs() <= crate::math_max(1.0, quotient.abs()) * 1e-12;
-    handle_rounding_error(if exact { rounded } else { quotient.floor() } * step)
-}
 fn amount_step(market: &Market) -> f64 {
     if truthy(market.precision.amount) {
         market.precision.amount
@@ -61,6 +52,8 @@ pub fn round_order_price(raw: f64, market: &Market) -> f64 {
         },
     )
 }
+/// Sizes an order whose direction the caller does not know, so it never means "down": a stop or
+/// a close rounded down can leave part of a position unprotected.
 pub fn round_order_size(raw: f64, market: &Market, exchange_name: Option<&str>) -> f64 {
     if order::should_round_size_down(market, exchange_name) {
         nearest_down(raw, amount_step(market))
@@ -68,6 +61,12 @@ pub fn round_order_size(raw: f64, market: &Market, exchange_name: Option<&str>) 
         nearest(raw, amount_step(market))
     }
 }
+/// Only for a size that opens or grows a position: never above `raw` (TEAL-1400). Never for a
+/// stop, a take-profit or a close.
+pub fn round_opening_size_down(raw: f64, market: &Market) -> f64 {
+    order::floor_to_step(raw, amount_step(market))
+}
+/// The size of an order that can only reduce.
 pub fn round_order_size_to_nearest(raw: f64, market: &Market) -> f64 {
     nearest(raw, amount_step(market))
 }
@@ -76,6 +75,40 @@ pub fn round_market_close_size(raw: f64, market: &Market) -> f64 {
 }
 pub fn round_market_order_size(raw: f64, market: &Market, reduce_only: bool) -> f64 {
     order::round_market_order_size(raw, amount_step(market), reduce_only)
+}
+
+/// The size that is sent for `order` when `raw` is entered.
+pub fn sendable_order_size(
+    raw: f64,
+    order: &PlaceOrderOpts,
+    market: &Market,
+    exchange_name: Option<&str>,
+) -> f64 {
+    order::sendable_size(
+        raw,
+        amount_step(market),
+        only_reduces(order, market),
+        order::should_round_size_down(market, exchange_name),
+    )
+}
+
+/// Whether an order can only reduce a position.
+pub fn only_reduces(order: &PlaceOrderOpts, market: &Market) -> bool {
+    safe_cex_position_math::can_only_reduce(
+        order.reduce_only == Some(true) || order.close == Some(true),
+        is_stop_like_order_type(order.r#type) || is_linked_exit_pair(order),
+        market.is_spot == Some(true),
+        order.side == OrderSide::Sell,
+    )
+}
+
+/// A stop loss and a take profit on one conditional order with no price or trigger of its own.
+fn is_linked_exit_pair(order: &PlaceOrderOpts) -> bool {
+    order.r#type == OrderType::Conditional
+        && order.price.is_none()
+        && order.trigger_price.is_none()
+        && order.stop_loss.is_some_and(|price| price != 0.0)
+        && order.take_profit.is_some_and(|price| price != 0.0)
 }
 
 /// A store's positions, with whether the list is out of date.
@@ -278,10 +311,11 @@ pub fn prepare_order<T: Borrow<PlaceOrderOpts> + BorrowMut<PlaceOrderOpts> + Clo
     context: OrderPolicyContext<'_>,
 ) -> Result<T, ScriptValidationError> {
     let opts = input.borrow();
-    let amount = if opts.reduce_only == Some(true) && opts.r#type == OrderType::Market {
+    let spot = context.market.is_spot == Some(true);
+    let amount = if opts.reduce_only == Some(true) && opts.r#type == OrderType::Market && !spot {
         round_market_order_size(opts.amount, context.market, true)
     } else {
-        round_order_size(opts.amount, context.market, context.exchange_name)
+        sendable_order_size(opts.amount, opts, context.market, context.exchange_name)
     };
     let infinity_stop = opts.amount == 0.0 && is_stop_like_order_type(opts.r#type);
     if infinity_stop {

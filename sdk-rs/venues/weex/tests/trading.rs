@@ -423,7 +423,7 @@ fn oversized_orders_send_one_ts_rounded_payload_and_surface_native_refusal() {
         (12.0, 5.0, 1.0, "12"),
         (10.0, 5.0, 1.0, "10"),
         (7.0, 3.0, 0.5, "7"),
-        (1.0005, 0.3, 0.001, "1.001"),
+        (1.0005, 0.3, 0.001, "1"),
     ] {
         let mut e = engine();
         e.store_mut().update_markets(|market| {

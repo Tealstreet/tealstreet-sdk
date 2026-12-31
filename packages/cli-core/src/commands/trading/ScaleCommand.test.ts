@@ -535,6 +535,20 @@ describe('ScaleCommand — multi-order single placeOrders call', () => {
   });
 });
 
+// The same rows as `sdk-rs/algos/exec/tests/order_tools.rs`.
+describe('ScaleCommand — scaled orders never add up to more than the size entered', () => {
+  const rows = async (command: string, positions: unknown[] = []) => {
+    const ex = makeExchange();
+    ex.store!.positions = positions as never;
+    await new ScaleCommand().execute(ctx(command.split(' '), ex));
+    return placedOrders(ex).map((order) => order.amount);
+  };
+
+  it('splits 11 steps over 3 rows without rounding a row up', async () => {
+    expect(await rows('scale buy $550 into 3 from 49000 to 51000')).toEqual([0.003, 0.003, 0.003]);
+  });
+});
+
 describe('ScaleCommand — suffix-USD size regression', () => {
   let cmd: ScaleCommand;
   beforeEach(() => {

@@ -68,6 +68,7 @@ import { adjust } from '../../../utils/safe-math';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize } from '../orderSizes';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, replacing } from '../stopEntryLegs';
 import { createAPI, createEdgeAPI, createTradingAPI } from './grvt.api';
 import { grvtNanoseconds, grvtScaledUint64, grvtUint64 } from './grvt.integer';
@@ -1515,7 +1516,7 @@ export class GrvtExchange extends BaseExchange {
       // Round to the nearest multiple of the step size
       const executionPrice = execution?.limitPrice ?? opts.price;
       const price = type === 'LIMIT' && executionPrice ? adjust(executionPrice, market.precision.price) : 0;
-      const size = adjust(opts.amount, market.precision.amount);
+      const size = orderSize(opts, market.precision.amount);
 
       this.log(`Precision - price: ${market.precision.price}, amount: ${market.precision.amount}`, LogSeverity.Debug);
       this.log(`Adjusted - price: ${price}, size: ${size} (from ${opts.amount})`, LogSeverity.Debug);

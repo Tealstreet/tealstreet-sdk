@@ -96,6 +96,22 @@ describe('sizing', () => {
     });
   });
 
+  // TEAL-1400
+  it('rounds an opening size down when asked, on linear and inverse markets', () => {
+    for (const isInverse of [false, true]) {
+      for (const contractSize of [0.001, 1, 10, 100]) {
+        const market = createLinearMarket({ isInverse, contractSize, precision: { amount: 1, price: 0.01 } });
+        for (const quote of [1_234.5, 9_999.99, 150_000]) {
+          const native = convertFromQuoteSizeToNative(quote, market, 0.5, 'down');
+          expect(native * contractSize * (isInverse ? 1 : 0.5)).toBeLessThanOrEqual(quote);
+        }
+        expect(convertFromBaseSizeToNative(3 * contractSize, market, 1, undefined, 'down')).toBe(3);
+        expect(convertFromBaseSizeToNative(3.9 * contractSize, market, 1, undefined, 'down')).toBe(3);
+        expect(convertFromBaseSizeToNative(3.9 * contractSize, market, 1)).toBe(4);
+      }
+    }
+  });
+
   describe('convertFromBaseSizeToNative', () => {
     it('should convert base size to native for linear market', () => {
       const market = createLinearMarket();

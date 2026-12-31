@@ -28,4 +28,5 @@ KNOWN-ISSUE (TEAL-1113): order units are inconsistent here. The futures docs' ow
 counts contracts (a position of 30 E-BTC-USDT at 26017.69 has `positionBalance` 78.05, i.e. 30 x 0.0001),
 and placement sends `amount` as `volume` unscaled, yet the step, limits and position `contracts` are
 treated as coin. `contract_size` must stay the multiplier until those are fixed together: publishing 1
-would shrink every dollar-sized order by it. Not measured live (no team key).
+would shrink every dollar-sized order by it. Order units never measured live (no team key), so Bitrue is
+left out of the round-down rule for opening orders and of the shared lot splitting (TEAL-1400).

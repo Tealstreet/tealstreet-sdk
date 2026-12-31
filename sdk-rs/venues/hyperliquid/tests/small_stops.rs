@@ -543,6 +543,45 @@ fn each_kind_of_partial_stop_has_its_own_minimum() {
     }
 }
 
+/// An entry goes out rounded down (TEAL-1400), and its stop is worth what that size is worth.
+#[test]
+fn the_stop_of_an_entry_is_judged_at_the_size_that_is_sent() {
+    // At 80 a partial stop needs 0.139: 0.138999 is sent as 0.13899, not as the nearest 0.139.
+    let sent = place(
+        &mut holding(2.),
+        json!([entry("BTC-PERP", 0.138999, 95., 80.)]),
+    );
+    assert!(!sent.write);
+    let refusal = sent.refusal.expect("a stop too small to be carried out");
+    assert!(refusal.message.contains("worth $11.11"), "{refusal:?}");
+    let sent = place(
+        &mut holding(2.),
+        json!([entry("BTC-PERP", 0.139009, 95., 80.)]),
+    );
+    assert!(sent.write, "{:?}", sent.refusal);
+}
+
+/// A batch without its too small entry (TEAL-1400) is held to the minimum of a partial stop as any other.
+#[test]
+fn a_batch_sent_in_part_keeps_the_minimum_of_a_partial_stop() {
+    let close =
+        json!({"symbol":"BTC-PERP","type":"market","side":"sell","amount":1,"reduceOnly":true});
+    let nothing =
+        json!({"symbol":"ETH-PERP","type":"limit","side":"buy","amount":0.00001,"price":150});
+    for (size, is_sent) in [(0.04, false), (0.5, true)] {
+        let sent = place(&mut holding(2.), json!([close, nothing, stop(size)]));
+        assert_eq!(sent.write, is_sent, "{size}: {:?}", sent.refusal);
+        if let Some(refusal) = sent.refusal {
+            assert_eq!(refusal.outcome, Some(Outcome::NotSent));
+            assert!(
+                refusal.message.contains("so it wasn't sent."),
+                "{refusal:?}"
+            );
+            assert!(refusal.message.contains("worth $3.20"), "{refusal:?}");
+        }
+    }
+}
+
 #[test]
 fn auto_stop_losss_own_partial_stop_under_the_minimum_closes_the_whole_position() {
     let mut order = stop(0.04);
