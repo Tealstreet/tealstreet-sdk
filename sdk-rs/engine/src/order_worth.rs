@@ -259,7 +259,7 @@ mod tests {
             rounds_down: true,
             sizeless_close: false,
             close_stops_ignore_size: false,
-            in_coins: false,
+            in_coins: &[],
             venue: Some("Binance"),
         };
         assert_eq!(
