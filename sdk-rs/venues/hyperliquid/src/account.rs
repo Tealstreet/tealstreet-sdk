@@ -1035,9 +1035,8 @@ impl Hyperliquid {
         self.spot || m.is_spot != Some(true)
     }
     pub(crate) fn seed_setting(&self, m: &Market) -> MarketSetting {
-        // HIP-3 assets get no activeAssetData feed, so this seed is what a flat one shows;
-        // TS writes every HIP-3 asset isolated.
-        let isolated = self.isolated_only.contains(&m.symbol) || m.id.contains(':');
+        // Hyperliquid's own default, builder exchanges included, until the coin's setting is read.
+        let isolated = self.isolated_only.contains(&m.symbol);
         MarketSetting {
             leverage: if self.spot || m.is_spot == Some(true) {
                 1.0
