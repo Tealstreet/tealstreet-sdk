@@ -52,7 +52,9 @@ trades (`GET /fapi/v2/myTrades`), and gets the order's average, or no price, if 
   10 pages. A list still cut off then never counts.
 - What an order filled before the session is old. Its trades' times say which part that is, and they are
   Bitrue's, so the start is put on Bitrue's clock first (`GET /fapi/v1/time`, unsigned, once at login).
-  Trades wait for that read; after five failures, about 30 s, this computer's clock has to do.
+  Trades wait for that read, how an order ended does not. A limit only delays it. After five other
+  failures, about 30 s, this computer's clock has to do, and Bitrue's is asked for again every minute:
+  once read, it judges everything not announced yet.
 
 **How an order ended.** One that leaves the open orders without an event is looked up after 2 s
 (`GET /fapi/v2/order`).
@@ -63,10 +65,16 @@ trades (`GET /fapi/v2/myTrades`), and gets the order's average, or no price, if 
 - After a reconnect the trades of markets with an order or a position are searched for orders that
   were never seen.
 - Without a stream, for good or for more than 30 s, a market's trades are searched whenever an account
-  read shows its position changed, from the read before. A position opened and closed again between two
-  reads, 2 s apart, is not noticed.
+  read shows its position changed, from the read before.
 - Five answers that settle nothing (about 30 s), or 15 minutes of failures, report the order once as
   not known, as `order.partially_filled`, which hosts show.
+
+**Accepted limits.**
+
+- Without a stream, a position opened and closed again between two account reads, 2 s apart, is not
+  noticed, so its fills are not announced.
+- Bitrue's clock is known to about half the round trip of its read. A fill within those milliseconds of
+  the session's start may count as old or as new.
 
 **Requests.** Order reads and look-ups share one lane: one at a time, 200 ms apart, so at most 300 a
 minute together with 30 account reads beside them. After a 429, 418, 403 or `-1003` the lane and the

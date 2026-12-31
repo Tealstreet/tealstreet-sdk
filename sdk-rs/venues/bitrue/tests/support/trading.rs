@@ -18,6 +18,7 @@ pub struct Harness {
     pub failures: Vec<safe_cex_engine::VenueError>,
     pub trace: Vec<Trace>,
     pub timers: Vec<(TimerId, f64)>,
+    cleared: Vec<TimerId>,
     pub sockets: Vec<(SocketId, String)>,
     /// The latest event time; managed requests prepare and answer no earlier.
     pub now: f64,
@@ -43,6 +44,7 @@ impl Harness {
             failures: vec![],
             trace: vec![],
             timers: vec![],
+            cleared: vec![],
             sockets: vec![],
             now: 100.0,
         };
@@ -51,11 +53,11 @@ impl Harness {
         h.reply(request, CONTRACT);
         let clock = |r: &HttpRequest| r.url.ends_with("/fapi/v1/time");
         if let Some(index) = h.requests.iter().position(clock) {
+            // Bitrue's clock is no part of these tests, so neither is the deadline of its read.
             let request = h.requests.remove(index);
-            h.reply(
-                request,
-                r#"{"serverTime":100,"timezone":"China Standard Time"}"#,
-            );
+            h.cleared.clear();
+            h.reply(request, r#"{"serverTime":100}"#);
+            h.timers.retain(|(timer, _)| !h.cleared.contains(timer));
         }
         h.e.store_mut().update_setting("E-BTC-USDT", |setting| {
             *setting = MarketSetting {
@@ -77,11 +79,12 @@ impl Harness {
     /// instant: venue completions deferred out of a delivery run one tick later.
     pub fn collect(&mut self) {
         loop {
-            let armed: Vec<_> = self.timers.iter().map(|(timer, _)| *timer).collect();
+            let armed = self.timers.len();
             self.collect_once();
             let now = self.now;
-            let due: Vec<_> = (self.timers.iter())
-                .filter(|(timer, at)| *at <= now && !armed.contains(timer))
+            let due: Vec<_> = self.timers[armed..]
+                .iter()
+                .filter(|(_, at)| *at <= now)
                 .map(|(timer, _)| *timer)
                 .collect();
             if due.is_empty() {
@@ -116,7 +119,7 @@ impl Harness {
                 }
                 Action::Notice(n) => self.notices.push(n),
                 Action::SetTimer { timer, at_ms } => self.timers.push((timer, at_ms)),
-                Action::ClearTimer { timer } => self.timers.retain(|(armed, _)| *armed != timer),
+                Action::ClearTimer { timer } => self.cleared.push(timer),
                 Action::WsConnect { socket, url, .. } => self.sockets.push((socket, url)),
                 _ => {}
             }

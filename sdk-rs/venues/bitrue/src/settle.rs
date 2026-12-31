@@ -38,6 +38,8 @@ const QUIET_POLLS: usize = 5;
 /// How long the stream may take to open, or open again, before the account reads alone say which
 /// markets' trades are searched.
 const PATIENCE_MS: f64 = 30_000.0;
+/// Until Bitrue's clock is asked for again while this computer's stands in for it.
+const CLOCK_AGAIN_MS: f64 = 60_000.0;
 const ROUNDING: ExecutionRounding = ExecutionRounding::Significant15;
 
 #[derive(Default)]
@@ -80,8 +82,11 @@ pub(crate) struct Settling {
 struct Clock {
     /// What to add to this computer's time. None until it was read.
     offset: Option<f64>,
+    /// It could not be read, so `offset` is this computer's own clock for now.
+    own: bool,
     reading: bool,
     failures: u32,
+    limits: u32,
     due: f64,
 }
 /// What an order filled before this session, which is never announced.
@@ -227,6 +232,19 @@ impl Settling {
     pub(crate) fn paused(&self, now: f64) -> Option<f64> {
         (self.paused_until > now).then_some(self.paused_until - now)
     }
+    /// The next look-up that can go out: trades only once Bitrue's clock is known.
+    fn next_queued(&mut self, clock: bool) -> Option<String> {
+        let trades = |id: &String| {
+            let owed = self.tracked.get(id).and_then(|order| order.owed.as_ref());
+            owed.is_some_and(|owed| !matches!(owed.step, Step::Order))
+        };
+        let at = self.queue.iter().position(|id| clock || !trades(id))?;
+        self.queue.remove(at)
+    }
+    /// When Bitrue's clock may be asked for next.
+    fn clock_due(&self) -> f64 {
+        self.clock.due.max(self.paused_until)
+    }
     pub(crate) fn answered(&mut self) {
         self.limits = 0;
     }
@@ -319,41 +337,42 @@ impl Bitrue {
     }
     pub(crate) fn start_settling(&mut self, cx: &mut Cx<'_, Pending>) {
         self.account.settling.started = cx.now;
-        self.clock_known(cx);
+        self.read_clock(cx);
     }
-    /// Which trades are new is told by Bitrue's clock, so nothing is decided before it was read.
-    /// If it stays unreadable, this computer's has to do.
-    fn clock_known(&mut self, cx: &mut Cx<'_, Pending>) -> bool {
-        let clock = &mut self.account.settling.clock;
-        if clock.offset.is_some() {
-            return true;
+    /// Which trades are new is told by Bitrue's clock, so none is judged before it was read. If it
+    /// stays unreadable this computer's has to do, until a later read corrects it.
+    fn read_clock(&mut self, cx: &mut Cx<'_, Pending>) {
+        let settling = &mut self.account.settling;
+        let wanted = settling.clock.offset.is_none() || settling.clock.own;
+        if wanted && !settling.clock.reading && settling.clock_due() <= cx.now {
+            settling.clock.reading = true;
+            let request = Job::Account(Request::Clock { sent: cx.now });
+            self.send(cx, Method::Get, CLOCK_PATH, None, None, request);
         }
-        if !clock.reading && clock.due <= cx.now {
-            clock.reading = true;
-            let request = Request::Clock { sent: cx.now };
-            self.send(
-                cx,
-                Method::Get,
-                CLOCK_PATH,
-                None,
-                None,
-                Job::Account(request),
-            );
-        }
-        false
     }
-    /// Bitrue's time, none when it could not be read.
-    pub(crate) fn clock_read(&mut self, cx: &mut Cx<'_, Pending>, sent: f64, time: Option<f64>) {
+    pub(crate) fn clock_answered(&mut self, cx: &mut Cx<'_, Pending>, sent: f64, time: f64) {
+        self.account.settling.clock = Clock {
+            // It was read about halfway through the round trip.
+            offset: Some(time - (sent + cx.now) / 2.0),
+            ..Clock::default()
+        };
+        self.arm_settling(cx);
+        self.start_order_lane(cx);
+    }
+    /// A limit says nothing about the clock: only other failures lead to this computer's.
+    pub(crate) fn clock_failed(&mut self, cx: &mut Cx<'_, Pending>, limited: bool) {
         let clock = &mut self.account.settling.clock;
         clock.reading = false;
-        if let Some(time) = time.filter(|time| time.is_finite() && *time > 0.0) {
-            // It was read about halfway through the round trip.
-            clock.offset = Some(time - (sent + cx.now) / 2.0);
+        if limited {
+            clock.due = cx.now + PAUSE.delay(clock.limits);
+            clock.limits = clock.limits.saturating_add(1);
         } else {
             clock.due = cx.now + RETRY.delay(clock.failures);
-            clock.failures += 1;
+            clock.failures = clock.failures.saturating_add(1);
             if clock.failures >= MAX_ANSWERS {
                 clock.offset = Some(0.0);
+                clock.own = true;
+                clock.due = cx.now + CLOCK_AGAIN_MS;
             }
         }
         self.arm_settling(cx);
@@ -438,10 +457,10 @@ impl Bitrue {
         // One walk at a time: its end arms the next sweep.
         let idle = settling.walk.is_none();
         let sweeps = settling.sweeps.iter().filter(|_| idle);
-        // Work that waits for Bitrue's clock asks for it again.
+        // Work that waits for Bitrue's clock asks for it again, and so does one that did without.
         let clock = &settling.clock;
-        let clock =
-            (clock.offset.is_none() && !clock.reading && settling.waiting()).then_some(clock.due);
+        let wanted = clock.own || clock.offset.is_none() && settling.waiting();
+        let clock = (wanted && !clock.reading).then(|| settling.clock_due());
         let due = orders
             .chain(sweeps.map(|sweep| sweep.due))
             .chain(clock)
@@ -471,8 +490,8 @@ impl Bitrue {
             for sweep in &mut settling.sweeps {
                 sweep.due = sweep.due.max(cx.now + GRACE_MS);
             }
-            self.clock_known(cx);
         }
+        self.read_clock(cx);
         let settling = &mut self.account.settling;
         if known
             && settling.walk.is_none()
@@ -491,14 +510,12 @@ impl Bitrue {
         if std::mem::take(&mut self.account.settling.yielded) && reads_wait {
             return false;
         }
-        if self.account.settling.waiting() && !self.clock_known(cx) {
-            self.arm_settling(cx);
-            return false;
-        }
         if self.next_page(cx) {
             return true;
         }
-        while let Some(id) = self.account.settling.queue.pop_front() {
+        // How an order ended is asked without Bitrue's clock, its trades only with it.
+        let known = self.account.settling.clock.offset.is_some();
+        while let Some(id) = self.account.settling.next_queued(known) {
             let Some(order) = self.account.settling.tracked.get_mut(&id) else {
                 continue;
             };
@@ -520,6 +537,10 @@ impl Bitrue {
             let symbol = order.symbol.clone();
             self.start_walk(cx.now, symbol);
             return self.next_page(cx);
+        }
+        if !known && self.account.settling.waiting() {
+            self.read_clock(cx);
+            self.arm_settling(cx);
         }
         false
     }
@@ -1097,6 +1118,11 @@ impl Bitrue {
             return self.keep_sweep(cx, sweep);
         }
         let since = self.account.settling.new_since(sweep.since);
+        // Bitrue's clock was read meanwhile, and the session began before what was searched.
+        if walk.start.is_some_and(|start| start > since) {
+            sweep.due = cx.now;
+            return self.account.settling.sweeps.push(sweep);
+        }
         let mut found: Vec<_> = walk.trades.iter().collect();
         found.sort_by_key(|(id, _)| *id);
         for (id, trades) in found {

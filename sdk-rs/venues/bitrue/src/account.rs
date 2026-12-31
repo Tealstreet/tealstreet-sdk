@@ -2170,7 +2170,12 @@ impl Bitrue {
                     server_time: f64,
                 }
                 let time = serde_json::from_str::<Time>(response.body).ok();
-                self.clock_read(cx, sent, time.map(|time| time.server_time));
+                match time.map(|time| time.server_time) {
+                    Some(time) if time.is_finite() && time > 0.0 => {
+                        self.clock_answered(cx, sent, time)
+                    }
+                    _ => self.clock_failed(cx, false),
+                }
             }
             Request::Settle { id } => {
                 let detail = crate::trading::order_detail(response.body, &id);
@@ -2605,6 +2610,7 @@ impl Bitrue {
         code: Option<i64>,
         refusal: Refusal,
     ) {
+        let limited = matches!(refusal, Refusal::Limited { .. });
         if let Refusal::Limited { retry_after } = refusal {
             self.pause_reads(cx, retry_after);
         }
@@ -2612,7 +2618,8 @@ impl Bitrue {
         if matches!(code, Some(401 | -2014 | -2015 | -1022))
             && !matches!(
                 request,
-                Request::Brackets { .. } | Request::Keepalive { .. }
+                // The clock is read without the key.
+                Request::Brackets { .. } | Request::Keepalive { .. } | Request::Clock { .. }
             )
         {
             cx.startup_read_refused(
@@ -2671,7 +2678,7 @@ impl Bitrue {
                     self.order_finished(cx, symbol, OrderRead::Failed(reason));
                 }
             }
-            Request::Clock { sent } => self.clock_read(cx, sent, None),
+            Request::Clock { .. } => self.clock_failed(cx, limited),
             Request::Settle { id } => self.settle_failed(cx, Some(&id), &refusal),
             Request::SettleTrades { .. } => self.settle_failed(cx, None, &refusal),
             _ => {}
