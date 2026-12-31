@@ -118,6 +118,15 @@ impl Run {
         assert!(request.url.contains(path), "{} is not {path}", request.url);
         self.h.respond(request, body);
     }
+    /// The call itself fails, with no answer at all.
+    fn lose_read(&mut self, path: &str) {
+        let request = self.next();
+        assert!(request.url.contains(path), "{} is not {path}", request.url);
+        let (request, error) = (request.id, "connection reset");
+        self.h
+            .handle(self.h.now, Event::HttpFailed { request, error });
+        self.h.collect();
+    }
     /// The entry has filled 4 of 10, no other stop rests and the whole 4 is held.
     fn judged(&mut self) {
         self.read(
@@ -507,7 +516,7 @@ fn a_cancel_made_elsewhere_says_the_filled_part_has_no_stop() {
 }
 
 #[test]
-fn a_refused_cancel_says_the_entry_may_still_be_open() {
+fn a_refused_cancel_says_the_entry_is_still_open_and_its_separate_stop_stays() {
     let mut run = started();
     run.judged();
     run.placed("50");
@@ -519,16 +528,33 @@ fn a_refused_cancel_says_the_entry_may_still_be_open() {
     );
     let error = run.failure().expect("the cancel failed");
     assert!(
-        error.message.contains("may still be open"),
+        error.message.contains("so it is still open"),
         "{}",
         error.message
     );
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
     assert!(
         error.message.contains("A separate stop at 55000"),
         "{}",
         error.message
     );
     assert_eq!(run.posts(), 2);
+}
+
+#[test]
+fn a_read_whose_call_fails_is_asked_again() {
+    let mut run = started();
+    run.lose_read("orders-pending?");
+    run.lose_read("orders-pending?");
+    run.judged();
+    run.placed("50");
+    run.lose_read("tpslId=50");
+    run.listed("50");
+    run.cancelled(&["13"]);
+    run.lose_read("order-detail?");
+    run.ended("4", "partially_canceled");
+    assert!(run.done(), "{:?}", run.failure());
+    assert_eq!(run.posts(), 2, "one stop and one cancel");
 }
 
 #[test]

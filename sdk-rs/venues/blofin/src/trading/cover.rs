@@ -406,7 +406,7 @@ impl Blofin {
         }
     }
 
-    /// One read's answer. `Ok(true)` asks for the same read again after a pause.
+    /// One read's answer, `None` for a failed call. `Ok(true)` asks for the same read again after a pause.
     pub(super) fn cover_answer(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -427,7 +427,7 @@ impl Blofin {
         };
         if settled {
             cover.tries = 0;
-        } else if cover.tries + 1 < READS && response.is_some() {
+        } else if cover.tries + 1 < READS {
             cover.tries += 1;
             return Ok(true);
         } else {
