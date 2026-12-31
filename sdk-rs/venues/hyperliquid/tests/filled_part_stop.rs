@@ -1081,6 +1081,7 @@ fn a_late_fill_moves_a_small_whole_position_to_one_stop_and_no_warning_comes_bet
             assert!(done(&actions), "{actions:?}");
             let told = said(&actions);
             assert!(told.contains("A stop for all of it was refused"), "{told}");
+            assert_eq!(outgrown(&actions), 0, "the lease holder may replace it");
             assert_eq!(outgrown(&hold(&mut run, "0.3")), 0);
             assert_eq!(outgrown(&run.later(31_000.)), 1, "it stays");
             continue;
