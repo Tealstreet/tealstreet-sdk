@@ -180,6 +180,7 @@ stop's price, trigger source and execution price, for what no stop at least as n
 pending list, asked ten times at most, 500 ms apart. When it is due and who sends it is the same as in the Hyperliquid
 README, "While the entry still rests".
 
+- **Not tested live:** 20 small orders on 2026-12-31 filled whole or not at all, never in part.
 - A stop of ours that is gone is looked up in the TP/SL history: one the trader cancelled is not put back.
 - Once the entry has ended, whole or cancelled in part, and its own stop is listed for the filled size, ours is cancelled.
 - **Known limit:** Bitunix takes no client ID on a TP/SL order, so ours are known only while this client runs. After a
