@@ -455,6 +455,14 @@ fn client_id_lookup_names_a_stop_that_has_triggered() {
         let found = result(&mut e);
         assert_eq!(found["order"]["status"], "open", "{found}");
         assert_eq!(found["triggered"].as_bool(), triggered, "{found}");
+        // A grid compares these with what it sent before it takes the order for its own.
+        let order = &found["order"];
+        assert_eq!(order["type"], "stop_market", "{found}");
+        assert_eq!(order["side"], "sell", "{found}");
+        assert_eq!(
+            (&order["price"], &order["amount"]),
+            (&serde_json::json!(90.0), &serde_json::json!(1.0))
+        );
     }
 }
 #[test]

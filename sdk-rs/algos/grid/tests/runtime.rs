@@ -4407,7 +4407,8 @@ async fn in_a_shared_position_a_stop_proven_absent_is_sent_again() {
         assert_eq!(grid.sim.sent(Kind::Stop), 1, "it is looked up first");
         assert_eq!(grid.sim.lists.get(), 0);
         wait(3_000).await;
-        assert_eq!((grid.sim.lists.get(), grid.sim.sent(Kind::Stop)), (1, 2));
+        // The second list is to show the other one, now also in a shared position.
+        assert_eq!((grid.sim.lists.get(), grid.sim.sent(Kind::Stop)), (2, 2));
         assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
         assert_eq!(grid.state()["unprotectedSize"], 0.0);
         assert!(!grid.sim.told("may have no stop"));
@@ -4889,6 +4890,124 @@ async fn a_missing_stop_that_turns_up_after_the_grid_has_ended_is_cancelled() {
     .await;
 }
 
+/// The account is being let go, but as long as the server still runs, an ended grid's stop is looked
+/// for and cancelled (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn an_ended_grids_missing_stop_is_still_cancelled_while_the_account_is_let_go() {
+    run(async {
+        let (grid, _) = with_a_nameless_stop().await;
+        grid.op("grid:stop", json!({"id": "g", "close": true}))
+            .unwrap();
+        wait(10_000).await;
+        assert_eq!(grid.status().0, "stopped");
+        // The first cancel gets no answer in time, so the shutdown waits for the next.
+        let before = cancels(&grid);
+        grid.sim.fail_cancel(Kind::Stop, [CancelFault::Lose]);
+        show_stops(&grid);
+        while cancels(&grid) == before {
+            wait(1).await;
+        }
+        wait(1_000).await;
+        assert_eq!(grid.sim.live_stops().len(), 1);
+        assert!(grid.factory.shutdown(StopReason::ServerRestart).await);
+        assert_eq!(cancels(&grid), before + 2);
+        assert_eq!(grid.sim.live_stops(), []);
+    })
+    .await;
+    // Another server may trade already, so nothing goes out.
+    run(async {
+        let (grid, _) = with_a_nameless_stop().await;
+        grid.op("grid:stop", json!({"id": "g", "close": true}))
+            .unwrap();
+        wait(10_000).await;
+        grid.factory.freeze(StopReason::OwnerMoved);
+        let writes = grid.sim.writes.borrow().len();
+        show_stops(&grid);
+        wait(60_000).await;
+        assert_eq!(grid.sim.writes.borrow().len(), writes);
+    })
+    .await;
+}
+
+/// The trader changed the stop, which made it another order with the same client ID. It is theirs:
+/// it is neither counted nor cancelled, and the grid says so (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn a_stop_the_trader_edited_is_theirs() {
+    for (price, amount) in [(700.0, 0.4), (0.0, 0.3)] {
+        run(async {
+            let (grid, first) = with_a_nameless_stop().await;
+            let row = grid.sim.rows.borrow()[&first].clone();
+            let price = if price == 0.0 { row.price } else { price };
+            grid.sim.remove(first);
+            let edited = grid.sim.others_stop(&row.client_id, price, amount);
+            grid.sim.unfound.set(None);
+            wait(60_000).await;
+            status(&grid, "paused", "stopUnconfirmed");
+            assert!(grid.sim.told("so it is yours now"));
+            assert_eq!(warnings(&grid), 2, "said once");
+            assert_eq!(cancels(&grid), 0);
+            assert!(grid.op("grid:resume", json!({"id": "g"})).is_err());
+            grid.op("grid:stop", json!({"id": "g", "close": false}))
+                .unwrap();
+            wait(20_000).await;
+            assert_eq!(grid.status().0, "stopped");
+            assert!(grid.sim.rows.borrow()[&edited].open);
+            let asked = (grid.sim.lookups.get(), grid.sim.lists.get());
+            wait(100_000).await;
+            assert_eq!((grid.sim.lookups.get(), grid.sim.lists.get()), asked);
+            assert!(grid.sim.rows.borrow()[&edited].open);
+        })
+        .await;
+    }
+}
+
+/// A restart doesn't begin the two minutes of a missing stop again (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn a_restart_does_not_give_a_missing_stop_more_time() {
+    run(async {
+        let grid = with_a_part_fill(false, vec![Fault::Vanish, Fault::Hang, Fault::Vanish]).await;
+        wait(6_500).await;
+        hide_next_stops(&grid);
+        take_over(&grid).await;
+        wait(100_000).await;
+        assert_eq!(cancels(&grid), 0);
+        let kept = saved(&grid);
+        let grid = grid.moved();
+        grid.op("grid:state", kept).unwrap();
+        wait(5_000).await;
+        assert_eq!(cancels(&grid), 0);
+        wait(45_000).await;
+        assert_eq!(cancels(&grid), 1);
+    })
+    .await;
+}
+
+/// Its two minutes ended during the restart. The stop may be listed by now, so it is not cancelled
+/// before the open orders are read again.
+#[tokio::test(start_paused = true)]
+async fn a_missing_stop_is_not_cancelled_after_a_restart_before_a_list_is_read() {
+    run(async {
+        let grid = with_a_part_fill(false, vec![Fault::Vanish, Fault::Hang, Fault::Vanish]).await;
+        wait(6_500).await;
+        hide_next_stops(&grid);
+        take_over(&grid).await;
+        wait(100_000).await;
+        assert_eq!(cancels(&grid), 0);
+        let kept = saved(&grid);
+        wait(1).await;
+        let grid = grid.moved();
+        grid.sim.lists_fail.set(true);
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        grid.op("grid:state", kept).unwrap();
+        wait(6_000).await;
+        assert_eq!(cancels(&grid), 0);
+        grid.sim.lists_fail.set(false);
+        wait(12_000).await;
+        assert_eq!(cancels(&grid), 1);
+    })
+    .await;
+}
+
 /// Another server takes the grid up. Its missing stops still are, and keep their places.
 #[tokio::test(start_paused = true)]
 async fn a_restored_missing_stop_keeps_its_place() {
@@ -4923,6 +5042,7 @@ async fn a_missing_stop_goes_once_the_exchange_shows_the_one_in_its_place() {
         wait(3_000).await;
         assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
         let first = shared_stop(&grid);
+        hide_next_stops(&grid);
         grid.sim.hidden.set(Some(first));
         grid.sim.unfound.set(Some(first));
         grid.sim.reconnect();
@@ -4931,19 +5051,105 @@ async fn a_missing_stop_goes_once_the_exchange_shows_the_one_in_its_place() {
             wait(1).await;
             assert!(now_ms() < from + 60_000.0, "no other stop went");
         }
-        grid.sim.lists_fail.set(true);
-        wait(5_000).await;
+        // Its look-ups found nothing, which pauses the grid.
+        let levels = grid.sim.sent(Kind::Level);
+        let resumed = grid.op("grid:resume", json!({"id": "g"}));
+        assert!(resumed.unwrap_err().contains("hasn’t shown the stop"));
+        wait(4_000).await;
+        assert_eq!(warnings(&grid), 1);
+        // It takes too long, so the trader is told.
+        wait(1_200).await;
+        status(&grid, "paused", "stopUnconfirmed");
+        assert_eq!(warnings(&grid), 2);
+        let resumed = grid.op("grid:resume", json!({"id": "g"}));
+        assert!(resumed.unwrap_err().contains("hasn’t shown the stop"));
+        wait(1_500).await;
+        assert_eq!(warnings(&grid), 2, "said once");
         assert_eq!(cancels(&grid), 0);
         assert_eq!(grid.sim.live_stops(), [(0.4, false), (0.4, false)]);
-        grid.sim.lists_fail.set(false);
+        assert_eq!(grid.sim.sent(Kind::Level), levels);
+        grid.sim.unlisted_from.set(None);
+        grid.sim.unfound_from.set(None);
         // The exchange only says that it is no longer open, which is proof enough.
         grid.sim.fail_cancel(Kind::Stop, [CancelFault::Unread]);
-        wait(5_000).await;
+        wait(10_000).await;
         assert_eq!(cancels(&grid), 1);
         assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
+        grid.op("grid:resume", json!({"id": "g"})).unwrap();
         wait(60_000).await;
         assert_eq!((cancels(&grid), grid.sim.sent(Kind::Stop)), (1, 2));
+        assert!(grid.sim.sent(Kind::Level) > levels);
         assert_eq!(grid.state()["unprotectedSize"], 0.0);
+        status(&grid, "running", "");
+    })
+    .await;
+}
+
+/// The first stop has triggered, but the position is still there, so another was sent. A running grid
+/// opens nothing before the exchange shows that one, also once the first has proven to be over. If
+/// it takes more than five seconds the trader is told (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn nothing_opens_before_the_stop_in_place_of_a_missing_one_is_shown() {
+    for shown in [true, false] {
+        run(async {
+            let grid = with_a_part_fill(false, vec![]).await;
+            wait(3_000).await;
+            let first = shared_stop(&grid);
+            grid.sim.list_arrives(now_ms());
+            wait(10).await;
+            hide_next_stops(&grid);
+            grid.sim.triggers(first);
+            while grid.sim.sent(Kind::Stop) < 2 {
+                wait(1).await;
+            }
+            let from = now_ms();
+            grid.sim.rows.borrow_mut().get_mut(&first).unwrap().refused = true;
+            let levels = grid.sim.sent(Kind::Level);
+            grid.sim.remove(grid.sim.level_at(975.0));
+            grid.sim.reconnect();
+            wait(4_000).await;
+            status(&grid, "running", "");
+            assert_eq!(grid.sim.sent(Kind::Level), levels);
+            assert_eq!(warnings(&grid), 0);
+            if shown {
+                show_stops(&grid);
+                wait(3_000).await;
+                assert_eq!(grid.sim.sent(Kind::Level), levels + 1);
+                status(&grid, "running", "");
+            } else {
+                while warnings(&grid) == 0 {
+                    wait(1).await;
+                }
+                let took = now_ms() - from;
+                assert!((4_900.0..5_100.0).contains(&took), "{took}");
+                status(&grid, "paused", "stopUnconfirmed");
+            }
+        })
+        .await;
+    }
+}
+
+/// The trader has added to the position, so a stop that no look-up finds has to go at once. Another
+/// one goes first, in the same step (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn when_the_trader_adds_a_new_stop_goes_before_the_doubtful_one_is_cancelled() {
+    run(async {
+        let grid = with_a_part_fill(true, vec![]).await;
+        wait(3_000).await;
+        let first = shared_stop(&grid);
+        grid.sim.hidden.set(Some(first));
+        grid.sim.unfound.set(Some(first));
+        grid.sim.reconnect();
+        while cancels(&grid) == 0 {
+            wait(1).await;
+        }
+        wait(1_000).await;
+        let writes = grid.sim.writes.borrow().clone();
+        let at = |what: &str| writes.iter().rposition(|(_, wrote)| wrote == what).unwrap();
+        assert_eq!((grid.sim.sent(Kind::Stop), cancels(&grid)), (2, 1));
+        assert!(at("Stop") < at("cancel Stop"), "{writes:?}");
+        assert_eq!(writes[at("Stop")].0, writes[at("cancel Stop")].0);
+        assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
     })
     .await;
 }
