@@ -117,7 +117,11 @@ whether the position holds a lot, it counts beside it: twice puts the stop too n
   **An inverse fill without a price keeps its size (TEAL-1448).** A stand-in price sizes it (`fill_native_size`; TS
   `fillNativeSize`), and its price stays 0. As the size is not certain, the side counts as unread until a positions read
   asked for after the fill, which also drops the stand-in's size for the row's own. With no price at all nothing counts
-  for it, so the exchange is asked at once. The CLI's ledger does the same.
+  for it, so the exchange is asked at once, whatever an earlier read waits for. The CLI's ledger does the same; on an
+  exchange it can't ask for a fresh read, the position moving the fill's way confirms it.
+  **An opening order in the CLI waits until the last fill's size is confirmed (TEAL-1450)**, 2 s at most
+  (`awaitCliFillSizes`). After that the stand-in's size counts, and a fill nothing sized refuses the opening. Closes,
+  cancels and stops never wait.
 - **The CLI** keeps the ledger itself, so it passes no `LandedFills`. Its gate opens a send's fill journal from the position
   the store proves (`reserve_from_proven`), and its Auto SL reads the same ledger. It holds a loosening more simply than
   the web and the box: any fill it hears holds it until the position moves by it, a read asked for after it lands, or the

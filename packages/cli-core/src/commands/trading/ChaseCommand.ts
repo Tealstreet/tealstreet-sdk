@@ -7,6 +7,7 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../Com
 import type { ExchangeLike } from '../../types';
 import { formatOrderBaseSize } from '../../utils/formatBaseSize';
 import { GREEN, RED, YELLOW, CYAN, RESET, DIM, BOLD } from './colors';
+import { awaitCliAlgoFillSizes } from '../../order/enforcedRisk/gate';
 import { ORDER_NUMBER } from '../../order/orderNumber';
 import { refuseOptionChase, startCliChase } from '../../order/startCliChase';
 import { displayPriceStep } from '../../utils/marketPrecision';
@@ -341,6 +342,7 @@ export class ChaseCommand extends TradingBaseCommand {
       reduceOnly ? 'position' : 'balance',
     );
     if (!reduceOnly) this.enforceFatfinger(ctx, symbol, size);
+    await awaitCliAlgoFillSizes(exchange, { symbol, reduceOnly, kind: 'chase' });
     return startCliChase(exchange, { symbol, side, nativeSize: size, reduceOnly, terminate });
   }
 

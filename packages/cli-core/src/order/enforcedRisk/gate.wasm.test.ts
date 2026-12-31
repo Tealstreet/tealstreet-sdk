@@ -11,6 +11,7 @@ import { prepareCliOrder, prepareCliOrders } from '../prepareCliOrder';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import {
   admitCliOpeningOrders,
+  awaitCliAlgoFillSizes,
   EnforcedRiskRefusalError,
   gateCliAlgoStart,
   installCliEnforcedRiskSettlement,
@@ -1257,5 +1258,180 @@ describe('an entry the engine refuses with a stop is refused by the gate (TEAL-1
       message = (error as Error).message;
     }
     expect(message).toBe("Not sent. The CLI can't attach a stop loss to a resting order yet.");
+  });
+});
+
+describe('an opening waits until the size of the last fill is confirmed', () => {
+  const INVERSE: Market = {
+    ...MARKET,
+    quote: 'USD',
+    contractSize: 100,
+    isInverse: true,
+    precision: { amount: 1, price: 0.1 },
+  };
+  let held: number;
+  let readPositions: ReturnType<typeof vi.fn>;
+  /** What the exchange answers a positions read with, in contracts of 100 USD, and how long that takes. */
+  let answer: { contracts: number; ms: number } | undefined;
+
+  const inverseExchange = (name = 'okx', tickers = [{ symbol: MARKET.symbol, last: 60_000, mark: 60_000 }]) => {
+    const stop = stopOrder(PositionSide.Long, 59_000, 0, { id: 'stop' });
+    const exchange = exchangeWith({ market: INVERSE, orders: [stop] });
+    held = 0;
+    readPositions = vi.fn(async () => {
+      if (!answer) return new Promise(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, answer!.ms));
+      held = answer.contracts;
+      return { open: [], skipped: [] };
+    });
+    const store = { ...exchange.store!, tickers };
+    Object.assign(store.loaded!, { positionsComplete: true });
+    Object.defineProperty(store, 'positions', {
+      get: () =>
+        held === 0
+          ? []
+          : [{ ...openPosition(PositionSide.Long, held, 60_000), contracts: held / 600, notional: held * 100 }],
+    });
+    return Object.assign(exchange, {
+      name,
+      store,
+      capabilities: { freshPositions: name === 'okx' || name === 'blofin' },
+      refreshAccountOrders: vi.fn(async () => undefined),
+      readPositions,
+    }) as unknown as ExchangeLike;
+  };
+  /** 10 contracts bought elsewhere, with no price stated. */
+  const unpricedFill = (exchange: ExchangeLike) =>
+    noteCliEnforcedRiskFill(exchange, {
+      symbol: MARKET.symbol,
+      side: OrderSide.Buy,
+      price: 0,
+      amount: 1_000 / 60_000,
+      orderId: 'elsewhere',
+    } as OrderFillEvent);
+  const buy = (extra: Partial<PlaceOrderOpts> = {}) => marketBuy(5, extra);
+  const send = (exchange: ExchangeLike, order: PlaceOrderOpts) => {
+    const prepared = prepareCliOrder(exchange, order);
+    return exchange.placeOrder!(prepared);
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    answer = { contracts: 10, ms: 100 };
+  });
+
+  it('waits for the read and is checked with what it shows', async () => {
+    const place = vi.fn(async () => ['venue-1']);
+    const exchange = inverseExchange();
+    exchange.placeOrder = place;
+    unpricedFill(exchange);
+    const sent = send(exchange, buy());
+    await vi.advanceTimersByTimeAsync(90);
+    expect(place).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60);
+    await sent;
+    expect(readPositions).toHaveBeenCalledTimes(1);
+    expect(place).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ amount: 5 }));
+  });
+
+  it('is sized down by what the read shows', async () => {
+    answer = { contracts: 52, ms: 100 };
+    const place = vi.fn(async (_order: PlaceOrderOpts) => ['venue-1']);
+    const exchange = inverseExchange();
+    exchange.placeOrder = place;
+    unpricedFill(exchange);
+    const sent = send(exchange, buy());
+    await vi.advanceTimersByTimeAsync(150);
+    await sent;
+    expect(place).toHaveBeenCalledTimes(1);
+    expect(place.mock.calls[0][0].amount).toBeGreaterThan(0);
+    expect(place.mock.calls[0][0].amount).toBeLessThan(5);
+  });
+
+  it('counts the stand-in size after 2 seconds without an answer, and never refuses an order that fits', async () => {
+    answer = undefined;
+    const place = vi.fn(async () => ['venue-1']);
+    const exchange = inverseExchange();
+    exchange.placeOrder = place;
+    unpricedFill(exchange);
+    const sent = send(exchange, buy());
+    await vi.advanceTimersByTimeAsync(1_900);
+    expect(place).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(100);
+    await sent;
+    expect(place).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ amount: 5 }));
+  });
+
+  it('refuses with the reason where nothing says how much filled', async () => {
+    answer = undefined;
+    const exchange = inverseExchange('okx', []);
+    unpricedFill(exchange);
+    exchange.store!.tickers = [{ symbol: MARKET.symbol, last: 60_000, mark: 60_000 }] as never;
+    const sent = expect(send(exchange, buy())).rejects.toThrow(
+      'Not sent. The size of your last BTCUSDT fill is not confirmed yet. Try again in a moment.',
+    );
+    await vi.advanceTimersByTimeAsync(2_000);
+    await sent;
+    answer = { contracts: 10, ms: 100 };
+    const algo = {
+      symbol: MARKET.symbol,
+      side: OrderSide.Buy,
+      nativeSize: 5,
+      reduceOnly: false,
+      kind: 'chase',
+    } as const;
+    expect(() => gateCliAlgoStart(exchange, algo)).toThrow('Not started. The size of your last BTCUSDT fill');
+  });
+
+  it('never makes a close, a stop or another symbol wait', async () => {
+    answer = undefined;
+    const place = vi.fn(async () => ['venue-1']);
+    const exchange = inverseExchange('okx', []);
+    exchange.placeOrder = place;
+    unpricedFill(exchange);
+    const stop = { type: OrderType.StopLoss, side: OrderSide.Sell, price: 59_000, reduceOnly: true };
+    await send(exchange, buy({ side: OrderSide.Sell, reduceOnly: true }));
+    await send(exchange, buy(stop));
+    expect(place).toHaveBeenCalledTimes(2);
+    await awaitCliAlgoFillSizes(exchange, { symbol: MARKET.symbol, reduceOnly: true, kind: 'chase' });
+    await awaitCliAlgoFillSizes(exchange, { symbol: 'ETHUSD', reduceOnly: false, kind: 'chase' });
+  });
+
+  it('waits once for a whole batch', async () => {
+    answer = undefined;
+    const placeOrders = vi.fn(async (orders: PlaceOrderOpts[]) => orders.map((_, i) => `v${i}`));
+    const exchange = Object.assign(inverseExchange(), { placeOrders });
+    unpricedFill(exchange);
+    const sent = exchange.placeOrders!(prepareCliOrders(exchange, [buy(), buy(), buy()]));
+    await vi.advanceTimersByTimeAsync(2_000);
+    await sent;
+    expect(placeOrders).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts a chase or a TWAP once the size is confirmed', async () => {
+    const exchange = inverseExchange();
+    unpricedFill(exchange);
+    let ready = false;
+    const waited = awaitCliAlgoFillSizes(exchange, { symbol: MARKET.symbol, reduceOnly: false, kind: 'TWAP' }).then(
+      () => (ready = true),
+    );
+    await vi.advanceTimersByTimeAsync(90);
+    expect(ready).toBe(false);
+    await vi.advanceTimersByTimeAsync(60);
+    await waited;
+  });
+
+  it('goes by the position moving its way on an exchange that has no such read', async () => {
+    const place = vi.fn(async () => ['venue-1']);
+    const exchange = inverseExchange('kucoin');
+    exchange.placeOrder = place;
+    unpricedFill(exchange);
+    const sent = send(exchange, buy());
+    await vi.advanceTimersByTimeAsync(500);
+    expect(place).not.toHaveBeenCalled();
+    held = 10;
+    await vi.advanceTimersByTimeAsync(50);
+    await sent;
+    expect(place).toHaveBeenCalledTimes(1);
   });
 });

@@ -62,6 +62,8 @@ interface UnprovenFills {
   exact: boolean;
   /** One had no size at all. */
   unsized: boolean;
+  /** Which way the last one moves the position. */
+  way: number;
 }
 const unproven = new Map<string, UnprovenFills>();
 let countsProven: ((account: string) => void) | undefined;
@@ -496,6 +498,8 @@ export const forgetCliExchange = (exchange: ExchangeLike): void => {
 const judgeUnproven = (account: string, exchange: ExchangeLike) => {
   const symbols = new Set<string>();
   const proven: string[] = [];
+  // where no read can be asked for, the position moving the fills' way is all there is to go by
+  const readable = hasFreshPositionsRead(exchange);
   for (const [key, held] of unproven) {
     if (held.account !== account) continue;
     const market = marketOf(exchange, held.symbol);
@@ -504,7 +508,9 @@ const judgeUnproven = (account: string, exchange: ExchangeLike) => {
     const noise = 1e-9 * (Math.abs(position ?? 0) + Math.abs(held.moved));
     // flat proves it too, but not where the fills are still to show
     const closed = position === 0 && held.from !== null && held.from !== 0;
-    if (closed || (held.exact && movedBy !== null && Math.abs(movedBy - held.moved) <= noise)) proven.push(key);
+    const moved =
+      movedBy !== null && (held.exact ? Math.abs(movedBy - held.moved) <= noise : !readable && movedBy * held.way > 0);
+    if (closed || moved) proven.push(key);
     else symbols.add(held.symbol);
   }
   return { symbols: [...symbols], proven };
@@ -522,6 +528,37 @@ export const unprovenCliFills = (account: string, exchange: ExchangeLike): strin
   return symbols;
 };
 
+/** Whether a fill on the symbol has no certain size yet: `unsized` when nothing says how much one filled. */
+export const uncertainCliFill = (account: string, symbol: string): 'guessed' | 'unsized' | undefined => {
+  let found: 'guessed' | undefined;
+  for (const held of unproven.values()) {
+    if (held.account !== account || held.symbol !== symbol || held.exact) continue;
+    if (held.unsized) return 'unsized';
+    found = 'guessed';
+  }
+  return found;
+};
+
+const FILL_SIZE_POLL_MS = 25;
+
+/** Waits until every fill on the symbol has a certain size, no longer than `until`, with the read that proves it asked at once. */
+export const awaitCliFillSizes = async (
+  account: string,
+  exchange: ExchangeLike,
+  symbol: string,
+  until: number,
+): Promise<void> => {
+  if (!uncertainCliFill(account, symbol)) return;
+  trackCliExchange(account, exchange);
+  venueReads.soon(account, 1);
+  while (now() < until) {
+    await new Promise((resolve) => setTimeout(resolve, Math.min(FILL_SIZE_POLL_MS, until - now())));
+    exchange.syncAccountState?.();
+    unprovenCliFills(account, exchange);
+    if (!uncertainCliFill(account, symbol)) return;
+  }
+};
+
 /** A `move` of 0 is a fill nothing could size: answers whether it is the first of them. */
 const noteUnproven = (
   account: string,
@@ -531,6 +568,7 @@ const noteUnproven = (
   from: number | null,
   heardAt: number,
   exact: boolean,
+  way: number,
 ): boolean => {
   const key = `${tradeKey(account, symbol)}\u0000${leg}`;
   const held = unproven.get(key);
@@ -540,7 +578,8 @@ const noteUnproven = (
     held.heardAt = heardAt;
     held.exact &&= exact;
     held.unsized ||= move === 0;
-  } else unproven.set(key, { account, symbol, leg, from, moved: move, heardAt, exact, unsized: move === 0 });
+    held.way = way;
+  } else unproven.set(key, { account, symbol, leg, from, moved: move, heardAt, exact, unsized: move === 0, way });
   return first;
 };
 
@@ -581,8 +620,8 @@ export const noteCliFill = (account: string, exchange: ExchangeLike, fill: Order
   }
   // a hedge short grows by sells
   const grows = (leg === 'short') === (fill.side === OrderSide.Sell);
-  const move = grows ? nativeSize : -nativeSize;
-  const firstUnsized = noteUnproven(account, fill.symbol, leg, move, legs[leg], heardAt, exact);
+  const way = grows ? 1 : -1;
+  const firstUnsized = noteUnproven(account, fill.symbol, leg, way * nativeSize || 0, legs[leg], heardAt, exact, way);
   stepCliLedger(account, {
     op: 'recordFill',
     event: {

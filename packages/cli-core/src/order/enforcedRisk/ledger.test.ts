@@ -110,7 +110,8 @@ describe('a fill that states no price (TEAL-1448)', () => {
       amount,
       orderId: 'v1',
     } as unknown as OrderFillEvent);
-  const recorded = () => ops.filter((op) => op.op === 'recordFill').map((op) => (op as never as { event: object }).event);
+  const recorded = () =>
+    ops.filter((op) => op.op === 'recordFill').map((op) => (op as never as { event: object }).event);
   /** The store of a venue whose fills come in coins, on an inverse market of 100 USD a contract. */
   const inverse = (name: string, store: object = {}) => {
     exchange = {

@@ -25,6 +25,7 @@ import { cliSmallestOrder, cliTradeSpec, runningCliChases, runningCliTwaps } fro
 import { cliEnforcedRiskHost } from './host';
 import {
   answerCliSend,
+  awaitCliFillSizes,
   hasFreshPositionsRead,
   heldCliLedger,
   heldCliSends,
@@ -38,6 +39,7 @@ import {
   storeSentBrackets,
   trackCliExchange,
   unansweredCliSend,
+  uncertainCliFill,
   writeCliLedger,
 } from './ledger';
 import {
@@ -298,9 +300,11 @@ interface Admitted {
 
 const BITGET_VENUES: readonly string[] = ['bitget', 'bitgetusdc', 'bitgetinverse'];
 
-/** An Auto SL opening whose admission waits for the send: tighten, then admit, as web does. */
+/** An opening whose admission waits for the send: Auto SL's (tighten, then admit, as web does), or for a fill's size. */
 interface Deferred {
   readonly deferred: true;
+  /** Auto SL's host admits it; otherwise it only waits for the size of the last fill. */
+  readonly autoStop: boolean;
   readonly market: Market;
   readonly order: PlaceOrderOpts;
   /** Its closing part was already sent (a script's split order): priced all as an opening. */
@@ -402,26 +406,49 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
   const opening = !(order.reduceOnly || order.close);
   const gate = gateFor(exchange, opening);
   if (!gate) return undefined;
-  if (opening && autoStopActive(gate, exchange, order.symbol, order.side)) return { deferred: true, market, order };
+  const autoStop = opening && autoStopActive(gate, exchange, order.symbol, order.side);
+  if (autoStop || (opening && gate.account && uncertainCliFill(gate.account, order.symbol)))
+    return { deferred: true, autoStop, market, order };
   if (opening) refuseUpdating(gate);
   const sendId = `cli-send:${++sendSeq}`;
   const outcome = decide(() => cliAdmitOrder(admitInputOf(exchange, market, gate, order, sendId)), opening);
   return outcome && applyAdmission(gate, exchange, order, sendId, outcome);
 };
 
-/** An Auto SL opening at its send: its host waits, tightens and admits; the answer applies as a synchronous one. */
+/** The most an opening waits for the size of the last fill on its symbol to be confirmed. */
+const FILL_SIZE_WAIT_MS = 2_000;
+
+/** After the wait a size by a stand-in price counts, and one nothing says refuses. Nothing here governs a close. */
+const refuseUnsized = (exchange: ExchangeLike, market: Market, gate: Gate, algo?: 'chase' | 'TWAP'): void => {
+  if (!gate.account || uncertainCliFill(gate.account, market.symbol) !== 'unsized') return;
+  if (decide(() => cliGovernedAccount(baseOf(exchange, market, gate)), true, algo)?.kind !== 'governed') return;
+  refuse(
+    `Not ${algo ? 'started' : 'sent'}. The size of your last ${market.symbol} fill is not confirmed yet. ` +
+      'Try again in a moment.',
+  );
+};
+
+/**
+ * An opening admitted at its send, once the size of the last fill is known. Under Auto SL its host waits, tightens and
+ * admits; the answer applies as a synchronous one.
+ */
 const admitAtSend = async (
   exchange: ExchangeLike,
-  { market, order, opening }: Deferred,
+  { market, order, opening, autoStop: ownedStop }: Deferred,
+  until: number,
 ): Promise<Admitted | undefined> => {
+  const waiting = gateFor(exchange, true);
+  if (!waiting) return undefined;
+  if (waiting.account) await awaitCliFillSizes(waiting.account, exchange, order.symbol, until);
   const gate = gateFor(exchange, true);
   if (!gate) return undefined;
+  refuseUnsized(exchange, market, gate);
   const sendId = `cli-send:${++sendSeq}`;
   // read fresh at each call: the maintainer reads it again after its tighten, then admits and holds in one step
   const inputOf = () => decide(() => admitInputOf(exchange, market, gate, order, sendId, opening), true)!;
   const apply = (outcome: CliAdmitOutcome) => applyAdmission(gate, exchange, order, sendId, outcome);
   const { autoStop } = gate.host;
-  if (autoStop && gate.account) {
+  if (autoStop && gate.account && (ownedStop || autoStopActive(gate, exchange, order.symbol, order.side))) {
     try {
       return await autoStop.tightenThenAdmit({ exchange, account: gate.account, inputOf, apply });
     } catch (error) {
@@ -504,9 +531,10 @@ const resolvePending = async (
   exchange: ExchangeLike,
   order: PlaceOrderOpts,
   pending: PendingSend | undefined,
+  until: number,
 ): Promise<{ order: PlaceOrderOpts; pending: PendingSend | undefined }> => {
   if (!pending?.deferred) return { order, pending };
-  const held = await admitAtSend(exchange, pending.deferred);
+  const held = await admitAtSend(exchange, pending.deferred, until);
   try {
     sendChecks.get(order)?.(held?.sent ?? order);
   } catch (error) {
@@ -586,6 +614,7 @@ export const admitCliOpeningOrders = (
   // which the adapter takes before it freezes the order. Any close in the call already went, so every leg is admitted
   // all as an opening, against a position the store may still show open (an add earns no closing credit anyway)
   const admitDeferred = async (legs: readonly HostOpeningLeg[] = []) => {
+    const until = Date.now() + FILL_SIZE_WAIT_MS;
     const admittedLegs: (HostAdmittedOpening | undefined)[] = [];
     for (const leg of legs) {
       const slot = slots[leg.index];
@@ -593,7 +622,7 @@ export const admitCliOpeningOrders = (
         admittedLegs.push(undefined);
         continue;
       }
-      const held = await admitAtSend(exchange, { ...slot.deferred, order: leg.order, opening: true });
+      const held = await admitAtSend(exchange, { ...slot.deferred, order: leg.order, opening: true }, until);
       slots[leg.index] = held && pendingOf(exchange, held);
       if (settled) {
         releaseAll([slots[leg.index]]);
@@ -913,7 +942,7 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
       const traderFullStop = traderFullStopOf(exchange, opts);
       if (traderFullStop)
         return sendTraderFullStop(exchange, traderFullStop, opts, () => placeOrder.call(exchange, opts));
-      const { order, pending } = await resolvePending(exchange, opts, prepared);
+      const { order, pending } = await resolvePending(exchange, opts, prepared, Date.now() + FILL_SIZE_WAIT_MS);
       try {
         const ids = await placeOrder.call(exchange, order);
         if (pending) settle(pending, { ids }, false);
@@ -928,6 +957,7 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
       const sends: PlaceOrderOpts[] = [];
       const pending: { readonly found: PendingSend; readonly index: number }[] = [];
       const taken: TakenSlot[] = [];
+      const until = Date.now() + FILL_SIZE_WAIT_MS;
       const settleTaken = (placed: boolean) => {
         for (const slot of taken) settleFullSlot(exchange, slot, placed);
       };
@@ -935,7 +965,7 @@ export const installCliEnforcedRiskSettlement = (exchange: ExchangeLike): void =
         for (const opt of opts) {
           const prepared = pendingSends.get(opt);
           pendingSends.delete(opt);
-          const resolved = await resolvePending(exchange, opt, prepared);
+          const resolved = await resolvePending(exchange, opt, prepared, until);
           if (resolved.pending) pending.push({ found: resolved.pending, index: sends.length });
           sends.push(resolved.order);
         }
@@ -984,6 +1014,15 @@ export const noteCliEnforcedRiskFill = (exchange: ExchangeLike, fill: OrderFillE
   }
 };
 
+/** `gateCliAlgoStart` decides at once: an opening algo awaits this first, so the last fill's size is confirmed. */
+export const awaitCliAlgoFillSizes = async (
+  exchange: ExchangeLike,
+  { symbol, reduceOnly, kind }: Pick<CliAlgoStartInput, 'symbol' | 'reduceOnly' | 'kind'>,
+): Promise<void> => {
+  const account = reduceOnly ? undefined : gateFor(exchange, true, kind)?.account;
+  if (account) await awaitCliFillSizes(account, exchange, symbol, Date.now() + FILL_SIZE_WAIT_MS);
+};
+
 /**
  * An opening chase or TWAP under the mode (Sam, 2026-12-13): the crate gates the WHOLE algo at start as one opening,
  * capped to fit. Returns the size to start. A running algo is counted from its manager; a TWAP, which starts after
@@ -994,7 +1033,10 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
   if (!market) return input.nativeSize;
   const gate = gateFor(exchange, !input.reduceOnly, input.kind);
   if (!gate) return input.nativeSize;
-  if (!input.reduceOnly) refuseUpdating(gate, input.kind);
+  if (!input.reduceOnly) {
+    refuseUpdating(gate, input.kind);
+    refuseUnsized(exchange, market, gate, input.kind);
+  }
   const sendId = `cli-algo:${++sendSeq}`;
   // a side Auto SL runs is priced as a direct order is: at its frozen max loss, never mid-takeover (the maintainer's)
   const { autoStop } = gate.host;
