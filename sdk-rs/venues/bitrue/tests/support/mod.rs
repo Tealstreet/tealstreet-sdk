@@ -94,3 +94,36 @@ impl safe_cex_crypto::secrets::EraseSecrets for Options {
         }
     }
 }
+
+/// Opens the engine's history connection with one answered read, and returns it idle.
+pub fn open_history(e: &mut Engine<Bitrue>, now: f64) -> safe_cex_engine::SocketId {
+    use safe_cex_engine::{Action, Command, Event, SocketChannel, test_support::prepared_actions};
+    e.handle(
+        now,
+        Event::Command(Command::FetchCandles {
+            command: 9_999,
+            symbol: "E-BTC-USDT".into(),
+            interval: safe_cex_engine::model::Interval::M1,
+            limit: None,
+            from_ms: None,
+            to_ms: None,
+        }),
+    );
+    let socket = prepared_actions(e, now)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::WsConnect {
+                socket, channel, ..
+            } => {
+                assert_eq!(channel, Some(SocketChannel::Business));
+                Some(socket)
+            }
+            _ => None,
+        })
+        .expect("the first read opens the history connection");
+    e.handle(now, Event::WsOpened { socket });
+    let text = r#"{"event_rep":"rep","channel":"market_e_btcusdt_kline_1min","data":[]}"#;
+    e.handle(now, Event::WsMessage { socket, text });
+    prepared_actions(e, now).into_iter().for_each(drop);
+    socket
+}

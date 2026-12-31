@@ -7,13 +7,6 @@
     "2c240e52687746c9b3b0eb4e0e9130425f5eee8c5f62d4f3c9d4371eed46501c": 1,
     "22407a560a9b6955a6a74cff78bb148f107e9289c1550c83d749b48facdc8d3a": 1
   },
-  "venues/bitrue/src/account.rs": {
-    "10a5f8a27751a85102ee9554aca3d4643caa7980a99467ebbd5918d565b3882f": 1
-  },
-  "venues/bitrue/src/lib.rs": {
-    "0475f44498bf8f410ab3f5462c53165c158d9ce148a1418da60b65170fec7af2": 1,
-    "974264f5bfd3c268b4c30755e61c8269f51a1cd01ebaf1e6a51c77a8e58659cb": 2
-  },
   "venues/coinbase/src/account.rs": {
     "4d1561da3c3bb6270c652b69bdf42ad0a0902a14932d247d9262679033920e7d": 1
   },
