@@ -210,6 +210,7 @@ struct Order {
     #[serde(skip)]
     missed_at: Option<f64>,
     /// When the first of those look-ups was answered since one last found it.
+    #[serde(skip)]
     first_missed_at: Option<f64>,
     /// When a missing stop is cancelled by its ID, whatever else happens.
     #[serde(skip)]
