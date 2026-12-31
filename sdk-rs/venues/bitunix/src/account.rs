@@ -7,10 +7,10 @@ use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::{RowAdmission, row_skipped};
 use safe_cex_engine::credential_selection::{CredentialRole, PrimaryReason};
-use safe_cex_engine::execution::{Arithmetic, Cursor, ExecutionRounding};
 use safe_cex_engine::history::BackgroundCoverage;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
+use safe_cex_engine::num;
 use safe_cex_engine::request_context::plan::{CallAuth, CallTerms, RetryWindow, SerialCall, Slot};
 use safe_cex_engine::request_context::{
     Context, Operation, Plan, Policy, Preflight, RetryPolicy, Scope,
@@ -148,8 +148,8 @@ pub struct Read {
     pub order_newer: RowAdmission<String>,
     pub native: Vec<(String, NativeOrder)>,
     pub invalid: bool,
-    /// Filled quantity and its value, when the row gives an average.
-    pub baselines: Vec<(String, (f64, Option<f64>))>,
+    /// Filled quantity by order.
+    pub baselines: Vec<(String, f64)>,
     /// A Primary order snapshot after an uncertain write.
     pub reconcile: bool,
     /// `order_read_epoch` at dispatch: a release clears only marks it saw.
@@ -342,7 +342,7 @@ pub struct AccountState {
     pub reduces: HashMap<String, bool>,
     /// The venue's clock and the engine's when this account started.
     started: (f64, f64),
-    pub filled: HashMap<String, (f64, Option<f64>)>,
+    pub filled: HashMap<String, f64>,
     pub pending_executions: HashMap<String, f64>,
     pub login_answered: bool,
     /// The private socket's login succeeded since it last opened.
@@ -954,6 +954,7 @@ impl BitunixFutures {
                 self.position_fills_answer(cx, &position_id, None)
             }
             Pending::GoneOrder(read) => self.gone_order_settled(cx, read, None),
+            Pending::FillTrades(read) => self.settle_answer(cx, read, None),
             _ => cx.retried_failure("bitunix.account:2", error),
         }
     }
@@ -1230,14 +1231,7 @@ impl BitunixFutures {
                     return;
                 }
                 if read.axis == Axis::Orders {
-                    read.baselines.push((
-                        o.order_id.to_string(),
-                        (
-                            o.trade_qty.0,
-                            // Never the order's limit price: fills may have beaten it.
-                            (o.average_price.0 > 0.0).then_some(o.trade_qty.0 * o.average_price.0),
-                        ),
-                    ));
+                    read.baselines.push((o.order_id.to_string(), o.trade_qty.0));
                 }
                 let (orders, native) = self.map_orders(cx, &o, read.axis == Axis::Tpsl, false);
                 read.orders.extend(orders);
@@ -1717,11 +1711,7 @@ impl BitunixFutures {
                 continue;
             }
             let previous = self.account.filled.entry(id).or_insert(baseline);
-            let states_value =
-                baseline.0 == previous.0 && previous.1.is_none() && baseline.1.is_some();
-            if baseline.0 > previous.0 || states_value {
-                *previous = baseline;
-            }
+            *previous = previous.max(baseline);
         }
         if tpsl {
             // A live update may have named a whole-position order after this read was mapped (TEAL-939).
@@ -2292,18 +2282,11 @@ impl BitunixFutures {
                         || self.account.created_in_session(cx, time_ms(&o.ctime));
                     if !known_start && let Some(filled) = o.deal_amount.filter(|n| n.0 >= 0.0) {
                         // What it had filled may be older than the session: the next fill starts here.
-                        let value =
-                            (o.average_price.0 > 0.0).then_some(filled.0 * o.average_price.0);
-                        self.account
-                            .filled
-                            .insert(raw.to_owned(), (filled.0, value));
+                        self.account.filled.insert(raw.to_owned(), filled.0);
                     } else if !tpsl && o.event == "CREATE" {
-                        self.account
-                            .filled
-                            .entry(raw.to_owned())
-                            .or_insert((0.0, None));
+                        self.account.filled.entry(raw.to_owned()).or_insert(0.0);
                     }
-                    let emitted = self.account.filled.get(raw).map_or(0.0, |v| v.0);
+                    let emitted = self.account.filled.get(raw).copied().unwrap_or(0.0);
                     let (filled, updated, closed) = cx
                         .store
                         .orders()
@@ -2532,23 +2515,9 @@ impl BitunixFutures {
                         }
                     }
                     if !tpsl {
-                        let previous = self.account.filled.get(raw).copied().unwrap_or((0.0, None));
-                        // An average without its own quantity cannot value the one known before.
-                        let stated = cumulative.is_some();
-                        let cumulative = cumulative.unwrap_or(previous.0);
-                        if stated
-                            && cumulative > 0.0
-                            && cumulative == previous.0
-                            && previous.1.is_none()
-                            && o.average_price.0 > 0.0
-                        {
-                            // Nothing new filled, but the value the order list left out is known now.
-                            self.account.filled.insert(
-                                raw.to_owned(),
-                                (cumulative, Some(cumulative * o.average_price.0)),
-                            );
-                        }
-                        if cumulative > previous.0 {
+                        let previous = self.account.filled.get(raw).copied().unwrap_or(0.0);
+                        let cumulative = cumulative.unwrap_or(previous);
+                        if cumulative > previous {
                             let side = if o.side.eq_ignore_ascii_case("BUY") {
                                 Some(OrderSide::Buy)
                             } else if o.side.eq_ignore_ascii_case("SELL") {
@@ -2558,49 +2527,28 @@ impl BitunixFutures {
                             } else {
                                 None
                             };
-                            // Without an average nothing prices it, least of all the order's own price.
-                            // A market order waits for the event that does.
+                            let average = o.average_price.0;
+                            // Without an average a market order waits for the event that states one.
                             let limit =
                                 o.price.0 > 0.0 || execution_parent.is_some_and(|(_, limit)| limit);
-                            let prepared = Cursor::seed(previous.0, previous.1)
-                                .and_then(|cursor| {
-                                    let average =
-                                        (o.average_price.0 > 0.0).then_some(o.average_price.0);
-                                    match average {
-                                        Some(_) => cursor.prepare_average(
-                                            cumulative,
-                                            average,
-                                            None,
-                                            Arithmetic::Binary,
-                                        ),
-                                        None if !limit => Ok(None),
-                                        None => cursor
-                                            .announce(cumulative, None, Arithmetic::Binary)
-                                            .map(Some),
-                                    }
-                                })
-                                .and_then(|prepared| {
-                                    prepared
-                                        .map(|prepared| {
-                                            prepared.scaled(1.0, ExecutionRounding::Significant15)
-                                        })
-                                        .transpose()
-                                })
-                                .ok()
-                                .flatten();
-                            if let Some((side, prepared)) = side.zip(prepared) {
-                                cx.fill(Fill {
-                                    id: None,
-                                    order_id: o.order_id.to_string(),
-                                    symbol: o.symbol.to_string(),
-                                    side,
-                                    price: prepared.price(),
-                                    amount: prepared.amount(),
-                                });
-                                let next = prepared.next();
-                                self.account
-                                    .filled
-                                    .insert(raw.to_owned(), (next.quantity(), next.value()));
+                            if let Some(side) = side.filter(|_| limit || average > 0.0) {
+                                // Bitunix cuts its average off at the price step, so it prices an
+                                // order's first fill only. Of a later one it can be far off.
+                                if previous == 0.0 && average > 0.0 {
+                                    cx.fill(Fill {
+                                        id: None,
+                                        order_id: o.order_id.to_string(),
+                                        symbol: o.symbol.to_string(),
+                                        side,
+                                        price: num::significant15(average),
+                                        amount: num::significant15(cumulative),
+                                    });
+                                } else {
+                                    let created = time_ms(&o.ctime);
+                                    let part = (previous, cumulative);
+                                    self.owe_fill(cx, raw, (&o.symbol, side), created, part);
+                                }
+                                self.account.filled.insert(raw.to_owned(), cumulative);
                                 if self
                                     .account
                                     .pending_executions

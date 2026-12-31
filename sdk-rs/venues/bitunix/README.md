@@ -1,5 +1,22 @@
 # Bitunix futures
 
+## A later fill waits for its trade (TEAL-1453)
+
+The order stream states only an order's filled total and its average, and Bitunix cuts that average off at the
+market's price step (all 12 orders with fills at several prices that were compared with their fills, 2026-12-31).
+So the average is within a step of an order's first fill, which is announced at once, but says nothing reliable
+about a later one: the error grows with the order's size over the fill's. `src/settle.rs` holds later fills back
+and looks up their trades with [`get_history_trades`](https://www.bitunix.com/api-docs/futures/trade/get_history_trades.html).
+
+- One look-up answers for every fill that waits: by `orderId` for one order, else from the oldest order's
+  creation on. It goes out half a second after a fill, never two at once and never within 2 s of the last one
+  (Bitunix allows 10 a second).
+- Trades are announced only up to a total the stream itself stated and they add up to exactly, each once with its
+  own ID and price.
+- A fill whose trade is still missing at the first answer after 30 s is announced without a price ("not known"),
+  or after 15 minutes if Bitunix can't be asked. No average or order price ever stands in for it.
+- The order's own row shows the new total at once. Only the fill event waits.
+
 ## Position TP/SL acknowledgements (TEAL-808)
 
 The full-position place and modify endpoints can accept a write with code zero
