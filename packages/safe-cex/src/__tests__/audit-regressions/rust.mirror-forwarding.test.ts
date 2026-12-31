@@ -164,6 +164,7 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   refreshAccountSettings: 'worker',
   refreshAccountOrders: 'worker',
   requestOrdersRead: 'worker',
+  fetchUnconfirmedOrders: 'worker',
   stopAcceptingNewOrders: 'worker', // the worker's engine sends the writes, so its admission closes
   ingestSourceFrame: 'mirror',
   setWorkerOwner: 'mirror',
