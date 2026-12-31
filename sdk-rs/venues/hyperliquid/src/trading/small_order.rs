@@ -100,7 +100,7 @@ fn market_prices(ticker: &Ticker) -> Option<(f64, f64)> {
     .reduce(|(lowest, highest), (price, _)| (lowest.min(price), highest.max(price)))
 }
 
-fn round_up(size: f64, step: f64) -> f64 {
+pub(super) fn round_up(size: f64, step: f64) -> f64 {
     let nearest = num::adjust(size, step);
     if nearest >= size * (1. - 1e-9) {
         nearest

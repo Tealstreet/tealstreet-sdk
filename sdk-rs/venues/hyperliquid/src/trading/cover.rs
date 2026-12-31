@@ -1324,9 +1324,9 @@ fn late_fill_bare(filled: &Filled, size: f64, why: &str) -> String {
 }
 /// Hyperliquid accepts a sized stop worth under $10 and refuses it only when it fires (TEAL-1298).
 fn too_small(store: &safe_cex_engine::Store, filled: &Filled, size: f64) -> bool {
-    store.market(&filled.entry.symbol).is_some_and(|market| {
-        small_stop::worth_too_little(size, filled.stop, market.precision.amount).is_some()
-    })
+    store
+        .market(&filled.entry.symbol)
+        .is_some_and(|market| small_stop::is_hopeless(size, filled.stop, market.precision.amount))
 }
 fn warn(cx: &mut Cx<'_, Pending>, text: String) {
     cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
