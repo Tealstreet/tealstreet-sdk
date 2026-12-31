@@ -919,6 +919,9 @@ impl Grvt {
     }
 }
 impl Venue for Grvt {
+    fn runs_own_cancel_all(&self) -> bool {
+        true
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
         Some(matches!(

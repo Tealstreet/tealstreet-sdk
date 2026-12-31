@@ -23,6 +23,7 @@ const IMMEDIATE_LIFETIME_SEC: u64 = 300;
 /// leaves room for clock differences either way.
 const TRIGGER_LIFETIME_SEC: u64 = 60 * 86_400;
 const MAX_LABEL_BYTES: usize = 64;
+const KEPT_CANCELLED: usize = 256;
 
 /// Jobs that run one at a time.
 #[derive(Default)]
@@ -44,6 +45,8 @@ pub struct Trading {
     lane: Lane,
     /// Long placements, so that nothing else waits minutes for one (TEAL-1219).
     ladders: Lane,
+    /// The last orders Derive cancelled: a late row may still list one.
+    cancelled: VecDeque<String>,
 }
 
 struct Job {
@@ -1112,6 +1115,10 @@ impl Derive {
             },
             Effect::Cancel(id) => {
                 cx.store.remove_orders(&[id.as_str()]);
+                if self.trading.cancelled.len() == KEPT_CANCELLED {
+                    self.trading.cancelled.pop_front();
+                }
+                self.trading.cancelled.push_back(id.clone());
                 vec![]
             }
             Effect::CancelSymbol(_) => vec![],
@@ -1125,6 +1132,7 @@ impl Derive {
                 .orders()
                 .iter()
                 .filter(|o| &o.symbol == symbol && is_trigger(o.kind))
+                .filter(|o| !self.trading.cancelled.contains(&o.id))
                 .map(|o| Step {
                     call: Call::CancelTrigger {
                         order_id: o.id.clone(),

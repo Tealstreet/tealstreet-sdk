@@ -3057,7 +3057,16 @@ impl crate::engine::CoreCx<'_> {
         };
         // Accepted facts carry no rejection reports.
         let reports = reports.filter(|_| !matches!(result, WriteResult::Accepted { .. }));
+        #[cfg(feature = "cancel-split")]
+        let accepted = matches!(result, WriteResult::Accepted { .. });
         self.record_write(&delivery, result, reports)?;
+        #[cfg(feature = "cancel-split")]
+        if accepted && let Owner::Command { id, .. } = context.owner() {
+            let core = &mut *self.io.core;
+            let locks = &mut core.order_locks;
+            // An order list asked for from now on shows what this left.
+            core.cancel_splits.accepted(id, || locks.advance());
+        }
         if absent {
             self.fence_absent_orders(context);
         }

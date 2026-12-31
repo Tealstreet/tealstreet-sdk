@@ -627,7 +627,7 @@ fn a_stale_crossed_or_changed_entry_at_the_final_send_cancels_nothing() {
 }
 
 #[test]
-fn a_cancel_of_the_stop_while_it_is_replaced_is_refused_visibly() {
+fn a_cancel_of_the_stop_while_it_is_replaced_waits_and_takes_the_put_back() {
     let mut h = Harness::new();
     partly_filled(&mut h);
     edit_stop(&mut h, 56000.0);
@@ -640,20 +640,30 @@ fn a_cancel_of_the_stop_while_it_is_replaced_is_refused_visibly() {
         }),
     );
     h.collect();
-    assert!(
-        h.failures
-            .iter()
-            .any(|e| e.message.contains("already in flight")),
-        "the cancel waits out the edit, visibly"
-    );
+    let cancels = |h: &Harness| {
+        (h.pending.iter())
+            .filter(|r| r.url.ends_with("/cancel-batch-orders"))
+            .count()
+    };
+    assert!(h.failures.is_empty(), "{:?}", h.failures);
+    assert_eq!(cancels(&h), 0, "the cancel waits out the edit");
     h.respond_batch(replacement, REFUSED);
-    assert_eq!(
-        h.pending
-            .iter()
-            .filter(|r| r.url.ends_with("/batch-orders"))
-            .count(),
-        1,
-        "one put-back"
+    let restore = h.take("batch-orders");
+    assert_eq!(cancels(&h), 0, "and the put-back");
+    let client = body(&restore)[0]["clientOrderId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.respond(
+        restore,
+        &format!(r#"{{"code":"0","data":[{{"orderId":"13","clientOrderId":"{client}","code":"0","msg":null}}]}}"#),
+    );
+    h.collect();
+    let cancel = h.take("cancel-batch-orders");
+    assert!(
+        cancel.body.as_deref().unwrap().contains("\"13\""),
+        "{:?}",
+        cancel.body
     );
 }
 
