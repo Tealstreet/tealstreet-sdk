@@ -100,6 +100,11 @@ Usage is in [`README.md`](README.md).
   Refuse only on an answer that settles it; anything else adds the account with `keyUnchecked`. The
   account's own wallet key is refused, because it can withdraw. Each read (two with `vault`) weighs 60 of
   the 1200 a minute that Hyperliquid allows an address, outside the engine's own count.
+- **The approvals are the only messages for a visitor's main wallet** (`hyperliquidApprovals.ts`; the messages and
+  the sending are safe-cex's `hyperliquid.approvals.ts`, which our own web app's functions use too). This client never
+  holds that wallet: the app asks it. Never add a message that moves funds. No option takes a builder or a rate.
+  `submit` checks every signature before it sends the first, and after a lost answer it asks what is approved before
+  it sends one again. Hyperliquid replaces an API wallet by name, so a used name needs the visitor's word (`replaces`).
 - **`orderRouteOpen` / `onOrderRoute` report the trade tunnel's own connection** (`orderRoute.ts`): open and
   signed in. They inform the page and must never gate an order. Only a request signs that connection in,
   so the route signs in again by itself whenever it reopens. It is `undefined`, not `false`, until a first

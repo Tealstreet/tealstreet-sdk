@@ -12,6 +12,7 @@ import { ethers } from 'ethers';
 
 import { reportEvent } from '../../telemetry';
 import { diagnosticConsole } from '../../utils/diagnosticRedaction';
+import { approvalTypedData, postApproval } from './hyperliquid.approvals';
 import {
   builderFeeRateFromTenthsBps,
   getBuilderAddress,
@@ -42,22 +43,6 @@ export type { HyperliquidBuilderConfig } from './hyperliquid.constants';
 // while the check demands another can never clear the approval.
 export const DEFAULT_BUILDER_FEE_TENTHS_BPS = TEALSTREET_BUILDER_FEE;
 export const DEFAULT_BUILDER_FEE_RATE = builderFeeRateFromTenthsBps(DEFAULT_BUILDER_FEE_TENTHS_BPS);
-
-// EIP-712 domain for Hyperliquid signing (mainnet)
-export const HYPERLIQUID_BUILDER_DOMAIN = {
-  name: 'HyperliquidSignTransaction',
-  version: '1',
-  chainId: 42161, // Arbitrum One mainnet (0xa4b1)
-  verifyingContract: '0x0000000000000000000000000000000000000000' as const,
-};
-
-// EIP-712 domain for Hyperliquid signing (testnet)
-export const HYPERLIQUID_BUILDER_DOMAIN_TESTNET = {
-  name: 'HyperliquidSignTransaction',
-  version: '1',
-  chainId: 421614, // Arbitrum Sepolia testnet
-  verifyingContract: '0x0000000000000000000000000000000000000000' as const,
-};
 
 // Network configurations for automatic switching
 const ARBITRUM_ONE_CHAIN = {
@@ -153,16 +138,6 @@ async function switchToCorrectNetwork(
   };
 }
 
-// EIP-712 types for ApproveBuilderFee
-export const APPROVE_BUILDER_FEE_TYPES = {
-  'HyperliquidTransaction:ApproveBuilderFee': [
-    { name: 'hyperliquidChain', type: 'string' },
-    { name: 'maxFeeRate', type: 'string' },
-    { name: 'builder', type: 'address' },
-    { name: 'nonce', type: 'uint64' },
-  ],
-};
-
 /**
  * Check if a user has approved builder fee for a specific builder
  *
@@ -249,18 +224,13 @@ export async function signBuilderFeeApproval(
   nonce?: number,
 ): Promise<{ signature: Signature; nonce: number }> {
   const actualNonce = nonce ?? Date.now();
-  const domain = testnet ? HYPERLIQUID_BUILDER_DOMAIN_TESTNET : HYPERLIQUID_BUILDER_DOMAIN;
-  const hyperliquidChain = testnet ? 'Testnet' : 'Mainnet';
-
-  const message = {
-    hyperliquidChain,
-    maxFeeRate,
-    builder: builderAddress,
-    nonce: actualNonce,
-  };
+  const { domain, types, message } = approvalTypedData(
+    { type: 'approveBuilderFee', maxFeeRate, builder: builderAddress },
+    { nonce: actualNonce, testnet },
+  );
 
   // Sign the typed data
-  const rawSignature = await (signer as ethers.JsonRpcSigner).signTypedData(domain, APPROVE_BUILDER_FEE_TYPES, message);
+  const rawSignature = await (signer as ethers.JsonRpcSigner).signTypedData(domain, types, message);
 
   // Split the signature
   const { r, s, v } = ethers.Signature.from(rawSignature);
@@ -288,34 +258,16 @@ export async function submitBuilderFeeApproval(
   signature: Signature,
   testnet: boolean = false,
 ): Promise<BuilderFeeApprovalResult> {
-  const baseUrl = testnet ? BASE_URLS.TESTNET : BASE_URLS.PRODUCTION;
-  const hyperliquidChain = testnet ? 'Testnet' : 'Mainnet';
-  const signatureChainId = testnet ? '0x66eee' : '0xa4b1'; // Arbitrum Sepolia or One
-
   try {
-    const response = await fetch(`${baseUrl}/exchange`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: {
-          type: 'approveBuilderFee',
-          hyperliquidChain,
-          signatureChainId,
-          builder: builderAddress,
-          maxFeeRate,
-          nonce,
-        },
-        signature,
-        nonce,
-      }),
+    const result = await postApproval({ type: 'approveBuilderFee', maxFeeRate, builder: builderAddress }, signature, {
+      nonce,
+      testnet,
     });
-
-    const result = (await response.json()) as { status?: string; response?: string };
 
     if (result.status === 'err') {
       return {
         success: false,
-        message: result.response || 'Failed to approve builder fee',
+        message: (result.response as string) || 'Failed to approve builder fee',
       };
     }
 
