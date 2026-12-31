@@ -803,6 +803,51 @@ fn a_separate_stop_that_landed_late_leaves_one_that_covers_the_part() {
 }
 
 #[test]
+fn the_filled_part_keeps_its_stop() {
+    for wait in [1_000., 61_000.] {
+        let mut run = resting();
+        let client = kept(&mut run);
+        let both = [ours("50", "4", &client), twin("51", &client)];
+        keep(&mut run);
+        looked(&mut run, "4", &both, None);
+        let (request, ids) = run.cancels();
+        let rows = list(&[json!({"tpslId":ids[0],"code":"0"})]);
+        run.h.respond(request, &rows);
+        assert!(run.done(), "{:?}", run.failure());
+
+        // The one that was to stay goes too, right after or much later.
+        let mut ended = both.map(|mut own| {
+            own["state"] = "canceled".into();
+            own
+        });
+        run.h.now += wait;
+        keep(&mut run);
+        looked(&mut run, "4", &[], Some(&ended));
+        if wait > 60_000. {
+            assert!(run.done(), "{:?}", run.failure());
+            assert!(
+                run.said()
+                    .ends_with("The filled part has no stop. Add one now.")
+            );
+            continue;
+        }
+        let sent = run.placed("52");
+        assert_eq!(sent["size"], "4");
+        run.listed("52");
+        assert!(run.done(), "{:?}", run.failure());
+
+        // Once only: the trader takes that one back too.
+        let posts = run.posts();
+        ended[0] = ours("52", "4", &sent["clientOrderId"]);
+        ended[0]["state"] = "canceled".into();
+        keep(&mut run);
+        looked(&mut run, "4", &[], Some(&ended));
+        assert!(run.done(), "{:?}", run.failure());
+        assert_eq!(run.posts(), posts);
+    }
+}
+
+#[test]
 fn a_late_separate_stop_goes_after_its_entry_or_position_has_ended() {
     for (state, filled, held, expected) in [
         ("partially_canceled", "4", "4", 1),

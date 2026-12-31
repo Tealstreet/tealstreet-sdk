@@ -644,7 +644,7 @@ for what is not covered yet. The engine never sends it by itself. The holder of 
   ones are cancelled and the trader is told, once those that stay are listed and cover the whole filled part. One
   that fits by itself stays alone; else price, size and then the client ID decide, so every client makes the same
   choice. Where no choice fits, one for all of it is listed first. Should the one that stays go within 60 s of that, the
-  part gets one again, once. Once the position is closed, by the read and by the stream, all
+  part gets one again, once, unless the position has shrunk since, which means that it fired; seen later, the trader is told instead, as it can be their own cancel. Once the position is closed, by the read and by the stream, all
   of ours go. The trader's own stops are never cancelled. A client that takes over sees this from the venue's rows alone
   while the entry rests; it cannot name the entry of a stop that lands after both the entry's end and the handover.
 - One of ours that **fired** is looked at again: it can meet the rest of the trader's own order, which counts as

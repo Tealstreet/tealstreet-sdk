@@ -1791,18 +1791,71 @@ fn the_filled_part_keeps_its_stop() {
                 done(&actions) && writes(&actions).is_empty(),
                 "the trader's choice"
             );
+            let text = "1 of your BTC-PERP buy at 99 has filled. The filled part has no stop. Add one now.";
+            assert_eq!(said(&actions), text);
+            let actions = after(&mut run, 1., cover());
+            let actions = past(&mut run, &actions, &filled("2", &[]), &ended);
+            assert!(done(&actions) && writes(&actions).is_empty());
+            assert_eq!(said(&actions), "", "once");
             continue;
         }
         let (place, cloid) = run.separate(&actions, "1");
         run.answer(&place, RESTING);
         let again = stop(52, "80", "1", &cloid);
         assert!(done(&run.show(&again)));
+        // Once only: the trader takes that one back too, and nothing more is sent.
+        let mut all = ended.clone();
+        all.push(update(&again, "canceled", 4.));
+        for wait in [1., 61_000.] {
+            let actions = after(&mut run, wait, cover());
+            let actions = past(&mut run, &actions, &filled("2", &[]), &all);
+            assert!(done(&actions) && writes(&actions).is_empty(), "{wait}");
+        }
         // It counts like any other: a further fill gets only its own.
         let actions = after(&mut run, 1., cover());
         let actions = past(&mut run, &actions, &filled("1.5", &[again]), &ended);
         run.separate(&actions, "0.5");
     }
     assert_eq!(gone[0], gone[1]);
+}
+
+#[test]
+fn the_filled_part_keeps_its_stop_only_while_the_position_is_as_large() {
+    // What the read and the stream then say of a position of 2.
+    for (read, streamed, again) in [("2", "2", true), ("1", "2", false), ("2", "1", false)] {
+        let cloid = kept(&mut started());
+        let mut run = started();
+        let both = [twin(50, "1", &cloid), twin(51, "1", &cloid)];
+        assert_eq!(looks(&mut run, &filled("2", &both), &[]), (None, vec![50]));
+
+        // Its history says nothing of the other one yet.
+        hold(&mut run, streamed);
+        let actions = after(&mut run, 1_000., cover());
+        let actions = past_held(&mut run, &actions, &filled("2", &[]), &[], read);
+        if again {
+            run.separate(&actions, "1");
+            continue;
+        }
+        assert!(
+            done(&actions) && writes(&actions).is_empty(),
+            "{read} {streamed}"
+        );
+        assert_eq!(said(&actions), "");
+        // Nor does a later look place one, once the history says that it fired.
+        let mut closed = both[1].clone();
+        closed["sz"] = "0".into();
+        let history = [
+            update(&both[0], "canceled", 3.),
+            update(&closed, "filled", 4.),
+        ];
+        hold(&mut run, "1");
+        let actions = after(&mut run, 1_000., cover());
+        let actions = past_held(&mut run, &actions, &filled("2", &[]), &history, "1");
+        assert!(
+            done(&actions) && writes(&actions).is_empty(),
+            "{read} {streamed}"
+        );
+    }
 }
 
 /// One look by a client: the stop it places, if any, and those it cancels.
@@ -1824,11 +1877,11 @@ fn looks(run: &mut Run, rows: &[Value], history: &[Value]) -> (Option<String>, V
     let (cloid, size) = (order["c"].as_str().unwrap(), order["s"].as_str().unwrap());
     run.answer(&sent, RESTING);
     let shown = run.show(&stop(60, "80", size, cloid));
-    for request in writes(&shown) {
-        let ok = vec!["success"; cancelled_ids(&request).len()];
+    if let Some(request) = writes(&shown).first() {
+        let ok = vec!["success"; cancelled_ids(request).len()];
         let body = json!({"status":"ok","response":{"type":"cancel","data":{"statuses":ok}}});
-        assert!(done(&run.answer(&request, &body.to_string())));
-        return (Some(cloid.to_owned()), cancelled_ids(&request));
+        assert!(done(&run.answer(request, &body.to_string())));
+        return (Some(cloid.to_owned()), cancelled_ids(request));
     }
     assert!(done(&shown));
     (Some(cloid.to_owned()), Vec::new())

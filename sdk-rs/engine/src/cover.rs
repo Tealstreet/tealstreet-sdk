@@ -154,8 +154,9 @@ struct Known {
     told_open: f64,
     /// What the smaller stops held that a larger one replaced.
     replaced: f64,
-    /// When an extra stop was last taken back here, and another client may have taken the other.
-    trimmed: Option<f64>,
+    /// When an extra stop was last taken back here, and the position then. Another client may have
+    /// taken the other.
+    trimmed: Option<(f64, f64)>,
     /// The entry's own attached stop.
     own: String,
     read_at: Option<f64>,
@@ -980,10 +981,28 @@ impl Cover {
         let most = known.filled;
         known.replaced += known.twice(most, step);
         let looked = self.list.map(|list| list.at);
-        if part.ours.is_empty() && held > 0. && known.unseen.is_empty() {
-            let trimmed = known.trimmed.take().zip(looked);
-            // The one that was to stay went right after: no one meant the part to have none.
-            if trimmed.is_some_and(|(at, now)| now - at <= LAND_MS) {
+        // Either view can trail a stop that has just fired, so the smaller one tells.
+        let left = match store.loaded().positions {
+            true => stored_position(store, &part.entry.symbol, part.entry.side).min(read),
+            false => read,
+        };
+        let mut gone_since = false;
+        if part.ours.is_empty()
+            && held > 0.
+            && known.unseen.is_empty()
+            && let Some(now) = looked
+            && let Some((at, before)) = known.trimmed.take()
+        {
+            // The one that was to stay went right after: no one meant the part to have none. Seen
+            // later than that it can be the trader's own cancel, so it is only told. Beside a smaller
+            // position it has fired, whether the history says so yet or not.
+            let fired = left < before - step / 2.;
+            let is_cancelled = |tag| known.ends.get(tag) == Some(&End::Cancelled);
+            gone_since = match fired {
+                true => known.sizes.keys().all(is_cancelled),
+                false => now - at > LAND_MS,
+            };
+            if !fired && !gone_since {
                 known.replaced = known.sizes.values().sum::<f64>() - known.fired();
             }
         }
@@ -1000,6 +1019,11 @@ impl Cover {
             true => (most - (fired - sure - seen).max(0.)).max(0.),
             false => 0.,
         };
+        if gone_since && standing < need.min(held) - step / 2. {
+            let (filled, named) = (part.filled, part.named());
+            let text = format!("{filled} of your {named} has filled. {NO_STOP}");
+            self.said.push((Level::Warn, text));
+        }
         let standing = match self
             .keeps()
             .then(|| self.extra(&part, need, step))
@@ -1017,7 +1041,7 @@ impl Cover {
                 let mut going = part.clone();
                 part.ours.retain(|(id, ..)| !leaving.contains(id));
                 if !part.ours.is_empty() {
-                    known.trimmed = looked;
+                    known.trimmed = looked.map(|at| (at, left));
                 }
                 going.extra = Some(extra_text(&part, held));
                 going.leaving = leaving;
@@ -1806,6 +1830,7 @@ fn ended_result(error: &VenueError) -> ElementResult {
         ElementResult::NotSent { error: Some(told) }
     }
 }
+const NO_STOP: &str = "The filled part has no stop. Add one now.";
 const TAKE_PROFIT_GONE: &str =
     " Its take profit was cancelled with the order, so add one if you still want it.";
 fn cancelled_text(part: &Part, stop: &str) -> String {
@@ -1867,7 +1892,7 @@ pub fn bare_after_cut(
         .sum::<f64>();
     (stored_position(store, symbol, side) > 0. && covered < filled * (1. - 1e-9)).then(|| {
         format!(
-            "Your {symbol} order was cancelled after {filled} of {size} filled, and its stop was cancelled with it. The filled part has no stop. Add one now."
+            "Your {symbol} order was cancelled after {filled} of {size} filled, and its stop was cancelled with it. {NO_STOP}"
         )
     })
 }
