@@ -74,7 +74,7 @@ pub struct Cursor {
 pub struct Prepared {
     amount: f64,
     price: f64,
-    /// Set by `announce` alone: `price` is 0 because nothing prices this fill.
+    /// `price` is 0 because nothing prices this fill.
     unpriced: bool,
     next: Cursor,
 }
@@ -310,6 +310,64 @@ impl Cursor {
     fn believes(self, quantity: f64, value: f64) -> bool {
         let trusted = self.trusted();
         !(self.refused && quantity == self.quantity) && (trusted == 0.0 || value > trusted)
+    }
+
+    /// [`Self::prepare`], but a report that states no price, 0 or absent, prepares its fill
+    /// without one. A corrupt price is still refused. An order's own price is never its fill's:
+    /// it says at worst, not at what.
+    pub fn prepare_unpriced(
+        self,
+        report: Report,
+        arithmetic: Arithmetic,
+    ) -> Result<Option<Prepared>, Rejection> {
+        // Any price takes the quantity through the same checks; this one reaches no cursor.
+        let stand_in = match report {
+            Report::Last {
+                amount,
+                cumulative,
+                price: 0.0,
+            } => Report::Last {
+                amount,
+                cumulative,
+                price: 1.0,
+            },
+            Report::Cumulative {
+                quantity,
+                price: CumulativePrice::Direct(0.0),
+            } => Report::Cumulative {
+                quantity,
+                price: CumulativePrice::Direct(1.0),
+            },
+            Report::Cumulative {
+                quantity,
+                price:
+                    CumulativePrice::Value {
+                        cumulative,
+                        fallback: None,
+                    },
+            } if self.prepare(report, arithmetic) == Err(Rejection::Unpriced) => {
+                Report::Cumulative {
+                    quantity,
+                    price: CumulativePrice::Value {
+                        cumulative,
+                        fallback: Some(1.0),
+                    },
+                }
+            }
+            priced => return self.prepare(priced, arithmetic),
+        };
+        Ok(self.prepare(stand_in, arithmetic)?.map(|prepared| {
+            let next = prepared.next;
+            Prepared {
+                price: 0.0,
+                unpriced: true,
+                next: match next.value {
+                    Some(_) => next,
+                    None => self.unpriced_at(next.quantity, false),
+                },
+                ..prepared
+            }
+        }))
     }
 
     /// Move to `quantity` without a value for it, keeping the last trusted one to
@@ -603,7 +661,8 @@ impl ObservedProgress {
     }
 
     /// Native identity admission decides whether last quantity is authoritative.
-    /// Missing last quantity uses only the proven observed/delivered suffix.
+    /// Missing last quantity uses only the proven observed/delivered suffix. A price of 0
+    /// means the report states none: the fill is prepared without one.
     pub fn prepare(
         self,
         delivered: Cursor,
@@ -620,7 +679,7 @@ impl ObservedProgress {
                 None => return Ok(None),
             },
         };
-        let Some(delivery) = delivered.prepare(
+        let Some(delivery) = delivered.prepare_unpriced(
             Report::Last {
                 amount,
                 cumulative: self.cumulative,
@@ -949,6 +1008,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_report_without_a_price_prepares_its_fill_without_one_and_a_corrupt_one_nothing() {
+        let known = Cursor::seed(4.0, Some(400.0)).unwrap();
+        let last = |price| Report::Last {
+            amount: 2.0,
+            cumulative: Some(6.0),
+            price,
+        };
+        let total = |price| Report::Cumulative {
+            quantity: 6.0,
+            price,
+        };
+        let direct = |price| total(CumulativePrice::Direct(price));
+        let value = |cumulative, fallback| {
+            total(CumulativePrice::Value {
+                cumulative,
+                fallback,
+            })
+        };
+        let arithmetic = Arithmetic::Binary;
+        for report in [last(0.0), direct(0.0), value(None, None)] {
+            assert_eq!(known.prepare(report, arithmetic), Err(Rejection::Unpriced));
+            let fill = known.prepare_unpriced(report, arithmetic).unwrap().unwrap();
+            assert_eq!((fill.price(), fill.amount()), (0.0, 2.0));
+            assert_eq!(fill.next(), known.unpriced_at(6.0, false));
+        }
+        // A total prices the next fill, though not this one.
+        let unknown = Cursor::seed(4.0, None).unwrap();
+        let fill = unknown.prepare_unpriced(value(Some(600.0), None), arithmetic);
+        let fill = fill.unwrap().unwrap();
+        assert_eq!((fill.price(), fill.next().value()), (0.0, Some(600.0)));
+        for other in [
+            last(-1.0),
+            last(f64::NAN),
+            direct(-1.0),
+            value(None, Some(-1.0)),
+            last(99.0),
+            direct(99.0),
+            value(Some(620.0), None),
+        ] {
+            assert_eq!(
+                known.prepare_unpriced(other, arithmetic),
+                known.prepare(other, arithmetic)
+            );
+        }
+    }
+
+    #[test]
     fn observed_average_separates_observation_from_unique_delivery_quote() {
         for average in [None, Some(0.0)] {
             let prepared = Cursor::default()
@@ -1226,12 +1332,18 @@ mod tests {
     #[test]
     fn capped_last_validates_before_progress_and_checks_unanchored_addition() {
         let progress = ObservedProgress::new(0.25, Some(0.75)).unwrap();
-        for price in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+        for price in [-1.0, f64::INFINITY, f64::NAN] {
             assert_eq!(
                 progress.prepare_capped(Some(0.5), price),
                 Err(Rejection::Unpriced)
             );
         }
+        let unpriced = progress.prepare_capped(Some(0.5), 0.0).unwrap().unwrap();
+        assert_eq!(unpriced.delivery().price(), 0.0);
+        assert_eq!(
+            (unpriced.delivery().amount(), unpriced.observed()),
+            (0.5, 0.75)
+        );
         let corrected = progress.prepare_capped(Some(0.5), 100.0).unwrap().unwrap();
         assert_eq!(corrected.delivery().amount(), 0.5);
         assert_eq!(corrected.observed(), 0.75);
@@ -1798,7 +1910,7 @@ mod tests {
             (12.0, 6.0, 2.0)
         );
         assert_eq!(observed.prepare(delivered, None, 100.0), Ok(None));
-        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
             assert!(observed.prepare(delivered, Some(2.0), bad).is_err());
         }
         let huge = Cursor::seed(f64::MAX, None).unwrap();

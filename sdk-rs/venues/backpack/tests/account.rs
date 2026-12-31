@@ -234,6 +234,27 @@ fn duplicate_execution_emits_one_fill_and_never_regresses_order_state() {
     );
 }
 
+#[test]
+fn a_fill_without_its_own_price_is_not_known_and_never_the_orders_price() {
+    for (field, price) in [("", 0.0), (r#""L":"139.5","#, 139.5)] {
+        let (mut e, socket) = ready();
+        e.handle(1000.0, Event::WsOpened { socket });
+        seed_requests(&mut e, 1000.0);
+        e.take_frame(1000.0);
+        let fill = format!(
+            r#"{{"e":"orderFill","i":"123","E":3000000,"X":"Filled","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"140","q":"5","z":"5","l":"5",{field}"t":999,"f":"GTC"}}"#
+        );
+        ws(&mut e, socket, "account.orderUpdate", &fill);
+        let frame = e.take_market_frame(2000.0).unwrap();
+        let (_, fills) = safe_cex_engine::wire::sections(frame)
+            .find(|(kind, _)| *kind == safe_cex_engine::wire::section::FILLS)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(fills[..4].try_into().unwrap()), 1);
+        let number = |at: usize| f64::from_le_bytes(fills[at..at + 8].try_into().unwrap());
+        assert_eq!((number(16), number(24)), (price, 5.0));
+    }
+}
+
 // AGT-83: the native trade id `t` is the fill identity; a row without one keeps the order id.
 #[test]
 fn trade_id_is_the_fill_identity_and_equal_partials_stay_distinct() {

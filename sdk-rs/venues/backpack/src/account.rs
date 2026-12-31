@@ -1222,7 +1222,8 @@ impl Backpack {
                         order_id: d.i.to_string(),
                         symbol: d.s.to_string(),
                         side,
-                        price: d.execution_price.map_or(price, |n| n.0),
+                        // Never the order's own price: 0 says that this one is not known.
+                        price: d.execution_price.map_or(0.0, |n| n.0).max(0.0),
                         amount: executed.0,
                     });
                     self.account.balance_revision += 1;

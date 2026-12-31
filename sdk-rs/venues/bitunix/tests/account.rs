@@ -330,7 +330,7 @@ fn sparse_buy_updates_and_closes_use_reconciled_parent_execution_fields() {
         event(&mut e, s, &text);
         assert_eq!(
             observed_fills(&mut e),
-            [(OrderSide::Buy as u32, 100.0, 1.0)],
+            [(OrderSide::Buy as u32, 0.0, 1.0)],
             "{kind}",
         );
         let row = e.store().order("one").unwrap();
@@ -350,7 +350,7 @@ fn sparse_buy_updates_and_closes_use_reconciled_parent_execution_fields() {
 }
 
 #[test]
-fn explicit_execution_price_and_cumulative_average_override_parent_fallback() {
+fn a_fill_is_priced_by_its_average_and_never_by_an_order_price() {
     let (mut e, s) = startup();
     e.store_mut()
         .update_order("one", |row| row.side = OrderSide::Buy);
@@ -368,7 +368,8 @@ fn explicit_execution_price_and_cumulative_average_override_parent_fallback() {
     assert_eq!(
         observed_fills(&mut e),
         [
-            (OrderSide::Buy as u32, 112.0, 1.0),
+            // Not 112: that is what the order asked for.
+            (OrderSide::Buy as u32, 0.0, 1.0),
             // The earlier part's value is unknown, so the order's average, not a guess.
             (OrderSide::Buy as u32, 110.0, 1.0),
         ]
@@ -400,7 +401,7 @@ fn late_sparse_buy_executions_advance_terminals_once_without_rewinding_state() {
     assert_eq!(
         observed_fills(&mut e),
         [
-            (OrderSide::Buy as u32, 100.0, 1.0),
+            (OrderSide::Buy as u32, 0.0, 1.0),
             (OrderSide::Buy as u32, 110.0, 1.0),
         ]
     );
@@ -494,10 +495,7 @@ fn an_unknown_sparse_create_cannot_supply_a_fabricated_side_to_later_fills() {
         s,
         r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","dealAmount":"1","price":"120","side":"BUY"}}"#,
     );
-    assert_eq!(
-        observed_fills(&mut e),
-        [(OrderSide::Buy as u32, 120.0, 1.0)]
-    );
+    assert_eq!(observed_fills(&mut e), [(OrderSide::Buy as u32, 0.0, 1.0)]);
 }
 
 fn recover_sparse_market_close(kind: &str, timestamp: &str) {
@@ -557,10 +555,7 @@ fn a_known_sparse_create_merges_execution_quantity_without_replacing_parent_iden
     let create = r#"{"ch":"order","data":{"event":"CREATE","symbol":"BTCUSDT","orderId":"one","qty":"4","price":"101","dealAmount":"2","mtime":"2025-04-05T16:05:42Z"}}"#;
     event(&mut e, s, create);
     event(&mut e, s, create);
-    assert_eq!(
-        observed_fills(&mut e),
-        [(OrderSide::Buy as u32, 101.0, 1.0)]
-    );
+    assert_eq!(observed_fills(&mut e), [(OrderSide::Buy as u32, 0.0, 1.0)]);
     let row = e.store().order("one").unwrap();
     assert_eq!(
         (row.status, row.amount, row.filled, row.remaining, row.price),
