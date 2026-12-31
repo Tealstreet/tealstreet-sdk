@@ -1008,6 +1008,29 @@ async fn a_stop_refused_as_expired_is_sent_again() {
     .await;
 }
 
+/// Each refusal costs five requests, so the wait doubles, and each try has an expiry of its own.
+#[tokio::test(start_paused = true)]
+async fn a_stop_refused_as_expired_again_and_again_waits_longer_each_time() {
+    let setup = |exchange: &mut Exchange| (exchange.lose, exchange.too_late) = (0, 3);
+    after_a_part_fill(setup, |exchange, state, warnings| {
+        assert_eq!(exchange.expired, 3);
+        assert_eq!(open_stops(exchange), 1);
+        let expiries = exchange.placements.iter();
+        let expiries: Vec<f64> = expiries
+            .filter_map(|body| body["expiresAfter"].as_f64())
+            .collect();
+        let gaps: Vec<f64> = expiries.windows(2).map(|two| two[1] - two[0]).collect();
+        assert_eq!(gaps.len(), 3, "{expiries:?}");
+        for (gap, wait) in gaps.iter().zip([250., 500., 1_000.]) {
+            assert!(*gap >= wait, "{gaps:?}");
+        }
+        assert!(exchange.longest < 3_500., "{} ms without", exchange.longest);
+        assert_eq!(state["status"], "running", "{warnings:?}");
+        assert_eq!(state["unprotectedSize"], 0.0);
+    })
+    .await;
+}
+
 /// Eight seconds on the way: it is accepted, and one of the two goes.
 #[tokio::test(start_paused = true)]
 async fn a_stop_that_arrives_late_but_before_its_expiry_rests() {

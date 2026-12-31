@@ -623,6 +623,12 @@ impl Saved {
     }
 }
 
+/// How long a refused stop waits before the next, after `retries` of them. Twice as long each time, as
+/// one that arrives expired costs five requests of the account's limit (lead, 2026-12-31).
+fn stop_retry_ms(retries: u32) -> f64 {
+    PROTECTION_RETRY_MS * f64::from(1_u32 << retries.min(4))
+}
+
 impl Order {
     fn being_read(&self) -> bool {
         self.reading || self.check_at.is_some() || (self.list_after.is_some() && !self.unproven)
@@ -1575,8 +1581,8 @@ impl GridBook {
         let guard = &mut self.guard;
         match separate_stop(placement, guard.stop_retries, bare) {
             StopAction::Retry => {
+                guard.protect_at = now + stop_retry_ms(guard.stop_retries);
                 guard.stop_retries += 1;
-                guard.protect_at = now + PROTECTION_RETRY_MS;
             }
             StopAction::LookUp => {}
             StopAction::PauseUnconfirmed { warn } => {
@@ -3760,8 +3766,8 @@ impl GridBook {
     fn replacement_failed(&mut self, placement: Placement, size: f64, reason: &str, now: f64) {
         match separate_stop(placement, self.guard.stop_retries, Some(0.0)) {
             StopAction::Retry => {
+                self.guard.protect_at = now + stop_retry_ms(self.guard.stop_retries);
                 self.guard.stop_retries += 1;
-                self.guard.protect_at = now + PROTECTION_RETRY_MS;
             }
             StopAction::LookUp => {}
             _ => {

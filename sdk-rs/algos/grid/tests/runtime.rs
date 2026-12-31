@@ -591,7 +591,8 @@ async fn a_refused_separate_stop_closes_the_fill_and_pauses() {
         grid.start();
         wait(50).await;
         grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
-        wait(700).await;
+        // The waits double: 250, 500 and 1,000 ms (lead, 2026-12-31).
+        wait(1_600).await;
         assert_eq!(grid.sim.sent(Kind::Market), 0, "retried first");
         wait(1_000).await;
         assert_eq!(grid.sim.sent(Kind::Stop), 4, "one and three retries");
