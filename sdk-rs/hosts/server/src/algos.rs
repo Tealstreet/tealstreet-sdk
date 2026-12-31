@@ -195,6 +195,8 @@ pub struct Running {
     grids: Mutex<Vec<GridJob>>,
     /// Why the account is going, for the grids it pauses.
     grid_stop: OnceLock<crate::accounts::Disposal>,
+    /// The operator's switch for grids, from `TEALSTREET_GRID_STARTS`. Only tests change it.
+    pub(crate) grid_starts: AtomicBool,
     /// Bumped whenever an account's count falls, so drained sockets recheck.
     ended: Arc<tokio::sync::watch::Sender<u64>>,
     user: OnceLock<Arc<crate::user_drain::User>>,
@@ -246,6 +248,8 @@ impl Running {
             twaps: AtomicUsize::new(0),
             grids: Mutex::default(),
             grid_stop: OnceLock::new(),
+            // Checked at startup; a value that cannot be read never lets a grid start.
+            grid_starts: AtomicBool::new(crate::config::grid_starts_from_env().unwrap_or(false)),
             ended,
             user: OnceLock::new(),
             work: Mutex::default(),
@@ -1106,15 +1110,12 @@ pub const OPS: [&str; 19] = [
     "grid:stop",
 ];
 
-/// Whether clients may use grids. Off until the typed actions and the app are out: turning it on
-/// is the step that opens grids to users.
-const GRIDS_OPEN: bool = false;
-
-/// Why a grid op from a client is refused on arrival. It is asked before the op is queued, as an
-/// account can change its signing mode while one waits. A stop only ever ends a grid.
-pub(crate) fn grids_closed(op: &str) -> Option<&'static str> {
-    (!GRIDS_OPEN && op.starts_with("grid:") && op != "grid:stop")
-        .then_some("Grids aren’t available yet")
+/// Why a grid op in a plain `msg` frame is refused as it arrives, before it is queued: an account
+/// can go from Cosigned to Delegated while one waits. Grids opened with the typed v1 actions
+/// (`full_writes::grid`), which only a Delegated session takes, so this door stays shut
+/// (`GRIDS_OPEN` was here until then). A stop only ever ends a grid.
+pub(crate) fn untyped_grid_refusal(op: &str) -> Option<&'static str> {
+    (op.starts_with("grid:") && op != "grid:stop").then_some(GRIDS_NEED_DELEGATED)
 }
 
 pub(crate) struct Port {
@@ -1163,6 +1164,7 @@ pub(crate) struct Port {
 mod grids;
 #[path = "algo_stop.rs"]
 mod stop;
+use grids::GRIDS_NEED_DELEGATED;
 pub(crate) use stop::LeavingPage;
 
 struct PendingAlgoCommand {
@@ -2829,8 +2831,6 @@ pub(crate) async fn run_with_identity(
         tapped(tealstreet_events::v1::AlgoType::Grid),
         book.clone(),
         twap.clone(),
-        // Checked at startup; a value that cannot be read never lets a grid start.
-        crate::config::grid_starts_from_env().unwrap_or(false),
     );
     let (sweep_handle, nuked_grids) = (handle.clone(), grids.clone());
     let exec = Rc::new(
@@ -3285,8 +3285,9 @@ pub(crate) async fn run_with_identity(
                     let amend_refusal = match &dispatched {
                         Some(Err(error)) if matches!(op.as_str(), "chaser:amend" | "twap:amend")
                             // A grid op checks everything before it sends anything; only a
-                            // restore can refuse one row and take another.
-                            || op.starts_with("grid:") && op != "grid:state"
+                            // restore can refuse one row and take another, and then says so.
+                            || op.starts_with("grid:")
+                                && !error.starts_with(safe_cex_algo_grid::factory::SOME_REFUSED)
                             || is_option_start_refusal(&op, &data, error) => Some(error.clone()),
                         _ => None,
                     };

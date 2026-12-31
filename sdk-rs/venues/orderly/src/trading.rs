@@ -583,26 +583,15 @@ impl Orderly {
                 continue;
             }
             let amount = num::adjust(o.amount, market.precision.amount);
-            // Legacy TS: orderly.exchange.ts:1073-1082. Equal rounded lots and
-            // a separate modulo tail intentionally preserve TS under-allocation.
-            let max = market.limits.amount.max;
-            let lots = if amount > max {
-                (amount / max).ceil()
-            } else {
-                1.0
-            };
-            let rest = if amount > max {
-                num::adjust(amount % max, market.precision.amount)
-            } else {
-                0.0
-            };
-            let qty = num::adjust((amount - rest) / lots, market.precision.amount);
-            let count = ts_lot_count(lots)?;
-            // TS `if (rest)` also excludes NaN after amount rounding overflows.
-            for (index, qty) in std::iter::repeat_n(qty, count)
-                .chain((rest != 0.0 && !rest.is_nan()).then_some(rest))
-                .enumerate()
-            {
+            let sizes = num::split_lots(
+                amount,
+                market.limits.amount.max,
+                market.limits.amount.min,
+                market.precision.amount,
+                10_000,
+            )
+            .ok_or("Orderly order requires too many lots")?;
+            for (index, qty) in sizes.into_iter().enumerate() {
                 let price = (o.kind == OrderType::Limit)
                     .then(|| num::adjust(o.price.unwrap(), market.precision.price));
                 let order_type = if o.kind == OrderType::Market {
@@ -2102,17 +2091,6 @@ fn not_sent(message: impl Into<VenueError>) -> VenueError {
     message.into().outcome(Outcome::NotSent)
 }
 
-fn ts_lot_count(lots: f64) -> Result<usize, &'static str> {
-    // lodash/times returns no equal lots above Number.MAX_SAFE_INTEGER.
-    // The caller still appends the separately computed modulo remainder.
-    if lots > 9_007_199_254_740_991.0 {
-        return Ok(0);
-    }
-    lots.to_string()
-        .parse::<usize>()
-        .map_err(|_| "Orderly lot count exceeds addressable storage")
-}
-
 /// An explicit refusal (`success: false` or a 4xx). Orderly's server-side and
 /// duplicate-request codes do not prove nothing happened.
 fn answer_failure(response: Response<'_>, message: String, write: bool) -> VenueError {
@@ -2160,20 +2138,3 @@ fn ambiguous_write(mut error: VenueError) -> VenueError {
 }
 
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
-#[cfg(test)]
-mod allocation_tests {
-    use super::ts_lot_count;
-
-    #[test]
-    fn lodash_times_count_boundary_without_allocating() {
-        assert_eq!(ts_lot_count(1.0), Ok(1));
-        assert_eq!(ts_lot_count(101.0), Ok(101));
-        #[cfg(target_pointer_width = "64")]
-        assert_eq!(
-            ts_lot_count(9_007_199_254_740_991.0),
-            Ok(9_007_199_254_740_991)
-        );
-        assert_eq!(ts_lot_count(9_007_199_254_740_992.0), Ok(0));
-        assert_eq!(ts_lot_count(10_000_000_000_000_000.0), Ok(0));
-    }
-}

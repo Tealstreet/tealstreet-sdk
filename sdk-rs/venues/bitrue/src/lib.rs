@@ -966,6 +966,10 @@ impl Venue for Bitrue {
             None => {}
         }
     }
+    /// Its amount step is in coins while orders go out in contracts (TEAL-1113).
+    fn rounds_openings_down(&self) -> bool {
+        false
+    }
     fn on_close(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId, _code: u16) {
         if self.account_close(cx, socket) || self.reads_closed(cx, socket) {
             return;

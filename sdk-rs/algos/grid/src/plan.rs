@@ -8,8 +8,9 @@ pub const MIN_GRID_LEVELS: u32 = 2;
 /// Pause, stop and drain cancel at most two orders per level, which fits the box's
 /// 128 write burst.
 pub const MAX_GRID_LEVELS: u32 = 50;
-/// A partly filled level can hold its remainder, its live stop and a closing order.
-pub const ORDERS_PER_LEVEL: u32 = 3;
+/// A partly filled level holds its remainder, that order's own stop, a separate stop and one
+/// closing order. Each further part fill adds a separate stop until the level is full.
+pub const ORDERS_PER_LEVEL: u32 = 4;
 /// The least gap between the stop and the estimated liquidation price, as a fraction of the
 /// stop price (lead, 2026-12-28). Funding and fees move the estimate, and the stop fills at
 /// market. To be revisited after real fills.
@@ -244,6 +245,65 @@ pub enum StartRefusal {
         stop_price: f64,
         liquidation_price: f64,
     },
+}
+
+/// What the trader reads.
+impl std::fmt::Display for StartRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRange => {
+                f.write_str("The lowest price must be above zero and below the highest price.")
+            }
+            Self::InvalidSize => f.write_str("Enter a size above zero."),
+            Self::InvalidMaxLoss => f.write_str("Enter a max loss above zero."),
+            Self::InvalidMarket => {
+                f.write_str("This market’s details aren’t available. Try again in a moment.")
+            }
+            Self::LevelCount { most } if *most < MIN_GRID_LEVELS => f.write_str(
+                "You have too many open orders for a grid. Cancel some and try again.",
+            ),
+            Self::LevelCount { most } if *most < MAX_GRID_LEVELS => write!(
+                f,
+                "Choose between {MIN_GRID_LEVELS} and {most} levels. Your open orders count towards the exchange’s limit."
+            ),
+            Self::LevelCount { most } => {
+                write!(f, "Choose between {MIN_GRID_LEVELS} and {most} levels.")
+            }
+            Self::LevelsTooClose => f.write_str(
+                "The levels are too close together. Use fewer levels or a wider range.",
+            ),
+            Self::NoRoomToClose => f.write_str(
+                "The lowest closing price would be zero or below. Use a higher range or more levels.",
+            ),
+            Self::BelowMinimum {
+                level_minimum,
+                most_levels,
+            } => {
+                write!(
+                    f,
+                    "Each level is below the exchange’s minimum order. The least size per level here is {level_minimum}. "
+                )?;
+                match most_levels {
+                    0 => f.write_str("Use a larger size."),
+                    most => write!(f, "Use a larger size, or at most {most} levels."),
+                }
+            }
+            Self::SpacingBelowFees => f.write_str(
+                "The gap between levels doesn’t cover the fees. Use fewer levels or a wider range.",
+            ),
+            Self::StopInsideRange { stop_price } => write!(
+                f,
+                "The max loss would be reached at {stop_price}, inside the range. Use a smaller size or a larger max loss."
+            ),
+            Self::MaxLossUnreachable => f.write_str(
+                "This grid can’t lose that much, so it would have no stop price. Use a smaller max loss.",
+            ),
+            Self::StopTooCloseToLiquidation { stop_price, .. } => write!(
+                f,
+                "The stop at {stop_price} is past the estimated liquidation price or too close to it. Use a smaller max loss."
+            ),
+        }
+    }
 }
 
 pub(crate) fn positive(value: f64) -> bool {

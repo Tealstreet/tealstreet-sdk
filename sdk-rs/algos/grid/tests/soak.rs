@@ -95,6 +95,15 @@ async fn soak(seed: u64, shared: bool) {
             "seed {seed}: could have held {}",
             grid.sim.peak.get()
         );
+        // One closing order per level, for no more than a level can buy.
+        let closes = grid.sim.open(Kind::Close);
+        for (at, (_, close)) in closes.iter().enumerate() {
+            let twice = closes[..at].iter().any(|(_, row)| row.price == close.price);
+            assert!(
+                !twice && close.amount <= 1.0 + 1e-9,
+                "seed {seed}: {closes:?}"
+            );
+        }
     }
 
     // With the faults over, the grid must come to rest.

@@ -9,7 +9,6 @@ import dayjs from 'dayjs';
 import chunk from 'lodash/chunk';
 import omit from 'lodash/omit';
 import orderBy from 'lodash/orderBy';
-import times from 'lodash/times';
 import { forEachSeries, mapSeries } from 'p-iteration';
 
 import { sleep } from '@tealstreet/sleep/src/sleep';
@@ -60,6 +59,7 @@ import { adjust, subtract } from '../../../utils/safe-math';
 import { isUnknownOutcome } from '../../../utils/unknownSendOutcome';
 import { virtualClock } from '../../../utils/virtualClock';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize, splitLots } from '../orderSizes';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs } from '../stopEntryLegs';
 import { createAPI } from './bybit.api';
 import { BybitPrivateWebsocket } from './bybitspot.ws-private';
@@ -860,7 +860,7 @@ export class BybitSpotExchange extends BaseExchange {
     const pPrice = market.precision.price;
     const pAmount = market.precision.amount;
 
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount, market.isSpot);
 
     const price = opts.price ? adjust(opts.price, pPrice) : null;
     const stopLoss = opts.stopLoss ? adjust(opts.stopLoss, pPrice) : null;
@@ -921,12 +921,9 @@ export class BybitSpotExchange extends BaseExchange {
       ...orderExecutionParams,
     });
 
-    const lots = amount > maxSize ? Math.ceil(amount / maxSize) : 1;
-    const rest = amount > maxSize ? adjust(amount % maxSize, pAmount) : 0;
+    const { lots, rest } = splitLots(amount, maxSize, 0, pAmount);
 
-    const lotSize = adjust((amount - rest) / lots, pAmount);
-
-    const payloads = times(lots, (idx) => {
+    const payloads = lots.map((lotSize, idx) => {
       // We want to remove stopLoss and takeProfit from the rest of the orders
       // because they are already set on the first one
       const payload = idx > 0 ? omit(req, ['stopLoss', 'takeProfit', 'slTriggerBy', 'tpTriggerBy']) : req;
@@ -994,7 +991,7 @@ export class BybitSpotExchange extends BaseExchange {
     }
 
     const pAmount = market.precision.amount;
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount, market.isSpot);
 
     const calculatedAmount = amount && amount !== 0 ? amount : undefined;
 

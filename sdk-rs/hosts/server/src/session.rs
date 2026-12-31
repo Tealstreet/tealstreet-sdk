@@ -72,6 +72,8 @@ struct Pending {
     group: Option<Arc<Mutex<Group>>>,
     /// Cold detail is allocated only after an explicit incomplete-read notice.
     incomplete: Option<Box<HistoryCompleteness>>,
+    /// Opening sizes the engine cut to the venue's step, for the answer (TEAL-1400).
+    rounded_sizes: Vec<Value>,
     /// Order-affecting commands are logged with their result when they settle.
     audit: Option<Audit>,
     /// Tells the account's resident Auto SL how the whole orders this placed ended.
@@ -2740,8 +2742,8 @@ impl Session {
                     self.send(envelope::error(Some(&name), &message));
                 }
             }
-            (op, _, _) if let Some(closed) = crate::algos::grids_closed(op) => {
-                self.send(envelope::error(Some(&name), closed));
+            (op, _, _) if let Some(refused) = crate::algos::untyped_grid_refusal(op) => {
+                self.send(envelope::error(Some(&name), refused));
             }
             (op, _, _) if crate::algos::OPS.contains(&op) => {
                 let account = &self.joined[&name].account;
@@ -3482,6 +3484,7 @@ impl Session {
             reply,
             group: group.clone(),
             incomplete: None,
+            rounded_sizes: Vec::new(),
             audit: None,
             whole_orders: None,
             legs: Default::default(),
@@ -4031,6 +4034,9 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
             if let Some(completeness) = pending.incomplete {
                 data["completeness"] = json!(completeness);
             }
+            if !pending.rounded_sizes.is_empty() {
+                data["roundedSizes"] = Value::Array(pending.rounded_sizes);
+            }
             data
         }
         Err(detail) => json!({"requestId": pending.request_id, "success": false, "result": detail}),
@@ -4374,6 +4380,21 @@ fn notice_to_msg(
                 &notice["fields"],
             )));
         }
+    }
+    if kind == "event" && notice["code"] == safe_cex_engine::log::code::ORDER_SIZE_ROUNDED {
+        let fields = &notice["fields"];
+        if let Some(id) = history_completeness::command_owner(&fields["command"])
+            && let Some(waiting) = pending.lock().unwrap().get_mut(&id)
+        {
+            waiting.rounded_sizes.push(json!({
+                "index": fields["index"],
+                "symbol": fields["symbol"],
+                "entered": fields["entered"],
+                "rounded": fields["rounded"],
+            }));
+        }
+        // The answer carries it; the event itself is a log line, in English, and stays here.
+        return;
     }
     let command = notice["command"]
         .as_u64()
@@ -8450,6 +8471,7 @@ mod tests {
                 reply: methods::Reply::Result,
                 group: None,
                 incomplete: None,
+                rounded_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
                 legs: Default::default(),
@@ -8478,6 +8500,42 @@ mod tests {
     }
 
     #[test]
+    fn a_placement_answers_with_the_sizes_that_were_rounded() {
+        let (out, mut sent, _) = Out::channel(16);
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        pending.lock().unwrap().insert(
+            4,
+            Pending {
+                request_id: "r4".into(),
+                method: "placeOrders".into(),
+                reply: methods::Reply::Result,
+                group: None,
+                incomplete: None,
+                rounded_sizes: Vec::new(),
+                audit: None,
+                whole_orders: None,
+                legs: Default::default(),
+            },
+        );
+        let event = json!({"type":"event","level":"info","code":"order.size_rounded","message":"cut",
+            "fields":{"command":4,"index":1,"symbol":"DOGEUSDT","entered":1.5,"rounded":1.0}});
+        notice_to_msg(&out, "acct", &event, &pending);
+        assert!(sent.try_recv().is_err(), "the event is not sent to clients");
+        notice_to_msg(
+            &out,
+            "acct",
+            &json!({"type":"done","command":4,"result":"[\"a\",\"b\"]"}),
+            &pending,
+        );
+        let reply: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            reply["d"]["data"],
+            json!({"requestId":"r4","success":true,"result":["a","b"],
+                "roundedSizes":[{"index":1,"symbol":"DOGEUSDT","entered":1.5,"rounded":1.0}]})
+        );
+    }
+
+    #[test]
     fn a_partial_history_read_replies_with_its_completeness_marker() {
         let (out, mut sent, _) = Out::channel(16);
         let pending = Arc::new(Mutex::new(HashMap::new()));
@@ -8489,6 +8547,7 @@ mod tests {
                 reply: methods::Reply::Result,
                 group: None,
                 incomplete: None,
+                rounded_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
                 legs: Default::default(),
@@ -8567,6 +8626,7 @@ mod tests {
                 reply: methods::Reply::Result,
                 group: None,
                 incomplete: None,
+                rounded_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
                 legs: Default::default(),
@@ -8596,6 +8656,7 @@ mod tests {
                 reply: methods::Reply::Result,
                 group: None,
                 incomplete: None,
+                rounded_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
                 legs: Default::default(),
@@ -8663,6 +8724,7 @@ mod tests {
                     reply: methods::Reply::Result,
                     group: None,
                     incomplete: None,
+                    rounded_sizes: Vec::new(),
                     audit: None,
                     whole_orders: watch,
                     legs: Default::default(),
@@ -8697,6 +8759,7 @@ mod tests {
                 },
                 group: None,
                 incomplete: None,
+                rounded_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
                 legs: Default::default(),
@@ -8733,6 +8796,13 @@ fn algo_action_label(op: &str) -> &'static str {
         "twap:resume" => "Resuming the TWAP",
         "twap:pause" => "Pausing the TWAP",
         "twap:stop" => "Stopping the TWAP",
+        "grid:plan" => "Planning the grid",
+        "grid:start" => "Starting the grid",
+        "grid:update" => "Changing the grid",
+        "grid:pause" => "Pausing the grid",
+        "grid:resume" => "Resuming the grid",
+        "grid:stop" => "Stopping the grid",
+        "grid:state" => "Restoring your grids",
         "exec" => "Running this trading request",
         _ => "This automated order request",
     }

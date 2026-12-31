@@ -27,6 +27,7 @@ pub mod fence;
 pub mod fresh_positions;
 #[cfg(feature = "gone-orders")]
 pub mod gone_order;
+mod held_openings;
 pub mod history;
 pub mod history_output;
 mod id_map;
