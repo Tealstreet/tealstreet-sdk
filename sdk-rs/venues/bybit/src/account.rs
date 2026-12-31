@@ -3744,7 +3744,7 @@ impl BybitLinear {
                             // expiry): fail visibly instead of loading empty account data.
                             Some((code, venue_message)) => {
                                 self.reject_credentials(cx, code, &venue_message);
-                                self.release_leverage(cx, Err(failed(venue_message)));
+                                self.release_leverage(cx, &Err(failed(venue_message)));
                             }
                             // Public data still loads; the private failure is an Error.
                             // No answer is not a refusal, and markets may still be loading.
@@ -3767,7 +3767,7 @@ impl BybitLinear {
                                     self.account.info_retry_timer =
                                         Some(cx.set_timer(backoff.max(pause)));
                                     self.set_account_read(AccountRead::Unread);
-                                    self.release_leverage(cx, Err(leverage::unread()));
+                                    self.release_leverage(cx, &Err(leverage::unread()));
                                     // Once per outage, whatever fails during it. An answer ends it.
                                     if !std::mem::replace(&mut self.account.info_told, true) {
                                         let reason = message.trim_end_matches(['.', '!']);
@@ -3813,7 +3813,7 @@ impl BybitLinear {
                     self.try_start_account(cx);
                 }
                 self.select_category(category);
-                self.release_leverage(cx, Ok(()));
+                self.release_leverage(cx, &Ok(()));
             }
             Request::Orders {
                 generation,

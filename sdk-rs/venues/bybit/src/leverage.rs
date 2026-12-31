@@ -3,7 +3,8 @@
 //! a flat row has `size` 0 and `side` "", and `leverage` "" under portfolio margin.
 use crate::wire::PositionRow;
 use crate::{
-    AccountRead, BybitLinear, Category, Pending, Rest, Then, sign::Query, signing_rejection,
+    AccountRead, BybitLinear, Category, Pending, Rest, Startup, Then, sign::Query,
+    signing_rejection,
 };
 use safe_cex_engine::model::{MarginType, PositionMode};
 use safe_cex_engine::request_context::Context;
@@ -53,6 +54,8 @@ pub(crate) struct Held {
     read: Read,
     rails: Rails,
     timer: TimerId,
+    /// How the account read ended, once it has.
+    end: Option<Result<(), VenueError>>,
 }
 
 #[derive(Serialize)]
@@ -196,7 +199,12 @@ impl BybitLinear {
             AccountRead::Settled => self.answer_leverage(cx, &read, rails),
             AccountRead::Reading => {
                 let timer = cx.set_timer(HOLD_MS);
-                self.startup.held_leverage.push(Held { read, rails, timer });
+                self.startup.held_leverage.push(Held {
+                    read,
+                    rails,
+                    timer,
+                    end: None,
+                });
             }
             AccountRead::Unread => {
                 let _ = cx.fail_context(&read.context, unread());
@@ -204,22 +212,41 @@ impl BybitLinear {
         }
     }
 
-    /// The account read ended: `Ok` answers every held read, with the mode known by now.
+    /// The account read ended: `Ok` answers every held read, with the mode known by now. It is
+    /// called while the account's own reply is delivered, when the engine lets no other command
+    /// finish, so `finish_held_leverage` answers them once that delivery is over.
     pub(crate) fn release_leverage(
         &mut self,
         cx: &mut Cx<'_, Pending>,
-        read: Result<(), VenueError>,
+        read: &Result<(), VenueError>,
     ) {
+        let products = self.products.iter_mut().map(|state| &mut state.startup);
+        for held in std::iter::once(&mut self.startup)
+            .chain(products)
+            .flat_map(|startup| &mut startup.held_leverage)
+            .filter(|held| held.end.is_none())
+        {
+            cx.clear_timer(held.timer);
+            held.end = Some(read.clone());
+        }
+    }
+
+    pub(crate) fn finish_held_leverage(&mut self, cx: &mut Cx<'_, Pending>) {
+        let released = |startup: &Startup| startup.held_leverage.iter().any(|h| h.end.is_some());
+        // Asked after every event, and there is almost never one.
+        if !released(&self.startup) && !self.products.iter().any(|p| released(&p.startup)) {
+            return;
+        }
         let category = self.category;
         for other in self.categories() {
             self.select_category(other);
             for held in std::mem::take(&mut self.startup.held_leverage) {
-                cx.clear_timer(held.timer);
-                match &read {
-                    Ok(()) => self.answer_leverage(cx, &held.read, held.rails),
-                    Err(error) => {
-                        let _ = cx.fail_context(&held.read.context, error.clone());
+                match held.end {
+                    Some(Ok(())) => self.answer_leverage(cx, &held.read, held.rails),
+                    Some(Err(error)) => {
+                        let _ = cx.fail_context(&held.read.context, error);
                     }
+                    None => self.startup.held_leverage.push(held),
                 }
             }
         }

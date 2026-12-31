@@ -4346,6 +4346,10 @@ impl Venue for BybitLinear {
         }
     }
 
+    fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.finish_held_leverage(cx);
+    }
+
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
         if self.on_unlisted_timer(cx, timer)
             || self.on_close_timer(cx, timer)
