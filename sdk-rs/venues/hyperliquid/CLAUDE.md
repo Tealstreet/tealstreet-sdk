@@ -170,6 +170,11 @@ moment, so one that fires as price falls needs $11.12 at its trigger and any oth
 minimum. `trading/small_stop.rs` is the one check and `trading/small_stop_watch.rs` tells the trader when a position
 outgrows a resting stop; neither changes the trader's order. Table and rules: README "Small stops and take profits".
 
+**A setting nothing can be signed with is named, never corrected (TEAL-1452).** `setup_problem.rs` judges the vault
+and the private key exactly as signing does, so an account that signs is never named. Change both together, and
+`invalidAccountField` in safe-cex with them. No message may carry any part of the key. README "A saved setting
+nothing can be signed with".
+
 **Referral code (`ensureReferrer`, capability `referrer`, perps only, Rust engine only: the
 legacy TS venue never set it).** It is a signed write no user asked for, so `trading/referrer.rs`
 holds four rules; do not relax one without the lead.
