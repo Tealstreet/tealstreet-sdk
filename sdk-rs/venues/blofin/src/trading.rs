@@ -221,6 +221,8 @@ pub(crate) struct Trading {
     restored: VecDeque<(String, Vec<String>, String)>,
     /// Entries whose lost stop needs no word when they end: told, protected or given up.
     told_cut: HashSet<String>,
+    /// The separate stops filled parts were given (TEAL-1292).
+    separate_stops: cover::Stops,
     pub(crate) gone: crate::gone_order::GoneTargets,
 }
 /// How many of those are remembered.
@@ -306,6 +308,8 @@ struct Job {
     report: crate::unknown_telemetry::Report,
     /// Entries whose filled part gets a stop of its own before they go (TEAL-1292).
     cover: Option<Box<cover::Cover>>,
+    /// An edit's own calls, held until its filled part has a stop.
+    after_cover: VecDeque<Step>,
     /// Entries whose stop the trader gives up with them.
     gave_up: Vec<String>,
 }
@@ -1116,6 +1120,7 @@ impl Job {
         for step in self
             .steps
             .iter_mut()
+            .chain(&mut self.after_cover)
             .chain(&mut self.amend_fallback)
             .chain(&mut self.restore)
         {
@@ -1191,8 +1196,8 @@ impl Job {
         let ids = self.owed.cancels.iter().cloned();
         let rows = rows_by_order(&self.owed.named, ids.zip(rows));
         Some(match &self.cover {
-            Some(cover) => cover.outcomes(&self.owed.named, rows),
-            None => rows,
+            Some(cover) if cover.cancels() => cover.outcomes(&self.owed.named, rows),
+            _ => rows,
         })
     }
 
@@ -1601,6 +1606,7 @@ impl Job {
             amend_reads: 0,
             report: Default::default(),
             cover: None,
+            after_cover: VecDeque::new(),
             gave_up: Vec::new(),
         }
     }
@@ -3448,6 +3454,7 @@ impl Blofin {
             Command::PlaceOrders { command, .. }
             | Command::CancelOrders { command, .. }
             | Command::CancelOrdersWithoutStop { command, .. }
+            | Command::CoverFilledPart { command, .. }
             | Command::AmendOrder { command, .. }
             | Command::CancelSymbolOrders { command, .. }
             | Command::SetLeverage { command, .. }
@@ -3467,6 +3474,7 @@ impl Blofin {
                 Command::AmendOrder { .. } => Intent::Amend,
                 Command::CancelOrders { .. }
                 | Command::CancelOrdersWithoutStop { .. }
+                | Command::CoverFilledPart { .. }
                 | Command::CancelSymbolOrders { .. } => Intent::Cancel,
                 _ => Intent::Setting,
             };
@@ -3696,7 +3704,11 @@ impl Blofin {
                     }
                     let targets = plain;
                     if !entries.is_empty() {
-                        job.cover = Some(Box::new(cover::Cover::new(entries, &job.owed)));
+                        job.cover = Some(Box::new(cover::Cover::new(
+                            cover::Purpose::Cancel,
+                            entries,
+                            &job.owed,
+                        )));
                     }
                     self.add_cancels_and_restores(
                         &mut job,
@@ -3717,6 +3729,9 @@ impl Blofin {
                     if job.steps.is_empty() && job.cover.is_none() && !job.stayed.is_empty() {
                         return Err(job.stayed.join(" "));
                     }
+                }
+                Command::CoverFilledPart { id, .. } => {
+                    job.cover = self.keep_cover(cx, &id)?;
                 }
                 Command::CancelSymbolOrders { symbol, .. } => {
                     let ids = cx
@@ -3804,6 +3819,12 @@ impl Blofin {
                     Self::add_cancels(&mut job, self.cancel_targets(cx, &[id])?);
                     self.add_placements(&mut job, rows)?;
                     self.guard_replacement(cx, &mut job, order, price, sent)?;
+                    if attached {
+                        job.cover = self.edit_cover(cx, order, price)?;
+                    }
+                    if job.cover.is_some() {
+                        job.after_cover = std::mem::take(&mut job.steps);
+                    }
                 }
                 Command::SetLeverage {
                     symbol, leverage, ..
@@ -3949,6 +3970,7 @@ impl Blofin {
             return self.finish(cx, active, current);
         };
         if matches!(step.effect, Effect::Place { .. } | Effect::Verify(_))
+            && active.job.cover.is_none()
             && active.job.replacement_targets.iter().any(|target| {
                 self.filled_native(&target.id) > target.filled_native
                     || cx.store.order(&target.id).is_some_and(|o| {
@@ -4031,6 +4053,7 @@ impl Blofin {
             (Intent::Place, Intent::Cancel) | (Intent::Amend, Intent::Place)
         );
         let covering = step.is_place()
+            && active.job.intent == Intent::Cancel
             && active
                 .job
                 .cover
@@ -4438,7 +4461,12 @@ impl Blofin {
             return self.next_job(cx);
         }
         let ids = serde_json::to_string(&active.job.ids).expect("order ids");
-        if cx.done_plan(plan, ids).is_ok() {
+        let keeping = active.job.cover.as_ref().is_some_and(|cover| cover.keeps());
+        let done = match keeping {
+            true => cx.done_unwritten_plan(plan, ids),
+            false => cx.done_plan(plan, ids),
+        };
+        if done.is_ok() {
             self.commit(cx, &active.job.commit);
         } else {
             let error = active

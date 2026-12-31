@@ -3,8 +3,11 @@
 //! writes and waits it needs here.
 use super::*;
 use crate::wire::OrderRow;
-use safe_cex_engine::cover::{self as engine_cover, Attached, Closed, Failed, Guard, Next, Proof};
+use safe_cex_engine::cover::{
+    self as engine_cover, Attached, Closed, Failed, Guard, Next, Proof, Purpose, Rules, Stops,
+};
 use safe_cex_engine::error::CANCEL_HELD;
+use safe_cex_engine::order_minimum::HYPERLIQUID_PARTIAL_STOP;
 use safe_cex_engine::stop_move::SHOWN_WAIT_MS;
 use safe_cex_engine::write_plan::{ElementOutcome, ElementResult};
 
@@ -17,6 +20,21 @@ const READ_EVERY: u32 = 10;
 const FINAL_RETRY_MS: f64 = 200.0;
 /// Auto stop loss's own client ID namespace.
 const AUTO_STOP_TAG: &str = "0x74736173";
+/// Hyperliquid lists a stop under $10 and rejects it when it fires (`minTradeNtlRejected`, live
+/// 2026-12-27) unless it closes the whole position. It is worth what the market pays then, so it needs
+/// more at its trigger (TEAL-1424).
+const RULES: Rules = Rules {
+    venue: "Hyperliquid",
+    least: |entry| HYPERLIQUID_PARTIAL_STOP.at_trigger(matches!(entry, OrderSide::Buy)),
+    last_resort: MIN_ORDER_VALUE,
+    keep: 10,
+};
+/// A separate stop for a filled part, by its client ID. Whoever keeps the account's stops replaces it.
+pub(super) fn is_separate_id(client_order_id: Option<&str>) -> bool {
+    client_order_id
+        .and_then(|id| id.get(RULES.keep..))
+        .is_some_and(|rest| rest.starts_with("f9"))
+}
 const TOO_SMALL: &str = "Order must have minimum value of $10.";
 
 /// What a cancel reads before and after it is sent.
@@ -28,7 +46,9 @@ pub enum CoverRead {
     Orders(String),
     /// The same group's positions, read after its orders.
     State(String),
-    /// The cancelled entry's own final status.
+    /// Every recent order, for separate stops that have ended.
+    History,
+    /// The ended entry's own final status.
     Final,
 }
 
@@ -41,6 +61,8 @@ struct Wait {
 pub(super) struct Cover {
     plan: engine_cover::Cover,
     dexes: VecDeque<String>,
+    /// An entry no list shows any more while its separate stops still rest, and what rests.
+    gone: Option<(Order, Vec<Guard>)>,
     /// The entry's end as its own stream row told it: its ID and what filled.
     ended: Option<(String, f64)>,
     wait: Option<Wait>,
@@ -90,11 +112,24 @@ impl Cover {
     }
     /// One result for each order the command names, in its order, then what is unproven besides.
     pub(super) fn outcomes(&self, journal: &write_plan::Journal) -> Vec<ElementOutcome> {
+        // Only a cancel names orders; a resting entry's stop is the journal's own.
+        if !self.plan.cancels() {
+            return journal.outcomes();
+        }
         let stop_unproven = journal.sending_stop(|id| self.names(id));
         self.plan.outcomes(&journal.cancelled(), stop_unproven)
     }
     fn reading_whole(&self) -> bool {
         self.plan.stage == Stage::Closing && matches!(self.reading, Some(CoverRead::Orders(_)))
+    }
+    /// Whether `older` is still placing a stop this one has to count.
+    pub(super) fn follows(&self, older: &Self) -> bool {
+        let now = older.plan.now.as_ref();
+        now.is_some_and(|now| self.plan.entries.iter().any(|e| e.id == now.entry.id))
+    }
+    /// It answers the stops it placed; a cancel answers none.
+    pub(super) fn keeps(&self) -> bool {
+        self.plan.keeps()
     }
     fn covers(&self, id: &str) -> bool {
         self.plan.now.as_ref().is_some_and(|now| now.entry.id == id)
@@ -151,14 +186,45 @@ impl Hyperliquid {
         }
         let cover = (!entries.is_empty()).then(|| {
             Box::new(Cover {
-                plan: engine_cover::Cover::new("Hyperliquid", MIN_ORDER_VALUE, entries, targets),
+                plan: engine_cover::Cover::new(RULES, Purpose::Cancel, entries, targets),
                 dexes,
+                gone: None,
                 ended: None,
                 wait: None,
                 reading: None,
             })
         });
         (steps, cover)
+    }
+    /// What gives a resting entry's filled part its stop. An entry no longer stored counts while
+    /// separate stops for it still rest. `None` when neither can be.
+    pub(super) fn keep_cover(&self, cx: &Cx<'_, Pending>, id: &str) -> Option<Box<Cover>> {
+        let store = &*cx.store;
+        let entry = match store.order(id).or_else(|| store.lost_order(id)) {
+            Some(order) => (order.kind == OrderType::Limit
+                && !order.reduce_only
+                && !self.spot_market(cx, &order.symbol)
+                && !self.sent_bare(order))
+            .then(|| order.clone()),
+            None => store
+                .orders()
+                .iter()
+                .find(|stop| RULES.marks(stop.client_order_id.as_deref(), id))
+                .map(|stop| {
+                    let symbol = stop.symbol.clone();
+                    let mut entry = stand_in(id.to_owned(), symbol);
+                    entry.side = stop.side.opposite();
+                    entry
+                }),
+        }?;
+        Some(Box::new(Cover {
+            dexes: VecDeque::from([self.dex_of(cx, &entry.symbol).to_owned()]),
+            plan: engine_cover::Cover::new(RULES, Purpose::Keep, vec![entry], Vec::new()),
+            gone: None,
+            ended: None,
+            wait: None,
+            reading: None,
+        }))
     }
 
     /// This engine sent the order itself, with no stop attached.
@@ -172,6 +238,11 @@ impl Hyperliquid {
 
     fn cover(&mut self) -> Option<&mut Cover> {
         self.trading.active.as_mut()?.cover.as_deref_mut()
+    }
+    fn cover_and_stops(&mut self) -> Option<(&mut Cover, &mut Stops)> {
+        let trading = &mut self.trading;
+        let cover = trading.active.as_mut()?.cover.as_deref_mut()?;
+        Some((cover, &mut trading.separate_stops))
     }
     pub(super) fn placing_cover(&self) -> bool {
         self.trading
@@ -206,15 +277,28 @@ impl Hyperliquid {
                 true
             }
             // The stop for the late fills was accepted.
-            Stage::Topping | Stage::Next | Stage::Dropping | Stage::Clearing | Stage::Closing => {
+            _ => {
                 let gone = job.gone.as_mut();
                 if let Some(error) = gone.and_then(cancel_check::GoneCheck::take_error) {
                     cover.plan.ended_first(error);
                 }
-                let next = cover.plan.next(cx.store, |tag| mint(cx, tag));
+                let symbol = cover.plan.symbols().next().map(str::to_owned);
+                let stops = &mut self.trading.separate_stops;
+                let next = cover.plan.next(cx.store, stops, |tag| mint(cx, tag));
                 tell(cx, &mut cover.plan);
                 match next {
-                    Next::Done => false,
+                    // Only a venue that re-places an edited entry moves its stops first.
+                    Next::Done | Next::Move(..) => false,
+                    Next::Drop(ids) => {
+                        let order = |id: String| {
+                            let listed = cx.store.order(&id).cloned();
+                            listed
+                                .unwrap_or_else(|| stand_in(id, symbol.clone().unwrap_or_default()))
+                        };
+                        let orders = ids.into_iter().map(order).collect();
+                        job.steps.push_back(Step::Cancel(orders));
+                        false
+                    }
                     Next::Clear(entry) => {
                         job.steps.push_back(Step::Cancel(vec![*entry]));
                         false
@@ -236,10 +320,15 @@ impl Hyperliquid {
         let next = if self.user().is_none() {
             Some(CoverRead::Role)
         } else {
-            self.cover().and_then(|cover| {
+            self.cover_and_stops().and_then(|(cover, stops)| {
+                if cover.gone.is_some() {
+                    return Some(CoverRead::Final);
+                }
                 cover.dexes.front().cloned().map(|dex| {
                     if cover.plan.judged.is_empty() {
                         CoverRead::Orders(dex)
+                    } else if cover.plan.wants_history(stops, cx.now) {
+                        CoverRead::History
                     } else {
                         CoverRead::State(dex)
                     }
@@ -284,7 +373,9 @@ impl Hyperliquid {
             return;
         };
         cover.reading = Some(read.clone());
-        let entry = cover.plan.now.as_ref().map(|part| part.entry.id.clone());
+        let gone = cover.gone.as_ref().map(|(entry, _)| entry);
+        let entry = cover.plan.now.as_ref().map(|part| &part.entry).or(gone);
+        let entry = entry.map(|entry| entry.id.clone());
         self.trading.amend_issuing = true;
         self.issue_cover_read(cx, read, amend, entry.as_deref());
         self.trading.amend_issuing = false;
@@ -344,6 +435,7 @@ impl Hyperliquid {
         };
         if cover.plan.stage == Stage::Judging {
             cover.dexes.clear();
+            cover.gone = None;
             cover.plan.unread();
             self.read_judgement(cx);
             return;
@@ -394,11 +486,44 @@ impl Hyperliquid {
                 later.push(entry);
                 continue;
             }
+            let coin = self.coin(cx, &entry.symbol).map(str::to_owned);
             let Some(cover) = self.cover() else {
                 return;
             };
+            let guards = |side: OrderSide| {
+                let closing = match side {
+                    OrderSide::Buy => "A",
+                    OrderSide::Sell => "B",
+                };
+                let coin = coin.as_deref();
+                rows.iter()
+                    .filter(move |other| {
+                        Some(other.coin.as_ref()) == coin
+                            && other.side == closing
+                            && other.reduce_only == Some(true)
+                            && is_stop(other)
+                    })
+                    .filter(|other| !dormant.contains(&other.oid))
+                    .map(|guard| Guard {
+                        id: guard.oid.to_string(),
+                        tag: guard.cloid.as_deref().map(str::to_owned),
+                        price: guard.trigger_px,
+                        size: match guard.is_position_tpsl == Some(true) || guard.orig_sz == 0. {
+                            true => 0.,
+                            false => guard.sz,
+                        },
+                        auto: tagged(guard.cloid.as_deref()),
+                        from: None,
+                    })
+            };
             let Some(row) = rows.iter().find(|row| row.oid.to_string() == entry.id) else {
-                cover.plan.plain(entry);
+                let resting: Vec<_> = guards(entry.side).collect();
+                let ours = |guard: &Guard| RULES.marks(guard.tag.as_deref(), &entry.id);
+                if cover.plan.keeps() && resting.iter().any(ours) {
+                    cover.gone = Some((entry, resting));
+                } else {
+                    cover.plan.plain(entry);
+                }
                 continue;
             };
             let legs: Vec<_> = row
@@ -419,32 +544,31 @@ impl Hyperliquid {
                         .any(|leg| leg.order_type.starts_with("Take Profit")),
                 })
             });
-            let guards = rows
-                .iter()
-                .filter(|other| {
-                    other.coin == row.coin
-                        && other.side != row.side
-                        && other.reduce_only == Some(true)
-                        && is_stop(other)
-                        && !dormant.contains(&other.oid)
-                })
-                .map(|guard| Guard {
-                    price: guard.trigger_px,
-                    size: match guard.is_position_tpsl == Some(true) || guard.orig_sz == 0. {
-                        true => 0.,
-                        false => guard.sz,
-                    },
-                    auto: tagged(guard.cloid.as_deref()),
-                });
+            let near = guards(entry.side);
             cover
                 .plan
-                .judge(entry, (row.orig_sz - row.sz, row.orig_sz), stop, guards);
+                .judge(entry, (row.orig_sz - row.sz, row.orig_sz), stop, near);
         }
         if let Some(cover) = self.cover() {
             cover.plan.entries = later;
             if cover.plan.judged.is_empty() {
                 cover.dexes.pop_front();
             }
+        }
+        self.read_judgement(cx);
+    }
+    /// The separate stops that have ended count too, so none is put back.
+    pub(crate) fn cover_history_read(&mut self, cx: &mut Cx<'_, Pending>, raw: &str) {
+        let Ok(rows) = serde_json::from_str::<Vec<crate::wire::OrderUpdate<'_>>>(raw) else {
+            self.cover_read_failed(cx, "the order history read was unreadable");
+            return;
+        };
+        let stops: Vec<_> = rows
+            .iter()
+            .filter_map(|row| Some((row.order.cloid.as_deref()?.to_owned(), row.order.orig_sz)))
+            .collect();
+        if let Some((cover, known)) = self.cover_and_stops() {
+            cover.plan.history(&stops, known, cx.now);
         }
         self.read_judgement(cx);
     }
@@ -485,8 +609,8 @@ impl Hyperliquid {
                 })
                 .fold(0., f64::max);
             let step = lot(cx, &part.entry);
-            if let Some(cover) = self.cover() {
-                cover.plan.measure(part, read, cx.store, step);
+            if let Some((cover, stops)) = self.cover_and_stops() {
+                cover.plan.measure(part, read, cx.store, step, stops);
             }
         }
         if let Some(cover) = self.cover() {
@@ -498,7 +622,15 @@ impl Hyperliquid {
     /// The separate stop was accepted, which proves nothing rests (TEAL-1087): step aside until a
     /// list shows it, so other trades go on meanwhile.
     fn await_cover(&mut self, cx: &mut Cx<'_, Pending>) {
-        if let Err(error) = self.park_trade_builder(cx) {
+        let job = self.trading.active.as_ref().unwrap();
+        let keeping = job.cover.as_ref().is_some_and(|cover| cover.keeps());
+        let context = job.custody.as_ref().and_then(custody::Custody::answered);
+        // A cancel always has its entry to send next; a resting entry's stop may be the end.
+        let parked = match context.filter(|_| keeping) {
+            Some(context) => self.settle_trade_write(cx, &context, SHOWN_WAIT_MS),
+            None => self.park_trade_builder(cx),
+        };
+        if let Err(error) = parked {
             self.finish_trade(cx, Err(error));
             return;
         }
@@ -564,7 +696,7 @@ impl Hyperliquid {
             return false;
         };
         cover.plan.stage = Stage::Closing;
-        if let Err(error) = self.settle_trade_write(cx, context) {
+        if let Err(error) = self.settle_trade_write(cx, context, AMEND_READ_MS) {
             self.finish_trade(cx, Err(error));
             return true;
         }
@@ -607,27 +739,38 @@ impl Hyperliquid {
         self.cover_closed(cx, filled);
         true
     }
-    /// The ended entry's own status: `(status, original size, unfilled size)`.
+    /// The ended entry's own status: `(status, price, original size, unfilled size)`.
     pub(crate) fn cover_final_read(
         &mut self,
         cx: &mut Cx<'_, Pending>,
-        read: Result<(&str, f64, f64), &str>,
+        read: Result<(&str, f64, f64, f64), &str>,
     ) {
         match read {
             // An order still called open keeps its placement size, so only an ended one counts.
-            Ok((status, orig, open))
+            Ok((status, price, orig, open))
                 if crate::account::terminal(status)
                     && orig.is_finite()
                     && (0. ..=orig).contains(&open) =>
             {
-                self.cover_closed(cx, orig - open);
+                let Some((cover, stops)) = self.cover_and_stops() else {
+                    return;
+                };
+                let Some((mut entry, resting)) = cover.gone.take() else {
+                    self.cover_closed(cx, orig - open);
+                    return;
+                };
+                if status == "filled" {
+                    (entry.price, entry.amount) = (price, orig);
+                    cover.plan.filled_whole(entry, &resting, stops);
+                }
+                self.read_judgement(cx);
             }
             Ok(_) => self.retry_cover_read(cx, FINAL_RETRY_MS),
             Err(error) => self.cover_read_failed(cx, error),
         }
     }
     fn cover_closed(&mut self, cx: &mut Cx<'_, Pending>, total: f64) {
-        let Some(cover) = self.cover() else {
+        let Some((cover, stops)) = self.cover_and_stops() else {
             return;
         };
         let Some(entry) = cover.plan.now.as_ref().map(|part| part.entry.clone()) else {
@@ -635,7 +778,7 @@ impl Hyperliquid {
         };
         let next = cover
             .plan
-            .closed(total, lot(cx, &entry), |tag| mint(cx, tag));
+            .closed(total, lot(cx, &entry), stops, |tag| mint(cx, tag));
         if matches!(next, Closed::Whole) {
             let dex = self.dex_of(cx, &entry.symbol).to_owned();
             self.read_cover(cx, CoverRead::Orders(dex));
@@ -700,7 +843,12 @@ impl Hyperliquid {
                 .iter()
                 .any(|row| matches!(row.result, ElementResult::Unknown { .. })),
         };
-        let failed = cover.plan.failed(error, proof, Some(cx.store));
+        let failed = cover.plan.failed(
+            error,
+            proof,
+            Some(cx.store),
+            &mut self.trading.separate_stops,
+        );
         tell(cx, &mut cover.plan);
         match failed {
             Failed::End(error) => return Some(error),
@@ -712,6 +860,9 @@ impl Hyperliquid {
     }
 }
 
+fn stand_in(id: String, symbol: String) -> Order {
+    safe_cex_engine::model::CancelOrderRef { id, symbol }.limit_stand_in()
+}
 fn lot(cx: &Cx<'_, Pending>, order: &Order) -> f64 {
     cx.store
         .market(&order.symbol)

@@ -413,8 +413,26 @@ refused, unconfirmed or never listed, or a read with no answer, **holds that can
 trader's "cancel anyway". A stop named beside its entry, and a symbol cancel, give the stop up. An entry cancelled in part
 elsewhere raises one warning when its filled part is held with no stop. Pins: `tests/filled_part_stop.rs`.
 
-A resting, partly filled entry that nobody cancels still has no stop for the filled part. Nor does an edit that
-has to cancel and re-place a partly filled entry add one: the new entry's stop covers only the rest.
+### While the entry still rests
+
+`CoverFilledPart { id }` (`coverFilledPart`) places the same stop without cancelling the entry. It is safe to
+repeat: each call reads the entry, its stops, their history and the position, and places at most one stop for what
+is not covered yet. The engine never sends it by itself: a host decides when. **No host does yet**, so until one
+does a resting entry's filled part still has no stop.
+
+- Its `clientOrderId` is the 16-character default BrokerID, `f9`, a hash of the entry's ID and a random rest. Any
+  client can tell from BloFin's own rows what the filled part was given.
+- One that ended (`orders-tpsl-history`, the newest 100 of the instrument, asked at most once a minute per entry)
+  still counts as given, so none is put back after the trader cancels it. A lost answer counts too, so none is sent
+  twice. A definite refusal does not count.
+- A whole-position stop on the list means nothing is placed.
+- Once the entry has filled whole and BloFin lists its own stop (`sourceOrderId`), the separate ones are cancelled.
+
+### Editing an attached leg of a partly filled entry
+
+BloFin cannot make that edit in place, so the entry is cancelled and placed again for the rest, and its stop now
+covers only the rest. The filled part first gets a stop at the edited price, listed before anything is cancelled;
+a separate stop it already has moves there instead. If that fails, the edit is not sent and the error says so.
 
 ## A cancel that finds its order already gone (TEAL-1279)
 

@@ -274,7 +274,11 @@ impl Hyperliquid {
     pub(super) fn held_jobs(&self) -> Vec<bool> {
         let queue = &self.trading.queue;
         (queue.iter().enumerate())
-            .map(|(index, job)| job.waiting() || self.setting_holds(job, queue.iter().take(index)))
+            .map(|(index, job)| {
+                job.waiting()
+                    || queue.iter().take(index).any(|older| job.follows(older))
+                    || self.setting_holds(job, queue.iter().take(index))
+            })
             .collect()
     }
     /// Whether this queued job may go out beside the jobs under way, past those queued before it.

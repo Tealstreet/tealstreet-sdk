@@ -31,6 +31,7 @@ pub fn is_write(command: &Command) -> bool {
             | Command::AmendOrderSize { .. }
             | Command::CancelOrders { .. }
             | Command::CancelOrdersWithoutStop { .. }
+            | Command::CoverFilledPart { .. }
             | Command::CancelOrdersWithSymbols { .. }
             | Command::CancelVisibleOrder { .. }
             | Command::AmendOrder { .. }

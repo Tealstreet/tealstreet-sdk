@@ -1,7 +1,8 @@
 //! Cancelling a partly filled entry whose attached stop works only once the entry has filled whole
 //! and goes with it (TEAL-1267, TEAL-1292). The filled part first gets a separate stop at the same
-//! price, and the entry is cancelled only once a list shows that stop. This holds every decision
-//! and word; a venue brings its own reads, writes and waits.
+//! price, and the entry is cancelled only once a list shows that stop. The same stop is placed
+//! while the entry still rests (`Keep`) and before an edit that re-places it (`Edit`). This holds
+//! every decision and word; a venue brings its own reads, writes and waits.
 use crate::error::{
     CANCEL_HELD, ErrorCause, ErrorKind, Outcome, VenueError, already_filled, closed_unconfirmed,
 };
@@ -17,12 +18,111 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// Starts the text of an entry's own unconfirmed cancel, which also says what its filled part has.
 pub const CANCEL_UNCONFIRMED: &str = "Cancelling your ";
 
+/// How long one read of the venue's history answers for an entry's separate stops.
+const HISTORY_MS: f64 = 60_000.0;
+/// How many entries [`Stops`] remembers.
+const KNOWN_KEPT: usize = 1024;
+
+/// What a venue's stops are like.
+#[derive(Clone, Copy)]
+pub struct Rules {
+    pub venue: &'static str,
+    /// The venue rejects a stop worth less when it fires, unless it closes the whole position: by the
+    /// side of the entry it protects. 0 where any size works.
+    pub least: fn(OrderSide) -> f64,
+    /// A cancel still places one worth this: nothing more fills after it, and one that may be
+    /// refused beats none.
+    pub last_resort: f64,
+    /// How many characters of a client ID are its namespace. The entry's mark follows them.
+    pub keep: usize,
+}
+impl Rules {
+    /// Whether a client ID is that of a separate stop for this entry.
+    pub fn marks(&self, tag: Option<&str>, entry: &str) -> bool {
+        tag.and_then(|tag| tag.get(self.keep..))
+            .is_some_and(|rest| rest.starts_with(&mark(entry)))
+    }
+    /// Ties a new client ID to the entry, with the lots of the smaller stops it replaced: any
+    /// client can then tell from the venue's own rows what the filled part was given.
+    fn tie(&self, mut id: String, entry: &str, replaced: u32) -> String {
+        let mut text = mark(entry);
+        if self.last_resort > 0. {
+            text.push_str(&format!("{replaced:08x}"));
+        }
+        let end = self.keep + text.len();
+        if id.is_ascii() && end < id.len() {
+            id.replace_range(self.keep..end, &text);
+        }
+        id
+    }
+    fn replaced(&self, tag: &str) -> u32 {
+        let from = self.keep + 10;
+        tag.get(from..from + 8)
+            .filter(|_| self.last_resort > 0.)
+            .and_then(|lots| u32::from_str_radix(lots, 16).ok())
+            .unwrap_or_default()
+    }
+}
+/// `f9` and the entry ID's FNV-1a hash.
+fn mark(entry: &str) -> String {
+    let hash = entry.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    format!("f9{hash:08x}")
+}
+
+/// Every separate stop known for each entry's filled part, resting or not. One that ended still
+/// counts, so none is put back after the trader cancels it, and none is sent twice.
+#[derive(Default)]
+pub struct Stops(HashMap<String, Known>);
+#[derive(Default)]
+struct Known {
+    /// Sizes by client ID.
+    sizes: HashMap<String, f64>,
+    /// What the smaller stops held that a larger one replaced.
+    replaced: f64,
+    /// The entry's own attached stop.
+    own: String,
+    read_at: Option<f64>,
+    told_small: bool,
+}
+impl Stops {
+    fn of(&mut self, entry: &str) -> &mut Known {
+        if self.0.len() >= KNOWN_KEPT && !self.0.contains_key(entry) {
+            self.0.clear();
+        }
+        self.0.entry(entry.to_owned()).or_default()
+    }
+    fn forget(&mut self, part: &Part) {
+        if let Some(id) = &part.placed {
+            let known = self.of(&part.entry.id);
+            known.sizes.remove(id);
+            known.replaced -= part.retires;
+        }
+    }
+}
+
+/// Why a filled part gets its stop.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Purpose {
+    /// Its entry is being cancelled.
+    Cancel,
+    /// Its entry is about to be re-placed with this stop price.
+    Edit(f64),
+    /// Its entry still rests, or has just ended.
+    Keep,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Stage {
     /// Reading what each entry has filled.
     Judging,
     /// Between entries.
     Next,
+    /// One large enough to work is listed, and the smaller ones it replaces are being cancelled.
+    Retiring,
+    /// The separate stops are being moved to the edited price.
+    Moving,
     /// The separate stop is being placed, then looked for.
     Placing,
     /// The entry is being cancelled.
@@ -48,18 +148,55 @@ pub struct Part {
     pub filled: f64,
     /// Sized stops at least as near on this side, by size and price.
     guards: Vec<(f64, f64)>,
+    /// The separate stops it already has: ID, client ID, size and price.
+    ours: Vec<(String, String, f64, f64)>,
+    /// Smaller separate stops to cancel once the one that replaces them is listed, by ID.
+    leaving: Vec<String>,
+    /// All that such stops held, and the same in lots.
+    replaced: (f64, u32),
+    /// What those it replaces now hold.
+    retires: f64,
     pub size: f64,
     /// The position it belongs to, as last read.
     held: f64,
-    /// The separate stop's client ID, once it is sent. `None` after that when the part was too
-    /// small for one.
+    /// The separate stop's client ID, once it is sent.
     pub placed: Option<String>,
+    /// Its entry is cancelled with no separate stop, which the part is too small for.
+    bare: bool,
     /// The venue called it already gone when its cancel arrived (TEAL-1262).
     gone: bool,
     /// The separate stop that one for all of it is replacing: its client ID and size.
     smaller: Option<(String, f64)>,
 }
 impl Part {
+    /// Whether a stop at this price protects at least as well.
+    fn near(&self, price: f64) -> bool {
+        match self.entry.side {
+            OrderSide::Buy => price >= self.stop,
+            OrderSide::Sell => price <= self.stop,
+        }
+    }
+    fn new(entry: Order, filled: f64, stop: Attached) -> Self {
+        Self {
+            stop_id: stop.id,
+            stop: stop.price,
+            tag: stop.tag,
+            take_profit: stop.take_profit,
+            entry,
+            filled,
+            guards: Vec::new(),
+            ours: Vec::new(),
+            leaving: Vec::new(),
+            replaced: (0., 0),
+            retires: 0.,
+            size: 0.,
+            held: 0.,
+            placed: None,
+            bare: false,
+            gone: false,
+            smaller: None,
+        }
+    }
     fn side(&self) -> OrderSide {
         self.entry.side.opposite()
     }
@@ -104,9 +241,13 @@ pub struct Attached {
 }
 /// Another working stop on the same side. Size 0 covers the whole position.
 pub struct Guard {
+    pub id: String,
+    pub tag: Option<String>,
     pub price: Option<f64>,
     pub size: f64,
     pub auto: bool,
+    /// The entry whose attached stop it was, where the venue says.
+    pub from: Option<String>,
 }
 
 /// What the venue does next.
@@ -114,6 +255,10 @@ pub enum Next {
     /// Every entry is dealt with.
     Done,
     Place(Box<PlaceOrderOpts>),
+    /// Cancel these separate stops, by ID.
+    Drop(Vec<String>),
+    /// Move these separate stops to this price.
+    Move(Vec<String>, f64),
     /// Its filled part is too small for a stop, so the entry is cancelled without one. Its end is
     /// still read: with what fills meanwhile, that part can be large enough.
     Clear(Box<Order>),
@@ -163,9 +308,8 @@ struct Ended {
 
 #[derive(Clone)]
 pub struct Cover {
-    venue: &'static str,
-    /// The venue rejects a stop worth less when it fires, unless it closes the whole position.
-    least: f64,
+    rules: Rules,
+    purpose: Purpose,
     pub stage: Stage,
     /// Entries not judged yet.
     pub entries: Vec<Order>,
@@ -180,6 +324,8 @@ pub struct Cover {
     /// Entries that need no stop of their own.
     plain: Vec<Order>,
     parts: VecDeque<Part>,
+    /// An entry that filled whole, with the separate stops its own now replaces.
+    whole: Option<Part>,
     pub now: Option<Part>,
     kept: Vec<Kept>,
     ended_first: Vec<Ended>,
@@ -231,18 +377,17 @@ pub fn lot_floor(amount: f64, step: f64) -> f64 {
 }
 
 impl Cover {
-    /// `least`: the smallest stop value that works at this venue, 0 where any size does. `targets`:
-    /// every order the command names, with its client ID.
+    /// `targets`: every order a cancel names, with its client ID.
     pub fn new(
-        venue: &'static str,
-        least: f64,
+        rules: Rules,
+        purpose: Purpose,
         entries: Vec<Order>,
         targets: Vec<(String, Option<String>)>,
     ) -> Self {
         let named = targets.iter().map(|(id, _)| id.clone()).collect();
         Self {
-            venue,
-            least,
+            rules,
+            purpose,
             stage: Stage::Judging,
             entries,
             named,
@@ -251,6 +396,7 @@ impl Cover {
             judged: Vec::new(),
             plain: Vec::new(),
             parts: VecDeque::new(),
+            whole: None,
             now: None,
             kept: Vec::new(),
             ended_first: Vec::new(),
@@ -275,6 +421,12 @@ impl Cover {
     pub fn placing(&self) -> bool {
         matches!(self.stage, Stage::Placing | Stage::Topping)
     }
+    pub fn cancels(&self) -> bool {
+        self.purpose == Purpose::Cancel
+    }
+    pub fn keeps(&self) -> bool {
+        self.purpose == Purpose::Keep
+    }
     pub fn names(&self, id: &str) -> bool {
         self.named.contains(id)
     }
@@ -288,7 +440,8 @@ impl Cover {
     }
     /// The markets it may still write to.
     pub fn symbols(&self) -> impl Iterator<Item = &str> {
-        let part = self.judged.iter().chain(&self.parts).chain(&self.now);
+        let part = self.judged.iter().chain(&self.parts);
+        let part = part.chain(&self.whole).chain(&self.now);
         let entries = self.entries.iter().chain(&self.plain);
         entries
             .chain(part.map(|part| &part.entry))
@@ -302,18 +455,33 @@ impl Cover {
         self.said.push((Level::Warn, text));
     }
     fn keep(&mut self, part: &Part, reason: &str) {
-        self.hold(&part.entry, held(part, reason));
+        let (entry, filled) = (part.named(), part.filled);
+        let text = match self.purpose {
+            Purpose::Cancel => held(part, reason),
+            Purpose::Edit(_) => format!(
+                "Your stop was not changed. {filled} of your {entry} has filled, and {reason}."
+            ),
+            Purpose::Keep => format!("{filled} of your {entry} has filled, and {reason}."),
+        };
+        self.hold(&part.entry, text);
     }
     fn hold(&mut self, order: &Order, text: String) {
         let id = self.named_id(&order.id);
         self.kept.push(Kept { id, text });
     }
     fn keep_unread(&mut self, order: &Order) {
-        let text = format!(
-            "Your {} was not cancelled, because {} did not say how much of it has filled: {CANCEL_HELD}",
-            entry_text(order),
-            self.venue
-        );
+        let (entry, venue) = (entry_text(order), self.rules.venue);
+        let text = match self.purpose {
+            Purpose::Cancel => format!(
+                "Your {entry} was not cancelled, because {venue} did not say how much of it has filled: {CANCEL_HELD}"
+            ),
+            Purpose::Edit(_) => format!(
+                "Your stop was not changed, because {venue} did not say how much of your {entry} has filled."
+            ),
+            Purpose::Keep => format!(
+                "{venue} did not say how much of your {entry} has filled, so no stop was added for that part."
+            ),
+        };
         self.hold(order, text);
     }
     /// One result for each order the command names, in its order, then what is unproven besides:
@@ -380,16 +548,19 @@ impl Cover {
                 late_fill_bare(part, part.size, "was not confirmed")
             }
             Stage::Topping => late_fill_bare(part, part.size, "was not confirmed"),
-            Stage::Dropping => both_stops(part),
+            Stage::Dropping | Stage::Retiring => self.both_stops(part),
             _ => format!(
                 "A separate stop at {} may still be open. Check your open orders.",
                 part.stop
             ),
         }
     }
-    /// The write out now cancels the entry, or takes the separate stop back.
+    /// The write out now cancels the entry, or takes a separate stop back.
     pub fn ends_entry(&self) -> bool {
-        matches!(self.stage, Stage::Clearing | Stage::Dropping)
+        matches!(
+            self.stage,
+            Stage::Clearing | Stage::Dropping | Stage::Retiring
+        )
     }
     /// Nothing is left to protect, so no write follows the one out now.
     pub fn finishing(&self) -> bool {
@@ -412,7 +583,7 @@ impl Cover {
     }
     pub fn note_cancelled(&mut self, order: &Order) {
         // The separate stop it takes back is not an order the user named.
-        if self.stage != Stage::Dropping {
+        if !matches!(self.stage, Stage::Dropping | Stage::Retiring) {
             self.cancelled.push(entry_text(order));
         }
     }
@@ -471,64 +642,186 @@ impl Cover {
         guards: impl IntoIterator<Item = Guard>,
     ) {
         let filled = tidy(filled);
-        let Some(stop) = stop.filter(|stop| filled > size * 1e-9 && !self.names(&stop.id)) else {
+        let Some(mut stop) = stop.filter(|stop| filled > size * 1e-9 && !self.names(&stop.id))
+        else {
             self.plain.push(entry);
             return;
         };
-        let mut standing = Vec::new();
+        if let Purpose::Edit(price) = self.purpose {
+            stop.price = price;
+        }
+        let auto = stop.auto;
+        let mut part = Part::new(entry, filled, stop);
         for guard in guards {
-            let near = guard.price.is_some_and(|px| match entry.side {
-                OrderSide::Buy => px >= stop.price,
-                OrderSide::Sell => px <= stop.price,
-            });
+            let near = guard.price.is_some_and(|px| part.near(px));
+            let price = guard.price.unwrap_or(part.stop);
             // Auto stop loss keeps its whole stop itself, wherever it stands.
-            if guard.size == 0. && (near || (stop.auto && guard.auto)) {
-                self.plain.push(entry);
+            if guard.size == 0. && (near || (auto && guard.auto)) {
+                self.plain.push(part.entry);
                 return;
-            } else if near {
-                standing.push((guard.size, guard.price.unwrap_or(stop.price)));
+            }
+            if near {
+                part.guards.push((guard.size, price));
+            }
+            if let Some(tag) = guard
+                .tag
+                .filter(|tag| self.rules.marks(Some(tag), &part.entry.id))
+            {
+                part.ours.push((guard.id, tag, guard.size, price));
             }
         }
-        self.judged.push(Part {
-            stop_id: stop.id,
-            stop: stop.price,
-            tag: stop.tag,
-            take_profit: stop.take_profit,
-            entry,
-            filled,
-            guards: standing,
-            size: 0.,
-            held: 0.,
-            placed: None,
-            gone: false,
-            smaller: None,
+        self.judged.push(part);
+    }
+    /// The entry has filled whole. Once its own stop is listed, the separate ones go.
+    pub fn filled_whole(&mut self, entry: Order, guards: &[Guard], stops: &mut Stops) {
+        let is_ours = |guard: &&Guard| self.rules.marks(guard.tag.as_deref(), &entry.id);
+        let ours: Vec<_> = guards.iter().filter(is_ours).collect();
+        let Some(stop) = ours.first().and_then(|guard| guard.price) else {
+            return;
+        };
+        let known = &stops.of(&entry.id).own;
+        let own = guards.iter().filter(|guard| !is_ours(guard)).any(|guard| {
+            guard.from.as_ref() == Some(&entry.id)
+                || guard.id == *known
+                || (guard.price == Some(stop) && (guard.size - entry.amount).abs() < 1e-9)
         });
+        if own {
+            let attached = Attached {
+                id: String::new(),
+                price: stop,
+                tag: None,
+                auto: false,
+                take_profit: false,
+            };
+            let leaving = ours.iter().map(|guard| guard.id.clone()).collect();
+            let filled = entry.amount;
+            self.whole = Some(Part {
+                leaving,
+                ..Part::new(entry, filled, attached)
+            });
+        }
+    }
+    /// Whether the venue's history is still to be asked for separate stops that have ended.
+    pub fn wants_history(&self, stops: &Stops, now: f64) -> bool {
+        self.keeps()
+            && self.judged.iter().any(|part| {
+                let known = stops.0.get(&part.entry.id);
+                known
+                    .and_then(|known| known.read_at)
+                    .is_none_or(|at| now - at > HISTORY_MS)
+            })
+    }
+    /// The venue's past stops, by client ID and size.
+    pub fn history(&self, rows: &[(String, f64)], stops: &mut Stops, now: f64) {
+        for part in &self.judged {
+            let known = stops.of(&part.entry.id);
+            known.read_at = Some(now);
+            for (tag, size) in rows {
+                if self.rules.marks(Some(tag), &part.entry.id) {
+                    known.sizes.entry(tag.clone()).or_insert(*size);
+                }
+            }
+        }
     }
     /// How much of a judged part is still held, so no stop is larger than what it protects.
     /// Either view may trail the fill: a position one of them shows is one to protect.
-    pub fn measure(&mut self, mut part: Part, read: f64, store: &Store, step: f64) {
+    pub fn measure(
+        &mut self,
+        mut part: Part,
+        read: f64,
+        store: &Store,
+        step: f64,
+        stops: &mut Stops,
+    ) {
         let held = read.max(stored_position(store, &part.entry.symbol, part.entry.side));
+        let known = stops.of(&part.entry.id);
+        known.own.clone_from(&part.stop_id);
+        for (_, tag, size, _) in &part.ours {
+            known.sizes.insert(tag.clone(), *size);
+        }
+        for tag in known.sizes.keys() {
+            known.replaced = known
+                .replaced
+                .max(f64::from(self.rules.replaced(tag)) * step);
+        }
+        let given = known.sizes.values().sum::<f64>() - known.replaced;
         let standing: f64 = part
             .guards
             .iter()
-            .filter(|(size, price)| self.works(*size, *price, held))
+            .filter(|(size, price)| self.works(*size, *price, held, part.entry.side))
             .map(|(size, _)| size)
             .sum();
-        part.size = lot_floor(part.filled.min(held - standing).max(0.), step);
         part.held = held;
-        if part.size > 0. {
+        let room = held - standing;
+        part.size = lot_floor((part.filled - given).min(room).max(0.), step);
+        // Ours that no longer work beside a larger position, where the trader left them.
+        let mut small = 0.;
+        let mut leaving = Vec::new();
+        for (id, _, size, price) in &part.ours {
+            if *price == part.stop && !self.works(*size, *price, held, part.entry.side) {
+                small += size;
+                leaving.push(id.clone());
+            }
+        }
+        // One for all of it, where that is better than what rests.
+        let all = lot_floor((part.size + small).min(room), step);
+        if small > 0. && all > small * (1. + 1e-9) && self.places(all, &part) {
+            part.size = all;
+            part.leaving = leaving;
+            part.retires = small;
+            let replaced = known.replaced + small;
+            part.replaced = (replaced, (replaced / step).round() as u32);
+        } else if small > 0. && part.size <= 0. && self.cancels() && self.places(small, &part) {
+            // It may be refused when it fires, and so would another of its size.
+            self.plain.push(part.entry);
+            return;
+        }
+        if part.replaced.1 == 0 && step > 0. {
+            part.replaced = (known.replaced, (known.replaced / step).round() as u32);
+        }
+        let moves = matches!(self.purpose, Purpose::Edit(_)) && !part.ours.is_empty();
+        let works = self.places(part.size, &part);
+        if part.leaving.is_empty() && !works {
+            part.size += small;
+        }
+        // A cancel looks again at a part too small for a stop, once its entry has ended.
+        if moves || (part.size > 0. && (works || self.cancels())) {
             self.parts.push_back(part);
         } else {
+            if part.size > 0. && !known.told_small {
+                known.told_small = true;
+                self.warn(self.too_small(&part));
+            }
             self.plain.push(part.entry);
         }
     }
-    /// Whether a listed stop this size would really close when it fires.
-    fn works(&self, size: f64, price: f64, held: f64) -> bool {
-        size * price >= self.least * (1. - 1e-9) || size >= held * (1. - 1e-9)
+    /// Whether a listed stop this size is sure to close when it fires.
+    fn works(&self, size: f64, price: f64, held: f64, entry: OrderSide) -> bool {
+        self.closes(size, price, held, (self.rules.least)(entry))
+    }
+    /// Whether one of this size is placed for the part.
+    fn places(&self, size: f64, part: &Part) -> bool {
+        let least = match self.cancels() {
+            true => self.rules.last_resort,
+            false => (self.rules.least)(part.entry.side),
+        };
+        self.closes(size, part.stop, part.held, least)
+    }
+    fn closes(&self, size: f64, price: f64, held: f64, least: f64) -> bool {
+        size * price >= least * (1. - 1e-9) || size >= held * (1. - 1e-9)
+    }
+    fn too_small(&self, part: &Part) -> String {
+        format!(
+            "{} of your {} has filled. That is too small for a stop on {}, so it has none until more fills.",
+            part.size,
+            part.named(),
+            self.rules.venue
+        )
     }
     /// The entry goes without a separate stop, as [`Next::Clear`] says.
     fn clear_bare(&mut self, store: Option<&Store>, mut part: Part) -> Box<Order> {
         part.placed = None;
+        part.bare = true;
         self.begun.insert(self.named_id(&part.entry.id));
         let live = store.and_then(|store| store.order(&part.entry.id));
         let entry = live.unwrap_or(&part.entry).to_owned();
@@ -539,7 +832,8 @@ impl Cover {
     /// Judging is over: these can be cancelled at once.
     pub fn end_judging(&mut self) -> Vec<Order> {
         self.stage = Stage::Next;
-        std::mem::take(&mut self.plain)
+        let plain = std::mem::take(&mut self.plain);
+        if self.cancels() { plain } else { Vec::new() }
     }
     /// A judging read was never answered, so nothing unread is cancelled.
     pub fn unread(&mut self) {
@@ -555,23 +849,69 @@ impl Cover {
     pub fn next(
         &mut self,
         store: &Store,
+        stops: &mut Stops,
         mut mint: impl FnMut(Option<&str>) -> Result<String, String>,
     ) -> Next {
-        if let Some(part) = self.now.take()
-            && self.stage == Stage::Topping
-            && part.placed.is_none()
-        {
-            let text = cancelled_text(&part, &covered(&part));
-            self.said.push((Level::Info, text));
+        match (self.stage, self.now.take()) {
+            (Stage::Moving, Some(part)) => self.parts.push_front(part),
+            // The one that replaces them is listed, so the smaller ones go, and then the entry.
+            (Stage::Retiring, Some(mut part)) => {
+                let leaving = std::mem::take(&mut part.leaving);
+                if !leaving.is_empty() {
+                    self.now = Some(part);
+                    return Next::Drop(leaving);
+                }
+                part.retires = 0.;
+                if self.cancels() {
+                    let entry = store
+                        .order(&part.entry.id)
+                        .unwrap_or(&part.entry)
+                        .to_owned();
+                    self.now = Some(part);
+                    self.stage = Stage::Clearing;
+                    return Next::Clear(Box::new(entry));
+                }
+            }
+            (Stage::Topping, Some(part)) if part.bare => {
+                let text = cancelled_text(&part, &covered(&part));
+                self.said.push((Level::Info, text));
+            }
+            _ => {}
         }
         self.stage = Stage::Next;
+        if let Some(mut part) = self.whole.take() {
+            let leaving = std::mem::take(&mut part.leaving);
+            self.now = Some(part);
+            self.stage = Stage::Dropping;
+            return Next::Drop(leaving);
+        }
         while let Some(mut part) = self.parts.pop_front() {
-            if !self.works(part.size, part.stop, part.held) {
+            if let Purpose::Edit(price) = self.purpose {
+                let ours = std::mem::take(&mut part.ours);
+                let moving = ours.into_iter().filter(|(.., at)| *at != price);
+                let moving: Vec<_> = moving.map(|(id, ..)| id).collect();
+                if !moving.is_empty() {
+                    self.now = Some(part);
+                    self.stage = Stage::Moving;
+                    return Next::Move(moving, price);
+                }
+            }
+            if part.size <= 0. {
+                continue;
+            }
+            if !self.places(part.size, &part) {
+                if !self.cancels() {
+                    continue;
+                }
                 return Next::Clear(self.clear_bare(Some(store), part));
             }
             match mint(part.tag.as_deref()) {
                 Ok(id) => {
+                    let id = self.rules.tie(id, &part.entry.id, part.replaced.1);
                     part.placed = Some(id.clone());
+                    let known = stops.of(&part.entry.id);
+                    known.sizes.insert(id.clone(), part.size);
+                    known.replaced += part.retires;
                     let stop = separate_stop(&part, part.size, id);
                     self.begun.insert(self.named_id(&part.entry.id));
                     self.now = Some(part);
@@ -590,8 +930,18 @@ impl Cover {
             Next::Done
         }
     }
-    /// A list shows the separate stop: what to cancel now, its entry or the smaller stop it replaces.
+    /// A list shows the separate stop: its entry, if that is to be cancelled now, or the smaller
+    /// stop it replaces.
     pub fn shown(&mut self, store: &Store) -> Option<Order> {
+        if !self.now.as_ref()?.leaving.is_empty() {
+            self.stage = Stage::Retiring;
+            return None;
+        }
+        if !self.cancels() {
+            self.now = None;
+            self.stage = Stage::Next;
+            return None;
+        }
         if self.now.as_ref()?.smaller.is_some() {
             return self.larger_shown(store);
         }
@@ -623,12 +973,13 @@ impl Cover {
         &mut self,
         total: f64,
         step: f64,
+        stops: &mut Stops,
         mint: impl FnOnce(Option<&str>) -> Result<String, String>,
     ) -> Closed {
         let Some(mut part) = self.now.take() else {
             return Closed::Next;
         };
-        let bare = part.placed.is_none();
+        let bare = part.bare;
         // Filled whole: its own stop works now, so the separate one goes once that shows.
         if total >= part.entry.amount * (1. - 1e-9) {
             if part.gone {
@@ -654,7 +1005,8 @@ impl Cover {
             part.filled = lot_floor(total, step);
             part.size = missed;
         }
-        let small = !self.works(missed, part.stop, part.held + late);
+        part.held += late;
+        let small = !self.places(missed, &part);
         // With nothing more filled, what made the part too small still stands.
         if bare && (late <= 0. || small) {
             let what = if part.is_partly_covered() {
@@ -666,27 +1018,33 @@ impl Cover {
                 &part,
                 &format!(
                     "{what} is too small for a stop on {}, so it has no stop.",
-                    self.venue
+                    self.rules.venue
                 ),
             ));
             return Closed::Next;
         }
         // The separate stop worked only as the whole position, which it no longer is. One for all of
         // it goes first; the small one follows once that is listed.
-        if late > 0. && !bare && !self.works(part.size, part.stop, part.held + late) {
+        if late > 0. && !bare && !self.works(part.size, part.stop, part.held, part.entry.side) {
             let all = lot_floor(part.size + late, step);
-            if !self.works(all, part.stop, part.held + late) {
-                self.warn(late_fill_small(&part, late, self.venue));
+            if !self.places(all, &part) {
+                self.warn(late_fill_small(&part, late, self.rules.venue));
                 return Closed::Next;
             }
             part.filled = lot_floor(total, step);
-            part.held += late;
-            part.smaller = part.placed.take().map(|id| (id, part.size));
-            part.size = all;
+            let small = std::mem::replace(&mut part.size, all);
+            part.smaller = part.placed.take().map(|id| (id, small));
+            part.retires = small;
             let Ok(id) = mint(part.tag.as_deref()) else {
                 self.warn(late_fill_bare(&part, all, NOT_SENT));
                 return Closed::Next;
             };
+            // The smaller one's size is this one's now, so it is not counted twice.
+            let known = stops.of(&part.entry.id);
+            known.replaced += small;
+            part.replaced = (known.replaced, (known.replaced / step).round() as u32);
+            let id = self.rules.tie(id, &part.entry.id, part.replaced.1);
+            known.sizes.insert(id.clone(), all);
             part.placed = Some(id.clone());
             let stop = separate_stop(&part, all, id);
             self.now = Some(part);
@@ -700,11 +1058,15 @@ impl Cover {
             self.warn(format!(
                 "Your {} filled {missed} more while it was being cancelled. That is too small for a stop on {}, so it has no stop.",
                 part.named(),
-                self.venue
+                self.rules.venue
             ));
         } else if missed > 0. {
             match mint(part.tag.as_deref()) {
                 Ok(id) => {
+                    let id = self.rules.tie(id, &part.entry.id, part.replaced.1);
+                    let known = stops.of(&part.entry.id);
+                    known.sizes.insert(id.clone(), missed);
+                    part.placed = Some(id.clone());
                     next = Closed::Place(separate_stop(&part, missed, id));
                     self.stage = Stage::Topping;
                 }
@@ -737,8 +1099,8 @@ impl Cover {
             self.stage = Stage::Dropping;
         } else {
             self.stage = Stage::Next;
-            if let Some(text) = self.now.as_ref().map(both_stops) {
-                self.warn(text);
+            if let Some(part) = &self.now {
+                self.warn(self.both_stops(part));
             }
         }
         both_listed
@@ -751,14 +1113,14 @@ impl Cover {
         };
         self.stage = Stage::Next;
         self.warn(if whole {
-            both_stops(&part)
+            self.both_stops(&part)
         } else {
             format!(
                 "Your {} {}. {}, but {} did not confirm whether more filled. Check your position and its stop.",
                 part.named(),
                 part.how_it_ended(),
                 self.so_far(&part),
-                self.venue
+                self.rules.venue
             )
         });
         if !whole && part.gone {
@@ -770,7 +1132,7 @@ impl Cover {
     }
     /// What stands behind the part that had filled when the entry's cancel was sent.
     fn so_far(&self, part: &Part) -> String {
-        if part.placed.is_some() {
+        if !part.bare {
             return format!(
                 "A separate stop at {} covers the {} that had filled",
                 part.stop, part.filled
@@ -783,7 +1145,7 @@ impl Cover {
         };
         format!(
             "{what} is too small for a stop on {}, so it has no stop",
-            self.venue
+            self.rules.venue
         )
     }
     /// Nobody can say whether the separate stop rests, so it counts as missing and is not sent
@@ -808,14 +1170,23 @@ impl Cover {
     /// What the trader is told if the write now going out is lost.
     pub fn if_lost(&self) -> Option<String> {
         let lost = VenueError::new(crate::UNKNOWN_OUTCOME_TEXT).outcome(Outcome::Unknown);
-        match self.clone().failed(lost, Proof::default(), None) {
+        match self
+            .clone()
+            .failed(lost, Proof::default(), None, &mut Stops::default())
+        {
             Failed::End(error) => error.presents.then_some(error.message),
             _ => None,
         }
     }
 
     /// A failed write inside a cancel.
-    pub fn failed(&mut self, mut error: VenueError, proof: Proof, store: Option<&Store>) -> Failed {
+    pub fn failed(
+        &mut self,
+        mut error: VenueError,
+        proof: Proof,
+        store: Option<&Store>,
+        stops: &mut Stops,
+    ) -> Failed {
         if self.over {
             return Failed::End(error);
         }
@@ -831,11 +1202,7 @@ impl Cover {
             // Proven refused or unsent: the entry is open as before, with its separate stop.
             Stage::Clearing if proof.definite && self.now.is_some() => {
                 if let Some(part) = self.now.take() {
-                    let stays = if part.placed.is_none() {
-                        ""
-                    } else {
-                        " and stays"
-                    };
+                    let stays = if part.bare { "" } else { " and stays" };
                     let covered = self.so_far(&part);
                     let text = format!(
                         "Your {} was not cancelled, so it is still open. {covered}{stays}. {words}",
@@ -847,7 +1214,10 @@ impl Cover {
                 Failed::GoOn
             }
             // The orders that needed no stop failed: the rest are still judged and told.
-            Stage::Judging | Stage::Next | Stage::Clearing | Stage::Closing => {
+            Stage::Judging | Stage::Next | Stage::Moving | Stage::Clearing | Stage::Closing => {
+                if self.stage == Stage::Moving {
+                    self.parts.extend(self.now.take());
+                }
                 if let Some(part) = self.now.take() {
                     let covered = format!("{}.", self.so_far(&part));
                     error.message = format!(
@@ -875,11 +1245,25 @@ impl Cover {
                 self.over = true;
                 Failed::End(error)
             }
+            // The larger one is listed; the smaller one may rest beside it.
+            Stage::Retiring => {
+                if let Some(part) = self.now.take() {
+                    let both = self.both_stops(&part);
+                    self.warn(both.clone());
+                    if proof.definite {
+                        self.now = Some(part);
+                        return Failed::GoOn;
+                    }
+                    self.unproven = Some(both);
+                }
+                self.end_with_kept(error)
+            }
             Stage::Placing if proof.definite => {
                 let Some(part) = self.now.take() else {
                     return Failed::End(error);
                 };
-                if proof.too_small {
+                stops.forget(&part);
+                if proof.too_small && self.cancels() {
                     return Failed::Cancel(self.clear_bare(store, part));
                 }
                 self.stage = Stage::Next;
@@ -888,7 +1272,7 @@ impl Cover {
                 } else {
                     format!(
                         "{} refused a separate stop for that part ({words})",
-                        self.venue
+                        self.rules.venue
                     )
                 };
                 self.keep(&part, &reason);
@@ -897,6 +1281,7 @@ impl Cover {
             // Its time ran out before it was sent, so no stop rests.
             Stage::Placing if error.outcome == Some(Outcome::NotSent) => {
                 if let Some(part) = self.now.take() {
+                    stops.forget(&part);
                     let reason =
                         format!("a separate stop for that part could not be sent ({words})");
                     self.keep(&part, &reason);
@@ -915,11 +1300,12 @@ impl Cover {
                 if let Some(part) = self.now.take() {
                     let why = match error.outcome {
                         Some(Outcome::NotSent) => NOT_SENT.to_owned(),
-                        _ if proof.definite => format!("was refused by {}", self.venue),
+                        _ if proof.definite => format!("was refused by {}", self.rules.venue),
                         _ => "was not confirmed".into(),
                     };
                     let late = late_fill_bare(&part, part.size, &why);
                     if proof.definite {
+                        stops.forget(&part);
                         self.warn(late);
                         self.stage = Stage::Next;
                         return Failed::GoOn;
@@ -932,16 +1318,34 @@ impl Cover {
             }
             Stage::Dropping => {
                 if let Some(part) = self.now.take() {
-                    self.warn(both_stops(&part));
+                    self.warn(self.both_stops(&part));
                     if proof.definite {
                         self.stage = Stage::Next;
                         return Failed::GoOn;
                     }
-                    self.unproven = Some(both_stops(&part));
+                    self.unproven = Some(self.both_stops(&part));
                 }
                 self.end_with_kept(error)
             }
         }
+    }
+    fn both_stops(&self, part: &Part) -> String {
+        if part.smaller.is_some() || part.retires > 0. {
+            return format!(
+                "A separate stop at {} covers what filled of your {}. The smaller one before it may still be open too. Check your open orders.",
+                part.stop,
+                part.named()
+            );
+        }
+        let when = match self.cancels() {
+            true => " before it could be cancelled",
+            false => "",
+        };
+        format!(
+            "Your {} filled completely{when}, so its own stop is working. The separate stop at {} may still be open too. Check your open orders.",
+            part.named(),
+            part.stop
+        )
     }
     fn end_with_kept(&mut self, error: VenueError) -> Failed {
         Failed::End(self.end_told(error))
@@ -957,20 +1361,6 @@ impl Cover {
     }
 }
 
-fn both_stops(part: &Part) -> String {
-    if part.smaller.is_some() {
-        return format!(
-            "A separate stop at {} covers what filled of your {}. The smaller one before it may still be open too. Check your open orders.",
-            part.stop,
-            part.named()
-        );
-    }
-    format!(
-        "Your {} filled completely before it could be cancelled, so its own stop is working. The separate stop at {} may still be open too. Check your open orders.",
-        part.named(),
-        part.stop
-    )
-}
 const NOT_SENT: &str = "could not be sent";
 fn late_fill_bare(part: &Part, size: f64, why: &str) -> String {
     if let Some((_, smaller)) = &part.smaller {
@@ -979,7 +1369,7 @@ fn late_fill_bare(part: &Part, size: f64, why: &str) -> String {
         );
         return cancelled_text(part, &none);
     }
-    if part.placed.is_none() {
+    if part.bare {
         let none = format!("A stop for {size} of it {why}. Check your position and its stop.");
         return cancelled_text(part, &none);
     }
@@ -1108,6 +1498,13 @@ fn separate_stop(part: &Part, amount: f64, client_order_id: String) -> Box<Place
 mod tests {
     use super::*;
 
+    const RULES: Rules = Rules {
+        venue: "Hyperliquid",
+        least: |_| 10.,
+        last_resort: 10.,
+        keep: 10,
+    };
+
     fn entry() -> Order {
         let mut entry = crate::model::CancelOrderRef {
             id: "9".into(),
@@ -1132,11 +1529,12 @@ mod tests {
     fn a_stop_under_the_least_value_counts_only_as_the_whole_position() {
         for (held, placed) in [(0.1, Some(0.1)), (2., None)] {
             let store = Store::default();
-            let mut cover = Cover::new("Hyperliquid", 10., vec![], vec![]);
+            let mut stops = Stops::default();
+            let mut cover = Cover::new(RULES, Purpose::Cancel, vec![], vec![]);
             cover.judge(entry(), (0.1, 3.), attached(), []);
             let part = cover.judged.pop().unwrap();
-            cover.measure(part, held, &store, 0.1);
-            let size = match cover.next(&store, |_| Ok("id".into())) {
+            cover.measure(part, held, &store, 0.1, &mut stops);
+            let size = match cover.next(&store, &mut stops, |_| Ok("id".into())) {
                 Next::Place(stop) => Some(stop.amount),
                 _ => None,
             };
@@ -1144,12 +1542,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_client_id_carries_its_entry_and_what_it_replaced() {
+        let minted = format!("0x{}", "a".repeat(32));
+        let id = RULES.tie(minted.clone(), "9", 12);
+        assert_eq!(id.len(), minted.len());
+        assert_eq!((&id[..10], &id[28..]), (&minted[..10], &minted[28..]));
+        assert!(RULES.marks(Some(&id), "9") && !RULES.marks(Some(&id), "10"));
+        assert_eq!(RULES.replaced(&id), 12);
+        assert!(!RULES.marks(Some(&minted), "9") && !RULES.marks(None, "9"));
+        assert!(!RULES.marks(Some("0x"), "9"));
+    }
+
     /// No cancel of it was even begun, and its separate stop may rest: without a reason of its
     /// own the engine would try the entry again and could place a second stop.
     #[test]
     fn an_entry_with_a_separate_stop_never_asks_for_another_try() {
         let targets = ["9", "20"].map(|id| (id.to_owned(), None));
-        let mut cover = Cover::new("Hyperliquid", 10., vec![], targets.into());
+        let mut cover = Cover::new(RULES, Purpose::Cancel, vec![], targets.into());
         cover.begun.insert("9".into());
         cover.ended_by = "why".into();
         let rows = cover.outcomes(&HashMap::new(), false);
@@ -1162,20 +1572,65 @@ mod tests {
         assert_eq!(reasons, [Some("why"), None]);
     }
 
+    /// A long's stop sells into a fall, so it needs more at its trigger than a short's.
+    #[test]
+    fn a_stop_counts_from_the_real_minimum_and_a_cancel_places_from_the_last_resort() {
+        const SIDED: Rules = Rules {
+            least: |entry| match entry {
+                OrderSide::Buy => 11.12,
+                OrderSide::Sell => 10.1,
+            },
+            ..RULES
+        };
+        for (side, size, counts) in [
+            (OrderSide::Buy, 0.138, false),
+            (OrderSide::Buy, 0.139, true),
+            (OrderSide::Sell, 0.126, false),
+            (OrderSide::Sell, 0.127, true),
+        ] {
+            for purpose in [Purpose::Keep, Purpose::Cancel] {
+                for is_shared in [true, false] {
+                    let (store, mut stops) = (Store::default(), Stops::default());
+                    let mut entry = entry();
+                    entry.side = side;
+                    let held = if is_shared { 2. } else { size };
+                    let mut cover = Cover::new(SIDED, purpose, vec![], vec![]);
+                    cover.judge(entry, (size, 3.), attached(), []);
+                    let part = cover.judged.pop().unwrap();
+                    cover.measure(part, held, &store, 0.001, &mut stops);
+                    let placed = match cover.next(&store, &mut stops, |_| Ok("id".into())) {
+                        Next::Place(stop) => Some(stop.amount),
+                        _ => None,
+                    };
+                    let places = counts || !is_shared || purpose == Purpose::Cancel;
+                    assert_eq!(
+                        placed,
+                        places.then_some(size),
+                        "{side:?} {size} {is_shared}"
+                    );
+                    // Another stop of this size covers the part only where it is sure to work.
+                    let part = Part::new(super::tests::entry(), size, attached().unwrap());
+                    let works = cover.works(size, part.stop, held, side);
+                    assert_eq!(works, counts || !is_shared, "{side:?} {size} {is_shared}");
+                }
+            }
+        }
+    }
+
     /// A small whole position with its separate stop, whose entry then ended with 0.2 filled.
-    fn grown() -> (Cover, Store, Box<PlaceOrderOpts>) {
-        let mut store = Store::default();
+    fn grown() -> (Cover, Store, Stops, Box<PlaceOrderOpts>) {
+        let (mut store, mut stops) = (Store::default(), Stops::default());
         let targets = vec![("9".to_owned(), None)];
-        let mut cover = Cover::new("Hyperliquid", 10., vec![], targets);
+        let mut cover = Cover::new(RULES, Purpose::Cancel, vec![], targets);
         cover.judge(entry(), (0.1, 3.), attached(), []);
         let part = cover.judged.pop().unwrap();
-        cover.measure(part, 0.1, &store, 0.1);
-        let placed = cover.next(&store, |_| Ok("small".into()));
+        cover.measure(part, 0.1, &store, 0.1, &mut stops);
+        let placed = cover.next(&store, &mut stops, |_| Ok("small".into()));
         assert!(matches!(placed, Next::Place(stop) if stop.amount == 0.1));
         store.upsert_order(listed("50", "small", 0.1));
         assert_eq!(cover.shown(&store).unwrap().id, "9");
-        match cover.closed(0.2, 0.1, |_| Ok("all".into())) {
-            Closed::Place(stop) => (cover, store, stop),
+        match cover.closed(0.2, 0.1, &mut stops, |_| Ok("all".into())) {
+            Closed::Place(stop) => (cover, store, stops, stop),
             _ => panic!("one stop for all of it"),
         }
     }
@@ -1196,8 +1651,11 @@ mod tests {
 
     #[test]
     fn a_late_fill_moves_to_one_stop_for_all_of_it_before_the_smaller_one_goes() {
-        let (mut cover, mut store, stop) = grown();
+        let (mut cover, mut store, mut stops, stop) = grown();
         assert_eq!((stop.amount, stop.price), (0.2, Some(80.)));
+        let known = &stops.0["9"];
+        let given = known.sizes.values().sum::<f64>() - known.replaced;
+        assert!((given - 0.2).abs() < 1e-9, "counted once: {given}");
         assert!(
             cover.placing() && told(&mut cover).is_empty(),
             "not listed yet"
@@ -1213,12 +1671,15 @@ mod tests {
             said.contains("0.2 filled. A separate stop at 80 covers the filled part"),
             "{said}"
         );
-        assert!(matches!(cover.next(&store, |_| panic!()), Next::Done));
+        assert!(matches!(
+            cover.next(&store, &mut stops, |_| panic!()),
+            Next::Done
+        ));
     }
 
     #[test]
     fn a_stop_for_all_of_it_that_fails_is_told_and_the_smaller_one_stays() {
-        let (mut cover, store, _) = grown();
+        let (mut cover, store, mut stops, _) = grown();
         let refused = VenueError::new("No").outcome(Outcome::Rejected);
         let definite = Proof {
             definite: true,
@@ -1226,7 +1687,7 @@ mod tests {
             ..Proof::default()
         };
         assert!(matches!(
-            cover.failed(refused, definite, Some(&store)),
+            cover.failed(refused, definite, Some(&store), &mut stops),
             Failed::GoOn
         ));
         let said = told(&mut cover);
@@ -1236,13 +1697,14 @@ mod tests {
         );
         assert!(said.contains("is for 0.1 only"), "{said}");
         assert!(
-            matches!(cover.next(&store, |_| panic!()), Next::Done),
+            matches!(cover.next(&store, &mut stops, |_| panic!()), Next::Done),
             "nothing more is sent"
         );
 
-        let (mut cover, store, _) = grown();
+        let (mut cover, store, mut stops, _) = grown();
         let lost = VenueError::new("?").outcome(Outcome::Unknown);
-        let Failed::End(error) = cover.failed(lost, Proof::default(), Some(&store)) else {
+        let Failed::End(error) = cover.failed(lost, Proof::default(), Some(&store), &mut stops)
+        else {
             panic!("an unknown one ends the command");
         };
         let never_listed = grown().0.unconfirmed();
@@ -1259,12 +1721,12 @@ mod tests {
 
     #[test]
     fn a_proven_refused_cancel_says_the_order_is_open_and_keeps_its_separate_stop() {
-        let mut store = Store::default();
-        let mut cover = Cover::new("BloFin", 0., vec![], vec![("9".to_owned(), None)]);
+        let (mut store, mut stops) = (Store::default(), Stops::default());
+        let mut cover = Cover::new(RULES, Purpose::Cancel, vec![], vec![("9".to_owned(), None)]);
         cover.judge(entry(), (1., 3.), attached(), []);
         let part = cover.judged.pop().unwrap();
-        cover.measure(part, 1., &store, 0.1);
-        cover.next(&store, |_| Ok("id".into()));
+        cover.measure(part, 1., &store, 0.1, &mut stops);
+        cover.next(&store, &mut stops, |_| Ok("id".into()));
         store.upsert_order(listed("50", "id", 1.));
         cover.shown(&store);
         let refused = VenueError::new("No permission").outcome(Outcome::Rejected);
@@ -1273,10 +1735,10 @@ mod tests {
             ..Proof::default()
         };
         assert!(matches!(
-            cover.failed(refused, definite, Some(&store)),
+            cover.failed(refused, definite, Some(&store), &mut stops),
             Failed::GoOn
         ));
-        let Next::Held(error) = cover.next(&store, |_| panic!("no second stop")) else {
+        let Next::Held(error) = cover.next(&store, &mut stops, |_| panic!("no second stop")) else {
             panic!("the command says why");
         };
         assert_eq!(error.outcome, Some(Outcome::Rejected));

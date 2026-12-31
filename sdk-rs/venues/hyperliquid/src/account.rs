@@ -1345,6 +1345,7 @@ impl Hyperliquid {
             CoverRead::Role => serde_json::json!({"type": "userRole", "user": user}),
             CoverRead::Orders(_) => serde_json::json!({"type": "frontendOpenOrders", "user": user}),
             CoverRead::State(_) => serde_json::json!({"type": "clearinghouseState", "user": user}),
+            CoverRead::History => serde_json::json!({"type": "historicalOrders", "user": user}),
             CoverRead::Final => {
                 let oid = entry.and_then(|id| id.parse::<u64>().ok());
                 serde_json::json!({"type": "orderStatus", "user": user, "oid": oid})
@@ -1372,6 +1373,7 @@ impl Hyperliquid {
                 self.cover_role_read(cx);
             }
             CoverRead::Orders(dex) => self.cover_orders_read(cx, &dex, raw),
+            CoverRead::History => self.cover_history_read(cx, raw),
             CoverRead::State(_) => self.cover_state_read(cx, raw),
             CoverRead::Final => {
                 #[derive(serde::Deserialize)]
@@ -1383,7 +1385,10 @@ impl Hyperliquid {
                 let row = lookup.and_then(|lookup| lookup.order);
                 let read = row
                     .as_ref()
-                    .map(|row| (row.status.as_ref(), row.order.orig_sz, row.order.sz))
+                    .map(|row| {
+                        let order = &row.order;
+                        (row.status.as_ref(), order.limit_px, order.orig_sz, order.sz)
+                    })
                     .ok_or("the order read was unreadable");
                 self.cover_final_read(cx, read);
             }

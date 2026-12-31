@@ -152,6 +152,8 @@ pub struct Trading {
     last_write: f64,
     /// The engine retired the active job (no Cx there): `last_write` is stamped next turn.
     retired_unstamped: bool,
+    /// The separate stops filled parts were given (TEAL-1292).
+    separate_stops: safe_cex_engine::cover::Stops,
 }
 /// A read continuation is bound to one genuine preflight and its original bound.
 #[derive(Clone, Copy, PartialEq)]
@@ -308,6 +310,14 @@ impl Job {
             .as_ref()
             .is_some_and(stop_move::StopMove::waiting)
             || self.cover.as_ref().is_some_and(|cover| cover.waiting())
+    }
+    /// Whether `older` is still waiting for a stop this cancel has to count.
+    fn follows(&self, older: &Self) -> bool {
+        older.waiting()
+            && match (&self.cover, &older.cover) {
+                (Some(cover), Some(older)) => cover.follows(older),
+                _ => false,
+            }
     }
     fn urgent(&self, closes: beside::Closes<'_>) -> bool {
         self.replacing_stop.is_some()
@@ -731,6 +741,10 @@ impl Hyperliquid {
                     cover = protects;
                     (command, steps)
                 }
+            }
+            Command::CoverFilledPart { command, id } => {
+                cover = self.keep_cover(cx, &id);
+                (command, VecDeque::new())
             }
             // An algo's own lost order is still cancelled by its id and symbol. Any other
             // caller's rowless id needs its row or kept copy: "never placed" on the wrong
@@ -2662,7 +2676,7 @@ impl Hyperliquid {
             }
             let data = if let Some(result) = job.result {
                 serde_json::to_string(result).unwrap()
-            } else if job.cover.is_some() {
+            } else if job.cover.as_ref().is_some_and(|cover| !cover.keeps()) {
                 // A cancel answers no order IDs; the notice names the stop it placed.
                 "[]".into()
             } else if let Some(client_order_id) = job.replacement.as_ref() {

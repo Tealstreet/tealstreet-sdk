@@ -77,7 +77,8 @@ In tests `support::reply` answers both reads; opt out with `answer_listing_by_ha
 **A partly filled entry's attached stop does not work, and dies with the entry (TEAL-1267).** A cancel
 first places a separate reduce-only stop for the filled part and is sent only once a list shows it
 (`trading/cover.rs`); anything else holds the cancel with `CANCEL_HELD`. Never cancel an entry on a
-stop's accepted answer alone, and never resend an unconfirmed one. README "Cancelling a partly filled entry".
+stop's accepted answer alone, and never resend an unconfirmed one. `CoverFilledPart` places it while the
+entry rests and never puts one back. README "Cancelling a partly filled entry".
 
 A plain cancel answered "never placed, already canceled, or filled" reads the order's final
 `orderStatus` before it ends (TEAL-1262): cancelled resolves, `filled` rejects `ORDER_GONE`

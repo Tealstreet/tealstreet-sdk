@@ -182,7 +182,7 @@ impl Journal {
         self.pending.is_some()
     }
 
-    fn outcomes(&self) -> Vec<safe_cex_engine::write_plan::ElementOutcome> {
+    pub(super) fn outcomes(&self) -> Vec<safe_cex_engine::write_plan::ElementOutcome> {
         self.writes
             .iter()
             .flat_map(WritePlan::outcomes)
