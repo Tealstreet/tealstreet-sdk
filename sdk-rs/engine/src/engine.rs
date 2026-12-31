@@ -12890,6 +12890,68 @@ mod streaming_tests {
         }
     }
 
+    /// It ends well only once a row, or a complete list, speaks for every order it may reach.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_wants_proof_for_every_order() {
+        let entry = r#""type":"limit","side":"buy""#;
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        // The rows that arrive, a complete list read since, the last request and the end.
+        for (rows, listed, last, end) in [
+            (vec![("9", stop)], false, None, "Unknown"),
+            (vec![("8", entry)], false, Some("c2:8"), "Unknown"),
+            (vec![], false, None, "Unknown"),
+            (
+                vec![("8", entry), ("9", stop)],
+                true,
+                Some("c2:8"),
+                "partial",
+            ),
+            (vec![], true, Some("s2:A"), "done"),
+        ] {
+            let case = format!("{rows:?}, listed {listed}");
+            let mut engine = with_orders(&["1"]);
+            let order = |fields: &str| -> crate::model::PlaceOrderOpts {
+                serde_json::from_str(&format!(
+                    r#"{{"symbol":"A","price":80,"amount":1,{fields}}}"#
+                ))
+                .unwrap()
+            };
+            engine.handle(
+                0.,
+                Event::Command(Command::PlaceOrders {
+                    command: 1,
+                    orders: vec![order(entry), order(stop)],
+                }),
+            );
+            cancel_all(&mut engine, 2);
+            answer(&mut engine, 2, "ok");
+            end_row(&mut engine, "1");
+            for (id, fields) in rows {
+                list(&mut engine, id, fields);
+            }
+            if listed {
+                let core = &mut engine.io.core;
+                (core.cancel_splits).accepted(1, || core.order_locks.advance());
+                let after = core.order_locks.token();
+                core.order_locks.reconciled(Some("A"), after);
+            }
+            sent(&mut engine);
+            answer(&mut engine, 1, "ok");
+            let mut all = ended(&mut engine);
+            assert_eq!(
+                sent(&mut engine),
+                Vec::from_iter(last.map(str::to_owned)),
+                "{case}"
+            );
+            if last.is_some() {
+                answer(&mut engine, 2, "ok");
+                all.extend(ended(&mut engine));
+            }
+            assert_eq!(all.last(), Some(&(2, end.to_owned())), "{case}");
+        }
+    }
+
     /// A stop that has a name does not stand for another one that was accepted without.
     #[cfg(feature = "cancel-split")]
     #[test]
@@ -12923,6 +12985,25 @@ mod streaming_tests {
         assert_eq!(sent(&mut engine), ["c2:7"]);
         answer(&mut engine, 2, "ok");
         assert_eq!(ended(&mut engine), [(2, "done".into())]);
+    }
+
+    /// The same the other way round: each gets the answer to its own request.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_beside_a_cancel_on_an_unknown_symbol_keeps_its_own_answer() {
+        for (how, own) in [("ok", "done"), ("refused", "Rejected")] {
+            let mut engine = with_orders(&["1"]);
+            cancel(&mut engine, 1, &["7"]);
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine), ["c1:7", "c2:1"], "{how}");
+            answer(&mut engine, 2, "ok");
+            assert!(ended(&mut engine).is_empty(), "{how}");
+            answer(&mut engine, 1, how);
+            assert_eq!(ended(&mut engine), [(1, own.into())], "{how}");
+            assert_eq!(sent(&mut engine), ["s2:A"], "{how}");
+            answer(&mut engine, 2, "ok");
+            assert_eq!(ended(&mut engine), [(2, "done".into())], "{how}");
+        }
     }
 
     /// The last request had no room, but nothing was left for it: the whole is done, and says so once.
