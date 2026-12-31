@@ -1080,7 +1080,8 @@ fn a_late_fill_moves_a_small_whole_position_to_one_stop_and_no_warning_comes_bet
             assert!(done(&actions), "{actions:?}");
             let told = said(&actions);
             assert!(told.contains("A stop for all of it was refused"), "{told}");
-            assert_eq!(outgrown(&hold(&mut run, "0.3")), 1, "now it stays");
+            assert_eq!(outgrown(&actions), 1, "it stays, so it is told at once");
+            assert_eq!(outgrown(&hold(&mut run, "0.3")), 0, "and once");
             continue;
         }
         seen.extend(run.answer(&place, &RESTING.replace("50", "51")));
