@@ -2742,8 +2742,8 @@ impl Session {
                     self.send(envelope::error(Some(&name), &message));
                 }
             }
-            (op, _, _) if let Some(closed) = crate::algos::grids_closed(op) => {
-                self.send(envelope::error(Some(&name), closed));
+            (op, _, _) if let Some(refused) = crate::algos::untyped_grid_refusal(op) => {
+                self.send(envelope::error(Some(&name), refused));
             }
             (op, _, _) if crate::algos::OPS.contains(&op) => {
                 let account = &self.joined[&name].account;
@@ -8808,6 +8808,13 @@ fn algo_action_label(op: &str) -> &'static str {
         "twap:resume" => "Resuming the TWAP",
         "twap:pause" => "Pausing the TWAP",
         "twap:stop" => "Stopping the TWAP",
+        "grid:plan" => "Planning the grid",
+        "grid:start" => "Starting the grid",
+        "grid:update" => "Changing the grid",
+        "grid:pause" => "Pausing the grid",
+        "grid:resume" => "Resuming the grid",
+        "grid:stop" => "Stopping the grid",
+        "grid:state" => "Restoring your grids",
         "exec" => "Running this trading request",
         _ => "This automated order request",
     }

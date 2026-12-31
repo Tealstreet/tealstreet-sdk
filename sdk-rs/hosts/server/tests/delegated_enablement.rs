@@ -49,6 +49,8 @@ fn runtime_switch_uses_the_same_executable_and_keeps_the_ledger_router_owned() {
         assert_eq!(transport["delegatedOrderFramesV1"], expected == "1");
         assert_eq!(transport["delegatedOrderActionsV1"], expected == "1");
         assert_eq!(transport["delegatedFullWriteActionsV1"], expected == "1");
+        assert_eq!(transport["delegatedGridV1"], expected == "1");
+        assert!(transport.get("delegatedGridLedgerV1").is_none());
         assert!(transport.get("delegatedOrderActionLedgerV1").is_none());
         assert!(transport.get("delegatedOrderLedgerV1").is_none());
         assert!(transport.get("delegatedFullWriteLedgerV1").is_none());
