@@ -1644,7 +1644,8 @@ round to the market's step.
 **A fill is priced from totals only when both ends are known (TEAL-1440).** After a reload or a reconnect the
 earlier part of an order can have an amount but no value. Dividing the whole order's value by the new amount
 showed 400 on an order trading at 100. `Cursor` then uses the order's average so far, and the following report
-has both ends again. Never fill the gap with the order's limit price, and never read a value of zero as known.
+has both ends again. BloFin and Bitrue announce a fill even when nothing prices it, with `price: 0`: a consumer
+that adds up money must skip that price, never the fill. Never fill the gap with the order's limit price, and never read a value of zero as known.
 
 **`fillEventUnits.ts` lists the venues whose event is VERIFIED** — one
 execution, in `native` (placement) or `base` units. A venue absent there emits a

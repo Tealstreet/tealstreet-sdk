@@ -98,7 +98,10 @@ impl Prepared {
         if amount <= 0.0 {
             return Err(Rejection::InvalidQuantity);
         }
-        positive_price(price)?;
+        // Only `announce` prepares an unpriced fill, and it says so with a zero.
+        if self.price != 0.0 {
+            positive_price(price)?;
+        }
         Ok(Self {
             amount,
             price,
@@ -280,6 +283,29 @@ impl Cursor {
             None => CumulativePrice::Direct(fallback.ok_or(Rejection::Unpriced)?),
         };
         self.prepare(Report::Cumulative { quantity, price }, arithmetic)
+    }
+
+    /// A fill no two totals can price, which still happened: at the order's average
+    /// so far, or unpriced (0). The next report starts from this one's value, unless
+    /// it contradicts the value known before: then neither is trusted.
+    pub fn announce(
+        self,
+        quantity: f64,
+        average: Option<f64>,
+        arithmetic: Arithmetic,
+    ) -> Result<Prepared, Rejection> {
+        nonnegative(quantity, Rejection::InvalidQuantity)?;
+        let amount = arithmetic.subtract(quantity, self.quantity)?;
+        if amount <= 0.0 {
+            return Err(Rejection::InvalidQuantity);
+        }
+        let priced = average.filter(|price| *price > 0.0 && (*price * quantity).is_finite());
+        let value = priced.map(|price| price * quantity);
+        Ok(Prepared {
+            amount,
+            price: priced.unwrap_or(0.0),
+            next: Self::seed(quantity, value.filter(|_| self.value.is_none()))?,
+        })
     }
 
     pub fn seed(quantity: f64, value: Option<f64>) -> Result<Self, Rejection> {
@@ -651,6 +677,25 @@ impl PricedInterval {
             uniform: true,
             rounding,
         })
+    }
+
+    /// An interval that filled with no proof of its price: the order's average so
+    /// far, or unpriced (0). Parts of it already delivered stay delivered once.
+    pub fn announced(
+        interval: QuantityInterval,
+        average: Option<f64>,
+        rounding: ExecutionRounding,
+    ) -> Self {
+        let price = average
+            .and_then(|price| rounding.apply(price).ok())
+            .filter(|price| *price > 0.0)
+            .unwrap_or(0.0);
+        Self {
+            interval,
+            price,
+            uniform: true,
+            rounding,
+        }
     }
 
     pub fn quotes(
@@ -1409,6 +1454,48 @@ mod tests {
             ),
             Err(Rejection::Unpriced)
         );
+    }
+
+    #[test]
+    fn a_fill_without_a_provable_price_is_still_announced_once() {
+        let rounding = ExecutionRounding::ScaledSignificant15;
+        let announce = |from: Cursor, average| {
+            let fill = from
+                .announce(6.0, average, Arithmetic::DecimalCapped20)
+                .unwrap()
+                .scaled(0.001, rounding)
+                .unwrap();
+            (fill.price(), fill.amount(), fill.next())
+        };
+        let unknown = Cursor::seed(4.0, None).unwrap();
+        let known = Cursor::seed(4.0, Some(400.0)).unwrap();
+        let at = |value| Cursor::seed(6.0, value).unwrap();
+        assert_eq!(
+            announce(unknown, Some(120.0)),
+            (120.0, 0.002, at(Some(720.0)))
+        );
+        // 6 at 50 is less than the first 4 cost: trust neither total from here on.
+        assert_eq!(announce(known, Some(50.0)), (50.0, 0.002, at(None)));
+        for missing in [None, Some(0.0), Some(f64::NAN), Some(f64::MAX)] {
+            assert_eq!(announce(known, missing), (0.0, 0.002, at(None)));
+        }
+        for quantity in [4.0, 3.0] {
+            assert_eq!(
+                known.announce(quantity, Some(100.0), Arithmetic::Binary),
+                Err(Rejection::InvalidQuantity)
+            );
+        }
+
+        let mut history = IntervalHistory::new(0.0, 500).unwrap();
+        let whole = QuantityInterval::new(0.0, 3.0).unwrap();
+        interval_fill(&mut history, 0.0, 1.0);
+        for (average, delivered) in [(None, Some((0.0, 2.0))), (Some(100.0), None)] {
+            let fill = history
+                .prepare(PricedInterval::announced(whole, average, rounding))
+                .unwrap()
+                .commit();
+            assert_eq!(fill.map(|fill| (fill.price(), fill.amount())), delivered);
+        }
     }
 
     #[test]

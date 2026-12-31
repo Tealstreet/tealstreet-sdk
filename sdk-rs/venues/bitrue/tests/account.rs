@@ -642,7 +642,7 @@ fn overflowing_average_cannot_replace_a_trusted_rest_quote_basis() {
     assert_eq!(h.e.store().orders()[0].filled, 30.0);
     // Every input is finite, but 30 * 1e308 is not a usable quote anchor.
     h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"3","ap":"1e308"}}"#);
-    assert!(h.fills().is_empty());
+    assert_eq!(h.fills(), [(0.0, 20.0)], "announced, without a price");
     h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"4","ap":"115"}}"#);
     assert_eq!(
         h.fills(),
@@ -808,33 +808,72 @@ fn native_last_execution_quantity_never_reprices_a_rest_gap_and_late_intervals_d
     assert_eq!(h.fills(), [(130.0, 10.0)]);
 }
 #[test]
-fn invalid_last_execution_quantity_cannot_consume_a_later_valid_execution() {
-    let mut h = Harness::new();
-    h.seed();
+fn an_unusable_last_quantity_still_announces_the_fill_once() {
     for last in ["0", "-1", "999"] {
-        h.ws(&format!(r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"1","l":"{last}","L":"100"}}}}"#));
-        assert!(h.fills().is_empty());
+        let mut h = Harness::new();
+        h.seed();
+        let event = |last: &str| {
+            format!(
+                r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"1","l":"{last}","L":"100"}}}}"#
+            )
+        };
+        h.ws(&event(last));
+        // Nothing says that L priced this quantity.
+        assert_eq!(h.fills(), [(0.0, 10.0)], "{last}");
+        h.ws(&event(last));
+        h.ws(&event("1"));
+        assert!(h.fills().is_empty(), "{last}");
     }
-    h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"1","l":"1","L":"100"}}"#);
-    assert_eq!(h.fills(), [(100.0, 10.0)]);
 }
 
 #[test]
-fn missing_last_quantity_uses_only_proven_interval_vwap_and_never_the_last_price_for_a_gap() {
+fn a_fill_whose_earlier_value_is_unknown_takes_the_average_and_the_next_is_exact() {
+    let mut h = Harness::new();
+    h.reply("/account", EMPTY);
+    // Three of ten filled before this session, listed without an average.
+    h.reply("/openOrders", r#"{"code":"0","data":[{"orderId":2334151155877155281,"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":200,"origQty":100,"executedQty":30}]}"#);
+    let event = |z: u32, average: &str| {
+        format!(
+            r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"{z}","ap":"{average}"}}}}"#
+        )
+    };
+    h.ws(&event(4, "110"));
+    h.ws(&event(4, "110"));
+    assert_eq!(h.fills(), [(110.0, 10.0)]);
+    // 5 * 112 - 4 * 110
+    h.ws(&event(5, "112"));
+    assert_eq!(h.fills(), [(120.0, 10.0)]);
+    // A total that goes down contradicts the one before it: neither prices a fill.
+    h.ws(&event(6, "50"));
+    assert_eq!(h.fills(), [(50.0, 10.0)]);
+    h.ws(&event(7, "100"));
+    assert_eq!(h.fills(), [(100.0, 10.0)]);
+    h.ws(&event(8, "101"));
+    assert_eq!(h.fills(), [(108.0, 10.0)]);
+}
+
+#[test]
+fn a_missing_last_quantity_never_prices_a_gap_with_the_last_price() {
     let mut h = Harness::new();
     h.seed();
     h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"1","l":"1","L":"100","ap":"100"}}"#);
     assert_eq!(h.fills(), [(100.0, 10.0)]);
     h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"3","L":"120"}}"#);
-    assert!(
-        h.fills().is_empty(),
-        "the last price does not price two missing executions"
-    );
-    h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"3","ap":"110","L":"120"}}"#);
     assert_eq!(
         h.fills(),
-        [(115.0, 20.0)],
-        "two cumulative quotes prove the interval VWAP"
+        [(0.0, 20.0)],
+        "announced, but the last price does not price two executions"
+    );
+    h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"3","ap":"110","L":"120"}}"#);
+    assert!(
+        h.fills().is_empty(),
+        "announced once, before its price came"
+    );
+    h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"5","ap":"114"}}"#);
+    assert_eq!(
+        h.fills(),
+        [(120.0, 20.0)],
+        "two cumulative quotes prove the interval VWAP: 5 * 114 - 3 * 110 over 2"
     );
 }
 

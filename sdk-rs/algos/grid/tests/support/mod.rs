@@ -117,6 +117,8 @@ pub struct Sim {
     pub peak: Cell<f64>,
     /// The venue leaves resting stops alone when the position goes flat.
     pub stops_stay: Cell<bool>,
+    /// The venue reports its fills without a price.
+    pub unpriced: Cell<bool>,
     /// Fills land without an event, as while the feed is down.
     pub silent: Cell<bool>,
 }
@@ -353,7 +355,7 @@ impl Sim {
             order_id: id.to_string(),
             symbol: SYMBOL.into(),
             side: row.side,
-            price,
+            price: if self.unpriced.get() { 0.0 } else { price },
             amount,
         };
         self.publish(Change {

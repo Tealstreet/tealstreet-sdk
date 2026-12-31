@@ -117,6 +117,25 @@ async fn a_round_trip_removes_the_stop_before_the_level_goes_back() {
     .await;
 }
 
+/// Booked at each order's own price, never at zero: a round trip earns what a priced one does.
+#[tokio::test(start_paused = true)]
+async fn fills_without_a_price_do_not_corrupt_the_profit() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.unpriced.set(true);
+        grid.sim.trade_to(1_000.0);
+        wait(500).await;
+        assert_eq!(grid.state()["inventory"], 1.0);
+        grid.sim.trade_to(1_030.0);
+        wait(2_000).await;
+        let state = grid.state();
+        assert_eq!(state["inventory"], 0.0);
+        let pnl = state["realizedPnl"].as_f64().unwrap();
+        assert!((pnl - 24.595).abs() < 1e-9, "{pnl}");
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_short_grid_mirrors_a_long_one() {
     run(async {

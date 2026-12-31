@@ -1919,7 +1919,7 @@ fn first_old_order_after_empty_startup_census_never_assumes_a_zero_prefix() {
 }
 
 #[test]
-fn post_ready_missing_quote_gap_is_visible_and_later_proven_suffix_continues_once() {
+fn a_fill_after_a_missing_quote_is_announced_at_the_average_and_the_next_is_exact() {
     const START: f64 = 1_700_000_000_000.0;
     let mut h = Harness::new_at(START);
     h.open_private();
@@ -1943,11 +1943,11 @@ fn post_ready_missing_quote_gap_is_visible_and_later_proven_suffix_continues_onc
         },
     );
     h.collect();
-    assert!(
-        h.e.take_frame(START + 4.0)
-            .is_none_or(|f| executions(f).is_empty())
+    // Four filled before at an unknown value: the two new ones take the order's average.
+    assert_eq!(
+        executions(h.e.take_frame(START + 4.0).unwrap()),
+        [(120.0, 0.002)]
     );
-    assert!(h.actions.iter().any(|a|matches!(a,Action::Notice(safe_cex_engine::Notice::Event(event)) if event.level == safe_cex_engine::Level::Error && event.message.contains("execution price unavailable for order 123")&& event.message.contains("missing cumulative quote baseline"))));
     h.handle(
         START + 5.0,
         Event::WsMessage {
@@ -2045,7 +2045,7 @@ fn explicit_unfilled_socket_order_proves_zero_prefix_without_creation_time() {
 }
 
 #[test]
-fn unpriceable_live_quote_preserves_the_proven_basis_visibly_and_next_quote_recovers() {
+fn a_live_fill_its_quote_cannot_price_is_still_announced_once() {
     const START: f64 = 1_700_000_000_000.0;
     for (known_average, invalid_average) in [(100, 0), (100, 50), (150, 100)] {
         let mut h = Harness::new_at(START);
@@ -2076,9 +2076,10 @@ fn unpriceable_live_quote_preserves_the_proven_basis_visibly_and_next_quote_reco
             },
         );
         h.collect();
-        assert!(
-            h.e.take_frame(START + 4.0)
-                .is_none_or(|frame| executions(frame).is_empty())
+        // It filled, so it is announced: at the average it reports, or without a price.
+        assert_eq!(
+            executions(h.e.take_frame(START + 4.0).unwrap()),
+            [(f64::from(invalid_average), 0.002)]
         );
         assert!(h.actions.iter().any(|action| matches!(action, Action::Notice(safe_cex_engine::Notice::Event(event)) if event.level == safe_cex_engine::Level::Error && event.message.contains("execution price unavailable for order 123"))), "invalid average {invalid_average} must visibly reject the current quote and preserve the proven basis");
         let seed = startup_execution(
@@ -2099,8 +2100,8 @@ fn unpriceable_live_quote_preserves_the_proven_basis_visibly_and_next_quote_reco
         h.collect();
         assert_eq!(
             executions(h.e.take_frame(START + 6.0).unwrap()),
-            [(260.0 - f64::from(known_average), 0.004)],
-            "the next valid quote recovers the interval from the last proven prefix"
+            [(130.0, 0.002)],
+            "the two totals disagree, so the next fill takes the average, never their difference"
         );
         let suffix = startup_execution("123", 10, 140, START - 100.0, START + 7.0, "filled");
         for now in [START + 8.0, START + 9.0] {
@@ -2158,8 +2159,8 @@ fn decreasing_quote_cannot_price_the_next_execution_from_the_rejected_value() {
             .unwrap_or_default();
     assert_eq!(
         fills,
-        [(160.0, 0.004)],
-        "the valid quote must recover the full interval from the last proven prefix"
+        [(50.0, 0.002), (130.0, 0.002)],
+        "both are announced, and neither is priced from the total that went down"
     );
 }
 
@@ -2289,12 +2290,11 @@ fn unpriceable_pre_session_quote_advances_only_the_quiet_historical_quantity_flo
             },
         );
         h.collect();
-        assert!(
-            h.e.take_frame(START + 5.0)
-                .is_none_or(|frame| executions(frame).is_empty()),
-            "a missing historical quote cannot replay historical quantity4..6 as live"
+        assert_eq!(
+            executions(h.e.take_frame(START + 5.0).unwrap()),
+            [(130.0, 0.002)],
+            "only 6..8 is new: historical quantity 4..6 is never announced as live"
         );
-        assert!(h.actions.iter().any(|action| matches!(action, Action::Notice(safe_cex_engine::Notice::Event(event)) if event.level == safe_cex_engine::Level::Error && event.message.contains("missing cumulative quote baseline"))));
         let suffix = startup_execution("123", 10, 140, START - 100.0, START + 6.0, "filled");
         for now in [START + 7.0, START + 8.0] {
             h.handle(

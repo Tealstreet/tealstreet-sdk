@@ -1154,15 +1154,19 @@ impl Bitrue {
         let Ok(execution_previous) = observed.delivery_start(reported) else {
             return;
         };
-        let execution_quotes = if execution_previous > reported {
-            &self.account.quotes
-        } else {
-            &self.account.execution_quotes
+        // The value at the delivered endpoint, else the order's own at the same quantity.
+        let known = |quotes: &HashMap<String, (f64, f64)>| {
+            quotes
+                .get(&id)
+                .filter(|(qty, _)| *qty == execution_previous)
+                .map(|(_, value)| *value)
         };
-        let prior_quote = execution_quotes
-            .get(&id)
-            .filter(|(qty, _)| *qty == execution_previous)
-            .map(|(_, value)| *value);
+        let prior_quote = if execution_previous > reported {
+            None
+        } else {
+            known(&self.account.execution_quotes)
+        }
+        .or_else(|| known(&self.account.quotes));
         let basis = Cursor::seed(execution_previous, prior_quote).ok();
         let suffix = QuantityInterval::new(execution_previous, filled).ok();
         // Retain presence separately: a rejected last quantity is not missing evidence.
@@ -1201,12 +1205,27 @@ impl Bitrue {
             None
         };
         let mut delivery_known = false;
-        if row.x == "TRADE"
-            && let Some(proof) = proof
-            && let Ok(delivery) = self.account.execution(&id, proof)
-        {
-            delivery_known = true;
-            if let Some(delivery) = delivery {
+        let mut contradicted = false;
+        if row.x == "TRADE" {
+            let quoted = || {
+                let (from, to) = basis.zip(quote)?;
+                PricedInterval::quotes(from, to, EXECUTION_ROUNDING).ok()
+            };
+            let mut delivery = [proof, quoted()]
+                .into_iter()
+                .flatten()
+                .find_map(|proof| self.account.execution(&id, proof).ok());
+            if delivery.is_none()
+                && let Some(interval) = suffix
+            {
+                // It filled, whatever its price: announce it at the order's average, or without one.
+                let average = quote.map(|_| row.ap.0);
+                let announced = PricedInterval::announced(interval, average, EXECUTION_ROUNDING);
+                delivery = self.account.execution(&id, announced).ok();
+                contradicted = quote.is_some() && basis.and_then(Cursor::value).is_some();
+            }
+            delivery_known = delivery.is_some();
+            if let Some(delivery) = delivery.flatten() {
                 cx.fill(Fill {
                     id: None,
                     order_id: id.clone(),
@@ -1231,6 +1250,7 @@ impl Bitrue {
         }
         if row.x == "TRADE"
             && delivery_known
+            && !contradicted
             && filled >= execution_previous
             && let Some(value) = quote.and_then(Cursor::value)
         {
@@ -1243,7 +1263,10 @@ impl Bitrue {
                 .execution_fills
                 .insert(id.clone(), filled.max(execution_previous));
         }
-        if filled >= previous
+        if contradicted {
+            // A total below the one before it: trust neither as the next fill's start.
+            self.account.quotes.remove(&id);
+        } else if filled >= previous
             && let Some(value) = quote.and_then(Cursor::value)
         {
             self.account.quotes.insert(id.clone(), (filled, value));

@@ -202,8 +202,9 @@ export class BitruePrivateWebsocket extends BaseWebSocket<BitrueExchange> {
                 execution.qty,
                 execution.relativeError,
               )
-            : 0;
-      if (execution.qty > 0 && price > 0)
+            : Number(update.ap) || 0;
+      // It filled even when nothing prices it: the order's average, else 0, which consumers read as unknown.
+      if (execution.qty > 0)
         this.emitter.emit('fill', {
           id,
           side,
