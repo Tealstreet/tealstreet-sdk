@@ -114,7 +114,7 @@ What the code settles where the contract leaves room:
   (also when that answer comes after the grid gave up waiting), a fill or cancel of its exact order ID
   is reported, or our cancel by its order ID is answered with "cancelled" or "never placed, already
   canceled, or filled" (`stop_cancelled`). Hyperliquid's look-up says "unknown" even about orders that
-  rest, so a look-up and a later list that both miss a stop prove nothing. Except once it has expired.
+  rest, so a look-up and a later list that both miss a stop prove nothing, also after its expiry.
 - **Such a stop is missing** (`State::Missing`): it protects nothing but keeps its place, so there are
   never more than four that could be live. It is saved, and stays missing on another server.
   - *With room* another goes at once. The missing one is cancelled once a list shows that one
@@ -130,9 +130,10 @@ What the code settles where the contract leaves room:
     proof.
   - *Without an order ID it can also be cancelled by its client ID* (`goes_by_client_id`). "It has
     ended" proves that only once it can't arrive any more: its expiry has passed, or, if it had none,
-    its command has ended. A restored grid doesn't know the latter, so there a stop without an expiry
-    keeps the grid paused until the exchange names it. While an open order has the client ID, no such
-    cancel goes: it could hit the user's edited one.
+    the exchange has answered its placement (`answered`). A connection that broke off without an
+    answer proves nothing, and a restored grid doesn't know of an answer. There a stop without an
+    expiry keeps the grid paused until the exchange names it; the user is told and can stop the grid.
+    While an open order has the client ID, no such cancel goes: it could hit the user's edited one.
   - *Once it is settled* the user is told and can resume. The grid doesn't resume by itself.
   - *After the grid has ended* it is remembered (`leaving` in `factory.rs`) and treated the same. That
     holds up neither a new grid on the market nor a shutdown. A restart of the server forgets it, as
@@ -144,15 +145,18 @@ What the code settles where the contract leaves room:
     server's. Without one from the last 30 s the stop has no expiry.
   - *No expiry for an hour after Hyperliquid said that the account is out of requests*: a write that
     arrives late costs five. How many are left before that is not known.
-  - *It is dead* (`is_expired`) once Hyperliquid's own time is 5 s past the expiry
-    (`EXPIRY_MARGIN_MS`), and a list and a look-up that were both asked for after that miss it. The
-    grid reads the position to learn that time. This happens before the grid would pause.
+  - *Its cancel proves its end, not the expiry* (lead, 2026-12-31). The expiry only makes sure that it
+    can't arrive after that answer. Hyperliquid may have accepted it in time, and a list and a look-up
+    can both lag behind. So once Hyperliquid's own time is 5 s past the expiry (`EXPIRY_MARGIN_MS`),
+    and a list and a look-up asked for after that miss it (`is_expired`), it is missing and is
+    cancelled by its client ID: at once when all places are taken, else as other missing stops are.
+    The grid reads the position to learn that time. It pauses only if that cancel gets no answer.
   - *An expiry says nothing about a stop that was there.* It is dropped once the stop is accepted or
     found, and the rules above hold.
   - *The saved copy has it*, so another server can prove it too.
-  - Not documented by Hyperliquid, so assumed until a test on mainnet confirms it: that the account's
-    time and the expiry use the same clock, how a late write is refused, and that a stop which
-    already rests is not affected.
+  - *Refused as expired*, it is sent again, like after any passing error: nothing is wrong with the stop.
+  - Tested on mainnet (2026-12-31; `venues/hyperliquid/README.md`): a late stop never becomes an order,
+    and one that rests stays after its expiry.
 - **A stop that fired has closed nothing yet** (`Guard::triggered`): its close can be refused. The
   position is read first, and if it is unchanged it gets a stop again.
 - **A refused stop is dropped while another waits for its answer or covers everything**

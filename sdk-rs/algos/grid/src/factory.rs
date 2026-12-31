@@ -1296,22 +1296,19 @@ impl Inner {
         let (inner, id) = (self.clone(), id.to_owned());
         self.cx.spawn(async move {
             // By client ID, as a newer copy may have taken the order over since.
-            let settle = |result, late: bool, ended: bool| {
+            let settle = |result, late: bool| {
                 inner.settle(&id, None, |grid, now| {
                     if let Some(key) = grid.key_of(&client_id) {
-                        if ended {
-                            grid.command_ended(key);
-                        }
                         grid.placed(key, answer::placed(result), late, now);
                     }
                 });
             };
             match executor::timeout(ANSWER_MS, &mut answer).await {
-                Ok(result) => settle(result, false, true),
+                Ok(result) => settle(result, false),
                 Err(_) => {
                     let error = VenueError::new("the exchange did not answer");
-                    settle(Err(error.outcome(Outcome::Unknown)), false, false);
-                    settle(answer.await, true, true);
+                    settle(Err(error.outcome(Outcome::Unknown)), false);
+                    settle(answer.await, true);
                 }
             }
         });

@@ -2108,11 +2108,17 @@ impl Hyperliquid {
                     self.restore_cancel(cx, &request.effect);
                     self.settings_answered(cx, &request.effect);
                     self.schedule_orders(cx);
+                    let too_late = e.message.starts_with(custody::ACTION_EXPIRED);
                     let error = VenueError::new(e.message);
                     let rejected =
                         |error: VenueError, kind| error.kind(kind).outcome(Outcome::Rejected);
                     let error = match status {
                         None => error.kind(ErrorKind::Network).outcome(Outcome::Unknown),
+                        // It came after its `expiresAfter`. That says nothing against the order, so
+                        // it may go again.
+                        Some(200..=299) if !e.uncertain && too_late => {
+                            rejected(error, ErrorKind::Timeout)
+                        }
                         // A top-level `status: "err"` is Hyperliquid's explicit refusal.
                         Some(200..=299) if !e.uncertain => rejected(error, ErrorKind::Rejected),
                         Some(401) => rejected(error, ErrorKind::AuthInvalid),

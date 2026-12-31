@@ -15,6 +15,8 @@ use safe_cex_engine::write_plan::{
 };
 use std::borrow::Cow;
 
+/// The refusal of a write that came after its `expiresAfter` (mainnet, 2026-12-31).
+pub(super) const ACTION_EXPIRED: &str = "Action already expired";
 pub(super) const REQUESTS_USED_UP: &str = "Too many cumulative requests sent";
 /// What a request may need to reach Hyperliquid, so that an expiring one still arrives in time.
 #[cfg(not(target_arch = "wasm32"))]

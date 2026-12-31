@@ -580,6 +580,13 @@ never guessed onto an asset:
   of our clock counts. It also notes when Hyperliquid last said that the account is out of requests.
 - **A device that signs for the server** checks the same statement. One with an older version refuses a
   stop with an expiry.
+- **Measured on mainnet** (2026-12-31, one try each): a write 1 s before its expiry was accepted, one
+  0.5 s before it was refused with "Action already expired". That never becomes an order and costs five
+  requests. It is a Timeout/Rejected, so the grid sends the stop again. A stop that rests stays after
+  its expiry.
+- **"Order was never placed, already canceled, or filled"** is the same answer for a cancelled stop, an
+  ID never used and an expired placement. It counts only with the placement's answer, or once the
+  expiry and the margin have passed.
 - **`cancelByCloid`** goes only for an `own_orders` cancel of an ID with `GRID_MARKER` that no open
   order has. Its result is read by the same client ID, and an unknown order counts as ended, not as
   cancelled.

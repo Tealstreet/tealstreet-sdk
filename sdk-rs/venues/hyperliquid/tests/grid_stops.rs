@@ -91,6 +91,8 @@ struct Exchange {
     placements: Vec<Value>,
     /// The client IDs that a cancel named.
     by_client_id: Vec<Value>,
+    /// So many stops with an expiry are refused as too late at once, as if the clocks were apart.
+    too_late: usize,
     /// How many writes came after their expiry.
     expired: usize,
     /// It refuses every placement: the account is out of requests.
@@ -405,11 +407,14 @@ impl Account {
             Due::Arrives(request) => {
                 let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
                 let mut exchange = self.exchange.borrow_mut();
-                // How Hyperliquid words these refusals is not documented (assumed: as other errors).
+                // Both as Hyperliquid words them, the first on mainnet on 2026-12-31.
                 let refused = |text: &str| json!({"status":"err","response":text});
-                if body["expiresAfter"].as_f64().is_some_and(|at| now() > at) {
+                let expires = body["expiresAfter"].as_f64();
+                let too_late = expires.is_some() && exchange.too_late > 0;
+                if too_late || expires.is_some_and(|at| now() > at) {
                     exchange.expired += 1;
-                    let answer = refused("assumed: the request has expired");
+                    exchange.too_late -= usize::from(too_late);
+                    let answer = refused("Action already expired");
                     self.later(self.trip, Due::Answer(request, answer));
                     return;
                 }
@@ -986,6 +991,21 @@ async fn a_stop_that_arrives_after_its_expiry_is_refused() {
     .await;
 }
 
+/// The refusal says that the stop came too late, not that there can't be one. So it is sent again, and
+/// nothing is closed at market.
+#[tokio::test(start_paused = true)]
+async fn a_stop_refused_as_expired_is_sent_again() {
+    let setup = |exchange: &mut Exchange| exchange.too_late = 1;
+    after_a_part_fill(setup, |exchange, state, warnings| {
+        assert_eq!(exchange.expired, 1);
+        assert_eq!(open_stops(exchange), 1);
+        assert_eq!(warnings, [""; 0]);
+        assert_eq!(state["status"], "running");
+        assert_eq!(state["unprotectedSize"], 0.0);
+    })
+    .await;
+}
+
 /// Eight seconds on the way: it is accepted, and one of the two goes.
 #[tokio::test(start_paused = true)]
 async fn a_stop_that_arrives_late_but_before_its_expiry_rests() {
@@ -1001,14 +1021,13 @@ async fn a_stop_that_arrives_late_but_before_its_expiry_rests() {
     .await;
 }
 
-/// It rests, though nothing ever said so, and it has no expiry. Once its command has ended the
-/// cancel by its client ID takes it away.
+/// It was accepted in time and rests, though nothing ever said so. After its expiry the cancel by its
+/// client ID takes it away.
 #[tokio::test(start_paused = true)]
 async fn a_stop_that_nothing_shows_goes_by_its_client_id() {
-    let setup = |exchange: &mut Exchange| (exchange.secret, exchange.wrong_clock) = (true, true);
+    let setup = |exchange: &mut Exchange| exchange.secret = true;
     after_a_part_fill(setup, |exchange, state, warnings| {
-        let expires = |body: &Value| body.get("expiresAfter").is_some();
-        assert!(!exchange.placements.iter().any(expires));
+        assert_eq!(state["status"], "running", "{warnings:?}");
         let hidden = &exchange.rows[&exchange.kept.unwrap()];
         assert_eq!(
             exchange.by_client_id,
@@ -1017,6 +1036,21 @@ async fn a_stop_that_nothing_shows_goes_by_its_client_id() {
         );
         assert_eq!(hidden.status, "canceled");
         assert_eq!(open_stops(exchange), 1);
+        assert_eq!(state["unprotectedSize"], 0.0);
+    })
+    .await;
+}
+
+/// The same without an expiry. The connection never brought an answer, so the stop could still
+/// arrive after its cancel: nothing is sent, and the grid stays paused beside another stop.
+#[tokio::test(start_paused = true)]
+async fn a_lost_stop_without_an_expiry_keeps_the_grid_paused() {
+    let setup = |exchange: &mut Exchange| (exchange.secret, exchange.wrong_clock) = (true, true);
+    after_a_part_fill(setup, |exchange, state, warnings| {
+        let expires = |body: &Value| body.get("expiresAfter").is_some();
+        assert!(!exchange.placements.iter().any(expires));
+        assert_eq!(exchange.by_client_id, [Value::Null; 0], "{warnings:?}");
+        assert_eq!(state["status"], "paused", "{warnings:?}");
         assert_eq!(state["unprotectedSize"], 0.0);
     })
     .await;

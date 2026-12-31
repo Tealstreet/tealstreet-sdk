@@ -4493,17 +4493,13 @@ async fn a_stop_without_an_answer_is_followed_by_another_after_three_seconds() {
                 status(&grid, "running", "");
                 continue;
             }
+            // It has no expiry and the exchange never answered it, so it may still arrive, also
+            // once the connection broke off: "never placed" would prove nothing.
             status(&grid, "paused", "stopUnconfirmed");
+            assert_eq!(warnings(&grid), 1);
+            assert_eq!(*grid.sim.cancelled_by_client_id.borrow(), [""; 0]);
             let resumed = grid.op("grid:resume", json!({"id": "g"}));
-            // It may still arrive while its command runs. Once that has ended, a cancel by its
-            // client ID proves that it is gone.
-            if matches!(fault, Fault::Vanish) {
-                assert!(resumed.unwrap_err().contains("isn’t confirmed yet"));
-                assert_eq!(warnings(&grid), 1);
-            } else {
-                resumed.unwrap();
-                assert_eq!(warnings(&grid), 2, "paused, and then that it can go on");
-            }
+            assert!(resumed.unwrap_err().contains("isn’t confirmed yet"));
         }
     })
     .await;
@@ -4631,9 +4627,7 @@ async fn a_stop_that_nothing_proves_pauses_the_grid_with_the_size() {
         wait(10_000).await;
         assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
         assert_eq!(grid.state()["unprotectedSize"], 0.0);
-        // The bare size is said once. What came since is that the lost stop is gone.
-        assert_eq!(told(&grid), before + 1);
-        assert!(grid.sim.told("You can resume the grid"));
+        assert_eq!(told(&grid), before, "said once");
     })
     .await;
 }
@@ -5671,7 +5665,7 @@ fn stop_state(grid: &Grid, nth: usize) -> String {
 }
 
 /// The exchange never had it, whether its command fails or never ends. Once that can't change any
-/// more it is gone, before the grid had to pause for it (lead, 2026-12-31).
+/// more, "never placed" to its cancel proves it, before the grid had to pause (lead, 2026-12-31).
 #[tokio::test(start_paused = true)]
 async fn a_lost_stop_is_dead_once_it_has_expired() {
     for fault in [Fault::Lose { landed: false }, Fault::Vanish] {
@@ -5680,12 +5674,13 @@ async fn a_lost_stop_is_dead_once_it_has_expired() {
             wait(14_000).await;
             assert_eq!(grid.sim.live_stops(), [(0.4, false)], "the second");
             assert_ne!(stop_state(&grid, 0), "Ended", "it is within the margin");
+            assert_eq!(*grid.sim.cancelled_by_client_id.borrow(), [""; 0]);
             wait(30_000).await;
             assert_eq!(stop_state(&grid, 0), "Ended");
             wait(200_000).await;
             status(&grid, "running", "");
             assert_eq!(cancels(&grid), 0);
-            assert_eq!(*grid.sim.cancelled_by_client_id.borrow(), [""; 0]);
+            assert_eq!(grid.sim.cancelled_by_client_id.borrow().len(), 1);
             assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
             assert_eq!(grid.sim.sent(Kind::Market), 0);
         })
@@ -5795,6 +5790,29 @@ async fn a_restored_lost_stop_is_still_dead_once_it_has_expired() {
     .await;
 }
 
+/// It had no expiry, so nothing can prove its end after a restart either. The grid may stay paused,
+/// but the trader knows and can stop it (lead, 2026-12-31).
+#[tokio::test(start_paused = true)]
+async fn a_restored_lost_stop_without_an_expiry_is_told_and_the_grid_can_be_stopped() {
+    run(async {
+        let grid = with_a_part_fill(false, vec![Fault::Lose { landed: false }]).await;
+        wait(20_000).await;
+        let kept = saved(&grid);
+        let grid = grid.moved();
+        grid.op("grid:state", kept).unwrap();
+        wait(60_000).await;
+        assert_eq!(grid.state()["status"], "paused");
+        assert!(grid.sim.told("We couldn’t confirm one of the grid’s stops"));
+        let resumed = grid.op("grid:resume", json!({"id": "g"}));
+        assert!(resumed.unwrap_err().contains("isn’t confirmed yet"));
+        assert_eq!(*grid.sim.cancelled_by_client_id.borrow(), [""; 0]);
+        grid.op("grid:stop", json!({"id": "g"})).unwrap();
+        wait(200_000).await;
+        status(&grid, "stopped", "user");
+    })
+    .await;
+}
+
 /// The trader edited it, so two orders have its client ID and a list can't tell them apart. Neither
 /// the expiry nor a cancel by that ID may decide then.
 #[tokio::test(start_paused = true)]
@@ -5817,13 +5835,13 @@ async fn an_edited_stop_is_neither_dead_nor_cancelled_by_its_client_id() {
     .await;
 }
 
-/// It rests, but the exchange never named it and no list has it. Its command has ended, so it can't
-/// arrive later: a cancel by its client ID takes it away and settles it.
+/// It was accepted in time and rests, but its answer is lost and neither a list nor a look-up has it.
+/// Its expiry doesn't make it dead: the cancel by its client ID takes it away (lead, 2026-12-31).
 #[tokio::test(start_paused = true)]
 async fn a_missing_stop_without_an_id_goes_by_its_client_id() {
     run(async {
         let (grid, first) = {
-            let grid = with_a_part_fill(false, vec![Fault::Lose { landed: true }]).await;
+            let grid = with_expiring_stops(0.0, vec![Fault::Lose { landed: true }]).await;
             let first = 1 + newest(&grid);
             grid.sim.stops_stay.set(true);
             grid.sim.hidden.set(Some(first));
@@ -5834,7 +5852,6 @@ async fn a_missing_stop_without_an_id_goes_by_its_client_id() {
         let id = grid.sim.rows.borrow()[&first].client_id.clone();
         assert_eq!(*grid.sim.cancelled_by_client_id.borrow(), [id]);
         assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
-        grid.op("grid:resume", json!({"id": "g"})).unwrap();
         status(&grid, "running", "");
     })
     .await;
@@ -5845,7 +5862,7 @@ async fn a_missing_stop_without_an_id_goes_by_its_client_id() {
 #[tokio::test(start_paused = true)]
 async fn a_stops_cancel_that_never_leaves_is_repeated_with_a_pause() {
     run(async {
-        let grid = with_a_part_fill(false, vec![Fault::Lose { landed: true }]).await;
+        let grid = with_expiring_stops(0.0, vec![Fault::Lose { landed: true }]).await;
         let first = 1 + newest(&grid);
         grid.sim.stops_stay.set(true);
         grid.sim.hidden.set(Some(first));
@@ -5855,7 +5872,30 @@ async fn a_stops_cancel_that_never_leaves_is_repeated_with_a_pause() {
         wait(100_000).await;
         let tries = grid.sim.cancelled_by_client_id.borrow().len();
         assert!((5..=12).contains(&tries), "{tries}");
+        status(&grid, "paused", "stopUnconfirmed");
         assert!(grid.op("grid:resume", json!({"id": "g"})).is_err());
+    })
+    .await;
+}
+
+/// The cancel after its expiry gets no answer at first. The grid waits and says so, and the next
+/// cancel settles it.
+#[tokio::test(start_paused = true)]
+async fn an_expired_stops_cancel_without_an_answer_pauses_the_grid() {
+    run(async {
+        let grid = with_expiring_stops(0.0, vec![Fault::Lose { landed: true }]).await;
+        let first = 1 + newest(&grid);
+        grid.sim.stops_stay.set(true);
+        grid.sim.hidden.set(Some(first));
+        grid.sim.unfound.set(Some(first));
+        grid.sim.fail_cancel(Kind::Stop, [CancelFault::Refuse]);
+        wait(60_000).await;
+        assert_eq!(grid.sim.cancelled_by_client_id.borrow().len(), 2);
+        status(&grid, "paused", "stopUnconfirmed");
+        assert!(grid.sim.told("We couldn’t confirm one of the grid’s stops"));
+        assert!(grid.sim.told("You can resume the grid"));
+        grid.op("grid:resume", json!({"id": "g"})).unwrap();
+        status(&grid, "running", "");
     })
     .await;
 }
