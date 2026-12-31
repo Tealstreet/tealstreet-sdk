@@ -5663,6 +5663,12 @@ pub trait Venue {
         false
     }
 
+    /// Notices told once whose cause still stands, each naming its order in `orderId`. A native host
+    /// replays one to a joining client until some client has heard it (TEAL-1424).
+    fn standing_notices(&self) -> Vec<LogEvent> {
+        Vec::new()
+    }
+
     /// Whether this venue may open HTTP Preflights (and so Plans). Engine<V> reads
     /// it statically: a venue declaring false compiles the per-event Plan sweeps
     /// out and cannot open a Preflight. Plan adopters keep the default.
@@ -7210,6 +7216,11 @@ impl<V: Venue> Engine<V> {
             .iter()
             .map(|(id, symbol)| unreadable_order_event(id, symbol))
             .collect()
+    }
+
+    /// `Venue::standing_notices`, for a host to replay until a client has heard them.
+    pub fn standing_notices(&self) -> Vec<LogEvent> {
+        self.venue.standing_notices()
     }
 
     /// Native hosts surface a rejected trusted-provider update as an ordinary notice.

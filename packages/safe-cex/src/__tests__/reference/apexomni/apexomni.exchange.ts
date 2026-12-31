@@ -55,6 +55,7 @@ import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, replacing } from '../stopEntryLegs';
 import { createAPI } from './apexomni.api';
+import { provenRefusal, SeparateLegs } from './apexomni.separateLegs';
 import {
   BROKER_ID,
   ENDPOINTS,
@@ -547,8 +548,13 @@ export class ApexOmniExchange extends BaseExchange {
     });
 
     const mappedOrders = filteredOrders.flatMap((order: any) => this.mapOrder(order));
+    // The stream owns `isPositionTpsl` rows; a list without one does not remove it.
+    const listed = new Set(mappedOrders.map((order: Order) => order.id));
+    const unlisted = this.store.orders.filter(
+      (order) => this.positionLegs.has(order.id) && !listed.has(order.id) && order.status === OrderStatus.Open,
+    );
 
-    return mappedOrders;
+    return [...mappedOrders, ...unlisted];
   };
 
   private normalizeApexSymbolKey = (value: unknown) =>
@@ -1394,7 +1400,7 @@ export class ApexOmniExchange extends BaseExchange {
     return orderIds.flat();
   };
 
-  placeOrder = async (opts: PlaceOrderOpts) => {
+  placeOrder = async (opts: PlaceOrderOpts, entry?: string, sent?: (clientOrderId: string, size: number) => void) => {
     // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
     if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     // Resolved before SDK init and signing: the ID is hashed into the signed nonce.
@@ -1482,7 +1488,11 @@ export class ApexOmniExchange extends BaseExchange {
       executionPrice = `${pPrice}`;
     }
 
-    const mappedOrderType = inverseObj(ORDER_TYPE)[type];
+    const mappedOrderType = entry
+      ? type === OrderType.StopLoss
+        ? 'STOP_MARKET'
+        : 'TAKE_PROFIT_MARKET'
+      : inverseObj(ORDER_TYPE)[type];
     const mappedSide = inverseObj(ORDER_SIDE)[opts.side];
 
     // For TP/SL orders, triggerPrice comes from either opts.triggerPrice or opts.price
@@ -1529,7 +1539,8 @@ export class ApexOmniExchange extends BaseExchange {
     const contracts: readonly unknown[] = contractConfig.perpetualContract;
 
     const responses = await mapSeries(payloads, async (p, index) => {
-      const clientOrderId = callerClientOrderId ?? generateApeXRandomClientId(String(this.store.zkLinkConfig?.id));
+      const clientOrderId =
+        callerClientOrderId ?? generateApeXRandomClientId(entry ?? String(this.store.zkLinkConfig?.id));
       const expirationIsoTimestamp = (virtualClock.getCurrentTimeMs() + 30 * 24 * 60 * 60 * 1000) as any;
 
       // if (!this.store.starkConfig) {
@@ -1697,6 +1708,7 @@ export class ApexOmniExchange extends BaseExchange {
         },
       });
 
+      sent?.(clientOrderId, Number(p.size));
       const { data } = await this.unlimitedXHR.post(ENDPOINTS.CREATE_ORDER, stringifiedParams, {
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
@@ -1727,7 +1739,29 @@ export class ApexOmniExchange extends BaseExchange {
     Set<(quantity: number, terminal: boolean, fill: boolean, timestamp?: number) => void>
   >();
 
+  /** Live stops and take profits marked `isPositionTpsl`, kept from the stream. */
+  positionLegs = new Set<string>();
+  /** When the stream last sent an order's row. */
+  streamedAt = new Map<string, number>();
+  /** The client ids a live entry's own legs carry once ApeX makes orders of them. */
+  private legClients = new Map<string, { [OrderType.StopLoss]?: string; [OrderType.TakeProfit]?: string }>();
+  separateLegs = new SeparateLegs(this);
+
+  private noteLegClients = (row: Record<string, any>) => {
+    const id = String(row.id);
+    if (['FILLED', 'EXPIRED', 'CANCELED'].includes(row.status)) {
+      this.legClients.delete(id);
+      return;
+    }
+    const stop = (v(row, 'openSlParams') || v(row, 'openSlParam'))?.clientOrderId;
+    const profit = (v(row, 'openTpParams') || v(row, 'openTpParam'))?.clientOrderId;
+    if (stop || profit) this.legClients.set(id, { [OrderType.StopLoss]: stop, [OrderType.TakeProfit]: profit });
+  };
+
   noteAmendOrderProgress = (id: string, filled: number, terminal: boolean, updatedAt?: unknown) => {
+    this.streamedAt.delete(id);
+    this.streamedAt.set(id, virtualClock.getCurrentTimeMs());
+    if (this.streamedAt.size > 4096) this.streamedAt.delete(this.streamedAt.keys().next().value!);
     if (!id || !Number.isFinite(filled) || filled < 0) return;
     const timestamp = this.normalizeExecutionTimestampToMilliseconds(updatedAt) ?? virtualClock.getCurrentTimeMs();
     this.amendmentObservers.get(id)?.forEach((observe) => observe(filled, terminal, false, timestamp));
@@ -1792,6 +1826,7 @@ export class ApexOmniExchange extends BaseExchange {
     let reportedAt = started;
     let overflow = false;
     let terminal = false;
+    let cancelling = false;
     const observe = (quantity: number, closed: boolean, execution: boolean, timestamp?: number) => {
       if (execution && (timestamp === undefined || timestamp < started)) return;
       if (execution) {
@@ -1816,18 +1851,46 @@ export class ApexOmniExchange extends BaseExchange {
     observers.add(observe);
     this.amendmentObservers.set(baseOrderId, observers);
     try {
-      await this.cancelOrders([baseOrder]);
+      const own = this.legClients.get(baseOrderId) ?? {};
+      await this.separateLegs.beforeCancel(baseOrder, newOrder);
+      let filledWhole = false;
+      cancelling = true;
+      try {
+        await this.cancelOrders([baseOrder]);
+      } catch (error) {
+        // ApeX refused: the order had filled, or it stands and so do its separate legs.
+        const reason = provenRefusal(error);
+        if (reason === undefined) throw error;
+        const seen = await this.separateLegs.lookAt(baseOrderId);
+        const state = seen?.state;
+        // The stream may lag what the read tells.
+        filled = Math.max(filled, seen?.filled ?? 0);
+        if (state === 'resting') this.separateLegs.tellStays(baseOrderId);
+        if (state === 'resting' || state === undefined) throw error;
+        filledWhole = state === 'fired';
+        if (filledWhole) filled = totalAmount;
+      }
       const latest = this.store.orders.find((stored) => stored.id === baseOrderId);
       if (latest) {
         filled = Math.max(filled, latest.filled);
         terminal ||= latest.status === OrderStatus.Closed || latest.remaining <= 0;
       }
       if (overflow) throw new Error('ApeX Omni amendment exceeded the observed fill limit');
+      const late = subtract(filled, baselineFilled);
+      if (filled >= totalAmount) {
+        const rest = subtract(filled, baselineFilled);
+        await this.separateLegs.settle(baseOrder, newOrder, own, rest);
+        return [];
+      }
+      if (late > 0) await this.separateLegs.late(baseOrder, newOrder, late, filled);
       if (terminal || filled >= totalAmount) return [];
       if (explicitAmount === undefined) newOrder.amount = Math.max(0, baselineRemaining - (filled - baselineFilled));
       if (newOrder.amount <= 0) return [];
       return await replacing(this, () => this.placeOrder(newOrder));
     } finally {
+      // However it ends: what filled has its stop, or a message names it.
+      if (cancelling) this.separateLegs.tellUncovered(baseOrderId, newOrder, filled);
+      this.separateLegs.done(baseOrderId);
       observers.delete(observe);
       if (observers.size === 0) this.amendmentObservers.delete(baseOrderId);
     }
@@ -2177,6 +2240,7 @@ export class ApexOmniExchange extends BaseExchange {
   // "remainingSize": "0.001",
   // "status": "OPEN"
   mapOrder(o: Record<string, any>) {
+    this.noteLegClients(o);
     if (
       typeof o.symbol !== 'string' ||
       !o.symbol.trim() ||

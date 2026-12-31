@@ -594,6 +594,15 @@ fn told_once_grown_to(size: &str) -> LogEvent {
     assert_eq!(events.len(), 1);
     hold(&mut engine, socket, "3", 4000);
     assert!(told(&mut engine).is_empty(), "once");
+    // it stands, with today's advice, while the stop is too small, and not once it covers all
+    let standing = engine.standing_notices();
+    assert_eq!(standing.len(), 1);
+    assert!(standing[0].message.contains("The smallest size"));
+    hold(&mut engine, socket, "0.04", 5000);
+    assert!(engine.standing_notices().is_empty());
+    hold(&mut engine, socket, "3", 6000);
+    assert!(told(&mut engine).is_empty(), "still once");
+    assert_eq!(engine.standing_notices().len(), 1);
     assert_eq!(engine.store().order("9").unwrap().remaining, 0.04);
     events.into_iter().next().unwrap()
 }
