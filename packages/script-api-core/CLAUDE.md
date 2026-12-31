@@ -37,7 +37,8 @@ DOWN to the step on every venue, one that can only reduce (`reduceOnly`, `close`
 nearest. On Spot only a stop, take profit or trailing stop that sells is one (`canOnlyReduce` in `packages/math`). `roundOrderSize` and `roundMarketOrderSize` do not know the direction and keep rounding to nearest: use
 `roundOpeningSizeDown` only for a size that opens, never for a stop or a close. Compare it with the entered size to tell the trader. An amend used to round to nearest so that it never
 shrank an order nobody asked to shrink; but only a NEW size is rounded, a price-only amend carries none, and
-rounding a new size up made the order larger than typed. The engine applies the same rule and tolerance again, so a
+rounding a new size up made the order larger than typed. `updateOrder` answers with the size it sent
+(`sentSize`), and with none for a price-only amend. The engine applies the same rule and tolerance again, so a
 size rounded here goes out unchanged. A dollar or coin amount converts with `convertFromQuoteSizeToNative` or
 `convertFromBaseSizeToNative` and `'down'`; without it they round to nearest, for closes.
 
