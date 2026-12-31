@@ -58,6 +58,7 @@ mod order_output;
 mod order_pace;
 pub mod order_read_cover;
 pub mod order_size;
+pub mod order_worth;
 pub mod paging;
 mod placement_acks;
 mod position_output;

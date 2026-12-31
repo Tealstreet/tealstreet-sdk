@@ -134,12 +134,20 @@ struct Split {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fenced: bool,
     stopped: Option<VenueError>,
-    /// `Venue::unclear_cancel_stops_the_rest`.
-    halts_unclear: bool,
+    rules: SplitRules,
     /// What went wrong beside the orders it names, such as a cancelled entry's stop that may
     /// still be open.
     asides: Vec<VenueError>,
     done: Option<String>,
+}
+
+/// How the venue wants the parts after a failed one.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SplitRules {
+    /// `Venue::unclear_cancel_stops_the_rest`.
+    pub halts_unclear: bool,
+    /// `Venue::halves_unsent_cancels`.
+    pub halves: bool,
 }
 
 #[derive(Default)]
@@ -180,7 +188,7 @@ impl Splits {
         command: &Command,
         store: &Store,
         fenced: bool,
-        halts_unclear: bool,
+        rules: SplitRules,
         group: impl Fn(&Order) -> CancelGroup,
         family: impl Fn(&str, Option<&Order>) -> Option<String>,
     ) -> Option<Command> {
@@ -280,7 +288,7 @@ impl Splits {
             loaded: store.loaded().orders,
             fenced,
             stopped: None,
-            halts_unclear,
+            rules,
             asides: Vec::new(),
             done: None,
         });
@@ -652,15 +660,23 @@ impl Split {
             });
             let whole = rows.is_empty() && error.outcome == Some(Outcome::Unknown);
             let whole = (whole && unclear(&error)).then(|| error.clone());
-            row.or(whole).filter(|_| self.halts_unclear)
+            row.or(whole).filter(|_| self.rules.halts_unclear)
         });
         if error.outcome == Some(Outcome::NotSent) && stops.is_none() {
             // Nothing went out, so the refusal may be about any one of them.
-            let families = families(&self.targets, part.iter().copied());
-            if families.len() > 1 {
+            let mut families = families(&self.targets, part.iter().copied());
+            if families.len() > 1 && !self.rules.halves {
                 for family in families.into_iter().rev() {
                     self.queue.push_front(family);
                 }
+                return;
+            }
+            // Halves find it in a few steps and keep the others together: alone, each of fifty
+            // would wait for the answer to the one before it.
+            if families.len() > 1 {
+                let second = families.split_off(families.len().div_ceil(2));
+                self.queue.push_front(second.concat());
+                self.queue.push_front(families.concat());
                 return;
             }
         }

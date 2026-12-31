@@ -1,3 +1,5 @@
+import { answerRows } from './answerRows';
+
 /**
  * An opening order the engine cut to the exchange's step before sending it (TEAL-1400). `entered` and `rounded` are in
  * the unit of an order's `amount`; `index` is the order's place in the command. An order not listed went out as entered.
@@ -15,26 +17,10 @@ const isRoundedSize = (value: unknown): value is RoundedSize => {
   return Number.isInteger(index) && typeof symbol === 'string' && Number.isFinite(entered) && Number.isFinite(rounded);
 };
 
-/** The order IDs of an answer: a placement's own array, or the one inside a worker's or a client-ID answer. */
-const idsOf = (answer: unknown): unknown[] | undefined => {
-  if (Array.isArray(answer)) return answer;
-  const orderIds = typeof answer === 'object' && answer !== null ? Reflect.get(answer, 'orderIds') : undefined;
-  return Array.isArray(orderIds) ? orderIds : undefined;
-};
+const rows = answerRows('roundedSizes', isRoundedSize);
 
 /** The sizes the engine rounded down for this placement's or amend's answer; empty when all went out as entered. */
-export const roundedSizesOf = (answer: unknown): readonly RoundedSize[] => {
-  const ids = idsOf(answer);
-  const sizes: unknown = ids && Reflect.get(ids, 'roundedSizes');
-  return Array.isArray(sizes) ? sizes.filter(isRoundedSize) : [];
-};
+export const roundedSizesOf = rows.of;
 
 /** Puts the sizes back on an answer that crossed a worker or a server, where array properties do not survive. */
-export const withRoundedSizes = <T>(answer: T, sizes: unknown): T => {
-  const ids = idsOf(answer);
-  const valid = Array.isArray(sizes) ? sizes.filter(isRoundedSize) : [];
-  if (ids && valid.length > 0 && Object.isExtensible(ids)) {
-    Object.defineProperty(ids, 'roundedSizes', { value: valid, writable: true, configurable: true });
-  }
-  return answer;
-};
+export const withRoundedSizes = rows.put;

@@ -35,6 +35,7 @@ import { createApiWithSecondaryKey } from '../createApiWithSecondaryKey';
 import { exchangeMetadata, getExchangeMetadata } from '../exchangeMetadata';
 import { withHistoryCompleteness } from '../historyCompleteness';
 import { withRoundedSizes } from '../roundedSizes';
+import { withSentSizes } from '../sentSizes';
 import { buildFoldedPositionRecords } from '../journal/buildRecords';
 import { FrameApplyError } from '../store/frameStore';
 import { WorkerFrameRecoveryScopes } from '../store/workerFrameRecoveryScopes';
@@ -2230,6 +2231,7 @@ export class BaseExchange implements Exchange {
               withHistoryCompleteness(event.result, event.completeness),
               event.roundedSizes,
             );
+            withSentSizes(result, event.sentSizes);
             resolve(result);
             this.afterMethodCalledInWorker(result, method, ...args);
           } else {

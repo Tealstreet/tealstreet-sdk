@@ -104,6 +104,9 @@ http('GET', '/fapi/v2/leverageBracket?contractName=E-ETH-USDT', ok({
     { bracket: 2, initialLeverage: 50, qtyCap: 250000, qtyFloor: 50000, maintMarginRatio: 0.005, cum: 50 },
   ],
 }));
+// Rust alone searches a held market's trades for orders it never saw, once the stream is open (TEAL-1447).
+records.push({ t: 0, type: 'http', impl: 'rust', method: 'GET', status: 200, body: JSON.stringify(ok([])),
+  url: `${REST}/fapi/v2/myTrades?contractName=E-BTC-USDT&limit=1000&startTime=1700000000000` });
 ws(PRIVATE, { event: 'ACCOUNT_UPDATE' });
 ws(PRIVATE, { event: 'ping', ts: '1700000005000' });
 mkdirSync(dirname(values.out), { recursive: true });

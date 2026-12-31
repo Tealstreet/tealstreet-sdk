@@ -211,11 +211,11 @@ fn a_levels_stop_must_still_be_worth_the_minimum_where_it_can_fill() {
 }
 
 #[test]
-fn the_open_order_limit_allows_four_orders_per_level() {
+fn the_open_order_limit_allows_three_orders_per_level_and_the_shared_stop() {
     let mut context = context();
-    context.open_orders_left = Some(20);
-    assert!(plan(&long(), &context).is_ok());
     context.open_orders_left = Some(19);
+    assert!(plan(&long(), &context).is_ok());
+    context.open_orders_left = Some(18);
     assert_eq!(
         plan(&long(), &context),
         Err(StartRefusal::LevelCount { most: 4 })

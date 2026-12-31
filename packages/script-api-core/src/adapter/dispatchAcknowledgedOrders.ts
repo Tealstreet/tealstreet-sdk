@@ -92,7 +92,8 @@ export const dispatchAcknowledgedOrders = async ({
   classify = classifyExposure,
 }: DispatchInputs): Promise<{
   readonly result: AcknowledgedOrdersResult;
-  readonly failure?: { readonly error: unknown };
+  /** `settlingError` is there when a part failed and settling a reservation failed as well. */
+  readonly failure?: { readonly error: unknown; readonly settlingError?: string };
 }> => {
   const intent = capturePlacementIntent();
   const results: OrderPartResult[][] = orders.map(() => []);
@@ -100,6 +101,8 @@ export const dispatchAcknowledgedOrders = async ({
   const pending: Promise<void>[] = [];
   const closingCredit = new Map<string, number>();
   let firstFailure: { error: unknown } | undefined;
+  /** Kept apart: it never stands in for the error of a part that failed. */
+  let settlingFailure: { error: unknown } | undefined;
   let settleBatch: ReturnType<HostOpeningAdmission['reserve']> | undefined;
   let sharedAcknowledgement: Promise<void | readonly (HostAdmittedOpening | undefined)[]> | undefined;
 
@@ -201,7 +204,7 @@ export const dispatchAcknowledgedOrders = async ({
     } catch (error) {
       if (settled) {
         // Ledger publication cannot turn an accepted venue receipt into a second failed part.
-        firstFailure ??= { error };
+        settlingFailure ??= { error };
         const parts = results[part.index];
         parts[parts.length - 1] = Object.freeze({
           ...parts[parts.length - 1],
@@ -212,7 +215,7 @@ export const dispatchAcknowledgedOrders = async ({
       try {
         settle?.({ error: sent ? error : notSent(messageOf(error)) });
       } catch (settlementError) {
-        firstFailure ??= { error: settlementError };
+        settlingFailure ??= { error: settlementError };
       }
       fail(effective, error, sent);
     }
@@ -363,9 +366,13 @@ export const dispatchAcknowledgedOrders = async ({
         });
       }
     } catch (error) {
-      firstFailure ??= { error };
+      settlingFailure ??= { error };
     }
   }
+  const failure =
+    firstFailure && settlingFailure
+      ? { ...firstFailure, settlingError: messageOf(settlingFailure.error) }
+      : (firstFailure ?? settlingFailure);
   return {
     result: Object.freeze({
       orderIds,
@@ -374,6 +381,6 @@ export const dispatchAcknowledgedOrders = async ({
         ? { sizing: Object.freeze([...(batchAdmission?.sizing ?? sizing)]) }
         : {}),
     }),
-    ...(firstFailure ? { failure: firstFailure } : {}),
+    ...(failure ? { failure } : {}),
   };
 };
