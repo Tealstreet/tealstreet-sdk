@@ -177,24 +177,33 @@ describe('a fill that states no price (TEAL-1448)', () => {
     expect(readPositions).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['kucoin', 'mexc'])('is settled on %s by a read asked for after it, whatever the position did', (name) => {
-    let readAt: number | undefined;
-    inverse(name, { tickers: [{ symbol: MARKET.symbol, mark: 50_000, last: 50_000 }] });
-    Object.assign(exchange, { capabilities: {}, getHealth: () => ({ positionsRequestedAt: readAt }) });
-    fillOf(1_000 / 50_000);
-    const heard = Date.now();
-    for (const [size, asked, open] of [
-      [11, undefined, true],
-      [0.5, heard - 5, true],
-      [0.5, heard, true],
-      [0.5, heard + 5, false],
-    ] as const) {
-      contracts = size;
-      readAt = asked;
-      expect(unproven()).toEqual(open ? [MARKET.symbol] : []);
-    }
-    expect(ops).toContainEqual(expect.objectContaining({ op: 'currentList', read: true, held: [], asOf: heard + 4 }));
-  });
+  it.each(['kucoin', 'mexc'].flatMap((name) => [0, -5_000, 5_000].map((ahead) => [name, ahead] as const)))(
+    'is settled on %s by a read asked for after it, the engine clock %i ms ahead',
+    (name, ahead) => {
+      let readAt: number | undefined;
+      inverse(name, { tickers: [{ symbol: MARKET.symbol, mark: 50_000, last: 50_000 }] });
+      Object.assign(exchange, {
+        capabilities: {},
+        engineTime: () => Date.now() + ahead,
+        getHealth: () => ({ positionsRequestedAt: readAt }),
+      });
+      fillOf(1_000 / 50_000);
+      const heardAt = Date.now();
+      const heard = heardAt + ahead;
+      for (const [size, asked, open] of [
+        [11, undefined, true],
+        [0.5, heard - 5, true],
+        [0.5, heard, true],
+        [0.5, heard + 5, false],
+      ] as const) {
+        contracts = size;
+        readAt = asked;
+        expect(unproven()).toEqual(open ? [MARKET.symbol] : []);
+      }
+      // the ledger's own times stay on this process's clock
+      expect(ops).toContainEqual(expect.objectContaining({ op: 'currentList', read: true, held: [], asOf: heardAt }));
+    },
+  );
 
   it('books a hedge close on its own side though its order leaves with it', () => {
     hedged = true;

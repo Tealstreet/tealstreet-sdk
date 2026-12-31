@@ -1421,10 +1421,13 @@ describe('an opening waits until the size of the last fill is confirmed', () => 
     await waited;
   });
 
-  describe('on an exchange that is not asked, by the read it dates', () => {
+  describe.each([0, -5_000, 5_000])('by the read an engine dates, its clock %i ms ahead', (ahead) => {
     let readAt: number | undefined;
     const dated = (name: string, hedged = false) => {
-      const exchange = Object.assign(inverseExchange(name), { getHealth: () => ({ positionsRequestedAt: readAt }) });
+      const exchange = Object.assign(inverseExchange(name), {
+        engineTime: () => Date.now() + ahead,
+        getHealth: () => ({ positionsRequestedAt: readAt === undefined ? undefined : readAt + ahead }),
+      });
       const row = (side: PositionSide, size: number) => ({
         ...openPosition(side, size, 60_000),
         contracts: size / 600,

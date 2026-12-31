@@ -491,6 +491,26 @@ fn an_account_read_our_request_or_clock_failed_stays_a_failed_read() {
     }
 }
 
+/// The CLI confirms a fill's size by this date: nothing else can on KuCoin (TEAL-1450). It is one poll old,
+/// as the orders of the poll before landed after its positions.
+#[test]
+fn every_positions_poll_moves_the_date_on_to_the_poll_before() {
+    let mut h = Harness::new();
+    h.ready();
+    for _ in 0..3 {
+        let before = h.now;
+        h.poll();
+        assert_eq!(h.now, before + 500.0);
+        h.reply(
+            "/positions",
+            &format!(r#"{{"code":"200000","data":[{POSITION}]}}"#),
+        );
+        h.reply("/orders?", &Harness::page(ORDER, 1));
+        h.reply("/stopOrders?", EMPTY);
+        assert_eq!(h.engine.store().positions_requested_at(), Some(before));
+    }
+}
+
 #[test]
 fn failed_positions_snapshot_never_becomes_empty() {
     let mut h = Harness::new();

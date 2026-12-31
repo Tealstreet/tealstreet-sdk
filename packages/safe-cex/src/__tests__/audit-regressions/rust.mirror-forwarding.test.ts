@@ -100,6 +100,7 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   snapshotOrderBook: 'mirror', // the mirror's own frame-applied books
   syncAccountState: 'mirror', // a no-op on a mirror: worker frames keep its store current
   getHealth: 'mirror',
+  engineTime: 'mirror',
   dispose: 'mirror',
   disablePublicWebsockets: 'mirror',
   observePublicFeed: 'mirror',
@@ -287,7 +288,9 @@ it('closes order admission on the worker engine when a mirror stops accepting or
     'account',
     'bybit',
     worker as never,
-    { postMessage: (message: { op: string; data: unknown }) => mirror!.emitter.emit(message.op, message.data) } as never,
+    {
+      postMessage: (message: { op: string; data: unknown }) => mirror!.emitter.emit(message.op, message.data),
+    } as never,
     {} as never,
     {} as never,
   );
