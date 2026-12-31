@@ -100,6 +100,88 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe('a fill that states no price (TEAL-1448)', () => {
+  const row = { id: 'v1', symbol: MARKET.symbol, side: OrderSide.Buy, status: 'open', price: 60_000 } as Order;
+  const fillOf = (amount: number) =>
+    noteCliFill(ACCOUNT, exchange, {
+      symbol: MARKET.symbol,
+      side: OrderSide.Buy,
+      price: 0,
+      amount,
+      orderId: 'v1',
+    } as unknown as OrderFillEvent);
+  const recorded = () => ops.filter((op) => op.op === 'recordFill').map((op) => (op as never as { event: object }).event);
+  /** The store of a venue whose fills come in coins, on an inverse market of 100 USD a contract. */
+  const inverse = (name: string, store: object = {}) => {
+    exchange = {
+      ...exchange,
+      name,
+      store: {
+        orders: [],
+        loaded: exchange.store!.loaded,
+        markets: [{ ...MARKET, contractSize: 100, isInverse: true }],
+        get positions() {
+          return [{ symbol: MARKET.symbol, contracts }];
+        },
+        ...store,
+      },
+    } as unknown as ExchangeLike;
+    trackCliExchange(ACCOUNT, exchange);
+  };
+  const venues = ['okx', 'kucoin', 'blofin', 'mexc'];
+
+  it.each(venues)('keeps its size on an inverse %s market until the position is read', async (name) => {
+    inverse(name, { orders: [row], tickers: [{ symbol: MARKET.symbol, mark: 50_000, last: 40_000 }] });
+    // the row leaves with its fill, and still sizes it
+    exchange.store!.orders = [];
+    fillOf(1_000 / 60_000);
+    expect(recorded()).toEqual([expect.objectContaining({ nativeSize: expect.closeTo(10, 9), price: 0 })]);
+    contracts = 11;
+    expect(unproven()).toEqual([MARKET.symbol]); // a move does not prove a size that is not certain
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(readPositions).toHaveBeenCalledTimes(1);
+    expect(unproven()).toEqual([]);
+  });
+
+  it.each([
+    [{ mark: 50_000, last: 40_000 }, 50_000],
+    [{ mark: 0, last: 40_000 }, 40_000],
+  ])('is sized by %o where no row says a price', (ticker, by) => {
+    inverse('okx', { tickers: [{ symbol: MARKET.symbol, ...ticker }] });
+    fillOf(1_000 / by);
+    expect(recorded()).toEqual([expect.objectContaining({ nativeSize: expect.closeTo(10, 9), price: 0 })]);
+  });
+
+  it.each(venues)('has the position read at once on %s where nothing sizes it', async (name) => {
+    inverse(name);
+    fillOf(1);
+    expect(recorded()).toEqual([expect.objectContaining({ nativeSize: 0, price: 0 })]);
+    expect(unproven()).toEqual([MARKET.symbol]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(readPositions).toHaveBeenCalledTimes(1);
+    expect(unproven()).toEqual([]);
+  });
+
+  it('reads once for several fills nothing sizes, one that has a stand-in first', async () => {
+    inverse('okx', { orders: [row] });
+    fillOf(1);
+    exchange.store!.orders = [];
+    await vi.advanceTimersByTimeAsync(10);
+    fillOf(1);
+    fillOf(1);
+    expect(readPositions).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(readPositions).toHaveBeenCalledTimes(1);
+  });
+
+  it('counts in full on a linear market, which needs no price', () => {
+    fillOf(2);
+    expect(recorded()).toEqual([expect.objectContaining({ nativeSize: 2, price: 0 })]);
+    contracts = 3;
+    expect(unproven()).toEqual([]);
+  });
+});
+
 describe('a counted order that leaves the list', () => {
   const row = (id: string) => ({ id, symbol: MARKET.symbol, side: OrderSide.Buy, status: 'open' }) as Order;
   const counted = (id: string) => ({

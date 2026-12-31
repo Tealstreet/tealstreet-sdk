@@ -1663,6 +1663,9 @@ terminal total (BingX, ApeX, Coinbase), two events per execution (Lighter),
 string sizes or algo totals (WOO, Orderly), a cumulative fallback (Bitget,
 KuCoin Spot) or an unchecked unit, and the web builds no provisional position
 from it. Verify a venue before listing it; do not list one to turn the feature on.
+`fillNativeSize` there is the one conversion to placement units. A fill in coins on an inverse market needs a price
+to size, so one without a price takes a stand-in for its size alone (the order row's, then the mark, then the last;
+TEAL-1448). Never show or store that as the fill's price, and never count such a fill as nothing.
 
 ## Rust leverage and position-mode commands
 
