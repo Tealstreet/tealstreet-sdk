@@ -803,6 +803,40 @@ fn frame_fed_resting() -> (Engine<PhemexPerpetuals>, Engine<PhemexPerpetuals>) {
     (e, source)
 }
 
+/// TEAL-1409: with another order unconfirmed, a stop's trigger moves with one native replace; a
+/// resize would cancel it first, so it stays.
+#[test]
+fn a_held_symbol_moves_a_stops_trigger_but_not_its_size() {
+    for (price, amount, moves) in [
+        (Some(67900.), None, true),
+        (None, Some(0.05), false),
+        (Some(67900.), Some(0.05), false),
+    ] {
+        let (mut e, mut source) = frame_fed_resting();
+        let mut stop = source.store().order("old").unwrap().clone();
+        stop.kind = OrderType::StopLoss;
+        stop.side = OrderSide::Sell;
+        stop.reduce_only = true;
+        source.store_mut().set_orders(vec![stop]);
+        e.apply_frame(1001., source.snapshot_frame(1001.), true)
+            .unwrap();
+        e.hold_orders(1001., "BTCUSDT", 1001., 600_000., "old");
+        e.drain_actions().for_each(drop);
+        let actions = command(
+            &mut e,
+            Command::AmendOrder {
+                command: 1,
+                id: "old".into(),
+                price,
+                amount,
+            },
+        );
+        let sent = requests(&actions);
+        assert_eq!(sent.len(), usize::from(moves), "{actions:?}");
+        assert!(sent.iter().all(|r| r.url.contains("/g-orders/replace?")));
+    }
+}
+
 /// Moves `old` to 67900 with one native replace, which Phemex accepts (PendingReplace).
 fn accept_replace(e: &mut Engine<PhemexPerpetuals>) -> Vec<Action> {
     let sent = requests(&command(

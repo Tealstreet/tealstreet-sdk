@@ -603,6 +603,15 @@ impl Venue for Cryptocom {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
+    /// Every edit is one `advanced/amend-order`.
+    fn moves_stop_in_place(
+        &self,
+        _store: &safe_cex_engine::Store,
+        _order: &safe_cex_engine::model::Order,
+        _amount: Option<f64>,
+    ) -> bool {
+        true
+    }
     /// The engine asks once per uncertain seal and re-asks while fenced; the fresh
     /// order read reports through `orders_reconciled`.
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {

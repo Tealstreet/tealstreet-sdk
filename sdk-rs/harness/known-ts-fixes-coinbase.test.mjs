@@ -208,6 +208,35 @@ test('source changes alter oracle execution price independently of any native im
   fixCoinbase({ account: a }, records);
   assert.equal(a.fills[1].price, 106);
 });
+test('the execution price oracle is exact decimal arithmetic, not doubles', () => {
+  const fills = [];
+  let noisy = 0;
+  // An expiring contract: its size scales the amounts and cancels out of the price.
+  const contract = {
+    ...market,
+    future_product_details: { contract_expiry_type: 'EXPIRING', contract_size: '0.01' },
+  };
+  for (const [first, next, total, price] of [
+    ['100', '102', 3, 103],
+    ['60321.4132', '60321.420028571428571429', 42, 60321.7],
+  ]) {
+    const records = [
+      meta,
+      http('/products', { products: [contract] }),
+      ws('snapshot', [row('one', 0, total, 0)]),
+      ws('update', [row('one', total === 3 ? 1 : 41, 1, first)]),
+      ws('update', [row('one', total, 0, next, 'FILLED')]),
+    ];
+    const a = account();
+    a.fills = [{ id: 'one', symbol: 'BTC-USD', side: 'buy', amount: total * 0.01, price: next }];
+    fixCoinbase({ account: a }, records);
+    fills.push(a.fills[1].price === price);
+    const before = (total === 3 ? 1 : 41) * 0.01;
+    if ((Number(next) * total * 0.01 - Number(first) * before) / (total * 0.01 - before) !== price) noisy++;
+  }
+  assert.deepEqual(fills, [true, true]);
+  assert.equal(noisy, 2, 'both cases must be ones doubles get wrong');
+});
 test('currency correction changes only the documented held-total defect', () => {
   const records = [
     meta,

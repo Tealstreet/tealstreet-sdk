@@ -511,7 +511,6 @@ and registration binding remain compatible with older clients. After attach,
 both modes use the native `auth.rejected` engine event with its kind, venue code
 and scrubbed message. The private diagnostic excludes the venue message.
 
-
 ## TWAP restore binding
 
 Native TWAP restore authority carries both the verified owner and generation.
@@ -616,7 +615,6 @@ clones. Replacing or retiring that registration also retires its order receipts;
 successful same-resident re-verification follows the same replacement lifecycle.
 Existing method/signing envelopes retain their lifecycle. Sequence exhaustion
 signals reconnect without wrapping the counter.
-
 
 ## DELEGATED action frames v1
 
@@ -910,7 +908,6 @@ resident-level shutdown to cover them. Build transitions only through
 field, and never log the token. Contract, env vars and delivery semantics:
 `DELEGATED_RETENTION.md` "Host notification lane".
 
-
 ## Reconnect resume needs the in-band proof
 
 TEAL-376: the resume id is not a secret, so `resume=<id>` alone never resumes
@@ -1039,6 +1036,7 @@ Order/action receipt messages and algo interruption notices use plain wording
 and at most one action; typed outcomes and receipt fields remain unchanged.
 Proof-check details stay in `partial.proof_failed` diagnostics rather than the
 Bybit action message. Cancel-warning cleanup still recognizes retained old text.
+
 ## Venue rejections in typed action outcomes
 
 `order_actions::settle` treats an engine `rejected` error with no partial
@@ -1092,7 +1090,6 @@ idle lease reclamation, and sticky memory-lock health detail. Keep final quota
 checks atomic with publication and mode upgrade; never select a live account
 for capacity replacement. Socket-local topic/registration bounds remain separate.
 
-
 ## Per-user venue budgets and notification fairness
 
 `venue_budget` owns host-only request allowances, separately from admission
@@ -1102,6 +1099,16 @@ probes force startup, and write-owned read prerequisites use the write reserve.
 Preserve typed rateLimited/notSent refusals before handoff and existing partial
 outcome rules. Fill eviction and retry trimming stay within their owner;
 lifecycle notices retain priority over fills at total capacity within the user cap.
+
+## Box lease (shadow)
+
+`src/box_lease.rs` records what one lease for the whole box would have done; per-user
+leases decide. Never read its state from admission, sending, signing, events or the
+per-user lease: that would give a shadow authority. Count a lapse's effect outside its
+lock, since that takes the account locks. Contract: `DESIGN.md` "Box lease (shadow)".
+
+`return-home` asks have their own request budget; keep every proof a connect waits for off it.
+Set the released-idle mark only inside `idle_release_guarded`'s latch section, never after it.
 
 ## Resident movement guards (TEAL-659 prerequisite)
 

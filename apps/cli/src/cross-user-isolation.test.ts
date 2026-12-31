@@ -292,6 +292,17 @@ it('keeps restarts for the same user, CONFIG_FILE profiles, and brands separate 
   expect(run('probe')).toContain('"accounts":1,"tasks":1');
 });
 
+it('keeps recordings from before the size unit readable and marks them as unknown (TEAL-1400)', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const profile = join(root, 'cli-recording-units');
+  mkdirSync(profile, { recursive: true });
+  execFileSync('bun', [join(import.meta.dirname, 'storage-bun.fixture.ts'), 'recording-units'], {
+    env: { ...process.env, HOME: profile, USERPROFILE: profile, TEALSTREET_CONFIG_DIR: profile },
+    encoding: 'utf8',
+    timeout: 20_000,
+  });
+});
+
 it.each([
   'tasks',
   'cross-trade',

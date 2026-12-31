@@ -510,7 +510,6 @@ fn lock_admission_never_relabels_prior_send_or_acquires_read_mutation_intent() {
                     orders: vec![],
                 },
                 &engine.store,
-                true,
             )
             .unwrap();
         engine.io.core.order_locks.note_write();
@@ -535,7 +534,6 @@ fn lock_admission_never_relabels_prior_send_or_acquires_read_mutation_intent() {
                 orders: vec![],
             },
             &engine.store,
-            true,
         )
         .unwrap();
     assert!(matches!(
@@ -569,7 +567,6 @@ fn lock_admission_never_relabels_prior_send_or_acquires_read_mutation_intent() {
                 orders: vec![],
             },
             &engine.store,
-            true,
         )
         .unwrap();
     let owner = begin(&mut engine, 7, PreflightPurpose::WriteAfterReads);
