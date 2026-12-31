@@ -1449,6 +1449,10 @@ impl Venue for Hyperliquid {
     fn splits_cancels() -> bool {
         true
     }
+    /// A cancel in one coin waits for the one before it, so fifty alone would take seconds.
+    fn halves_unsent_cancels() -> bool {
+        true
+    }
     /// One signed action cancels any number of orders and answers for each.
     fn cancel_group(
         &self,
@@ -1469,6 +1473,7 @@ impl Venue for Hyperliquid {
     ) -> safe_cex_engine::order_minimum::OrderMinimum {
         safe_cex_engine::order_minimum::OrderMinimum {
             value: trading::MIN_ORDER_VALUE,
+            value_refuses: market.is_spot != Some(true),
             value_binds_reduces: true,
             ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
         }

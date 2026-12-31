@@ -857,6 +857,26 @@ test('a rounded opening size rides the order IDs of its own command (TEAL-1400)'
   assert.deepEqual(logs, Array.from({ length: 3 }, () => ['info', 'cut']));
 });
 
+test('what a sized order went out as rides the order IDs of its own command (TEAL-1400)', async () => {
+  const events = [];
+  const r = rig({}, {}, { onEvent: (event) => events.push(event.code) });
+  const placed = r.host.command({ op: 'placeOrders' });
+  const sizes = [
+    { index: 0, symbol: 'DOGEUSDT', unit: 'base', sent: 100, entered: 150 },
+    { index: 1, symbol: 'BTCUSD', unit: 'quote', sent: 500 },
+  ];
+  r.host.run(JSON.stringify([
+    ...sizes.map((size) => ({ op: 'event', level: 'info', code: 'order.size_sent', message: 'sent',
+      fields: { command: 1, ...size } })),
+    { op: 'done', command: 1, result: '["a","b"]' },
+  ]));
+  const ids = await placed;
+  assert.deepEqual(ids.sentSizes, sizes);
+  assert.deepEqual(Object.keys(ids), ['0', '1']);
+  assert.equal(ids.roundedSizes, undefined);
+  assert.deepEqual(events, [], 'no listener is told');
+});
+
 test("an incomplete event's closed reason code rides the rows, never its message", async () => {
   const r = rig();
   const reasoned = r.host.command({ op: 'fetchFills' });

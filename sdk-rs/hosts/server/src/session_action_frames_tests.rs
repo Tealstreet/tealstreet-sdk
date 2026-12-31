@@ -1610,6 +1610,7 @@ async fn grouped_cancel_all_receipt_keeps_only_an_unambiguous_unknown_cause() {
                 group: Some(group.clone()),
                 incomplete: None,
                 rounded_sizes: Vec::new(),
+                sent_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
                 legs: Default::default(),
@@ -1654,6 +1655,7 @@ async fn cancel_all_reports_when_an_order_is_still_being_confirmed() {
                 group: Some(group.clone()),
                 incomplete: None,
                 rounded_sizes: Vec::new(),
+                sent_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
                 legs: Default::default(),
@@ -1685,6 +1687,7 @@ async fn full_write_leverage_fanout_cannot_refuse_after_another_leg_completed() 
         group: Some(group.clone()),
         incomplete: None,
         rounded_sizes: Vec::new(),
+        sent_sizes: Vec::new(),
         audit: Some(Audit {
             who: crate::audit::Who {
                 user: "synthetic-user".into(),
@@ -1862,6 +1865,7 @@ async fn full_write_keeps_local_unit_reply_semantics_after_native_completion() {
         group: None,
         incomplete: None,
         rounded_sizes: Vec::new(),
+        sent_sizes: Vec::new(),
         audit: None,
         whole_orders: None,
         legs: Default::default(),

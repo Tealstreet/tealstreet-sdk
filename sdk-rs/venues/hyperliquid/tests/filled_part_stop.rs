@@ -777,6 +777,47 @@ fn cancel_anyway_sends_no_stop() {
     assert!(done(&run.answer(&sent[0], CANCELLED)));
 }
 
+/// The trader's cancel sends nothing while a grid's own of the same order runs, but what they chose
+/// about the stop still counts.
+#[test]
+fn cancel_anyway_beside_a_grids_own_cancel_is_still_the_traders_choice() {
+    for without_stop in [false, true] {
+        let mut level = entry(9, "2", &legs());
+        level["cloid"] = format!(
+            "{}{:024x}",
+            safe_cex_engine::client_order_id::GRID_MARKER,
+            1
+        )
+        .into();
+        let own_stop = stop(10, "80", "3", TRADERS);
+        let mut run = Run::new(&[level.clone(), own_stop.clone()]);
+        let sent = run.send(Command::CancelOrdersWithSymbols {
+            command: 80,
+            orders: vec![safe_cex_engine::model::CancelOrderRef {
+                id: "9".into(),
+                symbol: "BTC-PERP".into(),
+            }],
+            own_orders: true,
+        });
+        assert_eq!(writes(&sent).len(), 1);
+        let ids = vec!["9".into()];
+        let command = 90;
+        let actions = run.send(if without_stop {
+            Command::CancelOrdersWithoutStop { command, ids }
+        } else {
+            Command::CancelOrders { command, ids }
+        });
+        assert!(writes(&actions).is_empty() && failure(&actions).is_none());
+        let ended = [
+            update(&level, "canceled", 5.),
+            update(&own_stop, "canceled", 5.),
+        ];
+        let s = run.s;
+        let told = format!("{:?}", stream(&mut run.e, s, &ended));
+        assert_eq!(told.contains("no stop"), !without_stop, "{told}");
+    }
+}
+
 #[test]
 fn a_stop_cancelled_with_its_entry_is_not_replaced() {
     let mut run = Run::new(&[

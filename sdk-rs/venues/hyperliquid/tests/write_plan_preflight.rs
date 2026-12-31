@@ -54,17 +54,12 @@ fn configured() -> Engine<Hyperliquid> {
 fn legacy_serial_dispatch_does_not_add_native_rule_gates() {
     // TS hyperliquid.exchange.ts:3639,3727-3758,4439-4442.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: hyperliquid | serial-placement-batch/audit trading.rs:367
-    // A row below the minimum left this list with TEAL-1400: the engine refuses its batch.
+    // Rows below the minimum size or value left this list with TEAL-1400: the engine refuses them.
     for last in [
         order(6.),
         {
             let mut last = order(3.);
-            last.price = Some(3.);
-            last
-        },
-        {
-            let mut last = order(3.);
-            last.price = Some(0.000000001);
+            last.price = Some(4.);
             last
         },
         {
