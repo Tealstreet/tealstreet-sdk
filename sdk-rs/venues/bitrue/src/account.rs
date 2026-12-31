@@ -6,8 +6,8 @@ use safe_cex_engine::Level;
 use safe_cex_engine::backoff::Backoff;
 use safe_cex_engine::coverage::SnapshotBuilder;
 use safe_cex_engine::execution::{
-    Cursor, ExecutionRounding, IntervalDelivery, IntervalHistory, ObservedProgress, PricedInterval,
-    QuantityInterval, Rejection, scaled_quantity,
+    Cursor, ExecutionRounding, IntervalDelivery, IntervalHistory, PricedInterval, QuantityInterval,
+    Rejection, scaled_quantity,
 };
 use safe_cex_engine::fence::StaleGuard;
 use safe_cex_engine::json::ArrayAt;
@@ -20,11 +20,11 @@ use safe_cex_engine::request_context::{Context, Operation, Policy, RetryPolicy, 
 use safe_cex_engine::selected_read::{
     CommandReadError, LocalRefusal, ReadRole, ReadRoot, SelectedRead,
 };
-use safe_cex_engine::socket::{Config, Supervisor, Tick};
+use safe_cex_engine::socket_lifecycle::RetireReason;
 use safe_cex_engine::store::MarketSetting;
 use safe_cex_engine::{
-    Command, CommandId, Cx, ErrorKind, Fill, Method, Outcome, Response, SocketChannel, SocketId,
-    TimerId, VenueError,
+    Command, CommandId, Cx, ErrorKind, Fill, Method, Outcome, Response, SocketId, TimerId,
+    VenueError,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -40,6 +40,8 @@ const STALE_SNAPSHOT_LIMIT: u8 = 2;
 
 /// Delay before re-reading a symbol whose open-order read failed `failures` times in a row.
 const ORDER_RETRY: Backoff = Backoff::new(500.0, 16, 30_000.0);
+/// Delay before asking for a listen key again; the engine paces only opened connections.
+const KEY_RETRY: Backoff = Backoff::new(1_000.0, 16, 30_000.0);
 const SKIP_LOG_LIMIT: usize = 4_096;
 /// A committed snapshot's settings and the position rows it rejected.
 type SnapshotSettings<'a> = (
@@ -224,7 +226,8 @@ pub struct Account {
     generation: u64,
     listen_key: Option<String>,
     listen_pending: bool,
-    supervisor: Supervisor,
+    key_failures: u32,
+    key_retry: Option<TimerId>,
     keepalive: Option<TimerId>,
     tick: Option<TimerId>,
     fast: Option<TimerId>,
@@ -240,6 +243,8 @@ pub struct Account {
     quotes: HashMap<String, (f64, f64)>,
     execution_fills: HashMap<String, f64>,
     execution_quotes: HashMap<String, (f64, f64)>,
+    /// Orders whose latest total was refused; see `Account::believes`.
+    refused_totals: HashMap<String, RefusedTotal>,
     execution_intervals: HashMap<String, IntervalHistory>,
     /// Each joined FetchLeverage owner's own Read root, completed from the
     /// shared Background snapshot.
@@ -482,7 +487,40 @@ fn trigger(value: f64) -> Option<StopTriggerType> {
         _ => None,
     }
 }
+/// A total at `quantity` that was not above the last one trusted, `(quantity, value)`.
+struct RefusedTotal {
+    quantity: f64,
+    trusted: (f64, f64),
+}
 impl Account {
+    /// Whether an order's total value can be right. Every reader of a total asks here,
+    /// from the stream or an order read: one that fell below the last trusted total is
+    /// refused, and stays refused however often it is repeated, until more has filled
+    /// and the total is above the trusted one again.
+    fn believes(&mut self, id: &str, quantity: f64, value: f64) -> bool {
+        let refused = self.refused_totals.get(id);
+        let trusted = match refused {
+            Some(refused) => Some(refused.trusted),
+            None => [self.execution_quotes.get(id), self.quotes.get(id)]
+                .into_iter()
+                .flatten()
+                .copied()
+                .max_by(|a, b| a.0.total_cmp(&b.0)),
+        };
+        let repeated = refused.is_some_and(|refused| refused.quantity == quantity);
+        if let Some(trusted) = trusted
+            && (repeated || quantity > trusted.0 && value <= trusted.1)
+        {
+            let quantity = refused.map_or(quantity, |refused| refused.quantity.max(quantity));
+            self.refused_totals
+                .insert(id.to_owned(), RefusedTotal { quantity, trusted });
+            return false;
+        }
+        if refused.is_some_and(|refused| quantity > refused.quantity) {
+            self.refused_totals.remove(id);
+        }
+        true
+    }
     fn execution(
         &mut self,
         id: &str,
@@ -496,6 +534,11 @@ impl Account {
             }
         };
         Ok(history.prepare(proof)?.commit())
+    }
+    /// This client placed the order, so nothing in it filled before the session.
+    pub(crate) fn placed(&mut self, id: &str) {
+        self.progress(id, 0.0, 0.0, 0.0);
+        self.execution_fills.entry(id.to_owned()).or_insert(0.0);
     }
     fn progress(&mut self, id: &str, filled: f64, amount: f64, time: f64) {
         if !self.progress.contains_key(id) {
@@ -519,6 +562,7 @@ impl Account {
                 self.quotes.remove(&old);
                 self.execution_fills.remove(&old);
                 self.execution_quotes.remove(&old);
+                self.refused_totals.remove(&old);
                 self.execution_intervals.remove(&old);
             }
         }
@@ -558,10 +602,6 @@ impl Bitrue {
             return;
         }
         self.account.started = true;
-        self.account.supervisor = Supervisor::new(Config {
-            idle_timeout_ms: 20_000.0,
-            ..Config::default()
-        });
         cx.store.set_hedged(false);
         self.acquire_listen_key(cx);
         self.refresh_account(cx);
@@ -574,12 +614,15 @@ impl Bitrue {
         self.refresh_orders(cx, vec![]);
         self.account.tick = Some(cx.set_poll_timer(2_000.0));
     }
-    fn acquire_listen_key(&mut self, cx: &mut Cx<'_, Pending>) {
+    /// Asks for a listen key, whose answer opens the account stream.
+    pub(crate) fn acquire_listen_key(&mut self, cx: &mut Cx<'_, Pending>) {
         if !cx.private_feed_policy().streaming() || self.account.listen_pending {
             return;
         }
+        if let Some(timer) = self.account.key_retry.take() {
+            cx.clear_timer(timer);
+        }
         self.account.listen_pending = true;
-        self.account.supervisor.connecting(cx);
         self.send(
             cx,
             Method::Post,
@@ -591,10 +634,24 @@ impl Bitrue {
             }),
         );
     }
+    /// An open stream is retired, and the engine asks for the next one after its backoff.
+    /// Without one it is the listen key that failed, so its own backoff asks again.
     fn restart_private(&mut self, cx: &mut Cx<'_, Pending>) {
-        if let Some(socket) = self.account.socket.take() {
-            cx.close(socket);
+        if let Some(feeds) = self.feeds
+            && cx.socket_epoch(feeds.private).is_some()
+        {
+            cx.retire_socket(feeds.private, RetireReason::Closed);
+            return;
         }
+        self.drop_listen_key(cx);
+        let delay = cx.jittered(KEY_RETRY.delay(self.account.key_failures));
+        self.account.key_failures = self.account.key_failures.saturating_add(1);
+        if let Some(timer) = self.account.key_retry.replace(cx.set_timer(delay)) {
+            cx.clear_timer(timer);
+        }
+    }
+    fn drop_listen_key(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.socket = None;
         if let Some(timer) = self.account.keepalive.take() {
             cx.clear_timer(timer);
         }
@@ -602,7 +659,6 @@ impl Bitrue {
         self.retire_session(cx);
         self.account.listen_pending = false;
         self.account.listen_key = None;
-        self.account.supervisor.retry(cx);
     }
     pub(crate) fn refresh_account(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.snapshot_pending {
@@ -909,7 +965,7 @@ impl Bitrue {
                 )),
             );
         }
-        self.account.supervisor.opened(cx);
+        self.account.key_failures = 0;
         self.refresh_account(cx);
         // One market per read, so a whole pass is slow: markets with a position come first.
         let held = |symbol: &str| {
@@ -932,21 +988,14 @@ impl Bitrue {
         if self.account.socket != Some(socket) {
             return false;
         }
-        self.restart_private(cx);
+        self.drop_listen_key(cx);
         true
     }
     pub(crate) fn account_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
-        match self.account.supervisor.on_timer(cx, timer) {
-            Tick::Reconnect => {
-                self.acquire_listen_key(cx);
-                return true;
-            }
-            Tick::TimedOut(_) => {
-                self.restart_private(cx);
-                return true;
-            }
-            Tick::Handled | Tick::Ping => return true,
-            Tick::Unhandled => {}
+        if self.account.key_retry == Some(timer) {
+            self.account.key_retry = None;
+            self.acquire_listen_key(cx);
+            return true;
         }
         if self.account.leverage_timer == Some(timer) {
             self.account.leverage_timer = None;
@@ -1018,7 +1067,6 @@ impl Bitrue {
         let Ok(message) = serde_json::from_str::<PrivateMessage<'_>>(text) else {
             return true;
         };
-        self.account.supervisor.received(cx.now);
         let event = if message.e.is_empty() {
             &*message.event
         } else {
@@ -1140,35 +1188,47 @@ impl Bitrue {
             .max(existing.as_ref().map_or(0.0, |o| o.amount))
             .max(watermark.amount)
             .max(filled);
-        // REST progress describes order state, not executions already delivered to the caller.
-        let reported = self
-            .account
-            .execution_fills
-            .get(&id)
-            .copied()
-            .unwrap_or(0.0);
-        // Beyond a blind REST interval, only the new suffix has an execution-price proof.
-        let Ok(observed) = ObservedProgress::new(previous, Some(filled)) else {
-            return;
-        };
-        let Ok(execution_previous) = observed.delivery_start(reported) else {
-            return;
-        };
-        let execution_quotes = if execution_previous > reported {
-            &self.account.quotes
-        } else {
-            &self.account.execution_quotes
-        };
-        let prior_quote = execution_quotes
-            .get(&id)
-            .filter(|(qty, _)| *qty == execution_previous)
-            .map(|(_, value)| *value);
-        let basis = Cursor::seed(execution_previous, prior_quote).ok();
-        let suffix = QuantityInterval::new(execution_previous, filled).ok();
+        if filled == 0.0 {
+            // Seen before anything filled: from here on every contract is new.
+            self.account
+                .execution_fills
+                .entry(id.clone())
+                .or_insert(0.0);
+        }
+        let trade = row.x == "TRADE";
         // Retain presence separately: a rejected last quantity is not missing evidence.
         let last_quantity = row
             .l
             .map(|quantity| scaled_quantity(quantity.0, scale, EXECUTION_ROUNDING));
+        // What was already announced, where this order's start is proven. REST progress
+        // describes order state, so quantity it showed first is still to be announced.
+        let announced = self.account.execution_fills.get(&id).copied();
+        let start = announced.unwrap_or_else(|| {
+            // Its start is unknown, and what it had filled may be older than the session:
+            // new is what this execution itself states, and any growth since it was first seen.
+            let seen = if previous > 0.0 {
+                previous.min(filled)
+            } else {
+                filled
+            };
+            last_quantity
+                .and_then(Result::ok)
+                .filter(|last| trade && *last > 0.0 && *last <= filled)
+                .map_or(seen, |last| {
+                    seen.min(EXECUTION_ROUNDING.subtract(filled, last))
+                })
+        });
+        // The value at the delivered endpoint, else the order's own at the same quantity.
+        let known = |quotes: &HashMap<String, (f64, f64)>| {
+            quotes
+                .get(&id)
+                .filter(|(qty, _)| *qty == start)
+                .map(|(_, value)| *value)
+        };
+        let prior_quote =
+            known(&self.account.execution_quotes).or_else(|| known(&self.account.quotes));
+        let basis = Cursor::seed(start, prior_quote).ok();
+        let suffix = QuantityInterval::new(start, filled).ok();
         let covers_suffix = match last_quantity {
             Some(Ok(last)) => {
                 last > 0.0
@@ -1185,28 +1245,50 @@ impl Bitrue {
         } else {
             None
         };
-        let proof = if row.execution_price.0 > 0.0 && last_quantity.is_some() {
-            last_quantity.and_then(Result::ok).and_then(|last| {
-                QuantityInterval::suffix(filled, last, EXECUTION_ROUNDING)
-                    .and_then(|interval| {
-                        PricedInterval::uniform(interval, row.execution_price.0, EXECUTION_ROUNDING)
-                    })
-                    .ok()
-            })
-        } else if covers_suffix {
-            basis
-                .zip(quote)
-                .and_then(|(from, to)| PricedInterval::quotes(from, to, EXECUTION_ROUNDING).ok())
-        } else {
-            None
-        };
+        let quote = quote.filter(|quote| {
+            quote
+                .value()
+                .is_none_or(|value| self.account.believes(&id, filled, value))
+        });
+        // Growth a terminal row shows first may have no trade row of its own to follow.
+        let announces = trade || terminal(status);
         let mut delivery_known = false;
-        if row.x == "TRADE"
-            && let Some(proof) = proof
-            && let Ok(delivery) = self.account.execution(&id, proof)
-        {
-            delivery_known = true;
-            if let Some(delivery) = delivery {
+        if announces {
+            // This execution at its own price, then whatever filled before it unannounced.
+            let last = last_quantity
+                .and_then(Result::ok)
+                .filter(|_| trade && row.execution_price.0 > 0.0);
+            let proof = last.and_then(|last| {
+                let interval = QuantityInterval::suffix(filled, last, EXECUTION_ROUNDING).ok()?;
+                PricedInterval::uniform(interval, row.execution_price.0, EXECUTION_ROUNDING).ok()
+            });
+            let priced = proof.and_then(|proof| self.account.execution(&id, proof).ok());
+            let (end, total) = match last.filter(|_| priced.is_some()) {
+                Some(last) => (
+                    EXECUTION_ROUNDING.subtract(filled, last),
+                    quote
+                        .and_then(Cursor::value)
+                        .map(|total| total - last * row.execution_price.0),
+                ),
+                None => (filled, quote.and_then(Cursor::value)),
+            };
+            let rest = QuantityInterval::new(start, end).ok().and_then(|interval| {
+                let to = total.and_then(|total| Cursor::seed(end, Some(total)).ok());
+                let exact = basis
+                    .zip(to)
+                    .and_then(|(from, to)| {
+                        PricedInterval::quotes(from, to, EXECUTION_ROUNDING).ok()
+                    })
+                    .and_then(|proof| self.account.execution(&id, proof).ok());
+                // It filled, whatever its price: at the order's average, or without one.
+                exact.or_else(|| {
+                    let average = quote.map(|_| row.ap.0);
+                    let proof = PricedInterval::announced(interval, average, EXECUTION_ROUNDING);
+                    self.account.execution(&id, proof).ok()
+                })
+            });
+            delivery_known = priced.is_some() || rest.is_some();
+            for delivery in [rest, priced].into_iter().flatten().flatten() {
                 cx.fill(Fill {
                     id: None,
                     order_id: id.clone(),
@@ -1229,19 +1311,23 @@ impl Bitrue {
                 .execution_quotes
                 .insert(id.clone(), (anchor.quantity(), value));
         }
-        if row.x == "TRADE"
-            && delivery_known
-            && filled >= execution_previous
+        if delivery_known
+            && filled >= start
             && let Some(value) = quote.and_then(Cursor::value)
         {
             self.account
                 .execution_quotes
                 .insert(id.clone(), (filled, value));
         }
-        if row.x == "TRADE" && delivery_known {
+        if delivery_known {
             self.account
                 .execution_fills
-                .insert(id.clone(), filled.max(execution_previous));
+                .insert(id.clone(), filled.max(start));
+        } else if trade && announced.is_none() {
+            // Nothing in it is provably new, so it is where the next one starts.
+            self.account
+                .execution_fills
+                .insert(id.clone(), filled.max(previous));
         }
         if filled >= previous
             && let Some(value) = quote.and_then(Cursor::value)
@@ -1998,15 +2084,16 @@ impl Bitrue {
                         self.listen_failed(cx, None, true);
                         return;
                     }
+                    let opened = self.feeds.and_then(|feeds| {
+                        cx.connect_socket(feeds.private, format!("{PRIVATE_URL}?listenKey={key}"))
+                            .ok()
+                    });
+                    let Some(epoch) = opened else {
+                        self.restart_private(cx);
+                        return;
+                    };
                     self.account.listen_key = Some(key.to_owned());
-                    self.account.socket = Some(
-                        cx.connect(
-                            safe_cex_engine::SocketSpec::new(format!(
-                                "{PRIVATE_URL}?listenKey={key}"
-                            ))
-                            .channel(SocketChannel::Private),
-                        ),
-                    );
+                    self.account.socket = Some(epoch.socket());
                     self.account.keepalive = Some(cx.set_timer(REFRESH_MS));
                 } else {
                     self.listen_failed(cx, None, true);
@@ -2214,21 +2301,29 @@ impl Bitrue {
                     }
                     continue;
                 }
+                let quote = quotes
+                    .get(&row.id)
+                    .filter(|value| self.account.believes(&row.id, row.filled, **value));
                 if self.account.initial_orders.contains(symbol) {
                     self.account
                         .execution_fills
                         .entry(row.id.clone())
                         .or_insert(row.filled);
-                    if let Some(value) = quotes.get(&row.id) {
+                    if let Some(value) = quote {
                         self.account
                             .execution_quotes
                             .entry(row.id.clone())
                             .or_insert((row.filled, *value));
                     }
+                } else if row.filled == 0.0 {
+                    self.account
+                        .execution_fills
+                        .entry(row.id.clone())
+                        .or_insert(0.0);
                 }
                 self.account
                     .progress(&row.id, row.filled, row.amount, row.last_update);
-                if let Some(value) = quotes.get(&row.id) {
+                if let Some(value) = quote {
                     self.account
                         .quotes
                         .insert(row.id.clone(), (row.filled, *value));

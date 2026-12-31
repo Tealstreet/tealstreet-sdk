@@ -250,6 +250,29 @@ fn a_value_stated_after_the_order_list_makes_the_next_fill_exact() {
 }
 
 #[test]
+fn an_average_without_its_quantity_does_not_value_the_earlier_part() {
+    let (mut e, s) = startup();
+    e.take_frame(0.0);
+    for fields in [
+        r#""averagePrice":"200""#,
+        r#""dealAmount":"2","averagePrice":"150""#,
+    ] {
+        event(
+            &mut e,
+            s,
+            &format!(
+                r#"{{"ch":"order","data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","side":"SELL",{fields}}}}}"#
+            ),
+        );
+    }
+    assert_eq!(
+        observed_fills(&mut e),
+        [(OrderSide::Sell as u32, 150.0, 1.0)],
+        "the order's average, not 100: 200 said nothing about the first contract"
+    );
+}
+
+#[test]
 fn partial_metadata_recovery_keeps_the_highest_deferred_execution_pending() {
     let (mut e, s) = startup();
     e.take_frame(0.0);
@@ -257,7 +280,7 @@ fn partial_metadata_recovery_keeps_the_highest_deferred_execution_pending() {
         100.0,
         Event::WsMessage {
             socket: s,
-            text: r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","dealAmount":"2"}}"#,
+            text: r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","ctime":"2025-04-05T16:05:39Z","dealAmount":"2"}}"#,
         },
     );
     assert!(observed_fills(&mut e).is_empty());
@@ -265,7 +288,7 @@ fn partial_metadata_recovery_keeps_the_highest_deferred_execution_pending() {
         200.0,
         Event::WsMessage {
             socket: s,
-            text: r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","dealAmount":"1","side":"BUY","averagePrice":"125"}}"#,
+            text: r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","ctime":"2025-04-05T16:05:39Z","dealAmount":"1","side":"BUY","averagePrice":"125"}}"#,
         },
     );
     assert_eq!(
@@ -277,7 +300,7 @@ fn partial_metadata_recovery_keeps_the_highest_deferred_execution_pending() {
         1100.0,
         r#"{"code":0,"data":{"orderList":[{"symbol":"BTCUSDT","orderId":"unknown","side":"BUY","orderType":"MARKET","qty":"3","price":"0","tradeQty":"2","avgPrice":"125"}]}}"#,
     );
-    let complete = r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","dealAmount":"2","averagePrice":"125"}}"#;
+    let complete = r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","ctime":"2025-04-05T16:05:39Z","dealAmount":"2","averagePrice":"125"}}"#;
     for at in [1201.0, 1202.0] {
         e.handle(
             at,
@@ -398,17 +421,54 @@ fn unknown_sparse_executions_wait_for_metadata_without_consuming_the_watermark()
             &mut e,
             s,
             &format!(
-                r#"{{"ch":"order","data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","dealAmount":"2"{fields}}}}}"#
+                r#"{{"ch":"order","data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","ctime":"2025-04-05T16:05:39Z","dealAmount":"2"{fields}}}}}"#
             ),
         );
         assert!(observed_fills(&mut e).is_empty(), "{fields}");
-        let complete = r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","dealAmount":"2","side":"BUY","averagePrice":"125"}}"#;
+        let complete = r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unknown","ctime":"2025-04-05T16:05:39Z","dealAmount":"2","side":"BUY","averagePrice":"125"}}"#;
         event(&mut e, s, complete);
         event(&mut e, s, complete);
         assert_eq!(
             observed_fills(&mut e),
             [(OrderSide::Buy as u32, 125.0, 2.0)],
             "{fields}",
+        );
+    }
+}
+
+#[test]
+fn a_first_sighting_announces_nothing_that_may_be_older_than_the_session() {
+    let started = 1_743_869_140_000.0; // 2025-04-05T16:05:40Z
+    for (created, first) in [
+        ("", vec![]),
+        (r#","ctime":"2025-04-05T16:05:39Z""#, vec![]),
+        (
+            r#","ctime":"2025-04-05T16:05:41Z""#,
+            vec![(OrderSide::Buy as u32, 110.0, 3.0)],
+        ),
+    ] {
+        let mut e = engine(Options {
+            key: Some("key".into()),
+            secret: Some("secret".into()),
+            ..Options::default()
+        });
+        assert!(e.sync_host_time(-1000.0, started));
+        let (mut e, s) = startup_with_engine(e);
+        e.take_frame(0.0);
+        let update = |deal: u32, average: u32| {
+            format!(
+                r#"{{"ch":"order","data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"unseen","side":"BUY","dealAmount":"{deal}","averagePrice":"{average}"{created}}}}}"#
+            )
+        };
+        event(&mut e, s, &update(3, 110));
+        event(&mut e, s, &update(3, 110));
+        assert_eq!(observed_fills(&mut e), first, "{created}");
+        // It is the starting point either way: 4 * 115 - 3 * 110.
+        event(&mut e, s, &update(4, 115));
+        assert_eq!(
+            observed_fills(&mut e),
+            [(OrderSide::Buy as u32, 130.0, 1.0)],
+            "{created}"
         );
     }
 }
