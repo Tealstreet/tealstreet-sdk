@@ -135,6 +135,9 @@ pub fn cancelled(result: Result<String, VenueError>, orders: usize) -> Vec<Cance
             .map(|row| &row.result)
     };
     let outcome = |index| match own(index) {
+        // The row only says that the cancel is unconfirmed. For one order the answer itself is about
+        // that one, and says that it is no longer open.
+        Some(ElementResult::Unknown { .. }) if orders == 1 => failed(&error),
         Some(ElementResult::Applied { .. }) => CancelOutcome::Confirmed,
         Some(ElementResult::NotSent { error: Some(own) }) => failed(own),
         Some(_) => CancelOutcome::Unconfirmed,
@@ -443,7 +446,30 @@ mod tests {
         assert_eq!(cancelled(Err(filled), 1), [CancelOutcome::AlreadyEnded]);
         for triggered in [true, false] {
             let closed = closed_unconfirmed("BTC", "Hyperliquid: gone", triggered);
-            assert_eq!(cancelled(Err(closed), 1), [CancelOutcome::EndedUnread]);
+            assert_eq!(
+                cancelled(Err(closed.clone()), 1),
+                [CancelOutcome::EndedUnread]
+            );
+            // As the engine sends it, with a row that says less.
+            let row = ElementOutcome {
+                element: Element {
+                    index: 0,
+                    client_order_id: None,
+                    role: None,
+                },
+                result: ElementResult::Unknown {
+                    error: Box::new(error(Some(Outcome::Unknown), None)),
+                },
+            };
+            let sent = VenueError {
+                elements: Some(Box::new(ElementOutcomes(vec![row]))),
+                ..closed
+            };
+            assert_eq!(
+                cancelled(Err(sent.clone()), 1),
+                [CancelOutcome::EndedUnread]
+            );
+            assert_eq!(cancelled(Err(sent), 2), [CancelOutcome::Unconfirmed; 2]);
         }
         let lost = error(Some(Outcome::Unknown), Some(ErrorKind::Timeout));
         assert_eq!(cancelled(Err(lost), 1), [CancelOutcome::Unconfirmed]);

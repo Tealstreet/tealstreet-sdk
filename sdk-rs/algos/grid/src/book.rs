@@ -2193,7 +2193,7 @@ impl GridBook {
             let open = |key: &Key| self.orders[key].state != State::Ended;
             if self.guard.stop_failed.is_some() || self.guard.markets.iter().any(open) {
                 self.guard.told_waiting = None;
-            } else if bare == 0.0 {
+            } else if bare == 0.0 && (self.flat() || !self.replacement_unshown()) {
                 self.guard.told_waiting = None;
                 self.tell(if self.flat() {
                     format!("The grid no longer holds the {size} {base} that waited for a stop")
@@ -3122,6 +3122,8 @@ impl GridBook {
                         id: id.expect("only those with an ID are settled together"),
                         status: Status::Open,
                         filled,
+                        // Not a stop, so nobody asks what it is for.
+                        content: None,
                         triggered: false,
                         attached: Vec::new(),
                         stop_client_id: None,

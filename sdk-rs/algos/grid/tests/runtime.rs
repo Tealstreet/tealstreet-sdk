@@ -5283,15 +5283,18 @@ async fn a_missing_stop_goes_once_the_exchange_shows_the_one_in_its_place() {
         let resumed = grid.op("grid:resume", json!({"id": "g"}));
         assert!(resumed.unwrap_err().contains("hasn’t shown the stop"));
         wait(4_000).await;
-        assert_eq!(warnings(&grid), 1);
+        // The other is for when it has no answer after a second.
+        assert!(grid.sim.told("The stop for 0.4 BTC isn’t confirmed yet"));
+        assert_eq!(warnings(&grid), 2);
         // It takes too long, so the trader is told.
         wait(1_200).await;
         status(&grid, "paused", "stopUnconfirmed");
-        assert_eq!(warnings(&grid), 2);
+        assert_eq!(warnings(&grid), 3);
         let resumed = grid.op("grid:resume", json!({"id": "g"}));
         assert!(resumed.unwrap_err().contains("hasn’t shown the stop"));
         wait(1_500).await;
-        assert_eq!(warnings(&grid), 2, "said once");
+        assert_eq!(warnings(&grid), 3, "said once");
+        assert!(!grid.sim.told("The stop for 0.4 BTC is confirmed"));
         assert_eq!(cancels(&grid), 0);
         assert_eq!(grid.sim.live_stops(), [(0.4, false), (0.4, false)]);
         assert_eq!(grid.sim.sent(Kind::Level), levels);
