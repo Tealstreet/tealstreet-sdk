@@ -14,7 +14,7 @@ import { getTransport, resolveTransportRouting } from '../../../transport/regist
 import { isWsRelayEnabled } from '../../../transport/tealstreet/wsRelay';
 import { OrderStatus, Position, Writable } from '../../../types';
 import { v } from '../../../utils/get-key';
-import { cleanFloat, createIncrementalFills } from '../../../utils/incrementalFills';
+import { createIncrementalFills, derivedPrice } from '../../../utils/incrementalFills';
 import { virtualClock } from '../../../utils/virtualClock';
 import { WsDirectFallback } from '../../../utils/wsDirectFallback';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
@@ -206,7 +206,7 @@ export class BybitInversePrivateWebsocket extends BaseWebSocket<BybitInverseExch
             side: orders[0].side,
             symbol: orders[0].symbol,
             // Inverse value is in BASE coin per USD contracts, so the price is qty / value.
-            price: fill.value ? cleanFloat(fill.qty / fill.value) : executed.price,
+            price: fill.value ? derivedPrice(fill.qty, fill.value, fill.relativeError) : executed.price,
             amount: fill.qty,
           });
         }

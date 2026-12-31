@@ -18,7 +18,10 @@ import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/c
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { TwapStatus } from '@tealstreet/safe-cex/src/webworker/twap/TwapStatus';
 import { foldAttachedLegs } from '@tealstreet/script-api-core/src/order/enforcedRiskAttachedLegs';
-import { entryStopRefusedOn } from '@tealstreet/script-api-core/src/order/enforcedRiskPlannedStopVenues';
+import {
+  entryStopRefusedOn,
+  partialStopMinimum,
+} from '@tealstreet/script-api-core/src/order/enforcedRiskPlannedStopVenues';
 import { plannedStopFor } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
 
 /**
@@ -183,6 +186,7 @@ export const buildCliEnforcedRiskBook = ({
     reduceOnlyMarket: reduceOnlyMarket(market),
     attachedStopOnResting: false,
     entryStopRefused: entryStopRefusedOn(exchange.name, market),
+    partialStopMinimum: partialStopMinimum(exchange.name),
     extraEntries: runningCliAlgoEntries(exchange, symbol, referencePrice),
   };
 };

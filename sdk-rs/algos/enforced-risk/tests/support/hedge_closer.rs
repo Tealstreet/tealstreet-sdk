@@ -112,6 +112,7 @@ fn allowed(store: &Store, closer: &engine::Order, leg: engine::PositionSide, nam
         reduce_only_market: true,
         attached_stop_on_resting: true,
         entry_stop_refused: None,
+        partial_stop_minimum: None,
         entry_stop_replacement_of: None,
         bracket_stop_of: None,
         known_stops_of: None,
