@@ -26,7 +26,9 @@ onStorageOwnerChange(() => shownCriticalErrors.clear());
 function formatFill(fill: OrderFillEvent): string {
   const side = fill.side === OrderSide.Buy ? 'Bought' : 'Sold';
   const priceStr = fill.price?.toLocaleString() ?? 'market';
-  return `${side} ${fill.amount} ${fill.symbol} @ $${priceStr}`;
+  // Some venues report running totals, so an amount can be a binary difference: 0.3 - 0.2 is 0.09999999999999998.
+  const amount = Number(fill.amount.toPrecision(12));
+  return `${side} ${amount} ${fill.symbol} @ $${priceStr}`;
 }
 
 // `use <account>` on an account that is already enabled hands back the same

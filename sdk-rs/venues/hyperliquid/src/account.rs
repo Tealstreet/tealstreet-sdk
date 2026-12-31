@@ -322,7 +322,7 @@ const KEPT_ATTACHED_ENTRIES: usize = 1_000;
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AttachedOrder {
-    id: String,
+    pub(crate) id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     client_order_id: Option<String>,
     price: f64,
@@ -471,6 +471,7 @@ pub struct Account {
     pub(crate) referrer_sealed: bool,
     /// The saved address is a sub-account (`userRole`), whose referral is its master's.
     pub(crate) sub_account: bool,
+    pub(crate) small_stops: crate::trading::small_stop_watch::SmallStopWatch,
 }
 #[derive(Default, PartialEq, Eq)]
 enum Mode {
