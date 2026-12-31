@@ -7,6 +7,110 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-31 — #4804 raises combined for a filled part's own stop before a cancel
+
+A cancel of a partly filled order now places the filled part's stop first on BloFin too, from the engine's shared `cover`
+module (TEAL-1292). Master `f7a52fd5` measures
+[25030312 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52977806203/job/164029774034), 15704 B under its cap; #4804
+adds 68889 B. CI measured `c76be3bb`, which has that master merged in, at the size below, 53185 B over. The cap is rule 17 on
+that: plus the 131072 B reserve, rounded up to a KiB. #5005 raised the cap to 25161728
+meanwhile, and the higher one stays. The family caps are the bot's from #5005.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [25099201](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52980362543/job/164038121867) | 25046016 | 25230336 |
+
+## 2026-12-31 — #4977 raises Bitrue and Kraken after another merge of master
+
+With master `1b64b665` merged in, CI measured `5aa5e186` at the sizes below. That master measures
+[2789054 B and 3101112 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52940459020); Bitrue's managed connections (#4992) and
+coin-sized orders (#4982) are the larger part of what both gained since #4986 set their caps. A cancel beside other commands
+(TEAL-1426) adds 73690 B and 98410 B to that. The sizes were 51864 B and 6690 B over. The caps are rule 17 on them: plus the
+131072 B reserve, rounded up to a KiB. Combined measured 24958347 B in the same run, under its cap, and stays, as do the other families.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitrue | [2862744](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52941429504/job/163908752117) | 2810880 | 2994176 |
+| kraken | [3199522](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52941429504/job/163908752247) | 3192832 | 3331072 |
+
+## 2026-12-31 — #4977 raises combined and ApeX after a merge of master
+
+The rows of #4977 below were measured on master `2c5ffbc7`. With `c223ff7f` merged in, CI measured `20c0c9b0` at the sizes below.
+Since `2c5ffbc7` master itself gained 158442 B in combined and 63434 B in ApeX, most of both from the ApeX edit that keeps
+a stop (#4984) and from orders that are never larger than entered (#4978), and measures
+[24777570 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52913641946) and 2922127 B. A cancel beside other commands (TEAL-1426) adds
+136430 B and 100407 B to that. The sizes were 45136 B and 32454 B over. The caps are rule 17 on them: plus the
+131072 B reserve, rounded up to a KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [24914000](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52917184292/job/163828805492) | 24868864 | 25046016 |
+| apexomni | [3022534](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52917184292/job/163828806393) | 2990080 | 3153920 |
+
+## 2026-12-31 — #4977 raises KuCoin Spot and WOO for a cancel beside other commands
+
+The same code as in the entry below, in two modules whose caps stood closest to it (TEAL-1426). Over master `2c5ffbc7`, KuCoin
+Spot grows by 124975 B and WOO by 119529 B. 16205 B and 16233 B of that came after `7347f167`: a cancel of a whole symbol now
+leaves out what is already cancelled, goes on after a cancel that stopped partway, and says how many orders may be open. CI
+measured `eaf000a6` at the sizes below, 8564 B and 3724 B over. The caps are rule 17 on them: plus the 131072 B reserve,
+rounded up to a KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| kucoinspot | [3642740](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52902858872/job/163781970381) | 3634176 | 3774464 |
+| woo | [3934860](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52902858872/job/163781970469) | 3931136 | 4066304 |
+
+## 2026-12-31 — #4977 raises combined for a cancel beside other commands
+
+A cancel, or a cancel of a whole symbol, now goes out beside a command that has one of its orders (TEAL-1426). The growth is
+118204 B: new code in the engine's generic parts, compiled once for each venue, for the record of what a symbol's cancel runs
+beside. The split itself was in this module before, as its features are unified. Master `2c5ffbc7` measures
+[24619128 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52874073621/job/163686880420), and CI measured `7347f167`,
+which has it merged in, at the size below, 29236 B over. The cap is rule 17 on that: plus the 131072 B reserve, rounded up to
+a KiB. The family caps stay.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [24737332](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52887597534/job/163732058146) | 24708096 | 24868864 |
+
+## 2026-12-31 — #5000 raises bitrue for order ends and fills read from Bitrue
+
+Bitrue looks up how an order ended and reads its trades when the account stream did not report them (TEAL-1447). The growth is
+all in the Bitrue venue: the look-ups with their timers, the pages of trades, and the pause after a limit. CI measured
+`5f04d80a` at the size below, 23000 B over. The cap is rule 17 on that: plus the 131072 B reserve, rounded up to a KiB. The
+combined cap stays: the same run measured [24885318 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52942253151/job/163911470187),
+under its 24936448.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitrue | [2833880](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52942253151/job/163911471380) | 2810880 | 2965504 |
+
+## 2026-12-31 — #4973 raises combined for a trader's action that goes before a grid's writes
+
+On Hyperliquid a trader's own action now leaves before every write of a grid that has not left yet. The growth is 27376 B:
+the Hyperliquid venue's choice of the next write and its limits, and the engine's order locks, which let a repeated cancel
+share the answer of one already under way. Master `172c92a9` measures
+[24777570 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52914329102/job/163820172873), itself 3938 B over the
+cap that #4986 set, and CI measured `d4868692` merged into it at the size below, 31314 B over. The cap is rule 17 on that:
+plus the 131072 B reserve, rounded up to a KiB. The family caps are the bot's from #4986.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [24804946](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52914650311/job/163821061289) | 24773632 | 24936448 |
+
+## 2026-12-31 — #4992 raises combined for Bitrue history on managed sockets
+
+Bitrue reads candle and trade history over a connection of its own, and its price and account streams moved to the engine's
+managed sockets with it (TEAL-1442). Master `c223ff7f` measures
+[24777570 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52915912717/job/163824776292), already 3938 B over; #4992
+adds 25549 B, all in the Bitrue venue: the history queue with its timers, and the three managed connections. CI measured
+`4c22142c` at the size below, 29487 B over. The cap is rule 17 on that: plus the 131072 B reserve, rounded up to a KiB. The
+family caps stay.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [24803119](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52916320231/job/163826123933) | 24773632 | 24934400 |
+
 ## 2026-12-29 — #4941 raises combined for protection that passes a write without an answer
 
 On Hyperliquid a stop loss, a target, a close or a cancel no longer waits behind a write without an answer (TEAL-1370). The

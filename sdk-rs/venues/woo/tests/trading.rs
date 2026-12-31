@@ -352,10 +352,8 @@ fn legacy_split_lots_match_ts_sequences_and_sums() {
         (12.0, 5.0, 1.0, &[4.0, 4.0, 4.0], 12),
         (10.0, 5.0, 1.0, &[5.0, 5.0], 10),
         (7.0, 3.0, 0.5, &[2.5, 2.5, 2.0], 14),
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 1 of requested 1.0004); kept for exact TS parity per Sam's decision
         (1.0004, 0.3, 0.001, &[0.25, 0.25, 0.25, 0.25], 1000),
-        // KNOWN-ISSUE: legacy TS rounds up (sum 1.001 of requested 1.0005); kept for exact TS parity per Sam's decision
-        (1.0005, 0.3, 0.001, &[0.251, 0.25, 0.25, 0.25], 1001),
+        (1.0005, 0.3, 0.001, &[0.25, 0.25, 0.25, 0.25], 1000),
     ];
     for &(amount, maximum, step, expected, expected_ticks) in cases {
         let mut e = allocation_engine(maximum, step);
@@ -405,7 +403,6 @@ fn legacy_split_lots_match_ts_sequences_and_sums() {
 #[test]
 fn legacy_sized_stop_normalizes_before_splitting() {
     // TS woo.exchange.ts:2390/2417 uses the same normalization for sized stops.
-    // KNOWN-ISSUE: legacy TS rounds up (sum 1.001 of requested 1.0005); kept for exact TS parity per Sam's decision
     let mut e = allocation_engine(0.3, 0.001);
     let mut o = opts();
     o.kind = OrderType::StopLoss;
@@ -2005,7 +2002,6 @@ fn split_definite_refusal_keeps_classification_and_emits_no_unknown() {
 fn assert_split_unknown_contract(sized_stop: bool) {
     use safe_cex_engine::write_plan::ElementResult;
     use safe_cex_engine::{Outcome, UNKNOWN_OUTCOME_TEXT};
-    // KNOWN-ISSUE: legacy TS rounds up (sum 1.001 of requested 1.0005); kept for exact TS parity per Sam's decision
     for failed_index in [1, 0, 3] {
         for delivery in ["native", "malformed", "transport", "503"] {
             let mut e = allocation_engine(0.3, 0.001);
@@ -2060,11 +2056,9 @@ fn assert_split_unknown_contract(sized_stop: bool) {
                 history.extend(actions.clone());
                 actions = tick(&mut e, &actions);
             };
-            assert_eq!(quantities, [0.251, 0.25, 0.25, 0.25][..=failed_index]);
-            assert_eq!(
-                (quantities.iter().sum::<f64>() * 1000.).round() as u64,
-                251 + 250 * failed_index as u64
-            );
+            // A stop keeps the nearest step; an opening order rounds down (TEAL-1400).
+            let first = if sized_stop { 0.251 } else { 0.25 };
+            assert_eq!(quantities, [first, 0.25, 0.25, 0.25][..=failed_index]);
             if delivery == "transport" {
                 e.handle(
                     2000.,

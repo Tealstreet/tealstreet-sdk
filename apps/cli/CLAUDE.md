@@ -1085,11 +1085,14 @@ name}` footer segment auto-runs the named script ~1×/sec
 - **Script `getOrderbook` is subscription-backed, not best-effort.**
   `src/script-orderbook-cache.ts` subscribes through the connected
   exchange's real `listenOrderBook`, waits briefly for a snapshot, and
-  rebuilds if reconnect swaps the account exchange object. Its sizes, and
-  those `record` stores, are the exchange's own: contracts wherever
-  `market.contractSize` is not 1 (TEAL-1400). Snapshots recorded before that
-  change hold scaled sizes on OKX, MEXC and Bitrue. A script that shows a size must
-  use `amountBase` / `amountQuote`. Keep
+  rebuilds if reconnect swaps the account exchange object. The engine's books
+  carry the exchange's own sizes (contracts where `market.contractSize` is not
+  1), so this cache and the `record` recorder pass each book through
+  safe-cex's `toScriptBook` exactly once: coins on OKX, MEXC and Bitrue,
+  unchanged elsewhere (TEAL-1400). Never convert its result again. Each
+  recorded snapshot stores its unit in `size_unit`; NULL means a row from
+  before that column, which is scaled wrongly on many OKX markets. A script
+  that shows a size on any other exchange uses `amountBase` / `amountQuote`. Keep
   `api.getHistoricalPosition` out of the CLI target descriptor: web/mobile
   read an app position-history store, while CLI has no equivalent store.
   An on-demand `fetchHistoricalFills` call would be a thinner,

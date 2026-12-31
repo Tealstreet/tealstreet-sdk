@@ -50,12 +50,14 @@ const orderEvent = (id, total, price, status = 'PART_FILLED', patch = {}) => ws(
   },
 });
 const fillId = '2334151155877155281';
+// Executions of one contract at 100, 120, 130, 140 and 170. The frame for the second comes late and the one for the
+// fourth never does; `ap` is the true average so far, which is what prices them.
 orderEvent(fillId, 1, 100);
-orderEvent(fillId, 3, 130);
-orderEvent(fillId, 3, 130);
-orderEvent(fillId, 2, 120);
-orderEvent(fillId, 5, 170, 'FILLED');
-orderEvent(fillId, 5, 170, 'FILLED');
+orderEvent(fillId, 3, 130, 'PART_FILLED', { ap: '116.666666666666666667' });
+orderEvent(fillId, 3, 130, 'PART_FILLED', { ap: '116.666666666666666667' });
+orderEvent(fillId, 2, 120, 'PART_FILLED', { ap: '110' });
+orderEvent(fillId, 5, 170, 'FILLED', { ap: '132' });
+orderEvent(fillId, 5, 170, 'FILLED', { ap: '132' });
 const payload = (patch = {}) => ({ contractName: 'E-BTC-USDT', clientOrderId: 'generated-parent', leverage: 20, price: 59000, volume: '0.004',
   type: 'LIMIT', side: 'BUY', open: 'OPEN', positionType: 1, futureModel: 'normal', ...patch });
 command({ op: 'placeOrders', orders: [{ symbol: 'E-BTC-USDT', type: 'limit', side: 'buy', amount: 0.004, price: 59000, clientOrderId: 'caller-bitrue-1' }] });
@@ -102,6 +104,12 @@ http('GET', '/fapi/v2/leverageBracket?contractName=E-ETH-USDT', ok({
     { bracket: 2, initialLeverage: 50, qtyCap: 250000, qtyFloor: 50000, maintMarginRatio: 0.005, cum: 50 },
   ],
 }));
+// Rust alone reads Bitrue's clock, to tell fills of this session from older ones (TEAL-1447).
+records.push({ t: 0, type: 'http', impl: 'rust', method: 'GET', status: 200, url: `${REST}/fapi/v1/time`,
+  body: JSON.stringify({ serverTime: 1700000000000, timezone: 'China Standard Time' }) });
+// Rust alone searches a held market's trades for orders it never saw, once the stream is open (TEAL-1447).
+records.push({ t: 0, type: 'http', impl: 'rust', method: 'GET', status: 200, body: JSON.stringify(ok([])),
+  url: `${REST}/fapi/v2/myTrades?contractName=E-BTC-USDT&limit=1000&startTime=1700000000000` });
 ws(PRIVATE, { event: 'ACCOUNT_UPDATE' });
 ws(PRIVATE, { event: 'ping', ts: '1700000005000' });
 mkdirSync(dirname(values.out), { recursive: true });

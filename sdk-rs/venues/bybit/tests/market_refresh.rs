@@ -31,7 +31,7 @@ fn page(symbols: &[&str], cursor: &str, label: &str) -> String {
 #[test]
 fn refreshed_market_quantity_caps_replace_both_native_split_bounds() {
     for (kind, quantities) in [
-        (OrderType::Market, vec![133.333, 133.333, 133.333, 100.0]),
+        (OrderType::Market, vec![133.334, 133.333, 133.333, 100.0]),
         (OrderType::Limit, vec![500.0]),
     ] {
         let mut h = Harness::started(support::Options {
@@ -89,15 +89,9 @@ fn refreshed_market_quantity_caps_replace_both_native_split_bounds() {
             .iter()
             .map(|child| child["qty"].as_str().unwrap().parse().unwrap())
             .collect();
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 499.999 of requested 500); kept for exact TS parity per Sam's decision
-        let expected_sum = if kind == OrderType::Market {
-            499.999
-        } else {
-            500.
-        };
         assert_eq!(
             safe_cex_engine::num::adjust(actual.iter().sum(), 0.001),
-            expected_sum
+            500.0
         );
         assert_eq!(actual, quantities, "{kind:?}");
     }
@@ -756,7 +750,7 @@ fn the_minimum_order_value_follows_the_catalogue_and_its_refresh() {
         let market = h.engine.store().market(symbol).unwrap();
         h.engine.order_minimum(market, OrderType::Market).value
     };
-    assert_eq!(value(&h, "BTCUSDT"), 5.0);
+    assert_eq!(value(&h, "BTCUSDT"), 0.15);
     assert_eq!(value(&h, "ETHUSDT"), 0.0, "the row publishes none");
     refresh(&mut h, 30);
     h.respond("status=PreLaunch", 200, PRELAUNCH);
@@ -764,7 +758,7 @@ fn the_minimum_order_value_follows_the_catalogue_and_its_refresh() {
         "/v5/market/instruments-info",
         200,
         &page(&["BTCUSDT", "NEWUSDT"], "", "")
-            .replace(r#""minNotionalValue":"5""#, r#""minNotionalValue":"7""#),
+            .replace(r#""minNotionalValue":"0.15""#, r#""minNotionalValue":"7""#),
     );
     assert!(h.result(30).unwrap().is_ok());
     assert_eq!(value(&h, "BTCUSDT"), 7.0);
@@ -781,7 +775,7 @@ fn the_minimum_order_value_follows_the_catalogue_and_its_refresh() {
             "/v5/market/instruments-info",
             200,
             &page(&["BTCUSDT", "NEWUSDT"], "", "").replace(
-                r#""minNotionalValue":"5""#,
+                r#""minNotionalValue":"0.15""#,
                 &format!(r#""minNotionalValue":"{published}""#),
             ),
         );
@@ -790,4 +784,21 @@ fn the_minimum_order_value_follows_the_catalogue_and_its_refresh() {
         assert_eq!(h.engine.store().catalogue_changed_since(mark), changed);
     }
     assert_eq!(value(&h, "BTCUSDT"), 9.0);
+
+    // The published value refuses an opening order before anything is sent. This one buys 0.01 at 100.
+    let place = |h: &mut Harness, command| {
+        h.command(Command::PlaceOrders {
+            command,
+            orders: vec![support::order()],
+        });
+    };
+    h.engine.store_mut().set_positions(Vec::new());
+    h.engine.store_mut().reconcile_positions(true);
+    place(&mut h, 40);
+    let refused = h.result(40).unwrap().clone().unwrap_err();
+    assert_eq!(
+        refused,
+        "This order is worth $1.00, and Bybit's minimum is $9. The smallest size that works here is 0.09 BTC."
+    );
+    assert!(!h.has_request("/v5/order/create"));
 }

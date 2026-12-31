@@ -2,7 +2,7 @@ import type { WasmEngineLike } from '@tealstreet/safe-cex-wasm/host';
 import type { WasmEngineModule } from '../../exchanges/rust/rust.exchange';
 import type { ExchangeOptions, Order } from '../../types';
 
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { BaseExchange } from '../../exchanges/base';
 import {
@@ -13,8 +13,11 @@ import {
 } from '../../exchanges/clientOrderId';
 import { loadNodeEngine } from '../../exchanges/rust/loadNodeEngine';
 import { RustEngineExchange, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
+import { roundedSizesOf, withRoundedSizes } from '../../roundedSizes';
+import { sentSizesOf, withSentSizes } from '../../sentSizes';
 import { FrameStore } from '../../store/frameStore';
 import { OrderSide, OrderStatus, OrderType } from '../../types';
+import { CallMethodHandler } from '../../webworker/handlers/CallMethodHandler';
 import { consumerFrame } from '../cutover/consumerFrame';
 import { engineCapabilities } from '../fixtures/engineCapabilities';
 
@@ -235,6 +238,45 @@ it('reconstructs unknown outcomes and client attribution at the main-thread cons
     clientOrderIds: ['actual-client', 'child-client'],
   });
   expect(failure).not.toHaveProperty('cause');
+});
+
+describe.each([
+  ['a structured clone', (reply: unknown) => structuredClone(reply)],
+  ['JSON', (reply: unknown) => JSON.parse(JSON.stringify(reply))],
+])('the sizes on a worker answer, copied by %s (TEAL-1400)', (_label, copy) => {
+  const sent = [
+    { index: 0, symbol: 'BTCUSDT', unit: 'base' as const, entered: 0.0123, sent: 0.012 },
+    { index: 1, symbol: 'BTCUSD', unit: 'quote' as const, sent: 500 },
+  ];
+  const rounded = [{ index: 0, symbol: 'BTCUSDT', entered: 1.23, rounded: 1.2 }];
+
+  it.each(['placeOrders', 'updateOrder'] as const)('reach the caller of %s', async (method) => {
+    const page = account(true, { publicDataOnly: true });
+    // The worker's own exchange answers; its reply is copied, as a message to the page is.
+    const answered = vi.fn(async () => withSentSizes(withRoundedSizes(['a', 'b'], rounded), sent));
+    const replies = vi.fn(({ op, data }: { op: string; data: unknown }) => page.emitter.emit(op as never, copy(data)));
+    const worker = new CallMethodHandler(
+      'main',
+      'bybit',
+      { name: 'bybit', [method]: answered } as never,
+      { postMessage: replies } as never,
+      {} as never,
+      {} as never,
+    );
+    page.on('callMethod', (call: { requestId: string; args: unknown[] }) =>
+      worker.handleCallMethod(call.requestId, method, call.args),
+    );
+
+    const ids =
+      method === 'placeOrders'
+        ? await page.callMethodInWorker('placeOrders', [])
+        : await page.updateOrder({ order: amendmentOrder, update: { price: 105 } });
+    expect(answered).toHaveBeenCalledOnce();
+    expect(replies).toHaveBeenCalledOnce();
+    expect(ids).toEqual(['a', 'b']);
+    expect(sentSizesOf(ids)).toEqual(sent);
+    expect(roundedSizesOf(ids)).toEqual(rounded);
+  });
 });
 
 it('retains known partial rejections without converting them to unknown outcomes', async () => {

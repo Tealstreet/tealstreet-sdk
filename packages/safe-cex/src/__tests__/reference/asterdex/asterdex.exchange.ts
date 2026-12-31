@@ -78,6 +78,7 @@ import { adjust } from '../../../utils/safe-math';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { LadderPace } from '../ladderPace';
+import { orderSize } from '../orderSizes';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -918,7 +919,7 @@ export class AsterDEXExchange extends BaseExchange {
         opts.amount > (maxQty as number);
 
       if (canSplitRegularOrder) {
-        const adjustedTotalAmount = adjust(opts.amount, market.precision.amount);
+        const adjustedTotalAmount = orderSize(opts, market.precision.amount);
         const adjustedMaxQty = adjust(maxQty as number, market.precision.amount);
         if (adjustedTotalAmount > adjustedMaxQty) {
           const splitOrders: PlaceOrderOpts[] = [];
@@ -989,7 +990,7 @@ export class AsterDEXExchange extends BaseExchange {
         orderParams.closePosition = 'true';
       } else {
         // Normal orders require quantity - use market precision
-        const adjustedAmount = adjust(opts.amount, market.precision.amount);
+        const adjustedAmount = orderSize(opts, market.precision.amount);
         orderParams.quantity = adjustedAmount.toString();
 
         // Add reduce only flag (not needed when closePosition is set)

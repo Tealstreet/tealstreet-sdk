@@ -3736,6 +3736,10 @@ impl Venue for BybitLinear {
     ) -> bool {
         self.partial_stop(order)
     }
+    /// Bybit has a cancel of a whole symbol; Hyro names each order.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        !self.variant.is_hyro()
+    }
     // A Partial stop edit cancels, then replaces or puts back: no other edit or cancel
     // of that stop, and no cancel-all (its row may already be gone), may overlap it.
     fn guards_order_mutation(

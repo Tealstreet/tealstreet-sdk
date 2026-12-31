@@ -871,9 +871,9 @@ describe('BuyCommand', () => {
       const orders = (exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0]);
       expect(orders).toHaveLength(2);
       const bySymbol = Object.fromEntries(orders.map((o) => [o.symbol, o]));
-      // 1% of 200_000 = $2_000. BTC@50_000 → 0.04, ETH@3_000 → ~0.667
+      // 1% of 200_000 = $2_000. BTC@50_000 → 0.04, ETH@3_000 → 0.66, rounded down
       expect(bySymbol.BTCUSDT.amount).toBeCloseTo(0.04);
-      expect(bySymbol.ETHUSDT.amount).toBeCloseTo(0.667, 2);
+      expect(bySymbol.ETHUSDT.amount).toBe(0.66);
     });
   });
 

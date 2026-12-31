@@ -1537,15 +1537,20 @@ impl BybitLinear {
             quantity,
             price: CumulativePrice::Value {
                 cumulative: finite(float_of(&row.cum_exec_value)),
-                fallback: finite(float_of(&row.avg_price))
-                    .filter(|price| *price > 0.0)
-                    .or_else(|| finite(float_of(&row.price)).filter(|price| *price > 0.0)),
+                fallback: finite(float_of(&row.avg_price)).filter(|price| *price > 0.0),
             },
         };
-        let prepared = match previous.prepare(report, Arithmetic::DecimalRounded) {
+        let prepared = match previous.prepare_unpriced(report, Arithmetic::DecimalRounded) {
             Ok(Some(prepared)) => prepared,
             Ok(None) => {
-                self.store_hyro_fill_cursor(cx, &row.order_id, previous);
+                // Nothing new filled, but this report may state the value an earlier one left out.
+                let stated = Cursor::seed_with_average(
+                    quantity,
+                    finite(float_of(&row.cum_exec_value)),
+                    finite(float_of(&row.avg_price)),
+                );
+                let cursor = stated.ok().and_then(|stated| previous.enrich_quote(stated));
+                self.store_hyro_fill_cursor(cx, &row.order_id, cursor.unwrap_or(previous));
                 return true;
             }
             Err(Rejection::ValueRegressed) => {
@@ -1553,8 +1558,8 @@ impl BybitLinear {
                 return false;
             }
             Err(Rejection::QuantityRegressed) => return false,
-            // A valid observation can update native order/protocol state while
-            // leaving this unpriced execution eligible for a corrected report.
+            // A valid observation can update native order/protocol state while its
+            // execution stays eligible for a corrected report.
             Err(_) => return true,
         };
         let Some(side) = order_side(row.side.as_deref()) else {

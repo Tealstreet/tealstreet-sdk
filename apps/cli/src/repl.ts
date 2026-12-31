@@ -112,6 +112,7 @@ import { logger, originalConsoleLog, setConsoleTap, setPromptController } from '
 import type { ExchangeLike, TwapTaskParams } from '../../../packages/cli-core/src/types';
 import { resolveSymbolIfListed, symbolRefusal } from '../../../packages/cli-core/src/utils/resolveMarketSymbol';
 import { formatBaseSize } from '../../../packages/cli-core/src/utils/formatBaseSize';
+import { displayPriceStep } from '../../../packages/cli-core/src/utils/marketPrecision';
 import { parseOrderNumber } from '../../../packages/cli-core/src/order/orderNumber';
 import { login, logout, showAuthStatus, isLoggedIn, tokenNeedsRefresh, getTokenExpiryDays } from './auth';
 import { getCurrentVersion, performUpdate, forceCheckForUpdates } from './updater';
@@ -586,9 +587,7 @@ async function startWatchChart(
     return;
   }
 
-  // Get market precision
   const market = exchange.store.markets.find((m) => m.symbol === symbol);
-  const pricePrecision = market?.precision?.price ?? 2;
 
   // Periodic re-render interval
   let chartRenderInterval: ReturnType<typeof setInterval> | null = null;
@@ -627,6 +626,7 @@ async function startWatchChart(
 
     const lastCandle = candles[candles.length - 1];
     const lastPrice = lastCandle.close;
+    const pricePrecision = displayPriceStep(market, lastPrice);
     const header = formatChartHeader(
       symbol,
       timeframe,
@@ -1079,6 +1079,7 @@ function buildFooterState(): FooterState {
     }
     if (symbol) {
       const market = (store.markets ?? []).find((m) => m.symbol === symbol);
+      state.market = market;
       const pos = positions.find((p) => p.symbol === symbol && p.contracts !== 0);
       if (pos) {
         state.position = {

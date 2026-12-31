@@ -723,7 +723,8 @@ quantity. Public `ft`/`nft` may be ISO strings: the next funding time uses `nft`
 
 Orders expose the native `clientId` as top-level `clientOrderId` (REST and WS);
 virtual TP/SL legs carry none, since a caller ID names exactly one order. Live
-fills are emitted from cumulative `dealAmount`/`averagePrice` on UPDATE/CLOSE.
+fills are emitted from cumulative `dealAmount`/`averagePrice` on UPDATE/CLOSE. Rust does so for an
+order's first fill only: later ones wait for their real trades (TEAL-1453, the Rust venue's README).
 
 Rust cancellation rejects absent-store IDs before any batch write because native
 symbol and protection identity require reconciliation. Empty lists remain no-ops.

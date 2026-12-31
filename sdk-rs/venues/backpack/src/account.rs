@@ -1210,7 +1210,14 @@ impl Backpack {
                     Some(t) => format!("{}:{t}", d.i),
                     None => format!("{}:{}:{}", d.i, d.event_time, d.z),
                 };
-                if self.account.executions.insert(key.clone()) {
+                // Never the order's own price: 0 says that this one is not known.
+                let price = d.execution_price.map_or(0.0, |n| n.0);
+                if price < 0.0 {
+                    // Its key stays free for a corrected report.
+                    if !self.account.executions.contains(&key) {
+                        cx.fill_price_refused(&d.i, &d.s);
+                    }
+                } else if self.account.executions.insert(key.clone()) {
                     self.account.execution_order.push_back(key);
                     if self.account.execution_order.len() > 4096
                         && let Some(old) = self.account.execution_order.pop_front()
@@ -1222,7 +1229,7 @@ impl Backpack {
                         order_id: d.i.to_string(),
                         symbol: d.s.to_string(),
                         side,
-                        price: d.execution_price.map_or(price, |n| n.0),
+                        price,
                         amount: executed.0,
                     });
                     self.account.balance_revision += 1;

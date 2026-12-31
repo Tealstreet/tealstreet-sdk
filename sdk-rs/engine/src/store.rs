@@ -77,7 +77,6 @@ struct PositionsAsked {
     parts: Vec<(Box<str>, f64)>,
     /// The same for a part never listed.
     first: f64,
-    #[cfg(not(target_arch = "wasm32"))]
     proven: Option<f64>,
     #[cfg(not(target_arch = "wasm32"))]
     undated: u64,
@@ -90,7 +89,6 @@ impl Default for PositionsAsked {
             oldest: f64::INFINITY,
             parts: Vec::new(),
             first: f64::INFINITY,
-            #[cfg(not(target_arch = "wasm32"))]
             proven: None,
             #[cfg(not(target_arch = "wasm32"))]
             undated: 0,
@@ -132,13 +130,13 @@ impl PositionsAsked {
 
     fn proved(&mut self) {
         let asked = self.asked();
-        #[cfg(not(target_arch = "wasm32"))]
-        match asked {
-            Some(_) => self.proven = asked,
-            None => self.undated += 1,
-        }
         if asked.is_some() {
+            self.proven = asked;
             self.oldest = f64::INFINITY;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if asked.is_none() {
+            self.undated += 1;
         }
     }
 }
@@ -1661,10 +1659,7 @@ impl Store {
         self.loaded.positions_stale = false;
         self.positions_gap = None;
         self.currencies_gap = None;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.positions_asked.proven = None;
-        }
+        self.positions_asked.proven = None;
         self.changes.orders = true;
         self.changes.positions = true;
         self.changes.balance = true;
@@ -1809,7 +1804,6 @@ impl Store {
 
     /// When the last read that proved the positions complete was asked for, on the engine's clock, or earlier:
     /// what a list says holds only from then. None while no read has proved them since the account was reset.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn positions_requested_at(&self) -> Option<f64> {
         self.positions_asked.proven
     }

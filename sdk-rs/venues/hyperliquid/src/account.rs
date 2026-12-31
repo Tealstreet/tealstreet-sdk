@@ -322,7 +322,7 @@ const KEPT_ATTACHED_ENTRIES: usize = 1_000;
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AttachedOrder {
-    id: String,
+    pub(crate) id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     client_order_id: Option<String>,
     price: f64,
@@ -420,6 +420,8 @@ pub struct Account {
     pub cut: Vec<Cut>,
     /// The entries among `native_linked_orders`, each seen with its own `children`.
     pub native_linked_parents: HashSet<String>,
+    /// A dormant attached leg's entry, by the leg's ID, as the entry's `children` say.
+    pub entry_of_leg: HashMap<String, String>,
     /// Live orders some row or placement showed to be a stop or target. Once triggered, a
     /// stop-limit reads as a plain limit order.
     pub(crate) stops: HashSet<String>,
@@ -469,6 +471,9 @@ pub struct Account {
     pub(crate) referrer_sealed: bool,
     /// The saved address is a sub-account (`userRole`), whose referral is its master's.
     pub(crate) sub_account: bool,
+    /// The trader was told which saved setting keeps this account from signing.
+    pub(crate) setup_problem_told: bool,
+    pub(crate) small_stops: crate::trading::small_stop_watch::SmallStopWatch,
 }
 #[derive(Default, PartialEq, Eq)]
 enum Mode {
@@ -1046,6 +1051,7 @@ impl Hyperliquid {
             return;
         }
         self.account.started = true;
+        self.report_setup_problem(cx);
         if !self.options.public_data_only
             && let Some(actual) = self.sealed_agent()
         {
@@ -1341,6 +1347,7 @@ impl Hyperliquid {
             CoverRead::Role => serde_json::json!({"type": "userRole", "user": user}),
             CoverRead::Orders(_) => serde_json::json!({"type": "frontendOpenOrders", "user": user}),
             CoverRead::State(_) => serde_json::json!({"type": "clearinghouseState", "user": user}),
+            CoverRead::History => serde_json::json!({"type": "historicalOrders", "user": user}),
             CoverRead::Final => {
                 let oid = entry.and_then(|id| id.parse::<u64>().ok());
                 serde_json::json!({"type": "orderStatus", "user": user, "oid": oid})
@@ -1368,6 +1375,7 @@ impl Hyperliquid {
                 self.cover_role_read(cx);
             }
             CoverRead::Orders(dex) => self.cover_orders_read(cx, &dex, raw),
+            CoverRead::History => self.cover_history_read(cx, raw),
             CoverRead::State(_) => self.cover_state_read(cx, raw),
             CoverRead::Final => {
                 #[derive(serde::Deserialize)]
@@ -1379,7 +1387,10 @@ impl Hyperliquid {
                 let row = lookup.and_then(|lookup| lookup.order);
                 let read = row
                     .as_ref()
-                    .map(|row| (row.status.as_ref(), row.order.orig_sz, row.order.sz))
+                    .map(|row| {
+                        let order = &row.order;
+                        (row.status.as_ref(), order.limit_px, order.orig_sz, order.sz)
+                    })
                     .ok_or("the order read was unreadable");
                 self.cover_final_read(cx, read);
             }
@@ -1970,6 +1981,7 @@ impl Hyperliquid {
                     cx.clear_timer(t);
                 }
                 self.apply_role(raw);
+                self.report_setup_problem(cx);
                 if self.user().is_some() {
                     self.private_bootstrap(cx);
                 } else {
@@ -2301,6 +2313,7 @@ impl Hyperliquid {
                         merged.push(order);
                     }
                 }
+                self.tie_legs(&mut merged);
                 // This dex's rows and the cover its read proves, together. The
                 // account is every dex, and no account cover is proved before
                 // discovery has named them all.
@@ -3764,6 +3777,9 @@ impl Hyperliquid {
                     self.account
                         .native_linked_orders
                         .insert(child.oid.to_string());
+                    self.account
+                        .entry_of_leg
+                        .insert(child.oid.to_string(), row.oid.to_string());
                 }
                 if let Ok(child) = serde_json::from_str::<OrderRow>(child.get())
                     && let Some(price) = child.trigger_px
@@ -3784,6 +3800,32 @@ impl Hyperliquid {
             // Oids only grow, so the first is the oldest.
             if self.account.attached.len() > KEPT_ATTACHED_ENTRIES {
                 self.account.attached.pop_first();
+            }
+        }
+    }
+    /// A listed leg waits for its entry only while that entry is listed too (TEAL-1292).
+    fn tie_legs(&mut self, rows: &mut [Order]) {
+        let listed: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
+        self.account
+            .entry_of_leg
+            .retain(|_, entry| listed.contains(entry));
+        for row in rows {
+            row.parent_id = self.account.entry_of_leg.get(&row.id).cloned();
+        }
+    }
+    /// An entry's legs follow its replacement, or stand alone once it has filled whole.
+    pub(crate) fn move_legs(&mut self, cx: &mut Cx<'_, Pending>, from: &str, to: Option<&str>) {
+        let legs: Vec<String> = self
+            .account
+            .entry_of_leg
+            .extract_if(|_, entry| entry.as_str() == from)
+            .map(|(leg, _)| leg)
+            .collect();
+        for leg in legs {
+            cx.store
+                .update_order(&leg, |row| row.parent_id = to.map(str::to_owned));
+            if let Some(to) = to {
+                self.account.entry_of_leg.insert(leg, to.to_owned());
             }
         }
     }
@@ -3812,9 +3854,10 @@ impl Hyperliquid {
         let (kind, price) = infer(row);
         self.observe_order_links(row);
         self.present_linked_amend(cx);
+        let id = row.oid.to_string();
         Some(Order {
-            id: row.oid.to_string(),
-            parent_id: None,
+            parent_id: self.account.entry_of_leg.get(&id).cloned(),
+            id,
             status: OrderStatus::Open,
             symbol,
             kind,
@@ -4035,40 +4078,14 @@ impl Hyperliquid {
         let other = self.account.cut.remove(pair);
         let entry = if cut.filled.is_some() { cut } else { other };
         let filled = entry.filled.unwrap_or(0.0);
-        let covered = cx
-            .store
-            .orders()
-            .iter()
-            .filter(|order| {
-                order.id != id
-                    && order.kind == OrderType::StopLoss
-                    && order.symbol == symbol
-                    && order.side != entry.side
-                    && order.status == OrderStatus::Open
-            })
-            .map(|order| {
-                if order.amount == 0.0 {
-                    f64::INFINITY
-                } else {
-                    order.amount
-                }
-            })
-            .sum::<f64>();
-        let long = entry.side == OrderSide::Buy;
-        let held = cx.store.positions().iter().any(|position| {
-            position.symbol == symbol
-                && position.contracts > 0.0
-                && (position.side == PositionSide::Long) == long
-        });
-        if held && covered < filled {
-            cx.notice(
-                Level::Warn,
-                code::ORDER_PARTIALLY_FILLED,
-                format!(
-                    "Your {symbol} order was cancelled after {filled} of {} filled, and its stop was cancelled with it. The filled part has no stop. Add one now.",
-                    entry.size
-                ),
-            );
+        if let Some(text) = safe_cex_engine::cover::bare_after_cut(
+            cx.store,
+            id,
+            symbol,
+            entry.side,
+            (filled, entry.size),
+        ) {
+            cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
         }
     }
     fn trailing_orders_snapshot(&mut self, cx: &mut Cx<'_, Pending>, raw: &str) {
@@ -4193,6 +4210,7 @@ impl Hyperliquid {
             }
             if update.status == "filled" {
                 self.amend_source_filled(&id);
+                self.move_legs(cx, &id, None);
             }
             self.note_cut_entry(
                 cx,

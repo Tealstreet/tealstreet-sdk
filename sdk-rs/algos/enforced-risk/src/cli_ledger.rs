@@ -88,7 +88,8 @@ pub fn hold_unlisted(
 
 /// The list is current again. It was asked for after `as_of`, when the last one was still current, so a leg it shows
 /// (`positions`, null where it says nothing) holds every fill heard by then; a later one counts until a move from here
-/// on, or a read, proves it. The `held` sends on that leg go: what they filled is in the position.
+/// on, or a read, proves it. The `held` sends on that leg go: what they filled is in the position. With `read` there was
+/// no gap: `positions` were asked for after `as_of`, so they settle a leg whose start is known just the same.
 pub fn current_list(
     state: &Reservations,
     account: &str,
@@ -96,14 +97,15 @@ pub fn current_list(
     as_of: f64,
     positions: &ReservationLegPositions,
     held: &[String],
+    read: bool,
 ) -> Reservations {
     let shown = |leg: ReservationLeg| known_position(positions.get(leg));
     let mut credit = Vec::new();
     let mut resynced: Vec<ReservationLeg> = Vec::new();
     let mut journals = Vec::with_capacity(state.journals.len());
     for journal in &state.journals {
-        if !on_trade(account, symbol, journal) || journal.baseline.is_some() || !shown(journal.leg)
-        {
+        let settles = journal.baseline.is_none() || read && as_of >= journal.baseline_at;
+        if !on_trade(account, symbol, journal) || !settles || !shown(journal.leg) {
             journals.push(journal.clone());
             continue;
         }

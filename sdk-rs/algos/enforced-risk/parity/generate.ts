@@ -181,10 +181,14 @@ const genOrders = (rng: Rng, scene: Scene, side: PositionSide, anchor: number): 
       out.push(childOnly ? { ...entry, stopLoss: undefined } : entry);
       if (leg) {
         const drift = rng.chance(0.25);
+        // Bybit clones the entry; BloFin and Bitrue mark the leg reduce-only, KuCoin and Bitunix name no parent, Phemex
+        // lists it at size 0 (TEAL-1404)
+        const shape = rng.pick(['bybit', 'bybit', 'blofin', 'kucoin', 'bitunix', 'phemex']);
+        const named = shape !== 'kucoin' && shape !== 'bitunix';
         out.push(
           order(scene, {
-            id: `${entry.id}__stop_loss`,
-            parentId: entry.id,
+            id: `${entry.id}__${shape === 'bitunix' ? 'sl' : 'stop_loss'}`,
+            ...(named ? { parentId: entry.id } : {}),
             type: rng.chance(0.08) ? OrderType.TakeProfit : OrderType.StopLoss,
             side: exitSide(side),
             price: rng.chance(0.08)
@@ -192,8 +196,8 @@ const genOrders = (rng: Rng, scene: Scene, side: PositionSide, anchor: number): 
               : drift
                 ? priceAt(scene, anchor, rng.range(1, 12), lossSign(side))
                 : entry.stopLoss,
-            amount,
-            reduceOnly: false,
+            amount: shape === 'phemex' ? 0 : amount,
+            reduceOnly: shape !== 'bybit' && shape !== 'phemex',
             status: rng.chance(0.15) ? rng.pick(STATUSES) : OrderStatus.Open,
             ...(rng.chance(0.05) ? { symbol: 'OTHER' } : {}),
           }),
@@ -249,6 +253,15 @@ export const genPolicy = (rng: Rng): EnforcedRiskAccountPolicy => {
     // the setting accepts 0 to 1,000 bps (MAX_ENFORCED_RISK_BUFFER_BPS), fractions included
     bufferBps: rng.chance(0.03) ? rng.pick([NaN, -5]) : rng.pick([0, 5, 10, 50, 0.5, 1, 25, 100, 333, 999, 1000]),
   };
+};
+
+/** A venue's minimum near one row's own value, so some stops fall under it. Drawn from the rows, so no other draw moves. */
+const partialMinimum = (scene: Scene, orders: readonly Order[]): Pick<BookSpec, 'partialStopMinimum'> => {
+  const row = orders.find((order) => order.reduceOnly && order.remaining > 0) ?? orders[0];
+  if (!row || orders.length % 3 === 0) return {};
+  const { market, center } = scene;
+  const value = row.remaining * (market.contractSize ?? 1) * (market.isInverse ? 1 : center);
+  return { partialStopMinimum: { long: value * 1.2, short: value * 0.9 } };
 };
 
 export const genBook = (rng: Rng, scene: Scene = genScene(rng)): BookSpec => {
@@ -350,6 +363,7 @@ export const genBook = (rng: Rng, scene: Scene = genScene(rng)): BookSpec => {
     ...(rng.chance(0.2) ? { frozenMaxLoss: sideRecord(1, () => rng.pick([5, 50, 200, -1])) } : {}),
     ...(rng.chance(0.15) ? { autoStopMaxAdverseMoveBps: sideRecord(1, () => rng.pick([100, 500, 2000, 0])) } : {}),
     ...(rng.chance(0.4) ? { autoStopLoss: true } : {}),
+    ...partialMinimum(scene, orders),
     hooks: hooks as BookSpec['hooks'],
   };
   return rng.chance(0.45) ? tidy(rng, scene, spec) : spec;

@@ -3,6 +3,7 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../Com
 import { prepareCliAmendPrice } from '../../order/prepareCliOrder';
 import { OrderStatus, OrderType } from '@tealstreet/safe-cex/src/types';
 import { formatPriceCompact } from '@tealstreet/utils/src/formatting';
+import { displayPriceStep } from '../../utils/marketPrecision';
 
 /**
  * Move command - moves a specific order to a new price
@@ -61,7 +62,7 @@ export class MoveCommand extends BaseCommand {
       this.printError(ctx, `Multiple orders match "${orderIdArg}". Please be more specific:`);
       for (const o of matchingOrders) {
         const market = markets.find((m) => m.symbol === o.symbol);
-        const formattedPrice = formatPriceCompact(o.price, market?.precision?.price);
+        const formattedPrice = formatPriceCompact(o.price, displayPriceStep(market, o.price));
         this.printInfo(ctx, `  ${o.id} - ${o.symbol} ${o.side} @ ${formattedPrice}`);
       }
       return this.error('Ambiguous order ID');
@@ -72,7 +73,6 @@ export class MoveCommand extends BaseCommand {
     // Get market for price precision
     const markets = ctx.exchange?.store?.markets ?? [];
     const market = markets.find((m) => m.symbol === order.symbol);
-    const pricePrecision = market?.precision?.price;
 
     // Parse the price - can be absolute (50000) or relative (+10, -5)
     let newPrice: number;
@@ -90,6 +90,8 @@ export class MoveCommand extends BaseCommand {
         return this.error('Invalid price');
       }
     }
+
+    const pricePrecision = displayPriceStep(market, order.price, newPrice);
 
     // Validate new price is positive
     if (newPrice <= 0) {

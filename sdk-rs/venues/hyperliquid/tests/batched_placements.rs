@@ -447,7 +447,7 @@ fn an_unproven_row_is_unknown_and_keeps_its_siblings_acknowledged() {
 }
 
 /// A size that rounds below one szDecimals step (0.00001 BTC) is refused before
-/// signing; one that rounds up to a step is sent when that is worth $10.
+/// signing; one that rounds down to a step is sent when that is worth $10.
 #[test]
 fn a_size_rounding_below_one_step_is_refused_before_any_write() {
     let mut order = limit("BTC-PERP", "buy", 50.);
@@ -463,8 +463,8 @@ fn a_size_rounding_below_one_step_is_refused_before_any_write() {
     assert_eq!(error["outcome"], "notSent");
 
     let mut order = limit("BTC-PERP", "buy", 2_000_000.);
-    order.amount = 0.000006;
+    order.amount = 0.000016;
     let trace = drive(vec![order], |_, action| resting_all(action, 1001));
-    assert_eq!(trace.writes.len(), 1, "rounds up to one step and is sent");
+    assert_eq!(trace.writes.len(), 1, "rounds down to one step and is sent");
     assert_eq!(trace.writes[0]["orders"][0]["s"], "0.00001");
 }

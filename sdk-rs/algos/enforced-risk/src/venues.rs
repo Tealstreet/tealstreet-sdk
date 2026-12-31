@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::auto_stop::AUTO_STOP_MAX_ADVERSE_MOVE_BPS;
 use crate::messages::{AutoStopUnavailableParams, AutoStopUnavailableReason, MessageInfo};
-use crate::types::{EntryStopRefused, Literal};
+use crate::types::{EntryStopRefused, Literal, PerSide};
 
 /// Every `exchangeMetadata` key in safe-cex `exchangeMetadata.ts`, pinned to the TS source.
 pub(crate) const KNOWN_VENUES: [&str; 52] = [
@@ -259,6 +259,16 @@ pub fn attached_stop_held_by(exchange_name: &str) -> Option<AttachedStopHeld> {
 pub fn leaves_entry_stops(exchange_name: &str) -> bool {
     exchange_name == "kucoin"
         || attached_stop_held_by(exchange_name) == Some(AttachedStopHeld::AttachedStop)
+}
+
+/// TS: partialStopMinimum. Per position side, what a stop loss closing only part of the position must be worth at its
+/// trigger price for the venue to carry it out; `None` where no such minimum is known (TEAL-1424).
+pub fn partial_stop_minimum(exchange_name: &str) -> Option<PerSide> {
+    let minimum = &safe_cex_engine::order_minimum::HYPERLIQUID_PARTIAL_STOP;
+    (exchange_name == "hyperliquid").then(|| PerSide {
+        long: Some(minimum.at_trigger(true)),
+        short: Some(minimum.at_trigger(false)),
+    })
 }
 
 /// TS: entryStopRefusedOn. Which entries the venue's engine refuses, before sending, when they carry a stop loss

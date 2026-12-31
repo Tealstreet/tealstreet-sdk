@@ -73,6 +73,7 @@ import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { compareClosedPnlTimes } from '../closed-pnl-sort';
+import { orderSize } from '../orderSizes';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -2221,7 +2222,7 @@ export class OKXExchange extends BaseExchange {
 
     const pAmount = market.precision.amount;
 
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount, market.isSpot);
 
     const pPrice = market.precision.price;
     const price = opts.price ? adjust(opts.price, pPrice) : null;
@@ -2330,7 +2331,7 @@ export class OKXExchange extends BaseExchange {
       throw new Error(message);
     }
 
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount, market.isSpot);
     if (!Number.isFinite(amount) || amount <= 0) {
       const message = `Order amount for ${opts.symbol} must be finite and positive after adjustment`;
       this.emitAndLogError(message);

@@ -28,6 +28,7 @@
 | `bitrue.utils.ts`      | Utility function `reverseWsSymbol` for converting WS symbol format to internal      |
 | `bitrue.ws-private.ts` | Private WebSocket handlers for order updates and account events (listen key based)  |
 | `bitrue.ws-public.ts`  | Public WebSocket handlers for tickers, klines, and orderbook (binary/blob messages) |
+| `bitrue.ws-history.ts` | On-demand connection for kline history requests                                     |
 
 ## Authentication
 
@@ -130,13 +131,14 @@ All endpoints defined in `ENDPOINTS` constant (`bitrue.types.ts:13-23`):
 { "event": "unsub", "params": { "channel": "<topic>", "cb_id": "<nanoid>" } }
 ```
 
-**Request/response format** (for kline history):
+**Kline history** (`bitrue.ws-history.ts`) goes over a connection of its own, as in `sdk-rs/venues/bitrue/src/reads.rs`; the rules are in
+`sdk-rs/venues/bitrue/README.md` "Candle and trade history". Change both together.
 
 ```json
-{ "event": "req", "params": { "channel": "<topic>", "cb_id": "<nanoid>" } }
+{ "event": "req", "params": { "channel": "<topic>", "cb_id": "<nanoid>", "endIdx": 1796097600, "pageSize": 300 } }
 ```
 
-Response: `{ "event_rep": "rep", "channel": "<topic>", "data": [...] }` -- resolved via `resolveRequests` map with 5-second timeout (`bitrue.ws-public.ts:192-208`).
+Response: `{ "event_rep": "rep", "channel": "<topic>", "data": [...] }`, without the `cb_id`.
 
 **Public channels**:
 
@@ -160,8 +162,7 @@ Response: `{ "event_rep": "rep", "channel": "<topic>", "data": [...] }` -- resol
 1. If `Blob`, read via `readBlob()`
 2. JSON parse the string
 3. If `json.ping` -> handle ping event
-4. If `json.event_rep === 'rep'` -> resolve pending request callbacks
-5. Otherwise -> dispatch to message handlers by `json.channel`, passing `json.tick || json.data`
+4. Otherwise -> dispatch to message handlers by `json.channel`, passing `json.tick || json.data`
 
 ### Private WebSocket (`bitrue.ws-private.ts`)
 
@@ -407,7 +408,6 @@ Uses ticker's last price from store.
 - **Order batch placement**: Chunks of 5 orders placed in parallel (`bitrue.exchange.ts:942-964`)
 - **Order cancellation**: Chunks of 50 cancelled in parallel (`bitrue.exchange.ts:1023`)
 - **Async order fetch delay**: 100ms `sleep()` between per-symbol fetches (`bitrue.exchange.ts:500`)
-- **OHLCV caching**: WS kline responses cached for 10 seconds to avoid redundant requests (`bitrue.exchange.ts:625-627`)
 
 ## State Reconciliation
 

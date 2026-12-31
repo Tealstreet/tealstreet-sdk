@@ -53,6 +53,8 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   changeStpMode: 'writer',
   scheduleCancel: 'writer',
   changeAccountTier: 'writer',
+  filledPartsDue: 'writer', // a read, answered by the engine that sends the covers
+  coverFilledPart: 'writer',
   // Engine and account reads.
   refreshMarkets: 'worker',
   updateSymbolMetadata: 'worker',
@@ -100,6 +102,7 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   snapshotOrderBook: 'mirror', // the mirror's own frame-applied books
   syncAccountState: 'mirror', // a no-op on a mirror: worker frames keep its store current
   getHealth: 'mirror',
+  engineTime: 'mirror',
   dispose: 'mirror',
   disablePublicWebsockets: 'mirror',
   observePublicFeed: 'mirror',
@@ -179,6 +182,8 @@ const FORWARDED_WHOLE = new Set<string>([
   'fetchPositionMode',
   'fetchStpMode',
   'changeStpMode',
+  'filledPartsDue',
+  'coverFilledPart',
   'fetchOrderBook',
   'fetchClosedPnl',
   // Answer from rails when they can; this record makes them read the venue, through the worker.

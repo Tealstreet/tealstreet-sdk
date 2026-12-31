@@ -77,7 +77,8 @@ In tests `support::reply` answers both reads; opt out with `answer_listing_by_ha
 **A partly filled entry's attached stop does not work, and dies with the entry (TEAL-1267).** A cancel
 first places a separate reduce-only stop for the filled part and is sent only once a list shows it
 (`trading/cover.rs`); anything else holds the cancel with `CANCEL_HELD`. Never cancel an entry on a
-stop's accepted answer alone, and never resend an unconfirmed one. README "Cancelling a partly filled entry".
+stop's accepted answer alone, and never resend an unconfirmed one. `CoverFilledPart` places it while the
+entry rests and never puts one back. README "Cancelling a partly filled entry".
 
 A plain cancel answered "never placed, already canceled, or filled" reads the order's final
 `orderStatus` before it ends (TEAL-1262): cancelled resolves, `filled` rejects `ORDER_GONE`
@@ -164,6 +165,16 @@ warning. Its fields (`orderId`, `symbol`, `side`, `amount`, `filled`) reach apps
 An attached bracket keeps its legs at the full size after a partial entry (live 2026-12-22).
 The cap is measured from mid (spot) or mark (perps), so a book whose best price is further away
 refuses a market order. `isMarket` triggers carry no `tif` to set.
+
+**A partial stop must still be worth $10 when it fires (TEAL-1424).** Hyperliquid tests it at the market price of that
+moment, so one that fires as price falls needs $11.12 at its trigger and any other $10.10; one that closes the whole position has no
+minimum. `trading/small_stop.rs` is the one check and `trading/small_stop_watch.rs` tells the trader when a position
+outgrows a resting stop; neither changes the trader's order. Table and rules: README "Small stops and take profits".
+
+**A setting nothing can be signed with is named, never corrected (TEAL-1452).** `setup_problem.rs` judges the vault
+and the private key exactly as signing does, so an account that signs is never named. Change both together, and
+`invalidAccountField` in safe-cex with them. No message may carry any part of the key. README "A saved setting
+nothing can be signed with".
 
 **Referral code (`ensureReferrer`, capability `referrer`, perps only, Rust engine only: the
 legacy TS venue never set it).** It is a signed write no user asked for, so `trading/referrer.rs`

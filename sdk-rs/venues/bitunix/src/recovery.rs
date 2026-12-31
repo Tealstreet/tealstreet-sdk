@@ -93,11 +93,18 @@ impl State {
         }
         false
     }
-    pub(crate) fn failed(&mut self, cx: &mut Cx<'_, Pending>, key: Key, pause: f64) {
+    /// Until when Bitunix wants no request.
+    pub(crate) fn paused_until(&self) -> f64 {
+        self.pause_until
+    }
+    pub(crate) fn pause_for(&mut self, cx: &mut Cx<'_, Pending>, pause: f64) {
         if pause > 0.0 {
             self.pause_until = self.pause_until.max(cx.now + pause);
             self.arm(cx);
         }
+    }
+    pub(crate) fn failed(&mut self, cx: &mut Cx<'_, Pending>, key: Key, pause: f64) {
+        self.pause_for(cx, pause);
         self.retry
             .failed_after(cx, key, (self.pause_until - cx.now).max(0.0));
     }

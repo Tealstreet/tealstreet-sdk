@@ -177,12 +177,15 @@ struct PublicTrade<'a> {
     tid: u64,
 }
 impl Hyperliquid {
-    fn found(&self, order: &safe_cex_engine::model::Order) -> String {
+    /// `triggered` is a stop that has fired, whose close has neither filled nor been refused yet.
+    fn found(&self, order: &safe_cex_engine::model::Order, triggered: bool) -> String {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Found<'a> {
             found: bool,
             order: &'a safe_cex_engine::model::Order,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            triggered: bool,
             #[serde(skip_serializing_if = "<[_]>::is_empty")]
             attached: &'a [crate::account::AttachedOrder],
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -193,6 +196,7 @@ impl Hyperliquid {
         serde_json::to_string(&Found {
             found: true,
             order,
+            triggered,
             attached,
             // Only until the list names it.
             attached_stop_client_id: entry
@@ -233,7 +237,7 @@ impl Hyperliquid {
                 };
                 let result = if let Some(index) = cached {
                     let order = &cx.store.orders()[index];
-                    self.found(order)
+                    self.found(order, false)
                 } else {
                     "{\"found\":false,\"definitive\":false}".into()
                 };
@@ -696,7 +700,7 @@ impl Hyperliquid {
                         } else {
                             OrderStatus::Canceled
                         };
-                        Ok(self.found(&order))
+                        Ok(self.found(&order, row.status == "triggered"))
                     } else {
                         Ok("{\"found\":false,\"definitive\":false}".into())
                     }

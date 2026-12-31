@@ -2455,6 +2455,21 @@ fn cumulative_quote_prices_and_equal_endpoint_corrections_preserve_native_units(
 }
 
 #[test]
+fn a_fill_priced_from_running_averages_has_no_binary_noise() {
+    let mut s = Session::new("INTX", false).ready();
+    let row = |filled: &str, average: &str| {
+        user_order("averaged", "BTC-PERP-INTX", "OPEN", filled, "2").replace(
+            "\"avg_price\":\"100\"",
+            &format!("\"avg_price\":\"{average}\""),
+        )
+    };
+    s.message(0, "snapshot", &format!("[{}]", row("41", "60321.4132")));
+    let next = row("42", "60321.420028571428571429");
+    s.message(1, "update", &format!("[{next}]"));
+    assert_eq!(execution_prices_and_amounts(&mut s.e), [(60321.7, 1.0)]);
+}
+
+#[test]
 fn invalid_incremental_quote_preserves_eligibility_for_its_corrected_receipt() {
     let mut s = Session::new("INTX", false).ready();
     let row = |filled: &str, average: &str| {

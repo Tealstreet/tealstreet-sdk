@@ -2,6 +2,7 @@
 mod account;
 mod history;
 mod history_wire;
+mod part_fill;
 mod private_wire;
 mod public;
 mod public_wire;
@@ -48,6 +49,7 @@ pub struct ApexOmni {
     public: public::Public,
     account: account::Account,
     trading: trading::Trading,
+    parts: part_fill::PartFills,
     proof: std::cell::RefCell<Option<(SocketId, String)>>,
     /// Successor reads a completing Background read queues after it retires.
     follow_ups: Vec<read::FollowUp>,
@@ -186,6 +188,7 @@ impl ApexOmni {
             public: public::Public::default(),
             account: account::Account::new(),
             trading: trading::Trading::default(),
+            parts: part_fill::PartFills::default(),
             proof: std::cell::RefCell::new(None),
             follow_ups: Vec::new(),
         }
@@ -246,6 +249,7 @@ impl Venue for ApexOmni {
         cx: &mut Cx<'_, Pending>,
         event: safe_cex_engine::socket_lifecycle::LifecycleEvent,
     ) -> Result<(), safe_cex_engine::socket_lifecycle::SocketError> {
+        self.tell_ended(cx);
         self.socket_event(cx, event)
     }
     fn socket_control(
@@ -309,6 +313,7 @@ impl Venue for ApexOmni {
         cx: &mut Cx<'_, Pending>,
         preflight: &safe_cex_engine::request_context::Preflight,
     ) {
+        self.tell_ended(cx);
         self.trading_ready(cx, preflight);
     }
     fn on_http_plan_ready(
@@ -316,6 +321,7 @@ impl Venue for ApexOmni {
         cx: &mut Cx<'_, Pending>,
         plan: &safe_cex_engine::request_context::Plan,
     ) {
+        self.tell_ended(cx);
         self.trading_plan_ready(cx, plan);
     }
     fn on_sign_error(
@@ -324,9 +330,14 @@ impl Venue for ApexOmni {
         pending: Pending,
         error: safe_cex_engine::VenueError,
     ) {
+        self.tell_ended(cx);
         cx.with_startup_request_failure(pending, error, |cx, pending, error| {
             self.failed(cx, pending, error);
         });
+    }
+    /// Its cancel of a symbol is the exchange's own request.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
     }
     fn guard_order_mutations(&self) -> bool {
         true
@@ -346,6 +357,7 @@ impl Venue for ApexOmni {
     /// The engine asks once per uncertain seal and re-asks while fenced; the fresh
     /// orders read reports through `orders_reconciled` after publication.
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
+        self.tell_ended(cx);
         self.reconcile_uncertain_placement(cx);
     }
     // Every published open-orders read commits its cover (`commit_orders`).
@@ -404,19 +416,27 @@ impl Venue for ApexOmni {
         self.start_public(cx);
     }
     fn on_public_feed(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.tell_ended(cx);
         self.revalue_public_positions(cx);
     }
-    fn on_open(&mut self, _: &mut Cx<'_, Pending>, _: SocketId) {}
+    fn on_open(&mut self, cx: &mut Cx<'_, Pending>, _: SocketId) {
+        self.tell_ended(cx);
+    }
     fn on_message(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId, text: &str) {
+        self.tell_ended(cx);
         if !self.public_message(cx, socket, text) {
             self.account_message(cx, socket, text);
         }
     }
-    fn on_close(&mut self, _: &mut Cx<'_, Pending>, _: SocketId, _: u16) {}
+    fn on_close(&mut self, cx: &mut Cx<'_, Pending>, _: SocketId, _: u16) {
+        self.tell_ended(cx);
+    }
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
+        self.tell_ended(cx);
         self.response(cx, pending, response);
     }
     fn on_item(&mut self, cx: &mut Cx<'_, Pending>, pending: &mut Pending, item: &str) {
+        self.tell_ended(cx);
         self.read_item(cx, pending, item);
     }
     fn on_stream_error(
@@ -425,6 +445,7 @@ impl Venue for ApexOmni {
         pending: Pending,
         response: Response<'_>,
     ) {
+        self.tell_ended(cx);
         let rejected = serde_json::from_str::<Envelope<'_>>(response.body)
             .ok()
             .and_then(|e| e.code)
@@ -441,6 +462,7 @@ impl Venue for ApexOmni {
         }
     }
     fn on_request_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
+        self.tell_ended(cx);
         self.transport_failed(cx, pending, error);
     }
     fn on_http_failed(
@@ -449,6 +471,7 @@ impl Venue for ApexOmni {
         pending: Pending,
         error: safe_cex_engine::VenueError,
     ) {
+        self.tell_ended(cx);
         // The engine's typed cause is kept; only Network may spend a native retry.
         match read::split(pending) {
             Split::Read(read, native) => self.read_transport_failed(cx, *read, native, error),
@@ -463,6 +486,7 @@ impl Venue for ApexOmni {
         _reason: safe_cex_engine::request_context::Error,
         error: safe_cex_engine::VenueError,
     ) {
+        self.tell_ended(cx);
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
             Pending::Candles(pending) => Self::candle_failed(cx, pending, error),
             Pending::Trade(request) => self.trading_failed(cx, request, error),
@@ -470,11 +494,13 @@ impl Venue for ApexOmni {
         });
     }
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
+        self.tell_ended(cx);
         if !self.public_timer(cx, timer) && !self.account_timer(cx, timer) {
             self.history_timer(cx, timer);
         }
     }
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
+        self.tell_ended(cx);
         if let Err(command) = self.public_command(cx, command)
             && let Err(command) = self.account_command(cx, command)
             && let Err(command) = self.trading_command(cx, command)

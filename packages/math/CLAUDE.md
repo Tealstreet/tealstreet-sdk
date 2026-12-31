@@ -15,8 +15,9 @@ Mathematical utilities for precision handling, rounding, distribution, and numer
 gone, on a value that is an exact multiple of the step. `0.7`, `2.9`, `8.2`
 and `0.29 / 0.01` all did the same.
 
-This is the round-DOWN branch of `script-api-core`'s `roundOrderSize`, which
-Hyperliquid SPOT placement uses so a buy cannot exceed the balance held.
+This is how `script-api-core`'s `roundOpeningSizeDown` rounds every opening order, so
+none is sent larger than entered (TEAL-1400). The Rust engine's
+`num::floor_to_step` uses the same tolerance: change both together.
 Under-sizing by a whole lot step is the opposite of the safe failure it exists
 to produce, and it reached the venue.
 

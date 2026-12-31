@@ -11,8 +11,10 @@ mod schedule;
 mod setting_slot;
 mod small_order;
 pub(crate) mod small_stop;
+pub(crate) mod small_stop_watch;
 mod stop_move;
 pub(crate) use stop_move::moves_whole_stop;
+mod trader_first;
 mod unknown_telemetry;
 mod write_plan;
 
@@ -117,7 +119,12 @@ pub struct Trading {
     beside: Vec<beside::Beside>,
     /// When the last write was handed over, and the end of the gap after it.
     sent_at: f64,
-    beside_timer: Option<TimerId>,
+    /// When the queue is looked at again, and the time that is due.
+    beside_timer: Option<(TimerId, f64)>,
+    /// The time at the last look at the queue, for where a job ends without one.
+    looked_at: f64,
+    /// A grid's stop went ahead of the trader's waiting actions, and none of those left since.
+    stop_had_turn: bool,
     /// A sent leverage or margin change waiting for its answer.
     setting: Option<setting_slot::SentSetting>,
     /// The market of a change that ended unconfirmed, until the orders held for it are refused.
@@ -145,6 +152,8 @@ pub struct Trading {
     last_write: f64,
     /// The engine retired the active job (no Cx there): `last_write` is stamped next turn.
     retired_unstamped: bool,
+    /// The separate stops filled parts were given (TEAL-1292).
+    separate_stops: safe_cex_engine::cover::Stops,
 }
 /// A read continuation is bound to one genuine preflight and its original bound.
 #[derive(Clone, Copy, PartialEq)]
@@ -216,8 +225,12 @@ struct Job {
     cover: Option<Box<cover::Cover>>,
     /// A plain limit amend's fill evidence (TEAL-1185); triggers and placements have none.
     fills: Option<Box<partial_fill::Fills>>,
-    /// Queued plain placements sharing this job's one order action.
+    /// Queued placements sharing this job's one order action.
     batch: Option<custody::Batch>,
+    /// A grid's own write: the trader's own go first (`trading/trader_first.rs`).
+    grid: bool,
+    /// When it was asked for.
+    asked_at: f64,
     /// The command's success answer when it is not the placed order IDs. Only the
     /// background referral write sets it, and its failure reports no Unknown outcome.
     result: Option<&'static str>,
@@ -297,6 +310,14 @@ impl Job {
             .as_ref()
             .is_some_and(stop_move::StopMove::waiting)
             || self.cover.as_ref().is_some_and(|cover| cover.waiting())
+    }
+    /// Whether `older` is still waiting for a stop this cancel has to count.
+    fn follows(&self, older: &Self) -> bool {
+        older.waiting()
+            && match (&self.cover, &older.cover) {
+                (Some(cover), Some(older)) => cover.follows(older),
+                _ => false,
+            }
     }
     fn urgent(&self, closes: beside::Closes<'_>) -> bool {
         self.replacing_stop.is_some()
@@ -413,7 +434,8 @@ const BUILDER_UNAPPROVED: &str = "Builder fee has not been approved.";
 const BUILDER_UNCONFIRMED: &str =
     "the builder fee approval is not confirmed; approve the builder fee, then retry";
 /// Hyperliquid refuses an order worth less than this.
-pub(crate) const MIN_ORDER_VALUE: f64 = 10.0;
+pub(crate) const MIN_ORDER_VALUE: f64 =
+    safe_cex_engine::order_minimum::HYPERLIQUID_PARTIAL_STOP.value;
 /// Batched order actions weigh `1 + floor(n / 40)`: up to 39 orders cost one request, 40 cost two.
 /// https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits
 const MAX_BATCH: usize = 40;
@@ -496,6 +518,9 @@ impl Effect {
     }
     fn is_cancel(&self) -> bool {
         matches!(self, Self::Cancel(_))
+    }
+    pub(super) fn changes_setting(&self) -> bool {
+        matches!(self, Self::Leverage { .. })
     }
     /// The background referral write: silent, and nothing to reconcile.
     fn is_referral(&self) -> bool {
@@ -652,6 +677,7 @@ impl Hyperliquid {
         let mut replacing_order = None;
         let mut amend_size = None;
         let mut cover = None;
+        let grid = trader_first::from_grid(cx.store, &command);
         let (command, steps) = match command {
             Command::PlaceOrders {
                 command,
@@ -675,10 +701,7 @@ impl Hyperliquid {
                 }
                 if !self.spot {
                     small_stop::mark_whole(cx.store, &mut orders);
-                    let minimum = |market: &Market, kind| {
-                        safe_cex_engine::Venue::order_minimum(self, market, kind)
-                    };
-                    if let Some(reason) = small_order::refusal(cx.store, &orders, minimum) {
+                    if let Some(reason) = small_order::refusal(cx.store, &orders) {
                         let error = safe_cex_engine::order_minimum::refused(reason);
                         cx.refuse_command(Operation::Mutation, error);
                         return;
@@ -689,11 +712,6 @@ impl Hyperliquid {
                 {
                     let refusal = not_sent(small.refusal("nothing was sent"));
                     cx.refuse_command(Operation::Mutation, refusal.kind(ErrorKind::InvalidInput));
-                    return;
-                }
-                if let Some(reason) = orders.iter().find_map(|o| small_stop::no_size(cx.store, o)) {
-                    let refusal = not_sent(reason).kind(ErrorKind::InvalidInput);
-                    cx.refuse_command(Operation::Mutation, refusal);
                     return;
                 }
                 (command, self.place_steps(orders))
@@ -723,6 +741,10 @@ impl Hyperliquid {
                     cover = protects;
                     (command, steps)
                 }
+            }
+            Command::CoverFilledPart { command, id } => {
+                cover = self.keep_cover(cx, &id);
+                (command, VecDeque::new())
             }
             // An algo's own lost order is still cancelled by its id and symbol. Any other
             // caller's rowless id needs its row or kept copy: "never placed" on the wrong
@@ -1015,6 +1037,8 @@ impl Hyperliquid {
                 cover,
                 fills,
                 batch: None,
+                grid,
+                asked_at: cx.now,
                 result: None,
             },
         );
@@ -1501,13 +1525,20 @@ impl Hyperliquid {
         }
     }
     fn take_next_trade(&mut self) -> Option<Job> {
+        let index = self.next_in_queue()?;
+        self.take_queued(index)
+    }
+    fn next_in_queue(&self) -> Option<usize> {
         let queue = &self.trading.queue;
         let closes = |order: &PlaceOrderOpts| self.sent_reduce_only(order);
         let waiting = self.held_jobs();
-        let index = queue
+        if let Some(index) = (0..queue.len()).find(|index| self.stop_is_due(&waiting, *index)) {
+            return Some(index);
+        }
+        queue
             .iter()
             .enumerate()
-            .filter(|(index, _)| !waiting[*index])
+            .filter(|(index, _)| !waiting[*index] && !self.trader_waits(&waiting, *index))
             .find_map(|(index, job)| {
                 (job.urgent(&closes)
                     && queue
@@ -1517,8 +1548,7 @@ impl Hyperliquid {
                         .all(|(older, waits)| *waits || job.independent(older)))
                 .then_some(index)
             })
-            .or_else(|| waiting.iter().position(|waits| !waits))?;
-        self.trading.queue.remove(index)
+            .or_else(|| waiting.iter().position(|waits| !waits))
     }
     fn remember_trade_effect(
         &mut self,
@@ -2646,7 +2676,7 @@ impl Hyperliquid {
             }
             let data = if let Some(result) = job.result {
                 serde_json::to_string(result).unwrap()
-            } else if job.cover.is_some() {
+            } else if job.cover.as_ref().is_some_and(|cover| !cover.keeps()) {
                 // A cancel answers no order IDs; the notice names the stop it placed.
                 "[]".into()
             } else if let Some(client_order_id) = job.replacement.as_ref() {
@@ -2938,7 +2968,7 @@ impl Hyperliquid {
             }
             if job.fills.is_some() {
                 let market = cx.store.market(&opts.symbol).ok_or("Market not found")?;
-                opts.amount = partial_fill::lot_floor(opts.amount, market.precision.amount);
+                opts.amount = safe_cex_engine::cover::lot_floor(opts.amount, market.precision.amount);
                 if opts.amount <= 0. {
                     return Err("Hyperliquid replacement remainder is below the lot minimum; the order was not changed".into());
                 }

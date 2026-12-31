@@ -1,3 +1,4 @@
+import { formatPriceAtStep } from '@tealstreet/utils/src/formatting/formatAtStep';
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import type { Ticker } from '@tealstreet/safe-cex/src/types';
@@ -22,7 +23,7 @@ abstract class BasePriceCommand extends TradingBaseCommand {
       const price = exchange.store?.tickers?.find((ticker) => ticker.symbol === symbol)?.[this.priceKey];
       resultMessages.push(
         price
-          ? `${this.priceKey[0].toUpperCase() + this.priceKey.slice(1)} Price: ${symbol} @ ${String(price)}`
+          ? `${this.priceKey[0].toUpperCase() + this.priceKey.slice(1)} Price: ${symbol} @ ${formatPriceAtStep(Number(price))}`
           : `Ticker ${symbol} was not found or is not loaded yet`,
       );
     }

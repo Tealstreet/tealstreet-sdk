@@ -94,7 +94,7 @@ fn caller_id_and_contract_amount_are_sent_verbatim_after_lot_adjustment() {
     let request = a.iter().find(|a| matches!(a, Action::Http(_))).unwrap();
     let Action::Http(r) = request else { panic!() };
     let body = r.body.as_deref().unwrap();
-    assert!(body.contains("\"sz\":\"2.35\""));
+    assert!(body.contains("\"sz\":\"2.34\""));
     assert!(body.contains("\"clOrdId\":\"Caller123\""));
     assert!(body.contains("\"px\":\"38000\""));
     assert!(r.headers.iter().any(|(k, _)| *k == "OK-ACCESS-SIGN"));
@@ -107,6 +107,108 @@ fn caller_id_and_contract_amount_are_sent_verbatim_after_lot_adjustment() {
     assert!(prepared(&mut e, 6.0).iter().any(
         |a| matches!(a, Action::Notice(Notice::CommandDone { result: s, .. }) if s == "[\"1234\"]")
     ));
+}
+
+/// TEAL-1400: the same request leaves, whether the order names contracts or coins and dollars.
+#[test]
+fn a_size_in_coins_or_dollars_sends_the_same_request_as_contracts() {
+    let sent = |inverse: bool, size: &str| {
+        let mut e = trading_engine();
+        let mut markets = e.store().markets().to_vec();
+        if inverse {
+            markets[0].is_inverse = Some(true);
+            markets[0].contract_size = Some(100.0);
+        }
+        e.store_mut().set_markets(markets);
+        let json = format!(
+            r#"{{"op":"placeOrders","command":1,"orders":[{{"symbol":"BTCUSDT","type":"limit","side":"buy","price":38000,"clientOrderId":"Same1",{size}}}]}}"#
+        );
+        let command = safe_cex_engine::command::decode_command(&json).unwrap();
+        e.handle(5.0, Event::Command(command));
+        let out = prepared(&mut e, 5.0);
+        let told = out.iter().find_map(|action| match action {
+            Action::Notice(Notice::Event(event)) if event.code == "order.size_sent" => {
+                Some(event.fields.clone())
+            }
+            _ => None,
+        });
+        (body(http(&out)).to_owned(), told)
+    };
+    for (inverse, contracts, size, unit, entered, cost) in [
+        (
+            false,
+            2.34,
+            r#""size":{"unit":"base","value":0.02345}"#,
+            "base",
+            0.02345,
+            0.0234,
+        ),
+        (
+            true,
+            5.12,
+            r#""size":{"unit":"quote","value":512.9}"#,
+            "quote",
+            512.9,
+            512.0,
+        ),
+    ] {
+        let (old, none) = sent(inverse, &format!(r#""amount":{contracts}"#));
+        let (new, told) = sent(inverse, size);
+        assert_eq!(new, old, "{unit}");
+        assert!(old.contains(&format!("\"sz\":\"{contracts}\"")), "{old}");
+        assert_eq!(none, None, "an amount is not told in coins");
+        assert_eq!(
+            told.unwrap(),
+            vec![
+                ("command", 1_u32.into()),
+                ("index", 0_u32.into()),
+                ("symbol", "BTCUSDT".into()),
+                ("unit", unit.into()),
+                ("sent", cost.into()),
+                ("entered", entered.into()),
+            ]
+        );
+    }
+}
+
+/// TEAL-1400: only the orders that go out are told as sent, and the answer names coins.
+#[test]
+fn a_sized_batch_with_a_row_below_the_minimum_tells_only_what_it_sends() {
+    let size = |value: f64| format!(r#""price":38000,"size":{{"unit":"base","value":{value}}}"#);
+    let row = |kind: &str, more: &str| {
+        format!(r#"{{"symbol":"BTCUSDT","type":"{kind}","side":"buy",{more}}}"#)
+    };
+    let close = row("market", &format!(r#"{},"reduceOnly":true"#, size(0.02)));
+    let (small, good) = (row("limit", &size(1e-9)), row("limit", &size(0.02)));
+    for (rows, places) in [
+        (format!("{small},{close},{good}"), vec![1_u32]),
+        (format!("{good},{small}"), vec![]),
+    ] {
+        let mut e = trading_engine();
+        let json = format!(r#"{{"op":"placeOrders","command":1,"orders":[{rows}]}}"#);
+        let command = safe_cex_engine::command::decode_command(&json).unwrap();
+        e.handle(5.0, Event::Command(command));
+        let out = prepared(&mut e, 5.0);
+        let told: Vec<_> = out
+            .iter()
+            .filter_map(|action| match action {
+                Action::Notice(Notice::Event(event)) if event.code == "order.size_sent" => {
+                    Some(event.fields[1].clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let wanted: Vec<_> = places.iter().map(|at| ("index", (*at).into())).collect();
+        assert_eq!(told, wanted, "{rows}");
+        let sent = out.iter().any(|a| matches!(a, Action::Http(_)));
+        assert_eq!(sent, !places.is_empty(), "{rows}");
+        if !sent {
+            assert!(out.iter().any(|a| matches!(a,
+                Action::Notice(Notice::CommandFailed { error, .. })
+                    if error.message.contains(" BTC is below ")
+                        && error.message.contains("none of the 2 orders were sent"))));
+        }
+    }
 }
 
 #[test]
@@ -345,7 +447,7 @@ fn rounded_caller_amount_cannot_split_and_rejects_whole_batch() {
         vec![
             order(r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":0.1}"#),
             order(
-                r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":0.26,"clientOrderId":"MustNotSplit"}"#,
+                r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":0.3,"clientOrderId":"MustNotSplit"}"#,
             ),
         ],
     );
@@ -1069,6 +1171,35 @@ fn conditional_amend_keeps_limit_execution_price_and_trigger_source() {
     assert!(body(a).contains("\"newTriggerPxType\":\"mark\""));
     assert!(body(a).contains("\"newSz\":\"3.15\""));
     assert!(!body(a).contains("clOrdId"));
+}
+
+/// TEAL-1400: the new total in coins, the way the resting order's own amount is changed.
+#[test]
+fn an_amend_with_a_size_sends_the_same_request_as_contracts() {
+    let sent = |json: &str, reduce_only: bool| {
+        let mut e = trading_engine();
+        let mut resting = stored("91", safe_cex_engine::model::OrderType::Limit);
+        resting.reduce_only = reduce_only;
+        e.store_mut().upsert_order(resting);
+        let command = safe_cex_engine::command::decode_command(json).unwrap();
+        e.handle(5.0, Event::Command(command));
+        prepared(&mut e, 5.0)
+    };
+    let size = r#"{"op":"amendOrderSize","command":2,"id":"91","symbol":"BTCUSDT","price":38000,"size":{"unit":"base","value":0.03145}}"#;
+    // An opening order never grows past what was entered; a closing one takes the nearest step.
+    for (reduce_only, contracts) in [(false, "3.14"), (true, "3.15")] {
+        let amount = format!(
+            r#"{{"op":"amendOrder","command":2,"id":"91","price":38000,"amount":{contracts}}}"#
+        );
+        let (old, new) = (sent(&amount, reduce_only), sent(size, reduce_only));
+        assert_eq!(body(http(&new)), body(http(&old)));
+        assert!(body(http(&new)).contains(&format!("\"newSz\":\"{contracts}\"")));
+    }
+    let elsewhere = sent(
+        r#"{"op":"amendOrderSize","command":2,"id":"91","symbol":"ETHUSDT","size":{"unit":"base","value":1}}"#,
+        false,
+    );
+    assert!(!elsewhere.iter().any(|a| matches!(a, Action::Http(_))));
 }
 
 #[test]

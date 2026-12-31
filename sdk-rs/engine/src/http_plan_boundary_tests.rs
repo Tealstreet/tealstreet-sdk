@@ -243,11 +243,11 @@ fn deferred(refuse_ready: bool) {
         if refuse_ready { 100. } else { 200. },
         Event::TimerFired { timer },
     );
+    let actions = e.drain_actions().collect::<Vec<_>>();
     assert_eq!(
         e.venue.deferred, 1,
         "released Plan lock left deferred cancel parked without another event"
     );
-    let actions = e.drain_actions().collect::<Vec<_>>();
     assert_eq!(actions.iter().filter(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 8, result }) if result == "deferred cancel")).count(), 1);
     assert_eq!(actions.iter().filter(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 7, error }) if error.outcome == Some(crate::Outcome::NotSent))).count(), 1);
     assert!(!actions.iter().any(|a| matches!(

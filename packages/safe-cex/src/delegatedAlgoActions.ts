@@ -1,7 +1,9 @@
+import type { DelegatedGridAction } from './delegatedGridActions';
 import type { ChaserOrderOptions } from './webworker/chaserOrder/ChaserOrderOptions';
 import type { TwapOptions } from './webworker/twap/TwapOptions';
 import type { TwapState } from './webworker/twap/TwapState';
 
+import { isDelegatedGridData } from './delegatedGridActions';
 import {
   delegatedKeys as keys,
   delegatedNumber as number,
@@ -14,6 +16,7 @@ type State = Omit<TwapState, 'activeMarket'> & { activeMarket: { symbol: string 
 export type ChaserAmendment = { id: string; update: { limitPrice?: number; offset?: number; maxAttempts?: number } };
 export type TwapAmendment = { id: string; update: { intervalMs?: number; remainingSlices?: number } };
 export type DelegatedAlgoAction =
+  | DelegatedGridAction
   | { kind: 'algo'; op: 'exec'; data: { command: string; symbol?: string } }
   | { kind: 'algo'; op: 'chaser:start'; data: ChaserOrderOptions }
   | { kind: 'algo'; op: 'chaser:amend'; data: ChaserAmendment }
@@ -218,6 +221,6 @@ export function isDelegatedAlgoAction(v: Record<string, unknown>): v is Record<s
         )
       );
     default:
-      return false;
+      return isDelegatedGridData(v.op, d);
   }
 }

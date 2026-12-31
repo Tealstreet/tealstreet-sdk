@@ -396,6 +396,13 @@ fn conditional_cancel_all_waits_for_real_native_identity_in_a_post_write_census(
     assert_eq!(h.writes(), 0);
     h.reply(census, &protective_census(&client));
     assert_eq!(h.result(), Some("[]"));
+    // The stop was still on its way when this one came, so it stays.
+    assert_eq!(h.writes(), 0);
+    assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 8, error } if error.message == safe_cex_engine::error::KEPT_AFTER_CANCEL_ALL)));
+    h.command(Command::CancelSymbolOrders {
+        command: 9,
+        symbol: "E-BTC-USDT".into(),
+    });
     let cancel = h.take(Method::Post, "/fapi/v2/cancel");
     assert_eq!(body(&cancel)["orderId"], "456");
     assert_eq!(body(&cancel)["conditionOrder"], true);
@@ -403,7 +410,7 @@ fn conditional_cancel_all_waits_for_real_native_identity_in_a_post_write_census(
     assert!(h.notices.iter().any(|n| matches!(
         n,
         Notice::CommandDone {
-            command: 8,
+            command: 9,
             result: _
         }
     )));
@@ -461,11 +468,16 @@ fn conditional_census_superseded_by_stream_cannot_authorize_cancel_all() {
         .find(|(_, url)| url.contains("fapiws.bitrue.com"))
         .unwrap()
         .0;
+    h.handle(700.0, Event::WsOpened { socket });
     h.handle(700.0, Event::WsMessage { socket, text: r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":999,"S":"BUY","o":"LIMIT","x":"NEW","X":"NEW","q":"1","z":"0","p":"2000"}}"# });
     h.collect();
     h.reply(census, &protective_census(&client));
     assert!(h.failed());
+    // Only the entry that arrived meanwhile goes, under the ID its own row gave.
+    let cancel = h.take(Method::Post, "/fapi/v2/cancel");
+    assert_eq!(body(&cancel)["orderId"], "999");
     assert_eq!(h.writes(), 0);
+    h.reply(cancel, r#"{"code":"0","data":{"orderId":999}}"#);
     assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 8, error } if error.legacy_text().contains("confirm"))));
 }
 #[test]
@@ -533,6 +545,12 @@ fn conditional_census_accepts_rewritten_zero_and_missing_client_ids_without_trus
         let census = post_write_census(&mut h);
         h.reply(census, &protective_census(client));
         assert_eq!(h.result(), Some("[]"));
+        assert_eq!(h.writes(), 0);
+        assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 8, error } if error.message == safe_cex_engine::error::KEPT_AFTER_CANCEL_ALL)));
+        h.command(Command::CancelSymbolOrders {
+            command: 9,
+            symbol: "E-BTC-USDT".into(),
+        });
         let cancel = h.take(Method::Post, "/fapi/v2/cancel");
         assert_eq!(body(&cancel)["orderId"], "456");
         assert_eq!(body(&cancel)["conditionOrder"], true);
@@ -552,6 +570,7 @@ fn complete_post_write_empty_census_proves_no_open_protection_and_releases_cance
     h.reply(census, r#"{"code":"0","data":[]}"#);
     assert_eq!(h.result(), Some("[]"));
     assert_eq!(h.writes(), 0);
+    // The answer names no order, but the complete list read after it shows that none is left.
     assert!(h.notices.iter().any(|n| matches!(
         n,
         Notice::CommandDone {
@@ -1673,4 +1692,42 @@ fn an_unrelated_cancel_does_not_wait_for_a_long_scaled_order() {
         assert_eq!(run.count("/fapi/v2/order"), 200);
         assert!(run.result(LADDER).is_ok());
     }
+}
+
+/// TEAL-1440: an order first seen part filled may be older than the session, but not one placed here.
+#[test]
+fn a_placed_orders_first_execution_is_announced_even_without_its_last_quantity() {
+    let mut h = Harness::new();
+    let listen = h.take(Method::Post, "listenKey");
+    h.reply(listen, r#"{"code":"0","data":{"listenKey":"replay-key"}}"#);
+    let socket = h
+        .sockets
+        .iter()
+        .find(|(_, url)| url.contains("fapiws.bitrue.com"))
+        .unwrap()
+        .0;
+    h.handle(700.0, Event::WsOpened { socket });
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}]"#);
+    let request = h.take(Method::Post, "/fapi/v2/order");
+    h.reply(request, r#"{"code":"0","data":{"orderId":999}}"#);
+    h.e.take_frame(h.now);
+    let mut announced = |id: u32| {
+        let text = format!(
+            r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"E_BTCUSDT","i":{id},"S":"BUY","o":"LIMIT","x":"TRADE","X":"FILLED","q":"0.003","z":"3","p":"2000","ap":"2000"}}}}"#
+        );
+        h.handle(
+            800.0,
+            Event::WsMessage {
+                socket,
+                text: &text,
+            },
+        );
+        h.e.take_frame(800.0).is_some_and(|frame| {
+            safe_cex_engine::wire::sections(frame)
+                .any(|(kind, _)| kind == safe_cex_engine::wire::section::FILLS)
+        })
+    };
+    assert!(announced(999));
+    assert!(!announced(999));
+    assert!(!announced(1000), "never seen, and not placed here");
 }
