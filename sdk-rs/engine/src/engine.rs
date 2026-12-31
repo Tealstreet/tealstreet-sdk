@@ -5843,6 +5843,14 @@ pub trait Venue {
     }
     /// An unclear answer about one order leaves the cancels after it unsent.
     #[cfg(feature = "cancel-split")]
+    /// Whether a part of which nothing could leave is tried again in halves rather than each family
+    /// alone. Only for a venue whose shared cancel treats every order as its own cancel would.
+    fn halves_unsent_cancels() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
     fn unclear_cancel_stops_the_rest() -> bool
     where
         Self: Sized,
@@ -8597,11 +8605,13 @@ impl<V: Venue> Engine<V> {
                     let fenced = false;
                     let splits = &mut cx.io.core.cancel_splits;
                     let halts = V::unclear_cancel_stops_the_rest();
+                    let halves = V::halves_unsent_cancels();
                     let family = |id: &str, row: Option<&crate::model::Order>| match row {
                         Some(order) => venue.cancel_family(order),
                         None => venue.acknowledged_cancel_family(id),
                     };
-                    let first = splits.begin(&command, cx.store, fenced, halts, group, family);
+                    let first =
+                        splits.begin(&command, cx.store, fenced, halts, halves, group, family);
                     first.unwrap_or(command)
                 } else {
                     command

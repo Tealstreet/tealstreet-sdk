@@ -38,10 +38,20 @@ struct Rig {
 impl Rig {
     /// Orders whose IDs start alike (`a-1`, `a-2`) are one family.
     fn new(rows: Vec<Order>, max: usize, one_symbol: bool) -> Self {
-        Self::halting(rows, max, one_symbol, false)
+        Self::ruled(rows, max, one_symbol, false, false)
     }
 
     fn halting(rows: Vec<Order>, max: usize, one_symbol: bool, halts_unclear: bool) -> Self {
+        Self::ruled(rows, max, one_symbol, halts_unclear, false)
+    }
+
+    fn ruled(
+        rows: Vec<Order>,
+        max: usize,
+        one_symbol: bool,
+        halts_unclear: bool,
+        halves: bool,
+    ) -> Self {
         let mut store = Store::default();
         let asked: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
         store.set_orders(rows);
@@ -54,6 +64,7 @@ impl Rig {
             &store,
             false,
             halts_unclear,
+            halves,
             |_| CancelGroup {
                 key: 1,
                 max,
@@ -356,6 +367,7 @@ fn unlisted(rows: Vec<Order>, asked: &[(&str, &str)]) -> Rig {
         &store,
         false,
         false,
+        false,
         |_| CancelGroup {
             key: 1,
             max: 20,
@@ -592,7 +604,15 @@ fn cancel_anyway_stays_so_in_every_part() {
     };
     let mut splits = Splits::default();
     let own = |_: &str, row: Option<&Order>| row.map(|order| order.id.clone());
-    let first = splits.begin(&command, &store, false, false, |_| CancelGroup::ALONE, own);
+    let first = splits.begin(
+        &command,
+        &store,
+        false,
+        false,
+        false,
+        |_| CancelGroup::ALONE,
+        own,
+    );
     let anyway = |part: Option<Command>, id: &str| matches!(part, Some(Command::CancelOrdersWithoutStop { ids, .. }) if ids == [id]);
     assert!(anyway(first, "1"));
     let end = splits.terminal(COMMAND, Ok("[]".into()));
@@ -617,6 +637,7 @@ fn a_client_id_two_orders_share_is_not_told_as_missing() {
     let first = splits.begin(
         &command,
         &store,
+        false,
         false,
         false,
         |_| CancelGroup::ALONE,
@@ -660,12 +681,12 @@ fn a_stop_kept_for_a_part_filled_entry_is_told_in_the_apps_words() {
     assert_eq!(message, text);
 }
 
-/// One order that something else is cancelling is found in a few steps, and the others stay
+/// Where the venue asks for halves, one order that something else is cancelling is found in a few steps, and the others stay
 /// together: alone, each of fifty would wait for the answer to the one before it.
 #[test]
 fn a_request_that_could_not_leave_is_halved() {
     let ids = ["a", "b", "c", "d", "e", "f", "g", "h"];
-    let mut own = Rig::new(limits(&ids), 50, false);
+    let mut own = Rig::ruled(limits(&ids), 50, false, false, true);
     let mut sent = Vec::new();
     let result = loop {
         let clash = own.part.contains(&"c".to_owned());

@@ -136,6 +136,8 @@ struct Split {
     stopped: Option<VenueError>,
     /// `Venue::unclear_cancel_stops_the_rest`.
     halts_unclear: bool,
+    /// `Venue::halves_unsent_cancels`.
+    halves: bool,
     /// What went wrong beside the orders it names, such as a cancelled entry's stop that may
     /// still be open.
     asides: Vec<VenueError>,
@@ -181,6 +183,7 @@ impl Splits {
         store: &Store,
         fenced: bool,
         halts_unclear: bool,
+        halves: bool,
         group: impl Fn(&Order) -> CancelGroup,
         family: impl Fn(&str, Option<&Order>) -> Option<String>,
     ) -> Option<Command> {
@@ -281,6 +284,7 @@ impl Splits {
             fenced,
             stopped: None,
             halts_unclear,
+            halves,
             asides: Vec::new(),
             done: None,
         });
@@ -655,10 +659,16 @@ impl Split {
             row.or(whole).filter(|_| self.halts_unclear)
         });
         if error.outcome == Some(Outcome::NotSent) && stops.is_none() {
-            // Nothing went out, so the refusal may be about any one of them. Halves find it in a
-            // few steps and keep the others together: alone, each of fifty would wait for the
-            // answer to the one before it.
+            // Nothing went out, so the refusal may be about any one of them.
             let mut families = families(&self.targets, part.iter().copied());
+            if families.len() > 1 && !self.halves {
+                for family in families.into_iter().rev() {
+                    self.queue.push_front(family);
+                }
+                return;
+            }
+            // Halves find it in a few steps and keep the others together: alone, each of fifty
+            // would wait for the answer to the one before it.
             if families.len() > 1 {
                 let second = families.split_off(families.len().div_ceil(2));
                 self.queue.push_front(second.concat());
