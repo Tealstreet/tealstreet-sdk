@@ -48,6 +48,7 @@ import type {
   PrintKind,
   RunCommandResult,
   UpdateOrderPatch,
+  UpdateOrderResult,
 } from '../api/CoreApi.types';
 
 export type MaybePromise<T> = T | Promise<T>;
@@ -100,7 +101,7 @@ export interface CoreAdapter {
   placeOrders(opts: ReadonlyArray<Omit<PlaceOrderOptions, 'account'>>, account: string): MaybePromise<PlaceOrdersResult>;
   cancelOrder(orderId: string, opts: { account: string; symbol?: string }): MaybePromise<void>;
   cancelOrders(filter: CancelFilter, account: string): MaybePromise<{ canceled: number }>;
-  updateOrder(orderId: string, patch: UpdateOrderPatch, account: string): MaybePromise<void>;
+  updateOrder(orderId: string, patch: UpdateOrderPatch, account: string): MaybePromise<UpdateOrderResult>;
   amendEntryStop(entryOrderId: string, stopPrice: number, account: string): MaybePromise<void>;
   closePosition(opts: Omit<ClosePositionOpts, 'account'>, account: string): MaybePromise<ClosePositionResult>;
   /** `side` names one leg of a hedge-mode position. Hosts whose venue has no

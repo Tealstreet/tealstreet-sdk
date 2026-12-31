@@ -90,6 +90,7 @@ connect({ url, getToken: async () => token, ...keys }).then(
   write(
     'src/types.ts',
     `import { type BaseExchange, type ExchangeName, type ExchangeOptions, OrderSide, OrderType } from '@tealstreet/cosigned-client';
+import { HyperliquidApprovalError, prepareHyperliquidApprovals } from '@tealstreet/cosigned-client/hyperliquid';
 export const orders = (exchange: BaseExchange) => [
   exchange.placeOrder({ symbol: 'BTC', side: 'buy', type: 'limit', amount: 1, price: 1 }),
   exchange.placeOrders([{ symbol: 'BTC', side: OrderSide.Sell, type: OrderType.Market, amount: 1 }]),
@@ -109,6 +110,14 @@ export const options: ExchangeOptions[] = [
   // @ts-expect-error: nor is another venue's broker
   { ...keys, extra: { okxBrokerId: '' } },
 ];
+export async function approve(account: string, sign: (typedData: string) => Promise<string>) {
+  const prepared = await prepareHyperliquidApprovals({ account, chainId: 1, apiWallet: { name: 'app', validUntil: 0 } });
+  const signatures: { fee?: string; apiWallet?: string } = {};
+  for (const { kind, typedData } of prepared.requests) signatures[kind] = await sign(JSON.stringify(typedData));
+  const { options: approved } = await prepared.submit(signatures);
+  return approved satisfies ExchangeOptions | undefined;
+}
+export const isTaken = (error: unknown) => error instanceof HyperliquidApprovalError && error.code === 'nameTaken';
 `,
   );
   write('package.json', JSON.stringify({ private: true, type: 'module' }));
