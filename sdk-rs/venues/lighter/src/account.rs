@@ -2892,13 +2892,15 @@ impl Lighter {
                         .order_source
                         .insert(order.id.clone(), order.last_update);
                     // Only an accepted terminal frame ends the order's records.
+                    let client_index = client_order_index(row);
                     if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
                         self.account.modify_executed.remove(&order.id);
                         self.account.frame_times.remove(&order.id);
+                        // The placement's answer names the client index.
+                        cx.order_ended(client_index.as_deref().unwrap_or(&order.id));
                     } else {
                         self.note_order_write(&order.id, venue_time);
                     }
-                    let client_index = client_order_index(row);
                     let group_leg = client_index
                         .as_deref()
                         .and_then(|index| Some((index, self.group_leg(index)?)));

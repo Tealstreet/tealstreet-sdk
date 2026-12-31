@@ -1461,6 +1461,7 @@ impl Kraken {
             cx.store.remove_orders(&[id]);
         } else {
             self.account_order_removed(cx, id);
+            cx.order_ended(id);
         }
     }
     fn map_order(&self, cx: &Cx<'_, Pending>, row: OrderWire<'_>) -> Result<Order, &'static str> {

@@ -2814,6 +2814,7 @@ impl BitgetFutures {
                                     .terminal
                                     .insert(order.id.clone(), cx.now + 10_000.0);
                                 self.account.opened.remove(&order.id);
+                                cx.order_ended(&order.id);
                                 // A first sight of a terminal row (a post-only that crossed) still shows.
                                 if cx.store.order(&order.id).is_none()
                                     && order
