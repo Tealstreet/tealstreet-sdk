@@ -4,6 +4,7 @@ import { OrderStatus, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { ConnectionMonitor } from './ConnectionMonitor';
 import { formatBaseSize } from './formatBaseSize';
 import { formatPriceCompact } from '@tealstreet/utils/src/formatting';
+import { displayPriceStep } from './marketPrecision';
 import chalk from 'chalk';
 
 /**
@@ -209,7 +210,7 @@ export function formatPrompt(options: PromptOptions): PromptInfo {
   if (connStatus) info.connectionIndicator = connStatus.trim();
 
   // Build token values
-  const pricePrecision = market?.precision?.price;
+  const pricePrecision = displayPriceStep(market, price, position?.entryPrice);
   const currency = market?.base;
 
   // When the selected account isn't connected yet, the `{conn}` slot carries

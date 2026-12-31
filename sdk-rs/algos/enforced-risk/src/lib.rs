@@ -11,6 +11,7 @@ pub mod host;
 pub mod js;
 pub mod landed_fills;
 pub mod messages;
+pub mod native_size_text;
 pub mod port;
 pub mod reservations;
 pub mod settings;

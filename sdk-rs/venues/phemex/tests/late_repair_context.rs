@@ -48,6 +48,13 @@ fn terminals(actions: &[Action], id: u32) -> Vec<Result<String, String>> {
         })
         .collect()
 }
+/// How a cancel-all ends beside a lost placement, which may still arrive (TEAL-1409).
+fn unconfirmed() -> Vec<Result<String, String>> {
+    vec![Err(
+        "An earlier order hasn’t been confirmed and may still be open. Check your open orders."
+            .into(),
+    )]
+}
 fn command_terminals(actions: &[Action]) -> usize {
     actions
         .iter()
@@ -216,11 +223,7 @@ impl Harness {
     fn owe(&mut self, client: &str, side: OrderSide) -> (u32, HttpRequest) {
         let (_, r) = self.lose(client, side);
         let (id, a) = self.cancel_all();
-        assert_eq!(
-            terminals(&a, id),
-            vec![Ok("[]".into())],
-            "empty immediate cancel completes natively"
-        );
+        assert_eq!(terminals(&a, id), unconfirmed(), "ended at once");
         (id, r)
     }
     fn owe_concurrent(&mut self, clients: &[(&str, OrderSide)]) {
@@ -232,7 +235,7 @@ impl Harness {
             self.lose_pending(id, &request);
         }
         let (id, actions) = self.cancel_all();
-        assert_eq!(terminals(&actions, id), vec![Ok("[]".into())]);
+        assert_eq!(terminals(&actions, id), unconfirmed());
     }
     fn stream(&mut self, mut rows: Vec<Value>, raw: bool) -> Vec<Action> {
         let stamp = ((self.now + 1.) * 1e6) as u64;
@@ -589,7 +592,7 @@ fn native_nonempty_cancel_all_retains_its_result_then_repairs_only_the_owed_orde
     let r = deletes(&a).remove(0);
     assert_eq!(p(&r, "orderID").as_deref(), Some("known"));
     let a = h.reply(&r, 200, &accept("known"));
-    assert_eq!(terminals(&a, old), vec![Ok("[]".into())]);
+    assert_eq!(terminals(&a, old), unconfirmed());
     let mut row = live_row("native-a");
     row["clOrdID"] = json!("owed-a");
     let a = h.stream(vec![row], false);
@@ -613,7 +616,7 @@ fn concurrent_lost_placements_share_one_bulk_request_after_repeated_cancel_all()
     let mut h = boot("Hedged", true, false);
     h.owe_concurrent(&[("owed-a", OrderSide::Buy), ("owed-b", OrderSide::Buy)]);
     let (id, again) = h.cancel_all();
-    assert_eq!(terminals(&again, id), vec![Ok("[]".into())]);
+    assert_eq!(terminals(&again, id), unconfirmed());
     assert!(deletes(&again).is_empty());
     let (id, refused) = h.query_command(|command| Command::PlaceOrders {
         command,

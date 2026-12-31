@@ -1,7 +1,7 @@
 //! The trader's own actions go ahead of a grid's waiting writes (`trading/trader_first.rs`).
 mod support;
 
-use safe_cex_engine::client_order_id::{GRID_MARKER, first_stop_id};
+use safe_cex_engine::client_order_id::{self, GRID_MARKER, first_stop_id};
 use safe_cex_engine::model::CancelOrderRef;
 use safe_cex_engine::{
     Action, Command, Engine, Event, HttpRequest, Notice, Response, SocketId, TimerId, VenueError,
@@ -14,8 +14,9 @@ use support::*;
 const GAP: f64 = 340.;
 const TRADER: u32 = 1;
 
+/// The same ID each time, given out as a grid's own are.
 fn grid_id(n: u32) -> String {
-    format!("{GRID_MARKER}{n:024x}")
+    client_order_id::grid_id(0, n)
 }
 
 /// One account, long 2 BTC, whose every write is answered `answers` ms after it left. A write
@@ -623,4 +624,23 @@ fn a_chase_holds_up_a_first_stop_for_a_second_at_most() {
             }
         }
     }
+}
+
+/// The first eight digits alone prove nothing: anyone can send them. Such a stop waits behind the
+/// trader's own like order without an answer, as every other does (lead, 2026-12-30).
+#[test]
+fn an_id_that_only_looks_like_a_grids_gets_no_grid_rights() {
+    let mut run = Run::new(100.);
+    run.lost = Some(0);
+    run.grid_stops_from("BTC", 0, 1);
+    run.later(3_000.);
+    let mut copied = stop("BTC", 1.);
+    copied["clientOrderId"] = json!(format!("{GRID_MARKER}f00000000000000000badc0de"));
+    run.place(TRADER, copied);
+    run.later(1_100.);
+    assert_eq!(
+        run.writes.len(),
+        1,
+        "it could be a second copy of the first"
+    );
 }

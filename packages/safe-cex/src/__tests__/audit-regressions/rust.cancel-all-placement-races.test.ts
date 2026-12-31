@@ -101,6 +101,60 @@ describe('Rust cancel-all placement scopes', () => {
     expect(completed).toBe(true);
   });
 
+  // TEAL-1409: an order without an answer may still arrive, so "all cancelled" would be wrong.
+  const unconfirmed = () => {
+    const message = 'An earlier order hasn’t been confirmed and may still be open. Check your open orders.';
+    return Object.assign(new Error(message), { outcome: 'unknown' });
+  };
+
+  it('asks for a coin held since an earlier page, though no order is listed on it', async () => {
+    const { exchange, command } = setup('okx');
+    Object.assign((exchange as any).host, { unansweredOrders: () => 'BTCUSDT,ETHUSDT' });
+    command.mockRejectedValue(unconfirmed());
+    await expect(exchange.cancelAllOrders()).rejects.toMatchObject({
+      outcome: 'unknown',
+      message: unconfirmed().message,
+    });
+    expect(command.mock.calls.map(([call]) => call.symbol)).toEqual(['BTCUSDT', 'ETHUSDT']);
+  });
+
+  it.each([
+    ['holds the whole account', () => ''],
+    [
+      'cannot say what it holds',
+      () => {
+        throw new Error('no answer');
+      },
+    ],
+  ])('is not confirmed when no coin is known and the engine %s', async (_, unansweredOrders) => {
+    const { exchange, command } = setup('okx');
+    Object.assign((exchange as any).host, { unansweredOrders });
+    await expect(exchange.cancelAllOrders()).rejects.toMatchObject({
+      outcome: 'unknown',
+      message: unconfirmed().message,
+    });
+    expect(exchange.emitAndLogError).toHaveBeenCalledOnce();
+    expect(command).not.toHaveBeenCalled();
+    // The orders it does know are still cancelled.
+    await exchange.cancelAllOrders(['BTCUSDT']).catch(() => undefined);
+    expect(command.mock.calls.map(([call]) => call)).toEqual([{ op: 'cancelSymbolOrders', symbol: 'BTCUSDT' }]);
+  });
+
+  it('is done when nothing is held and nothing is open', async () => {
+    const { exchange } = setup('okx');
+    Object.assign((exchange as any).host, { unansweredOrders: () => undefined });
+    await expect(exchange.cancelAllOrders()).resolves.toBeUndefined();
+  });
+
+  it('keeps the outcome unknown beside a coin whose cancel was refused, and names both', async () => {
+    const { exchange, command } = setup('okx');
+    Object.assign((exchange as any).host, { unansweredOrders: () => 'BTCUSDT,ETHUSDT' });
+    command.mockRejectedValueOnce(unconfirmed()).mockRejectedValueOnce(new Error('refused'));
+    const error = await exchange.cancelAllOrders().catch((failure: unknown) => failure);
+    expect(error).toMatchObject({ outcome: 'unknown' });
+    expect(String(error)).toMatch(/cancel-all failed: BTCUSDT: An earlier order.*; ETHUSDT: refused/);
+  });
+
   it('retains rejected or uncertain placement scopes conservatively across later cancel-all calls', async () => {
     const { exchange, command } = setup('phemex');
     command.mockRejectedValueOnce(new Error('placement rejected or response lost'));

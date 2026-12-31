@@ -15,6 +15,7 @@ use super::exposure::{
     merge_sorted, orders_at_tie, remembered, resolve_max_loss, taker_fee_of, valid_or_undefined,
     valid_price, valid_size, walk_to_flat,
 };
+use super::small_stop::{Part, SmallStops};
 use super::{
     BeyondCause, EPSILON, EntrySet, EntrySource, Lot, MASS_GRAIN, MAX_FLOOR_BRACKETS,
     MAX_TERM_WORLDS, MAX_TIE_ORDERS, MAX_TIE_PRICES, MAX_TIE_WORK, ModelOptions, ModelUnknown,
@@ -1980,12 +1981,69 @@ pub(crate) fn walk_trade(
         .flatten()
         .map(walked_leg)
         .collect();
+    let mut attached_stop = valid_or_undefined(options.attached_stop);
+    let part_of = |leg: &WalkedLeg, order_id: Option<String>| Part {
+        order_id,
+        at: leg.trigger.or((!leg.market_filled).then_some(leg.price)),
+        size: leg.native_size,
+    };
+    let parts = resting_entries
+        .iter()
+        .map(|entry| part_of(&entry.leg, entry.cause.named.order_id.clone()))
+        .chain(candidate_legs.iter().map(|leg| part_of(leg, None)))
+        .collect();
+    if let Some(mut small) = SmallStops::of(book, side, position.native_size, parts) {
+        let stops: Vec<(f64, f64)> = collect
+            .walk_items
+            .iter()
+            .map(|stop| (stop.price, stop.remaining))
+            .collect();
+        let dropped = small.dropped(&stops);
+        let mut index = 0;
+        collect.walk_items.retain(|item| {
+            let kept = !dropped[index];
+            index += 1;
+            let is_edited = matches!(&item.role, WalkRole::Stop(stop) if options.stop_override.as_ref()
+                .is_some_and(|edit| stop.order_id.as_ref() == Some(&edit.order_id)));
+            if !kept && is_edited {
+                override_stop_priced = false;
+                override_stop_protects_nothing = true;
+            }
+            kept
+        });
+        has_venue_stop = !collect.walk_items.is_empty();
+        fires_at_once = collect
+            .walk_items
+            .iter()
+            .any(|stop| stop.price == reference);
+        for (index, entry) in resting_entries.iter_mut().enumerate() {
+            if entry
+                .valid_stop()
+                .is_some_and(|stop| small.drops_bracket(index, stop))
+            {
+                entry.stop = Some(None);
+                entry.leg.known_stops = None;
+                entry.bracket_unread = false;
+                entry.cause = Rc::new(BeyondCause {
+                    stop: Some(None),
+                    bracket_unread: false,
+                    ..(*entry.cause).clone()
+                });
+            }
+        }
+        if attached_stop.is_some_and(|stop| {
+            (0..candidate_legs.len())
+                .any(|leg| small.drops_bracket(resting_entries.len() + leg, stop))
+        }) {
+            attached_stop = None;
+        }
+    }
     let mixed_brackets = !options.unbracketed_only
         && resting_entries
             .iter()
             .any(|leg| leg.leg.native_size != 0.0 && !leg.owns_stop())
         && (resting_entries.iter().any(Resting::owns_stop)
-            || valid_price(options.attached_stop)
+            || attached_stop.is_some()
             || (options.carry_bracket && !candidate_legs.is_empty()));
 
     let planned = if is_long {
@@ -1995,7 +2053,7 @@ pub(crate) fn walk_trade(
     };
     let planned_stop =
         planned.filter(|planned| valid_price(Some(*planned)) && walk.on_loss_side(*planned));
-    let own_bracket = valid_or_undefined(options.attached_stop);
+    let own_bracket = attached_stop;
     let attached_exit = own_bracket.map(|bracket| walk.exit_fill(bracket, true));
     // an entry whose bracket cannot be read may carry any bracket no farther than the host's record, or none
     let bracket_unknown: Vec<&Resting> = resting_entries
@@ -3188,6 +3246,7 @@ mod tests {
             reduce_only_market: true,
             attached_stop_on_resting: true,
             entry_stop_refused: None,
+            partial_stop_minimum: None,
             entry_stop_replacement_of: None,
             bracket_stop_of: None,
             known_stops_of: None,

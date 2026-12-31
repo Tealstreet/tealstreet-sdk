@@ -5,6 +5,7 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../Com
 import { GREEN, RED, RESET, DIM, CYAN } from './colors';
 import { formatBaseSize, formatOrderBaseSize } from '../../utils/formatBaseSize';
 import { marketRefusal } from '../../utils/resolveMarketSymbol';
+import { displayPriceStep } from '../../utils/marketPrecision';
 
 /**
  * Chart line for position or order overlay
@@ -399,7 +400,7 @@ export function formatPositionSummary(position: Position | null | undefined, mar
   const side = position.side === PositionSide.Long ? 'Long' : 'Short';
   const sideColor = position.side === PositionSide.Long ? GREEN : RED;
   const sizeStr = formatBaseSize(position.contracts, market);
-  const entryStr = formatPrice(position.entryPrice, market?.precision?.price ?? 2);
+  const entryStr = formatPrice(position.entryPrice, displayPriceStep(market, position.entryPrice));
   const pnlColor = position.unrealizedPnl >= 0 ? GREEN : RED;
   const pnlStr =
     position.unrealizedPnl >= 0
@@ -524,11 +525,11 @@ export class ChartCommand extends TradingBaseCommand {
 
       // Get market precision
       const market = exchange.store?.markets?.find((m) => m.symbol === targetSymbol);
-      const pricePrecision = market?.precision?.price ?? 2;
 
       // Get current price info
       const ticker = exchange.store?.tickers?.find((t) => t.symbol === targetSymbol);
       const lastPrice = ticker?.last ?? candles[candles.length - 1].close;
+      const pricePrecision = displayPriceStep(market, lastPrice);
       const firstClose = candles[0].close;
 
       // Get position and orders for chart lines

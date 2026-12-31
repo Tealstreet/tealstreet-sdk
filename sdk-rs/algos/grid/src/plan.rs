@@ -2,6 +2,7 @@
 //! reason a grid cannot start.
 
 use crate::rounding::{Round, from_steps, steps, to_step};
+use safe_cex_engine::order_minimum::{HYPERLIQUID_PARTIAL_STOP, PartialStopMinimum};
 use serde::{Deserialize, Serialize};
 
 pub const MIN_GRID_LEVELS: u32 = 2;
@@ -61,21 +62,6 @@ pub struct MarketRules {
     pub contract_size: f64,
 }
 
-/// How far past its trigger Hyperliquid lets a market stop fill (its own 10%, whatever price
-/// the order was sent with).
-const STOP_SLIPPAGE: f64 = 0.1;
-const BUY_STOP_MARGIN: f64 = 0.01;
-
-/// The price a stop's value is measured at: the venue checks its minimum when the stop fires,
-/// and a sell can fill below its trigger. A buy fills around its trigger, so 1% is kept in hand,
-/// as for every other stop that buys on Hyperliquid (lead, 2026-12-31).
-pub(crate) fn stop_fill_price(side: GridSide, stop_price: f64) -> f64 {
-    match side {
-        GridSide::Long => stop_price * (1.0 - STOP_SLIPPAGE),
-        GridSide::Short => stop_price / (1.0 + BUY_STOP_MARGIN),
-    }
-}
-
 impl MarketRules {
     fn price(&self, value: f64, round: Round) -> f64 {
         let step = self.price_digits.map_or(self.price_tick, |digits| {
@@ -83,6 +69,26 @@ impl MarketRules {
             self.price_tick.max(10f64.powi(place).min(1.0))
         });
         to_step(value, step, round)
+    }
+
+    /// The smallest order worth `value` at `price`.
+    fn least(&self, value: f64, price: f64) -> f64 {
+        let least = self.min_amount.max(value / (price * self.contract_size));
+        to_step(least, self.amount_step, Round::Up).max(self.amount_step)
+    }
+
+    pub(crate) fn least_order(&self, price: f64) -> f64 {
+        self.least(self.min_notional, price)
+    }
+
+    /// The smallest stop that is sure to work when it fires. Its value at the trigger is the
+    /// engine's own number, so a grid never sends one the engine refuses (lead, 2026-12-31).
+    pub(crate) fn least_stop(&self, side: GridSide, stop_price: f64) -> f64 {
+        let minimum = PartialStopMinimum {
+            value: self.min_notional,
+            ..HYPERLIQUID_PARTIAL_STOP
+        };
+        self.least(minimum.at_trigger(side == GridSide::Long), stop_price)
     }
 
     fn valid(&self) -> bool {
@@ -439,15 +445,8 @@ pub(crate) fn build(
     let level_lots = (total_lots(price_sum) / count).floor();
     // The order worth the least decides the minimum, and no reduce-only exemption is
     // assumed. `prices[0]` is a short's lowest close or a long's lowest open.
-    let meets_minimum = |price: f64| {
-        let minimum = steps(
-            market
-                .min_amount
-                .max(market.min_notional / (price * market.contract_size)),
-            market.amount_step,
-            Round::Up,
-        )
-        .max(1.0);
+    let meets_minimum = |least: f64| {
+        let minimum = steps(least, market.amount_step, Round::Nearest);
         if level_lots >= minimum {
             Ok(())
         } else {
@@ -457,7 +456,7 @@ pub(crate) fn build(
             })
         }
     };
-    meets_minimum(prices[0])?;
+    meets_minimum(market.least_order(prices[0]))?;
     let level_size = from_steps(level_lots, market.amount_step);
 
     // Opens are post-only and closes rest one spacing away, so a normal round trip pays
@@ -542,7 +541,7 @@ pub(crate) fn build(
         });
     }
 
-    meets_minimum(stop_fill_price(params.side, stop_price))?;
+    meets_minimum(market.least_stop(params.side, stop_price))?;
 
     Ok(GridPlan {
         side: params.side,
@@ -559,12 +558,21 @@ pub(crate) fn build(
 mod tests {
     use super::*;
 
-    /// What a stop must be worth at its trigger for a minimum of $10.
+    /// What a stop must be worth at its trigger for a minimum of $10, as the engine has it.
     #[test]
-    fn a_stop_keeps_the_minimum_where_it_can_fill() {
+    fn a_stop_keeps_the_engines_minimum() {
+        let market = MarketRules {
+            price_tick: 0.01,
+            price_digits: Some(5),
+            amount_step: 0.0001,
+            min_amount: 0.0,
+            min_notional: 10.0,
+            contract_size: 1.0,
+        };
         for (side, worth) in [(GridSide::Long, 11.12), (GridSide::Short, 10.10)] {
-            assert!(stop_fill_price(side, worth) >= 10.0 - 1e-9);
-            assert!(stop_fill_price(side, worth - 0.02) < 10.0);
+            let falls = side == GridSide::Long;
+            assert_eq!(HYPERLIQUID_PARTIAL_STOP.at_trigger(falls), worth);
+            assert!((market.least_stop(side, 1.0) - worth).abs() < 1e-9);
         }
     }
 }

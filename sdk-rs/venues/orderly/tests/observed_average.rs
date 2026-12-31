@@ -307,8 +307,17 @@ fn native_binary_subtraction_is_not_lot_or_decimal_rounded() {
             2,
             r#""totalExecutedQuantity":0.3,"averageExecutedPrice":100"#
         ),
-        [((30.0 - 20.0) / amount, amount)]
+        [(100.0, amount)]
     );
+}
+
+#[test]
+fn a_fill_priced_from_running_averages_has_no_binary_noise() {
+    let (mut engine, socket) = fresh();
+    let first = r#""totalExecutedQuantity":41,"averageExecutedPrice":60321.4132"#;
+    let next = r#""totalExecutedQuantity":42,"averageExecutedPrice":60321.420028571428571429"#;
+    assert_eq!(report(&mut engine, socket, 1, first), [(60321.4132, 41.0)]);
+    assert_eq!(report(&mut engine, socket, 2, next), [(60321.7, 1.0)]);
 }
 
 #[test]
@@ -396,7 +405,7 @@ fn exact_binary_growth_does_not_use_epsilon_to_infer_quote() {
             3,
             r#""totalExecutedQuantity":0.4,"averageExecutedPrice":100"#
         ),
-        [(40.0 / amount, amount)]
+        [(400.0, amount)]
     );
 }
 

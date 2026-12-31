@@ -5,7 +5,7 @@
 //! same effect as one that came a moment earlier, which a grid must handle anyway.
 use super::*;
 use safe_cex_engine::Store;
-use safe_cex_engine::client_order_id::{GRID_FIRST_STOP, GRID_MARKER};
+use safe_cex_engine::client_order_id::{GRID_FIRST_STOP, GRID_MARKER, is_from_grid};
 
 /// How long after a write a grid's next one still leaves the turn to a trader's action that
 /// waits for an answer. A longer wait is for a lost answer, which must not hold up a grid's stops.
@@ -45,12 +45,16 @@ impl Job {
 }
 
 /// Whether a grid sent this command: placements of its own, or a cancel of its own orders that
-/// it asks for itself. The trader cancelling a grid's order is the trader's own action.
+/// it asks for itself. The trader cancelling a grid's order is the trader's own action, and so is
+/// an order whose ID only looks like a grid's. No client can set `own_orders`.
 pub(super) fn from_grid(store: &Store, command: &Command) -> bool {
     let own = |id: Option<&str>| id.is_some_and(|id| id.starts_with(GRID_MARKER));
     match command {
         Command::PlaceOrders { orders, .. } => {
-            !orders.is_empty() && orders.iter().all(|o| own(o.client_order_id.as_deref()))
+            !orders.is_empty()
+                && orders
+                    .iter()
+                    .all(|o| (o.client_order_id.as_deref()).is_some_and(is_from_grid))
         }
         Command::CancelOrdersWithSymbols {
             orders,
