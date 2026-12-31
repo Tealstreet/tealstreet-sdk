@@ -67,7 +67,7 @@ the reader of the phone app people have today, with the oldest one a fresh insta
 the oldest one that still connects. It fails naming the exchange, field and value.
 
 - **Pin owner: after each phone update is live, the mobile release lane sets `app` and `sdkCommit` in `sdk-rs/harness/released-app.json` to that update's version and the SDK commit it contains.** `oldest` moves to a new store build's own version and commit only once the previous store build is out of use: a phone that has it can still open with its own reader.
-- The same step looks up `oldestInUse`: the oldest app version that connected in the last 30 days.
+- The same step looks up `oldestInUse`: the oldest app version that connected in the last 7 days.
   Move it only when that version has gone. A value only it refuses is sent the older way, like one `oldest` refuses.
 - Version 53.1 only logs a capability it cannot read and still loads the account, so the check prints
   "Not fatal there" for one and goes on; a row it reads wrongly still fails.
