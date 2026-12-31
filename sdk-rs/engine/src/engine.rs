@@ -12054,6 +12054,8 @@ mod streaming_tests {
         scoped: bool,
         needs_stored: bool,
         passes_cancelled: bool,
+        /// It has no room for another request.
+        full: bool,
         commands: Vec<Command>,
     }
 
@@ -12210,7 +12212,12 @@ mod streaming_tests {
                 ..Capabilities::BASE
             }
         }
-        fn on_command(&mut self, _cx: &mut Cx<'_, Self::Pending>, command: Command) {
+        fn on_command(&mut self, cx: &mut Cx<'_, Self::Pending>, command: Command) {
+            if self.full {
+                use crate::request_context::{Error, Operation};
+                let _ = cx.reject_command_entry(Operation::Mutation, Error::Capacity);
+                return;
+            }
             match &command {
                 Command::SubscribeOrderBook { .. } => self.book_subscribers += 1,
                 Command::UnsubscribeOrderBook { .. } => {
@@ -12751,6 +12758,288 @@ mod streaming_tests {
             }
             assert_eq!(all[1], (2, end.to_owned()), "{new}, {how}");
         }
+    }
+
+    /// A batch on two coins names its orders, not their coins. A cancel-all of one coin asks only for
+    /// an order whose row shows that coin.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_leaves_an_order_on_another_coin_alone() {
+        let batch = |command| {
+            let order = |symbol: &str| serde_json::json!({"symbol": symbol, "type": "limit", "side": "buy", "price": 80, "amount": 1});
+            Event::Command(Command::PlaceOrders {
+                command,
+                orders: serde_json::from_value(serde_json::json!([order("A"), order("B")]))
+                    .unwrap(),
+            })
+        };
+        let entry = r#""type":"limit","side":"buy""#;
+        for (before, listed, last, end) in [
+            // This venue's request for the whole coin misses an order without a row.
+            (true, false, Some("s2:A"), "Unknown"),
+            (true, true, Some("s2:A"), "done"),
+            (false, false, None, "Unknown"),
+            (false, true, Some("c2:8"), "done"),
+        ] {
+            let case = format!("before {before}, listed {listed}");
+            let mut engine = with_orders(&["1"]);
+            if before {
+                engine.handle(0., batch(3));
+            } else {
+                amend(&mut engine, 1, "1");
+            }
+            cancel_all(&mut engine, 2);
+            if !before {
+                engine.handle(0., batch(3));
+            }
+            sent(&mut engine);
+            if before {
+                answer(&mut engine, 2, "ok");
+            }
+            if listed {
+                list(&mut engine, "8", entry);
+                let mut other = engine.store.order("8").unwrap().clone();
+                other.id = "9".into();
+                other.symbol = "B".into();
+                engine.store.upsert_order(other);
+            }
+            answer(&mut engine, 3, r#"["8","9"]"#);
+            end_row(&mut engine, "1");
+            if !before {
+                answer(&mut engine, 1, "refused");
+            }
+            let mut ends = ended(&mut engine);
+            let asked = sent(&mut engine);
+            assert_eq!(asked, Vec::from_iter(last.map(str::to_owned)), "{case}");
+            if last.is_some() {
+                answer(&mut engine, 2, "ok");
+                ends.extend(ended(&mut engine));
+            }
+            assert_eq!(ends.last(), Some(&(2, end.into())), "{case}");
+        }
+    }
+
+    /// An order whose row arrives while the last request is out was not in it, so it is cancelled by ID
+    /// before the whole is done.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_asks_for_an_order_whose_row_arrives_during_its_last_request() {
+        for over in [false, true] {
+            let mut engine = with_orders(&["1"]);
+            let order = |symbol: &str| serde_json::json!({"symbol": symbol, "type": "limit", "side": "buy", "price": 80, "amount": 1});
+            let orders = serde_json::json!([order("A"), order("B")]);
+            engine.handle(
+                0.,
+                Event::Command(Command::PlaceOrders {
+                    command: 1,
+                    orders: serde_json::from_value(orders).unwrap(),
+                }),
+            );
+            cancel_all(&mut engine, 2);
+            answer(&mut engine, 2, "ok");
+            answer(&mut engine, 1, r#"["8","9"]"#);
+            assert_eq!(ended(&mut engine), [(1, "done".into())]);
+            assert_eq!(sent(&mut engine).last().unwrap(), "s2:A");
+            list(&mut engine, "8", r#""type":"limit","side":"buy""#);
+            let mut other = engine.store.order("8").unwrap().clone();
+            other.id = "9".into();
+            other.symbol = "B".into();
+            engine.store.upsert_order(other);
+            if over {
+                end_row(&mut engine, "8");
+            }
+            answer(&mut engine, 2, "ok");
+            if !over {
+                assert!(ended(&mut engine).is_empty(), "8 may still be open");
+                assert_eq!(sent(&mut engine), ["c2:8"]);
+                answer(&mut engine, 2, "ok");
+            }
+            assert_eq!(ended(&mut engine), [(2, "done".into())], "over {over}");
+            assert!(sent(&mut engine).is_empty());
+        }
+    }
+
+    /// A batch of an entry and a stop names both IDs, not which is which. Only a row tells: the entry is
+    /// cancelled, the stop stays, and until then neither is told as either.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_tells_the_entry_from_the_stop_of_one_batch_by_their_rows() {
+        let entry = r#""type":"limit","side":"buy""#;
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        for listed in [true, false] {
+            let mut engine = with_orders(&["1"]);
+            let order = |fields: &str| -> crate::model::PlaceOrderOpts {
+                serde_json::from_str(&format!(
+                    r#"{{"symbol":"A","price":80,"amount":1,{fields}}}"#
+                ))
+                .unwrap()
+            };
+            amend(&mut engine, 1, "1");
+            engine.handle(
+                0.,
+                Event::Command(Command::PlaceOrders {
+                    command: 3,
+                    orders: vec![order(entry), order(stop)],
+                }),
+            );
+            cancel_all(&mut engine, 2);
+            answer(&mut engine, 3, r#"["8","9"]"#);
+            if listed {
+                list(&mut engine, "8", entry);
+                list(&mut engine, "9", stop);
+            }
+            sent(&mut engine);
+            answer(&mut engine, 1, "now 1");
+            ended(&mut engine);
+            let last = if listed { "c2:1,8" } else { "c2:1" };
+            assert_eq!(sent(&mut engine), [last]);
+            answer(&mut engine, 2, "ok");
+            let end = if listed { "partial" } else { "Unknown" };
+            assert_eq!(ended(&mut engine).last(), Some(&(2, end.into())));
+        }
+    }
+
+    /// A stop that has a name does not stand for another one that was accepted without.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_named_stop_does_not_hide_one_without_a_name() {
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        let mut engine = with_orders(&["1"]);
+        amend(&mut engine, 1, "1");
+        cancel_all(&mut engine, 2);
+        place(&mut engine, 3, stop);
+        place(&mut engine, 4, stop);
+        answer(&mut engine, 3, "now 9");
+        answer(&mut engine, 4, "ok");
+        answer(&mut engine, 1, "now 1");
+        ended(&mut engine);
+        assert_eq!(sent(&mut engine).last().unwrap(), "c2:1");
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "Unknown".into())]);
+    }
+
+    /// Nobody knows the symbol of this order, so a cancel of one symbol under way does not answer for
+    /// it: it gets a cancel of its own after that.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_of_an_order_on_an_unknown_symbol_goes_out_itself() {
+        let mut engine = with_orders(&["1"]);
+        cancel_all(&mut engine, 1);
+        cancel(&mut engine, 2, &["7"]);
+        assert_eq!(sent(&mut engine), ["s1:A"]);
+        answer(&mut engine, 1, "ok");
+        assert_eq!(ended(&mut engine), [(1, "done".into())]);
+        assert_eq!(sent(&mut engine), ["c2:7"]);
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "done".into())]);
+    }
+
+    /// The last request had no room, but nothing was left for it: the whole is done, and says so once.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_whose_last_request_has_no_room_still_ends() {
+        for left in [false, true] {
+            let mut engine = with_orders(&["1", "2"]);
+            amend(&mut engine, 1, "1");
+            cancel_all(&mut engine, 2);
+            answer(&mut engine, 2, "ok");
+            if !left {
+                end_row(&mut engine, "1");
+            }
+            engine.venue.full = true;
+            answer(&mut engine, 1, "now 1");
+            let ends: Vec<_> = (ended(&mut engine).into_iter())
+                .filter(|own| own.0 == 2)
+                .collect();
+            let end = if left { "Unknown" } else { "done" };
+            assert_eq!(ends, [(2, end.into())], "left {left}");
+        }
+    }
+
+    /// A stop beside the cancel-all that never had an answer may be there, so no request for the whole
+    /// symbol goes out.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_beside_a_stop_without_an_answer_spares_it() {
+        for scoped in [true, false] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.scoped = scoped;
+            place(
+                &mut engine,
+                1,
+                r#""type":"stop_market","side":"sell","reduceOnly":true"#,
+            );
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine).last().unwrap(), "c2:1");
+            answer(&mut engine, 2, "ok");
+            answer(&mut engine, 1, "unknown");
+            assert_eq!(ended(&mut engine).last(), Some(&(2, "Unknown".into())));
+            assert!(sent(&mut engine).is_empty(), "scoped {scoped}");
+        }
+    }
+
+    /// A stop placed while the symbol's own cancel-all is on its way may have been taken by it.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_stop_placed_beside_a_symbol_wide_request_is_not_told_as_open() {
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        for (during, over, end) in [
+            (true, false, "Unknown"),
+            (true, true, "done"),
+            (false, false, "partial"),
+        ] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.scoped = false;
+            place(&mut engine, 1, r#""type":"limit","side":"buy""#);
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine).last().unwrap(), "s2:A");
+            if !during {
+                answer(&mut engine, 2, "ok");
+                sent(&mut engine);
+            }
+            place(&mut engine, 3, stop);
+            answer(&mut engine, 3, "now 9");
+            if during {
+                answer(&mut engine, 2, "ok");
+            }
+            list(&mut engine, "9", stop);
+            if over {
+                end_row(&mut engine, "9");
+            }
+            answer(&mut engine, 1, "refused");
+            let ends = ended(&mut engine);
+            assert_eq!(
+                ends.last(),
+                Some(&(2, end.into())),
+                "during {during}, over {over}"
+            );
+        }
+    }
+
+    /// An opening order that arrived beside the last request for the whole symbol may have missed it.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn an_order_opened_beside_the_last_symbol_wide_request_is_cancelled_too() {
+        let mut engine = with_orders(&["1"]);
+        engine.venue.scoped = false;
+        place(
+            &mut engine,
+            1,
+            r#""type":"stop_market","side":"sell","reduceOnly":true"#,
+        );
+        cancel_all(&mut engine, 2);
+        assert_eq!(sent(&mut engine).last().unwrap(), "c2:1");
+        answer(&mut engine, 2, "ok");
+        answer(&mut engine, 1, "refused");
+        ended(&mut engine);
+        assert_eq!(sent(&mut engine), ["s2:A"]);
+        place(&mut engine, 3, r#""type":"limit","side":"buy""#);
+        answer(&mut engine, 3, "now 9");
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(3, "done".into())]);
+        assert_eq!(sent(&mut engine).last().unwrap(), "c2:9");
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "done".into())]);
     }
 
     /// The resting orders do not wait for a placement under way.
@@ -14421,6 +14710,7 @@ mod streaming_tests {
             scoped: true,
             needs_stored: false,
             passes_cancelled: true,
+            full: false,
             commands: Vec::new(),
         });
         engine.start(0.0);
@@ -14462,6 +14752,7 @@ mod streaming_tests {
             scoped: true,
             needs_stored: false,
             passes_cancelled: true,
+            full: false,
             commands: Vec::new(),
         })
     }

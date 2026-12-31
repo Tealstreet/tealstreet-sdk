@@ -173,6 +173,14 @@ struct Write {
     accepted: Option<u64>,
 }
 
+/// An order whose row still has to say which symbol it is on, or whether it opens or closes: the
+/// command that named it had several symbols, or orders of both kinds.
+struct Stray {
+    id: String,
+    closes: Closes,
+    crossed: bool,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Closes {
     No,
@@ -184,6 +192,12 @@ impl Write {
     fn on(&self, symbol: &str) -> bool {
         symbol.is_empty()
             || (self.symbols.as_ref()).is_none_or(|own| own.iter().any(|name| name == symbol))
+    }
+
+    /// Whether every order it names is on `symbol`.
+    fn only_on(&self, symbol: &str) -> bool {
+        symbol.is_empty()
+            || (self.symbols.as_ref()).is_some_and(|own| own.iter().all(|name| name == symbol))
     }
 
     /// Whether a complete order list read after its answer shows all it left.
@@ -238,8 +252,16 @@ struct Sweep {
     /// One was accepted without a readable ID: only the symbol's own cancel-all is sure to
     /// reach it.
     unnamed: bool,
-    /// The same for a stop or closing order, which stays: its row says so once it is listed.
+    /// The same for a stop or closing order, which stays: its row says so once it is listed. One
+    /// without an answer counts too.
     unnamed_stop: bool,
+    /// Placements admitted while a symbol-wide request was on its way: it may have come before them
+    /// or after.
+    crossed: Vec<CommandId>,
+    /// The orders those named.
+    crossing: Vec<String>,
+    /// Orders not told apart yet. None is asked for by ID.
+    strays: Vec<Stray>,
     /// An earlier order on the symbol was unconfirmed when it began.
     uncertain: bool,
     /// Some order was cancelled ahead of the last request.
@@ -360,9 +382,9 @@ impl Splits {
                 symbols: Some(orders.iter().map(|own| own.symbol.clone()).collect()),
                 edits: None,
                 closes: match (orders.iter().any(closing), orders.iter().all(closing)) {
-                    (_, true) => Closes::All,
-                    (true, _) => Closes::Mixed,
-                    _ => Closes::No,
+                    (false, _) => Closes::No,
+                    (true, true) => Closes::All,
+                    (true, false) => Closes::Mixed,
                 },
                 accepted: None,
             },
@@ -389,7 +411,12 @@ impl Splits {
             _ => return,
         };
         for own in self.sweeps.iter_mut().filter(|own| own.follows(&write)) {
-            own.placed_since |= write.edits.is_none();
+            if write.edits.is_none() {
+                own.placed_since = true;
+                if own.wide && own.stage != Stage::Waiting {
+                    own.crossed.push(write.command);
+                }
+            }
         }
         self.writes.push(write);
     }
@@ -807,6 +834,17 @@ impl Splits {
             }
         }
         let own = &mut self.sweeps[at];
+        if own.stage == Stage::Last
+            && own.wide
+            && result.is_ok()
+            && !own.crossing.is_empty()
+            && own.askable(store)
+        {
+            // An opening order that arrived beside the last request may have missed it.
+            own.begun = true;
+            own.stage = Stage::Waiting;
+            return Terminal::Held;
+        }
         if own.stage == Stage::First {
             own.begun |= match &result {
                 Ok(_) => true,
@@ -843,6 +881,13 @@ impl Splits {
         let unsure = own.uncertain
             || locks.uncertain(&own.symbol)
             || own.unanswered
+            || (own.kept.iter()).any(|id| own.crossing.contains(id) && own.is_open(id, store))
+            // Unless the last request reached every order on the symbol.
+            || !own.strays.is_empty()
+                && !(own.stage == Stage::Last
+                    && own.wide
+                    && !own.misses
+                    && own.strays.iter().all(|stray| !stray.crossed))
             || match own.stage {
                 Stage::Whole => own.left_beside(store),
                 _ => {
@@ -1074,6 +1119,9 @@ impl Sweep {
             unanswered: false,
             unnamed: false,
             unnamed_stop: false,
+            crossed: Vec::new(),
+            crossing: Vec::new(),
+            strays: Vec::new(),
             uncertain: locks.uncertain(symbol),
             begun: false,
             by_id: false,
@@ -1133,7 +1181,9 @@ impl Sweep {
     /// The orders a symbol-wide request that went well has ended.
     fn taken(&self) -> Vec<String> {
         let unseen = |id: &&String| {
-            self.stage == Stage::Last && !(self.misses && self.unlisted.contains(id))
+            self.stage == Stage::Last
+                && !(self.misses && self.unlisted.contains(id))
+                && !self.crossing.contains(id)
                 || !self.arrived.contains(id)
         };
         let reached = self.reached.iter().filter(|_| self.sent && !self.misses);
@@ -1145,7 +1195,11 @@ impl Sweep {
 
     /// Whether one that went out whole left an order of `beside` open, or can't tell.
     fn left_beside(&self, store: &Store) -> bool {
-        let taken = |id: &String| self.settled.contains(id) || is_over(id, store);
+        let elsewhere = |id: &String| {
+            let row = store.order(id);
+            row.is_some_and(|row| !self.symbol.is_empty() && row.symbol != self.symbol)
+        };
+        let taken = |id: &String| self.settled.contains(id) || is_over(id, store) || elsewhere(id);
         !self.beside.is_empty() || self.unnamed || !self.arrived.iter().all(taken)
     }
 
@@ -1233,6 +1287,17 @@ impl Sweep {
                 }
             }
             let own = self.covers.iter().position(|id| id == edited);
+            if let Some(id) = answer.renames().filter(|id| *id != edited)
+                && !write.only_on(&self.symbol)
+                && store.order(id).is_none()
+            {
+                self.covers.retain(|own| own != edited);
+                return self.strays.push(Stray {
+                    id: id.clone(),
+                    closes: Closes::Mixed,
+                    crossed: false,
+                });
+            }
             match (own, answer.renames()) {
                 (Some(at), Some(id)) if id != edited => {
                     self.covers[at].clone_from(id);
@@ -1262,39 +1327,79 @@ impl Sweep {
             }
             return;
         }
+        let crossed = self.crossed.contains(&write.command);
         let ids = match answer {
             Answer::Orders(ids) => ids,
             Answer::Refused => return,
             Answer::Unnamed if write.closes == Closes::No => {
                 self.unnamed = true;
+                self.unanswered |= crossed;
                 return;
             }
             Answer::Unnamed => {
                 self.unnamed_stop = true;
+                self.unanswered |= crossed;
                 return;
             }
+            // A symbol-wide request could still take a stop that did arrive.
             Answer::Lost => {
+                self.unnamed_stop |= write.closes != Closes::No;
                 self.unanswered = true;
                 return;
             }
         };
+        let known = write.only_on(&self.symbol);
         for id in ids {
-            let closes = match write.closes {
-                Closes::No => false,
-                Closes::All => true,
-                Closes::Mixed => store.order(id).is_none_or(|row| closing_row(row, store)),
+            let stray = Stray {
+                id: id.clone(),
+                closes: write.closes,
+                crossed,
             };
-            self.name(id);
-            match closes {
-                true => self.kept.push(id.clone()),
-                false => self.covers.push(id.clone()),
+            let told = stray.closes != Closes::Mixed || store.order(id).is_some();
+            match known && told {
+                true => self.count(stray, store),
+                // A symbol-wide request that has not left yet reaches it, if it is on the symbol.
+                false if self.wide && !self.sent && !self.misses && !crossed => {}
+                false => self.strays.push(stray),
             }
         }
         self.look(store);
     }
 
+    /// Counts a new order on this symbol: an opening one is cancelled too, any other stays.
+    fn count(&mut self, new: Stray, store: &Store) {
+        let Stray {
+            id,
+            closes,
+            crossed,
+        } = new;
+        let closes = match closes {
+            Closes::No => false,
+            Closes::All => true,
+            Closes::Mixed => store.order(&id).is_none_or(|row| closing_row(row, store)),
+        };
+        self.name(&id);
+        if crossed {
+            self.crossing.push(id.clone());
+        }
+        match closes {
+            true => self.kept.push(id),
+            false => self.covers.push(id),
+        }
+    }
+
     /// Notes which of the named orders the venue lists by now.
     fn look(&mut self, store: &Store) {
+        // The request the venue has now was made from its rows, and this one had none yet.
+        let missed = self.wide && self.misses && self.stage == Stage::Last;
+        for mut stray in std::mem::take(&mut self.strays) {
+            stray.crossed |= missed;
+            match store.order(&stray.id) {
+                None => self.strays.push(stray),
+                Some(row) if row.symbol == self.symbol => self.count(stray, store),
+                Some(_) => {}
+            }
+        }
         self.unlisted.retain(|id| store.order(id).is_none());
     }
 
@@ -1316,6 +1421,8 @@ impl Sweep {
             if new.is_empty()
                 && self.kept.is_empty()
                 && !self.unnamed_stop
+                && self.strays.iter().all(|own| own.closes == Closes::No)
+                && self.crossing.is_empty()
                 && !self.placed_since
                 && !self.names_more(store)
                 && locks.clear_of(&self.symbol)
@@ -1332,7 +1439,9 @@ impl Sweep {
                 }
             }
         }
-        self.unanswered |= self.unnamed || self.unnamed_stop && self.kept.is_empty();
+        // A stop that no answer named may be the unnamed one, and it stays.
+        let found = self.kept.iter().any(|id| !self.arrived.contains(id));
+        self.unanswered |= self.unnamed || self.unnamed_stop && !found;
         let (mut ids, given_up): (Vec<_>, Vec<_>) =
             (self.left(store).into_iter()).partition(|id| self.may_ask(id));
         self.doubted.extend(given_up);

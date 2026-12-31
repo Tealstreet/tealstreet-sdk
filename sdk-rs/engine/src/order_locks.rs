@@ -563,12 +563,14 @@ impl OrderLocks {
         });
         let symbol = row.map_or(symbol, |row| &row.symbol);
         self.active.iter().find_map(|(command, held)| {
-            let covered = (held.all_symbol.as_ref())
-                .is_some_and(|all| all.is_empty() || symbol.is_empty() || symbol == all);
+            let covered =
+                (held.all_symbol.as_ref()).is_some_and(|all| all.is_empty() || symbol == all);
+            // It may be on that symbol, so it waits, but the answer says nothing of it.
+            let maybe = held.all_symbol.is_some() && symbol.is_empty();
             // Its entry's cancel ends a leg too, never the other way round.
             let named =
                 |own: &String| own == id || own == root && row.is_some_and(|r| r.id != *own);
-            (covered || held.ids.iter().any(|own| own == root)).then(|| Busy {
+            (covered || maybe || held.ids.iter().any(|own| own == root)).then(|| Busy {
                 command: *command,
                 cancels: held.cancel_only && (covered || held.named.iter().any(named)),
             })
