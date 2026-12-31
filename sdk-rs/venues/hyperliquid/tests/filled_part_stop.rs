@@ -1086,10 +1086,16 @@ fn a_late_fill_moves_a_small_whole_position_to_one_stop_and_no_warning_comes_bet
         seen.extend(run.answer(&place, &RESTING.replace("50", "51")));
         let shown = run.show(&stop(51, "80", "0.3", &all));
         assert_eq!(cancelled_ids(&writes(&shown)[0]), [50], "only now");
-        assert!(said(&shown).contains("0.3 filled. A separate stop at 80 covers"));
-        seen.extend(run.answer(&writes(&shown)[0], CANCELLED));
-        assert!(done(&seen), "{seen:?}");
+        // Told with the answer to that cancel, when nothing is left to go wrong.
+        let ended = run.answer(&writes(&shown)[0], CANCELLED);
+        assert!(done(&ended), "{ended:?}");
+        let told = said(&ended);
+        assert!(
+            told.contains("0.3 filled. A separate stop at 80 covers"),
+            "{told}"
+        );
         seen.extend(shown);
+        seen.extend(ended);
         assert_eq!(outgrown(&seen), 0);
     }
 }
