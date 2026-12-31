@@ -1324,7 +1324,10 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         }
                     }
                     Some(Control::Unconfirmed(reply)) => {
-                        let _ = reply.send(self.host.engine.unconfirmed_orders());
+                        // The engine does not know of a command still held here.
+                        let told = (held_commands.is_empty())
+                            .then(|| self.host.engine.unconfirmed_orders());
+                        let _ = reply.send(told.flatten());
                     }
                     Some(Control::Books(symbols, reply)) => {
                         let books = symbols
