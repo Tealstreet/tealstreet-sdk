@@ -21,7 +21,7 @@ struct Watched {
     filled: f64,
     due: Option<f64>,
     asked: Option<CommandId>,
-    /// Definite failures in a row.
+    /// Failures in a row.
     failed: u32,
     /// How often it was asked for since the entry ended.
     ended: Option<usize>,
@@ -160,7 +160,9 @@ impl CoverDue {
         let definite = error.is_some_and(|error| {
             matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected))
         });
-        if definite && watched.ended.is_none() {
+        // An unknown one is asked about again too: the command sends no second stop while the first
+        // may still land, and a part whose stop never landed must not stay without one.
+        if error.is_some() && watched.ended.is_none() {
             let wait = RETRY_MS * f64::from(1u32 << watched.failed.min(RETRY_DOUBLINGS));
             watched.failed += 1;
             watched.due = watched.due.or(Some(now + wait));
@@ -169,7 +171,6 @@ impl CoverDue {
         {
             watched.due = Some(now + wait);
         }
-        // An unknown one is never sent again: only a further fill makes the entry due.
     }
 }
 

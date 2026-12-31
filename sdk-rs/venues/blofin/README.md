@@ -424,8 +424,9 @@ hosted resident or the web page.
 - Its `clientOrderId` is the 16-character default BrokerID, `f9`, a hash of the entry's ID and a random rest. Any
   client can tell from BloFin's own rows what the filled part was given.
 - One the trader cancelled (`orders-tpsl-history`, the newest 100 of the instrument, asked at most once a minute per
-  entry, and at once when one of ours leaves the list) still counts as given, so none is put back. A lost answer counts too, so none is sent
-  twice. A definite refusal does not count.
+  entry, and at once when one of ours leaves the list) still counts as given, so none is put back. A definite refusal does not
+  count. One whose answer was lost follows the Hyperliquid README's rule: it counts until both lists miss it twice, 60 s
+  apart. BloFin refuses a request signed longer ago (152405), and a full page of 100 may leave a stop out.
 - One of ours that **fired** is looked at again: it can meet the rest of the trader's own order, which counts as
   filled while the position stays. What it left open gets one more stop, once, and only while the price has not
   reached it; otherwise the trader is told what is still open without a stop.

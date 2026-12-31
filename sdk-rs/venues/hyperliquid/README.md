@@ -625,7 +625,7 @@ for what is not covered yet. The engine never sends it by itself. The holder of 
 `filledPartsDue` and sends it: the hosted resident (`hosts/server/DESIGN.md`) or the web page.
 
 - An entry is due about 1 s after a fill, on a current order list only, unless a whole-position stop as near is
-  listed. A refused one is due again after 5 s, doubling; an unknown one only once more fills. After the entry ends
+  listed. A refused or unknown one is due again after 5 s, doubling. After the entry ends
   it is due up to three times while a separate stop rests, so its own stop can take over.
 - A dormant attached leg names its entry in `parentId`, from the entry's `children`, until that entry has filled
   whole or is no longer listed. A client reads from it that the stop still waits.
@@ -633,7 +633,11 @@ for what is not covered yet. The engine never sends it by itself. The holder of 
 - Its `cloid` keeps the attached stop's first eight hex digits, then `f9`, a hash of the entry's ID, the lots of
   smaller stops it replaced, and a random rest. Any client can tell from the venue's rows what the part was given.
 - One the trader cancelled still counts as given, so none is put back; history is asked at most once a minute per
-  entry, and at once when one of ours leaves the list. A lost answer counts too, so none is sent twice. A definite refusal does not count.
+  entry, and at once when one of ours leaves the list. A definite refusal does not count.
+- One whose answer was **lost**, or that no list showed, counts too while it may still land. A later command
+  then fails with "may still be open" instead of ending as done (`NotSent`, as it sends nothing itself). It stops counting only once an order list and `historicalOrders`, both asked for after it was sent,
+  miss it twice, 60 s apart; `orderStatus` alone never proves it. A full history (2,000 orders) must reach back a minute
+  before the send. The part then gets its stop. A cancel, and on BloFin an edit, waits for the same proof.
 - One of ours that **fired** is looked at again: it can meet the rest of the trader's own order, which counts as
   filled while the position stays. What it left open gets one more stop, once, and only while the price has not
   reached it; otherwise the trader is told what is still open without a stop.

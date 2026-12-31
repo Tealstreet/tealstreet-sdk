@@ -1627,12 +1627,39 @@ fn a_whole_position_stop_needs_no_separate_one() {
     assert!(done(&actions) && writes(&actions).is_empty());
 }
 
-#[test]
-fn an_unconfirmed_separate_stop_is_never_sent_again() {
+fn cover() -> Command {
+    Command::CoverFilledPart {
+        command: 90,
+        id: "9".into(),
+    }
+}
+/// A command this much later. After a minute, what was sent before can no longer land unseen.
+fn after(run: &mut Run, ms: f64, command: Command) -> Vec<Action> {
+    let now = safe_cex_engine::test_support::dispatch_now(&run.e);
+    run.e.handle(now + ms, Event::Command(command));
+    let actions = run.settle();
+    run.keep(actions)
+}
+/// Up to a separate stop whose answer is lost. Its client ID.
+fn lost() -> (Run, String) {
     let mut run = started();
     let actions = keep(&mut run);
     let actions = past(&mut run, &actions, &filled("2", &[]), &[]);
-    let (place, _) = run.separate(&actions, "1");
+    let (place, cloid) = run.separate(&actions, "1");
+    reply(&mut run.e, &place, 500, "");
+    let actions = run.settle();
+    let actions = run.keep(actions);
+    assert_eq!(failure(&actions).unwrap().outcome, Some(Outcome::Unknown));
+    run.later(1_000.);
+    (run, cloid)
+}
+
+#[test]
+fn an_unconfirmed_separate_stop_is_sent_again_only_once_it_can_no_longer_land() {
+    let mut run = started();
+    let actions = keep(&mut run);
+    let actions = past(&mut run, &actions, &filled("2", &[]), &[]);
+    let (place, first) = run.separate(&actions, "1");
     run.answer(&place, RESTING);
     let error = failure(&run.later(30_000.)).expect("it was never listed");
     assert!(
@@ -1640,9 +1667,65 @@ fn an_unconfirmed_separate_stop_is_never_sent_again() {
         "{}",
         error.message
     );
-    let actions = keep(&mut run);
+    for _ in 0..2 {
+        let actions = after(&mut run, 1., cover());
+        let actions = past(&mut run, &actions, &filled("2", &[]), &[]);
+        let error = failure(&actions).expect("it may still land");
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "by this command");
+        assert!(
+            error.message.contains("may still be open"),
+            "{}",
+            error.message
+        );
+        assert!(writes(&actions).is_empty() && !done(&actions));
+    }
+    let actions = after(&mut run, 60_000., cover());
     let actions = past(&mut run, &actions, &filled("2", &[]), &[]);
-    assert!(done(&actions) && writes(&actions).is_empty());
+    let (_, second) = run.separate(&actions, "1");
+    assert_ne!(first, second);
+}
+
+#[test]
+fn a_lost_separate_stop_that_landed_or_ended_after_all_is_never_sent_again() {
+    for late in [Some("open"), Some("canceled"), Some("filled"), None] {
+        let (mut run, cloid) = lost();
+        let mut ours = stop(50, "80", "1", &cloid);
+        if late == Some("filled") {
+            ours["sz"] = "0".into();
+        }
+        let (listed, history) = match late {
+            Some("open") => (vec![ours], vec![]),
+            Some(status) => (vec![], vec![update(&ours, status, 3.)]),
+            // As many rows as Hyperliquid returns, all newer than the stop.
+            None => {
+                let other = update(&stop(7, "80", "1", TRADERS), "canceled", 9e15);
+                (vec![], vec![other; 2_000])
+            }
+        };
+        for _ in 0..2 {
+            let actions = after(&mut run, 60_000., cover());
+            let actions = past(&mut run, &actions, &filled("2", &listed), &history);
+            assert!(writes(&actions).is_empty(), "{late:?}");
+            assert_eq!(done(&actions), late.is_some(), "{late:?}: {actions:?}");
+        }
+    }
+}
+
+#[test]
+fn a_cancel_after_a_lost_separate_stop_waits_until_that_can_no_longer_land() {
+    let (mut run, _) = lost();
+    let cancel = || Command::CancelOrders {
+        command: 90,
+        ids: vec!["9".into()],
+    };
+    let actions = after(&mut run, 1., cancel());
+    let actions = past(&mut run, &actions, &filled("2", &[]), &[]);
+    let error = failure(&actions).expect("the order is kept");
+    assert!(error.message.contains(CANCEL_HELD), "{}", error.message);
+    assert!(writes(&actions).is_empty());
+    let actions = after(&mut run, 60_000., cancel());
+    let actions = past(&mut run, &actions, &filled("2", &[]), &[]);
+    run.separate(&actions, "1");
 }
 
 #[test]

@@ -137,7 +137,7 @@ fn an_out_of_date_list_proves_nothing() {
 }
 
 #[test]
-fn an_unknown_one_is_never_sent_again_and_a_refused_one_waits_longer_each_time() {
+fn a_refused_or_unknown_one_waits_longer_each_time() {
     let (mut due, store) = (CoverDue::default(), book(vec![entry(4.0), leg()]));
     ask(&mut due, &store, 0.0);
     due.asked(1, "1");
@@ -149,13 +149,14 @@ fn an_unknown_one_is_never_sent_again_and_a_refused_one_waits_longer_each_time()
     assert_eq!(ask(&mut due, &store, 6_000.0), (vec![], Some(16_000.0)));
     due.asked(3, "1");
     due.finished(3, Some(&failed(Outcome::Unknown)), 16_000.0);
-    assert_eq!(ask(&mut due, &store, 1e9), (vec![], None));
+    assert_eq!(ask(&mut due, &store, 16_000.0), (vec![], Some(36_000.0)));
+    assert_eq!(ask(&mut due, &store, 36_000.0), (one(true), None));
     // An error that does not say what happened counts as unknown.
     let (mut due, store) = (CoverDue::default(), book(vec![entry(4.0), leg()]));
     ask(&mut due, &store, 0.0);
     due.asked(1, "1");
     due.finished(1, Some(&VenueError::new("no")), 1_000.0);
-    assert_eq!(ask(&mut due, &store, 1e9), (vec![], None));
+    assert_eq!(ask(&mut due, &store, 1_000.0), (vec![], Some(6_000.0)));
 }
 
 #[test]
