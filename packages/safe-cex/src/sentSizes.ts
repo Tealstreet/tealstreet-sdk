@@ -27,16 +27,29 @@ const isSentSize = (value: unknown): value is SentSize => {
 
 const rows = answerRows('sentSizes', isSentSize);
 
-/** The rows of an error's own `sentSizes` field. */
+/** Whether the error says of every write of its command that it was not sent. */
+const sentNothing = (error: object): boolean => {
+  const elements: unknown = Reflect.get(error, 'elements');
+  return Array.isArray(elements) && elements.length > 0 && elements.every((element) => element?.status === 'notSent');
+};
+
+/**
+ * The rows of an error's own `sentSizes` field, or none when nothing was sent. After a batch sent in part it keeps every
+ * row: the sizes prepared for sending, not proof that each order went out.
+ * Never match a row to `elements` by `index`: a row's is the order's place, an element's counts writes, and an order with
+ * a stop has several, so a live order could lose its size. No screen may show these sizes after a batch sent in part
+ * until every element names its order (TEAL-1400).
+ */
 export const sentSizesOfError = (error: unknown): SentSize[] => {
-  const sizes: unknown = typeof error === 'object' && error !== null ? Reflect.get(error, 'sentSizes') : undefined;
+  if (typeof error !== 'object' || error === null || sentNothing(error)) return [];
+  const sizes: unknown = Reflect.get(error, 'sentSizes');
   return Array.isArray(sizes) ? sizes.filter(isSentSize) : [];
 };
 
 /**
  * What the sized orders of this placement's or amend's answer went out as, or of the error it failed with; empty from an
- * engine that takes no `size`. A size on an error only says what was sent. What became of the order is in its `elements`,
- * and unknown when it has none, as after a timeout.
+ * engine that takes no `size`. On an error they are the sizes prepared for sending (`sentSizesOfError`). What became of
+ * the orders is in its `elements`, and unknown when it has none, as after a timeout.
  */
 export const sentSizesOf = (answer: unknown): readonly SentSize[] => {
   const own = rows.of(answer);
