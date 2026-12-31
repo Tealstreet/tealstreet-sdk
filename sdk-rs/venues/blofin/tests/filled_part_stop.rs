@@ -697,20 +697,66 @@ fn a_whole_filled_entrys_own_stop_replaces_the_separate_ones() {
     }
 }
 
-#[test]
-fn a_lost_separate_stop_is_never_sent_again() {
+/// Up to a separate stop whose answer is lost. Its client ID.
+fn lost() -> (Run, Value) {
     let mut run = resting();
     keep(&mut run);
     looked(&mut run, "4", &[], Some(&[]));
-    let (request, _) = run.placement();
+    let (request, sent) = run.placement();
     run.h.respond_status(request, 500, "");
     let error = run.failure().unwrap();
     assert!(!error.message.contains(CANCEL_HELD), "{}", error.message);
     assert_eq!(error.outcome, Some(Outcome::Unknown));
+    (run, sent["clientOrderId"].clone())
+}
+
+#[test]
+fn a_lost_separate_stop_is_sent_again_only_once_it_can_no_longer_land() {
+    let (mut run, first) = lost();
+    for _ in 0..2 {
+        run.h.failures.clear();
+        keep(&mut run);
+        looked(&mut run, "4", &[], Some(&[]));
+        let error = run.failure().expect("it may still land");
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "by this command");
+        assert!(
+            error.message.contains("may still be open"),
+            "{}",
+            error.message
+        );
+        assert!(!run.done());
+        assert_eq!(run.posts(), 1);
+    }
+    run.h.now += 60_000.;
     keep(&mut run);
     looked(&mut run, "4", &[], Some(&[]));
-    assert!(run.done());
-    assert_eq!(run.posts(), 1);
+    assert_ne!(run.placed("51")["clientOrderId"], first);
+}
+
+#[test]
+fn a_lost_separate_stop_that_landed_or_may_be_left_out_is_never_sent_again() {
+    for late in ["live", "canceled", "a full page of newer ones"] {
+        let (mut run, client) = lost();
+        let mut own = ours("50", "4", &client);
+        own["state"] = late.into();
+        let (listed, history) = match late {
+            "live" => (vec![own], vec![]),
+            "canceled" => (vec![], vec![own]),
+            _ => {
+                let mut other = stop("7", "4", "55000", "");
+                other["state"] = "canceled".into();
+                other["createTime"] = "9000000000000000".into();
+                (vec![], vec![other; 100])
+            }
+        };
+        for _ in 0..2 {
+            run.h.now += 61_000.;
+            keep(&mut run);
+            looked(&mut run, "4", &listed, Some(&history));
+            assert_eq!(run.done(), late.len() < 9, "{late}");
+            assert_eq!(run.posts(), 1, "{late}");
+        }
+    }
 }
 
 fn edit(run: &mut Run, price: f64) {

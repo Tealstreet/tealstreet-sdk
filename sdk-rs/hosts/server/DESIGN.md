@@ -2007,8 +2007,9 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   their own (`VenueAction::FilledPartsDue`, `sdk-rs/engine/src/cover_due.rs`) and sends one
   `CoverFilledPart` at a time, Auto SL on or off. It needs a delivered policy and goes out under the
   same checks, admission and authority as an Auto SL write (`may_send`), so a client that writes the
-  account stops it. A failure is a `warning` to the clients: an unknown one is never sent again, a
-  refused one is told once and tried again later, and one that was not sent is only logged.
+  account stops it. A failure is a `warning` to the clients. A refused or unknown one is told once
+  and tried again later; the command itself never sends a second stop while the first may still land. One
+  that was not sent is only logged.
 - **Risk events (TEAL-984).** A stop placement that fails sends `risk.autoStop.failed`
   `{symbol, side, reason}` (T1 the stop price) over the event link
   (`AlgoNotify::push_risk`; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
