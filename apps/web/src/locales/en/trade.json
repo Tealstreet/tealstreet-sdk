@@ -1150,6 +1150,7 @@
     "fill": "Fill",
     "bought": "Bought",
     "sold": "Sold",
+    "fill-price-not-known": "price not known",
     "lastMarkets": "Last Markets",
     "spot": "Spot",
     "expiring": "Expiring",
