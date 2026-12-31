@@ -295,7 +295,7 @@ impl GridFactory {
     /// within [`CANCEL_ANSWER_MS`].
     pub async fn shutdown(&self, reason: StopReason) -> bool {
         self.0.closing.set(true);
-        self.pause_all(reason);
+        self.pause_each(|grid, view| grid.leave(reason, view));
         self.0.settled().await
     }
 
@@ -313,8 +313,12 @@ impl GridFactory {
 
     /// Pauses every running grid and cancels its levels. Unlike a shutdown, they may resume.
     pub fn pause_all(&self, reason: StopReason) {
+        self.pause_each(|grid, view| grid.suspend(reason, view));
+    }
+
+    fn pause_each(&self, pause: impl Fn(&mut GridBook, &View<'_>) -> Vec<Effect>) {
         for id in self.0.ids() {
-            let effects = self.0.with(&id, |grid, view| grid.suspend(reason, view));
+            let effects = self.0.with(&id, &pause);
             self.0.run(&id, effects.unwrap_or_default());
         }
         self.0.publish();
@@ -501,6 +505,20 @@ async fn answered_once_sent<T>(
         Some(result) => Ok(result),
         None => executor::timeout(CANCEL_ANSWER_MS, answer).await,
     }
+}
+
+/// The levels these effects cancel. They go in one command: a server that is stopping has 8 seconds
+/// for all of them, and on Hyperliquid the commands leave 334 ms apart (lead, 2026-12-31).
+fn levels_to_cancel(effects: &[Effect]) -> Vec<(Key, String)> {
+    let level = |effect: &Effect| match effect {
+        Effect::Cancel {
+            key,
+            id,
+            reduces: false,
+        } => Some((*key, id.clone())),
+        _ => None,
+    };
+    effects.iter().filter_map(level).collect()
 }
 
 impl Inner {
@@ -1168,6 +1186,7 @@ impl Inner {
         if effects.iter().any(places) {
             self.publish();
         }
+        let mut levels = levels_to_cancel(&effects);
         for effect in effects {
             match effect {
                 Effect::Place { order } => {
@@ -1179,11 +1198,13 @@ impl Inner {
                     self.cx.port.manages(&command);
                     self.place(id, client_id, command);
                 }
-                Effect::Cancel {
-                    key,
-                    id: order,
-                    reduces,
-                } => self.cancel(id, key, order, reduces),
+                Effect::Cancel { reduces: false, .. } => {
+                    // The first carries them all.
+                    if !levels.is_empty() {
+                        self.cancel(id, std::mem::take(&mut levels), false);
+                    }
+                }
+                Effect::Cancel { key, id: order, .. } => self.cancel(id, vec![(key, order)], true),
                 Effect::LookUp { key, client_id } => {
                     let Some(symbol) = self.symbol_of(id) else {
                         continue;
@@ -1223,6 +1244,25 @@ impl Inner {
                     };
                     // The store says when the list is there, and what it was asked after.
                     self.send(id, epoch, command, |_, _, _| {});
+                }
+                Effect::ReadFills { ids, from } => {
+                    let Ok(symbol) = self.find(id) else {
+                        continue;
+                    };
+                    let command = Command::Query {
+                        command: self.cx.port.next_command_id(),
+                        query: Query::Fills {
+                            symbol: Some(symbol),
+                            order_id: Some(ids.join(",")),
+                            from_ms: Some(from),
+                            to_ms: None,
+                            // Without a limit it holds all of them.
+                            limit: None,
+                        },
+                    };
+                    self.send(id, epoch, command, move |grid, result, now| {
+                        grid.fills_read(&ids, answer::fills_read(result), now)
+                    });
                 }
                 Effect::Tell { message } => self.warn(id, &message),
             }
@@ -1273,17 +1313,20 @@ impl Inner {
         });
     }
 
-    /// By ID and symbol: an order the store has no row for yet is still the grid's own.
-    fn cancel(self: &Rc<Self>, id: &str, key: Key, order: String, reduces: bool) {
+    /// By ID and symbol: an order the store has no row for yet is still the grid's own. All the
+    /// `orders` share one command, which Hyperliquid takes as one action with an answer for each.
+    fn cancel(self: &Rc<Self>, id: &str, orders: Vec<(Key, String)>, reduces: bool) {
         let Some(symbol) = self.symbol_of(id) else {
             return;
         };
+        let (keys, ids): (Vec<Key>, Vec<String>) = orders.into_iter().unzip();
+        let named = |id| CancelOrderRef {
+            id,
+            symbol: symbol.clone(),
+        };
         let command = Command::CancelOrdersWithSymbols {
             command: self.cx.port.next_command_id(),
-            orders: vec![CancelOrderRef {
-                id: order,
-                symbol: symbol.clone(),
-            }],
+            orders: ids.into_iter().map(named).collect(),
             own_orders: true,
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -1304,10 +1347,13 @@ impl Inner {
         };
         let (inner, epoch, id) = (self.clone(), self.epoch(id), id.to_owned());
         self.cx.spawn(async move {
-            let outcome = answered_once_sent(answer, &left)
-                .await
-                .map_or(CancelOutcome::Unconfirmed, answer::cancelled);
-            inner.settle(&id, epoch, |grid, now| grid.cancelled(key, outcome, now));
+            let outcomes = answered_once_sent(answer, &left).await.map_or_else(
+                |_| vec![CancelOutcome::Unconfirmed; keys.len()],
+                |result| answer::cancelled(result, keys.len()),
+            );
+            inner.settle(&id, epoch, |grid, now| {
+                grid.cancels_answered(keys.into_iter().zip(outcomes), now);
+            });
         });
     }
 }

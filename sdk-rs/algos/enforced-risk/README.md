@@ -114,6 +114,17 @@ whether the position holds a lot, it counts beside it: twice puts the stop too n
   order's fill comes, a read asked for after it lands, or the side closes. Time never ends that. The resident asks the
   exchange itself where it has such a read; elsewhere the engine's own next dated read proves it. Not covered: an equal
   order from elsewhere whose position update comes after our fill, which looks exactly like our own.
+  **An inverse fill without a price keeps its size (TEAL-1448).** A stand-in price sizes it (`fill_native_size`; TS
+  `fillNativeSize`), and its price stays 0. As the size is not certain, the side counts as unread until a positions read
+  asked for after the fill, which also drops the stand-in's size for the row's own. With no price at all nothing counts
+  for it, so the exchange is asked at once, whatever an earlier read waits for. The CLI's ledger does the same; on an
+  exchange it can't ask for a fresh read (KuCoin, MEXC), the engine's own dated reads confirm it, whichever way the
+  position went: `positionsRequestedAt` in the wasm host's `health()`, compared with the fill's time on the same clock
+  (`engineTime()`), never `Date.now()`. That date is up to one poll old, so it takes the second poll after the fill.
+  **An opening order in the CLI waits until the last fill's size is confirmed (TEAL-1450)**, 2 s at most
+  (`awaitCliFillSizes`). After that the stand-in's size counts, and a fill nothing sized refuses the opening; a
+  refusal or a cut then says the size is not confirmed yet. Closes, cancels, stops and take profits never wait, sent
+  reduce-only or not.
 - **The CLI** keeps the ledger itself, so it passes no `LandedFills`. Its gate opens a send's fill journal from the position
   the store proves (`reserve_from_proven`), and its Auto SL reads the same ledger. It holds a loosening more simply than
   the web and the box: any fill it hears holds it until the position moves by it, a read asked for after it lands, or the
@@ -331,6 +342,12 @@ rest does not count as an add, or a TWAP would hold them all. A stop already at 
 kind. A refused or unknown placement changes nothing. `web.gatheredStops` draws several own stops beside buys on their way;
 `web.repeatedAdds` plays the nine rounds the web pins, then drawn ones, against a simulated venue with late lists and answers. Its
 oracle throws if the web itself leaves the side bare, cancels early, or does not end on one whole stop at the max loss.
+
+A nearer whole stop never waits for a farther one no list shows yet (TEAL-1441, the web's `onlyFartherOnTheWay`): it goes out
+beside it, three on their way at most, and a refused one waits as any refused move. So several whole stops may rest for a while.
+The side keeps one (`keep_one_whole`): the farthest of those at the auto price or nearer, else the nearest. The others are extras
+that go in consolidation, never moved, or each would send one more. A host that finds two at its first look holds
+loosening for 15 s, since the host before it may have just placed the nearer.
 
 A move the venue accepted and that never shows is told as well (TEAL-1080): 15 s after the side's stop is first seen past the auto
 price with nothing left to send (`Event::CheckPastLossAfter`), it warns `auto_stop_past` and retries like a failed move.

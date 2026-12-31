@@ -83,6 +83,15 @@ enum CommandIn {
         ids: Vec<String>,
         without_stop: bool,
     },
+    #[cfg(feature = "command-cover-filled-part")]
+    CoverFilledPart {
+        command: u32,
+        id: String,
+    },
+    #[cfg(feature = "command-cover-filled-part")]
+    FilledPartsDue {
+        command: u32,
+    },
     CancelVisibleOrder {
         command: u32,
         order: Box<crate::model::Order>,
@@ -279,6 +288,10 @@ enum Op {
     RepairSubscription,
     PlaceOrders,
     CancelOrders,
+    #[cfg(feature = "command-cover-filled-part")]
+    CoverFilledPart,
+    #[cfg(feature = "command-cover-filled-part")]
+    FilledPartsDue,
     CancelVisibleOrder,
     #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
     CancelOrdersWithSymbols,
@@ -426,6 +439,21 @@ struct CancelOrdersIn {
     /// Absent from every caller but the trader's own "cancel anyway" (TEAL-1267).
     #[serde(default, rename = "withoutStop")]
     without_stop: bool,
+}
+
+#[cfg(feature = "command-cover-filled-part")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::CoverFilledPart with 2 elements")]
+struct CoverFilledPartIn {
+    command: u32,
+    id: String,
+}
+
+#[cfg(feature = "command-cover-filled-part")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::FilledPartsDue with 1 element")]
+struct FilledPartsDueIn {
+    command: u32,
 }
 
 #[derive(Deserialize)]
@@ -843,6 +871,16 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
                 without_stop,
             }
         }
+        #[cfg(feature = "command-cover-filled-part")]
+        Op::CoverFilledPart => {
+            let CoverFilledPartIn { command, id } = payload(json)?;
+            CommandIn::CoverFilledPart { command, id }
+        }
+        #[cfg(feature = "command-cover-filled-part")]
+        Op::FilledPartsDue => {
+            let FilledPartsDueIn { command } = payload(json)?;
+            CommandIn::FilledPartsDue { command }
+        }
         Op::CancelVisibleOrder => {
             let CancelVisibleOrderIn { command, order } = payload(json)?;
             CommandIn::CancelVisibleOrder { command, order }
@@ -1231,6 +1269,13 @@ impl From<CommandIn> for Command {
             CommandIn::CancelOrders { command, ids, .. } => {
                 Self::CancelOrdersWithoutStop { command, ids }
             }
+            #[cfg(feature = "command-cover-filled-part")]
+            CommandIn::CoverFilledPart { command, id } => Self::CoverFilledPart { command, id },
+            #[cfg(feature = "command-cover-filled-part")]
+            CommandIn::FilledPartsDue { command } => Self::Venue {
+                command,
+                action: crate::VenueAction::FilledPartsDue,
+            },
             #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
             CommandIn::CancelOrdersWithSymbols { command, orders } => {
                 Self::CancelOrdersWithSymbols {

@@ -70,5 +70,7 @@
  *         close as not sent; the error names the orders already sent
  *         (TEAL-1108). An order refused because the account's markets have not
  *         loaded says so (TEAL-1250).
+ * 2.6.0 — `updateOrder` resolves with `UpdateOrderResult`: `sentSize`, the new
+ *         total as sent, when the edit changed the size (TEAL-1400).
  */
-export const CORE_API_VERSION = '2.5.0';
+export const CORE_API_VERSION = '2.6.0';

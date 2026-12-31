@@ -29,6 +29,7 @@ import type {
   ReducedOrderCut,
   RunCommandResult,
   UpdateOrderPatch,
+  UpdateOrderResult,
 } from '../api/CoreApi.types';
 import type { CoreAdapter } from './AdapterContext';
 import type {
@@ -386,7 +387,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     return { totalEquity, totalAvailable, totalUsed, totalUpnl, longExposure, shortExposure, currency: 'USD' };
   };
 
-  const amendOrder = async (orderId: string, patch: UpdateOrderPatch, account: string): Promise<void> => {
+  const amendOrder = async (orderId: string, patch: UpdateOrderPatch, account: string): Promise<UpdateOrderResult> => {
     guardWrites();
     const exchange = requireExchange(account);
     const updateOrder = requireMethod(exchange, 'updateOrder', account);
@@ -423,6 +424,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       if (host.submitOrderAmend) await host.submitOrderAmend(account, options);
       else await updateOrder(options);
       observe('updateOrder', account, summary, true);
+      return Object.freeze(rounded.amount === undefined ? {} : { sentSize: rounded.amount });
     } catch (error) {
       observe('updateOrder', account, summary, false, { error: messageOf(error) });
       throw error;

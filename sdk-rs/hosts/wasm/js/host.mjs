@@ -162,7 +162,7 @@ const commandTimeout = (value) => {
   }
   return value;
 };
-const WRITE_COMMANDS = new Set(['placeOrders', 'cancelOrders', 'cancelOrdersWithSymbols', 'cancelVisibleOrder', 'amendOrder',
+const WRITE_COMMANDS = new Set(['placeOrders', 'cancelOrders', 'cancelOrdersWithSymbols', 'cancelVisibleOrder', 'coverFilledPart', 'amendOrder',
   'amendOrderWithSymbol', 'cancelSymbolOrders', 'setLeverage', 'setMarginType', 'setPositionMode', 'setStpMode',
   'setAccountTier', 'scheduleCancel']);
 export const writeCommandOf = (value) => typeof value === 'string' && WRITE_COMMANDS.has(value) ? value : undefined;
@@ -960,6 +960,20 @@ export class EngineHost {
   unansweredOrders() {
     if (this.disposed || typeof this.engine.unansweredOrders !== 'function') return undefined;
     return this.invoke(this.engine.unansweredOrders) ?? undefined;
+  }
+
+  /** Which coins have an order that is not confirmed, in flight included: safe-cex's `UnconfirmedOrders`.
+   * An engine that is disposed, older or on an exchange without that record cannot tell. */
+  unconfirmedOrders() {
+    const cannotTell = { kind: 'cannotTell' };
+    if (this.disposed || typeof this.engine.unconfirmedOrders !== 'function') return cannotTell;
+    const named = this.invoke(this.engine.unconfirmedOrders);
+    if (typeof named !== 'string') return cannotTell;
+    const coins = named.split(',').filter(Boolean).map((entry) => {
+      const side = { '+': 'buy', '-': 'sell' }[entry[0]];
+      return { symbol: entry.slice(1), ...(side && { side }) };
+    });
+    return coins.some(({ symbol }) => !symbol) ? { kind: 'account' } : { kind: 'coins', coins };
   }
 
   /** The stops and take profits on one of those symbols that are none of its unanswered orders;

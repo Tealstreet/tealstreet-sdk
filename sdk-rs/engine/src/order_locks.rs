@@ -1,6 +1,5 @@
 //! Admission for adapters that prepare replacements before dispatching writes.
-use crate::error::{Outcome, VenueError};
-use crate::model::{Order, OrderStatus, OrderType, PlaceOrderOpts};
+use crate::model::{Order, OrderSide, OrderStatus, OrderType, PlaceOrderOpts};
 use crate::{Command, CommandId, Store};
 use std::collections::HashMap;
 
@@ -10,12 +9,8 @@ pub(crate) struct OrderLocks {
     /// Deferred cancel-all commands (ID and symbol) and the caller-wait receipt
     /// each carries. Only the fields are kept, so no whole Command is cloned.
     waiting: Vec<(CommandId, String, Option<u64>)>,
-    /// Cancel-alls that have not ended.
-    cancel_alls: Vec<CancelAll>,
     /// Symbols (`""`: every symbol) a fresh order read must still speak for.
     uncertain: HashMap<String, Mark>,
-    /// Cancels that wait for the answer of one already running for the same orders.
-    followers: Vec<Follower>,
     /// Exclusive Unknown seals, used only by authoritative single-order proofs.
     #[cfg(feature = "order-command-proofs")]
     uncertain_commands: Vec<(u64, CommandId)>,
@@ -25,21 +20,14 @@ pub(crate) struct OrderLocks {
     fence_placements: bool,
     /// Admitted placements and amends with their symbols (`None`: unknown), so
     /// an Unknown outcome fences them whether or not a lock scope holds them.
-    /// The last field is `Mark::apart`.
-    marks: Vec<(CommandId, Option<Vec<String>>, Vec<String>)>,
-    /// Admitted placements and amends that have not ended, with their symbols (`None`: unknown).
-    writes: Vec<(CommandId, Option<Vec<String>>)>,
+    marks: Vec<(CommandId, Option<Vec<String>>, Held)>,
+    /// The newest complete order list each symbol had (`""`: the account), by the epoch its read
+    /// was sent in.
+    #[cfg(feature = "cancel-split")]
+    lists: HashMap<String, u64>,
     /// Scopes held by repair roots, keyed by root rather than any CommandId.
     #[cfg(feature = "repair-mutations")]
     repairs: Vec<(u64, Scope)>,
-}
-
-/// A cancel that gets the answer of the cancel `leader`, with the caller-wait receipt it carries.
-pub(crate) struct Follower {
-    pub command: CommandId,
-    leader: CommandId,
-    pub receipt: Option<u64>,
-    pub answer: Option<Result<String, VenueError>>,
 }
 
 /// Clears on an order read newer than `epoch`.
@@ -48,10 +36,18 @@ struct Mark {
     /// Refuses placements and amends until then. An order a plain cancel found gone only
     /// needs the read: a cancel cannot have created a duplicate (TEAL-1279).
     blocks: bool,
+    held: Held,
+}
+
+/// What is known of the writes behind a mark.
+#[derive(Clone, Default)]
+struct Held {
     /// Stops and take profits that are none of the unconfirmed orders: each was open before
     /// every write behind this mark, and none of those writes edits it. One not named here
     /// cannot be told apart from them (TEAL-1409).
     apart: Vec<String>,
+    /// The side all of their orders have; `None` when they differ or one is unknown.
+    side: Option<OrderSide>,
 }
 
 struct Scope {
@@ -65,25 +61,58 @@ struct Scope {
     // Cancels only: two cancel scopes can race only on the same order.
     cancel_only: bool,
     ids: Vec<String>,
+    /// The orders the command names, as it names them.
+    #[cfg(feature = "cancel-split")]
+    named: Vec<String>,
     symbols: Vec<String>,
     all_symbol: Option<String>,
-    /// `Mark::apart`, should this write end Unknown.
-    apart: Vec<String>,
+    /// `Mark::held`, should this write end Unknown.
+    held: Held,
 }
 
-/// `apart`: `None` for a mark that blocks nothing, else `Mark::apart`.
-fn seal(marks: &mut HashMap<String, Mark>, symbol: &str, epoch: u64, apart: Option<&[String]>) {
+/// The command that has an order a new cancel names.
+#[cfg(feature = "cancel-split")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Busy {
+    pub command: CommandId,
+    /// It cancels that same order, so its result is the new cancel's too.
+    pub cancels: bool,
+}
+
+/// `known` with these symbols too, whose orders' side is not known. Beside an engine that cannot
+/// tell, one of them means that an order is unconfirmed and nobody knows how many more.
+#[cfg(feature = "cancel-split")]
+pub(crate) fn with_symbols(
+    known: Option<Vec<(String, Option<OrderSide>)>>,
+    more: Vec<String>,
+) -> Option<Vec<(String, Option<OrderSide>)>> {
+    let Some(mut known) = known else {
+        return (!more.is_empty()).then(|| vec![(String::new(), None)]);
+    };
+    for symbol in more {
+        match known.iter_mut().find(|(own, _)| *own == symbol) {
+            Some((_, side)) => *side = None,
+            None => known.push((symbol, None)),
+        }
+    }
+    known.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(known)
+}
+
+/// `held`: `None` for a mark that blocks nothing.
+fn seal(marks: &mut HashMap<String, Mark>, symbol: &str, epoch: u64, held: Option<&Held>) {
     let mark = marks.entry(symbol.to_owned()).or_insert(Mark {
         epoch,
         blocks: false,
-        apart: Vec::new(),
+        held: Held::default(),
     });
     mark.epoch = epoch;
-    let Some(apart) = apart else { return };
+    let Some(held) = held else { return };
     if mark.blocks {
-        mark.apart.retain(|id| apart.contains(id));
+        mark.held.apart.retain(|id| held.apart.contains(id));
+        mark.held.side = mark.held.side.filter(|side| held.side == Some(*side));
     } else {
-        mark.apart = apart.to_vec();
+        mark.held = held.clone();
     }
     mark.blocks = true;
 }
@@ -104,7 +133,25 @@ fn places_whole_stop(order: &PlaceOrderOpts) -> bool {
     ) && (order.amount == 0.0 || order.close == Some(true))
 }
 
-/// The stops `scope`'s write does not touch, as `Mark::apart` describes them.
+/// The side of every order `command` places or edits; `None` when they differ or one is unknown.
+/// An entry's own stop and take profit are orders on the other side.
+fn side_of(command: &Command, store: &Store) -> Option<OrderSide> {
+    match command {
+        Command::PlaceOrders { orders, .. } => {
+            let side = orders.first()?.side;
+            let alone = |order: &PlaceOrderOpts| {
+                order.side == side && order.stop_loss.is_none() && order.take_profit.is_none()
+            };
+            orders.iter().all(alone).then_some(side)
+        }
+        Command::AmendOrder { id, .. } | Command::AmendOrderWithSymbol { id, .. } => {
+            store.order(id).map(|order| order.side)
+        }
+        _ => None,
+    }
+}
+
+/// The stops `scope`'s write does not touch, as `Held::apart` names them.
 fn stops_apart(command: &Command, scope: &Scope, store: &Store) -> Vec<String> {
     let placed: &[PlaceOrderOpts] = match command {
         Command::PlaceOrders { orders, .. } => orders,
@@ -145,6 +192,14 @@ pub(crate) fn native(id: &str) -> &str {
     .unwrap_or(id)
 }
 
+/// Whether a cancel-all on `symbol` (empty: every symbol) reaches what `held` holds.
+fn covers(symbol: &str, held: &Scope) -> bool {
+    symbol.is_empty()
+        || held.unknown_symbol
+        || held.symbols.iter().any(|own| own == symbol)
+        || (held.all_symbol.as_ref()).is_some_and(|own| own.is_empty() || own == symbol)
+}
+
 fn mutates(scope: &Scope) -> bool {
     scope.placing || !scope.cancel_only && !scope.ids.is_empty()
 }
@@ -153,6 +208,8 @@ fn mutates(scope: &Scope) -> bool {
 fn scope_of(command: &Command, store: &Store, admission: Admission) -> Option<(CommandId, Scope)> {
     let mut scope = Scope {
         ids: Vec::new(),
+        #[cfg(feature = "cancel-split")]
+        named: Vec::new(),
         symbols: Vec::new(),
         all_symbol: None,
         placing: false,
@@ -161,7 +218,7 @@ fn scope_of(command: &Command, store: &Store, admission: Admission) -> Option<(C
         managed: false,
         unknown_symbol: false,
         absent: false,
-        apart: Vec::new(),
+        held: Held::default(),
     };
     let input = command;
     let command = match command {
@@ -209,6 +266,8 @@ fn scope_of(command: &Command, store: &Store, admission: Admission) -> Option<(C
         }
         _ => return None,
     };
+    #[cfg(feature = "cancel-split")]
+    scope.named.clone_from(&scope.ids);
     for id in &mut scope.ids {
         let normalized = native(id);
         let order = store.order(id).or_else(|| store.order(normalized));
@@ -223,8 +282,15 @@ fn scope_of(command: &Command, store: &Store, admission: Admission) -> Option<(C
             *id = normalized.to_owned();
         }
     }
-    if mutates(&scope) && !admission.covers_position {
-        scope.apart = stops_apart(input, &scope, store);
+    if mutates(&scope) {
+        scope.held = Held {
+            apart: if admission.covers_position {
+                Vec::new()
+            } else {
+                stops_apart(input, &scope, store)
+            },
+            side: side_of(input, store),
+        };
     }
     Some((command, scope))
 }
@@ -268,45 +334,8 @@ pub(crate) const CAPACITY_REACHED: &str =
 pub(crate) struct Admission {
     /// It cannot open a position, nor be the unconfirmed order: the placement fence lets it by.
     pub only_closes: bool,
-    /// Its own stop covers the whole position, so no stop is `Mark::apart`.
+    /// Its own stop covers the whole position, so no stop is `Held::apart`.
     pub covers_position: bool,
-}
-
-struct CancelAll {
-    command: CommandId,
-    symbol: String,
-    /// Sent while an order on `symbol` (empty: every symbol) was unconfirmed.
-    beside_uncertain: bool,
-    /// Placements and amends on `symbol` without an answer when it was sent.
-    in_flight: Vec<CommandId>,
-    /// The orders those have placed since: the exchange may have taken them after it.
-    placed: Vec<String>,
-    /// The orders they placed before its first request was seen to leave.
-    before: Vec<String>,
-    sent: bool,
-    /// It reaches only orders the venue has listed (`symbol_cancel_misses_unseen`).
-    misses: bool,
-}
-
-/// The orders a placement or amend that ended with `result` has at the exchange; `None`: unknown.
-fn placed_by(result: &Result<String, VenueError>) -> Option<Vec<String>> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Placed {
-        order_ids: Vec<String>,
-    }
-    match result {
-        Ok(data) => serde_json::from_str::<Vec<String>>(data)
-            .or_else(|_| serde_json::from_str::<Placed>(data).map(|own| own.order_ids))
-            .ok()
-            .filter(|ids| !ids.is_empty()),
-        Err(error) => match (&error.partial, error.outcome) {
-            (_, Some(Outcome::Unknown)) => None,
-            (Some(partial), _) if !partial.order_ids.is_empty() => Some(partial.order_ids.clone()),
-            (_, Some(Outcome::NotSent | Outcome::Rejected)) => Some(Vec::new()),
-            _ => None,
-        },
-    }
 }
 
 /// Why entry refused an order command's scope.
@@ -341,49 +370,6 @@ impl OrderLocks {
     pub fn contains(&self, command: CommandId) -> bool {
         self.active.iter().any(|(id, _)| *id == command)
             || self.waiting.iter().any(|(id, ..)| *id == command)
-            || self.followers.iter().any(|own| own.command == command)
-    }
-
-    /// The running cancel that names exactly the orders `command` cancels.
-    pub fn same_cancel(&self, command: &Command, store: &Store) -> Option<CommandId> {
-        // A cancel is admitted the same way whatever the position is covered by.
-        let (_, scope) = scope_of(command, store, Admission::default())?;
-        if !scope.cancel_only || scope.ids.is_empty() || self.followers.len() >= ACTIVE_SCOPES {
-            return None;
-        }
-        let within = |ids: &[String], all: &[String]| ids.iter().all(|id| all.contains(id));
-        (self.active.iter())
-            .find(|(_, held)| {
-                held.cancel_only && within(&scope.ids, &held.ids) && within(&held.ids, &scope.ids)
-            })
-            .map(|(leader, _)| *leader)
-    }
-    pub fn follow(&mut self, command: CommandId, leader: CommandId, receipt: Option<u64>) {
-        self.followers.push(Follower {
-            command,
-            leader,
-            receipt,
-            answer: None,
-        });
-    }
-    pub fn unfollow(&mut self, command: CommandId) {
-        self.followers.retain(|own| own.command != command);
-    }
-    pub fn followed(&self, leader: CommandId) -> bool {
-        (self.followers.iter()).any(|own| own.leader == leader && own.answer.is_none())
-    }
-    /// The leader's answer is every follower's, which `answered` then hands out.
-    pub fn answer(&mut self, leader: CommandId, result: &Result<String, VenueError>) {
-        for own in &mut self.followers {
-            if own.leader == leader && own.answer.is_none() {
-                own.answer = Some(result.clone());
-            }
-        }
-    }
-    pub fn answered(&mut self) -> Vec<Follower> {
-        (self.followers)
-            .extract_if(.., |own| own.answer.is_some())
-            .collect()
     }
 
     /// Admission for a command that holds no lock scope: a placement or amend
@@ -417,13 +403,9 @@ impl OrderLocks {
     }
 
     fn mark(&mut self, command: CommandId, scope: &Scope) {
-        if mutates(scope) {
-            let symbols = (!scope.unknown_symbol).then(|| scope.symbols.clone());
-            self.writes.push((command, symbols));
-        }
         if self.fence_placements && mutates(scope) {
             let symbols = (!scope.unknown_symbol).then(|| scope.symbols.clone());
-            self.marks.push((command, symbols, scope.apart.clone()));
+            self.marks.push((command, symbols, scope.held.clone()));
         }
     }
 
@@ -438,7 +420,7 @@ impl OrderLocks {
             .then_some(order)
     }
 
-    /// `Mark::apart` for `symbol`, over its unconfirmed writes and those without an answer yet.
+    /// `Held::apart` for `symbol`, over its unconfirmed writes and those without an answer yet.
     pub fn apart(&self, symbol: &str) -> Vec<String> {
         let names = |symbols: &Option<Vec<String>>| {
             (symbols.as_ref()).is_none_or(|symbols| symbols.iter().any(|name| name == symbol))
@@ -448,8 +430,8 @@ impl OrderLocks {
         }
         let sealed = self.uncertain.get(symbol).filter(|mark| mark.blocks);
         let in_flight = self.marks.iter().filter(|(_, symbols, _)| names(symbols));
-        (sealed.map(|mark| &mark.apart).into_iter())
-            .chain(in_flight.map(|(.., apart)| apart))
+        (sealed.map(|mark| &mark.held.apart).into_iter())
+            .chain(in_flight.map(|(.., held)| &held.apart))
             .cloned()
             .reduce(|kept, apart| kept.into_iter().filter(|id| apart.contains(id)).collect())
             .unwrap_or_default()
@@ -468,7 +450,7 @@ impl OrderLocks {
         unknown: bool,
     ) -> Option<Option<Vec<String>>> {
         let index = self.marks.iter().position(|(id, ..)| *id == command)?;
-        let (_, symbols, apart) = self.marks.swap_remove(index);
+        let (_, symbols, held) = self.marks.swap_remove(index);
         unknown.then(|| {
             #[cfg(feature = "order-command-proofs")]
             let exclusive = symbols.as_ref().is_some_and(|symbols| {
@@ -477,7 +459,7 @@ impl OrderLocks {
                         .iter()
                         .all(|symbol| !self.uncertain.contains_key(symbol))
             });
-            self.fence_apart(symbols.as_deref(), &apart);
+            self.seal_all(symbols.as_deref(), Some(&held));
             #[cfg(feature = "order-command-proofs")]
             {
                 self.uncertain_commands
@@ -505,28 +487,13 @@ impl OrderLocks {
         let Some((command, scope)) = scope_of(command, store, admission) else {
             return Ok(());
         };
-        let overlaps_symbol = |all: &str, other: &Scope| {
-            all.is_empty()
-                || other.unknown_symbol
-                || other.symbols.iter().any(|s| s == all)
-                || other
-                    .all_symbol
-                    .as_ref()
-                    .is_some_and(|s| s.is_empty() || s == all)
-        };
         if !admission.only_closes && self.fenced(&scope) {
             return Err(Refusal::Uncertain(command));
         }
         if self.active.iter().any(|(_, held)| {
             scope.ids.iter().any(|id| held.ids.contains(id))
-                || scope
-                    .all_symbol
-                    .as_ref()
-                    .is_some_and(|s| overlaps_symbol(s, held))
-                || held
-                    .all_symbol
-                    .as_ref()
-                    .is_some_and(|s| overlaps_symbol(s, &scope))
+                || (scope.all_symbol.as_ref()).is_some_and(|s| covers(s, held))
+                || (held.all_symbol.as_ref()).is_some_and(|s| covers(s, &scope))
         }) {
             return Err(Refusal::Conflict(command));
         }
@@ -587,9 +554,11 @@ impl OrderLocks {
             unknown_symbol: false,
             absent: false,
             ids,
+            #[cfg(feature = "cancel-split")]
+            named: Vec::new(),
             symbols,
             all_symbol: None,
-            apart: Vec::new(),
+            held: Held::default(),
         };
         let conflict = self
             .active
@@ -629,7 +598,7 @@ impl OrderLocks {
         {
             self.epoch = self.epoch.saturating_add(1);
             for symbol in &scope.symbols {
-                seal(&mut self.uncertain, symbol, self.epoch, Some(&scope.apart));
+                seal(&mut self.uncertain, symbol, self.epoch, Some(&scope.held));
             }
             marked.clone_from(&scope.symbols);
         }
@@ -637,78 +606,65 @@ impl OrderLocks {
         marked
     }
 
-    /// A cancel-all on `symbol` is about to run. It cannot reach an order that has not arrived
-    /// yet, and a read that lifts the fence meanwhile may show that order open.
-    pub fn note_cancel_all(&mut self, command: CommandId, symbol: &str, misses: bool) {
-        let in_flight = (self.writes.iter())
-            .filter(|(_, symbols)| {
-                symbol.is_empty()
-                    || (symbols.as_ref())
-                        .is_none_or(|symbols| symbols.iter().any(|name| name == symbol))
-            })
-            .map(|(id, ..)| *id)
-            .collect();
-        self.cancel_alls.push(CancelAll {
-            command,
-            symbol: symbol.to_owned(),
-            beside_uncertain: self.uncertain(symbol),
-            in_flight,
-            placed: Vec::new(),
-            before: Vec::new(),
-            sent: false,
-            misses,
+    /// The command that has order `id` now, so a cancel of it cannot go out beside. `symbol` is
+    /// the caller's word for an order the store does not list; empty: unknown.
+    #[cfg(feature = "cancel-split")]
+    pub fn busy(&self, id: &str, symbol: &str, store: &Store) -> Option<Busy> {
+        let row = store.order(id).or_else(|| store.order(native(id)));
+        let root = row.map_or(native(id), |row| {
+            native(row.parent_id.as_deref().unwrap_or(&row.id))
         });
+        let symbol = row.map_or(symbol, |row| &row.symbol);
+        self.active.iter().find_map(|(command, held)| {
+            let covered =
+                (held.all_symbol.as_ref()).is_some_and(|all| all.is_empty() || symbol == all);
+            // It may be on that symbol, so it waits, but the answer says nothing of it.
+            let maybe = held.all_symbol.is_some() && symbol.is_empty();
+            // Its entry's cancel ends a leg too, never the other way round.
+            let named =
+                |own: &String| own == id || own == root && row.is_some_and(|r| r.id != *own);
+            (covered || maybe || held.ids.iter().any(|own| own == root)).then(|| Busy {
+                command: *command,
+                cancels: held.cancel_only && (covered || held.named.iter().any(named)),
+            })
+        })
     }
 
-    /// The cancel-alls whose first request has not been seen to leave.
-    pub fn unsent_cancel_alls(&self) -> Vec<CommandId> {
-        (self.cancel_alls.iter())
-            .filter(|noted| !noted.sent)
-            .map(|noted| noted.command)
+    /// The cancels under way on what a cancel-all on `symbol` reaches.
+    #[cfg(feature = "cancel-split")]
+    pub fn cancels_on(&self, symbol: &str) -> Vec<CommandId> {
+        (self.active.iter())
+            .filter(|(_, held)| held.cancel_only && covers(symbol, held))
+            .map(|(command, _)| *command)
             .collect()
     }
 
-    pub fn cancel_all_sent(&mut self, command: CommandId) {
-        for noted in &mut self.cancel_alls {
-            noted.sent |= noted.command == command;
-        }
+    /// Whether a repair has something a cancel-all on `symbol` reaches.
+    #[cfg(feature = "cancel-split")]
+    pub fn repairs_on(&self, _symbol: &str) -> bool {
+        #[cfg(feature = "repair-mutations")]
+        return (self.repairs.iter()).any(|(_, held)| covers(_symbol, held));
+        #[cfg(not(feature = "repair-mutations"))]
+        false
     }
 
-    /// `command` ended with `result`: what that leaves open beside each cancel-all under way.
-    pub fn write_ended(&mut self, command: CommandId, result: &Result<String, VenueError>) {
-        self.writes.retain(|(id, _)| *id != command);
-        for noted in &mut self.cancel_alls {
-            let before = noted.in_flight.len();
-            noted.in_flight.retain(|id| *id != command);
-            if noted.in_flight.len() < before {
-                match placed_by(result) {
-                    Some(ids) if noted.sent => noted.placed.extend(ids),
-                    Some(ids) => noted.before.extend(ids),
-                    None => noted.beside_uncertain = true,
-                }
-            }
-        }
+    /// Whether no command holds anything a cancel-all on `symbol` reaches.
+    #[cfg(feature = "cancel-split")]
+    pub fn clear_of(&self, symbol: &str) -> bool {
+        !self.repairs_on(symbol) && !(self.active.iter()).any(|(_, held)| covers(symbol, held))
     }
 
-    /// Whether `command` is a cancel-all with an order on its symbol still being confirmed.
-    /// Asked once, as it ends.
-    pub fn ended_beside_uncertain(&mut self, command: CommandId, store: &Store) -> bool {
-        let Some(index) = (self.cancel_alls.iter()).position(|noted| noted.command == command)
-        else {
-            return false;
-        };
-        let noted = self.cancel_alls.swap_remove(index);
-        let over = |id: &String| {
-            use OrderStatus::{Canceled, Closed};
-            (store.order(id)).is_some_and(|order| matches!(order.status, Canceled | Closed))
-        };
-        // One whose request was never seen may have left at any time.
-        let covered = noted.sent && !noted.misses || noted.before.iter().all(over);
-        noted.beside_uncertain
-            || !covered
-            || !noted.in_flight.is_empty()
-            || self.uncertain(&noted.symbol)
-            || !noted.placed.iter().all(over)
+    fn placed_on(&self, symbol: &str) -> bool {
+        (self.active.iter()).any(|(_, held)| {
+            held.placing && (symbol.is_empty() || held.symbols.iter().any(|own| own == symbol))
+        })
+    }
+
+    /// The orders `command` named, in its order.
+    #[cfg(feature = "cancel-split")]
+    pub fn named_by(&self, command: CommandId) -> Vec<String> {
+        let own = self.active.iter().find(|(id, _)| *id == command);
+        own.map_or_else(Vec::new, |(_, scope)| scope.named.clone())
     }
 
     /// Whether an order on `symbol` is unconfirmed.
@@ -718,9 +674,7 @@ impl OrderLocks {
 
     pub fn defer(&mut self, command: &Command, receipt: Option<u64>) -> bool {
         if let Command::CancelSymbolOrders { command, symbol } = command
-            && (self.active.iter().any(|(_, held)| {
-                held.placing && (symbol.is_empty() || held.symbols.contains(symbol))
-            }) || self.repair_placing_cfg(symbol))
+            && (self.placed_on(symbol) || self.repair_placing_cfg(symbol))
         {
             if self.waiting.len() >= 64 {
                 return false;
@@ -734,7 +688,6 @@ impl OrderLocks {
     /// Caller-wait receipts the deferred commands carry.
     pub fn carries(&self, receipt: u64) -> bool {
         self.waiting.iter().any(|(.., held)| *held == Some(receipt))
-            || (self.followers.iter()).any(|own| own.receipt == Some(receipt))
     }
 
     pub fn ready(&mut self) -> Vec<(Command, Option<u64>)> {
@@ -771,11 +724,11 @@ impl OrderLocks {
         {
             self.epoch = self.epoch.saturating_add(1);
             for symbol in &scope.symbols {
-                seal(&mut self.uncertain, symbol, self.epoch, Some(&scope.apart));
+                seal(&mut self.uncertain, symbol, self.epoch, Some(&scope.held));
             }
             marked.clone_from(&scope.symbols);
             if scope.symbols.is_empty() {
-                seal(&mut self.uncertain, "", self.epoch, Some(&[]));
+                seal(&mut self.uncertain, "", self.epoch, Some(&Held::default()));
                 marked.push(String::new());
             }
         }
@@ -789,26 +742,30 @@ impl OrderLocks {
     }
 
     /// Fence symbols (`None`: every symbol) until a fresh order read clears them through
-    /// `reconciled`; `apart` names the stops the unconfirmed order is not (`Mark::apart`).
+    /// `reconciled`; `apart` names the stops the unconfirmed order is not (`Held::apart`).
     pub fn fence_apart(&mut self, symbols: Option<&[String]>, apart: &[String]) {
-        self.seal_all(symbols, Some(apart));
+        let held = Held {
+            apart: apart.to_vec(),
+            side: None,
+        };
+        self.seal_all(symbols, Some(&held));
     }
 
     /// Ask for that same read. An absent-order answer proved the order is not open, not that
     /// it was cancelled; `blocks` as for `fence_apart`, and a standing fence keeps blocking.
     pub fn mark_uncertain(&mut self, symbols: Option<&[String]>, blocks: bool) {
-        self.seal_all(symbols, blocks.then_some(&[]));
+        self.seal_all(symbols, blocks.then(Held::default).as_ref());
     }
 
-    fn seal_all(&mut self, symbols: Option<&[String]>, apart: Option<&[String]>) {
+    fn seal_all(&mut self, symbols: Option<&[String]>, held: Option<&Held>) {
         self.epoch = self.epoch.saturating_add(1);
         match symbols {
             Some(symbols) => {
                 for symbol in symbols {
-                    seal(&mut self.uncertain, symbol, self.epoch, apart);
+                    seal(&mut self.uncertain, symbol, self.epoch, held);
                 }
             }
-            None => seal(&mut self.uncertain, "", self.epoch, apart),
+            None => seal(&mut self.uncertain, "", self.epoch, held),
         }
     }
 
@@ -956,6 +913,30 @@ impl OrderLocks {
             .collect()
     }
 
+    /// `unanswered`, each symbol once, with the side its orders are known to have. `None` where
+    /// the venue's Unknown writes are not tracked, so nothing held proves nothing.
+    pub fn unconfirmed(&self) -> Option<Vec<(String, Option<OrderSide>)>> {
+        if !self.fence_placements {
+            return None;
+        }
+        let account = [String::new()];
+        let sealed = (self.uncertain.iter())
+            .filter(|(_, mark)| mark.blocks)
+            .map(|(symbol, mark)| (symbol, mark.held.side));
+        let in_flight = self.marks.iter().flat_map(|(_, symbols, held)| {
+            (symbols.as_deref().unwrap_or(&account).iter()).map(|symbol| (symbol, held.side))
+        });
+        let mut named: Vec<(String, Option<OrderSide>)> = Vec::new();
+        for (symbol, side) in sealed.chain(in_flight) {
+            match named.iter_mut().find(|(name, _)| name == symbol) {
+                Some((_, known)) => *known = known.filter(|known| side == Some(*known)),
+                None => named.push((symbol.clone(), side)),
+            }
+        }
+        named.sort_by(|a, b| a.0.cmp(&b.0));
+        Some(named)
+    }
+
     /// A whole-account read cleared every fence up to `token` but `unproven`
     /// symbols; an empty symbol there means any fence may be its row's.
     pub fn reconciled_except(&mut self, unproven: &[String], token: u64) {
@@ -976,7 +957,26 @@ impl OrderLocks {
         }
     }
 
+    /// A complete order list on `symbol` (`None`: the account), read in epoch `token`.
     pub fn reconciled(&mut self, symbol: Option<&str>, token: u64) {
+        #[cfg(feature = "cancel-split")]
+        {
+            let list = self.lists.entry(symbol.unwrap_or("").to_owned());
+            let newest = list.or_default();
+            *newest = token.max(*newest);
+        }
+        self.lift(symbol, token);
+    }
+
+    /// Whether a complete order list on `symbol` was asked for in epoch `since` or later.
+    #[cfg(feature = "cancel-split")]
+    pub fn listed_since(&self, symbol: &str, since: u64) -> bool {
+        let own = |symbol: &str| self.lists.get(symbol).is_some_and(|read| *read >= since);
+        own("") || !symbol.is_empty() && own(symbol)
+    }
+
+    /// Ends the hold on `symbol` that `token` still covers, whether or not a read did.
+    pub fn lift(&mut self, symbol: Option<&str>, token: u64) {
         if self.repair_placing_cfg(symbol.unwrap_or("")) {
             return;
         }
@@ -1023,37 +1023,6 @@ mod command_proof_tests {
                 Admission::default(),
             )
             .unwrap();
-    }
-
-    /// A venue may queue a cancel-all behind a placement. What that placed before the cancel-all
-    /// left is covered; what it placed later, or an order the venue has not listed, is not.
-    #[test]
-    fn a_cancel_all_covers_what_was_placed_before_it_left() {
-        let store = Store::default();
-        let placed = Ok(r#"["9"]"#.to_owned());
-        for (left, answered_first, misses, uncertain) in [
-            (true, true, false, false),
-            (true, false, false, true),
-            (true, true, true, true),
-            (false, true, false, true),
-        ] {
-            let mut locks = OrderLocks::default();
-            locks.writes.push((1, Some(vec!["A".into()])));
-            locks.note_cancel_all(2, "A", misses);
-            assert_eq!(locks.unsent_cancel_alls(), [2]);
-            if answered_first {
-                locks.write_ended(1, &placed);
-            }
-            if left {
-                locks.cancel_all_sent(2);
-            }
-            locks.write_ended(1, &placed);
-            assert_eq!(
-                locks.ended_beside_uncertain(2, &store),
-                uncertain,
-                "left {left}, answered first {answered_first}, misses {misses}"
-            );
-        }
     }
 
     #[test]
@@ -1130,9 +1099,11 @@ mod command_proof_tests {
     #[test]
     fn duplicate_symbols_in_one_command_keep_exclusive_attribution() {
         let mut locks = OrderLocks::fencing_placements(true);
-        locks
-            .marks
-            .push((1, Some(vec!["BTCUSDT".into(), "BTCUSDT".into()]), vec![]));
+        locks.marks.push((
+            1,
+            Some(vec!["BTCUSDT".into(), "BTCUSDT".into()]),
+            Held::default(),
+        ));
         locks.settle_mark(1, true);
         locks.reconciled_command(1, "BTCUSDT", locks.token());
         assert!(!locks.uncertain("BTCUSDT"));
@@ -1388,5 +1359,80 @@ mod repair_cancel_overlap_tests {
                 )
                 .is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod unconfirmed_tests {
+    use super::*;
+    use OrderSide::{Buy, Sell};
+
+    /// Admits a placement of `(symbol, side)` orders, as a command that holds no scope does.
+    fn place(locks: &mut OrderLocks, command: CommandId, orders: Vec<PlaceOrderOpts>) {
+        let command = Command::PlaceOrders { command, orders };
+        let closes = Admission {
+            only_closes: true,
+            ..Admission::default()
+        };
+        (locks.admit_unscoped(&command, &Store::default(), closes)).unwrap();
+    }
+    fn limit(symbol: &str, side: &str) -> PlaceOrderOpts {
+        let order = format!(
+            r#"{{"symbol":"{symbol}","type":"limit","side":"{side}","amount":1,"price":1}}"#
+        );
+        serde_json::from_str(&order).unwrap()
+    }
+    fn told(locks: &OrderLocks) -> Vec<(String, Option<OrderSide>)> {
+        locks.unconfirmed().unwrap()
+    }
+
+    #[test]
+    fn a_write_is_unconfirmed_from_its_send_until_its_answer_or_a_fresh_read() {
+        let mut locks = OrderLocks::fencing_placements(true);
+        assert_eq!(told(&locks), []);
+        place(&mut locks, 1, vec![limit("BTC", "buy")]);
+        place(&mut locks, 2, vec![limit("ETH", "sell")]);
+        let both = [("BTC".to_owned(), Some(Buy)), ("ETH".into(), Some(Sell))];
+        assert_eq!(told(&locks), both, "in flight");
+        locks.settle_mark(1, false);
+        locks.settle_mark(2, true);
+        assert_eq!(told(&locks), both[1..], "one answered, one lost");
+        locks.reconciled(Some("ETH"), locks.token());
+        assert_eq!(told(&locks), []);
+    }
+
+    #[test]
+    fn a_side_is_named_only_where_every_order_of_the_coin_has_it() {
+        let mut locks = OrderLocks::fencing_placements(true);
+        place(&mut locks, 1, vec![limit("BTC", "buy")]);
+        locks.settle_mark(1, true);
+        place(&mut locks, 2, vec![limit("BTC", "buy")]);
+        assert_eq!(told(&locks), [("BTC".to_owned(), Some(Buy))]);
+        locks.settle_mark(2, true);
+        assert_eq!(told(&locks), [("BTC".to_owned(), Some(Buy))]);
+        place(&mut locks, 3, vec![limit("BTC", "sell")]);
+        assert_eq!(told(&locks), [("BTC".to_owned(), None)]);
+        locks.settle_mark(3, true);
+        assert_eq!(told(&locks), [("BTC".to_owned(), None)]);
+
+        // An entry's own stop is an order on the other side.
+        let mut with_stop = limit("ETH", "buy");
+        with_stop.stop_loss = Some(0.5);
+        place(&mut locks, 4, vec![with_stop]);
+        assert!(told(&locks).contains(&("ETH".to_owned(), None)));
+    }
+
+    #[test]
+    fn an_order_only_known_gone_is_not_unconfirmed_and_an_unknown_coin_is_the_account() {
+        let mut locks = OrderLocks::fencing_placements(true);
+        locks.mark_uncertain(Some(&["BTC".to_owned()]), false);
+        assert_eq!(told(&locks), []);
+        locks.fence(None);
+        assert_eq!(told(&locks), [(String::new(), None)]);
+    }
+
+    #[test]
+    fn a_venue_that_tracks_no_unknown_write_cannot_tell() {
+        assert_eq!(OrderLocks::default().unconfirmed(), None);
     }
 }

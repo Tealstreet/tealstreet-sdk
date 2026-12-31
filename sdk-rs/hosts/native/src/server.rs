@@ -427,6 +427,9 @@ pub type OrderMinimumOf<'a> = dyn Fn(
 /// A one-off read of the engine Store, lent the venue's `order_minimum`.
 type StoreRead = Box<dyn for<'a> FnOnce(&safe_cex_engine::Store, &'a OrderMinimumOf<'a>) + Send>;
 
+/// Each coin (`""`: the account) with an unconfirmed order, and its orders' side where known.
+pub type UnconfirmedCoins = Vec<(String, Option<safe_cex_engine::model::OrderSide>)>;
+
 /// One account actor reached in-process, for hosts that own their client wire.
 /// Spawn it inside a tokio `LocalSet`; the handle is `Send` and may cross threads.
 #[derive(Clone)]
@@ -817,6 +820,15 @@ impl AccountHandle {
         result.await.ok()
     }
 
+    /// `Engine::unconfirmed_orders`, after every command already queued; `None` when the engine
+    /// cannot tell or the account is closed. It waits in the queue of the account's commands, so a caller
+    /// must bound how many it has in flight.
+    pub async fn unconfirmed_orders(&self) -> Option<UnconfirmedCoins> {
+        let (reply, result) = oneshot::channel();
+        self.commands.send(Control::Unconfirmed(reply)).await.ok()?;
+        result.await.ok()?
+    }
+
     /// A typed engine command from an in-process client (algos). `false` when
     /// the account's queue is full or it stopped: the command was not sent.
     pub fn command(&self, client: u64, command: Command) -> bool {
@@ -1026,6 +1038,7 @@ enum Control {
     Leave(u64),
     Read(StoreRead),
     Snapshot(oneshot::Sender<Vec<u8>>),
+    Unconfirmed(oneshot::Sender<Option<UnconfirmedCoins>>),
     Books(Vec<String>, oneshot::Sender<Vec<BookLevels>>),
 }
 
@@ -1309,6 +1322,12 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             let frame = self.decorate_store_frame(frame, true);
                             let _ = reply.send(self.fit_snapshot(frame));
                         }
+                    }
+                    Some(Control::Unconfirmed(reply)) => {
+                        // The engine does not know of a command still held here.
+                        let told = (held_commands.is_empty())
+                            .then(|| self.host.engine.unconfirmed_orders());
+                        let _ = reply.send(told.flatten());
                     }
                     Some(Control::Books(symbols, reply)) => {
                         let books = symbols
@@ -2702,6 +2721,7 @@ fn command_id(command: &mut Command) -> Option<&mut u32> {
         | Command::AmendOrderSize { command, .. }
         | Command::CancelOrders { command, .. }
         | Command::CancelOrdersWithoutStop { command, .. }
+        | Command::CoverFilledPart { command, .. }
         | Command::CancelOrdersWithSymbols { command, .. }
         | Command::CancelVisibleOrder { command, .. }
         | Command::AmendOrder { command, .. }

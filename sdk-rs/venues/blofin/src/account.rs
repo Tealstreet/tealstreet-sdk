@@ -1314,7 +1314,7 @@ impl Blofin {
             }
         }
     }
-    fn source(o: &OrderRow<'_>) -> Source {
+    pub(crate) fn source(o: &OrderRow<'_>) -> Source {
         let [(tp, tp_order_price, tp_type), (sl, sl_order_price, sl_type)] =
             [false, true].map(|sl| {
                 crate::wire::attached_leg(&o.attach_algo_orders, sl).map_or((0.0, 0.0, ""), |a| {
@@ -1385,7 +1385,11 @@ impl Blofin {
             }),
         }
     }
-    fn map_position(&self, cx: &Cx<'_, Pending>, p: &PositionRow<'_>) -> Option<Position> {
+    pub(crate) fn map_position(
+        &self,
+        cx: &Cx<'_, Pending>,
+        p: &PositionRow<'_>,
+    ) -> Option<Position> {
         if !p.inst_type.is_empty() && !p.inst_type.eq_ignore_ascii_case("SWAP") {
             return None;
         }
@@ -2515,6 +2519,7 @@ impl Blofin {
                         if let Some(qty) = filled {
                             row.filled_size = qty;
                         }
+                        self.note_cut_entry(cx, &row);
                         let mut orders = self.map_orders(cx, &row);
                         // One TP/SL order is stored as one row per leg; hosts know it by its own id.
                         let placed_id = match orders.first() {
@@ -2598,6 +2603,10 @@ impl Blofin {
                                 self.account.amend_fences.remove(&order.id);
                                 let first_terminal = !self.account.terminal.contains(&order.id);
                                 self.account.remember_terminal(&order.id);
+                                // `effective`: it triggered, and may rest on under the same ID.
+                                if row.state != "effective" {
+                                    cx.order_ended(&order.id);
+                                }
                                 self.account.sources.remove(&order.id);
                                 self.account.source_written.remove(&order.id);
                                 // BloFin accepts a reduce-only order with nothing to reduce and then
@@ -3106,7 +3115,7 @@ impl Blofin {
         };
         if prepared.price() <= 0.0 {
             let cause = if value > 0.0 {
-                "the order's average does not fit its earlier fills"
+                "the order's average does not say what this part of it cost"
             } else {
                 "no average was sent"
             };

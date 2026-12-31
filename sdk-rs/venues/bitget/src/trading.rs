@@ -826,13 +826,15 @@ impl BitgetFutures {
                     .orders()
                     .iter()
                     .any(|o| o.id == **id || o.parent_id.as_ref() == Some(*id))
-                    || self.order_terminal(id)
+                    || self.order_ended(id)
             })
             .cloned()
             .collect();
         for id in observed {
             self.trading.acknowledged.remove(&id);
         }
+        let waits: Vec<String> = self.trading.acknowledged.keys().cloned().collect();
+        self.prune_fired(&waits, cx.now);
         if command_id(&command).is_none() {
             return;
         }
@@ -5410,7 +5412,7 @@ impl BitgetFutures {
                 .orders()
                 .iter()
                 .any(|o| o.id == *id || o.parent_id.as_ref() == Some(id))
-                || self.order_terminal(id)
+                || self.order_ended(id)
             {
                 continue;
             }

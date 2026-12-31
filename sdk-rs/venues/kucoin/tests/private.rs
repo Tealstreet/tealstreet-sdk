@@ -491,6 +491,26 @@ fn an_account_read_our_request_or_clock_failed_stays_a_failed_read() {
     }
 }
 
+/// The CLI confirms a fill's size by this date: nothing else can on KuCoin (TEAL-1450). It is one poll old,
+/// as the orders of the poll before landed after its positions.
+#[test]
+fn every_positions_poll_moves_the_date_on_to_the_poll_before() {
+    let mut h = Harness::new();
+    h.ready();
+    for _ in 0..3 {
+        let before = h.now;
+        h.poll();
+        assert_eq!(h.now, before + 500.0);
+        h.reply(
+            "/positions",
+            &format!(r#"{{"code":"200000","data":[{POSITION}]}}"#),
+        );
+        h.reply("/orders?", &Harness::page(ORDER, 1));
+        h.reply("/stopOrders?", EMPTY);
+        assert_eq!(h.engine.store().positions_requested_at(), Some(before));
+    }
+}
+
 #[test]
 fn failed_positions_snapshot_never_becomes_empty() {
     let mut h = Harness::new();
@@ -1575,13 +1595,13 @@ fn rejected_position_row_logs_an_error_only_when_no_stored_copy_is_kept() {
 }
 
 #[test]
-fn a_match_without_match_price_fills_at_the_order_price() {
+fn a_match_without_match_price_is_not_known_and_never_the_order_price() {
     let mut h = Harness::new();
     h.ready();
     h.engine.take_frame(h.now);
     let matched = r#"{"orderId":"5cdfc138b21023a909e5ad55","symbol":"XBTUSDTM","type":"match","orderType":"limit","status":"match","side":"buy","price":"90","size":10,"filledSize":3,"remainSize":7,"matchSize":1,"tradeId":"1794175373645","ts":1610000000001000000}"#;
     h.ws("/contractMarket/tradeOrders", matched);
-    assert_eq!(h.fill_rows(), vec![(90.0, 0.001)]);
+    assert_eq!(h.fill_rows(), vec![(0.0, 0.001)]);
 }
 
 #[test]

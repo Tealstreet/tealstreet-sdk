@@ -13,6 +13,8 @@ const WALL: f64 = 1_700_000_000_000.0;
 thread_local! {
     /// Cancels fail as a lost transport while set: the browser is offline.
     static CANCELS_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Placements get no answer while set.
+    static PLACES_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The venue states this minimum, finer than the market's 0.001, while set.
     static VENUE_MINIMUM: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
@@ -34,6 +36,9 @@ struct TestVenue {
 
 impl Venue for TestVenue {
     type Pending = ();
+    fn fence_uncertain_placements(&self) -> bool {
+        PLACES_HELD.get()
+    }
     fn start(&mut self, _: &mut Cx<'_, ()>) {}
     fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
     fn on_message(&mut self, cx: &mut Cx<'_, ()>, _: SocketId, text: &str) {
@@ -112,6 +117,7 @@ impl Venue for TestVenue {
     }
     fn on_command(&mut self, cx: &mut Cx<'_, ()>, command: Command) {
         match &command {
+            Command::PlaceOrders { .. } if PLACES_HELD.get() => {}
             Command::PlaceOrders {
                 command: id,
                 orders,
@@ -587,6 +593,27 @@ fn the_twap_gate_reads_the_engines_venue_minimum() {
     VENUE_MINIMUM.with(|cell| cell.set(None));
     started.unwrap();
     assert_eq!(placements(&commands).len(), 1, "{:?}", emits(&mut engine));
+}
+
+/// The page asks its worker too: it alone sends a chase's or TWAP's orders.
+#[cfg(feature = "bybit")]
+#[test]
+fn a_chases_and_a_twaps_unanswered_order_is_named() {
+    let twap = saved_twap()["options"].to_string();
+    for (op, options) in [("chaser:start", BUY_ONE), ("twap:start", twap.as_str())] {
+        PLACES_HELD.set(true);
+        let (mut engine, commands) = engine();
+        engine.algo_start("acct", 0.0, WALL).unwrap();
+        assert_eq!(engine.inner.unconfirmed_orders().as_deref(), Some(""));
+        engine.algo_op(op, options, 0.0, WALL).unwrap();
+        assert_eq!(placements(&commands).len(), 1, "{op}");
+        assert_eq!(
+            engine.inner.unconfirmed_orders().as_deref(),
+            Some("+BTCUSDT"),
+            "{op}"
+        );
+        PLACES_HELD.set(false);
+    }
 }
 
 #[test]

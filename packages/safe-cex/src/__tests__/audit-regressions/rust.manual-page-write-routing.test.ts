@@ -179,6 +179,8 @@ const manualMethods = [
   'changeStpMode',
   'changeAccountTier',
   'scheduleCancel',
+  'filledPartsDue',
+  'coverFilledPart',
 ] as const;
 
 describe('manual page writes never fall back to the hosted RPC', () => {

@@ -256,6 +256,73 @@ master's or leader's wallet in `applicationId`. Orders then act for `vault`, so 
 - For a vault, Hyperliquid doesn't say who may trade it, so an API wallet is added with `keyUnchecked`.
 - An address that is neither is refused.
 
+## Approve an API wallet in the page
+
+Nobody has to make an API wallet by hand and paste its key. The page makes one, and the visitor's own
+wallet signs two messages: the approval of that API wallet, and that of the builder fee which every order
+carries. Signing costs nothing.
+
+```ts
+import { prepareHyperliquidApprovals } from '@tealstreet/cosigned-client/hyperliquid';
+
+const [account] = await wallet.request({ method: 'eth_requestAccounts' });
+const prepared = await prepareHyperliquidApprovals({
+  account,
+  chainId: Number(await wallet.request({ method: 'eth_chainId' })),
+  apiWallet: { name: 'My app', validUntil: Date.now() + 30 * 86_400_000 },
+});
+const signatures: { fee?: string; apiWallet?: string } = {};
+for (const { kind, typedData } of prepared.requests) {
+  signatures[kind] = await wallet.request({
+    method: 'eth_signTypedData_v4',
+    params: [account, JSON.stringify(typedData)],
+  });
+}
+const { options } = await prepared.submit(signatures);
+// options is { applicationId, key, secret }, for addAccount.
+```
+
+`wallet` is any EIP-1193 provider. Connecting it and storing the key are the app's part.
+
+- **Say first what the visitor signs.** The key lies in the page, where the app's own code can read it. It
+  can trade with the whole account, but not withdraw. While an account is connected, the page signs the
+  server's trading requests for it without asking again.
+- **The wallet may stay on any chain.** Pass the one it is on; nobody has to switch.
+- `requests` holds only what isn't approved yet, so it can be empty. Leave out `apiWallet` to have only
+  the fee approved, for somebody who has an API wallet already.
+- `submit` sends nothing until every request is signed by `account`. It resolves once Hyperliquid shows
+  that all of it works.
+- The fee and the address it goes to are fixed. The visitor's text can read the rate from
+  `typedData.message.maxFeeRate`.
+- After `validUntil`, at most 180 days ahead, Hyperliquid refuses the key.
+- `readHyperliquidApprovals(account)` says what is approved now, without a wallet. `feeApproved` means at least
+  the fee that this client's orders carry.
+- None of this loads the engine: that still comes with the first account.
+
+If the visitor declines, that is the wallet's own error (`code` 4001), and nothing was sent. The two
+functions fail with a `HyperliquidApprovalError`, whose `code` says why:
+
+| `code`                | Meaning                                                                                  |
+| --------------------- | ---------------------------------------------------------------------------------------- |
+| `noDeposit`           | the account has no money at Hyperliquid yet, which refuses every approval until then     |
+| `multisig`            | the account is a multisig at Hyperliquid, so one signature is not enough                 |
+| `notAWallet`          | the address is an API wallet, a sub-account or a vault                                   |
+| `nameTaken`           | an API wallet has this name; name it in `apiWallet.replaces` to go on                    |
+| `noFreeApiWallet`     | all three names are in use; name one of the error's `apiWallets` in `replaces` to go on  |
+| `signatureMissing`    | not every request was signed; nothing was sent                                           |
+| `unreadableSignature` | Hyperliquid can't read this signature, for example a smart wallet's; nothing was sent    |
+| `wrongSigner`         | another account signed; nothing was sent                                                 |
+| `refused`             | Hyperliquid said no, and the message has its words                                       |
+| `unclear`             | it isn't known whether an approval arrived; call `submit` again with the same signatures |
+| `unreachable`         | Hyperliquid did not answer; nothing was sent                                             |
+
+After `noDeposit` or `refused`, prepare again: the old signatures count only once.
+
+Hyperliquid allows an account three API wallets with a name, so with two apps on two devices somebody reaches
+that. After `noFreeApiWallet` or `nameTaken`, show the names in the error's `apiWallets` and let the visitor choose
+the one to replace. Its key stops working at once, and the new one takes over its name. Ask first: another app or
+device may use it. This client never touches the API wallet without a name.
+
 ## Venues
 
 Each venue is a separate import with its own WebAssembly engine, so your build contains only the

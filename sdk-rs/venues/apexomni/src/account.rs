@@ -2060,6 +2060,9 @@ impl ApexOmni {
                 });
             }
         }
+        if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+            cx.order_ended(&raw.id);
+        }
         match order.status {
             OrderStatus::Canceled => {
                 self.account.terminal.insert(

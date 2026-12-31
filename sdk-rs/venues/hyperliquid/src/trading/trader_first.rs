@@ -126,35 +126,31 @@ impl Hyperliquid {
     }
     /// The trader cancels an order that a grid is already cancelling. That cancel is then the
     /// trader's own: if it still waits, it goes ahead of the grid's other writes.
-    pub(crate) fn share_cancel(
+    pub(crate) fn hurry_cancel(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         running: CommandId,
         asked: &Command,
-    ) -> bool {
+    ) {
         if from_grid(cx.store, asked) {
-            return false;
+            return;
         }
-        let Some(job) = (self.trading.jobs_mut()).find(|job| job.command == running) else {
-            return false;
-        };
-        if !job.grid && !job.shared_cancel {
-            return false;
-        }
-        job.shared_cancel = true;
-        job.grid = false;
         if let Command::CancelOrdersWithoutStop { ids, .. } = asked {
-            // Still the trader's choice, though the grid's cancel is the one that is sent.
+            // Still the trader's choice, though the running cancel is the one that is sent.
             for id in ids {
                 let order = self.cancel_target(cx, id).map(|order| order.id.clone());
                 self.account.without_stop.extend(order);
             }
         }
+        let Some(job) = (self.trading.jobs_mut()).find(|job| job.command == running && job.grid)
+        else {
+            return;
+        };
+        job.grid = false;
         if let Some(index) = (self.trading.queue.iter()).position(|job| job.command == running) {
             let job = self.trading.queue.remove(index).unwrap();
             self.queue_trade(job);
             self.pump_beside(cx);
         }
-        true
     }
 }

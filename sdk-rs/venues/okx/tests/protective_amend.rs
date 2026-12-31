@@ -947,12 +947,17 @@ fn concurrent_edit_cancel_and_cancel_all_cannot_overlap_restore_custody() {
     ] {
         let mut e = native_engine(TRAILING, "move_order_stop");
         let replace = replacement(&mut e, 6.);
+        let edits = matches!(second, Command::AmendOrder { .. });
         e.handle(6., Event::Command(second));
         let out = prepared(&mut e, 6.);
-        assert!(
-            out.iter()
-                .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 21, .. })))
-        );
+        // A second edit is refused; a cancel waits for the first one's answer.
+        let refused = |own: &Action| {
+            matches!(
+                own,
+                Action::Notice(Notice::CommandFailed { command: 21, .. })
+            )
+        };
+        assert_eq!(out.iter().any(refused), edits);
         assert!(
             !out.iter()
                 .any(|a| matches!(a, Action::Http(r) if r.method != safe_cex_engine::Method::Get))
@@ -970,7 +975,12 @@ fn concurrent_edit_cancel_and_cancel_all_cannot_overlap_restore_custody() {
             &envelope(r#"{"algoId":"92","sCode":"0"}"#),
             8.,
         );
-        let _ = prepared(&mut e, 8.);
+        let out = prepared(&mut e, 8.);
+        if !edits {
+            let cancel = post(&out, "/cancel-algos");
+            assert_eq!(body(&cancel)[0]["algoId"], "92", "the put-back");
+            continue;
+        }
         e.store_mut()
             .upsert_order(stored("92_tsl", OrderType::TrailingStopLoss));
         e.handle(

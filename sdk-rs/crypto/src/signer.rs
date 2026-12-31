@@ -154,7 +154,7 @@ impl Secret {
         self.0.as_deref().is_none_or(|value| value.is_empty())
     }
     /// Classified from the raw borrow with `str::trim`, before any trim policy.
-    fn presence(&self) -> KeyPresence {
+    pub fn presence(&self) -> KeyPresence {
         match self.0.as_deref() {
             None => KeyPresence::Absent,
             Some(value) if value.is_empty() => KeyPresence::Empty,

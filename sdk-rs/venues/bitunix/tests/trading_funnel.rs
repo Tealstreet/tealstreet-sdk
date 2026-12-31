@@ -189,10 +189,10 @@ fn a_refused_later_chunk_keeps_the_accepted_ids() {
     );
 }
 
-/// Control 9: the order lock holds an order for the whole job; a second
-/// mutation of it is refused before any write.
+/// Control 9: the order lock holds an order for the whole job; a cancel
+/// of it waits for that before any write.
 #[test]
-fn a_second_mutation_of_a_held_order_is_refused_before_any_write() {
+fn a_cancel_of_a_held_order_waits_before_any_write() {
     let (mut e, _) = startup();
     e.handle(
         1.0,
@@ -217,7 +217,7 @@ fn a_second_mutation_of_a_held_order_is_refused_before_any_write() {
         http(&actions).is_empty(),
         "no interleaved write on a held order"
     );
-    assert!(failure(&actions, 92).is_some());
+    assert!(failure(&actions, 92).is_none());
 }
 
 /// Control 9b (dazzy3 b): a second leverage change on the same symbol is
@@ -413,7 +413,7 @@ fn writes_of(actions: &[Action], path: &str) -> usize {
         .count()
 }
 
-/// Control 9 (a): the lock refuses a competing command while the fallback
+/// Control 9 (a): the lock keeps a competing command back while the fallback
 /// cancellation or replacement is awaiting its acknowledgement.
 #[test]
 fn the_order_lock_holds_across_the_amend_fallback() {
@@ -448,7 +448,7 @@ fn the_order_lock_holds_across_the_amend_fallback() {
         0,
         "no write between cancel and replacement"
     );
-    assert!(failure(&actions, 86).is_some());
+    assert!(failure(&actions, 86).is_none(), "it waits");
     let actions = answer(
         &mut e,
         4.0,
