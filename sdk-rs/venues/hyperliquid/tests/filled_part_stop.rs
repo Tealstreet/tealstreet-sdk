@@ -1900,3 +1900,86 @@ fn nothing_is_read_for_an_entry_with_nothing_resting() {
     assert_eq!(result(&actions).as_deref(), Some("[]"));
     assert!(read(&actions, "frontendOpenOrders").is_none());
 }
+
+fn leg_entry(run: &Run) -> Option<String> {
+    run.e.store().order("10").unwrap().parent_id.clone()
+}
+fn parts_due(run: &mut Run, command: u32) -> Value {
+    let actions = run.send(Command::Venue {
+        command,
+        action: safe_cex_engine::VenueAction::FilledPartsDue,
+    });
+    let answer = actions.iter().find_map(|a| match a {
+        Action::Notice(Notice::CommandDone {
+            command: id,
+            result,
+            ..
+        }) if *id == command => Some(serde_json::from_str(result).unwrap()),
+        _ => None,
+    });
+    answer.expect("answered from the store at once")
+}
+#[test]
+fn an_attached_stop_names_its_entry_until_that_has_filled_whole() {
+    let mut run = started();
+    assert_eq!(leg_entry(&run).as_deref(), Some("9"));
+    let s = run.s;
+    stream(
+        &mut run.e,
+        s,
+        &[update(&entry(9, "0.0", &[]), "filled", 2.)],
+    );
+    assert_eq!(leg_entry(&run), None);
+}
+#[test]
+fn a_list_ties_a_leg_listed_before_its_entry_and_frees_one_whose_entry_is_gone() {
+    let mut run = started();
+    let mut list = |rows: Vec<Value>| {
+        let mut actions = run.send(Command::Venue {
+            command: 91,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        });
+        actions.extend(run.later(5_000.));
+        let request = read(&actions, "frontendOpenOrders").expect("the orders are read");
+        run.answer(&request, &json!(rows).to_string());
+        leg_entry(&run)
+    };
+    let gone = list(legs());
+    assert_eq!(gone, None);
+    let mut rows = part(&legs());
+    rows.reverse();
+    assert_eq!(list(rows).as_deref(), Some("9"));
+}
+#[test]
+fn a_filled_part_is_due_until_its_stop_is_asked_for() {
+    let mut run = started();
+    let (none, soon) = (json!([]), json!([{"id":"9","again":false}]));
+    assert_eq!(parts_due(&mut run, 80)["due"], none);
+    let s = run.s;
+    stream(
+        &mut run.e,
+        s,
+        &[update(&entry(9, "2", &legs()), "open", 2.)],
+    );
+    let first = parts_due(&mut run, 81);
+    assert_eq!(first["due"], none);
+    let at = first["next"].as_f64().unwrap();
+    // `send` runs at a fixed time, so the clock is set by the event itself.
+    run.e.handle(
+        at,
+        Event::Command(Command::Venue {
+            command: 83,
+            action: safe_cex_engine::VenueAction::FilledPartsDue,
+        }),
+    );
+    let due = prepared_now(&mut run.e).into_iter().find_map(|a| match a {
+        Action::Notice(Notice::CommandDone {
+            command: 83,
+            result,
+        }) => Some(serde_json::from_str::<Value>(&result).unwrap()["due"].clone()),
+        _ => None,
+    });
+    assert_eq!(due, Some(soon));
+    keep(&mut run);
+    assert_eq!(parts_due(&mut run, 84)["due"], none, "one is being placed");
+}

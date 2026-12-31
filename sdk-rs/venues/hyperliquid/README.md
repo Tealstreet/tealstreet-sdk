@@ -621,13 +621,22 @@ the stop itself. A take profit cancelled with the entry is named in the notice, 
 
 `CoverFilledPart { id }` (`coverFilledPart`, TEAL-1292) places the same stop without cancelling the entry. It is
 safe to repeat: each call reads the open orders, `historicalOrders` and the position, and places at most one stop
-for what is not covered yet. The engine never sends it by itself: a host decides when. **No host does yet**, so
-until one does a resting entry's filled part still has no working stop.
+for what is not covered yet. The engine never sends it by itself. The holder of the account's Auto SL lease asks
+`filledPartsDue` and sends it: the hosted resident (`hosts/server/DESIGN.md`) or the web page.
+
+- An entry is due about 1 s after a fill, on a current order list only, unless a whole-position stop as near is
+  listed. A refused one is due again after 5 s, doubling; an unknown one only once more fills. After the entry ends
+  it is due up to three times while a separate stop rests, so its own stop can take over.
+- A dormant attached leg names its entry in `parentId`, from the entry's `children`, until that entry has filled
+  whole or is no longer listed. A client reads from it that the stop still waits.
 
 - Its `cloid` keeps the attached stop's first eight hex digits, then `f9`, a hash of the entry's ID, the lots of
   smaller stops it replaced, and a random rest. Any client can tell from the venue's rows what the part was given.
-- One that ended still counts as given, so none is put back after the trader cancels it; history is asked at most
-  once a minute per entry. A lost answer counts too, so none is sent twice. A definite refusal does not count.
+- One the trader cancelled still counts as given, so none is put back; history is asked at most once a minute per
+  entry, and at once when one of ours leaves the list. A lost answer counts too, so none is sent twice. A definite refusal does not count.
+- One of ours that **fired** is looked at again: it can meet the rest of the trader's own order, which counts as
+  filled while the position stays. What it left open gets one more stop, once, and only while the price has not
+  reached it; otherwise the trader is told what is still open without a stop.
 - Fills are collected, and told once, until a stop is worth the partial minimum at its trigger ($11.12 for a long, $10.10
   for a short; "Small stops and take profits" below), or closes the whole position, which has no minimum. A cancel places
   from $10 on: nothing more fills after it, and one that may be refused beats none.

@@ -4,7 +4,7 @@
 use super::*;
 use crate::wire::OrderRow;
 use safe_cex_engine::cover::{
-    self as engine_cover, Attached, Closed, Failed, Guard, Next, Proof, Purpose, Rules, Stops,
+    self as engine_cover, Attached, Closed, Failed, Guard, Next, Past, Proof, Purpose, Rules, Stops,
 };
 use safe_cex_engine::error::CANCEL_HELD;
 use safe_cex_engine::order_minimum::HYPERLIQUID_PARTIAL_STOP;
@@ -565,7 +565,13 @@ impl Hyperliquid {
         };
         let stops: Vec<_> = rows
             .iter()
-            .filter_map(|row| Some((row.order.cloid.as_deref()?.to_owned(), row.order.orig_sz)))
+            .filter_map(|row| {
+                Some(Past {
+                    tag: row.order.cloid.as_deref()?.to_owned(),
+                    size: row.order.orig_sz,
+                    end: stop_end(&row.status, row.order.orig_sz, row.order.sz),
+                })
+            })
             .collect();
         if let Some((cover, known)) = self.cover_and_stops() {
             cover.plan.history(&stops, known, cx.now);
@@ -860,6 +866,18 @@ impl Hyperliquid {
     }
 }
 
+/// `triggered` is still working. A stop the trader or a closed position took back is no fired one.
+fn stop_end(status: &str, size: f64, open: f64) -> Option<engine_cover::End> {
+    match status {
+        "canceled" | "scheduledCancel" | "reduceOnlyCanceled" | "reduceOnlyRejected" => {
+            Some(engine_cover::End::Cancelled)
+        }
+        _ if crate::account::terminal(status) => Some(engine_cover::End::Fired {
+            closed: Some((size - open).max(0.)),
+        }),
+        _ => None,
+    }
+}
 fn stand_in(id: String, symbol: String) -> Order {
     safe_cex_engine::model::CancelOrderRef { id, symbol }.limit_stand_in()
 }

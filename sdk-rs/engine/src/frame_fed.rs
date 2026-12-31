@@ -48,15 +48,15 @@ pub fn is_write(command: &Command) -> bool {
     )
 }
 
-/// Why a frame-fed engine refuses `command`, if it does. A refreshMarkets
-/// reload is the one non-write it runs.
+/// Why a frame-fed engine refuses `command`, if it does. The non-writes it runs are a
+/// refreshMarkets reload and `FilledPartsDue`, which reads nothing but its own store.
 pub fn refusal(command: &Command, markets_loaded: bool) -> Option<&'static str> {
     if is_write(command) {
         return (!markets_loaded).then_some(MARKETS_NOT_LOADED);
     }
     match command {
         Command::Venue {
-            action: crate::VenueAction::RefreshMarkets,
+            action: crate::VenueAction::RefreshMarkets | crate::VenueAction::FilledPartsDue,
             ..
         } => None,
         _ => Some(DATA_SOURCE_ONLY),

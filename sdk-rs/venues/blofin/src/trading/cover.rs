@@ -4,7 +4,7 @@
 use super::*;
 use crate::wire::{OrderRow, PositionRow};
 use safe_cex_engine::cover::{
-    self as engine_cover, Attached, Closed, Failed, Guard, Next, Proof, Rules,
+    self as engine_cover, Attached, Closed, End, Failed, Guard, Next, Past, Proof, Rules,
 };
 
 pub(super) use safe_cex_engine::cover::{Purpose, Stage, Stops};
@@ -712,9 +712,24 @@ impl Blofin {
         cover.reads.pop_front();
         let stops: Vec<_> = read
             .iter()
-            .flat_map(|row| self.map_orders(cx, row))
-            .filter(|stop| stop.kind == OrderType::StopLoss)
-            .filter_map(|stop| Some((stop.client_order_id?, stop.amount)))
+            .flat_map(|row| {
+                let end = match &*row.state {
+                    "canceled" | "partially_canceled" => Some(End::Cancelled),
+                    // The market order it became has a row of its own, so this one names no fill.
+                    "effective" => Some(End::Fired { closed: None }),
+                    "order_failed" => Some(End::Fired { closed: Some(0.) }),
+                    _ => None,
+                };
+                (self.map_orders(cx, row).into_iter()).map(move |stop| (stop, end))
+            })
+            .filter(|(stop, _)| stop.kind == OrderType::StopLoss)
+            .filter_map(|(stop, end)| {
+                Some(Past {
+                    tag: stop.client_order_id?,
+                    size: stop.amount,
+                    end,
+                })
+            })
             .collect();
         let known = &mut self.trading.separate_stops;
         cover.plan.history(&stops, known, cx.now);
