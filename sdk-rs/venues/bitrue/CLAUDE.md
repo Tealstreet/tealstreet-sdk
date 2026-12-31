@@ -20,7 +20,8 @@ within those limits before the full namespace and leg marker are applied.
 Auto stop loss (TEAL-547) relies on the fixed-length `ts` mint and on placing a stop never cancelling
 another; see `README.md` "Auto stop loss replacement".
 
-Book sizes are Bitrue's plain contracts (TEAL-1400); readers multiply by `contractSize`. Ticker and candle
+Book sizes are Bitrue's plain contracts (TEAL-1400); readers must use `amountBase` / `amountQuote`
+and must not multiply; some still do ("Not there yet" in `packages/safe-cex/CLAUDE.md`). Ticker and candle
 volumes are still multiplied by `multiplier` here.
 
 KNOWN-ISSUE (TEAL-1113): order units are inconsistent here. The futures docs' own figures show `volume`

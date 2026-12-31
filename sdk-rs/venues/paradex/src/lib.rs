@@ -137,7 +137,6 @@ impl Venue for Paradex {
     }
 
     type Pending = Pending;
-    #[cfg(not(target_arch = "wasm32"))]
     fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
         match pending {
             Pending::Trade(request) => self.trading.request_command(request),
@@ -252,6 +251,15 @@ impl Venue for Paradex {
     // reconcile_uncertain starts an order read dispatched after the write.
     fn fence_uncertain_placements(&self) -> bool {
         true
+    }
+    fn moves_stop_in_place(
+        &self,
+        _store: &safe_cex_engine::Store,
+        order: &safe_cex_engine::model::Order,
+        _amount: Option<f64>,
+    ) -> bool {
+        (self.account.native_order(&order.id))
+            .is_some_and(|native| trading::editable_trigger(&native.kind))
     }
     // Private reads bind the account's JWT Session; the engine copies the Bearer
     // only at prepare and re-prepares when the JWT moves before release.

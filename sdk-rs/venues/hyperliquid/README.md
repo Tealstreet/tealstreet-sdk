@@ -160,8 +160,10 @@ Hosts add the venue and account identifiers.
 TS placed a PlaceOrders command's rows one signed `order` action at a time, so a
 burst of N orders took N paced round trips. Now consecutive plain limit/market rows
 on one DEX (core perps, spot, or one HIP-3 DEX) share one `na` action of at most 40
-rows, the most that still costs one request of weight. Any row with an attached leg
-or a trigger keeps an action of its own, as before, so `normalTpsl` and
+rows (up to 39 cost one request of weight, 40 cost two). Reduce-only stops of their own
+size share one the same way, with each other only. Any row with an attached leg, and any
+other trigger (a target, a stop for the whole position, a stop without the reduce-only flag),
+keeps an action of its own, as before, so `normalTpsl` and
 `positionTpsl` grouping never contains another command's or row's order.
 
 Each status row settles its own order, in caller order: a refused row is NotSent
@@ -182,12 +184,14 @@ rows, so its outcome comes from those rows alone; nothing infers attribution
 
 - Nothing waits for later arrivals. A lone order, or one whose queue is empty, goes
   exactly as before. Only commands already parked behind the write join it.
-- A command joins only if its whole job is plain orders on the founder's DEX, each
+- A command joins only if its whole job is of the founder's class (`batch_class`): plain
+  orders, or reduce-only stops of their own size, on the founder's DEX, each
   building one `na` row, and the action stays within 40 rows. Amends, protective
-  edits, brackets and triggers never join. A job with a client ID that is held by
+  edits, brackets and other triggers never join. A job with a client ID that is held by
   then never joins either, since that ID refuses the whole action (TEAL-48); it
   goes alone and only it is refused. The first job that does not qualify ends the
-  batch, so queue order holds.
+  batch, so queue order holds. Stops are the exception: they already leave before an order in
+  another coin, so they join past one too.
 - A follower's caller deadline must not be earlier than the founder's, because the
   founder's deadline gates the shared release. Once adopted, the engine completes
   it, and the venue clears its own intent timer.
@@ -202,6 +206,21 @@ rows, so its outcome comes from those rows alone; nothing infers attribution
 25 single-order commands took 25 writes and +10.0 s to the last result before this
 change, and take 2 writes and +0.8 s after it. The first command still lands at
 +0.4 s.
+
+Stops share since 2026-12-31 because like stops of one coin never pass each other
+(`trading/beside.rs`): the 50 stops of a grid whose levels all fill at once took 50 writes,
+and the last left after 16 s. It now leaves in the third write, after 0.7 s. That Hyperliquid
+takes several stops in one action is proven live (2026-12-30): each gets an answer of its own, in the
+order sent, and a refused one leaves the others standing.
+
+A request Hyperliquid cannot read (HTTP 422) is refused whole, and so is every row in it.
+
+A row's answer names its client ID. When one names another order than the one sent in its place,
+nothing says which answer belongs to which order, so every row is Unknown (`answers_match`).
+
+**A stop or take profit whose size rounds to 0 is refused** (`small_stop::no_size`), when the command
+arrives and again as its row is built. Hyperliquid takes a size of 0 as the whole position. Only an
+order that asks for no size at all is sent that way.
 
 ## Order stream protection evidence
 
@@ -734,25 +753,49 @@ replacement is refused after the cancel, it reads as a replaced order's loss wit
 protection claim, unless it also closes an open position.
 The frame-fed entry-linkage proof remains the earlier guard in both cases.
 
-## Small stops and take profits (TEAL-1298)
+## Small stops and take profits (TEAL-1298, TEAL-1424)
 
-Measured live 2026-12-27: Hyperliquid accepts a stop or take profit worth under $10, attached or
-separate, and refuses it only when it fires (`minTradeNtlRejected`). The position stays open.
+**A partial stop must still be worth $10 when it fires.** Hyperliquid accepts a smaller stop or take profit,
+attached or separate, and refuses it only then (`minTradeNtlRejected`); the position stays open. Measured live
+2026-12-31: what counts is the market price at that moment, not the trigger ($9.70 at the market and $10.19 at the
+trigger was refused, $10.01 and $10.04 filled). A fired stop's limit rests about 10% past its trigger. A stop that
+closes the whole position has no minimum, sized (larger than the position too) or `positionTpsl`.
 
-- `trading/small_stop.rs` refuses it `notSent`, for the whole command, when it is worth under $10 at its
-  trigger price and closes only part of the position. The position counts together with the market orders
+| Stop               | Side | Fires when price | Worth when it fires | Needed at the trigger |
+| ------------------ | ---- | ---------------- | ------------------- | --------------------- |
+| stop loss, long    | sell | falls to it      | the trigger or less | $11.12 (10 / 0.9)     |
+| take profit, long  | sell | rises to it      | the trigger or more | $10.10                |
+| stop loss, short   | buy  | rises to it      | the trigger or more | $10.10                |
+| take profit, short | buy  | falls to it      | the trigger or less | $11.12                |
+
+A buy can fill any distance below its trigger, so for a short's take profit $11.12 is the same allowance, not a
+bound. The $10.10 is $10 and a small margin, because the exchange values the order at the market price. The $10,
+the 10% and the margin are read from `safe_cex_engine::order_minimum::HYPERLIQUID_PARTIAL_STOP` alone.
+
+- `trading/small_stop.rs` refuses it `notSent`, for the whole command, when it is worth less than that at its
+  trigger price and closes only part of the position. The refusal names the smallest size that works, in the coin
+  and in dollars, or only says to close the whole position when no smaller size would do. Every host, algo and script places through this one check. The position counts together with the market orders
   and the adding limits in the same command. A move that would land there is refused before the cancel, so the old stop stays.
 - `mark_whole` decides once, when the command arrives, whether a reduce-only stop closes the whole
   position, and takes its size away if so. The check and the wire (`s: "0"`, `positionTpsl`) both read
   that. Market orders in the command count as filled whether or not the fill was seen; limits do not,
   so a limit that closes the rest never makes a smaller stop whole.
-- A stop with `attachedStopScope: "order"` keeps its size, so it never counts as whole: under $10 it is
+- A stop with `attachedStopScope: "order"` keeps its size, so it never counts as whole: under the minimum it is
   refused even when it covers everything open. On an entry the scope changes nothing.
 - While the position list is incomplete or stale a new stop is not refused, but a move of a sized one
-  under $10 is: it keeps the old stop. A whole-position stop still moves, and so does Auto SL's own when it
+  under the minimum is: it keeps the old stop. A whole-position stop still moves, and so does Auto SL's own when it
   gets no looser and no smaller.
 - Auto SL's own stops (cloid prefix `0x74736173`) are otherwise never refused by this check, on their own or on
-  the entry whose client ID carries that prefix. The entry's take profit is still checked.
+  the entry whose client ID carries that prefix, so no check leaves a position without one. A separate partial one
+  under the minimum is sent as a whole-position stop. The entry's take profit is still checked.
+- `trading/small_stop_watch.rs` looks at the resting stops again after every private frame and read. One the position
+  has outgrown, one sent while the list was out of date and one placed elsewhere are each told once
+  (`order.stop_too_small`, with the amounts as fields), with the size that works. It never changes an order, and judges
+  nothing until the position list is current. Auto SL's own is told only if it is still there after 30 s, since Auto SL
+  puts a whole-position stop in its place. So an entry's stop is fine while that entry is the whole position, and an
+  add that makes it a small part is told.
+- The stop for an entry's filled part (`trading/cover.rs`) is still placed from $10 at its trigger: one that may be
+  refused beats none.
 - A resting stop or take profit that the venue refuses as it fires raises `child_leg.failed` with
   `fired: true`, `orderType`, `reduceOnly` and, for a value refusal, `minimumValue` (`MIN_ORDER_VALUE`), so
   hosts need no minimum of their own. The message gives the reason in plain words; `status` keeps

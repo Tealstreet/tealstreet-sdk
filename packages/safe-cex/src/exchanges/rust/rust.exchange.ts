@@ -116,6 +116,7 @@ import { algoActionLabel } from '../../utils/algoActionLabel';
 import { withBookSizes } from '../../utils/bookSizes';
 import { diagnosticConsole } from '../../utils/diagnosticRedaction';
 import { nativePositionSize } from '../../utils/nativePositionSize';
+import { shownReason } from '../../utils/shownReason';
 import { subscribeTickIntervalMultipliers } from '../../utils/tickIntervalOverride';
 import { uuid } from '../../utils/uuid';
 import { virtualClock } from '../../utils/virtualClock';
@@ -484,6 +485,9 @@ const isFreshPositionsRead = (body: unknown): body is FreshPositionsRead => {
     )
   );
 };
+/** The engine's own words (`UNCERTAIN_AFTER_CANCEL_ALL`), for a cancel-all that had no coin to ask it about. */
+const UNCONFIRMED_AFTER_CANCEL_ALL =
+  'An earlier order hasn’t been confirmed and may still be open. Check your open orders.';
 const NUKE_ORDERS_MAY_REMAIN =
   'Not all orders were confirmed cancelled, including triggers and TP/SL. Check your open orders.';
 const NUKE_UNSEEN_ORDERS =
@@ -793,6 +797,23 @@ const SOCKET_HEALTH_SYNC_MS = 5_000;
  * reads the same store it always has. Trading methods are engine commands.
  */
 const VALIDATE_ACCOUNT_TIMEOUT_MS = 45_000;
+const VALIDATE_ACCOUNT_TIMEOUT =
+  'The exchange did not finish loading in time, so the key was not checked. Please try again.';
+
+/** Engine events that say why an account is not loading. */
+const LOAD_FAILURE_CODES = new Set([
+  'request.failed',
+  'auth.rejected',
+  'rate_limited',
+  'request.paused',
+  'stream.unavailable',
+]);
+
+/** The failure's own words; the engine's retry line has none unless it carries a `reason`. */
+const loadFailureReason = ({ message, fields }: EngineEvent): string | undefined => {
+  if (fields?.retryScheduled !== true) return message || undefined;
+  return typeof fields.reason === 'string' && fields.reason ? fields.reason : undefined;
+};
 
 export class RustEngineExchange extends BaseExchange {
   private readonly sourceWorkerCall: typeof this.callMethodInWorker;
@@ -830,6 +851,9 @@ export class RustEngineExchange extends BaseExchange {
   private publicFeedDisabled = false;
   /** Why a start that never finishes has not: a venue answer is not a slow connection. */
   lastReadFailure?: string;
+  /** The last reason the venue or the connection gave for not loading, reads that ran out of time included. */
+  private lastLoadFailure?: string;
+  private lastHttpFailure?: string;
   /** When startup last finished a read it had not finished before, on `performance.now()`. */
   lastNewReadAt?: number;
   private startupLoaded = false;
@@ -2734,6 +2758,7 @@ export class RustEngineExchange extends BaseExchange {
           if (this.engineFailure || !this.host) throw this.engineFailure ?? new Error('no engine');
           return this.host.unansweredOrders?.();
         },
+        stopsApart: (coin) => this.host?.stopsApart?.(coin),
         hold: this.holdEarlierOrder,
         took: () => this.askForLaterSnapshot(SOURCE_ORDERS_FIRST_PAUSE_MS),
         waitMs: this.commandTimeoutMs,
@@ -3567,6 +3592,8 @@ export class RustEngineExchange extends BaseExchange {
     let receivedLoaded = this.nativeLoaded;
     try {
       receivedLoaded = frame.status()?.loaded ?? receivedLoaded;
+      // A loaded section proves a real result; an HTTP 200 may only carry the venue's error.
+      if (receivedLoaded & ~this.nativeLoaded) this.forgetLoadFailures();
       this.nativeLoaded = receivedLoaded;
     } catch (error) {
       needsSnapshot = true;
@@ -3708,6 +3735,19 @@ export class RustEngineExchange extends BaseExchange {
   private refusalNotices?: RefusalNotices;
   private isOrderStreamLive = false;
 
+  /** A problem that is over must not be named by a later timeout. */
+  private forgetLoadFailures = () => {
+    this.lastLoadFailure = undefined;
+    this.lastHttpFailure = undefined;
+  };
+
+  private noteLoadFailure = (event: EngineEvent) => {
+    if (event.code === 'http.request_failed')
+      this.lastHttpFailure = event.fields?.kind === 'timeout' ? 'HTTP request timed out' : 'HTTP request failed';
+    else if (LOAD_FAILURE_CODES.has(event.code) && event.fields?.readKind !== 'referral')
+      this.lastLoadFailure = loadFailureReason(event) ?? this.lastLoadFailure;
+  };
+
   private receiveEvent = (event: EngineEvent) => {
     if (event.code === 'http.request_failed') event = { ...event, fields: { ...event.fields, venue: this.name } };
 
@@ -3729,7 +3769,8 @@ export class RustEngineExchange extends BaseExchange {
       (event.code === 'request.failed' && event.fields?.readKind !== 'referral' && event.fields?.kind !== 'timeout') ||
       event.code === 'auth.rejected'
     )
-      this.lastReadFailure = event.message;
+      this.lastReadFailure = loadFailureReason(event) ?? this.lastReadFailure ?? event.message;
+    this.noteLoadFailure(event);
     if (event.code === 'auth.rejected') this.noteAuthFailure();
     if (event.code === 'settings.held' && this.frameFed) this.refreshSourceSettings(event.fields?.symbol);
     if (event.code === 'orders.held' && this.frameFed) {
@@ -3784,6 +3825,11 @@ export class RustEngineExchange extends BaseExchange {
     if (event.code === 'order.partially_filled' && this.emitter.hasListeners('warning')) {
       const partialFill = partialFillOf(event.fields);
       this.emitter.emit('warning', event.message, ...(partialFill ? [partialFill] : []));
+      return;
+    }
+    // The amounts are on the `engine-event` above; this is its text, for a host that does not read the code.
+    if (event.code === 'order.stop_too_small' && this.emitter.hasListeners('warning')) {
+      this.emitter.emit('warning', event.message);
       return;
     }
     if (event.level === 'error')
@@ -3910,6 +3956,7 @@ export class RustEngineExchange extends BaseExchange {
         return Promise.resolve({ error: 'Invalid API key index. Expected an integer from 0 to 255.' });
       }
     }
+    this.forgetLoadFailures();
     return new Promise((resolve) => {
       let settled = false;
       let started = false;
@@ -3946,14 +3993,13 @@ export class RustEngineExchange extends BaseExchange {
       this.emitter.on('error', onError);
       const unsubscribe = this.store.subscribe(loaded);
       // This covers the engine's load and a full startup, so it says nothing about the key.
-      const timeout = setTimeout(
-        () =>
-          finish({
-            error: 'The exchange did not finish loading in time, so the key was not checked. Please try again.',
-            kind: 'timeout',
-          }),
-        VALIDATE_ACCOUNT_TIMEOUT_MS,
-      );
+      const timeout = setTimeout(() => {
+        const reason = this.lastLoadFailure ?? this.lastHttpFailure;
+        finish({
+          error: reason ? `${VALIDATE_ACCOUNT_TIMEOUT} ${shownReason(reason)}` : VALIDATE_ACCOUNT_TIMEOUT,
+          kind: 'timeout',
+        });
+      }, VALIDATE_ACCOUNT_TIMEOUT_MS);
       loaded();
       if (!settled)
         this.start().then(
@@ -4180,11 +4226,16 @@ export class RustEngineExchange extends BaseExchange {
   }
 
   /** Hold a coin an earlier page engine of this account left without an answer. */
-  private holdEarlierOrder = (coin: string, landsInMs: number, endsInMs: number): boolean | 'busy' => {
+  private holdEarlierOrder = (
+    coin: string,
+    landsInMs: number,
+    endsInMs: number,
+    apart?: string[],
+  ): boolean | 'busy' => {
     if (!this.host || this.isDisposed || this.engineFailure) return false;
     if (this.host.handingOffHttp) return 'busy';
     try {
-      return this.host.holdOrders?.(coin, landsInMs, endsInMs) ?? false;
+      return this.host.holdOrders?.(coin, landsInMs, endsInMs, apart) ?? false;
     } catch (error) {
       this.log(`${this.name} could not hold an earlier unanswered order: ${String(error)}`, LogSeverity.Warning);
       return false;
@@ -4848,6 +4899,7 @@ export class RustEngineExchange extends BaseExchange {
     }
     // Native current orders, not a JS store that can lag the engine's flush; frames can
     // lag placement ACKs, so attempted scopes stay for the account's lifetime.
+    const held = this.coinsHeldForCancelAll();
     const orders = capabilities.cancelAll === 'eachOpenSymbol' ? await this.fetchOrders() : this.store.orders;
     assertCurrent();
     await this.cancelEachSymbol(
@@ -4856,13 +4908,32 @@ export class RustEngineExchange extends BaseExchange {
         ...orders.map((order) => order.symbol),
         ...this.store.orders.map((order) => order.symbol),
         ...this.attemptedPlacementSymbols,
+        // Coins held since an earlier page: their order may be listed nowhere, and must not pass for cancelled.
+        ...held.filter((coin) => coin !== WHOLE_ACCOUNT),
         ...alsoSymbols,
       ]),
     );
+    if (!held.includes(WHOLE_ACCOUNT)) return;
+    // The held order's coin is unknown, so no cancel above could speak for it.
+    const error = new ExchangeError(UNCONFIRMED_AFTER_CANCEL_ALL, {
+      message: UNCONFIRMED_AFTER_CANCEL_ALL,
+      outcome: 'unknown',
+    });
+    this.reportCommandError(error);
+    throw error;
+  };
+
+  /** Coins whose order has no answer yet; an engine that cannot tell may hold any of them. */
+  private coinsHeldForCancelAll = (): string[] => {
+    try {
+      return this.host?.unansweredOrders?.()?.split(',') ?? [];
+    } catch {
+      return [WHOLE_ACCOUNT];
+    }
   };
 
   private cancelEachSymbol = async (assertCurrent: () => void, symbols: Set<string>) => {
-    const failures: string[] = [];
+    const failures: Array<{ symbol: string; error: unknown }> = [];
     for (const symbol of symbols) {
       assertCurrent();
       if (this.isDisposed) continue;
@@ -4870,10 +4941,19 @@ export class RustEngineExchange extends BaseExchange {
         await this.cancelSymbolOrders(symbol);
       } catch (error) {
         // A rejected scope must not prevent cancellation of later live orders.
-        failures.push(`${symbol}: ${error instanceof Error ? error.message : String(error)}`);
+        failures.push({ symbol, error });
       }
     }
-    if (failures.length) throw new Error(`${this.name} cancel-all failed: ${failures.join('; ')}`);
+    if (!failures.length) return;
+    const outcomes = failures.map(({ error }) => classifiedError(error)?.outcome);
+    // Nothing failed: every order known was cancelled, and the one reason why it is not confirmed says it all.
+    const [{ error: first }] = failures;
+    const sameReason = failures.every(({ error }) => errorMessage(error) === errorMessage(first));
+    if (sameReason && outcomes.every((outcome) => outcome === 'unknown')) throw first;
+    const reasons = failures.map(({ symbol, error }) => `${symbol}: ${errorMessage(error)}`).join('; ');
+    const message = `${this.name} cancel-all failed: ${reasons}`;
+    if (!outcomes.includes('unknown')) throw new Error(message);
+    throw new ExchangeError(message, { message, outcome: 'unknown' });
   };
 
   /** Identity reads leave failure visibility to their caller. */

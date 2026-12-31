@@ -1,4 +1,5 @@
-export type IncrementalFill = { qty: number; value?: number };
+/** `relativeError` is how far `value / qty` may be off, for `derivedPrice`; set whenever `value` is. */
+export type IncrementalFill = { qty: number; value?: number; relativeError?: number };
 
 /**
  * Drops binary float noise from arithmetic on venue numbers (a cumulative
@@ -6,6 +7,23 @@ export type IncrementalFill = { qty: number; value?: number };
  * digits is all a double holds exactly (DBL_DIG); the noise sits past it.
  */
 export const cleanFloat = (n: number): number => (Number.isFinite(n) ? Number(n.toPrecision(15)) : n);
+
+/**
+ * A price known only as a quotient of two differences, without the binary noise of getting there (60321.6999999996).
+ * Subtracting two large totals keeps all of their error, so the digits worth keeping follow `relativeError`, not a fixed
+ * count. A real average moves by at most ten times what the arithmetic already lost. Same rule as `derived_price` in
+ * `sdk-rs/engine/src/execution.rs`. Never pass a price the venue reported.
+ */
+export const derivedPrice = (numerator: number, denominator: number, relativeError = 0): number => {
+  const price = numerator / denominator;
+  const decimals = Math.floor(-Math.log10(2 * price * relativeError));
+  if (!(price > 0) || !Number.isFinite(decimals)) return price;
+  return Number(price.toFixed(Math.min(Math.max(decimals, 0), 100))) || price;
+};
+
+/** Up to three half-ulp errors in each total (both endpoints added up), over the difference they leave. */
+export const quotientError = (value: number, valueTotals: number, qty: number, qtyTotals: number): number =>
+  1.5 * Number.EPSILON * (valueTotals / value + qtyTotals / qty + 1);
 
 const decimalsOf = (n: number): number | undefined => {
   const text = String(n);
@@ -47,6 +65,8 @@ export const createIncrementalFills = (maxOrders = 500) => {
       seen.delete(id);
     }
     const value = cumulativeValue === undefined ? undefined : subtractDecimals(cumulativeValue, previous.value);
-    return value !== undefined && value > 0 ? { qty, value } : { qty };
+    if (cumulativeValue === undefined || value === undefined || !(value > 0)) return { qty };
+    const relativeError = quotientError(value, previous.value + cumulativeValue, qty, previous.qty + cumulativeQty);
+    return { qty, value, relativeError };
   };
 };
