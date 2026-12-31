@@ -215,6 +215,10 @@ fn stored_position(store: &Store, symbol: &str, side: OrderSide) -> f64 {
         .map(|p| p.contracts.abs())
         .sum()
 }
+/// A size without the noise of a subtraction: 0.033 less 0.015 reads 0.018, not 0.018000000000000002.
+fn tidy(size: f64) -> f64 {
+    (size * 1e12).round() / 1e12
+}
 /// The size on the lot grid that never exceeds `amount`, forgiving float noise.
 pub fn lot_floor(amount: f64, step: f64) -> f64 {
     let nearest = num::adjust(amount, step);
@@ -454,6 +458,7 @@ impl Cover {
         stop: Option<Attached>,
         guards: impl IntoIterator<Item = Guard>,
     ) {
+        let filled = tidy(filled);
         let Some(stop) = stop.filter(|stop| filled > size * 1e-9 && !self.names(&stop.id)) else {
             self.plain.push(entry);
             return;
@@ -952,6 +957,7 @@ pub fn bare_after_cut(
     side: OrderSide,
     (filled, size): (f64, f64),
 ) -> Option<String> {
+    let filled = tidy(filled);
     let covered = store
         .orders()
         .iter()
@@ -968,7 +974,7 @@ pub fn bare_after_cut(
             amount => amount,
         })
         .sum::<f64>();
-    (stored_position(store, symbol, side) > 0. && covered < filled).then(|| {
+    (stored_position(store, symbol, side) > 0. && covered < filled * (1. - 1e-9)).then(|| {
         format!(
             "Your {symbol} order was cancelled after {filled} of {size} filled, and its stop was cancelled with it. The filled part has no stop. Add one now."
         )
@@ -1083,5 +1089,46 @@ mod tests {
             .collect();
         assert!(said.contains("does not run stops this small"), "{said}");
         assert!(!said.contains("covers"), "{said}");
+    }
+
+    /// Live 2026-12-31: 0.033 with 0.015 left, and a separate stop for exactly 0.018.
+    #[test]
+    fn a_stop_for_exactly_what_filled_is_enough_whatever_the_subtraction_leaves() {
+        let mut store = Store::default();
+        store.set_positions(vec![crate::model::Position {
+            symbol: "BTCUSDT".into(),
+            side: PositionSide::Long,
+            contracts: 0.018,
+            id: "p".into(),
+            entry_price: 99.,
+            notional: 0.,
+            leverage: 1.,
+            margin_type: None,
+            position_mode: None,
+            unrealized_pnl: 0.,
+            realized_pnl: None,
+            liquidation_price: 0.,
+            margin_size: None,
+            last_update: None,
+        }]);
+        let cut = |store: &Store| {
+            bare_after_cut(
+                store,
+                "9",
+                "BTCUSDT",
+                OrderSide::Buy,
+                (0.033 - 0.015, 0.033),
+            )
+        };
+        let told = cut(&store).expect("nothing covers it yet");
+        assert!(told.contains("after 0.018 of 0.033 filled"), "{told}");
+        let mut stop = entry();
+        stop.id = "50".into();
+        stop.kind = OrderType::StopLoss;
+        stop.side = OrderSide::Sell;
+        stop.amount = 0.018;
+        stop.status = OrderStatus::Open;
+        store.upsert_order(stop);
+        assert_eq!(cut(&store), None);
     }
 }
