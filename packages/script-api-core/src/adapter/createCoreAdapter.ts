@@ -262,20 +262,28 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
   });
 
   /** Settles an admission's reservation with the send's own outcome, success or failure. */
-  const settled = async <T extends readonly string[] | undefined>(
-    send: () => Promise<T>,
+  const settled = async (
+    send: () => Promise<readonly string[] | undefined>,
     settle: ((outcome: { ids?: readonly string[]; error?: unknown }) => void) | undefined,
-  ): Promise<T> => {
-    let ids: T;
+  ): Promise<{
+    readonly orderIds: readonly string[];
+    readonly settling?: Pick<HostWriteEvent, 'error' | 'failure'>;
+  }> => {
+    let ids: readonly string[] | undefined;
     try {
       ids = await send();
     } catch (error) {
       settle?.({ error });
       throw error;
     }
-    // outside the try: a settle that throws must not settle again or report the sent order as failed
-    settle?.({ ids: ids ?? [] });
-    return ids;
+    const orderIds = Object.freeze((ids ?? []).slice());
+    try {
+      settle?.({ ids: orderIds });
+    } catch (error) {
+      // The order was accepted, and stays so: the observer is told of this beside its IDs.
+      return { orderIds, settling: { error: messageOf(error), failure: error } };
+    }
+    return { orderIds };
   };
 
   /** The write log names what was sent, not what was asked for. */
@@ -559,9 +567,8 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           );
         }
         const settle = admitted?.reserve();
-        const ids = await settled(() => placeOrder(admitted?.orders[0] ?? clamped), settle);
-        const orderIds = Object.freeze((ids ?? []).slice());
-        observe('placeOrder', account, sizedSummary(summary, admitted, cuts), true, { orderIds });
+        const { orderIds, settling } = await settled(() => placeOrder(admitted?.orders[0] ?? clamped), settle);
+        observe('placeOrder', account, sizedSummary(summary, admitted, cuts), true, { orderIds, ...settling });
         const sizing = admitted?.sizing?.[0];
         return { orderIds, ...(sizing ? { sizing } : {}), ...(cuts[0] ? { cut: cuts[0] } : {}) };
       } catch (error) {
@@ -630,9 +637,11 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           return cuts.length > 0 ? { ...result, cuts } : result;
         }
         const settle = admitted?.reserve();
-        const ids = await settled(() => placeOrders(admitted ? [...admitted.orders] : payload), settle);
-        const orderIds = Object.freeze((ids ?? []).slice());
-        observe('placeOrders', account, sizedSummary(summary, admitted, cuts), true, { orderIds });
+        const { orderIds, settling } = await settled(
+          () => placeOrders(admitted ? [...admitted.orders] : payload),
+          settle,
+        );
+        observe('placeOrders', account, sizedSummary(summary, admitted, cuts), true, { orderIds, ...settling });
         return {
           orderIds,
           ...(admitted?.sizing?.length ? { sizing: admitted.sizing } : {}),

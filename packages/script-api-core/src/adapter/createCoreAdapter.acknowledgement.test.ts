@@ -645,6 +645,32 @@ describe('acknowledged program dispatch', () => {
     }
   });
 
+  it.each(['placeOrder', 'placeOrders'] as const)(
+    '%s reports an accepted order as accepted, with its IDs, when settling its reservation fails',
+    async (method) => {
+      const f = fixture();
+      const failure = new Error('Reservation is gone');
+      const settle = vi.fn(() => {
+        throw failure;
+      });
+      f.host.admitOpeningOrders = (_account, orders) => ({ orders, reserve: () => settle });
+      const onWrite = vi.fn();
+      const adapter = createCoreAdapter({ ...f.host, onWrite });
+      const sent =
+        method === 'placeOrder' ? adapter.placeOrder(limit(), 'main') : adapter.placeOrders([limit()], 'main');
+      expect((await sent).orderIds).toEqual(['venue-1']);
+      expect(settle).toHaveBeenCalledExactlyOnceWith({ ids: ['venue-1'] });
+      expect(onWrite).toHaveBeenCalledOnce();
+      expect(onWrite.mock.calls[0][0]).toMatchObject({
+        method,
+        ok: true,
+        orderIds: ['venue-1'],
+        error: 'Reservation is gone',
+        failure,
+      });
+    },
+  );
+
   describe.each(['policy', 'admission'] as const)('a single order through the %s', (through) => {
     const placeOne = async (error: Error) => {
       const f = fixture(through === 'policy' ? policy((orders) => orders.map((order) => allowed(order))) : undefined);
