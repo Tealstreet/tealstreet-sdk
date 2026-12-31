@@ -23,7 +23,7 @@ const expected = (name) => JSON.parse(readFileSync(new URL(`${name}.json`, RECOR
 const load = (read, name) =>
   read(name, readFileSync(new URL(`${name}.scxf`, RECORDS)), expected(name)).map((problem) => `${name}: ${problem}`);
 
-for (const { app, sdkCommit } of [released, released.oldest])
+for (const { app, sdkCommit } of [released, released.oldest, released.oldestInUse])
   test(`app ${app} loads every exchange’s account record`, async () => {
     assert(names.includes('bybit') && names.length > 40, `account records for every exchange, got ${names.length}`);
     const read = await readerAt(sdkCommit, `app ${app}`);
