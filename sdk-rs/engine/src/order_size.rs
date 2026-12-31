@@ -347,7 +347,7 @@ impl Rules<'_> {
             _ => down,
         };
         let sizes = SizeRules {
-            in_coins: true,
+            in_coins: &[0],
             ..self.sizes
         };
         if let Some(reason) = refusal(market, minimum, exact, closes, &sizes) {

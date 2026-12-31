@@ -6078,7 +6078,7 @@ pub trait Venue {
             rounds_down: self.rounds_openings_down(),
             sizeless_close: self.closes_whole_without_size(),
             close_stops_ignore_size: self.close_stops_ignore_size(),
-            in_coins: false,
+            in_coins: &[],
             venue: self.display_name(),
         }
     }
@@ -8915,10 +8915,14 @@ impl<V: Venue> Engine<V> {
                 }
                 let minimum =
                     |market: &crate::model::Market, kind| self.venue.order_minimum(market, kind);
+                let (sized, mut told) = match sized {
+                    Some(Ok(settled)) => (settled.sized, Some(settled.told)),
+                    // An edit that had to wait comes back as a plain command.
+                    _ if cx.io.core.untold_sizes.waits(command.completion_id()) => (vec![0], None),
+                    _ => (Vec::new(), None),
+                };
                 let size_rules = crate::order_minimum::SizeRules {
-                    // One that had to wait comes back as a plain command.
-                    in_coins: sized.is_some()
-                        || cx.io.core.untold_sizes.waits(command.completion_id()),
+                    in_coins: &sized,
                     ..self.venue.size_rules()
                 };
                 let checked = crate::order_minimum::settle_command(
@@ -8927,7 +8931,6 @@ impl<V: Venue> Engine<V> {
                     &minimum,
                     &size_rules,
                 );
-                let mut told = sized.and_then(Result::ok);
                 let mut held = match checked {
                     Ok((held, rounded)) => {
                         if let (Some(held), Some(told)) = (&held, &mut told) {
@@ -11268,7 +11271,13 @@ fn auth_kind(kind: &str) -> Option<ErrorKind> {
 }
 
 /// What the sized orders of a command go out as, or why it can't be sent.
-type SettledSizes = Result<Vec<crate::order_size::SentSize>, VenueError>;
+type SettledSizes = Result<Settled, VenueError>;
+
+struct Settled {
+    /// The places in the command of the orders that named a size.
+    sized: Vec<usize>,
+    told: Vec<crate::order_size::SentSize>,
+}
 
 /// Turns a sized command into the plain one it means, or says why it can't be sent. What the sizes
 /// go out as is told when the venue gets the command (`UntoldSizes`); a placement's are noted later,
@@ -11282,18 +11291,21 @@ fn settle_size(
     by_symbol: bool,
     untold: &mut crate::order_size::UntoldSizes,
 ) -> Option<SettledSizes> {
-    Some(
-        rules
-            .plain(store, command, by_symbol)?
-            .map(|(plain, told)| {
-                *command = plain;
-                if matches!(command, Command::PlaceOrders { .. }) {
-                    return told;
-                }
-                untold.keep(command.completion_id(), told);
-                Vec::new()
-            }),
-    )
+    let sized = match command {
+        Command::PlaceSizedOrders { orders, .. } => (orders.iter().enumerate())
+            .filter(|(_, order)| order.size.is_some())
+            .map(|(index, _)| index)
+            .collect(),
+        _ => vec![0],
+    };
+    let settled = rules.plain(store, command, by_symbol)?;
+    Some(settled.map(|(plain, mut told)| {
+        *command = plain;
+        if !matches!(command, Command::PlaceOrders { .. }) {
+            untold.keep(command.completion_id(), std::mem::take(&mut told));
+        }
+        Settled { sized, told }
+    }))
 }
 
 /// Tells which sizes were rounded.

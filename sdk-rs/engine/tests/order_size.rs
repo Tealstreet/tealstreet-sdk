@@ -40,7 +40,7 @@ const SIZES: SizeRules<'static> = SizeRules {
     rounds_down: true,
     sizeless_close: false,
     close_stops_ignore_size: false,
-    in_coins: false,
+    in_coins: &[],
     venue: Some("OKX"),
 };
 
@@ -213,9 +213,12 @@ fn refused(store: &Store, rows: &str) -> Option<PlacementRefusal> {
         spot_closes_down: false,
         quantity_units: QuantityUnits::ContractCount as u32,
     };
+    let sized: Vec<usize> = (orders.iter().enumerate())
+        .filter_map(|(index, order)| order.size.map(|_| index))
+        .collect();
     let (orders, _) = rules.resolve(store, orders).unwrap();
     let sizes = SizeRules {
-        in_coins: true,
+        in_coins: &sized,
         ..SIZES
     };
     let minimum = |market: &Market, _| OrderMinimum::of_market(market);
@@ -241,6 +244,17 @@ fn a_size_below_the_smallest_order_is_refused_in_coins_with_its_whole_batch() {
              so none of the 2 orders were sent. Use fewer orders or a larger total."
         )
     );
+    // Each row keeps the unit it came in.
+    let plain = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1.5,"price":90}"#;
+    for (rows, unit) in [
+        (format!("{plain},{good}"), "Order size 1.5 BTC"),
+        (format!("{small},{plain}"), "Order size 0.015 BTC"),
+    ] {
+        let Some(PlacementRefusal::Whole(reason)) = refused(&store, &rows) else {
+            panic!("{rows}")
+        };
+        assert!(reason.starts_with(unit), "{reason}");
+    }
     // A closing order is held to one step, not to the minimum.
     let close = row(
         "market",

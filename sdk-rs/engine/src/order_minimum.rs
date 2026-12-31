@@ -214,9 +214,10 @@ pub(crate) fn refusal(
         return None;
     }
     let inverse = market.is_inverse == Some(true);
+    let in_coins = !rules.in_coins.is_empty();
     let size = |value: f64| {
         let unit = match minimum.contracts {
-            _ if rules.in_coins => {
+            _ if in_coins => {
                 return format!(
                     "{} {}",
                     crate::num::format(worth(market, value)),
@@ -236,7 +237,7 @@ pub(crate) fn refusal(
     let value = market
         .contract_size
         .filter(|size| {
-            !rules.in_coins && minimum.contracts && size.is_finite() && *size > 0.0 && *size != 1.0
+            !in_coins && minimum.contracts && size.is_finite() && *size > 0.0 && *size != 1.0
         })
         .map_or_else(String::new, |size| {
             let currency = if inverse { &market.quote } else { &market.base };
@@ -267,8 +268,9 @@ pub struct SizeRules<'a> {
     pub sizeless_close: bool,
     /// `Venue::close_stops_ignore_size`.
     pub close_stops_ignore_size: bool,
-    /// The trader entered coins or dollars (`order_size`), so a refusal names those.
-    pub in_coins: bool,
+    /// The places in the command of the orders the trader sized in coins or dollars (`order_size`),
+    /// so that a refusal of one names those.
+    pub in_coins: &'a [usize],
     pub venue: Option<&'a str>,
 }
 
@@ -477,12 +479,21 @@ pub fn placement_refusal(
             return None;
         }
         let market = store.market(&order.symbol)?;
+        let sized = |at: &&usize| orders.get(**at).is_some_and(|row| std::ptr::eq(row, order));
+        let own = SizeRules {
+            in_coins: rules
+                .in_coins
+                .iter()
+                .find(sized)
+                .map_or(&[], std::slice::from_ref),
+            ..*rules
+        };
         refusal(
             market,
             minimum(market, order.kind),
             order.amount,
             closing(order, Some(market)),
-            rules,
+            &own,
         )
     };
     let nothing = |order: &&PlaceOrderOpts| {
@@ -662,7 +673,7 @@ mod tests {
         rounds_down: true,
         sizeless_close: false,
         close_stops_ignore_size: false,
-        in_coins: false,
+        in_coins: &[],
         venue: None,
     };
     fn rules(venue: &str) -> SizeRules<'_> {
@@ -1275,7 +1286,7 @@ mod tests {
     fn a_close_stop_is_sent_where_the_venue_ignores_its_size() {
         let ignoring = SizeRules {
             close_stops_ignore_size: true,
-            in_coins: false,
+            in_coins: &[],
             ..rules("Binance")
         };
         let check = |rows: &[PlaceOrderOpts]| {

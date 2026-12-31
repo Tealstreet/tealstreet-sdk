@@ -919,7 +919,7 @@ engine reads the command. **Nothing sends it yet.**
 An opening order's value is rounded down to the venue's step. An order that only reduces goes to the nearest step, so a
 stop or close is never cut short; Hyperliquid Spot rounds that down too (`Venue::rounds_spot_closes_down`). This is
 the rule of `sendableOrderSize`. A size too small to send is judged by the rule plain amounts have (next section), and
-the refusal names coins or dollars, for every order of the command. `size` and `amount` together do not decode. An edit
+the refusal names coins or dollars; a plain amount beside it keeps its own unit. `size` and `amount` together do not decode. An edit
 of an order the store has not seen may be of a stop or of an opening order, so off Spot it is refused where the two
 rules give different sizes.
 
