@@ -1619,6 +1619,31 @@ fn a_whole_filled_entrys_own_stop_replaces_the_separate_ones() {
     }
 }
 
+/// The order stays open, so it can still fill completely; the stop of a cancel is one of ours too.
+#[test]
+fn the_separate_stop_of_a_cancel_that_was_not_carried_out_goes_once_the_order_fills() {
+    let mut run = started();
+    let actions = run.cancel(&["9"]);
+    let actions = run.judge(&actions, &part(&legs()), "2");
+    let (place, cloid) = run.separate(&actions, "1");
+    run.answer(&place, RESTING);
+    run.refuse = Some(Error::State);
+    let ours = stop(50, "80", "1", &cloid);
+    let error = failure(&run.show(&ours)).expect("the cancel was not sent");
+    assert!(error.message.contains("so it is still open"));
+
+    let actions = keep(&mut run);
+    let orders = read(&actions, "frontendOpenOrders").unwrap();
+    let mut rows = vec![ours];
+    rows.extend(legs());
+    let actions = run.answer(&orders, &json!(rows).to_string());
+    let last = read(&actions, "orderStatus").expect("the entry's end is read");
+    let actions = run.answer(&last, &ended("filled", "0"));
+    let sent = writes(&actions);
+    assert_eq!(cancelled_ids(&sent[0]), [50], "the order's own stop stays");
+    assert!(done(&run.answer(&sent[0], CANCELLED)));
+}
+
 #[test]
 fn a_cancel_waits_for_the_stop_being_placed_and_counts_it() {
     let mut run = started();
