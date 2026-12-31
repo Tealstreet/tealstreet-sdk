@@ -728,6 +728,9 @@ fn interval_valid(i: Interval) -> bool {
 }
 
 impl Venue for Orderly {
+    fn runs_own_cancel_all(&self) -> bool {
+        true
+    }
     /// 10 a second per key (`POST /v1/order`):
     /// https://orderly.network/docs/build-on-omnichain/restful-api/private/create-order
     fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
@@ -744,7 +747,6 @@ impl Venue for Orderly {
     }
 
     type Pending = Pending;
-    #[cfg(not(target_arch = "wasm32"))]
     fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
         match pending {
             Pending::Trade(request) => Some(request.command),

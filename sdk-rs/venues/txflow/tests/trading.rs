@@ -1460,3 +1460,78 @@ fn a_refused_write_signature_is_not_sent_and_reports_no_unknown() {
     );
     assert!(unknown_support::unknown_events(&out).is_empty());
 }
+
+/// Cancel all beside a placement takes what rests already, then the order that placement added, and
+/// its answer is then done.
+#[test]
+fn a_cancel_all_beside_a_placement_takes_the_order_it_added_too() {
+    let mut e = engine();
+    resting_order(&mut e);
+    place(&mut e, 7, vec![limit("first")]);
+    let r = write(&mut e);
+    let symbol = "BTC-USDC".into();
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelSymbolOrders { command: 8, symbol }),
+    );
+    ack(
+        &mut e,
+        &r,
+        200,
+        r#"{"status":"ok","confirm":"executed","code":0,"data":{"type":"PlaceOrder","data":{"statuses":["success"]}}}"#,
+    );
+    let is_read = |b: &String| b.contains("frontendOpenOrders");
+    let read = (e.drain_plain())
+        .find_map(|a| match a {
+            Action::Http(r) if r.body.as_ref().is_some_and(is_read) => Some(r),
+            _ => None,
+        })
+        .expect("reconciliation read");
+    let order = |oid: u64, cloid: &str| json!({"asset":1,"oid":oid,"side":"B","orderType":"Limit","limitPx":"50000","origSz":"0.01","sz":"0.01","timestamp":NOW,"cloid":cloid,"state":"Open","tif":"GTC","children":null});
+    let body = json!({"success":true,"code":0,"data":[order(99,"original"),order(11,"first")],"hasMore":false}).to_string();
+    // Past the gap TxFlow's writes keep, which the immediate fixture cannot wait out.
+    let now = NOW + 1_000.;
+    account_support::reply_at(&mut e, &read, now, 200, &body);
+    let out: Vec<_> = e.drain_plain().collect();
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. }))),
+        "{out:?}"
+    );
+    let names = |cancel: &HttpRequest| {
+        let body: Value = serde_json::from_str(cancel.body.as_ref().unwrap()).unwrap();
+        let cancels = body["action"]["cancels"].as_array().unwrap().clone();
+        let mut named: Vec<_> = (cancels.iter())
+            .map(|own| own["o"].as_u64().unwrap())
+            .collect();
+        named.sort_unstable();
+        named
+    };
+    let mut asked = Vec::new();
+    let (mut out, mut now) = (out, now);
+    for _ in 0..2 {
+        let cancel = (out.into_iter())
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+                _ => None,
+            })
+            .expect("a cancel");
+        asked.push(names(&cancel));
+        now += 1_000.;
+        account_support::reply_at(
+            &mut e,
+            &cancel,
+            now,
+            200,
+            r#"{"status":"ok","confirm":"executed","code":0,"data":{"type":"CancelOrder","data":{"statuses":["success"]}}}"#,
+        );
+        out = e.drain_plain().collect();
+    }
+    assert_eq!(asked[0], [99], "the order that rested goes first");
+    assert!(asked[1].contains(&11), "{asked:?}");
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 8, .. }))),
+        "{out:?}"
+    );
+}

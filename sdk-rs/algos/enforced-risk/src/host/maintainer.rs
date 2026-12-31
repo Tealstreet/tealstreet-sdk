@@ -8009,7 +8009,14 @@ impl SidePass {
                         size,
                     } => {
                         let reason = Param::reason(reason);
-                        messages::auto_part_uncovered(&self.symbol, side, uncovered, size, reason)
+                        messages::auto_part_uncovered(
+                            &self.symbol,
+                            side,
+                            uncovered,
+                            size,
+                            &initial.market,
+                            reason,
+                        )
                     }
                     PassError::StopsTooLarge(reason) if !self.drb_perp(ctx.view.exchange_name) => {
                         messages::auto_stop_too_large(&self.symbol, side, Param::reason(reason))
@@ -8119,7 +8126,7 @@ impl SidePass {
                 });
             if listed.len() == usize::from(gone) {
                 return if unprotected || !failure.unknown {
-                    messages::auto_part_uncovered(symbol, side, size, size, reason)
+                    messages::auto_part_uncovered(symbol, side, size, size, &plan.market, reason)
                 } else {
                     let unconfirmed = messages::auto_place_unconfirmed(price, reason);
                     messages::side_message(symbol, side, unconfirmed)

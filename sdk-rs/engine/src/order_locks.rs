@@ -1,14 +1,14 @@
 //! Admission for adapters that prepare replacements before dispatching writes.
+use crate::model::{Order, OrderStatus, OrderType, PlaceOrderOpts};
 use crate::{Command, CommandId, Store};
 use std::collections::HashMap;
 
 #[derive(Default)]
 pub(crate) struct OrderLocks {
     active: Vec<(CommandId, Scope)>,
-    /// Deferred cancel-all commands (ID and symbol): failed flag and the
-    /// caller-wait receipt each carries. Only the fields are kept, so no
-    /// whole Command is cloned.
-    waiting: Vec<(CommandId, String, bool, Option<u64>)>,
+    /// Deferred cancel-all commands (ID and symbol) and the caller-wait receipt
+    /// each carries. Only the fields are kept, so no whole Command is cloned.
+    waiting: Vec<(CommandId, String, Option<u64>)>,
     /// Symbols (`""`: every symbol) a fresh order read must still speak for.
     uncertain: HashMap<String, Mark>,
     /// Exclusive Unknown seals, used only by authoritative single-order proofs.
@@ -20,19 +20,27 @@ pub(crate) struct OrderLocks {
     fence_placements: bool,
     /// Admitted placements and amends with their symbols (`None`: unknown), so
     /// an Unknown outcome fences them whether or not a lock scope holds them.
-    marks: Vec<(CommandId, Option<Vec<String>>)>,
+    /// The last field is `Mark::apart`.
+    marks: Vec<(CommandId, Option<Vec<String>>, Vec<String>)>,
+    /// The newest complete order list each symbol had (`""`: the account), by the epoch its read
+    /// was sent in.
+    #[cfg(feature = "cancel-split")]
+    lists: HashMap<String, u64>,
     /// Scopes held by repair roots, keyed by root rather than any CommandId.
     #[cfg(feature = "repair-mutations")]
     repairs: Vec<(u64, Scope)>,
 }
 
 /// Clears on an order read newer than `epoch`.
-#[derive(Clone, Copy)]
 struct Mark {
     epoch: u64,
     /// Refuses placements and amends until then. An order a plain cancel found gone only
     /// needs the read: a cancel cannot have created a duplicate (TEAL-1279).
     blocks: bool,
+    /// Stops and take profits that are none of the unconfirmed orders: each was open before
+    /// every write behind this mark, and none of those writes edits it. One not named here
+    /// cannot be told apart from them (TEAL-1409).
+    apart: Vec<String>,
 }
 
 struct Scope {
@@ -51,6 +59,8 @@ struct Scope {
     named: Vec<String>,
     symbols: Vec<String>,
     all_symbol: Option<String>,
+    /// `Mark::apart`, should this write end Unknown.
+    apart: Vec<String>,
 }
 
 /// The command that has an order a new cancel names.
@@ -62,13 +72,61 @@ pub(crate) struct Busy {
     pub cancels: bool,
 }
 
-fn seal(marks: &mut HashMap<String, Mark>, symbol: &str, epoch: u64, blocks: bool) {
+/// `apart`: `None` for a mark that blocks nothing, else `Mark::apart`.
+fn seal(marks: &mut HashMap<String, Mark>, symbol: &str, epoch: u64, apart: Option<&[String]>) {
     let mark = marks.entry(symbol.to_owned()).or_insert(Mark {
         epoch,
         blocks: false,
+        apart: Vec::new(),
     });
     mark.epoch = epoch;
-    mark.blocks |= blocks;
+    let Some(apart) = apart else { return };
+    if mark.blocks {
+        mark.apart.retain(|id| apart.contains(id));
+    } else {
+        mark.apart = apart.to_vec();
+    }
+    mark.blocks = true;
+}
+
+/// A stop or take profit order of its own, open now.
+fn standing_stop(store: &Store, order: &Order) -> bool {
+    matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+        && order.status == OrderStatus::Open
+        && !crate::protective_amend::attached(store, order)
+}
+
+/// A position holds one whole stop a side at many venues, so placing one may change the one
+/// already there.
+fn places_whole_stop(order: &PlaceOrderOpts) -> bool {
+    matches!(
+        order.kind,
+        OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
+    ) && (order.amount == 0.0 || order.close == Some(true))
+}
+
+/// The stops `scope`'s write does not touch, as `Mark::apart` describes them.
+fn stops_apart(command: &Command, scope: &Scope, store: &Store) -> Vec<String> {
+    let placed: &[PlaceOrderOpts] = match command {
+        Command::PlaceOrders { orders, .. } => orders,
+        _ => &[],
+    };
+    if scope.unknown_symbol || placed.iter().any(places_whole_stop) {
+        return Vec::new();
+    }
+    let edited = |order: &Order| {
+        let id = native(&order.id);
+        scope.ids.iter().any(|edited| edited == id)
+            || placed.iter().any(|placed| {
+                (placed.replaces_order_id.as_deref()).is_some_and(|replaced| native(replaced) == id)
+            })
+    };
+    (store.orders().iter())
+        .filter(|order| {
+            scope.symbols.contains(&order.symbol) && standing_stop(store, order) && !edited(order)
+        })
+        .map(|order| order.id.clone())
+        .collect()
 }
 
 pub(crate) fn native(id: &str) -> &str {
@@ -101,7 +159,7 @@ fn mutates(scope: &Scope) -> bool {
 }
 
 /// The lock scope a placement, amend or cancel would hold.
-fn scope_of(command: &Command, store: &Store) -> Option<(CommandId, Scope)> {
+fn scope_of(command: &Command, store: &Store, admission: Admission) -> Option<(CommandId, Scope)> {
     let mut scope = Scope {
         ids: Vec::new(),
         #[cfg(feature = "cancel-split")]
@@ -114,6 +172,7 @@ fn scope_of(command: &Command, store: &Store) -> Option<(CommandId, Scope)> {
         managed: false,
         unknown_symbol: false,
         absent: false,
+        apart: Vec::new(),
     };
     let input = command;
     let command = match command {
@@ -177,6 +236,9 @@ fn scope_of(command: &Command, store: &Store) -> Option<(CommandId, Scope)> {
             *id = normalized.to_owned();
         }
     }
+    if mutates(&scope) && !admission.covers_position {
+        scope.apart = stops_apart(input, &scope, store);
+    }
     Some((command, scope))
 }
 
@@ -214,6 +276,15 @@ pub(crate) const ACTIVE_SCOPES: usize = 64;
 pub(crate) const CAPACITY_REACHED: &str =
     "Order command capacity reached: 64 order commands are in flight; retry after one finishes";
 
+/// What the engine and the venue know about a placement or amend before it is admitted.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Admission {
+    /// It cannot open a position, nor be the unconfirmed order: the placement fence lets it by.
+    pub only_closes: bool,
+    /// Its own stop covers the whole position, so no stop is `Mark::apart`.
+    pub covers_position: bool,
+}
+
 /// Why entry refused an order command's scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
@@ -249,23 +320,19 @@ impl OrderLocks {
     }
 
     /// Admission for a command that holds no lock scope: a placement or amend
-    /// is refused (with its ID) while its symbols are uncertain, else marked for
-    /// an Unknown outcome; a cancel-all on an uncertain symbol is refused when
-    /// the venue fences it. It holds nothing, so it cannot conflict or fill capacity.
+    /// is refused (with its ID) while its symbols are uncertain, unless it `only_closes`,
+    /// else marked for an Unknown outcome. It holds nothing, so it cannot conflict or
+    /// fill capacity.
     pub fn admit_unscoped(
         &mut self,
         command: &Command,
         store: &Store,
-        fence_cancel_all: bool,
-        enforced_close: bool,
+        admission: Admission,
     ) -> Result<(), CommandId> {
-        let Some((command, scope)) = scope_of(command, store) else {
+        let Some((command, scope)) = scope_of(command, store, admission) else {
             return Ok(());
         };
-        let cancel_all = |symbol: &String| fence_cancel_all && self.uncertain(symbol);
-        if !enforced_close && self.fenced(&scope)
-            || scope.all_symbol.as_ref().is_some_and(cancel_all)
-        {
+        if !admission.only_closes && self.fenced(&scope) {
             return Err(command);
         }
         self.mark(command, &scope);
@@ -274,7 +341,7 @@ impl OrderLocks {
 
     // Until a fresh order read resolves an Unknown placement, another
     // placement or amend on its symbol could duplicate it. Cancels stay
-    // admitted: they cannot place (cancel-all is the venue's own opt-in).
+    // admitted: they cannot place.
     fn fenced(&self, scope: &Scope) -> bool {
         self.fence_placements
             && mutates(scope)
@@ -285,8 +352,36 @@ impl OrderLocks {
     fn mark(&mut self, command: CommandId, scope: &Scope) {
         if self.fence_placements && mutates(scope) {
             let symbols = (!scope.unknown_symbol).then(|| scope.symbols.clone());
-            self.marks.push((command, symbols));
+            self.marks.push((command, symbols, scope.apart.clone()));
         }
+    }
+
+    /// The open stop or take profit `command` edits, when it is known to be another order
+    /// than every unconfirmed one on its symbol.
+    pub fn stop_apart<'a>(&self, command: &Command, store: &'a Store) -> Option<&'a Order> {
+        let Command::AmendOrder { id, .. } = command else {
+            return None;
+        };
+        let order = store.order(id)?;
+        (standing_stop(store, order) && self.apart(&order.symbol).contains(&order.id))
+            .then_some(order)
+    }
+
+    /// `Mark::apart` for `symbol`, over its unconfirmed writes and those without an answer yet.
+    pub fn apart(&self, symbol: &str) -> Vec<String> {
+        let names = |symbols: &Option<Vec<String>>| {
+            (symbols.as_ref()).is_none_or(|symbols| symbols.iter().any(|name| name == symbol))
+        };
+        if self.uncertain.get("").is_some_and(|mark| mark.blocks) {
+            return Vec::new();
+        }
+        let sealed = self.uncertain.get(symbol).filter(|mark| mark.blocks);
+        let in_flight = self.marks.iter().filter(|(_, symbols, _)| names(symbols));
+        (sealed.map(|mark| &mark.apart).into_iter())
+            .chain(in_flight.map(|(.., apart)| apart))
+            .cloned()
+            .reduce(|kept, apart| kept.into_iter().filter(|id| apart.contains(id)).collect())
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -301,8 +396,8 @@ impl OrderLocks {
         command: CommandId,
         unknown: bool,
     ) -> Option<Option<Vec<String>>> {
-        let index = self.marks.iter().position(|(id, _)| *id == command)?;
-        let (_, symbols) = self.marks.swap_remove(index);
+        let index = self.marks.iter().position(|(id, ..)| *id == command)?;
+        let (_, symbols, apart) = self.marks.swap_remove(index);
         unknown.then(|| {
             #[cfg(feature = "order-command-proofs")]
             let exclusive = symbols.as_ref().is_some_and(|symbols| {
@@ -311,7 +406,7 @@ impl OrderLocks {
                         .iter()
                         .all(|symbol| !self.uncertain.contains_key(symbol))
             });
-            self.fence(symbols.as_deref());
+            self.fence_apart(symbols.as_deref(), &apart);
             #[cfg(feature = "order-command-proofs")]
             {
                 self.uncertain_commands
@@ -325,41 +420,28 @@ impl OrderLocks {
     }
 
     #[cfg(test)]
-    pub fn acquire(
-        &mut self,
-        command: &Command,
-        store: &Store,
-        fence_uncertain: bool,
-    ) -> Result<(), Refusal> {
-        self.acquire_admitting(command, store, fence_uncertain, false)
+    pub fn acquire(&mut self, command: &Command, store: &Store) -> Result<(), Refusal> {
+        self.acquire_admitting(command, store, Admission::default())
     }
 
-    /// `acquire`, with `enforced_close` passing the placement fence: the venue
-    /// enforces reduce-only, so the order cannot open a position.
+    /// `acquire`, with what is known about the write.
     pub fn acquire_admitting(
         &mut self,
         command: &Command,
         store: &Store,
-        fence_uncertain: bool,
-        enforced_close: bool,
+        admission: Admission,
     ) -> Result<(), Refusal> {
-        let Some((command, scope)) = scope_of(command, store) else {
+        let Some((command, scope)) = scope_of(command, store, admission) else {
             return Ok(());
         };
-        if !enforced_close && self.fenced(&scope) {
+        if !admission.only_closes && self.fenced(&scope) {
             return Err(Refusal::Uncertain(command));
         }
-        if fence_uncertain
-            && scope
-                .all_symbol
-                .as_deref()
-                .is_some_and(|symbol| self.uncertain(symbol))
-            || self.active.iter().any(|(_, held)| {
-                scope.ids.iter().any(|id| held.ids.contains(id))
-                    || (scope.all_symbol.as_ref()).is_some_and(|s| covers(s, held))
-                    || (held.all_symbol.as_ref()).is_some_and(|s| covers(s, &scope))
-            })
-        {
+        if self.active.iter().any(|(_, held)| {
+            scope.ids.iter().any(|id| held.ids.contains(id))
+                || (scope.all_symbol.as_ref()).is_some_and(|s| covers(s, held))
+                || (held.all_symbol.as_ref()).is_some_and(|s| covers(s, &scope))
+        }) {
             return Err(Refusal::Conflict(command));
         }
         #[cfg(feature = "repair-mutations")]
@@ -423,6 +505,7 @@ impl OrderLocks {
             named: Vec::new(),
             symbols,
             all_symbol: None,
+            apart: Vec::new(),
         };
         let conflict = self
             .active
@@ -462,14 +545,9 @@ impl OrderLocks {
         {
             self.epoch = self.epoch.saturating_add(1);
             for symbol in &scope.symbols {
-                seal(&mut self.uncertain, symbol, self.epoch, true);
+                seal(&mut self.uncertain, symbol, self.epoch, Some(&scope.apart));
             }
             marked.clone_from(&scope.symbols);
-            for (_, symbol, failed, _) in &mut self.waiting {
-                if symbol.is_empty() || scope.symbols.contains(symbol) {
-                    *failed = true;
-                }
-            }
         }
         self.repairs.retain(|(id, _)| *id != root);
         marked
@@ -534,6 +612,11 @@ impl OrderLocks {
         own.map_or_else(Vec::new, |(_, scope)| scope.named.clone())
     }
 
+    /// Whether an order on `symbol` is unconfirmed.
+    pub fn holds(&self, symbol: &str) -> bool {
+        self.fence_placements && self.uncertain(symbol)
+    }
+
     pub fn defer(&mut self, command: &Command, receipt: Option<u64>) -> bool {
         if let Command::CancelSymbolOrders { command, symbol } = command
             && (self.placed_on(symbol) || self.repair_placing_cfg(symbol))
@@ -541,8 +624,7 @@ impl OrderLocks {
             if self.waiting.len() >= 64 {
                 return false;
             }
-            self.waiting
-                .push((*command, symbol.clone(), false, receipt));
+            self.waiting.push((*command, symbol.clone(), receipt));
             return true;
         }
         false
@@ -553,11 +635,10 @@ impl OrderLocks {
         self.waiting.iter().any(|(.., held)| *held == Some(receipt))
     }
 
-    pub fn ready(&mut self) -> Vec<(Command, bool, Option<u64>)> {
+    pub fn ready(&mut self) -> Vec<(Command, Option<u64>)> {
         #[cfg(feature = "repair-mutations")]
         let repairs = &self.repairs;
-        let (active, uncertain) = (&self.active, &self.uncertain);
-        let blocks = |symbol: &str| uncertain.get(symbol).is_some_and(|mark| mark.blocks);
+        let active = &self.active;
         self.waiting
             .extract_if(.., |(_, symbol, ..)| {
                 #[cfg(feature = "repair-mutations")]
@@ -570,16 +651,8 @@ impl OrderLocks {
                     held.placing && (symbol.is_empty() || held.symbols.contains(symbol))
                 })
             })
-            .map(|(command, symbol, failed, receipt)| {
-                let failed = failed
-                    || blocks("")
-                    || blocks(&symbol)
-                    || symbol.is_empty() && uncertain.values().any(|mark| mark.blocks);
-                (
-                    Command::CancelSymbolOrders { command, symbol },
-                    failed,
-                    receipt,
-                )
+            .map(|(command, symbol, receipt)| {
+                (Command::CancelSymbolOrders { command, symbol }, receipt)
             })
             .collect()
     }
@@ -596,40 +669,44 @@ impl OrderLocks {
         {
             self.epoch = self.epoch.saturating_add(1);
             for symbol in &scope.symbols {
-                seal(&mut self.uncertain, symbol, self.epoch, true);
+                seal(&mut self.uncertain, symbol, self.epoch, Some(&scope.apart));
             }
             marked.clone_from(&scope.symbols);
             if scope.symbols.is_empty() {
-                seal(&mut self.uncertain, "", self.epoch, true);
+                seal(&mut self.uncertain, "", self.epoch, Some(&[]));
                 marked.push(String::new());
-            }
-            for (_, symbol, failed, _) in &mut self.waiting {
-                if symbol.is_empty() || scope.symbols.contains(symbol) {
-                    *failed = true;
-                }
             }
         }
         self.active.retain(|(id, _)| *id != command);
-        self.marks.retain(|(id, _)| *id != command);
+        self.marks.retain(|(id, ..)| *id != command);
         marked
     }
-    /// Fence symbols (`None`: every symbol) until a fresh order read clears
-    /// them through `reconciled`.
+    #[cfg(test)]
     pub fn fence(&mut self, symbols: Option<&[String]>) {
-        self.mark_uncertain(symbols, true);
+        self.fence_apart(symbols, &[]);
+    }
+
+    /// Fence symbols (`None`: every symbol) until a fresh order read clears them through
+    /// `reconciled`; `apart` names the stops the unconfirmed order is not (`Mark::apart`).
+    pub fn fence_apart(&mut self, symbols: Option<&[String]>, apart: &[String]) {
+        self.seal_all(symbols, Some(apart));
     }
 
     /// Ask for that same read. An absent-order answer proved the order is not open, not that
-    /// it was cancelled; `blocks` as for `fence`, and a standing fence keeps blocking.
+    /// it was cancelled; `blocks` as for `fence_apart`, and a standing fence keeps blocking.
     pub fn mark_uncertain(&mut self, symbols: Option<&[String]>, blocks: bool) {
+        self.seal_all(symbols, blocks.then_some(&[]));
+    }
+
+    fn seal_all(&mut self, symbols: Option<&[String]>, apart: Option<&[String]>) {
         self.epoch = self.epoch.saturating_add(1);
         match symbols {
             Some(symbols) => {
                 for symbol in symbols {
-                    seal(&mut self.uncertain, symbol, self.epoch, blocks);
+                    seal(&mut self.uncertain, symbol, self.epoch, apart);
                 }
             }
-            None => seal(&mut self.uncertain, "", self.epoch, blocks),
+            None => seal(&mut self.uncertain, "", self.epoch, apart),
         }
     }
 
@@ -767,7 +844,7 @@ impl OrderLocks {
     /// yet, or an Unknown one that still refuses others. May repeat a symbol.
     pub fn unanswered(&self) -> Vec<String> {
         let blocking = self.uncertain.iter().filter(|(_, mark)| mark.blocks);
-        let in_flight = self.marks.iter().flat_map(|(_, symbols)| match symbols {
+        let in_flight = self.marks.iter().flat_map(|(_, symbols, _)| match symbols {
             Some(symbols) => symbols.clone(),
             None => vec![String::new()],
         });
@@ -797,7 +874,26 @@ impl OrderLocks {
         }
     }
 
+    /// A complete order list on `symbol` (`None`: the account), read in epoch `token`.
     pub fn reconciled(&mut self, symbol: Option<&str>, token: u64) {
+        #[cfg(feature = "cancel-split")]
+        {
+            let list = self.lists.entry(symbol.unwrap_or("").to_owned());
+            let newest = list.or_default();
+            *newest = token.max(*newest);
+        }
+        self.lift(symbol, token);
+    }
+
+    /// Whether a complete order list on `symbol` was asked for in epoch `since` or later.
+    #[cfg(feature = "cancel-split")]
+    pub fn listed_since(&self, symbol: &str, since: u64) -> bool {
+        let own = |symbol: &str| self.lists.get(symbol).is_some_and(|read| *read >= since);
+        own("") || !symbol.is_empty() && own(symbol)
+    }
+
+    /// Ends the hold on `symbol` that `token` still covers, whether or not a read did.
+    pub fn lift(&mut self, symbol: Option<&str>, token: u64) {
         if self.repair_placing_cfg(symbol.unwrap_or("")) {
             return;
         }
@@ -841,8 +937,7 @@ mod command_proof_tests {
                     amount: None,
                 },
                 &Store::default(),
-                false,
-                false,
+                Admission::default(),
             )
             .unwrap();
     }
@@ -923,7 +1018,7 @@ mod command_proof_tests {
         let mut locks = OrderLocks::fencing_placements(true);
         locks
             .marks
-            .push((1, Some(vec!["BTCUSDT".into(), "BTCUSDT".into()])));
+            .push((1, Some(vec!["BTCUSDT".into(), "BTCUSDT".into()]), vec![]));
         locks.settle_mark(1, true);
         locks.reconciled_command(1, "BTCUSDT", locks.token());
         assert!(!locks.uncertain("BTCUSDT"));
@@ -964,22 +1059,15 @@ mod managed_tests {
         };
         let mut locks = OrderLocks::default();
         locks
-            .acquire(&amend(1, "one__tp"), &Store::default(), false)
+            .acquire(&amend(1, "one__tp"), &Store::default())
             .unwrap();
+        assert!(locks.acquire(&cancel(2, "one"), &Store::default()).is_err());
         assert!(
             locks
-                .acquire(&cancel(2, "one"), &Store::default(), false)
+                .acquire(&amend(3, "one__sl"), &Store::default())
                 .is_err()
         );
-        assert!(
-            locks
-                .acquire(&amend(3, "one__sl"), &Store::default(), false)
-                .is_err()
-        );
-        assert_eq!(
-            locks.acquire(&cancel(4, "one_"), &Store::default(), false),
-            Ok(())
-        );
+        assert_eq!(locks.acquire(&cancel(4, "one_"), &Store::default()), Ok(()));
     }
 
     #[test]
@@ -995,7 +1083,7 @@ mod managed_tests {
         let mut locks = OrderLocks::fencing_placements(true);
         for (command, symbol) in [(1, "BTCUSDT"), (2, "ETHUSDT")] {
             locks
-                .admit_unscoped(&amend(command, symbol), &store, false, false)
+                .admit_unscoped(&amend(command, symbol), &store, Admission::default())
                 .unwrap();
         }
         assert_eq!(locks.unanswered(), ["BTCUSDT", "ETHUSDT"]);
@@ -1022,7 +1110,6 @@ mod managed_tests {
                         orders: vec![],
                     },
                     &store,
-                    true,
                 )
                 .unwrap();
             locks.manage(command);
@@ -1051,7 +1138,6 @@ mod managed_tests {
                     orders: vec![],
                 },
                 &Store::default(),
-                true,
             )
             .unwrap();
         locks.note_write();
@@ -1091,18 +1177,14 @@ mod repair_cancel_overlap_tests {
     #[test]
     fn a_repair_cancel_runs_beside_a_held_foreground_cancel_all() {
         let mut locks = OrderLocks::default();
-        locks
-            .acquire(&cancel_all(1), &Store::default(), false)
-            .unwrap();
+        locks.acquire(&cancel_all(1), &Store::default()).unwrap();
         assert_eq!(repair(&mut locks, 10, "late", false), Ok(()));
     }
 
     #[test]
     fn a_repair_cancel_conflicts_only_on_a_foreground_cancels_exact_id() {
         let mut locks = OrderLocks::default();
-        locks
-            .acquire(&cancel(1, "x"), &Store::default(), false)
-            .unwrap();
+        locks.acquire(&cancel(1, "x"), &Store::default()).unwrap();
         assert_eq!(
             repair(&mut locks, 10, "x", false),
             Err(Refusal::Conflict(0))
@@ -1113,9 +1195,7 @@ mod repair_cancel_overlap_tests {
     #[test]
     fn a_placing_repair_still_conflicts_with_a_foreground_cancel_all() {
         let mut locks = OrderLocks::default();
-        locks
-            .acquire(&cancel_all(1), &Store::default(), false)
-            .unwrap();
+        locks.acquire(&cancel_all(1), &Store::default()).unwrap();
         assert_eq!(repair(&mut locks, 10, "x", true), Err(Refusal::Conflict(0)));
     }
 
@@ -1123,17 +1203,14 @@ mod repair_cancel_overlap_tests {
     fn a_foreground_cancel_all_runs_beside_a_held_repair_cancel() {
         let mut locks = OrderLocks::default();
         repair(&mut locks, 10, "late", false).unwrap();
+        assert_eq!(locks.acquire(&cancel_all(1), &Store::default()), Ok(()));
         assert_eq!(
-            locks.acquire(&cancel_all(1), &Store::default(), false),
-            Ok(())
-        );
-        assert_eq!(
-            locks.acquire(&cancel(2, "late"), &Store::default(), false),
+            locks.acquire(&cancel(2, "late"), &Store::default()),
             Err(Refusal::Conflict(2)),
             "the same order still conflicts"
         );
         assert_eq!(
-            locks.acquire(&amend(3, "late"), &Store::default(), false),
+            locks.acquire(&amend(3, "late"), &Store::default()),
             Err(Refusal::Conflict(3)),
             "a non-cancel foreground scope keeps the full rule"
         );
@@ -1144,7 +1221,7 @@ mod repair_cancel_overlap_tests {
         let mut locks = OrderLocks::default();
         repair(&mut locks, 10, "x", true).unwrap();
         assert_eq!(
-            locks.acquire(&cancel_all(1), &Store::default(), false),
+            locks.acquire(&cancel_all(1), &Store::default()),
             Err(Refusal::Conflict(1))
         );
     }
@@ -1184,10 +1261,17 @@ mod repair_cancel_overlap_tests {
         };
         let mut locks = OrderLocks::fencing_placements(true);
         locks.fence(Some(&["A".to_owned()]));
-        assert!(locks.acquire(&close, &Store::default(), false).is_err());
+        assert!(locks.acquire(&close, &Store::default()).is_err());
         assert!(
             locks
-                .acquire_admitting(&close, &Store::default(), false, true)
+                .acquire_admitting(
+                    &close,
+                    &Store::default(),
+                    Admission {
+                        only_closes: true,
+                        ..Admission::default()
+                    }
+                )
                 .is_ok()
         );
     }

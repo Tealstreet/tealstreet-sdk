@@ -520,6 +520,34 @@ sliced install with **no dependency hoisting and no leaked DOM lib** (see
   `jsonwebtoken` (used by `accessToken.ts` / `proxyTokenClient.ts`). It
   resolves via hoisting in the monorepo but must be explicit for the mirror.
 
+## RULE — sizes are coins or dollars, never contracts
+
+1. **Every size a person or a script sees or types must be in the coin or in dollars, never in contracts.**
+2. **Contracts must stay inside the exchange's adapter.** safe-cex attaches the converted sizes once. No screen,
+   form, script or CLI may multiply by `contractSize`. A second conversion shows a size that is wrong by the contract
+   size, often 10 to 1,000 times. The converted sizes are for showing and comparing only, until order placing takes
+   coins (below).
+3. **An integration is not finished until tests prove these six in coins and in dollars, against recorded exchange
+   data:** the order book, positions, open orders, fills, 24h volume and order placing. The markets tested must
+   include one where a contract is not one coin, and an inverse market, where the exchange lists them. For order
+   placing, compare the request sent with the size asked for.
+4. **Not there yet** (the change that fixes one of these updates this list):
+   - The web order book, DOM, depth chart and chart heatmaps, and the phone's DOM, still convert book sizes
+     themselves.
+   - Scripts, modules and CLI recordings read `amount` through `toScriptBook` (`src/utils/scriptBook.ts`): coins on
+     OKX, MEXC and Bitrue, the exchange's own unit everywhere else. Convert there once, never in a caller.
+   - Order placing, edits and closes still take the exchange's own unit, so the order forms and other callers still
+     convert. Until safe-cex takes a coin size, convert with the shared helpers in `src/utils/sizing.ts`, never by
+     hand.
+   - A book from an older server or package has only `amount`, in the exchange's unit. Fill in `amountBase` and
+     `amountQuote` once with `withBookSizes` (`src/utils/bookSizes.ts`), then use those.
+   - Other callers still multiply by `contractSize` too. They are being removed; add no new ones.
+
+**An order's `amount` means two things today.** The `amount` you place or change an order with is in the exchange's
+own unit, the same as an order book level's `amount`. The `amount` of an order you read back is in coins on OKX,
+MEXC, KuCoin futures, BloFin and Coinbase US futures (`QuantityUnits::NativePlacement` and `ContractCount` in
+`sdk-rs/engine/src/capabilities.rs`). Never send an amount you read back without converting it.
+
 ## Commands (run from `packages/safe-cex`)
 
 ```bash
@@ -1081,7 +1109,8 @@ never puts off a reload. A reload frees nothing: a new page engine holds what th
 unanswered (`heldOrders.ts`). In one page (a rebuild, a dead engine, changed settings) they leave
 it in memory for the account's next engine and hand it to the open ones; without an id or a wallet to tell accounts
 apart that is every engine of that exchange; for a page load each engine keeps its own localStorage entry (coin, send time, end of
-the write's own wait), written before an order leaves, and nothing is refused when storage fails. An engine
+the write's own wait, and the stops known to be other orders, which may still move; releases without that last part
+read the entry too, and an entry without it lets no stop move), written before an order leaves, and nothing is refused when storage fails. An engine
 holds a Web Lock named as its entry, and another removes that entry only once it gets the lock. Entries are named
 by `ExchangeOptions.accountId` (a saved account's `syncId`) and by exchange and public wallet address, never the API key; without
 either nothing is stored. Two ids with one wallet, or in one page with one API key, count as maybe the same account, so the coin stays held (`sameAccount`). A carried hold lifts on a read sent after the write's own wait, or ends 10 minutes
@@ -2191,8 +2220,11 @@ reports the original disconnect. Other causes, timeouts, writes and unlisted ops
 The transport's relay outage notice (once per failure streak) is separate and unchanged: the relay
 really dropped.
 
-**A placement, amend or cancel-all the uncertain-order fence refuses carries
-`cause_code: ORDER_FENCED`** (engine `ErrorCause::OrderFenced`, TEAL-929). It is
+**A placement or amend the uncertain-order fence refuses carries
+`cause_code: ORDER_FENCED`** (engine `ErrorCause::OrderFenced`, TEAL-929). Cancel-all is never refused: it
+goes out, then rejects with outcome `unknown` because the unconfirmed order may still be open, and a stop that only closes may
+move where the exchange edits it in place (TEAL-1409,
+`docs/plans/callers/writes-beside-an-unconfirmed-order.md`). A fenced refusal is
 always `notSent`, and the same order may be sent again once orders are re-read.
 Match the code, not the message. Only break-even's replacement stop retries on it.
 A plain cancel that finds its order already gone never fences; it only asks for the read (TEAL-1279).

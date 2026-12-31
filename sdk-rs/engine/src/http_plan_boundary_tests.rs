@@ -25,9 +25,6 @@ impl Venue for Probe {
     fn guard_order_mutations(&self) -> bool {
         true
     }
-    fn fence_uncertain_cancel_all(&self) -> bool {
-        true
-    }
     fn start(&mut self, cx: &mut Cx<'_, ()>) {
         if self.order_read {
             self.request = Some(cx.request(
@@ -174,7 +171,7 @@ fn read_run(reconcile: bool) -> Engine<Probe> {
     // lock state machine; the tested order read is real Engine request/response.
     e.io.core
         .order_locks
-        .acquire(&place(101), &e.store, true)
+        .acquire(&place(101), &e.store)
         .unwrap();
     e.io.core.order_locks.note_write();
     e.io.core.order_locks.finish(101, true);
@@ -246,11 +243,11 @@ fn deferred(refuse_ready: bool) {
         if refuse_ready { 100. } else { 200. },
         Event::TimerFired { timer },
     );
+    let actions = e.drain_actions().collect::<Vec<_>>();
     assert_eq!(
         e.venue.deferred, 1,
         "released Plan lock left deferred cancel parked without another event"
     );
-    let actions = e.drain_actions().collect::<Vec<_>>();
     assert_eq!(actions.iter().filter(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 8, result }) if result == "deferred cancel")).count(), 1);
     assert_eq!(actions.iter().filter(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 7, error }) if error.outcome == Some(crate::Outcome::NotSent))).count(), 1);
     assert!(!actions.iter().any(|a| matches!(

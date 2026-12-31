@@ -205,8 +205,20 @@ trait AnyEngine {
     fn unanswered_orders(&self) -> Option<String> {
         None
     }
+    /// `Engine::stops_apart`: the stops on `symbol` that are none of those orders.
+    fn stops_apart(&self, _symbol: &str) -> String {
+        String::new()
+    }
     /// `Engine::hold_orders`: `""` is the account.
-    fn hold_orders(&mut self, _now: f64, _symbol: &str, _lands_by: f64, _ends_at: f64) {}
+    fn hold_orders(
+        &mut self,
+        _now: f64,
+        _symbol: &str,
+        _lands_by: f64,
+        _ends_at: f64,
+        _apart: &str,
+    ) {
+    }
     /// `Engine::export_restart_state`: venue state kept across a restart.
     fn export_restart_state(&mut self, _scope: &str) -> Option<Vec<u8>> {
         None
@@ -441,8 +453,11 @@ impl<V: Venue> AnyEngine for Engine<V> {
     fn unanswered_orders(&self) -> Option<String> {
         Engine::unanswered_orders(self)
     }
-    fn hold_orders(&mut self, now: f64, symbol: &str, lands_by: f64, ends_at: f64) {
-        Engine::hold_orders(self, now, symbol, lands_by, ends_at);
+    fn stops_apart(&self, symbol: &str) -> String {
+        Engine::stops_apart(self, symbol)
+    }
+    fn hold_orders(&mut self, now: f64, symbol: &str, lands_by: f64, ends_at: f64, apart: &str) {
+        Engine::hold_orders(self, now, symbol, lands_by, ends_at, apart);
     }
     fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
         Engine::export_restart_state(self, scope)
@@ -1608,11 +1623,27 @@ impl WasmEngine {
 
     /// Hold one symbol an earlier engine's `unansweredOrders` named (`""`: the account) until
     /// the data source sends orders from a read made after this call and after `landsBy`, or
-    /// until `endsAt`. All three on the host clock.
+    /// until `endsAt`. All three on the host clock. `apart` is that engine's `stopsApart`; an
+    /// older host gives none.
     #[wasm_bindgen(js_name = holdOrders)]
-    pub fn hold_orders(&mut self, symbol: &str, lands_by: f64, ends_at: f64, now: f64) -> String {
-        self.inner.hold_orders(now, symbol, lands_by, ends_at);
+    pub fn hold_orders(
+        &mut self,
+        symbol: &str,
+        lands_by: f64,
+        ends_at: f64,
+        now: f64,
+        apart: Option<String>,
+    ) -> String {
+        let apart = apart.unwrap_or_default();
+        self.inner
+            .hold_orders(now, symbol, lands_by, ends_at, &apart);
         self.flush()
+    }
+
+    /// Stops and take profits on `symbol` that are none of its unanswered orders, comma-joined.
+    #[wasm_bindgen(js_name = stopsApart)]
+    pub fn stops_apart(&self, symbol: &str) -> String {
+        self.inner.stops_apart(symbol)
     }
 
     /// Venue state the host keeps for `scope` (its account) across an engine

@@ -569,8 +569,14 @@ fn complete_post_write_empty_census_proves_no_open_protection_and_releases_cance
     h.reply(census, r#"{"code":"0","data":[]}"#);
     assert_eq!(h.result(), Some("[]"));
     assert_eq!(h.writes(), 0);
-    // The answer names no order, so cancel all cannot tell that none is left.
-    assert!(h.notices.iter().any(|n| matches!(n, Notice::CommandFailed { command: 8, error } if error.message == safe_cex_engine::error::UNCERTAIN_AFTER_CANCEL_ALL)));
+    // The answer names no order, but the complete list read after it shows that none is left.
+    assert!(h.notices.iter().any(|n| matches!(
+        n,
+        Notice::CommandDone {
+            command: 8,
+            result: _
+        }
+    )));
 }
 
 #[test]

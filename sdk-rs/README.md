@@ -353,6 +353,12 @@ converting `amount` again. A Rust reader that wants coins multiplies by `contrac
 divides by the price. OKX, MEXC, Bitrue and Kraken futures used to scale first, so readers scaled twice. Tickers, candles, fills
 and positions keep their own units.
 
+The `amount` you place or change an order with uses that same unit. The `amount` of an order you read back is in
+coins on OKX, MEXC, KuCoin futures, BloFin and Coinbase US futures. That a Rust reader still converts a book itself is
+a gap to close, not an exception to copy. No contract count may reach a person or a script,
+though some still do: see "RULE — sizes are coins or dollars, never contracts" in `packages/safe-cex/CLAUDE.md` for the rule and what
+every new venue must prove.
+
 ## Ticker reference seen-times across table replacement
 
 `Store::reference_seen_at` dates a symbol's last, mark and index price on the
@@ -876,24 +882,34 @@ holds whether or not the venue `splits_cancels`; where it doesn't, the free orde
   the new one would stand.
 - **An order that is being changed** is cancelled once that change is answered, under the ID it has
   then. A cancel follows its own order only: an edit of another order of its bracket never renames
-  it. It is done only when the edit named the order it left and the one it replaced is gone; else it
-  ends `unknown`.
-- **`CancelSymbolOrders`** remembers the orders open when it began and the commands under way then
-  (`cancel_split::Sweep`). Where the venue locks its orders, the free ones are cancelled by ID at once
+  it. A stop-loss or take-profit finds its entry by its row's parent, and by its ID only where no row
+  names one: an edit that gave the entry another ID may have moved it along. The cancel is done only
+  when the edit named the order it left and the one it replaced is gone; else it ends `unknown`.
+- **`CancelSymbolOrders`** remembers the orders open when it began and the commands under way then.
+  `cancel_split::Sweep` is the one record of that, also for one that goes out as it came and for
+  `CancelAccountOrders`. Where the venue locks its orders, the free ones are cancelled by ID at once
   and the rest once those commands have answered. The symbol-wide request is used for that only when
   nothing was placed on the symbol meanwhile and nothing is unlisted that it would miss; else the
   rest goes by ID.
-- An opening order that arrives meanwhile is cancelled too. **A stop, take-profit or closing order
-  that arrives meanwhile stays**, whoever placed it, and the cancel-all says so
-  (`KEPT_AFTER_CANCEL_ALL`, no outcome: the others are cancelled).
+- **No order is asked for twice by ID.** What an answer to its first request, or to a cancel beside it,
+  confirmed is out, whatever its row still says. One whose cancel had no answer isn't asked for again
+  either: its row ends it, or the cancel-all ends `unknown`. A refused one is asked for again.
+- **An opening order placed or still being placed while it runs is cancelled too. A stop, take-profit
+  or closing order placed or still being placed then stays**, whoever placed it, and the cancel-all
+  says so (`KEPT_AFTER_CANCEL_ALL`, no outcome: the others are cancelled). The symbol-wide request
+  isn't sent once something new was placed.
 - A command without an answer, one of those or one that began since, ends the cancel-all `unknown`
-  (`UNCERTAIN_AFTER_CANCEL_ALL`).
+  (`UNCERTAIN_AFTER_CANCEL_ALL`), as does an earlier order that is still unconfirmed. An accepted one
+  that named no order does so too, unless a complete order list asked for after that answer shows what
+  it left (`Cx::orders_reconciled`).
 - Where the venue doesn't lock its orders, the symbol-wide request goes first, and by ID what the
-  commands under way leave after it.
+  commands under way leave after it. What was placed before that request left is covered by it. Beside
+  a stop or closing order still being placed, which it could catch, it goes by ID from the start.
 - A cancel that waits asks for its host's send authority again when its turn comes.
 - Two changes to one order still exclude each other.
 
-Orderly, GRVT and Polymarket have neither feature: their cancel-all goes straight out.
+Orderly, GRVT and Polymarket have neither feature: their cancel-all goes straight out. No venue builds
+with `order-locks` alone; there a cancel-all still waits for placements, and reports nothing beside.
 
 ## Stop sizes that round to zero (TEAL-1165)
 
@@ -964,3 +980,10 @@ scrubs native error text without mutating engine errors or live signing/transpor
 Browser error text continues through the caller's TypeScript diagnostic redactor;
 the native text inspector is not linked into WASM.
 The hosted server reports panic locations without forwarding panic payloads.
+
+## Why an account check ran out of time
+
+`validateAccount` adds the last reason the venue or the connection gave to its timeout message,
+scrubbed and then cut to 200 characters (`shownReason`): keep the reason short and free of account data.
+`startup::Backoff` reports each scheduled retry as `request.failed` with `retryScheduled`, and
+`PublicRetries` adds the failure as `reason`. A host must not let that retry line replace a venue's own reason.
