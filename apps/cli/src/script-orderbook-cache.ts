@@ -4,6 +4,8 @@ import type { OrderBook } from '@tealstreet/safe-cex/src/types';
 
 import type { ExchangeManager } from './exchange-manager';
 
+import { toScriptBook } from '@tealstreet/safe-cex/src/utils/scriptBook';
+
 const DEFAULT_FIRST_SNAPSHOT_TIMEOUT_MS = 1_500;
 const DEFAULT_IDLE_TTL_MS = 60_000;
 
@@ -93,7 +95,7 @@ export class ScriptOrderbookCache {
     const listen = getOrderbookListener(exchange, account);
     entry.unsubscribe = listen(symbol, (orderbook) => {
       if (!entry.active || !entry.session.isCurrent()) return;
-      entry.orderbook = trimOrderbook(orderbook);
+      entry.orderbook = trimOrderbook(toScriptBook(exchange.name, orderbook));
       entry.resolveFirstSnapshot?.();
       entry.resolveFirstSnapshot = undefined;
       entry.firstSnapshot = undefined;
