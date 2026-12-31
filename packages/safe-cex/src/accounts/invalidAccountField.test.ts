@@ -43,6 +43,38 @@ describe('invalidAccountField', () => {
     expect(invalidAccountField({ exchange, apiSecret: `0x${'1'.repeat(length)}` })).toBe('apiSecret');
   });
 
+  describe('the API wallet address', () => {
+    // Private key 1 and its published address.
+    const apiSecret = `0x${'0'.repeat(63)}1`;
+    const signer = '0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf';
+    const oddCasing = `0x${[...signer.slice(2).toLowerCase()].map((c, i) => (i % 2 ? c.toUpperCase() : c)).join('')}`;
+
+    it.each([
+      ['with its checksum', signer],
+      ['in lower case', signer.toLowerCase()],
+      ['with spaces around it', ` ${signer} `],
+      ['of its own key in odd casing', oddCasing],
+      ['missing', undefined],
+    ])('is taken %s', (_, apiKey) => {
+      expect(invalidAccountField({ exchange, apiKey, apiSecret })).toBeUndefined();
+    });
+
+    it.each([
+      ['a wrong checksum', wrongChecksum],
+      ['a character too few', signer.slice(0, -1)],
+      ['other text', 'my wallet'],
+    ])('is named with %s', (_, apiKey) => {
+      expect(invalidAccountField({ exchange, apiKey, apiSecret })).toBe('apiKey');
+      expect(invalidAccountField({ exchange, apiKey })).toBe('apiKey');
+    });
+
+    it('is named after the vault and the private key', () => {
+      const bad = { exchange, apiKey: 'x', apiSecret: 'y', vault: 'z' };
+      expect(invalidAccountField(bad)).toBe('vault');
+      expect(invalidAccountField({ ...bad, vault: '' })).toBe('apiSecret');
+    });
+  });
+
   it('leaves other exchanges alone', () => {
     expect(invalidAccountField({ exchange: 'txflow', vault: 'x', apiSecret: 'y' })).toBeUndefined();
   });
