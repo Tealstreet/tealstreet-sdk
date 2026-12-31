@@ -1,10 +1,12 @@
 //! Orders left out of a batch that also closes a position, when one of its opening orders is below
 //! the market's minimum (TEAL-1400): the rest goes to the venue, and the command's answer says
 //! which orders were not sent.
-use crate::CommandId;
 use crate::error::{ErrorKind, Outcome, VenueError};
 use crate::model::{OrderType, PlaceOrderOpts};
-use crate::write_plan::{Element, ElementOutcome, ElementOutcomes, ElementResult, LegRole};
+use crate::write_plan::{
+    AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult, LegRole,
+};
+use crate::{CommandId, UNKNOWN_OUTCOME_TEXT};
 
 #[derive(Default)]
 pub(crate) struct HeldOpenings(Vec<Held>);
@@ -103,63 +105,95 @@ impl Held {
         } = self;
         let total = elements.len();
         let sent: Vec<usize> = (0..total).filter(|index| !unsent.contains(index)).collect();
-        // What became of each order that was sent, where the venue's answer tells them apart.
-        let (mut error, outcomes): (VenueError, Option<Vec<ElementResult>>) = match result {
-            Ok(answer) => {
-                let ids: Vec<String> = serde_json::from_str(&answer).unwrap_or_default();
-                let placed = |order_ids: &[String]| ElementResult::Placed {
-                    order_ids: order_ids.to_vec(),
-                };
-                let outcomes = if ids.len() == sent.len() {
-                    Some(ids.chunks(1).map(placed).collect())
-                } else {
-                    (sent.len() == 1 && !ids.is_empty()).then(|| vec![placed(&ids)])
-                };
-                let error = VenueError::new(format!("{reason} The other orders were sent."))
-                    .kind(ErrorKind::InvalidInput)
-                    .partial(&ids, total, unsent[0]);
-                (error, outcomes)
-            }
-            Err(mut error) => {
-                error.message = format!("{reason} {}", error.message);
-                if let Some(partial) = &mut error.partial {
-                    partial.total = Some(total);
-                    partial.failed_index = partial
-                        .failed_index
-                        .and_then(|index| sent.get(index).copied());
-                }
-                let outcomes = error
-                    .elements
-                    .as_ref()
-                    .filter(|rows| rows.len() == sent.len())
-                    .map(|rows| rows.iter().map(|row| row.result.clone()).collect());
-                (error, outcomes)
-            }
-        };
-        if let Some(outcomes) = outcomes {
-            let refused = VenueError::new(reason)
-                .kind(ErrorKind::InvalidInput)
-                .outcome(Outcome::NotSent);
-            let mut outcomes = outcomes.into_iter();
-            let rows = elements
-                .into_iter()
-                .map(|element| {
-                    let result = if unsent.contains(&element.index) {
-                        None
-                    } else {
-                        outcomes.next()
+        // What became of each order that was sent, and of every one the answer does not tell apart.
+        let (mut error, outcomes, untold): (VenueError, Vec<ElementResult>, ElementResult) =
+            match result {
+                Ok(answer) => {
+                    let ids: Vec<String> = serde_json::from_str(&answer).unwrap_or_default();
+                    let placed = |order_ids: &[String]| ElementResult::Placed {
+                        order_ids: order_ids.to_vec(),
                     };
-                    ElementOutcome {
-                        element,
-                        result: result.unwrap_or_else(|| ElementResult::NotSent {
-                            error: Some(Box::new(refused.clone())),
-                        }),
+                    let outcomes = if ids.len() == sent.len() {
+                        ids.chunks(1).map(placed).collect()
+                    } else if sent.len() == 1 && !ids.is_empty() {
+                        vec![placed(&ids)]
+                    } else {
+                        Vec::new()
+                    };
+                    let exits = sent.iter().all(|index| {
+                        matches!(
+                            elements[*index].role,
+                            Some(LegRole::StopLoss | LegRole::TakeProfit)
+                        )
+                    });
+                    let untold = if ids.is_empty() && exits {
+                        // A position's own stop or take profit is accepted without an ID.
+                        ElementResult::Applied {
+                            effect: AppliedEffect::PositionTrigger,
+                            target_order_id: None,
+                            position_key: None,
+                        }
+                    } else {
+                        unknown(VenueError::new(UNKNOWN_OUTCOME_TEXT))
+                    };
+                    let mut error =
+                        VenueError::new(format!("{reason} The other orders were sent."))
+                            .kind(ErrorKind::InvalidInput)
+                            .partial_ids(&ids);
+                    if let Some(partial) = &mut error.partial {
+                        partial.total = Some(total);
                     }
-                })
-                .collect();
-            error.elements = Some(Box::new(ElementOutcomes(rows)));
-        }
+                    (error, outcomes, untold)
+                }
+                Err(mut error) => {
+                    let rows = (error.elements.take()).filter(|rows| rows.len() == sent.len());
+                    let own = VenueError {
+                        partial: None,
+                        ..error.clone()
+                    };
+                    let untold = match error.outcome {
+                        Some(Outcome::NotSent | Outcome::Rejected) if error.partial.is_none() => {
+                            ElementResult::NotSent {
+                                error: Some(Box::new(own)),
+                            }
+                        }
+                        _ => unknown(own),
+                    };
+                    error.message = format!("{reason} {}", error.message);
+                    if let Some(partial) = &mut error.partial {
+                        partial.total = Some(total);
+                        partial.failed_index = partial
+                            .failed_index
+                            .and_then(|index| sent.get(index).copied());
+                    }
+                    let outcomes = rows.map_or_else(Vec::new, |rows| {
+                        rows.0.into_iter().map(|row| row.result).collect()
+                    });
+                    (error, outcomes, untold)
+                }
+            };
+        let refused = VenueError::new(reason)
+            .kind(ErrorKind::InvalidInput)
+            .outcome(Outcome::NotSent);
+        let mut outcomes = outcomes.into_iter();
+        let rows = elements.into_iter().map(|element| {
+            let result = if unsent.contains(&element.index) {
+                ElementResult::NotSent {
+                    error: Some(Box::new(refused.clone())),
+                }
+            } else {
+                outcomes.next().unwrap_or_else(|| untold.clone())
+            };
+            ElementOutcome { element, result }
+        });
+        error.elements = Some(Box::new(ElementOutcomes(rows.collect())));
         error
+    }
+}
+
+fn unknown(error: VenueError) -> ElementResult {
+    ElementResult::Unknown {
+        error: Box::new(error.outcome(Outcome::Unknown)),
     }
 }
 
@@ -220,7 +254,8 @@ mod tests {
         assert_eq!(sent(&error), [true, false, false, true]);
         let partial = error.partial.unwrap();
         assert_eq!(partial.order_ids, ["a", "b"]);
-        assert_eq!((partial.total, partial.failed_index), (Some(4), Some(1)));
+        // Two orders were not sent, so no single index names them: the rows do.
+        assert_eq!((partial.total, partial.failed_index), (Some(4), None));
         assert_eq!(held.finish(7, Ok("[]".into())), Ok("[]".into()), "once");
     }
 
@@ -258,5 +293,80 @@ mod tests {
         let error = queue.finish(7, Err(half)).unwrap_err();
         assert_eq!(sent(&error), [true, false, false, false]);
         assert_eq!(error.partial.unwrap().failed_index, Some(3));
+    }
+
+    /// `n`ot sent, placed, applied or `?`, in the caller's order, each unsent one naming its reason.
+    fn told(error: &VenueError) -> String {
+        let rows = &error.elements.as_ref().unwrap().0;
+        assert!(rows.iter().map(|row| row.element.index).eq(0..rows.len()));
+        rows.iter()
+            .map(|row| match &row.result {
+                ElementResult::NotSent { error } => {
+                    assert!(
+                        error
+                            .as_ref()
+                            .is_some_and(|error| !error.message.is_empty())
+                    );
+                    'n'
+                }
+                ElementResult::Placed { order_ids } => {
+                    assert!(!order_ids.is_empty(), "a host drops every row otherwise");
+                    'p'
+                }
+                ElementResult::Applied { .. } => 'a',
+                ElementResult::Unknown { error } => {
+                    assert_eq!(error.outcome, Some(Outcome::Unknown));
+                    '?'
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_order_has_its_own_outcome_whatever_the_answer() {
+        let failed = |outcome: Option<Outcome>| {
+            let mut error = VenueError::new("No answer.");
+            error.outcome = outcome;
+            error
+        };
+        let ids = ["a".to_owned()];
+        for (answer, wanted) in [
+            (Err(failed(Some(Outcome::Unknown))), "?nn?"),
+            (Err(failed(None)), "?nn?"),
+            (Err(failed(Some(Outcome::Rejected))), "nnnn"),
+            (Err(failed(Some(Outcome::NotSent))), "nnnn"),
+            // Something was accepted, and the answer does not say which order it was.
+            (
+                Err(failed(Some(Outcome::Rejected)).partial_ids(&ids)),
+                "?nn?",
+            ),
+            (Ok(r#"["a","b"]"#.to_owned()), "pnnp"),
+            (Ok(r#"["a"]"#.to_owned()), "?nn?"),
+            (Ok(r#"["a","b","c"]"#.to_owned()), "?nn?"),
+            (Ok("[]".to_owned()), "?nn?"),
+        ] {
+            let (mut queue, _) = held();
+            let said = format!("{answer:?}");
+            let error = queue.finish(7, answer).unwrap_err();
+            assert_eq!(told(&error), wanted, "{said}");
+            let rows = &error.elements.as_ref().unwrap().0;
+            for row in &rows[1..3] {
+                let ElementResult::NotSent { error: Some(error) } = &row.result else {
+                    panic!("{said}");
+                };
+                assert_eq!(error.message, "Too small.");
+                assert_eq!(error.outcome, Some(Outcome::NotSent));
+            }
+        }
+    }
+
+    #[test]
+    fn a_position_stop_accepted_without_an_id_is_not_in_doubt() {
+        let mut orders = ["limit", "stop_market"].map(order).to_vec();
+        let mut queue = HeldOpenings::default();
+        let held = Held::take(7, &mut orders, "Too small.".into(), vec![0]);
+        queue.keep(Some(held));
+        let error = queue.finish(7, Ok("[]".into())).unwrap_err();
+        assert_eq!(told(&error), "na");
     }
 }
