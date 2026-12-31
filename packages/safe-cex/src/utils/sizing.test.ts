@@ -12,6 +12,9 @@ import {
   getContractType,
   calculatePnlInMarginCurrency,
   convertMarginRiskToNativeSize,
+  baseToNative,
+  nativeToBase,
+  nativeToQuote,
 } from './sizing';
 import { Market } from '../types';
 
@@ -397,5 +400,40 @@ describe('sizing', () => {
       expect(calculatePnlInMarginCurrency(0.1, 50000, 52000, true, market)).toBe(200);
       expect(calculatePnlInMarginCurrency(0.1, 50000, 48000, false, market)).toBe(200);
     });
+  });
+});
+
+describe('unrounded sizes', () => {
+  const market = (contractSize: number | undefined, isInverse: boolean) =>
+    ({ contractSize, isInverse, precision: { amount: 0.01, price: 0.1 } }) as Market;
+
+  it('keeps every digit, which the display conversions round away', () => {
+    expect(nativeToBase(1234.56, market(0.01, false))).toBeCloseTo(12.3456, 12);
+    expect(convertFromNativeSizeToBase(1234.56, market(0.01, false), 0)).toBe(12.346);
+    expect(nativeToQuote(5, market(100, true))).toBe(500);
+  });
+
+  it('is not a number where a needed price is missing, never a wrong size', () => {
+    expect(nativeToQuote(1, market(0.01, false))).toBeNaN();
+    expect(nativeToBase(1, market(100, true))).toBeNaN();
+    expect(baseToNative(1, market(100, true))).toBeNaN();
+  });
+
+  // Bit for bit the expressions limits and checks write out themselves, so moving them here changes no result.
+  it('equals the written-out conversions exactly', () => {
+    for (const contractSize of [undefined, 0.0001, 0.01, 0.1, 1, 10, 1000])
+      for (const price of [0.00001234, 0.7, 2396.35, 81973.5])
+        for (const size of [1, 0.1, 0.3, 17.29, 123456.789]) {
+          const units = contractSize || 1;
+          const linear = market(contractSize, false);
+          const inverse = market(contractSize, true);
+          expect(nativeToQuote(1, linear, price)).toBe(units * price);
+          expect(nativeToQuote(size, linear, price)).toBe(size * units * price);
+          expect(nativeToQuote(size, inverse, price)).toBe(size * units);
+          expect(nativeToBase(size, linear, price)).toBe(size * units);
+          expect(nativeToBase(1, inverse, price)).toBe(units / price);
+          expect(baseToNative(size, linear, price)).toBe(size / units);
+          expect(baseToNative(size, inverse, price)).toBe((size * price) / units);
+        }
   });
 });

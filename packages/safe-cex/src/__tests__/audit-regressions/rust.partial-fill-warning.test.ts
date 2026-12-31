@@ -40,6 +40,12 @@ it.each(Object.keys(partialFill))('sends the text alone when the engine gives no
   expect(warning).toHaveBeenCalledExactlyOnceWith('Only 1 of 2 was filled.');
 });
 
+it('shows a filled part that nothing covers yet, as text alone', () => {
+  const { warning, log } = receive(true, { orderId: '1', symbol: 'APEXUSDT' }, 'order.part_unprotected');
+  expect(warning).toHaveBeenCalledExactlyOnceWith('Only 1 of 2 was filled.');
+  expect(log).not.toHaveBeenCalled();
+});
+
 it('logs it when the host has no warning listener', () => {
   expect(receive(false).log).toHaveBeenCalledOnce();
 });

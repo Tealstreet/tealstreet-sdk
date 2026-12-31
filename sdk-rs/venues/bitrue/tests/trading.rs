@@ -468,6 +468,7 @@ fn conditional_census_superseded_by_stream_cannot_authorize_cancel_all() {
         .find(|(_, url)| url.contains("fapiws.bitrue.com"))
         .unwrap()
         .0;
+    h.handle(700.0, Event::WsOpened { socket });
     h.handle(700.0, Event::WsMessage { socket, text: r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":999,"S":"BUY","o":"LIMIT","x":"NEW","X":"NEW","q":"1","z":"0","p":"2000"}}"# });
     h.collect();
     h.reply(census, &protective_census(&client));

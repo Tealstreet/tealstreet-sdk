@@ -20,11 +20,11 @@ use safe_cex_engine::request_context::{Context, Operation, Policy, RetryPolicy, 
 use safe_cex_engine::selected_read::{
     CommandReadError, LocalRefusal, ReadRole, ReadRoot, SelectedRead,
 };
-use safe_cex_engine::socket::{Config, Supervisor, Tick};
+use safe_cex_engine::socket_lifecycle::RetireReason;
 use safe_cex_engine::store::MarketSetting;
 use safe_cex_engine::{
-    Command, CommandId, Cx, ErrorKind, Fill, Method, Outcome, Response, SocketChannel, SocketId,
-    TimerId, VenueError,
+    Command, CommandId, Cx, ErrorKind, Fill, Method, Outcome, Response, SocketId, TimerId,
+    VenueError,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -40,6 +40,8 @@ const STALE_SNAPSHOT_LIMIT: u8 = 2;
 
 /// Delay before re-reading a symbol whose open-order read failed `failures` times in a row.
 const ORDER_RETRY: Backoff = Backoff::new(500.0, 16, 30_000.0);
+/// Delay before asking for a listen key again; the engine paces only opened connections.
+const KEY_RETRY: Backoff = Backoff::new(1_000.0, 16, 30_000.0);
 const SKIP_LOG_LIMIT: usize = 4_096;
 /// A committed snapshot's settings and the position rows it rejected.
 type SnapshotSettings<'a> = (
@@ -224,7 +226,8 @@ pub struct Account {
     generation: u64,
     listen_key: Option<String>,
     listen_pending: bool,
-    supervisor: Supervisor,
+    key_failures: u32,
+    key_retry: Option<TimerId>,
     keepalive: Option<TimerId>,
     tick: Option<TimerId>,
     fast: Option<TimerId>,
@@ -558,10 +561,6 @@ impl Bitrue {
             return;
         }
         self.account.started = true;
-        self.account.supervisor = Supervisor::new(Config {
-            idle_timeout_ms: 20_000.0,
-            ..Config::default()
-        });
         cx.store.set_hedged(false);
         self.acquire_listen_key(cx);
         self.refresh_account(cx);
@@ -574,12 +573,15 @@ impl Bitrue {
         self.refresh_orders(cx, vec![]);
         self.account.tick = Some(cx.set_poll_timer(2_000.0));
     }
-    fn acquire_listen_key(&mut self, cx: &mut Cx<'_, Pending>) {
+    /// Asks for a listen key, whose answer opens the account stream.
+    pub(crate) fn acquire_listen_key(&mut self, cx: &mut Cx<'_, Pending>) {
         if !cx.private_feed_policy().streaming() || self.account.listen_pending {
             return;
         }
+        if let Some(timer) = self.account.key_retry.take() {
+            cx.clear_timer(timer);
+        }
         self.account.listen_pending = true;
-        self.account.supervisor.connecting(cx);
         self.send(
             cx,
             Method::Post,
@@ -591,10 +593,24 @@ impl Bitrue {
             }),
         );
     }
+    /// An open stream is retired, and the engine asks for the next one after its backoff.
+    /// Without one it is the listen key that failed, so its own backoff asks again.
     fn restart_private(&mut self, cx: &mut Cx<'_, Pending>) {
-        if let Some(socket) = self.account.socket.take() {
-            cx.close(socket);
+        if let Some(feeds) = self.feeds
+            && cx.socket_epoch(feeds.private).is_some()
+        {
+            cx.retire_socket(feeds.private, RetireReason::Closed);
+            return;
         }
+        self.drop_listen_key(cx);
+        let delay = cx.jittered(KEY_RETRY.delay(self.account.key_failures));
+        self.account.key_failures = self.account.key_failures.saturating_add(1);
+        if let Some(timer) = self.account.key_retry.replace(cx.set_timer(delay)) {
+            cx.clear_timer(timer);
+        }
+    }
+    fn drop_listen_key(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.socket = None;
         if let Some(timer) = self.account.keepalive.take() {
             cx.clear_timer(timer);
         }
@@ -602,7 +618,6 @@ impl Bitrue {
         self.retire_session(cx);
         self.account.listen_pending = false;
         self.account.listen_key = None;
-        self.account.supervisor.retry(cx);
     }
     pub(crate) fn refresh_account(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.snapshot_pending {
@@ -909,7 +924,7 @@ impl Bitrue {
                 )),
             );
         }
-        self.account.supervisor.opened(cx);
+        self.account.key_failures = 0;
         self.refresh_account(cx);
         // One market per read, so a whole pass is slow: markets with a position come first.
         let held = |symbol: &str| {
@@ -932,21 +947,14 @@ impl Bitrue {
         if self.account.socket != Some(socket) {
             return false;
         }
-        self.restart_private(cx);
+        self.drop_listen_key(cx);
         true
     }
     pub(crate) fn account_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
-        match self.account.supervisor.on_timer(cx, timer) {
-            Tick::Reconnect => {
-                self.acquire_listen_key(cx);
-                return true;
-            }
-            Tick::TimedOut(_) => {
-                self.restart_private(cx);
-                return true;
-            }
-            Tick::Handled | Tick::Ping => return true,
-            Tick::Unhandled => {}
+        if self.account.key_retry == Some(timer) {
+            self.account.key_retry = None;
+            self.acquire_listen_key(cx);
+            return true;
         }
         if self.account.leverage_timer == Some(timer) {
             self.account.leverage_timer = None;
@@ -1018,7 +1026,6 @@ impl Bitrue {
         let Ok(message) = serde_json::from_str::<PrivateMessage<'_>>(text) else {
             return true;
         };
-        self.account.supervisor.received(cx.now);
         let event = if message.e.is_empty() {
             &*message.event
         } else {
@@ -1998,15 +2005,16 @@ impl Bitrue {
                         self.listen_failed(cx, None, true);
                         return;
                     }
+                    let opened = self.feeds.and_then(|feeds| {
+                        cx.connect_socket(feeds.private, format!("{PRIVATE_URL}?listenKey={key}"))
+                            .ok()
+                    });
+                    let Some(epoch) = opened else {
+                        self.restart_private(cx);
+                        return;
+                    };
                     self.account.listen_key = Some(key.to_owned());
-                    self.account.socket = Some(
-                        cx.connect(
-                            safe_cex_engine::SocketSpec::new(format!(
-                                "{PRIVATE_URL}?listenKey={key}"
-                            ))
-                            .channel(SocketChannel::Private),
-                        ),
-                    );
+                    self.account.socket = Some(epoch.socket());
                     self.account.keepalive = Some(cx.set_timer(REFRESH_MS));
                 } else {
                     self.listen_failed(cx, None, true);
