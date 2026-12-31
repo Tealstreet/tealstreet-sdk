@@ -73,7 +73,7 @@ impl CoverDue {
         for watched in self.0.iter().filter(|watched| watched.asked.is_none()) {
             match watched.due {
                 Some(at) if at <= now => {
-                    let id = serde_json::Value::from(watched.entry.as_str());
+                    let id = serde_json::to_string(&watched.entry).expect("a string");
                     due.push(format!(r#"{{"id":{id},"again":{}}}"#, watched.failed > 0));
                 }
                 Some(at) => next = Some(next.map_or(at, |next| next.min(at))),

@@ -47,15 +47,21 @@ fn book(orders: Vec<Order>) -> Store {
     store.set_orders(orders);
     store
 }
+#[derive(serde::Deserialize)]
+struct Answer {
+    due: Vec<Asked>,
+    next: Option<f64>,
+}
+#[derive(serde::Deserialize)]
+struct Asked {
+    id: String,
+    again: bool,
+}
 /// The IDs due, whether each is a retry, and when to ask again.
 fn ask(due: &mut CoverDue, store: &Store, now: f64) -> (Vec<(String, bool)>, Option<f64>) {
-    let answer: serde_json::Value = serde_json::from_str(&due.answer(store, now)).unwrap();
-    let parts = answer["due"].as_array().unwrap().iter();
-    let parts = parts.map(|part| {
-        let id = part["id"].as_str().unwrap().to_owned();
-        (id, part["again"].as_bool().unwrap())
-    });
-    (parts.collect(), answer["next"].as_f64())
+    let answer: Answer = serde_json::from_str(&due.answer(store, now)).unwrap();
+    let parts = answer.due.into_iter().map(|part| (part.id, part.again));
+    (parts.collect(), answer.next)
 }
 fn one(again: bool) -> Vec<(String, bool)> {
     vec![("1".to_owned(), again)]
