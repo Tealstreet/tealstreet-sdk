@@ -1,7 +1,9 @@
 //! An order whose rounded size is below the market's smallest order is refused
 //! before any venue sees it. Venues refuse it anyway (Bybit's "orderQty will be
 //! truncated to zero"), or the size rounds to nothing; neither is worth a request.
+use crate::Command;
 use crate::error::{ErrorKind, Outcome, VenueError};
+use crate::held_openings::Held;
 use crate::model::{Market, Order, OrderSide, OrderType, PlaceOrderOpts};
 use crate::store::Store;
 
@@ -565,6 +567,50 @@ pub fn amend_refusal(
         resting_closing(order, Some(market)),
         rules,
     )
+}
+
+/// Checks every size of `command` and rounds its opening orders down. `Err` refuses the command;
+/// otherwise what a placement leaves out and what was rounded. One copy serves every venue: the
+/// generic checks above would each be compiled for each of them.
+#[inline(never)]
+pub(crate) fn settle_command(
+    store: &Store,
+    command: &mut Command,
+    minimum: &dyn Fn(&Market, OrderType) -> OrderMinimum,
+    rules: &SizeRules<'_>,
+) -> Result<(Option<Held>, Vec<RoundedSize>), VenueError> {
+    // An amend names the market where the venue's does.
+    let (id, symbol, amount) = match command {
+        Command::PlaceOrders { command, orders } => {
+            let held = match placement_refusal(store, orders, minimum, rules) {
+                Some(PlacementRefusal::Whole(reason)) => return Err(refused(reason)),
+                Some(PlacementRefusal::Part { reason, unsent }) => {
+                    Some(Held::take(*command, orders, reason, unsent))
+                }
+                None => None,
+            };
+            let rounded = if rules.rounds_down {
+                round_openings_down(store, orders, minimum)
+            } else {
+                Vec::new()
+            };
+            return Ok((held, rounded));
+        }
+        Command::AmendOrder { id, amount, .. } => (id.as_str(), None, amount),
+        Command::AmendOrderWithSymbol {
+            id, symbol, amount, ..
+        } => (id.as_str(), Some(symbol.as_str()), amount),
+        _ => return Ok((None, Vec::new())),
+    };
+    if let Some(reason) = amend_refusal(store, id, symbol, *amount, minimum, rules) {
+        return Err(refused(reason));
+    }
+    let rounded = if rules.rounds_down {
+        round_amend_down(store, id, symbol, amount, minimum)
+    } else {
+        None
+    };
+    Ok((None, rounded.into_iter().collect()))
 }
 
 /// The refusal as the caller sees it: invalid input, and nothing was sent.

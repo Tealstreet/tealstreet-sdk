@@ -8096,27 +8096,16 @@ impl<V: Venue> Engine<V> {
             spot_closes_down: venue.rounds_spot_closes_down(),
             quantity_units: capabilities.quantity_units as u32,
         };
-        let by_symbol = capabilities.amend_with_symbol;
-        Some(match rules.plain(&self.store, command, by_symbol)? {
-            Ok((plain, told)) => {
-                let id = plain.completion_id().unwrap_or_default();
-                *command = plain;
-                if matches!(command, Command::PlaceOrders { .. }) {
-                    // Told once it is known which of them go out.
-                    return Some(Ok(told));
-                }
-                let core = &mut self.io.core;
-                tell_sizes(
-                    id,
-                    told,
-                    &mut core.actions,
-                    &mut core.health,
-                    core.min_level,
-                );
-                Ok(Vec::new())
-            }
-            Err(error) => Err(error),
-        })
+        let core = &mut self.io.core;
+        settle_size(
+            &rules,
+            &self.store,
+            command,
+            capabilities.amend_with_symbol,
+            &mut core.actions,
+            &mut core.health,
+            core.min_level,
+        )
     }
 
     /// Ends the long placements a cancel-all covers and names those it must wait for.
@@ -8929,111 +8918,31 @@ impl<V: Venue> Engine<V> {
                     in_coins: sized.is_some(),
                     ..self.venue.size_rules()
                 };
-                let mut held: Option<crate::held_openings::Held> = None;
-                let below_minimum = match &mut command {
-                    Command::PlaceOrders { command, orders } => {
-                        use crate::order_minimum::{PlacementRefusal, placement_refusal};
-                        match placement_refusal(cx.store, orders, minimum, &size_rules) {
-                            Some(PlacementRefusal::Whole(reason)) => Some((*command, reason)),
-                            Some(PlacementRefusal::Part { reason, unsent }) => {
-                                held = Some(crate::held_openings::Held::take(
-                                    *command, orders, reason, unsent,
-                                ));
-                                None
-                            }
-                            None => None,
-                        }
-                    }
-                    Command::AmendOrder {
-                        command,
-                        id,
-                        amount,
-                        ..
-                    } => crate::order_minimum::amend_refusal(
-                        cx.store,
-                        id,
-                        None,
-                        *amount,
-                        minimum,
-                        &size_rules,
-                    )
-                    .map(|reason| (*command, reason)),
-                    Command::AmendOrderWithSymbol {
-                        command,
-                        id,
-                        symbol,
-                        amount,
-                        ..
-                    } => crate::order_minimum::amend_refusal(
-                        cx.store,
-                        id,
-                        Some(symbol.as_str()),
-                        *amount,
-                        minimum,
-                        &size_rules,
-                    )
-                    .map(|reason| (*command, reason)),
-                    _ => None,
-                };
-                if let Some((command, reason)) = below_minimum {
-                    cx.refuse_before_entry(command, crate::order_minimum::refused(reason));
-                    return;
-                }
-                if let Some(Ok(mut told)) = sized {
-                    if let Some(held) = &held {
-                        told.retain(|size| !held.holds(size.index));
-                    }
-                    let core = &mut cx.io.core;
-                    tell_sizes(
-                        command.completion_id().unwrap_or_default(),
-                        told,
-                        &mut core.actions,
-                        &mut core.health,
-                        core.min_level,
-                    );
-                }
-                // TEAL-1400: after the refusals, which name the size as entered.
-                if size_rules.rounds_down {
-                    let rounded = match &mut command {
-                        Command::PlaceOrders { orders, .. } => {
-                            crate::order_minimum::round_openings_down(cx.store, orders, minimum)
-                        }
-                        Command::AmendOrder { id, amount, .. } => {
-                            crate::order_minimum::round_amend_down(
-                                cx.store, id, None, amount, minimum,
-                            )
-                            .into_iter()
-                            .collect()
-                        }
-                        Command::AmendOrderWithSymbol {
-                            id, symbol, amount, ..
-                        } => crate::order_minimum::round_amend_down(
-                            cx.store,
-                            id,
-                            Some(symbol),
-                            amount,
-                            minimum,
-                        )
-                        .into_iter()
-                        .collect(),
-                        _ => Vec::new(),
-                    };
-                    let id = command.completion_id();
-                    for size in rounded {
-                        cx.event(
-                            Level::Info,
-                            log_code::ORDER_SIZE_ROUNDED,
-                            size.to_string(),
-                            vec![
-                                ("command", id.unwrap_or_default().into()),
-                                ("index", (size.index as u32).into()),
-                                ("symbol", size.symbol.into()),
-                                ("entered", size.entered.into()),
-                                ("rounded", size.rounded.into()),
-                            ],
+                let checked = crate::order_minimum::settle_command(
+                    cx.store,
+                    &mut command,
+                    &minimum,
+                    &size_rules,
+                );
+                let mut held = match checked {
+                    Ok((held, rounded)) => {
+                        let core = &mut cx.io.core;
+                        tell_order_sizes(
+                            command.completion_id().unwrap_or_default(),
+                            sized.and_then(Result::ok).unwrap_or_default(),
+                            held.as_ref(),
+                            rounded,
+                            &mut core.actions,
+                            &mut core.health,
+                            core.min_level,
                         );
+                        held
                     }
-                }
+                    Err(error) => {
+                        cx.refuse_before_entry(command.completion_id().unwrap_or_default(), error);
+                        return;
+                    }
+                };
                 #[cfg(feature = "order-locks")]
                 let admission = crate::order_locks::Admission {
                     only_closes: enforced_close(&self.venue, cx.store, &command)
@@ -11341,15 +11250,63 @@ fn auth_kind(kind: &str) -> Option<ErrorKind> {
 /// What the sized orders of a command go out as, or why it can't be sent.
 type SettledSizes = Result<Vec<crate::order_size::SentSize>, VenueError>;
 
-/// Tells what each size goes out as. Shared by the venues, to keep each build small.
+/// Turns a sized command into the plain one it means, or says why it can't be sent. What a
+/// placement's sizes go out as is told later, once it is known which of them do. Shared by the
+/// venues, as everything below, to keep each build small.
 #[inline(never)]
-fn tell_sizes(
+fn settle_size(
+    rules: &crate::order_size::Rules,
+    store: &Store,
+    command: &mut Command,
+    by_symbol: bool,
+    actions: &mut Vec<Action>,
+    health: &mut Health,
+    min_level: Level,
+) -> Option<SettledSizes> {
+    Some(
+        rules
+            .plain(store, command, by_symbol)?
+            .map(|(plain, told)| {
+                *command = plain;
+                if matches!(command, Command::PlaceOrders { .. }) {
+                    return told;
+                }
+                let id = command.completion_id().unwrap_or_default();
+                tell_order_sizes(id, told, None, Vec::new(), actions, health, min_level);
+                Vec::new()
+            }),
+    )
+}
+
+/// Tells what each size goes out as, but for the `held` orders, which do not go out.
+#[inline(never)]
+fn tell_order_sizes(
     id: CommandId,
-    told: Vec<crate::order_size::SentSize>,
+    mut told: Vec<crate::order_size::SentSize>,
+    held: Option<&crate::held_openings::Held>,
+    rounded: Vec<crate::order_minimum::RoundedSize>,
     actions: &mut Vec<Action>,
     health: &mut Health,
     min_level: Level,
 ) {
+    if let Some(held) = held {
+        told.retain(|size| !held.holds(size.index));
+    }
+    for size in rounded {
+        let event = LogEvent {
+            level: Level::Info,
+            code: log_code::ORDER_SIZE_ROUNDED,
+            message: size.to_string(),
+            fields: vec![
+                ("command", id.into()),
+                ("index", (size.index as u32).into()),
+                ("symbol", size.symbol.into()),
+                ("entered", size.entered.into()),
+                ("rounded", size.rounded.into()),
+            ],
+        };
+        push_event(actions, health, min_level, event);
+    }
     for size in told {
         let mut fields: Vec<(&'static str, Value)> = vec![
             ("command", id.into()),
