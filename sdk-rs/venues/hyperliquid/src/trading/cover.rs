@@ -7,6 +7,7 @@ use safe_cex_engine::cover::{
     self as engine_cover, Attached, Closed, Failed, Guard, Next, Proof, Purpose, Rules, Stops,
 };
 use safe_cex_engine::error::CANCEL_HELD;
+use safe_cex_engine::order_minimum::HYPERLIQUID_PARTIAL_STOP;
 use safe_cex_engine::stop_move::SHOWN_WAIT_MS;
 use safe_cex_engine::write_plan::{ElementOutcome, ElementResult};
 
@@ -20,12 +21,27 @@ const FINAL_RETRY_MS: f64 = 200.0;
 /// Auto stop loss's own client ID namespace.
 const AUTO_STOP_TAG: &str = "0x74736173";
 /// Hyperliquid lists a stop under $10 and rejects it when it fires (`minTradeNtlRejected`, live
-/// 2026-12-27) unless it closes the whole position.
+/// 2026-12-27) unless it closes the whole position. A cancel places from $10 on: one that may be
+/// refused beats none.
 const RULES: Rules = Rules {
     venue: "Hyperliquid",
     least: MIN_ORDER_VALUE,
     keep: 10,
 };
+/// While the entry rests, more can still fill, so its fills are collected until a stop is sure to be
+/// worth enough when it fires (TEAL-1424).
+fn kept_rules(entry: OrderSide) -> Rules {
+    Rules {
+        least: HYPERLIQUID_PARTIAL_STOP.at_trigger(entry == OrderSide::Buy),
+        ..RULES
+    }
+}
+/// A separate stop for a filled part, by its client ID. Whoever keeps the account's stops replaces it.
+pub(super) fn is_separate_id(client_order_id: Option<&str>) -> bool {
+    client_order_id
+        .and_then(|id| id.get(RULES.keep..))
+        .is_some_and(|rest| rest.starts_with("f9"))
+}
 const TOO_SMALL: &str = "Order must have minimum value of $10.";
 
 /// What a cancel reads before and after it is sent.
@@ -210,7 +226,12 @@ impl Hyperliquid {
         }?;
         Some(Box::new(Cover {
             dexes: VecDeque::from([self.dex_of(cx, &entry.symbol).to_owned()]),
-            plan: engine_cover::Cover::new(RULES, Purpose::Keep, vec![entry], Vec::new()),
+            plan: engine_cover::Cover::new(
+                kept_rules(entry.side),
+                Purpose::Keep,
+                vec![entry],
+                Vec::new(),
+            ),
             gone: None,
             ended: None,
             wait: None,

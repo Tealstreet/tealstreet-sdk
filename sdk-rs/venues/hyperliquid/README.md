@@ -594,7 +594,8 @@ until one does a resting entry's filled part still has no working stop.
   smaller stops it replaced, and a random rest. Any client can tell from the venue's rows what the part was given.
 - One that ended still counts as given, so none is put back after the trader cancels it; history is asked at most
   once a minute per entry. A lost answer counts too, so none is sent twice. A definite refusal does not count.
-- Fills worth less than a working stop are collected and told once. When one of ours is too small to run beside a
+- Fills are collected, and told once, until a stop is worth the partial minimum at its trigger ($11.12 for a long, $10.10 for
+  a short; "Small stops and take profits" below). A cancel places from $10 on, since nothing more fills after it. When one of ours is too small to run beside a
   larger position, it is cancelled and one stop takes its size and the new fills. It protected nothing by then.
 - A whole-position stop on the list means nothing is placed.
 - Once the entry has filled whole and its own stop is listed, the separate ones are cancelled.

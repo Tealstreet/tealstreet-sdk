@@ -1,18 +1,20 @@
 //! TEAL-1424: a stop that covered the whole position can become a partial one Hyperliquid refuses when
 //! it fires, once the position grows; and one sent while the position list was out of date was never
 //! checked. Each is told once. The trader's order is never changed or cancelled here.
+use super::cover::is_separate_id;
 use super::small_stop::{Shortfall, is_auto_stop_id, is_known, stop_word};
 use super::*;
 use safe_cex_engine::Store;
 use std::collections::{HashMap, HashSet};
 
-/// Auto SL puts a whole-position stop in place of its own small one; only one left behind is told.
+/// Auto SL puts a whole-position stop in place of its own small one, and a filled part's separate stop
+/// is replaced by a larger one; only one left behind is told.
 const AUTO_STOP_GRACE_MS: f64 = 30_000.;
 
 #[derive(Default)]
 pub(crate) struct SmallStopWatch {
     told: HashSet<String>,
-    /// Auto SL's own small stops, and when each was first seen as one.
+    /// Small stops that Tealstreet replaces itself, and when each was first seen as one.
     own_since: HashMap<String, f64>,
     timer: Option<TimerId>,
 }
@@ -79,7 +81,8 @@ impl Hyperliquid {
             if watch.told.contains(&order.id) {
                 continue;
             }
-            if is_auto_stop_id(order.client_order_id.as_deref()) {
+            let id = order.client_order_id.as_deref();
+            if is_auto_stop_id(id) || is_separate_id(id) {
                 let since = *watch.own_since.entry(order.id.clone()).or_insert(cx.now);
                 let left = since + AUTO_STOP_GRACE_MS - cx.now;
                 if left > 0. {

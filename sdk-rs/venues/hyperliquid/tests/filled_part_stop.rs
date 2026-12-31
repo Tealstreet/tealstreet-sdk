@@ -1080,7 +1080,8 @@ fn a_late_fill_moves_a_small_whole_position_to_one_stop_and_no_warning_comes_bet
             assert!(done(&actions), "{actions:?}");
             let told = said(&actions);
             assert!(told.contains("A stop for all of it was refused"), "{told}");
-            assert_eq!(outgrown(&hold(&mut run, "0.3")), 1, "now it stays");
+            assert_eq!(outgrown(&hold(&mut run, "0.3")), 0);
+            assert_eq!(outgrown(&run.later(31_000.)), 1, "it stays");
             continue;
         }
         seen.extend(run.answer(&place, &RESTING.replace("50", "51")));
@@ -1619,6 +1620,38 @@ fn fills_too_small_for_a_stop_are_collected_and_told_once() {
     let actions = keep(&mut run);
     let actions = past(&mut run, &actions, &filled("2.8", &[]), &[]);
     run.separate(&actions, "0.2");
+}
+
+/// $10.40 at its trigger can be worth less than $10 when it fires, and more can still fill.
+#[test]
+fn a_waiting_order_collects_up_to_the_real_minimum_and_a_cancel_places_from_ten_dollars() {
+    let mut run = started();
+    let actions = keep(&mut run);
+    let actions = past(&mut run, &actions, &filled("2.87", &[]), &[]);
+    assert!(done(&actions) && writes(&actions).is_empty(), "{actions:?}");
+    assert!(said(&actions).contains("none until more fills"));
+    let actions = run.cancel(&["9"]);
+    let actions = run.judge(&actions, &filled("2.87", &[]), "2");
+    run.separate(&actions, "0.13");
+
+    let mut run = started();
+    let actions = keep(&mut run);
+    let actions = past(&mut run, &actions, &filled("2.86", &[]), &[]);
+    run.separate(&actions, "0.14");
+}
+
+#[test]
+fn a_separate_stop_the_position_outgrew_is_told_only_when_it_stays() {
+    let mut run = started();
+    hold(&mut run, "0.1");
+    let ours = stop(51, "80", "0.1", "0x11111111f9aaaaaaaaaaaaaaaaaaaaaa");
+    assert_eq!(outgrown(&run.show(&ours)), 0);
+    assert_eq!(
+        outgrown(&hold(&mut run, "0.3")),
+        0,
+        "a larger one replaces it"
+    );
+    assert_eq!(outgrown(&run.later(31_000.)), 1);
 }
 
 #[test]
