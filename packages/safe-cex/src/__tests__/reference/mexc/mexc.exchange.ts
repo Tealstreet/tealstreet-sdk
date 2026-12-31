@@ -844,7 +844,13 @@ export class MexcExchange extends BaseExchange {
         ? REVERSE_TIME_IN_FORCE[opts.timeInForce] || REVERSE_ORDER_TYPE[opts.type]
         : REVERSE_ORDER_TYPE[opts.type];
     const nativeVolumeStep = toNumber(market.info?.volUnit, 1);
-    const vol = Math.max(toNumber(orderSize(opts, nativeVolumeStep), nativeVolumeStep), nativeVolumeStep);
+    const vol = toNumber(orderSize(opts, nativeVolumeStep), 0);
+    // As the Rust engine: nothing is left of an order below one step, so it is refused, not raised to one.
+    if (!(vol > 0)) {
+      const message = `MEXC order size ${opts.amount} is below one step of ${nativeVolumeStep} for ${opts.symbol}`;
+      this.emitAndLogError(message);
+      throw new Error(message);
+    }
     const side = opts.reduceOnly ? REVERSE_ORDER_SIDE[opts.side].close : REVERSE_ORDER_SIDE[opts.side].open;
     const leverage = this.getLeverageForOrder(opts);
     return omitUndefined({
@@ -1091,7 +1097,7 @@ export class MexcExchange extends BaseExchange {
     if (!market) return;
 
     const nativeVolumeStep = toNumber(market.info?.volUnit, 1);
-    const nativeVol = Math.max(toNumber(orderSize(opts, nativeVolumeStep), nativeVolumeStep), nativeVolumeStep);
+    const nativeVol = toNumber(orderSize(opts, nativeVolumeStep), 0);
     const amount = nativeVolumeToAmount(nativeVol, market);
     const price = toNumber(adjust(opts.price || 0, market.precision.price));
 

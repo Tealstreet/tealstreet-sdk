@@ -488,12 +488,14 @@ fn split_lots_below_the_native_value_minimum_are_sent_without_rebalancing() {
 #[test]
 // TS: packages/safe-cex/src/__tests__/reference/bitget/bitget.exchange.ts:1994-2008,2284-2297,2319-2335.
 // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: bitget | trading.rs:1861/classic-batch-chunks-and-UTA-serial
-fn below_minimum_last_row_is_sent_after_the_valid_prefix() {
+// Until TEAL-1400 a last row below the minimum was sent too. It now refuses its batch, so this one
+// meets the minimum and the exchange refuses it.
+fn a_refused_last_row_is_sent_after_the_valid_prefix() {
     for uta in [false, true] {
         let mut h = ready(uta);
         limits(&mut h, 2.0, 1.0);
         let mut rows = vec![normal(3.0); 50];
-        rows.push(normal(1.0));
+        rows.push(normal(2.0));
         place(&mut h, rows);
         let path = if uta {
             "/place-order"
@@ -515,10 +517,10 @@ fn below_minimum_last_row_is_sent_after_the_valid_prefix() {
         assert_eq!(submitted, vec![json!("3"); 50]);
         let (r, body) = take_write(&mut h, path);
         if uta {
-            assert_eq!(body["qty"], "1");
+            assert_eq!(body["qty"], "2");
         } else {
             assert_eq!(body["orderList"].as_array().expect("last batch").len(), 1);
-            assert_eq!(body["orderList"][0]["size"], "1");
+            assert_eq!(body["orderList"][0]["size"], "2");
         }
         row_refusal(&mut h, r, &body, uta);
         stopped(&h);

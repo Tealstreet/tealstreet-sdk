@@ -860,7 +860,7 @@ export class BybitSpotExchange extends BaseExchange {
     const pPrice = market.precision.price;
     const pAmount = market.precision.amount;
 
-    const amount = orderSize(opts, pAmount);
+    const amount = orderSize(opts, pAmount, market.isSpot);
 
     const price = opts.price ? adjust(opts.price, pPrice) : null;
     const stopLoss = opts.stopLoss ? adjust(opts.stopLoss, pPrice) : null;
@@ -991,7 +991,7 @@ export class BybitSpotExchange extends BaseExchange {
     }
 
     const pAmount = market.precision.amount;
-    const amount = orderSize(opts, pAmount);
+    const amount = orderSize(opts, pAmount, market.isSpot);
 
     const calculatedAmount = amount && amount !== 0 ? amount : undefined;
 

@@ -84,14 +84,31 @@ pub fn sendable_order_size(
     market: &Market,
     exchange_name: Option<&str>,
 ) -> f64 {
-    let reduces = order.reduce_only == Some(true)
-        || order.close == Some(true)
-        || is_stop_like_order_type(order.r#type);
-    if reduces {
-        round_order_size(raw, market, exchange_name)
-    } else {
-        round_opening_size_down(raw, market)
-    }
+    order::sendable_size(
+        raw,
+        amount_step(market),
+        only_reduces(order, market),
+        order::should_round_size_down(market, exchange_name),
+    )
+}
+
+/// Whether an order can only reduce a position.
+pub fn only_reduces(order: &PlaceOrderOpts, market: &Market) -> bool {
+    safe_cex_position_math::can_only_reduce(
+        order.reduce_only == Some(true) || order.close == Some(true),
+        is_stop_like_order_type(order.r#type) || is_linked_exit_pair(order),
+        market.is_spot == Some(true),
+        order.side == OrderSide::Sell,
+    )
+}
+
+/// A stop loss and a take profit on one conditional order with no price or trigger of its own.
+fn is_linked_exit_pair(order: &PlaceOrderOpts) -> bool {
+    order.r#type == OrderType::Conditional
+        && order.price.is_none()
+        && order.trigger_price.is_none()
+        && order.stop_loss.is_some_and(|price| price != 0.0)
+        && order.take_profit.is_some_and(|price| price != 0.0)
 }
 
 /// A store's positions, with whether the list is out of date.
@@ -294,7 +311,8 @@ pub fn prepare_order<T: Borrow<PlaceOrderOpts> + BorrowMut<PlaceOrderOpts> + Clo
     context: OrderPolicyContext<'_>,
 ) -> Result<T, ScriptValidationError> {
     let opts = input.borrow();
-    let amount = if opts.reduce_only == Some(true) && opts.r#type == OrderType::Market {
+    let spot = context.market.is_spot == Some(true);
+    let amount = if opts.reduce_only == Some(true) && opts.r#type == OrderType::Market && !spot {
         round_market_order_size(opts.amount, context.market, true)
     } else {
         sendable_order_size(opts.amount, opts, context.market, context.exchange_name)

@@ -2,7 +2,7 @@ import type { ExchangeName, Market, PlaceOrderOpts } from '@tealstreet/safe-cex/
 
 import { describe, expect, it } from 'vitest';
 import { exchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
-import { OrderType } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType } from '@tealstreet/safe-cex/src/types';
 import { venueUsesBaseAmountRails as publicVenueUsesBaseAmountRails } from '../index';
 
 import {
@@ -126,10 +126,36 @@ describe('sendableOrderSize', () => {
     }
   });
 
-  it('still rounds a hyperliquid spot sell down: it may not exceed the balance', () => {
-    const order = { type: OrderType.Limit, reduceOnly: true } as PlaceOrderOpts;
-    expect(sendableOrderSize(1.09, order, market({ isSpot: true }), 'hyperliquid')).toBe(1);
-    expect(sendableOrderSize(1.09, order, market({ isSpot: true }), 'bybitspot')).toBe(1.1);
+  it('rounds spot buy stops down like other buys', () => {
+    // A little over one and a half steps of 0.1.
+    const size = (type: OrderType, side: OrderSide, isSpot?: boolean) =>
+      sendableOrderSize(0.16, { type, side } as PlaceOrderOpts, market({ isSpot }), 'bybitspot');
+    for (const type of [OrderType.StopLoss, OrderType.TakeProfit, OrderType.TrailingStopLoss]) {
+      expect(size(type, OrderSide.Buy, true)).toBe(0.1);
+      expect(size(type, OrderSide.Sell, true)).toBe(0.2);
+      expect(size(type, OrderSide.Buy)).toBe(0.2);
+    }
+  });
+
+  it('keeps a linked stop loss and take profit to the nearest step', () => {
+    const pair = { type: OrderType.Conditional, side: OrderSide.Sell, stopLoss: 90, takeProfit: 110 } as PlaceOrderOpts;
+    expect(sendableOrderSize(0.16, pair, market({ isSpot: true }), 'okx')).toBe(0.2);
+    expect(sendableOrderSize(0.16, { ...pair, triggerPrice: 100 }, market({ isSpot: true }), 'okx')).toBe(0.1);
+  });
+
+  it('rounds every spot order down but a stop or take profit that sells', () => {
+    const size = (order: Partial<PlaceOrderOpts>, name = 'bybitspot') =>
+      sendableOrderSize(1.09, order as PlaceOrderOpts, market({ isSpot: true }), name);
+    for (const flags of [{}, { reduceOnly: true }, { close: true }]) {
+      for (const type of [OrderType.Limit, OrderType.Market]) {
+        expect(size({ type, side: OrderSide.Buy, ...flags })).toBe(1);
+        expect(size({ type, side: OrderSide.Sell, ...flags })).toBe(1);
+      }
+      expect(size({ type: OrderType.StopLoss, side: OrderSide.Buy, ...flags })).toBe(1);
+      expect(size({ type: OrderType.StopLoss, side: OrderSide.Sell, ...flags })).toBe(1.1);
+      // Hyperliquid refuses a sell above the balance.
+      expect(size({ type: OrderType.StopLoss, side: OrderSide.Sell, ...flags }, 'hyperliquid')).toBe(1);
+    }
   });
 });
 

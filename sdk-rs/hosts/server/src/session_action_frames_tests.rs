@@ -1560,6 +1560,47 @@ async fn grouped_cancel_all_receipt_keeps_only_an_unambiguous_unknown_cause() {
 }
 
 #[tokio::test]
+async fn cancel_all_reports_when_an_order_is_still_being_confirmed() {
+    let unconfirmed = safe_cex_engine::error::UNCERTAIN_AFTER_CANCEL_ALL;
+    let held = || Err(json!({"message":unconfirmed,"outcome":"unknown"}));
+    let refused = || Err(json!({"message":"refused","outcome":"rejected"}));
+    let both = format!("main cancel-all failed: {unconfirmed}; refused");
+    for (group, legs, message) in [
+        (Group::unconfirmed(1), vec![Ok(Value::Null)], unconfirmed),
+        (
+            Group::unconfirmed(2),
+            vec![Ok(Value::Null), held()],
+            unconfirmed,
+        ),
+        (Group::new(2), vec![held(), held()], unconfirmed),
+        (Group::new(2), vec![held(), refused()], both.as_str()),
+    ] {
+        let (out, mut sent, _) = Out::channel(4);
+        let group = Arc::new(Mutex::new(group));
+        for outcome in legs {
+            let pending = Pending {
+                request_id: json!("cancel"),
+                method: "cancelAllOrders".into(),
+                reply: methods::Reply::Unit,
+                group: Some(group.clone()),
+                incomplete: None,
+                rounded_sizes: Vec::new(),
+                audit: None,
+                whole_orders: None,
+                legs: Default::default(),
+            };
+            settle(&out, "main", pending, outcome);
+        }
+        let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let text = frame.to_string();
+        assert!(text.contains(message), "{text}");
+        assert!(text.contains(r#""outcome":"unknown""#), "{text}");
+        assert!(text.contains(r#""success":false"#), "{text}");
+        assert!(sent.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
 async fn full_write_leverage_fanout_cannot_refuse_after_another_leg_completed() {
     let (out, mut sent, _) = Out::channel(8);
     let group = Arc::new(Mutex::new(Group::new(2)));

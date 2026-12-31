@@ -116,8 +116,9 @@ Orders that pass are sent unchanged.
 The rule is to refuse only what the venue would reject, and never valid rows
 with it. A batch that holds a sendable row therefore goes to the venue.
 
-Two kinds of row are the exception and refuse the whole batch, valid rows included
-(TEAL-1165, TEAL-1400): a size that rounds to 0, which a venue may read as the whole
+Three kinds of row are the exception and refuse the whole batch, valid rows included
+(TEAL-1165, TEAL-1400): an opening row below the minimum, unless the batch also holds a plain
+close that stands on its own, which then goes out while no opening row does; a size that rounds to 0, which a venue may read as the whole
 position, and any negative or non-finite size, whatever the order's kind, `reduceOnly` or
 `close`. The message names that row and says that none of the orders were sent. An explicit 0
 is still the whole position on a stop, take profit or trailing stop, and on a `close` order

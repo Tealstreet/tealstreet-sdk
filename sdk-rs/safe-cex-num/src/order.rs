@@ -23,6 +23,16 @@ pub fn floor_to_step(value: f64, step: f64) -> f64 {
     }
 }
 
+/// The size that is sent for an entered `value`: an order that can only reduce goes to the nearest
+/// step, every other one down. `reduces_down`: the venue refuses a sell above the balance.
+pub fn sendable_size(value: f64, step: f64, reduces: bool, reduces_down: bool) -> f64 {
+    if reduces && !reduces_down {
+        round_to_step(value, step)
+    } else {
+        floor_to_step(value, step)
+    }
+}
+
 pub fn round_market_order_size(value: f64, step: f64, reduce_only: bool) -> f64 {
     let rounded = round_to_step(value, step);
     if rounded > 0.0 || !reduce_only {

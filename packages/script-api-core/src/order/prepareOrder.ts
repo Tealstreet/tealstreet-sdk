@@ -71,10 +71,11 @@ export const prepareOrder = <T extends { symbol: string; type: OrderType; amount
 ): PlaceOrderOpts => {
   const reduceOnly = (opts as { reduceOnly?: boolean }).reduceOnly === true;
   assertCloseLikeOrderAmount(opts.amount, opts, market, exchangeName);
-  const isReduceOnlyMarket = reduceOnly && opts.type === OrderType.Market;
+  // Spot holds no position to leave open, so such an order rounds down there like any other.
+  const isReduceOnlyMarket = reduceOnly && opts.type === OrderType.Market && !market.isSpot;
   const amount = isReduceOnlyMarket
     ? roundMarketOrderSize(opts.amount, market, { reduceOnly: true, exchangeName })
-    : sendableOrderSize(opts.amount, opts, market, exchangeName);
+    : sendableOrderSize(opts.amount, opts as T & Pick<PlaceOrderOpts, 'side'>, market, exchangeName);
 
   // A stop-like order with size 0 is a Full ("infinity") TP/SL covering the
   // whole position. A bare `amount <= 0` guard silently breaks it.

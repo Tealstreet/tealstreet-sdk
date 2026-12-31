@@ -259,7 +259,9 @@ export abstract class TradingBaseCommand extends BaseCommand {
     sizeFraction = 1,
     roundDown = false,
   ): number {
-    const closing = defaultPercentScope === 'position';
+    // Spot holds no position, so a size there rounds down whatever the order is flagged (TEAL-1400).
+    const isSpot = exchange.store?.markets?.find((market) => market.symbol === symbol)?.isSpot === true;
+    const closing = defaultPercentScope === 'position' && !isSpot;
     const parsed = parseOrderSize(size, { allowPercent: allowPercentage, defaultPercentScope });
     if (!parsed.ok) {
       throw new Error(

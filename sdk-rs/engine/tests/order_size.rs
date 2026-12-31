@@ -4,7 +4,9 @@ use safe_cex_engine::command::decode_command;
 use safe_cex_engine::model::{
     Limits, Market, MinMax, OrderType, Position, PositionSide, Precision,
 };
-use safe_cex_engine::order_minimum::OrderMinimum;
+use safe_cex_engine::order_minimum::{
+    OrderMinimum, PlacementRefusal, SizeRules, placement_refusal,
+};
 use safe_cex_engine::order_size::{OrderSize, Rules, SentSize};
 use safe_cex_engine::store::Store;
 use safe_cex_engine::{Command, QuantityUnits, VenueError};
@@ -34,6 +36,14 @@ fn place(rows: &str) -> Command {
     .unwrap()
 }
 
+const SIZES: SizeRules<'static> = SizeRules {
+    rounds_down: true,
+    sizeless_close: false,
+    close_stops_ignore_size: false,
+    in_coins: false,
+    venue: Some("OKX"),
+};
+
 type Resolved = Result<(Vec<f64>, Vec<SentSize>), VenueError>;
 
 fn resolve_as(store: &Store, units: QuantityUnits, rows: &str) -> Resolved {
@@ -42,10 +52,9 @@ fn resolve_as(store: &Store, units: QuantityUnits, rows: &str) -> Resolved {
     };
     let rules = Rules {
         minimum: &|market: &Market, _: OrderType| OrderMinimum::of_market(market),
-        units_known: true,
+        sizes: SIZES,
         spot_closes_down: false,
         quantity_units: units as u32,
-        venue: Some("OKX"),
     };
     let (orders, told) = rules.resolve(store, orders)?;
     Ok((orders.iter().map(|order| order.amount).collect(), told))
@@ -193,21 +202,44 @@ fn a_linear_market_takes_no_dollars() {
     assert_eq!(refused, "BTCUSDT is sized in BTC.");
 }
 
+/// What the engine's one check of placements says about `rows`.
+fn refused(store: &Store, rows: &str) -> Option<PlacementRefusal> {
+    let Command::PlaceSizedOrders { orders, .. } = place(rows) else {
+        panic!("not sized: {rows}")
+    };
+    let rules = Rules {
+        minimum: &|market: &Market, _: OrderType| OrderMinimum::of_market(market),
+        sizes: SIZES,
+        spot_closes_down: false,
+        quantity_units: QuantityUnits::ContractCount as u32,
+    };
+    let (orders, _) = rules.resolve(store, orders).unwrap();
+    let sizes = SizeRules {
+        in_coins: true,
+        ..SIZES
+    };
+    let minimum = |market: &Market, _| OrderMinimum::of_market(market);
+    placement_refusal(store, &orders, minimum, &sizes)
+}
+
 #[test]
 fn a_size_below_the_smallest_order_is_refused_in_coins_with_its_whole_batch() {
     let store = store(market(Some(0.01), false, 1.0, 2.0));
     let small = limit(r#"{"unit":"base","value":0.015}"#);
-    let refused = reason(resolve(&store, &small));
+    let whole = |reason: &str| Some(PlacementRefusal::Whole(reason.to_owned()));
+    assert_eq!(resolve(&store, &small).unwrap(), (vec![1.5], vec![]));
     assert_eq!(
-        refused,
-        "Order size 0.015 BTC is below OKX's smallest order of 0.02 BTC."
+        refused(&store, &small),
+        whole("Order size 0.015 BTC is below OKX's minimum of 0.02 BTC.")
     );
     let good = limit(r#"{"unit":"base","value":1}"#);
-    let refused = reason(resolve(&store, &format!("{good},{small}")));
-    assert!(refused.starts_with("Order 2 of 2 (BTCUSDT): "), "{refused}");
-    assert!(
-        refused.ends_with("None of the 2 orders were sent."),
-        "{refused}"
+    assert_eq!(refused(&store, &good), None);
+    assert_eq!(
+        refused(&store, &format!("{good},{small}")),
+        whole(
+            "Order size 0.015 BTC is below OKX's minimum of 0.02 BTC. That is the BTCUSDT order, \
+             so none of the 2 orders were sent. Use fewer orders or a larger total."
+        )
     );
     // A closing order is held to one step, not to the minimum.
     let close = row(
@@ -217,6 +249,37 @@ fn a_size_below_the_smallest_order_is_refused_in_coins_with_its_whole_batch() {
         r#","reduceOnly":true"#,
     );
     assert_eq!(resolve(&store, &close).unwrap().0, [2.0]);
+    assert_eq!(refused(&store, &close), None);
+    assert!(matches!(
+        refused(&store, &format!("{close},{small}")),
+        Some(PlacementRefusal::Part { unsent, .. }) if unsent == [1]
+    ));
+}
+
+/// Such a venue closes the whole position, whatever the size says.
+#[test]
+fn a_whole_position_stop_keeps_its_size_where_the_venue_ignores_it() {
+    let store = store(market(Some(0.01), false, 1.0, 2.0));
+    let stop = row(
+        "stop_market",
+        "sell",
+        r#"{"unit":"base","value":0.004}"#,
+        r#","close":true"#,
+    );
+    let Command::PlaceSizedOrders { orders, .. } = place(&stop) else {
+        panic!("not sized")
+    };
+    let rules = Rules {
+        minimum: &|market: &Market, _: OrderType| OrderMinimum::of_market(market),
+        sizes: SizeRules {
+            close_stops_ignore_size: true,
+            ..SIZES
+        },
+        spot_closes_down: false,
+        quantity_units: QuantityUnits::ContractCount as u32,
+    };
+    let (orders, told) = rules.resolve(&store, orders).unwrap();
+    assert_eq!((orders[0].amount, told[0].sent), (0.4, 0.004));
 }
 
 /// A close or a stop cut short would leave part of the position open or unprotected.
@@ -241,10 +304,9 @@ fn an_opening_order_rounds_down_and_a_closing_one_to_the_nearest_step() {
     // An order the Store has not seen may be either, so only a size both rules agree on is taken.
     let rules = |spot_closes_down| Rules {
         minimum: &|market: &Market, _: OrderType| OrderMinimum::of_market(market),
-        units_known: true,
+        sizes: SIZES,
         spot_closes_down,
         quantity_units: QuantityUnits::ContractCount as u32,
-        venue: Some("OKX"),
     };
     let unseen = |store: &Store, size| rules(false).resolve_amend(store, "1", "BTCUSDT", size);
     assert_eq!(unseen(&perp, OrderSize::Base(0.05)).unwrap().0, 5.0);
@@ -260,7 +322,7 @@ fn an_opening_order_rounds_down_and_a_closing_one_to_the_nearest_step() {
     assert_eq!(unseen(&spot, OrderSize::Base(0.056)).unwrap().0, 5.0);
     for (down, sent) in [(false, 6.0), (true, 5.0)] {
         let size = r#"{"unit":"base","value":0.056}"#;
-        let sell = row("market", "sell", size, r#","reduceOnly":true"#);
+        let sell = row("stop_market", "sell", size, "");
         let Command::PlaceSizedOrders { orders, .. } = place(&sell) else {
             panic!("not sized")
         };
@@ -276,9 +338,18 @@ fn an_opening_order_rounds_down_and_a_closing_one_to_the_nearest_step() {
 fn a_stop_too_small_to_send_never_becomes_the_whole_position() {
     let store = store(market(Some(0.01), false, 1.0, 1.0));
     for kind in ["stop_market", "take_profit_market", "trailing_stop_market"] {
-        for value in ["0.004", "0", "-1", "1e-300"] {
+        for value in ["0", "-1"] {
             let size = format!(r#"{{"unit":"base","value":{value}}}"#);
             reason(resolve(&store, &row(kind, "sell", &size, "")));
+        }
+        for value in ["0.004", "1e-300"] {
+            let size = format!(r#"{{"unit":"base","value":{value}}}"#);
+            let small = row(kind, "sell", &size, "");
+            assert!(resolve(&store, &small).unwrap().0[0] > 0.0);
+            assert!(matches!(
+                refused(&store, &small),
+                Some(PlacementRefusal::Whole(_))
+            ));
         }
         let whole = row(kind, "sell", r#"{"unit":"position"}"#, "");
         assert_eq!(resolve(&store, &whole).unwrap(), (vec![0.0], vec![]));

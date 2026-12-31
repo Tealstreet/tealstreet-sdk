@@ -2200,7 +2200,8 @@ fn cancelled_in_flight(put_back: bool, by_id: bool, answer: (u16, &str)) -> Harn
         let user = h.pending.remove(index);
         h.respond(user, 204, "");
     }
-    assert!(h.result(14).is_ok());
+    // A cancel-all beside an edit still without an answer is not confirmed.
+    assert_eq!(h.result(14).is_ok(), by_id);
     let payload: Payload = serde_json::from_str(sent.body.as_deref().unwrap()).unwrap();
     let body = serde_json::json!({"id":"124","client_id":payload.client_id}).to_string();
     h.respond(sent, 201, &body);
@@ -3465,7 +3466,7 @@ fn engine_reasks_join_a_slow_post_write_read_that_then_releases_the_fence() {
     take_method(&mut h, Method::Post, "/orders");
 }
 #[test]
-fn cancel_all_waits_for_reconciliation_after_an_unknown_placement_but_cancel_by_id_does_not() {
+fn both_cancels_go_out_after_an_unknown_placement_and_neither_lifts_its_fence() {
     let mut h = private();
     place(&mut h, 8, vec![opts(OrderType::Limit)]);
     let write = take_method(&mut h, Method::Post, "/orders");
@@ -3478,22 +3479,12 @@ fn cancel_all_waits_for_reconciliation_after_an_unknown_placement_but_cancel_by_
     );
     h.collect();
     let fresh = take_method(&mut h, Method::Get, "/orders");
-    // A late-landing order could survive a venue-side cancel-all, so the
-    // engine default refuses it NotSent before any DELETE.
     h.command(Command::CancelSymbolOrders {
         command: 9,
         symbol: "BTC-USD-PERP".into(),
     });
-    assert!(
-        !h.pending.iter().any(|r| r.method == Method::Delete),
-        "cancel-all was sent while the placement is uncertain"
-    );
-    assert!(h.result(9).unwrap_err().contains("confirm"));
-    assert_eq!(
-        h.failures.last().and_then(|e| e.outcome),
-        Some(safe_cex_engine::Outcome::NotSent)
-    );
-    // Cancel by ID cannot place, so it stays admitted.
+    let all = take_method(&mut h, Method::Delete, "/orders?market=");
+    h.respond(all, 200, "{}");
     h.command(Command::CancelOrders {
         command: 10,
         ids: vec!["resting".into()],
@@ -3504,10 +3495,7 @@ fn cancel_all_waits_for_reconciliation_after_an_unknown_placement_but_cancel_by_
     // The cancel changed the order store after that read began, so its
     // snapshot cannot commit and cannot release the fence.
     h.respond(fresh, 200, r#"{"results":[]}"#);
-    h.command(Command::CancelSymbolOrders {
-        command: 11,
-        symbol: "BTC-USD-PERP".into(),
-    });
+    place(&mut h, 11, vec![opts(OrderType::Limit)]);
     assert!(h.result(11).unwrap_err().contains("confirm"));
     // The engine's re-ask starts a new read, whose clean snapshot releases it.
     let (timer, at) = h
@@ -3524,11 +3512,8 @@ fn cancel_all_waits_for_reconciliation_after_an_unknown_placement_but_cancel_by_
     h.collect();
     let reread = take_method(&mut h, Method::Get, "/orders");
     h.respond(reread, 200, r#"{"results":[]}"#);
-    h.command(Command::CancelSymbolOrders {
-        command: 12,
-        symbol: "BTC-USD-PERP".into(),
-    });
-    take_method(&mut h, Method::Delete, "/orders?market=");
+    place(&mut h, 12, vec![opts(OrderType::Limit)]);
+    take_method(&mut h, Method::Post, "/orders");
 }
 
 #[test]
@@ -4539,7 +4524,7 @@ fn a_terminal_proof_cannot_override_an_observed_fill_or_a_new_cancel() {
                 h.respond(stop_cancel, 204, "");
                 let user_cancel = take_method(&mut h, Method::Delete, "/orders?market=");
                 h.respond(user_cancel, 200, r#"{"message":"cancel requests queued"}"#);
-                assert_eq!(h.result(14), Ok("[]"));
+                assert!(h.result(14).unwrap_err().contains("may still be open"));
             }
             _ => unreachable!(),
         }
@@ -4623,7 +4608,8 @@ fn assert_batch_refusal(h: &Harness, command: u32, accepted: Vec<String>, messag
 fn parity_later_native_rule_violations_reach_the_venue_after_the_first_batch() {
     // Legacy TS: packages/safe-cex/src/__tests__/reference/paradex/paradex.exchange.ts:1574-1593,1683-1713,1949-1965.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: paradex | trading.rs:423/ten-row-batch-and-serial-placement
-    for (amount, price) in [(0.5, 100.0), (6.0, 100.0), (1.0, 100.05)] {
+    // A row below the minimum left this list with TEAL-1400: the engine refuses its batch, see the next test.
+    for (amount, price) in [(6.0, 100.0), (1.0, 100.05)] {
         let mut h = private();
         parity_market_limits(&mut h, 1.0);
         h.receipt_trace.clear();
@@ -4674,6 +4660,32 @@ fn parity_later_native_rule_violations_reach_the_venue_after_the_first_batch() {
                 .all(|request| request.method == Method::Get)
         );
     }
+}
+
+#[test]
+fn a_batch_with_a_row_below_the_minimum_sends_nothing() {
+    let mut h = private();
+    parity_market_limits(&mut h, 1.0);
+    h.receipt_trace.clear();
+    let mut good = opts(OrderType::Limit);
+    good.client_order_id = None;
+    good.amount = 1.0;
+    let mut orders = vec![good.clone(); 10];
+    orders.push(PlaceOrderOpts {
+        amount: 0.5,
+        ..good
+    });
+    place(&mut h, 91, orders);
+    let error = h.result(91).unwrap_err();
+    assert!(
+        error.contains("none of the 11 orders were sent. Use fewer orders or a larger total."),
+        "{error}"
+    );
+    assert!(
+        !h.receipt_trace
+            .iter()
+            .any(|entry| matches!(entry, ReceiptTrace::Http(_)))
+    );
 }
 
 #[test]

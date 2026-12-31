@@ -1,9 +1,8 @@
 import type { PlaceOrderOpts } from '../../types';
+import type { ReducingOrder } from '../../utils/onlyReduces';
 
-import { OrderType } from '../../types';
+import { onlyReduces } from '../../utils/onlyReduces';
 import { adjust } from '../../utils/safe-math';
-
-const PROTECTIVE: readonly OrderType[] = [OrderType.StopLoss, OrderType.TakeProfit, OrderType.TrailingStopLoss];
 
 /** Whole steps in `value`; within float noise of a whole number it is that number (`num::whole_steps`). */
 const wholeSteps = (value: number, step: number): number => {
@@ -12,21 +11,20 @@ const wholeSteps = (value: number, step: number): number => {
   return Math.abs(quotient - nearest) <= Math.max(1, Math.abs(quotient)) * 1e-12 ? nearest : Math.floor(quotient);
 };
 
-type SizedOrder = Pick<PlaceOrderOpts, 'amount' | 'type' | 'reduceOnly' | 'close'>;
+type SizedOrder = ReducingOrder & Pick<PlaceOrderOpts, 'amount'>;
 
-const opens = (opts: SizedOrder, step: number): boolean =>
-  !(opts.reduceOnly || opts.close || PROTECTIVE.includes(opts.type)) && step > 0;
+const opens = (opts: SizedOrder, step: number, isSpot?: boolean): boolean => !onlyReduces(opts, isSpot) && step > 0;
 
 /**
  * TEAL-1400: the Rust engine's `round_openings_down` (`sdk-rs/engine/src/order_minimum.rs`). An order that can open or
  * grow a position is rounded down to `step`; one that can only reduce is rounded to the nearest step.
  */
-export const orderSize = (opts: SizedOrder, step: number): number =>
-  opens(opts, step) ? adjust(wholeSteps(opts.amount, step) * step, step) : adjust(opts.amount, step);
+export const orderSize = (opts: SizedOrder, step: number, isSpot?: boolean): number =>
+  opens(opts, step, isSpot) ? adjust(wholeSteps(opts.amount, step) * step, step) : adjust(opts.amount, step);
 
 /** The same for a venue whose adapter sends the size of an order that can only reduce exactly as entered. */
-export const orderSizeAsEntered = (opts: SizedOrder, step: number): number =>
-  opens(opts, step) ? orderSize(opts, step) : opts.amount;
+export const orderSizeAsEntered = (opts: SizedOrder, step: number, isSpot?: boolean): number =>
+  opens(opts, step, isSpot) ? orderSize(opts, step, isSpot) : opts.amount;
 
 /**
  * TEAL-1400: the Rust engine's `split_lots` (`sdk-rs/engine/src/num.rs`). `lots` and `rest` add up to exactly `amount`:

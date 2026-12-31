@@ -361,6 +361,40 @@ fn trailing_rejects_missing_last_or_zero_distance() {
         assert!(requests(&mut e).is_empty());
     }
 }
+/// TEAL-1409: a stop moves with one `editorder` while another order is unconfirmed.
+#[test]
+fn a_stop_moves_beside_an_unconfirmed_order() {
+    let (mut e, _) = ready();
+    inject(&mut e, "old", OrderType::StopLoss, None);
+    place(&mut e, vec![limit()]);
+    let lost = http(&mut e, "sendorder");
+    e.handle(
+        NOW,
+        Event::HttpFailed {
+            request: lost.id,
+            error: "response lost",
+        },
+    );
+    e.drain_plain().for_each(drop);
+    let amend = |command, id: &str| Command::AmendOrder {
+        command,
+        id: id.into(),
+        price: Some(91.0),
+        amount: None,
+    };
+    command(&mut e, amend(8, "old"));
+    let edit = http(&mut e, "editorder");
+    assert_eq!(param(&edit, "orderId").unwrap(), "old");
+    assert_eq!(param(&edit, "stopPrice").unwrap(), "91");
+    // A stop listed only since then may be the unconfirmed order.
+    inject(&mut e, "late", OrderType::StopLoss, None);
+    command(&mut e, amend(9, "late"));
+    let refused = e.drain_plain().any(|a| {
+        matches!(a, Action::Notice(Notice::CommandFailed { command: 9, error })
+            if error.outcome == Some(safe_cex_engine::Outcome::NotSent))
+    });
+    assert!(refused);
+}
 #[test]
 fn ambiguous_write_is_not_retried_and_queued_command_is_not_sent() {
     let (mut e, _) = ready();
@@ -1389,35 +1423,17 @@ fn beta_an_old_inflight_read_cannot_clear_a_new_uncertain_write() {
     reply(&mut e, &old, 200, OPEN);
     let fresh = http(&mut e, "openorders");
     assert_ne!(old.id, fresh.id);
-    command(
-        &mut e,
-        Command::CancelSymbolOrders {
-            command: 81,
-            symbol: "PF_XBTUSD".into(),
-        },
-    );
+    let retry = |command| Command::PlaceOrders {
+        command,
+        orders: vec![limit()],
+    };
+    command(&mut e, retry(81));
     let actions = e.drain_plain().collect::<Vec<_>>();
     assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed {command:81, error}) if error.message.contains("confirm") && error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
     reply(&mut e, &fresh, 200, OPEN);
-    command(
-        &mut e,
-        Command::CancelSymbolOrders {
-            command: 82,
-            symbol: "PF_XBTUSD".into(),
-        },
-    );
-    let cancel = http(&mut e, "cancelallorders");
-    reply(
-        &mut e,
-        &cancel,
-        200,
-        r#"{"result":"success","cancelStatus":{"status":"noOrdersToCancel"}}"#,
-    );
-    assert!(
-        e.drain_plain()
-            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 82, .. })))
-    );
+    command(&mut e, retry(82));
+    http(&mut e, "sendorder");
 }
 
 #[test]

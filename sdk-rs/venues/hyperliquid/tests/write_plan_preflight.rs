@@ -54,8 +54,8 @@ fn configured() -> Engine<Hyperliquid> {
 fn legacy_serial_dispatch_does_not_add_native_rule_gates() {
     // TS hyperliquid.exchange.ts:3639,3727-3758,4439-4442.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: hyperliquid | serial-placement-batch/audit trading.rs:367
+    // A row below the minimum left this list with TEAL-1400: the engine refuses its batch.
     for last in [
-        order(1.),
         order(6.),
         {
             let mut last = order(3.);
@@ -80,7 +80,7 @@ fn legacy_serial_dispatch_does_not_add_native_rule_gates() {
             .count();
         let payloads = submit_valid(vec![order(3.), last]);
         // Plain rows now share one action (feat/hyperliquid-batched-placements); every row
-        // is still formatted and sent without min/max/notional gates.
+        // is still formatted and sent without max/notional gates.
         let rows: usize = payloads
             .iter()
             .map(|payload| payload["action"]["orders"].as_array().expect("rows").len())
@@ -211,9 +211,9 @@ fn positional_zero_trigger_control() {
 #[test]
 fn final_wire_sizes_round_down_within_the_bounds() {
     // One batched action since feat/hyperliquid-batched-placements; rows keep caller order.
-    let payloads = submit_valid(vec![order(1.6), order(4.9)]);
+    let payloads = submit_valid(vec![order(2.6), order(4.9)]);
     assert_eq!(payloads.len(), 1);
-    assert_eq!(payloads[0]["action"]["orders"][0]["s"], "1");
+    assert_eq!(payloads[0]["action"]["orders"][0]["s"], "2");
     assert_eq!(payloads[0]["action"]["orders"][1]["s"], "4");
 }
 
@@ -756,10 +756,10 @@ fn market_bracket_rows_are_journaled_when_refused_or_unsent() {
 }
 
 #[test]
-fn serial_tail_pins_native_rounding_and_below_minimum_group_wire() {
+fn serial_tail_pins_native_rounding_and_group_wire() {
     // TS hyperliquid.exchange.ts:3639-3719 rounds the due row and builds all its children.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: hyperliquid | serial-placement-batch/audit trading.rs:367
-    for (amount, expected_size) in [(1., "1"), (6., "6")] {
+    for (amount, expected_size) in [(2., "2"), (6., "6")] {
         let mut tail = order(amount);
         tail.price = Some(30.);
         tail.stop_loss = Some(20.);

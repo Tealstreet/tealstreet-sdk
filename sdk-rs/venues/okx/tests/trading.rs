@@ -171,6 +171,46 @@ fn a_size_in_coins_or_dollars_sends_the_same_request_as_contracts() {
     }
 }
 
+/// TEAL-1400: only the orders that go out are told as sent, and the answer names coins.
+#[test]
+fn a_sized_batch_with_a_row_below_the_minimum_tells_only_what_it_sends() {
+    let size = |value: f64| format!(r#""price":38000,"size":{{"unit":"base","value":{value}}}"#);
+    let row = |kind: &str, more: &str| {
+        format!(r#"{{"symbol":"BTCUSDT","type":"{kind}","side":"buy",{more}}}"#)
+    };
+    let close = row("market", &format!(r#"{},"reduceOnly":true"#, size(0.02)));
+    let (small, good) = (row("limit", &size(1e-9)), row("limit", &size(0.02)));
+    for (rows, places) in [
+        (format!("{small},{close},{good}"), vec![1_u32]),
+        (format!("{good},{small}"), vec![]),
+    ] {
+        let mut e = trading_engine();
+        let json = format!(r#"{{"op":"placeOrders","command":1,"orders":[{rows}]}}"#);
+        let command = safe_cex_engine::command::decode_command(&json).unwrap();
+        e.handle(5.0, Event::Command(command));
+        let out = prepared(&mut e, 5.0);
+        let told: Vec<_> = out
+            .iter()
+            .filter_map(|action| match action {
+                Action::Notice(Notice::Event(event)) if event.code == "order.size_sent" => {
+                    Some(event.fields[1].clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let wanted: Vec<_> = places.iter().map(|at| ("index", (*at).into())).collect();
+        assert_eq!(told, wanted, "{rows}");
+        let sent = out.iter().any(|a| matches!(a, Action::Http(_)));
+        assert_eq!(sent, !places.is_empty(), "{rows}");
+        if !sent {
+            assert!(out.iter().any(|a| matches!(a,
+                Action::Notice(Notice::CommandFailed { error, .. })
+                    if error.message.contains(" BTC is below ")
+                        && error.message.contains("none of the 2 orders were sent"))));
+        }
+    }
+}
+
 #[test]
 fn whole_batch_rejects_unhonorable_or_duplicate_caller_id_before_writes() {
     for bad in [
@@ -2368,9 +2408,11 @@ fn order_read_with_a_rejected_row_does_not_clear_an_uncertain_placement() {
         }
         e.handle(
             5_009.0,
-            Event::Command(Command::CancelSymbolOrders {
+            Event::Command(Command::PlaceOrders {
                 command: 2,
-                symbol: "BTCUSDT".into(),
+                orders: vec![order(
+                    r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":39000}"#,
+                )],
             }),
         );
         let refused = prepared(&mut e, 5_009.0).iter().any(|a| {
@@ -2930,9 +2972,11 @@ fn a_rejected_row_with_a_stored_copy_still_releases_the_fence() {
         }
         e.handle(
             5_009.0,
-            Event::Command(Command::CancelSymbolOrders {
+            Event::Command(Command::PlaceOrders {
                 command: 2,
-                symbol: "BTCUSDT".into(),
+                orders: vec![order(
+                    r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":39000}"#,
+                )],
             }),
         );
         let refused = prepared(&mut e, 5_009.0).iter().any(|a| {

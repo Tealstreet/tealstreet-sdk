@@ -237,7 +237,12 @@ impl Visit for Nothing<'_> {
                         command += 1;
                         let place = Command::PlaceOrders { command, orders };
                         let reason = refused_unsent(&mut engine, place, &of);
-                        assert!(reason.starts_with("Order size "), "{of}: {reason}");
+                        // There the size of a close stop counts for nothing, and only the missing
+                        // key stops it.
+                        let ignored = close
+                            && matches!(kind, "stop_market" | "take_profit_market")
+                            && ["binance", "binanceinverse", "bingx"].contains(&name);
+                        assert_ne!(reason.starts_with("Order size "), ignored, "{of}: {reason}");
                     }
                 }
             }
@@ -271,10 +276,9 @@ impl Visit for Sized<'_> {
         let (name, venue) = (self.0, engine.venue());
         let rules = safe_cex_engine::order_size::Rules {
             minimum: &|market: &Market, kind: OrderType| venue.order_minimum(market, kind),
-            units_known: venue.rounds_openings_down(),
+            sizes: venue.size_rules(),
             spot_closes_down: venue.rounds_spot_closes_down(),
             quantity_units: venue.capabilities().quantity_units as u32,
-            venue: Some(name),
         };
         let mut checked = 0;
         for contract in [None, Some(0.0001), Some(0.01), Some(1.0), Some(100.0)] {

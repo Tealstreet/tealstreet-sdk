@@ -81,10 +81,11 @@ alone: one-way mode sends the flag, hedge mode names the held side.
 
 An order that can open or grow a position is never sent larger than entered (TEAL-1400): the engine rounds its size
 down to the venue's step, for a placement and an amend's new size, and the lots of a split order add up to exactly the
-order. Orders that only reduce keep their size. An adapter states its step in the order's own unit in
+order. Orders that only reduce keep their size; on Spot only a stop, take profit or trailing stop that sells is one. An adapter states its step in the order's own unit in
 `Venue::order_minimum` and splits with `num::split_lots`; Bitrue is the one exception. Rule:
 [`sdk-rs/README.md`](sdk-rs/README.md#opening-orders-are-never-larger-than-entered-teal-1400).
-A size that rounds to 0 refuses the whole command `NotSent`, whatever its flags. Only a typed 0 on a stop, take
+A size that rounds to 0 refuses the whole command `NotSent`, whatever its flags, except a `close` stop where
+`Venue::close_stops_ignore_size` holds. Only a typed 0 on a stop, take
 profit or trailing stop (on MEXC also on a plain `close` order) means the whole position; never send a 0 that came from rounding.
 An order may carry `size` in coins or dollars instead of `amount`, never both, and an edit of it is the command
 `amendOrderSize`. Rule: [`sdk-rs/README.md`](sdk-rs/README.md#orders-sized-in-coins-or-dollars-teal-1400).

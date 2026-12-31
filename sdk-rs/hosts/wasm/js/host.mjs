@@ -664,7 +664,7 @@ export class EngineHost {
   }
 
   // Preserve native argument counts without per-message closures or rest arrays.
-  invoke(fn, a, b, c, d) {
+  invoke(fn, a, b, c, d, e) {
     this.assertHttpHandoffIdle();
     if (!this.checkAlgoOwner()) return;
     try {
@@ -695,7 +695,8 @@ export class EngineHost {
         case 2: result = fn.call(this.engine, a); break;
         case 3: result = fn.call(this.engine, a, b); break;
         case 4: result = fn.call(this.engine, a, b, c); break;
-        default: result = fn.call(this.engine, a, b, c, d); break;
+        case 5: result = fn.call(this.engine, a, b, c, d); break;
+        default: result = fn.call(this.engine, a, b, c, d, e); break;
       }
       if (this.engine.failed?.()) {
         this.failEngine(new Error('Engine resource identities exhausted'));
@@ -958,17 +959,25 @@ export class EngineHost {
     return this.invoke(this.engine.unansweredOrders) ?? undefined;
   }
 
+  /** The stops and take profits on one of those symbols that are none of its unanswered orders;
+   * empty when it cannot tell, disposed, or on an older build. */
+  stopsApart(symbol) {
+    if (this.disposed || typeof this.engine.stopsApart !== 'function') return [];
+    return this.invoke(this.engine.stopsApart, symbol).split(',').filter(Boolean);
+  }
+
   /** Whether a group of requests is being handed off: until that returns, most calls throw. */
   get handingOffHttp() { return Boolean(this.managedHttp?.groupHandoff); }
 
   /** Hold one symbol an earlier engine's `unansweredOrders` named, whose order may still land for
    * `landsInMs`, until the data source sends orders read after both that and this call, or until
-   * `endsInMs`. `false`, holding nothing, on an older build or a disposed engine. */
-  holdOrders(symbol, landsInMs, endsInMs) {
+   * `endsInMs`. Of its stops only those in `apart`, that engine's `stopsApart`, may move meanwhile.
+   * `false`, holding nothing, on an older build or a disposed engine. */
+  holdOrders(symbol, landsInMs, endsInMs, apart = []) {
     this.assertHttpHandoffIdle();
     if (this.disposed || typeof this.engine.holdOrders !== 'function') return false;
     const now = this.transport.now();
-    this.run(this.invoke(this.engine.holdOrders, symbol, now + landsInMs, now + endsInMs, now));
+    this.run(this.invoke(this.engine.holdOrders, symbol, now + landsInMs, now + endsInMs, now, apart.join(',')));
     return true;
   }
 
@@ -2018,17 +2027,19 @@ export class EngineHost {
           }) : undefined;
         }
         // TEAL-1400: the answer to a placement or an amend says which sizes were cut to the venue's step.
-        if (code === 'order.size_rounded' && pending) {
+        // The event's own text is the engine's, in English, so it goes to the log and to no listener.
+        const logged = code === 'order.size_rounded';
+        if (logged && pending) {
           const { index, symbol, entered, rounded } = fields;
           (pending.roundedSizes ??= []).push({ index, symbol, entered, rounded });
         }
         const event = { level, code, message, fields };
         let callbackFailure;
-        try { pending?.onEvent?.(event); }
+        try { if (!logged) pending?.onEvent?.(event); }
         catch (cause) { callbackFailure = new CommandDiagnosticCallbackError(cause); }
-        const handler = this.handlers.onEvent ? 'onEvent' : 'onLog';
+        const handler = this.handlers.onEvent && !logged ? 'onEvent' : 'onLog';
         try {
-          if (this.handlers.onEvent) this.handlers.onEvent(event);
+          if (handler === 'onEvent') this.handlers.onEvent(event);
           else if (level !== 'debug') this.handlers.onLog?.(level === 'warn' ? 'warning' : level, message);
         } catch (cause) { callbackFailure ??= new HostObserverCallbackError(cause, handler, code); }
         // A broken observer cannot skip a later native completion.

@@ -177,8 +177,8 @@ fn market_order_policy_matches_native_source_values() {
     let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
     // 52 current venue records plus 14 prototype/unknown witnesses, for two predicates.
     // Retired venues are excluded; every remaining source row is compared.
-    // 12*8*2*2*5*2 + (52+14)*2 + 6 + 6*7*7*2+24 + 12*8 + 6*6*2*2*2*2 + 6*2*2*2*11*5 + 8 + 3.
-    assert_eq!(rows.len(), 8633, "ORDER market source cardinality");
+    // 12*8*2*2*5*2 + (52+14)*2 + 6 + 6*7*7*2*2+24 + 12*8 + 6*6*2*2*2*2*2 + 6*2*2*2 + 6*2*2*2*11*5 + 8 + 3.
+    assert_eq!(rows.len(), 9845, "ORDER market source cardinality");
     let mut compared = [0; 14];
     for row in &rows {
         let input = &row["input"];
@@ -385,7 +385,7 @@ fn market_order_policy_matches_native_source_values() {
     assert_eq!(
         compared,
         [
-            768, 768, 768, 768, 768, 66, 66, 6, 612, 528, 2840, 3, 576, 96
+            768, 768, 768, 768, 768, 66, 66, 6, 1200, 528, 2840, 3, 1200, 96
         ],
         "ORDER market compared cardinality"
     );

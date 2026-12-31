@@ -3768,12 +3768,10 @@ fn engine_re_asks_join_a_slow_reconcile_read_that_still_releases() {
     );
 }
 
-/// Cancel-all after an Unknown placement keeps the engine default
-/// (`fence_uncertain_cancel_all`): Bybit's native cancel-all cannot cancel an
-/// order that lands after it, so it is refused NotSent until the fresh read.
-/// Cancel by id stays admitted throughout.
+/// Cancel-all goes out after an Unknown placement, though Bybit's cannot cancel an order
+/// that lands after it (TEAL-1409). Another placement still waits for the fresh read.
 #[test]
-fn cancel_all_after_an_unknown_placement_waits_for_the_fresh_read() {
+fn cancel_all_after_an_unknown_placement_goes_out_and_keeps_the_fence() {
     let mut h = ready();
     place(
         &mut h,
@@ -3795,26 +3793,26 @@ fn cancel_all_after_an_unknown_placement_waits_for_the_fresh_read() {
         command: 62,
         symbol: "BTCUSDT".into(),
     });
+    h.await_request("/v5/order/cancel-all");
+    assert!(h.has_request("/v5/order/cancel-all"), "{:?}", h.result(62));
+    let buy = || vec![limit("BTCUSDT", OrderSide::Buy, 0.01, 90000.0)];
+    place(&mut h, 63, buy());
     assert!(
-        h.result(62)
+        h.result(63)
             .is_some_and(|r| r.as_ref().is_err_and(|e| e.contains("confirm"))),
-        "cancel-all is refused while BTC is uncertain: {:?}",
-        h.result(62)
+        "BTC stays fenced: {:?}",
+        h.result(63)
     );
-    assert!(!h.has_request("/v5/order/cancel-all"));
     const EMPTY: &str = r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[],"nextPageCursor":""}}"#;
     for id in pages {
         h.reply(id, 200, EMPTY);
     }
-    h.command(Command::CancelSymbolOrders {
-        command: 63,
-        symbol: "BTCUSDT".into(),
-    });
-    h.await_request("/v5/order/cancel-all");
+    place(&mut h, 64, buy());
+    h.await_request("/v5/order/create-batch");
     assert!(
-        h.has_request("/v5/order/cancel-all"),
-        "the fresh read admits cancel-all: {:?}",
-        h.result(63)
+        h.has_request("/v5/order/create-batch"),
+        "the fresh read admits it: {:?}",
+        h.result(64)
     );
 }
 
