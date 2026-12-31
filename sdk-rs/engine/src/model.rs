@@ -661,6 +661,11 @@ impl Order {
             .as_deref()
             .filter(|_| scope != Some(StopScope::Standalone))
     }
+
+    /// The price no fill of this order can be past; none unless it is a limit order.
+    pub fn limit_price(&self) -> Option<f64> {
+        (self.kind == OrderType::Limit && self.price > 0.0).then_some(self.price)
+    }
 }
 
 /// Order identity supplied by the caller when cancellation precedes reconciliation.

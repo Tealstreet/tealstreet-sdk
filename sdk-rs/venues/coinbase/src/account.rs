@@ -2599,7 +2599,7 @@ impl Coinbase {
                 return;
             };
             let prepared = Cursor::seed(previous, Some(old_value)).and_then(|cursor| {
-                cursor.prepare_average(o.filled, Some(mapped.average), None, Arithmetic::Binary)
+                cursor.prepare_average(o.filled, mapped.average, Arithmetic::Binary)
             });
             let Ok(Some(prepared)) = prepared else {
                 cx.notice(

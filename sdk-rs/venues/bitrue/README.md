@@ -43,8 +43,9 @@ connection of their own (`src/reads.rs`) because hosts keep the public feed clos
 
 **What is announced, and at what price.** Look-ups and the stream write one ledger of announced
 quantity (`Account::execution`), so an amount both report is announced once and never again at a
-better price. The stream's own exact prices are announced at once. A fill without one waits for its
-trades (`GET /fapi/v2/myTrades`), and gets the order's average, or no price, if they are not found.
+better price. An execution's own price (`L`) is announced at once, and so is the order's average for a fill
+that is all the order has filled. Any other fill waits for its trades (`GET /fapi/v2/myTrades`), and has no
+price if they are not found: the average may be rounded, so it never prices a later fill (TEAL-1453).
 
 - Trades count only when the list is complete and they add up to the order's filled amount in coins.
   Bitrue has served quantities in contracts and in coins; price and quote amount prove which.

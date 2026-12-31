@@ -3115,7 +3115,7 @@ impl Blofin {
         };
         if prepared.price() <= 0.0 {
             let cause = if value > 0.0 {
-                "the order's average does not fit its earlier fills"
+                "the order's average does not say what this part of it cost"
             } else {
                 "no average was sent"
             };
