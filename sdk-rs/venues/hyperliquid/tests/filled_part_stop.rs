@@ -781,7 +781,8 @@ fn cancel_anyway_sends_no_stop() {
 /// about the stop still counts.
 #[test]
 fn cancel_anyway_beside_a_grids_own_cancel_is_still_the_traders_choice() {
-    for without_stop in [false, true] {
+    // Also when the trader first cancelled as usual.
+    for (without_stop, usual) in [(false, false), (true, false), (true, true)] {
         let mut level = entry(9, "2", &legs());
         level["cloid"] = format!(
             "{}{:024x}",
@@ -801,6 +802,10 @@ fn cancel_anyway_beside_a_grids_own_cancel_is_still_the_traders_choice() {
         });
         assert_eq!(writes(&sent).len(), 1);
         let ids = vec!["9".into()];
+        if usual {
+            let ids = ids.clone();
+            run.send(Command::CancelOrders { command: 85, ids });
+        }
         let command = 90;
         let actions = run.send(if without_stop {
             Command::CancelOrdersWithoutStop { command, ids }

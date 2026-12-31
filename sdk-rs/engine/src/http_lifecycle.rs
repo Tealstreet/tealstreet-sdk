@@ -355,7 +355,7 @@ fn is_authorization(name: &str) -> bool {
 
 impl Managed {
     /// Whether `command` alone owns this request.
-    #[cfg(feature = "order-locks")]
+    #[cfg(feature = "cancel-split")]
     pub(super) fn is_for(&self, command: crate::CommandId) -> bool {
         matches!(self.lifecycle.context().owner(), Owner::Command { id, .. } if id == command)
     }

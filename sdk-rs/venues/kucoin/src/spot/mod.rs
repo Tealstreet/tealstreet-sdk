@@ -821,9 +821,10 @@ impl KucoinSpot {
         }
         if row.event == "match" {
             let amount = row.match_size.or(row.filled_size).map_or(0.0, |n| n.0);
-            let price = row.match_price.or(row.price).map_or(0.0, |n| n.0);
+            // One that is sent and invalid makes the row malformed; one left out is not known.
+            let price = row.match_price.map_or(0.0, |n| n.0);
             if amount <= 0.0
-                || price <= 0.0
+                || row.match_price.is_some() && price <= 0.0
                 || row.total().is_some_and(|total| exceeds(amount, total))
                 || row
                     .cumulative()
@@ -870,7 +871,7 @@ impl KucoinSpot {
                     },
                 )
             };
-            let delivery = match cursor.prepare(report, Arithmetic::Binary) {
+            let delivery = match cursor.prepare_unpriced(report, Arithmetic::Binary) {
                 Ok(delivery) => delivery,
                 Err(Rejection::QuantityRegressed) => None,
                 Err(_) => return,
@@ -1076,6 +1077,10 @@ fn candle(text: &str) -> Result<Candle, String> {
 }
 
 impl Venue for KucoinSpot {
+    /// Its cancel of a symbol is the exchange's own request.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
     fn display_name(&self) -> Option<&str> {
         Some("KuCoin")
     }

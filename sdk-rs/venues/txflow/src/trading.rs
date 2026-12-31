@@ -25,6 +25,8 @@ pub struct Trading {
     inflight: bool,
     reconcile: Option<TimerId>,
     reconcile_count: usize,
+    /// Orders its cancels ended while a row may still list them: a cancel by symbol leaves them out.
+    cancelled: HashSet<String>,
 }
 struct Job {
     command: CommandId,
@@ -53,7 +55,7 @@ pub struct Request {
 }
 enum Effect {
     Place(Vec<(String, Option<String>)>),
-    Cancel,
+    Cancel(Vec<String>),
     Amend {
         id: String,
         price: Option<f64>,
@@ -589,14 +591,15 @@ impl TxFlow {
         }
         self.cancel_wires(refs)
     }
-    /// Every row, as a nuke needs: a stop left behind can still fire, and a refusal for one row
-    /// must not keep the rest open.
+    /// Every row but those already cancelled, as a nuke needs: a stop left behind can still fire,
+    /// and a refusal for one row must not keep the rest open.
     fn sweep_steps(
         &self,
         store: &safe_cex_engine::Store,
         symbol: &str,
     ) -> Result<VecDeque<Step>, String> {
-        let rows = store.orders().iter().filter(|o| o.symbol == symbol);
+        let left = |o: &&Order| o.symbol == symbol && !self.trading.cancelled.contains(&o.id);
+        let rows = store.orders().iter().filter(left);
         let refs: Vec<_> = rows
             .map(|o| CancelOrderRef {
                 id: o.id.clone(),
@@ -618,11 +621,11 @@ impl TxFlow {
         }
         let mut steps = VecDeque::new();
         while !wires.is_empty() {
+            let cancels: Vec<_> = wires.drain(..wires.len().min(200)).collect();
+            let ids = cancels.iter().map(|wire| wire.o.to_string()).collect();
             steps.push_back(Step {
-                action: Action::Cancel {
-                    cancels: wires.drain(..wires.len().min(200)).collect(),
-                },
-                effect: Effect::Cancel,
+                action: Action::Cancel { cancels },
+                effect: Effect::Cancel(ids),
             });
         }
         Ok(steps)
@@ -965,7 +968,11 @@ impl TxFlow {
                     self.confirm_setting(cx, &symbol, &setting);
                 }
             }
-            Effect::Cancel => (),
+            Effect::Cancel(ids) => {
+                let listed = |id: &String| cx.store.order(id).is_some();
+                self.trading.cancelled.retain(listed);
+                self.trading.cancelled.extend(ids);
+            }
         }
         self.acknowledge_write(cx);
         self.trading_reconcile(cx);

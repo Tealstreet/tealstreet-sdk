@@ -98,8 +98,9 @@ can queue dozens at once, and a manual cancel or stop in its coin left only afte
 - Any stop of a grid's goes ahead of the grid writes that only tidy up (cancels, resting orders), as
   each of those would leave its fills bare for another 334 ms. It does not pass a market close, nor a
   cancel that still works out its own stop. `tests/grid_stops.rs` measures it with the grid itself.
-- A trader's cancel of exactly the orders a grid is already cancelling sends nothing: it gets that
-  cancel's answer (`Venue::share_cancel`), and if that still waits it now goes as the trader's own.
+- A trader's cancel of an order a grid is already cancelling isn't sent again: it gets that cancel's
+  answer, and if that still waits it now goes as the trader's own (`Venue::cancel_asked_again`). A
+  cancel-all does the same for every cancel of the grid's that it waits for.
   "Cancel without the stop" stays the trader's choice there too.
 - A grid uses at most three of the four places under way, but for such a stop once it is due.
 - A cancel that first gives a filled part its own stop still reads before it cancels, and the grid's

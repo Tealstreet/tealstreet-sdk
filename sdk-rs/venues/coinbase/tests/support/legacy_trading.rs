@@ -1958,7 +1958,7 @@ fn cancel_symbol_does_not_claim_success_for_unknown_placement_identity() {
         },
     );
     assert!(s.done(230).is_err());
-    assert!(s.done(231).unwrap_err().contains("unresolved"));
+    assert!(s.done(231).unwrap_err().contains("may still be open"));
 }
 #[test]
 fn external_partial_close_reserves_execution_until_position_repair() {

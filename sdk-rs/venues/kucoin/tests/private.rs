@@ -1575,13 +1575,13 @@ fn rejected_position_row_logs_an_error_only_when_no_stored_copy_is_kept() {
 }
 
 #[test]
-fn a_match_without_match_price_fills_at_the_order_price() {
+fn a_match_without_match_price_is_not_known_and_never_the_order_price() {
     let mut h = Harness::new();
     h.ready();
     h.engine.take_frame(h.now);
     let matched = r#"{"orderId":"5cdfc138b21023a909e5ad55","symbol":"XBTUSDTM","type":"match","orderType":"limit","status":"match","side":"buy","price":"90","size":10,"filledSize":3,"remainSize":7,"matchSize":1,"tradeId":"1794175373645","ts":1610000000001000000}"#;
     h.ws("/contractMarket/tradeOrders", matched);
-    assert_eq!(h.fill_rows(), vec![(90.0, 0.001)]);
+    assert_eq!(h.fill_rows(), vec![(0.0, 0.001)]);
 }
 
 #[test]
