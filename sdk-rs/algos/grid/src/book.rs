@@ -84,7 +84,9 @@ const SHOW_READS: usize = 4;
 const MISSING_MS: f64 = 120_000.0;
 /// The exchange must refuse a shared stop that arrives this long after it was sent, or later.
 const STOP_LIFE_MS: f64 = 10_000.0;
-/// How far past that the exchange's own time must be before a stop nothing shows is dead.
+/// After this many in a row that came too late, the next goes without an expiry.
+const EXPIRED_STOPS: u32 = 2;
+/// How far past its expiry the exchange's own time must be before a stop nothing shows is dead.
 const EXPIRY_MARGIN_MS: f64 = 5_000.0;
 /// How long the exchange may take to show the stop sent for a missing one. Until it has, the grid
 /// opens nothing; after this the trader is told (lead, 2026-12-31).
@@ -275,6 +277,9 @@ struct Guard {
     stops: Vec<Key>,
     markets: Vec<Key>,
     stop_retries: u32,
+    /// Refused in a row because they came after their expiry.
+    #[serde(skip)]
+    stops_expired: u32,
     /// A stop triggered, or ended without a word on how. Its close can be refused, so the position
     /// is read before another stop goes (lead, 2026-12-31).
     #[serde(skip)]
@@ -623,10 +628,14 @@ impl Saved {
     }
 }
 
-/// How long a refused stop waits before the next, after `retries` of them. Twice as long each time, as
-/// one that arrives expired costs five requests of the account's limit (lead, 2026-12-31).
-fn stop_retry_ms(retries: u32) -> f64 {
-    PROTECTION_RETRY_MS * f64::from(1_u32 << retries.min(4))
+/// How long a refused stop waits before the next. Twice as long for a second one in a row that came
+/// after its expiry, as each costs five requests of the account's limit. Any other never waits longer:
+/// a part has no stop meanwhile, and that gains nothing (lead, 2026-12-31).
+fn stop_retry_ms(placement: Placement, expired: u32) -> f64 {
+    match placement {
+        Placement::Expired => PROTECTION_RETRY_MS * f64::from(expired.max(1)),
+        _ => PROTECTION_RETRY_MS,
+    }
 }
 
 impl Order {
@@ -1194,6 +1203,7 @@ impl GridBook {
             level.looked_again = false;
         }
         self.guard.stop_retries = 0;
+        self.guard.stops_expired = 0;
         self.guard.stop_failed = None;
         self.guard.replace_failed = false;
         self.guard.close_due = false;
@@ -1415,6 +1425,7 @@ impl GridBook {
                     }
                     Role::Stop => {
                         self.guard.stop_retries = 0;
+                        self.guard.stops_expired = 0;
                         self.guard.stops_dropped = 0;
                         self.told_held_back = false;
                     }
@@ -1432,6 +1443,15 @@ impl GridBook {
                 // Long after the grid gave up waiting, all that is new is the room it leaves.
                 if late {
                     return;
+                }
+                if role == Role::Stop {
+                    let expired = &mut self.guard.stops_expired;
+                    match placement {
+                        Placement::Expired => *expired += 1,
+                        // From two on no stop has an expiry, until the exchange accepts one.
+                        _ if *expired < EXPIRED_STOPS => *expired = 0,
+                        _ => {}
+                    }
                 }
                 match role {
                     // It may rest or have filled. It is looked up first, and only if that finds
@@ -1581,7 +1601,7 @@ impl GridBook {
         let guard = &mut self.guard;
         match separate_stop(placement, guard.stop_retries, bare) {
             StopAction::Retry => {
-                guard.protect_at = now + stop_retry_ms(guard.stop_retries);
+                guard.protect_at = now + stop_retry_ms(placement, guard.stops_expired);
                 guard.stop_retries += 1;
             }
             StopAction::LookUp => {}
@@ -3766,7 +3786,7 @@ impl GridBook {
     fn replacement_failed(&mut self, placement: Placement, size: f64, reason: &str, now: f64) {
         match separate_stop(placement, self.guard.stop_retries, Some(0.0)) {
             StopAction::Retry => {
-                self.guard.protect_at = now + stop_retry_ms(self.guard.stop_retries);
+                self.guard.protect_at = now + stop_retry_ms(placement, self.guard.stops_expired);
                 self.guard.stop_retries += 1;
             }
             StopAction::LookUp => {}
@@ -4464,7 +4484,11 @@ impl GridBook {
             client_id = safe_cex_engine::client_order_id::first_stop_id(&client_id);
         }
         // Then a lost command can't place it later. Without the exchange's own time it gets none.
-        let expires_at = (view.exchange_now.filter(|_| stop)).map(|at| (at + STOP_LIFE_MS).ceil());
+        // Nor after two in a row that came too late: the clocks are apart or the connection is slow, and
+        // a stop without an expiry would have gone through (lead, 2026-12-31).
+        let expires = stop && self.guard.stops_expired < EXPIRED_STOPS;
+        let expires_at =
+            (view.exchange_now.filter(|_| expires)).map(|at| (at + STOP_LIFE_MS).ceil());
         if let Some(at) = expires_at {
             safe_cex_engine::client_order_id::set_expiry(&client_id, at as u64);
         }

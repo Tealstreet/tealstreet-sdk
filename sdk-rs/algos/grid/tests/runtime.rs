@@ -591,8 +591,7 @@ async fn a_refused_separate_stop_closes_the_fill_and_pauses() {
         grid.start();
         wait(50).await;
         grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
-        // The waits double: 250, 500 and 1,000 ms (lead, 2026-12-31).
-        wait(1_600).await;
+        wait(700).await;
         assert_eq!(grid.sim.sent(Kind::Market), 0, "retried first");
         wait(1_000).await;
         assert_eq!(grid.sim.sent(Kind::Stop), 4, "one and three retries");
@@ -5898,6 +5897,48 @@ async fn only_a_shared_stop_expires_and_by_the_exchanges_clock() {
         })
         .await;
     }
+}
+
+/// Two that came too late mean that the clocks are apart or the connection is slow. So the third has no
+/// expiry, and the position isn't closed. Refused for another reason, it counts like any other.
+#[tokio::test(start_paused = true)]
+async fn after_two_expired_stops_the_next_has_no_expiry() {
+    let expired = || Fault::Refuse(Outcome::Rejected, Some(ErrorKind::Timeout), None);
+    let expiries = |grid: &Grid| {
+        let sent = grid.sim.sent(Kind::Stop);
+        let expiries = (0..sent).map(|nth| grid.sim.expiry(nth).is_some());
+        expiries.collect::<Vec<_>>()
+    };
+    run(async {
+        let grid = with_expiring_stops(0.0, vec![expired(), expired()]).await;
+        wait(2_000).await;
+        assert_eq!(expiries(&grid), [true, true, false]);
+        assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
+        assert_eq!(grid.sim.sent(Kind::Market), 0);
+        // Once one was accepted, the next has an expiry again.
+        grid.sim.tells_time();
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.2);
+        wait(2_000).await;
+        assert_eq!(expiries(&grid), [true, true, false, true]);
+    })
+    .await;
+    run(async {
+        let faults = vec![expired(), expired(), busy(), busy()];
+        let grid = with_expiring_stops(0.0, faults).await;
+        wait(3_000).await;
+        assert_eq!(expiries(&grid), [true, true, false, false]);
+        assert_eq!(grid.sim.sent(Kind::Market), 1);
+        status(&grid, "paused", "stopUnconfirmed");
+    })
+    .await;
+    // Not in a row.
+    run(async {
+        let grid = with_expiring_stops(0.0, vec![expired(), busy(), expired()]).await;
+        wait(3_000).await;
+        assert_eq!(expiries(&grid), [true; 4]);
+        assert_eq!(grid.sim.sent(Kind::Market), 0);
+    })
+    .await;
 }
 
 /// Without the exchange's own time there is no expiry, nor with one that is too old, nor while the

@@ -167,8 +167,11 @@ What the code settles where the contract leaves room:
     found, and the rules above hold.
   - *The saved copy has it*, so another server can prove it too.
   - *Refused as expired*, it is sent again with a new expiry, like after any passing error: nothing is
-    wrong with the stop. The waits are 250, 500 and 1,000 ms, as each refusal costs five requests. If
-    the fourth is refused too, what it should protect is closed at market, as for any refused stop.
+    wrong with the stop. The wait before that is 250 ms, and 500 ms after a second in a row, as each
+    costs five requests. *After two in a row the next has no expiry* (`EXPIRED_STOPS`; lead,
+    2026-12-31): the clocks are apart or the connection is slow, and the position must not be closed
+    at market for that. It follows the rules for a stop without an expiry. If it is refused too, that
+    counts as any other refusal. Stops have an expiry again once the exchange has accepted one.
   - Tested on mainnet (2026-12-31; `venues/hyperliquid/README.md`): a late stop never becomes an order,
     and one that rests stays after its expiry.
 - **A stop that fired has closed nothing yet** (`Guard::triggered`): its close can be refused. The

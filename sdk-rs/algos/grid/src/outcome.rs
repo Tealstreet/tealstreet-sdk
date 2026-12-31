@@ -66,6 +66,9 @@ pub enum Placement {
     NotSent {
         retryable: bool,
     },
+    /// The exchange refused it because it came after its expiry. That says nothing about the order, and
+    /// can be sent again like any `NotSent` that is retryable.
+    Expired,
     /// Post-only, and it would have traded at once.
     PostOnlyCross,
     /// The venue judged the order and refused it. A refusal that says nothing about the
@@ -90,12 +93,16 @@ pub enum LevelAction {
 pub fn level_placement(placement: Placement, refusals: u32) -> LevelAction {
     match placement {
         Placement::Unknown => LevelAction::Stop(StopReason::UnknownOutcome),
-        Placement::NotSent { retryable: true } if refusals < REFUSALS_BEFORE_PAUSE => {
+        Placement::NotSent { retryable: true } | Placement::Expired
+            if refusals < REFUSALS_BEFORE_PAUSE =>
+        {
             LevelAction::RetryAfter {
                 ms: 1_000 << refusals.saturating_sub(1),
             }
         }
-        Placement::NotSent { retryable: true } => LevelAction::Pause(StopReason::RefusedRepeatedly),
+        Placement::NotSent { retryable: true } | Placement::Expired => {
+            LevelAction::Pause(StopReason::RefusedRepeatedly)
+        }
         Placement::NotSent { retryable: false } => LevelAction::Pause(StopReason::NotSent),
         Placement::PostOnlyCross => LevelAction::WaitForMarket,
         Placement::Rejected => LevelAction::Stop(StopReason::VenueRejected),
@@ -303,8 +310,13 @@ pub enum StopAction {
 pub fn separate_stop(placement: Placement, retries: u32, uncovered: Option<f64>) -> StopAction {
     match placement {
         Placement::Unknown => StopAction::LookUp,
-        Placement::NotSent { retryable: true } if retries < CLOSE_RETRIES => StopAction::Retry,
-        Placement::NotSent { .. } | Placement::PostOnlyCross | Placement::Rejected => {
+        Placement::NotSent { retryable: true } | Placement::Expired if retries < CLOSE_RETRIES => {
+            StopAction::Retry
+        }
+        Placement::NotSent { .. }
+        | Placement::Expired
+        | Placement::PostOnlyCross
+        | Placement::Rejected => {
             match uncovered {
                 Some(size) if size > 0.0 => StopAction::CloseThenPause { size },
                 // An amount that is not known cannot be closed safely.
