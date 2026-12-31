@@ -35,7 +35,8 @@ export const sentSizesOfError = (error: unknown): SentSize[] => {
 
 /**
  * What the sized orders of this placement's or amend's answer went out as, or of the error it failed with; empty from an
- * engine that takes no `size`. A size on an error only says what was sent: its `elements` say what became of the order.
+ * engine that takes no `size`. A size on an error only says what was sent. What became of the order is in its `elements`,
+ * and unknown when it has none, as after a timeout.
  */
 export const sentSizesOf = (answer: unknown): readonly SentSize[] => {
   const own = rows.of(answer);

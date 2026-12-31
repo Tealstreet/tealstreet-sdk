@@ -662,7 +662,6 @@ buffered continuations, suppresses recovery on missing lists, and emits ordered
 `Notice::AccountAuth` context to the host. Public/unsigned/trading requests remain
 untagged; generic HTTP or business success is not credential evidence.
 
-
 ## Orders decided after the placement answer (TEAL-1172)
 
 Some venues answer a placement before they accept or refuse the order. Such a venue
@@ -709,14 +708,14 @@ It applies only to venues in that file's list: Paradex, ApeX, KuCoin, MEXC, BloF
 Lighter. Add one only when its stream is known to decide every order: elsewhere a good
 placement would read as unknown.
 
-| Venue   | Undecided     | Refused                                                                                 |
-| ------- | ------------- | --------------------------------------------------------------------------------------- |
-| Paradex | `NEW`         | `CLOSED` with a reason                                                                  |
-| ApeX    | `PENDING`     | `CANCELED` with a reason                                                                |
-| KuCoin  | no event      | the order's first event is an unfilled `canceled`, which gives no reason                 |
-| MEXC    | state 1       | `errorCode` on an unfilled cancel, a few ms after the order showed as open              |
+| Venue   | Undecided     | Refused                                                                                   |
+| ------- | ------------- | ----------------------------------------------------------------------------------------- |
+| Paradex | `NEW`         | `CLOSED` with a reason                                                                    |
+| ApeX    | `PENDING`     | `CANCELED` with a reason                                                                  |
+| KuCoin  | no event      | the order's first event is an unfilled `canceled`, which gives no reason                  |
+| MEXC    | state 1       | `errorCode` on an unfilled cancel, a few ms after the order showed as open                |
 | BloFin  | no row        | an unfilled `canceled` within 5 s of `live`: reduce-only, or a source other than the user |
-| Lighter | `in-progress` | a `canceled-*` refusal status on a grouped leg; other placements are proven by the venue |
+| Lighter | `in-progress` | a `canceled-*` refusal status on a grouped leg; other placements are proven by the venue  |
 
 Paradex, ApeX, BloFin, KuCoin and MEXC were checked live. Lighter follows its documented
 rows and earlier captures.
@@ -996,7 +995,8 @@ rules give different sizes.
   the venue's units. The caller reads it off the answer with `sentSizesOf(answer)` (safe-cex); it travels like
   `roundedSizes`, so the event itself goes no further than the log, and an older app ignores the extra field. When the
   command fails, for example a batch sent only in part, its error carries them as `sentSizes`, and the same
-  `sentSizesOf(error)` reads them. They say what was sent; the error's `elements` say what became of each order.
+  `sentSizesOf(error)` reads them. They say what was sent; the error's `elements`, when it has them, say what became of
+  each order. An error without them, such as a timeout, leaves that unknown.
 - **An older engine or server refuses a sized order**, because `amount` is missing. `hosts/native` refuses both
   commands until its audits, fences and own-placement records read them.
 - **Refused:** options, which are counted in contracts, and venues whose step is not known to be in the order's unit
