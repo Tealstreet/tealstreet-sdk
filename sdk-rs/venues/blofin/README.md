@@ -417,14 +417,19 @@ elsewhere raises one warning when its filled part is held with no stop. Pins: `t
 
 `CoverFilledPart { id }` (`coverFilledPart`) places the same stop without cancelling the entry. It is safe to
 repeat: each call reads the entry, its stops, their history and the position, and places at most one stop for what
-is not covered yet. The engine never sends it by itself: a host decides when. **No host does yet**, so until one
-does a resting entry's filled part still has no stop.
+is not covered yet. The engine never sends it by itself: the holder of the account's Auto SL lease asks
+`filledPartsDue` when one is due (rules in the Hyperliquid README's section of this name) and sends it. That is the
+hosted resident or the web page.
 
 - Its `clientOrderId` is the 16-character default BrokerID, `f9`, a hash of the entry's ID and a random rest. Any
   client can tell from BloFin's own rows what the filled part was given.
-- One that ended (`orders-tpsl-history`, the newest 100 of the instrument, asked at most once a minute per entry)
-  still counts as given, so none is put back after the trader cancels it. A lost answer counts too, so none is sent
-  twice. A definite refusal does not count.
+- One the trader cancelled (`orders-tpsl-history`, the newest 100 of the instrument, asked at most once a minute per
+  entry, and at once when one of ours leaves the list) still counts as given, so none is put back. A definite refusal does not
+  count. One whose answer was lost follows the Hyperliquid README's rule: it counts until both lists miss it twice, 60 s
+  apart. BloFin refuses a request signed longer ago (152405), and a full page of 100 may leave a stop out.
+- One of ours that **fired** is looked at again: it can meet the rest of the trader's own order, which counts as
+  filled while the position stays. What it left open gets one more stop, once, and only while the price has not
+  reached it; otherwise the trader is told what is still open without a stop.
 - A whole-position stop on the list means nothing is placed.
 - Once the entry has filled whole and BloFin lists its own stop (`sourceOrderId`), the separate ones are cancelled.
 

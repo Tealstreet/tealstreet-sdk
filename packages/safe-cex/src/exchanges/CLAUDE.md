@@ -1641,7 +1641,7 @@ everything an order had filled at first sight, and Bitunix's everything beyond w
 **A price worked out from running totals goes through one rounding rule (TEAL-1438):**
 `derived_price` in `sdk-rs/engine/src/execution.rs`, and `derivedPrice` in `utils/incrementalFills` for the
 TypeScript reference. Subtracting two large totals keeps their whole binary error, so a fixed 15 digits printed
-60321.6999999996; the rule keeps only the digits the totals can support. BloFin, Bitunix, HyroTrader,
+60321.6999999996; the rule keeps only the digits the totals can support. BloFin, HyroTrader,
 Coinbase, Bitrue (no last price) and Orderly (no execution price) reach it through `Cursor` or `PricedInterval`;
 Weex calls it with its fill value and size. Never divide a value by a quantity in a venue, and never pass a price
 the venue reported. A venue that truncates its own average loses more than this can restore, so messages still
@@ -1653,12 +1653,14 @@ showed 400 on an order trading at 100. `Cursor` then uses the order's average so
 has both ends again. A total at or below the last trusted one is REFUSED, which is not the same as unknown: neither
 it nor its average prices anything, and it stays refused, however it is repeated (stream, amend, order read), until
 more has filled and the total fits again. BloFin, Bitrue, BingX, Backpack, HyroTrader, Bitget classic, KuCoin,
-KuCoin Spot, WOO and Bitunix announce a fill even when nothing prices it (`Cursor::prepare_unpriced`), with
+KuCoin Spot, WOO and Bitunix announce a fill even when nothing prices it (`Cursor::prepare_unpriced`; Bitunix's
+`settle.rs`, once its trade has not come in 30 seconds, or in 15 minutes without an answer), with
 `price: 0`, which means "price not known": a consumer that adds up money must skip that price, never the fill. Each
 amount is announced once, so a price that arrives later only starts the next fill. Never fill the gap with the
-order's own price, which says at worst and not at what, and never read a value of zero as known. A Bitunix market
-order waits for the event that prices it. Bitget classic and WOO rows may state only the order's average beside one
-fill's size: `Cursor::with_average` prices such a fill by what the total grew by, only where the fill is that whole
+order's own price, which says at worst and not at what, and never read a value of zero as known. **Bitunix cuts its
+average off at the price step**, so it prices an order's first fill only; every later fill waits for its real trade
+(TEAL-1453, `sdk-rs/venues/bitunix/README.md`), and a market order without an average for the event that has one.
+Bitget classic and WOO rows may state only the order's average beside one fill's size: `Cursor::with_average` prices such a fill by what the total grew by, only where the fill is that whole
 growth and the earlier value is known, and leaves it "not known" otherwise, never at the average. On Bitget's inverse
 markets an average prices an order's first fill only.
 

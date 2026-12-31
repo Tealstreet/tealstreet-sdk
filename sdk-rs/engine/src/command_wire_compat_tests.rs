@@ -85,6 +85,10 @@ mod legacy {
             command: u32,
             id: String,
         },
+        #[cfg(feature = "command-cover-filled-part")]
+        FilledPartsDue {
+            command: u32,
+        },
         CancelVisibleOrder {
             command: u32,
             order: Box<crate::model::Order>,
@@ -354,6 +358,11 @@ mod legacy {
                 },
                 #[cfg(feature = "command-cover-filled-part")]
                 CommandIn::CoverFilledPart { command, id } => Self::CoverFilledPart { command, id },
+                #[cfg(feature = "command-cover-filled-part")]
+                CommandIn::FilledPartsDue { command } => Self::Venue {
+                    command,
+                    action: crate::VenueAction::FilledPartsDue,
+                },
                 CommandIn::CancelVisibleOrder { command, order } => {
                     Self::CancelVisibleOrder { command, order }
                 }
@@ -856,6 +865,8 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
         ("command", "31"),
         ("id", r#""a""#),
     ]);
+    #[cfg(feature = "command-cover-filled-part")]
+    all.push(vec![("op", r#""filledPartsDue""#), ("command", "32")]);
     #[cfg(feature = "command-referrer")]
     all.push(vec![("op", r#""ensureReferrer""#), ("command", "12")]);
     #[cfg(feature = "command-schedule-cancel")]

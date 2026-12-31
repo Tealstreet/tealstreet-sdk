@@ -103,7 +103,9 @@ There a cancel first gives the filled part its own stop (one implementation, `sd
 contains `CANCEL_HELD` (`isCancelHeld` in safe-cex); the other orders still go. Only a trader's own
 "cancel anyway" sends `withoutStop`; scripts, algos and hosted code report the kept order instead.
 The command `coverFilledPart {id}` places the same stop while the entry rests, and takes it back once the entry's
-own works; other venues refuse it `Unsupported`. A host decides when to send it; repeating it is safe.
+own works; other venues refuse it `Unsupported`. Only the holder of the account's Auto SL lease sends it, Auto SL on
+or off: the hosted resident, or the page. It asks the engine `filledPartsDue` (`sdk-rs/engine/src/cover_due.rs`) which
+entries are due and when to ask again, checks its lease right before each send, and sends one at a time.
 Unknown or older records read `false`.
 
 The capability `linkedSellExits` (TEAL-1285, extension word bit 3) says one `conditional` sell with a

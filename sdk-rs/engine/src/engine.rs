@@ -719,6 +719,9 @@ pub enum VenueAction {
     RegisterCancelChecks {
         orders: Vec<crate::model::CancelOrderRef>,
     },
+    /// The partly filled entries that `Command::CoverFilledPart` is due for (`cover_due`), on a
+    /// venue with `Capabilities::attached_stop_starts_when_whole`.
+    FilledPartsDue,
     /// Reads one ticker into the store unless its price is already current
     /// (`Venue::stale_tickers`). Fails when the price could not be read.
     #[cfg(feature = "command-ticker-interest")]
@@ -2506,6 +2509,8 @@ struct IoCore {
     cancel_refresh: Option<(Option<Vec<String>>, f64)>,
     actions: Actions,
     placement_acks: crate::placement_acks::PlacementAcks,
+    #[cfg(feature = "command-cover-filled-part")]
+    cover_due: crate::cover_due::CoverDue,
     /// One engine timer for the earliest execution-group deadline.
     execution_timer: Option<(TimerId, f64)>,
     /// Tracked caller-wait Read roots: (deadline, command, generation).
@@ -2835,6 +2840,8 @@ impl Default for IoCore {
             cancel_refresh: None,
             actions: Actions::default(),
             placement_acks: Default::default(),
+            #[cfg(feature = "command-cover-filled-part")]
+            cover_due: Default::default(),
             execution_timer: None,
             read_roots: Vec::with_capacity(256),
             #[cfg(feature = "write-preflight-wait")]
@@ -5260,6 +5267,14 @@ impl crate::engine::CoreCx<'_> {
                 Notice::CommandFailed { command, error }
             }
         };
+        #[cfg(feature = "command-cover-filled-part")]
+        if let Notice::CommandDone { .. } | Notice::CommandFailed { .. } = &notice {
+            let error = match &notice {
+                Notice::CommandFailed { error, .. } => Some(error),
+                _ => None,
+            };
+            self.io.core.cover_due.finished(command, error, self.now);
+        }
         self.io.entry_completed(command);
         let event = match (
             &notice,
@@ -8785,6 +8800,14 @@ impl<V: Venue> Engine<V> {
                 self.venue.refresh_settings(&mut cx, symbol.as_deref());
                 cx.done(command, "null".into());
             }
+            #[cfg(feature = "command-cover-filled-part")]
+            Event::Command(Command::Venue {
+                command,
+                action: VenueAction::FilledPartsDue,
+            }) if self.venue.capabilities().attached_stop_starts_when_whole => {
+                let due = cx.io.core.cover_due.answer(cx.store, now);
+                cx.done(command, due);
+            }
             Event::Command(Command::Venue { command, action }) => {
                 cx.io.begin_command_entry(Some(command));
                 // A venue action is never a setting; a reused id drops an earlier label.
@@ -8936,6 +8959,10 @@ impl<V: Venue> Engine<V> {
                             .outcome(crate::Outcome::NotSent),
                     );
                     return;
+                }
+                #[cfg(feature = "command-cover-filled-part")]
+                if let Command::CoverFilledPart { command, id } = &command {
+                    cx.io.core.cover_due.asked(*command, id);
                 }
                 // TEAL-1285: a pair the venue can't link must never become two separate orders.
                 if let Command::PlaceOrders { command, orders } = &command

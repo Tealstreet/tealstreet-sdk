@@ -4,7 +4,8 @@
 use super::*;
 use crate::wire::OrderRow;
 use safe_cex_engine::cover::{
-    self as engine_cover, Attached, Closed, Failed, Guard, Next, Proof, Purpose, Rules, Stops,
+    self as engine_cover, Attached, Closed, Failed, Guard, Looked, Next, Past, Proof, Purpose,
+    Rules, Stops,
 };
 use safe_cex_engine::error::CANCEL_HELD;
 use safe_cex_engine::order_minimum::HYPERLIQUID_PARTIAL_STOP;
@@ -16,6 +17,8 @@ pub(super) use safe_cex_engine::cover::{CANCEL_UNCONFIRMED, Stage};
 const LOOK_MS: f64 = 250.0;
 /// Looks between two order reads.
 const READ_EVERY: u32 = 10;
+/// The most orders `historicalOrders` returns, the most recent first.
+const PAST_ORDERS: usize = 2_000;
 /// A cancelled order can still read `open` for seconds (live 2026-12-27).
 const FINAL_RETRY_MS: f64 = 200.0;
 /// Auto stop loss's own client ID namespace.
@@ -67,6 +70,8 @@ pub(super) struct Cover {
     ended: Option<(String, f64)>,
     wait: Option<Wait>,
     reading: Option<CoverRead>,
+    /// When that read was asked for.
+    asked: f64,
 }
 
 fn is_stop(row: &OrderRow<'_>) -> bool {
@@ -192,6 +197,7 @@ impl Hyperliquid {
                 ended: None,
                 wait: None,
                 reading: None,
+                asked: 0.,
             })
         });
         (steps, cover)
@@ -224,6 +230,7 @@ impl Hyperliquid {
             ended: None,
             wait: None,
             reading: None,
+            asked: 0.,
         }))
     }
 
@@ -284,7 +291,9 @@ impl Hyperliquid {
                 }
                 let symbol = cover.plan.symbols().next().map(str::to_owned);
                 let stops = &mut self.trading.separate_stops;
-                let next = cover.plan.next(cx.store, stops, |tag| mint(cx, tag));
+                let next = cover
+                    .plan
+                    .next(cx.store, stops, cx.now, |tag| mint(cx, tag));
                 tell(cx, &mut cover.plan);
                 match next {
                     // Only a venue that re-places an edited entry moves its stops first.
@@ -373,6 +382,7 @@ impl Hyperliquid {
             return;
         };
         cover.reading = Some(read.clone());
+        cover.asked = cx.now;
         let gone = cover.gone.as_ref().map(|(entry, _)| entry);
         let entry = cover.plan.now.as_ref().map(|part| &part.entry).or(gone);
         let entry = entry.map(|entry| entry.id.clone());
@@ -470,6 +480,9 @@ impl Hyperliquid {
         struct Child {
             oid: u64,
         }
+        if let Some(cover) = self.cover() {
+            cover.plan.list = Looked::list(cover.asked, false);
+        }
         let dormant: HashSet<u64> = rows
             .iter()
             .flat_map(|row| row.children.iter().flatten())
@@ -565,10 +578,18 @@ impl Hyperliquid {
         };
         let stops: Vec<_> = rows
             .iter()
-            .filter_map(|row| Some((row.order.cloid.as_deref()?.to_owned(), row.order.orig_sz)))
+            .filter_map(|row| {
+                Some(Past {
+                    tag: row.order.cloid.as_deref()?.to_owned(),
+                    size: row.order.orig_sz,
+                    end: stop_end(&row.status, row.order.orig_sz, row.order.sz),
+                })
+            })
             .collect();
+        let times = rows.iter().map(|row| row.status_timestamp);
         if let Some((cover, known)) = self.cover_and_stops() {
-            cover.plan.history(&stops, known, cx.now);
+            let looked = Looked::past(cover.asked, rows.len() >= PAST_ORDERS, times);
+            cover.plan.history(&stops, looked, known, cx.now);
         }
         self.read_judgement(cx);
     }
@@ -662,7 +683,7 @@ impl Hyperliquid {
             job.steps.extend(
                 cover
                     .plan
-                    .shown(cx.store)
+                    .shown(cx.store, &mut self.trading.separate_stops)
                     .map(|entry| Step::Cancel(vec![entry])),
             );
             self.trading.queue.push_front(job);
@@ -778,7 +799,7 @@ impl Hyperliquid {
         };
         let next = cover
             .plan
-            .closed(total, lot(cx, &entry), stops, |tag| mint(cx, tag));
+            .closed(total, lot(cx, &entry), stops, cx.now, |tag| mint(cx, tag));
         if matches!(next, Closed::Whole) {
             let dex = self.dex_of(cx, &entry.symbol).to_owned();
             self.read_cover(cx, CoverRead::Orders(dex));
@@ -860,6 +881,18 @@ impl Hyperliquid {
     }
 }
 
+/// `triggered` is still working. A stop the trader or a closed position took back is no fired one.
+fn stop_end(status: &str, size: f64, open: f64) -> Option<engine_cover::End> {
+    match status {
+        "canceled" | "scheduledCancel" | "reduceOnlyCanceled" | "reduceOnlyRejected" => {
+            Some(engine_cover::End::Cancelled)
+        }
+        _ if crate::account::terminal(status) => Some(engine_cover::End::Fired {
+            closed: Some((size - open).max(0.)),
+        }),
+        _ => None,
+    }
+}
 fn stand_in(id: String, symbol: String) -> Order {
     safe_cex_engine::model::CancelOrderRef { id, symbol }.limit_stand_in()
 }
