@@ -27,9 +27,12 @@ const KNOWN_KEPT: usize = 1024;
 #[derive(Clone, Copy)]
 pub struct Rules {
     pub venue: &'static str,
-    /// The venue rejects a stop worth less when it fires, unless it closes the whole position.
-    /// 0 where any size works.
-    pub least: f64,
+    /// The venue rejects a stop worth less when it fires, unless it closes the whole position: by the
+    /// side of the entry it protects. 0 where any size works.
+    pub least: fn(OrderSide) -> f64,
+    /// A cancel still places one worth this: nothing more fills after it, and one that may be
+    /// refused beats none.
+    pub last_resort: f64,
     /// How many characters of a client ID are its namespace. The entry's mark follows them.
     pub keep: usize,
 }
@@ -43,7 +46,7 @@ impl Rules {
     /// client can then tell from the venue's own rows what the filled part was given.
     fn tie(&self, mut id: String, entry: &str, replaced: u32) -> String {
         let mut text = mark(entry);
-        if self.least > 0. {
+        if self.last_resort > 0. {
             text.push_str(&format!("{replaced:08x}"));
         }
         let end = self.keep + text.len();
@@ -55,7 +58,7 @@ impl Rules {
     fn replaced(&self, tag: &str) -> u32 {
         let from = self.keep + 10;
         tag.get(from..from + 8)
-            .filter(|_| self.least > 0.)
+            .filter(|_| self.last_resort > 0.)
             .and_then(|lots| u32::from_str_radix(lots, 16).ok())
             .unwrap_or_default()
     }
@@ -116,7 +119,9 @@ impl Stops {
     }
     fn forget(&mut self, part: &Part) {
         if let Some(id) = &part.placed {
-            self.of(&part.entry.id).sizes.remove(id);
+            let known = self.of(&part.entry.id);
+            known.sizes.remove(id);
+            known.replaced -= part.retires;
         }
     }
 }
@@ -138,7 +143,7 @@ pub enum Stage {
     Judging,
     /// Between entries.
     Next,
-    /// Smaller separate stops are being cancelled for one large enough to work.
+    /// One large enough to work is listed, and the smaller ones it replaces are being cancelled.
     Retiring,
     /// The separate stops are being moved to the edited price.
     Moving,
@@ -169,10 +174,12 @@ pub struct Part {
     guards: Vec<(f64, f64)>,
     /// The separate stops it already has: ID, client ID, size and price.
     ours: Vec<(String, String, f64, f64)>,
-    /// Separate stops to cancel before the next write, by ID.
+    /// Smaller separate stops to cancel once the one that replaces them is listed, by ID.
     leaving: Vec<String>,
     /// All that such stops held, and the same in lots.
     replaced: (f64, u32),
+    /// What those it replaces now hold.
+    retires: f64,
     pub size: f64,
     /// The position it belongs to, as last read.
     held: f64,
@@ -205,6 +212,7 @@ impl Part {
             ours: Vec::new(),
             leaving: Vec::new(),
             replaced: (0., 0),
+            retires: 0.,
             size: 0.,
             held: 0.,
             placed: None,
@@ -581,16 +589,19 @@ impl Cover {
                 late_fill_bare(part, part.size, "was not confirmed")
             }
             Stage::Topping => late_fill_bare(part, part.size, "was not confirmed"),
-            Stage::Dropping => self.both_stops(part),
+            Stage::Dropping | Stage::Retiring => self.both_stops(part),
             _ => format!(
                 "A separate stop at {} may still be open. Check your open orders.",
                 part.stop
             ),
         }
     }
-    /// The write out now cancels the entry, or takes the separate stop back.
+    /// The write out now cancels the entry, or takes a separate stop back.
     pub fn ends_entry(&self) -> bool {
-        matches!(self.stage, Stage::Clearing | Stage::Dropping)
+        matches!(
+            self.stage,
+            Stage::Clearing | Stage::Dropping | Stage::Retiring
+        )
     }
     /// Nothing is left to protect, so no write follows the one out now.
     pub fn finishing(&self) -> bool {
@@ -805,7 +816,7 @@ impl Cover {
         let standing: f64 = part
             .guards
             .iter()
-            .filter(|(size, price)| self.works(*size, *price, held))
+            .filter(|(size, price)| self.works(*size, *price, held, part.entry.side))
             .map(|(size, _)| size)
             .sum();
         part.held = held;
@@ -842,25 +853,29 @@ impl Cover {
         let mut small = 0.;
         let mut leaving = Vec::new();
         for (id, _, size, price) in &part.ours {
-            if *price == part.stop && !self.works(*size, *price, held) {
+            if *price == part.stop && !self.works(*size, *price, held, part.entry.side) {
                 small += size;
                 leaving.push(id.clone());
             }
         }
-        if part.size > 0. && small > 0. {
-            let whole = lot_floor((part.size + small).min(room), step);
-            if self.works(whole, part.stop, held) {
-                part.size = whole;
-                part.leaving = leaving;
-                let replaced = known.replaced + small;
-                part.replaced = (replaced, (replaced / step).round() as u32);
-            }
+        // One for all of it, where that is better than what rests.
+        let all = lot_floor((part.size + small).min(room), step);
+        if small > 0. && all > small * (1. + 1e-9) && self.places(all, &part) {
+            part.size = all;
+            part.leaving = leaving;
+            part.retires = small;
+            let replaced = known.replaced + small;
+            part.replaced = (replaced, (replaced / step).round() as u32);
+        } else if small > 0. && part.size <= 0. && self.cancels() && self.places(small, &part) {
+            // It may be refused when it fires, and so would another of its size.
+            self.plain.push(part.entry);
+            return;
         }
         if part.replaced.1 == 0 && step > 0. {
             part.replaced = (known.replaced, (known.replaced / step).round() as u32);
         }
         let moves = matches!(self.purpose, Purpose::Edit(_)) && !part.ours.is_empty();
-        let works = self.works(part.size, part.stop, held);
+        let works = self.places(part.size, &part);
         if part.leaving.is_empty() && !works {
             part.size += small;
         }
@@ -875,9 +890,20 @@ impl Cover {
             self.plain.push(part.entry);
         }
     }
-    /// Whether a listed stop this size would really close when it fires.
-    fn works(&self, size: f64, price: f64, held: f64) -> bool {
-        size * price >= self.rules.least * (1. - 1e-9) || size >= held * (1. - 1e-9)
+    /// Whether a listed stop this size is sure to close when it fires.
+    fn works(&self, size: f64, price: f64, held: f64, entry: OrderSide) -> bool {
+        self.closes(size, price, held, (self.rules.least)(entry))
+    }
+    /// Whether one of this size is placed for the part.
+    fn places(&self, size: f64, part: &Part) -> bool {
+        let least = match self.cancels() {
+            true => self.rules.last_resort,
+            false => (self.rules.least)(part.entry.side),
+        };
+        self.closes(size, part.stop, part.held, least)
+    }
+    fn closes(&self, size: f64, price: f64, held: f64, least: f64) -> bool {
+        size * price >= least * (1. - 1e-9) || size >= held * (1. - 1e-9)
     }
     fn too_small(&self, part: &Part) -> String {
         format!(
@@ -922,10 +948,24 @@ impl Cover {
         mut mint: impl FnMut(Option<&str>) -> Result<String, String>,
     ) -> Next {
         match (self.stage, self.now.take()) {
-            // The smaller stops are gone, so the one that replaces them comes next.
-            (Stage::Retiring | Stage::Moving, Some(part)) => {
-                stops.of(&part.entry.id).replaced = part.replaced.0;
-                self.parts.push_front(part);
+            (Stage::Moving, Some(part)) => self.parts.push_front(part),
+            // The one that replaces them is listed, so the smaller ones go, and then the entry.
+            (Stage::Retiring, Some(mut part)) => {
+                let leaving = std::mem::take(&mut part.leaving);
+                if !leaving.is_empty() {
+                    self.now = Some(part);
+                    return Next::Drop(leaving);
+                }
+                part.retires = 0.;
+                if self.cancels() {
+                    let entry = store
+                        .order(&part.entry.id)
+                        .unwrap_or(&part.entry)
+                        .to_owned();
+                    self.now = Some(part);
+                    self.stage = Stage::Clearing;
+                    return Next::Clear(Box::new(entry));
+                }
             }
             (Stage::Topping, Some(part)) if part.bare => {
                 let text = cancelled_text(&part, &covered(&part));
@@ -954,13 +994,7 @@ impl Cover {
             if part.size <= 0. {
                 continue;
             }
-            if !part.leaving.is_empty() {
-                let leaving = std::mem::take(&mut part.leaving);
-                self.now = Some(part);
-                self.stage = Stage::Retiring;
-                return Next::Drop(leaving);
-            }
-            if !self.works(part.size, part.stop, part.held) {
+            if !self.places(part.size, &part) {
                 if !self.cancels() {
                     continue;
                 }
@@ -972,6 +1006,7 @@ impl Cover {
                     part.placed = Some(id.clone());
                     let known = stops.of(&part.entry.id);
                     known.sizes.insert(id.clone(), part.size);
+                    known.replaced += part.retires;
                     let stop = separate_stop(&part, part.size, id);
                     self.begun.insert(self.named_id(&part.entry.id));
                     self.now = Some(part);
@@ -993,6 +1028,10 @@ impl Cover {
     /// A list shows the separate stop: its entry, if that is to be cancelled now, or the smaller
     /// stop it replaces.
     pub fn shown(&mut self, store: &Store) -> Option<Order> {
+        if !self.now.as_ref()?.leaving.is_empty() {
+            self.stage = Stage::Retiring;
+            return None;
+        }
         if !self.cancels() {
             self.now = None;
             self.stage = Stage::Next;
@@ -1061,7 +1100,8 @@ impl Cover {
             part.filled = lot_floor(total, step);
             part.size = missed;
         }
-        let small = !self.works(missed, part.stop, part.held + late);
+        part.held += late;
+        let small = !self.places(missed, &part);
         // With nothing more filled, what made the part too small still stands.
         if bare && (late <= 0. || small) {
             let what = if part.is_partly_covered() {
@@ -1080,16 +1120,16 @@ impl Cover {
         }
         // The separate stop worked only as the whole position, which it no longer is. One for all of
         // it goes first; the small one follows once that is listed.
-        if late > 0. && !bare && !self.works(part.size, part.stop, part.held + late) {
+        if late > 0. && !bare && !self.works(part.size, part.stop, part.held, part.entry.side) {
             let all = lot_floor(part.size + late, step);
-            if !self.works(all, part.stop, part.held + late) {
+            if !self.places(all, &part) {
                 self.warn(late_fill_small(&part, late, self.rules.venue));
                 return Closed::Next;
             }
             part.filled = lot_floor(total, step);
-            part.held += late;
             let small = std::mem::replace(&mut part.size, all);
             part.smaller = part.placed.take().map(|id| (id, small));
+            part.retires = small;
             let Ok(id) = mint(part.tag.as_deref()) else {
                 self.warn(late_fill_bare(&part, all, NOT_SENT));
                 return Closed::Next;
@@ -1300,20 +1340,18 @@ impl Cover {
                 self.over = true;
                 Failed::End(error)
             }
+            // The larger one is listed; the smaller one may rest beside it.
             Stage::Retiring => {
                 if let Some(part) = self.now.take() {
-                    let reason = format!("its smaller stop could not be replaced ({words})");
-                    self.keep(&part, &reason);
+                    let both = self.both_stops(&part);
+                    self.warn(both.clone());
+                    if proof.definite {
+                        self.now = Some(part);
+                        return Failed::GoOn;
+                    }
+                    self.unproven = Some(both);
                 }
-                if proof.definite {
-                    self.stage = Stage::Next;
-                    return Failed::GoOn;
-                }
-                self.leave_rest();
-                let mut told = self.kept_error();
-                told.kind = error.kind;
-                told.outcome = Some(Outcome::Unknown);
-                Failed::End(told)
+                self.end_with_kept(error)
             }
             Stage::Placing if proof.definite => {
                 let Some(part) = self.now.take() else {
@@ -1387,7 +1425,7 @@ impl Cover {
         }
     }
     fn both_stops(&self, part: &Part) -> String {
-        if part.smaller.is_some() {
+        if part.smaller.is_some() || part.retires > 0. {
             return format!(
                 "A separate stop at {} covers what filled of your {}. The smaller one before it may still be open too. Check your open orders.",
                 part.stop,
@@ -1557,7 +1595,8 @@ mod tests {
 
     const RULES: Rules = Rules {
         venue: "Hyperliquid",
-        least: 10.,
+        least: |_| 10.,
+        last_resort: 10.,
         keep: 10,
     };
 
@@ -1758,6 +1797,51 @@ mod tests {
                 placed.is_none(),
                 "{said}"
             );
+        }
+    }
+
+    /// A long's stop sells into a fall, so it needs more at its trigger than a short's.
+    #[test]
+    fn a_stop_counts_from_the_real_minimum_and_a_cancel_places_from_the_last_resort() {
+        const SIDED: Rules = Rules {
+            least: |entry| match entry {
+                OrderSide::Buy => 11.12,
+                OrderSide::Sell => 10.1,
+            },
+            ..RULES
+        };
+        for (side, size, counts) in [
+            (OrderSide::Buy, 0.138, false),
+            (OrderSide::Buy, 0.139, true),
+            (OrderSide::Sell, 0.126, false),
+            (OrderSide::Sell, 0.127, true),
+        ] {
+            for purpose in [Purpose::Keep, Purpose::Cancel] {
+                for is_shared in [true, false] {
+                    let (store, mut stops) = (Store::default(), Stops::default());
+                    let mut entry = entry();
+                    entry.side = side;
+                    let held = if is_shared { 2. } else { size };
+                    let mut cover = Cover::new(SIDED, purpose, vec![], vec![]);
+                    cover.judge(entry, (size, 3.), attached(), []);
+                    let part = cover.judged.pop().unwrap();
+                    cover.measure(part, held, &store, 0.001, &mut stops);
+                    let placed = match cover.next(&store, &mut stops, |_| Ok("id".into())) {
+                        Next::Place(stop) => Some(stop.amount),
+                        _ => None,
+                    };
+                    let places = counts || !is_shared || purpose == Purpose::Cancel;
+                    assert_eq!(
+                        placed,
+                        places.then_some(size),
+                        "{side:?} {size} {is_shared}"
+                    );
+                    // Another stop of this size covers the part only where it is sure to work.
+                    let part = Part::new(super::tests::entry(), size, attached().unwrap());
+                    let works = cover.works(size, part.stop, held, side);
+                    assert_eq!(works, counts || !is_shared, "{side:?} {size} {is_shared}");
+                }
+            }
         }
     }
 

@@ -1640,6 +1640,58 @@ fn a_waiting_order_collects_up_to_the_real_minimum_and_a_cancel_places_from_ten_
     run.separate(&actions, "0.14");
 }
 
+/// $10.40: worth too little to be sure, so it is no cover, and nothing better goes for it either.
+#[test]
+fn a_cancel_replaces_ours_that_may_be_refused_only_by_a_larger_one_and_leaves_the_traders() {
+    let cloid = kept(&mut started());
+    let ours = stop(51, "80", "0.13", &cloid);
+
+    let mut run = started();
+    let actions = run.cancel(&["9"]);
+    let rows = filled("2.85", std::slice::from_ref(&ours));
+    let actions = run.judge(&actions, &rows, "2");
+    let (place, larger) = run.separate(&actions, "0.15");
+    run.answer(&place, RESTING);
+    let shown = run.show(&stop(50, "80", "0.15", &larger));
+    assert_eq!(cancelled_ids(&writes(&shown)[0]), [51]);
+    let actions = run.answer(&writes(&shown)[0], CANCELLED);
+    assert_eq!(
+        cancelled_ids(&writes(&actions)[0]),
+        [9],
+        "the entry goes last"
+    );
+
+    let mut run = started();
+    let actions = run.cancel(&["9"]);
+    let actions = run.judge(&actions, &filled("2.87", &[ours]), "2");
+    assert_eq!(cancelled_ids(&writes(&actions)[0]), [9], "no second one");
+
+    let mut run = started();
+    let actions = run.cancel(&["9"]);
+    let traders = stop(12, "80", "0.13", TRADERS);
+    let actions = run.judge(&actions, &filled("2", &[traders]), "2");
+    let (place, whole) = run.separate(&actions, "1");
+    run.answer(&place, RESTING);
+    let shown = run.show(&stop(50, "80", "1", &whole));
+    assert_eq!(cancelled_ids(&writes(&shown)[0]), [9], "the trader's stays");
+}
+
+#[test]
+fn a_filled_part_that_is_the_whole_position_needs_no_minimum() {
+    let mut run = started();
+    hold(&mut run, "0.1");
+    let actions = keep(&mut run);
+    let orders = read(&actions, "frontendOpenOrders").unwrap();
+    let mut actions = run.answer(&orders, &json!(filled("2.9", &[])).to_string());
+    if let Some(history) = read(&actions, "historicalOrders") {
+        actions = run.answer(&history, "[]");
+    }
+    let state = read(&actions, "clearinghouseState").unwrap();
+    let held = STATE.replace(r#""szi":"2""#, r#""szi":"0.1""#);
+    let actions = run.answer(&state, &held);
+    run.separate(&actions, "0.1");
+}
+
 #[test]
 fn a_separate_stop_the_position_outgrew_is_told_only_when_it_stays() {
     let mut run = started();
@@ -1664,14 +1716,12 @@ fn one_larger_stop_replaces_ours_that_no_longer_works() {
     let actions = keep(&mut other);
     let rows = filled("2.7", std::slice::from_ref(&small));
     let actions = past(&mut other, &actions, &rows, &[]);
-    let sent = writes(&actions);
-    assert_eq!(
-        cancelled_ids(&sent[0]),
-        [51],
-        "it goes before the larger one"
-    );
-    let actions = other.answer(&sent[0], CANCELLED);
-    let (_, larger) = other.separate(&actions, "0.3");
+    let (place, larger) = other.separate(&actions, "0.3");
+    other.answer(&place, RESTING);
+    let shown = other.show(&stop(50, "80", "0.3", &larger));
+    let sent = writes(&shown);
+    assert_eq!(cancelled_ids(&sent[0]), [51], "only once that is listed");
+    assert!(done(&other.answer(&sent[0], CANCELLED)));
 
     // A client that sees only the venue's rows still counts 0.3, not 0.4.
     let mut third = started();

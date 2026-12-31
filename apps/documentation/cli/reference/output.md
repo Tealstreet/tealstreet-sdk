@@ -333,6 +333,9 @@ Every fill on the active exchange produces a one-liner:
 ✓ Fill: Bought 0.01 BTC-PERP @ $50,124.5
 ```
 
+Prices keep the market's decimals plus two, so a very cheap coin reads
+`$0.00001234`, not `$0`.
+
 When you're inside a watch mode, the fill is appended via `addWatchMessage`
 to whichever panel is up and printed into session scrollback on exit.
 Switching back to an already enabled account still
