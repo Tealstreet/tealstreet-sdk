@@ -898,7 +898,7 @@ step in `Venue::order_minimum`, for a placement and for an amend's new size (`or
   (safe-cex); an order not listed went out as entered. It crosses the worker and the exchange server beside
   `completeness`. It comes from the engine event `order.size_rounded`, which passes every log level. DELEGATED receipts
   do not carry it. A form can know the size beforehand from `sendableOrderSize` (`script-api-core`); a caller that
-  already rounded gets no entry, because nothing was cut. The server and the browser host keep the event itself; callers get only the answer.
+  already rounded gets no entry, because nothing was cut. The event itself only goes to the log, on the server and in the browser; callers get the answer.
 - **Opt-out:** `Venue::rounds_openings_down` is off for Bitrue only, whose step is in coins while its orders go out
   in contracts and whose order units were never measured live (TEAL-1113). Its size check and lots stay as they were.
 

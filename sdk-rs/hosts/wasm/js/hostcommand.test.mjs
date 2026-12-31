@@ -834,7 +834,8 @@ test('a history.incomplete event naming the command marks its rows incomplete', 
 
 test('a rounded opening size rides the order IDs of its own command (TEAL-1400)', async () => {
   const events = [];
-  const r = rig({}, {}, { onEvent: (event) => events.push(event.code) });
+  const logs = [];
+  const r = rig({}, {}, { onEvent: (event) => events.push(event.code), onLog: (...line) => logs.push(line) });
   const cut = r.host.command({ op: 'placeOrders' });
   const whole = r.host.command({ op: 'placeOrders' });
   const amend = r.host.command({ op: 'amendOrder' });
@@ -852,7 +853,8 @@ test('a rounded opening size rides the order IDs of its own command (TEAL-1400)'
   assert.deepEqual(Object.keys(ids), ['0', '1', '2'], 'still plain order IDs to existing callers');
   assert.equal((await whole).roundedSizes, undefined);
   assert.deepEqual((await amend).orderIds.roundedSizes, [size(0)]);
-  assert.ok(!events.includes('order.size_rounded'), 'only the answer tells it');
+  assert.ok(!events.includes('order.size_rounded'), 'no listener is told');
+  assert.deepEqual(logs, Array.from({ length: 3 }, () => ['info', 'cut']));
 });
 
 test("an incomplete event's closed reason code rides the rows, never its message", async () => {

@@ -2027,19 +2027,19 @@ export class EngineHost {
           }) : undefined;
         }
         // TEAL-1400: the answer to a placement or an amend says which sizes were cut to the venue's step.
-        // Only the answer: the event's own text is the engine's, in English.
-        if (code === 'order.size_rounded') {
+        // The event's own text is the engine's, in English, so it goes to the log and to no listener.
+        const logged = code === 'order.size_rounded';
+        if (logged && pending) {
           const { index, symbol, entered, rounded } = fields;
-          if (pending) (pending.roundedSizes ??= []).push({ index, symbol, entered, rounded });
-          break;
+          (pending.roundedSizes ??= []).push({ index, symbol, entered, rounded });
         }
         const event = { level, code, message, fields };
         let callbackFailure;
-        try { pending?.onEvent?.(event); }
+        try { if (!logged) pending?.onEvent?.(event); }
         catch (cause) { callbackFailure = new CommandDiagnosticCallbackError(cause); }
-        const handler = this.handlers.onEvent ? 'onEvent' : 'onLog';
+        const handler = this.handlers.onEvent && !logged ? 'onEvent' : 'onLog';
         try {
-          if (this.handlers.onEvent) this.handlers.onEvent(event);
+          if (handler === 'onEvent') this.handlers.onEvent(event);
           else if (level !== 'debug') this.handlers.onLog?.(level === 'warn' ? 'warning' : level, message);
         } catch (cause) { callbackFailure ??= new HostObserverCallbackError(cause, handler, code); }
         // A broken observer cannot skip a later native completion.
