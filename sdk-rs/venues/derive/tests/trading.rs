@@ -110,11 +110,11 @@ impl Harness {
     }
     /// The second socket, open and logged in.
     fn private_socket(&mut self) -> safe_cex_engine::SocketId {
-        let sockets = self.actions.iter().filter_map(|a| match a {
+        let mut sockets = self.actions.iter().filter_map(|a| match a {
             Action::WsConnect { socket, .. } => Some(*socket),
             _ => None,
         });
-        let socket = sockets.last().expect("private socket");
+        let socket = sockets.next_back().expect("private socket");
         self.e.handle(NOW, Event::WsOpened { socket });
         let text = r#"{"id":"login","result":[9]}"#;
         self.e.handle(NOW, Event::WsMessage { socket, text });
