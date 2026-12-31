@@ -102,6 +102,7 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   snapshotOrderBook: 'mirror', // the mirror's own frame-applied books
   syncAccountState: 'mirror', // a no-op on a mirror: worker frames keep its store current
   getHealth: 'mirror',
+  engineTime: 'mirror',
   dispose: 'mirror',
   disablePublicWebsockets: 'mirror',
   observePublicFeed: 'mirror',

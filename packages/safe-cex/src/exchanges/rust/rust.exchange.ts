@@ -4906,6 +4906,9 @@ export class RustEngineExchange extends BaseExchange {
   /** Engine health counters; undefined before the engine starts or after disposal. */
   getHealth = (): EngineHealth | undefined => (this.host && !this.isDisposed ? this.host.health() : undefined);
 
+  /** The engine's clock now: the one `getHealth()` dates with. It follows the server's time, not `Date.now()`. */
+  engineTime = (): number => this.engineNow();
+
   // Without an engine (a main-thread mirror) the open-order lookup still answers, non-definitively.
   // Unreported: it settles a send whose answer was lost, so its caller owns that unknown outcome
   // and a raw read failure beside it read as the order failing (TEAL-797).

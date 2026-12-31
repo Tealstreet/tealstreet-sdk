@@ -5,7 +5,7 @@ use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::backoff::Backoff;
 use safe_cex_engine::coverage::{RowKeys, RowRepeat, RowReports};
-use safe_cex_engine::execution::{Cursor, ObservedProgress};
+use safe_cex_engine::execution::{Arithmetic, Cursor, ObservedProgress};
 use safe_cex_engine::fence::StaleGuard;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
@@ -210,7 +210,7 @@ pub struct Account {
     terminal: HashMap<String, (OrderStatus, f64)>,
     fills: HashMap<String, f64>,
     cumulative: HashMap<String, f64>,
-    execution_cumulative: HashMap<String, f64>,
+    delivered: HashMap<String, Cursor>,
     orders_seeded: bool,
     equity: Option<f64>,
     metadata_at: HashMap<String, f64>,
@@ -1569,10 +1569,12 @@ impl Woo {
                         }
                         if !self.account.orders_seeded {
                             for order in &combined {
-                                self.account
-                                    .execution_cumulative
-                                    .entry(order.id.clone())
-                                    .or_insert(order.filled);
+                                if let Ok(seed) = Cursor::seed(order.filled, None) {
+                                    self.account
+                                        .delivered
+                                        .entry(order.id.clone())
+                                        .or_insert(seed);
+                                }
                             }
                             self.account.orders_seeded = true;
                         }
@@ -1887,12 +1889,12 @@ impl Woo {
         let cumulative = r.total_executed.or(r.executed);
         let observed = ObservedProgress::new(baseline, cumulative).ok();
         // REST progress describes order state, not executions already delivered to the caller.
-        let execution_baseline = self
+        let delivered = self
             .account
-            .execution_cumulative
+            .delivered
             .get(&order.id)
             .copied()
-            .unwrap_or(0.0);
+            .unwrap_or_default();
         let key = if r.trade_id.is_empty() {
             None
         } else {
@@ -1901,11 +1903,10 @@ impl Woo {
         let fresh = key
             .as_ref()
             .is_none_or(|k| !self.account.fills.contains_key(k));
-        let price = r.executed_price.or(r.average_executed_price).unwrap_or(0.0);
+        let price = r.executed_price.unwrap_or(0.0);
         let prepared =
             if fresh && matches!(status, "FILLED" | "PARTIAL_FILLED" | "PARTIALLY_FILLED") {
                 observed.and_then(|observed| {
-                    let delivered = Cursor::seed(execution_baseline, None).ok()?;
                     // One that is sent and invalid waits for a correction; one left out is not known.
                     let sent = r.executed_price.or(r.average_executed_price);
                     if sent.is_some_and(|price| price <= 0.0) {
@@ -1940,10 +1941,15 @@ impl Woo {
             if let Some(key) = key {
                 self.account.fills.insert(key, cx.now);
             }
-            let delivery = prepared.delivery();
+            let delivery = delivered.with_average(
+                prepared.delivery(),
+                cumulative,
+                r.average_executed_price,
+                Arithmetic::Binary,
+            );
             self.account
-                .execution_cumulative
-                .insert(order.id.clone(), delivery.next().quantity());
+                .delivered
+                .insert(order.id.clone(), delivery.next());
             let fill = Fill {
                 // Without `executedQuantity` the delivery is a cumulative delta that can span
                 // several executions, so it has no single execution identity.
@@ -2064,9 +2070,7 @@ impl Woo {
             self.account
                 .cumulative
                 .retain(|id, _| retained.contains(id));
-            self.account
-                .execution_cumulative
-                .retain(|id, _| retained.contains(id));
+            self.account.delivered.retain(|id, _| retained.contains(id));
             self.account.algos.retain(|id, _| retained.contains(id));
             self.account.versions.retain(|key, _| {
                 key.starts_with('$') || cx.store.market(key).is_some() || retained.contains(key)

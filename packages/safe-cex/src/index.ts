@@ -283,6 +283,7 @@ export {
   type ExchangeAccountCredentialInput,
   type ExchangeAccountCredentialSchema,
 } from './accounts/buildExchangeAccountConfig';
+export { invalidAccountField, type InvalidAccountField } from './accounts/invalidAccountField';
 export { accountToExchangeOptions, createExchangeFromAccount } from './createExchangeFromAccount';
 export type {
   ExchangeAccountConfig,

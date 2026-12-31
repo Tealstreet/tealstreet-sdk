@@ -3,6 +3,7 @@ mod account;
 mod candle_read;
 mod exchange_cancel;
 mod history;
+mod setup_problem;
 pub mod sign;
 mod socket_codec;
 mod trading;
@@ -24,6 +25,10 @@ use safe_cex_engine::{
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use wire::*;
+
+pub use setup_problem::{
+    CHANGE_NOT_SENT, INVALID_API_WALLET, INVALID_PRIVATE_KEY, INVALID_VAULT, ORDER_NOT_SENT,
+};
 
 #[derive(Clone, Default)]
 pub struct Options {
@@ -264,7 +269,13 @@ impl Hyperliquid {
     pub fn skip_builder_fee(&self) -> bool {
         self.options.skip_builder_fee
     }
-    pub fn new(options: Options) -> Self {
+    pub fn new(mut options: Options) -> Self {
+        // Spaces around a saved vault are no part of it.
+        if let Some(vault) = &mut options.vault
+            && vault.trim().len() != vault.len()
+        {
+            *vault = vault.trim().into();
+        }
         let spot_markets = options.enable_spot_markets;
         // An exempt account is settled as builder-refused, so nothing waits on an approval.
         let mut account = account::Account::default();

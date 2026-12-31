@@ -519,6 +519,9 @@ impl Effect {
     fn is_cancel(&self) -> bool {
         matches!(self, Self::Cancel(_))
     }
+    pub(super) fn changes_setting(&self) -> bool {
+        matches!(self, Self::Leverage { .. })
+    }
     /// The background referral write: silent, and nothing to reconcile.
     fn is_referral(&self) -> bool {
         matches!(self, Self::SetReferrer)

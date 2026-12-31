@@ -1973,6 +1973,33 @@ fn a_move_across_a_gap_settles_no_fill_heard_in_it() {
     )));
 }
 
+/// Positions asked for after a fill hold it, though they moved by another size or the other way.
+#[test]
+fn a_dated_read_settles_every_fill_heard_before_it() {
+    let empty = json!({ "sends": [], "journals": [] });
+    for (leg, side) in [
+        ("net", "buy"),
+        ("net", "sell"),
+        ("long", "sell"),
+        ("short", "sell"),
+    ] {
+        let bought = journaled(&empty, leg, "buy", 2.0, 1.0, T0);
+        let ledger = journaled(&bought, leg, side, 1.0, 1.0, T0 + 10.0);
+        let read = |as_of: f64, dated: bool| {
+            let positions = json!({ "long": 0.5, "short": 0.5, "net": 0.5 });
+            let op = json!({
+                "op": "currentList", "account": "main", "symbol": "BTCUSDT", "asOf": as_of,
+                "positions": positions, "held": [], "read": dated,
+            });
+            let fills = &ledger_step(&ledger, op)["journals"][0]["fills"];
+            fills.as_array().map_or(0, Vec::len)
+        };
+        assert_eq!(read(T0 + 10.0, false), 2, "{leg} {side}: no gap to settle");
+        assert_eq!(read(T0 + 5.0, true), 1, "{leg} {side}");
+        assert_eq!(read(T0 + 10.0, true), 0, "{leg} {side}");
+    }
+}
+
 #[test]
 fn a_gap_forgets_only_its_own_accounts_baselines() {
     let ledger = journaled(

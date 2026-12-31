@@ -20,6 +20,8 @@ interface Loop {
   timer: ReturnType<typeof setTimeout> | undefined;
   dueAt: number;
   attempt: number;
+  /** New evidence came while a read was running: the next one follows it this soon. */
+  within?: number;
 }
 
 /**
@@ -71,7 +73,9 @@ export const createEvidenceReads = ({ hasWork, plan }: EvidenceReadsHost) => {
     } catch {
       // the next turn asks again, and counts it as a failed read
     }
-    arm(account, loop, Math.min(delay, Math.max(nextIn, FIRST_MS)));
+    const { within } = loop;
+    loop.within = undefined;
+    arm(account, loop, !failed && within !== undefined ? within : Math.min(delay, Math.max(nextIn, FIRST_MS)));
   };
 
   /** Starts reading, unless a loop runs already. */
@@ -93,8 +97,9 @@ export const createEvidenceReads = ({ hasWork, plan }: EvidenceReadsHost) => {
     const loop = loops.get(account);
     if (!loop || failing.has(account)) return;
     loop.attempt = 0;
-    // no timer: a read is running, and the next one follows it after the first wait
-    if (loop.timer !== undefined && loop.dueAt > Date.now() + within) arm(account, loop, within);
+    // no timer: a read is running, which may have been asked for too early to hold it
+    if (loop.timer === undefined) loop.within = Math.min(loop.within ?? within, within);
+    else if (loop.dueAt > Date.now() + within) arm(account, loop, within);
   };
 
   /** Forgets one account, or every one. */
