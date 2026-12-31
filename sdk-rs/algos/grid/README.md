@@ -118,21 +118,34 @@ What the code settles where the contract leaves room:
 - **Such a stop is missing** (`State::Missing`): it protects nothing but keeps its place, so there are
   never more than four that could be live. It is saved, and stays missing on another server.
   - *With room* another goes at once. The missing one is cancelled once a list shows that one
-    (`stands_in`).
-  - *Without room* the grid pauses, names the size and asks every 8 s. After 2 minutes (`MISSING_MS`)
-    the missing one is cancelled by its ID, and the next goes first in the step that gets the answer.
-  - *It is cancelled at once* when the user adds, when the grid ends and when it holds nothing
-    (`must_prove`), and again every 8 s while that cancel has no answer.
+    (`stands_in`). Until then the grid opens nothing and can't be resumed (`replacement_unshown`),
+    also if the missing one is over sooner. After 5 s (`SHOWN_MS`) it pauses and tells the trader.
+  - *Without room* the grid pauses, names the size and asks every 8 s. After 2 minutes (`MISSING_MS`,
+    which go on through a restart) the missing one is cancelled by its ID, and the next goes first in
+    the step that gets the answer.
+  - *The new stop always goes before the cancel*, never after: two for a moment are fine, none is not.
+    When the user adds, or the grid lets go of its position, sending it is enough, so both go in one
+    step (`prove_missing`). A missing one goes by itself only without room for another, as there must
+    never be five, or if none can be sent, or when nothing is left to protect.
+  - Its cancel goes again every 8 s while it has no answer.
   - *Without an order ID* nothing can be proven. It is looked up by client ID with each list until
     that gives its ID, and then cancelled. Until then the grid stays paused, also beside another stop,
     and can't be resumed. A look-up counts only while at most one open order has that client ID, as an
     edit by the user makes a second one. If it says that the order ended, it gives only the ID: the
     cancel is the proof.
+  - **A grid stop that the trader edited belongs to the trader from then on.** So before the grid takes
+    an order ID over it compares side, size and trigger price with what it sent (`whose`). If they
+    differ it neither counts nor cancels that order, says so and stays paused.
     So one stop command that is lost on its way pauses the grid for good: nothing ever names that
     stop. The position keeps its stop, but the pause cancels the closing orders like any other.
   - *After the grid has ended* it is remembered (`leaving` in `factory.rs`) and treated the same. That
-    holds up neither a new grid on the market nor a shutdown. A restart of the server forgets it, as
-    clients keep no copy of a grid that ended; the user was told when it ended.
+    doesn't hold up a new grid on the market. It goes on while the account is let go, and a shutdown
+    waits up to 8 s for a cancel, but not for a stop without an ID. After a freeze nothing is sent, as
+    another server may trade already.
+  - **Before grids are switched on** (`TEALSTREET_GRID_STARTS`) an ended grid's missing stop has to
+    survive a restart of the server, and stops have to expire on the exchange if they arrive late.
+    Today a restart forgets such a stop, as clients keep no copy of a grid that ended; the user was
+    told when it ended.
 - **A stop that fired has closed nothing yet** (`Guard::triggered`): its close can be refused. The
   position is read first, and if it is unchanged it gets a stop again.
 - **A refused stop is dropped while another waits for its answer or covers everything**

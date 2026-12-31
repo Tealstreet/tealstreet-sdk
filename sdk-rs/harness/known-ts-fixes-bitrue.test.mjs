@@ -19,8 +19,8 @@ try {
 const id = '2334151155877155281';
 const fill = (amount, price) => ({ id, symbol: 'E-BTC-USDT', side: 'buy', amount, price, executionId: null, fee: null, timestamp: null });
 const legacy = () => [fill(0.001, 100), fill(0.002, 130), fill(0.002, 170)];
-// Four observed one-contract executions. z=4 was never reported; z=2 is late.
-const native = () => [fill(0.001, 100), fill(0.001, 130), fill(0.001, 120), fill(0.001, 170)];
+// Five one-contract executions. The frame for z=2 is late and z=4 never came: the averages around them price both.
+const native = () => [fill(0.001, 100), fill(0.001, 120), fill(0.001, 130), fill(0.001, 140), fill(0.001, 170)];
 const output = () => ({ account: { fills: legacy(), balance: { total: 71 }, orders: [{ id: 'untouched', amount: 19 }],
   positions: [{ contracts: 8 }], settings: [{ leverage: 21 }], hedged: false },
   commands: [{ error: 'native rejection' }], requests: ['unserved request'], writes: ['unexpected write'],
@@ -32,7 +32,7 @@ const patch = (tape, index, from, to) => {
   record.text = record.text.replace(from, to);
 };
 
-test('actual private tape binds four exact native executions and the known three-fill TS defect', () => {
+test('actual private tape binds five exact native executions and the known three-fill TS defect', () => {
   const ts = output();
   const before = structuredClone(ts);
   const tapeBefore = structuredClone(records);
@@ -78,7 +78,7 @@ const tapeDefects = {
   'changed native symbol': (tape) => patch(tape, 1, 'E_BTCUSDT', 'E_ETHUSDT'),
   'changed terminal status': (tape) => patch(tape, 4, '"X":"FILLED"', '"X":"PART_FILLED"'),
   'changed row fields': (tape) => patch(tape, 1, '"R":false', '"R":false,"unexpected":true'),
-  'changed cumulative placeholder': (tape) => patch(tape, 1, '"ap":"130"', '"ap":"120"'),
+  'changed average': (tape) => patch(tape, 1, '"ap":"116.666666666666666667"', '"ap":"120"'),
   'late interval delivered earlier': (tape) => {
     const rows = indices(tape); [tape[rows[1]], tape[rows[3]]] = [tape[rows[3]], tape[rows[1]]];
   },
