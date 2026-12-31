@@ -583,6 +583,13 @@ impl Hyperliquid {
             }
         }
     }
+    /// Whether a running cancel is looking after this separate stop itself.
+    pub(super) fn handles_stop(&self, stop: &Order) -> bool {
+        self.trading
+            .jobs()
+            .filter_map(|job| job.cover.as_ref())
+            .any(|cover| cover.plan.handles(stop))
+    }
     /// Whether a running cancel is protecting this entry's filled part itself.
     pub(crate) fn covers(&self, id: &str) -> bool {
         self.trading

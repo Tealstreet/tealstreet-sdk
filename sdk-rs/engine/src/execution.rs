@@ -177,7 +177,11 @@ impl Cursor {
         }
         let price = match direct {
             Some(price) => price,
-            None => finite(arithmetic.subtract(value, self.value.unwrap_or(0.0))? / amount)?,
+            None => {
+                let previous = self.value.unwrap_or(0.0);
+                let delta = arithmetic.subtract(value, previous)?;
+                derived_price(delta, previous + value, amount, self.quantity + quantity)?
+            }
         };
         positive_price(price)?;
         let mut next = observation.unwrap_or(self);
@@ -255,6 +259,7 @@ impl Cursor {
                 arithmetic,
             );
         }
+        let mut direct = None;
         let value = match average {
             Some(average) => {
                 nonnegative(average, Rejection::InvalidValue)?;
@@ -268,10 +273,11 @@ impl Cursor {
                     .or((self.quantity == 0.0).then_some(0.0))
                     .ok_or(Rejection::Unpriced)?;
                 let delta = arithmetic.subtract(quantity, self.quantity)?;
+                direct = Some(price);
                 finite(previous + finite(delta * price)?)?
             }
         };
-        self.prepare(
+        let prepared = self.prepare(
             Report::Cumulative {
                 quantity,
                 price: CumulativePrice::Value {
@@ -280,7 +286,12 @@ impl Cursor {
                 },
             },
             arithmetic,
-        )
+        )?;
+        // A price the venue reported is final: never read it back out of the quote it built.
+        Ok(prepared.map(|prepared| Prepared {
+            price: direct.unwrap_or(prepared.price),
+            ..prepared
+        }))
     }
 
     pub fn seed(quantity: f64, value: Option<f64>) -> Result<Self, Rejection> {
@@ -421,9 +432,15 @@ impl Cursor {
                             .zip(previous)
                             .map(|(value, previous)| arithmetic.subtract(value, previous))
                             .transpose()?;
-                        let price = match delta.filter(|delta| *delta > 0.0) {
-                            Some(delta) => finite(delta / amount)?,
-                            None => fallback.ok_or(Rejection::Unpriced)?,
+                        let price = match (delta.filter(|delta| *delta > 0.0), cumulative, previous)
+                        {
+                            (Some(delta), Some(value), Some(previous)) => derived_price(
+                                delta,
+                                previous + value,
+                                amount,
+                                self.quantity + quantity,
+                            )?,
+                            _ => fallback.ok_or(Rejection::Unpriced)?,
                         };
                         let next = Self::seed_with_average(quantity, cumulative, fallback)?;
                         (price, next.value)
@@ -661,7 +678,12 @@ impl PricedInterval {
         if value < previous {
             return Err(Rejection::ValueRegressed);
         }
-        let price = rounding.apply(finite(finite(value - previous)? / interval.length())?)?;
+        let price = rounding.apply(derived_price(
+            finite(value - previous)?,
+            previous + value,
+            interval.length(),
+            from.quantity + to.quantity,
+        )?)?;
         positive_price(price)?;
         Ok(Self {
             interval,
@@ -776,6 +798,32 @@ impl PreparedInterval<'_> {
         }
         self.delivery
     }
+}
+
+/// The price of an interval known only by its quote and quantity, without the
+/// binary noise of getting there (60321.6999999996). Each total carries up to
+/// three half-ulp errors, and subtracting two large totals keeps all of it, so
+/// the digits worth keeping depend on the totals, not on a fixed count. A real
+/// average moves by at most ten times what the arithmetic already lost.
+/// `quote_totals` and `quantity_totals` are both endpoints added up. Never pass
+/// a price the venue reported.
+pub fn derived_price(
+    quote: f64,
+    quote_totals: f64,
+    quantity: f64,
+    quantity_totals: f64,
+) -> Result<f64, Rejection> {
+    let price = finite(quote / quantity)?;
+    let relative = 1.5 * f64::EPSILON * (quote_totals / quote + quantity_totals / quantity + 1.0);
+    let decimals = -(2.0 * price * relative).log10();
+    if price <= 0.0 || !decimals.is_finite() {
+        return Ok(price);
+    }
+    // The cast saturates, so an error above one whole unit keeps whole units.
+    let clean = format!("{price:.*}", decimals.floor() as usize)
+        .parse()
+        .unwrap_or(price);
+    Ok(if clean > 0.0 { clean } else { price })
 }
 
 fn finite(value: f64) -> Result<f64, Rejection> {
@@ -1256,6 +1304,94 @@ mod tests {
             ),
             Err(Rejection::InvalidQuantity)
         );
+    }
+
+    /// `lots` already filled at `average`, then `last` lots at `price`, reported as a running average.
+    fn suffix_price(lots: f64, average: f64, last: f64, price: f64) -> f64 {
+        let total = lots + last;
+        let running = (lots * average + last * price) / total;
+        Cursor::seed(lots, Some(average * lots))
+            .unwrap()
+            .prepare_average(total, Some(running), None, Arithmetic::Binary)
+            .unwrap()
+            .unwrap()
+            .price()
+    }
+
+    #[test]
+    fn a_price_derived_from_running_averages_is_clean_whatever_was_filled_before() {
+        for (average, price) in [
+            (60321.413256789, 60321.7),
+            (0.0000123399871, 0.00001234),
+            (1.23456789, 1.2345),
+            (98765.4321, 98765.0),
+        ] {
+            for lots in [1, 20, 57, 111, 400, 9_999, 1_000_000] {
+                for last in 1..=4 {
+                    assert_eq!(
+                        suffix_price(lots as f64, average, last as f64, price),
+                        price,
+                        "{lots} lots at {average}, then {last}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_real_average_keeps_its_place_between_two_price_steps() {
+        // One third of the way between 60321.7 and 60321.8.
+        let real = 60321.7 + 0.1 / 3.0;
+        for lots in [1.0, 57.0, 400.0] {
+            let price = suffix_price(lots, 60321.413256789, 3.0, real);
+            assert!((price - real).abs() < 1e-7, "{price}");
+        }
+        // Close to a step, but not on it.
+        assert_eq!(
+            suffix_price(57.0, 60321.413256789, 3.0, 60321.700001),
+            60321.700001
+        );
+    }
+
+    #[test]
+    fn a_reported_price_is_never_rounded() {
+        let reported = 60321.700000000004;
+        let seed = Cursor::seed(400.0, Some(400.0 * 60321.413256789)).unwrap();
+        let suffix = seed
+            .prepare_average(401.0, None, Some(reported), Arithmetic::Binary)
+            .unwrap()
+            .unwrap();
+        assert_eq!(suffix.price(), reported);
+        for price in [
+            CumulativePrice::Direct(reported),
+            CumulativePrice::Value {
+                cumulative: None,
+                fallback: Some(reported),
+            },
+        ] {
+            let report = Report::Cumulative {
+                quantity: 401.0,
+                price,
+            };
+            let prepared = seed.prepare(report, Arithmetic::Binary).unwrap().unwrap();
+            assert_eq!(prepared.price(), reported);
+        }
+        let observed = seed
+            .prepare_observed_average(
+                401.0,
+                None,
+                Some(60321.0),
+                Some(reported),
+                Arithmetic::Binary,
+            )
+            .unwrap();
+        assert_eq!(observed.delivery().unwrap().price(), reported);
+    }
+
+    #[test]
+    fn a_derived_price_smaller_than_its_own_error_is_still_a_price() {
+        let price = derived_price(1e-9, 1e12, 1.0, 1.0).unwrap();
+        assert_eq!(price, 1e-9);
     }
 
     #[test]
