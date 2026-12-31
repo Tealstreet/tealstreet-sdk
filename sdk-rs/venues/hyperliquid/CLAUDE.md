@@ -85,6 +85,10 @@ A plain cancel answered "never placed, already canceled, or filled" reads the or
 with a `notSent` row, `triggered` or unread is Unknown. Never turn that answer back into success.
 README "A plain cancel never reports". In tests answer it with `support::answer_final`.
 
+**Never fill in the other half of a leverage or margin change from the store (TEAL-1470).** HL's action carries
+both, and only the account's own answer is current. `trading/setting_read.rs` reads it first and refuses when it cannot. In tests answer
+that read with `support::unchanged_setting`. README "A leverage or margin change first reads".
+
 **Reads an order waits on are critical (TEAL-797).** The client-ID lookup that settles a
 lost placement, and an opening amend's approval read, are critical and slot-free. Under many
 accounts' reconciliation debt a normal or bulk read is never admitted. Do not move them back to

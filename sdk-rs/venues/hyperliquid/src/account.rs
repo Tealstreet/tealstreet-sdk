@@ -132,6 +132,16 @@ pub enum Request {
         id: String,
         check: crate::trading::AmendRead,
     },
+    /// The setting a leverage or margin change leaves as it is.
+    ChangeSetting {
+        symbol: String,
+        read: crate::trading::AmendRead,
+    },
+    /// The account that read needs, on a page that never looked it up.
+    ChangeRole {
+        symbol: String,
+        read: crate::trading::AmendRead,
+    },
     /// A protective amend's mark, read on demand when the stream's is too old.
     AmendMark {
         id: String,
@@ -172,6 +182,8 @@ impl Request {
             | Self::AmendFinal { .. }
             | Self::Cover { .. }
             | Self::CancelCheck { .. }
+            | Self::ChangeSetting { .. }
+            | Self::ChangeRole { .. }
             | Self::AmendMark { .. } => (ReadPriority::Foreground, false),
         };
         ReadClass { priority, staged }
@@ -196,6 +208,8 @@ impl Request {
             Self::AmendFinal { .. } => "amendFinal",
             Self::Cover { .. } => "cancelStop",
             Self::CancelCheck { .. } => "cancelCheck",
+            Self::ChangeSetting { .. } => "changeSetting",
+            Self::ChangeRole { .. } => "changeRole",
             Self::AmendMark { .. } => "amendMark",
         }
     }
@@ -330,6 +344,10 @@ pub(crate) struct AttachedOrder {
 }
 
 impl Account {
+    /// Whether Hyperliquid confirmed a change of this setting in the last `ms`.
+    pub(crate) fn setting_changed_within(&self, symbol: &str, now: f64, ms: f64) -> bool {
+        (self.settings_barriers.get(symbol)).is_some_and(|barrier| now - barrier.at < ms)
+    }
     /// A refused or ended entry frees its client ID, and the next one may have no stop.
     pub(crate) fn forget_minted_stop(&mut self, entry: &str) {
         self.minted_stops.retain(|(kept, _)| kept != entry);
@@ -588,7 +606,7 @@ impl Hyperliquid {
     ) {
         // Frame-fed: account state arrives as frames; only the builder approval
         // a cancel-then-replace amend needs, that amend's own reads, and the settings of a
-        // coin whose change got no answer are read.
+        // coin that is changed, or whose change got no answer, are read.
         if cx.frame_fed() {
             match &account_request {
                 Request::Builder { .. }
@@ -601,6 +619,8 @@ impl Hyperliquid {
                 | Request::Cover { .. }
                 | Request::CancelCheck { .. }
                 | Request::AmendMark { .. }
+                | Request::ChangeSetting { .. }
+                | Request::ChangeRole { .. }
                 | Request::Asset { .. } => {}
                 _ => return,
             }
@@ -608,6 +628,7 @@ impl Hyperliquid {
         let weight = match &account_request {
             Request::Role
             | Request::AmendRole { .. }
+            | Request::ChangeRole { .. }
             | Request::Cover {
                 read: crate::trading::CoverRead::Role,
                 ..
@@ -1014,7 +1035,7 @@ impl Hyperliquid {
         self.spot || m.is_spot != Some(true)
     }
     pub(crate) fn seed_setting(&self, m: &Market) -> MarketSetting {
-        // HIP-3 assets get no activeAssetData, so this seed is what writes start from;
+        // HIP-3 assets get no activeAssetData feed, so this seed is what a flat one shows;
         // TS writes every HIP-3 asset isolated.
         let isolated = self.isolated_only.contains(&m.symbol) || m.id.contains(':');
         MarketSetting {
@@ -2037,6 +2058,23 @@ impl Hyperliquid {
                     );
                 }
             }
+            Request::ChangeRole { symbol, read } => {
+                if self.user().is_none() {
+                    self.apply_role(raw);
+                }
+                if self.user().is_some() {
+                    self.read_change_setting(cx, &symbol, read);
+                } else {
+                    self.change_setting_read(cx, read, None);
+                }
+            }
+            Request::ChangeSetting { symbol, read } => {
+                let row = serde_json::from_str::<ActiveAsset>(raw)
+                    .ok()
+                    .filter(|row| self.symbol(&row.coin) == Some(symbol.as_str()))
+                    .map(|row| (row.leverage.value, row.leverage.kind != "cross"));
+                self.change_setting_read(cx, read, row);
+            }
             Request::AmendQuote { id, amend, symbol } => {
                 self.amend_quote_answered(cx, &id, amend, &symbol, Some(raw));
             }
@@ -2657,6 +2695,9 @@ impl Hyperliquid {
             Request::CancelCheck { id, check } => {
                 self.cancel_check_read(cx, &id, check, Err(error))
             }
+            Request::ChangeSetting { read, .. } | Request::ChangeRole { read, .. } => {
+                self.change_setting_read(cx, read, None);
+            }
             Request::AmendQuote { id, amend, symbol } => {
                 self.amend_quote_answered(cx, &id, amend, &symbol, None);
             }
@@ -2932,6 +2973,53 @@ impl Hyperliquid {
             self.account.state_refresh_timer = Some(cx.set_timer(350.0));
         }
         self.refresh_asset_setting(cx, symbol);
+    }
+    /// Asks for the setting `symbol` has now, for the change `read` belongs to.
+    pub(crate) fn read_change_setting(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        symbol: &str,
+        read: crate::trading::AmendRead,
+    ) {
+        #[derive(Serialize)]
+        struct Read<'a> {
+            r#type: &'static str,
+            user: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            coin: Option<&'a str>,
+        }
+        let symbol = symbol.to_owned();
+        let (body, request) = match (self.user(), self.coin(cx, &symbol)) {
+            (Some(user), Some(coin)) => (
+                Read {
+                    r#type: "activeAssetData",
+                    user,
+                    coin: Some(coin),
+                },
+                Request::ChangeSetting {
+                    symbol: symbol.clone(),
+                    read,
+                },
+            ),
+            // Elsewhere the start already looks the account up.
+            (None, Some(_)) if cx.frame_fed() && self.options.key.is_some() => (
+                Read {
+                    r#type: "userRole",
+                    user: self.options.key.as_deref().unwrap_or_default(),
+                    coin: None,
+                },
+                Request::ChangeRole {
+                    symbol: symbol.clone(),
+                    read,
+                },
+            ),
+            _ => {
+                self.change_setting_read(cx, read, None);
+                return;
+            }
+        };
+        let body = serde_json::to_string(&body).unwrap();
+        self.read_body(cx, body, request);
     }
     fn refresh_asset_setting(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
         #[derive(Serialize)]

@@ -83,6 +83,10 @@ fn refused(command: Command, answer: &Value) -> (Value, Value) {
                     sent = Some(body["action"].clone());
                     reply(&mut engine, request, 200, &answer.to_string());
                 }
+                Action::Http(request) if support::reads_setting(request) => {
+                    let body = support::unchanged_setting(&engine, request);
+                    reply(&mut engine, request, 200, &body);
+                }
                 Action::Notice(Notice::CommandFailed { command: 77, error }) => {
                     assert!(failure.is_none(), "one terminal notice");
                     failure = Some(serde_json::to_value(error).expect("error JSON"));
