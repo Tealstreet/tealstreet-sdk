@@ -266,6 +266,80 @@ fn our_own_entry_with_neither_is_known_whichever_comes_first() {
             r#"{"arg":{"channel":"orders"},"data":[{"orderId":"8","symbol":"BTCUSDT","size":"2","baseVolume":"0","price":"95","side":"buy","orderType":"limit","status":"live"}]}"#,
         );
         amend(&mut h, 3, "8");
+        let modify = h.take("/modify-order");
+        h.reply(
+            modify.id,
+            200,
+            r#"{"code":"40017","msg":"refused","data":null}"#,
+        );
+        // Only its first message is ours: the next one is about a change.
+        h.private_message(
+            r#"{"arg":{"channel":"orders"},"data":[{"orderId":"8","symbol":"BTCUSDT","size":"2","baseVolume":"0","price":"95","side":"buy","orderType":"limit","status":"live"}]}"#,
+        );
+        h.requests.clear();
+        amend(&mut h, 4, "8");
+        wrote_nothing(&h);
+        h.take(LIST);
+    }
+}
+
+/// The message may be about a stop just added on Bitget's own app.
+#[test]
+fn known_to_have_none_is_not_known_after_a_message_that_leaves_them_out() {
+    let none = json!({"presetStopLossPrice":"","presetStopSurplusPrice":""});
+    for listed_first in [false, true] {
+        let mut h = Harness::classic();
+        if listed_first {
+            // OPEN_ORDER "1" came from the list, which shows neither.
+            h.requests.clear();
+            h.private_message(
+                &json!({"arg":{"channel":"orders"},"data":[{
+                    "orderId":"1","symbol":"BTCUSDT","size":"2","baseVolume":"0","price":"90",
+                    "side":"buy","orderType":"limit","status":"live","clientOid":"caller"
+                }]})
+                .to_string(),
+            );
+            amend(&mut h, 1, "1");
+            wrote_nothing(&h);
+            h.take(LIST);
+            continue;
+        }
+        stream(&mut h, none.clone());
+        stream(&mut h, json!({}));
+        h.requests.clear();
+        amend(&mut h, 1, "7");
+        wrote_nothing(&h);
+        let read = h.take(LIST);
+        listed(
+            &mut h,
+            &read,
+            vec![row(
+                json!({"presetStopLossPrice":"80","presetStopSurplusPrice":""}),
+            )],
+        );
+        assert_eq!(h.engine.store().order("7").unwrap().stop_loss, Some(80.0));
         h.take("/modify-order");
+    }
+}
+
+/// A fill is reason enough for a message, so it says nothing new of an entry without any.
+#[test]
+fn a_fill_of_an_entry_known_to_have_none_needs_no_read() {
+    let none = json!({"presetStopLossPrice":"","presetStopSurplusPrice":""});
+    for (known, reads) in [
+        (none, false),
+        (
+            json!({"presetStopLossPrice":"80","presetStopSurplusPrice":""}),
+            true,
+        ),
+    ] {
+        let mut h = streamed(known);
+        stream(
+            &mut h,
+            json!({"baseVolume":"1","status":"partially_filled"}),
+        );
+        h.requests.clear();
+        amend(&mut h, 1, "7");
+        assert_eq!(h.requests.iter().any(|r| r.url.contains(LIST)), reads);
     }
 }

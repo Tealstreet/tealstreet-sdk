@@ -240,7 +240,7 @@ pub struct Account {
     pub presets_unread: HashSet<String>,
     /// The stop loss and take profit each classic entry was seen with while a command is at work.
     pub presets_shown: HashMap<String, [Option<f64>; 2]>,
-    /// Classic entries this engine placed or moved itself with neither, and when.
+    /// Classic entries this engine placed or moved itself with neither, and when, until their first message.
     pub plain_entries: HashMap<String, f64>,
     ws_order_clock: u64,
     ws_order_revisions: HashMap<String, u64>,

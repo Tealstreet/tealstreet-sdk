@@ -265,7 +265,7 @@ fn a_stop_the_trader_removed_is_not_put_back() {
     stream(&mut h, row("2", stops("80", "120")));
     stream(&mut h, row("2", stops("", "120")));
     listed(&mut h, vec![row("2", stops("", "120"))]);
-    told(&h, None);
+    told(&h, Some(WENT_AWAY));
     assert!(counted(&h).is_empty());
 }
 
@@ -408,6 +408,7 @@ fn a_filled_order_that_does_not_say_is_told_and_not_guessed() {
     assert!(counted(&h).is_empty());
 }
 
+const WENT_AWAY: &str = "Your BTCUSDT order was changed. Its stop loss at 80 went away after the change. If you didn’t remove it, please add it again.";
 const NOT_SET: &str = "Your BTCUSDT order was changed, but Bitget dropped its stop loss at 80, and we couldn’t set it again. Please add it now.";
 const ON_POSITION: &str = "Your BTCUSDT order was changed, and 2 BTC of it has filled. Bitget dropped its stop loss at 80 with the change, so we placed it on your position for that size.";
 const UNCONFIRMED: &str = "Your BTCUSDT order was changed, but we couldn’t confirm that it still has its stop loss at 80. Check your open orders and position.";
@@ -510,7 +511,7 @@ fn a_page_does_not_put_back_a_stop_the_trader_removed_either() {
         feed(&mut source, &mut page);
         listed(&mut page, vec![row("2", stops("", ""))]);
         if removed {
-            told(&page, None);
+            told(&page, Some(WENT_AWAY));
         } else {
             write(&mut page, "/modify-order");
         }
@@ -551,4 +552,117 @@ fn a_refused_edit_says_that_the_order_was_not_changed() {
     refuse(&mut h, &modify);
     failed(&h, "Your BTCUSDT order was not changed: ");
     assert!(counted(&h).is_empty());
+}
+
+/// The part that filled after the stop was set again has Bitget's own, for that part's size.
+#[test]
+fn a_position_stop_covers_only_what_has_none_yet() {
+    let sized = |size: &str| with(plan("loss_plan", "80"), json!({"size":size}));
+    for (rows, size) in [
+        (vec![sized("0.3")], Some("0.5")),
+        (vec![sized("0.3"), sized("0.1")], Some("0.4")),
+        // Another price, or the other kind, covers nothing.
+        (
+            vec![
+                with(sized("0.3"), json!({"triggerPrice":"81"})),
+                plan("profit_plan", "80"),
+            ],
+            Some("0.8"),
+        ),
+        (vec![sized("0.3"), sized("0.5")], None),
+        (
+            vec![with(plan("pos_loss", "80"), json!({"size":"0.1"}))],
+            None,
+        ),
+    ] {
+        let mut h = edited(stops("80", ""));
+        let filled = |size: &str, presets| with(row("2", presets), json!({"baseVolume":size}));
+        listed(&mut h, vec![filled("0.5", stops("", ""))]);
+        let (modify, _) = write(&mut h, "/modify-order");
+        accept(&mut h, &modify, "2");
+        listed(&mut h, vec![filled("0.8", stops("80", ""))]);
+        plans(&mut h, rows);
+        let Some(size) = size else {
+            assert!(h.done[0].1.is_ok());
+            wrote_nothing_more(&h);
+            continue;
+        };
+        let (place, body) = write(&mut h, "/place-tpsl-order");
+        assert_eq!(body["size"], size);
+        accept(&mut h, &place, "50");
+        let part = if size == "0.8" {
+            "that size"
+        } else {
+            "the part that had none"
+        };
+        let said = format!(
+            "Your BTCUSDT order was changed, and 0.8 BTC of it has filled. Bitget dropped its stop loss at 80 with the change, so we placed it on your position for {part}."
+        );
+        told(&h, Some(&said));
+    }
+}
+
+/// More fills while the position's stops are read: both are read at one size, or neither counts.
+#[test]
+fn a_fill_during_the_read_has_the_stops_read_again() {
+    let mut h = edited(stops("80", ""));
+    let filled = |size: &str, presets| {
+        with(
+            row("2", presets),
+            json!({"baseVolume":size,"status":"partially_filled"}),
+        )
+    };
+    listed(&mut h, vec![filled("0.5", stops("", ""))]);
+    let (modify, _) = write(&mut h, "/modify-order");
+    accept(&mut h, &modify, "2");
+    listed(&mut h, vec![filled("0.5", stops("80", ""))]);
+    stream(&mut h, filled("0.8", stops("80", "")));
+    let sized = with(plan("loss_plan", "80"), json!({"size":"0.3"}));
+    plans(&mut h, vec![sized.clone()]);
+    wrote_nothing_more(&h);
+    plans(&mut h, vec![sized]);
+    let (_, body) = write(&mut h, "/place-tpsl-order");
+    assert_eq!(body["size"], "0.5");
+}
+
+/// A list row without the two fields says nothing: no stop is set, and none is asked for.
+#[test]
+fn a_list_row_that_does_not_name_them_is_not_a_drop() {
+    let mut h = edited(stops("80", ""));
+    listed(&mut h, vec![row("2", json!({}))]);
+    told(&h, Some(UNCONFIRMED));
+    assert!(counted(&h).is_empty());
+
+    // Nor does one after the stop was set again say that it is still missing.
+    let mut h = edited(stops("80", ""));
+    listed(&mut h, vec![row("2", stops("", ""))]);
+    let (modify, _) = write(&mut h, "/modify-order");
+    accept(&mut h, &modify, "2");
+    listed(&mut h, vec![row("2", json!({}))]);
+    told(
+        &h,
+        Some(
+            "Your BTCUSDT order was changed, but Bitget dropped its stop loss at 80, and we couldn’t confirm that it went back. Check your open orders and position, and add it if missing.",
+        ),
+    );
+}
+
+/// One was dropped and is set again; the other went away by itself and is not.
+#[test]
+fn one_dropped_and_one_gone_are_told_apart() {
+    let mut h = edited(stops("80", "120"));
+    stream(&mut h, row("2", stops("", "120")));
+    stream(&mut h, row("2", stops("", "")));
+    listed(&mut h, vec![row("2", stops("", ""))]);
+    let (modify, body) = write(&mut h, "/modify-order");
+    assert_eq!(body["newPresetStopLossPrice"], "80");
+    assert!(body.get("newPresetStopSurplusPrice").is_none());
+    accept(&mut h, &modify, "2");
+    listed(&mut h, vec![row("2", stops("80", ""))]);
+    told(
+        &h,
+        Some(
+            "Your BTCUSDT order was changed. Bitget dropped its stop loss at 80 with the change, so we set it again. Its take profit at 120 went away after the change. If you didn’t remove it, please add it again.",
+        ),
+    );
 }

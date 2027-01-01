@@ -38,7 +38,13 @@ pub(super) struct Edited {
     placing: Vec<OrderType>,
     /// Those Bitget refused there.
     unplaced: Vec<OrderType>,
+    /// Those the new order showed first and then no longer had.
+    gone: Vec<OrderType>,
     filled: f64,
+    /// Times the position's stops were read again because more had filled.
+    filled_on: u8,
+    /// What the largest stop that goes on the position covers.
+    placed: f64,
     found: Found,
     sent_again: bool,
     /// Bitget refused to set them again.
@@ -47,6 +53,9 @@ pub(super) struct Edited {
     /// The edit's own result; a stop placed here is not part of it.
     ids: usize,
 }
+
+/// How often more may fill before the position's stops are taken as read.
+const FILLED_ON: u8 = 3;
 
 type Stops = [Option<f64>; 2];
 
@@ -143,7 +152,10 @@ impl BitgetFutures {
             dropped: Vec::new(),
             placing: Vec::new(),
             unplaced: Vec::new(),
+            gone: Vec::new(),
             filled: 0.0,
+            filled_on: 0,
+            placed: 0.0,
             found: Found::Unconfirmed,
             sent_again: false,
             refused: false,
@@ -190,7 +202,7 @@ impl BitgetFutures {
         let Some(rows) = self.rows(cx, body) else {
             return;
         };
-        let Some((entry, _)) = rows.into_iter().find(|(order, _)| order.id == edited.id) else {
+        let Some((entry, told)) = rows.into_iter().find(|(order, _)| order.id == edited.id) else {
             job.calls
                 .push_back(Planned::edit_read(EditRead::Detail, &edited.id, &symbol));
             return;
@@ -199,10 +211,13 @@ impl BitgetFutures {
         let newer = self.order_revision(&entry.id) > request.stream_revision;
         let now = match cx.store.order(&entry.id) {
             Some(order) if newer && !self.presets_unread(&entry.id) => stops_of(order),
-            _ => stops_of(&entry),
+            _ if told => stops_of(&entry),
+            // A row that does not name them says nothing of them.
+            _ => return,
         };
         edited.filled = entry.filled;
         let missing = self.missing(edited, now);
+        edited.gone = self.gone(edited, now, &missing);
         if missing.is_empty() {
             // What the store holds already also knows each trigger price type, which the list may not name.
             let told = (cx.store.order(&entry.id)).is_some_and(|order| stops_of(order) == now);
@@ -282,13 +297,22 @@ impl BitgetFutures {
             .push_back(Planned::edit_read(EditRead::Listed, &edited.id, &symbol));
     }
 
-    /// The legs `now` lacks, without any that was on the new order first: the trader removed that.
+    /// The legs the new order showed first and no longer has: the trader may have removed them, so
+    /// they are told and not put back.
+    fn gone(&self, edited: &Edited, now: Stops, missing: &[OrderType]) -> Vec<OrderType> {
+        (edited.all().into_iter())
+            .filter(|kind| now[index(*kind)].is_none() && !missing.contains(kind))
+            .collect()
+    }
+
+    /// The legs `now` lacks, without those `gone` names.
     fn missing(&self, edited: &Edited, now: Stops) -> Vec<OrderType> {
         let shown = self.account.presets_shown.get(&edited.id);
         (edited.legs.iter())
             .filter(|leg| now[index(leg.kind)].is_none())
-            .filter(|leg| {
-                edited.sent_again || shown.is_none_or(|shown| shown[index(leg.kind)].is_none())
+            .filter(|leg| match edited.sent_again {
+                true => edited.dropped.contains(&leg.kind),
+                false => shown.is_none_or(|shown| shown[index(leg.kind)].is_none()),
             })
             .map(|leg| leg.kind)
             .collect()
@@ -333,7 +357,9 @@ impl BitgetFutures {
             return;
         }
         if told && edited.dropped.is_empty() {
-            edited.dropped = self.missing(edited, stops_of(&entry));
+            let now = stops_of(&entry);
+            edited.dropped = self.missing(edited, now);
+            edited.gone = self.gone(edited, now, &edited.dropped);
             if edited.dropped.is_empty() {
                 edited.found = Found::Kept;
                 return;
@@ -356,20 +382,38 @@ impl BitgetFutures {
         let Some(rows) = self.rows(cx, body).filter(|rows| rows.len() < PAGE_LIMIT) else {
             return;
         };
-        let covered = |leg: &Order| {
-            rows.iter().any(|(plan, _)| {
+        // Fills since the order was read have their own stops in this answer, so count them too.
+        let filled = (cx.store.last_known_order(&edited.id)).map_or(0.0, |order| order.filled);
+        if filled > edited.filled && edited.filled_on < FILLED_ON {
+            edited.filled = filled;
+            edited.filled_on += 1;
+            let symbol = &edited.legs[0].symbol;
+            job.calls
+                .push_back(Planned::edit_read(EditRead::Plans, &edited.id, symbol));
+            return;
+        }
+        let lot = (cx.store.market(&edited.legs[0].symbol)).map_or(0.0, |m| m.precision.amount);
+        // Each part that fills can have a stop of its own. One for the whole position covers all.
+        let bare_size = |leg: &Order| {
+            let covers = (rows.iter().map(|(plan, _)| plan)).filter(|plan| {
                 plan.kind == leg.kind
                     && plan.symbol == leg.symbol
                     && plan.side == leg.side
                     && plan.price == leg.price
-                    && (plan.amount == 0.0 || plan.amount >= edited.filled)
-            })
+            });
+            let covered: f64 = covers
+                .map(|plan| match plan.amount {
+                    0.0 => f64::INFINITY,
+                    amount => amount,
+                })
+                .sum();
+            floor_lot((edited.filled - covered).max(0.0), lot)
         };
         let proven = !edited.dropped.is_empty();
         let bare: Vec<_> = (edited.legs.iter())
             .filter(|leg| !proven || edited.dropped.contains(&leg.kind))
-            .filter(|leg| !covered(leg))
-            .cloned()
+            .map(|leg| (leg.clone(), bare_size(leg)))
+            .filter(|(_, size)| *size > 0.0)
             .collect();
         if bare.is_empty() {
             edited.found = if proven { Found::SetAgain } else { Found::Kept };
@@ -379,9 +423,10 @@ impl BitgetFutures {
         if !proven {
             return;
         }
-        edited.placing = bare.iter().map(|leg| leg.kind).collect();
+        edited.placing = bare.iter().map(|(leg, _)| leg.kind).collect();
+        edited.placed = bare.iter().map(|(_, size)| *size).fold(0.0, f64::max);
         let calls: Result<Vec<_>, _> = (bare.iter())
-            .map(|leg| self.position_stop(cx, leg, edited.filled))
+            .map(|(leg, size)| self.position_stop(cx, leg, *size))
             .collect();
         match calls {
             Ok(calls) => {
@@ -396,11 +441,11 @@ impl BitgetFutures {
         &self,
         cx: &Cx<'_, Pending>,
         leg: &Order,
-        filled: f64,
+        size: f64,
     ) -> Result<Planned, VenueError> {
         let reference = crate::protective::reference(leg);
         let opts = PlaceOrderOpts {
-            amount: filled,
+            amount: size,
             stop_loss: None,
             take_profit: None,
             reduce_only: Some(true),
@@ -412,7 +457,7 @@ impl BitgetFutures {
         let mut call = (self.place_calls(cx, &[opts])?.pop())
             .ok_or_else(|| VenueError::new("Bitget stop could not be built"))?;
         // The stored position may be from before this fill and would cut the size.
-        call.payload.size = Some(num::format(filled));
+        call.payload.size = Some(num::format(size));
         Ok(call)
     }
 
@@ -521,6 +566,27 @@ impl BitgetFutures {
     }
 
     fn edit_message(&self, cx: &Cx<'_, Pending>, edited: &Edited, unknown: bool) -> Option<String> {
+        let found = self.found_message(cx, edited, unknown);
+        if edited.gone.is_empty() {
+            return found;
+        }
+        let gone = format!(
+            "Its {} went away after the change. If you didn’t remove {}, please add {} again.",
+            edited.words(&edited.gone),
+            it(&edited.gone),
+            it(&edited.gone)
+        );
+        let symbol = &edited.legs[0].symbol;
+        let found = found.unwrap_or_else(|| format!("Your {symbol} order was changed."));
+        Some(format!("{found} {gone}"))
+    }
+
+    fn found_message(
+        &self,
+        cx: &Cx<'_, Pending>,
+        edited: &Edited,
+        unknown: bool,
+    ) -> Option<String> {
         let symbol = &edited.legs[0].symbol;
         let dropped = edited.words(&edited.dropped);
         Some(match edited.found {
@@ -545,9 +611,14 @@ impl BitgetFutures {
                 };
                 let (_, unit) = self.stop_words(cx, symbol, &cover);
                 format!(
-                    "Your {symbol} order was changed, and {} {unit} of it has filled. Bitget dropped its {dropped} with the change, so we placed {} on your position for that size.",
+                    "Your {symbol} order was changed, and {} {unit} of it has filled. Bitget dropped its {dropped} with the change, so we placed {} on your position for {}.",
                     num::format(edited.filled),
-                    it(&edited.dropped)
+                    it(&edited.dropped),
+                    if edited.placed == edited.filled {
+                        "that size"
+                    } else {
+                        "the part that had none"
+                    }
                 )
             }
             Found::Unconfirmed => self.not_set(cx, edited, true),

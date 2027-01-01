@@ -228,10 +228,12 @@ See [Classic modify contract](https://www.bitget.com/docs/catalog/classic-contra
 After an accepted price or size edit of an entry with a stop loss or take profit, the new order is read
 once from the open-orders list, 2 s at most (TEAL-1560, `src/trading/edit_check.rs`). One that is gone is
 set again with a stops-only `modify-order`, which names both because Bitget cancels the one left out, and
-the list is read once more. If the order has filled, the stop goes on the position for the filled size,
-but only when Bitget showed it was dropped and no such stop is on the position. One that the new order
-showed first and then lost was removed by the trader and stays away. The trader is told whenever one was
-dropped, or could not be confirmed. Each drop counts once as `bitget.edit.stop_dropped`, with only
+the list is read once more. What has filled gets its stop on the position, but only when Bitget showed
+that it was dropped, and only for the size that has none yet: the stops already there at its price and
+kind are added up, as each part that fills can have one of its own. One that the new order showed first
+and then lost stays away, as the trader may have removed it, and the trader is told. A row that does not
+name the two fields says nothing, so nothing is set for it. The trader is told whenever one was dropped
+or could not be confirmed. Each drop counts once as `bitget.edit.stop_dropped`, with only
 `result`: `present` when it is back, `absent` when not. How Bitget answers in each case needs a live look
 on a classic account.
 

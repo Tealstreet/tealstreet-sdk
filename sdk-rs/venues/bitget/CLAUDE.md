@@ -58,9 +58,11 @@ version 3; older versions still read and keep those stops held).
 
 **A classic entry's stop loss and take profit can be "not known", which is never "none" (TEAL-1560).** The open-orders list
 names the ones an entry has. A private message that leaves the fields out says nothing, so such an entry goes into
-`Account::presets_unread` (`VENUE_STATE` version 4 tells a page). Its edit, or a cancel of only one of the two, first reads
-it from the list, 2 s at most, and is refused if that proves nothing. Whether Bitget ever leaves them out is not measured:
-the team account is UTA-only. See `src/presets.rs`.
+`Account::presets_unread`, even if it was known to have none: the message may be about one just added elsewhere. Two
+messages are no such news: the first one of an entry we placed or moved ourselves without any, and one that tells of a fill.
+`VENUE_STATE` version 4 tells a page. Its edit, or a cancel of only one of the two, first reads it from the list, 2 s at
+most, and is refused if that proves nothing. Whether Bitget ever leaves them out is not measured: the team
+account is UTA-only. See `src/presets.rs`.
 
 **A classic price or size edit is read back (TEAL-1560, `src/trading/edit_check.rs`).** Bitget documents an attached stop
 loss or take profit as kept, and that is not proven. A dropped one is set again or goes on the position, and the trader is
