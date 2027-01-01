@@ -210,37 +210,25 @@ impl MexcFutures {
         rows: &[LeverageRow],
     ) -> Rails {
         let mut rails = (self.account.rails.get(symbol).copied()).unwrap_or_else(Rails::initial);
-        let mut sides = Vec::new();
-        for row in rows {
-            if row.position_type == 1.0 {
-                rails.long = row.leverage;
-                sides.push(PositionSide::Long);
-            } else if row.position_type == 2.0 {
-                rails.short = row.leverage;
-                sides.push(PositionSide::Short);
-            }
-            rails.isolated = row.open_type == 1.0;
-        }
+        let named = |position_type: f64| {
+            (rows.iter().rfind(|r| r.position_type == position_type)).map(|r| r.leverage)
+        };
+        let (mut long, mut short) = (named(1.0), named(2.0));
         // One-way has one leverage for both directions.
         if !cx.store.hedged() {
-            match sides[..] {
-                [PositionSide::Long] => {
-                    rails.short = rails.long;
-                    sides.push(PositionSide::Short);
-                }
-                [PositionSide::Short] => {
-                    rails.long = rails.short;
-                    sides.push(PositionSide::Long);
-                }
-                _ => {}
-            }
+            (long, short) = (long.or(short), short.or(long));
         }
+        rails.long = long.unwrap_or(rails.long);
+        rails.short = short.unwrap_or(rails.short);
+        rails.isolated = rows.last().map_or(rails.isolated, |r| r.open_type == 1.0);
         if (self.account.settings_revision.get(symbol)).is_none_or(|&v| v <= revision) {
             self.account.revision += 1;
             let revision = self.account.revision;
             (self.account.settings_revision).insert(symbol.to_owned(), revision);
-            for side in sides {
-                (self.account.rail_revision).insert((symbol.to_owned(), side), revision);
+            for (side, named) in [(PositionSide::Long, long), (PositionSide::Short, short)] {
+                if named.is_some() {
+                    (self.account.rail_revision).insert((symbol.to_owned(), side), revision);
+                }
             }
             self.account.rails.insert(symbol.to_owned(), rails);
             cx.store.update_setting(symbol, |s| {
@@ -690,7 +678,8 @@ impl MexcFutures {
             .insert(p.symbol.clone(), self.account.revision);
         for side in [PositionSide::Long, PositionSide::Short] {
             if side == p.side || p.position_mode == Some(PositionMode::Oneway) {
-                (self.account.rail_revision).insert((p.symbol.clone(), side), self.account.revision);
+                (self.account.rail_revision)
+                    .insert((p.symbol.clone(), side), self.account.revision);
             }
         }
         let r = self

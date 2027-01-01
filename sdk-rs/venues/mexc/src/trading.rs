@@ -462,7 +462,12 @@ impl MexcFutures {
             .flatten()
             .and_then(|envelope| envelope.payload().ok())
             .and_then(|data| serde_json::from_str::<Vec<LeverageRow>>(data).ok())
-            .filter(|rows| !rows.is_empty());
+            .filter(|rows| {
+                let named = |r: &LeverageRow| {
+                    matches!(r.open_type, 1.0 | 2.0) && r.leverage.is_finite() && r.leverage > 0.0
+                };
+                !rows.is_empty() && rows.iter().all(named)
+            });
         let Some(rows) = rows else {
             self.setting_read_failed(cx, request.command, ErrorKind::VenueUnavailable);
             return;
