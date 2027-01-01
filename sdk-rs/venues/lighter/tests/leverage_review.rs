@@ -476,3 +476,100 @@ fn live_flat_rows_read_their_percent_fraction_on_rest_and_ws() {
         );
     }
 }
+
+/// Started, with the account snapshot still out.
+fn before_the_account(meta: &str) -> (Engine<Lighter>, HttpRequest) {
+    let mut e = engine(unattributed());
+    e.start(NOW);
+    let mut account = None;
+    for _ in 0..30 {
+        let mut actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        actions.sort_by_key(|a| !matches!(a, Action::Http(r) if r.url.contains("exchangeStats")));
+        if actions.is_empty() {
+            break;
+        }
+        for action in actions {
+            match action {
+                Action::Http(r) if r.url.contains("/account?") => account = Some(r),
+                Action::Http(r) => {
+                    let body = if r.url.contains("orderBook") {
+                        meta
+                    } else if r.url.contains("exchangeStats") {
+                        r#"{"code":200,"order_book_stats":[{"market_id":1,"last_trade_price":"100","mark_price":"100","index_price":"100"},{"market_id":2,"last_trade_price":"200","mark_price":"200","index_price":"200"}]}"#
+                    } else {
+                        OPEN
+                    };
+                    reply(&mut e, &r, 200, body);
+                }
+                Action::WsConnect { socket, .. } => e.handle(NOW, Event::WsOpened { socket }),
+                _ => {}
+            }
+        }
+    }
+    (e, account.expect("the account is read"))
+}
+
+#[test]
+fn a_mode_is_unknown_until_the_account_is_read_and_then_its_own_or_the_default() {
+    let isolated_only = META.replacen(
+        r#""market_type":"perp""#,
+        r#""market_type":"perp","market_config":{"market_margin_mode":1}"#,
+        1,
+    );
+    let (e, _) = before_the_account(&isolated_only);
+    let mode = |e: &Engine<Lighter>, symbol| e.store().setting(symbol).unwrap().margin_type;
+    assert_eq!(mode(&e, "ETH"), Some(MarginType::Isolated), "its only mode");
+    assert_eq!(mode(&e, "BTC"), None);
+
+    let (mut e, account) = before_the_account(META);
+    assert_eq!(mode(&e, "ETH"), None);
+    let isolated = ACCOUNT.replace(r#""margin_mode":0"#, r#""margin_mode":1"#);
+    reply_at(&mut e, NOW + 1.0, &account, 200, &isolated);
+    assert_eq!(mode(&e, "ETH"), Some(MarginType::Isolated));
+    // Lighter lists every coin whose setting was ever changed, and this one is not listed.
+    assert_eq!(mode(&e, "BTC"), Some(MarginType::Cross));
+}
+
+/// One action carries both halves, so a change made before the account is read would guess one.
+#[test]
+fn a_change_before_the_account_is_read_is_not_sent() {
+    for command in [
+        Command::SetLeverage {
+            command: 8,
+            symbol: "BTC".into(),
+            leverage: 5.0,
+            side: None,
+        },
+        Command::SetMarginType {
+            command: 8,
+            symbol: "BTC".into(),
+            isolated: true,
+        },
+    ] {
+        let (mut e, _) = before_the_account(META);
+        e.handle(NOW + 1.0, Event::Command(command));
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            for action in safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 1.0) {
+                if let Action::Http(r) = &action
+                    && r.url.contains("nextNonce")
+                {
+                    reply(&mut e, r, 200, r#"{"code":200,"nonce":10}"#);
+                }
+                seen.push(action);
+            }
+        }
+        assert!(
+            !seen
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.contains("sendTx")))
+        );
+        let refusal = seen.iter().find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 8, error }) => Some(error),
+            _ => None,
+        });
+        let refusal = refusal.expect("the trader is told");
+        assert!(refusal.message.contains("The change wasn't sent"));
+        assert_eq!(refusal.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    }
+}

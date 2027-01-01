@@ -1035,8 +1035,15 @@ impl Hyperliquid {
         self.spot || m.is_spot != Some(true)
     }
     pub(crate) fn seed_setting(&self, m: &Market) -> MarketSetting {
-        // Hyperliquid's own default, builder exchanges included, until the coin's setting is read.
-        let isolated = self.isolated_only.contains(&m.symbol);
+        // The account's own mode is unknown until the coin's setting is read. Known before that: a
+        // market with one mode, and Hyperliquid's default where there is no account or no mode.
+        let margin_type = if self.isolated_only.contains(&m.symbol) {
+            Some(MarginType::Isolated)
+        } else {
+            let own = !self.options.public_data_only
+                && (self.user().is_some() || self.options.key.is_some());
+            (!own || self.spot || m.is_spot == Some(true)).then_some(MarginType::Cross)
+        };
         MarketSetting {
             leverage: if self.spot || m.is_spot == Some(true) {
                 1.0
@@ -1045,11 +1052,7 @@ impl Hyperliquid {
             },
             buy_leverage: None,
             sell_leverage: None,
-            margin_type: Some(if isolated {
-                MarginType::Isolated
-            } else {
-                MarginType::Cross
-            }),
+            margin_type,
         }
     }
     pub(crate) fn startup_private_stage(&self) -> &'static str {
@@ -4677,7 +4680,7 @@ impl Hyperliquid {
                 leverage: 20.0,
                 buy_leverage: None,
                 sell_leverage: None,
-                margin_type: Some(MarginType::Cross),
+                margin_type: None,
             });
             let ps = if end > 0.0 {
                 PositionSide::Long

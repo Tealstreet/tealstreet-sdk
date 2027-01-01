@@ -184,7 +184,7 @@ pub struct Account {
 #[derive(Default)]
 pub struct Snapshot {
     positions: Vec<Position>,
-    settings: Vec<(String, f64, MarginType)>,
+    settings: Vec<(String, f64, Option<MarginType>)>,
     known_settings: HashSet<String>,
     unconfirmed_positions: HashSet<String>,
     equity: f64,
@@ -748,26 +748,27 @@ impl Lighter {
             return;
         }
         cx.store.set_hedged(false);
-        for m in cx.store.markets().to_vec() {
-            let mode = self.metadata.get(&m.symbol).map_or(0, |v| v.margin_mode);
-            let leverage = self.default_leverage(&m);
-            cx.store.update_setting(&m.symbol, |s| {
-                s.leverage = leverage;
-                s.margin_type = Some(if mode == 1 {
-                    MarginType::Isolated
-                } else {
-                    MarginType::Cross
-                });
-            });
-        }
-        if self.options.public_data_only
+        let no_account = self.options.public_data_only
             || (self.options.identity.is_none() && !self.options.remote_signer)
             || self
                 .options
                 .api_key_index
                 .as_deref()
-                .is_none_or(str::is_empty)
-        {
+                .is_none_or(str::is_empty);
+        for m in cx.store.markets().to_vec() {
+            let leverage = self.default_leverage(&m);
+            // An account's own mode is unknown until its snapshot is read.
+            let margin_type = if self.isolated_only(&m.symbol) {
+                Some(MarginType::Isolated)
+            } else {
+                no_account.then_some(MarginType::Cross)
+            };
+            cx.store.update_setting(&m.symbol, |s| {
+                s.leverage = leverage;
+                s.margin_type = margin_type;
+            });
+        }
+        if no_account {
             cx.store.set_positions(vec![]);
             cx.store.set_orders(vec![]);
             cx.store.set_balance(Balance::default());
@@ -1449,7 +1450,7 @@ impl Lighter {
         cx: &mut Cx<'_, Pending>,
         wire: PositionWire<'_>,
         market_hint: Option<&str>,
-    ) -> Option<(Option<Position>, String, f64, MarginType)> {
+    ) -> Option<(Option<Position>, String, f64, Option<MarginType>)> {
         let id = if wire.market_id.0.is_empty() {
             market_hint.unwrap_or_default()
         } else {
@@ -1464,13 +1465,7 @@ impl Lighter {
         let meta = self.metadata.get(symbol);
         let margin_type = margin(wire.margin_mode.as_ref())
             .or_else(|| cx.store.setting(symbol).and_then(|s| s.margin_type))
-            .unwrap_or_else(|| {
-                if meta.is_some_and(|m| m.margin_mode == 1) {
-                    MarginType::Isolated
-                } else {
-                    MarginType::Cross
-                }
-            });
+            .or_else(|| self.isolated_only(symbol).then_some(MarginType::Isolated));
         let leverage = wire
             .leverage
             .as_ref()
@@ -1511,7 +1506,7 @@ impl Lighter {
                     .cloned()
                     .map(|mut p| {
                         p.leverage = leverage;
-                        p.margin_type = Some(margin_type);
+                        p.margin_type = margin_type;
                         p
                     }),
                 symbol.into(),
@@ -1540,7 +1535,7 @@ impl Lighter {
             } else {
                 liquidation <= entry
             };
-        if margin_type == MarginType::Isolated && wrong_side && entry > 0.0 {
+        if margin_type == Some(MarginType::Isolated) && wrong_side && entry > 0.0 {
             let allocated = wire
                 .allocated_margin
                 .as_ref()
@@ -1589,7 +1584,7 @@ impl Lighter {
                 entry_price: entry,
                 notional: wire.position_value.map_or(contracts * entry, |n| n.0.abs()),
                 leverage,
-                margin_type: Some(margin_type),
+                margin_type,
                 position_mode: Some(PositionMode::Oneway),
                 unrealized_pnl,
                 realized_pnl: wire.realized_pnl.map(|n| n.0),
@@ -2252,14 +2247,19 @@ impl Lighter {
             }
             let (leverage, margin) = provided.unwrap_or_else(|| {
                 let old = cx.store.setting(&m.symbol);
-                (
-                    old.map_or_else(|| self.default_leverage(&m), |s| s.leverage),
-                    old.and_then(|s| s.margin_type).unwrap_or(MarginType::Cross),
-                )
+                // Lighter lists every coin whose setting was ever changed. One it leaves out is on
+                // its default, cross, unless a row could not be read.
+                let margin = old.and_then(|s| s.margin_type).or_else(|| {
+                    (snapshot.coverage)
+                        .allows_absence(&m.symbol)
+                        .then_some(MarginType::Cross)
+                });
+                let leverage = old.map_or_else(|| self.default_leverage(&m), |s| s.leverage);
+                (leverage, margin)
             });
             cx.store.update_setting(&m.symbol, |s| {
                 s.leverage = leverage;
-                s.margin_type = Some(margin);
+                s.margin_type = margin;
             });
         }
         // Equity, free and used are native aggregates. PnL sums the committed rows
@@ -3024,7 +3024,7 @@ impl Lighter {
                         .insert(symbol.clone(), self.account.revision);
                     cx.store.update_setting(&symbol, |s| {
                         s.leverage = leverage;
-                        s.margin_type = Some(margin);
+                        s.margin_type = margin;
                     });
                     if let Some(position) = position {
                         cx.store.upsert_position(position);

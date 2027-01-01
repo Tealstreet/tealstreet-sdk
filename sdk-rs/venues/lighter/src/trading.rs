@@ -33,6 +33,7 @@ const POSITION_READ_TIMEOUT_MS: f64 = 10_000.0;
 // so the group proof bound matches POSITION_READ_TIMEOUT_MS; refine at live smoke.
 const GROUP_PROOF_BOUND_MS: u32 = 10_000;
 const GROUP_PENDING_MESSAGE: &str = "is awaiting confirmation of its grouped placement";
+const SETTING_UNREAD: &str = "The change wasn't sent. Please try again.";
 const RATE_MESSAGE: &str = "Lighter rate limit is active; wait before retrying. Limits can apply to IP, account or transaction quota.";
 /// A 21104 the fresh-nonce retry could not clear: the transaction was not accepted.
 const NONCE_REASON: &str =
@@ -1477,7 +1478,11 @@ impl Lighter {
                     .store
                     .market(symbol)
                     .ok_or_else(|| format!("Market {symbol} not found"))?;
+                // One action carries both halves, so the half not asked for must be the account's own.
                 let setting = cx.store.setting(symbol);
+                let margin_type = (setting.and_then(|s| s.margin_type))
+                    .or_else(|| (self.isolated_only(symbol)).then_some(MarginType::Isolated))
+                    .ok_or(SETTING_UNREAD)?;
                 let previous_leverage = setting
                     .map(|s| s.leverage)
                     .filter(|n| n.is_finite() && *n > 0.0)
@@ -1491,16 +1496,7 @@ impl Lighter {
                     market.limits.leverage.min,
                     market.limits.leverage.max,
                 )?);
-                let isolated = isolated.unwrap_or_else(|| {
-                    setting
-                        .and_then(|s| s.margin_type)
-                        .map(|m| m == MarginType::Isolated)
-                        .unwrap_or_else(|| {
-                            self.metadata
-                                .get(symbol)
-                                .is_some_and(|m| m.margin_mode == 1)
-                        })
-                });
+                let isolated = isolated.unwrap_or(margin_type == MarginType::Isolated);
                 Ok((
                     vec![sign::Transaction::Leverage {
                         market_id: market_id(cx, symbol)?,

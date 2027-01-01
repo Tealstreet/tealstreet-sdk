@@ -672,6 +672,7 @@ impl Venue for BitunixFutures {
             fresh_positions: true,
             // Live 2026-12-24: no stop is listed for the filled part until the entry has ended.
             attached_stop_starts_when_whole: true,
+            leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -1252,6 +1253,7 @@ impl Venue for BitunixFutures {
                     self.sync_futures(cx);
                 }
             }
+            Command::FetchLeverage { symbol, .. } => self.fetch_leverage(cx, symbol),
             Command::UnsubscribeCandles {
                 symbol,
                 interval: i,

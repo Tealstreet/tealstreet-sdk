@@ -5563,8 +5563,14 @@ export class RustEngineExchange extends BaseExchange {
         cached.sellLeverage > 0;
       if (query === 'settings') return usable ? cached : null;
       // Metadata-refreshed rails answer from settings once loaded; before the
-      // first refresh (a flat, freshly selected symbol) the venue is read.
-      if (query === 'onMetadata' && usable) return cached;
+      // first refresh (a flat, freshly selected symbol) the venue is read. Rails without
+      // their margin mode are defaults, except where a venue has only one mode.
+      if (
+        query === 'onMetadata' &&
+        usable &&
+        (cached.marginType !== undefined || exchangeMetadata[this.name].marginTypes.length < 2)
+      )
+        return cached;
       // The venue read needs the engine; the worker's frames bring the result back.
       if (this.routesToWorker)
         return (await this.callWorker('fetchLeverageForSymbol', symbol)) as FetchedLeverage | null;
