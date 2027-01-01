@@ -7,6 +7,18 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2027-01-01 — combined is raised once for the fixes of one evening
+
+Several engine fixes merge today, and each adds a little to this module. Master `c18bef1b` left about 10 KB under the cap, so #5079,
+#5100 and #5110 are over it in CI for the same reason. This raises it once for all of them, ahead of their merges. CI measured
+#5079 (`79efdf0a`), the largest head so far, at the size below, 61720 B over: a cancel of a whole symbol now also reads the
+exchange's own order list (TEAL-1215). The cap is rule 17 on that: plus the 131072 B reserve, rounded up to a KiB. #5089
+builds on #5079 and adds about 37 KB more, which the reserve holds. The family caps stay.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [25509144](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53157681121/job/164611301860) | 25447424 | 25640960 |
+
 ## 2026-12-31 — #4804 raises combined for a filled part's own stop before a cancel
 
 A cancel of a partly filled order now places the filled part's stop first on BloFin too, from the engine's shared `cover`

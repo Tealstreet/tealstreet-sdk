@@ -932,8 +932,8 @@ the 10% and the margin are read from `safe_cex_engine::order_minimum::HYPERLIQUI
   and the adding limits in the same command. A move that would land there is refused before the cancel, so the old stop stays.
 - `mark_whole` decides once, when the command arrives, whether a reduce-only stop closes the whole
   position, and takes its size away if so. The check and the wire (`s: "0"`, `positionTpsl`) both read
-  that. Market orders in the command count as filled whether or not the fill was seen; limits do not,
-  so a limit that closes the rest never makes a smaller stop whole.
+  that. The rule is shared with KuCoin (`engine/src/whole_stop.rs`). Market orders in the command count as filled
+  whether or not the fill was seen; limits do not, so a limit that closes the rest never makes a smaller stop whole.
 - A stop with `attachedStopScope: "order"` keeps its size, so it never counts as whole: under the minimum it is
   refused even when it covers everything open. On an entry the scope changes nothing.
 - While the position list is incomplete or stale a new stop is not refused, but a move of a sized one

@@ -4,6 +4,7 @@ import type { MessageHandlerStatsType, OrderFillEvent, Writable } from '../types
 import type { BookSizeMarket } from '../utils/bookSizes';
 import type { FrameBook } from './bookFrames';
 import type { FrameCandle } from './candleFrames';
+import type { SecondPosition } from './secondPosition';
 
 import { dequal } from 'dequal';
 
@@ -397,6 +398,20 @@ export class FrameStore {
     const [version, flags = 0] = this.venueState ?? [];
     if ((version !== 1 && version !== 2) || !(flags & 1)) return undefined;
     return flags & 2 ? 'uta' : 'classic';
+  }
+  private secondPositionsOf?: { state: Uint8Array; rows: readonly SecondPosition[] };
+  /**
+   * OKX's `SecondPosition` rows: JSON behind the two VENUE_STATE bytes (`export_venue_state` in `sdk-rs/venues/okx`).
+   * Meaningful on an OKX stream only. An engine that does not write them has none.
+   */
+  get secondPositions(): readonly SecondPosition[] {
+    const state = this.venueState;
+    if (!state || state[0] !== 1 || state.length <= 2) return [];
+    if (this.secondPositionsOf?.state !== state) {
+      const rows = JSON.parse(new TextDecoder().decode(state.subarray(2))) as SecondPosition[];
+      this.secondPositionsOf = { state, rows };
+    }
+    return this.secondPositionsOf.rows;
   }
 
   version(section: FrameSection): number {

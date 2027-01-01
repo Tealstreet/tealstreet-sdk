@@ -1,3 +1,4 @@
+import type { SecondPosition } from '../../store/secondPosition';
 import type {
   AccountAuthResult,
   AlgoStopAllResult,
@@ -885,6 +886,14 @@ export class RustEngineExchange extends BaseExchange {
   /** From the frames, not the once-only startup event: a late tab and a promoted account read it right. */
   get bitgetAccountMode() {
     return this.name.startsWith('bitget') ? this.store.bitgetAccountMode : undefined;
+  }
+
+  /**
+   * Open positions `store.positions` does not list, because the listed one has their ID (`secondPositionOf`):
+   * OKX holds cross and isolated apart (TEAL-1317). No stop, close or Auto SL of ours acts on them.
+   */
+  get secondPositions(): readonly SecondPosition[] {
+    return this.name.startsWith('okx') ? this.store.secondPositions : [];
   }
 
   private nativeStartupTags: Record<string, string> = {};

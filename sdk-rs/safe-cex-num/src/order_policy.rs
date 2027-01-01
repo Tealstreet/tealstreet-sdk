@@ -249,7 +249,7 @@ pub fn down_size_reduce_order<T: Borrow<PlaceOrderOpts> + BorrowMut<PlaceOrderOp
     } else {
         order.amount
     };
-    let mut reduced_size = math_min(order_amount_base, position.contracts);
+    let mut available = position.contracts;
     for ahead in orders.iter().filter(|o| {
         o.symbol == order.symbol
             && o.side == order.side
@@ -262,8 +262,9 @@ pub fn down_size_reduce_order<T: Borrow<PlaceOrderOpts> + BorrowMut<PlaceOrderOp
             && ((order.side == OrderSide::Buy && o.price.to_number() >= price)
                 || (order.side == OrderSide::Sell && o.price.to_number() <= price))
     }) {
-        reduced_size -= ahead.amount;
+        available -= ahead.amount;
     }
+    let reduced_size = math_min(order_amount_base, available);
     if reduced_size <= 0.0 {
         return input;
     }

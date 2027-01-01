@@ -102,6 +102,7 @@ pub mod store;
 pub mod test_support;
 pub mod time;
 pub mod url;
+pub mod whole_stop;
 pub mod wire;
 pub mod write_plan;
 
