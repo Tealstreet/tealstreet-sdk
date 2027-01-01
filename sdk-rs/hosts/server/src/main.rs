@@ -14,6 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env()?;
     let resident_limits = ResidentLimits::from_env()?;
     let flowstack_limits = FlowstackLimits::from_env()?;
+    let hyperliquid_streams = safe_cex_exchange_server::config::hyperliquid_streams_from_env()?;
     let flowstack_jwks = std::env::var("FLOWSTACK_JWKS").ok();
     let verifier = Verifier::new(PROXY_PUBLIC_KEY)?.with_flowstack(flowstack_jwks.as_deref())?;
     if flowstack_jwks.is_some_and(|jwks| !jwks.trim().is_empty()) {
@@ -37,6 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Registry::new(threads, config.account_flush, config.resume_grace)
                 .with_resident_limits(resident_limits)
                 .with_flowstack_limits(flowstack_limits)
+                .with_hyperliquid_streams(hyperliquid_streams)
                 .with_router_lease(config.router_lease.clone())
                 .with_partner_accounts(PartnerAccounts::new(hyperliquid_roles()?))
                 .with_events(outbox.clone()),

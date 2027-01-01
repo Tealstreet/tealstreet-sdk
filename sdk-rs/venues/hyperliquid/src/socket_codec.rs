@@ -273,15 +273,7 @@ impl Hyperliquid {
         let Some(epoch) = self.connection.feed.and_then(|feed| cx.socket_epoch(feed)) else {
             return;
         };
-        let before = (self.connection.account_outage).replace(AccountOutage::Refused);
-        if before != Some(AccountOutage::Refused) {
-            cx.set_account_stream_refused(true);
-            cx.notice(
-                safe_cex_engine::Level::Warn,
-                code::SUBSCRIPTION_REJECTED,
-                ACCOUNT_REFUSED,
-            );
-        }
+        self.begin_account_refusal(cx);
         if self.connection.private_bootstrap.refused {
             return;
         }
@@ -296,6 +288,18 @@ impl Hyperliquid {
         watch.pending = true;
         watch.refused = true;
         self.watch_private_snapshots(cx, epoch);
+    }
+
+    fn begin_account_refusal(&mut self, cx: &mut Cx<'_, Pending>) {
+        let before = (self.connection.account_outage).replace(AccountOutage::Refused);
+        if before != Some(AccountOutage::Refused) {
+            cx.set_account_stream_refused(true);
+            cx.notice(
+                safe_cex_engine::Level::Warn,
+                code::SUBSCRIPTION_REJECTED,
+                ACCOUNT_REFUSED,
+            );
+        }
     }
 
     /// Ends a refusal once the account's state streams and no topic of it waits for an answer.
@@ -934,9 +938,14 @@ impl Hyperliquid {
                 }
                 self.schedule_socket_refresh(cx, false);
             }
-            LifecycleEvent::Retired { epoch, .. } => {
+            LifecycleEvent::Retired {
+                epoch, close_code, ..
+            } => {
                 if self.connection.feed != Some(epoch.feed()) {
                     return Err(SocketError::Stale);
+                }
+                if close_code == Some(safe_cex_engine::socket::ADDRESSES_FULL) {
+                    self.begin_account_refusal(cx);
                 }
                 self.clear_private_snapshot_watch(cx);
                 self.connection.open = false;

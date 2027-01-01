@@ -210,3 +210,46 @@ fn a_trader_closes_and_sets_a_stop_while_the_account_is_refused() {
         assert_eq!(world.orders[0]["r"], true, "{order}");
     }
 }
+
+/// A host with no address left does not dial: the trader hears of it, and it is tried again.
+#[test]
+fn a_host_with_no_address_left_keeps_the_account_out_of_date_and_tries_again() {
+    let mut world = World::new();
+    world.now = 2000.;
+    world.notices.clear();
+    let socket = world.socket;
+    let code = safe_cex_engine::socket::ADDRESSES_FULL;
+    world
+        .engine
+        .handle(world.now, Event::WsClosed { socket, code });
+    let wake = loop {
+        let actions: Vec<_> = prepared_now(&mut world.engine).into_iter().collect();
+        assert!(!actions.is_empty(), "it must try again");
+        let mut wake = None;
+        for action in actions {
+            match action {
+                Action::SetTimer { timer, at_ms } => {
+                    world.timers.push((timer, at_ms));
+                    wake = Some(at_ms);
+                }
+                Action::Notice(safe_cex_engine::Notice::Event(event)) => {
+                    world.notices.push(event.message.to_string());
+                }
+                _ => {}
+            }
+        }
+        if let Some(at) = wake {
+            break at;
+        }
+    };
+    assert!(!world.current());
+    let told = |world: &World| {
+        (world.notices.iter())
+            .filter(|text| text.contains("No live updates"))
+            .count()
+    };
+    assert_eq!(told(&world), 1, "{:?}", world.notices);
+    world.run(wake + 20_000.);
+    assert!(world.current(), "an address is free again");
+    assert_eq!(told(&world), 1);
+}
