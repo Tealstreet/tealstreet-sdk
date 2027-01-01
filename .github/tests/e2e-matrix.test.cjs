@@ -57,6 +57,17 @@ test('Slack summary requires the whole matrix and successful job and download ou
     write('woo', extra);
     incomplete(report(), /Invalid or partial/);
   }
+  const passed = { state: 'passed', name: 'duplicate', duration: 10 };
+  for (const result of [
+    { totalBlocked: 1 },
+    { totalBlocked: null },
+    { totalPassed: 2, tests: [passed, passed] },
+    { tests: [{ ...passed, name: ' ' }] },
+    { totalPassed: 0, totalFailed: 1, totalBlocked: 0, tests: [{ ...passed, state: 'blocked' }] },
+  ]) {
+    write('woo', result);
+    incomplete(report(), /Invalid or partial result: woo/);
+  }
   write('woo');
   incomplete(report({ E2E_JOB_RESULT: 'failure' }), /Exchange job did not succeed/);
   incomplete(report({ E2E_DOWNLOAD_RESULT: 'failure' }), /Artifact download did not succeed/);
@@ -76,7 +87,14 @@ test('Slack summary requires the whole matrix and successful job and download ou
         { state, name: 'unfinished', duration: 0 },
       ],
     });
-    incomplete(report(), /Skipped or pending tests: woo/);
+    const mixed = report();
+    incomplete(mixed, /Skipped or pending tests: woo/);
+    assert.match(mixed.stdout, /WOO — INCOMPLETE \(1\/2\)/);
+    assert.doesNotMatch(mixed.stdout, /:white_check_mark:  \*WOO/);
+    write('woo', { totalPassed: 0, tests: [{ state, name: 'unfinished', duration: 0 }] });
+    const none = report();
+    incomplete(none, /Skipped or pending/);
+    assert.doesNotMatch(none.stdout, /spec crashed/i);
   }
   write('woo', { totalPassed: 0, tests: [] });
   incomplete(report(), /spec crashed/i);

@@ -129,6 +129,10 @@ async function uploadSlackFile(token, channelId, content, filename, title, threa
   return completeData;
 }
 
+function unfinished(ex) {
+  return ex.tests.some((test) => ['skipped', 'pending'].includes(test.state));
+}
+
 /**
  * Classify an exchange result into one of five buckets so the report can
  * separate real regressions from infra outages.
@@ -139,6 +143,7 @@ async function uploadSlackFile(token, channelId, content, filename, title, threa
  * `blocked-at-load` via the loadFailureDiagnostics path.
  */
 function bucketExchange(ex) {
+  if (unfinished(ex)) return 'partial';
   const failed = ex.totalFailed || 0;
   const passed = ex.totalPassed || 0;
   const blocked = ex.totalBlocked || 0;
@@ -199,11 +204,8 @@ function buildSlackBlocks(exchanges, totalPassed, totalTests, allPassed, runUrl,
   // Per-exchange sections — one section block per exchange to stay under
   // Slack's 3000 character limit per section text field.
   for (const ex of exchanges) {
-    const totalRan = (ex.totalPassed || 0) + (ex.totalFailed || 0);
-    const specCrashed = totalRan === 0;
-    // A spec that crashed before any test ran has totalRan === 0; we don't want to render
-    // it as a green-ish "(0/0 passed)" so we mark it with :x: and a denominator only.
-    const exchangeIcon = specCrashed ? ':x:' : ex.totalFailed === 0 ? ':white_check_mark:' : ':x:';
+    const specCrashed = ex.tests.length === 0;
+    const exchangeIcon = unfinished(ex) ? ':warning:' : specCrashed || ex.totalFailed ? ':x:' : ':white_check_mark:';
     const name = ex.runUrl ? `<${ex.runUrl}|${ex.exchange.toUpperCase()}>` : ex.exchange.toUpperCase();
     let transportSuffix = '';
     const tc = ex.transportConfig;
@@ -214,7 +216,7 @@ function buildSlackBlocks(exchanges, totalPassed, totalTests, allPassed, runUrl,
       if (parts.length > 0) transportSuffix = `  — _${parts.join(', ')}_`;
     }
 
-    const countSuffix = specCrashed ? '(0/0)' : `(${ex.totalPassed}/${ex.totalPassed + ex.totalFailed} passed)`;
+    const countSuffix = specCrashed ? '(0/0)' : `(${ex.totalPassed}/${ex.tests.length} passed)`;
     // Prepend a satellite emoji when the run hit a transport-side failure so
     // operators can spot infra outages at a glance vs scrolling per-test.
     const transportPrefix = ex.transportFailureReason ? ':satellite_antenna: ' : '';
@@ -252,7 +254,7 @@ function buildSlackBlocks(exchanges, totalPassed, totalTests, allPassed, runUrl,
               ? ':large_green_circle:'
               : t.state === 'blocked'
                 ? ':black_circle:'
-                : t.state === 'skipped'
+                : ['skipped', 'pending'].includes(t.state)
                   ? ':white_circle:'
                   : ':red_circle:';
           const duration = formatDuration(t.duration);
@@ -321,9 +323,9 @@ function buildDetailedReport(exchanges, totalPassed, totalTests, runUrl, trigger
   lines.push('');
 
   for (const ex of exchanges) {
-    const status = ex.totalFailed === 0 && ex.totalPassed > 0 ? 'PASSED' : 'FAILED';
+    const status = unfinished(ex) ? 'INCOMPLETE' : ex.totalFailed === 0 && ex.totalPassed > 0 ? 'PASSED' : 'FAILED';
     lines.push('-'.repeat(80));
-    lines.push(`${ex.exchange.toUpperCase()} — ${status} (${ex.totalPassed}/${ex.totalPassed + ex.totalFailed})`);
+    lines.push(`${ex.exchange.toUpperCase()} — ${status} (${ex.totalPassed}/${ex.tests.length})`);
     if (ex.runUrl) lines.push(`Cypress Cloud: ${ex.runUrl}`);
     const tc = ex.transportConfig;
     if (tc) {
@@ -344,7 +346,7 @@ function buildDetailedReport(exchanges, totalPassed, totalTests, runUrl, trigger
       lines.push('Tests:');
       for (const t of ex.tests) {
         const icon =
-          t.state === 'passed' ? 'PASS' : t.state === 'blocked' ? 'BLOCKED' : t.state === 'skipped' ? 'SKIP' : 'FAIL';
+          t.state === 'passed' ? 'PASS' : t.state === 'blocked' ? 'BLOCKED' : ['skipped', 'pending'].includes(t.state) ? 'SKIP' : 'FAIL';
         const dur = formatDuration(t.duration);
         const blockedSuffix = t.state === 'blocked' ? ` — ${t.blockedReason || 'unknown'}` : '';
         lines.push(`  [${icon}] ${t.name} (${dur})${blockedSuffix}`);
@@ -491,6 +493,9 @@ async function main() {
         data.partial ||
         !Array.isArray(tests) ||
         tests.some((test) => !['passed', 'failed', 'blocked', 'skipped', 'pending'].includes(test.state)) ||
+        tests.some((test) => typeof test.name !== 'string' || !test.name.trim()) ||
+        new Set(tests.map((test) => test.name)).size !== tests.length ||
+        (data.totalBlocked === undefined ? 0 : data.totalBlocked) !== tests.filter((t) => t.state === 'blocked').length ||
         !Number.isSafeInteger(totalPassed) ||
         !Number.isSafeInteger(totalFailed) ||
         totalPassed !== tests.filter((t) => t.state === 'passed').length ||
@@ -498,7 +503,7 @@ async function main() {
       ) {
         throw new Error('Invalid exchange result');
       }
-      if (tests.some((test) => ['skipped', 'pending'].includes(test.state))) {
+      if (unfinished(data)) {
         issues.push('Skipped or pending tests: ' + exchange);
       }
       exchanges.push(data);
@@ -521,12 +526,12 @@ async function main() {
   let totalPassed = 0;
   let totalFailed = 0;
   for (const ex of exchanges) {
-    totalTests += ex.totalPassed + ex.totalFailed;
+    totalTests += ex.tests.length;
     totalPassed += ex.totalPassed;
     totalFailed += ex.totalFailed;
   }
 
-  const crashedSpecs = exchanges.filter((ex) => ex.totalPassed + ex.totalFailed === 0).length;
+  const crashedSpecs = exchanges.filter((ex) => ex.tests.length === 0).length;
   // A normal test failure already explains a red job. A red job with only
   // passing results means the files alone are insufficient evidence.
   if ((inActions || job !== undefined) && job !== 'success' && !(job === 'failure' && (totalFailed || crashedSpecs))) {
