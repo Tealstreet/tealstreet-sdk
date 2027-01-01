@@ -218,6 +218,8 @@ never from a snapshot or a rejoin replay:
   that disappeared. It waits 3 s, and is silent only if a current, complete position list shows the position
   closed: what the box cannot prove it tells. Auto SL's own stop waits 10 s and is silent if a current
   order list shows another of Auto SL's; otherwise it goes out with `autoStop: true`. Once per order.
+  `clientPresent` is as it was at the refusal, not when the wait ends: a client that connects in between
+  never got the live warning, and the gateway skips what a client saw.
   The event holds our closed reason; the venue's own words are in the box's log beside it, scrubbed
   ("stop refused as it triggered"). **Roll a gateway that knows the kind first**: an older one refuses it
   and nobody is told. The host takes the refusal from

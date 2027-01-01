@@ -118,6 +118,19 @@ impl AlgoNotify {
         self.outbox.push(self.build(draft), epoch.as_deref());
     }
 
+    fn held(&self) -> bool {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    /// `client_present` as it was when the event happened: one that waited may find a client that
+    /// never saw it.
+    fn emit_seen(&self, draft: Draft, client_present: bool) {
+        let epoch = self.epoch(Some(Vec::new()));
+        let mut event = self.build(draft);
+        event.meta.client_present = Some(client_present);
+        self.outbox.push(event, epoch.as_deref());
+    }
+
     /// A fill re-derived from the venue's history (§10.4): no device showed it.
     fn emit_replayed(&self, draft: Draft) {
         let epoch = self.epoch(Some(Vec::new()));
@@ -150,11 +163,7 @@ impl AlgoNotify {
     }
 
     fn build(&self, draft: Draft) -> tealstreet_events::v1::AccountEventV1 {
-        draft.build(
-            &self.scope,
-            self.held.load(Ordering::Relaxed),
-            self.now_ms(),
-        )
+        draft.build(&self.scope, self.held(), self.now_ms())
     }
 
     /// Tells the hub which stops the account's resident places (TEAL-1248).
@@ -205,6 +214,14 @@ impl PendingFill {
         (self.filled > 0.0 && self.notional > 0.0 && !self.unpriced)
             .then(|| self.notional / self.filled)
     }
+}
+
+/// A stop the venue refused as it triggered, waiting to be decided.
+struct RefusedStop {
+    refused: RefusedTrigger,
+    due: Instant,
+    /// Whether a client held the account at the refusal: only such a client got the live warning.
+    client_present: bool,
 }
 
 /// Whether a current, complete position list shows that what this stop was to close is gone.
@@ -266,8 +283,8 @@ pub(crate) struct Tap {
     /// By (symbol, native order id): venue order ids can repeat across
     /// symbols, and on a client-keyed venue two orders can share a client id.
     fills: RefCell<HashMap<(String, String), PendingFill>>,
-    /// Stops the venue refused as they triggered, oldest first, and when each is decided.
-    refused_stops: RefCell<Vec<(RefusedTrigger, Instant)>>,
+    /// Stops the venue refused as they triggered, oldest first.
+    refused_stops: RefCell<Vec<RefusedStop>>,
     pub(crate) wake: tokio::sync::Notify,
     twaps: RefCell<HashMap<String, TwapSeen>>,
     /// Each grid by id, and whether it was last seen paused.
@@ -604,8 +621,11 @@ impl Tap {
         } else {
             REFUSED_STOP_WAIT
         };
-        let due = Instant::now() + wait;
-        self.refused_stops.borrow_mut().push((refused, due));
+        self.refused_stops.borrow_mut().push(RefusedStop {
+            refused,
+            due: Instant::now() + wait,
+            client_present: self.notify.held(),
+        });
         self.wake.notify_one();
     }
 
@@ -618,14 +638,18 @@ impl Tap {
     /// nobody is left without one. What it cannot prove it tells.
     fn flush_refused_stops(&self, store: &AlgoStore, all: bool) {
         let now = Instant::now();
-        let ready: Vec<RefusedTrigger> = {
+        let ready: Vec<RefusedStop> = {
             let mut waiting = self.refused_stops.borrow_mut();
-            let (ready, rest) = waiting.drain(..).partition(|(_, due)| all || *due <= now);
+            let (ready, rest) = waiting.drain(..).partition(|stop| all || stop.due <= now);
             *waiting = rest;
-            let ready: Vec<(RefusedTrigger, Instant)> = ready;
-            ready.into_iter().map(|(refused, _)| refused).collect()
+            ready
         };
-        for refused in ready {
+        for RefusedStop {
+            refused,
+            client_present,
+            ..
+        } in ready
+        {
             let auto_stop = is_auto_stop_client_order_id(refused.client_order_id.as_deref());
             let silent = if closed(store, &refused) {
                 Some("the position is closed")
@@ -645,11 +669,11 @@ impl Tap {
             if !self.delegated() {
                 continue;
             }
-            self.tell_refused(&refused, auto_stop);
+            self.tell_refused(&refused, auto_stop, client_present);
         }
     }
 
-    fn tell_refused(&self, refused: &RefusedTrigger, auto_stop: bool) {
+    fn tell_refused(&self, refused: &RefusedTrigger, auto_stop: bool, client_present: bool) {
         let (reason, minimum_value) = match refused.refusal {
             TriggerRefusal::BelowMinimum(minimum) => (STOP_BELOW_MINIMUM, minimum),
             TriggerRefusal::InsufficientMargin => (STOP_INSUFFICIENT_MARGIN, None),
@@ -673,19 +697,20 @@ impl Tap {
             },
         };
         let natural_key = format!("{}\0{}", refused.symbol, refused.order_id);
-        self.notify.emit(Draft {
+        let draft = Draft {
             collapse: Some(crate::host_notify::opaque_key(
                 &self.notify.scope.account_digest,
                 &format!("stopRefused\0{natural_key}"),
             )),
             ..Draft::new(body, natural_key, Source::Venue)
-        });
+        };
+        self.notify.emit_seen(draft, client_present);
     }
 
     /// When a fill or a refused stop is next decided.
     pub(crate) fn next_due(&self) -> Option<Instant> {
         let stops = self.refused_stops.borrow();
-        let stops = stops.iter().map(|(_, due)| *due).min();
+        let stops = stops.iter().map(|stop| stop.due).min();
         self.next_fill_due().into_iter().chain(stops).min()
     }
 

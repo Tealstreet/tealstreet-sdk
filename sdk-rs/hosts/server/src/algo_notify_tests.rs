@@ -1714,6 +1714,36 @@ async fn a_stop_refused_as_it_triggered_is_told_once() {
     assert_ne!(told[0]["id"], told[2]["id"]);
 }
 
+/// The gateway leaves browser push, Telegram and the missed list out for an event a client saw. One
+/// that connects while the refusal waits never got the live warning, so it does not count.
+#[tokio::test(start_paused = true)]
+async fn a_refused_stop_counts_only_a_client_present_at_the_refusal() {
+    for (at_refusal, when_told) in [(false, true), (true, false), (false, false), (true, true)] {
+        for (client, wait) in [
+            (None, REFUSED_STOP_WAIT),
+            (Some(AUTO_STOP), REFUSED_AUTO_STOP_WAIT),
+        ] {
+            let (tap, notifier) = tap(true, at_refusal);
+            tap.hear(&refused_notice(
+                "7",
+                client,
+                "stop_market",
+                TriggerRefusal::Other,
+            ));
+            tokio::time::advance(Duration::from_secs(2)).await;
+            tap.notify.held.store(when_told, Ordering::Relaxed);
+            tokio::time::advance(wait).await;
+            tap.flush(&current(1.0, Vec::new()), false);
+            let told = sent(&notifier);
+            assert_eq!(told.len(), 1);
+            assert_eq!(
+                told[0]["clientPresent"], at_refusal,
+                "{client:?}: {at_refusal} at the refusal, {when_told} when told"
+            );
+        }
+    }
+}
+
 /// Silence needs proof: a current, complete list without the position. Anything less is told.
 #[tokio::test(start_paused = true)]
 async fn a_refused_stop_is_silent_only_when_the_position_is_proven_closed() {
