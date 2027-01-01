@@ -495,6 +495,27 @@ takeover remains disabled by default and must not be enabled until both the box
 and router changes are deployed and re-reviewed. An ACK is not a release proof
 and never replaces the persisted maximum-issued `notAfter` and skew wait.
 
+### Hyperliquid stream addresses
+
+Hyperliquid streams a limited number of accounts to one IP address (14 accepted, measured 2027-01-01) and refuses the
+next. Requests do not count. So a box can send its accounts' streams out through the proxies, each with an address of
+its own (TEAL-1517, `safe_cex_native::stream_addresses`).
+
+- **`TEALSTREET_HYPERLIQUID_STREAM_PROXIES`:** comma-separated `ip:port` of the proxies this box may use. Empty: every
+  stream leaves from the box itself, as before, and is only counted. Boxes do not coordinate, so no proxy may be in two
+  boxes' lists.
+- **`TEALSTREET_HYPERLIQUID_ACCOUNTS_PER_PROXY`:** 1 to 14, `10` by default, below Hyperliquid's limit because streams
+  that just ended may still count there.
+- **One account, one address:** all sockets of one Hyperliquid account leave from the same proxy while one is open.
+  A new account gets the emptiest proxy. A full one takes nobody new.
+- **The proxy cannot read the stream:** it passes the connection through, and the box checks Hyperliquid's certificate.
+- **Refused by Hyperliquid:** that proxy takes nobody new for 5 minutes, and the account's socket opens again on
+  another one. If none is left, the account stays out of date and its trader is told.
+- **Proxy gone:** its sockets close, the next dial fails, it is passed over for 30 seconds, and the accounts come back
+  on the others.
+- **`GET /health`, `hyperliquidStreams`:** `accounts` streaming now, `perProxy` in the order of the setting, `free`
+  (null without proxies) and `refusals` since the start. Ten accounts on one address log a warning.
+
 ### Open addresses of partner sessions
 
 A reply to a heartbeat naming one user may also carry `openAddresses`: 1 to 8 lowercase
