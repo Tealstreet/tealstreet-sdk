@@ -257,7 +257,7 @@ async fn two_owner_nuke_pending_cancel_retry_settle_and_read_never_reach_b_or_sw
                 a.fresh_positions.set(matches!(pause, NukePause::FreshReadSettle | NukePause::FreshRead));
                 start(&factory_a, &old, "AUSDT", "nuke", "same");
                 settle_exec().await;
-                assert!(matches!(&a.commands.borrow()[0], Command::CancelSymbolOrders { symbol, .. } if symbol == "AUSDT"));
+                assert!(matches!(&a.commands.borrow()[0], Command::Venue { action: VenueAction::CancelKnownOrders { symbol }, .. } if symbol == "AUSDT"));
                 if pause != NukePause::Cancel {
                     answer(&a, "null");
                     settle_exec().await;
@@ -291,7 +291,7 @@ async fn two_owner_nuke_pending_cancel_retry_settle_and_read_never_reach_b_or_sw
                 b.store.borrow_mut().orders = vec![native_order("BUSDT")];
                 start(&factory_b, &current, "BUSDT", "nuke", "same");
                 settle_exec().await;
-                assert!(matches!(&b.commands.borrow()[0], Command::CancelSymbolOrders { command: 1, symbol } if symbol == "BUSDT"));
+                assert!(matches!(&b.commands.borrow()[0], Command::Venue { command: 1, action: VenueAction::CancelKnownOrders { symbol } } if symbol == "BUSDT"));
                 old.scope.dispose();
                 settle_exec().await;
                 if let Some(delayed) = delayed_a {
@@ -316,6 +316,10 @@ async fn two_owner_nuke_pending_cancel_retry_settle_and_read_never_reach_b_or_sw
                 settle_exec().await;
                 assert_eq!(b.commands.borrow().len(), 3);
                 assert!(matches!(&b.commands.borrow()[2], Command::CancelSymbolOrders { symbol, .. } if symbol == "B-LATE"));
+                answer(&b, "null");
+                settle_exec().await;
+                assert_eq!(b.commands.borrow().len(), 4);
+                assert!(matches!(&b.commands.borrow()[3], Command::CancelSymbolOrders { symbol, .. } if symbol == "BUSDT"));
                 answer(&b, "null");
                 settle_exec().await;
                 successful_result(&b, "same");

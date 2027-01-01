@@ -183,22 +183,12 @@ impl Adapter {
                         );
                     }
                     let symbol = position["symbol"].as_str().unwrap_or("unknown").to_owned();
-                    let result = match protection::prepare_close(&position, None, &self.snapshot())
-                    {
-                        Err(message) => Err(json!({"message":message,"outcome":"notSent"})),
-                        Ok(leg) => self.nuke_command("placeOrder", json!([leg.order])).await,
-                    };
-                    let failure = match result {
-                        Ok(value) => {
-                            if let Some(real) =
-                                value.as_array().filter(|a| a.iter().all(Value::is_string))
-                            {
-                                ids.extend(real.iter().cloned());
-                                completed += 1;
-                                closed += 1;
-                                continue;
-                            }
-                            json!({"message":"The exchange reply didn’t confirm this order. Check your open orders before trying again.","outcome":"unknown"})
+                    let failure = match self.close_position(&position).await {
+                        Ok(placed) => {
+                            ids.extend(placed);
+                            completed += 1;
+                            closed += 1;
+                            continue;
                         }
                         Err(error) => {
                             if let Some(partial) = error["partialOrderIds"].as_array() {
@@ -358,6 +348,7 @@ impl Adapter {
                 failures.push(json!({"message":format!("{NUKE_NOT_CONFIRMED}: {} on no listed market", skipped.join(", "))}));
             }
         }
+        let left_open = self.open_closable();
         // Last, every symbol once more with the look at the exchange's list, for what it alone shows or
         // what appeared meanwhile. Without a close, only the symbols not cancelled yet.
         if !matches!(mode, "positions" | "pos") {
@@ -380,6 +371,19 @@ impl Adapter {
                 }
             }
         }
+        let mut late = Vec::new();
+        if closes && !matches!(mode, "positions" | "pos") {
+            late = self
+                .close_late_fills(&left_open, &mut ids, &mut failures)
+                .await;
+            completed += late.len();
+            closed += late.len();
+            if self.cx.scope.is_disposed() {
+                return Err(
+                    json!({"message":"Nuke was interrupted when the account closed. Check your orders and positions before trying again.","outcome":"unknown","partialOrderIds":ids}),
+                );
+            }
+        }
         if !matches!(mode, "positions" | "pos") && self.unlisted_symbols() {
             failures.push(json!({"message":UNCERTAIN_AFTER_CANCEL_ALL,"outcome":"unknown"}));
         }
@@ -391,16 +395,21 @@ impl Adapter {
         {
             failures.insert(0, json!({"message":left,"outcome":"unknown"}));
         }
-        let warning = (!matches!(mode, "positions" | "pos"))
+        let unseen = (!matches!(mode, "positions" | "pos"))
             .then(|| unseen_orders_warning(&self.cx.port.capabilities()))
             .flatten();
-        let warned = |text: String| match warning {
+        let late = (!late.is_empty()).then(|| closed_late(&late));
+        let warning = match (&late, unseen) {
+            (Some(late), Some(unseen)) => Some(format!("{late} {unseen}")),
+            (late, unseen) => late.clone().or(unseen.map(str::to_owned)),
+        };
+        let warned = |text: String| match &warning {
             Some(warning) => format!("{text}. {warning}"),
             None => text,
         };
         if failures.is_empty() {
             let mut result = json!({"summary":warned(format!("Nuke completed: {stopped_count} algo(s) stopped, {closed} position close(s) accepted, {cancelled} symbol cancel(s) and {swept} cancel-all sweep(s) accepted"))});
-            if let Some(warning) = warning {
+            if let Some(warning) = &warning {
                 result["warning"] = json!(warning);
             }
             name_stopped(&mut result, &stopped);
@@ -524,6 +533,67 @@ impl Adapter {
     }
     /// The open positions the close rounds close and retry. Options are closed
     /// once, apart, and never retried (TEAL-426).
+    /// Closes what an opening order filled before the last look ended it, and names each symbol.
+    /// `open` is reported as left open already. It closes twice at most.
+    async fn close_late_fills(
+        &self,
+        open: &[Value],
+        ids: &mut Vec<Value>,
+        failures: &mut Vec<Value>,
+    ) -> Vec<String> {
+        let mut closed = Vec::new();
+        for round in 0..=NUKE_LATE_CLOSES {
+            if self.cx.port.capabilities().fresh_positions
+                && let Err(error) = self.fresh_read(super::close::READ_LIMIT_MS).await
+            {
+                let cause = error["message"].as_str().unwrap_or("read failed");
+                failures.push(json!({"message":format!("{NUKE_NOT_CONFIRMED}: {cause}")}));
+                break;
+            }
+            let mut left = self.open_closable();
+            left.retain(|row| !open.iter().any(|own| own["symbol"] == row["symbol"]));
+            if left.is_empty() || self.cx.scope.is_disposed() {
+                break;
+            }
+            if round == NUKE_LATE_CLOSES {
+                let left = describe_open(&left);
+                failures.push(json!({"message":format!("{NUKE_NOT_CONFIRMED}: These positions may still be open: {left}")}));
+                break;
+            }
+            for position in left {
+                let symbol = position["symbol"].as_str().unwrap_or("unknown").to_owned();
+                match self.close_position(&position).await {
+                    Ok(placed) => {
+                        ids.extend(placed);
+                        if !closed.contains(&symbol) {
+                            closed.push(symbol);
+                        }
+                    }
+                    Err(error) => {
+                        ids.extend(
+                            error["partialOrderIds"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .cloned(),
+                        );
+                        failures.push(named(error, "close", &symbol));
+                    }
+                }
+            }
+            safe_cex_algos::executor::sleep_ms(NUKE_READ_SETTLE_MS).await;
+        }
+        closed
+    }
+    /// Sends the reduce-only close of `position` and answers the IDs it was accepted under.
+    async fn close_position(&self, position: &Value) -> Result<Vec<Value>, Value> {
+        let leg = protection::prepare_close(position, None, &self.snapshot())
+            .map_err(|message| json!({"message":message,"outcome":"notSent"}))?;
+        let answer = self.nuke_command("placeOrder", json!([leg.order])).await?;
+        (answer.as_array().filter(|own| own.iter().all(Value::is_string)).cloned()).ok_or_else(|| {
+            json!({"message":"The exchange reply didn’t confirm this order. Check your open orders before trying again.","outcome":"unknown"})
+        })
+    }
     fn open_closable(&self) -> Vec<Value> {
         let open = open_positions(&self.snapshot());
         #[cfg(feature = "options")]
@@ -657,6 +727,12 @@ const ALL_SYMBOLS: &str = "all symbols";
 /// The orders a nuke's own answer names; each algo's notice names its own as well.
 #[cfg(not(target_arch = "wasm32"))]
 const NAMED_LEFT_OPEN: usize = 5;
+/// Closes of what filled while a nuke ran, after its last look at the open orders.
+const NUKE_LATE_CLOSES: u32 = 2;
+fn closed_late(symbols: &[String]) -> String {
+    let symbols = symbols.join(", ");
+    format!("An order filled while the nuke ran, so these positions were closed too: {symbols}.")
+}
 const NUKE_STOP_REASON: &str = "Stopped by nuke";
 const NUKE_CLOSE_RETRIES: u32 = 3;
 const NUKE_CLOSE_RETRY_MS: u64 = 100;

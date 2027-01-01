@@ -465,6 +465,10 @@ const MULTI_COMMAND_WORKER_METHODS = new Set<CallableMethodsInWorker>([
 const NUKE_CLOSE_RETRIES = 3;
 const NUKE_CLOSE_RETRY_MS = 100;
 const NUKE_FLAT_ROUNDS = 3;
+/** After its last look at the open orders a nuke closes what filled meanwhile, and checks it once more. */
+const NUKE_LATE_ROUNDS = 2;
+const nukeClosedLate = (symbols: string[]): string =>
+  `An order filled while the nuke ran, so these positions were closed too: ${symbols.join(', ')}.`;
 const NUKE_FLAT_SETTLE_MS = 2_000;
 /** The least wait after a close round before the read that can prove flat. */
 const NUKE_READ_SETTLE_MS = 500;
@@ -4602,10 +4606,7 @@ export class RustEngineExchange extends BaseExchange {
     await this.command({ op: 'coverFilledPart', id }, { report: false, assertCurrent });
   };
 
-  cancelSymbolOrders = async (symbol: string) => this.cancelOrdersOn(symbol);
-
-  /** `known`: only the orders our own list shows, for a nuke that still has positions to close (TEAL-1215). */
-  private cancelOrdersOn = async (symbol: string, known = false) => {
+  override cancelSymbolOrders = async (symbol: string, known = false) => {
     const assertCurrent = this.capturePageWriteAdmission('cancelSymbolOrders', [symbol]);
     const visible =
       this.frameFed &&
@@ -4719,12 +4720,19 @@ export class RustEngineExchange extends BaseExchange {
       if (cancelOrders) await leg(() => this.cancelNukeOrders(assertCurrent, symbols, true));
       assertCurrent();
       await leg(() => this.closeUntilFlat(assertCurrent));
+      let warning: string | undefined;
       // The look at the exchange's own list comes last, so no close waits for it (TEAL-1215).
       if (cancelOrders) {
         assertCurrent();
+        const open = new Set((await this.positionsStillOpen().catch(() => [])).map((position) => position.symbol));
         await leg(() => this.cancelAllOrders(symbols));
+        assertCurrent();
+        // An opening order that only this look ended may have filled first. What is already reported open stays out.
+        const late: string[] = [];
+        await leg(() => this.closeUntilFlat(assertCurrent, { rounds: NUKE_LATE_ROUNDS, except: open, closed: late }));
+        const unseen = unseenOrdersWarning(await this.capabilitiesFor('nuke'));
+        warning = [late.length ? nukeClosedLate(late) : undefined, unseen].filter(Boolean).join(' ') || undefined;
       }
-      const warning = cancelOrders ? unseenOrdersWarning(await this.capabilitiesFor('nuke')) : undefined;
       if (failed) {
         this.logNukeRemainder();
         throw withWarning(failure, warning);
@@ -4764,34 +4772,46 @@ export class RustEngineExchange extends BaseExchange {
    * read, not assumed: a venue with `freshPositions` is flat only on a read issued at least
    * `NUKE_READ_SETTLE_MS` after the last close. If that read fails, no further close is sent.
    */
-  private closeUntilFlat = async (assertCurrent: () => void): Promise<void> => {
+  private closeUntilFlat = async (
+    assertCurrent: () => void,
+    { rounds = NUKE_FLAT_ROUNDS, except = new Set<string>(), closed: named = [] as string[] } = {},
+  ): Promise<void> => {
     const capabilities = await this.capabilitiesFor('nuke');
-    const held = capabilities.freshPositions ? (await this.fetchPositions()).filter(this.closeNeedsRead) : [];
-    for (let round = 0; round < NUKE_FLAT_ROUNDS; round += 1) {
+    const counts = ({ symbol }: { symbol: string }) => !except.has(symbol);
+    const held = capabilities.freshPositions
+      ? (await this.fetchPositions()).filter((position) => counts(position) && this.closeNeedsRead(position))
+      : [];
+    for (let round = 0; round < rounds; round += 1) {
       assertCurrent();
       const first = round === 0 ? held : [];
-      const closed = await this.closeAllPositions(assertCurrent, new Set(first.map(({ symbol }) => symbol)));
+      const sent = await this.closeAllPositions(
+        assertCurrent,
+        new Set([...first.map(({ symbol }) => symbol), ...except]),
+      );
+      const closed = sent.length > 0;
+      for (const symbol of sent) if (!named.includes(symbol)) named.push(symbol);
       assertCurrent();
       if (closed || !capabilities.freshPositions)
         await this.settleAfterClose(capabilities.freshPositions, assertCurrent);
       assertCurrent();
       if (this.isDisposed) return;
       if (capabilities.freshPositions) {
-        const { skipped, open } = await this.freshNukeRead(first);
+        const { skipped, open: all } = await this.freshNukeRead(first);
+        const open = all.filter(counts);
         if (!open.length) {
           if (skipped.length) throw new Error(`${NUKE_NOT_CONFIRMED}: ${skipped.join(', ')} on no listed market`);
           return;
         }
-        if (round === NUKE_FLAT_ROUNDS - 1)
+        if (round === rounds - 1)
           throw new Error(`Nuke did not leave the account flat: ${describeOpen(open)} still open`);
         continue;
       }
-      const left = await this.positionsStillOpen();
+      const left = (await this.positionsStillOpen()).filter(counts);
       if (!left.length) {
         if (!this.positionsProveAbsence()) throw new Error(NUKE_NOT_CONFIRMED);
         return;
       }
-      if (round === NUKE_FLAT_ROUNDS - 1)
+      if (round === rounds - 1)
         throw new Error(`Nuke did not leave the account flat: ${describeOpen(left)} still open`);
     }
   };
@@ -4853,10 +4873,10 @@ export class RustEngineExchange extends BaseExchange {
    * Closes one position at a time so a failure names its symbol, as legacy, and
    * retries only a failed close whose position still shows open: a close that
    * succeeded behind a lagging store is never sent again. Every close is reduce-only.
-   * Resolves whether any close was attempted. `held` symbols are left for a later round.
+   * Resolves the symbols a close was attempted on. `held` symbols are left for a later round.
    */
-  private closeAllPositions = async (assertCurrent: () => void, held: ReadonlySet<string>): Promise<boolean> => {
-    let attempted = false;
+  private closeAllPositions = async (assertCurrent: () => void, held: ReadonlySet<string>): Promise<string[]> => {
+    const attempted: string[] = [];
     const unusable: { symbol: string; error: unknown }[] = [];
     let failures = new Map<string, { symbol: string; error: unknown }>();
     for (let attempt = 0; attempt <= NUKE_CLOSE_RETRIES; attempt += 1) {
@@ -4880,7 +4900,7 @@ export class RustEngineExchange extends BaseExchange {
         try {
           const close = order;
           if (close) {
-            attempted = true;
+            attempted.push(position.symbol);
             // Algos are stopped and orders cancelled by now: a close-all that has begun must finish.
             await this.finishWrite(() => this.placeOrders([close]));
           }
@@ -4979,7 +4999,7 @@ export class RustEngineExchange extends BaseExchange {
    */
   cancelAllOrders = async (alsoSymbols: string[] = []) => this.cancelEveryOrder(alsoSymbols);
 
-  /** `known` as in `cancelOrdersOn`. */
+  /** `known` as in `cancelSymbolOrders`. */
   private cancelEveryOrder = async (alsoSymbols: string[], known = false) => {
     const assertCurrent = this.capturePageWriteAdmission('cancelAllOrders', [alsoSymbols]);
     this.refuseWriteBeforeEngine();
@@ -5081,7 +5101,7 @@ export class RustEngineExchange extends BaseExchange {
       assertCurrent();
       if (this.isDisposed) continue;
       try {
-        await (known ? this.cancelOrdersOn(symbol, known) : this.cancelSymbolOrders(symbol));
+        await (known ? this.cancelSymbolOrders(symbol, known) : this.cancelSymbolOrders(symbol));
       } catch (error) {
         // A rejected scope must not prevent cancellation of later live orders.
         failures.push({ symbol, error });

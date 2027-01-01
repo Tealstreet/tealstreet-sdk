@@ -1350,7 +1350,11 @@ export class BaseExchange implements Exchange {
     await Promise.reject(new Error('Not implemented'));
   };
 
-  cancelSymbolOrders = async (symbol: string) => {
+  /**
+   * `known`: only the orders our own list shows, without a look at the exchange's. For a caller that still has
+   * positions to close, and cancels everything after that.
+   */
+  cancelSymbolOrders = async (symbol: string, _known?: boolean) => {
     const orders = this.store.orders.filter((o) => o.symbol === symbol);
     if (orders.length > 0) {
       await this.cancelOrders(orders);

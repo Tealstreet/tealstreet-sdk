@@ -14489,18 +14489,22 @@ mod streaming_tests {
     #[cfg(feature = "cancel-split")]
     #[test]
     fn a_cancel_of_known_orders_waits_for_no_list() {
-        let mut engine = with_orders(&["1"]);
-        engine.venue.needs_list = true;
-        engine.look_beyond_own_orders(true);
-        let known = r#"{"op":"cancelSymbolOrders","command":5,"symbol":"A","known":true}"#;
-        let known = crate::command::decode_command(known).unwrap();
-        engine.handle(0., Event::Command(known));
-        assert_eq!(sent(&mut engine), ["s5:A"]);
-        answer(&mut engine, 5, "ok");
-        assert_eq!(asked(&mut engine), (vec![], vec![(5, "done".into())]));
-        cancel_all(&mut engine, 6);
-        answer(&mut engine, 6, "ok");
-        assert_eq!(asked(&mut engine).0.len(), 1);
+        for answered in ["ok", "unknown"] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.needs_list = true;
+            engine.look_beyond_own_orders(true);
+            let known = r#"{"op":"cancelSymbolOrders","command":5,"symbol":"A","known":true}"#;
+            let known = crate::command::decode_command(known).unwrap();
+            engine.handle(0., Event::Command(known));
+            assert_eq!(sent(&mut engine), ["s5:A"]);
+            answer(&mut engine, 5, answered);
+            let (reads, ends) = asked(&mut engine);
+            assert!(reads.is_empty() && ends.len() == 1, "{answered} {ends:?}");
+            assert_eq!(ends[0].1 == "done", answered == "ok");
+            cancel_all(&mut engine, 6);
+            answer(&mut engine, 6, "ok");
+            assert_eq!(asked(&mut engine).0.len(), 1, "{answered}");
+        }
     }
 
     /// TEAL-1469: whole lists without an order prove that it has ended only a minute after it was

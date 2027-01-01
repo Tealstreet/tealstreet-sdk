@@ -834,9 +834,9 @@ async fn nuke_cancels_account_symbols_then_retries_only_the_failed_close_and_nam
         factory.handle("exec",r#"{"symbol":"BTCUSDT","command":"nuke","reqId":"nuke"}"#,&cx).unwrap();settle_exec().await;
         factory.handle("exec",r#"{"symbol":"BTCUSDT","command":"nuke","reqId":"duplicate"}"#,&cx).unwrap();settle_exec().await;assert_eq!(port.commands.borrow().len(),1);
         assert!(port.events.borrow().iter().any(|(op,e)|op=="exec-result"&&e["reqId"]=="duplicate"&&e["errorDetails"]["outcome"]=="notSent"));
-        assert!(matches!(&port.commands.borrow()[0],Command::CancelSymbolOrders{symbol,..} | Command::Venue { action: VenueAction::CancelKnownOrders { symbol }, .. } if symbol=="BTCUSDT"));
+        assert!(matches!(&port.commands.borrow()[0],Command::Venue { action: VenueAction::CancelKnownOrders { symbol }, .. } if symbol=="BTCUSDT"));
         port.replies.borrow_mut().remove(0).send(Ok("null".into())).unwrap();settle_exec().await;
-        assert!(matches!(&port.commands.borrow()[1],Command::CancelSymbolOrders{symbol,..} | Command::Venue { action: VenueAction::CancelKnownOrders { symbol }, .. } if symbol=="ETHUSDT"));
+        assert!(matches!(&port.commands.borrow()[1],Command::Venue { action: VenueAction::CancelKnownOrders { symbol }, .. } if symbol=="ETHUSDT"));
         port.replies.borrow_mut().remove(0).send(Ok("null".into())).unwrap();settle_exec().await;
         assert!(matches!(&port.commands.borrow()[2],Command::PlaceOrders{orders,..} if orders[0].symbol=="BTCUSDT"&&orders[0].reduce_only==Some(true)&&orders[0].amount==0.02));
         port.replies.borrow_mut().remove(0).send(Err(VenueError::new("lost close").outcome(Outcome::Unknown))).unwrap();settle_exec().await;
@@ -850,13 +850,71 @@ async fn nuke_cancels_account_symbols_then_retries_only_the_failed_close_and_nam
         }
         port.store.borrow_mut().positions.retain(|p|p.symbol=="BTCUSDT");
         tokio::time::sleep(std::time::Duration::from_millis(101)).await;settle_exec().await;
+        // Only now, with every close answered, the cancels that look at the exchange's list.
+        for (at,coin) in [(7,"BTCUSDT"),(8,"ETHUSDT")] {
+            assert!(matches!(&port.commands.borrow()[at],Command::CancelSymbolOrders{symbol,..} if symbol==coin));
+            port.replies.borrow_mut().remove(0).send(Ok("null".into())).unwrap();settle_exec().await;
+        }
         let events=port.events.borrow();let result=&events.iter().find(|(op,e)|op=="exec-result"&&e["reqId"]=="nuke").unwrap().1;
         assert_eq!(result["success"],false);assert_eq!(result["errorDetails"]["outcome"],"unknown");assert_eq!(result["errorDetails"]["failedOperationCount"],1);assert_eq!(result["errorDetails"]["partialOrderIds"],json!(["real-eth-close"]));
         assert_eq!(result["errorDetails"]["failedLegs"][0]["symbol"],"BTCUSDT");
         assert!(result["error"].as_str().unwrap().contains("BTCUSDT close: lost close"));
-        assert!(result["error"].as_str().unwrap().contains("3 operation(s), 1 failed"));assert_eq!(port.commands.borrow().len(),7);cx.scope.dispose();
+        assert!(result["error"].as_str().unwrap().contains("3 operation(s), 1 failed"));assert_eq!(port.commands.borrow().len(),9);cx.scope.dispose();
     }).await;
 }
+/// An order nobody knew may fill before the nuke's last look ends it: what it opened is closed and named,
+/// twice at most.
+#[tokio::test(start_paused = true)]
+async fn nuke_closes_what_filled_while_it_ran() {
+    LocalSet::new()
+        .run_until(async {
+            for flat_after in [1, 9] {
+                let port = Rc::new(Port::default());
+                wait_market(&port);
+                port.store.borrow_mut().orders = vec![native_order("BTCUSDT")];
+                let cx = AlgoCx::new(port.clone(), Scope::new());
+                ExecFactory::default()
+                    .handle("exec", r#"{"symbol":"BTCUSDT","command":"nuke","reqId":"r"}"#, &cx)
+                    .unwrap();
+                let answer = |with: &str| {
+                    let reply = port.replies.borrow_mut().remove(0);
+                    reply.send(Ok(with.into())).unwrap();
+                };
+                settle_exec().await;
+                answer("null");
+                let mut closes = 0;
+                for _ in 0..40 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    settle_exec().await;
+                    if port.replies.borrow().is_empty() {
+                        continue;
+                    }
+                    if matches!(port.commands.borrow().last(), Some(Command::PlaceOrders { .. })) {
+                        closes += 1;
+                        if closes == flat_after {
+                            port.store.borrow_mut().positions.clear();
+                        }
+                        answer(r#"["late-close"]"#);
+                    } else {
+                        assert!(matches!(
+                            port.commands.borrow().last(),
+                            Some(Command::CancelSymbolOrders { .. })
+                        ));
+                        port.store.borrow_mut().positions = vec![native_position("BTCUSDT")];
+                        answer("null");
+                    }
+                }
+                let result = nuke_result(&port).to_string();
+                let said = "An order filled while the nuke ran, so these positions were closed too: BTCUSDT.";
+                assert!(result.contains(said), "{result}");
+                assert_eq!(closes, flat_after.min(2));
+                assert_eq!(result.contains("may still be open: BTCUSDT"), flat_after > 2, "{result}");
+                cx.scope.dispose();
+            }
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn nuke_abort_returns_its_account_guard_without_resend_and_modes_do_not_widen() {
     LocalSet::new()

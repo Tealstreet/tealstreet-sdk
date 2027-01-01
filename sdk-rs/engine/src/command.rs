@@ -522,7 +522,7 @@ struct AmendOrderWithSymbolIn {
 }
 
 #[derive(Deserialize)]
-#[serde(expecting = "struct variant CommandIn::CancelSymbolOrders with 2 elements")]
+#[serde(expecting = "struct variant CommandIn::CancelSymbolOrders with 3 elements")]
 struct CancelSymbolOrdersIn {
     command: u32,
     symbol: String,
