@@ -4328,6 +4328,8 @@ fn a_size_edit_decides_again_whether_a_stop_closes_the_whole_position() {
             o.reduce_only = true;
             o.close = Some(whole_before);
         });
+        // The stop's own price, 100, is not reached yet.
+        h.fresh_ticker(90.0);
         h.command(Command::AmendOrder {
             command: 1,
             id: "old".into(),
@@ -4359,6 +4361,7 @@ fn a_whole_stop_limit_keeps_its_size_rule_on_a_size_edit() {
         price: None,
         amount: Some(4.0),
     });
+    h.metadata(false, "CROSS");
     assert!(failure(&h).message.contains("controlled by closeOrder"));
     assert!(writes(&h).is_empty());
 }
