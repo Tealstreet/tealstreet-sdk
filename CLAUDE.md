@@ -137,8 +137,9 @@ those frames must stay lenient: an unknown `role` drops only itself, never the l
 
 `PlaceOrderOpts.attachedStopScope` (`'position' | 'order'`, TEAL-644) asks for an entry's attached
 stop to cover the whole position or only that order. Bybit linear/inverse acts on it. On a standalone
-Hyperliquid stop, `order` keeps the size as sent instead of covering the whole position. Every other
-venue ignores it, and absent keeps each venue's default. DELEGATED placements accept it.
+Hyperliquid or KuCoin futures stop, `order` keeps the size as sent instead of covering the whole position
+(`sdk-rs/engine/src/whole_stop.rs`). Every other venue ignores it, and absent keeps each venue's default. DELEGATED
+placements accept it.
 
 `Market.reduceOnlyMarket` (TEAL-477) is required in Rust and optional in TypeScript, so
 callers' existing Market literals stay valid; absent reads false. Read it per market with

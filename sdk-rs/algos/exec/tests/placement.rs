@@ -253,15 +253,15 @@ fn a_full_market_close_is_not_cut_by_resting_orders_where_measured() {
     for (venue, account, mode, command, amount) in [
         ("bitget", &unified, "hedged", "close", 0.01),
         ("bitgetusdc", &unified, "hedged", "close", 0.01),
-        ("bitget", &unified, "hedged", "close 80%", 0.004),
+        ("bitget", &unified, "hedged", "close 80%", 0.006),
         ("bitget", &unified, "oneway", "close", 0.01),
-        ("bitget", &unified, "oneway", "close 80%", 0.004),
+        ("bitget", &unified, "oneway", "close 80%", 0.006),
         ("bitget", &classic, "oneway", "close", 0.006),
         ("bitget", &classic, "hedged", "close", 0.006),
         ("bitget", &absent, "hedged", "close", 0.006),
         ("bitunix", &classic, "hedged", "close", 0.01),
-        ("bitunix", &classic, "hedged", "close 80%", 0.004),
-        ("bitunix", &classic, "oneway", "close", 0.006),
+        ("bitunix", &classic, "hedged", "close 80%", 0.006),
+        ("bitunix", &classic, "oneway", "close", 0.01),
         ("weex", &unified, "hedged", "close", 0.006),
     ] {
         p.store["venue"] = json!(venue);
@@ -300,7 +300,10 @@ fn a_cut_reduce_order_says_so_before_it_goes() {
     p.store["orders"] = json!([{"symbol":"BTCUSDT","side":"sell","type":"limit","status":"open","amount":0.004,"price":49000}]);
     for (command, sent, expected) in [
         ("sell $500 reduce", vec![0.006], vec![cut("0.01", "0.006")]),
-        ("sell $250 reduce", vec![0.001], vec![cut("0.005", "0.001")]),
+        // 0.006 is free: what fits keeps its size (TEAL-1534), and only the rest is cut.
+        ("sell $250 reduce", vec![0.005], vec![]),
+        ("sell $300 reduce", vec![0.006], vec![]),
+        ("sell $350 reduce", vec![0.006], vec![cut("0.007", "0.006")]),
         ("sell $500", vec![0.01], vec![]),
     ] {
         p.calls.clear();
