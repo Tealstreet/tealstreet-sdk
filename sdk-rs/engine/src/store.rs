@@ -208,6 +208,10 @@ pub struct Store {
     /// Open rows a snapshot dropped and nothing has shown since, oldest first, with
     /// when: the order may still rest, so a cancel by its id can still name its symbol.
     lost_orders: VecDeque<(f64, Order)>,
+    /// Orders with a fill whose row has left the list, or that a fill named, newest last: the number
+    /// of the note, the order and how much of it had filled at least.
+    filled_orders: VecDeque<(u64, String, f64)>,
+    filled_notes: u64,
     /// Rows cleared by reset, pending an authoritative ORDERS section. Separate
     /// from confirmed losses so an unreadable snapshot cannot evict their copies.
     reset_orders: VecDeque<(f64, Order)>,
@@ -1231,8 +1235,45 @@ impl Store {
     }
 
     /// Remembers the open rows of `before` the list no longer has.
+    /// The number of the next note of `note_filled`.
+    #[cfg(feature = "cancel-split")]
+    pub(crate) fn filled_mark(&self) -> u64 {
+        self.filled_notes
+    }
+
+    /// Order `id` had filled by `filled` at least when its row went, or a fill named it.
+    pub(crate) fn note_filled(&mut self, id: &str, filled: f64) {
+        const KEPT: usize = 256;
+        if self.filled_orders.len() == KEPT {
+            self.filled_orders.pop_front();
+        }
+        (self.filled_orders).push_back((self.filled_notes, id.to_owned(), filled));
+        self.filled_notes += 1;
+    }
+
+    /// Whether order `id` is known to have filled by more than `beyond` in a note since `mark`.
+    #[cfg(feature = "cancel-split")]
+    pub(crate) fn filled_since(&self, mark: u64, id: &str, beyond: f64) -> bool {
+        (self.filled_orders.iter())
+            .any(|(at, own, filled)| *at >= mark && own == id && *filled > beyond)
+    }
+
+    fn note_ended_fill(&mut self, order: &Order) {
+        if order.status == OrderStatus::Closed {
+            self.note_filled(&order.id, f64::INFINITY);
+        } else if order.filled > 0.0 {
+            self.note_filled(&order.id, order.filled);
+        }
+    }
+
     fn note_lost(&mut self, before: impl Iterator<Item = (f64, Order)>) {
         let clock = self.clock;
+        let before: Vec<(f64, Order)> = before.collect();
+        for (_, order) in &before {
+            if self.order(&order.id).is_none() {
+                self.note_ended_fill(order);
+            }
+        }
         let orders = &self.orders;
         let listed = |id: &str| orders.iter().any(|order| order.id == id);
         // A listed native row supersedes a UI pin for good, terminal or not.
@@ -1804,6 +1845,12 @@ impl Store {
 
     pub fn remove_orders(&mut self, ids: &[&str]) {
         self.forget_lost_orders(ids);
+        let removed: Vec<Order> = (self.orders.iter())
+            .filter(|order| ids.contains(&order.id.as_str()))
+            .filter(|order| order.filled > 0.0 || order.status == OrderStatus::Closed)
+            .cloned()
+            .collect();
+        removed.iter().for_each(|order| self.note_ended_fill(order));
         let before = self.orders.len();
         let covers = &mut self.read_covers;
         self.orders.retain(|order| {

@@ -828,3 +828,16 @@ fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
     })
     .is_done_within(20.);
 }
+
+/// An order the exchange accepted and no list shows yet: a list without it doesn't make it done (TEAL-1215).
+#[test]
+fn a_cancel_all_never_calls_an_unlisted_order_done() {
+    use safe_cex_engine::test_support::cancel_all_beside_an_unlisted_order;
+    let (mut e, _) = ready();
+    cancel_all_beside_an_unlisted_order(&mut e, NOW, Vec::new(), "ETH", "9001000001", |r| {
+        r.url
+            .contains("accountActiveOrders")
+            .then(|| r#"{"code":200,"orders":[]}"#.to_owned())
+    })
+    .cancels_by_id_first("9001000001");
+}

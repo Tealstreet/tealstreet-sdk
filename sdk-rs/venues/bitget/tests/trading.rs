@@ -3004,6 +3004,29 @@ fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
     }
 }
 
+/// An order the exchange accepted and no list shows yet: a list without it doesn't make it done (TEAL-1215).
+#[test]
+fn a_cancel_all_never_calls_an_unlisted_order_done() {
+    use safe_cex_engine::test_support::cancel_all_beside_an_unlisted_order;
+    for mut h in [Harness::classic(), uta()] {
+        let timers = lists_read(&mut h);
+        let run = cancel_all_beside_an_unlisted_order(
+            &mut h.engine,
+            h.now,
+            timers,
+            "BTCUSDT",
+            "9001000001",
+            |r| {
+                if r.url.ends_with("/cancel-symbol-order") {
+                    return Some(r#"{"code":"00000","data":{"list":[]}}"#.into());
+                }
+                no_orders(&r.url)
+            },
+        );
+        run.cancels_by_id_first("9001000001");
+    }
+}
+
 /// Bitget's answer to a read of one of its order lists when none is open.
 fn no_orders(url: &str) -> Option<String> {
     let data = if url.contains("track_plan") {

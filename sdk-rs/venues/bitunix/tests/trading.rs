@@ -3468,3 +3468,23 @@ fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
     })
     .is_done_within(20.);
 }
+
+/// An order the exchange accepted and no list shows yet: a list without it doesn't make it done (TEAL-1215).
+#[test]
+fn a_cancel_all_never_calls_an_unlisted_order_done() {
+    use safe_cex_engine::test_support::cancel_all_beside_an_unlisted_order;
+    let (mut e, _) = startup();
+    cancel_all_beside_an_unlisted_order(&mut e, 1., Vec::new(), "BTCUSDT", "9001000001", |r| {
+        let body = if r.url.ends_with("/cancel_all_orders") {
+            r#"{"code":0,"data":{"successList":[],"failureList":[]}}"#
+        } else if r.url.contains("/tpsl/get_pending_orders") {
+            r#"{"code":0,"data":[]}"#
+        } else if r.url.contains("/get_pending_orders") {
+            r#"{"code":0,"data":{"orderList":[],"total":"0"}}"#
+        } else {
+            return None;
+        };
+        Some(body.to_owned())
+    })
+    .cancels_by_id_first("9001000001");
+}

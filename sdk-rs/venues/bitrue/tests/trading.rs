@@ -1754,6 +1754,19 @@ fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
     .is_done_within(20.);
 }
 
+/// An order the exchange accepted and no list shows yet: a list without it doesn't make it done (TEAL-1215).
+#[test]
+fn a_cancel_all_never_calls_an_unlisted_order_done() {
+    use safe_cex_engine::test_support::cancel_all_beside_an_unlisted_order;
+    let (mut h, timers) = with_its_list_read();
+    cancel_all_beside_an_unlisted_order(&mut h.e, h.now, timers, "E-BTC-USDT", "9001000001", |r| {
+        r.url
+            .contains("openOrders")
+            .then(|| r#"{"code":"0","data":[]}"#.to_owned())
+    })
+    .cancels_by_id_first("9001000001");
+}
+
 /// The reads of the startup are answered, and the timers the engine still waits for.
 fn with_its_list_read() -> (Harness, Vec<(safe_cex_engine::TimerId, f64)>) {
     let mut h = Harness::new();

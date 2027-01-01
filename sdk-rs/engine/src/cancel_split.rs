@@ -329,6 +329,9 @@ struct Sweep {
     filled: Vec<String>,
     /// Those such an answer left open: not asked for again either, but only a row ends them.
     doubted: Vec<String>,
+    /// Accepted orders without a row whose cancel the exchange did not confirm. A list without them is
+    /// no answer: it may not show them yet.
+    unheard: Vec<String>,
     /// The IDs some of those had before an edit.
     were: Vec<String>,
     /// Stops, take-profits and closing orders placed by `beside` or since. They stay.
@@ -379,6 +382,8 @@ struct Sweep {
     look: Look,
     /// Its opening orders with how much of each had filled when it began, and the positions then.
     openers: Vec<(String, f64)>,
+    /// `Store::filled_mark` then.
+    filled_mark: u64,
     held: Vec<(String, crate::model::PositionSide, f64)>,
     /// How often it asked for the exchange's list.
     looks: u8,
@@ -714,6 +719,7 @@ impl Splits {
             own.openers = (open_on(symbol, store).filter(|row| !closing_row(row, store)))
                 .map(|row| (row.id.clone(), row.filled))
                 .collect();
+            own.filled_mark = store.filled_mark();
             own.held = (store.positions().iter())
                 .map(|held| (held.symbol.clone(), held.side, held.contracts))
                 .collect();
@@ -937,6 +943,23 @@ impl Splits {
                 .sweeps
                 .iter()
                 .any(|own| own.due(locks) || own.owes_list(locks))
+    }
+
+    /// As if the venue had accepted order `id` on `symbol` and no row shows it yet.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn accept_unlisted(&mut self, symbol: &str, id: &str, locks: &OrderLocks) {
+        self.landed.push(Landed {
+            id: id.to_owned(),
+            was: None,
+            symbols: Some(vec![symbol.to_owned()]),
+            accepted: locks.token() + 1,
+        });
+    }
+
+    /// Whether any cancel-all has asked for a list.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn looked(&self) -> bool {
+        self.sweeps.iter().any(|own| own.looks > 0)
     }
 
     /// The symbol (empty: the account) whose list a cancel-all waits for and nobody asked for yet.
@@ -1211,6 +1234,11 @@ impl Splits {
                 .err()
                 .is_none_or(|error| !stops_the_rest(error));
             if own.look == Look::Owed && goes_on {
+                for id in asked.iter().filter(|id| own.unlisted.contains(id)) {
+                    if result_for(id, &asked, &result).is_err_and(|error| !found_gone(&error)) {
+                        own.unheard.push(id.clone());
+                    }
+                }
                 own.begun |= result.is_ok();
                 own.stage = Stage::Waiting;
                 return Terminal::Held;
@@ -1242,6 +1270,7 @@ impl Splits {
         let unsure = own.uncertain
             || locks.uncertain(&own.symbol)
             || own.unanswered
+            || own.unheard.iter().any(|id| !own.settled.contains(id))
             || (own.kept.iter()).any(|id| own.crossing.contains(id) && own.is_open(id, store))
             // Unless the last request reached every order on the symbol.
             || !own.strays.is_empty()
@@ -1486,6 +1515,7 @@ impl Sweep {
             settled: Vec::new(),
             filled: Vec::new(),
             doubted: Vec::new(),
+            unheard: Vec::new(),
             were: Vec::new(),
             kept: Vec::new(),
             placed_since: false,
@@ -1510,6 +1540,7 @@ impl Sweep {
             verdict: None,
             look: Look::Never,
             openers: Vec::new(),
+            filled_mark: 0,
             held: Vec::new(),
             looks: 0,
             say_at: None,
@@ -1711,7 +1742,9 @@ impl Sweep {
         !self.filled.is_empty()
             || (self.openers.iter()).any(|(id, filled)| {
                 let row = store.order(id).or_else(|| store.lost_order(id));
+                // The list read that shows the stop also takes out the rows of ended orders.
                 self.doubted.contains(id)
+                    || store.filled_since(self.filled_mark, id, *filled)
                     || row.is_some_and(|row| {
                         row.filled > *filled || row.status == crate::model::OrderStatus::Closed
                     })
