@@ -25,6 +25,8 @@ const market = {
   quote: 'USDT',
   active: true,
   isSpot: false,
+  // One contract is one coin, so sizes read the same on MEXC, which refuses an unknown contract size.
+  contractSize: 1,
   info: {},
   precision: { amount: 0.0001, price: 0.1 },
   limits: { amount: { min: 0.0001, max: 1000 }, leverage: { min: 1, max: 100 } },
