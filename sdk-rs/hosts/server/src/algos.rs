@@ -2762,6 +2762,10 @@ pub(crate) async fn run_with_identity(
         client: Cell::new(client),
         store: RefCell::new(AlgoStore {
             venue: who.venue.clone(),
+            price_link: {
+                let handle = handle.clone();
+                safe_cex_algos::PriceLink::new(move || handle.prices_down())
+            },
             ..AlgoStore::default()
         }),
         order_view: Cell::default(),

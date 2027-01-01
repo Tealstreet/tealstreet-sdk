@@ -15,6 +15,7 @@ pub mod own_placements;
 pub mod report;
 mod routing;
 mod server;
+mod price_sockets;
 mod socket_health;
 pub mod stream_addresses;
 mod transport;

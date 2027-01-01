@@ -84,6 +84,8 @@ struct View {
     market: Option<safe_cex_algo_twap::RefusalMarket>,
     /// The account's live updates are missing.
     updates_missing: std::cell::Cell<bool>,
+    /// The stored price may be old.
+    price_old: std::cell::Cell<bool>,
     /// The one symbol this view calls an option market.
     #[cfg(feature = "options")]
     option: Option<&'static str>,
@@ -92,6 +94,9 @@ struct View {
 impl TwapMarketView for View {
     fn opens_without_updates(&self, _symbol: &str, _side: OrderSide) -> bool {
         self.updates_missing.get()
+    }
+    fn opens_on_old_price(&self, _symbol: &str, _side: OrderSide) -> bool {
+        self.price_old.get()
     }
     fn amount_rules(
         &self,
@@ -2617,6 +2622,39 @@ fn run_seconds(
         }
     }
     (sent, told)
+}
+
+/// TEAL-1577: a part priced from the quote waits for a current one; a market part needs none.
+#[test]
+fn a_twap_waits_for_a_current_price_where_its_parts_are_priced_from_one() {
+    for (payload, waits) in [
+        (json!({"useLimitOrders": true}), true),
+        (json!({"useLimitOrders": true, "reduceOnly": true}), false),
+        (json!({}), false),
+    ] {
+        let (mut book, mut env, view) =
+            (TwapBook::new("test-account"), Env::new(), View::default());
+        let (id, effects) = start(&mut book, &mut env, &view, payload.clone());
+        for effect in &effects {
+            if let TwapEffect::PlaceOrder {
+                settle_token: Some(token),
+                ..
+            } = effect
+            {
+                book.placement_settled(&id, *token, Ok(vec!["o".into()]), &mut env);
+            }
+        }
+        view.price_old.set(true);
+        let (sent, told) = run_seconds(&mut book, &id, &mut env, &view, 300);
+        assert_eq!(sent == 0, waits, "{payload}");
+        assert_eq!(told.len(), usize::from(waits), "{told:?}");
+        if waits {
+            view.price_old.set(false);
+            let (sent, told) = run_seconds(&mut book, &id, &mut env, &view, 5);
+            assert_eq!(sent, 1, "the part that waited goes out, once");
+            assert_eq!(told, ["TWAP on BTCUSDT goes on: live updates are back."]);
+        }
+    }
 }
 
 #[test]

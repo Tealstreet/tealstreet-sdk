@@ -1,5 +1,6 @@
 //! Per-channel socket state, as the WASM host's `socketHealth()` keeps it, so a
 //! native server can report `store.socketHealth` like the browser engine does.
+use crate::price_sockets::PriceSockets;
 use safe_cex_engine::{SocketChannel, SocketId};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -122,6 +123,7 @@ struct Record {
 pub(crate) struct SocketTracker {
     records: HashMap<SocketId, Record>,
     shared: Arc<Mutex<SocketHealth>>,
+    prices: Arc<Mutex<PriceSockets>>,
 }
 
 fn wall_ms() -> u64 {
@@ -131,6 +133,21 @@ fn wall_ms() -> u64 {
 impl SocketTracker {
     pub(crate) fn cell(&self) -> Arc<Mutex<SocketHealth>> {
         self.shared.clone()
+    }
+
+    pub(crate) fn prices(&self) -> Arc<Mutex<PriceSockets>> {
+        self.prices.clone()
+    }
+
+    fn with_prices(&self, record: &Record, update: impl FnOnce(&mut PriceSockets)) {
+        if record.public_topics || record.channel == SocketChannel::Public {
+            update(
+                &mut self
+                    .prices
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()),
+            );
+        }
     }
 
     fn with(&self, record: &Record, mut update: impl FnMut(&mut SocketStats)) {
@@ -155,15 +172,14 @@ impl SocketTracker {
         public_topics: bool,
     ) {
         self.closed(socket, None);
-        self.records.insert(
-            socket,
-            Record {
-                channel: channel.unwrap_or(SocketChannel::Public),
-                public_topics,
-                open: false,
-                initialized: false,
-            },
-        );
+        let record = Record {
+            channel: channel.unwrap_or(SocketChannel::Public),
+            public_topics,
+            open: false,
+            initialized: false,
+        };
+        self.with_prices(&record, |prices| prices.connecting(socket, wall_ms()));
+        self.records.insert(socket, record);
     }
 
     pub(crate) fn opened(&mut self, socket: SocketId) {
@@ -184,6 +200,7 @@ impl SocketTracker {
         record.initialized |= first;
         let record = record.clone();
         let now = wall_ms();
+        self.with_prices(&record, |prices| prices.received(socket, now));
         self.with(&record, |stats| {
             stats.last_received = now;
             if first {
@@ -199,6 +216,7 @@ impl SocketTracker {
             return;
         };
         let now = wall_ms();
+        self.with_prices(&record, |prices| prices.closed(socket, now));
         self.with(&record, |stats| {
             stats.open -= u32::from(record.open);
             stats.initialized -= u32::from(record.initialized);

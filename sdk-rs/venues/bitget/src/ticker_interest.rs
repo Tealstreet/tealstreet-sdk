@@ -487,7 +487,8 @@ impl BitgetFutures {
         let Ok(context) = cx.admit_http_command(policy) else {
             return;
         };
-        if !self.ticker_stale(cx.store, &symbol, cx.now) {
+        // A host that knows the stream is down asks for a streamed symbol too (TEAL-1577).
+        if !price_is_old(cx.store, &symbol, cx.now) {
             let _ = cx.done_context(&context, "null".into());
             return;
         }
@@ -523,7 +524,8 @@ impl BitgetFutures {
         response: Option<&Response<'_>>,
     ) {
         let Read { context, symbol } = read;
-        if self.store_read_price(cx, &symbol, response) {
+        let stream_is_newer = !price_is_old(cx.store, &symbol, cx.now);
+        if self.store_read_price(cx, &symbol, response, stream_is_newer) {
             let _ = cx.done_context(&context, "null".into());
         } else {
             let error = unread("Bitget", &symbol).kind(ErrorKind::Network);
@@ -532,15 +534,17 @@ impl BitgetFutures {
     }
 
     /// Takes a one-symbol answer into the store. False when nothing current prices `symbol`.
+    /// `stream_is_newer`: a symbol the stream brings keeps the stream's price.
     pub(crate) fn store_read_price(
         &self,
         cx: &mut Cx<'_, Pending>,
         symbol: &str,
         response: Option<&Response<'_>>,
+        stream_is_newer: bool,
     ) -> bool {
         // The stream may have answered while the read was out, and is newer.
         let market = cx.store.market_index(symbol);
-        if market.is_some_and(|market| self.ticker_interest.heard(market)) {
+        if stream_is_newer && market.is_some_and(|market| self.ticker_interest.heard(market)) {
             return true;
         }
         let ticker = response

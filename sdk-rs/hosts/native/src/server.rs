@@ -446,6 +446,7 @@ pub struct AccountHandle {
     added_fee_rate: f64,
     events: crate::Events,
     sockets: Arc<std::sync::Mutex<crate::SocketHealth>>,
+    price_sockets: Arc<std::sync::Mutex<crate::price_sockets::PriceSockets>>,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     placements: crate::own_placements::Placements,
     managed_orders: ManagedOrders,
@@ -507,6 +508,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
     let added_fee_rate = host.engine.added_fee_rate();
     let events = host.event_sender();
     let sockets = host.socket_health.cell();
+    let price_sockets = host.socket_health.prices();
     let (commands, inbox) = mpsc::channel(256);
     let (stop, stopped) = watch::channel(false);
     let actor = Account::new(host, config.clone());
@@ -535,6 +537,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         added_fee_rate,
         events,
         sockets,
+        price_sockets,
         store_inputs,
         placements,
         managed_orders,
@@ -687,6 +690,15 @@ impl AccountHandle {
             .sockets
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Some connection that brought this account's prices is gone or silent, so a price that has
+    /// not moved lately may be old. Always false for an account that opens none.
+    pub fn prices_down(&self) -> bool {
+        self.price_sockets
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .down(crate::now_ms() as u64)
     }
 
     /// `client` must be unique among this account's live clients.

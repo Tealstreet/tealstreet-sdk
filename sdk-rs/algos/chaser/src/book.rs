@@ -34,9 +34,12 @@ const CANCEL_RETRY_MAX_MS: u64 = 10_000;
 pub const ANSWER_BOUND_MS: u64 = 16_000;
 /// A chase with no ticker change this long says so: it cannot re-quote without one.
 const NO_MARKET_DATA_MS: u64 = 30_000;
-/// How long an account's live updates may be missing before a chase that opens waits (TEAL-1517).
+/// How long live updates may be missing before a chase that opens says it waits (TEAL-1517).
 #[cfg(not(target_arch = "wasm32"))]
 const NO_ACCOUNT_UPDATES_S: u32 = 30;
+/// How often a chase with no order out asks whether the price is current again.
+#[cfg(not(target_arch = "wasm32"))]
+const PRICE_POLL_MS: u64 = 250;
 /// A fills read that failed for a passing reason waits this long, then twice as long.
 const FILLS_RETRY_MIN_MS: u64 = 1_000;
 /// Ended chases remembered for `progress`, more than can wait on a slice timeout at once.
@@ -1233,8 +1236,17 @@ impl ChaserBook {
         });
     }
 
+    /// The chase opens, and the quote it would price an order from may be old (TEAL-1577).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn waits_for_price(&self, chase: &Chase) -> bool {
+        let sells = chase.options.side == OrderSide::Sell;
+        !chase.options.reduce_only()
+            && (self.store()).opens_on_old_price(&chase.options.symbol, sells)
+    }
+
     /// Nobody would hear of a fill while the account's live updates are missing, so a chase that
-    /// opens stops moving its order until they are back.
+    /// opens stops moving its order until they are back. An old price stops it at once
+    /// (`waits_for_price`), and is told here too.
     #[cfg(not(target_arch = "wasm32"))]
     fn spawn_account_updates_watch(self: &Rc<Self>, chase: &Rc<Chase>) {
         if chase.options.reduce_only() {
@@ -1251,7 +1263,8 @@ impl ChaserBook {
                 if watched.is_stopped() {
                     return;
                 }
-                if book.store().opens_without_updates(symbol, sells) {
+                let missing_account = book.store().opens_without_updates(symbol, sells);
+                if missing_account || book.waits_for_price(&watched) {
                     missing += 1;
                     if missing == NO_ACCOUNT_UPDATES_S {
                         watched.waits_for_updates.set(true);
@@ -1289,6 +1302,10 @@ impl ChaserBook {
                 book.cx.sleep_ms(NO_MARKET_DATA_MS).await;
                 if watched.is_stopped() {
                     return;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if book.waits_for_price(&watched) {
+                    continue; // the account updates watch tells that one
                 }
                 if watched.tickers_seen.get() != seen {
                     told = false;
@@ -1462,7 +1479,7 @@ impl ChaserBook {
             return Ok(());
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if chase.waits_for_updates.get() {
+        if chase.waits_for_updates.get() || self.waits_for_price(chase) {
             return Ok(());
         }
         chase.increment_attempts();
@@ -1849,6 +1866,10 @@ impl ChaserBook {
         let mut tries = 1;
         let mut last_refusal: Option<String> = None;
         loop {
+            #[cfg(not(target_arch = "wasm32"))]
+            while self.waits_for_price(chase) && !chase.is_stopped() {
+                self.cx.sleep_ms(PRICE_POLL_MS).await;
+            }
             let read = self.cx.fresh_price(&chase.options.symbol).await;
             if chase.is_stopped() {
                 return Vec::new();

@@ -35,6 +35,36 @@ impl Transport for Quiet {
     }
 }
 
+/// A price connection the test drops and brings back.
+#[derive(Clone, Default)]
+struct PriceLink(Arc<Mutex<Option<(SocketId, Events)>>>);
+impl PriceLink {
+    fn event(&self, event: impl FnOnce(SocketId) -> HostEvent) {
+        let link = self.0.lock().unwrap();
+        let (socket, events) = link.as_ref().unwrap();
+        events.send(event(*socket)).unwrap();
+    }
+    /// The open connection brings a frame that moves no price.
+    fn hears(&self) {
+        self.event(HostEvent::WsOpened);
+        self.event(|socket| HostEvent::WsMessage(socket, "pong".into()));
+    }
+}
+impl Transport for PriceLink {
+    fn connect(
+        &self,
+        socket: SocketId,
+        _: String,
+        events: Events,
+    ) -> mpsc::UnboundedSender<String> {
+        *self.0.lock().unwrap() = Some((socket, events));
+        mpsc::unbounded_channel().0
+    }
+    fn request(&self, _: HttpRequest, _: Events) {
+        panic!("the test venue never requests HTTP")
+    }
+}
+
 /// One BTCUSDT perp, no orders or positions; accepts and records every command.
 struct AlgoVenue {
     book: Book,
@@ -109,7 +139,9 @@ impl Venue for AlgoVenue {
     }
     fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
     fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
-    fn on_close(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: u16) {}
+    fn on_close(&mut self, cx: &mut Cx<'_, ()>, _: SocketId, _: u16) {
+        cx.connect("test");
+    }
     fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: Response<'_>) {}
     fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
     fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {}
@@ -211,6 +243,13 @@ impl Algos {
         hold_placements: bool,
         owner: Arc<safe_cex_exchange_server::twap_owner::Binding>,
     ) -> Self {
+        Self::on(Quiet, hold_placements, owner).await
+    }
+    async fn on(
+        transport: impl Transport + 'static,
+        hold_placements: bool,
+        owner: Arc<safe_cex_exchange_server::twap_owner::Binding>,
+    ) -> Self {
         let commands: Arc<Mutex<Vec<String>>> = Arc::default();
         let engine = safe_cex_engine::test_support::seeded_engine(AlgoVenue {
             book: Book::default(),
@@ -223,7 +262,7 @@ impl Algos {
             ..ServerConfig::default()
         };
         let (handle, _task) =
-            safe_cex_native::spawn_account(Host::new(engine, Quiet), config).unwrap();
+            safe_cex_native::spawn_account(Host::new(engine, transport), config).unwrap();
         handle.configure_store_frames("acct", "bybit");
         let mut frames = handle.join(2, true).await.unwrap();
         let (tx, out) = mpsc::unbounded_channel::<String>();
@@ -2205,6 +2244,51 @@ async fn router_fence_parks_a_pending_slice_and_chase_without_any_cancel_or_repl
                 *algos.commands.lock().unwrap(),
                 before,
                 "no cancel, amend, remaining slice or continuation after park"
+            );
+        })
+        .await;
+}
+
+/// TEAL-1577: the account's own updates are current and only the connection that brings prices is
+/// gone. An opening chase and limit TWAP wait for it; a reduce-only chase closes anyway.
+#[tokio::test]
+async fn openings_wait_while_only_the_price_connection_is_down() {
+    let limit_twap = || {
+        let mut twap = web_twap();
+        twap["useLimitOrders"] = true.into();
+        twap
+    };
+    let closing = json!({"symbol":"BTCUSDT","size":0.01,"side":"sell","maxAttempts":1000,
+        "reduceOnly":true,"delay":0});
+    let run = |op: &'static str, data: Value, waits: bool| async move {
+        let link = PriceLink::default();
+        let owner = Arc::new(safe_cex_exchange_server::twap_owner::Binding::new("u"));
+        let algos = Algos::on(link.clone(), false, owner).await;
+        link.hears();
+        // Older than any price an order may be sent on.
+        tokio::time::sleep(Duration::from_millis(5_200)).await;
+        link.event(|socket| HostEvent::WsClosed(socket, 1006));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let placed = || {
+            let commands = algos.commands.lock().unwrap();
+            commands
+                .iter()
+                .filter(|command| command.starts_with("PlaceOrders"))
+                .count()
+        };
+        algos.op(op, data);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(placed() == 0, waits, "{op}");
+        link.hears();
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(placed() > 0, "{op} goes on by itself");
+    };
+    LocalSet::new()
+        .run_until(async {
+            tokio::join!(
+                run("chaser:start", web_chase(None), true),
+                run("twap:start", limit_twap(), true),
+                run("chaser:start", closing, false),
             );
         })
         .await;

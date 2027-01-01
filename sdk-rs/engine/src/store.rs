@@ -274,6 +274,9 @@ pub struct Store {
     ticker_seen_at: Vec<[f64; 3]>,
     /// Slots of `ticker_seen_at` observed since a frame last carried them.
     ticker_untold: Vec<u8>,
+    /// Host time each row's bid, ask or last was last reported. -inf before any data.
+    #[cfg(not(target_arch = "wasm32"))]
+    ticker_quoted_at: Vec<f64>,
     /// When `TICKER_REFERENCES` was last written, on the engine's host clock.
     references_sent_at: Option<f64>,
     /// Source-domain provenance, never the local protective-veto receipt clock.
@@ -715,6 +718,8 @@ impl Store {
         let previous_seen = std::mem::take(&mut self.ticker_seen_at);
         let previous_observed = std::mem::take(&mut self.ticker_observed_at);
         let previous_untold = std::mem::take(&mut self.ticker_untold);
+        #[cfg(not(target_arch = "wasm32"))]
+        let previous_quoted = std::mem::take(&mut self.ticker_quoted_at);
         // Input-order insertion keeps the last duplicate as the lookup winner.
         // Rebuilding releases obsolete keys and capacity after replacement.
         self.ticker_by_symbol = self
@@ -724,6 +729,21 @@ impl Store {
             .map(|(index, ticker)| (ticker.symbol.as_str().into(), index as u32))
             .collect();
         let clock = self.clock;
+        // As the reference prices below: a row carried over unchanged is no newer for it.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let quotes = |ticker: &Ticker| [ticker.bid, ticker.ask, ticker.last].map(f64::to_bits);
+            self.ticker_quoted_at = (self.tickers.iter())
+                .map(|ticker| {
+                    let old = (previous_index.get(ticker.symbol.as_str())).map(|old| *old as usize);
+                    let kept = old.filter(|old| {
+                        (previous.get(*old)).is_some_and(|row| quotes(row) == quotes(ticker))
+                    });
+                    kept.and_then(|old| previous_quoted.get(old).copied())
+                        .unwrap_or(clock)
+                })
+                .collect();
+        }
         let ((seen, observed), untold) = self
             .tickers
             .iter()
@@ -786,11 +806,30 @@ impl Store {
             .map(|seen| seen[slot])
     }
 
+    /// When this symbol's bid, ask or last price was last reported, on the engine's host clock.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn quoted_at(&self, symbol: &str) -> Option<f64> {
+        let index = self.ticker_index(symbol)?;
+        self.ticker_quoted_at.get(index as usize).copied()
+    }
+
+    // Bits 0, 1 and 2 of `TICKER_FIELDS` are bid, ask and last.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mark_quoted(&mut self, index: u32, mask: u16) {
+        if mask & 0b111 != 0
+            && let Some(at) = self.ticker_quoted_at.get_mut(index as usize)
+        {
+            *at = self.clock;
+        }
+    }
+
     /// A venue message reported these fields (`TICKER_FIELDS` bits) for `symbol`,
     /// changed or not; delta omissions are not observations.
     pub fn observe_ticker_fields(&mut self, symbol: &str, mask: u16) {
         if let Some(index) = self.ticker_index(symbol) {
             self.note_ticker_receipt(index, mask);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.mark_quoted(index, mask);
             self.mark_references_seen(index, mask);
             self.mark_observations_seen(index, mask);
         }
@@ -915,6 +954,8 @@ impl Store {
         self.ticker_masks.push(0);
         self.ticker_row_revisions.push(self.ticker_revision);
         self.ticker_seen_at.push([f64::NEG_INFINITY; 3]);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ticker_quoted_at.push(f64::NEG_INFINITY);
         self.ticker_untold.push(0);
         self.ticker_observed_at.push([f64::NEG_INFINITY; 3]);
         self.ticker_by_symbol.insert(symbol.into(), index);
@@ -986,6 +1027,12 @@ impl Store {
             self.without_receipt(&ticker.symbol.clone(), |store| {
                 store.update_ticker_at_observed(index, REFERENCES, |row| *row = ticker);
             });
+            // An unchanged price is news to an algo that holds it as old.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.ticker_revision = self.ticker_revision.wrapping_add(1);
+                self.ticker_row_revisions[index as usize] = self.ticker_revision;
+            }
         }
     }
 
@@ -998,6 +1045,10 @@ impl Store {
         });
         if let Some(index) = self.ticker_index(&symbol) {
             self.ticker_seen_at[index as usize] = [f64::NEG_INFINITY; 3];
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.ticker_quoted_at[index as usize] = f64::NEG_INFINITY;
+            }
             self.set_observation_times(index, [f64::NEG_INFINITY; 3]);
         }
     }
@@ -1083,6 +1134,8 @@ impl Store {
         if reported == 0 {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.mark_quoted(index, reported);
         self.mark_references_seen(index, reported);
         self.mark_observations_seen(index, reported);
         if mask == 0 {

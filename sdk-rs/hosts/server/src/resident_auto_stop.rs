@@ -108,6 +108,13 @@ const REPLAN_RECHECK: &str = "\u{1}";
 const LOST_RECHECK: &str = "lost-stop";
 /// How long an orders list asked for a lost stop is waited for before it is asked again.
 const LOST_REASK_MS: f64 = 30_000.0;
+/// The `rechecks` key that wakes the resident while a write waits for a current price (TEAL-1577).
+const PRICE_RECHECK: &str = "price";
+const PRICE_RECHECK_MS: f64 = 1_000.0;
+/// How long a first stop waits for its price to be read again.
+const PRICE_READ: Duration = Duration::from_secs(2);
+/// A first stop goes at the best older price for this long after such a read, whatever it brought.
+const PRICE_READ_KEPT_MS: f64 = 10_000.0;
 /// The `rechecks` key of the next look for filled parts without a stop (TEAL-1292).
 const COVER_RECHECK: &str = "\u{2}";
 /// How long until that look when the last one could not be answered or acted on.
@@ -987,6 +994,8 @@ pub(crate) struct Resident {
     /// Symbols holding a position that had no positive price at the last round: the ticker that
     /// first prices one wakes the maintainer, which otherwise ignores tickers.
     unpriced: BTreeSet<String>,
+    /// When each symbol's old price was last read again for a first stop.
+    price_reads: BTreeMap<String, f64>,
     /// The balances as the last round read them: while one is no reading, the frame that changes
     /// that wakes the next (TEAL-1039).
     balances: BalanceReads,
@@ -1807,6 +1816,7 @@ impl Resident {
             rechecks: BTreeMap::new(),
             planned_held: BTreeSet::new(),
             unpriced: BTreeSet::new(),
+            price_reads: BTreeMap::new(),
             balances: BalanceReads {
                 account: BalanceRead::Read,
                 not_finite: BTreeSet::new(),
@@ -3975,6 +3985,52 @@ impl Resident {
         sent
     }
 
+    /// Whether this write must not go out on the price it was planned from (TEAL-1577). A resting
+    /// stop moves only on a current price. A side without one gets its stop on the best older price
+    /// once a read of at most `PRICE_READ` was tried; what that read brings is planned on first.
+    async fn waits_for_price(&mut self, state: &mut AutoStopState, action: &Action) -> bool {
+        let (symbol, moves) = match action {
+            Action::Amend {
+                order,
+                price: Some(_),
+                ..
+            } => (order.symbol.clone(), true),
+            Action::PlaceStop {
+                symbol, replaces, ..
+            } => (symbol.clone(), replaces.is_some()),
+            _ => return false,
+        };
+        if !self.port.store().price_is_old(&symbol) {
+            return false;
+        }
+        let now = executor::now_ms();
+        if moves {
+            self.rechecks
+                .insert(PRICE_RECHECK.to_owned(), now + PRICE_RECHECK_MS);
+            return true;
+        }
+        let asked = self.price_reads.get(&symbol);
+        if asked.is_some_and(|at| (0.0..PRICE_READ_KEPT_MS).contains(&(now - at))) {
+            return false;
+        }
+        let read = self.port.command(Command::Venue {
+            command: self.port.next_command_id(),
+            action: VenueAction::ReadTicker {
+                symbol: symbol.clone(),
+            },
+        });
+        // Most venues have no such read and say so at once.
+        let _ = self
+            .while_taking_inputs(state, tokio::time::timeout(PRICE_READ, read))
+            .await;
+        let now = executor::now_ms();
+        self.price_reads
+            .retain(|_, at| now - *at < PRICE_READ_KEPT_MS);
+        self.price_reads.insert(symbol, now);
+        self.rechecks.insert(PRICE_RECHECK.to_owned(), now);
+        true
+    }
+
     async fn send(&mut self, state: &mut AutoStopState, action: Action) -> SendResult {
         match &action {
             Action::Pause { delay_ms } => {
@@ -3994,6 +4050,9 @@ impl Resident {
                 };
             }
             Action::Amend { .. } | Action::PlaceStop { .. } | Action::Cancel { .. } => {}
+        }
+        if self.waits_for_price(state, &action).await {
+            return SendResult::AccountChanged;
         }
         let written: Vec<&str> = match &action {
             Action::Amend { order, .. } => vec![order.symbol.as_str()],

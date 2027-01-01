@@ -3,6 +3,8 @@
 //! tests, against a fake account port on a paused clock.
 use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoFactory, AlgoStore, Change, CommandFuture, Scope};
@@ -781,6 +783,65 @@ async fn a_chase_that_opens_waits_for_live_updates_and_one_that_closes_goes_on()
             assert_eq!(port.placements().len(), 2, "it follows the price again");
             assert_eq!(paused(&port), usize::from(!moves));
         }
+    })
+    .await;
+}
+
+/// TEAL-1577: only the connection that brings prices is down; the account's updates are current.
+#[tokio::test(start_paused = true)]
+async fn a_chase_that_opens_waits_for_a_current_price_and_one_that_closes_goes_on() {
+    local(async {
+        for (payload, moves) in [(BUY_ONE, false), (CLOSE_ONE, true)] {
+            let port = FakePort::new("bybit");
+            port.accept_placements();
+            port.store.borrow_mut().positions.push(Position {
+                side: PositionSide::Short,
+                ..long(5.0)
+            });
+            let down = Arc::new(AtomicBool::new(false));
+            let link = down.clone();
+            port.store.borrow_mut().price_link =
+                safe_cex_algos::PriceLink::new(move || link.load(Ordering::Relaxed));
+            let (_factory, _cx) = start(&port, payload);
+            settle(1_100).await;
+            assert_eq!(port.placements().len(), 1, "a quiet price is not an old one");
+            let paused = |port: &FakePort| {
+                (warnings(port).iter())
+                    .filter(|text| text.contains("is paused"))
+                    .count()
+            };
+            down.store(true, Ordering::Relaxed);
+            // Nothing dated this quote, as for a row left over from before the drop.
+            port.set_ticker(101.0, 101.5);
+            settle(5_000).await;
+            assert_eq!(port.placements().len(), 1 + usize::from(moves), "{payload}");
+            assert_eq!(paused(&port), 0, "not told before 30 seconds");
+            settle(28_000).await;
+            assert_eq!(paused(&port), usize::from(!moves));
+            down.store(false, Ordering::Relaxed);
+            settle(2_000).await;
+            assert_eq!(port.placements().len(), 2, "it follows the price again");
+            assert_eq!(paused(&port), usize::from(!moves));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chase_that_starts_on_an_old_price_places_once_it_is_current() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.accept_placements();
+        let down = Arc::new(AtomicBool::new(true));
+        let link = down.clone();
+        port.store.borrow_mut().price_link =
+            safe_cex_algos::PriceLink::new(move || link.load(Ordering::Relaxed));
+        let (_factory, _cx) = start(&port, BUY_ONE);
+        settle(10_000).await;
+        assert_eq!(port.placements().len(), 0);
+        down.store(false, Ordering::Relaxed);
+        settle(1_000).await;
+        assert_eq!(port.placements().len(), 1);
     })
     .await;
 }

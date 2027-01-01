@@ -538,7 +538,7 @@ impl World {
                 }
                 // a read, not a write
                 Command::Venue {
-                    action: VenueAction::RefreshOrders { .. },
+                    action: VenueAction::RefreshOrders { .. } | VenueAction::ReadTicker { .. },
                     ..
                 } => None,
                 _ => Some("amend"),
@@ -1950,6 +1950,72 @@ fn with_two_own_stops(world: &World) {
         stop.client_order_id = Some(format!("tsasl{id}aaaaaaaaaaaaaaa"));
         store.orders.push(stop);
     }
+}
+
+/// The connection that brings prices is down while true; nothing dated the fixture's price.
+fn price_link(world: &World, down: bool) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(down));
+    let link = down.clone();
+    world.venue.store.borrow_mut().price_link =
+        safe_cex_algos::PriceLink::new(move || link.load(std::sync::atomic::Ordering::Relaxed));
+    down
+}
+
+// TEAL-1577: a side without a stop asks for its price once, then gets its stop whatever came back
+#[tokio::test]
+async fn a_first_stop_on_an_old_price_goes_after_one_try_to_read_it() {
+    let clock = ClockGuard::at(1_000_000.0);
+    for answered in [true, false] {
+        let mut world = world();
+        let _down = price_link(&world, true);
+        if !answered {
+            *world.venue.answer.borrow_mut() = Some(Box::new(|command| match command {
+                Command::Venue { .. } => Err(refusal(Some(Outcome::NotSent), &[])),
+                _ => Ok(r#"["auto-1"]"#.to_owned()),
+            }));
+        }
+        world.resident.deliver(&delivery(1, true));
+        world.round(true).await;
+        let reads = |world: &World| {
+            let sent = world.venue.sent.borrow();
+            let read = |command: &&Command| {
+                matches!(
+                    command,
+                    Command::Venue {
+                        action: VenueAction::ReadTicker { .. },
+                        ..
+                    }
+                )
+            };
+            sent.iter().filter(read).count()
+        };
+        assert_eq!((reads(&world), world.placed().len()), (1, 0));
+        assert!(world.resident.rechecks.contains_key(PRICE_RECHECK));
+        clock.set(1_000_100.0);
+        world.round(true).await;
+        assert_eq!((reads(&world), world.placed().len()), (1, 1));
+        clock.set(1_000_000.0);
+    }
+}
+
+// TEAL-1577: a resting stop stays where it is until the price is current
+#[tokio::test]
+async fn a_resting_stop_moves_only_on_a_current_price() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    with_two_own_stops(&world);
+    let down = price_link(&world, true);
+    world.resident.deliver(&delivery(1, true));
+    world.round(true).await;
+    assert!(!world.writes().contains(&"amend"), "{:?}", world.writes());
+    assert_eq!(
+        world.resident.rechecks.get(PRICE_RECHECK),
+        Some(&1_001_000.0)
+    );
+    down.store(false, std::sync::atomic::Ordering::Relaxed);
+    clock.set(1_001_000.0);
+    world.round(true).await;
+    assert!(world.writes().contains(&"amend"), "{:?}", world.writes());
 }
 
 // TEAL-1049: a refused move is due again on its own, and a retry already due stays when it was

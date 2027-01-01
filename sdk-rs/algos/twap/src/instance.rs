@@ -66,7 +66,7 @@ pub struct TwapInstance {
     pub state: TwapState,
     tracked_chaser_ids: Vec<String>,
     slice_due_at: Option<f64>,
-    /// Since when a due slice waits for the account's live updates, and whether the trader was told.
+    /// Since when a due slice waits for live updates, and whether the trader was told.
     #[cfg(not(target_arch = "wasm32"))]
     waits_for_updates: Option<(f64, bool)>,
     chaser_watch_at: Option<f64>,
@@ -1191,8 +1191,8 @@ impl TwapInstance {
         }
     }
 
-    /// Nobody would hear of a fill while the account's live updates are missing, so a TWAP that
-    /// opens sends nothing until they are back.
+    /// Nobody would hear of a fill while the account's live updates are missing, and a part priced
+    /// from the quote needs a current one, so a TWAP that opens sends nothing until they are back.
     #[cfg(not(target_arch = "wasm32"))]
     fn waits_for_updates(
         &mut self,
@@ -1200,8 +1200,11 @@ impl TwapInstance {
         view: &dyn TwapMarketView,
         effects: &mut Vec<TwapEffect>,
     ) -> bool {
-        let symbol = self.options.symbol();
-        if self.options.reduce_only || !view.opens_without_updates(symbol, self.options.side) {
+        let (symbol, side) = (self.options.symbol(), self.options.side);
+        let quotes = self.options.use_limit_orders || self.options.use_chaser_orders;
+        let missing = view.opens_without_updates(symbol, side)
+            || quotes && view.opens_on_old_price(symbol, side);
+        if self.options.reduce_only || !missing {
             if let Some((_, true)) = self.waits_for_updates.take() {
                 effects.push(TwapEffect::Warn {
                     message: format!("TWAP on {symbol} goes on: live updates are back."),
