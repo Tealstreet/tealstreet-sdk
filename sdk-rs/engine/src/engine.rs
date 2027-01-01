@@ -14333,6 +14333,13 @@ mod streaming_tests {
             if fills || moves {
                 assert_eq!(ends, [(5, crate::error::KEPT_AFTER_CANCEL_ALL.to_owned())]);
                 assert!(sent(&mut engine).is_empty());
+                // Pressed again, nothing filled since, so the stop goes too.
+                cancel_all(&mut engine, 6);
+                assert_eq!(sent(&mut engine), ["s6:A"]);
+                answer(&mut engine, 6, "ok");
+                let (reads, _) = asked(&mut engine);
+                lists(&mut engine, reads[0], &[]);
+                assert_eq!(asked(&mut engine).1, [(6, "done".into())]);
             } else {
                 assert!(ends.is_empty(), "{ends:?}");
                 assert_eq!(sent(&mut engine), ["c5:8"]);
@@ -14355,6 +14362,30 @@ mod streaming_tests {
         let text = crate::error::KEPT_AFTER_CANCEL_ALL.to_owned();
         assert_eq!(asked(&mut engine).1, [(5, text)]);
         assert_eq!(sent(&mut engine), ["c5:7"]);
+    }
+
+    /// Two kept ones are counted, and the next press takes what the first one left.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_counts_the_stops_it_keeps_and_the_next_one_takes_them() {
+        let mut engine = listing(&["1"]);
+        answer(&mut engine, 5, "ok");
+        let (reads, _) = asked(&mut engine);
+        lists(&mut engine, reads[0], &[("7", "limit")]);
+        asked(&mut engine);
+        answer(&mut engine, 5, "ok");
+        let (reads, _) = asked(&mut engine);
+        let stops = [("8", "stop_market"), ("9", "stop_market")];
+        lists(&mut engine, reads[0], &stops);
+        let text = "Your other orders were cancelled. 2 stops or closing orders that appeared meanwhile are still open.";
+        assert_eq!(asked(&mut engine).1, [(5, text.to_owned())]);
+        assert_eq!(sent(&mut engine), ["c5:7"]);
+        cancel_all(&mut engine, 6);
+        assert_eq!(sent(&mut engine), ["s6:A"]);
+        answer(&mut engine, 6, "ok");
+        let (reads, _) = asked(&mut engine);
+        lists(&mut engine, reads[0], &[]);
+        assert_eq!(asked(&mut engine).1, [(6, "done".into())]);
     }
 
     /// Orders that keep appearing end it as not confirmed.

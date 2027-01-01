@@ -906,7 +906,7 @@ holds whether or not the venue `splits_cancels`; where it doesn't, the free orde
   their rows show the rest ended, else `unknown`, and says how many orders may still be open.
 - **An opening order placed or still being placed while it runs is cancelled too. A stop, take-profit
   or closing order placed or still being placed then stays**, whoever placed it, and the cancel-all
-  says so (`KEPT_AFTER_CANCEL_ALL`, no outcome: the others are cancelled). The symbol-wide request
+  says so, with their number if there are several (`kept_after_cancel_all`, no outcome: the others are cancelled). The symbol-wide request
   isn't sent once something new was placed, nor beside a stop or closing order that had no answer.
 - An order placed while a symbol-wide request is on its way may have missed it. An opening one is then
   cancelled by ID, and a stop or closing one that isn't known to have ended makes the cancel-all `unknown`.

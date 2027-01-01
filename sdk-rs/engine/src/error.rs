@@ -60,8 +60,16 @@ pub fn looking_after_cancel_all(symbol: &str) -> String {
 
 /// How a cancel-all ends when a stop, take-profit or closing order was placed while it ran: that
 /// one protects a position, so it stays.
-pub const KEPT_AFTER_CANCEL_ALL: &str =
-    "Your other orders were cancelled. A stop or closing order placed meanwhile is still open.";
+pub const KEPT_AFTER_CANCEL_ALL: &str = "Your other orders were cancelled. A stop or closing order that appeared meanwhile is still open.";
+/// The same for `count` of them.
+pub fn kept_after_cancel_all(count: usize) -> String {
+    if count < 2 {
+        return KEPT_AFTER_CANCEL_ALL.into();
+    }
+    format!(
+        "Your other orders were cancelled. {count} stops or closing orders that appeared meanwhile are still open."
+    )
+}
 
 /// What an order with no confirmed outcome tells the user, bracket-cancel notes included. NX
 /// keeps this exact text on screen (`UNKNOWN_ORDER_OUTCOME_MESSAGE`), as it does "may still be open".

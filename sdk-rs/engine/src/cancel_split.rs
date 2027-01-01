@@ -1246,7 +1246,10 @@ impl Splits {
                 Err(error)
             }
             Ok(_) if own.kept.iter().any(|id| own.is_open(id, store)) => {
-                let mut kept = VenueError::new(crate::error::KEPT_AFTER_CANCEL_ALL);
+                let open = own.kept.iter().filter(|id| own.is_open(id, store));
+                let open: std::collections::HashSet<_> =
+                    open.map(|id| crate::order_locks::native(id)).collect();
+                let mut kept = VenueError::new(crate::error::kept_after_cancel_all(open.len()));
                 kept.presents = true;
                 Err(kept)
             }

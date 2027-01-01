@@ -2488,6 +2488,32 @@ fn a_failed_account_cancel_fails_the_command() {
     }
 }
 
+/// A stop that an earlier cancel of the symbol kept is known by the next press, which names it.
+#[test]
+fn a_symbol_cancel_names_a_known_stop() {
+    let mut stop = live_row("kept-stop");
+    for (key, value) in [
+        ("side", "Sell"),
+        ("ordType", "Stop"),
+        ("ordStatus", "Untriggered"),
+        ("priceRp", "0"),
+        ("stopPxRp", "60000"),
+        ("triggerType", "ByMarkPrice"),
+    ] {
+        stop[key] = json!(value);
+    }
+    let mut e = rejection_engine(vec![stop]);
+    e.look_beyond_own_orders(true);
+    let a = command(
+        &mut e,
+        Command::CancelSymbolOrders {
+            command: 85,
+            symbol: "BTCUSDT".into(),
+        },
+    );
+    assert_eq!(p(&writes(&a)[0], "orderID").as_deref(), Some("kept-stop"));
+}
+
 /// The orders we know go first and by ID, which says how each ended; Phemex's own cancel of the
 /// symbol follows for any other (TEAL-1215).
 #[test]
