@@ -273,7 +273,12 @@ its position; following a size change was not checked there. A one-way row for a
   takes the copy off again. With two or more such rows the stop is sent with the size held now, under an
   unmarked ID. Limit: only a size exactly equal to the position's counts, so if the position changes
   before the row does, a whole-position leg is missed and Bitget drops it.
-- **Cancelling one leg** edits it to `"0"` and resends the other; an empty value is ignored.
+- **Cancelling one leg** edits it to `"0"` and resends the other; an empty value is ignored. That holds for a
+  pair with a fixed size too, as one entry brings (TEAL-1540): `cancel-strategy-order` would end both legs.
+  Live 2027-01-01, hedge mode: the other leg keeps its order id, size and trigger source, and a
+  whole-position one still follows the position. No size is sent, except where the pair is larger than the
+  position: Bitget then refuses any edit with `25157`, and takes the position's size in the same one. A
+  refused or unanswered edit is reported and never followed by a cancel of the whole order.
 - **Sizing one leg** takes it off the same way and places it as a sized stop; the other stays whole. If
   Bitget refuses the size, the leg goes back as whole-position beside the other one as it is by then.
   When two unmarked orders make that unsafe, it goes back sized and the message says so.

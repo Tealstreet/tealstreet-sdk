@@ -2098,14 +2098,12 @@ impl BitgetFutures {
                     .orders()
                     .iter()
                     .filter(|o| native.contains(&native_id(o)))
-                    // One leg of a whole-position order is cancelled alone.
+                    // One leg of an order that holds a stop and a take profit is cancelled alone.
                     .filter(|o| {
-                        o.amount != 0.0
-                            || self
-                                .account
-                                .plans
-                                .get(&o.id)
-                                .is_none_or(|p| p != "uta_tpsl")
+                        self.account
+                            .plans
+                            .get(&o.id)
+                            .is_none_or(|p| p != "uta_tpsl")
                             || ids.iter().any(|id| *id == o.id || *id == native_id(o))
                     })
                     .cloned()
@@ -3251,6 +3249,26 @@ impl BitgetFutures {
         }
     }
 
+    /// What is open of the position `order` closes, in order units: the larger one where both margin modes
+    /// hold some, since a row does not say which it belongs to. `None` where no size is known.
+    fn protected_size(&self, cx: &Cx<'_, Pending>, order: &Order) -> Option<f64> {
+        let lot = cx.store.market(&order.symbol)?.precision.amount;
+        cx.store
+            .positions()
+            .iter()
+            .filter(|p| p.symbol == order.symbol && p.side == protected_position(order.side))
+            .map(|p| {
+                let size = if self.inverse() {
+                    p.notional
+                } else {
+                    p.contracts
+                };
+                floor_lot(size, lot)
+            })
+            .filter(|size| size.is_finite() && *size > 0.0)
+            .reduce(f64::max)
+    }
+
     fn cancel_calls(
         &self,
         cx: &Cx<'_, Pending>,
@@ -3274,7 +3292,6 @@ impl BitgetFutures {
             }
             if self.account.uta
                 && strategy
-                && order.amount == 0.0
                 && let Some(kept) = cx.store.orders().iter().find(|row| {
                     native_id(row) == id
                         && row.kind != order.kind
@@ -3289,12 +3306,25 @@ impl BitgetFutures {
                 };
                 strategy_leg(&mut payload, kept)?;
                 payload.drop_leg(order.kind);
+                // Bitget changes nothing on one that is larger than the position (25157), so it takes the
+                // position's size with the change. Any other change sends none and keeps the order's.
+                let mut updated = Vec::new();
+                if let Some(size) = self
+                    .protected_size(cx, kept)
+                    .filter(|size| *size < kept.amount)
+                {
+                    payload.qty = Some(num::format(size));
+                    let mut row = kept.clone();
+                    row.amount = size;
+                    row.remaining = size;
+                    updated.push(row);
+                }
                 calls.push(Planned {
                     path: paths::UTA_MODIFY_STRATEGY,
                     payload,
                     effect: Effect::ProtectiveAmend {
                         sources: vec![kept.clone()],
-                        updated: Vec::new(),
+                        updated,
                         cleared: vec![order.id.clone()],
                     },
                 });
@@ -4849,6 +4879,12 @@ impl BitgetFutures {
                         && resized(sources, updated) =>
                     {
                         stop_size_kept(&sources[0].symbol, None).message
+                    }
+                    // One leg was to be cancelled and the other kept: both still rest.
+                    Effect::ProtectiveAmend { cleared, .. }
+                        if !cleared.is_empty() && job.replaces_stop.is_none() =>
+                    {
+                        format!("{message}; your stop loss and take profit are both unchanged")
                     }
                     _ => format!("{message}; your stop is unchanged"),
                 };
