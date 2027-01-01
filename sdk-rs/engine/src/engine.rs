@@ -868,8 +868,9 @@ fn uncertain_placement<V: Venue>(
     let Some(order) = locks.stop_apart(command, store) else {
         return UNCERTAIN_PLACEMENT.into();
     };
-    let adds = venue.capabilities().enforces_reduce_only
-        && (store.market(&order.symbol)).is_some_and(|market| market.is_spot != Some(true));
+    let adds = venue
+        .capabilities()
+        .plain_closes_enforced(store, &order.symbol);
     kept_stop(order.kind, adds)
 }
 
@@ -12189,6 +12190,7 @@ mod streaming_tests {
         moves_in_place: bool,
         entry_stop_covers: bool,
         enforces_reduce_only: bool,
+        closing_orders_only_close: bool,
         /// Placements and amends hold lock scopes (both guard flags).
         scoped: bool,
         needs_stored: bool,
@@ -12356,6 +12358,7 @@ mod streaming_tests {
                 amend_with_symbol: self.symbol_amend,
                 symbol_cancel_misses_unseen: true,
                 enforces_reduce_only: self.enforces_reduce_only,
+                closing_orders_only_close: self.closing_orders_only_close,
                 ..Capabilities::BASE
             }
         }
@@ -14374,8 +14377,9 @@ mod streaming_tests {
     }
 
     /// TEAL-488: a reduce-only order passes the uncertain-placement fence exactly
-    /// where the published `enforces_reduce_only` says the venue enforces it, for
-    /// every order kind, and never on a spot or unknown market.
+    /// where the published record says the venue keeps its shape from opening, for
+    /// every order kind, and never on a spot or unknown market. `closing_orders_only_close`
+    /// covers the plain shapes alone (TEAL-1409).
     #[cfg(feature = "order-locks")]
     #[test]
     fn the_fence_admits_a_reduce_only_order_exactly_where_the_capability_says() {
@@ -14388,12 +14392,13 @@ mod streaming_tests {
             (OrderType::TakeProfit, "take_profit_market"),
             (OrderType::TrailingStopLoss, "trailing_stop_market"),
         ];
-        for enforces in [false, true] {
+        for (enforces, closes) in [(false, false), (true, false), (false, true)] {
             for scoped in [false, true] {
                 for (kind, wire) in kinds {
                     for (symbol, is_spot) in [("A", Some(false)), ("S", Some(true)), ("U", None)] {
                         let mut engine = frame_engine();
                         engine.venue.enforces_reduce_only = enforces;
+                        engine.venue.closing_orders_only_close = closes;
                         engine.venue.scoped = scoped;
                         let mut markets = Vec::new();
                         if let Some(is_spot) = is_spot {
@@ -14434,7 +14439,12 @@ mod streaming_tests {
                         let published = engine
                             .capabilities()
                             .reduce_only_enforced(&engine.store, &close);
-                        assert_eq!(published, enforces && is_spot == Some(false));
+                        let plain =
+                            !matches!(kind, OrderType::Conditional | OrderType::TrailingStopLoss);
+                        assert_eq!(
+                            published,
+                            (enforces || closes && plain) && is_spot == Some(false)
+                        );
                         engine.handle(
                             0.,
                             Event::Command(Command::PlaceOrders {
@@ -14451,8 +14461,9 @@ mod streaming_tests {
                                 _ => None,
                             })
                             .collect();
-                        let case =
-                            format!("{kind:?} on {symbol}, enforces {enforces}, scoped {scoped}");
+                        let case = format!(
+                            "{kind:?} on {symbol}, enforces {enforces}, closes {closes}, scoped {scoped}"
+                        );
                         // Any other refusal would pass for an admitted order without testing the fence.
                         assert_eq!(refusals.is_empty(), published, "{case}: {refusals:?}");
                         assert!(
@@ -15136,12 +15147,13 @@ mod streaming_tests {
             (crate::model::OrderType::StopLoss, "stop"),
             (crate::model::OrderType::TakeProfit, "take profit"),
         ] {
-            for enforces in [false, true] {
+            for (enforces, closes) in [(false, false), (true, false), (false, true)] {
                 let mut engine = engine_with_stop(|stop| stop.kind = kind);
                 engine.venue.moves_in_place = false;
                 engine.venue.enforces_reduce_only = enforces;
+                engine.venue.closing_orders_only_close = closes;
                 lose(&mut engine, held_place(1, "A"));
-                let add = if enforces {
+                let add = if enforces || closes {
                     format!(" You can add a new {what}, then cancel the old one.")
                 } else {
                     String::new()
@@ -15482,6 +15494,7 @@ mod streaming_tests {
             moves_in_place: true,
             entry_stop_covers: false,
             enforces_reduce_only: false,
+            closing_orders_only_close: false,
             scoped: true,
             needs_stored: false,
             passes_cancelled: true,
@@ -15525,6 +15538,7 @@ mod streaming_tests {
             moves_in_place: true,
             entry_stop_covers: false,
             enforces_reduce_only: false,
+            closing_orders_only_close: false,
             scoped: true,
             needs_stored: false,
             passes_cancelled: true,

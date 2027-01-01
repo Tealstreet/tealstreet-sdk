@@ -57,8 +57,8 @@ It is a new method and adds no field to a frame or to the capability record, so 
 The engine lets an edit through when all of this holds:
 
 - the order is an open, unfilled stop or take profit of its own, not a leg of an entry;
-- the exchange itself says it is reduce-only, on a market that is not spot. OKX ignores that flag in
-  hedge mode, so there the row must name the position side it closes;
+- the exchange itself says it is reduce-only, on a market that is not spot. OKX, BloFin and Bitget's
+  unified account ignore that flag in hedge mode, so there the row must name the position side it closes;
 - its size does not grow;
 - it is known to be another order than every unconfirmed one. When a write is admitted, the engine
   lists the stops already open then, without the one that write edits (`Mark::apart` in
@@ -80,8 +80,17 @@ list on with its hold ([`RUST_FRAME_FED_READ_COVER.md`](../RUST_FRAME_FED_READ_C
 | Lighter | while the stop waits on the mark price |
 | Hyperliquid | a whole-position stop, whose new one is listed before the old one goes. One check decides whether it can move in place |
 | Binance, AsterDEX, ApeX, BingX | none: they cancel first |
-| BloFin, Bitget | none: their rows call every stop reduce-only without the exchange's word |
+| BloFin | a TP/SL order that names the side it closes, or in one-way mode carries BloFin's own `reduceOnly` |
+| Bitget | classic position and partial TP/SL plans, which only close; on a unified account a stop whose row names the side it closes, or says reduce-only in one-way mode |
 | Kraken Spot | none: a spot stop carries no reduce-only flag |
 
 A refused move says the old stop is still active. It adds that a new one can be placed only where the
-fence lets a reduce-only order through (`enforcesReduceOnly`).
+fence lets a reduce-only order through (`enforcesReduceOnly` or `closingOrdersOnlyClose`).
+
+## A new order that only closes may go
+
+A new reduce-only order passes the fence where the venue keeps it from opening. `enforcesReduceOnly` says so
+of every order shape. `closingOrdersOnlyClose` says so of a plain market, limit, stop-loss or take-profit
+order only: KuCoin Futures, Backpack, and OKX swaps and futures once the account level is read as futures or
+multi-currency margin. A trailing stop, a `conditional` order and an entry with legs stay held there. Each
+`true` cites the exchange's documentation beside it; where that is silent, the flag waits for a live check.

@@ -8,6 +8,7 @@ import { LOADED_FLAG } from '@tealstreet/safe-cex-wasm/wire';
 import { CandleCache } from '../../candleCache/CandleCache';
 import {
   attachedStopStartsWhenWhole,
+  closingOrdersOnlyClose,
   enforcesReduceOnly,
   linkedSellExits,
   linksRestingExits,
@@ -230,6 +231,7 @@ it.each([true, false])('preserves the complete authoritative capability record w
     attachedStopStartsWhenWhole: enabled,
     linkedSellExits: enabled,
     linksRestingExits: enabled,
+    closingOrdersOnlyClose: enabled,
     finiteHistoryBounds: enabled,
   });
   for (const [key, value] of Object.entries(exchange.engineCapabilities!)) {
@@ -257,6 +259,24 @@ it('reads venue reduce-only enforcement as false until a record says otherwise (
   expect(enforcesReduceOnly({ orderReadCovers: true })).toBe(false);
   expect(enforcesReduceOnly(make('bybit', { enforcesReduceOnly: false }).exchange.capabilities)).toBe(false);
   expect(enforcesReduceOnly(make('bybit', { enforcesReduceOnly: true }).exchange.capabilities)).toBe(true);
+});
+
+it('reads closing orders as able to open until a record says otherwise (TEAL-1409)', () => {
+  expect(closingOrdersOnlyClose(undefined)).toBe(false);
+  expect(closingOrdersOnlyClose({ orderReadCovers: true })).toBe(false);
+  for (const [enforces, closes] of [
+    [false, false],
+    [false, true],
+    [true, false],
+  ] as const) {
+    const { capabilities } = make('phemex', {
+      enforcesReduceOnly: enforces,
+      closingOrdersOnlyClose: closes,
+    }).exchange;
+    expect(closingOrdersOnlyClose(capabilities)).toBe(enforces || closes);
+    // The narrower answer never stands in for the whole one.
+    expect(enforcesReduceOnly(capabilities)).toBe(enforces);
+  }
 });
 
 it('reads linked exits as false until a record says otherwise (TEAL-1285)', () => {
