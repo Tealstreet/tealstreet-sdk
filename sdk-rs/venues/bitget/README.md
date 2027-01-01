@@ -211,9 +211,10 @@ See [trigger choices and UI integration](../../../../docs/plans/callers/bitget-t
 
 Classic entry price/size edits retain attached presets through native `modify-order`
 (TEALSTREET-NEXT-EWR). They omit preset prices and trigger selectors: observed
-Last/Mark references are read state, not a new explicit selection. The native API
-keeps an unchanged preset when its field is empty and ignores TPSL changes combined
-with both price and size. The source tree must still agree at dispatch; a refusal
+Last/Mark references are read state, not a new explicit selection. Bitget documents
+that an empty field keeps its preset, and that TPSL changes sent with both price and
+size are ignored. That it keeps them is documented, not proven, so it is checked after
+every such edit (next paragraph). The source tree must still agree at dispatch; a refusal
 or Unknown never cancels it as a fallback. A confirmed replacement ID carries the
 preset children and their observed references to the new entry. An early replacement
 push's children are reconciled with eligible detail fills;
@@ -223,6 +224,21 @@ before account detection wait for the detected route. Explicit unsupported
 placement selections remain `invalidInput` / `notSent` (the caller's order-rejected
 warning category) with a short action rather than internal account-mode wording.
 See [Classic modify contract](https://www.bitget.com/docs/catalog/classic-contract-trade/classic-contract-trade#modify-order).
+
+After an accepted price or size edit of an entry with a stop loss or take profit, the new order is read
+once from the open-orders list, 2 s at most (`src/trading/edit_check.rs`). One that is gone is
+set again with a stops-only `modify-order`, which names both because Bitget cancels the one left out, and
+the list is read once more. What has filled gets its stop on the position, but only when Bitget showed
+that it was dropped, and only for the size that has none yet: the stops already there at its price and
+kind are added up, as each part that fills can have one of its own. Only those Bitget created after it took
+the edit count: an earlier one, or another entry's, covers other fills. If the order had filled before the
+edit and its new fills can't be told apart from those, or more keeps filling while this is read, nothing is
+placed and the trader is told to check. One that the new order showed first
+and then lost stays away, as the trader may have removed it, and the trader is told. A row that does not
+name the two fields says nothing, so nothing is set for it. The trader is told whenever one was dropped
+or could not be confirmed. Each drop counts once as `bitget.edit.stop_dropped`, with only
+`result`: `present` when it is back, `absent` when not. How Bitget answers in each case needs a live look
+on a classic account.
 
 A whole-position TP/SL (`pos_loss`/`pos_profit`, or a row marked `tpslMode: full`) is
 stored with amount 0 even when its row reports the current position size: it

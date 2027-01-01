@@ -28,6 +28,22 @@ fn amend(h: &mut Harness) {
     });
 }
 
+/// The read after the edit: Bitget lists the new order with both.
+fn still_listed(h: &mut Harness) {
+    let order = h.engine.store().order("2").unwrap();
+    let row = json!({
+        "orderId":"2","symbol":"BTCUSDT","size":order.amount.to_string(),
+        "baseVolume":order.filled.to_string(),"price":"95","side":"buy","orderType":"limit",
+        "status":"live","presetStopLossPrice":"80","presetStopSurplusPrice":"120"
+    });
+    let body = json!({"code":"00000","data":{"entrustedList":[row]}}).to_string();
+    h.respond(
+        "/orders-pending?symbol=BTCUSDT&productType=usdt-futures&orderId=2",
+        200,
+        &body,
+    );
+}
+
 fn assert_modify(h: &mut Harness) {
     assert!(h.failures.is_empty(), "{:?}", h.failures);
     let request = h.take("/modify-order");
@@ -44,6 +60,7 @@ fn assert_modify(h: &mut Harness) {
         200,
         r#"{"code":"00000","data":{"orderId":"2"}}"#,
     );
+    still_listed(h);
     assert!(
         h.done
             .iter()
@@ -129,6 +146,7 @@ fn native_preset_entry_async_identity_read_keeps_children() {
         200,
         r#"{"code":"00000","data":{"orderId":"2","status":"partially_filled","baseVolume":"1"}}"#,
     );
+    still_listed(&mut h);
     assert!(
         h.done
             .iter()
@@ -190,6 +208,7 @@ fn native_preset_entry_existing_children_reconcile_detail_fill() {
             assert_eq!(row.filled, filled, "{id}, newer_stream={newer_stream}");
             assert_eq!(row.remaining, 3.0 - filled, "{id}");
         }
+        still_listed(&mut h);
         assert!(
             h.done
                 .iter()
@@ -267,6 +286,7 @@ fn native_preset_entry_existing_children_keep_observed_references() {
                     }
                 );
             }
+            still_listed(&mut h);
             assert!(
                 h.done
                     .iter()

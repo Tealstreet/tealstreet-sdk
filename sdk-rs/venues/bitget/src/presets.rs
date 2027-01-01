@@ -75,6 +75,9 @@ impl BitgetFutures {
 
     /// After it: only what the store now holds counts as known.
     pub(crate) fn presets_told(&mut self, store: &Store, named: &Named) {
+        if self.trade_active() {
+            (self.account).note_shown(&named.id, [named.stop_loss, named.take_profit]);
+        }
         if named.told
             && (store.order(&named.id)).is_some_and(|order| {
                 order.stop_loss == named.stop_loss && order.take_profit == named.take_profit

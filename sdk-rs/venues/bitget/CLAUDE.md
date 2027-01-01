@@ -64,3 +64,8 @@ fill. Neither is excused if it shows a stop loss or take profit. `VENUE_STATE` v
 cancel of only one of the two, first reads it from the list, once and 2 s at most. If that proves nothing, the edit is
 refused, and of a cancel only that leg stays. Whether Bitget ever leaves them out is not measured: the team account is
 UTA-only. See `src/presets.rs`.
+
+**A classic price or size edit is read back (`src/trading/edit_check.rs`).** Bitget documents an attached stop
+loss or take profit as kept, and that is not proven. A dropped one is set again or goes on the position, and the trader is
+told. A page engine sees no messages, so it tells a stop the trader removed by the rows its source sent
+(`framed_stops_shown`). See README.md.

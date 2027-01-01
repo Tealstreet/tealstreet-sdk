@@ -2,6 +2,7 @@ use crate::account::{clean, first, is_algo, is_hedged, is_preset_child, margin, 
 use crate::gone_order::{Book, Target};
 use crate::wire::{Envelope, Identifier, Number, PositionRow, SymbolConfig, UtaSettings};
 use crate::{BitgetFutures, Pending, paths, presets, sign};
+use edit_check::{EditRead, Edited};
 use safe_cex_engine::Level;
 use safe_cex_engine::cancel_split::CancelGroup;
 use safe_cex_engine::classify::{
@@ -31,6 +32,7 @@ use safe_cex_engine::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+mod edit_check;
 #[cfg(test)]
 #[path = "protective_quote_tests.rs"]
 mod protective_quote_tests;
@@ -314,6 +316,10 @@ struct Job {
     execution_checked: bool,
     /// Entries whose presets this command read, so each is asked for once.
     presets_read: Vec<String>,
+    /// The accepted edit whose stops are not settled yet.
+    edited: Option<Box<Edited>>,
+    /// When Bitget took that edit, by its own clock.
+    edit_taken: Option<f64>,
     planned: bool,
     calls: VecDeque<Planned>,
     fallback: Option<VecDeque<Planned>>,
@@ -444,6 +450,12 @@ enum Effect {
     ExecutionRead(Box<Order>),
     /// An entry's own row of the open-orders list, before a change that depends on its presets.
     PresetRead(Box<Order>),
+    /// After an edit of a classic entry: does the new order still carry its stops?
+    EditCheck {
+        read: EditRead,
+        id: String,
+        symbol: String,
+    },
     /// After Bitget refused to take one leg off a pair larger than the position (25157): that position's
     /// size, which `edit` then carries. Read from Bitget, as a stale one would leave the rest uncovered.
     HeldSize {
@@ -821,6 +833,11 @@ fn reply_data<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ReplyData
 }
 
 impl BitgetFutures {
+    /// Whether a command is at work, so what the stream shows meanwhile is kept for its check.
+    pub(crate) fn trade_active(&self) -> bool {
+        self.trading.active.is_some()
+    }
+
     pub(crate) fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
         // The owed refresh allocates I/O, so it waits until this command has used
         // its own genuine admission.
@@ -1044,6 +1061,8 @@ impl BitgetFutures {
             positions_checked: false,
             execution_checked: false,
             presets_read: Vec::new(),
+            edited: None,
+            edit_taken: None,
             planned: false,
             calls: VecDeque::new(),
             fallback: None,
@@ -1218,6 +1237,16 @@ impl BitgetFutures {
                 self.product(),
                 sign::encode(&entry.id)
             ),
+            Effect::EditCheck { read, id, symbol } => format!(
+                "{}?symbol={}&productType={}{}",
+                call.path,
+                sign::encode(symbol),
+                self.product(),
+                match read {
+                    EditRead::Plans => "&planType=profit_loss".to_owned(),
+                    _ => format!("&orderId={}", sign::encode(id)),
+                }
+            ),
             Effect::ConfirmPlanGone {
                 order, plan_type, ..
             } => format!(
@@ -1271,7 +1300,10 @@ impl BitgetFutures {
         match self.next_step(cx, &mut job) {
             Step::Call(outgoing) => {
                 let mut next = serial(outgoing.call.operation());
-                if matches!(outgoing.call.effect, Effect::PresetRead(_)) {
+                if matches!(
+                    outgoing.call.effect,
+                    Effect::PresetRead(_) | Effect::EditCheck { .. }
+                ) {
                     next.timeout_ms = PRESET_READ_MS;
                 }
                 let slot = match at {
@@ -1435,6 +1467,11 @@ impl BitgetFutures {
             let _ = cx.present_plan_failure(&plan,
                 "The Bitget replacement stop was declined, and restoring the original wasn’t confirmed. Check your open orders before adding another stop.");
         }
+        if let Some(job) = self.trading.active.as_ref()
+            && let Some(words) = self.edit_unanswered(cx, job)
+        {
+            let _ = cx.present_plan_failure(&plan, words);
+        }
         // An unclear answer the engine seals itself must still name what stayed.
         if let Some(job) = self.trading.active.as_ref()
             && !job.stayed.is_empty()
@@ -1481,6 +1518,7 @@ impl BitgetFutures {
         mut error: VenueError,
     ) {
         self.note_gap(cx, job.gap.take(), error.outcome == Some(Outcome::Unknown));
+        error = self.edit_failed(cx, &mut job, error);
         if !job.failures.is_empty() {
             error = job.take_failures(Some(error)).expect("a kept failure");
         }
@@ -1608,6 +1646,7 @@ impl BitgetFutures {
         mut job: Job,
         current: Option<(&Slot, &Context)>,
     ) {
+        let refresh = self.edit_settled(cx, &mut job);
         if let Some(error) = job.error.take().or_else(|| job.take_failures(None)) {
             let is_unknown = error.outcome == Some(Outcome::Unknown);
             self.end(cx, job, current, error);
@@ -1653,6 +1692,9 @@ impl BitgetFutures {
             }
         }
         self.next_job(cx);
+        if refresh {
+            self.refresh_orders(cx, false);
+        }
     }
 
     /// One `order.outcome_unknown` for the job unless the engine's seal hook owns
@@ -1690,6 +1732,7 @@ impl BitgetFutures {
     /// The active job ended: wake the oldest queued Preflight (FIFO).
     #[inline(never)]
     fn next_job(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.presets_shown.clear();
         if let Some(queued) = self.trading.queue.front() {
             let _ = cx.request_preflight_ready(&queued.preflight);
         }
@@ -4282,6 +4325,9 @@ impl BitgetFutures {
             }
             return self.drive(cx, job, At::Data(&request.slot, &request.context));
         }
+        if let Effect::EditCheck { .. } = &request.call.effect {
+            return self.edit_read_answered(cx, job, &request, &response);
+        }
         if let Effect::PresetRead(entry) = &request.call.effect {
             // Planning refuses what this leaves unknown.
             if response.status == 200 && self.order_revision(&entry.id) <= request.stream_revision {
@@ -5159,6 +5205,13 @@ impl BitgetFutures {
                     ],
                 );
             }
+            if !native_unknown
+                && error.outcome == Some(Outcome::Rejected)
+                && let Effect::ProtectiveAmend { .. } | Effect::Place { .. } = request.call.effect
+                && self.edit_stop_refused(&mut job)
+            {
+                return self.drive(cx, job, At::Data(&request.slot, &request.context));
+            }
             if !native_unknown && job.keep_refused(&request.call, &error) {
                 return self.drive(cx, job, At::Data(&request.slot, &request.context));
             }
@@ -5260,6 +5313,7 @@ impl BitgetFutures {
                 presets,
                 ..
             } => {
+                job.edit_taken = parsed.as_ref().ok().and_then(|r| r.request_time.0);
                 let next = parsed
                     .as_ref()
                     .ok()
@@ -5267,6 +5321,7 @@ impl BitgetFutures {
                     .map(|d| d.order_id.text().into_owned())
                     .filter(|s| !s.is_empty() && s != id);
                 if let Some(next) = next {
+                    let before = self.before_edit(cx.store, &job, id);
                     self.commit_amend(
                         cx,
                         id,
@@ -5281,7 +5336,8 @@ impl BitgetFutures {
                     );
                     self.commit_amended_presets(cx, id, &next, presets, request.stream_revision);
                     answer = Answer::Accepted(vec![next.clone()]);
-                    job.ids.push(next);
+                    job.ids.push(next.clone());
+                    self.check_edit(cx.store, &mut job, &next, presets, before);
                 } else {
                     // Frame-fed too: this read is part of the amend's own sequence, as LOCAL.
                     job.calls.push_front(Planned {
@@ -5322,6 +5378,7 @@ impl BitgetFutures {
                     return;
                 };
                 let newer_stream = self.order_revision(&next) > request.stream_revision;
+                let before = self.before_edit(cx.store, &job, id);
                 self.commit_amend(
                     cx,
                     id,
@@ -5357,7 +5414,8 @@ impl BitgetFutures {
                     }
                 }
                 self.commit_amended_presets(cx, id, &next, presets, request.stream_revision);
-                job.ids.push(next);
+                job.ids.push(next.clone());
+                self.check_edit(cx.store, &mut job, &next, presets, before);
             }
             effect @ (Effect::Leverage { .. } | Effect::Margin { .. } | Effect::Mode(_)) => {
                 self.apply_setting(cx, effect)
@@ -5372,6 +5430,9 @@ impl BitgetFutures {
         }
         if request.call.path != paths::ORDER_DETAIL {
             job.effective = true;
+        }
+        if request.call.is_place() {
+            job.position_stop_placed();
         }
         if request.call.is_place()
             && let Some(error) = job.error.as_mut()
@@ -5851,7 +5912,10 @@ impl BitgetFutures {
         }
         let plan = job.plan.clone().expect("live Plan");
         if request.call.read() {
-            let once = matches!(&request.call.effect, Effect::PresetRead(_));
+            let once = matches!(
+                &request.call.effect,
+                Effect::PresetRead(_) | Effect::EditCheck { .. }
+            );
             if released && !once && request.read_retries < 3 {
                 let delay = 250 * (u32::from(request.read_retries) + 1);
                 if cx
@@ -7315,6 +7379,7 @@ impl Planned {
                 | Effect::PriceRead(_)
                 | Effect::ExecutionRead(_)
                 | Effect::PresetRead(_)
+                | Effect::EditCheck { .. }
                 | Effect::HeldSize { .. }
                 | Effect::ConfirmStopSize { .. }
                 | Effect::ResolveAmend { .. }
@@ -7337,6 +7402,7 @@ impl Planned {
             | Effect::PriceRead(_)
             | Effect::ExecutionRead(_)
             | Effect::PresetRead(_)
+            | Effect::EditCheck { .. }
             | Effect::HeldSize { .. }
             | Effect::ConfirmStopSize { .. }
             | Effect::ResolveAmend { .. }

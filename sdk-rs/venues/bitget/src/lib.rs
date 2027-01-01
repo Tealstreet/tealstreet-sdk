@@ -1100,6 +1100,7 @@ impl Venue for BitgetFutures {
     fn on_frame_ingested(&mut self, cx: &mut Cx<'_, Pending>) {
         self.account_mode_event(cx);
         self.observe_framed_close_bookings(cx);
+        self.framed_stops_shown(cx.store);
     }
     fn apply_venue_state(&mut self, cx: &mut Cx<'_, Pending>, state: &[u8]) {
         let Some(state) = venue_state::decode(state) else {
