@@ -4599,6 +4599,43 @@ fn okx_places_its_stop_beside_the_traders_trailing_stop() {
     }
 }
 
+/// TEAL-1317: once the listed one of a cross and an isolated position closes, OKX's engine lists the other in
+/// its place, so the side is never seen flat. OKX drops the closed one's stop, at once or a moment later.
+#[test]
+fn okx_covers_the_position_that_takes_a_closed_ones_place() {
+    for stop_goes_late in [false, true] {
+        let mut world = world_on("okx", 1.0, Vec::new());
+        world.pass();
+        world.set_orders(vec![slot_stop("stop", 58_000.0)]);
+        world.pass();
+        assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+        world.clear();
+        world.venue = Box::new(|action, _| SendResult::Done {
+            ids: match action {
+                Action::PlaceStop { .. } => vec!["next".into()],
+                _ => Vec::new(),
+            },
+        });
+        let mut other = long(0.4);
+        other.position.entry_price = 62_000.0;
+        world.positions = vec![other];
+        world.pricing.price.set(61_000.0);
+        if stop_goes_late {
+            world.pass();
+            world.advance(1_000.0);
+        }
+        world.set_orders(Vec::new());
+        for _ in 0..6 {
+            world.pass();
+            if !world.placed().is_empty() {
+                world.set_orders(vec![slot_stop("next", 61_000.0)]);
+            }
+            world.advance(15_000.0);
+        }
+        assert_eq!(world.placed(), vec![(61_000.0, 0.0)], "{stop_goes_late}");
+    }
+}
+
 // TS: "knows the whole stop it placed on BloFin, and moves it"
 #[test]
 fn blofin_knows_the_whole_stop_it_placed_by_its_row_id() {
