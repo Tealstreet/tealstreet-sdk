@@ -72,7 +72,8 @@ scheduled, as in legacy TS, until `REFUSALS_BEFORE_PAUSE` (five) definite
 refusals in a row pause the TWAP with a `Log` naming the last reason
 (`TWAP <symbol> paused after 5 refused slices: <reason>`, AGT-286); a
 placed slice resets the count, as does a known partial failure that kept accepted
-orders. A refused slice chaser pauses with the chaser runtime's own reason. Resume
+orders. A refusal that carries `ACCOUNT_SETUP` pauses it at once, since the account's setup refuses
+every other slice too; a chase it stopped counts (TEAL-1487). A refused slice chaser pauses with the chaser runtime's own reason. Resume
 continues the remaining plan. This includes a fully known native partial:
 a placed prefix plus definitive refusal with no Unknown element. Its native
 journal, IDs and refusal text are retained, even without an aggregate outcome.

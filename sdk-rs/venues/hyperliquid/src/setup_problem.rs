@@ -4,7 +4,7 @@ use super::*;
 use safe_cex_crypto::ethereum;
 use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::signing::SignError;
-use safe_cex_engine::{ErrorKind, Level, Outcome, log::code};
+use safe_cex_engine::{ErrorCause, ErrorKind, Level, Outcome, log::code};
 
 pub const INVALID_PRIVATE_KEY: &str =
     "The private key of this account isn't valid. Check it in the account settings.";
@@ -12,6 +12,7 @@ pub const INVALID_VAULT: &str =
     "The vault address of this account isn't valid. Check it in the account settings.";
 pub const INVALID_API_WALLET: &str =
     "The API wallet address of this account isn't valid. Check it in the account settings.";
+pub const WRONG_MAIN_WALLET: &str = "The main wallet address of this account doesn't match its API wallet, so nothing can be sent. Enter your main wallet's address there, and a sub-account's under Vault / Sub-account Address.";
 pub const ORDER_NOT_SENT: &str = "The order wasn't sent. Please try again.";
 pub const CHANGE_NOT_SENT: &str = "The change wasn't sent. Please try again.";
 
@@ -19,10 +20,11 @@ fn refusal(message: &str) -> VenueError {
     VenueError::new(message)
         .kind(ErrorKind::InvalidInput)
         .outcome(Outcome::NotSent)
+        .cause_code(ErrorCause::AccountSetup)
 }
 
 impl Hyperliquid {
-    /// Exactly what signing itself refuses, so an account that can sign is never named here.
+    /// What signing itself refuses, or a signer that does not belong to the main wallet.
     fn setup_problem(&self) -> Option<&'static str> {
         if self.options.public_data_only {
             return None;
@@ -31,6 +33,9 @@ impl Hyperliquid {
             .and_then(|(_, identity)| identity.signing_address_refusal());
         if refused == Some(SignError::InvalidRequest) {
             return Some(INVALID_PRIVATE_KEY);
+        }
+        if self.signer_is_foreign() {
+            return Some(WRONG_MAIN_WALLET);
         }
         let vault = (self.options.vault.as_deref()).filter(|vault| !vault.is_empty())?;
         ethereum::get_address(vault).err()?;

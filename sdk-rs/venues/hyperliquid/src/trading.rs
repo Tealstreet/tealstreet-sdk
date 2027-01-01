@@ -1562,6 +1562,15 @@ impl Hyperliquid {
             self.setting_sent(symbol, *margin);
             self.acknowledge_settings(cx, symbol);
         }
+        match effect {
+            Effect::Place(records) => {
+                for record in records {
+                    self.note_unchecked_order(&record.order);
+                }
+            }
+            Effect::Modify { record, .. } => self.note_unchecked_order(&record.order),
+            _ => {}
+        }
         if let Effect::Cancel(orders) = effect {
             for order in orders {
                 cx.store.set_order_status(&order.id, OrderStatus::Canceling);

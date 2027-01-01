@@ -1079,6 +1079,7 @@ fn missing_installed_signer_refuses_cancel_without_changing_order_status() {
                 "perpDexs" => "[null]",
                 "userAbstraction" => r#""disabled""#,
                 "maxBuilderFee" => "30",
+                "userRole" => r#"{"role":"missing"}"#,
                 "userFees" => r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#,
                 "clearinghouseState" => STATE,
                 "frontendOpenOrders" => {
@@ -1768,11 +1769,10 @@ fn flat_isolated_only_hip3_leverage_write_is_isolated_like_ts() {
 }
 const CROSS_HIP3_META: &str = r#"[{"universe":[{"name":"xyz:FOO","szDecimals":2,"maxLeverage":10}]},[{"midPx":"50","markPx":"50","oraclePx":"50"}]]"#;
 #[test]
-fn flat_cross_capable_hip3_is_seeded_and_written_as_the_account_has_it() {
-    use safe_cex_engine::model::MarginType;
+fn flat_cross_capable_hip3_has_no_mode_until_read_and_is_written_as_the_account_has_it() {
     let (mut e, _) = ready_with_hip3_meta(CROSS_HIP3_META);
     let seed = e.store().setting("XYZ|FOO-PERP").unwrap();
-    assert_eq!(seed.margin_type, Some(MarginType::Cross));
+    assert_eq!(seed.margin_type, None);
     assert_eq!(seed.leverage, 10.0);
     e.handle(
         2000.0,
@@ -1803,7 +1803,7 @@ fn flat_cross_capable_hip3_is_seeded_and_written_as_the_account_has_it() {
     assert_eq!(b["action"]["leverage"], 3);
 }
 #[test]
-fn isolated_hip3_position_settings_win_over_the_cross_seed() {
+fn isolated_hip3_position_settings_win_over_the_seed() {
     use safe_cex_engine::model::MarginType;
     let (mut e, s) = ready_with_hip3_meta(CROSS_HIP3_META);
     message(

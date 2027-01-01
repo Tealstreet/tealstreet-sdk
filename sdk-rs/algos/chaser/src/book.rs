@@ -145,6 +145,8 @@ pub struct Progress {
     /// A placement or cancellation has not proved whether an order remains open, or a finished
     /// chase could not read how much of one filled: its remaining size must not be placed.
     pub order_may_be_open: bool,
+    /// It stopped because the account's setup refuses every order.
+    pub account_refused: bool,
 }
 
 /// The chases of one account: the TS `ChaserOrderManager`.
@@ -390,6 +392,7 @@ impl ChaserBook {
                 stopped: chase.is_stopped(),
                 ended: false,
                 order_may_be_open: chase.order_may_be_open(),
+                account_refused: chase.account_refused(),
             })
             .or_else(|| {
                 let ended = self.ended.borrow();
@@ -1904,6 +1907,9 @@ impl ChaserBook {
                             chase.options.symbol, error.message
                         ));
                     }
+                    if error.cause_code == Some(ErrorCause::AccountSetup) {
+                        chase.set_account_refused();
+                    }
                     chase.mark_complete(reason);
                     self.check_and_mark_if_complete(chase);
                     return Vec::new();
@@ -2406,6 +2412,7 @@ impl ChaserBook {
         ended.push_back((
             chase.id.clone(),
             Progress {
+                account_refused: chase.account_refused(),
                 remaining_size: chase.remaining(),
                 stopped: true,
                 ended: true,

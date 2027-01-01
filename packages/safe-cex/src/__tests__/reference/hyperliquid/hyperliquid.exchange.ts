@@ -1342,11 +1342,10 @@ export class HyperliquidExchange extends BaseExchange {
       this.log(`Failed to fetch initial orders: ${error}`, LogSeverity.Warning);
     });
 
-    // Fetch HIP-3 positions asynchronously (fire and forget)
-    // This ensures users see their existing HIP-3 positions on startup
-    // Prevent immediate duplicate periodic sweep on the first tick.
+    // Existing HIP-3 positions are part of the start, as in the Rust engine: they name their coin's margin
+    // mode and leverage. Prevent immediate duplicate periodic sweep on the first tick.
     this._lastPositionRefreshTime = Date.now();
-    this.fetchAllHip3Positions().catch((error) => {
+    await this.fetchAllHip3Positions().catch((error) => {
       this.log(`Failed to fetch initial HIP-3 positions: ${error}`, LogSeverity.Warning);
     });
 
@@ -2177,7 +2176,18 @@ export class HyperliquidExchange extends BaseExchange {
     leverage: 20,
   });
 
-  _getSymbolConfigurationFromAssetData(coin: string) {
+  // An account's own mode is unknown until its asset data arrives (TEAL-1489).
+  private static readonly UNREAD_SYMBOL_CONFIG = Object.freeze({
+    marginType: undefined,
+    positionMode: PositionMode.OneWay,
+    leverage: 20,
+  });
+
+  _getSymbolConfigurationFromAssetData(coin: string): {
+    marginType: MarginType | undefined;
+    positionMode: PositionMode;
+    leverage: number;
+  } {
     if (this.activeAssetData.has(coin)) {
       const activeAssetData = this.activeAssetData.get(coin);
       return {
@@ -2190,7 +2200,7 @@ export class HyperliquidExchange extends BaseExchange {
     // Sensible defaults when activeAssetData not yet received from WebSocket.
     // Prevents "Leverage not loaded!" errors during the race condition between
     // position creation and WebSocket subscription response.
-    return HyperliquidExchange.DEFAULT_SYMBOL_CONFIG;
+    return this.isPublicDataOnly ? HyperliquidExchange.DEFAULT_SYMBOL_CONFIG : HyperliquidExchange.UNREAD_SYMBOL_CONFIG;
   }
 
   /**

@@ -1,5 +1,6 @@
 //! Hyperliquid perpetuals: typed, deterministic state machines without I/O.
 mod account;
+mod account_owner;
 mod candle_read;
 mod exchange_cancel;
 mod history;
@@ -28,6 +29,7 @@ use wire::*;
 
 pub use setup_problem::{
     CHANGE_NOT_SENT, INVALID_API_WALLET, INVALID_PRIVATE_KEY, INVALID_VAULT, ORDER_NOT_SENT,
+    WRONG_MAIN_WALLET,
 };
 
 #[derive(Clone, Default)]

@@ -1165,6 +1165,7 @@ impl TwapChasers for Rc<ChaserBook> {
             stopped: progress.stopped,
             ended: progress.ended,
             order_may_be_open: progress.order_may_be_open,
+            account_refused: progress.account_refused,
         })
     }
 
