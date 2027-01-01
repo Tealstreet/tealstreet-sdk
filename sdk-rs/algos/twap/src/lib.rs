@@ -161,6 +161,16 @@ fn known_refusal(error: &SliceFailure) -> bool {
         ) || error.elements.as_ref().is_some_and(|rows| !rows.is_empty()))
 }
 
+/// Nothing of this refused slice can have reached the exchange.
+fn surely_unsent(error: &SliceFailure) -> bool {
+    use safe_cex_engine::write_plan::ElementResult;
+    error.outcome == Some(safe_cex_engine::error::Outcome::NotSent)
+        && retained_order_ids(error).is_empty()
+        && (error.elements.as_ref()).is_none_or(|rows| {
+            (rows.iter()).all(|row| matches!(row.result, ElementResult::NotSent { .. }))
+        })
+}
+
 fn retained_order_ids(error: &SliceFailure) -> Vec<String> {
     use safe_cex_engine::write_plan::ElementResult;
     let mut ids = error

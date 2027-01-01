@@ -2232,6 +2232,179 @@ fn a_chase_the_account_setup_refused_pauses_once() {
     assert_eq!(status(&book), "running");
 }
 
+fn setup_refusal() -> SliceFailure {
+    SliceFailure::new("Check your main wallet")
+        .outcome(safe_cex_engine::error::Outcome::NotSent)
+        .cause_code(safe_cex_engine::ErrorCause::AccountSetup)
+}
+
+/// Status, slices placed and slices still to send.
+fn plan(book: &TwapBook, id: &str) -> (TwapStatus, u32, Vec<f64>) {
+    let state = &book.get(id).unwrap().state;
+    let sizes = state.orders_sizes.iter();
+    let sizes = sizes.map(|size| (size * 1e6).round() / 1e6).collect();
+    (state.status, state.orders_executed, sizes)
+}
+
+fn resume(book: &mut TwapBook, env: &mut Env, view: &View, id: &str) -> Vec<TwapEffect> {
+    book.handle("twap:resume", &json!(id), env, view);
+    env.advance((book.get(id).unwrap().state.next_order_at - env.now).max(0.0));
+    book.wake(env, view)
+}
+
+#[test]
+fn a_slice_the_account_setup_refused_is_sent_after_a_resume() {
+    let view = View::default();
+    let mut env = Env::new();
+    let mut book = owned_book();
+    let (id, mut effects) = start(&mut book, &mut env, &view, json!({ "ordersCount": 2 }));
+    let mut sent = 0.0;
+    for refused in [true, false, true, false] {
+        sent += if refused {
+            0.0
+        } else {
+            market_amounts(&effects).iter().sum()
+        };
+        let outcome = if refused {
+            Err(setup_refusal())
+        } else {
+            Ok(vec!["o".to_owned()])
+        };
+        let settled = settle_all(&mut book, &mut env, &id, &effects, outcome);
+        assert!(diagnostics(&settled).is_empty());
+        effects = if refused {
+            assert_eq!(plan(&book, &id).0, TwapStatus::Paused);
+            resume(&mut book, &mut env, &view, &id)
+        } else if let Some(at) = book.wake_at() {
+            env.advance(at - env.now);
+            book.wake(&mut env, &view)
+        } else {
+            vec![]
+        };
+        assert!(diagnostics(&effects).is_empty());
+    }
+    assert!((sent - 1.0).abs() < 1e-9, "{sent}");
+    assert!(book.get(&id).is_none(), "ended with both slices placed");
+}
+
+#[test]
+fn a_refused_slice_that_may_have_been_sent_is_not_sent_again() {
+    use safe_cex_engine::error::Outcome;
+    for (failure, placed) in [
+        (setup_refusal().partial_ids(&["placed-1".to_owned()]), 1),
+        (setup_refusal().outcome(Outcome::Rejected), 0),
+    ] {
+        let view = View::default();
+        let mut env = Env::new();
+        let mut book = owned_book();
+        let (id, effects) = start(&mut book, &mut env, &view, json!({}));
+        let all = settle_all(&mut book, &mut env, &id, &effects, Err(failure));
+        assert!(
+            logs(&all).contains(
+                &"TWAP BTCUSDT may have sent part of the refused slice of 0.2, so it won't send that slice again"
+            ),
+            "{:?}",
+            logs(&all)
+        );
+        assert_eq!(plan(&book, &id), (TwapStatus::Paused, placed, vec![0.2; 4]));
+    }
+}
+
+fn refused_chase(remaining_size: f64, ended: bool) -> ChaserProgress {
+    ChaserProgress {
+        remaining_size,
+        stopped: true,
+        ended,
+        account_refused: true,
+        ..ChaserProgress::default()
+    }
+}
+
+#[test]
+fn what_a_refused_chase_had_left_goes_back_once_it_has_ended() {
+    let (mut book, mut env, mut view, id, chaser) =
+        start_chase(json!({ "timeoutPct": 50, "timeoutAction": "market" }));
+    // Still cancelling: how much is left isn't final.
+    view.chasers
+        .insert(chaser.clone(), refused_chase(0.2, false));
+    env.advance(250.0);
+    assert!(logs(&book.wake(&mut env, &view)).is_empty());
+    assert_eq!(plan(&book, &id), (TwapStatus::Running, 1, vec![0.2; 4]));
+    // It filled 0.05 before it was refused.
+    view.chasers.insert(chaser, refused_chase(0.15, true));
+    env.advance(250.0);
+    let effects = book.wake(&mut env, &view);
+    assert_eq!(
+        logs(&effects),
+        ["TWAP BTCUSDT paused: this account can't send orders"]
+    );
+    let left = vec![0.15, 0.2, 0.2, 0.2, 0.2];
+    assert_eq!(plan(&book, &id), (TwapStatus::Paused, 0, left));
+    // Its timeout sends no market order for what went back.
+    assert_eq!(book.wake_at(), None);
+    let effects = resume(&mut book, &mut env, &view, &id);
+    assert!(logs(&effects).is_empty() && diagnostics(&effects).is_empty());
+    assert_eq!(view.started.borrow().last().unwrap().size, 0.15);
+    assert_eq!(plan(&book, &id), (TwapStatus::Running, 1, vec![0.2; 4]));
+}
+
+#[test]
+fn a_refused_chase_whose_order_may_be_open_sends_nothing_again() {
+    let (mut book, mut env, mut view, id, chaser) = start_chase(json!({}));
+    let unclear = ChaserProgress {
+        order_may_be_open: true,
+        ..refused_chase(0.2, true)
+    };
+    view.chasers.insert(chaser, unclear);
+    env.advance(250.0);
+    let effects = book.wake(&mut env, &view);
+    let told = logs(&effects);
+    assert!(
+        told.iter()
+            .any(|message| message.contains("We couldn’t confirm this change")),
+        "{told:?}"
+    );
+    assert!(book.get(&id).is_none(), "ended");
+}
+
+#[test]
+fn chases_refused_together_pause_once() {
+    let (mut book, mut env, mut view, id, first) = start_chase(json!({}));
+    env.advance(book.get(&id).unwrap().state.next_order_at - env.now);
+    book.wake(&mut env, &view);
+    let second = chaser_ids(&view).pop().unwrap();
+    assert_ne!(first, second);
+    view.chasers.insert(first, refused_chase(0.1, true));
+    view.chasers.insert(second, refused_chase(0.2, true));
+    env.advance(250.0);
+    let effects = book.wake(&mut env, &view);
+    assert_eq!(logs(&effects).len(), 1, "{:?}", logs(&effects));
+    let left = vec![0.1, 0.2, 0.2, 0.2, 0.2];
+    assert_eq!(plan(&book, &id), (TwapStatus::Paused, 0, left));
+    let effects = resume(&mut book, &mut env, &view, &id);
+    assert!(logs(&effects).is_empty(), "{:?}", logs(&effects));
+    assert_eq!(plan(&book, &id), (TwapStatus::Running, 1, vec![0.2; 4]));
+}
+
+#[test]
+fn a_refused_market_remainder_goes_back() {
+    let (mut book, mut env, mut view, id, chaser) =
+        start_chase(json!({ "timeoutPct": 50, "timeoutAction": "market" }));
+    env.advance(60_000.0);
+    book.wake(&mut env, &view);
+    let effects = settle_chaser(&mut book, &mut env, &mut view, &chaser, 0.15);
+    let element = (effects.iter())
+        .find_map(|effect| match effect {
+            TwapEffect::PlaceOrder { element_index, .. } => Some(*element_index),
+            _ => None,
+        })
+        .unwrap();
+    let effects = book.remainder_settled(&id, element, Err(setup_refusal()));
+    assert!(logs(&effects).contains(&"TWAP BTCUSDT paused: Check your main wallet"));
+    let left = vec![0.15, 0.2, 0.2, 0.2, 0.2];
+    assert_eq!(plan(&book, &id), (TwapStatus::Paused, 0, left));
+}
+
 #[test]
 fn admission_checks_the_slice_as_floored_to_the_step() {
     // Step 0.01 with a 0.015 minimum: a 0.016 slice is sent as 0.01, which the venue refuses.
