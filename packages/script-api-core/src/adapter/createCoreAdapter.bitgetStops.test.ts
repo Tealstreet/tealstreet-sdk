@@ -152,8 +152,11 @@ describe('CoreAdapter reduce-only orders cut by a resting order', () => {
       }));
       exchange.placeOrders.mockRejectedValueOnce(Object.assign(new Error('shutting down'), { outcome: 'notSent' }));
       const { cuts, results } = await adapter.placeOrders([sell(10), sell(8)], 'hyperliquid');
-      expect(results?.map(({ parts }) => parts[0].outcome)).toEqual(['notSent', 'accepted']);
-      expect(cuts).toMatchObject([{ requestedSize: 8, sentSize: 6 }]);
+      // Sized together, so the first took all 6 that are free and nothing is left for the second (TEAL-1534).
+      // A cut that is reported is covered by "one result per order" below.
+      expect(results?.map(({ parts }) => parts[0].outcome)).toEqual(['notSent', 'notSent']);
+      expect(exchange.placeOrders).toHaveBeenCalledTimes(1);
+      expect(cuts).toBeUndefined();
     });
 
     it('reports a cut partial close, and none when only the position caps it', async () => {
@@ -166,5 +169,77 @@ describe('CoreAdapter reduce-only orders cut by a resting order', () => {
       expect((await adapter.placeOrder(sell(20), 'hyperliquid')).cut).toBeUndefined();
       expect(exchange.placeOrder.mock.calls[2][0].amount).toBe(10);
     });
+  });
+});
+
+// TEAL-1534: the closes of one `placeOrders` call count each other, and the answer names every one of them.
+describe('CoreAdapter placeOrders with more closes than the position', () => {
+  const sell = (amount: number) =>
+    ({ symbol: 'ETHUSDT', side: OrderSide.Sell, type: OrderType.Market, amount, reduceOnly: true }) as never;
+  const run = async (host: object, amounts: number[]) => {
+    const { store } = fixture();
+    const sent: number[] = [];
+    const exchange = {
+      name: 'hyperliquid',
+      placeOrders: vi.fn(async (orders: { amount: number }[]) => orders.map(({ amount }) => `id${sent.push(amount)}`)),
+      store: { ...store, orders: [] },
+    };
+    const adapter = createCoreAdapter({
+      getExchange: () => exchange,
+      getStore: () => exchange.store,
+      ...host,
+    } as never);
+    return { sent, result: await adapter.placeOrders(amounts.map(sell), 'hyperliquid') };
+  };
+  const reduced = 'Reduced from 4 to 2: 8 of your ETHUSDT position is reserved by 2 earlier orders of this batch';
+  const leftOut = 'Order of 4 not sent: 10 of your ETHUSDT position is reserved by 3 earlier orders of this batch';
+  const acknowledging = {
+    admitOpeningOrders: (_: string, orders: unknown[]) => ({
+      orders,
+      reserve: () => () => {},
+      beforeSend: async () => {},
+    }),
+  };
+  const policy = {
+    openingOrderPolicy: () => ({
+      reduceOnlyMarket: () => false,
+      admit: () => {
+        throw new Error('no opening here');
+      },
+    }),
+  };
+
+  it('sends what fits and names the rest', async () => {
+    const { sent, result } = await run({}, [4, 4, 4, 4]);
+    expect(sent).toEqual([4, 4, 2]);
+    expect(result.cuts).toEqual([
+      { symbol: 'ETHUSDT', requestedSize: 4, sentSize: 2, reason: reduced },
+      { symbol: 'ETHUSDT', requestedSize: 4, sentSize: 0, reason: leftOut },
+    ]);
+  });
+
+  it.each([
+    ['an acknowledged admission', acknowledging],
+    ['an opening policy', policy],
+  ])('does the same under %s, one result per order', async (_name, host) => {
+    const { sent, result } = await run(host, [4, 4, 4, 4]);
+    expect(sent).toEqual([4, 4, 2]);
+    expect(result.results?.map(({ index, parts }) => [index, parts[0].outcome, parts[0].error])).toEqual([
+      [0, 'accepted', undefined],
+      [1, 'accepted', undefined],
+      [2, 'accepted', undefined],
+      [3, 'notSent', leftOut],
+    ]);
+    expect(result.cuts).toEqual([{ symbol: 'ETHUSDT', requestedSize: 4, sentSize: 2, reason: reduced }]);
+  });
+
+  it.each([
+    ['nothing', {}],
+    ['an acknowledged admission', acknowledging],
+    ['an opening policy', policy],
+  ])('leaves closes that fit alone under %s', async (_name, host) => {
+    const { sent, result } = await run(host, [4, 4, 2]);
+    expect(sent).toEqual([4, 4, 2]);
+    expect(result.cuts).toBeUndefined();
   });
 });

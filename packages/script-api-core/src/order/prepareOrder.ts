@@ -57,6 +57,11 @@ export interface ReduceOnlyClampContext extends OrderPolicyContext {
   readonly ticker?: Ticker;
   /** The exchange's detected mode, which decides whether sized stops hold position size. */
   readonly bitgetAccountMode?: 'classic' | 'uta';
+  /**
+   * For a call that sends several orders: the ones sized so far. This one joins them, so that the next counts it too.
+   * One they leave nothing for throws `BatchOrderLeftOutError`.
+   */
+  readonly batch?: PlaceOrderOpts[];
   /** Told when resting orders cut the order. A cut nobody shows reads as a full close (TEAL-1174). */
   readonly onCut: (cut: ReduceOrderLock) => void;
 }
@@ -130,7 +135,17 @@ export const prepareOrder = <T extends { symbol: string; type: OrderType; amount
  */
 export const clampReduceOnlyOrder = (
   order: PlaceOrderOpts,
-  { market, exchangeName, positions, loaded, restingOrders, ticker, bitgetAccountMode, onCut }: ReduceOnlyClampContext,
+  {
+    market,
+    exchangeName,
+    positions,
+    loaded,
+    restingOrders,
+    ticker,
+    bitgetAccountMode,
+    batch,
+    onCut,
+  }: ReduceOnlyClampContext,
 ): PlaceOrderOpts => {
   if (!order.reduceOnly) return order;
   // `prepareOrder` let a market close under one lot through raw, without the positions to tell a leftover from a sliver.
@@ -141,10 +156,13 @@ export const clampReduceOnlyOrder = (
   if (!venueAutoDownsizesReduceOrders(exchangeName)) return order;
   const price = order.price || ticker?.mark || ticker?.last || 0;
   if (!price) return order;
-  return downSizeReduceOrder(market, order, positions, restingOrders, price, {
+  const sized = downSizeReduceOrder(market, order, positions, restingOrders, price, {
     exchangeName,
     locksPositionSize: venueReduceOrdersLockPositionSize(exchangeName),
     bitgetAccountMode,
+    batch,
     onLocked: onCut,
   });
+  batch?.push(sized);
+  return sized;
 };
