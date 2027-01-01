@@ -13,6 +13,8 @@ const TAGGED: &str = "0x74736173aaaaaaaaaaaaaaaaaaaaaaaa";
 const TRADERS: &str = "0x11111111111111111111111111111111";
 const WAITING: &str =
     r#"{"status":"ok","response":{"type":"order","data":{"statuses":["waitingForTrigger"]}}}"#;
+const RESTING: &str =
+    r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":12}}]}}}"#;
 const CANCELLED: &str =
     r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#;
 
@@ -153,7 +155,9 @@ impl Moving {
     }
     fn accept(&mut self) {
         let place = self.place.clone();
-        let actions = self.answer(&place, WAITING);
+        // HL answers a sized stop with its order ID, also one that fires at once.
+        let answer = if self.size == "0" { WAITING } else { RESTING };
+        let actions = self.answer(&place, answer);
         assert!(
             writes(&actions).is_empty(),
             "an answer proves nothing rests"

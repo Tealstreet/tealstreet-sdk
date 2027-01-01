@@ -701,9 +701,10 @@ fn a_gtc_limit_moved_to_where_it_may_execute_keeps_cancel_then_replace() {
 }
 
 #[test]
-fn stop_and_take_profit_amends_keep_guarded_cancel_then_replace() {
+fn a_partly_filled_stop_keeps_guarded_cancel_then_replace() {
     let (mut e, socket) = ready("disabled");
-    let row = json!({"coin":"BTC","oid":9,"cloid":CLOID,"side":"A","limitPx":"80","origSz":"1",
+    // An untouched one places the new stop first: `stop_move.rs` (TEAL-1158).
+    let row = json!({"coin":"BTC","oid":9,"cloid":CLOID,"side":"A","limitPx":"80","origSz":"2",
         "sz":"1","reduceOnly":true,"orderType":"Stop Market","triggerPx":"80","isTrigger":true});
     resting(&mut e, socket, row);
     amend(&mut e, 75.0, None);

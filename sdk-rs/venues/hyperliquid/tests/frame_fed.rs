@@ -13,11 +13,12 @@ const ACCOUNT: &str = "0x14791697260e4c9a71f18484c9f997b308e59325";
 /// TEAL-1409: with another order unconfirmed, a whole-position stop still moves, since its new
 /// one is listed before the old one goes. A sized stop would cancel first, so it stays.
 #[test]
-fn a_held_symbol_moves_only_a_whole_position_stop() {
-    for (size, moves) in [("0", true), ("1", false)] {
+fn a_held_symbol_moves_only_a_stop_that_places_first() {
+    // A whole stop, an untouched sized one, and one that has partly filled.
+    for (total, size, moves) in [("0", "0", true), ("1", "1", true), ("2", "1", false)] {
         let (mut source, socket) = ready("disabled");
         let row = serde_json::json!({"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,
-            "side":"A","limitPx":"70","triggerPx":"80","origSz":size,"sz":size,"reduceOnly":true,
+            "side":"A","limitPx":"70","triggerPx":"80","origSz":total,"sz":size,"reduceOnly":true,
             "orderType":"Stop Market","isTrigger":true,"isPositionTpsl":size=="0","children":[]},
             "status":"open"}]});
         message(&mut source, socket, 1500., &row.to_string());

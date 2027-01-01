@@ -12,6 +12,13 @@ fn order(kind: &str, trigger: &str, size: &str) -> Value {
         "origSz":size,"sz":size,"reduceOnly":true,"orderType":kind,
         "children":[],"isTrigger":true,"isPositionTpsl":size=="0","cloid":"0x11111111111111111111111111111111"})
 }
+/// A sized stop that has partly filled: its edit still cancels first and can put it back. An untouched one places the
+/// new stop first instead since TEAL-1158 (`stop_move.rs`).
+fn part_filled_stop(kind: &str) -> Value {
+    let mut row = order(kind, "80", "1");
+    row["origSz"] = json!("2");
+    row
+}
 fn setup(row: &Value) -> (Engine<Hyperliquid>, SocketId) {
     let (mut e, s) = ready("disabled");
     let frame =
@@ -114,7 +121,10 @@ fn same_kind_protection_uses_guarded_cancel_place_with_preserved_execution_seman
             if tag == "sl" && size == "0" {
                 continue;
             }
-            let row = order(kind, old, size);
+            let row = match tag {
+                "sl" => part_filled_stop(kind),
+                _ => order(kind, old, size),
+            };
             let (mut e, _) = setup(&row);
             let read = amend(&mut e, target, None);
             let r = replace_after_read(&mut e, &read, &row);
@@ -150,13 +160,17 @@ fn a_sized_stop_is_put_back_exactly_after_a_refused_move() {
         } else {
             ("80", 75.)
         };
-        let mut row = order(kind, old, "1");
+        let mut row = match take_profit {
+            true => order(kind, old, "1"),
+            false => part_filled_stop(kind),
+        };
         if tagged {
             row["cloid"] = json!("0x74736173aaaaaaaaaaaaaaaaaaaaaaaa");
         }
         let (mut e, s) = setup(&row);
         // The move also resizes it, and a sized and a whole one appear: none changes what goes back.
-        let read = amend(&mut e, target, Some(2.));
+        let total = if take_profit { 2. } else { 3. };
+        let read = amend(&mut e, target, Some(total));
         let replacement = replace_after_read(&mut e, &read, &row);
         assert_eq!(action(&replacement)["orders"][0]["s"], "2");
         for (oid, size) in [(12, "0.5"), (13, "0")] {
@@ -205,7 +219,7 @@ fn a_sized_stop_is_put_back_exactly_after_a_refused_move() {
 /// The cancel found it already closed: it may have fired, so nothing is put back.
 #[test]
 fn a_sized_stop_already_closed_is_not_put_back() {
-    let row = order("Stop Market", "80", "1");
+    let row = part_filled_stop("Stop Market");
     let (mut e, _) = setup(&row);
     let read = amend(&mut e, 75., None);
     let actions = size_reply(&mut e, &read, &row);
@@ -419,7 +433,7 @@ fn a_put_back_stop_keeps_the_ownership_its_client_id_carried() {
 fn check_restore_failure(case: &str, retry_after_seconds: Option<f64>) {
     for (row, noun) in [
         (order("Take Profit Market", "120", "0"), "take profit"),
-        (order("Stop Market", "80", "1"), "stop"),
+        (part_filled_stop("Stop Market"), "stop"),
     ] {
         check_restore_failure_of(&row, noun, case, retry_after_seconds);
     }
@@ -993,7 +1007,7 @@ fn a_partial_fill_after_cancel_binding_preserves_remaining_protection() {
 #[test]
 fn accepted_replacement_retains_price_in_both_stream_ack_orderings_without_losing_fills() {
     for early in [false, true] {
-        let row = order("Stop Market", "80", "1");
+        let row = part_filled_stop("Stop Market");
         let (mut e, s) = setup(&row);
         let r = fallback_place(&mut e, &row);
         let mut current = order("Stop Market", "75", "1");
@@ -1041,7 +1055,10 @@ fn review_3120_stream_before_ack_retains_accepted_trigger() {
             true => ("Take Profit Market", "120", "125"),
             false => ("Stop Market", "80", "75"),
         };
-        let row = order(kind, from, size);
+        let row = match full {
+            true => order(kind, from, size),
+            false => part_filled_stop(kind),
+        };
         let (mut e, s) = setup(&row);
         let read = amend(&mut e, to.parse().unwrap(), None);
         let r = replace_after_read(&mut e, &read, &row);
@@ -1093,7 +1110,10 @@ fn terminal_replacement_stream_before_ack_is_never_resurrected() {
                 true => ("Take Profit Market", "120", "125"),
                 false => ("Stop Market", "80", "75"),
             };
-            let row = order(kind, from, size);
+            let row = match full {
+                true => order(kind, from, size),
+                false => part_filled_stop(kind),
+            };
             let (mut e, s) = setup(&row);
             let read = amend(&mut e, to.parse().unwrap(), None);
             let r = replace_after_read(&mut e, &read, &row);

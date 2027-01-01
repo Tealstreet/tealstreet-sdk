@@ -502,7 +502,8 @@ fn a_stop_move_keeps_its_order_and_lets_other_protection_pass() {
 #[test]
 fn a_cancel_and_replace_amend_finishes_beside_what_passed_it() {
     let mut target = whole_stop();
-    target["origSz"] = json!("1");
+    // Partly filled: an untouched one places the new stop first (TEAL-1158).
+    target["origSz"] = json!("2");
     target["sz"] = json!("1");
     target["isPositionTpsl"] = json!(false);
     let mut run = Run::new();
