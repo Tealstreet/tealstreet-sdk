@@ -19,6 +19,15 @@ enum Stage {
     /// The new stop was read as resting: the old one is being cancelled.
     Clearing,
 }
+/// What the account stream last said about the new stop, beside the reads.
+#[derive(Clone, Copy, PartialEq)]
+enum Seen {
+    Waiting,
+    /// Its price was reached and it is not filled whole: it can still end without closing anything.
+    Working,
+    Whole,
+    Ended,
+}
 pub(super) struct StopMove {
     old: StopGuard,
     new: String,
@@ -26,8 +35,7 @@ pub(super) struct StopMove {
     since: f64,
     /// ApeX refused the cancel, which can mean that the order just ended: it is read before this is told.
     refused: bool,
-    /// The account stream said that the new stop has ended without filling whole.
-    new_ended: bool,
+    seen: Seen,
 }
 impl StopMove {
     pub(super) fn new(old: StopGuard) -> Box<Self> {
@@ -37,7 +45,7 @@ impl StopMove {
             stage: Stage::Placing,
             since: 0.0,
             refused: false,
-            new_ended: false,
+            seen: Seen::Waiting,
         })
     }
     /// The order the stage is about.
@@ -47,9 +55,26 @@ impl StopMove {
             _ => &self.new,
         }
     }
-    /// As the read judges it: one that filled whole did its work, and the old one goes.
-    pub(super) fn note_ended(&mut self, id: &str, filled: f64) {
-        self.new_ended |= self.new == id && filled < self.old.order.amount;
+    /// A row of the account stream, judged as the read judges it. An end is final: a late row changes nothing.
+    fn note(&mut self, row: &crate::private_wire::OrderRow<'_>) {
+        if self.new != row.id || matches!(self.seen, Seen::Whole | Seen::Ended) {
+            return;
+        }
+        self.seen = match row.status.as_ref() {
+            "FILLED" => Seen::Whole,
+            "CANCELED" | "EXPIRED" => Seen::Ended,
+            "OPEN" => Seen::Working,
+            _ if row.cum_success_fill_size.unwrap_or(0.0) > 0.0 => Seen::Working,
+            _ => self.seen,
+        };
+    }
+    /// Why the old stop must not be cancelled any more.
+    fn keeps_old(&self) -> Option<&'static str> {
+        match self.seen {
+            Seen::Ended => Some("ended"),
+            Seen::Working => Some("was reached and has not closed everything yet"),
+            Seen::Waiting | Seen::Whole => None,
+        }
     }
     /// The last check before a write leaves.
     pub(super) fn veto(
@@ -60,10 +85,13 @@ impl StopMove {
     ) -> Result<(), VenueError> {
         match (call, self.stage) {
             (Call::Place, _) => self.old.validate(store, now),
-            (Call::Cancel, Stage::Clearing) if self.new_ended => Err(not_sent(format!(
-                "The new {} stop ended, so the old one at {} was kept",
-                self.old.order.symbol, self.old.order.price
-            ))),
+            (Call::Cancel, Stage::Clearing) => match self.keeps_old() {
+                Some(why) => Err(not_sent(format!(
+                    "The new {} stop at {} {why}, so the old one at {} was kept",
+                    self.old.order.symbol, self.old.trigger, self.old.order.price
+                ))),
+                None => Ok(()),
+            },
             _ => Ok(()),
         }
     }
@@ -143,6 +171,12 @@ pub(super) fn placement(step: Step) -> Step {
 }
 
 impl ApexOmni {
+    pub(crate) fn note_moving(&mut self, row: &crate::private_wire::OrderRow<'_>) {
+        if let Some(moving) = (self.trading.active.as_mut()).and_then(|job| job.moving.as_mut()) {
+            moving.note(row);
+        }
+    }
+
     /// ApeX took a write; `placed` is the new stop's ID. Neither answer proves anything: the order is read.
     pub(super) fn move_written(
         &mut self,
@@ -193,7 +227,7 @@ impl ApexOmni {
                 error.message = moving.unconfirmed();
             } else if moving.stage == Stage::Placing && !unsent {
                 error.message = moving.not_moved(cx.store, &error.message).message;
-            } else if moving.stage != Stage::Placing && !moving.new_ended {
+            } else if moving.stage != Stage::Placing && moving.keeps_old().is_none() {
                 // Only a cancel that never left comes here: a refused one is read.
                 error.message = moving.unconfirmed();
             }
@@ -236,6 +270,9 @@ impl ApexOmni {
         let mut again = None;
         let went = match (moving.stage, row.as_ref().and_then(filled_part::end)) {
             (Stage::Placing, _) if whole || row.as_ref().is_some_and(waits) => {
+                if whole {
+                    moving.seen = Seen::Whole;
+                }
                 job.steps.push_back(moving.enter(Stage::Clearing, cx.now));
                 Ok(())
             }
@@ -249,13 +286,24 @@ impl ApexOmni {
             (Stage::Placing, Some(_)) => {
                 Err(moving.not_moved(cx.store, "ApeX removed the new one"))
             }
-            // The new one stays for what is left of the position; ApeX ends it once that is closed.
-            (Stage::Clearing, Some(_)) if whole => Err(told(format!(
-                "Your {symbol} stop at {from} was reached while it was moving. The new one at {to} stays for what is left of the position."
-            ))),
-            (Stage::Clearing, Some(_)) => {
-                self.note_cancel(cx, &[moving.about().to_owned()]);
-                Ok(())
+            (Stage::Clearing, Some(end)) => {
+                if !whole {
+                    self.note_cancel(cx, &[moving.about().to_owned()]);
+                }
+                let fired = matches!(end, End::Fired { closed } if closed.unwrap_or(0.0) > 0.0);
+                match moving.seen {
+                    Seen::Whole | Seen::Ended if fired => Err(told(format!(
+                        "Your {symbol} stop at {from} was reached while it was moving, and the new one at {to} has ended too. If any of the position is left, it may have no stop. Check your position."
+                    ))),
+                    // The new one stays for what is left of the position; ApeX ends it once that is closed.
+                    _ if fired => Err(told(format!(
+                        "Your {symbol} stop at {from} was reached while it was moving. The new one at {to} stays for what is left of the position."
+                    ))),
+                    Seen::Ended => Err(told(format!(
+                        "Your old {symbol} stop at {from} was cancelled, and the new one at {to} ended meanwhile. Your position may have no stop. Check it now."
+                    ))),
+                    _ => Ok(()),
+                }
             }
             _ if moving.refused && row.as_ref().is_some_and(filled_part::rests) => {
                 Err(told(format!(

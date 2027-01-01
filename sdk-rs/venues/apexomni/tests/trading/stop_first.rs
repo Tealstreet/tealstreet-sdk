@@ -75,6 +75,12 @@ fn ended(e: &mut TestEngine, outcome: Outcome, texts: &[&str]) {
     assert!(placements(&without_reconcile_read(http(out))).is_empty());
 }
 
+fn streamed(id: &str, status: &str, filled: &str, at: f64) -> String {
+    format!(
+        r#"{{"topic":"ws_zk_accounts_v3","type":"delta","contents":{{"orders":[{{"id":"{id}","symbol":"BTC-USDT","side":"SELL","type":"STOP_LIMIT","status":"{status}","size":"10","price":"55720","triggerPrice":"56000","triggerPriceType":"INDEX","reduceOnly":true,"cumSuccessFillSize":"{filled}","updatedAt":{at}}}]}}}}"#
+    )
+}
+
 #[test]
 fn the_old_stop_goes_only_once_the_new_one_rests() {
     for kind in ["STOP_LIMIT", "STOP_MARKET"] {
@@ -277,7 +283,13 @@ fn a_new_stop_that_reached_its_price_at_once_still_replaces_the_old_one() {
 /// The account stream can say how the new stop ended before the old one's cancel leaves.
 #[test]
 fn the_stream_and_the_read_judge_the_new_stop_alike() {
-    for (status, filled, cancels) in [("FILLED", "10", true), ("CANCELED", "3", false)] {
+    for (status, filled, cancels) in [
+        ("FILLED", "10", true),
+        ("CANCELED", "3", false),
+        // Its price was reached, and it can still end unfilled.
+        ("OPEN", "0", false),
+        ("OPEN", "3", false),
+    ] {
         let (mut e, socket) = ready_with_socket();
         let place = moving(&mut e, socket);
         response(&mut e, &place, NOW + 20.0, REAL_PLACE);
@@ -290,9 +302,7 @@ fn the_stream_and_the_read_judge_the_new_stop_alike() {
             .unwrap();
         e.handle(at, Event::TimerFired { timer });
         let waits = without_reconcile_read(requests(&mut e)).remove(0);
-        let row = format!(
-            r#"{{"topic":"ws_zk_accounts_v3","type":"delta","contents":{{"orders":[{{"id":"{NEW}","symbol":"BTC-USDT","side":"SELL","type":"STOP_LIMIT","status":"{status}","size":"10","price":"55720","triggerPrice":"56000","triggerPriceType":"INDEX","reduceOnly":true,"cumSuccessFillSize":"{filled}","updatedAt":{at}}}]}}}}"#
-        );
+        let row = streamed(NEW, status, filled, at);
         ws(&mut e, socket, at, &row);
         // The read was answered before the stop ended.
         response(&mut e, &waits, at, &order_answer(NEW, "UNTRIGGERED"));
@@ -307,6 +317,36 @@ fn the_stream_and_the_read_judge_the_new_stop_alike() {
                     .message
                     .contains("the old one at 55000 was kept")
             );
+        }
+    }
+}
+
+/// Once the old stop's cancel is out, the new one can still end: then nobody may hear that a stop is left.
+#[test]
+fn a_new_stop_that_ends_during_the_cancel_is_told() {
+    let none_left = "may have no stop";
+    for (new, old, filled, texts) in [
+        ("FILLED", "FILLED", "10", ["has ended too", none_left]),
+        ("CANCELED", "FILLED", "10", ["has ended too", none_left]),
+        ("CANCELED", "CANCELED", "0", ["ended meanwhile", none_left]),
+        // The old one closed part of its size before it ended; the new one stays.
+        (
+            "UNTRIGGERED",
+            "CANCELED",
+            "4",
+            ["was reached", "56000 stays for what is left"],
+        ),
+    ] {
+        let (mut e, socket) = ready_with_socket();
+        let cancel = clearing(&mut e, socket);
+        let at = e.now;
+        let whole = if new == "FILLED" { "10" } else { "0" };
+        ws(&mut e, socket, at, &streamed(NEW, new, whole, at));
+        response(&mut e, &cancel, at, REAL_CANCEL);
+        read(&mut e, "stop", old, filled);
+        let message = failure_of(&actions(&mut e)).message;
+        for text in texts {
+            assert!(message.contains(text), "{new}/{old}: {message}");
         }
     }
 }
