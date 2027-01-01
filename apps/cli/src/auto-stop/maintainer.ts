@@ -238,6 +238,9 @@ export interface AutoStopDriverEnv {
   readonly readSettings: () => AutoStopSettingsRead | null;
   /** TEAL-647: false while the stored read is older than a pushed revision or than the freshness bound. */
   readonly settingsCurrent: () => boolean;
+  /** TEAL-1054: whether the setting was read just now, and the short read a stop waits for when it was not. */
+  readonly settingsConfirmed: () => boolean;
+  readonly confirmSettings: () => Promise<void>;
   /** A pushed revision is newer than the read (the crate words a refused tighten by it). */
   readonly settingsBehindPush?: () => boolean;
   /** Why the settings are not current, as a clause. */
@@ -1387,13 +1390,22 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       if (isWait(step)) {
         await sleep(step.wait);
         result = { kind: 'poll' };
-      } else if (aborted > 0 || simulating() || !target.mayWrite()) {
-        // checked immediately before every place, amend and cancel: simulation turned on stops queued work too
-        aborted++;
-        result = { kind: 'accountChanged' };
       } else {
-        result = await execute(target, (step as SendStep).send);
-        if (result.kind === 'accountChanged') aborted++;
+        const { send } = step as SendStep;
+        const setsStop = send.kind === 'placeStop' || send.kind === 'amend';
+        if (aborted === 0 && !env.settingsConfirmed() && target.mayWrite()) {
+          // a stop waits for the read; an orders read before it runs beside it
+          if (setsStop) await env.confirmSettings();
+          else void env.confirmSettings();
+        }
+        if (aborted > 0 || simulating() || !target.mayWrite() || (setsStop && !autoStopOn())) {
+          // checked immediately before every place, amend and cancel: simulation turned on stops queued work too
+          aborted++;
+          result = { kind: 'accountChanged' };
+        } else {
+          result = await execute(target, send);
+          if (result.kind === 'accountChanged') aborted++;
+        }
       }
       if (!core) return { finished: true, truncated: true };
       step = core.resolve({

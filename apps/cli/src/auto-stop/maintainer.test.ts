@@ -249,6 +249,9 @@ let driver: AutoStopDriver;
 let venue: ReturnType<typeof fakeExchange>;
 let crate: ReturnType<typeof fakeCore>;
 let settingsCurrent: boolean;
+/** TEAL-1054: whether the setting was read just now, and the read a stop waits for when it was not. */
+let settingsConfirmed: boolean;
+let confirmSettings: () => Promise<void>;
 let autoStopLossOn: boolean;
 let accounts: () => { name: string; exchange: ExchangeLike; accountConfig: ExchangeAccountConfig }[];
 /** The core's frozen max loss record, the stored one, when settings were last read, and what was persisted. */
@@ -362,6 +365,8 @@ beforeEach(() => {
   venue = fakeExchange();
   crate = fakeCore();
   settingsCurrent = true;
+  settingsConfirmed = true;
+  confirmSettings = async () => undefined;
   autoStopLossOn = true;
   accounts = () => [{ name: 'main', exchange: venue.exchange, accountConfig }];
   frozenHeld = {};
@@ -423,6 +428,8 @@ beforeEach(() => {
     persistExcludedForget: (sides, base) => persistExcludedForget(sides, base),
     simulating: () => simulating,
     settingsCurrent: () => settingsCurrent,
+    settingsConfirmed: () => settingsConfirmed,
+    confirmSettings: () => confirmSettings(),
     settingsProblem: () => 'the server answered 503',
     owner: () => 'user-1',
     lifetime: () => 1,
@@ -586,6 +593,51 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
     venue.change();
     await run(5_000);
     expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
+  });
+
+  describe('the last check before a stop goes out (TEAL-1054)', () => {
+    /** The read a stop waits for, answered after `ms` with what `answer` does to this process's settings. */
+    const readTakes = (ms: number, answer: () => void) => {
+      settingsConfirmed = false;
+      confirmSettings = vi.fn(async () => {
+        await new Promise((resolve) => setTimeout(resolve, ms));
+        answer();
+      });
+    };
+
+    it('asks again when the setting was not just read, then places the stop', async () => {
+      readTakes(150, () => (settingsConfirmed = true));
+      driver.start();
+      await run(4_500);
+      expect(confirmSettings).toHaveBeenCalledTimes(1);
+      expect(venue.exchange.placeOrder).toHaveBeenCalled();
+    });
+
+    it('places nothing when that read finds Auto SL off', async () => {
+      readTakes(150, () => {
+        settingsConfirmed = true;
+        autoStopLossOn = false;
+      });
+      driver.start();
+      await run(4_500);
+      expect(confirmSettings).toHaveBeenCalled();
+      expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
+    });
+
+    it('places nothing when it goes unanswered and nothing vouches for the last one', async () => {
+      readTakes(1_000, () => (settingsCurrent = false));
+      driver.start();
+      await run(6_000);
+      expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
+    });
+
+    it('asks nothing when the setting was just read', async () => {
+      confirmSettings = vi.fn(async () => undefined);
+      driver.start();
+      await run(4_500);
+      expect(venue.exchange.placeOrder).toHaveBeenCalled();
+      expect(confirmSettings).not.toHaveBeenCalled();
+    });
   });
 
   it('stands down when the socket drops, and releases on stop', async () => {

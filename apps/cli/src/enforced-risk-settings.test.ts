@@ -12,9 +12,12 @@ import { setEnforcedRiskPolicy } from '@tealstreet/cli-core/src/order/enforcedRi
 import { getAuthState, getProxyTokenFromConfig } from './auth';
 import {
   __resetEnforcedRiskSettingsForTest,
+  confirmEnforcedRiskSettings,
   CRITICAL_BASE_HEADER,
+  enforcedRiskSettingsConfirmed,
   enforcedRiskSettingsCurrent,
   noteEnforcedRiskRevisionPushed,
+  noteEnforcedRiskSettingsLink,
   noteEnforcedRiskSettingsResync,
   readEnforcedRiskSettings,
   readEnforcedRiskSnapshot,
@@ -128,6 +131,65 @@ describe('enforced risk setting', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe('the last check before Auto SL sends a stop (TEAL-1054)', () => {
+    const body = { ...enabledBody, revision: 4 };
+    const readThen = async (ms: number) => {
+      vi.useFakeTimers();
+      fetchMock.mockResolvedValueOnce(Response.json(body));
+      await refreshEnforcedRiskSettings();
+      expect(enforcedRiskSettingsConfirmed()).toBe(true);
+      await vi.advanceTimersByTimeAsync(ms);
+      fetchMock.mockClear();
+    };
+    /** How long the check took. */
+    const check = async () => {
+      const from = Date.now();
+      let took: number | undefined;
+      void confirmEnforcedRiskSettings().then(() => (took = Date.now() - from));
+      for (let t = 0; t < 1_500 && took === undefined; t += 50) await vi.advanceTimersByTimeAsync(50);
+      return took;
+    };
+    afterEach(() => void vi.useRealTimers());
+
+    it('a read under 2 s old is not asked for again', async () => {
+      await readThen(1_900);
+      expect(await check()).toBe(0);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('an older one is, and its answer counts', async () => {
+      await readThen(10_000);
+      fetchMock.mockResolvedValueOnce(Response.json(body));
+      expect(enforcedRiskSettingsConfirmed()).toBe(false);
+      await check();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(enforcedRiskSettingsConfirmed()).toBe(true);
+    });
+
+    it.each([
+      ['a live link vouches for a read under a minute old', true, 50_000, true],
+      ['not for an older one', true, 61_000, false],
+      ['and nothing does with the link down', false, 5_000, false],
+    ])('with no answer for 1 s, %s', async (_rule, link, age, allowed) => {
+      noteEnforcedRiskSettingsLink(link);
+      await readThen(age);
+      fetchMock.mockImplementation(() => new Promise(() => undefined));
+      expect(await check()).toBeLessThanOrEqual(1_000);
+      expect(enforcedRiskSettingsConfirmed()).toBe(allowed);
+      expect(enforcedRiskSettingsCurrent()).toBe(allowed);
+    });
+
+    it('a read that lands after that lifts the hold', async () => {
+      await readThen(5_000);
+      fetchMock.mockRejectedValueOnce(new Error('offline'));
+      await check();
+      expect(enforcedRiskSettingsCurrent()).toBe(false);
+      fetchMock.mockResolvedValueOnce(Response.json(body));
+      await refreshEnforcedRiskSettings();
+      expect(enforcedRiskSettingsConfirmed()).toBe(true);
+    });
   });
 
   it('is not current for Auto SL when the server does not send the frozen max loss record', async () => {
