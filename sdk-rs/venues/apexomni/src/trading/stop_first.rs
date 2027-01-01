@@ -18,8 +18,6 @@ enum Stage {
     Placing,
     /// The new stop was read as resting: the old one is being cancelled.
     Clearing,
-    /// The old stop fired meanwhile, so what the new one would close is closed: it is being cancelled.
-    Dropping,
 }
 pub(super) struct StopMove {
     old: StopGuard,
@@ -94,9 +92,6 @@ impl StopMove {
             Stage::Clearing => format!(
                 "Moving your {symbol} stop wasn’t confirmed. The new stop at {to} is open, and the old one at {from} may still be open too. Check your open orders."
             ),
-            Stage::Dropping => format!(
-                "Your {symbol} stop at {from} was reached while it was moving, and the new one at {to} may still be open. Check your open orders."
-            ),
         }
     }
     fn not_moved(&self, reason: &str) -> VenueError {
@@ -109,6 +104,10 @@ impl StopMove {
             reason => format!("{text} ({reason})"),
         })
     }
+}
+/// A new stop that waits for its price. `OPEN` is no proof: its price was reached, and it can end unfilled.
+fn waits(row: &crate::private_wire::OrderRow<'_>) -> bool {
+    row.status == "UNTRIGGERED" && row.cum_success_fill_size.unwrap_or(0.0) == 0.0
 }
 fn told(text: String) -> VenueError {
     VenueError {
@@ -154,7 +153,8 @@ impl ApexOmni {
                     moving.since = cx.now;
                     job.ids.push(id);
                 }
-                None => self.note_cancel(cx, &[moving.about().to_owned()]),
+                // The old stop stays listed until the read proves that it has ended.
+                None => {}
             }
             job.steps.push_back(moving.step(Call::Read));
         }
@@ -226,33 +226,33 @@ impl ApexOmni {
             .filter(|response| (200..300).contains(&response.status))
             .and_then(|response| filled_part::one(response.body))
             .filter(|row| row.id == moving.about());
-        let rests = row.as_ref().is_some_and(filled_part::rests);
-        // A stop that fired and found nobody to trade with closed nothing.
-        let (ended, closed, whole) = match row.as_ref().and_then(filled_part::end) {
-            Some(End::Fired { closed }) => {
-                let closed = closed.unwrap_or(0.0) > 0.0;
-                (true, closed, row.is_some_and(|row| row.status == "FILLED"))
-            }
-            Some(End::Cancelled) => (true, false, false),
-            None => (false, false, false),
-        };
+        let whole = row.as_ref().is_some_and(|row| row.status == "FILLED");
+        let (from, to) = (moving.old.order.price, moving.old.trigger);
+        let symbol = &moving.old.order.symbol;
         let mut again = None;
-        let went = match moving.stage {
-            Stage::Placing if rests || closed => {
+        let went = match (moving.stage, row.as_ref().and_then(filled_part::end)) {
+            (Stage::Placing, _) if whole || row.as_ref().is_some_and(waits) => {
                 job.steps.push_back(moving.enter(Stage::Clearing, cx.now));
                 Ok(())
             }
-            Stage::Placing if ended => Err(moving.not_moved("ApeX removed the new one")),
-            Stage::Clearing if whole => {
-                job.steps.push_back(moving.enter(Stage::Dropping, cx.now));
+            // Without a whole fill the old stop still has something to protect.
+            (Stage::Placing, Some(End::Fired { closed })) if closed.unwrap_or(0.0) > 0.0 => {
+                Err(moving.not_moved("the new one was reached at once and closed only part of it"))
+            }
+            (Stage::Placing, Some(_)) => Err(moving.not_moved("ApeX removed the new one")),
+            // The new one stays for what is left of the position; ApeX ends it once that is closed.
+            (Stage::Clearing, Some(_)) if whole => Err(told(format!(
+                "Your {symbol} stop at {from} was reached while it was moving. The new one at {to} stays for what is left of the position."
+            ))),
+            (Stage::Clearing, Some(_)) => {
+                self.note_cancel(cx, &[moving.about().to_owned()]);
                 Ok(())
             }
-            Stage::Clearing if ended => Ok(()),
-            Stage::Dropping if ended => Err(told(format!(
-                "Your {} stop at {} was reached while it was moving, so the new one at {} was removed.",
-                moving.old.order.symbol, moving.old.order.price, moving.old.trigger
-            ))),
-            _ if rests && moving.refused => Err(told(moving.unconfirmed())),
+            _ if moving.refused && row.as_ref().is_some_and(filled_part::rests) => {
+                Err(told(format!(
+                    "The new {symbol} stop at {to} is open. ApeX refused to cancel the old one at {from}: it was not cancelled, so it is still open too. Cancel it from your open orders."
+                )))
+            }
             _ if cx.now - moving.since < SHOWN_WAIT_MS => {
                 job.steps.push_back(moving.step(Call::Read));
                 again = Some(LOOK_MS);

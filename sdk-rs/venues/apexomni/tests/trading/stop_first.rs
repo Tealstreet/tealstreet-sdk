@@ -193,41 +193,75 @@ fn a_new_stop_that_never_shows_keeps_the_old_one() {
     );
 }
 
+/// The stop can be smaller than the position, so what is left must keep the new one.
 #[test]
-fn an_old_stop_that_fires_meanwhile_takes_the_new_one_with_it() {
-    let (mut e, socket) = ready_with_socket();
-    let cancel = clearing(&mut e, socket);
-    let at = e.now;
-    // ApeX refuses to cancel an order that has just ended.
-    response(&mut e, &cancel, at, REFUSED);
-    read(&mut e, "stop", "FILLED", "10");
-    let cancel = cancel_of(&mut e, NEW);
-    let at = e.now;
-    response(&mut e, &cancel, at, REAL_CANCEL);
-    read(&mut e, NEW, "CANCELED", "0");
-    let out = actions(&mut e);
-    let error = failure_of(&out);
-    for text in ["55000 was reached while it was moving", "56000 was removed"] {
-        assert!(error.message.contains(text), "{}", error.message);
+fn an_old_stop_that_fires_meanwhile_leaves_the_new_one_for_the_rest() {
+    for refused in [true, false] {
+        let (mut e, socket) = ready_with_socket();
+        let cancel = clearing(&mut e, socket);
+        let mut position = long_position();
+        position.contracts = 15.0;
+        e.store_mut().set_positions(vec![position]);
+        let at = e.now;
+        // ApeX refuses to cancel an order that has just ended.
+        response(
+            &mut e,
+            &cancel,
+            at,
+            if refused { REFUSED } else { REAL_CANCEL },
+        );
+        read(&mut e, "stop", "FILLED", "10");
+        let out = actions(&mut e);
+        let error = failure_of(&out);
+        for text in [
+            "55000 was reached while it was moving",
+            "56000 stays for what is left",
+        ] {
+            assert!(error.message.contains(text), "{}", error.message);
+        }
+        assert_eq!(error.protection, None);
+        assert!(placements(&without_reconcile_read(http(out))).is_empty());
     }
-    assert!(placements(&without_reconcile_read(http(out))).is_empty());
 }
 
 #[test]
-fn an_old_stop_that_cannot_be_cancelled_is_named() {
+fn a_new_stop_that_closes_only_part_leaves_the_old_one_alone() {
+    for status in ["CANCELED", "EXPIRED"] {
+        let (mut e, socket) = ready_with_socket();
+        let place = moving(&mut e, socket);
+        response(&mut e, &place, NOW + 20.0, REAL_PLACE);
+        // Its price was reached: working on the book proves nothing yet.
+        read(&mut e, NEW, "OPEN", "3");
+        read(&mut e, NEW, status, "3");
+        let out = actions(&mut e);
+        let error = failure_of(&out);
+        for text in [
+            "old stop at 55000 is still in place",
+            "closed only part of it",
+        ] {
+            assert!(error.message.contains(text), "{}", error.message);
+        }
+        assert!(placements(&without_reconcile_read(http(out))).is_empty());
+    }
+}
+
+#[test]
+fn an_old_stop_apex_will_not_cancel_is_named_as_open() {
     let (mut e, socket) = ready_with_socket();
     let cancel = clearing(&mut e, socket);
     let at = e.now;
     response(&mut e, &cancel, at, REFUSED);
     read(&mut e, "stop", "UNTRIGGERED", "0");
     let out = actions(&mut e);
-    let error = failure_of(&out);
+    let message = failure_of(&out).message;
     for text in [
-        "new stop at 56000 is open",
-        "old one at 55000 may still be open",
+        "stop at 56000 is open",
+        "55000: it was not cancelled, so it is still open too",
     ] {
-        assert!(error.message.contains(text), "{}", error.message);
+        assert!(message.contains(text), "{message}");
     }
+    assert!(!message.contains("may still be open"), "{message}");
+    assert!(e.store().order("stop").is_some());
     assert!(placements(&without_reconcile_read(http(out))).is_empty());
 }
 

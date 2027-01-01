@@ -114,10 +114,11 @@ itself moves with the new one first and the position always has one (`src/tradin
 
 1. **Place** the new stop. Before it leaves, the old one must be unchanged, the position open and the new trigger not past
    the price. A refusal changes nothing: the old stop is named as still in place.
-2. **Read** the new one every 250 ms for up to 10 s (`SHOWN_WAIT_MS`), since `PENDING` proves nothing. Without proof both
-   stops stay and the edit ends Unknown with both prices.
+2. **Read** the new one every 250 ms for up to 10 s (`SHOWN_WAIT_MS`), since `PENDING` proves nothing. Proof is `UNTRIGGERED`, or
+   `FILLED` when its price was reached at once. Without proof, also when only part of it filled, the old stop stays.
 3. **Cancel** the old one and read it until it has ended. A refused cancel is read too: the stop may just have fired.
-4. **If the old stop filled meanwhile**, the part it covered is closed, so the new one is cancelled and the trader is told.
+4. **If the old stop filled meanwhile**, the new one stays and the trader is told. A stop can be smaller than the position, so
+   what is left keeps a stop; once the position is flat, ApeX ends every reduce-only order itself.
 
 Every other edit still cancels first and puts the original back when its replacement is refused: a take profit, a stop
 attached to an order, one that is not reduce-only (two of those could both open), one that has partly filled, and one too
