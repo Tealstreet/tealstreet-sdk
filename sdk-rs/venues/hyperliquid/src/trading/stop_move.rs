@@ -214,8 +214,9 @@ impl Hyperliquid {
             looks: 0,
             flat_read: None,
         });
+        let symbol = job.stop_move.as_ref().unwrap().old.symbol.clone();
         self.trading.queue.push_front(job);
-        self.read_orders_for_write(cx);
+        self.read_orders_for_write(cx, &symbol);
         true
     }
     pub(super) fn look_for_new_stop(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
@@ -283,7 +284,7 @@ impl Hyperliquid {
         if cx.now < wait.until {
             wait.timer = cx.set_timer(LOOK_MS);
             if wait.looks.is_multiple_of(READ_EVERY) {
-                self.read_orders_for_write(cx);
+                self.read_orders_for_write(cx, &moving.old.symbol);
             }
             moving.wait = Some(wait);
             self.trading.queue.insert(index, job);

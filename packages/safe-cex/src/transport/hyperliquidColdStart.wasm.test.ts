@@ -464,6 +464,10 @@ it.each<[number, number, boolean, boolean]>([
       expect(amendResult).toBeDefined();
       expect([...stops.keys()]).toEqual([10]);
       expect(stops.get(10)!.triggerPx).toBe('75');
+      // A move reads the order list of its own exchange only: eleven would hold up every account's startup.
+      const placed = sends.findIndex((row) => row.type === 'order');
+      const fenced = sends.slice(placed).filter((row) => row.account === 0 && row.readClass === 'critical');
+      expect(fenced.filter((row) => row.type === 'frontendOpenOrders' && row.dex)).toEqual([]);
     }
     expect(sends.length).toBeGreaterThan(0);
     expect(stores.map((store) => store.loaded)).toEqual(

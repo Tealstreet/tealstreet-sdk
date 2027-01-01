@@ -179,7 +179,7 @@ that decides: flat cancels both stops, still open cancels only the old one. A si
 close only part of the position: then the new one stays and the trader is told. A stop that is not
 reduce-only, a whole stop given a size and every take profit still cancel first; the put-back below serves all three.
 The order list it waits on, and the position read that proves a side flat, are fence reads:
-critical and unstaged, so a history backfill or
+critical and unstaged, and the order list is only of the exchange (dex) the coin trades on, so a history backfill or
 background reads holding the shared `/info` budget cannot hold it back (TEAL-797). The old stop's
 cancel follows the listed new stop, not the amend's 5 s sizing bound: inheriting that bound left a
 cancel listed after it never sent ("HTTP request was not released") and both stops open (live
