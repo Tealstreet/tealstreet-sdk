@@ -3,6 +3,41 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { VALID_EXCHANGES } = require('../config/exchangeLists.js');
 
+// The scenario registry lands independently. Older checkouts get numbered
+// labels instead of trusting arbitrary test titles from a runner.
+const registry = path.resolve(__dirname, '../config/scenarios.js');
+const titles = new Set(fs.existsSync(registry) ? require(registry).TEST_NAMES : []);
+
+function httpFailures(requests) {
+  if (!Array.isArray(requests)) return '';
+  const statuses = requests.map((r) => r?.status).filter((s) => Number.isInteger(s) && s >= 400 && s <= 599);
+  return statuses.length ? 'HTTP ' + [...new Set(statuses)].slice(0, 5).join(', ') : '';
+}
+
+function loadFailure(diagnostic) {
+  const phase = ['env', 'auth', 'visit', 'load'].includes(diagnostic.phase) ? diagnostic.phase : 'unknown';
+  const missing = ['balance', 'orders', 'positions', 'markets', 'tickers'].filter(
+    (flag) => diagnostic.loadingFlags?.[flag] === false,
+  );
+  const reasons = [
+    missing.length && 'Waiting for ' + missing.join(', '),
+    diagnostic.orderbookSpinning === true && 'Order book still loading',
+    httpFailures(diagnostic.failedRequests),
+  ].filter(Boolean);
+  return { phase, failureReason: reasons.join(' / ') || 'Setup failed' };
+}
+
+// Only return fixed categories, never the original diagnostic or a regex capture.
+function testFailure(error, requests) {
+  const reasons = [httpFailures(requests)];
+  if (typeof error === 'string') {
+    if (/refusing cleanup/i.test(error)) reasons.push('Cleanup safety check refused');
+    else if (/timed out|timeout/i.test(error)) reasons.push('Timeout');
+    else if (/assertionerror|expected /i.test(error)) reasons.push('Assertion failed');
+  }
+  return reasons.filter(Boolean).join(' / ');
+}
+
 // Public artifacts must not contain arbitrary strings. A response may already
 // have been truncated, escaped or encoded before Cypress writes it to disk.
 function publicResult(raw, exchange) {
@@ -13,11 +48,15 @@ function publicResult(raw, exchange) {
     ![totalPassed, totalFailed, totalBlocked].every((n) => Number.isSafeInteger(n) && n >= 0)
   )
     throw new Error('Invalid result');
-  const spec = fs.readFileSync(path.resolve(__dirname, '../e2e/spec.cy.ts'), 'utf8');
-  const titles = new Set([...spec.matchAll(/^\s*it\('([^']+)'/gm)].map((m) => m[1]));
-  const tests = data.tests.map(({ name, state, duration, blockedReason }, index) => {
+  const seen = new Set();
+  const tests = data.tests.map(({ name, state, duration, blockedReason, error }, index) => {
     if (!['passed', 'failed', 'blocked', 'pending', 'skipped'].includes(state)) throw new Error('Invalid test state');
+    if (typeof name !== 'string' || !name.trim() || seen.has(name)) throw new Error('Invalid test title');
+    seen.add(name);
+    const requests = data.testFailureDiagnostics?.[name + '__failedHttp'];
+    const reason = state === 'failed' && testFailure(error, requests);
     return {
+      ...(reason ? { error: reason } : {}),
       name: titles.has(name) ? name : 'Test ' + (index + 1),
       state,
       duration: Number.isSafeInteger(duration) && duration >= 0 ? duration : 0,
@@ -32,6 +71,7 @@ function publicResult(raw, exchange) {
     totalFailed,
     totalBlocked,
     tests,
+    ...(data.loadFailureDiagnostics ? { loadFailureDiagnostics: loadFailure(data.loadFailureDiagnostics) } : {}),
     ...(data.partial ? { partial: true } : {}),
     ...(data.transportFailureReason ? { transportFailureReason: 'Transport failure' } : {}),
   });
@@ -61,6 +101,7 @@ function stageArtifacts(web, exchange, output) {
     const text = dir === 'results' ? publicResult(raw, exchange) : publicLog(raw);
     fs.mkdirSync(path.join(output, dir));
     fs.writeFileSync(path.join(output, dir, name), text, { flag: 'wx' });
+    if (dir === 'results') console.log('E2E summary', text);
   }
 }
 

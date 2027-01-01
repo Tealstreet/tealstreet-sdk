@@ -577,11 +577,14 @@ spam into a single `Transport: <reason>` line.
 
 The SDK mirror publishes only files staged by `scripts/stage-artifacts.js` after a successful
 sanitization step, even for a failed test. Staging needs no credentials. Public results
-contain counts, known test titles, states, durations, fixed blocked reasons and coarse
-partial/transport flags. The Slack report built from these files omits detailed errors
-and run URLs. The public API log keeps timestamps and known event types only.
+contain counts, registry titles (numbered labels until the registry is available),
+states, durations, fixed failure categories, setup phases, missing load flags and HTTP
+error status codes. The job console and Slack use this same summary. The public
+workflow suppresses raw Cypress stdout and stderr, emitting a fixed notice for
+manual cross-symbol cleanup. Pipe failure still fails the job. Remove the credential
+file after every run. No diagnosis depends on Cloud recording. The public API log keeps timestamps and known event types only.
 Never add free-form messages, URLs or payloads to either public artifact. Local raw
-diagnostics and console/Cloud output are separate and may contain sensitive data.
+diagnostics, local console output and optional Cloud recordings are separate and may contain sensitive data.
 
 Each spec dumps captured exchange traffic to
 `cypress/logs/<exchange>-api.log`. The filtered timeline is uploaded as the

@@ -186,7 +186,9 @@ jobs:
       - name: Create cypress.env.json
         env:
           CYPRESS_ENV_JSON: ${{ secrets.CYPRESS_ENV_JSON }}
-        run: printenv CYPRESS_ENV_JSON > apps/web/cypress.env.json
+        run: |
+          umask 077
+          printenv CYPRESS_ENV_JSON > apps/web/cypress.env.json
 
       - name: Run Cypress tests
         id: tests
@@ -216,12 +218,19 @@ jobs:
           fi
           # Cypress's Chrome driver needs an X server; xvfb-run supplies one
           # regardless of the runner's desktop configuration.
+          # Failures can contain URLs, response bodies and credential fragments.
+          # Publish only a fixed maintenance notice and the staged summary.
+          set -o pipefail
           xvfb-run -a node cypress/scripts/run-e2e.js \
             --exchange "${{ matrix.exchange }}" \
             --tests "$TESTS" \
             --url "$URL" \
             --browser chrome \
-            $RECORD_FLAG
+            $RECORD_FLAG 2>&1 | awk '/^\[flatten:foreign\]/ { print "Manual cross-symbol cleanup requested"; fflush() }'
+
+      - name: Remove Cypress credentials
+        if: always()
+        run: rm -f apps/web/cypress.env.json
 
       # Preserve failure diagnostics, but never publish the working directories.
       - name: Stage sanitized diagnostics

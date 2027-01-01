@@ -47,7 +47,15 @@ test('only known fields and event metadata survive nested encoding and 500/4000 
     totalPassed: 0,
     totalFailed: 1,
     totalBlocked: 0,
-    tests: [{ name: 'Load Balance', state: 'failed', duration: 51234 }],
+    tests: [
+      {
+        name: fs.existsSync(path.resolve(__dirname, '../../apps/web/cypress/config/scenarios.js'))
+          ? 'Load Balance'
+          : 'Test 1',
+        state: 'failed',
+        duration: 51234,
+      },
+    ],
     transportFailureReason: 'Transport failure',
   });
   assert.match(fs.readFileSync(results, 'utf8'), /fixture-key/);
@@ -121,4 +129,76 @@ test('staging tolerates a missing log but rejects mismatched results and hides p
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Skipping public uploads/);
   assert.doesNotMatch(result.stdout + result.stderr, /fixture/);
+});
+
+test('public job suppresses both streams, preserves failure and emits only a fixed maintenance notice', () => {
+  const workflow = fs.readFileSync(path.resolve(__dirname, '../workflows/e2e.yml'), 'utf8');
+  const run = workflow.match(
+    /set -o pipefail\n\s+xvfb-run -a node cypress\/scripts\/run-e2e.js[\s\S]*?\$RECORD_FLAG 2>&1 \| awk [^\n]+/,
+  );
+  assert.ok(run);
+  assert.match(workflow, /if: always\(\)\n +run: rm -f apps\/web\/cypress.env.json/);
+  // Execute only the output filter with synthetic streams, never Cypress.
+  const filter = run[0].split('$RECORD_FLAG ')[1];
+  const result = spawnSync(
+    'bash',
+    [
+      '-c',
+      'set -o pipefail; (echo "fixture"; echo "[flatten:foreign] fixture" >&2; echo "https://example.invalid/?key=fixture" >&2; exit 9) ' +
+        filter,
+    ],
+    {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH },
+    },
+  );
+  assert.equal(result.status, 9);
+  assert.equal(result.stdout.trim(), 'Manual cross-symbol cleanup requested');
+  assert.equal(result.stderr, '');
+});
+
+test('staged failures retain setup classification, HTTP statuses and safe reasons in Slack', (t) => {
+  const { web, out, results, log, event } = fixture(t);
+  const request = { status: 429, url: 'https://example.invalid/?key=fixture', body: 'fixture' };
+  fs.writeFileSync(
+    results,
+    JSON.stringify({
+      exchange: 'okx',
+      totalPassed: 0,
+      totalFailed: 1,
+      totalBlocked: 0,
+      tests: [{ name: 'Load Balance', state: 'failed', duration: 25, error: 'Timed out: fixture' }],
+      loadFailureDiagnostics: {
+        phase: 'load',
+        loadingFlags: { positions: false, fixture: false },
+        failedRequests: [request],
+        summary: 'fixture',
+      },
+      testFailureDiagnostics: { 'Load Balance__failedHttp': [request, { status: 'fixture' }] },
+    }),
+  );
+  fs.writeFileSync(log, event + ' fixture\n[2026-12-01T00:00:00.000Z] [ERROR] fixture');
+  const cli = require.resolve('../../apps/web/cypress/scripts/stage-artifacts.js');
+  const stage = spawnSync(process.execPath, [cli, out], { cwd: web, env: { EXCHANGE: 'okx' }, encoding: 'utf8' });
+  assert.equal(stage.status, 0);
+  assert.match(stage.stdout, /Waiting for positions/);
+  assert.doesNotMatch(
+    stage.stdout + stage.stderr + fs.readFileSync(path.join(out, 'logs/okx-api.log'), 'utf8'),
+    /fixture/,
+  );
+  const reporter = require.resolve('../../apps/web/cypress/scripts/slack-e2e-report.js');
+  const report = spawnSync(process.execPath, [reporter, path.join(out, 'results')], { env: {}, encoding: 'utf8' });
+  assert.match(report.stdout, /1 blocked-at-load/);
+  assert.match(report.stdout, /HTTP 429 \/ Timeout/);
+  assert.doesNotMatch(report.stdout + report.stderr, /fixture/);
+});
+
+test('rejects missing, malformed and duplicate rows before replacing titles with labels', (t) => {
+  const { web, out, results } = fixture(t);
+  const data = JSON.parse(fs.readFileSync(results));
+  const row = data.tests[0];
+  for (const [i, tests] of [null, [{ ...row, state: 'unknown' }], [row, row]].entries()) {
+    fs.writeFileSync(results, JSON.stringify({ ...data, tests }));
+    assert.throws(() => stageArtifacts(web, 'okx', out + i));
+  }
 });
