@@ -949,7 +949,7 @@ fn state_event(owner: &str, observation: &Observation, t1: bool) -> AccountEvent
     }
 }
 
-fn jitter(backoff: Duration) -> Duration {
+pub(crate) fn jitter(backoff: Duration) -> Duration {
     let mut byte = [0u8; 1];
     let _ = getrandom::getrandom(&mut byte);
     backoff / 2 + backoff / 2 * u32::from(byte[0]) / 255
@@ -1007,7 +1007,10 @@ pub(crate) fn resident_epoch(
 /// epoch that is neither fenced nor expired (an unenforced lease past its
 /// expiry still reads unfenced, so `would_fence` is checked too). A renewal
 /// keeps both; a fence or a new lease changes them.
-fn lease_custody(leases: &crate::router_lease::Users, owner: &str) -> Option<(u64, u64)> {
+pub(crate) fn lease_custody(
+    leases: &crate::router_lease::Users,
+    owner: &str,
+) -> Option<(u64, u64)> {
     let status = leases.lookup(owner)?.status();
     (!status.fenced && !status.would_fence)
         .then_some(status.owner_epoch)

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::{GridFactory, Inner, Restore};
 use crate::book::{GridBook, Saved};
+use crate::outcome::StopReason;
 use crate::pack::pack;
 
 /// A server's clock may be this far ahead of the router's, which refuses a report from later than
@@ -129,8 +130,10 @@ impl GridFactory {
         self.0.records.borrow_mut().clear();
     }
 
-    pub fn knows_ended(&self) -> bool {
-        self.0.known.get()
+    /// Another server may have had the account since the list was read, so it is asked for again.
+    pub fn forget_ended_list(&self) {
+        self.0.known.set(false);
+        self.0.told_late.set(false);
     }
 
     /// The router's whole list for this account. Takes up the copies that waited for it. No copy
@@ -142,6 +145,11 @@ impl GridFactory {
         }
         for grid in grids {
             inner.remember_ended(&grid.id);
+            for other in inner.grids.borrow_mut().iter_mut() {
+                if other.id == grid.id {
+                    other.refuse_stopped();
+                }
+            }
             let here = |record: &Record| record.grid.id == grid.id;
             if !inner.records.borrow().iter().any(here) && grid.stops.iter().any(EndedStop::is_open)
             {
@@ -242,7 +250,7 @@ impl Inner {
                 stops: saved.map_or(Vec::new(), |saved| saved.missing_stops(&row.symbol)),
             },
             stored: false,
-            state: Some(json!({"id": row.id, "symbol": row.symbol, "status": "stopped", "saved": saved.map(|saved| pack(&json!(saved)))})),
+            state: Some(json!({"id": row.id, "symbol": row.symbol, "status": "stopped", "reason": StopReason::User, "saved": saved.map(|saved| pack(&json!(saved)))})),
         });
         self.reports.notify_one();
     }

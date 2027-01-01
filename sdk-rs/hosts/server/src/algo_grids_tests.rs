@@ -9,7 +9,7 @@ use safe_cex_engine::model::{
 };
 use safe_cex_engine::{Cx, HttpRequest, Response, SocketId, TimerId, Venue, VenueError};
 use safe_cex_native::{Events, Host as NativeHost, HostEvent, ServerConfig, Transport};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio::task::LocalSet;
@@ -279,6 +279,10 @@ struct Account {
 
 impl Account {
     async fn new() -> Self {
+        Self::with_list(None).await
+    }
+
+    async fn with_list(list: Option<&Router>) -> Self {
         let script = Arc::new(Script::default());
         let engine = safe_cex_engine::test_support::seeded_engine(GridVenue {
             book: Book::default(),
@@ -320,6 +324,9 @@ impl Account {
         let running = Arc::new(Running::default());
         running.grid_starts.store(true, Ordering::Relaxed);
         running.attach(users.get("u"));
+        if let Some(list) = list {
+            running.attach_ended_grids(list.link());
+        }
         let owner = Arc::new(crate::twap_owner::Binding::new("u"));
         let notes = crate::event_link::Outbox::new("box");
         let notify = crate::algo_notify::AlgoNotify::new(
@@ -1065,4 +1072,126 @@ fn a_cross_grid_counts_only_the_equity_nothing_else_ties_up() {
 fn an_owed_level_carries_the_side_it_opens_with() {
     assert_eq!(opening_side(GridSide::Long), OrderSide::Buy);
     assert_eq!(opening_side(GridSide::Short), OrderSide::Sell);
+}
+
+/// The router's side of the list, as far as one account sees it.
+#[derive(Clone, Default)]
+struct Router {
+    up: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
+    lists: Arc<AtomicUsize>,
+    rows: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Router {
+    fn link(&self) -> crate::ended_grids::Link {
+        let (router, epoch) = (self.clone(), self.epoch.clone());
+        crate::ended_grids::Link {
+            transport: Arc::new(move |body| {
+                let answer = router.answer(&serde_json::from_slice(&body).unwrap());
+                Box::pin(async move { answer.map(|answer| (200, answer.to_string().into_bytes())) })
+            }),
+            user: "u".into(),
+            account: "a".into(),
+            box_id: "box".into(),
+            epoch: Box::new(move || Some(epoch.load(Ordering::SeqCst))),
+        }
+    }
+
+    fn answer(&self, body: &Value) -> Result<Value, ()> {
+        if !self.up.load(Ordering::SeqCst) {
+            return Err(());
+        }
+        let Some(ended) = body["ended"].as_array() else {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            let grids = self.rows.lock().unwrap().clone();
+            return Ok(json!({"v": 1, "grids": grids, "next": null, "refuseSavedUntil": 0}));
+        };
+        self.rows.lock().unwrap().extend(ended.iter().cloned());
+        Ok(json!({"v": 1, "stored": ended.len()}))
+    }
+
+    async fn asked(&self, times: usize) {
+        until("the list read", || {
+            (self.lists.load(Ordering::SeqCst) == times).then_some(())
+        })
+        .await;
+        // The answer is used right after.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn no_grid_starts_before_the_routers_list_and_its_end_is_reported() {
+    run(async {
+        let router = Router::default();
+        let account = Account::with_list(Some(&router)).await;
+        let plan = account.plan().await["plan"].clone();
+        account.op("grid:start", start(plan.clone()));
+        until("the refusal", || {
+            account
+                .text()
+                .contains("still checking which")
+                .then_some(())
+        })
+        .await;
+        assert_eq!(account.script.count("place"), 0);
+        router.up.store(true, Ordering::SeqCst);
+        router.asked(1).await;
+        account.op("grid:start", start(plan));
+        account.row("running").await;
+        // Unreported, its end is still shown, but it holds up no server update.
+        router.up.store(false, Ordering::SeqCst);
+        account.op("grid:stop", json!({"id": "g"}));
+        let row = account.row("stopped").await;
+        assert!(
+            !row["saved"].is_null(),
+            "a device needs its copy until then"
+        );
+        account.idle().await;
+        assert!(!account.text().contains("grid:complete"));
+        router.up.store(true, Ordering::SeqCst);
+        account.heard("grid:complete").await;
+        let rows = router.rows.lock().unwrap().clone();
+        assert_eq!((rows.len(), &rows[0]["id"]), (1, &json!("g")));
+        assert_eq!(rows[0]["account"], "a");
+        assert!(account.pushes().is_empty(), "the trader stopped it");
+    })
+    .await;
+}
+
+/// Another server may have ended a grid in between, so what was read before says nothing any more.
+#[tokio::test]
+async fn a_new_owner_epoch_reads_the_list_again_before_any_start() {
+    run(async {
+        let router = Router::default();
+        router.up.store(true, Ordering::SeqCst);
+        let account = Account::with_list(Some(&router)).await;
+        router.asked(1).await;
+        let plan = account.plan().await["plan"].clone();
+        router.up.store(false, Ordering::SeqCst);
+        router
+            .rows
+            .lock()
+            .unwrap()
+            .push(json!({"id": "g", "endedAt": 1, "stops": []}));
+        router.epoch.store(2, Ordering::SeqCst);
+        account.op("grid:start", start(plan.clone()));
+        until("the refusal", || {
+            account
+                .text()
+                .contains("still checking which")
+                .then_some(())
+        })
+        .await;
+        router.up.store(true, Ordering::SeqCst);
+        router.asked(2).await;
+        account.op("grid:start", start(plan));
+        until("the second refusal", || {
+            account.text().contains("already").then_some(())
+        })
+        .await;
+        assert_eq!(account.script.count("place"), 0);
+    })
+    .await;
 }

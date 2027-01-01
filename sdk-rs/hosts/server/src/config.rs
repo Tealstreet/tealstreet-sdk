@@ -176,6 +176,7 @@ impl Config {
         delegated_order_frames_from_env()?;
         resident_auto_stop_from_env()?;
         grid_starts_from_env()?;
+        crate::ended_grids::config_from_env()?;
         let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
         let number = |name: &str, default: usize| -> Result<usize, String> {
             var(name).map_or(Ok(default), |value| {

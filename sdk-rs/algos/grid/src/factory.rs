@@ -44,7 +44,8 @@ const REQUESTS_BACK_MS: f64 = 3_600_000.0;
 /// How often a shutdown looks whether its cancels are answered.
 const SETTLE_POLL_MS: u64 = 25;
 /// How many ended grids are remembered. A client can name any ID, so there is a limit.
-const ENDED_KEPT: usize = 1_000;
+/// Twice what the router keeps, so that its whole list fits beside new ones.
+const ENDED_KEPT: usize = 2_000;
 /// The only venue whose attached stops are proven (contract, section 12).
 const VENUE: &str = "hyperliquid";
 
@@ -476,6 +477,9 @@ impl AlgoFactory for GridFactory {
             "grid:pause" => inner.control(&parse::<Target>(op, data)?.id, GridBook::pause),
             "grid:resume" => {
                 let id = parse::<Target>(op, data)?.id;
+                if inner.lists.get() && !inner.known.get() {
+                    return Err(ended::STILL_CHECKING.into());
+                }
                 inner.not_being_replaced(&id)?;
                 let symbol = inner.find(&id)?;
                 if let Some(reason) = inner.host.refuses_start(&symbol) {
@@ -648,8 +652,7 @@ impl Inner {
                 if self.lists.get() && self.find(&row.id).is_err() {
                     if known {
                         // The device may forget its copy.
-                        let state =
-                            json!({"id": row.id, "symbol": row.symbol, "status": "stopped"});
+                        let state = json!({"id": row.id, "symbol": row.symbol, "status": "stopped", "reason": StopReason::User});
                         self.cx.port.emit("grid:complete", state.to_string());
                     } else {
                         self.record_stopped(&row);

@@ -3429,6 +3429,28 @@ impl Registry {
         if let Some(lease) = &authority.lease {
             running.attach_lease(lease.clone());
         }
+        // Grids run on Hyperliquid only.
+        if venue == "hyperliquid"
+            && !public_only
+            && let Some((transport, box_id)) = crate::ended_grids::configured()
+        {
+            let (leases, owner) = (self.router_leases.clone(), user.to_owned());
+            running.attach_ended_grids(crate::ended_grids::Link {
+                transport,
+                user: user.to_owned(),
+                account: crate::host_notify::Scope::new(
+                    user,
+                    &venue,
+                    registry_name,
+                    &venue_account,
+                )
+                .account_digest,
+                box_id,
+                epoch: Box::new(move || {
+                    crate::event_link::lease_custody(&leases, &owner).map(|(epoch, _)| epoch)
+                }),
+            });
+        }
         running.attach_restores(self.interruptions.account(user, registry_name));
         running.attach_released(self.released_twap_guard(user, registry_name));
         let algo_running = running.clone();

@@ -6793,3 +6793,30 @@ async fn a_grids_end_is_not_earlier_than_its_copies() {
         .await;
     }
 }
+
+/// The user may have had another server in between, which could have ended a grid. A paused grid waits
+/// for the new list, and one that is in it never runs again.
+#[tokio::test(start_paused = true)]
+async fn a_paused_grid_waits_for_a_list_that_has_to_be_read_again() {
+    for ended_elsewhere in [false, true] {
+        run(async {
+            let grid = resting().await;
+            let kept = saved(&grid);
+            let grid = moved_with_list(grid);
+            grid.op("grid:state", kept).unwrap();
+            grid.factory.ended_list(vec![], 0.0);
+            wait(10_000).await;
+            grid.factory.forget_ended_list();
+            let resume = || grid.op("grid:resume", json!({"id": "g"}));
+            assert!(resume().unwrap_err().contains("still checking which"));
+            let list = ended_elsewhere.then(|| EndedGrid {
+                id: "g".into(),
+                ended_at: 1,
+                stops: vec![],
+            });
+            grid.factory.ended_list(list.into_iter().collect(), 0.0);
+            assert_eq!(resume().is_err(), ended_elsewhere);
+        })
+        .await;
+    }
+}

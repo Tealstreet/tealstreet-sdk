@@ -1,6 +1,7 @@
 //! One account's grids: what the strategy asks of the server that hosts it, and what the
 //! server says about them. The strategy itself is `safe-cex-algo-grid`.
 use super::{Notice, Port, bounded_read};
+use crate::ended_grids::Keeper;
 use safe_cex_algo_grid::factory::{GridFactory, GridHost, GridJob};
 use safe_cex_algo_grid::{Fees, GridSide, Margin, MarketRules, PlanContext, StopReason, Terms};
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoFactory, AlgoStore};
@@ -35,6 +36,8 @@ pub(super) struct Grids {
     drained: Cell<bool>,
     /// The rows clients were last sent.
     published: RefCell<Vec<Value>>,
+    /// The router's list of ended grids, if this box is set up for it.
+    ended: Option<Keeper>,
 }
 
 struct Host {
@@ -54,6 +57,7 @@ impl Grids {
         cx: AlgoCx,
         book: Rc<ChaserBook>,
         twap: Rc<safe_cex_algo_twap::factory::TwapFactory>,
+        ended: Option<std::sync::Arc<crate::ended_grids::Link>>,
     ) -> Rc<Self> {
         let host = Rc::new(Host {
             port,
@@ -62,13 +66,25 @@ impl Grids {
             settings: RefCell::default(),
             read: RefCell::default(),
         });
+        let factory = GridFactory::new(cx.clone(), host.clone());
         let grids = Rc::new(Self {
-            factory: GridFactory::new(cx.clone(), host.clone()),
+            ended: ended.map(|link| Keeper::new(link, factory.clone())),
+            factory,
             host,
             cx: cx.clone(),
             drained: Cell::new(false),
             published: RefCell::default(),
         });
+        if grids.ended.is_some() {
+            let keeping = grids.clone();
+            cx.spawn(async move {
+                let port = &keeping.host.port;
+                let signs = || port.running.server_signs(port.page_signs);
+                if let Some(ended) = &keeping.ended {
+                    ended.run(signs).await;
+                }
+            });
+        }
         let keeping = grids.clone();
         cx.spawn(async move {
             loop {
@@ -119,6 +135,10 @@ impl Grids {
             .and_then(|data| Some(data["symbol"].as_str()?.to_owned()));
         let symbols = self.symbols().into_iter().chain(named).collect();
         self.host.copy_leverage(symbols).await;
+        // Last, so that nothing waits between this and the op.
+        if let Some(ended) = &self.ended {
+            ended.check();
+        }
     }
 
     fn symbols(&self) -> Vec<String> {
