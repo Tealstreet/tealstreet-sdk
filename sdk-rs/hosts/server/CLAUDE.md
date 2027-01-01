@@ -1154,7 +1154,8 @@ records never does. The settings route raises no revision for those records, so 
 A price connection can drop while the account's own updates stay current, and nothing in the store
 changes when it does. `AlgoStore::price_is_old(symbol)` tells, from the connections
 (`AccountHandle::price_state`, `hosts/native/src/price_sockets.rs`) and from when the engine last heard
-the symbol's bid, ask or last (`Store::quoted_at`). A symbol has no current price when:
+the symbol's bid, ask or last (`Store::quoted_at`); `safe_cex_engine::price_state` alone decides. A
+symbol has no current price when:
 
 - it never had one;
 - a connection that brought prices is gone, or silent for 30 s, and the price is over 5 s old. Where

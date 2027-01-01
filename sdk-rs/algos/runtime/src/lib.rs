@@ -29,7 +29,9 @@ pub use scope::{AlgoCx, Scope};
 #[cfg(feature = "product-semantics")]
 pub use store::option_refusal;
 #[cfg(not(target_arch = "wasm32"))]
-pub use store::{PriceLink, PriceState};
+pub use safe_cex_engine::price_state::PriceState;
+#[cfg(not(target_arch = "wasm32"))]
+pub use store::PriceLink;
 pub use store::{AlgoStore, PrivateSocketHealth};
 /// The channels a port subscribes algos and completes their commands with.
 pub use tokio::sync::{mpsc, oneshot};

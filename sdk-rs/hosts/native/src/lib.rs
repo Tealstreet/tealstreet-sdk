@@ -35,7 +35,6 @@ pub use routing::{
 pub use server::UnconfirmedCoins;
 #[cfg(feature = "venues")]
 pub use server::spawn_venue_account;
-pub use price_sockets::PriceState;
 pub use server::{
     AccountHandle, BookLevels, ClientLink, CommandFence, DisposalCause, FrameServer, InputRefused,
     OrderView, Outgoing, RESIDENT_ORDER_VIEW_CHANGED, ServerConfig, spawn_account,

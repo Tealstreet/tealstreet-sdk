@@ -8,7 +8,7 @@ use safe_cex_engine::model::{
 };
 use safe_cex_engine::order_minimum::OrderMinimums;
 #[cfg(not(target_arch = "wasm32"))]
-use safe_cex_engine::protective_amend::FRESH_TICKER_MS;
+use safe_cex_engine::price_state::PriceState;
 use safe_cex_engine::store::positions_cover;
 
 use crate::projection::EngineRead;
@@ -109,16 +109,6 @@ pub struct PrivateSocketHealth {
     pub reconnect_paused: bool,
 }
 
-/// What the connections that bring the account's prices say about the stored ones.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PriceState {
-    /// All are up; a price from before `since` came over a connection that has ended.
-    Up { since: f64 },
-    /// Some connection is gone or silent.
-    Down,
-}
-
 /// Asked at the moment of use: a connection drops without any change that would reach this store.
 /// None: nobody watches them.
 #[cfg(not(target_arch = "wasm32"))]
@@ -175,16 +165,7 @@ impl AlgoStore {
             return false;
         };
         let quoted = self.quoted_at.get(symbol).copied();
-        let Some(quoted) = quoted.filter(|at| at.is_finite()) else {
-            return true;
-        };
-        match state() {
-            PriceState::Up { since } => quoted < since,
-            PriceState::Down => {
-                // A price from the future proves nothing recent.
-                !(0.0..=FRESH_TICKER_MS).contains(&(crate::executor::now_ms() - quoted))
-            }
-        }
+        !state().current(quoted, crate::executor::now_ms())
     }
 
     /// An order on `symbol` priced from the stored quote could open something at an old price.

@@ -693,7 +693,7 @@ impl AccountHandle {
     }
 
     /// What the connections that bring this account's prices say about the ones it holds.
-    pub fn price_state(&self) -> crate::PriceState {
+    pub fn price_state(&self) -> safe_cex_engine::price_state::PriceState {
         self.price_sockets
             .lock()
             .unwrap_or_else(|error| error.into_inner())
