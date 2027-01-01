@@ -705,3 +705,45 @@ fn every_linked_order_of_two_lists_is_named() {
         }
     }
 }
+
+/// "Cancel anyway" on an order that filled meanwhile: its own status is read, as for any cancel.
+#[test]
+fn a_cancel_anyway_of_an_order_that_had_filled_is_not_a_success() {
+    for (status, filled, cancelled) in [("FILLED", "7", false), ("CANCELED", "0", true)] {
+        for mut h in [spot(&orders()), page(&orders(), false)] {
+            h.event(Event::Command(Command::CancelOrdersWithoutStop {
+                command: 92,
+                ids: vec!["target".into()],
+            }));
+            let sent = h.take(ORDER);
+            assert_eq!(sent.method, Method::Delete);
+            h.reply(
+                sent.id,
+                400,
+                "",
+                r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+            );
+            assert!(h.result(92).is_none(), "{:?}", h.result(92));
+            let read = h.take(ORDER);
+            assert_eq!(read.method, Method::Get);
+            let now = row(
+                12,
+                "target",
+                "LIMIT_MAKER",
+                "11000",
+                "0",
+                r#","orderListId":5"#,
+            )
+            .replace("NEW", status)
+            .replace(
+                r#""executedQty":"0""#,
+                &format!(r#""executedQty":"{filled}""#),
+            );
+            h.reply(read.id, 200, "", &now);
+            match h.result(92).unwrap() {
+                Ok(_) => assert!(cancelled),
+                Err(error) => assert!(!cancelled && error.contains("already filled"), "{error}"),
+            }
+        }
+    }
+}

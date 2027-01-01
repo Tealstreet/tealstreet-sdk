@@ -9140,7 +9140,8 @@ impl<V: Venue> Engine<V> {
                 };
                 #[cfg(feature = "gone-orders")]
                 match &command {
-                    Command::CancelOrders { command, ids } => {
+                    Command::CancelOrders { command, ids }
+                    | Command::CancelOrdersWithoutStop { command, ids } => {
                         let ids = ids.iter().map(|id| (id.clone(), String::new())).collect();
                         cx.plain_cancel(*command, String::new(), Some(ids));
                     }

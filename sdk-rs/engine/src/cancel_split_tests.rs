@@ -1086,3 +1086,19 @@ fn an_ended_order_is_kept_only_for_the_writes_beside_it() {
     end(&mut splits, 199);
     assert!(kept(&splits).is_empty());
 }
+
+/// Both reasons a venue keeps an order for are ones "cancel anyway" goes past.
+#[test]
+fn a_kept_order_is_held_for_its_stop_or_its_partner() {
+    use crate::error::{CANCEL_HELD, CANCEL_LINKED};
+    let linked = format!(
+        "Linked to your stop loss at 9, {CANCEL_LINKED} both. To cancel both, use Cancel all"
+    );
+    assert!(held(&VenueError::new(linked).outcome(Outcome::NotSent)));
+    let mut stop = VenueError::new(format!("Check your open orders: {CANCEL_HELD}"));
+    stop.presents = true;
+    assert!(held(&stop));
+    assert!(!held(
+        &VenueError::new("Unknown order sent").outcome(Outcome::Rejected)
+    ));
+}
