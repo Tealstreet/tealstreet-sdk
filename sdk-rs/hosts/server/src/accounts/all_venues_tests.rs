@@ -21,6 +21,18 @@ fn an_accounts_key_is_the_one_its_pages_work_out() {
         "key": "0x1111111111111111111111111111111111111111",
         "applicationId": "0x2222222222222222222222222222222222222222",
     });
+    let mut empty = main.clone();
+    for field in [
+        "vault",
+        "subaccount",
+        "apiKeyIndex",
+        "orderlyExchangeId",
+        "paradexAddress",
+        "grvtTradingAccountId",
+        "bybitSiteId",
+    ] {
+        empty[field] = json!("");
+    }
     let mut vault = main.clone();
     vault["vault"] = json!("0x3333333333333333333333333333333333333333");
     let other = json!({
@@ -31,7 +43,11 @@ fn an_accounts_key_is_the_one_its_pages_work_out() {
         "apiKeyIndex": "4",
         "subaccount": "sub",
     });
+    let mut number = other.clone();
+    number["apiKeyIndex"] = json!(4);
     for (init, key) in [
+        (empty, "asl:a74dcac18b4b24cfcf3789524d72e80fd0d2287a"),
+        (number, "asl:8a853d41b96ee28fc35d75c3fc3a3d29a13800ba"),
         (main, "asl:a74dcac18b4b24cfcf3789524d72e80fd0d2287a"),
         (vault, "asl:4ef860a3dd2b2a2bfcaa2010d42bc47f6376fde1"),
         (other, "asl:8a853d41b96ee28fc35d75c3fc3a3d29a13800ba"),
