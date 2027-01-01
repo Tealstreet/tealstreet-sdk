@@ -13,3 +13,6 @@ whole total (TEAL-1160). See `README.md` "Amend size and put-back".
 
 Backpack declares `closing_orders_only_close` (TEAL-1409): it shrinks or expires a reduce-only order rather than let it turn
 a position. `enforces_reduce_only` stays false, since attached legs are not proven.
+
+Ask `has_account` whether an account's own reads load orders, positions and balance, never `options.key`: the registry
+passes the signer as `identity` and no key. Only without an account are the lists marked loaded while empty (TEAL-1555).
