@@ -41,6 +41,19 @@ order filled. The amend's cancel row is `notSent` (rejected, HL's text), never a
 applied cancel. A failed replacement says the original "was already closed (filled or
 cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
 
+**Every engine checks once that its signer belongs to the saved main wallet** (`account_owner.rs`, TEAL-1487). The
+question (`userRole` of the signer) goes out last among the startup's small reads, takes
+nothing from the read budget orders use, and no write waits for it. Only
+proof that it does not refuses every write, queued ones and cancels included, with `WRONG_MAIN_WALLET`:
+- the signer is an API wallet of another account (`agent`), or a wallet itself (`user`), and
+- `userToMultiSigSigners` answers `null` for the main wallet. A multi-signature account reads as an ordinary `user`, so
+  it is asked about by name, and is never held.
+
+`vault`, `subAccount`, `missing`, an unknown role, an unreadable answer, and no answer after four tries hold nothing. An
+account with a vault or sub-account address, or whose main wallet signs for itself, is not asked about. A page's own
+engine asks for itself, because it sends writes of its own; only the engine that reads the account tells the trader
+while it loads.
+
 **A sent leverage or margin change holds only the orders that could open its coin**
 (`trading/setting_slot.rs`, TEAL-1338). Once sent it leaves the queue's one active place and waits
 beside it. Other coins, closes, reduce-only orders, cancels, and stops and targets that are reduce-only

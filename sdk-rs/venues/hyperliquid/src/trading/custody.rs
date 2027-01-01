@@ -532,6 +532,10 @@ impl Hyperliquid {
         action: &Action,
         effect: Effect,
     ) -> Result<(), VenueError> {
+        // Queued before the account's owner was known.
+        if let Some(refusal) = self.setup_refusal() {
+            return Err(refusal);
+        }
         let setting = effect.changes_setting();
         let (_, identity, claim) = self
             .credentials

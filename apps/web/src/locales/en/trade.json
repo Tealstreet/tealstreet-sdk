@@ -3417,6 +3417,8 @@
     "account-private-key-invalid": "The private key of this account isn't valid.",
     "account-vault-invalid": "The vault address of this account isn't valid.",
     "account-api-wallet-invalid": "The API wallet address of this account isn't valid.",
+    "account-main-wallet-mismatch": "The main wallet address of this account doesn't match its API wallet, so nothing can be sent.",
+    "enter-main-wallet-and-sub-account": "Enter your main wallet's address there, and a sub-account's under Vault / Sub-account Address.",
     "check-in-account-settings": "Check it in the account settings.",
     "order-not-sent-try-again": "The order wasn't sent. Please try again.",
     "change-not-sent-try-again": "The change wasn't sent. Please try again.",
