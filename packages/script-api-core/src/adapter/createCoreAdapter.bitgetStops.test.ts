@@ -152,8 +152,11 @@ describe('CoreAdapter reduce-only orders cut by a resting order', () => {
       }));
       exchange.placeOrders.mockRejectedValueOnce(Object.assign(new Error('shutting down'), { outcome: 'notSent' }));
       const { cuts, results } = await adapter.placeOrders([sell(10), sell(8)], 'hyperliquid');
-      expect(results?.map(({ parts }) => parts[0].outcome)).toEqual(['notSent', 'accepted']);
-      expect(cuts).toMatchObject([{ requestedSize: 8, sentSize: 6 }]);
+      // Sized together, so the first took all 6 that are free and nothing is left for the second (TEAL-1534).
+      // A cut that is reported is covered by "one result per order" below.
+      expect(results?.map(({ parts }) => parts[0].outcome)).toEqual(['notSent', 'notSent']);
+      expect(exchange.placeOrders).toHaveBeenCalledTimes(1);
+      expect(cuts).toBeUndefined();
     });
 
     it('reports a cut partial close, and none when only the position caps it', async () => {
@@ -227,6 +230,7 @@ describe('CoreAdapter placeOrders with more closes than the position', () => {
       [2, 'accepted', undefined],
       [3, 'notSent', leftOut],
     ]);
+    expect(result.cuts).toEqual([{ symbol: 'ETHUSDT', requestedSize: 4, sentSize: 2, reason: reduced }]);
   });
 
   it.each([

@@ -848,7 +848,7 @@ it.each([
   const ex = makeExchange();
   ex.name = 'hyperliquid';
   ex.store!.positions = [{ id: 'p', symbol: 'BTCUSDT', side: 'long', contracts: 0.01, notional: 500 }] as never;
-  const context = ctx(['scale', 'sell', size, 'into', count, 'from', '50000', 'to', '50000.04', 'reduce'], ex);
+  const context = ctx(['scale', 'sell', size, 'into', count, 'from', '49999.96', 'to', '50000', 'reduce'], ex);
   expect((await new ScaleCommand().execute(context)).success).toBe(true);
   expect(placedOrders(ex).map(({ amount }) => amount)).toEqual(sizes);
   const { printWarning } = context.adapter as unknown as Record<string, ReturnType<typeof vi.fn>>;
