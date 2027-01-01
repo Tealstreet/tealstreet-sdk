@@ -14,6 +14,7 @@ fn bitunix_uses_the_shared_engine_clock_without_a_capability_opt_in() {
             closed_position_format: safe_cex_engine::ClosedPositionFormat::Bitunix,
             fresh_positions: true,
             attached_stop_starts_when_whole: true,
+            leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
             ..safe_cex_engine::Capabilities::BASE
         }
     );

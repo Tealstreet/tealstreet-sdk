@@ -19,7 +19,7 @@ use safe_cex_engine::selected_read::{
     AdmittedRead, ReadPolicy, ReadRequest, ReadRole, SelectedRead,
 };
 use safe_cex_engine::store::MarketSetting;
-use safe_cex_engine::{Cx, Fill, Method, Response, TimerId, VenueError};
+use safe_cex_engine::{Cx, ErrorKind, Fill, Method, Response, TimerId, VenueError};
 use std::collections::{HashMap, HashSet};
 
 pub const ACCOUNT: &str = "/api/v1/futures/account";
@@ -48,6 +48,31 @@ fn decode_symbol_settings(response: &Response<'_>) -> Option<SymbolSettings> {
         .ok()
         .and_then(|body| serde_json::from_str::<SymbolSettings>(body).ok())
         .filter(|settings| settings.leverage.is_finite() && settings.leverage > 0.0)
+}
+fn answer_settings(cx: &mut Cx<'_, Pending>, symbol: &str, context: &Context) {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Leverage {
+        buy_leverage: f64,
+        sell_leverage: f64,
+        margin_type: MarginType,
+    }
+    let answer = cx.store.setting(symbol).and_then(|s| {
+        let margin_type = s.margin_type?;
+        serde_json::to_string(&Leverage {
+            buy_leverage: s.leverage,
+            sell_leverage: s.leverage,
+            margin_type,
+        })
+        .ok()
+    });
+    let _ = match answer {
+        Some(answer) => cx.done_context(context, answer),
+        None => {
+            let text = "Bitunix leverage could not be read";
+            cx.fail_context(context, crate::error::not_sent(text, ErrorKind::Network))
+        }
+    };
 }
 pub struct PositionAdmission {
     id: String,
@@ -301,8 +326,12 @@ pub struct AccountState {
     pub paid: [Option<u64>; 2],
     /// Markets of rows those paid censuses rejected, which stay fenced.
     pub paid_unproven: Vec<String>,
-    /// Symbols whose leverage/margin mode were read on first candle interest.
+    /// Symbols whose leverage/margin mode were read on first candle interest or when asked for.
     pub symbol_settings: std::collections::HashSet<String>,
+    /// `FetchLeverage` commands waiting for that read.
+    settings_asks: Vec<(String, Context)>,
+    /// Symbols whose read has ended since, so their commands can be answered.
+    settings_ended: HashSet<String>,
     /// Serial of the last balance read that was answered (reply or failure).
     pub balance_answered: u64,
     /// When any issuer last dispatched a balance read.
@@ -460,7 +489,7 @@ impl BitunixFutures {
             cx.store.set_orders(vec![]);
             return;
         }
-        // Settings reset to defaults below; symbol reads must run again.
+        // Settings reset below, the mode to unknown; symbol reads must run again.
         self.account.symbol_settings.clear();
         let settings: Vec<_> = cx
             .store
@@ -472,7 +501,7 @@ impl BitunixFutures {
                     i as u32,
                     MarketSetting {
                         leverage: 10.0,
-                        margin_type: Some(MarginType::Cross),
+                        margin_type: None,
                         ..MarketSetting::default()
                     },
                 )
@@ -857,6 +886,46 @@ impl BitunixFutures {
         }
     }
 
+    /// A symbol's own leverage and margin mode: read once, and shared by everyone who asks meanwhile.
+    pub(crate) fn fetch_leverage(&mut self, cx: &mut Cx<'_, Pending>, symbol: String) {
+        let Ok(context) = cx.admit_http_command(Self::read_policy()) else {
+            return;
+        };
+        let refusal = if !self.slots.has_primary() {
+            Some("Bitunix leverage requires credentials".to_owned())
+        } else if cx.store.market(&symbol).is_none() {
+            Some(format!("Market {symbol} not found"))
+        } else {
+            None
+        };
+        if let Some(message) = refusal {
+            let error = crate::error::not_sent(message, ErrorKind::InvalidInput);
+            let _ = cx.fail_context(&context, error);
+            return;
+        }
+        self.read_symbol_settings(cx, &symbol);
+        let known = (cx.store.setting(&symbol)).is_some_and(|s| s.margin_type.is_some());
+        // No read under way: one that failed is waiting for its next try.
+        if known || !self.account.symbol_settings.contains(&symbol) {
+            answer_settings(cx, &symbol, &context);
+        } else {
+            self.account.settings_asks.push((symbol, context));
+        }
+    }
+    /// The engine lets no command finish inside another request's delivery, so this runs after it.
+    pub(crate) fn finish_settings_asks(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.settings_ended.is_empty() {
+            return;
+        }
+        let ended = std::mem::take(&mut self.account.settings_ended);
+        let (asked, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.account.settings_asks)
+            .into_iter()
+            .partition(|(symbol, _)| ended.contains(symbol));
+        self.account.settings_asks = others;
+        for (symbol, context) in asked {
+            answer_settings(cx, &symbol, &context);
+        }
+    }
     /// Like TS listenOHLCV: read a symbol's leverage and margin mode once,
     /// so a flat symbol reports its real settings instead of defaults.
     pub(crate) fn read_symbol_settings(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
@@ -928,6 +997,7 @@ impl BitunixFutures {
         });
         self.trading
             .settings_observed(&format!("symbol:{symbol}"), serial);
+        self.account.settings_ended.insert(symbol.into());
     }
     pub(crate) fn fail_private(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
         match pending {
@@ -1186,11 +1256,9 @@ impl BitunixFutures {
                 };
                 let setting = cx.store.setting(&p.symbol);
                 let margin = match p.margin_mode.to_ascii_uppercase().as_str() {
-                    "ISOLATION" | "ISOLATED" => MarginType::Isolated,
-                    "CROSS" => MarginType::Cross,
-                    _ => setting
-                        .and_then(|s| s.margin_type)
-                        .unwrap_or(MarginType::Cross),
+                    "ISOLATION" | "ISOLATED" => Some(MarginType::Isolated),
+                    "CROSS" => Some(MarginType::Cross),
+                    _ => setting.and_then(|s| s.margin_type),
                 };
                 let key = position_key(&p.symbol, side);
                 read.position_admitted.push(PositionAdmission {
@@ -1214,7 +1282,7 @@ impl BitunixFutures {
                         } else {
                             setting.map_or(10.0, |s| s.leverage)
                         },
-                        margin_type: Some(margin),
+                        margin_type: margin,
                         position_mode: Some(mode),
                         unrealized_pnl: p.unrealized_pnl.0,
                         // Reported net of fees AND funding. Never subtract either again.
@@ -1345,6 +1413,7 @@ impl BitunixFutures {
             .recovery
             .failed(cx, key, response.map_or(0.0, crate::recovery::pause));
         crate::recovery::notice(cx, response);
+        self.account.settings_ended.insert(symbol.into());
     }
     pub(crate) fn account_auth(
         &self,

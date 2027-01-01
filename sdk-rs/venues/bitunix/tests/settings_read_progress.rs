@@ -327,3 +327,99 @@ fn accepted_settings_writes_keep_the_fence_while_unproved_writes_leave_the_read_
         }
     }
 }
+
+/// An account whose ETHUSDT was never read: it has no position there.
+fn unread() -> TestEngine {
+    let mut pairs: serde_json::Value = serde_json::from_str(PAIRS).unwrap();
+    let mut eth = pairs["data"][0].clone();
+    eth["symbol"] = "ETHUSDT".into();
+    eth["base"] = "ETH".into();
+    pairs["data"].as_array_mut().unwrap().push(eth);
+    let e = support::engine(support::Options {
+        key: Some("replay-key".into()),
+        secret: Some("replay-secret".into()),
+        ..Default::default()
+    });
+    let (mut e, _) = startup_serving(e, &pairs.to_string(), TICKERS);
+    e.drain_actions().for_each(drop);
+    e
+}
+fn ask(e: &mut TestEngine, command: u32, at: f64) -> Vec<Action> {
+    e.handle(
+        at,
+        Event::Command(Command::FetchLeverage {
+            command,
+            symbol: "ETHUSDT".into(),
+        }),
+    );
+    safe_cex_engine::test_support::prepared_now(e)
+        .into_iter()
+        .collect()
+}
+/// Each command that ended, with what it was told; `None` for a refusal.
+fn told(actions: &[Action]) -> Vec<(u32, Option<serde_json::Value>)> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::CommandDone { command, result }) => {
+                Some((*command, Some(serde_json::from_str(result).unwrap())))
+            }
+            Action::Notice(Notice::CommandFailed { command, .. }) => Some((*command, None)),
+            _ => None,
+        })
+        .collect()
+}
+fn reads(actions: &[Action]) -> usize {
+    actions
+        .iter()
+        .filter(|a| matches!(a, Action::Http(r) if r.url.contains("get_leverage_margin_mode")))
+        .count()
+}
+
+#[test]
+fn a_mode_is_unknown_until_read_and_everyone_who_asks_shares_that_read() {
+    let mut e = unread();
+    assert_eq!(e.store().setting("ETHUSDT").unwrap().margin_type, None);
+    let first = ask(&mut e, 70, 100.0);
+    let read = settings(&first);
+    let second = ask(&mut e, 71, 110.0);
+    assert_eq!(reads(&second), 0);
+    assert!(told(&first).is_empty() && told(&second).is_empty());
+
+    let done = answer(
+        &mut e,
+        &read,
+        200.0,
+        r#"{"code":0,"data":{"leverage":50,"marginMode":"ISOLATION"}}"#,
+    );
+    let own = serde_json::json!({"buyLeverage":50.0,"sellLeverage":50.0,"marginType":"isolated"});
+    assert_eq!(
+        told(&done),
+        [(70, Some(own.clone())), (71, Some(own.clone()))]
+    );
+    assert_eq!(
+        e.store().setting("ETHUSDT").unwrap().margin_type,
+        Some(MarginType::Isolated)
+    );
+    let known = ask(&mut e, 72, 300.0);
+    assert_eq!((reads(&known), told(&known)), (0, vec![(72, Some(own))]));
+}
+
+#[test]
+fn a_failed_mode_read_ends_those_who_ask_and_leaves_the_mode_unknown() {
+    let mut e = unread();
+    let read = settings(&ask(&mut e, 70, 100.0));
+    let failed = answer(&mut e, &read, 200.0, r#"{"code":10001,"msg":"busy"}"#);
+    assert_eq!(told(&failed), [(70, None)]);
+    assert_eq!(e.store().setting("ETHUSDT").unwrap().margin_type, None);
+    // Its next try is already due later, so nobody waits for it.
+    let again = ask(&mut e, 71, 210.0);
+    assert_eq!((reads(&again), told(&again)), (0, vec![(71, None)]));
+    let (timer, at) = timer_between(&failed, 950.0, 1200.0);
+    let read = settings(&fire(&mut e, timer, at));
+    answer(&mut e, &read, at + 1.0, SETTINGS);
+    assert_eq!(
+        e.store().setting("ETHUSDT").unwrap().margin_type,
+        Some(MarginType::Cross)
+    );
+}

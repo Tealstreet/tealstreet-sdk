@@ -170,9 +170,9 @@ impl Hyperliquid {
         else {
             return;
         };
-        let known = cx.store.setting(symbol).map(|own| {
-            let isolated = own.margin_type == Some(MarginType::Isolated);
-            (own.leverage, isolated)
+        let known = cx.store.setting(symbol).and_then(|own| {
+            let isolated = own.margin_type? == MarginType::Isolated;
+            Some((own.leverage, isolated))
         });
         // Once doubted, only an answer that shows the confirmed change ends the doubt.
         let doubted =

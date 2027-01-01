@@ -180,9 +180,11 @@ Nonfinite transport clocks omit timing fields rather than publishing invalid num
 ## Rust margin settings and standalone spot orders
 
 HIP-3 assets get no `activeAssetData` subscription (channel limit), so the Rust
-engine's startup settings seed is what leverage/margin writes start from. Assets
-with `onlyIsolated` or `marginMode: strictIsolated | noCross` seed isolated, and
-every seed caps leverage at the market maximum. Cross on such an asset is refused
+engine reads a coin's setting when it is selected and again before a change of leverage
+or margin mode, because one action carries both. Until then **the mode is unknown and stays
+empty** in the store (TEAL-1489): never fill in cross. Only assets with `onlyIsolated` or
+`marginMode: strictIsolated | noCross` start as isolated, and cross stays the value where
+there is no account or the market is spot. Every seed caps leverage at the market maximum. Cross on such an asset is refused
 before signing. The same meta sets `Market.isolatedOnly: true` (MARKETS flag
 `ISOLATED_ONLY`), so a margin toggle can hide cross instead of meeting the refusal. The standalone `hyperliquidspot` engine ignores `orderUpdates`, so
 it reads `frontendOpenOrders` at startup, on each order refresh and every 10 s.
@@ -1391,7 +1393,7 @@ Entries expire after 60 seconds.
 
 - **HIP-3 DEX whitelist**: Only these DEXes are fetched on testnet: `['vntls', 'xyz', 'VOLMEX', 'flx']` (`TESTNET_HIP3_WHITELIST`). This constrains the large testnet catalog to four metadata calls.
 - **Signing differences**: Phantom agent `source: "b"` (vs `"a"` for mainnet), `hyperliquidChain: "Testnet"` (vs `"Mainnet"`). The wallet-key signing path (`signUserSignedAction`) uses the same `chainId: 421614` and `signatureChainId: "0x66eee"` on both mainnet and testnet. The browser-wallet path uses `chainId: 421614` (Arbitrum Sepolia) for testnet vs `42161` (Arbitrum One) for mainnet.
-- **Leverage defaults**: Defaults to 20x cross margin until WebSocket delivers leverage info.
+- **Leverage defaults**: 20x (or the market maximum) until the coin's setting is read; the margin mode is empty until then.
 
 ## Known Quirks / Implementation Notes
 
