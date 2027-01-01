@@ -508,6 +508,31 @@ TypeScript reference has no such check; it cancels and lets the replacement fail
 - The size-only amend is checked too: its replacement carries the resting price, which
   a moved reference can have left outside the band.
 
+## A close beside resting closing limits
+
+In one-way mode Binance refuses a reduce-only order with `-4118` when it and an open order on the
+same side would together be larger than the position ([USD-M error
+codes](https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code): it
+"would create an opposite-side position and lead to insufficient margin"). Measured on Portfolio Margin USD-M on 2027-01-01 with a
+limit, a stop and a take profit for the whole size resting together. Plain USD-M and COIN-M
+take the same code path but are not measured. In hedge mode the same close went through.
+
+- **A market close of the whole position** (sent alone, as every close button, hotkey, script,
+  CLI `close` and nuke does): the closing limits of the same symbol and side are cancelled,
+  never a stop or take profit, and the close is sent once more with the same client order ID.
+  The refusal is classified `RefusedResend`, so the engine's journal permits that one resend
+  and no other. An `orders.replaced` notice says how many limits went.
+- A cancel that is refused or unanswered ends the command: the close is not sent again and the
+  error says that the position is still open (on a 5xx the engine's `UNKNOWN_AFTER_REFUSAL`
+  stands, and the caller reads the position). So does a second refusal. An unanswered close,
+  first or second, is never repeated; after the second the error says that the position may
+  still be open. A limit that is already gone does not hold the close.
+- **A limit on that side that is not reduce-only** may be there to open the other way. It is
+  never cancelled; the error names it.
+- **Any other reduce-only order** is refused, never cut, and the error names the limits.
+- Without a limit on that side in the store, and for a close split over the market's maximum size or
+  sent in a batch, Binance's own refusal stands.
+
 ## Bounded fill and order history
 
 Bounded userTrades and allOrders reads treat limit as a physical page size.
