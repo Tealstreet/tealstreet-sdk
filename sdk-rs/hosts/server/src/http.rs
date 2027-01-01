@@ -2573,8 +2573,15 @@ mod tests {
                     key: "test".into(),
                     ..Default::default()
                 };
-                let target = crate::accounts::testing::trading_account(&registry, "u", &init);
-                let other = crate::accounts::testing::trading_account(&registry, "other", &init);
+                let account = |user: &str| {
+                    let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
+                    crate::accounts::testing::trading_account_signed_by(
+                        &registry, user, &init, link,
+                    )
+                };
+                let (target, other) = (account("u"), account("other"));
+                // The engine loads first: a chase needs its market.
+                tokio::time::sleep(Duration::from_millis(200)).await;
                 let chase = json!({"symbol":"BTCUSDT","size":0.01,"side":"buy","maxAttempts":1000,
                     "reduceOnly":false,"delay":500,"origin":"web"})
                 .to_string();

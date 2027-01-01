@@ -5702,6 +5702,16 @@ pub mod testing {
     /// and is counted, and every command is answered at once. Call in a `LocalSet`.
     pub fn trading_account(registry: &Registry, user: &str, init: &InitPayload) -> Arc<Account> {
         let link = SignerLink::new(0, Arc::new(|_| false));
+        trading_account_signed_by(registry, user, init, link)
+    }
+
+    /// The same, signing through `link`: with a live one its algos run without a page.
+    pub(crate) fn trading_account_signed_by(
+        registry: &Registry,
+        user: &str,
+        init: &InitPayload,
+        link: Arc<SignerLink>,
+    ) -> Arc<Account> {
         let running = Arc::new(crate::algos::Running::new(registry.algos_ended.clone()));
         let venue = HeldLoad {
             placed: Arc::default(),
