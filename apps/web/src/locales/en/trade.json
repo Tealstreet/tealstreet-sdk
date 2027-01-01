@@ -2916,6 +2916,7 @@
     "delegated-signing-reason-host_unavailable": "Can't reach Tealstreet's servers right now.",
     "delegated-signing-reason-handover_failed": "Couldn't connect this account after several tries, so we've stopped retrying for now.",
     "delegated-signing-reason-mode_released": "Switched to Cosigned on another device, so this account stopped running on this phone.",
+    "delegated-ended-by-server-update": "A server update ended your Delegated trading on {{time}}. Nothing ran on the server until you opened the app. Check your positions and running orders.",
     "delegated-mode-released-title": "Switched to Cosigned on another device",
     "delegated-mode-released-body": "Cosigned was selected for {{account}} on another device, so it stopped running on this phone. Its chases and TWAPs were stopped; resting orders stay.",
     "delegated-mode-released-stopped": "Stopped: {{algos}}",
