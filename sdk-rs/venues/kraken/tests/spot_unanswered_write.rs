@@ -1,5 +1,4 @@
 //! What waits behind a spot buy that is never answered (TEAL-1372).
-#[allow(dead_code)]
 mod spot_support;
 use safe_cex_engine::test_support::{Held, assert_gets_out, getting_out};
 const COINS: [Held<'static>; 2] = [
