@@ -2764,12 +2764,7 @@ pub(crate) async fn run_with_identity(
             venue: who.venue.clone(),
             price_link: {
                 let handle = handle.clone();
-                safe_cex_algos::PriceLink::new(move || match handle.price_state() {
-                    safe_cex_native::PriceState::Up { since } => {
-                        safe_cex_algos::PriceState::Up { since }
-                    }
-                    safe_cex_native::PriceState::Down => safe_cex_algos::PriceState::Down,
-                })
+                safe_cex_algos::PriceLink::new(move || handle.price_state())
             },
             ..AlgoStore::default()
         }),

@@ -2,6 +2,7 @@
 //! prices an order: a price that stopped moving looks the same in the store on a quiet coin and
 //! on a dead connection (TEAL-1577).
 use safe_cex_engine::SocketId;
+use safe_cex_engine::price_state::PriceState;
 use std::collections::HashMap;
 
 /// Exchanges send a heartbeat or a price well within this.
@@ -9,16 +10,6 @@ const SILENT_MS: u64 = 30_000;
 /// A lost socket nobody tries to replace for this long was let go on purpose: reconnects are at
 /// most two minutes apart.
 const LET_GO_MS: u64 = 180_000;
-
-/// What the connections say about the prices an account holds.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PriceState {
-    /// All are up. A price from before `since` came over a connection that has ended: its symbol
-    /// has no current price until the new one brings it. -inf while none has ended.
-    Up { since: f64 },
-    /// One that brought prices is gone or silent, or none has brought anything yet.
-    Down,
-}
 
 #[derive(Debug, Default)]
 pub struct PriceSockets {
