@@ -633,8 +633,9 @@ describe('amend_order', () => {
       {
         contractSize = 1,
         isInverse = false,
+        isSpot = false,
         ...row
-      }: Partial<Order> & { contractSize?: number; isInverse?: boolean } = {},
+      }: Partial<Order> & { contractSize?: number; isInverse?: boolean; isSpot?: boolean } = {},
     ) => {
       const base = context();
       const coins = 10 * contractSize;
@@ -645,7 +646,7 @@ describe('amend_order', () => {
         {
           fatFingerNotional: limit,
           orders: [{ ...base.orders[0], price: 40, amount: coins, remaining: coins, nativeRemaining: 10, ...row }],
-          markets: [{ ...base.markets[0], amountStep: 1, priceStep: 0.01, contractSize, isInverse }],
+          markets: [{ ...base.markets[0], amountStep: 1, priceStep: 0.01, contractSize, isInverse, isSpot }],
         },
       );
     };
@@ -697,6 +698,57 @@ describe('amend_order', () => {
       ['a stop that can only close', { type: 'stop_market', closesPosition: true }],
     ])('never refuses %s', (_name, row) => {
       for (const step of [{ amount: 12 }, { price: 45 }]) expect(amend([step], 1, row).rejections).toEqual([]);
+    });
+
+    // Spot has no short to close, so these buy more when they trigger, whatever the row says.
+    describe.each<[string, Partial<Order>]>([
+      ['stop', { type: 'stop_market' }],
+      ['trailing stop', { type: 'trailing_stop_market' }],
+      ['take profit', { type: 'take_profit_market' }],
+      ['stop marked as closing', { type: 'stop_market', reduceOnly: true, closesPosition: true }],
+    ])('a Spot %s buy (TEAL-1428)', (_name, type) => {
+      const row = { isSpot: true, side: 'buy' as const, ...type };
+
+      it('is refused when its trigger goes up past the limit, and passes within it', () => {
+        const result = amend([{ price: 45 }], 440, row);
+        expect(result.commands).toEqual([]);
+        expect(result.rejections[0].reason).toBe(
+          'that would make the BTCUSDT order about 450 notional, over your 440 fat-finger limit',
+        );
+        expect(amend([{ price: 43 }], 440, row).rejections).toEqual([]);
+      });
+
+      it('can always be lowered, however low the limit', () => {
+        for (const step of [{ price: 39 }, { amount: 9 }]) expect(amend([step], 1, row).rejections).toEqual([]);
+      });
+
+      it('is refused when its size cannot be read, unless the trigger goes down', () => {
+        const unknown = { ...row, nativeRemaining: null };
+        expect(amend([{ price: 45 }], 440, unknown).rejections[0].reason).toMatch(/cannot be checked/);
+        expect(amend([{ price: 39 }], 440, unknown).rejections).toEqual([]);
+      });
+    });
+
+    it('never refuses a moved trigger of a Spot stop sell', () => {
+      const row = { isSpot: true, side: 'sell' as const, type: 'stop_market' as const };
+      for (const price of [30, 45]) expect(amend([{ price }], 1, row).rejections).toEqual([]);
+    });
+
+    it('names the one bad trigger of a plan beside its good edits', () => {
+      const base = context();
+      const row = { ...base.orders[0], type: 'stop_market' as const, price: 40 };
+      const sized = { amount: 10, remaining: 10, nativeRemaining: 10 };
+      const edit = (orderId: string, price: number) =>
+        ({ kind: 'amend_order', account: 'binance-main', orderId, price }) as const;
+      const result = resolve(plan(edit('a', 39), edit('b', 45), edit('c', 42)), {
+        fatFingerNotional: 440,
+        orders: ['a', 'b', 'c'].map((id) => ({ ...row, ...sized, id })),
+        markets: [{ ...base.markets[0], isSpot: true, amountStep: 1, priceStep: 0.01 }],
+      });
+      expect(result.commands.map(({ args }) => args[0])).toEqual(['a', 'c']);
+      expect(result.rejections).toEqual([
+        { step: 1, kind: 'amend_order', reason: expect.stringMatching(/over your 440 fat-finger limit/) },
+      ]);
     });
 
     it('adds up a size and a price change to one order', () => {
