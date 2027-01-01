@@ -143,10 +143,19 @@ What the code settles where the contract leaves room:
   - **A grid stop that the trader edited belongs to the trader from then on.** So before the grid takes
     an order ID over it compares side, size and trigger price with what it sent (`whose`), the price
     to within half a tick, as the exchange may round it. If they differ it neither counts nor cancels that order, says so and stays paused.
-  - *After the grid has ended* it is remembered (`leaving` in `factory.rs`) and treated the same. That
-    doesn't hold up a new grid on the market. It goes on while the account is let go, and a shutdown
-    waits up to 8 s for a cancel, but not for a stop without an ID. After a freeze nothing is sent, as
-    another server may trade already.
+  - *After the grid has ended* it is remembered (`leaving` in `factory.rs`). An ended grid only ever
+    cancels (`settle_over`; lead, 2027-01-01). It cancels such a stop only if nothing needs it
+    (`unneeded`): there is no position it could close and no level that could still open one, or a
+    list from the last 8 s shows that other stops cover the whole position at least as tightly.
+    - *Other stops* are the ones on that market that can fire, whoever sent them. One that any grid
+      here is cancelling doesn't count, so two never go because of each other.
+    - *A needed one that rests* is the trader's from then on (`theirs`), and they are told once.
+    - *A needed one that nothing shows* is kept, and the trader is told once. Nothing is asked until
+      the position or the stops on that market change (`quiet`).
+    - *Not known* (the position or the open orders are old) means that nothing is decided yet.
+    - It doesn't hold up a new grid on the market. It goes on while the account is let go, and a
+      shutdown waits up to 8 s for a cancel, but not for a stop without an ID or one that is needed.
+      After a freeze nothing is sent, as another server may trade already.
   - **Before grids are switched on** (`TEALSTREET_GRID_STARTS`) an ended grid's missing stop has to
     survive a restart of the server. Today a restart forgets it, as clients keep no copy of a grid
     that ended; the user was told when it ended.

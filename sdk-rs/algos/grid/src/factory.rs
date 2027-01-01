@@ -21,7 +21,7 @@ use tokio::sync::Notify;
 
 use crate::answer::{self, Content};
 use crate::book::{
-    Allowance, Effect, GridBook, Key, OnDuration, RESTORE_STOPS_MS, Saved, Settings, View,
+    Allowance, Effect, GridBook, Key, OnDuration, OpenStop, RESTORE_STOPS_MS, Saved, Settings, View,
 };
 use crate::outcome::{CancelOutcome, StopReason};
 use crate::pack::{UNPACKED_MAX, pack, unpack};
@@ -481,6 +481,20 @@ struct Newer {
     tell_at: Option<f64>,
 }
 
+fn open_stop(order: &Order) -> OpenStop {
+    OpenStop {
+        id: order.id.clone(),
+        client_id: order.client_order_id.clone(),
+        side: order.side,
+        price: order.price,
+        // Hyperliquid gives one for the whole position no size.
+        size: match order.amount > 0.0 {
+            true => order.remaining,
+            false => f64::INFINITY,
+        },
+    }
+}
+
 fn is_newer(row: &Restore, grid: &GridBook) -> bool {
     let saved = row.saved.as_ref();
     saved.is_some_and(|saved| saved.revision > grid.revision())
@@ -910,6 +924,17 @@ impl Inner {
 
     /// Calls `act` on one grid with the account as it is now. No borrow outlives it.
     fn with<T>(&self, id: &str, act: impl FnOnce(&mut GridBook, &View<'_>) -> T) -> Option<T> {
+        // Stops that go protect nothing. Only a grid that has ended asks.
+        let going: HashSet<String> = match self.leaving.borrow().is_empty() {
+            true => HashSet::new(),
+            false => {
+                let (grids, leaving) = (self.grids.borrow(), self.leaving.borrow());
+                let all = grids.iter().chain(leaving.iter());
+                all.flat_map(GridBook::cancelling)
+                    .map(str::to_owned)
+                    .collect()
+            }
+        };
         let mut grids = self.grids.borrow_mut();
         let mut leaving = self.leaving.borrow_mut();
         let mut all = grids.iter_mut().chain(leaving.iter_mut());
@@ -962,6 +987,24 @@ impl Inner {
             now,
             quote,
             live,
+            live_known: self.cx.port.store().loaded.is_some_and(|loaded| {
+                loaded.positions && loaded.positions_complete && !loaded.positions_stale
+            }),
+            stops: &|| {
+                self.orders_known().ok()?;
+                let store = self.cx.port.store();
+                let goes = |id: &String| going.contains(id);
+                let stops = store.orders.iter().filter(|order| {
+                    order.symbol == symbol
+                        && order.reduce_only
+                        && order.kind == OrderType::StopLoss
+                        // A level's own stop can't fire before its level has filled.
+                        && order.parent_id.is_none()
+                        && !goes(&order.id)
+                        && !order.client_order_id.as_ref().is_some_and(goes)
+                });
+                Some(stops.map(open_stop).collect())
+            },
             context: &|| self.host.context(&symbol),
             mint: &|| self.mint(),
             listed: &|id| {
