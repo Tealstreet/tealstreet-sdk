@@ -12388,6 +12388,7 @@ mod streaming_tests {
         names_accepted: bool,
         needs_list: bool,
         /// Its list misses something it knows to be there.
+        #[cfg_attr(not(feature = "order-locks"), allow(dead_code))]
         short: bool,
         /// It has no room for another request.
         full: bool,
