@@ -69,6 +69,79 @@ pub fn rows_by_order(
     placed
 }
 
+/// What a venue that cancels several orders with one request has heard of each.
+#[derive(Default)]
+pub struct CancelRows {
+    named: Vec<String>,
+    ended: Vec<(String, Result<(), VenueError>)>,
+    /// The last answer refused or doubted an order, so nothing was sent after it.
+    stopped: bool,
+}
+
+impl CancelRows {
+    /// For a cancel of `named`. One of a single order says it all in its own error.
+    pub fn new(named: Vec<String>) -> Self {
+        let named = match named.len() {
+            0 | 1 => Vec::new(),
+            _ => named,
+        };
+        Self {
+            named,
+            ..Self::default()
+        }
+    }
+
+    /// The answer for each order of one request.
+    pub fn answered(&mut self, ends: Vec<(String, Result<(), VenueError>)>) {
+        self.stopped = ends.iter().any(|(_, end)| end.is_err());
+        self.ended.extend(ends);
+    }
+
+    /// `error`, with a row for each order of the cancel once the exchange has answered for any.
+    pub fn attach(&self, mut error: VenueError) -> VenueError {
+        use crate::order_locks::native;
+        if self.named.is_empty() || self.ended.is_empty() {
+            return error;
+        }
+        let row = |(index, id): (usize, &String)| {
+            let end = (self.ended.iter()).find(|(own, _)| own == id || native(own) == native(id));
+            let result = match end {
+                Some((_, Ok(()))) => ElementResult::Applied {
+                    effect: AppliedEffect::Cancel,
+                    target_order_id: Some(id.clone()),
+                    position_key: None,
+                },
+                Some((_, Err(own))) => failed_row(own.clone()),
+                None if self.stopped => ElementResult::NotSent { error: None },
+                None => failed_row(error.clone()),
+            };
+            ElementOutcome {
+                element: Element {
+                    index,
+                    client_order_id: None,
+                    role: None,
+                },
+                result,
+            }
+        };
+        let rows = self.named.iter().enumerate().map(row).collect();
+        error.elements = Some(Box::new(ElementOutcomes(rows)));
+        error
+    }
+}
+
+/// Only a refusal or an unsent cancel is definite.
+fn failed_row(error: VenueError) -> ElementResult {
+    match error.outcome {
+        Some(Outcome::Rejected | Outcome::NotSent) => ElementResult::NotSent {
+            error: Some(Box::new(error)),
+        },
+        _ => ElementResult::Unknown {
+            error: Box::new(error.outcome(Outcome::Unknown)),
+        },
+    }
+}
+
 /// An order whose cancel moves a stop-loss or take-profit along with its entry's.
 fn protective(order: &Order) -> bool {
     use crate::model::OrderType;
@@ -150,6 +223,8 @@ struct Split {
     halts_unclear: bool,
     /// `Venue::halves_unsent_cancels`.
     halves: bool,
+    /// `Venue::cancels_all_or_none`.
+    all_or_none: bool,
     /// `Venue::splits_cancels`: else its free orders stay one request.
     parts: bool,
     /// What went wrong beside the orders it names, such as a cancelled entry's stop that may
@@ -411,6 +486,8 @@ pub(crate) struct Shape {
     pub(crate) halts_unclear: bool,
     /// `Venue::halves_unsent_cancels`.
     pub(crate) halves: bool,
+    /// `Venue::cancels_all_or_none`.
+    pub(crate) all_or_none: bool,
     /// `Venue::splits_cancels`.
     pub(crate) parts: bool,
     /// `Venue::symbol_cancel_passes_cancelled`.
@@ -835,6 +912,7 @@ impl Splits {
             stopped: None,
             halts_unclear: shape.halts_unclear,
             halves: shape.halves,
+            all_or_none: shape.all_or_none,
             parts: shape.parts,
             asides: Vec::new(),
             shared: None,
@@ -1006,7 +1084,7 @@ impl Splits {
     fn sweep_terminal(
         &mut self,
         command: CommandId,
-        result: Result<String, VenueError>,
+        mut result: Result<String, VenueError>,
         store: &Store,
         locks: &OrderLocks,
     ) -> Terminal {
@@ -1064,6 +1142,14 @@ impl Splits {
         if own.stage == Stage::Last && !own.wide {
             let asked = std::mem::take(&mut own.asked);
             own.hear(&asked, &result);
+            // An order that is already gone is no failure of a cancel-all.
+            let gone = |id: &String| match result_for(id, &asked, &result) {
+                Ok(_) => true,
+                Err(error) => found_gone(&error),
+            };
+            if result.is_err() && !asked.is_empty() && asked.iter().all(gone) {
+                result = Ok("[]".into());
+            }
             // What it did not get to still has its turn, once.
             if result.as_ref().map_or_else(stopped_partway, |_| true) && own.askable(store) {
                 own.begun = true;
@@ -1366,8 +1452,10 @@ impl Sweep {
                     self.settled.push(id.clone());
                     self.begun = true;
                 }
-                // It filled before its cancel, so nothing of it is left.
-                Err(error) if filled_first(&error) => self.settled.push(id.clone()),
+                // It filled before its cancel, or the exchange says it is gone: nothing of it is left.
+                Err(error) if filled_first(&error) || found_gone(&error) => {
+                    self.settled.push(id.clone());
+                }
                 // It says which orders it cancelled before it stopped, so the rest had no turn.
                 Err(_) if partway => {}
                 Err(error) if matches!(error.outcome, Some(Outcome::Unknown) | None) => {
@@ -2132,11 +2220,24 @@ impl Split {
         error
     }
 
+    /// What one part answered: the IDs of the orders its venue placed again go to the caller together.
+    fn collect(&mut self, data: String) {
+        use crate::exchange_cancel::venue_ids;
+        let mut ids = self.done.as_deref().map_or_else(Vec::new, venue_ids);
+        self.done = Some(match ids.is_empty() {
+            true => data,
+            false => {
+                ids.extend(venue_ids(&data));
+                serde_json::to_string(&ids).expect("strings serialize")
+            }
+        });
+    }
+
     fn settle(&mut self, result: Result<String, VenueError>) {
         let part = std::mem::take(&mut self.running);
         let mut error = match result {
             Ok(data) => {
-                self.done = Some(data);
+                self.collect(data);
                 for at in part {
                     self.targets[at].ending = Some(Ending::Cancelled);
                 }
@@ -2180,8 +2281,11 @@ impl Split {
             let whole = (whole && unclear(&error)).then(|| error.clone());
             row.or(whole).filter(|_| self.halts_unclear)
         });
-        if self.parts && error.outcome == Some(Outcome::NotSent) && stops.is_none() {
-            // Nothing went out, so the refusal may be about any one of them.
+        let refused = self.all_or_none && rows.is_empty();
+        let refused = refused && error.outcome == Some(Outcome::Rejected);
+        let none = error.outcome == Some(Outcome::NotSent) || refused;
+        if self.parts && none && stops.is_none() {
+            // Nothing was cancelled, so the refusal may be about any one of them.
             let mut families = families(&self.targets, part.iter().copied());
             if families.len() > 1 && !self.halves {
                 for family in families.into_iter().rev() {
@@ -2255,6 +2359,10 @@ impl Split {
             };
             self.targets[*at].ending = Some(ending);
         }
+        let only = part.len() == 1 && {
+            let id = &self.targets[part[0]].id;
+            crate::order_locks::native(id) == id
+        };
         // A leg that is part of a row's order ends with it. Any other order without a row is
         // unproven, or ends like the whole part when that has none.
         for at in &part {
@@ -2276,6 +2384,10 @@ impl Split {
                 Some(Ending::Failed(Why::Gone(_), own)) => self.failed(*at, (**own).clone()),
                 Some(Ending::Failed(why, own)) => Ending::Failed(why.clone(), own.clone()),
                 None if reported => self.failed(*at, error.clone().outcome(Outcome::Unknown)),
+                // The one answer for a part of one order; a fill may have armed its leg.
+                None if found_gone(&error) && only => {
+                    Ending::Failed(Why::Gone(error.message.clone()), Box::new(error.clone()))
+                }
                 None => self.failed(*at, error.clone()),
             };
             self.targets[*at].ending = Some(ending);

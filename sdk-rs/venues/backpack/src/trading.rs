@@ -45,8 +45,9 @@ const BACKPACK: CodeTable = CodeTable {
     unlisted: Verdict::Unknown(None),
     status: &[],
 };
-/// Only a trigger amend's replacement refused with a coded 4xx (`definite_refusal`)
-/// is journaled refused, so its proof read and put-back may follow.
+/// Only a trigger amend's replacement or an order's own cancel, refused with a coded 4xx
+/// (`definite_refusal`), is journaled refused, so its proof read and put-back or the next cancel
+/// may follow.
 const AMEND_REFUSAL: CodeTable = CodeTable {
     rows: &[],
     success: &[],
@@ -170,6 +171,16 @@ pub enum Step {
     },
 }
 impl Step {
+    /// The cancel of an order the caller named, not of a leg that goes with it.
+    fn cancels_named_order(&self) -> bool {
+        matches!(
+            self,
+            Self::Cancel {
+                link: None | Some(cascade::Link::Entry(_)),
+                ..
+            }
+        )
+    }
     fn places(&self) -> bool {
         matches!(self, Self::Place { .. })
     }
@@ -655,6 +666,11 @@ fn decimal_price_product(a: f64, b: f64) -> Option<f64> {
 }
 
 impl Backpack {
+    /// A linked entry's cancel also takes its legs, so they are cancelled together.
+    pub(crate) fn bracket_stem(&self, order: &Order) -> Option<String> {
+        cascade::stem(order, &self.trading.links)
+    }
+
     /// Limit bands use the median of best bid, best ask and last, not the mark (TEAL-239).
     fn limit_price_refusal(&self, cx: &Cx<'_, Pending>, o: &PlaceOrderOpts) -> Option<String> {
         let filter = self.trading.price_limits.get(&o.symbol)?;
@@ -2158,6 +2174,12 @@ impl Backpack {
                             .jobs
                             .get(&request.command)
                             .is_some_and(|job| job.protect.is_some() && job.ids.is_empty());
+                    // A coded refusal of one order's own cancel leaves that order as it is.
+                    let cancel_refusal = !unproven
+                        && request.step.cancels_named_order()
+                        && definite_refusal(response.status, response.body)
+                        && (self.trading.jobs.get(&request.command))
+                            .is_some_and(|job| job.watch_links);
                     let fact = if unproven {
                         let error =
                             with_unknown_guidance(VenueError::new(e).outcome(Outcome::Unknown));
@@ -2167,7 +2189,7 @@ impl Backpack {
                         native_failure(
                             cx,
                             &managed.context,
-                            if amend_refusal {
+                            if amend_refusal || cancel_refusal {
                                 &AMEND_REFUSAL
                             } else {
                                 &BACKPACK

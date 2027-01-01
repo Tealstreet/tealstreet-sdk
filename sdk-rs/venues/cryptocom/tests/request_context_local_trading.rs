@@ -29,7 +29,7 @@ impl Case {
         match self {
             Self::MissingCancel => Command::CancelOrders {
                 command,
-                ids: vec!["123".into(), "missing".into()],
+                ids: vec!["missing".into()],
             },
             Self::MissingAmend => Command::AmendOrder {
                 command,

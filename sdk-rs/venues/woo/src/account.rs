@@ -823,6 +823,12 @@ impl Woo {
             || row.algo_type == "POSITIONAL_TP_SL"
             || self.account.algos.get(id).is_some_and(|m| m.positional)
     }
+    fn link_leg(&mut self, id: &str, pair: Option<&OrderRow<'_>>) {
+        let client = pair.and_then(|own| own.client_order_id.flatten());
+        if let Some(client) = client.filter(|n| *n > 0.0) {
+            self.trading.link_leg(id, &num::format(client));
+        }
+    }
     fn account_map_order(
         &self,
         cx: &Cx<'_, Pending>,
@@ -1204,6 +1210,9 @@ impl Woo {
                         && leaf.client_order_id.is_some()
                     {
                         self.trading.identified(&order.id);
+                    }
+                    if let Some(order) = &order {
+                        self.link_leg(&order.id, parent);
                     }
                     if order.is_none()
                         && *algo
@@ -1834,6 +1843,9 @@ impl Woo {
             && r.client_order_id.is_some()
         {
             self.trading.identified(&order.id);
+        }
+        if let Some(order) = &mapped {
+            self.link_leg(&order.id, parent);
         }
         let Some(mut order) = mapped else {
             if let Some(status) = terminal(status) {

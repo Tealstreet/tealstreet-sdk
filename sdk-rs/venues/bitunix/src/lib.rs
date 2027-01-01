@@ -521,6 +521,33 @@ fn candle(k: &Kline, rest: bool) -> Candle {
     }
 }
 impl Venue for BitunixFutures {
+    fn splits_cancels() -> bool {
+        true
+    }
+    /// `cancel_orders` takes the entries of one coin and answers for each; a stop or take-profit of its
+    /// own has a request of its own.
+    fn cancel_group(
+        &self,
+        order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        use safe_cex_engine::cancel_split::CancelGroup;
+        use safe_cex_engine::model::OrderType::{StopLoss, TakeProfit};
+        let attached = (self.account.native.get(&order.id)).is_some_and(|own| own.attached);
+        if matches!(order.kind, StopLoss | TakeProfit) && !attached {
+            return CancelGroup::ALONE;
+        }
+        CancelGroup {
+            // An entry that loses only its stops is placed again, and the next one waits for that.
+            key: 1 + u8::from(attached),
+            max: usize::MAX,
+            one_symbol: true,
+        }
+    }
+    /// One order holds both legs of a pair, so they are cancelled together.
+    fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
+        let own = self.account.native.get(&order.id)?;
+        Some(own.raw_id.clone())
+    }
     /// Every command write is a managed request its command owns (TEAL-872).
     fn fences_command_writes() -> bool {
         true

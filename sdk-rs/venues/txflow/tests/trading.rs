@@ -256,42 +256,38 @@ fn unknown_and_notional_margin_modes_still_allow_cancelling_native_ids() {
 }
 #[test]
 fn rowless_named_cancel_requires_algo_ownership_before_any_write() {
-    for ids in [vec!["77"], vec!["99", "77"], vec!["77", "99"]] {
-        let mut e = engine();
-        resting_order(&mut e);
-        e.handle(
-            NOW,
-            Event::Command(Command::CancelOrdersWithSymbols {
+    // Beside a listed order only the missing one is refused (`several_cancelled`).
+    let mut e = engine();
+    resting_order(&mut e);
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelOrdersWithSymbols {
+            command: 709,
+            orders: vec![CancelOrderRef {
+                id: "77".into(),
+                symbol: "BTC-USDC".into(),
+            }],
+            own_orders: false,
+        }),
+    );
+    let actions: Vec<_> = e.drain_actions().collect();
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::Http(_))),
+        "{actions:?}"
+    );
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed {
                 command: 709,
-                orders: ids
-                    .iter()
-                    .map(|id| CancelOrderRef {
-                        id: (*id).into(),
-                        symbol: "BTC-USDC".into(),
-                    })
-                    .collect(),
-                own_orders: false,
-            }),
-        );
-        let actions: Vec<_> = e.drain_actions().collect();
-        assert!(
-            !actions.iter().any(|a| matches!(a, Action::Http(_))),
-            "{actions:?}"
-        );
-        let error = actions
-            .iter()
-            .find_map(|a| match a {
-                Action::Notice(Notice::CommandFailed {
-                    command: 709,
-                    error,
-                }) => Some(error),
-                _ => None,
-            })
-            .expect("rowless cancel must be refused");
-        assert!(error.message.contains("Order 77 not found"), "{error:?}");
-        assert_eq!(error.outcome, Some(Outcome::NotSent));
-        assert!(e.store().order("99").is_some());
-    }
+                error,
+            }) => Some(error),
+            _ => None,
+        })
+        .expect("rowless cancel must be refused");
+    assert!(error.message.contains("Order 77 not found"), "{error:?}");
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(e.store().order("99").is_some());
 }
 
 #[test]
@@ -1535,4 +1531,59 @@ fn a_cancel_all_beside_a_placement_takes_the_order_it_added_too() {
             .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 8, .. }))),
         "{out:?}"
     );
+}
+
+mod several_cancelled {
+    //! TEAL-1306: a cancel of several orders sends every cancel it can and answers for each order.
+    use super::*;
+    use safe_cex_engine::test_support::{cancel_several, rest_orders};
+
+    const IDS: [&str; 3] = ["9001000001", "9001000002", "9001000003"];
+    const MISSING: &str = "9001000009";
+
+    /// Each cancel is accepted but that of `refused`.
+    fn answer(r: &safe_cex_engine::HttpRequest, refused: &str) -> Option<String> {
+        let body: Value = serde_json::from_str(r.body.as_deref()?).ok()?;
+        if body["type"] == "approvedAgents" {
+            return Some(json!({"success":true,"code":0,"data":{"user":body["user"],"agents":[
+                {"agentAddress":"0xe239cdc5fbe977a8a141b72194d3cf8c41bc5bc6","agentName":"fixture"}]}}).to_string());
+        }
+        let ids: Vec<String> = (body["action"]["cancels"].as_array()?.iter())
+            .map(|own| own["o"].to_string())
+            .collect();
+        // One answer for all of them: with a refused one among them, none is cancelled.
+        let status = match ids.iter().any(|id| id == refused) {
+            true => json!({"error":"no"}),
+            false => json!("success"),
+        };
+        Some(json!({"status":"ok","confirm":"executed","code":0,"data":{"type":"CancelOrder","data":{"statuses":[status]}}}).to_string())
+    }
+
+    #[test]
+    fn a_missing_order_in_any_place_blocks_no_other() {
+        for at in 0..=3 {
+            let mut e = engine();
+            rest_orders(&mut e, "BTC-USDC", &IDS);
+            let mut ids = IDS.to_vec();
+            ids.insert(at, MISSING);
+            let run = cancel_several(&mut e, NOW, &ids, |r| answer(r, ""));
+            run.reaches(&IDS, MISSING);
+            let mut expected = ["applied"; 4];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
+
+    #[test]
+    fn a_refused_cancel_in_any_place_stops_no_other() {
+        for at in 0..3 {
+            let mut e = engine();
+            rest_orders(&mut e, "BTC-USDC", &IDS);
+            let run = cancel_several(&mut e, NOW, &IDS, |r| answer(r, IDS[at]));
+            run.reaches(&IDS, MISSING);
+            let mut expected = ["applied"; 3];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
 }

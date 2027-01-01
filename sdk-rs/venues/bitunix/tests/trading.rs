@@ -487,8 +487,8 @@ fn after_failure_unsupported_amend_enters_fallback_but_cancel_refusal_stops() {
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
-    for mixed in [false, true] {
+fn a_cancel_of_one_missing_order_sends_nothing() {
+    {
         let (mut e, _) = startup();
         assert!(e.store().loaded().orders);
         assert_eq!(e.store().order("one").unwrap().status, OrderStatus::Open);
@@ -499,11 +499,7 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             2000.0,
             Event::Command(Command::CancelOrders {
                 command: 991,
-                ids: if mixed {
-                    vec!["one".into(), "missing-native-order".into()]
-                } else {
-                    vec!["missing-native-order".into()]
-                },
+                ids: vec!["missing-native-order".into()],
             }),
         );
         let actions: Vec<_> = safe_cex_engine::test_support::prepared_now(&mut e)
@@ -2367,12 +2363,10 @@ fn a_leg_of_an_entry_listed_part_filled_is_not_cancelled() {
             })
             .expect("refused");
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
-        assert_eq!(
-            error.legacy_text(),
-            format!(
-                "1 of 3 of your BTCUSDT order has filled, so its {leg} was not cancelled. Bitunix puts it on the position once the order finishes or is cancelled. Cancel it on the position then."
-            )
+        let why = format!(
+            "1 of 3 of your BTCUSDT order has filled, so its {leg} was not cancelled. Bitunix puts it on the position once the order finishes or is cancelled. Cancel it on the position then."
         );
+        assert!(error.message.contains(&why), "{}", error.message);
         for id in ["one", "one__tp", "one__sl"] {
             assert_eq!(e.store().order(id).unwrap().status, OrderStatus::Open);
         }
@@ -3434,5 +3428,82 @@ fn a_leg_of_an_entry_already_gone_is_not_reported_removed() {
             )),
             "{body}: {actions:?}"
         );
+    }
+}
+
+mod several_cancelled {
+    //! TEAL-1306: a cancel of several orders sends every cancel it can and answers for each order.
+    use super::*;
+    use safe_cex_engine::test_support::cancel_several;
+
+    const IDS: [&str; 3] = ["9001000001", "9001000002", "9001000003"];
+    const MISSING: &str = "9001000009";
+
+    /// Each of `IDS` rests, as the order stream said.
+    fn resting() -> TestEngine {
+        let (mut e, socket) = startup();
+        for id in IDS {
+            let text = format!(
+                r#"{{"ch":"order","data":{{"event":"CREATE","symbol":"BTCUSDT","orderId":"{id}","orderType":"LIMIT","side":"SELL","qty":"3","price":"100","dealAmount":"0"}}}}"#
+            );
+            e.handle(
+                100.,
+                Event::WsMessage {
+                    socket,
+                    text: &text,
+                },
+            );
+        }
+        e
+    }
+
+    /// Each cancel is accepted but that of `refused`.
+    fn answer(r: &safe_cex_engine::HttpRequest, refused: &str) -> Option<String> {
+        if !r.url.ends_with("trade/cancel_orders") {
+            return None;
+        }
+        let body: serde_json::Value = serde_json::from_str(r.body.as_deref()?).ok()?;
+        let ids: Vec<&str> = (body["orderList"].as_array()?.iter())
+            .filter_map(|own| own["orderId"].as_str())
+            .collect();
+        let rows: Vec<serde_json::Value> = (ids.iter())
+            .map(|id| match *id == refused {
+                true => serde_json::json!({"orderId":id,"errorCode":20001,"errorMsg":"no"}),
+                false => serde_json::json!({"orderId":id}),
+            })
+            .collect();
+        let (failed, done): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|row| row["errorCode"].is_number());
+        Some(
+            serde_json::json!({"code":0,"data":{"successList":done,"failureList":failed}})
+                .to_string(),
+        )
+    }
+
+    #[test]
+    fn a_missing_order_in_any_place_blocks_no_other() {
+        for at in 0..=3 {
+            let mut e = resting();
+            let mut ids = IDS.to_vec();
+            ids.insert(at, MISSING);
+            let run = cancel_several(&mut e, 101., &ids, |r| answer(r, ""));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 4];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
+
+    #[test]
+    fn a_refused_cancel_in_any_place_stops_no_other() {
+        for at in 0..3 {
+            let mut e = resting();
+            let run = cancel_several(&mut e, 101., &IDS, |r| answer(r, IDS[at]));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 3];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
     }
 }

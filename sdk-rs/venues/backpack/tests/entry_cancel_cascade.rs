@@ -480,7 +480,7 @@ fn the_users_own_cancel_of_a_live_leg_must_prove_it_cancelled() {
 }
 
 #[test]
-fn an_unknown_entry_cancel_reports_every_cancel_it_never_attempted() {
+fn a_refused_entry_cancel_keeps_the_next_cancel_going() {
     let (mut e, _) = ready_orders(&format!(
         "[{},{}]",
         entry_row(Some(ENTRY), "0"),
@@ -495,9 +495,15 @@ fn an_unknown_entry_cancel_reports_every_cancel_it_never_attempted() {
         400,
         r#"{"code":"INVALID_ORDER","message":"nope"}"#,
     );
+    let r = next(&mut e);
+    assert!(is_cancel(&r, "300"));
+    let plain = cancel_reply("300", 0, "Cancelled", "0");
+    let plain = plain.replace(r#""clientId":0"#, r#""clientId":null"#);
+    reply(&mut e, &r, 200, &plain);
     let error = finished(&idle(&mut e)).unwrap_err();
-    assert!(error.message.contains("300"), "{}", error.message);
-    assert!(error.message.contains("entry 100"), "{}", error.message);
+    let rows = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
+    assert_eq!(rows[0]["status"], "notSent", "{rows}");
+    assert_eq!(rows[1]["status"], "applied", "{rows}");
 }
 
 #[test]
@@ -628,7 +634,7 @@ fn a_reply_revealing_a_link_the_store_never_knew_fails_naming_the_entry() {
 }
 
 #[test]
-fn an_engine_sealed_leg_cancel_names_the_legs_and_the_unattempted_cancels_once() {
+fn an_engine_sealed_leg_cancel_names_the_legs_once_and_the_next_cancel_goes_on() {
     let (mut e, _) = ready_orders(&format!(
         "[{},{},{},{}]",
         entry_row(Some(ENTRY), "0"),
@@ -657,25 +663,18 @@ fn an_engine_sealed_leg_cancel_names_the_legs_and_the_unattempted_cancels_once()
     let pending = next(&mut e);
     assert!(is_leg_read(&pending, TAKE));
     e.prepare_dispatch(122_001.);
+    let r = next(&mut e);
+    assert!(is_cancel(&r, "300"));
+    let plain = cancel_reply("300", 0, "Cancelled", "0");
+    let plain = plain.replace(r#""clientId":0"#, r#""clientId":null"#);
+    reply(&mut e, &r, 200, &plain);
     let error = finished(&idle(&mut e)).unwrap_err();
-    assert_eq!(error.outcome, Some(Outcome::Unknown));
     for name in [
         "stop-loss 101 of cancelled entry 100",
         "take-profit of cancelled entry 100",
-        "Not cancelled, because Backpack didn’t confirm an earlier call",
     ] {
         assert_eq!(error.message.matches(name).count(), 1, "{}", error.message);
     }
-    assert!(error.message.contains(": 300"), "{}", error.message);
-    let rows = error.elements.as_ref().expect("journaled rows");
-    assert!(
-        rows.iter().any(|row| matches!(
-            &row.result,
-            safe_cex_engine::write_plan::ElementResult::NotSent { error: Some(cause) }
-                if cause.message.contains("Not attempted")
-        )),
-        "{rows:?}"
-    );
 }
 
 #[test]

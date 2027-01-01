@@ -475,6 +475,20 @@ fn apply(book: &mut Book, d: Depth) {
     }
 }
 impl Venue for PhemexPerpetuals {
+    fn splits_cancels() -> bool {
+        true
+    }
+    /// One request takes ten orders of one symbol and answers for each.
+    fn cancel_group(
+        &self,
+        _order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        safe_cex_engine::cancel_split::CancelGroup {
+            key: 1,
+            max: 10,
+            one_symbol: true,
+        }
+    }
     /// 500 contract requests a minute per user, reads and writes together, measured live: Phemex
     /// has no batch place call, and browsers cannot see what is left of the minute (TEAL-1219).
     fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {

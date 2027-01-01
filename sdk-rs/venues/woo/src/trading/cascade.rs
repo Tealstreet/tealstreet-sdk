@@ -39,6 +39,10 @@ pub(super) fn entry_id(stem: u64) -> u64 {
 pub(super) fn leg_id(stem: u64) -> u64 {
     stem * 10 + LEG_MARK
 }
+/// The stem of a linked entry's or leg's client ID.
+pub(super) fn stem(id: &str) -> Option<u64> {
+    (id.len() == 16 && reserved(id)).then(|| id.parse::<u64>().ok().map(|n| n / 10))?
+}
 /// The stem of a linked entry's client ID.
 pub(super) fn entry_link(id: &str) -> Option<u64> {
     let n = id.parse::<u64>().ok()?;

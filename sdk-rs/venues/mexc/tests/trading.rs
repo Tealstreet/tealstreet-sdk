@@ -4795,3 +4795,55 @@ fn a_sized_close_order_closes_the_held_side() {
     assert!(body.contains("\"side\":4"), "{body}");
     assert!(body.contains("\"reduceOnly\":true"), "{body}");
 }
+
+mod several_cancelled {
+    //! TEAL-1306: a cancel of several orders sends every cancel it can and answers for each order.
+    use super::*;
+    use safe_cex_engine::test_support::{cancel_several, rest_orders};
+
+    const IDS: [&str; 3] = ["9001000001", "9001000002", "9001000003"];
+    const MISSING: &str = "9001000009";
+
+    /// Each cancel is accepted but that of `refused`.
+    fn answer(r: &safe_cex_engine::HttpRequest, refused: &str) -> Option<String> {
+        if !r.url.ends_with("/order/cancel") {
+            return None;
+        }
+        let ids: Vec<String> = serde_json::from_str(r.body.as_deref()?).ok()?;
+        let rows: Vec<serde_json::Value> = (ids.iter())
+            .map(|id| match *id == refused {
+                true => serde_json::json!({"orderId":id,"errorCode":600,"errorMsg":"no"}),
+                false => serde_json::json!({"orderId":id,"errorCode":0}),
+            })
+            .collect();
+        Some(serde_json::json!({"success":true,"code":0,"data":rows}).to_string())
+    }
+
+    #[test]
+    fn a_missing_order_in_any_place_blocks_no_other() {
+        for at in 0..=3 {
+            let mut e = ready();
+            rest_orders(&mut e, "BTCUSDT", &IDS);
+            let mut ids = IDS.to_vec();
+            ids.insert(at, MISSING);
+            let run = cancel_several(&mut e, 400., &ids, |r| answer(r, ""));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 4];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
+
+    #[test]
+    fn a_refused_cancel_in_any_place_stops_no_other() {
+        for at in 0..3 {
+            let mut e = ready();
+            rest_orders(&mut e, "BTCUSDT", &IDS);
+            let run = cancel_several(&mut e, 400., &IDS, |r| answer(r, IDS[at]));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 3];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
+}

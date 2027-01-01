@@ -6085,6 +6085,15 @@ pub trait Venue {
     {
         false
     }
+    /// The venue answers a cancel of several orders once, and a refusal cancelled none of them: the
+    /// orders are then tried again as `halves_unsent_cancels` says.
+    #[cfg(feature = "cancel-split")]
+    fn cancels_all_or_none() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
     /// An unclear answer about one order leaves the cancels after it unsent.
     #[cfg(feature = "cancel-split")]
     fn unclear_cancel_stops_the_rest() -> bool
@@ -9081,6 +9090,7 @@ impl<V: Venue> Engine<V> {
                         fenced,
                         halts_unclear: V::unclear_cancel_stops_the_rest(),
                         halves: V::halves_unsent_cancels(),
+                        all_or_none: V::cancels_all_or_none(),
                         parts: V::splits_cancels(),
                         passes_cancelled: venue.symbol_cancel_passes_cancelled(),
                         names_accepted: venue.symbol_cancel_names_accepted(),

@@ -1089,19 +1089,20 @@ fn cancel_deduplicates_children_and_chunks_ten() {
     let a = command(&mut e, Command::CancelOrders { command: 1, ids });
     let r = &writes(&a)[0];
     assert!(r.url.contains("/g-orders?"));
-    assert_eq!(p(r, "orderID").unwrap().split(',').count(), 10);
+    // `order-0` and its leg share one of the ten places less.
+    assert_eq!(p(r, "orderID").unwrap().split(',').count(), 9);
     let a = respond(
         &mut e,
         r,
-        json!({"code":0,"data":(0..10).map(|i|json!({"orderID":format!("order-{i}"),"ordStatus":"Canceled","bizError":0})).collect::<Vec<_>>()}),
+        json!({"code":0,"data":(0..9).map(|i|json!({"orderID":format!("order-{i}"),"ordStatus":"Canceled","bizError":0})).collect::<Vec<_>>()}),
     );
     let r = &writes(&a)[0];
     assert!(r.url.contains("/g-orders?"));
-    assert_eq!(p(r, "orderID").as_deref(), Some("order-10"));
+    assert_eq!(p(r, "orderID").as_deref(), Some("order-9,order-10"));
     let a = respond(
         &mut e,
         r,
-        json!({"code":0,"data":{"orderID":"order-10","ordStatus":"Canceled","bizError":0}}),
+        json!({"code":0,"data":(9..11).map(|i|json!({"orderID":format!("order-{i}"),"ordStatus":"Canceled","bizError":0})).collect::<Vec<_>>()}),
     );
     assert_eq!(done(&a).unwrap(), "[]");
     assert!(
@@ -6037,4 +6038,61 @@ fn a_stop_resized_to_a_tiny_or_negative_size_is_refused_before_its_cancel() {
     let whole = &writes(&actions)[0];
     assert_eq!(p(whole, "orderQtyRq"), None);
     assert_eq!(p(whole, "closeOnTrigger").as_deref(), Some("true"));
+}
+
+mod several_cancelled {
+    //! TEAL-1306: a cancel of several orders sends every cancel it can and answers for each order.
+    use super::*;
+    use safe_cex_engine::test_support::{cancel_several, rest_orders};
+
+    const IDS: [&str; 3] = ["9001000001", "9001000002", "9001000003"];
+    const MISSING: &str = "9001000009";
+
+    /// Each cancel is accepted but that of `refused`.
+    fn answer(r: &safe_cex_engine::HttpRequest, refused: &str) -> Option<String> {
+        if r.method != safe_cex_engine::Method::Delete {
+            return None;
+        }
+        let named = p(r, "orderID")?;
+        let ids: Vec<&str> = named.split(',').collect();
+        let rows: Vec<serde_json::Value> = (ids.iter())
+            .map(|id| match *id == refused {
+                true => serde_json::json!({"orderID":id,"ordStatus":"New","bizError":10500}),
+                false => serde_json::json!({"orderID":id,"ordStatus":"Canceled","bizError":0}),
+            })
+            .collect();
+        let data = match rows.len() {
+            1 => rows[0].clone(),
+            _ => rows.into(),
+        };
+        Some(json!({"code":0,"data":data}).to_string())
+    }
+
+    #[test]
+    fn a_missing_order_in_any_place_blocks_no_other() {
+        for at in 0..=3 {
+            let mut e = engine();
+            rest_orders(&mut e, "BTCUSDT", &IDS);
+            let mut ids = IDS.to_vec();
+            ids.insert(at, MISSING);
+            let run = cancel_several(&mut e, 1001., &ids, |r| answer(r, ""));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 4];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
+
+    #[test]
+    fn a_refused_cancel_in_any_place_stops_no_other() {
+        for at in 0..3 {
+            let mut e = engine();
+            rest_orders(&mut e, "BTCUSDT", &IDS);
+            let run = cancel_several(&mut e, 1001., &IDS, |r| answer(r, IDS[at]));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 3];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
 }

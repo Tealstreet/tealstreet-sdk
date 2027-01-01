@@ -310,6 +310,21 @@ impl CancelReport {
             ),
         }
     }
+    /// An entry cancelled for its stops is not back, so the next one keeps its own, and nothing tries
+    /// it alone.
+    fn stop_the_rest(&mut self) {
+        let why = "another order that lost its stops wasn’t placed again first";
+        let why = VenueError::new(format!("This cancel was not sent, because {why}."));
+        let why = Box::new(why.outcome(Outcome::NotSent));
+        for row in self.journal.outcomes() {
+            if matches!(row.result, ElementResult::NotSent { error: None }) {
+                let error = Some(why.clone());
+                let result = ElementResult::NotSent { error };
+                (self.journal.record(row.element.index, result))
+                    .expect("caller cancellation index");
+            }
+        }
+    }
     fn record(&mut self, target: &str, result: ElementResult) {
         if matches!(result, ElementResult::Applied { .. }) {
             self.confirmed.insert(target.to_owned());
@@ -2169,7 +2184,10 @@ impl BitunixFutures {
         }
         Self::cleanup(cx, &live.job);
         self.reread_held(cx);
-        if let Some(report) = &live.job.cancel_report {
+        if let Some(report) = &mut live.job.cancel_report {
+            if replacing.is_some() {
+                report.stop_the_rest();
+            }
             error = report.journal.attach(error);
         }
         match &live.plan {

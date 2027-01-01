@@ -374,7 +374,7 @@ fn uncertain_write_is_never_replayed_but_signature_rejection_resigns_once() {
     );
 }
 #[test]
-fn failed_cancel_stops_batch_and_does_not_remove_store_orders() {
+fn a_cancel_of_a_gone_order_goes_on_and_does_not_remove_store_orders() {
     let (mut e, _, _) = ready(false);
     e.handle(
         NOW,
@@ -389,48 +389,40 @@ fn failed_cancel_stops_batch_and_does_not_remove_store_orders() {
         &r,
         r#"{"error":["EOrder:Unknown order"],"result":{}}"#,
     );
-    let actions = e.drain_plain().collect::<Vec<_>>();
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    let second = requests(&mut e).pop().unwrap();
+    assert!(second.body.as_deref().unwrap().contains("txid=O-200"));
     assert!(e.store().order("O-100").is_some());
 }
 #[test]
 fn rowless_named_cancel_requires_algo_ownership_before_any_write() {
-    for ids in [
-        vec!["O-777"],
-        vec!["O-100", "O-777"],
-        vec!["O-777", "O-100"],
-    ] {
-        let (mut e, _, _) = ready(false);
-        e.handle(
-            NOW,
-            Event::Command(Command::CancelOrdersWithSymbols {
-                command: 11,
-                orders: ids
-                    .iter()
-                    .map(|id| safe_cex_engine::model::CancelOrderRef {
-                        id: (*id).into(),
-                        symbol: "ETH/USD".into(),
-                    })
-                    .collect(),
-                own_orders: false,
-            }),
-        );
-        let actions: Vec<_> = e.drain_actions().collect();
-        assert!(
-            !actions.iter().any(|a| matches!(a, Action::Http(_))),
-            "{actions:?}"
-        );
-        let error = actions
-            .iter()
-            .find_map(|a| match a {
-                Action::Notice(Notice::CommandFailed { command: 11, error }) => Some(error),
-                _ => None,
-            })
-            .expect("rowless cancel must be refused");
-        assert!(error.message.contains("Order O-777 not found"), "{error:?}");
-        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
-        assert!(e.store().order("O-100").is_some());
-    }
+    // Beside a listed order only the missing one is refused (`several_cancelled`).
+    let (mut e, _, _) = ready(false);
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelOrdersWithSymbols {
+            command: 11,
+            orders: vec![safe_cex_engine::model::CancelOrderRef {
+                id: "O-777".into(),
+                symbol: "ETH/USD".into(),
+            }],
+            own_orders: false,
+        }),
+    );
+    let actions: Vec<_> = e.drain_actions().collect();
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::Http(_))),
+        "{actions:?}"
+    );
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 11, error }) => Some(error),
+            _ => None,
+        })
+        .expect("rowless cancel must be refused");
+    assert!(error.message.contains("Order O-777 not found"), "{error:?}");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(e.store().order("O-100").is_some());
 }
 
 #[test]
@@ -1175,7 +1167,7 @@ fn beta_an_old_inflight_read_cannot_clear_a_new_uncertain_write() {
 }
 
 #[test]
-fn beta_cancel_prefix_survives_a_later_refusal() {
+fn a_cancel_of_several_goes_on_after_a_gone_order() {
     let (mut e, _, _) = ready(false);
     e.handle(
         NOW,
@@ -1188,6 +1180,8 @@ fn beta_cancel_prefix_survives_a_later_refusal() {
     reply(&mut e, &first, r#"{"error":[],"result":{"count":1}}"#);
     let second = requests(&mut e).pop().unwrap();
     reply(&mut e, &second, r#"{"error":["EOrder:Unknown order"]}"#);
+    let third = requests(&mut e).pop().unwrap();
+    reply(&mut e, &third, r#"{"error":[],"result":{"count":1}}"#);
     let actions = e.drain_plain().collect::<Vec<_>>();
     let error = actions
         .iter()
@@ -1196,13 +1190,9 @@ fn beta_cancel_prefix_survives_a_later_refusal() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(error.partial.as_ref().unwrap().order_ids, ["a"]);
-    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-    assert!(
-        !actions
-            .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("CancelOrder")))
-    );
+    let rows = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
+    let rows: Vec<_> = (0..3).map(|at| rows[at]["status"].clone()).collect();
+    assert_eq!(rows, ["applied", "unknown", "applied"]);
 }
 
 #[test]
@@ -2402,4 +2392,52 @@ fn a_placement_queued_past_its_deadline_is_never_sent() {
     let refused = run.result(2).as_ref().unwrap_err();
     assert_eq!(refused.outcome, Some(safe_cex_engine::Outcome::NotSent));
     assert_eq!(refused.message, "This wasn’t sent because time ran out.");
+}
+
+mod several_cancelled {
+    //! TEAL-1306: a cancel of several orders sends every cancel it can and answers for each order.
+    use super::*;
+    use safe_cex_engine::test_support::{cancel_several, cancel_several_named, rest_orders};
+
+    const IDS: [&str; 3] = ["OAAAAA-00001", "OAAAAA-00002", "OAAAAA-00003"];
+    const MISSING: &str = "OAAAAA-00009";
+
+    /// Each cancel is accepted but that of `refused`.
+    fn answer(r: &safe_cex_engine::HttpRequest, refused: &str) -> Option<String> {
+        let named = format!("{} {}", r.url, r.body.as_deref().unwrap_or_default());
+        let ours = r.url.ends_with("/CancelOrder");
+        let refuses = !refused.is_empty() && named.contains(refused);
+        ours.then(|| match refuses {
+            true => r#"{"error":["EOrder:Invalid order"]}"#.to_owned(),
+            false => r#"{"error":[],"result":{"count":1}}"#.to_owned(),
+        })
+    }
+
+    #[test]
+    fn a_missing_order_in_any_place_blocks_no_other() {
+        for at in 0..=3 {
+            let (mut e, _, _) = ready(false);
+            rest_orders(&mut e, "XBT/USD", &IDS);
+            let mut ids = IDS.to_vec();
+            ids.insert(at, MISSING);
+            let run = cancel_several_named(&mut e, NOW, "XBT/USD", &ids, |r| answer(r, ""));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 4];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
+
+    #[test]
+    fn a_refused_cancel_in_any_place_stops_no_other() {
+        for at in 0..3 {
+            let (mut e, _, _) = ready(false);
+            rest_orders(&mut e, "XBT/USD", &IDS);
+            let run = cancel_several(&mut e, NOW, &IDS, |r| answer(r, IDS[at]));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 3];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
 }

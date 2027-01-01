@@ -630,6 +630,13 @@ impl Woo {
 }
 
 impl Venue for Woo {
+    /// One request cancels one order, so the engine sends each as its own part.
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
+        self.bracket_stem(order)
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
         Some(matches!(pending, Pending::Trade(request) if request.budget_write_owned()))

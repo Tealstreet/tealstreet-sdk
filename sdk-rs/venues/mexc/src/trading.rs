@@ -119,6 +119,8 @@ pub struct Job {
     /// Coins whose setting this job has asked the account for.
     settings_asked: Vec<String>,
     managed: Option<managed::Run>,
+    /// How each order of a cancel by ID ended.
+    cancels: safe_cex_engine::cancel_split::CancelRows,
     telemetry_request: Option<RequestId>,
     telemetry_status: Option<u16>,
 }
@@ -1024,6 +1026,7 @@ impl MexcFutures {
     }
     pub fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
         let mut refusal_kind = None;
+        let mut cancels = Default::default();
         let mut protection = None;
         let total_orders = match &command {
             Command::PlaceOrders { orders, .. } => orders.len(),
@@ -1036,7 +1039,11 @@ impl MexcFutures {
                 let result = self.place_steps(cx, orders, multiple);
                 (command, result, if multiple { 1500.0 } else { 450.0 })
             }
-            Command::CancelOrders { command, ids } => (command, self.cancel_steps(cx, &ids), 0.0),
+            Command::CancelOrders { command, ids } => {
+                let steps = self.cancel_steps(cx, &ids);
+                cancels = safe_cex_engine::cancel_split::CancelRows::new(ids);
+                (command, steps, 0.0)
+            }
             Command::AmendOrder {
                 command,
                 id,
@@ -1375,6 +1382,7 @@ impl MexcFutures {
                 protection,
                 settings_asked: Vec::new(),
                 managed,
+                cancels,
                 telemetry_request: None,
                 telemetry_status: None,
             });
@@ -1602,6 +1610,7 @@ impl MexcFutures {
             cx.clear_timer(timer);
         }
         if let Some(job) = self.trading.active.take() {
+            error = job.cancels.attach(error);
             if let Some(edit) = job.protection.as_ref()
                 && (edit.canceled || error.outcome == Some(Outcome::Unknown))
                 && error.protection.is_none()
@@ -2156,17 +2165,27 @@ impl MexcFutures {
                     };
                     let mut errors = vec![];
                     let mut unproven = false;
+                    let mut ends = vec![];
                     for id in ids {
                         if regular && !rows.iter().any(|r| r.order_id == id || r.id == id) {
                             unproven = true;
-                            errors.push(format!("{id}: missing cancel result"));
+                            let text = format!("{id}: missing cancel result");
+                            let end = VenueError::new(text.clone()).outcome(Outcome::Unknown);
+                            ends.push((id, Err(end)));
+                            errors.push(text);
                             continue;
                         }
                         if let Some(row) = rows
                             .iter()
                             .find(|r| (r.order_id == id || r.id == id) && r.error_code != 0.0)
                         {
-                            errors.push(format!("{id}: {}", row.error_msg));
+                            let text = format!("{id}: {}", row.error_msg);
+                            let end = VenueError::new(text.clone())
+                                .kind(ErrorKind::Rejected)
+                                .venue_code(row.error_code.to_string())
+                                .outcome(Outcome::Rejected);
+                            ends.push((id.clone(), Err(end)));
+                            errors.push(text);
                             continue;
                         }
                         self.account.revision += 1;
@@ -2184,6 +2203,10 @@ impl MexcFutures {
                         {
                             cx.store.set_order_status(&id, OrderStatus::Canceled);
                         }
+                        ends.push((id, Ok(())));
+                    }
+                    if let Some(job) = &mut self.trading.active {
+                        job.cancels.answered(ends);
                     }
                     if !errors.is_empty() {
                         refused = !unproven;

@@ -132,13 +132,11 @@ fn reply(e: &mut TestEngine, r: &HttpRequest, now: f64, body: &str) -> Vec<Actio
 fn tick(e: &mut TestEngine, actions: &[Action]) -> Vec<Action> {
     let (timer, at) = actions
         .iter()
-        .find_map(|a| {
-            if let Action::SetTimer { timer, at_ms } = a {
-                Some((*timer, *at_ms))
-            } else {
-                None
-            }
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+            _ => None,
         })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
         .unwrap();
     e.handle(at, Event::TimerFired { timer });
     e.drain_actions().collect()
@@ -2551,5 +2549,53 @@ fn a_close_order_reduces_the_held_side_in_both_position_modes() {
         let sent = format!("{}?{}", r.url, r.body.unwrap_or_default());
         assert!(sent.contains("reduce_only=true"), "{sent}");
         assert_eq!(sent.contains("position_side=LONG"), hedged, "{sent}");
+    }
+}
+
+mod several_cancelled {
+    //! TEAL-1306: a cancel of several orders sends every cancel it can and answers for each order.
+    use super::*;
+    use safe_cex_engine::test_support::{cancel_several, rest_orders};
+
+    const IDS: [&str; 3] = ["9001000001", "9001000002", "9001000003"];
+    const MISSING: &str = "9001000009";
+
+    /// Each cancel is accepted but that of `refused`.
+    fn answer(r: &safe_cex_engine::HttpRequest, refused: &str) -> Option<String> {
+        let named = format!("{} {}", r.url, r.body.as_deref().unwrap_or_default());
+        let ours = r.method == Method::Delete;
+        let refuses = !refused.is_empty() && named.contains(refused);
+        ours.then(|| match refuses {
+            true => r#"{"success":false,"code":-1005,"message":"no"}"#.to_owned(),
+            false => r#"{"success":true,"status":"CANCEL_SENT"}"#.to_owned(),
+        })
+    }
+
+    #[test]
+    fn a_missing_order_in_any_place_blocks_no_other() {
+        for at in 0..=3 {
+            let mut e = engine();
+            rest_orders(&mut e, "BTCUSDT", &IDS);
+            let mut ids = IDS.to_vec();
+            ids.insert(at, MISSING);
+            let run = cancel_several(&mut e, 1000., &ids, |r| answer(r, ""));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 4];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
+
+    #[test]
+    fn a_refused_cancel_in_any_place_stops_no_other() {
+        for at in 0..3 {
+            let mut e = engine();
+            rest_orders(&mut e, "BTCUSDT", &IDS);
+            let run = cancel_several(&mut e, 1000., &IDS, |r| answer(r, IDS[at]));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 3];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
     }
 }

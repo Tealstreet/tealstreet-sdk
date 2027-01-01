@@ -794,6 +794,17 @@ impl Backpack {
 }
 
 impl Venue for Backpack {
+    /// One request cancels one order, so the engine sends each as its own part.
+    fn splits_cancels() -> bool {
+        true
+    }
+    /// Stop after an unclear answer (Sean/daxx, 2026-11-08).
+    fn unclear_cancel_stops_the_rest() -> bool {
+        true
+    }
+    fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
+        self.bracket_stem(order)
+    }
     /// Every command write is a managed request its command owns (TEAL-872).
     fn fences_command_writes() -> bool {
         true

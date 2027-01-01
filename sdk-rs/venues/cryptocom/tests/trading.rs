@@ -540,10 +540,10 @@ fn unsuccessful_http_write_preserves_native_rejection_details() {
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
+fn a_cancel_of_one_missing_order_sends_nothing() {
     use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
     use safe_cex_engine::{Action, Notice};
-    for mixed in [false, true] {
+    {
         let mut h = Harness::new();
         h.load();
         h.engine.store_mut().set_orders(vec![Order {
@@ -572,11 +572,7 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             2000.0,
             Event::Command(Command::CancelOrders {
                 command: 991,
-                ids: if mixed {
-                    vec!["123".into(), "456".into()]
-                } else {
-                    vec!["456".into()]
-                },
+                ids: vec!["456".into()],
             }),
         );
         h.collect();
@@ -764,5 +760,55 @@ fn unknown_middle_native_error_or_malformed_ack_stops_after_accepted_prefix() {
                 ("withheld", "clientOrderId", "last"),
             ],
         );
+    }
+}
+
+mod several_cancelled {
+    //! TEAL-1306: a cancel of several orders sends every cancel it can and answers for each order.
+    use super::*;
+    use safe_cex_engine::test_support::{cancel_several, rest_orders};
+
+    const IDS: [&str; 3] = ["9001000001", "9001000002", "9001000003"];
+    const MISSING: &str = "9001000009";
+
+    /// Each cancel is accepted but that of `refused`.
+    fn answer(r: &safe_cex_engine::HttpRequest, refused: &str) -> Option<String> {
+        let named = format!("{} {}", r.url, r.body.as_deref().unwrap_or_default());
+        let ours = r.url.contains("cancel-order");
+        let refuses = !refused.is_empty() && named.contains(refused);
+        ours.then(|| match refuses {
+            true => r#"400 {"code":213,"message":"INVALID_ORDER"}"#.to_owned(),
+            false => r#"{"code":0,"result":{"order_id":"1"}}"#.to_owned(),
+        })
+    }
+
+    #[test]
+    fn a_missing_order_in_any_place_blocks_no_other() {
+        for at in 0..=3 {
+            let mut h = Harness::new();
+            h.load();
+            rest_orders(&mut h.engine, "BTCUSD-PERP", &IDS);
+            let mut ids = IDS.to_vec();
+            ids.insert(at, MISSING);
+            let run = cancel_several(&mut h.engine, h.now, &ids, |r| answer(r, ""));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 4];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
+
+    #[test]
+    fn a_refused_cancel_in_any_place_stops_no_other() {
+        for at in 0..3 {
+            let mut h = Harness::new();
+            h.load();
+            rest_orders(&mut h.engine, "BTCUSD-PERP", &IDS);
+            let run = cancel_several(&mut h.engine, h.now, &IDS, |r| answer(r, IDS[at]));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 3];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
     }
 }

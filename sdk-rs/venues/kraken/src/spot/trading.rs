@@ -27,6 +27,8 @@ pub enum Step {
     },
     Cancel {
         id: String,
+        /// An algo names its own lost order, which Kraken may never have had.
+        lost: bool,
     },
     /// Every open order on the account; only a nuke asks for it.
     CancelAll,
@@ -52,6 +54,8 @@ struct Job {
     command: CommandId,
     steps: VecDeque<Step>,
     ids: Vec<String>,
+    /// Kraken said that the order its cancel names is no longer open.
+    gone: bool,
     cancel: bool,
     /// A cancel of a whole symbol: an order that is already gone is no failure.
     sweep: bool,
@@ -287,6 +291,7 @@ impl KrakenSpot {
             ids: vec![],
             cancel,
             sweep,
+            gone: false,
             ladder: cx.is_ladder(command),
             unsent: None,
             deadline: cx.command_deadline(command),
@@ -389,7 +394,7 @@ impl KrakenSpot {
         let (path, params) = match &step {
             Step::Place { params, .. } => ("/0/private/AddOrder", params.clone()),
             Step::Amend { params, .. } => ("/0/private/AmendOrder", params.clone()),
-            Step::Cancel { id } => ("/0/private/CancelOrder", vec![("txid", id.clone())]),
+            Step::Cancel { id, .. } => ("/0/private/CancelOrder", vec![("txid", id.clone())]),
             Step::CancelAll => ("/0/private/CancelAll", vec![]),
         };
         self.trading.waiting = true;
@@ -443,7 +448,7 @@ impl KrakenSpot {
                     }
                     job.ids.push(id);
                 }
-                Step::Cancel { id } => {
+                Step::Cancel { id, .. } => {
                     let r: Canceled = serde_json::from_str(text)
                         .map_err(|_| unproven("Kraken Spot missing cancel count"))?;
                     if r.count == 0 && !job.sweep {
@@ -500,6 +505,14 @@ impl KrakenSpot {
         }
         gone
     }
+    pub(super) fn note_gone(&mut self, step: &Step, error: &VenueError) {
+        let unknown = error.venue_code.as_deref() == Some("EOrder:Unknown order");
+        if matches!(step, Step::Cancel { lost: false, .. })
+            && let Some(job) = &mut self.trading.active
+        {
+            job.gone = unknown;
+        }
+    }
     /// A cancel of one of a long placement's orders ends it.
     fn stop_cancelled_ladder(&mut self, ids: &[&String]) {
         let mut jobs = [&mut self.trading.active, &mut self.trading.paused].into_iter();
@@ -528,6 +541,13 @@ impl KrakenSpot {
                     &job.ids,
                 );
                 cx.event(event.level, event.code, event.message, event.fields);
+            }
+            // The order of this cancel is no longer open, and nothing here says how it ended.
+            if job.gone {
+                use safe_cex_engine::error::{GONE_ORDER_TEXT, closed_unconfirmed};
+                let code = error.venue_code.take();
+                error = closed_unconfirmed("", GONE_ORDER_TEXT, false);
+                error.venue_code = code;
             }
             fail_job(cx, &job, error);
             if unknown {
@@ -580,7 +600,10 @@ impl KrakenSpot {
                         cx,
                         *command,
                         ids.iter()
-                            .map(|id| Step::Cancel { id: id.clone() })
+                            .map(|id| Step::Cancel {
+                                id: id.clone(),
+                                lost: false,
+                            })
                             .collect(),
                         true,
                     )
@@ -619,7 +642,10 @@ impl KrakenSpot {
                         *command,
                         orders
                             .iter()
-                            .map(|o| Step::Cancel { id: o.id.clone() })
+                            .map(|o| Step::Cancel {
+                                id: o.id.clone(),
+                                lost: cx.store.order(&o.id).is_none(),
+                            })
                             .collect(),
                         true,
                     )
@@ -635,7 +661,10 @@ impl KrakenSpot {
                     .filter(|o| o.symbol == *symbol && o.status == OrderStatus::Open)
                     .map(|o| &o.id)
                     .chain(unseen.map(|(_, id)| id))
-                    .map(|id| Step::Cancel { id: id.clone() })
+                    .map(|id| Step::Cancel {
+                        id: id.clone(),
+                        lost: false,
+                    })
                     .collect();
                 self.enqueue_job(cx, *command, steps, true, true)
             }

@@ -63,6 +63,8 @@ struct Job {
     steps: VecDeque<Step>,
     ids: Vec<String>,
     placement_report: Option<WritePlan>,
+    /// How each order of a cancel by ID ended.
+    cancels: safe_cex_engine::cancel_split::CancelRows,
     placement_refusal: Option<VenueError>,
     settings: bool,
     /// Symbols a `PlaceOrders` job may leave with an unknown outcome.
@@ -611,6 +613,34 @@ fn gone_ack(ids: &[String]) -> CancelAck {
         final_fills: HashMap::new(),
         problem: None,
         refusals: HashMap::new(),
+    }
+}
+impl CancelAck {
+    /// How each of `ids` ended, where one failed: an order already gone is not proven cancelled.
+    fn ends(&self, ids: &[String]) -> Vec<(String, Result<(), VenueError>)> {
+        use safe_cex_engine::error::{GONE_ORDER_TEXT, closed_unconfirmed};
+        let end = |id: &String| {
+            if let Some(code) = self.refusals.get(id) {
+                let code = match code {
+                    NativeCode::Int(code) => code.to_string(),
+                    NativeCode::Text(text) => (*text).to_owned(),
+                    NativeCode::None => "no reason given".to_owned(),
+                };
+                let refused = VenueError::new(format!("Phemex cancel row rejected: {code}"));
+                return Err(refused
+                    .kind(safe_cex_engine::ErrorKind::Rejected)
+                    .outcome(safe_cex_engine::Outcome::Rejected));
+            }
+            if self.gone.contains(id) && self.problem.is_some() {
+                return Err(closed_unconfirmed("", GONE_ORDER_TEXT, false));
+            }
+            match self.accepted.contains(id) {
+                true => Ok(()),
+                false => Err(VenueError::new("Phemex didn’t confirm this cancel")
+                    .outcome(safe_cex_engine::Outcome::Unknown)),
+            }
+        };
+        ids.iter().map(|id| (id.clone(), end(id))).collect()
     }
 }
 fn decode_cancel_ack(raw: &str, ids: &[String]) -> Result<CancelAck, String> {
@@ -1990,6 +2020,13 @@ impl PhemexPerpetuals {
             Command::CancelSymbolOrders { symbol, .. } => Some(symbol.clone()),
             _ => None,
         };
+        let cancelled = match &command {
+            Command::CancelOrders { ids, .. } => ids.clone(),
+            Command::CancelOrdersWithSymbols { orders, .. } => {
+                orders.iter().map(|order| order.id.clone()).collect()
+            }
+            _ => Vec::new(),
+        };
         let (id, planned) = match command {
             Command::FetchStpMode { command }
             | Command::SetStpMode { command, .. }
@@ -2292,6 +2329,7 @@ impl PhemexPerpetuals {
                         steps,
                         ids: Vec::new(),
                         placement_report,
+                        cancels: safe_cex_engine::cancel_split::CancelRows::new(cancelled),
                         placement_refusal: None,
                         settings: is_settings,
                         placing,
@@ -2937,6 +2975,12 @@ impl PhemexPerpetuals {
                     known_effects = !ack.accepted.is_empty();
                     self.note_gone(cx, &request, &ack);
                     self.apply_cancel_ack(cx, before, &ack);
+                    if let Some(job) = request
+                        .command
+                        .and_then(|id| self.trading.jobs.get_mut(&id))
+                    {
+                        job.cancels.answered(ack.ends(ids));
+                    }
                     if let Some(error) = ack.problem {
                         return Err(error);
                     }
@@ -3711,6 +3755,7 @@ impl PhemexPerpetuals {
             }
         }
         if let Some(job) = &job {
+            error = job.cancels.attach(error);
             if !uncertain && (job.effective || !job.ids.is_empty()) {
                 error.outcome = None;
             }
@@ -3851,6 +3896,7 @@ mod tests {
                     }]),
                     ids: vec![],
                     placement_report: None,
+                    cancels: Default::default(),
                     placement_refusal: None,
                     settings: false,
                     placing: vec![],

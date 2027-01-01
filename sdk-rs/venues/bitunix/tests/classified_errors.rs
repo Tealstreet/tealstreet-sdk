@@ -426,39 +426,42 @@ fn partial_cancel_is_effective_before_its_rejection_is_reported() {
                 ids: vec![ordinary.into(), "protect__position-1__tp".into()],
             }),
         );
-        let first = requests(&mut e).remove(0);
-        reply(
-            &mut e,
-            first.id,
-            r#"{"code":0,"data":{"orderId":null,"clientId":null}}"#,
-        );
-        let read = requests(&mut e).remove(0);
-        reply(
-            &mut e,
-            read.id,
-            r#"{"code":0,"data":[{"symbol":"BTCUSDT","id":"protect","positionId":"position-1","tpPrice":null,"slPrice":"100000"}]}"#,
-        );
-        let second = requests(&mut e).remove(0);
-        reply(
-            &mut e,
-            second.id,
-            r#"{"code":20003,"msg":"Insufficient balance"}"#,
-        );
-        let actions = safe_cex_engine::test_support::prepared_now(&mut e);
-        assert!(actions.iter().all(|action| !matches!(action, Action::Http(request)
-            if request.url.ends_with("get_order_detail") || request.method == safe_cex_engine::Method::Post)));
-        let error = actions
-            .iter()
-            .find_map(|action| match action {
-                Action::Notice(Notice::CommandFailed {
-                    command: 1006,
-                    error,
-                }) => Some(error),
-                _ => None,
-            })
-            .expect("original ordinary cancel refusal");
+        let mut ended = None;
+        for _ in 0..12 {
+            for action in safe_cex_engine::test_support::prepared_now(&mut e) {
+                match action {
+                    Action::Http(read) if read.url.contains("/tpsl/get_pending_orders?") => reply(
+                        &mut e,
+                        read.id,
+                        r#"{"code":0,"data":[{"symbol":"BTCUSDT","id":"protect","positionId":"position-1","tpPrice":null,"slPrice":"100000"}]}"#,
+                    ),
+                    Action::Http(write) if write.method == safe_cex_engine::Method::Post => {
+                        let stop = write
+                            .body
+                            .as_deref()
+                            .unwrap_or_default()
+                            .contains("protect");
+                        let answer = match stop {
+                            true => r#"{"code":0,"data":{"orderId":null,"clientId":null}}"#,
+                            false => r#"{"code":20003,"msg":"Insufficient balance"}"#,
+                        };
+                        reply(&mut e, write.id, answer);
+                    }
+                    Action::Notice(Notice::CommandFailed {
+                        command: 1006,
+                        error,
+                    }) => ended = Some(error),
+                    _ => {}
+                }
+            }
+        }
+        let error = ended.expect("original ordinary cancel refusal");
         assert_eq!(error.outcome, None);
-        assert_eq!(error.message, "Insufficient balance");
+        assert!(
+            error.message.contains("Insufficient balance"),
+            "{}",
+            error.message
+        );
         assert_eq!(
             e.store().order("protect__position-1__tp").unwrap().status,
             OrderStatus::Canceled
