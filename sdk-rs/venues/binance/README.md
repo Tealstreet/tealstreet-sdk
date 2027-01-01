@@ -469,7 +469,8 @@ TEAL-1561). When a source does not say, an edit first reads the order (`GET /api
 Spot edit sends what it always did. Orders with our own client-ID prefix need no read: we place no lists.
 
 A cancel that names one linked order but not its open partner is refused NotSent and names the
-partner. Both named together, and Cancel all, go out as before. With the membership unknown the
+partner (`CANCEL_LINKED`). The trader's "cancel anyway" (`CancelOrdersWithoutStop`) sends it and
+the warning below names what ended with it. Both named together, and Cancel all, go out as before. With the membership unknown the
 cancel goes out at once. The answer is either that order, whose `orderListId` is then read
 (`GET /api/v3/orderList`) for the partners our store still shows open, or the whole list with
 its `orderReports`. Either way the trader is warned of every other order that ended. That read

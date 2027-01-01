@@ -2,6 +2,7 @@
 //! cancels the whole list, so nothing here ends an order the trader did not name unsaid.
 use super::*;
 use crate::account::OrderList;
+use safe_cex_engine::error::CANCEL_LINKED;
 
 /// The most that reading an order's list may add to an edit, or to a cancel's answer.
 pub(super) const LIST_READ_MS: u32 = 2_000;
@@ -64,7 +65,8 @@ impl BinanceFutures {
         self.trading.jobs.values().any(names)
     }
 
-    /// Why a cancel that names one linked order but not its open partner is not sent.
+    /// Why a cancel that names one linked order but not its open partner is not sent. The
+    /// trader's "cancel anyway" is: its answer then names the partner that ended.
     pub(super) fn partner_kept(&self, store: &Store, command: &Command) -> Option<String> {
         let named: Vec<&str> = match command {
             Command::CancelOrders { ids, .. } => ids.iter().map(String::as_str).collect(),
@@ -95,7 +97,7 @@ impl BinanceFutures {
                 _ => ("all of them", "them"),
             };
             Some(format!(
-                "This order was not cancelled. Binance linked it to your {}, and cancelling one cancels {all}. To cancel {them}, cancel them together or use Cancel all",
+                "This order was not cancelled. Binance linked it to your {}, {CANCEL_LINKED} {all}. To cancel {them}, cancel them together or use Cancel all",
                 partners.join(" and your ")
             ))
         })

@@ -1500,6 +1500,9 @@ impl Venue for BinanceFutures {
     fn symbol_cancel_passes_cancelled(&self) -> bool {
         true
     }
+    fn takes_cancel_anyway(&self) -> bool {
+        self.is_spot()
+    }
     fn splits_cancels() -> bool {
         true
     }

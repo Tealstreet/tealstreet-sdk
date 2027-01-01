@@ -1012,7 +1012,8 @@ pub enum Command {
         ids: Vec<String>,
     },
     /// The trader's own "cancel anyway" after [`crate::error::CANCEL_HELD`]: no stop is placed
-    /// for what has filled. Any other venue reads it as `CancelOrders` (TEAL-1267).
+    /// for what has filled (TEAL-1267). After [`crate::error::CANCEL_LINKED`] the linked partner
+    /// ends too. Where [`Venue::takes_cancel_anyway`] is false it is a plain `CancelOrders`.
     CancelOrdersWithoutStop {
         command: CommandId,
         ids: Vec<String>,
@@ -6093,6 +6094,10 @@ pub trait Venue {
     {
         false
     }
+    /// Whether it holds cancels back that the trader can then send with "cancel anyway".
+    fn takes_cancel_anyway(&self) -> bool {
+        self.capabilities().attached_stop_starts_when_whole
+    }
     /// What an entry shares with the stop-loss and take-profit orders its cancel also ends, for
     /// a venue that links them by client ID. They then stay in one part, as `parent_id` rows do.
     #[cfg(feature = "cancel-split")]
@@ -9018,7 +9023,7 @@ impl<V: Venue> Engine<V> {
                         ids: vec![order.id],
                     }
                 } else if let Command::CancelOrdersWithoutStop { command, ids } = command {
-                    match self.venue.capabilities().attached_stop_starts_when_whole {
+                    match self.venue.takes_cancel_anyway() {
                         true => Command::CancelOrdersWithoutStop { command, ids },
                         false => Command::CancelOrders { command, ids },
                     }

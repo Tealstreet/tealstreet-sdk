@@ -264,7 +264,7 @@ export const createPublicExchange = async (
   return createExchange(exchangeName, buildPublicExchangeOptions(exchangeName, options), store);
 };
 
-export { CANCEL_HELD, isCancelHeld } from './cancelHeld';
+export { CANCEL_HELD, CANCEL_LINKED, isCancelHeld, isCancelLinked } from './cancelHeld';
 export type { CancelOrdersOptions } from './cancelHeld';
 export { createCancelTelemetry, setTelemetrySink } from './telemetry';
 export type { CancelTelemetry, TelemetryContext, TelemetrySink } from './telemetry';

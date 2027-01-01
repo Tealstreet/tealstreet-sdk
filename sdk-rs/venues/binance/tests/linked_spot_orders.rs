@@ -415,6 +415,34 @@ fn a_cancel_of_one_linked_order_says_so_and_sends_nothing() {
 }
 
 #[test]
+fn cancel_anyway_sends_it_and_names_the_partner_that_ended() {
+    for mut h in [spot(&orders()), page(&orders(), false)] {
+        cancel(&mut h, 91, &["target"]);
+        let error = h.result(91).unwrap().clone().unwrap_err();
+        assert!(
+            error.contains(safe_cex_engine::error::CANCEL_LINKED),
+            "{error}"
+        );
+        h.event(Event::Command(Command::CancelOrdersWithoutStop {
+            command: 92,
+            ids: vec!["target".into()],
+        }));
+        let sent = h.take(ORDER);
+        assert_eq!(sent.method, Method::Delete);
+        assert!(
+            sent.url.contains("origClientOrderId=target"),
+            "{}",
+            sent.url
+        );
+        h.reply(sent.id, 200, "", &ack(12, "target", 5));
+        let read = h.take(LIST);
+        h.reply(read.id, 200, "", &both_ended());
+        assert!(h.result(92).unwrap().is_ok());
+        assert_eq!(warnings(&h), [GONE_TOO]);
+    }
+}
+
+#[test]
 fn a_cancel_of_both_ends_both_and_warns_of_nothing() {
     for mut h in [spot(&orders()), page(&orders(), false)] {
         cancel(&mut h, 91, &["target", "stop"]);
