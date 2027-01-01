@@ -808,6 +808,7 @@
     "quoteVolume": "Volume, $",
     "cant-find-an-order-form": "Can't find an order form",
     "cannot-place-order-missing-last-price-data": "Cannot place order without a last price data",
+    "order-waited-too-long": "Nothing was sent, because the order was not ready within {{seconds}} seconds. Send it again if you still want it.",
     "order-price-unreadable": "Nothing was sent, because the current {{symbol}} price could not be read: {{reason}}",
     "order-price-unreadable-position-open": "Nothing was sent, and your position is still open. A market close goes out at once. The current {{symbol}} price could not be read: {{reason}}",
     "order-price-unreadable-order-unchanged": "The order is unchanged, because the current {{symbol}} price could not be read: {{reason}}",
