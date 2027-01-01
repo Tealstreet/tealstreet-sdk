@@ -357,4 +357,77 @@ mod tests {
         },
     ).await;
     }
+
+    /// Starts an engine and answers its catalogue; returns its sockets' channels and the accounts it read.
+    struct Started;
+    impl safe_cex_venues::Visit for Started {
+        type Output = (Vec<Option<safe_cex_engine::SocketChannel>>, Vec<String>);
+        fn visit<V: safe_cex_engine::Venue + 'static>(
+            self,
+            mut engine: safe_cex_engine::Engine<V>,
+        ) -> Self::Output {
+            use safe_cex_engine::{Action, Event, Response};
+            let catalogue = r#"[{"tokens":[{"name":"USDC","index":0,"szDecimals":8},{"name":"PURR","index":1,"szDecimals":0}],"universe":[{"name":"PURR/USDC","tokens":[1,0],"index":0}]},[{"coin":"PURR/USDC","midPx":"0.2","markPx":"0.2","prevDayPx":"0.2","dayNtlVlm":"1"}]]"#;
+            let (mut channels, mut read) = (Vec::new(), Vec::new());
+            engine.start(1000.);
+            for _ in 0..8 {
+                for action in safe_cex_engine::test_support::prepared_actions(&mut engine, 1000.) {
+                    match action {
+                        Action::WsConnect { channel, .. } => channels.push(channel),
+                        Action::Http(request) => {
+                            let body: serde_json::Value =
+                                serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+                            if body["type"] != "spotMetaAndAssetCtxs" {
+                                read.extend(body["user"].as_str().map(str::to_owned));
+                                continue;
+                            }
+                            let response = Response {
+                                status: 200,
+                                headers: "",
+                                body: catalogue,
+                            };
+                            let request = request.id;
+                            engine.handle(1000., Event::HttpResponse { request, response });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (channels, read)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hyperliquid_spot_account_is_read_and_streamed() {
+        let venue = "hyperliquidspot";
+        crate::delegated::with_test_declaration(
+            json!({"venues":{venue:{"remoteSigning":{"enabled":true}}}}),
+            async {
+                let secret = format!("0x{}", "11".repeat(32));
+                let agent = safe_cex_crypto::ethereum::private_key_address(&secret).unwrap();
+                let main = format!("0x{}", "22".repeat(20));
+                let init = InitPayload {
+                    account_name: "fixture".into(),
+                    exchange_name: venue.into(),
+                    key: agent.clone(),
+                    hyperliquid_signer_address: Some(agent.clone()),
+                    application_id: Some(main.clone()),
+                    ..Default::default()
+                };
+                let prepared =
+                    prepare_delegated(&init, DelegatedPair::new(agent, secret, None)).unwrap();
+                let (channels, read) = safe_cex_venues::build_with_signer(
+                    venue,
+                    serde_json::from_str(&prepared.options).unwrap(),
+                    Some(safe_cex_engine::test_support::seeded_entropy(1)),
+                    Some(prepared.resident.provider()),
+                    Started,
+                )
+                .unwrap();
+                assert_eq!(channels, [Some(safe_cex_engine::SocketChannel::Private)]);
+                assert!(read.contains(&main), "{read:?}");
+            },
+        )
+        .await;
+    }
 }
