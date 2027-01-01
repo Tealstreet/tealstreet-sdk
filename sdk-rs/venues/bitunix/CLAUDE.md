@@ -41,5 +41,10 @@ TEAL-960). Bitunix nulls that size on every sized TP/SL, even one sent with it o
 A row with both legs priced at one size is either kind (an edit can give a sized TP/SL a second leg), so it is
 listed whole until something proves it sized; see [`README.md`](README.md#two-leg-tpsl-after-a-reload-teal-972).
 
+The REST pending TP/SL list names no side either; a push does, and it is the closing one. `closing_side` takes it
+from the position its `positionId` names, else from the push, and never guesses (TEAL-1509). A row whose position is
+not known yet keeps the list unproven and asks for the positions; one that a later, fully readable positions list
+leaves out too is left out with a warning, so it cannot hold the account's orders back.
+
 Never cancel a TP/SL order to drop one leg: edit it to name only the leg that stays, and prove it from the
 pending list; see [`README.md`](README.md#cancelling-one-leg-of-a-tpsl-teal-1104).
