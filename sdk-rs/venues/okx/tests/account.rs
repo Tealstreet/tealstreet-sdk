@@ -4,6 +4,7 @@ mod hedge_closer;
 mod support;
 use crate::support::FixtureOptions as Options;
 use crate::support::*;
+use safe_cex_engine::model::{MarginType, PositionSide};
 use safe_cex_engine::{Action, Engine, Event, Level, Notice};
 use safe_cex_venue_okx::Okx;
 
@@ -132,7 +133,17 @@ fn startup() -> (
     )
 }
 
-fn complete(e: &mut Engine<Okx>, mut requests: Vec<Action>, orders: &str, at: f64) {
+fn complete(e: &mut Engine<Okx>, requests: Vec<Action>, orders: &str, at: f64) {
+    complete_with(e, requests, POSITION, orders, at);
+}
+
+fn complete_with(
+    e: &mut Engine<Okx>,
+    mut requests: Vec<Action>,
+    positions: &str,
+    orders: &str,
+    at: f64,
+) {
     while let Some(a) = requests.pop() {
         let Action::Http(r) = &a else {
             continue;
@@ -140,7 +151,7 @@ fn complete(e: &mut Engine<Okx>, mut requests: Vec<Action>, orders: &str, at: f6
         let body = if r.url.contains("account-position-risk") {
             envelope(r#"{"balData":[{"ccy":"USDT","eq":"5000"}]}"#)
         } else if r.url.contains("/positions?") {
-            envelope(POSITION)
+            envelope(positions)
         } else if r.url.contains("orders-pending") {
             envelope(orders)
         } else {
@@ -431,6 +442,160 @@ fn a_full_list_without_the_position_ends_it_after_an_ignored_flat_row() {
     );
     assert!(e.store().positions().is_empty());
     assert_eq!(e.store().balance().used, 0.0);
+}
+
+/// The listed mode and size, then the second position's.
+fn both(e: &Engine<Okx>) -> (Option<MarginType>, f64, Option<(MarginType, f64)>) {
+    let [listed] = e.store().positions() else {
+        panic!("{:?}", e.store().positions())
+    };
+    let second = e.store().second_positions();
+    assert!(second.len() < 2, "{second:?}");
+    let second = second.first().map(|p| {
+        assert_eq!((&p.id, &p.symbol), (&listed.id, &listed.symbol));
+        (p.margin_type, p.contracts)
+    });
+    (listed.margin_type, listed.contracts, second)
+}
+const CROSS: MarginType = MarginType::Cross;
+const ISOLATED: MarginType = MarginType::Isolated;
+const NO_DEBT: &str = r#"{"balData":[{"ccy":"USDT","eq":"5000"}]}"#;
+
+/// TEAL-1317: the last row received used to replace the other, so the list switched between the two.
+#[test]
+fn of_a_cross_and_an_isolated_position_the_cross_one_stays_listed() {
+    for hedged in [false, true] {
+        for (first, second) in MODES {
+            let case = format!("hedged={hedged} {first} first");
+            let (mut e, private) = holding(hedged, first);
+            push_position(&mut e, private, hedged, second, "5");
+            assert_eq!(
+                both(&e),
+                (Some(CROSS), 0.05, Some((ISOLATED, 0.05))),
+                "{case}"
+            );
+            assert_eq!(e.store().balance().used, 400., "{case}: both use margin");
+            for (mode, pos) in [("isolated", "6"), ("cross", "7"), ("isolated", "8")] {
+                push_position(&mut e, private, hedged, mode, pos);
+            }
+            assert_eq!(
+                both(&e),
+                (Some(CROSS), 0.07, Some((ISOLATED, 0.08))),
+                "{case}"
+            );
+            push_position(&mut e, private, hedged, "cross", "0");
+            assert_eq!(
+                both(&e),
+                (Some(ISOLATED), 0.08, None),
+                "{case}: the other is listed at once"
+            );
+            assert_eq!(e.store().balance().used, 200., "{case}");
+            push_position(&mut e, private, hedged, "isolated", "0");
+            assert!(e.store().positions().is_empty(), "{case}");
+        }
+    }
+}
+
+/// One-way mode has one ID per market, so a cross long and an isolated short share it too.
+#[test]
+fn a_second_position_on_the_other_side_is_kept_and_listed_when_its_turn_comes() {
+    let (mut e, private) = holding(false, "cross");
+    push_position(&mut e, private, false, "isolated", "-3");
+    assert_eq!(both(&e), (Some(CROSS), 0.05, Some((ISOLATED, 0.03))));
+    assert_eq!(e.store().positions()[0].side, PositionSide::Long);
+    assert_eq!(e.store().second_positions()[0].side, PositionSide::Short);
+    push_position(&mut e, private, false, "cross", "0");
+    assert_eq!(both(&e), (Some(ISOLATED), 0.03, None));
+    assert_eq!(e.store().positions()[0].side, PositionSide::Short);
+}
+
+#[test]
+fn a_second_position_that_closes_leaves_the_listed_one() {
+    let (mut e, private) = holding(false, "cross");
+    push_position(&mut e, private, false, "isolated", "5");
+    push_position(&mut e, private, false, "isolated", "0");
+    assert_eq!(both(&e), (Some(CROSS), 0.05, None));
+    assert_eq!(e.store().balance().used, 200.);
+}
+
+/// A reload reads the lists again, in any order, and must list the same one: where an order of ours
+/// closes only the isolated position, that one.
+#[test]
+fn a_full_list_picks_the_position_our_resting_order_closes_else_cross() {
+    let order = |tag: &str, mode: &str| {
+        format!(
+            r#"{{"instId":"BTC-USDT-SWAP","ordId":"9{mode}","ordType":"limit","state":"live","side":"sell","posSide":"net","sz":"1","accFillSz":"0","px":"42000","lever":"10","reduceOnly":"true","tag":"{tag}","tdMode":"{mode}"}}"#
+        )
+    };
+    let ours = "4415b2ef965e42BC";
+    for (orders, listed) in [
+        (vec![], CROSS),
+        (vec![order(ours, "isolated")], ISOLATED),
+        (vec![order("", "isolated")], CROSS),
+        (vec![order(ours, "isolated"), order(ours, "cross")], CROSS),
+    ] {
+        for (first, second) in MODES {
+            let (mut e, _, _, pending) = startup();
+            let rows = [
+                position_row(false, first, "5"),
+                position_row(false, second, "5"),
+            ]
+            .join(",");
+            complete_with(&mut e, pending, &rows, &orders.join(","), 5.0);
+            let other = if listed == CROSS { ISOLATED } else { CROSS };
+            assert_eq!(
+                both(&e),
+                (Some(listed), 0.05, Some((other, 0.05))),
+                "{first} first, {orders:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_reread_keeps_the_listed_one_and_drops_a_second_position_it_leaves_out() {
+    let (mut e, private) = holding(false, "cross");
+    push_position(&mut e, private, false, "isolated", "5");
+    let rows = [
+        position_row(false, "isolated", "6"),
+        position_row(false, "cross", "7"),
+    ]
+    .join(",");
+    let private = resweep(&mut e, private, NO_DEBT, &rows, "", 10.0);
+    assert_eq!(both(&e), (Some(CROSS), 0.07, Some((ISOLATED, 0.06))));
+    resweep(
+        &mut e,
+        private,
+        NO_DEBT,
+        &position_row(false, "cross", "7"),
+        "",
+        40_000.0,
+    );
+    assert_eq!(both(&e), (Some(CROSS), 0.07, None));
+}
+
+/// The page engine, a second tab and the other clients learn of it from the frames.
+#[test]
+fn a_page_engine_learns_of_the_second_position_and_of_its_end() {
+    let (mut source, private) = holding(false, "cross");
+    let mut page = crate::support::engine(Options::default());
+    page.set_frame_fed().unwrap();
+    page.start(0.);
+    let market = take_http(&mut prepared(&mut page, 0.));
+    reply(&mut page, &market, &envelope(MARKET), 1.);
+    prepared(&mut page, 1.);
+    push_position(&mut source, private, false, "isolated", "3");
+    let frame = source.snapshot_frame(7.).to_vec();
+    page.apply_frame(7., &frame, true).unwrap();
+    assert_eq!(
+        page.store().second_positions(),
+        source.store().second_positions()
+    );
+    assert_eq!(page.store().second_positions()[0].contracts, 0.03);
+    push_position(&mut source, private, false, "isolated", "0");
+    let frame = source.take_frame(8.).expect("it closed").to_vec();
+    page.apply_frame(8., &frame, false).unwrap();
+    assert!(page.store().second_positions().is_empty());
 }
 
 #[test]
