@@ -7,6 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2027-01-01 — #5110 raises combined for linked Binance Spot orders
+
+Every engine now knows which Spot orders Binance linked, and an edit or cancel of one of them says so (TEAL-1561). Master
+`c18bef1b` measures [25435181 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53154749560/job/164605229757), 12243 B under
+its cap; #5110 adds 25301 B. CI measured `9174e448` at the size below, 13058 B over. The cap is rule 17 on that: plus the
+131072 B reserve, rounded up to a KiB. Binance's own cap holds and stays.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [25460482](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53157120021/job/164610177385) | 25447424 | 25591808 |
+
 ## 2026-12-31 — #4804 raises combined for a filled part's own stop before a cancel
 
 A cancel of a partly filled order now places the filled part's stop first on BloFin too, from the engine's shared `cover`
