@@ -576,12 +576,15 @@ spam into a single `Transport: <reason>` line.
 ## API log / observability pipeline (verbose → `requestsLogAtom` → artifact)
 
 The SDK mirror publishes only files staged by `scripts/stage-artifacts.js` after a successful
-sanitization step, even for a failed test. This redacts configured credential strings and
-their JSON/URL representations. Never rely on it to scrub arbitrary session tokens or
-fragments. Keep secrets out of diagnostics at source.
+sanitization step, even for a failed test. Staging needs no credentials. Public results
+contain counts, known test titles, states, durations, fixed blocked reasons and coarse
+partial/transport flags. The Slack report built from these files omits detailed errors
+and run URLs. The public API log keeps timestamps and known event types only.
+Never add free-form messages, URLs or payloads to either public artifact. Local raw
+diagnostics and console/Cloud output are separate and may contain sensitive data.
 
 Each spec dumps captured exchange traffic to
-`cypress/logs/<exchange>-api.log`, uploaded as the
+`cypress/logs/<exchange>-api.log`. The filtered timeline is uploaded as the
 `e2e-api-logs-<exchange>` artifact (3-day retention). The flow:
 
 1. **Cypress auto-enables verbose.** `src/atoms/dev.atoms.ts` flips
@@ -604,7 +607,7 @@ Each spec dumps captured exchange traffic to
    file, then **clears the atom**. On a failing test it also stores a
    relevance-filtered subset (error-severity, 200-with-error-code
    bodies, last trading-endpoint + WS frames, store snapshot) into the
-   results JSON for the Slack report + Cypress Cloud command log.
+   local results JSON and logs details to the Cypress Cloud command log.
 
 **What `requestsLogAtom` captures** — its `RequestsLogEntry.type`
 values (`dev.atoms.ts`): `rest | privateWs | privateWsSub | httpRequest
@@ -644,7 +647,7 @@ The cypress `afterEach` dumps this ring to the same
 (`window.__getDiagnosticLog()`), then clears it — independent of the
 requests-log branch, so it survives even when `requestsLogAtom` is
 empty. The dev Requests drawer does **not** render this ring (it reads
-`requestsLogAtom`); it's artifact-only.
+`requestsLogAtom`); its messages stay in the local API log.
 
 ### Observability boundary — still NOT captured
 
@@ -661,6 +664,6 @@ empty. The dev Requests drawer does **not** render this ring (it reads
 
 For anything beyond those logs you still want the **Cypress Cloud
 video** (recorded via `--record` when `CYPRESS_RECORD_KEY` is set; the
-per-exchange run URL is in the result JSON `runUrl`). GH artifacts carry
+per-exchange run URL is in the local result JSON `runUrl`). GH artifacts carry
 only `e2e-results-*` (1-day) and `e2e-api-logs-*` (3-day) — **no
 screenshots/video**.

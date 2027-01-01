@@ -230,7 +230,6 @@ jobs:
         working-directory: apps/web
         env:
           EXCHANGE: ${{ matrix.exchange }}
-          CYPRESS_ENV_JSON: ${{ secrets.CYPRESS_ENV_JSON }}
         run: node cypress/scripts/stage-artifacts.js "$RUNNER_TEMP/e2e-sanitized"
 
       - name: Upload results

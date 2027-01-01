@@ -3,35 +3,50 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { VALID_EXCHANGES } = require('../config/exchangeLists.js');
 
-function stageArtifacts(web, exchange, config, output) {
+// Public artifacts must not contain arbitrary strings. A response may already
+// have been truncated, escaped or encoded before Cypress writes it to disk.
+function publicResult(raw, exchange) {
+  const data = JSON.parse(raw);
+  const { totalPassed, totalFailed, totalBlocked = 0 } = data;
   if (
-    !VALID_EXCHANGES.includes(exchange) ||
-    !Array.isArray(config?.allAccounts) ||
-    !config.allAccounts.some((account) => account?.exchange === exchange)
-  ) {
-    throw new Error('Missing exchange credentials');
-  }
-  const values = new Set();
-  const labels = new Set(['name', 'color', 'exchange']);
-  function collect(value, key) {
-    if (Array.isArray(value)) value.forEach((item) => collect(item, key));
-    else if (value && typeof value === 'object') {
-      for (const [field, item] of Object.entries(value)) collect(item, field);
-    } else if (typeof value === 'string' && value && !labels.has(key)) {
-      values.add(value);
-      values.add(JSON.stringify(value).slice(1, -1));
-      values.add(encodeURIComponent(value));
-    }
-  }
-  collect(config.allAccounts.find((account) => account?.exchange === exchange));
-  if (!values.size) throw new Error('Empty redaction set');
-  collect(config);
-  const secrets = [...values].sort((a, b) => b.length - a.length);
-  function redact(text) {
-    for (const secret of secrets) text = text.replaceAll(secret, '[redacted]');
-    if (secrets.some((secret) => text.includes(secret))) throw new Error('Redaction incomplete');
-    return text;
-  }
+    data.exchange !== exchange ||
+    ![totalPassed, totalFailed, totalBlocked].every((n) => Number.isSafeInteger(n) && n >= 0)
+  )
+    throw new Error('Invalid result');
+  const spec = fs.readFileSync(path.resolve(__dirname, '../e2e/spec.cy.ts'), 'utf8');
+  const titles = new Set([...spec.matchAll(/^\s*it\('([^']+)'/gm)].map((m) => m[1]));
+  const tests = data.tests.map(({ name, state, duration, blockedReason }, index) => {
+    if (!['passed', 'failed', 'blocked', 'pending', 'skipped'].includes(state)) throw new Error('Invalid test state');
+    return {
+      name: titles.has(name) ? name : 'Test ' + (index + 1),
+      state,
+      duration: Number.isSafeInteger(duration) && duration >= 0 ? duration : 0,
+      ...(['spec aborted after prior failure', 'beforeEach/before failed'].includes(blockedReason)
+        ? { blockedReason }
+        : {}),
+    };
+  });
+  return JSON.stringify({
+    exchange,
+    totalPassed,
+    totalFailed,
+    totalBlocked,
+    tests,
+    ...(data.partial ? { partial: true } : {}),
+    ...(data.transportFailureReason ? { transportFailureReason: 'Transport failure' } : {}),
+  });
+}
+
+function publicLog(raw) {
+  // Keep the event timeline without messages, request URLs or response bodies.
+  const events = raw.match(
+    /^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\] \[(?:REST|PRIVATEWS|PRIVATEWSSUB|HTTPREQUEST|HTTPRESPONSE|EXCHANGEERROR|EXCHANGEWARNING|ERROR|DIAGNOSTIC)\]/gm,
+  );
+  return (events || []).join('\n');
+}
+
+function stageArtifacts(web, exchange, output) {
+  if (!VALID_EXCHANGES.includes(exchange)) throw new Error('Invalid exchange');
   // Never reuse an earlier staging directory or copy arbitrary filenames.
   fs.mkdirSync(output);
   for (const [dir, name] of [
@@ -43,15 +58,7 @@ function stageArtifacts(web, exchange, config, output) {
     if (!stat) continue;
     if (!stat.isFile()) throw new Error('Unexpected artifact type');
     const raw = fs.readFileSync(file, 'utf8');
-    // Decode before filtering. Error strings can themselves contain serialized
-    // API payloads, so matching only the outer JSON misses escaped values.
-    const text =
-      dir === 'results'
-        ? JSON.stringify(JSON.parse(raw), (_key, value) => (typeof value === 'string' ? redact(value) : value))
-        : redact(raw);
-    if (dir === 'results' && (JSON.parse(text).exchange !== exchange || redact(text) !== text)) {
-      throw new Error('Invalid or unsafe result');
-    }
+    const text = dir === 'results' ? publicResult(raw, exchange) : publicLog(raw);
     fs.mkdirSync(path.join(output, dir));
     fs.writeFileSync(path.join(output, dir, name), text, { flag: 'wx' });
   }
@@ -59,9 +66,9 @@ function stageArtifacts(web, exchange, config, output) {
 
 if (require.main === module) {
   try {
-    stageArtifacts(process.cwd(), process.env.EXCHANGE, JSON.parse(process.env.CYPRESS_ENV_JSON), process.argv[2]);
+    stageArtifacts(process.cwd(), process.env.EXCHANGE, process.argv[2]);
   } catch {
-    // Parser exceptions can contain excerpts of the secret blob or diagnostic.
+    // Parser exceptions can contain excerpts of the raw diagnostic.
     console.error('Cannot safely stage E2E artifacts. Skipping public uploads.');
     process.exitCode = 1;
   }
