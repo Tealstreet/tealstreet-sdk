@@ -346,8 +346,8 @@ fn a_pause_separates_two_kinds_of_cancel() {
 
 /// BloFin refused to take one leg off its order, so the whole order's cancel went out. Whatever
 /// comes back for that one, or nothing, the leg may be gone and is never told as not sent. The
-/// other leg is not placed again, since it may still be there. Beside another order the pair is
-/// cancelled straight away, without trying to take the leg off first.
+/// other leg is not placed again, since it may still be there. The same beside another order, since
+/// the pair goes as a part of its own (TEAL-1547).
 #[test]
 fn a_fallback_cancel_without_a_clear_answer_leaves_its_leg_unknown() {
     let pair = json!({"arg": {"channel": "orders-algo"}, "data": [{
@@ -363,7 +363,7 @@ fn a_fallback_cancel_without_a_clear_answer_leaves_its_leg_unknown() {
     ] {
         for (ids, removals) in [
             (&["91__take_profit"][..], 1),
-            (&["91__take_profit", "12"], 0),
+            (&["91__take_profit", "12"], 1),
         ] {
             let mut h = Harness::new();
             h.open_private();

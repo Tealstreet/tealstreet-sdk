@@ -10,6 +10,8 @@
 //! and per id u16 length, id bytes; then, once a host narrowed the tickers, the
 //! streamed symbols the same way. The server and the browser may run
 //! different builds: an older reader ignores the tail, a newer one reads none.
+//! A position TP/SL's creation time travels as one more bound entry, `id@milliseconds`: the
+//! tail has no room left, and to an older reader it is an ID no order has.
 use crate::paths::Category;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,6 +21,7 @@ const VERSION: u8 = 1;
 pub(crate) struct VenueState {
     pub modes: BTreeMap<(u8, String), bool>,
     pub bound: BTreeSet<String>,
+    pub created: BTreeMap<String, u64>,
     pub trailing_profit: BTreeSet<String>,
     pub streams: Option<BTreeSet<String>>,
 }
@@ -47,7 +50,9 @@ impl VenueState {
             out.push(u8::from(*hedged));
             text(&mut out, symbol);
         }
-        for ids in [&self.bound, &self.trailing_profit]
+        let mut bound = self.bound.clone();
+        bound.extend(self.created.iter().map(|(id, time)| format!("{id}@{time}")));
+        for ids in [&bound, &self.trailing_profit]
             .into_iter()
             .chain(&self.streams)
         {
@@ -73,7 +78,16 @@ impl VenueState {
             let symbol = text_at(bytes, &mut at)?;
             state.modes.insert((category, symbol), hedged);
         }
-        state.bound = ids_at(bytes, &mut at)?;
+        for id in ids_at(bytes, &mut at)? {
+            match id.split_once('@').map(|(id, time)| (id, time.parse())) {
+                Some((id, Ok(time))) => {
+                    state.created.insert(id.to_owned(), time);
+                }
+                _ => {
+                    state.bound.insert(id);
+                }
+            }
+        }
         if at < bytes.len() {
             state.trailing_profit = ids_at(bytes, &mut at)?;
         }
@@ -120,6 +134,7 @@ mod tests {
         state.modes.insert((1, "BTCUSD".into()), false);
         state.bound.insert("stop-1".into());
         state.bound.insert("trailing-tp".into());
+        state.created.insert("stop-1".into(), 1_798_815_690_705);
         state.trailing_profit.insert("trailing-tp".into());
         let bytes = state.encode();
         assert_eq!(VenueState::decode(&bytes), Some(state));

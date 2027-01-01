@@ -353,9 +353,7 @@ impl Backpack {
                 self.seed.live.begin();
                 self.connect_public(cx);
                 self.account_start(cx);
-                if self.options.public_data_only
-                    || self.options.key.as_ref().is_none_or(String::is_empty)
-                {
+                if !self.has_account() {
                     cx.store.set_orders(vec![]);
                     cx.store.set_positions(vec![]);
                     cx.store.set_balance(Default::default());

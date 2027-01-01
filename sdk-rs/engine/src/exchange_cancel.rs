@@ -8,7 +8,7 @@ use crate::Cx;
 use crate::engine::CoreCx;
 use crate::error::{ErrorCause, VenueError};
 use crate::log::{Level, LogEvent, Value, code};
-use crate::model::{Order, OrderIdentityReceipt, OrderSide};
+use crate::model::{Order, OrderIdentityReceipt};
 use crate::{Command, CommandId};
 
 /// The field that marks an `order.rejected` event as an exchange cancel; its value is
@@ -95,7 +95,8 @@ impl<P> Cx<'_, P> {
     /// cancel anyone asked for, and passes the venue's own order, never a derived leg.
     #[inline]
     pub fn exchange_cancelled(&mut self, order: &Order, reason: CancelReason, error: &VenueError) {
-        self.core().exchange_cancelled(order, reason, error)
+        self.core()
+            .exchange_cancelled(order, reason, error, Vec::new())
     }
 
     /// [`Self::exchange_cancelled`] for a row that may not map to an order (an unknown market):
@@ -109,8 +110,15 @@ impl<P> Cx<'_, P> {
 }
 
 impl CoreCx<'_> {
+    /// `mark` is [`crate::refused_trigger::mark`]'s, or empty.
     #[inline(never)]
-    fn exchange_cancelled(&mut self, order: &Order, reason: CancelReason, error: &VenueError) {
+    pub(crate) fn exchange_cancelled(
+        &mut self,
+        order: &Order,
+        reason: CancelReason,
+        error: &VenueError,
+        mark: Vec<(&'static str, Value)>,
+    ) {
         if !self.exchange_cancels().first(order) {
             return;
         }
@@ -118,15 +126,10 @@ impl CoreCx<'_> {
             (EXCHANGE_CANCEL, Value::StaticStr(reason.as_str())),
             ("orderId", order.id.as_str().into()),
             ("symbol", order.symbol.as_str().into()),
-            (
-                "side",
-                Value::StaticStr(match order.side {
-                    OrderSide::Buy => "buy",
-                    OrderSide::Sell => "sell",
-                }),
-            ),
+            ("side", crate::refused_trigger::side_word(order.side)),
             ("orderType", Value::StaticStr(order.kind.as_str())),
         ];
+        fields.extend(mark);
         if let Some(id) = &order.client_order_id {
             fields.push(("clientOrderId", id.as_str().into()));
         }

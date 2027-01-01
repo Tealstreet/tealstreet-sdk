@@ -66,6 +66,7 @@ pub mod protective_amend;
 mod protocol_clock;
 pub mod public_feed;
 pub mod read_scheduler;
+pub mod refused_trigger;
 #[cfg(feature = "repair-mutations")]
 pub mod repair;
 pub mod request_budget;
@@ -102,6 +103,7 @@ pub mod store;
 pub mod test_support;
 pub mod time;
 pub mod url;
+pub mod whole_stop;
 pub mod wire;
 pub mod write_plan;
 
