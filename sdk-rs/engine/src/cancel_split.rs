@@ -85,7 +85,8 @@ enum Why {
     Changed,
     /// Found gone: what its own status proves, in the words of `gone_order` (TEAL-1262).
     Gone(String),
-    /// Kept by its venue so its filled part keeps a stop (`CANCEL_HELD`), in the venue's words.
+    /// Kept by its venue so its filled part keeps a stop (`CANCEL_HELD`), or because a linked
+    /// order would end too (`CANCEL_LINKED`), in the venue's words.
     Held(String),
     /// Not in the open orders list, which is complete or still loading.
     Missing {
@@ -1890,7 +1891,8 @@ fn filled_first(error: &VenueError) -> bool {
 }
 
 fn held(error: &VenueError) -> bool {
-    error.presents && error.message.ends_with(crate::error::CANCEL_HELD)
+    use crate::error::{CANCEL_HELD, CANCEL_LINKED};
+    error.message.contains(CANCEL_LINKED) || error.presents && error.message.ends_with(CANCEL_HELD)
 }
 
 /// A cancelled row says it is another order's than the one `id` has at its index.
@@ -1975,7 +1977,7 @@ impl Split {
                         self.done.get_or_insert(data);
                         self.targets[at].ending = Some(Ending::Cancelled);
                     }
-                    // The other cancel kept it for its stop; this one does not ask for that.
+                    // The other cancel kept it for its stop or its partner; this one does not ask for that.
                     Err(error) if self.without_stop && held(&error) => {
                         self.queue.push_back(vec![at]);
                     }

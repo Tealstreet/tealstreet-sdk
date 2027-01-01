@@ -422,6 +422,34 @@ fn a_cancel_of_one_linked_order_says_so_and_sends_nothing() {
 }
 
 #[test]
+fn cancel_anyway_sends_it_and_names_the_partner_that_ended() {
+    for mut h in [spot(&orders()), page(&orders(), false)] {
+        cancel(&mut h, 91, &["target"]);
+        let error = h.result(91).unwrap().clone().unwrap_err();
+        assert!(
+            error.contains(safe_cex_engine::error::CANCEL_LINKED),
+            "{error}"
+        );
+        h.event(Event::Command(Command::CancelOrdersWithoutStop {
+            command: 92,
+            ids: vec!["target".into()],
+        }));
+        let sent = h.take(ORDER);
+        assert_eq!(sent.method, Method::Delete);
+        assert!(
+            sent.url.contains("origClientOrderId=target"),
+            "{}",
+            sent.url
+        );
+        h.reply(sent.id, 200, "", &ack(12, "target", 5));
+        let read = h.take(LIST);
+        h.reply(read.id, 200, "", &both_ended());
+        assert!(h.result(92).unwrap().is_ok());
+        assert_eq!(warnings(&h), [GONE_TOO]);
+    }
+}
+
+#[test]
 fn a_cancel_of_both_ends_both_and_warns_of_nothing() {
     for mut h in [spot(&orders()), page(&orders(), false)] {
         cancel(&mut h, 91, &["target", "stop"]);
@@ -674,6 +702,48 @@ fn every_linked_order_of_two_lists_is_named() {
         let error = h.result(91).unwrap().clone().unwrap_err();
         for stop in ["stop loss at 9000", "stop loss at 8000"] {
             assert!(error.contains(stop), "{error}");
+        }
+    }
+}
+
+/// "Cancel anyway" on an order that filled meanwhile: its own status is read, as for any cancel.
+#[test]
+fn a_cancel_anyway_of_an_order_that_had_filled_is_not_a_success() {
+    for (status, filled, cancelled) in [("FILLED", "7", false), ("CANCELED", "0", true)] {
+        for mut h in [spot(&orders()), page(&orders(), false)] {
+            h.event(Event::Command(Command::CancelOrdersWithoutStop {
+                command: 92,
+                ids: vec!["target".into()],
+            }));
+            let sent = h.take(ORDER);
+            assert_eq!(sent.method, Method::Delete);
+            h.reply(
+                sent.id,
+                400,
+                "",
+                r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+            );
+            assert!(h.result(92).is_none(), "{:?}", h.result(92));
+            let read = h.take(ORDER);
+            assert_eq!(read.method, Method::Get);
+            let now = row(
+                12,
+                "target",
+                "LIMIT_MAKER",
+                "11000",
+                "0",
+                r#","orderListId":5"#,
+            )
+            .replace("NEW", status)
+            .replace(
+                r#""executedQty":"0""#,
+                &format!(r#""executedQty":"{filled}""#),
+            );
+            h.reply(read.id, 200, "", &now);
+            match h.result(92).unwrap() {
+                Ok(_) => assert!(cancelled),
+                Err(error) => assert!(!cancelled && error.contains("already filled"), "{error}"),
+            }
         }
     }
 }

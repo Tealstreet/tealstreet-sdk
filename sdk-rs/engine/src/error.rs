@@ -24,6 +24,9 @@ pub const POST_ONLY_REFUSED: &str = "the post-only order would have taken liquid
 /// (TEAL-1267). Consumers test that the message contains it, as other orders' results may follow,
 /// to offer the cancel without a stop.
 pub const CANCEL_HELD: &str = "cancelling now would leave the filled part without a stop";
+/// In the text of a cancel not sent because the venue would end the order's linked partner with
+/// it. The app offers "Cancel anyway" on it too, which ends both (`CancelOrdersWithoutStop`).
+pub const CANCEL_LINKED: &str = "and cancelling one cancels";
 
 /// How a cancel-all ends beside an unconfirmed order, which it cannot reach before it arrives.
 pub const UNCERTAIN_AFTER_CANCEL_ALL: &str =

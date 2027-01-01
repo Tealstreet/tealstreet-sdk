@@ -1786,7 +1786,8 @@ impl BinanceFutures {
             && !self.connection_ref(crate::Channel::Private).open;
         let (id, plan) = match command {
             Command::PlaceOrders { command, orders } => (command, self.plan_place(cx, &orders)),
-            Command::CancelOrders { command, ids } => {
+            Command::CancelOrders { command, ids }
+            | Command::CancelOrdersWithoutStop { command, ids } => {
                 let orders = ids
                     .iter()
                     .map(|id| {
