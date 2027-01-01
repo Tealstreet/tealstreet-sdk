@@ -4313,6 +4313,7 @@ impl Hyperliquid {
             let suppressed_at = self.account.suppressed.insert(id.clone(), cx.now);
             self.account.stops.remove(&id);
             cx.store.remove_orders(&[&id]);
+            cx.order_ended(&id);
             if let Some(c) = row.cloid
                 && self.account.records.get(c.as_ref()).is_none_or(|record| {
                     // No oid yet, or an oid-less trigger whose pending id is its cloid.

@@ -284,9 +284,9 @@ const { options } = await prepared.submit(signatures);
 
 `wallet` is any EIP-1193 provider. Connecting it and storing the key are the app's part.
 
-- **Say first what the visitor signs.** The key lies in the page, where the app's own code can read it. It
-  can trade with the whole account, but not withdraw. While an account is connected, the page signs the
-  server's trading requests for it without asking again.
+- **The page holds the new key and can trade with the whole account until the key expires, but cannot withdraw.** Say
+  so before the visitor signs, and that the app's own code can read the key. While an account is connected, the page
+  also signs the server's trading requests for it without asking again.
 - **The wallet may stay on any chain.** Pass the one it is on; nobody has to switch.
 - `requests` holds only what isn't approved yet, so it can be empty. Leave out `apiWallet` to have only
   the fee approved, for somebody who has an API wallet already.
@@ -307,8 +307,8 @@ functions fail with a `HyperliquidApprovalError`, whose `code` says why:
 | `noDeposit`           | the account has no money at Hyperliquid yet, which refuses every approval until then     |
 | `multisig`            | the account is a multisig at Hyperliquid, so one signature is not enough                 |
 | `notAWallet`          | the address is an API wallet, a sub-account or a vault                                   |
-| `nameTaken`           | an API wallet has this name; name it in `apiWallet.replaces` to go on                    |
-| `noFreeApiWallet`     | all three names are in use; name one of the error's `apiWallets` in `replaces` to go on  |
+| `nameTaken`           | another API wallet has this name; pass it as `apiWallet.replaces` to go on               |
+| `noFreeApiWallet`     | all three names are in use; pass one of the error's `apiWallets` as `replaces` to go on  |
 | `signatureMissing`    | not every request was signed; nothing was sent                                           |
 | `unreadableSignature` | Hyperliquid can't read this signature, for example a smart wallet's; nothing was sent    |
 | `wrongSigner`         | another account signed; nothing was sent                                                 |
@@ -320,8 +320,10 @@ After `noDeposit` or `refused`, prepare again: the old signatures count only onc
 
 Hyperliquid allows an account three API wallets with a name, so with two apps on two devices somebody reaches
 that. After `noFreeApiWallet` or `nameTaken`, show the names in the error's `apiWallets` and let the visitor choose
-the one to replace. Its key stops working at once, and the new one takes over its name. Ask first: another app or
-device may use it. This client never touches the API wallet without a name.
+the one to replace, and pass that entry as `replaces`. Its key stops working at once, and the new one takes over its
+name. Ask first: another app or device may use it. Both errors can also come from `submit`, which reads the names
+again right before it sends the API wallet: another device may have connected meanwhile. The fee goes first, so the
+message says if that is approved already. Prepare again then. This client never touches the API wallet without a name.
 
 ## Venues
 

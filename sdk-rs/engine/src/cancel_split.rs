@@ -169,6 +169,8 @@ struct Write {
     edits: Option<String>,
     /// The orders it places, in turn.
     places: Vec<Placed>,
+    /// `Splits::told` when it began: an earlier end is of no order it places.
+    began: u64,
     /// When the venue last accepted a request of it: a list read since shows what that left.
     accepted: Option<u64>,
 }
@@ -193,12 +195,13 @@ struct Landed {
 }
 
 impl Landed {
-    /// Its own row names it, under this ID or another. A leg's row says nothing about its entry.
+    /// Its own row names it now, under this ID or another. The kept copy of a row that a list left out
+    /// does not count, and a leg's row says nothing about its entry.
     fn shown(&self, store: &Store) -> bool {
         let own = |row: &Order| {
             row.parent_id.is_none() && row.client_order_id.as_deref() == Some(&self.id)
         };
-        store.last_known_order(&self.id).is_some() || store.orders().iter().any(own)
+        store.order(&self.id).is_some() || store.orders().iter().any(own)
     }
 
     /// A complete list was read since it was accepted.
@@ -426,6 +429,11 @@ pub(crate) struct Splits {
     writes: Vec<Write>,
     /// What those that ended left, until the venue says how it stands.
     landed: Vec<Landed>,
+    /// The orders the venue said have ended while an answer that may name them is still to come, each
+    /// with its number among all it said.
+    over: Vec<(u64, String)>,
+    /// How many ends the venue has told.
+    told: u64,
     /// The symbols (empty: the account) whose cancel-all ended Unknown, until a complete list asked for in this epoch or later.
     doubts: Vec<(String, u64)>,
     /// The IDs edits gave orders that a cancel here still names.
@@ -484,6 +492,7 @@ impl Splits {
                         rests: rests(own),
                     })
                     .collect(),
+                began: self.told,
                 accepted: None,
             },
             Command::AmendOrder { command, id, .. }
@@ -503,6 +512,7 @@ impl Splits {
                         .map(|symbol| vec![symbol]),
                     edits: Some(id.clone()),
                     places: Vec::new(),
+                    began: self.told,
                     accepted: None,
                 }
             }
@@ -523,13 +533,30 @@ impl Splits {
     fn catch_up(&mut self, store: &Store, locks: &OrderLocks) {
         (self.doubts).retain(|(on, since)| !locks.listed_since(on, *since));
         self.landed.retain(|own| !own.shown(store));
-        let (over, landed): (Vec<_>, Vec<_>) =
-            (std::mem::take(&mut self.landed).into_iter()).partition(|own| own.listed(locks));
-        self.landed = landed;
-        for own in self.sweeps.iter_mut().filter(|_| !over.is_empty()) {
-            let over = |id: &String| over.iter().any(|own| own.id == *id);
-            own.unlisted.retain(|id| !over(id));
-            own.strays.retain(|own| !over(&own.id));
+        let listed = self.landed.iter().filter(|own| own.listed(locks));
+        let listed: Vec<String> = listed.map(|own| own.id.clone()).collect();
+        self.forget(&listed);
+    }
+
+    /// Nothing of `ids` is open any more.
+    fn forget(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.landed.retain(|own| !ids.contains(&own.id));
+        for own in &mut self.sweeps {
+            own.unlisted.retain(|id| !ids.contains(id));
+            own.strays.retain(|own| !ids.contains(&own.id));
+        }
+    }
+
+    /// The venue said that order `id` has ended. That may come before the answer that names it.
+    pub(crate) fn over(&mut self, id: &str) {
+        let id = id.to_owned();
+        self.forget(std::slice::from_ref(&id));
+        if !self.writes.is_empty() {
+            self.over.push((self.told, id));
+            self.told += 1;
         }
     }
 
@@ -927,6 +954,12 @@ impl Splits {
                 self.renamed.extend(ids);
             }
             self.landed.extend(write.landed(&answer, locks));
+            let over: Vec<String> = self.over.iter().map(|(_, id)| id.clone()).collect();
+            self.forget(&over);
+            // Only a write that was under way when it was told may yet name one.
+            let oldest = self.writes.iter().map(|own| own.began).min();
+            self.over
+                .retain(|(at, _)| oldest.is_some_and(|began| *at >= began));
         }
         self.catch_up(store, locks);
         for own in &mut self.sweeps {
