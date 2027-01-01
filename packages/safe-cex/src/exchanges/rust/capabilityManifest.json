@@ -408,7 +408,7 @@
     "attachedStopStartsWhenWhole": false,
     "linkedSellExits": false,
     "linksRestingExits": false,
-    "closingOrdersOnlyClose": false,
+    "closingOrdersOnlyClose": true,
     "referrer": false,
     "startup": true,
     "trading": true,

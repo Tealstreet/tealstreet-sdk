@@ -533,3 +533,60 @@ fn a_census_whose_halves_release_either_side_of_the_unknown_write_does_not_relea
     place(&mut h, variant, 92);
     assert_eq!(posts(&h, variant), 1, "the follow-up census releases");
 }
+
+/// TEAL-1409: on Portfolio Margin a plain reduce-only order can only close, so it passes the
+/// fence. The variants not proven live, and every other shape, stay behind it.
+#[test]
+fn only_a_plain_portfolio_margin_close_passes_an_unknown_placement() {
+    let reduce = r#","reduceOnly":true"#;
+    for (variant, kind, extra, passes) in [
+        (Variant::PortfolioMargin, "market", reduce, true),
+        (
+            Variant::PortfolioMargin,
+            "limit",
+            r#","price":101,"reduceOnly":true"#,
+            true,
+        ),
+        (
+            Variant::PortfolioMargin,
+            "stop_market",
+            r#","price":90,"reduceOnly":true"#,
+            true,
+        ),
+        (
+            Variant::PortfolioMargin,
+            "take_profit_market",
+            r#","price":110,"reduceOnly":true"#,
+            true,
+        ),
+        (
+            Variant::PortfolioMargin,
+            "trailing_stop_market",
+            r#","distance":5,"reduceOnly":true"#,
+            false,
+        ),
+        (Variant::PortfolioMargin, "market", "", false),
+        (Variant::UsdM, "market", reduce, false),
+        (Variant::CoinM, "market", reduce, false),
+    ] {
+        let mut h = ready(variant);
+        unknown_placement(&mut h, variant, 70);
+        let amount = if variant == Variant::CoinM { 1.0 } else { 0.01 };
+        let order: PlaceOrderOpts = serde_json::from_str(&format!(
+            r#"{{"symbol":"{}","type":"{kind}","side":"sell","amount":{amount}{extra}}}"#,
+            symbol(variant)
+        ))
+        .unwrap();
+        h.event(Event::Command(Command::PlaceOrders {
+            command: 71,
+            orders: vec![order],
+        }));
+        let sent = h.requests.iter().any(|r| r.method == Method::Post);
+        assert_eq!(sent, passes, "{variant:?} {kind}{extra}: {:?}", h.paths());
+        assert_eq!(
+            refused_uncertain(&h, 71),
+            !passes,
+            "{variant:?} {kind}{extra}"
+        );
+    }
+}

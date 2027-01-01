@@ -3163,8 +3163,9 @@ mod tests {
                 attached_stop_starts_when_whole: any(&["bitunix", "blofin", "hyperliquid"], venue),
                 linked_sell_exits: any(&["okxspot", "okxdemospot"], venue),
                 links_resting_exits: any(&["okxspot", "okxdemospot"], venue),
-                // TEAL-1409: each cites its docs. OKX says so once it has read the account's level.
-                closing_orders_only_close: any(&["backpack", "kucoin"], venue),
+                // TEAL-1409: docs or a live check, cited at each. OKX says so once it has read the
+                // account's level, AsterDEX on a V3 connection.
+                closing_orders_only_close: any(&["backpack", "binancepm", "kucoin"], venue),
                 reduce_only_market: any(
                     &[
                         "bingx",
@@ -3299,7 +3300,7 @@ mod tests {
             "woo",
         ];
         /// Plain reduce-only orders only (TEAL-1409).
-        const CLOSING: [&str; 2] = ["backpack", "kucoin"];
+        const CLOSING: [&str; 3] = ["backpack", "binancepm", "kucoin"];
         let venues = [
             "coinbase",
             "coinbasespot",
