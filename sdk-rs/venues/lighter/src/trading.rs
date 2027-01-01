@@ -179,14 +179,16 @@ fn opens(order: &PlaceOrderOpts) -> bool {
 }
 
 impl Job {
-    /// It only waits for Lighter's own word on what it sent. A protective edit never gives way, nor
-    /// does a job whose next order closes or protects.
-    fn gives_way(&self) -> bool {
+    /// It only waits for Lighter's own word on what it sent. A protective edit never gives way.
+    fn waits_for_proof(&self) -> bool {
         self.waiting_plan
             && self.condition.is_some()
             && self.protection.is_none()
-            && (self.steps.is_empty() || self.opens || self.sweep.is_some())
             && (self.settled || self.sweep.is_some() || self.unproven())
+    }
+    /// It waits for that, and its next order, if any, neither closes nor protects.
+    fn gives_way(&self) -> bool {
+        self.waits_for_proof() && (self.steps.is_empty() || self.opens || self.sweep.is_some())
     }
     fn unproven(&self) -> bool {
         (self.proof.as_ref()).is_some_and(|proof| proof.outcome.is_none())
