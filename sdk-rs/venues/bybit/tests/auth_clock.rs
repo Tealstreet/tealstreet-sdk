@@ -224,6 +224,23 @@ fn a_lapsed_auth_is_never_the_key_refusal_even_on_bybit_clock() {
     }
 }
 
+/// TEALSTREET-NEXT-FR9: the demo exchange answers a lapsed auth with REST's 10002. A page that
+/// woke up is no failure, and one that stays down is the stream's, never the key's.
+#[test]
+fn a_lapsed_auth_that_carries_its_code_is_not_the_key_refusal_either() {
+    let frame = r#"{"success":false,"ret_msg":"invalid request, please check your server timestamp or recv_window param","op":"auth","ret_code":10002}"#;
+    let mut h = startup(Variant::Linear, None);
+    refuse_on_bybit_clock(&mut h, frame, 3);
+    assert!(notices(&h, code::AUTH_REJECTED).is_empty());
+    let unavailable = notices(&h, code::STREAM_UNAVAILABLE);
+    let levels: Vec<_> = unavailable.iter().map(|notice| notice.level).collect();
+    assert_eq!(levels, [Level::Warn, Level::Warn, Level::Error]);
+    for notice in &unavailable {
+        assert_eq!(field(notice, "authRefusal"), Some("lapsed"));
+        assert_eq!(field(notice, "venueCode"), Some("10002"));
+    }
+}
+
 /// Bybit names an invalid key on the private stream without a code: that is the
 /// key's refusal at once, classified like REST's 10003.
 #[test]
