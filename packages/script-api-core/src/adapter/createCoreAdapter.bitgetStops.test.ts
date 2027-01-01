@@ -151,17 +151,20 @@ describe('CoreAdapter reduce-only orders cut by a resting order', () => {
         beforeSend: async () => {},
       }));
       exchange.placeOrders.mockRejectedValueOnce(Object.assign(new Error('shutting down'), { outcome: 'notSent' }));
-      const { cuts, results } = await adapter.placeOrders([sell(10), sell(5)], 'hyperliquid');
+      const { cuts, results } = await adapter.placeOrders([sell(10), sell(8)], 'hyperliquid');
       expect(results?.map(({ parts }) => parts[0].outcome)).toEqual(['notSent', 'accepted']);
-      expect(cuts).toMatchObject([{ requestedSize: 5, sentSize: 1 }]);
+      expect(cuts).toMatchObject([{ requestedSize: 8, sentSize: 6 }]);
     });
 
     it('reports a cut partial close, and none when only the position caps it', async () => {
       const { adapter, exchange } = adapterFor();
-      expect((await adapter.placeOrder(sell(5), 'hyperliquid')).cut).toMatchObject({ requestedSize: 5, sentSize: 1 });
+      expect((await adapter.placeOrder(sell(8), 'hyperliquid')).cut).toMatchObject({ requestedSize: 8, sentSize: 6 });
+      // 6 of the 10 are free, so 5 fits (TEAL-1534): it used to go out as 1.
+      expect((await adapter.placeOrder(sell(5), 'hyperliquid')).cut).toBeUndefined();
+      expect(exchange.placeOrder.mock.calls[1][0].amount).toBe(5);
       exchange.store.orders = [];
       expect((await adapter.placeOrder(sell(20), 'hyperliquid')).cut).toBeUndefined();
-      expect(exchange.placeOrder.mock.calls[1][0].amount).toBe(10);
+      expect(exchange.placeOrder.mock.calls[2][0].amount).toBe(10);
     });
   });
 });
