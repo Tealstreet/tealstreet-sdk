@@ -254,7 +254,9 @@ fn a_full_market_close_is_not_cut_by_resting_orders_where_measured() {
         ("bitget", &unified, "hedged", "close", 0.01),
         ("bitgetusdc", &unified, "hedged", "close", 0.01),
         ("bitget", &unified, "hedged", "close 80%", 0.004),
-        ("bitget", &unified, "oneway", "close", 0.006),
+        ("bitget", &unified, "oneway", "close", 0.01),
+        ("bitget", &unified, "oneway", "close 80%", 0.004),
+        ("bitget", &classic, "oneway", "close", 0.006),
         ("bitget", &classic, "hedged", "close", 0.006),
         ("bitget", &absent, "hedged", "close", 0.006),
         ("bitunix", &classic, "hedged", "close", 0.01),
@@ -279,6 +281,49 @@ fn a_full_market_close_is_not_cut_by_resting_orders_where_measured() {
     Exec::default().handle(&request("close"), &mut p);
     let order = close_orders(&p.calls[0].2, &p.store).remove(0).unwrap();
     assert_eq!(order["amount"], 0.01);
+}
+/// The cut is said before the smaller order goes, in `close`'s words (TEAL-1520).
+#[test]
+fn a_cut_reduce_order_says_so_before_it_goes() {
+    let said = |p: &Port| -> Vec<Value> {
+        let logs = p.events.iter().filter(|(op, _)| op == "exec-log");
+        logs.map(|(_, data)| data["message"].clone()).collect()
+    };
+    let cut = |from: &str, to: &str| {
+        json!(format!(
+            "Reduced from {from} to {to}: 0.004 of your BTCUSDT position is reserved by 1 open close order"
+        ))
+    };
+    let mut p = port();
+    p.store["venue"] = json!("hyperliquid");
+    p.store["positions"] = json!([{"symbol":"BTCUSDT","side":"long","contracts":0.01}]);
+    p.store["orders"] = json!([{"symbol":"BTCUSDT","side":"sell","type":"limit","status":"open","amount":0.004,"price":49000}]);
+    for (command, sent, expected) in [
+        ("sell $500 reduce", vec![0.006], vec![cut("0.01", "0.006")]),
+        ("sell $250 reduce", vec![0.001], vec![cut("0.005", "0.001")]),
+        ("sell $500", vec![0.01], vec![]),
+    ] {
+        p.calls.clear();
+        p.events.clear();
+        Exec::default().handle(&request(command), &mut p);
+        let amounts: Vec<_> = p.calls.iter().map(|c| c.2[0]["amount"].clone()).collect();
+        assert_eq!(amounts, sent, "{command}");
+        assert_eq!(said(&p), expected, "{command}");
+    }
+    // Every rung above the resting order loses its size to it.
+    p.calls.clear();
+    p.events.clear();
+    Exec::default().handle(
+        &request("scale sell $1000 into 2 from 51000 to 52000 reduce taker"),
+        &mut p,
+    );
+    assert_eq!(p.calls[0].1, "placeOrders", "{:?}", p.events);
+    assert_eq!(said(&p).len(), 2);
+    // Nothing rests: nothing is said.
+    p.store["orders"] = json!([]);
+    p.events.clear();
+    Exec::default().handle(&request("sell $500 reduce"), &mut p);
+    assert!(said(&p).is_empty());
 }
 #[test]
 fn classified_noncrypto_refuses_and_innovation_remains_crypto() {

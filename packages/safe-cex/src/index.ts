@@ -475,6 +475,7 @@ export type { TxflowAgentOptions, TxflowAgentApproval, TxflowAgentAuthorization 
 export type { FilledPartsDue, OHLCVFrameRejection, OrderBookFrameRejection } from './exchanges/base';
 export {
   attachedStopStartsWhenWhole,
+  closingOrdersOnlyClose,
   enforcesReduceOnly,
   linkedSellExits,
   linksRestingExits,

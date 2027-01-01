@@ -82,12 +82,17 @@ struct View {
     /// sub-step plan reaches the run-time refusals a restore or market change can (AGT-286).
     skip_admission: std::cell::Cell<bool>,
     market: Option<safe_cex_algo_twap::RefusalMarket>,
+    /// The account's live updates are missing.
+    updates_missing: std::cell::Cell<bool>,
     /// The one symbol this view calls an option market.
     #[cfg(feature = "options")]
     option: Option<&'static str>,
 }
 
 impl TwapMarketView for View {
+    fn opens_without_updates(&self, _symbol: &str, _side: OrderSide) -> bool {
+        self.updates_missing.get()
+    }
     fn amount_rules(
         &self,
         _symbol: &str,
@@ -2583,4 +2588,70 @@ fn start_refusals_match_the_web_preflight() {
         differ.len(),
         differ.join("\n")
     );
+}
+
+/// Advances a running market TWAP second by second; the slices it sent and what it told.
+fn run_seconds(
+    book: &mut TwapBook,
+    id: &str,
+    env: &mut Env,
+    view: &View,
+    seconds: u32,
+) -> (usize, Vec<String>) {
+    let (mut sent, mut told) = (0, Vec::new());
+    for _ in 0..seconds {
+        env.advance(1_000.0);
+        let effects = book.wake(env, view);
+        sent += placements(&effects).len();
+        for effect in effects {
+            match effect {
+                TwapEffect::Warn { message } => told.push(message),
+                TwapEffect::PlaceOrder {
+                    settle_token: Some(token),
+                    ..
+                } => {
+                    book.placement_settled(id, token, Ok(vec!["o".into()]), env);
+                }
+                _ => {}
+            }
+        }
+    }
+    (sent, told)
+}
+
+#[test]
+fn a_twap_that_opens_waits_for_live_updates_and_one_that_closes_goes_on() {
+    for reduce_only in [false, true] {
+        let (mut book, mut env, view) =
+            (TwapBook::new("test-account"), Env::new(), View::default());
+        let (id, effects) = start(
+            &mut book,
+            &mut env,
+            &view,
+            json!({"reduceOnly": reduce_only}),
+        );
+        for effect in &effects {
+            if let TwapEffect::PlaceOrder {
+                settle_token: Some(token),
+                ..
+            } = effect
+            {
+                book.placement_settled(&id, *token, Ok(vec!["o".into()]), &mut env);
+            }
+        }
+        view.updates_missing.set(true);
+        // A slice is due every two minutes.
+        let (sent, told) = run_seconds(&mut book, &id, &mut env, &view, 300);
+        if reduce_only {
+            assert_eq!((sent, told.len()), (2, 0));
+            continue;
+        }
+        assert_eq!(sent, 0);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].starts_with("TWAP on BTCUSDT is paused"));
+        view.updates_missing.set(false);
+        let (sent, told) = run_seconds(&mut book, &id, &mut env, &view, 5);
+        assert_eq!(sent, 1, "the slice that waited goes out, once");
+        assert_eq!(told, ["TWAP on BTCUSDT goes on: live updates are back."]);
+    }
 }

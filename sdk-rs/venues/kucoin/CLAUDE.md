@@ -17,3 +17,6 @@ stop for the whole position therefore goes out as `closeOrder` without a size (`
 Futures 24h volume comes only from the snapshot channel: `volume` in coins, `turnover` in USDT (TEAL-1397, live
 2026-12-30). `allTickers` has none, and its `size` is one trade, so both start at 0. Never seed them from
 `contracts/active`: its `volumeOf24h` and `turnoverOf24h` are twice what the stream and the candles show.
+
+KuCoin Futures declares `closing_orders_only_close` (TEAL-1409): its docs reject or cancel a reduce-only order that would
+grow a position. It does not declare `enforces_reduce_only`, since a bracket's legs carry no flag of their own.

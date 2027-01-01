@@ -55,3 +55,7 @@ an average there is not the total in dollars over the size, and no difference of
 **More than one command can be under way (TEAL-1372).** What closes or cancels passes a write without an answer
 (`engine/src/beside.rs`), so find a job in `Trading::jobs` by its command or Plan, never by position. The legs of one
 whole-position order wait for each other. README "A write without an answer".
+
+A stop may move while another order is unconfirmed only when it can only close (TEAL-1409, `moves_stop_in_place`): a classic
+position or partial TP/SL plan that is no leg of an entry, or a UTA stop whose own row says so (`Account::closing`, VENUE_STATE
+version 3; older versions still read and keep those stops held).

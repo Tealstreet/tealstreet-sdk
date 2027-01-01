@@ -296,6 +296,18 @@ legs and its batch (`order_minimum::placement_refusal`). A stop or take profit i
 row is built (`small_stop::no_size`), which also covers the stops the SDK makes itself. Hyperliquid takes a
 size of 0 as the whole position. Only a stop that asks for no size at all is sent that way.
 
+## An account whose streams are refused (TEAL-1517)
+
+Hyperliquid can refuse an account's topics while reads still answer. Orders and positions then stay stale
+(`CoreCx::set_account_stream_refused`) until the account's state streams again and none of its topics waits for an
+answer: a read alone never makes them current.
+- Auto SL, grids and hosts go by those flags, as after a lost stream; Auto SL still places a missing first stop after
+  its wait. Chase and TWAP do not read them. Orders a trader sends are never held back by them.
+- The account asks again on a new socket after 30 s, then each time later, up to 5 minutes. The trader is told once.
+- A perps socket that opens but brings no account state is treated the same. Spot is read again every 10 s, so silence
+  alone leaves it current.
+- A refused setting topic (`activeAssetData`) or market topic loses only itself, with its own notice.
+
 ## Order stream protection evidence
 
 [WS orderUpdates](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions)

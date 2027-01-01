@@ -20,3 +20,7 @@ rows. After each push every listed row's PnL is the sum over its own stored posi
 while a position row is skipped. A push replaces only the wallets it names. `/account` refreshes the listed rows but
 lists none. On a USDT-only account the USDT row equals the account's balance. The TypeScript reference still adds up
 changes from 0.
+
+API V3 declares `closing_orders_only_close` (TEAL-1409), proven live in both position modes: a reduce-only order without a
+position is refused (-2022) or, once triggered, expires, and a larger one fills only the position. V1 was not checked and
+stays `false`; it is also what a connection that names no version gets.
