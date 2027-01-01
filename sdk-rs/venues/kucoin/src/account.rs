@@ -769,10 +769,18 @@ impl Kucoin {
         } else {
             "it gave no reason"
         };
+        let symbol = &order.symbol;
+        let base = cx.store.market(symbol).map(|market| market.base.as_str());
+        let left = match base {
+            Some(base) if safe_cex_engine::whole_stop::is_known(cx.store) => format!(
+                "Your position of {} {base} is still open without this {word}. Check your \
+                 position and its stop.",
+                safe_cex_engine::num::format(safe_cex_engine::num::significant15(open))
+            ),
+            _ => "Your position may still be open. Check your position and its stop.".to_owned(),
+        };
         let message = format!(
-            "Your {} {word} was triggered, but KuCoin cancelled it ({reason}). Your position may \
-             still be open. Check your position.",
-            order.symbol
+            "Your {symbol} {word} was triggered, but KuCoin cancelled it ({reason}). {left}"
         );
         let mut fields = vec![
             ("symbol", order.symbol.clone().into()),
@@ -785,7 +793,7 @@ impl Kucoin {
         if let Some(client_order_id) = order.client_order_id.clone() {
             fields.push(("clientOrderId", client_order_id.into()));
         }
-        cx.event(Level::Warn, code::CHILD_LEG_FAILED, message, fields);
+        cx.event(Level::Warn, code::STOP_CANCELLED_ON_FIRING, message, fields);
     }
     pub(crate) fn account_order_terminal(&mut self, cx: &mut Cx<'_, Pending>, parent: &str) {
         self.account.revision += 1;

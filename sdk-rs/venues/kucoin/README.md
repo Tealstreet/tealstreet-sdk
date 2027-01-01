@@ -148,8 +148,9 @@ KuCoin accepts a `closeOrder` stop while no position is open yet. When one of tw
 - `GET /api/v1/stopOrders` lists a resting `closeOrder` stop with `status: "done"` and size 0. Only `cancelExist` and
   `stopTriggered` say it has ended.
 - KuCoin reports the cancel of a fired stop as `triggered` on `advancedOrders`, then `canceled` with `filledSize` 0 on
-  `tradeOrders`, without a reason. While the position is shown open that is reported as `CHILD_LEG_FAILED` with
-  `fired: true`. A stop cancelled before it fires is called `cancel`, on `advancedOrders`, and stays silent.
+  `tradeOrders`, without a reason. While the position is shown open that is reported as `STOP_CANCELLED_ON_FIRING`,
+  with the size still open when the list is complete and up to date. A stop cancelled before it fires is called
+  `cancel`, on `advancedOrders`, and stays silent.
 - The stops KuCoin makes for an entry sent through `st-orders` carry the entry's size. One larger than what is left is
   cancelled the same way; the message covers it.
 
