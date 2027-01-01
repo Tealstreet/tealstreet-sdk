@@ -2,7 +2,6 @@
 #[allow(dead_code)]
 mod support;
 
-use safe_cex_engine::write_plan::ElementResult;
 use safe_cex_engine::{Action, Command, Event, Method, Outcome};
 use serde_json::{Value, json};
 use support::*;
