@@ -77,6 +77,8 @@ struct Apex {
     /// The state a new stop takes.
     new_stop: &'static str,
     timers: Vec<(safe_cex_engine::TimerId, f64)>,
+    /// The trader sends this while the first call of the command is out.
+    also: Option<Command>,
     command: safe_cex_engine::CommandId,
 }
 impl Apex {
@@ -107,6 +109,7 @@ impl Apex {
             fills_at_cancel: None,
             new_stop: "UNTRIGGERED",
             timers: vec![],
+            also: None,
             command: 500,
         }
     }
@@ -147,8 +150,10 @@ impl Apex {
                 Some("STOP_MARKET") => {
                     format!("place {}@{}", fields["size"], fields["triggerPrice"])
                 }
+                Some("MARKET") => format!("close {}", fields["size"]),
                 Some("LIMIT") => format!("order {}@{}", fields["size"], fields["price"]),
                 Some(_) => format!("profit {}@{}", fields["size"], fields["triggerPrice"]),
+                None if url.ends_with("/v3/delete-open-orders") => "cancel all".into(),
                 None => format!("cancel {}", fields["id"]),
             };
             self.writes.push(what);
@@ -169,7 +174,9 @@ impl Apex {
             let number = |name: &str| fields.get(name).map_or(0.0, |text| text.parse().unwrap());
             let (size, trigger) = (number("size"), number("triggerPrice"));
             let mut row = Row::stop(&id, &fields["clientOrderId"], size, trigger);
-            if fields["type"] == "LIMIT" {
+            if fields["type"] == "MARKET" {
+                (row.kind, row.status, row.filled) = ("MARKET", "FILLED", size);
+            } else if fields["type"] == "LIMIT" {
                 (row.kind, row.side, row.status) = ("LIMIT", "BUY", "OPEN");
             } else {
                 let closes = if self.opens == "LONG" { "SELL" } else { "BUY" };
@@ -183,10 +190,17 @@ impl Apex {
             }
             self.rows.push(row);
             serde_json::json!({"data":{"id":id}}).to_string()
+        } else if url.ends_with("/v3/delete-open-orders") {
+            for row in self.rows.iter_mut().filter(|row| row.rests()) {
+                row.status = "CANCELED";
+            }
+            r#"{"timeCost":6476}"#.into()
         } else if write {
             let id = form(request)["id"].clone();
             let filled = self.fills_at_cancel.take_if(|_| id == "parent");
-            let row = self.row(&id);
+            let Some(row) = self.rows.iter_mut().find(|row| row.id == id) else {
+                return Some(REAL_CANCEL.into());
+            };
             row.filled = filled.unwrap_or(row.filled);
             row.status = if row.filled >= row.size {
                 "FILLED"
@@ -251,22 +265,29 @@ impl Apex {
                     _ => {}
                 }
             }
+            let at = self.e.now;
             if let Some(ended) = self.ended.take() {
+                // What waited behind it goes out now.
+                for call in calls {
+                    self.answer(&call);
+                }
                 return ended;
             }
-            let at = self.e.now;
             if let Some(call) = (!calls.is_empty()).then(|| calls.remove(0)) {
                 for call in std::iter::once(call).chain(calls) {
                     match self.answer(&call) {
                         Some(body) => response(&mut self.e, &call, at, &body),
                         None => self.e.handle(
-                            at,
+                            at + 5000.0,
                             Event::HttpFailed {
                                 request: call.id,
                                 error: "lost",
                             },
                         ),
                     }
+                }
+                if let Some(also) = self.also.take() {
+                    self.e.handle(self.e.now, Event::Command(also));
                 }
                 continue;
             }
@@ -281,6 +302,14 @@ impl Apex {
         self.send(Command::CoverFilledPart {
             command: self.command,
             id: "parent".into(),
+        })
+    }
+    /// The trader's answer to a cancel that was held.
+    fn cancel_anyway(&mut self) -> Result<String, VenueError> {
+        self.command += 1;
+        self.send(Command::CancelOrdersWithoutStop {
+            command: self.command,
+            ids: vec!["parent".into()],
         })
     }
     fn cancel(&mut self, id: &str) -> Result<String, VenueError> {
@@ -403,18 +432,134 @@ fn a_stop_without_an_answer_is_not_sent_again_while_it_may_still_land() {
 }
 
 #[test]
-fn a_cancel_waits_for_the_stop() {
-    for lost in [false, true] {
-        let mut apex = Apex::with(4.0);
-        if lost {
-            apex.faults.push(("place", Fault::Drop));
-        } else {
-            apex.faults.push(("place", Fault::Refuse));
-        }
+fn a_cancel_waits_for_the_stop_and_pressing_again_tries_again() {
+    let mut apex = Apex::with(4.0);
+    for _ in 0..2 {
+        apex.faults.push(("place", Fault::Refuse));
+        let error = apex.cancel("parent").unwrap_err();
+        // It is still open, why, and the words hosts offer "Cancel anyway" on.
+        assert!(
+            error.message.contains("was not cancelled"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("ApeX refused a separate stop"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains(CANCEL_HELD), "{}", error.message);
+        assert_eq!(apex.writes, ["place 4@50000"]);
+        assert_eq!(apex.row("parent").status, "OPEN");
+    }
+    apex.cancel("parent").unwrap();
+    assert_eq!(apex.writes, ["place 4@50000", "cancel parent"]);
+}
+
+#[test]
+fn a_cancel_behind_a_stop_without_an_answer_never_places_a_second_one() {
+    let mut apex = Apex::with(4.0);
+    apex.faults.push(("place", Fault::Drop));
+    let error = apex.cancel("parent").unwrap_err();
+    assert!(error.message.contains(CANCEL_HELD), "{}", error.message);
+    assert_eq!(apex.writes, ["place 4@50000"]);
+    let error = apex.cancel("parent").unwrap_err();
+    assert!(error.message.contains(CANCEL_HELD), "{}", error.message);
+    assert!(apex.writes.is_empty(), "{:?}", apex.writes);
+    apex.cancel_anyway().unwrap();
+    assert_eq!(apex.writes, ["cancel parent"]);
+    // It had landed after all.
+    let mut apex = Apex::with(4.0);
+    apex.faults.push(("place", Fault::Lose));
+    apex.cancel("parent").unwrap_err();
+    apex.cancel("parent").unwrap();
+    assert_eq!(apex.writes, ["cancel parent"]);
+}
+
+#[test]
+fn a_cancel_is_never_held_by_a_stop_that_cannot_work() {
+    // Under the market's minimum no try can succeed, so it goes at once and says so.
+    let mut apex = Apex::with(4.0);
+    (apex.e.store_mut()).update_markets(|market| market.limits.amount.min = 5.0);
+    apex.cancel("parent").unwrap();
+    assert_eq!(apex.writes, ["cancel parent"]);
+    assert!(
+        apex.told
+            .iter()
+            .any(|text| text.contains("so it has no stop")),
+        "{:?}",
+        apex.told
+    );
+    // Past its price the stop fires at once, which closes the filled part.
+    let mut apex = Apex::with(4.0);
+    apex.new_stop = "FILLED";
+    apex.cancel("parent").unwrap();
+    assert_eq!(apex.writes, ["place 4@50000", "cancel parent"]);
+    // One ApeX refuses every time still leaves the trader's own way out.
+    let mut apex = Apex::with(4.0);
+    apex.new_stop = "CANCELED";
+    for _ in 0..2 {
         let error = apex.cancel("parent").unwrap_err();
         assert!(error.message.contains(CANCEL_HELD), "{}", error.message);
-        assert!(!apex.writes.iter().any(|write| write.starts_with("cancel")));
-        assert_eq!(apex.row("parent").status, "OPEN");
+    }
+    apex.cancel_anyway().unwrap();
+    assert_eq!(apex.writes, ["cancel parent"]);
+}
+
+#[test]
+fn a_cancel_ends_soon_when_apex_answers_nothing() {
+    for silent in ["open-orders", "/v3/account"] {
+        let mut apex = Apex::with(4.0);
+        apex.faults = vec![(silent, Fault::Drop); 40];
+        let began = apex.e.now;
+        let error = apex.cancel("parent").unwrap_err();
+        assert!(error.message.contains(CANCEL_HELD), "{}", error.message);
+        assert!(apex.writes.is_empty(), "{:?}", apex.writes);
+        assert!(apex.e.now - began < 30_000.0, "{}", apex.e.now - began);
+        apex.faults.clear();
+        apex.cancel("parent").unwrap();
+        assert_eq!(apex.writes, ["place 4@50000", "cancel parent"]);
+    }
+}
+
+#[test]
+fn a_cancel_of_the_whole_market_waits_for_no_stop() {
+    let mut apex = Apex::with(4.0);
+    apex.command += 1;
+    apex.send(Command::CancelSymbolOrders {
+        command: apex.command,
+        symbol: "BTCUSDT".into(),
+    })
+    .unwrap();
+    assert_eq!(apex.writes, ["cancel all"]);
+}
+
+#[test]
+fn what_the_trader_sends_goes_before_a_stop_nobody_waits_for() {
+    let close = || Command::PlaceOrders {
+        command: 900,
+        orders: vec![order(
+            serde_json::json!({"type":"market","side":"sell","amount":4,"reduceOnly":true}),
+        )],
+    };
+    let mut apex = Apex::with(4.0);
+    apex.also = Some(close());
+    let error = apex.keep().unwrap_err();
+    assert_eq!(error.outcome, Some(Outcome::NotSent), "{}", error.message);
+    assert!(
+        !apex.writes.iter().any(|write| write.starts_with("place")),
+        "{:?}",
+        apex.writes
+    );
+    // Not twice in a row, or a busy account would never get its stop.
+    let mut apex = Apex::with(4.0);
+    for (left, stop) in [(true, false), (false, true)] {
+        apex.also = Some(Command::CancelOrders {
+            command: 900 + apex.command,
+            ids: vec!["another".into()],
+        });
+        assert_eq!(apex.keep().is_err(), left);
+        assert_eq!(apex.writes.contains(&"place 4@50000".to_owned()), stop);
     }
 }
 
@@ -507,12 +652,7 @@ fn a_short_gets_a_stop_that_buys() {
 #[test]
 fn a_cancel_told_to_go_without_a_stop_goes_at_once() {
     let mut apex = Apex::with(4.0);
-    apex.command += 1;
-    apex.send(Command::CancelOrdersWithoutStop {
-        command: apex.command,
-        ids: vec!["parent".into()],
-    })
-    .unwrap();
+    apex.cancel_anyway().unwrap();
     assert_eq!(apex.writes, ["cancel parent"]);
     // The trader named the stop as well.
     let mut apex = Apex::with(4.0);

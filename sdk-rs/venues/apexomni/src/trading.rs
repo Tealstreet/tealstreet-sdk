@@ -182,6 +182,10 @@ impl Job {
     }
     fn next_call(&self) -> SerialCall {
         match self.steps.front() {
+            Some(Step::Write(_, Accepted::Part(call), ..)) if call.reads() => SerialCall {
+                timeout_ms: filled_part::READ_TIMEOUT_MS,
+                ..read_call()
+            },
             Some(Step::Write(request, ..)) if request.method == safe_cex_engine::Method::Get => {
                 read_call()
             }

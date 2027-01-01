@@ -19,6 +19,10 @@ const RULES: Rules = Rules {
     keep: NAMESPACE.len(),
 };
 const READ_MS: u32 = 500;
+/// ApeX carries out one command at a time, so a cancel or a close may wait behind these reads: no single one,
+/// and no phase of them, may take long.
+pub(super) const READ_TIMEOUT_MS: u32 = 5_000;
+const PHASE_MS: f64 = 15_000.0;
 /// The most rows one page of the order history holds.
 const PAGE: usize = 100;
 /// Orders remembered as settled.
@@ -121,6 +125,8 @@ pub(super) struct FilledPart {
     /// When the read now out was first asked for, and how often it was.
     asked: f64,
     tries: u32,
+    /// When the present phase began: judging, placing or cancelling.
+    began: f64,
     /// The stop going out now. Inside a cancel the engine lets nothing else be placed.
     pub(super) sends: Option<Order>,
     placed: Option<String>,
@@ -142,6 +148,7 @@ impl FilledPart {
             sources: HashMap::new(),
             asked: 0.0,
             tries: 0,
+            began: f64::INFINITY,
             sends: None,
             placed: None,
             dropping: VecDeque::new(),
@@ -226,6 +233,8 @@ pub(super) struct Memory {
     stops: Stops,
     /// Orders whose filled part a command looked after, or the trader gave up, or was told about.
     settled: HashSet<String>,
+    /// The last `Keep` stepped aside for another command; the next one goes through.
+    yielded: bool,
 }
 impl Memory {
     /// Whether this is the first time.
@@ -387,6 +396,9 @@ impl ApexOmni {
                 return Ok(());
             };
             (part.tries, part.asked) = (0, cx.now);
+            if part.plan.stage != Stage::Judging || part.began > cx.now {
+                part.began = cx.now;
+            }
             if let Some(id) = part.dropping.pop_front() {
                 job.steps.push_back(Call::Drop(id).step());
                 return Ok(());
@@ -613,7 +625,8 @@ impl ApexOmni {
             // A call that fails outright can take its whole time limit.
             part.tries += if answered { 1 } else { limit.div_ceil(3) };
         }
-        let last = job.part.as_ref().is_none_or(|part| part.tries >= limit);
+        let last = (job.part.as_ref())
+            .is_none_or(|part| part.tries >= limit || cx.now - part.began > PHASE_MS);
         let read = match body {
             Some(body) => self.part_read(cx, &mut job, call, body, last),
             None => Ok(false),
@@ -633,7 +646,23 @@ impl ApexOmni {
         if let Some(part) = job.part.as_mut() {
             tell(cx, &mut part.plan);
         }
+        let (went, again) = match self.steps_aside(&job) {
+            true => (Err(not_sent("Another command went first")), None),
+            false => (went, again),
+        };
         self.part_go_on(cx, delivery, job, went, answered, again);
+    }
+
+    /// Nobody waits for a `Keep`, which is asked for again, so while nothing is written yet what the trader sends
+    /// goes first. Not twice in a row, or a busy account would never get its stop.
+    fn steps_aside(&mut self, job: &Job) -> bool {
+        let part = job.part.as_ref();
+        let waits = part.is_some_and(|p| p.plan.keeps() && p.plan.stage == Stage::Judging);
+        if !waits || self.trading.queue.is_empty() {
+            return false;
+        }
+        self.trading.memory.yielded = !self.trading.memory.yielded;
+        self.trading.memory.yielded
     }
 
     /// Takes one answer in. `Ok(false)` asks again, unless this was the `last` try.

@@ -248,7 +248,13 @@ a partly filled order that ends that way, or outside Tealstreet, raises one warn
 An edit counts these stops as its own, and ties the stops it places the same way, so neither places a second one
 (`Trading::adopt`). The edit's own steps stay in `src/trading/separate.rs`, since they move a take profit too.
 
-These calls occupy ApeX's one command queue: another command waits until they end. Pins: `tests/trading/filled_part_stop.rs`.
+A held cancel can be pressed again, which tries again, and the trader's own "Cancel anyway" always cancels
+(`CancelOrdersWithoutStop`). A part under the market's minimum never holds one: it goes at once, and the trader is told
+that the part has no stop. A stop past its price fires at once and closes the part.
+
+ApeX carries out one command at a time, so another one waits behind these calls. A read gets 5 s and each phase 15 s; then
+the command ends, with nothing cancelled that could be left bare. `CoverFilledPart`, which nobody waits for, steps aside
+for what the trader sends while it has written nothing, but not twice in a row. Pins: `tests/trading/filled_part_stop.rs`.
 Not yet tried live: the command itself, and the rows of `/v3/history-orders` (from ApeX's documentation).
 
 ## Part fill warning (TEAL-1431)
