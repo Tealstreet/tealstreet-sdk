@@ -32,16 +32,26 @@ export type ReduceOrderLock = {
   locked: number;
   /** How many resting close orders keep it. */
   orders: number;
+  /** How many earlier orders of the same call keep it, if any do. */
+  batch?: number;
 };
 
-/** "X of your <symbol> position is reserved by N open close orders", in base units at the market's precision. */
+const counted = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`;
+
+/**
+ * "X of your <symbol> position is reserved by N open close orders", in base units at the market's precision. Orders of
+ * the same call follow: "... and 2 earlier orders of this batch".
+ */
 export const reservedText = (
-  lock: Pick<ReduceOrderLock, 'symbol' | 'locked' | 'total' | 'orders'>,
+  lock: Pick<ReduceOrderLock, 'symbol' | 'locked' | 'total' | 'orders' | 'batch'>,
   precision: number,
 ): string =>
   // Close orders can outsize the position; never say more is reserved than is held.
   `${formatAmount(Math.min(lock.locked, lock.total), precision)} of your ${lock.symbol} position is reserved by ` +
-  `${lock.orders} open close order${lock.orders === 1 ? '' : 's'}`;
+  [
+    ...(lock.orders > 0 || !lock.batch ? [counted(lock.orders, 'open close order', 'open close orders')] : []),
+    ...(lock.batch ? [counted(lock.batch, 'earlier order of this batch', 'earlier orders of this batch')] : []),
+  ].join(' and ');
 
 /** "Reduced from 1 to 0.5: 0.5 of your <symbol> position is reserved by 1 open close order". */
 export const cutText = (lock: ReduceOrderLock, precision: number): string =>
@@ -65,6 +75,18 @@ export const formatAmount = (amount: number, precision: number): string => {
   const decimals = Math.min(12, Math.max(0, (mantissa.split('.')[1]?.length ?? 0) - Number(exponent)));
   return String(Number(amount.toFixed(decimals)));
 };
+
+/** The orders of a batch before this one left nothing for it, so it is not sent. The others still go. */
+export class BatchOrderLeftOutError extends Error {
+  constructor(lock: Omit<ReduceOrderLock, 'sent'>, precision: number) {
+    super(`Order of ${formatAmount(lock.requested, precision)} not sent: ${reservedText(lock, precision)}`);
+    this.name = 'BatchOrderLeftOutError';
+  }
+}
+
+/** A stop or take profit is the other way out of the same position, so it takes nothing from a close beside it. */
+const fillsUntriggered = (o: PlaceOrderOpts): boolean =>
+  (o.type === OrderType.Market || o.type === OrderType.Limit) && !o.triggerPrice;
 
 /** What a close order still holds: its unfilled part. */
 const unfilled = (order: Order): number => Math.max(0, order.amount - (order.filled || 0));
@@ -106,6 +128,7 @@ export const downSizeReduceOrder = (
     exchangeName,
     locksPositionSize = false,
     bitgetAccountMode,
+    batch = [],
     onLocked,
   }: {
     exchangeName?: string;
@@ -113,6 +136,8 @@ export const downSizeReduceOrder = (
     locksPositionSize?: boolean;
     /** The exchange's detected mode. Only `'uta'` frees stops and take profits; undetected counts them. */
     bitgetAccountMode?: 'classic' | 'uta';
+    /** The orders of the same call sized before this one. */
+    batch?: readonly PlaceOrderOpts[];
     /** Told whenever resting orders, not the position's own size, cut the order. */
     onLocked?: (lock: ReduceOrderLock) => void;
   } = {},
@@ -155,28 +180,57 @@ export const downSizeReduceOrder = (
   const frees = (o: Order) =>
     bitgetAccountMode === 'uta' && (o.type === OrderType.StopLoss || o.type === OrderType.TakeProfit);
   const holds = (o: Order) => o.reduceOnly && unfilled(o) > 0 && !frees(o);
-  const holding = locksPositionSize && !ignoresResting ? orders.filter((o) => resting(o) && holds(o)) : [];
+
+  // Earlier orders of the same call are in no list yet, so they are counted here (TEAL-1534).
+  const earlier = batch.filter(
+    (o) =>
+      o.reduceOnly &&
+      o.symbol === order.symbol &&
+      o.side === order.side &&
+      fillsUntriggered(o) &&
+      fillsUntriggered(order),
+  );
+  const taken = earlier.reduce((sum, o) => sum + nativeToBase(o.amount), 0);
+  // Beside them it no longer closes the whole position, so nothing says the resting orders give way.
+  const skipsResting = ignoresResting && earlier.length === 0;
+
+  const holding = locksPositionSize && !skipsResting ? orders.filter((o) => resting(o) && holds(o)) : [];
   const locked = heldSize(holding);
   const free = position.contracts - locked;
-  if (holding.length > 0 && roundToNearestMultiple(Math.max(0, free), precision) <= 0) {
+  if (holding.length > 0 && earlier.length === 0 && roundToNearestMultiple(Math.max(0, free), precision) <= 0) {
     throw new ReduceOrderLockedError(
       { symbol: order.symbol, requested: orderAmountBase, total: position.contracts, locked, orders: holding.length },
       precision,
     );
   }
 
-  let reducedSize = Math.min(orderAmountBase, free);
   const ordersAhead = orders.filter(
     (o) =>
-      !ignoresResting &&
+      !skipsResting &&
       resting(o) &&
       !holding.includes(o) &&
       o.type === OrderType.Limit &&
       (positionMode !== PositionMode.Hedged || o.reduceOnly) &&
       ((order.side === OrderSide.Buy && o.price >= price) || (order.side === OrderSide.Sell && o.price <= price)),
   );
+  // What those leave, not the requested size, is what they take from: a close that fits keeps its size (TEAL-1534).
+  let available = free - taken;
   for (const o of ordersAhead) {
-    reducedSize -= o.amount;
+    available -= o.amount;
+  }
+  const reducedSize = Math.min(orderAmountBase, available);
+  const reserved = locked + ordersAhead.reduce((sum, o) => sum + o.amount, 0) + taken;
+  const lock = {
+    symbol: order.symbol,
+    requested: orderAmountBase,
+    total: position.contracts,
+    locked: reserved,
+    orders: holding.length + ordersAhead.length,
+    ...(earlier.length > 0 ? { batch: earlier.length } : {}),
+  };
+  // Alone, such an order goes out as asked, for the exchange to decide. Here we know who took the size.
+  if (earlier.length > 0 && !(roundToNearestMultiple(Math.max(0, reducedSize), precision) > 0)) {
+    throw new BatchOrderLeftOutError(lock, precision);
   }
 
   if (reducedSize <= 0) {
@@ -193,17 +247,9 @@ export const downSizeReduceOrder = (
       `MEXC reduce requested ${order.amount} native contracts but downsizing would send ${nativeAmount}; cancel conflicting orders or request the available quantity explicitly`,
     );
   }
-  const reserved = locked + ordersAhead.reduce((sum, o) => sum + o.amount, 0);
   const unreserved = roundToNearestMultiple(Math.min(orderAmountBase, position.contracts), precision);
   if (reserved > 0 && rounded < unreserved) {
-    onLocked?.({
-      symbol: order.symbol,
-      requested: orderAmountBase,
-      sent: rounded,
-      total: position.contracts,
-      locked: reserved,
-      orders: holding.length + ordersAhead.length,
-    });
+    onLocked?.({ ...lock, sent: rounded });
   }
   return {
     ...order,

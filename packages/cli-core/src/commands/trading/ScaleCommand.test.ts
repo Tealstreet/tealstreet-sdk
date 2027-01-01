@@ -838,3 +838,19 @@ describe.each(['buy', 'sell'])('ScaleCommand — submitted-price budget for %s',
     expect(store.getBudgetSpent()).toBe(0);
   });
 });
+
+// TEAL-1534: the rungs of one reduce ladder share the position.
+it.each([
+  ['$500', '5', [0.002, 0.002, 0.002, 0.002, 0.002], 0],
+  ['$600', '4', [0.003, 0.003, 0.003, 0.001], 1],
+  ['$750', '5', [0.003, 0.003, 0.003, 0.001], 2],
+])('a reduce ladder of %s in %s goes as %j', async (size, count, sizes, said) => {
+  const ex = makeExchange();
+  ex.name = 'hyperliquid';
+  ex.store!.positions = [{ id: 'p', symbol: 'BTCUSDT', side: 'long', contracts: 0.01, notional: 500 }] as never;
+  const context = ctx(['scale', 'sell', size, 'into', count, 'from', '49999.96', 'to', '50000', 'reduce'], ex);
+  expect((await new ScaleCommand().execute(context)).success).toBe(true);
+  expect(placedOrders(ex).map(({ amount }) => amount)).toEqual(sizes);
+  const { printWarning } = context.adapter as unknown as Record<string, ReturnType<typeof vi.fn>>;
+  expect(printWarning.mock.calls.filter(([text]) => String(text).includes('of this batch'))).toHaveLength(said);
+});
