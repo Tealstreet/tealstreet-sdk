@@ -723,7 +723,7 @@ pub enum VenueAction {
     /// venue with `Capabilities::attached_stop_starts_when_whole`.
     FilledPartsDue,
     /// Reads one ticker into the store unless its price is already current
-    /// (`Venue::stale_tickers`). Fails when the price could not be read.
+    /// (`Venue::ticker_stale`). Fails when the price could not be read.
     #[cfg(feature = "command-ticker-interest")]
     ReadTicker { symbol: String },
     /// Succeeds only once a positions read issued after this command has
@@ -3832,6 +3832,13 @@ impl<P> Cx<'_, P> {
         self.core().notice_error(level, code, error)
     }
 
+    /// The exchange itself said that order `id` has ended, so nothing of it is open. Never for an
+    /// order that was only replaced, left out of a list or assumed to be cancelled.
+    pub fn order_ended(&mut self, _id: &str) {
+        #[cfg(feature = "cancel-split")]
+        self.io.core.cancel_splits.over(_id);
+    }
+
     /// The venue took this acknowledged order. A venue that decides after its placement
     /// answer reports each order's decision here or through [`Self::exchange_cancelled`], so a
     /// host can wait for it; an undecided row is reported through neither. Call it for every
@@ -6218,10 +6225,10 @@ pub trait Venue {
         None
     }
 
-    /// Tickers whose stored price may be old because nothing streams them
-    /// (`ticker_interest`). An algo reads one again before it prices an order from it.
-    fn stale_tickers(&self, _store: &Store, _now: f64) -> Vec<String> {
-        Vec::new()
+    /// The stored price may be old because nothing streams this ticker
+    /// (`ticker_interest`). It is read again before an order is priced from it.
+    fn ticker_stale(&self, _store: &Store, _symbol: &str, _now: f64) -> bool {
+        false
     }
 
     /// The smallest order on `market`, in this venue's order-amount units. The
@@ -7685,9 +7692,17 @@ impl<V: Venue> Engine<V> {
         self.venue.capabilities()
     }
 
-    /// The venue's [`Venue::stale_tickers`], for hosts whose algos price orders.
+    /// [`Venue::ticker_stale`], for a host about to price an order.
+    pub fn ticker_stale(&self, symbol: &str, now: f64) -> bool {
+        self.venue.ticker_stale(&self.store, symbol, now)
+    }
+
+    /// Every [`Venue::ticker_stale`] row, for hosts whose algos price orders.
     pub fn stale_tickers(&self, now: f64) -> Vec<String> {
-        self.venue.stale_tickers(&self.store, now)
+        let rows = self.store.tickers().iter().map(|ticker| &ticker.symbol);
+        rows.filter(|symbol| self.ticker_stale(symbol, now))
+            .cloned()
+            .collect()
     }
 
     /// The venue's [`Venue::order_minimum`], for hosts whose algos size orders
@@ -12272,6 +12287,10 @@ mod streaming_tests {
                 );
                 return;
             }
+            if let Some(id) = text.strip_prefix("ended:") {
+                cx.order_ended(id);
+                return;
+            }
             #[cfg(feature = "order-locks")]
             if text == "write-order" {
                 cx.request(
@@ -13292,6 +13311,125 @@ mod streaming_tests {
             assert_eq!(sent(&mut engine).last().unwrap(), asked);
             answer(&mut engine, 2, "ok");
             assert_eq!(ended(&mut engine), [(2, "done".into())]);
+        }
+    }
+
+    /// An order that was listed and then filled, or was cancelled elsewhere, is no longer asked for,
+    /// also where the exchange does not report its end. Hosts take the actions after every event.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_does_not_ask_for_an_order_that_was_listed_and_ended() {
+        use crate::model::OrderStatus;
+        let limit = r#""type":"limit","side":"buy""#;
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        let event = |engine: &mut Engine<StreamVenue>| {
+            let (socket, text) = (SocketId(1), "x");
+            engine.handle(1., Event::WsMessage { socket, text });
+            ended(engine);
+        };
+        for end in [Some(OrderStatus::Closed), Some(OrderStatus::Canceled), None] {
+            // Alone, or beside a stop that is still being placed, so by ID.
+            for beside in [false, true] {
+                let case = format!("{end:?}, beside {beside}");
+                let mut engine = with_orders(&["1"]);
+                engine.venue.scoped = false;
+                place(&mut engine, 1, limit);
+                answer(&mut engine, 1, "now 8");
+                event(&mut engine);
+                list(&mut engine, "8", limit);
+                event(&mut engine);
+                match end {
+                    Some(status) => {
+                        engine.store.update_order("8", |row| row.status = status);
+                    }
+                    None => engine.store.remove_orders(&["8"]),
+                }
+                event(&mut engine);
+                engine.store.remove_orders(&["8"]);
+                event(&mut engine);
+                if beside {
+                    place(&mut engine, 3, stop);
+                }
+                sent(&mut engine);
+                cancel_all(&mut engine, 2);
+                let first = if beside { "c2:1" } else { "s2:A" };
+                assert_eq!(sent(&mut engine), [first], "{case}");
+                answer(&mut engine, 2, "ok");
+                if beside {
+                    // Nothing is left to spare, so the coin's own request goes last.
+                    answer(&mut engine, 3, "refused");
+                    ended(&mut engine);
+                    assert_eq!(sent(&mut engine), ["s2:A"], "{case}");
+                    answer(&mut engine, 2, "ok");
+                }
+                assert_eq!(ended(&mut engine), [(2, "done".into())], "{case}");
+                assert!(sent(&mut engine).is_empty(), "{case}");
+            }
+        }
+    }
+
+    /// The exchange may say that an order ended before or after it answers for it, or while the
+    /// cancel-all runs. A removed row alone says nothing of the kind.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_does_not_ask_for_an_order_the_exchange_ended() {
+        let limit = r#""type":"limit","side":"buy""#;
+        let say = |engine: &mut Engine<StreamVenue>, text: &str| {
+            let socket = SocketId(1);
+            engine.handle(1., Event::WsMessage { socket, text });
+        };
+        for (told, asked) in [
+            ("before", false),
+            ("after", false),
+            ("meanwhile", false),
+            ("beside", false),
+            ("another", true),
+            ("removed", true),
+            ("a list dropped its row", true),
+        ] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.scoped = false;
+            place(&mut engine, 1, limit);
+            match told {
+                "before" => say(&mut engine, "ended:8"),
+                "beside" => {
+                    cancel_all(&mut engine, 2);
+                    say(&mut engine, "ended:8");
+                }
+                _ => {}
+            }
+            answer(&mut engine, 1, "now 8");
+            match told {
+                "after" => say(&mut engine, "ended:8"),
+                "another" => say(&mut engine, "ended:7"),
+                "removed" => {
+                    engine.store.remove_orders(&["8"]);
+                    say(&mut engine, "x");
+                }
+                "a list dropped its row" => {
+                    let rows = engine.store.orders().to_vec();
+                    list(&mut engine, "8", limit);
+                    say(&mut engine, "x");
+                    engine.store.set_orders(rows);
+                    say(&mut engine, "x");
+                }
+                _ => {}
+            }
+            if told != "beside" {
+                cancel_all(&mut engine, 2);
+            }
+            if told == "meanwhile" {
+                say(&mut engine, "ended:8");
+            }
+            answer(&mut engine, 2, "ok");
+            let mut all = ended(&mut engine);
+            let last = sent(&mut engine).pop().unwrap();
+            assert_eq!(last, if asked { "c2:8" } else { "s2:A" }, "{told}");
+            if asked {
+                answer(&mut engine, 2, "ok");
+                all.extend(ended(&mut engine));
+            }
+            assert_eq!(all.last(), Some(&(2, "done".into())), "{told}");
         }
     }
 

@@ -134,6 +134,8 @@ fn page_engine_options(options: Options) -> (Engine<Hyperliquid>, Vec<String>) {
                     let body = match read.as_str() {
                         "metaAndAssetCtxs" => META.to_owned(),
                         "perpDexs" => "[null]".into(),
+                        // Whose the signer is (`account_owner.rs`).
+                        "userRole" => r#"{"role":"missing"}"#.into(),
                         other => panic!("frame-fed start read {other}"),
                     };
                     reads.push(read);
@@ -165,6 +167,23 @@ fn requests(e: &mut Engine<Hyperliquid>) -> Vec<HttpRequest> {
     sent
 }
 
+/// The writes a leverage or margin change sends, once the read it starts with is answered.
+fn change_requests(e: &mut Engine<Hyperliquid>) -> Vec<HttpRequest> {
+    let mut sent = Vec::new();
+    for action in prepared_now(e) {
+        match action {
+            Action::Http(read) if support::reads_setting(&read) => {
+                let body = support::unchanged_setting(e, &read);
+                reply(e, &read, 200, &body);
+            }
+            Action::Http(request) => sent.push(request),
+            _ => {}
+        }
+    }
+    sent.extend(requests(e));
+    sent
+}
+
 fn place(e: &mut Engine<Hyperliquid>) -> Vec<HttpRequest> {
     let order: PlaceOrderOpts = serde_json::from_str(
         r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
@@ -181,12 +200,10 @@ fn place(e: &mut Engine<Hyperliquid>) -> Vec<HttpRequest> {
 }
 
 #[test]
-fn frame_fed_start_reads_only_public_metadata_and_opens_no_socket() {
-    let (e, reads) = page_engine();
-    assert_eq!(
-        reads,
-        ["metaAndAssetCtxs", "perpDexs"].map(String::from).to_vec()
-    );
+fn frame_fed_start_reads_only_metadata_and_its_signers_account_and_opens_no_socket() {
+    let (e, mut reads) = page_engine();
+    reads.sort();
+    assert_eq!(reads, ["metaAndAssetCtxs", "perpDexs", "userRole"]);
     assert!(e.store().loaded().markets);
 }
 
@@ -422,7 +439,7 @@ fn a_leverage_write_before_the_source_settings_refuses_visibly_then_uses_them() 
     let frame = source.snapshot_frame(1500.0).to_vec();
     e.apply_frame(1500.0, &frame, true).unwrap();
     set(&mut e, 10);
-    let sent = requests(&mut e);
+    let sent = change_requests(&mut e);
     assert_eq!(sent.len(), 1, "{sent:?}");
     let body: Value = serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap();
     assert_eq!(body["action"]["type"], "updateLeverage");
@@ -455,7 +472,7 @@ fn leverage(e: &mut Engine<Hyperliquid>, command: u32, leverage: f64) {
 
 /// The one leverage write sent, answered ok; returns its isCross.
 fn confirm_one(e: &mut Engine<Hyperliquid>) -> bool {
-    let sent = requests(e);
+    let sent = change_requests(e);
     assert_eq!(sent.len(), 1, "{sent:?}");
     let body: Value = serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap();
     assert_eq!(body["action"]["type"], "updateLeverage");
@@ -1332,7 +1349,7 @@ fn frame_fed_cancel_and_settings_use_the_engine_reporter_once() {
                 }
             };
             engine.handle(2000., Event::Command(command));
-            let sent = requests(&mut engine);
+            let sent = change_requests(&mut engine);
             assert_eq!(sent.len(), 1, "{operation}");
             if let Some(status) = status {
                 reply(&mut engine, &sent[0], status, "unproven");

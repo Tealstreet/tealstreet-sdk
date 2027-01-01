@@ -41,6 +41,29 @@ order filled. The amend's cancel row is `notSent` (rejected, HL's text), never a
 applied cancel. A failed replacement says the original "was already closed (filled or
 cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
 
+**Every engine checks that its signer belongs to the saved main wallet** (`account_owner.rs`, TEAL-1487). The
+question (`userRole` of the signer) goes out last among the startup's small reads, takes
+nothing from the read budget orders use, and no write waits for it. Only
+proof that it does not refuses every write, queued ones and cancels included, with `WRONG_MAIN_WALLET`:
+- the signer is an API wallet of another account (`agent`), or a wallet itself (`user`), and
+- `userToMultiSigSigners` answers `null` for the main wallet. A multi-signature account reads as an ordinary `user`, so
+  it is asked about by name, and is never held.
+
+`vault`, `subAccount`, `missing`, an unknown role, an unreadable answer, and no answer after four tries hold nothing. An
+account with a vault or sub-account address, or whose main wallet signs for itself, is not asked about. A page's own
+engine asks for itself, because it sends writes of its own. Every engine tells the trader as soon as it knows, a page's
+own included: the host shows one text once.
+
+An order that went out before the answer is named with its coin and side (`order.sent_unchecked`), each once and at most
+20. Its bracket legs go with it.
+
+**A refused write has it asked again, at most every ten seconds**, because the trader can put it right on the exchange
+itself. The refused write is over and is never sent by itself. Only a clear answer lifts the refusal, and then the next
+write goes out without a reload: the API wallet belongs to the main wallet, the main wallet's signers are listed (a
+multi-signature account), or the role is `missing` (Hyperliquid refuses such a key itself). Any other answer, or none,
+keeps the refusal. These reads count in the budget, unlike the
+first ones. Another signer or main wallet always comes with another engine, which asks for itself.
+
 **A sent leverage or margin change holds only the orders that could open its coin**
 (`trading/setting_slot.rs`, TEAL-1338). Once sent it leaves the queue's one active place and waits
 beside it. Other coins, closes, reduce-only orders, cancels, and stops and targets that are reduce-only
@@ -55,6 +78,22 @@ change the engine reads the coin's settings back (`activeAssetData`), a frame-fe
 asks its source. Until that read lands, an engine that reads its own account refuses the coin's next
 change. A page refuses only the other kind, however long it takes, because it may have no address to
 read with; setting the unknown one again ends that. A proven refusal leaves a page as it was before.
+
+**A leverage or margin change first reads the half it was not given** (`trading/setting_read.rs`, TEAL-1470).
+`activeAssetData` for the account being changed says what is in force; the store only says what was last heard,
+and is never sent. The read goes out when nothing before the change can hold it back any more. Until the answer
+the change waits in the queue: everything passes it that would pass a sent one, and only orders that could open
+its coin wait. No answer in 5 s, a failed read or an unreadable one ends the change `NotSent`
+(`CHANGE_NOT_SENT`), and those orders then go out, since nothing changed. An answer that disagrees with a change
+confirmed less than 2 s ago is asked for again after 300 ms, then after twice as long each time, because HL's reads
+can lag its writes. From then on only an answer that shows the confirmed change counts: without one by the limit the
+change ends `NotSent` too. An answer older than
+2 s when the change's turn comes is read again. No read goes out for a change that is refused anyway, or for the
+leverage of an isolated-only market. A page without its account's address looks that up first (`userRole`).
+Builder-exchange (HIP-3) markets have no `activeAssetData` feed, but the read answers for them (checked 2026-12-31
+against live positions). A flat one that allows cross is therefore changed as the account has it, not isolated as TS did.
+Until a coin's setting is read, every market shows HL's own default: cross, at 20x or its maximum if lower. Only an
+isolated-only market starts as isolated.
 
 **A write without an answer does not hold up protection** (`trading/beside.rs`, TEAL-1370). Trades
 still leave one at a time in the order asked, except that these go out while an earlier one is

@@ -24,6 +24,8 @@ struct Run {
     reads: Vec<HttpRequest>,
     results: Vec<(u32, Result<String, VenueError>)>,
     events: Vec<&'static str>,
+    /// What the account has, for the read a change starts with; `None` leaves reads to the test.
+    account: Option<(&'static str, f64)>,
 }
 
 impl Run {
@@ -36,6 +38,7 @@ impl Run {
             reads: vec![],
             results: vec![],
             events: vec![],
+            account: Some(("cross", 10.)),
         };
         run.until(2000.);
         run.reads.clear();
@@ -47,10 +50,13 @@ impl Run {
     }
     /// A page whose account state arrives as frames, as in the browser client.
     fn page() -> Self {
+        Self::page_of(Some(ACCOUNT))
+    }
+    fn page_of(account: Option<&str>) -> Self {
         let mut e = private_engine(
             Options {
                 key: Some(ACCOUNT.into()),
-                application_id: Some(ACCOUNT.into()),
+                application_id: account.map(Into::into),
                 ..Options::default()
             },
             TEST_SECRET.into(),
@@ -82,6 +88,34 @@ impl Run {
         Self::new(e)
     }
     fn collect(&mut self) {
+        self.take();
+        while let Some((kind, value)) = self.account {
+            let Some(read) = self.reads.iter().position(reads_setting) else {
+                return;
+            };
+            let read = self.reads.remove(read);
+            let coin = support::coin(&read);
+            let body = json!({"coin":coin,"leverage":{"type":kind,"value":value}});
+            self.answer_read(&read, 200, &body.to_string());
+        }
+    }
+    fn answer_read(&mut self, read: &HttpRequest, status: u16, body: &str) {
+        let (request, headers) = (read.id, "");
+        let response = Response {
+            status,
+            headers,
+            body,
+        };
+        (self.e).handle(self.now, Event::HttpResponse { request, response });
+        self.take();
+    }
+    /// The one setting read that is out.
+    fn setting_read(&mut self) -> HttpRequest {
+        self.until(self.now);
+        let read = self.reads.iter().position(reads_setting);
+        self.reads.remove(read.expect("the account is asked"))
+    }
+    fn take(&mut self) {
         for action in prepared_now(&mut self.e) {
             match action {
                 Action::SetTimer { timer, at_ms } => self.timers.push((timer, at_ms)),
@@ -148,6 +182,17 @@ impl Run {
     }
     fn answer_status(&mut self, write: usize, status: u16, body: &str) {
         let request = self.writes[write].id;
+        let sent: Value =
+            serde_json::from_str(self.writes[write].body.as_deref().unwrap()).unwrap();
+        let action = &sent["action"];
+        if self.account.is_some() && body == OK && action["type"] == "updateLeverage" {
+            let kind = if action["isCross"] == true {
+                "cross"
+            } else {
+                "isolated"
+            };
+            self.account = Some((kind, action["leverage"].as_f64().unwrap()));
+        }
         self.e.handle(
             self.now,
             Event::HttpResponse {
@@ -525,6 +570,8 @@ fn a_second_change_waits_for_the_first_and_the_opening_order_for_both() {
 fn a_page_does_not_send_an_unknown_margin_mode_with_a_leverage_change() {
     let mut run = Run::page();
     run.margin(1, true);
+    run.until(21_900.);
+    run.account = None;
     run.until(22_100.);
     assert_eq!(run.outcome(1), Some(Outcome::Unknown));
     assert!(run.events.contains(&"settings.held"), "the source re-reads");
@@ -539,6 +586,7 @@ fn a_page_does_not_send_an_unknown_margin_mode_with_a_leverage_change() {
     assert_eq!(kind(&read), "activeAssetData");
     reply(&mut run.e, &read, 200, ISOLATED);
     run.until(91_000.);
+    run.account = Some(("isolated", 10.));
     run.leverage(4, 7.);
     run.until(92_000.);
     assert_eq!(run.sent(), ["leverage 10 isolated", "leverage 7 isolated"]);
@@ -600,4 +648,236 @@ fn an_answered_change_does_not_disturb_the_amend_that_passed_it() {
     );
     run.until(3000.);
     assert_eq!(run.sent(), ["leverage 5 cross", "batchModify"]);
+}
+
+const NOT_SENT: &str = "The change wasn't sent. Please try again.";
+
+/// What is sent comes from the account's answer, not from the engine's own copy.
+#[test]
+fn a_change_of_one_half_keeps_the_other_as_the_account_has_it() {
+    for mut run in [Run::own(), Run::page()] {
+        run.account = Some(("isolated", 3.));
+        run.leverage(1, 5.);
+        assert_eq!(run.sent(), ["leverage 5 isolated"]);
+        run.answer(0, OK);
+        run.until(10_000.);
+        run.account = Some(("cross", 3.));
+        run.leverage(2, 6.);
+        assert_eq!(run.sent()[1..], ["leverage 6 cross"]);
+        run.answer(1, OK);
+        run.until(20_000.);
+        run.account = Some(("cross", 8.));
+        run.margin(3, true);
+        assert_eq!(run.sent()[2..], ["leverage 8 isolated"]);
+    }
+}
+
+#[test]
+fn a_change_is_not_sent_when_the_account_cannot_be_read() {
+    for (status, body) in [
+        (500, "down"),
+        (429, ""),
+        (200, "null"),
+        (
+            200,
+            r#"{"coin":"ETH","leverage":{"type":"cross","value":3}}"#,
+        ),
+    ] {
+        for mut run in [Run::own(), Run::page()] {
+            run.account = None;
+            run.leverage(1, 5.);
+            run.order(2, "buy", 90., false);
+            let read = run.setting_read();
+            assert!(run.sent().is_empty() && run.result(1).is_none());
+            run.answer_read(&read, status, body);
+            run.until(3000.);
+            let error = run.result(1).unwrap().as_ref().unwrap_err().clone();
+            assert_eq!(error.outcome, Some(Outcome::NotSent), "{status} {body}");
+            assert_eq!(error.message, NOT_SENT);
+            // Nothing changed, so the order goes out with the setting that was there.
+            assert_eq!(run.sent(), ["order 90"]);
+        }
+    }
+}
+
+#[test]
+fn a_slow_read_ends_the_change_and_its_late_answer_does_nothing() {
+    for mut run in [Run::own(), Run::page()] {
+        run.account = None;
+        run.leverage(1, 5.);
+        let read = run.setting_read();
+        run.order(2, "buy", 90., false);
+        run.until(6_900.);
+        assert!(run.result(1).is_none() && run.sent().is_empty());
+        run.until(7_100.);
+        let error = run.result(1).unwrap().as_ref().unwrap_err().clone();
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        assert_eq!(error.message, NOT_SENT);
+        assert_eq!(run.sent(), ["order 90"]);
+        run.answer_read(&read, 200, ISOLATED);
+        run.until(60_000.);
+        assert_eq!(run.sent(), ["order 90"]);
+        assert_eq!(run.setting(), 10.);
+    }
+}
+
+#[test]
+fn only_an_order_that_could_open_the_coin_waits_for_the_read() {
+    let eth = json!({"symbol":"ETH-PERP","type":"limit","side":"buy","amount":1,"price":70});
+    for mut run in [Run::own(), Run::page()] {
+        run.account = None;
+        run.leverage(1, 5.);
+        let read = run.setting_read();
+        run.order(2, "buy", 90., false);
+        run.order(3, "sell", 110., true);
+        run.send(place(4, eth.clone()));
+        run.answer(0, RESTING);
+        run.until(4000.);
+        assert_eq!(run.sent(), ["order 110", "order 70"]);
+        run.answer(1, RESTING);
+        run.answer_read(&read, 200, ISOLATED);
+        run.until(4500.);
+        assert_eq!(run.sent()[2..], ["leverage 5 isolated"]);
+        run.answer(2, OK);
+        run.until(5000.);
+        assert_eq!(run.sent()[3..], ["order 90"]);
+    }
+}
+
+/// The caller gives up during the read: nothing goes out for it, and nothing keeps waiting.
+#[test]
+fn a_caller_that_gives_up_during_the_read_leaves_the_coin_free() {
+    for mut run in [Run::own(), Run::page()] {
+        run.account = None;
+        let change = Command::SetLeverage {
+            command: 1,
+            symbol: "BTC-PERP".into(),
+            leverage: 5.,
+            side: None,
+        };
+        run.send_within(change, Some(1000));
+        let read = run.setting_read();
+        run.order(2, "buy", 90., false);
+        run.leverage(3, 6.);
+        run.until(3500.);
+        assert_eq!(run.outcome(1), Some(Outcome::NotSent));
+        assert_eq!(run.sent(), ["order 90"]);
+        run.answer(0, RESTING);
+        run.answer_read(&read, 200, ISOLATED);
+        assert_eq!(
+            run.sent().len(),
+            1,
+            "the old answer is of no use to the next change"
+        );
+        let next = run.setting_read();
+        run.answer_read(&next, 200, ISOLATED);
+        run.until(4500.);
+        assert_eq!(run.sent()[1..], ["leverage 6 isolated"]);
+    }
+}
+
+/// Hyperliquid's reads can lag its writes.
+#[test]
+fn a_read_older_than_the_change_before_it_is_asked_again() {
+    for mut run in [Run::own(), Run::page()] {
+        run.margin(1, true);
+        run.answer(0, OK);
+        run.account = None;
+        run.leverage(2, 5.);
+        let read = run.setting_read();
+        let old = r#"{"coin":"BTC","leverage":{"type":"cross","value":10}}"#;
+        run.answer_read(&read, 200, old);
+        assert_eq!(run.sent().len(), 1);
+        run.until(2400.);
+        let again = run.setting_read();
+        run.answer_read(&again, 200, ISOLATED);
+        run.until(3000.);
+        assert_eq!(run.sent()[1..], ["leverage 5 isolated"]);
+    }
+}
+
+/// An answer that never shows the confirmed change is not sent on, however long that takes.
+#[test]
+fn a_change_is_not_sent_while_the_reads_disagree_with_a_confirmed_one() {
+    let old = r#"{"coin":"BTC","leverage":{"type":"cross","value":10}}"#;
+    for mut run in [Run::own(), Run::page()] {
+        run.margin(1, true);
+        run.answer(0, OK);
+        run.account = None;
+        run.leverage(2, 5.);
+        let mut asked = 0;
+        while run.result(2).is_none() {
+            if let Some(at) = run.reads.iter().position(reads_setting) {
+                let read = run.reads.remove(at);
+                run.answer_read(&read, 200, old);
+                asked += 1;
+            }
+            run.until(run.now + 50.);
+            assert!(run.now <= 7_100., "it ends by its limit");
+        }
+        assert!(
+            run.now > 4_000.,
+            "it goes on after the first 2 s: {}",
+            run.now
+        );
+        assert!((3..=6).contains(&asked), "{asked}");
+        let error = run.result(2).unwrap().as_ref().unwrap_err().clone();
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        assert_eq!(error.message, NOT_SENT);
+        run.until(20_000.);
+        assert_eq!(run.sent(), ["leverage 10 isolated"]);
+    }
+}
+
+/// What is refused in any case asks nothing.
+#[test]
+fn a_change_that_cannot_be_sent_reads_nothing() {
+    for leverage in [0., 2.5, 1000.] {
+        for mut run in [Run::own(), Run::page()] {
+            run.account = None;
+            run.leverage(1, leverage);
+            run.until(3000.);
+            assert_eq!(run.outcome(1), Some(Outcome::NotSent), "{leverage}");
+            assert!(run.sent().is_empty() && !run.reads.iter().any(reads_setting));
+        }
+    }
+}
+
+/// A page saved without its account's address looks it up first; a vault is read as itself.
+#[test]
+fn the_account_that_is_read_is_the_one_that_is_changed() {
+    let vault = "0x00000000000000000000000000000000000000aa";
+    let (mut e, _) = ready_identity("disabled", false, None, "30", Some(vault.into()));
+    e.handle(
+        2000.,
+        Event::Command(Command::SetLeverage {
+            command: 1,
+            symbol: "BTC-PERP".into(),
+            leverage: 5.,
+            side: None,
+        }),
+    );
+    let read = prepared_now(&mut e)
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Http(r) if reads_setting(&r) => Some(r),
+            _ => None,
+        });
+    let read: Value = serde_json::from_str(read.unwrap().body.as_deref().unwrap()).unwrap();
+    assert_eq!(read["user"], vault);
+
+    let mut run = Run::page_of(None);
+    run.leverage(1, 5.);
+    let role = run.reads.pop().expect("the account is looked up");
+    assert_eq!(kind(&role), "userRole");
+    assert!(run.sent().is_empty());
+    run.account = None;
+    let answer = json!({"role":"agent","data":{"user":vault}}).to_string();
+    run.answer_read(&role, 200, &answer);
+    let read = run.setting_read();
+    let asked: Value = serde_json::from_str(read.body.as_deref().unwrap()).unwrap();
+    assert_eq!(asked["user"], vault);
+    run.answer_read(&read, 200, ISOLATED);
+    run.until(3000.);
+    assert_eq!(run.sent(), ["leverage 5 isolated"]);
 }

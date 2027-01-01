@@ -61,3 +61,14 @@ test('setSourceClockOffset reaches the engine, and an older engine without it is
   assert.deepEqual(offsets, [1_250, undefined]);
   assert.doesNotThrow(() => rig(() => '[]').host.setSourceClockOffset(0));
 });
+
+test('tickerStale asks the engine on the host clock, and is false where it has no such export', () => {
+  const r = rig(() => '[]');
+  assert.equal(r.host.tickerStale('BTCUSDT'), false);
+  const seen = [];
+  r.host.engine.tickerStale = (...args) => seen.push(args) > 0;
+  assert.equal(r.host.tickerStale('BTCUSDT'), true);
+  assert.deepEqual(seen, [['BTCUSDT', 5]]);
+  r.host.dispose();
+  assert.equal(r.host.tickerStale('BTCUSDT'), false);
+});

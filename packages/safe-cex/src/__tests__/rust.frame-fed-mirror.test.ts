@@ -25,6 +25,7 @@ import { FrameApplyError, FrameStore } from '../store/frameStore';
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '../types';
 import { diagnosticConsole } from '../utils/diagnosticRedaction';
 import { CallMethodHandler } from '../webworker/handlers/CallMethodHandler';
+import { PageTickerInterest } from '../webworker/handlers/UiStateHandler';
 import { consumerFrame } from './cutover/consumerFrame';
 import { nativeFixture, nativeStoreFrame } from './cutover/nativeFixture';
 import { engineCapabilities } from './fixtures/engineCapabilities';
@@ -61,6 +62,8 @@ type Fake = {
   apart?: string;
   /** What each new engine was told of that, per coin it took. */
   takenApart: Array<string | undefined>;
+  /** What the page engine answers when asked whether a stored price may be old. */
+  tickerStale?: (symbol: string) => boolean;
   onCommand?: (op: string) => void;
   offsets: Array<number | undefined>;
   /** Whether the page engine's own instrument catalogue has loaded, as its frames report. */
@@ -103,6 +106,7 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
   const engine = {
     syncHostTime: () => true,
     httpCommandOwner: () => undefined,
+    tickerStale: (symbol: string) => fake.tickerStale?.(symbol) ?? false,
     capabilities: () => engineCapabilities(venue),
     construction: () => JSON.stringify({ frameFed, canSign: true, publicDataOnly: false }),
     start: () => {
@@ -253,6 +257,37 @@ describe('frame-fed main-thread mirror', () => {
     exchange?.dispose();
     exchange = undefined;
     vi.restoreAllMocks();
+  });
+
+  it('a page that never named its tickers takes an old price for old when another page narrowed their worker', async () => {
+    const fake = fakeEngine();
+    const worker = new PageTickerInterest();
+    // As the engine does, by what its worker streams
+    // (`a_page_engine_agrees_with_its_worker_on_which_prices_are_live`).
+    fake.tickerStale = (symbol) => {
+      const [streamed] = worker.union() ?? ['all'];
+      return streamed !== 'all' && !streamed.includes(symbol);
+    };
+    const read = { symbol: 'ETHUSDT', last: 5 };
+    const narrowing = mirrorWith(fake);
+    const silent = mirrorWith(fake, undefined, { fetchTicker: read });
+    exchange = silent.exchange;
+    try {
+      for (const page of [narrowing, silent]) {
+        page.exchange.on('ui:state', (data: Parameters<PageTickerInterest['record']>[0]) => void worker.record(data));
+        expect(await page.exchange.frameFedReady).toBe(true);
+        expect(page.exchange.isTickerStale('ETHUSDT'), 'every ticker streams').toBe(false);
+      }
+      narrowing.exchange.setTickerInterest(['BTCUSDT']);
+      for (const page of [narrowing, silent]) {
+        expect(page.exchange.isTickerStale('ETHUSDT')).toBe(true);
+        expect(page.exchange.isTickerStale('BTCUSDT')).toBe(false);
+      }
+      expect(await silent.exchange.fetchTicker('ETHUSDT')).toEqual(read);
+      expect(silent.calls).toContain('fetchTicker');
+    } finally {
+      narrowing.exchange.dispose();
+    }
   });
 
   it.each([false, true])(

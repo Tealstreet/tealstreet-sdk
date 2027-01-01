@@ -108,6 +108,19 @@ impl Harness {
         );
         self.collect();
     }
+    /// The second socket, open and logged in.
+    fn private_socket(&mut self) -> safe_cex_engine::SocketId {
+        let mut sockets = self.actions.iter().filter_map(|a| match a {
+            Action::WsConnect { socket, .. } => Some(*socket),
+            _ => None,
+        });
+        let socket = sockets.next_back().expect("private socket");
+        self.e.handle(NOW, Event::WsOpened { socket });
+        let text = r#"{"id":"login","result":[9]}"#;
+        self.e.handle(NOW, Event::WsMessage { socket, text });
+        self.collect();
+        socket
+    }
     fn collect(&mut self) {
         for a in safe_cex_engine::test_support::prepared_actions(&mut self.e, NOW) {
             match a {
@@ -924,6 +937,70 @@ fn cancel_by_symbol_reaches_an_order_that_is_not_listed_yet() {
     );
     h.answer(&whole, 200, r#"{"result":1}"#);
     assert!(h.done(3).is_some(), "{:?}", h.failed(3));
+}
+
+/// The stream may tell an order's whole life before the placement is answered. An order that ended is
+/// then not asked for by a cancel of the whole symbol beside a new stop; what is left of one is.
+#[test]
+fn cancel_by_symbol_knows_an_order_that_ended_before_its_answer() {
+    let open = r#""order_status":"open""#;
+    let none = r#""filled_amount":"0""#;
+    for (last, asked) in [
+        (r#""order_status":"filled""#, false),
+        (r#""order_status":"cancelled""#, false),
+        (open, true),
+    ] {
+        let mut h = Harness::new();
+        let socket = h.private_socket();
+        h.command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts(serde_json::json!({
+                "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900.5
+            }))],
+        });
+        let placed = h.take("/private/order");
+        let filled = if asked { "0.2" } else { "0.5" };
+        let end = PLACED
+            .replace(open, last)
+            .replace(none, &format!(r#""filled_amount":"{filled}""#));
+        for reply in [PLACED, &end] {
+            let reply: serde_json::Value = serde_json::from_str(reply).unwrap();
+            let row = &reply["result"]["order"];
+            let text = format!(
+                r#"{{"method":"subscription","params":{{"channel":"9.orders","data":[{row}]}}}}"#
+            );
+            let text = &text;
+            h.e.handle(NOW, Event::WsMessage { socket, text });
+            h.collect();
+        }
+        assert_eq!(h.e.store().order("o-7").is_some(), asked, "{last}");
+        h.answer(&placed, 200, &end);
+        h.command(Command::PlaceOrders {
+            command: 2,
+            orders: vec![serde_json::from_str(NEW_STOP).unwrap()],
+        });
+        let stop = h.take("/private/order");
+        h.command(Command::CancelSymbolOrders {
+            command: 3,
+            symbol: "ETHUSDC".into(),
+        });
+        h.answer(
+            &stop,
+            200,
+            &format!(r#"{{"result":{{"order":{STOP},"trades":[]}}}}"#),
+        );
+        let by_id = |r: &HttpRequest| r.url.ends_with("/private/cancel");
+        assert_eq!(h.requests.iter().any(by_id), asked, "{last}");
+        if asked {
+            h.reply("/private/cancel", &cancelled());
+        }
+        // Only the new stop is left, and that is all it says.
+        assert_eq!(
+            h.failed(3).unwrap().message,
+            safe_cex_engine::error::KEPT_AFTER_CANCEL_ALL,
+            "{last}"
+        );
+    }
 }
 
 /// The request for the whole instrument would take the new stop too.

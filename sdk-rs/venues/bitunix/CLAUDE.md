@@ -14,6 +14,12 @@ old prices, for an edit and for a leg cancel alike. A leg cancel is refused befo
 listed entry has filled in part. A rest under `minTradeVolume` (above the size step on most markets) is not placed.
 A rest Bitunix refuses, or never confirms, ends with a message saying that symbol's order was cancelled.
 
+While the entry rests, `CoverFilledPart` gives its filled part a sized stop (TEAL-1292, `trading/cover.rs`; the
+decisions are the engine's `cover` module, change them there). Bitunix takes no client ID on a TP/SL order, so ours are
+known by order ID in memory only, and their mark is put on the listed row as its `client_order_id`. A cancel needs
+nothing: Bitunix's own stop appears once the entry has ended, whole or cut, and ours is then cancelled. README
+"A stop for the filled part".
+
 Only a cancel of the entry itself ends it: an entry that loses its last attached leg is placed again without legs,
 as one that loses one of two is (TEAL-1183). A `setting.caution` warning says so once the order is accepted
 without the stop loss it had. A command that takes legs off several entries finishes each one's cancel, read and

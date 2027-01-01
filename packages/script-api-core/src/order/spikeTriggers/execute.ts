@@ -4,13 +4,13 @@ import type { SpikeAction, SpikeActionResult, SpikeCancelStep, SpikeSendStep, Sp
 import type { SpikeStopsLeft } from './stopsLeft';
 import type { SpikeText } from './text';
 
+import { isCancelHeld } from '@tealstreet/safe-cex/src/cancelHeld';
 import { OrderSide, OrderStatus, OrderType } from '@tealstreet/safe-cex/src/types';
 import { closeOrdersBySide, provenOneWay } from '../attachedLegs';
 import { nativeAmountRules } from '../nativeAmountRules';
 import { nativeFillQty } from '../nativeFillQty';
 import { sideOpen } from '../positionSideOpen';
 import { nativePositionSize } from '../positionSizing';
-import { createFilledPartStop, stopStartsOnlyWhenWhole } from './filledPartStop';
 import { ordersCurrent } from './leftBehind';
 import { awaitCancelSettled, readOrderFills, readOrdersAgain } from './settle';
 import { spikeStopsLeftMessage } from './stopsLeft';
@@ -344,29 +344,20 @@ export const createSpikeExecutor = (
 
   const cancelResting = async (id: number, orderIds: readonly string[], limit?: RestingLimit) => {
     if (!limit) return say(id, { kind: 'unknown' });
-    const { action, sent, stopLoss } = limit;
+    const { action, sent } = limit;
     const { symbol } = action;
-    const separate =
-      action.kind === 'open' && stopLoss && stopStartsOnlyWhenWhole(exchange.name)
-        ? createFilledPartStop(
-            { exchange, symbol, side: action.side as OrderSide, size: sent, stopLoss },
-            { orders, text, sleep: deps.sleep, readFilled: () => readFilled(symbol, limit.ids, sent) },
-          )
-        : undefined;
-    const mustStay = await separate?.coverBeforeCancel();
-    if (mustStay)
-      return say(
-        id,
-        mustStay.filled === undefined
-          ? { kind: 'unknown', reason: mustStay.reason }
-          : { kind: 'kept', filled: mustStay.filled, reason: mustStay.reason },
-      );
     const rows = orderIds.map(
       (orderId) => rowOf(orderId) ?? ({ id: orderId, symbol, side: action.side, type: OrderType.Limit } as Order),
     );
     const open = rows.filter((order) => !isEnded(order));
     let refusal: unknown;
     if (open.length > 0) await orders.cancel(open).catch((error: unknown) => (refusal = error));
+    // Where an entry's stop starts only once it is whole, the engine gives the filled part its own before it cancels.
+    if (isCancelHeld(refusal)) {
+      const { reason } = orders.describeError(refusal);
+      const part = await readFilled(symbol, limit.ids, sent);
+      return say(id, part === undefined ? { kind: 'unknown', reason } : { kind: 'kept', filled: part, reason });
+    }
     for (const order of open) {
       const settled = await deps.awaitCancelSettled(current, exchange, order);
       if (settled.kind === 'stillOpen' || settled.kind === 'accountChanged') return say(id, { kind: 'unknown' });
@@ -375,17 +366,7 @@ export const createSpikeExecutor = (
     // a refused cancel of an order no row shows ended proves nothing, unless it had filled whole
     const proven = refusal === undefined || filled === sent || orderIds.every((orderId) => isEnded(rowOf(orderId)));
     if (filled === undefined || !proven) return say(id, { kind: 'unknown' });
-    if (!separate) return say(id, { kind: 'ended', filled });
-    if (filled === sent) {
-      say(id, { kind: 'ended', filled });
-      return separate.dropOnceWhole();
-    }
-    // filled in the moment the cancel took: its own stop is gone by now
-    const late = await separate.cover(filled).then(
-      () => undefined,
-      () => filled - separate.covered(),
-    );
-    say(id, { kind: 'ended', filled, ...(late === undefined ? {} : { unprotected: late }) });
+    return say(id, { kind: 'ended', filled });
   };
 
   // its own `chaser:complete` answers with what filled

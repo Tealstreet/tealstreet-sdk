@@ -738,3 +738,97 @@ fn a_cancel_all_beside_waiting_writes_cancels_each_order_once() {
     }
     run.nonces_differ();
 }
+
+/// Cancels all of BTC, answers each cancel, and gives the orders those named and how it ended.
+fn cancel_all(run: &mut Run, command: u32) -> (Vec<u64>, Result<String, VenueError>) {
+    let before = run.writes.len();
+    run.send(Command::CancelSymbolOrders {
+        command,
+        symbol: "BTC-PERP".into(),
+    });
+    let mut named = vec![];
+    let mut answered = before;
+    for _ in 0..40 {
+        run.later(500.);
+        while answered < run.writes.len() {
+            let action = run.action(answered);
+            let rows = action["cancels"].as_array().unwrap();
+            named.extend(rows.iter().map(|row| row["o"].as_u64().unwrap()));
+            let statuses = vec!["success"; rows.len()];
+            let body =
+                json!({"status":"ok","response":{"type":"cancel","data":{"statuses":statuses}}});
+            run.answer(answered, &body.to_string());
+            answered += 1;
+        }
+    }
+    let end = run.results.iter().find(|(own, _)| *own == command);
+    (named, end.expect("the cancel-all ended").1.clone())
+}
+
+/// An order that fills as it is placed gets no row. Hyperliquid's own word that it ended is enough,
+/// whether that comes before or after the answer.
+#[test]
+fn a_cancel_all_knows_an_order_that_filled_at_once() {
+    for told in ["before", "after", "never"] {
+        let mut run = Run::new();
+        run.place(1, entry("BTC"));
+        let cloid = run.action(0)["orders"][0]["c"].clone();
+        let end = json!({"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":31,
+            "side":"B","limitPx":"95","origSz":"1","sz":"0","timestamp":2000,"cloid":cloid},
+            "status":"filled","statusTimestamp":2000}]});
+        let say = |run: &mut Run| {
+            message(&mut run.e, run.socket, run.now, &end.to_string());
+            run.until(run.now);
+        };
+        if told == "before" {
+            say(&mut run);
+        }
+        let filled = json!({"filled":{"totalSz":"1","avgPx":"95","oid":31}});
+        let body = json!({"status":"ok","response":{"type":"order","data":{"statuses":[filled]}}});
+        run.answer(0, &body.to_string());
+        if told == "after" {
+            say(&mut run);
+        }
+        let (named, end) = cancel_all(&mut run, 2);
+        assert_eq!(named, [9], "{told}");
+        assert_eq!(end.is_ok(), told != "never", "{told}: {end:?}");
+    }
+}
+
+/// What is left of a part-filled order is cancelled, and so is an edited one under its new ID.
+#[test]
+fn a_cancel_all_cancels_what_an_ended_order_id_does_not_cover() {
+    let row = |oid: u64, left: &str| {
+        json!({"coin":"BTC","oid":oid,"side":"B","limitPx":"95","origSz":"1","sz":left,
+            "reduceOnly":false,"orderType":"Limit","tif":"Gtc"})
+    };
+    let mut run = Run::new();
+    run.place(1, entry("BTC"));
+    run.answer(0, &resting(31));
+    run.show(row(31, "0.4"));
+    let (mut named, end) = cancel_all(&mut run, 2);
+    named.sort_unstable();
+    assert_eq!(named, [9, 31]);
+    assert!(end.is_ok(), "{end:?}");
+
+    let mut run = Run::new();
+    run.send(amend(1, "9", 85.));
+    let read = run.read("orderStatus");
+    answer_order_status(&mut run.e, &read);
+    run.later(100.);
+    let book = run.read("l2Book");
+    let depth = json!({"coin":"BTC","time":run.now,
+        "levels":[[{"px":"99","sz":"1"}],[{"px":"101","sz":"1"}]]});
+    reply(&mut run.e, &book, 200, &depth.to_string());
+    run.later(1000.);
+    assert_eq!(run.sent(), ["batchModify"]);
+    let gone = json!({"channel":"orderUpdates","data":[{"order":row(9, "1"),
+        "status":"canceled","statusTimestamp":3000}]});
+    message(&mut run.e, run.socket, run.now, &gone.to_string());
+    run.until(run.now);
+    run.answer(0, &resting(32));
+    run.ok(1);
+    let (named, end) = cancel_all(&mut run, 2);
+    assert_eq!(named, [32]);
+    assert!(end.is_ok(), "{end:?}");
+}

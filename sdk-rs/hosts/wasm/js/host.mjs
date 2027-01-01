@@ -894,6 +894,8 @@ export class EngineHost {
     this.commands.delete(id);
     for (const [key, cause] of this.stageCauses) if (cause === id) this.stageCauses.delete(key);
     try { pending.clearDeadline?.(); } catch { /* A timer adapter cannot strand the caller. */ }
+    const sentSizes = pending.answerRows?.sentSizes;
+    if (rejected && sentSizes && value instanceof Error && Object.isExtensible(value)) value.sentSizes = sentSizes;
     if (rejected) pending.reject(value);
     else pending.resolve(value);
   }
@@ -946,6 +948,12 @@ export class EngineHost {
     this.assertHttpHandoffIdle();
     if (this.disposed || typeof this.engine.setSourceClockOffset !== 'function') return;
     this.invoke(this.engine.setSourceClockOffset, Number.isFinite(offsetMs) ? offsetMs : undefined);
+  }
+
+  /** Whether the stored price of `symbol` may be old because nothing streams it. */
+  tickerStale(symbol) {
+    if (this.disposed || typeof this.engine.tickerStale !== 'function') return false;
+    return this.invoke(this.engine.tickerStale, symbol, this.transport.now());
   }
 
   /** The symbols a frame-fed engine still holds for an uncertain write, comma-joined as `orders.held`

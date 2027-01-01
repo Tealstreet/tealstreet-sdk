@@ -994,7 +994,11 @@ rules give different sizes.
   knows the price. It is told when the venue gets the command, so not for an order or edit the engine refuses or
   leaves out, nor for a stop whose size the venue ignores. A sized order gets no `order.size_rounded`, which counts
   the venue's units. The caller reads it off the answer with `sentSizesOf(answer)` (safe-cex); it travels like
-  `roundedSizes`, so the event itself goes no further than the log, and an older app ignores the extra field.
+  `roundedSizes`, so the event itself goes no further than the log, and an older app ignores the extra field. When the
+  command fails, for example a batch sent only in part, its error carries them as `sentSizes`, and the same
+  `sentSizesOf(error)` reads them. There they are the sizes prepared for sending, not proof that each order went out: the
+  error's `elements`, when it has them, say what became of the writes. When none of them was sent, `sentSizesOf` gives no
+  sizes. An error without `elements`, such as a timeout, leaves the outcome unknown.
 - **An older engine or server refuses a sized order**, because `amount` is missing. `hosts/native` refuses both
   commands until its audits, fences and own-placement records read them.
 - **Refused:** options, which are counted in contracts, and venues whose step is not known to be in the order's unit

@@ -360,6 +360,8 @@ export class ExchangeError extends Error {
   readonly totalOrderCount?: number;
   readonly failedOrderIndex?: number;
   readonly elements?: VenueErrorDetail['elements'];
+  /** The `order.size_sent` rows of the command that failed; `safe-cex` validates and reads them (`sentSizesOf`). */
+  readonly sentSizes?: readonly object[];
   readonly receiptKey?: string;
   readonly commandId?: number;
   readonly orderIdentities?: readonly OrderIdentityReceipt[];
@@ -646,6 +648,8 @@ export interface WasmEngineLike {
   applyFrame?(frame: Uint8Array, snapshot: boolean, now: number): string;
   /** A `frameFed` engine's data-source clock minus the host's, in ms. */
   setSourceClockOffset?(offsetMs: number | undefined): void;
+  /** Only builds of a venue that streams tickers by interest have it. */
+  tickerStale?(symbol: string, now: number): boolean;
   /** Symbols a `frameFed` engine still holds for an uncertain write, comma-joined; absent on older builds. */
   heldOrders?(): string | undefined;
   /** Symbols the engine replacing this one must hold, comma-joined; absent on older builds. */
@@ -751,6 +755,8 @@ export class EngineHost {
   /** A `frameFed` engine's data-source clock minus this host's, in ms. */
   syncHostTime(utc: number, observedNow?: number): void;
   setSourceClockOffset(offsetMs: number | undefined): void;
+  /** Whether the stored price of `symbol` may be old because nothing streams it. */
+  tickerStale(symbol: string): boolean;
   /** Symbols a `frameFed` engine still holds for an uncertain write, comma-joined (`''`: the account); undefined when none. */
   heldOrders(): string | undefined;
   /** Symbols the engine replacing a `frameFed` one must hold: orders in flight or without an answer (`''`: the account). */

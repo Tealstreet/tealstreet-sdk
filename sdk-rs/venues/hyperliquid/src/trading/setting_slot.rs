@@ -18,7 +18,7 @@ pub(super) struct Unconfirmed {
 
 impl Job {
     /// The market whose leverage or margin mode this still has to change.
-    fn setting_symbol(&self) -> Option<&str> {
+    pub(super) fn setting_symbol(&self) -> Option<&str> {
         self.steps.iter().find_map(|step| match step {
             Step::Leverage { symbol, .. } => Some(symbol.as_str()),
             _ => None,
